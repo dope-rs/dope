@@ -9,7 +9,7 @@ use dope_sys::{
 use crate::{
     Observed, Ring, error,
     reactor::{
-        ring::{Outcome, Waiting},
+        ring::{Outcome, wait},
         sq,
     },
 };
@@ -37,34 +37,30 @@ impl<T: token::Codec> accept::Accept for Accepted<T> {
         Self { ring, probe }
     }
 
-    fn submit(self, entry: sq::Owned<T>) -> Result<(Self, Checked<T>), Stopped<Self, Fault<T>>> {
-        use dope_sys::probe::raw::Wait as _;
-        let probe = self.probe;
-        Waiting::submit(self, Self::ring, &entry, probe)?.finish(Self::ring)
+    fn submit(
+        mut self,
+        entry: sq::Owned<T>,
+    ) -> Result<(Self, Checked<T>), Stopped<Self, Fault<T>>> {
+        let result = wait::run(&mut self.ring, &entry, self.probe);
+        Stopped::attach(self, result)
     }
 
     fn cancel(mut self) -> Result<Ring<T>, Stopped<Self, Fault<T>>> {
-        use dope_sys::probe::raw::Wait as _;
         let probe = self.probe;
         let target = T::probe(probe);
         let complete = T::cancel_probe(probe);
-        let vacancy = match Waiting::<Self, T>::reserve(&mut self.ring, probe) {
+        let vacancy = match wait::reserve(&mut self.ring, probe) {
             Ok(vacancy) => vacancy,
             Err(cause) => return Err(Stopped { state: self, cause }),
         };
         vacancy.cancel::<false>(target, complete);
-        let (state, done) = Waiting { state: self, probe }.finish(Self::ring)?;
+        let result = wait::next(&mut self.ring, probe);
+        let (state, done) = Stopped::attach(self, result)?;
         let (state, ()) = Stopped::attach(state, done.canceled().map_err(Cause::Check))?;
         Ok(state.ring)
     }
 
     fn try_close(self, file: Self::File) -> Result<(), <Ring<T> as Owner>::Closing> {
         self.ring.close_file(file)
-    }
-}
-
-impl<T: token::Codec> Accepted<T> {
-    fn ring(&mut self) -> &mut Ring<T> {
-        &mut self.ring
     }
 }

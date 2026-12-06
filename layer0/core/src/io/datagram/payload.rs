@@ -1,6 +1,6 @@
 use std::{mem, net, num};
 
-use crate::io::{socket, transfer};
+use crate::io::transfer;
 
 /// Failure to represent a requested datagram payload in one backend slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,7 +74,7 @@ pub struct Len(num::NonZero<u32>);
 
 impl Len {
     /// Common ceiling: io_uring UAPI fields plus backend socket-address storage.
-    const PREFIX: u32 = (4 * mem::size_of::<u32>() + socket::Addr::STORAGE_CAPACITY) as u32;
+    const PREFIX: u32 = super::Projection::MIN_LEN as u32;
 
     pub const fn fixed<const BYTES: u32>() -> Self {
         const {

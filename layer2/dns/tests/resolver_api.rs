@@ -5,7 +5,7 @@ use std::{net, num::IntErrorKind, time};
 use dope::{
     core::{
         driver::settings,
-        executor::{Build as _, session::Session},
+        executor::{Build as _, session::PROPAGATE},
     },
     manifold::{service, timing::Throughput},
 };
@@ -404,26 +404,25 @@ fn stops_on_clock_failure() {
         &mut reports,
         |target, storage, core| {
             let now = core.driver_ref().clock().now();
-            let range = now
-                .try_add(time::Duration::MAX)
-                .expect_err("refresh exceeds the clock range");
+            let range = now.try_add(time::Duration::MAX).err();
             let mut lookup = storage
                 .pinned()
                 .get_ref()
                 .discovery::<Transport, 1, 4>(target)
                 .expect("literal discovery must have capacity");
             lookup.refresh_at(now, discover::Reason::Startup);
-            let Action::Failed {
-                error,
-                poll_at: None,
-            } = lookup.poll_at(core.driver().state_token(), now)
-            else {
-                panic!("DNS refresh failure");
-            };
+            let error = match lookup.poll_at(core.driver().state_token(), now) {
+                Action::Failed {
+                    error,
+                    poll_at: None,
+                } => Some(error),
+                _ => None,
+            }
+            .expect("terminal refresh failure");
             let terminal = error.terminal().expect("terminal DNS failure");
             assert!(matches!(
                 terminal,
-                Error::Query { kind: Kind::Clock(source), .. } if source == range
+                Error::Query { kind: Kind::Clock(source), .. } if Some(source) == range
             ));
             assert_eq!(terminal.times(), error.times());
             lookup.refresh_at(now, discover::Reason::Startup);
@@ -445,7 +444,8 @@ fn stops_on_query_deadline() {
     let mut config = fixture::configure(servers, 1);
     config.query.total_timeout = time::Duration::MAX;
     let mut received = Vec::new();
-    let (storage, plan, layout) = fixture::prepare::<2, 1, 4>(config, &mut received);
+    let (storage, plan, layout) =
+        fixture::prepare::<2, 1, 4>(config, &mut received).expect("query fixture");
     let mut reports = Events::default();
     ().run(
         layout,
@@ -470,28 +470,29 @@ fn stops_on_query_deadline() {
             let now = core.driver_ref().clock().now();
             let range = now
                 .try_add(Positive::try_new(time::Duration::MAX).expect("positive total"))
-                .expect_err("query exceeds the clock range");
-            Session::run_for(core, resolver, TIMEOUT, |app| {
-                let target = Target::parse("api.example:443").expect("named target");
-                let resolver = app.root_client();
-                let mut lookup = resolver
-                    .discovery::<Transport>(app.state_token(), target)
-                    .expect("query lane");
-                lookup.refresh_at(now, discover::Reason::Startup);
-                assert!(matches!(
-                    lookup.poll_at(app.state_token(), now),
-                    Action::Failed {
-                        error: Error::Query { kind: Kind::Deadline(source), .. },
-                        poll_at: None,
-                    } if source == range
-                ));
-                lookup.refresh_at(now, discover::Reason::Startup);
-                assert!(matches!(
-                    lookup.poll_at(app.state_token(), now),
-                    Action::Pending { poll_at: None }
-                ));
-            })
-            .expect("DNS shutdown");
+                .err();
+            PROPAGATE
+                .run_for(core, resolver, TIMEOUT, |app| {
+                    let target = Target::parse("api.example:443").expect("named target");
+                    let resolver = app.root_client();
+                    let mut lookup = resolver
+                        .discovery::<Transport>(app.state_token(), target)
+                        .expect("query lane");
+                    lookup.refresh_at(now, discover::Reason::Startup);
+                    assert!(matches!(
+                        lookup.poll_at(app.state_token(), now),
+                        Action::Failed {
+                            error: Error::Query { kind: Kind::Deadline(source), .. },
+                            poll_at: None,
+                        } if Some(source) == range
+                    ));
+                    lookup.refresh_at(now, discover::Reason::Startup);
+                    assert!(matches!(
+                        lookup.poll_at(app.state_token(), now),
+                        Action::Pending { poll_at: None }
+                    ));
+                })
+                .expect("DNS shutdown");
         },
         |result| result.expect("DNS scope"),
     );

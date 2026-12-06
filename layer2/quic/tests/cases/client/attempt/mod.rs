@@ -36,9 +36,8 @@ fn rejects_foreign_attempt() {
     let attempts = [Cell::new(None), Cell::new(None)];
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let settings = Events::settings(16, (first.as_ref(), second.as_ref())).expect("driver claims");
-    let mut teardown = recovery::Teardown::new([Id::fixed::<1>(), Id::fixed::<2>()]);
-    Executor(source, settings)
-        .try_run(&mut teardown, |core| {
+    recovery::Teardown::new([Id::fixed::<1>(), Id::fixed::<2>()])
+        .try_run(Executor(source, settings), |core| {
             let mut first_rx = failure::Events::new(writable::Off, []);
             let mut next_rx = failure::Events::new(writable::Off, []);
             let (first, second, timeout, bound) = {
@@ -80,75 +79,79 @@ fn rejects_foreign_attempt() {
                 .expect("second dialer");
                 (first, second, timeout, bound)
             };
-            session::Session::run_for(core, domains::App { first, second }, TIMEOUT, |app| {
-                loop {
-                    let mut turn = app.turn(bound).expect("attempt-domain turn");
-                    let checked = if let Some((mut ends, step)) = turn.step() {
-                        if let [Some(first), Some(second)] = attempts.each_ref().map(Cell::get) {
-                            assert_eq!(first.slot(), second.slot());
-                            assert_eq!(first.generation(), second.generation());
-                            assert_ne!(first, second);
-                            let now = step.now();
-                            let (life, state) = ends.first.connections();
-                            for (attempt, expected) in [
-                                (first, Ok(())),
-                                (second, Err(errors::Access::InvalidHandle)),
-                            ] {
-                                let result = match life.resolve(state.domain().identity(), attempt)
-                                {
-                                    Ok(handle) => {
-                                        Set::new(state, now.into_raw()).run(handle, |conn| {
-                                            let _ = conn?;
-                                            Ok(())
-                                        })
-                                    }
-                                    Err(error) => Err(error),
-                                };
-                                assert_eq!(result, expected);
+            session::PROPAGATE
+                .run_for(core, domains::App { first, second }, TIMEOUT, |app| {
+                    loop {
+                        let mut turn = app.turn(bound).expect("attempt-domain turn");
+                        let checked = if let Some((mut ends, step)) = turn.step() {
+                            if let [Some(first), Some(second)] = attempts.each_ref().map(Cell::get)
+                            {
+                                assert_eq!(first.slot(), second.slot());
+                                assert_eq!(first.generation(), second.generation());
+                                assert_ne!(first, second);
+                                let now = step.now();
+                                let (life, state) = ends.first.connections();
+                                for (attempt, expected) in [
+                                    (first, Ok(())),
+                                    (second, Err(errors::Access::InvalidHandle)),
+                                ] {
+                                    let result = match life
+                                        .resolve(state.domain().identity(), attempt)
+                                    {
+                                        Ok(handle) => {
+                                            Set::new(state, now.into_raw()).run(handle, |conn| {
+                                                let _ = conn?;
+                                                Ok(())
+                                            })
+                                        }
+                                        Err(error) => Err(error),
+                                    };
+                                    assert_eq!(result, expected);
+                                }
+                                let (life, state) = ends.second.connections();
+                                for (attempt, expected) in [
+                                    (second, Ok(())),
+                                    (first, Err(errors::Access::InvalidHandle)),
+                                ] {
+                                    let result = match life
+                                        .resolve(state.domain().identity(), attempt)
+                                    {
+                                        Ok(handle) => {
+                                            Set::new(state, now.into_raw()).run(handle, |conn| {
+                                                let _ = conn?;
+                                                Ok(())
+                                            })
+                                        }
+                                        Err(error) => Err(error),
+                                    };
+                                    assert_eq!(result, expected);
+                                }
+                                true
+                            } else {
+                                assert!(
+                                    !timeout.is_due(step.now()),
+                                    "missing live attempts, first {:?}, second {:?}",
+                                    ends.first.protocol().error,
+                                    ends.second.protocol().error
+                                );
+                                false
                             }
-                            let (life, state) = ends.second.connections();
-                            for (attempt, expected) in [
-                                (second, Ok(())),
-                                (first, Err(errors::Access::InvalidHandle)),
-                            ] {
-                                let result = match life.resolve(state.domain().identity(), attempt)
-                                {
-                                    Ok(handle) => {
-                                        Set::new(state, now.into_raw()).run(handle, |conn| {
-                                            let _ = conn?;
-                                            Ok(())
-                                        })
-                                    }
-                                    Err(error) => Err(error),
-                                };
-                                assert_eq!(result, expected);
-                            }
-                            true
                         } else {
-                            assert!(
-                                !timeout.is_due(step.now()),
-                                "missing live attempts, first {:?}, second {:?}",
-                                ends.first.protocol().error,
-                                ends.second.protocol().error
-                            );
                             false
+                        };
+                        if checked {
+                            stop.fire().expect("shutdown signal");
+                            let _ = turn.finish().expect("finish exact domain checks");
+                            break;
                         }
-                    } else {
-                        false
-                    };
-                    if checked {
-                        stop.fire().expect("shutdown signal");
-                        let _ = turn.finish().expect("finish exact domain checks");
-                        break;
+                        turn.wait(bound, Duration::from_millis(10))
+                            .expect("attempt-domain wait");
                     }
-                    turn.wait(bound, Duration::from_millis(10))
-                        .expect("attempt-domain wait");
-                }
-                app.run(TIMEOUT).map(|_| ())
-            })
-            .expect("session completion")
-            .expect("application completion");
+                    app.run(TIMEOUT).map(|_| ())
+                })
+                .expect("session completion")
+                .expect("application completion");
         })
-        .expect("native driver retirement");
-    teardown.verify().expect("exact receive retirement");
+        .expect("native driver retirement")
+        .expect("exact receive retirement");
 }

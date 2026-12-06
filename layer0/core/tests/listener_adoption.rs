@@ -7,9 +7,9 @@ use std::{
 
 use dope_core::{
     Backend, Errno,
-    dope_sys::io::socket::Socket as _,
+    dope_sys::io::socket::{Socket as _, addr},
     driver::{route, settings},
-    io::socket::{self, Listener, install, install::Install},
+    io::socket::{Listener, install, install::Install},
 };
 use dope_test::harness::Executor;
 use dope_test::reclaim::Reports;
@@ -68,7 +68,7 @@ fn connected_admission() {
                 let (unix, _other) = UnixStream::pair().expect("non-Internet stream");
                 assert!(matches!(
                     Install::adopt_peer(&mut *driver, unix.into()),
-                    Err(install::Error::Address(socket::Error::Unsupported { family, .. }))
+                    Err(install::Error::Address(addr::Error::Unsupported { family, .. }))
                         if family == libc::AF_UNIX
                 ));
                 let socket =

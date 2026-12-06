@@ -27,13 +27,7 @@ impl<B: stream::Recv> slot::Recycle for Fresh<'_, B> {
     type Value = recv::Entry<B>;
 
     fn recycle(self, value: &mut Self::Value) {
-        views::Write {
-            entry: value,
-            arena: self.ranges,
-        }
-        .clear();
-        value.buffer.next = 0;
-        value.state.recycle();
+        reset(value, self.ranges);
         value.control_flags = 0;
     }
 }
@@ -52,12 +46,18 @@ impl<B: stream::Recv> slot::Recycle for Recycle<'_, B> {
 
     fn recycle(self, value: &mut Self::Value) {
         value.retire(self.control);
-        views::Write {
-            entry: value,
-            arena: self.ranges,
-        }
-        .clear();
-        value.buffer.next = 0;
-        value.state.recycle();
+        reset(value, self.ranges);
     }
+}
+
+fn reset<B: stream::Recv>(
+    value: &mut recv::Entry<B>,
+    arena: &depot::raw::Arena<map::Node<B>, map::Tag>,
+) {
+    map::raw::clear(&mut views::Write {
+        entry: value,
+        arena,
+    });
+    value.buffer.next = 0;
+    value.state.recycle();
 }

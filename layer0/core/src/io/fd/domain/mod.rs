@@ -1,23 +1,26 @@
-use std::{cell, num::NonZero, ops};
+use std::cell;
 
 use o3::{
-    alloc::{self, array},
+    alloc,
     base::{marker::ThreadBound, num},
 };
-use outbound::Index;
-pub(crate) use outbound::{Close, Closures, Create, Creation, Outbound, Solo};
 use resident::retire::Release;
+pub(crate) use sealed::outbound::Outbound;
+use slots::Index;
+pub(crate) use slots::{Close, Closures, Create, Creation, Solo};
 
 use crate::{
     driver::{
         route,
-        route::{indices, indices::SlotIndex, table, table::Capacity},
+        route::{indices, indices::SlotIndex, table},
         settings,
     },
-    io::fd::{handles, identity, states},
+    io::fd::{handles, identity},
 };
 
-mod outbound;
+mod sealed;
+mod slots;
+use sealed::Table;
 
 mod resident;
 pub(crate) mod retire;
@@ -83,114 +86,11 @@ impl Domain {
         self.resident.target(index, version)
     }
 
+    pub(crate) const fn outbound_cap(&self) -> table::Capacity {
+        self.outbound.capacity()
+    }
+
     pub(crate) const fn accept_cap(&self) -> table::Capacity {
         self.accept
-    }
-
-    pub(crate) const fn outbound_cap(&self) -> table::Capacity {
-        *self.outbound.mapping.extent()
-    }
-
-    pub(in crate::io::fd) fn release_slot(&self, slot: handles::OutboundSlot) {
-        let owner = slot.owner();
-        self.resident
-            .lifecycle(slot.into())
-            .set(states::SlotState::route(states::Phase::MAPPED, owner));
-        let cell = &self.outbound.routes[owner.raw() as usize];
-        if let Some(mut lease) = cell.get()
-            && let State::Retired(left) = lease.state
-        {
-            if let Some(left) = NonZero::new(left.get() - 1) {
-                lease.state = State::Retired(left);
-                cell.set(Some(lease));
-            } else {
-                Outbound::from(self).reclaim(owner, lease);
-            }
-        }
-    }
-}
-
-/// The allocated prefix of one immutable mapping extent, mutated only here.
-/// Every transition preserves mapped <= allocated <= mapping.len().
-/// The free suffix contains reusable slots; exhausted slots stay allocated.
-#[derive(Clone, Copy)]
-struct Prefix {
-    mapped: u32,
-    allocated: u32,
-}
-
-#[derive(Clone, Copy)]
-struct Lease {
-    start: u32,
-    len: NonZero<u32>,
-    state: State,
-}
-
-#[derive(Clone, Copy)]
-enum State {
-    Live,
-    Retired(NonZero<u32>),
-}
-
-pub(crate) struct Table {
-    mapping: array::raw::Block<cell::Cell<Index>, Capacity>,
-    prefix: cell::Cell<Prefix>,
-    routes: [cell::Cell<Option<Lease>>; route::CAPACITY],
-}
-
-impl Lease {
-    fn range(self) -> ops::Range<usize> {
-        self.start as usize..(self.start + self.len.get()) as usize
-    }
-
-    fn at(self, local: indices::SlotIndex) -> Option<usize> {
-        (local.raw() < self.len.get()).then_some((self.start + local.raw()) as usize)
-    }
-}
-
-impl Table {
-    fn try_new(layout: settings::FileSlots) -> Result<Self, alloc::Error> {
-        let start = layout.accept().raw();
-        let mapping = array::raw::Block::try_new(layout.outbound(), ())?.init(|offset| {
-            // SAFETY: offset < outbound and accept + outbound is the admitted table length.
-            cell::Cell::new(Index(unsafe { SlotIndex::encode(start + offset as u32) }))
-        });
-        Ok(Self {
-            mapping,
-            prefix: cell::Cell::new(Prefix {
-                mapped: 0,
-                allocated: 0,
-            }),
-            routes: [const { cell::Cell::new(None) }; route::CAPACITY],
-        })
-    }
-
-    /// Looks up a local slot in the exact lease the caller read from this table.
-    fn get(&self, lease: Lease, local: indices::SlotIndex) -> Option<Index> {
-        let physical = lease.at(local)?;
-        // SAFETY: both callers read this table's own successfully admitted lease;
-        // at bounds the local slot within its immutable, nonoverlapping extent.
-        Some(unsafe { self.mapping.get_unchecked(physical) }.get())
-    }
-
-    fn rotate(&self, start: usize, middle: usize, end: usize) {
-        self.reverse(start..middle);
-        self.reverse(middle..end);
-        self.reverse(start..end);
-    }
-
-    fn reverse(&self, range: ops::Range<usize>) {
-        let swaps = range.len() / 2;
-        let left = self.mapping.iter().skip(range.start).take(swaps);
-        let right = self
-            .mapping
-            .iter()
-            .take(range.end)
-            .skip(range.start)
-            .rev()
-            .take(swaps);
-        for (left, right) in left.zip(right) {
-            left.swap(right);
-        }
     }
 }

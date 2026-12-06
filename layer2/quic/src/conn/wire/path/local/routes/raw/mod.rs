@@ -1,26 +1,20 @@
 mod timers;
+mod tokens;
 pub(super) use timers::Timers;
 
-use crate::conn::wire::path::local::routes::{
-    Notification, Resident, Slot,
-    slot::{Epoch, Flags},
-    tokens::Tokens,
-};
+use crate::conn::wire::path::local::routes::{Notification, Slot};
 use crate::{
     conn::{
-        self, id, scope,
+        self, id,
         wire::path::local::{self, ordinal::Ordinal},
     },
-    errors,
-    proto::path::Peer,
-    runtime::mux::{self, auth, handler, router},
+    runtime::mux::{self, auth, router},
     stream,
     wire::packet::cid,
 };
 use dope::runtime::random;
 use o3::{
     alloc::array,
-    base::cell::region::Identity,
     depot::{
         self,
         array::Index,
@@ -30,9 +24,15 @@ use o3::{
     mem,
 };
 use router::routing::issuer::Source as _;
-use std::{num::NonZero, pin, time};
+use std::{num::NonZero, time};
+pub(super) use tokens::Tokens;
 
 const CID_HASH_LANE: u64 = u64::from_be_bytes(*b"cidhash\0");
+type Popped<'a, 'd, I, C, const DOMAIN: u8, B, T> = (
+    links::Index,
+    id::Handle<I, DOMAIN>,
+    &'a mut Slot<'d, C, DOMAIN, B, T>,
+);
 
 type Rows<T> = array::raw::Block<
     planes::Node<mem::raw::Storage<T, Epoch>, { mux::QUEUE_PLANES }>,
@@ -40,8 +40,35 @@ type Rows<T> = array::raw::Block<
     [links::raw::Chain<u32>; mux::QUEUE_PLANES],
 >;
 
+#[derive(Default)]
+pub(crate) struct Epoch {
+    generation: u32,
+    used: bool,
+}
+
+impl Epoch {
+    pub(crate) const fn get(&self) -> u32 {
+        self.generation
+    }
+
+    pub(crate) fn matches(&self, epoch: u32) -> bool {
+        self.used && self.generation == epoch
+    }
+
+    fn is_reusable(&self) -> bool {
+        self.generation != u32::MAX
+    }
+
+    /// Consumes the next generation retained by the private FREE front.
+    pub(super) fn issue(&mut self) -> u32 {
+        self.generation = self.generation.wrapping_add(u32::from(self.used));
+        self.used = true;
+        self.generation
+    }
+}
+
 pub(crate) struct Registry<'d, A: auth::Mode<'d, DOMAIN>, C, const DOMAIN: u8, B: stream::Recv> {
-    pub(crate) entries: Rows<Resident<'d, A, C, DOMAIN, B>>,
+    pub(crate) entries: Rows<Slot<'d, C, DOMAIN, B, A::Session>>,
     pub(crate) cids: array::raw::Block<links::raw::List, usize, random::HashSeed>,
     pub(crate) active: u32,
     pub(super) retained: u32,
@@ -95,7 +122,7 @@ where
     pub(super) unsafe fn slot_mut(
         &mut self,
         index: links::Index,
-    ) -> &mut Resident<'d, A, C, DOMAIN, B> {
+    ) -> &mut Slot<'d, C, DOMAIN, B, A::Session> {
         unsafe {
             self.entries
                 .get_unchecked_mut(index.get())
@@ -104,25 +131,37 @@ where
         }
     }
 
-    // SAFETY: a queue membership retains a live row and its issued generation together.
-    pub(super) unsafe fn issued(
+    pub(super) fn pop<const PLANE: usize>(
         &mut self,
-        index: links::Index,
         domain: id::Domain<A::Identity, DOMAIN>,
-    ) -> (
-        &mut Resident<'d, A, C, DOMAIN, B>,
-        id::Handle<A::Identity, DOMAIN>,
-    ) {
-        let cell = &mut unsafe { self.entries.get_unchecked_mut(index.get()) }.value;
-        let handle = domain.handle(index.position(), cell.metadata().get());
-        (unsafe { cell.project_mut() }, handle)
-    }
-
-    pub(super) fn pop<const PLANE: usize>(&self) -> Option<links::Index> {
+    ) -> Option<Popped<'_, 'd, A::Identity, C, DOMAIN, B, A::Session>> {
+        const {
+            assert!(matches!(
+                PLANE,
+                mux::NOTIFY_QUEUE | mux::REAP_QUEUE | mux::STREAM_QUEUE | mux::DATAGRAM_QUEUE
+            ))
+        };
         let queue = &self.entries.state()[PLANE];
         let index = queue.first()?;
+        if matches!(PLANE, mux::STREAM_QUEUE | mux::DATAGRAM_QUEUE) {
+            // SAFETY: these input queues contain only initialized connections.
+            let storage = &unsafe { self.entries.get_unchecked(index.get()) }.value;
+            if unsafe { storage.project() }
+                .conn
+                .protocol
+                .egress
+                .lifecycle
+                .state
+                .is_closing()
+            {
+                return None;
+            }
+        }
+        // SAFETY: removing this front hook retains its initialized storage and generation.
         unsafe { depot::raw::Hooks::<PLANE>::chain_pop(self, queue, index) }.idle();
-        Some(index)
+        let cell = &mut unsafe { self.entries.get_unchecked_mut(index.get()) }.value;
+        let handle = domain.handle(index.position(), cell.metadata().get());
+        Some((index, handle, unsafe { cell.project_mut() }))
     }
 
     pub(crate) fn deadline(&self) -> Option<time::Instant> {
@@ -145,22 +184,6 @@ where
         router::Step::Driven
     }
 
-    pub(super) fn input<const PLANE: usize>(
-        &self,
-        domain: id::Domain<A::Identity, DOMAIN>,
-    ) -> Option<(links::Index, id::Handle<A::Identity, DOMAIN>)> {
-        let queue = &self.entries.state()[PLANE];
-        let index = queue.first()?;
-        let storage = &unsafe { self.entries.get_unchecked(index.get()) }.value;
-        let slot = unsafe { storage.project() };
-        if slot.conn.protocol.egress.lifecycle.state.is_closing() {
-            return None;
-        }
-        let handle = domain.handle(index.position(), storage.metadata().get());
-        unsafe { depot::raw::Hooks::<PLANE>::chain_pop(self, queue, index) }.idle();
-        Some((index, handle))
-    }
-
     pub(crate) fn sync_queue<const PLANE: usize>(&self, index: links::Index, next: Option<bool>) {
         const { assert!(PLANE < mux::QUEUE_PLANES) };
         let Some(next) = next else { return };
@@ -180,7 +203,7 @@ where
     pub(super) unsafe fn retire(
         &mut self,
         index: links::Index,
-    ) -> mem::raw::Occupied<'_, Resident<'d, A, C, DOMAIN, B>> {
+    ) -> mem::raw::Occupied<'_, Slot<'d, C, DOMAIN, B, A::Session>> {
         let row = unsafe { depot::raw::Proof::new((&mut *self, index)) };
         Timers::schedule(row, None, conn::DeadlineMode::Exact);
         self.sync_queue::<{ mux::NOTIFY_QUEUE }>(index, Some(false));
@@ -274,7 +297,8 @@ where
     ) {
         let storage = &mut unsafe { self.entries.get_unchecked_mut(row.get()) }.value;
         let slot = unsafe { storage.project_mut() };
-        resets.update(row, &mut slot.conn.protocol.path.peer);
+        // SAFETY: the reset index is sized for every admitted row in this registry.
+        unsafe { resets.update(row, &mut slot.conn.protocol.path.peer) };
         if !slot.conn.protocol.path.local.is_dirty() {
             return;
         }
@@ -419,73 +443,5 @@ where
 
     unsafe fn hook(&self, index: links::Index) -> &tagged::raw::Hook {
         unsafe { mem::raw::Storage::project(depot::raw::Project::project(self, index)) }.hook()
-    }
-}
-
-impl<'d, A, C, const DOMAIN: u8, B> router::Opening<'_, 'd, A, C, DOMAIN, B>
-where
-    A: auth::Mode<'d, DOMAIN>,
-    B: stream::Recv,
-{
-    pub(crate) fn install<H>(
-        self,
-        mut handler: pin::Pin<&mut H>,
-        brand: Identity<'_>,
-        mut conn: conn::Machine<'d, DOMAIN, B>,
-        tls: Option<A::Session>,
-        peer: Peer,
-        alias: Option<(cid::Id, u64)>,
-    ) -> Result<id::Handle<A::Identity, DOMAIN>, errors::Connect>
-    where
-        H: handler::Handler<'d, DOMAIN, B, A::Identity, Connection = C>,
-    {
-        let index = self.index;
-        let binding = &self.root.binding;
-        let registry = &mut self.root.table.registry;
-        conn.protocol.egress.lifecycle.deadline = match binding.opening_lifetime {
-            Some(lifetime) => Some(
-                conn::Timing::try_deadline(self.now, lifetime.get())
-                    .map_err(|error| errors::Connect::Protocol(error.into()))?,
-            ),
-            None => None,
-        };
-        conn.protocol.path.address.bind(peer);
-        let free = &registry.entries.state()[mux::FREE_QUEUE];
-        unsafe { depot::raw::Hooks::<{ mux::FREE_QUEUE }>::chain_pop(registry, free, index) }
-            .idle();
-        let epoch = unsafe { registry.entries.get_unchecked_mut(index.get()) }
-            .value
-            .metadata_mut()
-            .issue();
-        let handle = binding.domain.handle(index.position(), epoch);
-        conn.peer.reconcile.insert(conn::Effects::ROUTING);
-        let app = match H::create(
-            handler.as_mut(),
-            scope::Access::new(&mut conn, brand.reborrow()),
-            handle,
-        ) {
-            Ok(app) => app,
-            Err(handler::Rejected) => {
-                registry.release_row(index);
-                return Err(errors::Connect::ApplicationRejected);
-            }
-        };
-        let storage = &mut unsafe { registry.entries.get_unchecked_mut(index.get()) }.value;
-        // SAFETY: FREE admission retained this None value while metadata and the new connection were used.
-        unsafe { storage.vacancy() }.insert(Slot {
-            conn,
-            alias: mem::raw::Storage::new(()),
-            tls,
-            connection: Some(app),
-            peer_addr: peer,
-            max_packet_bytes: self.limit,
-            flags: Flags {
-                notification: Notification::Pending,
-                first_flush: true,
-                stream_first: false,
-            },
-        });
-        self.activate(alias);
-        Ok(handle)
     }
 }

@@ -52,7 +52,8 @@ fn tracks_fixed_slots() {
                 let index = socket.index();
                 let owner = driver.driver_ref().tuned_target::<KeyTag<1>>(index);
                 let target = owner.operation::<kind::Tuning>();
-                let tuning = Tuning::try_new(driver, &flights, owner, socket, options)
+                let tuning = flights
+                    .tune(driver, owner, socket, options)
                     .map_err(|rejected| rejected.into_parts().1)
                     .expect("tuning submission");
                 (index, target, tuning)
@@ -75,7 +76,8 @@ fn tracks_fixed_slots() {
                 }
             });
             let (pending, done) =
-                tuning::try_wait(core, targets, pending).expect("fixed tuning completions");
+                tuning::try_wait(core, targets, pending, &mut MaybeUninit::uninit())
+                    .expect("fixed tuning completions");
             for ((pending, done), index) in pending.into_iter().zip(done).zip(indices) {
                 if let Some(pending) = pending {
                     assert_eq!(pending.fd().index(), index);

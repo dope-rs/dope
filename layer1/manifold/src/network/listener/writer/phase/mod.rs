@@ -20,7 +20,7 @@ use crate::{
         listener::{
             self, conn,
             handler::{self, failures},
-            writer::{self, flow, state},
+            writer::{flow, state},
         },
         wire::terminal,
     },
@@ -30,8 +30,7 @@ use dope_core::driver::{self, life, route::Identity, schedule};
 use o3::depot::arena::pool::recycle;
 use std::{ops::ControlFlow, pin};
 
-pub(in crate::network::listener) mod send;
-mod wake;
+pub(in crate::network::listener) mod wake;
 
 use wake::Wake;
 
@@ -40,7 +39,7 @@ pub(in crate::network::listener) fn received<'w, 'd: 'w, ID, A>(
     mut app: pin::Pin<&mut A>,
     app_conn: &mut A::Conn,
     mut scope: conn::Ctx<'_, 'w, 'd, ID, A::Wire, A::Egress, A::EgressTag, A::EgressMode>,
-    slots: &recycle::Store<storage::Entry<{ listener::IOV_CAP }>>,
+    slots: &recycle::Store<storage::Entry<'d, { listener::IOV_CAP }>>,
     driver: &mut driver::Local<'d>,
 ) -> (ControlFlow<bool, Option<flow::Flow>>, bool)
 where
@@ -160,7 +159,7 @@ pub(in crate::network::listener) fn pending<'w, 'd: 'w, ID, A>(
     app_conn: &mut A::Conn,
     scope: conn::Ctx<'_, 'w, 'd, ID, A::Wire, A::Egress, A::EgressTag, A::EgressMode>,
     recv: &mut listener::Receive<'_, 'w, 'd, ID, A>,
-    slots: &recycle::Store<storage::Entry<{ listener::IOV_CAP }>>,
+    slots: &recycle::Store<storage::Entry<'d, { listener::IOV_CAP }>>,
     driver: &mut driver::Local<'d>,
 ) -> Option<flow::Flow>
 where
@@ -187,7 +186,7 @@ pub(in crate::network::listener) fn flush_dirty<'w, 'd: 'w, ID: Identity + 'd, A
 {
     let this = root.project();
     let keys = *this.owner.pool.keys;
-    let (slab, egress, mut call) = this.parts(turn);
+    let (slab, egress, mut call) = listener::Dispatch::parts(this, turn);
     let Some(mut round) = pending::Round::<ID, A::Wire, _, A::Input>::new(
         call.writer.pending,
         slab,
@@ -252,7 +251,7 @@ pub(in crate::network::listener) fn flush_dirty<'w, 'd: 'w, ID: Identity + 'd, A
             ) == Readiness::Due
         };
         if close {
-            let _ = writer::finish::<false, ID, A>(
+            let _ = listener::raw::settle::<false, ID, A>(
                 resident,
                 recv,
                 (ControlFlow::Break(true), false),
@@ -292,7 +291,7 @@ pub(in crate::network::listener) fn commit_end<'scope, 'w, 'd: 'w, ID, A>(
             if let Some(schedule) = scope.schedule.as_deref_mut() {
                 schedule.cancel(scope.source, Kind::Send);
             }
-            writer::release(app, key, closed, handler::Disposition::Closed);
+            listener::raw::release_body(app, key, closed, handler::Disposition::Closed);
         }
         transmit::Finalize::Settled | transmit::Finalize::Abandoned => {
             if let Some(timer) = scope.schedule.as_deref_mut() {

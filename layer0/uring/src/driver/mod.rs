@@ -1,8 +1,6 @@
-use crate::reactor::{Held, ring::Ready};
 use dope_sys::{
-    engine::ring::Context,
-    io::{Close, socket::option},
-    table::token::{Codec, host},
+    engine::ring,
+    table::token::{Codec, Context, host},
 };
 
 pub(crate) mod engine;
@@ -12,7 +10,5 @@ pub(crate) mod token;
 pub(crate) mod tuning;
 
 type Key<T> = <<T as Codec>::Context as host::Context>::Key;
-type Closing<C> = Held<
-    <Ready<<C as Context>::Token, <C as Context>::Layout> as Close>::State,
-    <<C as Context>::Tuning as option::tuning::raw::Quiesce>::Storage,
->;
+type Identity<C> = <<C as ring::Context>::Token as Codec>::Context;
+type NativeSlot<C> = <Identity<C> as Context>::Slot;

@@ -12,7 +12,7 @@ use dope_core::{
         route::{self, Identity},
         schedule::ready,
     },
-    io::{fd::handles, transfer},
+    io::{fd::handles, socket::pending, transfer},
 };
 use o3::mem;
 
@@ -33,6 +33,13 @@ use slot::recv::Receive;
 pub(crate) mod setup;
 pub mod slot;
 pub(crate) mod state;
+
+type Setup<'d> = setup::Setup<
+    handles::Creation<'d>,
+    handles::Descriptor<'d>,
+    pending::raw::Owner<'d, kind::Tuning>,
+    pending::raw::Owner<'d, kind::Connect, ()>,
+>;
 
 /// Bytes proven to fit in the exact plain view handed to the wire.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -56,7 +63,7 @@ pub struct Duplex<'d, D: discard::Policy = mode::Disabled> {
     pub(crate) lifecycle: state::State,
     pub(crate) active: mem::raw::Storage<Active<'d>>,
     pub(crate) discard: D::State,
-    pub(crate) establish: setup::Setup<'d>,
+    pub(crate) establish: Setup<'d>,
 }
 
 impl<'d, D: discard::Policy> Duplex<'d, D> {
@@ -112,7 +119,7 @@ impl<'d, D: discard::Policy> Duplex<'d, D> {
         }
     }
 
-    pub(in crate::network::conn) fn new(setup: setup::Setup<'d>) -> Self {
+    pub(in crate::network::conn) fn new(setup: Setup<'d>) -> Self {
         Self {
             recv: Receive::new(),
             lifecycle: state::State::new(),
@@ -132,7 +139,7 @@ impl<'d, D: discard::Policy> Duplex<'d, D> {
 }
 
 const _: () = {
-    let setup = size_of::<setup::Setup<'_>>();
+    let setup = size_of::<Setup<'_>>();
     let native = size_of::<Receive<'_>>()
         + size_of::<state::State>()
         + size_of::<mem::raw::Storage<Active<'_>>>();

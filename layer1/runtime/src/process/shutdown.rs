@@ -1,7 +1,7 @@
-use dope_core::executor;
+use dope_core::{dope_sys::engine::register::Interest, executor};
 use std::{mem, os::fd};
 
-use dope_core::driver::{life::domain, settings};
+use dope_core::driver::{Seed, life::domain, result::Kernel, settings};
 
 use crate::process::{control, failure::bus, gate};
 
@@ -31,6 +31,20 @@ impl<'run> Shutdown<'run> {
             source: self.source,
         }
     }
+
+    pub(super) fn try_bind<'p>(
+        self,
+        config: settings::Config,
+        seed: impl TryInto<Seed, Error: Into<Kernel>>,
+        place: &'p mut domain::Place<Self>,
+    ) -> Result<domain::Generation<'p, Self>, executor::Error<'p>> {
+        let terminal = self.terminal();
+        let built = domain::Generation::try_bind(config, seed, self, Interest::Readable, place);
+        if built.is_err() {
+            let _ = terminal.fail();
+        }
+        built
+    }
 }
 
 impl executor::Build for Shutdown<'_> {
@@ -41,16 +55,7 @@ impl executor::Build for Shutdown<'_> {
         config: settings::Config,
         place: &'p mut domain::Place<Self::Shutdown>,
     ) -> Result<domain::Generation<'p, Self>, executor::Error<'p>> {
-        let terminal = self.terminal();
-        domain::Generation::try_registered(
-            config,
-            self,
-            <Self as executor::Startup>::INTEREST,
-            place,
-        )
-        .inspect_err(|_| {
-            let _ = terminal.fail();
-        })
+        self.try_bind(config, (), place)
     }
 }
 

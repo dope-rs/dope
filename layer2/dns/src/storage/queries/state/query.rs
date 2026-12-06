@@ -39,8 +39,8 @@ impl<'s, const N: usize> Query<'s, N> {
             started_at: start.into_raw(),
             hard_deadline: hard,
             branches: [
-                state::Row::new(four, state::Attempt::initial(name.clone(), end, server)),
-                state::Row::new(six, state::Attempt::initial(name.clone(), end, server)),
+                state::Row::new(four, state::Request::new(name.clone(), end, server)),
+                state::Row::new(six, state::Request::new(name.clone(), end, server)),
             ],
         }
     }
@@ -60,12 +60,11 @@ impl<'s, const N: usize> Query<'s, N> {
         &self,
         now: Instant,
     ) -> Option<Result<state::Answer<N>, error::Kind>> {
-        if self.branches.iter().any(|row| {
-            matches!(
-                row.value,
-                state::Branch::Pending(_) | state::Branch::Waiting { .. }
-            )
-        }) {
+        if self
+            .branches
+            .iter()
+            .any(|row| matches!(row.value, state::Branch::Active(_)))
+        {
             return None;
         }
         let mut answer: Option<state::Answer<N>> = None;
@@ -99,7 +98,7 @@ impl<'s, const N: usize> Query<'s, N> {
                     failed = Some(*kind);
                 }
                 state::Branch::Failed(_) | state::Branch::Empty => {}
-                state::Branch::Pending(_) | state::Branch::Waiting { .. } => {
+                state::Branch::Active(_) => {
                     return None;
                 }
             }

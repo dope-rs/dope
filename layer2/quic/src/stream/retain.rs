@@ -11,7 +11,7 @@ use o3::buffer::{
 
 use crate::stream;
 
-pub trait Retain<'d> {
+pub(crate) trait Retain<'d> {
     fn try_get<const ADAPTIVE: bool>(
         &self,
         range: ops::Range<usize>,

@@ -1,72 +1,26 @@
 //! Reusable exact slots whose linear leases may outlive one slot group.
 
-use std::{cell, marker, mem, num, ptr};
+use std::{marker, mem, num, ptr};
 
 pub use owner::Owner;
 pub use slots::Slots;
 
-use crate::driver::receive::credit::error;
+use crate::driver::receive::credit::{
+    error,
+    sealed::groups::{Entry, Group},
+};
 
 mod owner;
 mod slots;
 
 #[derive(Clone, Copy)]
-
-enum Attachment {
+pub(super) enum Attachment {
     Active,
     Retired,
 }
 
-pub(in crate::driver::receive::credit::storage) struct Group<C> {
-    owners: cell::Cell<num::NonZero<usize>>,
-    generation: cell::Cell<num::NonZero<u64>>,
-    context: cell::Cell<ptr::NonNull<C>>,
-    available: cell::Cell<bool>,
-    attachment: cell::Cell<Attachment>,
-}
-
-impl<C> Group<C> {
-    fn new(context: &C) -> Self {
-        Self {
-            owners: cell::Cell::new(num::NonZero::<usize>::MIN),
-            generation: cell::Cell::new(num::NonZero::<u64>::MIN),
-            context: cell::Cell::new(ptr::NonNull::from(context)),
-            available: cell::Cell::new(false),
-            attachment: cell::Cell::new(Attachment::Active),
-        }
-    }
-
-    fn generation(&self) -> error::Generation {
-        let epoch = self.generation.get();
-        match self.attachment.get() {
-            Attachment::Active => error::Generation::Active(epoch),
-            Attachment::Retired => error::Generation::Retired(epoch),
-        }
-    }
-
-    fn release(&self) {
-        self.retire(self.owners.get().get() - 1);
-    }
-
-    /// Retains exactly the surviving leases; zero closes this generation.
-    fn retire(&self, left: usize) {
-        if let Some(rest) = num::NonZero::new(left) {
-            self.owners.set(rest);
-        } else if let Some(next) = self.generation.get().checked_add(1) {
-            self.generation.set(next);
-            self.available.set(true);
-        }
-    }
-}
-
-const _: () = {
-    use std::mem;
-
-    assert!(mem::size_of::<Group<usize>>() == 4 * mem::size_of::<usize>());
-};
-
 #[derive(Clone, Copy)]
-enum State<S: Copy> {
+pub(super) enum State<S: Copy> {
     Idle,
     Held,
     Ready(S),
@@ -74,16 +28,10 @@ enum State<S: Copy> {
     DetachedHeld,
 }
 
-pub(in crate::driver::receive::credit::storage) struct Entry<T: Copy, S: Copy, C> {
-    header: ptr::NonNull<Group<C>>,
-    pub(in crate::driver::receive::credit::storage) state: cell::Cell<State<S>>,
-    invariant: marker::PhantomData<cell::Cell<T>>,
-}
-
 /// Access whose borrow prevents its exact active slot group from retiring.
 pub struct Slot<'a, 'owner, T: Copy, S: Copy, C> {
-    entry: &'owner Entry<T, S, C>,
-    active: marker::PhantomData<&'a Slots<'owner, T, S, C>>,
+    pub(super) entry: &'owner Entry<T, S, C>,
+    pub(super) active: marker::PhantomData<&'a Slots<'owner, T, S, C>>,
 }
 
 /// A stable slot identity that validates its generation before mutation.
@@ -95,34 +43,11 @@ pub struct Key<'owner, T: Copy, S: Copy, C> {
 /// Owns one armed target and its exact slot contribution until consumed.
 #[must_use = "dropping a lease cancels the armed slot"]
 pub struct Lease<'owner, T: Copy, S: Copy, C> {
-    entry: &'owner Entry<T, S, C>,
-    target: T,
+    pub(super) entry: &'owner Entry<T, S, C>,
+    pub(super) target: T,
 }
 
-impl<T: Copy, S: Copy, C> Entry<T, S, C> {
-    pub(in crate::driver::receive::credit::storage) fn new(header: &Group<C>) -> Self {
-        Self {
-            header: ptr::NonNull::from(header),
-            state: cell::Cell::new(State::Idle),
-            invariant: marker::PhantomData,
-        }
-    }
-
-    fn arm(&self, target: T) -> Result<Lease<'_, T, S, C>, error::Arm> {
-        match self.state.get() {
-            State::Idle => {}
-            State::Held | State::Ready(..) => return Err(error::Arm::Busy),
-            State::Detached | State::DetachedHeld => return Err(error::Arm::Detached),
-        }
-        self.state.set(State::Held);
-        Ok(Lease {
-            entry: self,
-            target,
-        })
-    }
-}
-
-impl<'a, 'owner, T: Copy, S: Copy, C> Slot<'a, 'owner, T, S, C> {
+impl<'owner, T: Copy, S: Copy, C> Slot<'_, 'owner, T, S, C> {
     pub fn key(&self) -> Key<'owner, T, S, C> {
         Key {
             entry: self.entry,
@@ -181,15 +106,14 @@ impl<'owner, T: Copy, S: Copy, C> Key<'owner, T, S, C> {
     }
 }
 
-impl<T: Copy, S: Copy, C> Lease<'_, T, S, C> {
-    pub fn release_with(self, signal: S, notify: impl FnOnce(&C, T)) {
+impl<'owner, T: Copy, S: Copy, C> Lease<'owner, T, S, C> {
+    pub fn release(self, signal: S) -> Option<(&'owner C, T)> {
         let this = mem::ManuallyDrop::new(self);
-        if let Some(group) = this.finish(State::Ready(signal)) {
-            notify(group.context(), this.target);
-        }
+        let group = this.finish(State::Ready(signal))?;
+        Some((group.context(), this.target))
     }
 
-    fn finish(&self, next: State<S>) -> Option<&Group<C>> {
+    fn finish(&self, next: State<S>) -> Option<&'owner Group<C>> {
         let entry = self.entry;
         let group = entry.header();
         if matches!(group.attachment.get(), Attachment::Retired) {
@@ -256,19 +180,3 @@ const _: () = {
             == 2 * mem::size_of::<usize>()
     );
 };
-
-impl<C> Group<C> {
-    pub(super) fn context(&self) -> &C {
-        // SAFETY: activation binds the context to the same Owner borrow that
-        // every exposed key, lease, and group capability retains.
-        unsafe { self.context.get().as_ref() }
-    }
-}
-
-impl<T: Copy, S: Copy, C> Entry<T, S, C> {
-    pub(super) fn header(&self) -> &Group<C> {
-        // SAFETY: the owning chain keeps this entry and its header at stable
-        // addresses for every key, slot borrow, and lease derived from it.
-        unsafe { self.header.as_ref() }
-    }
-}

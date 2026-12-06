@@ -1,5 +1,5 @@
-use dope_core::driver::{self, route::KeyTag, schedule::ready};
-use dope_manifold::client::app::SendEvents;
+use dope_core::driver::{self, route::KeyTag};
+use dope_manifold::client::{Destination, app::SendEvents};
 use dope_manifold::network::conn::egress::metadata::Queue;
 use dope_manifold::{
     app::receive,
@@ -114,11 +114,7 @@ impl<'w, 'd: 'w> session::Parser<'w, 'd, Identity> for &Terminal<Eof> {
     fn decode<A: work::Admission>(
         &mut self,
         input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, Identity>,
-        _: (
-            conn::Id<'d, KeyTag<0>>,
-            ready::Target<'d>,
-            Queue<'_, 'd, Self::Send>,
-        ),
+        _: Destination<'_, 'd, Self::Send>,
         _: &resident::Budget<'d>,
         work: &mut A,
         _: &conn::Closing,
@@ -140,11 +136,7 @@ impl<'w, 'd: 'w> session::Parser<'w, 'd, Identity> for &Terminal<Eof> {
     fn decode_eof<A: work::Admission>(
         &mut self,
         input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, Identity>,
-        _: (
-            conn::Id<'d, KeyTag<0>>,
-            ready::Target<'d>,
-            Queue<'_, 'd, Self::Send>,
-        ),
+        _: Destination<'_, 'd, Self::Send>,
         _: &resident::Budget<'d>,
         work: &mut A,
         close: &impl close::Request,

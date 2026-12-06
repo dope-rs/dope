@@ -12,100 +12,29 @@ use dope_core::{
         route::{self, Identity, indices, table},
     },
     io::{
-        fd::{handles, outbound},
+        fd::handles,
         socket::{self, pending},
         transfer,
     },
 };
 use o3::depot::{
     self,
-    arena::slab::{self, entries, external::errors, lookup},
-    heap, index,
+    arena::slab::{external::errors, lookup},
+    heap,
     queue::indexed::{exact, fifo},
 };
 
-use crate::network::conn::oneshot::{
-    Busy, Cancellation, Deadlines, Error, Pool, Progress, Rejection, Request, routes,
-};
+use crate::network::conn::oneshot::{Cancellation, Deadlines, Error, Progress, routes};
 use crate::network::wire::send;
 use dope_net::link::egress::data;
 mod cell;
 mod io;
+mod pool;
 pub use io::Io;
+pub use pool::Pool;
 
 pub(in crate::network::conn::oneshot) use cell::Cell;
 use cell::Phase;
-
-/// # Safety
-/// The two owner pointers must address initialized, disjoint fields. Success
-/// moves both fields once into this pool; on error both remain owned by the caller.
-pub(crate) unsafe fn submit<'d, ID: Identity, A: 'd, P: socket::Prepared, B>(
-    pool: &mut Pool<'d, ID, A, P, B>,
-    fds: &outbound::Reserved<'d, ID>,
-    index: indices::SlotIndex,
-    request: Request<'d, ptr::NonNull<A>, &P, ptr::NonNull<B>>,
-    driver: &mut driver::Local<'d>,
-) -> Result<(), Rejection>
-where
-    B: data::raw::StableOwner<'d> + 'd,
-{
-    let Access { slot, position } = pool.try_access(index).map_err(Rejection::Outside)?;
-    let vacant = match slot.vacancy() {
-        Ok(vacant) => vacant,
-        Err(slab::Vacancy::Full) => return Err(Rejection::Busy(Busy::Slot)),
-        Err(slab::Vacancy::IdentityExhausted) => {
-            return Err(Rejection::Exhausted(errors::Exhausted));
-        }
-    };
-    let local = position
-        .routes
-        .bind(position.index, vacant.key().generation());
-    let fd = match fds.bind(local.physical()) {
-        Ok(fd) => fd,
-        Err(slab::Vacancy::Full) => return Err(Rejection::Busy(Busy::Descriptor)),
-        Err(slab::Vacancy::IdentityExhausted) => {
-            return Err(Rejection::Exhausted(errors::Exhausted));
-        }
-    };
-    let open = match handles::Creation::try_new(
-        driver,
-        position.flights,
-        fd,
-        request.address.stream_spec(),
-    ) {
-        Ok(open) => open,
-        Err(error) => {
-            return Err(match error.cause() {
-                result::SubmitCause::Full => Rejection::Busy(Busy::Submit(error)),
-                result::SubmitCause::IdentityExhausted => Rejection::Rejected(error),
-            });
-        }
-    };
-    // SAFETY: this Pool's vacant slot has no deadline; all prior releases remove
-    // it before forgetting the slot. The shared fixed capacity leaves one spare entry.
-    unsafe {
-        heap::raw::Source::append(
-            position.deadlines,
-            (
-                position.index,
-                routes::Due::Connect {
-                    epoch: local.parts().epoch(),
-                    at: request.connect_deadline,
-                },
-            ),
-        );
-    }
-    vacant
-        .stage(Cell {
-            authority: Some(unsafe { request.authority.as_ptr().read() }),
-            address: *request.address,
-            phase: cell::State::new(open, request.send_window, request.options),
-            payload: unsafe { request.payload.as_ptr().read() },
-            offset: 0,
-        })
-        .publish();
-    Ok(())
-}
 
 pub(super) struct Access<'a, 'd, ID: Identity, A: 'd, P: socket::Prepared, B: 'd> {
     slot: route::raw::Slot<'a, Cell<'d, A, P, B>, ID>,
@@ -124,8 +53,9 @@ impl<'a, 'd, ID: Identity, A: 'd, P: socket::Prepared, B: 'd> Access<'a, 'd, ID,
 where
     B: data::raw::StableOwner<'d>,
 {
-    pub(super) fn new(live: Allocated<'a, 'd, ID, A, P, B>) -> Self {
-        let (pool, index) = live.into_inner();
+    /// # Safety
+    /// The index must come from this pool's segment or one of its retained queues.
+    pub(super) unsafe fn new(pool: &'a mut Pool<'d, ID, A, P, B>, index: routes::Index) -> Self {
         // SAFETY: the consumed Pool admission retains its actual slots allocation.
         let slot = unsafe { depot::raw::Proof::new((pool.slots.raw(), index.local())) }.into();
         Self {
@@ -192,7 +122,7 @@ where
     ) -> Option<Self> {
         let index = pool.routes.index_of(target)?;
         // SAFETY: this pool's segment admitted the completion's physical slot.
-        let access = Access::new(unsafe { depot::raw::Proof::new((pool, index)) });
+        let access = unsafe { Access::new(pool, index) };
         Self::try_new(access, target.epoch()).ok()
     }
 
@@ -336,7 +266,7 @@ where
     fn stop(
         mut self,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) -> Result<(), flight::cancel::Error> {
+    ) -> Result<(), admit::Error<crate::CancelRejection>> {
         let phase = &mut self.current.get_mut().phase;
         let result = match phase.kind {
             // SAFETY: each phase names its initialized native cancellation owner.
@@ -347,7 +277,7 @@ where
             Phase::Sending => unsafe { &mut phase.native.sending }
                 .flight
                 .try_cancel(driver.context())
-                .map(|_| ()),
+                .map(drop),
             Phase::ConnectRetry | Phase::SendRetry => {
                 self.close(Err(Error::Abandoned), driver);
                 return Ok(());
@@ -454,8 +384,3 @@ where
         }
     }
 }
-
-type Allocated<'a, 'd, ID, A, P, B> = depot::raw::Proof<
-    (&'a mut Pool<'d, ID, A, P, B>, routes::Index),
-    index::Initialized<entries::Allocated>,
->;

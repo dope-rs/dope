@@ -114,7 +114,7 @@ pub struct Root<'d, P: Purpose> {
     state: RootState<'d, P>,
 }
 
-impl<'d, P: Purpose> Root<'d, P> {
+impl<P: Purpose> Root<'_, P> {
     const fn new(seed: Key) -> Self {
         Self {
             state: (seed, marker::PhantomData, marker::PhantomData),

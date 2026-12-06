@@ -1,15 +1,15 @@
-use std::{cmp, num};
+use std::num;
 
-use dope_net::link::egress::{self, lane};
+use dope_net::link::egress;
 
 mod edit;
 
 use edit::Edit;
 
-use crate::network::conn::egress::credit::{
-    self,
-    store::{NodeView, Nodes},
-};
+use crate::network::conn::egress::credit::{self, demand::Demand};
+pub(in crate::network::conn::egress::credit) use sealed::nodes::{Nodes, Waiting};
+
+mod sealed;
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 #[repr(transparent)]
@@ -44,34 +44,6 @@ impl Ticket {
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-#[repr(transparent)]
-pub(in crate::network::conn::egress::credit) struct Candidate(Index);
-
-impl Candidate {
-    pub(in crate::network::conn::egress::credit) const fn lane(self) -> lane::Lane {
-        lane::Lane::at(self.0.0)
-    }
-
-    pub(in crate::network::conn::egress::credit) const fn offset(self) -> usize {
-        self.0.offset()
-    }
-
-    pub(in crate::network::conn::egress::credit) const fn index(self) -> Index {
-        self.0
-    }
-}
-
-pub(in crate::network::conn::egress::credit) struct Waiting {
-    index: Index,
-}
-
-impl Waiting {
-    pub(in crate::network::conn::egress::credit) const fn new(index: Index) -> Self {
-        Self { index }
-    }
-}
-
 /// Shared entry demand after this lane's protected credit has been applied.
 #[derive(Clone, Copy, Eq, PartialEq)]
 #[repr(u8)]
@@ -82,8 +54,8 @@ enum Entries {
 }
 
 impl Entries {
-    fn from(demand: credit::Demand<2>) -> Self {
-        match demand.entry_bound().get() {
+    fn from(demand: Demand<2>) -> Self {
+        match demand.entries().raw() {
             0 => Self::Zero,
             1 => Self::One,
             _ => Self::Two,
@@ -98,28 +70,30 @@ struct Oldest {
 }
 
 impl Oldest {
-    fn best(left: Option<Self>, right: Option<Self>) -> Option<Self> {
-        match (left, right) {
-            (Some(left), Some(right)) => Some(cmp::min_by_key(left, right, |item| item.ticket)),
-            (Some(left), None) => Some(left),
-            (None, right) => right,
+    fn earlier(self, other: Option<Self>) -> Self {
+        match other {
+            Some(other) if other.ticket < self.ticket => other,
+            _ => self,
         }
     }
 
-    fn available(oldest: Option<Self>) -> Option<Candidate> {
-        oldest.map(|oldest| Candidate(oldest.lane))
+    fn best(left: Option<Self>, right: Option<Self>) -> Option<Self> {
+        match left {
+            Some(left) => Some(left.earlier(right)),
+            None => right,
+        }
+    }
+
+    fn available(oldest: Option<Self>) -> Option<Waiting> {
+        oldest.map(|oldest| Waiting(oldest.lane))
     }
 
     fn at(nodes: &Nodes<'_>, index: Option<Index>) -> Option<Self> {
-        index.and_then(|index| nodes.get(index).oldest())
-    }
-
-    fn at_view(nodes: &NodeView<'_>, index: Option<Index>) -> Option<Self> {
-        index.and_then(|index| nodes.get(index).oldest())
+        index.map(|index| nodes.get(index).oldest)
     }
 
     fn eligible(
-        nodes: &NodeView<'_>,
+        nodes: &Nodes<'_>,
         index: Option<Index>,
         resident: egress::Resident,
     ) -> Option<Self> {
@@ -128,20 +102,20 @@ impl Oldest {
             if current.resident > resident {
                 return Self::eligible(nodes, current.left, resident);
             }
-            let left = Self::at_view(nodes, current.left);
-            let own = Some(Self {
+            let left = Self::at(nodes, current.left);
+            let own = Self {
                 ticket: current.ticket,
                 lane: index,
-            });
+            };
             let right = Self::eligible(nodes, current.right, resident);
-            Self::best(Self::best(left, own), right)
+            Some(own.earlier(left).earlier(right))
         })
     }
 }
 
 pub(in crate::network::conn::egress::credit) struct Node {
     ticket: Ticket,
-    oldest: Option<Oldest>,
+    oldest: Oldest,
     left: Option<Index>,
     right: Option<Index>,
     parent: Option<Index>,
@@ -151,19 +125,6 @@ pub(in crate::network::conn::egress::credit) struct Node {
 }
 
 impl Node {
-    pub(in crate::network::conn::egress::credit) const fn idle() -> Self {
-        Self {
-            ticket: Ticket::FIRST,
-            oldest: None,
-            left: None,
-            right: None,
-            parent: None,
-            resident: egress::Resident::new(0),
-            height: 1,
-            entries: Entries::Zero,
-        }
-    }
-
     const fn waiting(
         lane: Index,
         resident: egress::Resident,
@@ -172,7 +133,7 @@ impl Node {
     ) -> Self {
         Self {
             ticket,
-            oldest: Some(Oldest { ticket, lane }),
+            oldest: Oldest { ticket, lane },
             left: None,
             right: None,
             parent: None,
@@ -180,10 +141,6 @@ impl Node {
             height: 1,
             entries,
         }
-    }
-
-    fn oldest(&self) -> Option<Oldest> {
-        self.oldest
     }
 
     fn height(nodes: &Nodes<'_>, index: Option<Index>) -> u8 {
@@ -229,27 +186,15 @@ impl State {
         }
     }
 
-    fn oldest_view(&self, nodes: &NodeView<'_>) -> Option<Oldest> {
-        let zero = Oldest::at_view(nodes, self.zero);
-        let one = Oldest::at_view(nodes, self.one);
-        let two = Oldest::at_view(nodes, self.two);
-        Oldest::best(Oldest::best(zero, one), two)
-    }
-
     pub(in crate::network::conn::egress::credit) fn insert(
         &mut self,
         nodes: &mut Nodes<'_>,
-        waiting: Waiting,
-        demand: credit::Demand<2>,
+        index: Index,
+        demand: Demand<2>,
         ticket: Ticket,
     ) {
-        let node = Node::waiting(
-            waiting.index,
-            demand.resident(),
-            Entries::from(demand),
-            ticket,
-        );
-        self.insert_node(nodes, waiting, node);
+        let node = Node::waiting(index, demand.resident(), Entries::from(demand), ticket);
+        self.insert_node(nodes, index, node);
     }
 
     pub(in crate::network::conn::egress::credit) fn remove(
@@ -257,7 +202,7 @@ impl State {
         nodes: &mut Nodes<'_>,
         waiting: Waiting,
     ) {
-        let Waiting { index } = waiting;
+        let Waiting(index) = waiting;
         let entries = nodes.get(index).entries;
         let root = Edit::new(nodes).remove(self.get(entries), index);
         self.set(entries, root);
@@ -267,35 +212,38 @@ impl State {
         &mut self,
         nodes: &mut Nodes<'_>,
         waiting: Waiting,
-        demand: credit::Demand<2>,
+        demand: Demand<2>,
     ) {
-        let Waiting { index } = waiting;
+        let Waiting(index) = waiting;
         let node = nodes.get(index);
         let ticket = node.ticket;
         let entries = Entries::from(demand);
         if node.entries == entries && node.resident == demand.resident() {
             return;
         }
-        self.remove(nodes, Waiting::new(index));
+        self.remove(nodes, waiting);
         self.insert_node(
             nodes,
-            Waiting::new(index),
+            index,
             Node::waiting(index, demand.resident(), entries, ticket),
         );
     }
 
     pub(in crate::network::conn::egress::credit) fn oldest(
         &self,
-        nodes: &NodeView<'_>,
-    ) -> Option<Candidate> {
-        Oldest::available(self.oldest_view(nodes))
+        nodes: &Nodes<'_>,
+    ) -> Option<Waiting> {
+        let zero = Oldest::at(nodes, self.zero);
+        let one = Oldest::at(nodes, self.one);
+        let two = Oldest::at(nodes, self.two);
+        Oldest::available(Oldest::best(Oldest::best(zero, one), two))
     }
 
     pub(in crate::network::conn::egress::credit) fn eligible(
         &self,
-        nodes: &NodeView<'_>,
+        nodes: &Nodes<'_>,
         shared: credit::Amount,
-    ) -> Option<Candidate> {
+    ) -> Option<Waiting> {
         let resident = shared.resident();
         let zero = Oldest::eligible(nodes, self.zero, resident);
         let entries = shared.entries();
@@ -311,10 +259,9 @@ impl State {
         Oldest::available(oldest)
     }
 
-    fn insert_node(&mut self, nodes: &mut Nodes<'_>, waiting: Waiting, node: Node) {
-        let Waiting { index } = waiting;
+    fn insert_node(&mut self, nodes: &mut Nodes<'_>, index: Index, node: Node) {
         let entries = node.entries;
-        *nodes.get_mut(index) = node;
+        nodes.write(index, node);
         let root = Edit::new(nodes).insert(self.get(entries), index);
         nodes.get_mut(root).parent = None;
         self.set(entries, Some(root));

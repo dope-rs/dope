@@ -92,7 +92,7 @@ impl<B: Recv> Map<B> {
                 entry,
                 arena: &self.ranges,
             };
-            view.clear();
+            raw::clear(&mut view);
             view.entry.buffer.assembled = B::Ready::default();
         }
     }
@@ -108,13 +108,7 @@ impl<B: Recv> Map<B> {
         live: depot::raw::Proof<(&mut Self, Handle), Initialized<()>>,
         limit: VarInt,
     ) {
-        let (map, handle) = live.into_inner();
-        // SAFETY: the proof retains this same receive pool and live generation.
-        let live = unsafe {
-            depot::raw::Proof::<_, Initialized<()>>::new((&mut map.core, *handle.0.value()))
-        };
-        let mut slot = live.into();
-        slot.get_mut().state.credit.publish(limit);
+        live.into().entry.get_mut().state.credit.publish(limit);
     }
 
     pub(in crate::conn) fn current(&self, slot: u32) -> Option<Resolved<'_, B>> {

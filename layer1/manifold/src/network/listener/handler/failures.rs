@@ -1,7 +1,7 @@
 use std::{convert::Infallible, pin};
 
 use crate::network::wire::{self, failure, open, terminal};
-use dope_core::{driver::route::Identity, io::socket};
+use dope_core::{dope_sys::io::socket::addr, driver::route::Identity};
 
 use crate::network::listener::{conn, handler};
 
@@ -16,7 +16,7 @@ impl<A> Build<A> for Infallible {
 }
 
 pub enum Open<'w, W: wire::Spec + 'w> {
-    Peer(socket::Error),
+    Peer(addr::Error),
     Wire(open::Error<'w, W>),
 }
 

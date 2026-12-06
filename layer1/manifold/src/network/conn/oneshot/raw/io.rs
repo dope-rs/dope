@@ -1,4 +1,4 @@
-use crate::network::conn::oneshot::{self, Error, Pool, Progress, routes};
+use crate::network::conn::oneshot::{self, Error, Progress, routes};
 use dope_core::{
     Errno,
     dope_sys::io::reactor::event::{self, Connect, Report, kind},
@@ -16,7 +16,7 @@ use dope_core::{
 };
 use dope_net::link::egress::data;
 use o3::{
-    depot::{self, arena::slab::external::errors, heap},
+    depot::{arena::slab::external::errors, heap},
     mem::slot,
 };
 use std::{mem::MaybeUninit, ptr};
@@ -29,7 +29,7 @@ pub struct Io<'a, 'd, ID: Identity, A: 'd, P: socket::Prepared, B: 'd, R>
 where
     B: data::raw::StableOwner<'d>,
 {
-    pool: &'a mut Pool<'d, ID, A, P, B>,
+    pool: &'a mut oneshot::raw::Pool<'d, ID, A, P, B>,
     driver: &'a mut life::Lifecycle<'d, R>,
 }
 
@@ -42,7 +42,7 @@ where
     /// This pool belongs to `driver`'s installed owner; retain its fixed backing,
     /// addresses and payloads until completion or quiescence, beyond this access.
     pub unsafe fn new(
-        pool: &'a mut Pool<'d, ID, A, P, B>,
+        pool: &'a mut oneshot::raw::Pool<'d, ID, A, P, B>,
         driver: &'a mut life::Lifecycle<'d, R>,
     ) -> Self {
         Self { pool, driver }
@@ -256,9 +256,7 @@ where
             return Ok(Progress::Idle);
         };
         // SAFETY: this exact Pool's retry queue retained the admitted position.
-        let access = oneshot::raw::Access::new(unsafe {
-            depot::raw::Proof::new((&mut *self.pool, local.index()))
-        });
+        let access = unsafe { oneshot::raw::Access::new(self.pool, local.index()) };
         match oneshot::raw::Entry::try_new(access, local.parts().epoch()) {
             Ok(entry) => entry.retry(self.driver),
             Err(errors::Lookup::Physical { .. } | errors::Lookup::Generation { .. }) => {

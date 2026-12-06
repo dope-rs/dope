@@ -1,5 +1,5 @@
 use dope_core::executor::Build as _;
-use dope_core::{driver::life::creation, executor::session::Session};
+use dope_core::{driver::life::creation, executor::session::PROPAGATE};
 use o3::base::num::Epoch;
 use std::convert::Infallible;
 pub mod common;
@@ -76,7 +76,7 @@ fn packet_return_resumes() {
                 assert!(matches!(sender.send_to(&[payload], addr), Ok(1)));
             }
 
-            let outcome = Session::run_for(session, receiver, Duration::from_secs(2), |app| {
+            let outcome = PROPAGATE.run_for(session, receiver, Duration::from_secs(2), |app| {
                 let progress = fibers::TEST.try_wait(app, &done, 1);
                 assert_eq!(errors.take(), []);
                 progress.expect("progress wait");
@@ -145,7 +145,7 @@ fn assert_packet<const BYTES: u32>(
             }
             assert!(matches!(sender.send_to(payload, addr), Ok(len) if len == payload.len()));
 
-            let outcome = Session::run_for(session, receiver, Duration::from_secs(2), |app| {
+            let outcome = PROPAGATE.run_for(session, receiver, Duration::from_secs(2), |app| {
                 let progress = fibers::TEST.try_wait(app, &gate, 1);
                 assert_eq!(errors.take(), []);
                 progress.expect("progress wait");

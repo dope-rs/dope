@@ -1,4 +1,4 @@
-use dope_core::executor::session::Session;
+use dope_core::executor::session::PROPAGATE;
 pub mod common;
 
 use std::{cell::Cell, thread, time::Duration};
@@ -27,7 +27,7 @@ fn admission_and_lifecycle() {
                 }
                 Err(error) => panic!("watchdog admission: {error:?}"),
                 Ok(watchdog) => {
-                    let result = Session::run_for(
+                    let result = PROPAGATE.run_for(
                         session,
                         Host { watchdog },
                         Duration::from_secs(2),
@@ -44,7 +44,7 @@ fn admission_and_lifecycle() {
                     let last = start.clamp_add(Duration::MAX);
                     let watchdog =
                         watchdog::Watchdog::new(config, session.driver()).expect("fresh watchdog");
-                    let result = Session::run_at(
+                    let result = PROPAGATE.run_at(
                         session,
                         Host { watchdog },
                         start.into(),

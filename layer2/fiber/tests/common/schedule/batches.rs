@@ -17,7 +17,7 @@ pub struct FanIn<'cells, 'd, const N: usize> {
     pub(crate) wakes: &'cells Cell<Vec<wake::Waker<'d>>>,
 }
 
-impl<'cells, 'd, const N: usize> Fiber<'d> for FanIn<'cells, 'd, N> {
+impl<'d, const N: usize> Fiber<'d> for FanIn<'_, 'd, N> {
     type Output = usize;
 
     fn poll(call: PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
@@ -57,7 +57,7 @@ pub struct ParkedChild<'target, 'd> {
     pub(crate) waiter: Waiter<'target, 'd>,
 }
 
-impl<'target, 'd> Fiber<'d> for ParkedChild<'target, 'd> {
+impl<'d> Fiber<'d> for ParkedChild<'_, 'd> {
     type Output = Result<usize, wait::Error<'d>>;
 
     fn poll(call: PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {

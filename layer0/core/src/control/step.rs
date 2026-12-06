@@ -9,7 +9,7 @@ pub struct Step<'step, 'd: 'step> {
     driver: &'step mut driver::Local<'d>,
 }
 
-impl<'step, 'd: 'step> Step<'step, 'd> {
+impl<'step, 'd> Step<'step, 'd> {
     pub(crate) fn new(driver: &'step mut driver::Local<'d>) -> Self {
         Self { driver }
     }

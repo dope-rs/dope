@@ -17,7 +17,7 @@ use {
             route::{FrameworkTag, KeyTag, Tag, kind, table::conn::Capacity},
             settings::{Resource as _, claim::Needs},
         },
-        executor::session::Session,
+        executor::session::PROPAGATE,
         io::socket,
     },
     dope_manifold::{
@@ -108,8 +108,8 @@ fn wait_keeps_deadlines() {
 
                     let addr = server.local_addr();
                     let start = core.driver().driver_ref().clock().now().into();
-                    let bounded =
-                        Session::run_at(core, server, start, Duration::from_secs(2), |app| {
+                    let bounded = PROPAGATE
+                        .run_at(core, server, start, Duration::from_secs(2), |app| {
                             let peer = Peer::at(addr).try_connect().expect("connect peer");
                             peer.write_all(b"REQ").expect("write request");
                             app.drive_on(
@@ -194,17 +194,18 @@ fn shutdown_keeps_deadline() {
                         session.driver(),
                     )
                     .map_err(Failure::Install)?;
-                Session::run_for(session, native, Duration::from_secs(2), |case| {
-                    let peer = Peer::at(case.inspect().local_addr())
-                        .try_connect()
-                        .expect("connect peer");
-                    peer.write_all(b"REQ").expect("write request");
-                    fibers::TEST
-                        .try_wait(case, &received, 1)
-                        .expect("receive request");
-                    peer
-                })
-                .map_err(Failure::Application)
+                PROPAGATE
+                    .run_for(session, native, Duration::from_secs(2), |case| {
+                        let peer = Peer::at(case.inspect().local_addr())
+                            .try_connect()
+                            .expect("connect peer");
+                        peer.write_all(b"REQ").expect("write request");
+                        fibers::TEST
+                            .try_wait(case, &received, 1)
+                            .expect("receive request");
+                        peer
+                    })
+                    .map_err(Failure::Application)
             })
             .expect("native lifecycle");
         (result, reports)

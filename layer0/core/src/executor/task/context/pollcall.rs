@@ -10,7 +10,7 @@ pub struct PollCall<'call, 'turn, 'd: 'turn, F> {
     pub(in crate::executor::task) context: &'call mut Context<'turn, 'd>,
 }
 
-impl<'call, 'turn, 'd: 'turn, F> PollCall<'call, 'turn, 'd, F> {
+impl<'call, 'turn, 'd, F> PollCall<'call, 'turn, 'd, F> {
     pub(in crate::executor) fn from_root(
         fiber: Pin<&'call mut F>,
         context: &'call mut Context<'turn, 'd>,

@@ -2,10 +2,7 @@ use std::{cell, mem};
 
 use o3::{
     alloc,
-    base::{
-        marker::ThreadBound,
-        num::{self, Step},
-    },
+    base::num::{self, Step},
 };
 
 use crate::{
@@ -51,10 +48,9 @@ pub(in crate::io::fd::domain) enum Phase {
 }
 
 pub(in crate::io::fd) struct Store {
-    storage: Box<[cell::Cell<u64>]>,
+    pub(in crate::io::fd::domain) rows: Rows,
     pub(super) pending: Queue,
     pub(super) inflight: cell::Cell<Inflight>,
-    thread: ThreadBound,
 }
 
 #[derive(Clone, Copy)]
@@ -110,21 +106,15 @@ impl Phase {
 
 impl Store {
     pub(super) fn try_new(capacity: table::Capacity) -> Result<Self, alloc::Error> {
-        use alloc::BoxSliceExt;
-
-        let capacity = capacity.raw() as usize;
-        let words = capacity * (TARGET_WORDS + 1);
-        let storage = BoxSliceExt::try_default(words)?;
         Ok(Self {
-            storage,
+            rows: Rows::try_new(capacity)?,
             pending: Queue::new(),
             inflight: cell::Cell::new(Inflight::EMPTY),
-            thread: ThreadBound::NEW,
         })
     }
 
     pub(super) fn claim(&self, index: Index, state: states::SlotState) -> num::Generation {
-        let entry = self.at(Bound::mapped(index));
+        let entry = self.rows.at(index);
         entry.claim();
         Lifecycle {
             meta: entry.words.meta(),
@@ -134,7 +124,7 @@ impl Store {
     }
 
     pub(super) fn try_claim(&self, index: indices::SlotIndex) -> Option<num::Generation> {
-        let entry = self.entry(index)?;
+        let entry = self.rows.get(index)?;
         if !entry
             .phase()
             .can_claim(entry.has_lease(), entry.is_exhausted())
@@ -161,7 +151,7 @@ impl Store {
         index: indices::SlotIndex,
         version: num::Generation,
     ) -> Option<route::Token> {
-        let entry = self.entry(index)?;
+        let entry = self.rows.get(index)?;
         if entry.generation.get() != version {
             return None;
         }
@@ -169,60 +159,28 @@ impl Store {
     }
 
     pub(super) fn target_at(&self, index: indices::SlotIndex) -> Option<route::Token> {
-        let entry = self.entry(index)?;
+        let entry = self.rows.get(index)?;
         entry.dispatch()
     }
 
     pub(in crate::io::fd) fn lifecycle(&self, slot: handles::PhysicalSlot) -> Lifecycle<'_> {
-        let entry = self.at(Bound::slot(slot));
+        let entry = self.rows.at(slot);
         Lifecycle {
             meta: entry.words.meta(),
         }
     }
 
     pub(super) fn mapped(&self, index: Index) -> Lifecycle<'_> {
-        let entry = self.at(Bound::mapped(index));
+        let entry = self.rows.at(index);
         Lifecycle {
             meta: entry.words.meta(),
         }
     }
 
-    pub(super) fn has_retiring(&self) -> bool {
-        let solo = u64::from(states::SlotState::STANDALONE.raw()) << LIFECYCLE_SHIFT;
-        self.storage
-            .as_chunks::<TARGET_WORDS>()
-            .0
-            .iter()
-            .take(self.capacity())
-            .any(|words| {
-                let state = words[1].get() & (STATE_MASK | LIFECYCLE_MASK | EXHAUSTED_MASK);
-                state == solo | ((Phase::Pending as u64) << route::AUX_SHIFT)
-                    || state == solo | ((Phase::InFlight as u64) << route::AUX_SHIFT)
-            })
-    }
-
     fn resolve(&self, index: indices::SlotIndex, version: num::Generation) -> Option<Entry<'_>> {
-        let entry = self.entry(index)?;
+        let entry = self.rows.get(index)?;
         (entry.generation.get() == version && entry.phase() == Phase::Ready && entry.has_lease())
             .then_some(entry)
-    }
-
-    pub(super) fn entry(&self, index: indices::SlotIndex) -> Option<Entry<'_>> {
-        let bound = Bound::try_new(index, self.capacity())?;
-        Some(self.at(bound))
-    }
-
-    pub(super) fn at(&self, bound: Bound) -> Entry<'_> {
-        let capacity = self.capacity();
-        let [meta, data, word] = bound.cells(&self.storage, capacity);
-        Entry {
-            words: Words::new(meta, data, self.thread),
-            generation: Counter { word },
-        }
-    }
-
-    fn capacity(&self) -> usize {
-        self.storage.len() / (TARGET_WORDS + 1)
     }
 }
 
@@ -407,25 +365,25 @@ const _: () = {
     assert!(BOUND_MASK < 1_u64 << (route::AUX_SHIFT + route::AUX_BITS));
     assert!(EMPTY_LINK as u64 == route::SLOT_MASK + 1);
     assert!(mem::size_of::<Store>() == 4 * mem::size_of::<usize>());
-    assert!(mem::size_of::<Entry<'static>>() == 3 * mem::size_of::<usize>());
+    assert!(mem::size_of::<Entry<'static>>() == 2 * mem::size_of::<usize>());
     assert!(mem::size_of::<Lifecycle<'static>>() == mem::size_of::<usize>());
     assert!(mem::size_of::<Counter<'static>>() == mem::size_of::<usize>());
 };
 
-mod words;
-pub(super) use words::{Bound, Words};
+mod sealed;
+use sealed::{Rows, Words};
 
 impl Store {
     pub(in crate::io::fd::domain) fn enqueue(&self, slot: handles::PhysicalSlot) {
         let index = SlotIndex::from(slot);
-        let entry = self.at(Bound::slot(slot));
+        let entry = self.rows.at(slot);
         entry.set_phase(Phase::Pending);
         entry.queue(self, index);
     }
 
     pub(in crate::io::fd::domain) fn pending(&self) -> Option<Retirement> {
         let (index, side) = self.pending.front()?;
-        let entry = self.entry(index)?;
+        let entry = self.rows.get(index)?;
         if entry.phase() != Phase::Pending {
             return None;
         }
@@ -439,7 +397,7 @@ impl Store {
 
     /// Consumes the bound retirement independently of the current descriptor owner.
     pub(super) fn consume(&self, token: &Retirement) -> Entry<'_> {
-        let entry = self.at(Bound::retirement(token));
+        let entry = self.rows.at(token);
         let meta = entry.words.meta().get() & !RETIREMENT_MASK;
         entry.words.meta().set(meta);
         self.inflight.set(self.inflight.get().finish());

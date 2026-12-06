@@ -1,4 +1,4 @@
-use dope::core::executor::{Build as _, session::Session};
+use dope::core::executor::{Build as _, session::PROPAGATE};
 use rustls::ServerConnection;
 pub mod common;
 
@@ -145,7 +145,7 @@ fn run(mode: Mode, body: Vec<u8>, direct: usize) -> (Vec<u8>, Records) {
                     move |socket| mode.run(socket, pubkey),
                     |client| {
                         let driven =
-                            Session::run_for(sess, App { listener: listen }, TIMEOUT, |app| {
+                            PROPAGATE.run_for(sess, App { listener: listen }, TIMEOUT, |app| {
                                 fibers::TEST.try_wait(app, &closes, 1)?;
                                 Ok::<(), fibers::Run>(())
                             });

@@ -1,17 +1,17 @@
 use dope_tls::config::keys::Identity;
 pub mod common;
 
-use std::sync::Arc;
+use std::{process::Termination, sync::Arc};
 
 use common::{
-    fiber::client::Case,
+    fiber::client,
     state::{SEED, name},
 };
 use dope_tls::tls::client::Plan;
 use rustls::{HandshakeKind, client::Resumption, server::ServerSessionMemoryCache};
 
 #[test]
-fn cloned_plan_policy() {
+fn cloned_plan_policy() -> impl Termination {
     let key = Identity::from_seed(&SEED).expect("server identity");
     let pubkey = key.public_key();
     let mut server = key.server().expect("server config");
@@ -31,7 +31,7 @@ fn cloned_plan_policy() {
     config.alpn_protocols = vec![b"other".to_vec()];
     let other = Plan::from((Arc::new(config), name()));
 
-    Case {
+    client::Case {
         server,
         plans: [
             (plan.clone(), Some(HandshakeKind::Full)),
@@ -40,5 +40,5 @@ fn cloned_plan_policy() {
             (other, None),
         ],
     }
-    .run(Some(b"h2"));
+    .run(Some(b"h2"))
 }

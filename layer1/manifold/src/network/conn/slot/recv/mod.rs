@@ -1,14 +1,11 @@
 use crate::network::conn::Rearm;
+use dope_core::dope_sys::engine::admit;
 use dope_core::{
     dope_sys::io::reactor::{
         complete::flags::Flow,
         event::{Report, kind},
     },
-    driver::{
-        life::Lifecycle,
-        retained::flight::{self, cancel::Outcome},
-        route,
-    },
+    driver::{life::Lifecycle, retained::flight, route},
 };
 use std::mem::{align_of, size_of};
 
@@ -176,12 +173,10 @@ impl<'d> Receive<'d> {
     ) -> Option<Rearm> {
         let inflight = self.cancelling()?;
         let flight = self.flight.as_mut()?;
-        match flight.try_stop(driver.context()) {
-            Ok(Outcome::Deferred) => return Some(Rearm::Needed),
-            Ok(Outcome::Submitted | Outcome::Queued | Outcome::Completed) => {
-                self.arm.state = inflight
-            }
-            Err(ref cause) => {
+        match flight.try_cancel(driver.context()) {
+            Err(admit::Error::Full(_)) => return Some(Rearm::Needed),
+            Ok(_) => self.arm.state = inflight,
+            Err(admit::Error::Rejected(ref cause)) => {
                 self.arm.state = Arm::CancelRejected;
                 driver.rejected(cause);
             }

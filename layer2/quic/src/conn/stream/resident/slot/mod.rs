@@ -1,6 +1,9 @@
 use std::{marker, num::NonZero};
 
-use o3::{base::num::Generation, depot::queue::indexed::keyed};
+use o3::{
+    base::num::Generation,
+    depot::queue::{indexed::keyed, links::Index},
+};
 pub(in crate::conn) use occupied::{Activity, Occupied};
 pub(in crate::conn) use table::Table;
 
@@ -9,24 +12,6 @@ use conn::stream::Count;
 
 pub(in crate::conn) mod plane;
 pub(crate) mod store;
-
-#[derive(Clone, Copy)]
-struct Index(NonZero<u32>);
-
-impl Index {
-    fn new(raw: u32, len: usize) -> Option<Self> {
-        let index = raw as usize;
-        (index < len).then_some(Self(NonZero::<u32>::MIN.saturating_add(raw)))
-    }
-
-    const fn get(self) -> usize {
-        self.raw() as usize
-    }
-
-    const fn raw(self) -> u32 {
-        self.0.get() - 1
-    }
-}
 
 #[derive(Clone, Copy)]
 struct Free(Index);
@@ -40,14 +25,14 @@ impl Vacancy {
 
     fn free(next: Option<Free>) -> Self {
         Self(Some(next.map_or(NonZero::<u32>::MIN, |free| {
-            free.0.0.saturating_add(1)
+            free.0.position().saturating_add(1)
         })))
     }
 
     fn next(self) -> Option<Free> {
         self.0
             .and_then(|next| NonZero::new(next.get() - 1))
-            .map(|raw| Free(Index(raw)))
+            .map(|position| Free(position.into()))
     }
 
     fn is_free(self) -> bool {
@@ -90,31 +75,25 @@ impl<Side> Clone for Id<Side> {
 
 impl<Side> Copy for Id<Side> {}
 
-#[repr(transparent)]
+#[repr(C, align(8))]
 #[derive(Debug)]
-pub(in crate::conn) struct Handle<Side>(NonZero<u64>, marker::PhantomData<fn() -> Side>);
+pub(in crate::conn) struct Handle<Side> {
+    position: Index,
+    generation: Generation<MAX_GENERATION>,
+    side: marker::PhantomData<fn() -> Side>,
+}
 
 impl<Side> Handle<Side> {
-    fn new(index: u32, epoch: u32) -> Self {
-        let encoded = NonZero::<u64>::MIN.saturating_add(u64::from(index));
-        let raw = encoded | (u64::from(epoch) << 32);
-        Self(raw, marker::PhantomData)
-    }
-
-    pub(super) const fn from_raw(raw: NonZero<u64>) -> Self {
-        Self(raw, marker::PhantomData)
-    }
-
-    pub(in crate::conn) const fn raw(self) -> NonZero<u64> {
-        self.0
+    fn new(position: Index, epoch: Generation<MAX_GENERATION>) -> Self {
+        Self {
+            position,
+            generation: epoch,
+            side: marker::PhantomData,
+        }
     }
 
     pub(in crate::conn) const fn index(self) -> u32 {
-        (self.0.get() as u32) - 1
-    }
-
-    pub(in crate::conn) const fn generation(self) -> u32 {
-        (self.0.get() >> 32) as u32
+        self.position.raw()
     }
 }
 
@@ -128,7 +107,7 @@ impl<Side> Copy for Handle<Side> {}
 
 impl<Side> PartialEq for Handle<Side> {
     fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0
+        self.position == other.position && self.generation == other.generation
     }
 }
 
@@ -190,6 +169,6 @@ const _: () = assert!(std::mem::size_of::<Vacancy>() == 4);
 const _: () = assert!(std::mem::size_of::<Option<Free>>() == 4);
 const _: () = assert!(std::mem::size_of::<Node<(), u64, u64>>() == 40);
 
-mod key;
 mod occupied;
+mod raw;
 mod table;

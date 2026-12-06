@@ -15,8 +15,13 @@ platform-owner = "../core"
 [dependencies]
 dope-sys.workspace = true
 libc.workspace = true
+linux-raw-sys = { version = "=0.12.1", default-features = false, features = ["general", "no_std"] }
 o3.workspace = true
 
 [dev-dependencies]
 dope = { path = "../../layer1/dope" }
 dope-test.workspace = true
+
+[[test]]
+name = "timer_expiry"
+harness = false

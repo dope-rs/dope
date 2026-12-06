@@ -23,7 +23,7 @@ use crate::{
 };
 
 #[derive(Debug)]
-pub(crate) struct Authority(bounded::raw::U32<0, { u32::MAX - 1 }>);
+pub(crate) struct Authority(u32);
 
 pub struct Register<'a, T> {
     fd: &'a ring::ffi::Fd,
@@ -34,7 +34,19 @@ type Remove = register::Remove<owned::Occupied, kernel::Errno<error::Register<6>
 
 impl Authority {
     pub(crate) const fn index(&self) -> u32 {
-        self.0.get()
+        self.0
+    }
+
+    pub(crate) fn register(fd: &ring::ffi::Fd) -> Result<Self, kernel::Errno<error::Register<20>>> {
+        use crate::reactor::ring::ffi;
+
+        let mut payload = ffi::Resource {
+            offset: ffi::FILE_INDEX_ALLOC,
+            reserved: 0,
+            data: u64::from(fd.raw()),
+        };
+        fd.register(ffi::REGISTER, &mut payload)?;
+        Ok(Self(payload.offset))
     }
 }
 
@@ -71,26 +83,6 @@ impl<'a, T> Register<'a, T> {
         };
         self.fd.register(ffi::UNREGISTER_BUFFER, &mut payload)?;
         Ok(())
-    }
-
-    /// Registers this ring's own descriptor, letting the kernel allocate its fixed-file
-    /// index: `IORING_FILE_INDEX_ALLOC` requests allocation, and a successful call writes
-    /// the chosen index back, so only a refused call leaves the sentinel.
-    pub(crate) fn register(&mut self) -> Result<Authority, kernel::Errno<error::Register<20>>> {
-        use crate::reactor::ring::ffi;
-
-        let mut payload = ffi::Resource {
-            offset: ffi::FILE_INDEX_ALLOC,
-            reserved: 0,
-            data: u64::from(self.fd.raw()),
-        };
-        self.fd.register(ffi::REGISTER, &mut payload)?;
-        // SAFETY: the successful registration above replaced the
-        // FILE_INDEX_ALLOC sentinel with the kernel-allocated fixed-file index,
-        // and a ring's file table indexes from zero, so it never holds u32::MAX.
-        let index =
-            unsafe { bounded::raw::U32::<0, { u32::MAX - 1 }>::from_proven(payload.offset) };
-        Ok(Authority(index))
     }
 
     fn prepare(address: u64, flags: u32) -> ring::ffi::SyncCancel {

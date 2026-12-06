@@ -12,6 +12,7 @@ use options::Invalid;
 
 use crate::{
     conn::{self, life, stream},
+    proto::path::Peer,
     security::relay,
     wire::{packet::long::retry, varint},
 };
@@ -139,7 +140,7 @@ pub enum ReportedPeer {
 }
 
 impl ReportedPeer {
-    pub(crate) fn new(peer: crate::proto::path::Peer) -> Self {
+    pub(crate) fn new(peer: Peer) -> Self {
         match (peer.ticket(), peer.addr()) {
             (None, addr) => Self::Direct(addr),
             (Some(ticket), net::SocketAddr::V4(addr)) => Self::RelayedV4(*ticket, addr),

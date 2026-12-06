@@ -178,16 +178,7 @@ fn repeated_ack_and_gaps() {
                     }
                     let mut turn = app.turn(bound).expect("ACK generation turn");
                     if let Some((mut endpoint, step)) = turn.step() {
-                        assert!(
-                            endpoint.handler().received.is_empty(),
-                            "{:?}",
-                            endpoint.handler().received
-                        );
-                        assert!(
-                            endpoint.handler().socket_failures.is_none(),
-                            "{:?}",
-                            endpoint.handler().socket_failures
-                        );
+                        endpoint.handler().assert_io();
                         assert!(
                             endpoint
                                 .inspect(handle)

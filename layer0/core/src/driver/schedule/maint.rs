@@ -37,7 +37,7 @@ impl<'turn, 'd> Work<'turn, 'd> {
     }
 }
 
-impl<'turn, 'd> Permit<'turn, 'd> {
+impl Permit<'_, '_> {
     fn new() -> Self {
         Self {
             proof: marker::PhantomData,

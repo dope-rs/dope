@@ -108,20 +108,6 @@ impl<'d, Source> Queue<'d, Source> {
         })
     }
 
-    /// The topology front retains admission; exclusive selection excludes a parked claim.
-    pub(in crate::executor::task::storage) fn sync(self: pin::Pin<&Self>) -> Option<links::Index> {
-        let index = self.slot.pop()?;
-        let node = self.store.node(index);
-        if !index.is_linked(&node.hook) {
-            raw::Entry::enqueue(Dequeued(raw::Entry {
-                queue: self,
-                index,
-                lane: node.lane,
-            }));
-        }
-        Some(index)
-    }
-
     /// Registers `owner`'s lane for its generation, classifying the exact reasons an
     /// unadmitted identity cannot be registered: a foreign lane, or a generation that
     /// another registration already claimed.
@@ -209,14 +195,41 @@ impl<'d, Source> Queue<'d, Source> {
         self.front_entry(scope)?.target(&self.slot)
     }
 
-    pub(in crate::executor::task::storage) fn dequeue(
-        self: pin::Pin<&Self>,
+    pub(in crate::executor::task::storage::fixed::schedule) fn dequeue<'a>(
+        self: pin::Pin<&'a Self>,
+        front: Front<'a, 'd, Source>,
         scope: owner::Scope<Source>,
-    ) -> Option<Dequeued<'_, 'd, Source>> {
-        match self.front_entry(scope)? {
-            Front::Ready(entry) => Some(entry.dequeue()),
-            Front::Pending => None,
-        }
+    ) -> (Option<links::Index>, Option<Dequeued<'a, 'd, Source>>) {
+        let moved = self.slot.pop().map(|index| {
+            let node = self.store.node(index);
+            let lane = node.lane;
+            if !index.is_linked(&node.hook) {
+                raw::Entry::enqueue(Dequeued(raw::Entry {
+                    queue: self,
+                    lane,
+                    index,
+                }));
+            }
+            (lane, index)
+        });
+        let next = match (front, moved) {
+            (Front::Ready(entry), _) => Some(entry.dequeue()),
+            (Front::Pending, Some((lane, index))) if !matches!(scope, owner::Scope::Exact(owner) if owner.lane() != lane) => {
+                Some(
+                    raw::Entry {
+                        queue: self,
+                        lane,
+                        index,
+                    }
+                    .dequeue(),
+                )
+            }
+            (Front::Pending, _) => None,
+        };
+        let wake = moved
+            .map(|entry| entry.1)
+            .filter(|index| next.as_ref().is_none_or(|entry| entry.index() != *index));
+        (wake, next)
     }
 
     /// The fair ring's front lane always has a first resident: activation and deactivation

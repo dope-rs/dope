@@ -7,7 +7,7 @@ use crate::{
     driver::{
         receive::{
             credit,
-            credit::{storage, storage::Entry},
+            credit::{sealed::groups, storage, storage::Entry},
         },
         route::table::conn,
         schedule::ready,
@@ -40,51 +40,37 @@ impl<T: Copy, S: Copy, C> Owner<T, S, C> {
         capacity: num::NonZero<u32>,
     ) -> Result<storage::Slots<'_, T, S, C>, alloc::Error> {
         let count = capacity.get() as usize;
-        let mut selected: Option<(chain::Link<'_, _, _>, _)> = None;
+        let mut selected: Option<tail::raw::View<'_, _, _>> = None;
         for raw in self.groups.iter() {
-            if !raw.header().available.get() {
+            if !raw.header().value.available.get() || raw.len() < count {
                 continue;
             }
-            let Some(entries) = raw.as_slice().get(..count) else {
-                continue;
-            };
-            if selected
-                .as_ref()
-                .is_none_or(|(current, _)| raw.len() < current.len())
-            {
-                selected = Some((raw, entries));
+            if selected.is_none_or(|current| raw.len() < current.len()) {
+                selected = Some(raw);
             }
             if raw.len() == count {
                 break;
             }
         }
-        let (raw, entries) = match selected {
-            Some((raw, entries)) => {
-                let group = raw.header();
-                group.available.set(false);
-                group.context.set(ptr::NonNull::from(&self.context));
-                for entry in entries {
-                    entry.state.set(storage::State::Idle);
-                }
-                group.attachment.set(storage::Attachment::Active);
-                (raw, entries)
+        if let Some(block) = selected {
+            let slots = storage::Slots { block, capacity };
+            let group = &block.header().value;
+            group.available.set(false);
+            group.context.set(ptr::NonNull::from(&self.context));
+            for entry in groups::entries(&slots) {
+                entry.state.set(storage::State::Idle);
             }
-            None => {
-                let extent = count.checked_next_power_of_two().ok_or(alloc::Overflow)?;
-                let memory = tail::Plan::try_new(extent)?.try_allocate()?;
-                let block = memory.fill(
-                    chain::Node::new(storage::Group::new(&self.context)),
-                    |node, _| Entry::new(node.header()),
-                );
-                let raw = self.groups.push(block);
-                // SAFETY: checked growth bounds count by this initialized allocation;
-                // the immutable owner borrow retains it through every issued slot.
-                (raw, unsafe { raw.as_slice().get_unchecked(..count) })
-            }
-        };
+            group.attachment.set(storage::Attachment::Active);
+            return Ok(slots);
+        }
+        let extent = count.checked_next_power_of_two().ok_or(alloc::Overflow)?;
+        let memory = tail::Plan::try_new(extent)?.try_allocate()?;
+        let block = memory.fill(
+            chain::Node::new(storage::Group::new(&self.context)),
+            |node, _index| Entry::new(&node.value),
+        );
         Ok(storage::Slots {
-            group: raw.header(),
-            entries,
+            block: self.groups.push(block),
             capacity,
         })
     }

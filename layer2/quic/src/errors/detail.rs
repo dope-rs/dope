@@ -66,15 +66,15 @@ pub enum Slot {
 
 #[derive(Clone, Copy, Debug)]
 pub enum Access {
-    StreamState,
-    StreamLimit,
+    State,
+    Limit,
 }
 
 impl From<Access> for conn::Error {
     fn from(error: Access) -> Self {
         match error {
-            Access::StreamState => Self::StreamState,
-            Access::StreamLimit => Self::StreamLimit,
+            Access::State => Self::StreamState,
+            Access::Limit => Self::StreamLimit,
         }
     }
 }
@@ -87,12 +87,12 @@ pub struct Capacity {
 }
 
 impl Slot {
-    pub(crate) fn check(self, needed: usize, available: usize) -> Result<(), Capacity> {
-        if needed > available {
+    pub(crate) fn check(self, needed: usize, room: usize) -> Result<(), Capacity> {
+        if needed > room {
             return Err(Capacity {
                 slot: self,
                 needed,
-                available,
+                available: room,
             });
         }
         Ok(())

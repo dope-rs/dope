@@ -1,6 +1,6 @@
 use dope::{
     core::driver::settings::Receive,
-    core::executor::{Build as _, session::Session},
+    core::executor::{Build as _, session::PROPAGATE},
     manifold::network::listener::{Domain, Watch},
     runtime::random::HashState,
 };
@@ -96,7 +96,7 @@ fn hoarder_yields_to_peer() {
                     )
                     .expect("listener must bind");
                     let pool = server.handle();
-                    let result = Session::run_for(core, server, scenario::TIMEOUT,
+                    let result = PROPAGATE.run_for(core, server, scenario::TIMEOUT,
                         |app| -> Result<(), drive::Error> {
                             let hoarder = Peer::at(addr).try_connect().expect("connect hoarder");
                             let peer = Peer::at(addr).try_connect().expect("connect probe");

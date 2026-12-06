@@ -8,12 +8,8 @@ use dope_quic::{
     runtime::mux::handler::{self, writable},
     stream::release,
 };
-use dope_tls::config::Ext as _;
 use o3::buffer::hold::evidence;
-use rustls::{
-    ServerConfig,
-    pki_types::{CertificateDer, PrivatePkcs8KeyDer},
-};
+use rustls::pki_types::CertificateDer;
 use std::pin::Pin;
 
 #[derive(Default)]
@@ -110,67 +106,12 @@ impl<'d> release::Sink<id::Handle<id::Driver<'d>, 0>> for Pin<&mut &mut Events<'
     type Mode = evidence::Off;
 }
 
-impl<'d, I, P> events::Certificate<I, P> for Pin<&mut &mut Events<'d>> {
+impl<I, P> events::Certificate<I, P> for Pin<&mut &mut Events<'_>> {
     fn certificate(&mut self, _: I, _: P, _: &rustls::Error) {
         self.certificates += 1;
     }
 }
 
-pub struct Identity {
-    pub key: Vec<u8>,
-    pub chain: [Vec<u8>; 1],
-}
-
-impl Identity {
-    pub fn server(self) -> Result<ServerConfig, dope_tls::Error> {
-        let mut tls = ServerConfig::try_tls13()?
-            .with_no_client_auth()
-            .with_single_cert(
-                self.chain.into_iter().map(CertificateDer::from).collect(),
-                PrivatePkcs8KeyDer::from(self.key).into(),
-            )
-            .map_err(dope_tls::Error::Tls)?;
-        tls.alpn_protocols = vec![b"h3".to_vec()];
-        Ok(tls)
-    }
-}
-
-pub const COMMANDS: [&[&str]; 4] = [
-    &[
-        "genpkey",
-        "-algorithm",
-        "EC",
-        "-pkeyopt",
-        "ec_paramgen_curve:P-256",
-        "-out",
-        "key.pem",
-    ],
-    &[
-        "pkcs8", "-topk8", "-nocrypt", "-in", "key.pem", "-outform", "DER", "-out", "key.der",
-    ],
-    &[
-        "req",
-        "-new",
-        "-x509",
-        "-key",
-        "key.pem",
-        "-sha256",
-        "-days",
-        "1",
-        "-subj",
-        "/CN=127.0.0.1",
-        "-addext",
-        "subjectAltName=IP:127.0.0.1",
-        "-addext",
-        "basicConstraints=critical,CA:FALSE",
-        "-addext",
-        "keyUsage=critical,digitalSignature",
-        "-addext",
-        "extendedKeyUsage=serverAuth,clientAuth",
-        "-out",
-        "cert.pem",
-    ],
-    &[
-        "x509", "-in", "cert.pem", "-outform", "DER", "-out", "cert.der",
-    ],
-];
+pub const CERT: CertificateDer<'static> =
+    CertificateDer::from_slice(include_bytes!("loopback.crt"));
+pub const KEY: &[u8] = include_bytes!("loopback.pk8");

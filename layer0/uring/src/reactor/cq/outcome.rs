@@ -1,10 +1,8 @@
+use crate::{error::Returned, reactor::cq::Value};
 use dope_sys::{
     io::reactor::complete::{self, Decode},
     kernel::Returned as _,
 };
-use o3::base::num::bounded;
-
-use crate::{error::Returned, reactor::cq::Value};
 
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
 #[repr(transparent)]
@@ -30,17 +28,13 @@ impl complete::Outcome for Outcome {
     type Returned = Returned;
 
     fn decode(self) -> Decode<Value, Invalid> {
-        use dope_sys::kernel::raw::Code;
-
         let raw = self.0;
-        if let Some(value) = bounded::raw::U32::new(raw as u32) {
+        if let Some(value) = Value::new(raw as u32) {
             return Decode::Value(value);
         }
-        if raw == i32::MIN {
-            Decode::Invalid(Invalid(raw))
-        } else {
-            // SAFETY: this branch retained -i32::MAX..=-1 from the native CQE.
-            Decode::Error(unsafe { Code::new(-raw) }.into())
+        match dope_sys::Errno::try_from(raw.wrapping_neg()) {
+            Ok(code) => Decode::Error(code),
+            Err(_) => Decode::Invalid(Invalid(raw)),
         }
     }
 

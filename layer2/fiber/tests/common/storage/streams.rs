@@ -101,7 +101,7 @@ pub enum Mixed<'a, 'd> {
     End,
 }
 
-impl<'a, 'd> Mixed<'a, 'd> {
+impl<'d> Mixed<'_, 'd> {
     pub fn step<'plane, 'turn, T: Copy, Source: 'plane>(
         selected: schedule::raw::Item<'plane, 'turn, 'd, Self, T, Source>,
         driver: &mut driver::Local<'d>,
@@ -152,9 +152,7 @@ impl<'a, 'd> Mixed<'a, 'd> {
         };
         (target, result)
     }
-}
 
-impl<'d> Mixed<'_, 'd> {
     pub fn resume<'slot, T: Copy, Source: 'slot>(
         entry: Option<
             schedule::raw::Record<'slot, 'd, Self, T, schedule::raw::Attached<'slot, 'd, Source>>,

@@ -1,5 +1,5 @@
 use crate::client::close::Request as _;
-use crate::client::conn::engine::ops::close::gate;
+use crate::client::conn::engine::ops::close::{gate, sealed::close_entry};
 use dope_core::dope_sys::io::reactor::event::Report;
 
 use dope_core::driver::{
@@ -29,14 +29,14 @@ use crate::{
     network::{
         conn::{
             event,
-            pool::{outbound::AddressTable, recv::storage::queue::Ops as _},
+            pool::{self, recv::storage::queue::Ops as _},
         },
         wire,
     },
 };
 
 type Connected<'a, 'd, ID, T> = (
-    &'a AddressTable<'d, ID, <T as dope_net::Transport>::Prepared>,
+    &'a pool::raw::AddressTable<'d, ID, <T as dope_net::Transport>::Prepared>,
     &'a engine::Drive<'d, ID>,
     attempt::Id<'d, ID>,
     clock::Moment<'d>,
@@ -96,7 +96,7 @@ pub(in crate::client) fn connected<'a, 'w, 'd: 'w, ID, N, S, E, X, F>(
                 rule.reason()
             }
         };
-        drop(close::close_entry::<true, _, _, _, _, _, _>(
+        drop(close_entry::<true, _, _, _, _, _, _>(
             state,
             target,
             (resident, recv),
@@ -142,7 +142,7 @@ pub(in crate::client) fn connected<'a, 'w, 'd: 'w, ID, N, S, E, X, F>(
                 event::ConnectError::State(cause),
                 driver.context(),
             );
-            drop(close::close_entry::<false, _, _, _, _, _, _>(
+            drop(close_entry::<false, _, _, _, _, _, _>(
                 state,
                 target,
                 (resident, recv),
@@ -180,7 +180,7 @@ pub(in crate::client) fn connected<'a, 'w, 'd: 'w, ID, N, S, E, X, F>(
                     driver,
                 );
             } else if let Some(reason) = gate::ready(&state.app, conn, driver.context()) {
-                drop(close::close_entry::<true, _, _, _, _, _, _>(
+                drop(close_entry::<true, _, _, _, _, _, _>(
                     state,
                     target,
                     (resident, recv),
@@ -249,7 +249,7 @@ fn observe<'a, 'w, 'd: 'w, ID, N, S, E, X, F>(
         claim::Urgency::Immediate
     ) {
         if let Some(reason) = gate::ready(&state.app, conn, driver.context()) {
-            drop(close::close_entry::<true, _, _, _, _, _, _>(
+            drop(close_entry::<true, _, _, _, _, _, _>(
                 state,
                 target,
                 (resident, recv),
@@ -319,7 +319,7 @@ fn submitted<'a, 'w, 'd: 'w, const DRAIN: bool, ID, N, S, E, X, F>(
         driver.context(),
     );
     if let Some(reason) = gate::ready(&state.app, &**resident.get(), driver.context()) {
-        let Some(pair) = close::close_entry::<true, _, _, _, _, _, _>(
+        let Some(pair) = close_entry::<true, _, _, _, _, _, _>(
             state,
             target,
             (resident, recv),
@@ -342,7 +342,7 @@ fn submitted<'a, 'w, 'd: 'w, const DRAIN: bool, ID, N, S, E, X, F>(
             driver.context(),
         );
         if let Some(reason) = gate::ready(&state.app, &**resident.get(), driver.context()) {
-            drop(close::close_entry::<true, _, _, _, _, _, _>(
+            drop(close_entry::<true, _, _, _, _, _, _>(
                 state,
                 target,
                 (resident, recv),

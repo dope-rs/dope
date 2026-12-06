@@ -367,17 +367,18 @@ fn owned_routes_start_app() {
                         .expect("send external Initial"),
                     wire.len(),
                 );
-                let received = session::Session::run_for(core, first, TIMEOUT, |app| {
-                    let bound: Bound<Span> = TIMEOUT.into();
-                    until(app, bound, WAIT, |Step(endpoint, _)| {
-                        let handle = endpoint.sole()?;
-                        let (_, _, view) = endpoint.inspect(handle).expect("live opening");
-                        let opening = view.output().lifecycle.state.is_opening();
-                        Some(opening)
+                let received = session::PROPAGATE
+                    .run_for(core, first, TIMEOUT, |app| {
+                        let bound: Bound<Span> = TIMEOUT.into();
+                        until(app, bound, WAIT, |Step(endpoint, _)| {
+                            let handle = endpoint.sole()?;
+                            let (_, _, view) = endpoint.inspect(handle).expect("live opening");
+                            let opening = view.output().lifecycle.state.is_opening();
+                            Some(opening)
+                        })
+                        .expect("native receive progress")
                     })
-                    .expect("native receive progress")
-                })
-                .expect("owned endpoint retirement");
+                    .expect("owned endpoint retirement");
                 drop(second);
                 stop.fire().expect("shutdown");
                 received

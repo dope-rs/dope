@@ -13,7 +13,7 @@ use dope::{
         driver::route::Id,
         executor::{
             drive::clock::{Bound, Span},
-            session::Session,
+            session::PROPAGATE,
         },
     },
     runtime::shutdown,
@@ -69,9 +69,8 @@ fn validates_ticket_change() {
     let spare = [0x65; 8];
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
 
-    let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-    Executor(source, settings)
-        .try_run(&mut teardown, |core| {
+    recovery::Teardown::new([Id::fixed::<0>()])
+        .try_run(Executor(source, settings), |core| {
             let mut events = relay::Events::default();
             let timeout = core
                 .driver_ref()
@@ -91,152 +90,159 @@ fn validates_ticket_change() {
             )
             .expect("initial relay input");
             let bound: Bound<Span> = TIMEOUT.into();
-            Session::run_for(core, server, TIMEOUT, |app| {
-                let mut phase = 0;
-                let mut nonces = [None; 2];
-                let mut seen = false;
-                'migration: loop {
-                    let mut turn = app.turn(bound)?;
-                    'pending: {
-                        let Some((mut server, step)) = turn.step() else {
-                            break 'pending;
-                        };
-                        assert!(
-                            !timeout.is_due(step.now()),
-                            "ticket migration timed out in phase {}",
-                            phase
-                        );
-                        let mut buffer = [0; 2048];
-                        while let Some(wire) =
-                            udp::recv(&socket, remote, &mut buffer).expect("receive datagram")
-                        {
-                            assert!(wire.len() > Ticket::LEN && wire.len() <= 1200 + Ticket::LEN);
-                            let (prefix, inner) = wire.split_at_mut(Ticket::LEN);
-                            assert!(prefix == original.as_bytes() || prefix == changed.as_bytes());
-                            let previous = prefix == original.as_bytes();
-                            let Some(packet) = client
-                                .receive(inner, &socket, remote, Some(original))
-                                .expect("native framed output")
-                            else {
-                                assert!(previous, "handshake stays on the original route");
-                                continue;
+            PROPAGATE
+                .run_for(core, server, TIMEOUT, |app| {
+                    let mut phase = 0;
+                    let mut nonces = [None; 2];
+                    let mut seen = false;
+                    'migration: loop {
+                        let mut turn = app.turn(bound)?;
+                        'pending: {
+                            let Some((mut server, step)) = turn.step() else {
+                                break 'pending;
                             };
-                            assert_eq!(
-                                &packet[1..1 + packet::CID.len()],
-                                if previous { &packet::CID } else { &spare },
-                                "each full route retains its own destination CID"
+                            assert!(
+                                !timeout.is_due(step.now()),
+                                "ticket migration timed out in phase {}",
+                                phase
                             );
-                            let packet = client.open(packet).expect("native framed output");
-                            for item in Frames::new(packet.body()) {
-                                let frame = item.expect("native frame");
-                                match frame {
-                                    Item::Challenge(nonce) => {
-                                        assert!(phase >= 2);
-                                        nonces[usize::from(!previous)] = Some(nonce);
-                                    }
-                                    Item::Datagram(data) => {
-                                        assert_eq!(phase, 4);
-                                        assert_eq!(prefix, changed.as_bytes());
-                                        assert_eq!(data, b"migrated");
-                                        seen = true;
-                                    }
-                                    other => assert!(
-                                        matches!(
-                                            other,
-                                            Item::Padding
-                                                | Item::Ping
-                                                | Item::Done
-                                                | Item::Ack { .. }
-                                                | Item::Crypto { .. }
-                                                | Item::NewToken(_)
-                                                | Item::NewCid { .. }
-                                                | Item::Retire(_)
-                                                | Item::Response(_)
+                            let mut buffer = [0; 2048];
+                            while let Some(wire) =
+                                udp::recv(&socket, remote, &mut buffer).expect("receive datagram")
+                            {
+                                assert!(
+                                    wire.len() > Ticket::LEN && wire.len() <= 1200 + Ticket::LEN
+                                );
+                                let (prefix, inner) = wire.split_at_mut(Ticket::LEN);
+                                assert!(
+                                    prefix == original.as_bytes() || prefix == changed.as_bytes()
+                                );
+                                let previous = prefix == original.as_bytes();
+                                let Some(packet) = client
+                                    .receive(inner, &socket, remote, Some(original))
+                                    .expect("native framed output")
+                                else {
+                                    assert!(previous, "handshake stays on the original route");
+                                    continue;
+                                };
+                                assert_eq!(
+                                    &packet[1..1 + packet::CID.len()],
+                                    if previous { &packet::CID } else { &spare },
+                                    "each full route retains its own destination CID"
+                                );
+                                let packet = client.open(packet).expect("native framed output");
+                                for item in Frames::new(packet.body()) {
+                                    let frame = item.expect("native frame");
+                                    match frame {
+                                        Item::Challenge(nonce) => {
+                                            assert!(phase >= 2);
+                                            nonces[usize::from(!previous)] = Some(nonce);
+                                        }
+                                        Item::Datagram(data) => {
+                                            assert_eq!(phase, 4);
+                                            assert_eq!(prefix, changed.as_bytes());
+                                            assert_eq!(data, b"migrated");
+                                            seen = true;
+                                        }
+                                        other => assert!(
+                                            matches!(
+                                                other,
+                                                Item::Padding
+                                                    | Item::Ping
+                                                    | Item::Done
+                                                    | Item::Ack { .. }
+                                                    | Item::Crypto { .. }
+                                                    | Item::NewToken(_)
+                                                    | Item::NewCid { .. }
+                                                    | Item::Retire(_)
+                                                    | Item::Response(_)
+                                            ),
+                                            "unexpected relay frame {other:?}"
                                         ),
-                                        "unexpected relay frame {other:?}"
-                                    ),
+                                    }
                                 }
                             }
-                        }
-                        if phase == 0 {
-                            let packet = match client.finish(None) {
-                                Err(packet::Error::NotDone) => break 'pending,
-                                result => result.expect("handshake finish"),
+                            if phase == 0 {
+                                let packet = match client.finish(None) {
+                                    Err(packet::Error::NotDone) => break 'pending,
+                                    result => result.expect("handshake finish"),
+                                };
+                                relay::send(&socket, remote, Some(original), &packet)
+                                    .expect("handshake finish");
+                                phase = 1;
+                            }
+                            let Some(&handle) = server.handler().established.first() else {
+                                break 'pending;
                             };
-                            relay::send(&socket, remote, Some(original), &packet)
-                                .expect("handshake finish");
-                            phase = 1;
-                        }
-                        let Some(&handle) = server.handler().established.first() else {
-                            break 'pending;
-                        };
-                        let active = server
-                            .inspect(handle)
-                            .expect("live connection route")
-                            .2
-                            .path()
-                            .ingress()
-                            .peer();
-                        if phase == 1 {
-                            assert_eq!(active, Some(Peer::relayed(physical, original)));
-                            let notice = protocol::notice_with_id(
-                                1,
-                                0,
-                                cid::Ref::new(&spare).expect("spare CID"),
-                            )
-                            .expect("spare CID announcement");
-                            let packet = client.packet(&notice).expect("spare CID packet");
-                            relay::send(&socket, remote, Some(original), &packet)
-                                .expect("spare CID on the original route");
-                            let mut frames = [0; 500];
-                            frames[0] = frame::TYPE_PING;
-                            let packet = client.packet(&frames).expect("non-probing 1RTT packet");
-                            assert_eq!(packet[0] & 0x80, 0);
-                            relay::send(&socket, remote, Some(changed), &packet)
-                                .expect("changed ticket input");
-                            phase = 2;
-                        } else if phase == 2 {
-                            assert_eq!(
-                                active,
-                                Some(Peer::relayed(physical, original)),
-                                "unvalidated ticket must not become active"
-                            );
-                            if let [Some(previous), Some(spare)] = nonces {
-                                assert_ne!(previous, spare, "independent path nonces");
-                                for (ticket, data) in [(original, previous), (changed, spare)] {
-                                    let mut frames = [0; 500];
-                                    frames[0] = frame::TYPE_PATH_RESPONSE;
-                                    frames[1..9].copy_from_slice(&data);
-                                    let packet =
-                                        client.packet(&frames).expect("1RTT path response");
-                                    relay::send(&socket, remote, Some(ticket), &packet)
-                                        .expect("response on its challenged route");
+                            let active = server
+                                .inspect(handle)
+                                .expect("live connection route")
+                                .2
+                                .path()
+                                .ingress()
+                                .peer();
+                            if phase == 1 {
+                                assert_eq!(active, Some(Peer::relayed(physical, original)));
+                                let notice = protocol::notice_with_id(
+                                    1,
+                                    0,
+                                    cid::Ref::new(&spare).expect("spare CID"),
+                                )
+                                .expect("spare CID announcement");
+                                let packet = client.packet(&notice).expect("spare CID packet");
+                                relay::send(&socket, remote, Some(original), &packet)
+                                    .expect("spare CID on the original route");
+                                let mut frames = [0; 500];
+                                frames[0] = frame::TYPE_PING;
+                                let packet =
+                                    client.packet(&frames).expect("non-probing 1RTT packet");
+                                assert_eq!(packet[0] & 0x80, 0);
+                                relay::send(&socket, remote, Some(changed), &packet)
+                                    .expect("changed ticket input");
+                                phase = 2;
+                            } else if phase == 2 {
+                                assert_eq!(
+                                    active,
+                                    Some(Peer::relayed(physical, original)),
+                                    "unvalidated ticket must not become active"
+                                );
+                                if let [Some(previous), Some(spare)] = nonces {
+                                    assert_ne!(previous, spare, "independent path nonces");
+                                    for (ticket, data) in [(original, previous), (changed, spare)] {
+                                        let mut frames = [0; 500];
+                                        frames[0] = frame::TYPE_PATH_RESPONSE;
+                                        frames[1..9].copy_from_slice(&data);
+                                        let packet =
+                                            client.packet(&frames).expect("1RTT path response");
+                                        relay::send(&socket, remote, Some(ticket), &packet)
+                                            .expect("response on its challenged route");
+                                    }
+                                    phase = 3;
                                 }
-                                phase = 3;
+                            } else if phase == 3 && active == Some(Peer::relayed(physical, changed))
+                            {
+                                server
+                                    .connections(step.now())
+                                    .try_datagram(handle, b"migrated".to_vec())
+                                    .expect("application output");
+                                phase = 4;
                             }
-                        } else if phase == 3 && active == Some(Peer::relayed(physical, changed)) {
-                            server
-                                .connections(step.now())
-                                .try_datagram(handle, b"migrated".to_vec())
-                                .expect("application output");
-                            phase = 4;
+                            if seen {
+                                assert_eq!(active, Some(Peer::relayed(physical, changed)));
+                                assert_eq!(server.handler().created.len(), 1);
+                                assert_eq!(server.handler().certificates, 0);
+                                stop.fire().expect("shutdown");
+                                let _ = turn.finish()?;
+                                break 'migration;
+                            }
                         }
-                        if seen {
-                            assert_eq!(active, Some(Peer::relayed(physical, changed)));
-                            assert_eq!(server.handler().created.len(), 1);
-                            assert_eq!(server.handler().certificates, 0);
-                            stop.fire().expect("shutdown");
-                            let _ = turn.finish()?;
-                            break 'migration;
-                        }
+                        turn.wait(bound, Duration::ZERO)?;
                     }
-                    turn.wait(bound, Duration::ZERO)?;
-                }
 
-                app.run(TIMEOUT).map(|_| ())
-            })
-            .expect("session retirement")
-            .expect("native application");
+                    app.run(TIMEOUT).map(|_| ())
+                })
+                .expect("session retirement")
+                .expect("native application");
             assert!(
                 events.socket_failures.is_none(),
                 "{:?}",
@@ -244,6 +250,6 @@ fn validates_ticket_change() {
             );
             assert!(events.received.is_empty(), "{:?}", events.received);
         })
-        .expect("driver retirement");
-    teardown.verify().expect("native retirement");
+        .expect("driver retirement")
+        .expect("native retirement");
 }

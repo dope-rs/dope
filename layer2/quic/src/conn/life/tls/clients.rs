@@ -1,10 +1,10 @@
 use dope_tls::tls::client;
-use o3::mem::{Lease, lease};
+use o3::mem::{Boxed, Lease, lease};
 use std::{num::NonZero, ptr};
 
 use o3::{
     alloc,
-    mem::{self, quota, rc},
+    mem::{quota, rc},
 };
 
 use crate::{
@@ -20,45 +20,13 @@ use crate::{
 
 /// One worker's native authentication policy and session cache.
 pub struct Authority {
-    policy: mem::raw::Owner<Policy, usize>,
-}
-
-struct Policy {
-    count: mem::raw::Count<usize>,
-    target: client::Plan,
-}
-
-impl Policy {
-    fn try_new(value: Self) -> Result<mem::raw::Owner<Self, usize>, alloc::Exhausted> {
-        let owner: Box<Self> = alloc::BoxExt::try_new(value)?;
-        // SAFETY: the allocation transfers its one initialized counted edge.
-        Ok(unsafe { mem::raw::Owner::from_raw(ptr::NonNull::from(Box::leak(owner))) })
-    }
-}
-
-// SAFETY: every owning edge uses this policy's stable, private count.
-unsafe impl mem::raw::Edge<usize> for Policy {
-    fn count(&self) -> &mem::raw::Count<usize> {
-        &self.count
-    }
-}
-
-// SAFETY: the last edge transfers the original allocation and both native owners.
-unsafe impl mem::raw::Target<usize> for Policy {
-    unsafe fn destroy(pointer: ptr::NonNull<Self>) {
-        // SAFETY: this is the unique original Box after its final edge ended.
-        unsafe { drop(Box::from_raw(pointer.as_ptr())) };
-    }
+    policy: Boxed<client::Plan, usize>,
 }
 
 impl Authority {
     pub fn try_new(target: impl Into<client::Plan>) -> Result<Self, alloc::Exhausted> {
-        let policy = Policy {
-            count: mem::raw::Count::one(),
-            target: target.into(),
-        };
         Ok(Self {
-            policy: Policy::try_new(policy)?,
+            policy: Boxed::try_new(target.into())?,
         })
     }
 
@@ -69,11 +37,11 @@ impl Authority {
     }
 
     pub(crate) fn matches(&self, other: &Self) -> bool {
-        self.policy.as_ptr() == other.policy.as_ptr()
+        ptr::eq(self.policy.get(), other.policy.get())
     }
 
     pub(in crate::conn) fn target(&self) -> &client::Plan {
-        &self.policy.get().target
+        self.policy.get()
     }
 }
 

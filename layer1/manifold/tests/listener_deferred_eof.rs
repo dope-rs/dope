@@ -1,4 +1,4 @@
-use dope_core::executor::session::Session;
+use dope_core::executor::session::PROPAGATE;
 pub mod common;
 
 use std::{
@@ -85,7 +85,7 @@ fn shutdown_keeps_close() {
                 .build(logic, &watch, session.driver())
                 .expect("install listener");
             let addr = listener.local_addr();
-            let result = Session::run_for(
+            let result = PROPAGATE.run_for(
                 session,
                 Cancel {
                     listener,
@@ -198,7 +198,12 @@ fn half_close_before_gate() {
                     }
                 }
                 assert_eq!(reply, b"!");
-                assert_eq!(close.hits(), 0, "EOF must precede gate release and close");
+                assert_eq!(
+                    close.hits(),
+                    0,
+                    "EOF must precede gate release and close: {:?}",
+                    events.take()
+                );
                 assert_eq!(done.hits(), 0, "EOF must precede retirement");
                 peer_eof.hit();
                 fibers::TEST
@@ -209,7 +214,6 @@ fn half_close_before_gate() {
                     .expect("drive progress");
             },
         )
-        .result()
         .expect("listener lifecycle");
     wire.check();
     assert_eq!(wire.eof_count(), 1);
@@ -274,19 +278,18 @@ fn eof_waits_for_release() {
                     .expect("peer spawn");
             },
         )
-        .result()
         .expect("listener lifecycle");
     wire.check();
     assert_eq!(wire.eof_count(), 1);
-    assert!(
-        events.take().as_slice()
-            == [
-                Event::Chunk(b"x".to_vec()),
-                Event::Eof,
-                Event::Timeout,
-                Event::Close,
-                Event::Retired,
-            ]
+    assert_eq!(
+        events.take(),
+        [
+            Event::Chunk(b"x".to_vec()),
+            Event::Eof,
+            Event::Timeout,
+            Event::Close,
+            Event::Retired,
+        ]
     );
 }
 
@@ -325,7 +328,6 @@ fn publishes_eof() {
                 assert!(Peer::try_read_all(&peer).expect("peer response").is_empty());
             },
         )
-        .result()
         .expect("listener lifecycle");
     wire.check();
     assert_eq!(wire.eof_count(), 1);

@@ -93,7 +93,7 @@ fn retains_datagram_sources() {
                 (server, client, bound)
             };
             let outcome =
-                session::Session::run_for(core, DatagramApp { server, client }, TIMEOUT, |app| {
+                session::PROPAGATE.run_for(core, DatagramApp { server, client }, TIMEOUT, |app| {
                     let handles = until(app, bound, WAIT, |Step(mut ends, step)| {
                         if ends.client.protocol().connected == 0b111
                             && ends.server.handler().connected.len() == 3

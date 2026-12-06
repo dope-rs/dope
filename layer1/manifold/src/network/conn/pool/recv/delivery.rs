@@ -36,7 +36,7 @@ where
     W: wire::Spec + 'w + 'd,
     M: input::Mode<W>,
     R: 'storage,
-    C: Ownership<W, input::Store<W, M>>,
+    C: Ownership<W, pool::Store<W, M>>,
 {
     let types::Control {
         engine,

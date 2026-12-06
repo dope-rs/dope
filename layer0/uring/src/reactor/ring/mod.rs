@@ -4,7 +4,6 @@ type Invariant<T> = marker::PhantomData<(ThreadBound, fn(T) -> T)>;
 use std::{marker, mem, num};
 
 use dope_sys::{
-    engine::ring::create::Failure,
     io,
     io::reactor::complete,
     kernel, memory, probe,
@@ -14,8 +13,7 @@ use dope_sys::{
     table::token::{Codec, host::Context},
 };
 pub(crate) use enter::Enter;
-use map::plan::Plan;
-pub(crate) use map::{cleanup::Cleanup, closing::Closing, plan::Axis};
+pub(crate) use map::{axis::Axis, cleanup::Cleanup, closing::Closing};
 use o3::base::{marker::ThreadBound, num::bounded};
 pub(crate) use outcome::Outcome;
 pub(crate) use ready::Ready;
@@ -50,23 +48,24 @@ where
     type Range = Range;
     type Resources = Resources<T, L, P>;
 
-    fn acquire<const FILES: u32, R>(
+    fn acquire<const FILES: u32>(
         submit: num::NonZero<u32>,
         complete: num::NonZero<u32>,
         defer: bool,
         files: bounded::raw::U32<1, FILES>,
         range: Option<bounded::raw::U32<1, { 1 << 24 }>>,
-    ) -> Result<(Self, Option<Range>), Failure<Self::Setup, Self::Map, P, Self::Resources, R>> {
+    ) -> Result<(Self, Option<Range>), Result<P, Self::Resources>> {
         use create::Retain as _;
 
-        let ring: Self = Plan::open(submit, complete, defer)?;
+        let ring: Self = ffi::Map::open(submit, complete, defer).map_err(|error| match error {
+            create::Error::Refused(cause) => Ok(P::from(Primary::Ring(cause))),
+            create::Error::Cleanup(state) => Err(Resources::from(state)),
+        })?;
         let (ring, error) = match ring.prepare(files, range) {
             Ok(ring) => return Ok((ring, range.map(Range::new))),
             Err(failure) => failure,
         };
-        Err(Failure::from(
-            Recover::raw(ring, error.into()).map_err(Resources::probe),
-        ))
+        Err(Recover::raw(ring, error.into()).map_err(Resources::probe))
     }
 }
 
@@ -210,7 +209,7 @@ pub struct Ring<T> {
 /// Terminal ring storage and its registration authority, when held.
 pub(crate) struct Release<T, A = register::Authority> {
     fd: ffi::Fd,
-    maps: map::Set,
+    maps: ffi::Map,
     auth: A,
     local: Invariant<T>,
 }
@@ -228,10 +227,6 @@ impl<T> ring::Complete for Ring<T> {
 }
 
 impl<T> Ring<T> {
-    pub(in crate::reactor) fn publish_completions(&self) {
-        self.mapped.completion.publish();
-    }
-
     pub(in crate::reactor) fn into_release<A>(self, auth: A) -> Release<T, A> {
         Release {
             fd: self.fd,
@@ -262,7 +257,7 @@ impl<T: complete::raw::Token> create::Create for Ring<T> {
         const { assert!(MIN != 0) };
         let submit = num::NonZero::<u32>::MIN.saturating_add(submit.get() - 1);
         let complete = num::NonZero::<u32>::MIN.saturating_add(complete.get() - 1);
-        Plan::open(submit, complete, defer)
+        ffi::Map::open(submit, complete, defer)
     }
 }
 
@@ -412,8 +407,8 @@ impl<T> ring::Owner for Ring<T> {
     type Registered = owned::Registered<T>;
     type Registration = register::Attempt<T>;
     type Closing = Held<Closing<T>, owned::Occupied>;
-    fn try_register(mut self) -> Result<owned::Registered<T>, register::Attempt<T>> {
-        let auth = match self.registry().register() {
+    fn try_register(self) -> Result<owned::Registered<T>, register::Attempt<T>> {
+        let auth = match register::Authority::register(&self.fd) {
             Ok(auth) => auth,
             Err(error) => return Err(register::Attempt::new(self, error)),
         };

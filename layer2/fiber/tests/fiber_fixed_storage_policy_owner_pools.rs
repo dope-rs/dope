@@ -1,4 +1,4 @@
-use dope::core::executor::session::Session;
+use dope::core::executor::session::PROPAGATE;
 use std::{cell::Cell, num::NonZero, pin, rc::Rc};
 
 use dope::core::driver::{
@@ -111,18 +111,19 @@ fn transfer_rearms_parent() {
                         owners,
                         first: Ok(true),
                     };
-                    let (observed, alloc) = Session::run(session, &mut parents, |app| {
-                        Tracker::usage(|| {
-                            app.drive_on(
-                                TIMEOUT,
-                                Resumed {
-                                    first: true,
-                                    polls: &polls[2],
-                                },
-                            )
+                    let (observed, alloc) = PROPAGATE
+                        .run(session, &mut parents, |app| {
+                            Tracker::usage(|| {
+                                app.drive_on(
+                                    TIMEOUT,
+                                    Resumed {
+                                        first: true,
+                                        polls: &polls[2],
+                                    },
+                                )
+                            })
                         })
-                    })
-                    .expect("parent application");
+                        .expect("parent application");
                     assert_eq!(parents.first, Ok(false), "first parent activation");
                     assert_eq!(alloc, (0, 0));
                     assert_eq!(

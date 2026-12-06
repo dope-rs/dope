@@ -1,4 +1,4 @@
-use dope_manifold::client::app::SendEvents;
+use dope_manifold::client::{Destination, app::SendEvents};
 use dope_manifold::network::conn::egress::{self, metadata::Queue};
 use dope_net::link::egress::data;
 use o3::buffer::storage::Shared;
@@ -9,7 +9,7 @@ use dope_core::{
     driver::{
         self,
         route::KeyTag,
-        schedule::{self, clock, ready},
+        schedule::{self, clock},
     },
     io::transfer,
 };
@@ -22,7 +22,7 @@ use dope_manifold::{
         conn::{self, open},
         session::{
             self,
-            codec::{Codec, staging::Buffered, storage},
+            codec::{Codec, staging::Buffered},
             response::{self, work},
         },
     },
@@ -43,6 +43,7 @@ use o3::{
 };
 
 use crate::common::manifold::client::Error;
+use crate::common::manifold::client::switch::Parsed;
 use crate::common::manifold::client::switch::terminal::failure::{Cause, Fault};
 
 pub struct Decode;
@@ -58,20 +59,10 @@ impl Codec for Decode {
     fn input<'d, S>(&self, source: S, _: resident::Budget<'d>) -> (S, ()) {
         (source, ())
     }
-
-    fn source<S: buffer::raw::Source>(source: &S) -> &S {
-        source
-    }
-
-    fn edit<S>(source: &mut S) -> storage::Edit<'_, S> {
-        storage::Edit::new(source)
-    }
 }
 
 impl Decode {
-    pub(crate) fn select<S>(
-        source: &mut S,
-    ) -> Result<Option<super::super::Parsed<'_, S, u8>>, scope::Error>
+    pub(crate) fn select<S>(source: &mut S) -> Result<Option<Parsed<'_, S, u8>>, scope::Error>
     where
         S: buffer::raw::Consume,
     {
@@ -254,11 +245,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, B: Behavior<'d>> session::Parser<'w, 'd, W>
     fn decode<A: work::Admission>(
         &mut self,
         input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, W>,
-        (_, ready, _): (
-            conn::Id<'d, KeyTag<0>>,
-            ready::Target<'d>,
-            Queue<'_, 'd, Self::Send>,
-        ),
+        Destination { ready, .. }: Destination<'_, 'd, Self::Send>,
         _: &resident::Budget<'d>,
         work: &mut A,
         close: &conn::Closing,
@@ -321,11 +308,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, B: Behavior<'d>> session::Parser<'w, 'd, W>
     fn decode_eof<A: work::Admission>(
         &mut self,
         input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, W>,
-        _: (
-            conn::Id<'d, KeyTag<0>>,
-            ready::Target<'d>,
-            Queue<'_, 'd, Self::Send>,
-        ),
+        _: Destination<'_, 'd, Self::Send>,
         _: &resident::Budget<'d>,
         work: &mut A,
         _: &impl close::Request,

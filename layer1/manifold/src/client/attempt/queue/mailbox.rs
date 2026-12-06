@@ -31,24 +31,23 @@ use crate::{
             self, mode,
             queue::{
                 self,
-                entry::{Pending, Phase},
-                storage,
+                storage::{
+                    self,
+                    sealed::{Node, Phase, Table},
+                },
             },
         },
         conn::{self, open},
     },
     network::{
-        conn::{
-            pool::{self, outbound::AddressTable},
-            slot::types,
-        },
+        conn::{pool, slot::types},
         wire,
     },
 };
 
 type Vacancy<'source, 'd, T, ID> = slab::raw::Vacant<
     'source,
-    storage::Node<'d, T, ID>,
+    Node<'d, T, ID>,
     attempt::Tag<'d, ID>,
     { u32::MAX },
     entries::Interior,
@@ -66,7 +65,7 @@ where
     T: dope_net::Transport,
 {
     pub(super) slot: storage::raw::Reservation<'source, 'd, C, O>,
-    pub(super) table: &'source storage::Table<'d, T, ID>,
+    pub(super) table: &'source Table<'d, T, ID>,
     pub(super) free: Vacancy<'source, 'd, T, ID>,
 }
 
@@ -74,7 +73,7 @@ where
 #[must_use = "an attempt must be polled or cancelled"]
 pub struct Lease<'source, 'd, T: dope_net::Transport, C, O, ID: Identity = KeyTag<0>> {
     pub(super) slot: &'source storage::raw::Slot<'d, C, O>,
-    pub(super) table: &'source storage::Table<'d, T, ID>,
+    pub(super) table: &'source Table<'d, T, ID>,
     pub(super) index: links::Index,
 }
 
@@ -106,7 +105,7 @@ pub struct Domain<'d, T, C, O, ID: Identity = KeyTag<0>>
 where
     T: dope_net::Transport,
 {
-    pub(super) table: storage::Table<'d, T, ID>,
+    pub(super) table: Table<'d, T, ID>,
     route: cell::Cell<Option<Claim<'d, ID>>>,
     pub(super) slots: Box<[storage::raw::Slot<'d, C, O>]>,
 }
@@ -121,7 +120,7 @@ where
     ) -> Result<Self, creation::Error> {
         let slots = Box::try_init(capacity.get(), storage::raw::Slot::new)
             .map_err(creation::Error::Allocation)?;
-        let table = storage::Table::try_new(capacity).map_err(creation::Error::Queue)?;
+        let table = Table::try_new(capacity).map_err(creation::Error::Queue)?;
         let route = store
             .reborrow()
             .try_reserve::<ID>()
@@ -146,13 +145,13 @@ where
     }
 
     pub(in crate::client) fn take(&self) -> Option<(attempt::Id<'d, ID>, pool::Key<'d, ID>)> {
-        storage::raw::cancelled(&self.table)
+        self.table.cancelled()
     }
 
     pub(in crate::client) fn poll(
         &self,
     ) -> Option<(attempt::Id<'d, ID>, attempt::StreamTarget<T>)> {
-        storage::raw::open(&self.table)
+        self.table.open()
     }
 
     pub(in crate::client) fn defer(
@@ -168,7 +167,7 @@ where
         key: attempt::Id<'d, ID>,
     ) -> Result<(), storage::Error<attempt::Tag<'d, ID>>> {
         let mut entry = self.table.try_slot(key)?;
-        storage::Node::state(&mut entry).done();
+        Node::state(&mut entry).done();
         Ok(())
     }
 
@@ -178,7 +177,7 @@ where
     ) -> Result<(), storage::Error<attempt::Tag<'d, ID>>> {
         let table = &self.table;
         let mut entry = table.try_slot(key)?;
-        let state = storage::Node::state(&mut entry);
+        let state = Node::state(&mut entry);
         let index = key.handle.index().into();
         if matches!(state.phase(), Phase::Active | Phase::Cancelled) {
             table.remove(entry, index);
@@ -196,7 +195,7 @@ where
         local: pool::Key<'d, ID>,
     ) -> Result<(), storage::Error<attempt::Tag<'d, ID>>> {
         let mut entry = self.table.try_slot(key)?;
-        storage::Node::state(&mut entry).bind(local);
+        Node::state(&mut entry).bind(local);
         Ok(())
     }
 
@@ -206,7 +205,7 @@ where
     ) -> Result<attempt::Transition, storage::Error<attempt::Tag<'d, ID>>> {
         let table = &self.table;
         let mut entry = table.try_slot(key)?;
-        let state = storage::Node::state(&mut entry);
+        let state = Node::state(&mut entry);
         Ok(match state.phase() {
             Phase::Cancelled => {
                 table.remove(entry, key.handle.index().into());
@@ -227,7 +226,7 @@ where
     ) -> Result<Option<attempt::Completion<'_, 'd, ID, &Self>>, storage::Error<attempt::Tag<'d, ID>>>
     {
         let mut entry = self.table.try_slot(key)?;
-        let state = storage::Node::state(&mut entry);
+        let state = Node::state(&mut entry);
         if !matches!(state.phase(), Phase::Opening | Phase::Submitted) {
             return Ok(None);
         }
@@ -252,8 +251,7 @@ where
         storage::raw::publish(self, context, target)
     }
 }
-impl<'source, 'domain, 'd, T, C, O, ID: Identity>
-    attempt::Completion<'source, 'd, ID, &'domain Domain<'d, T, C, O, ID>>
+impl<'d, T, C, O, ID: Identity> attempt::Completion<'_, 'd, ID, &Domain<'d, T, C, O, ID>>
 where
     T: dope_net::Transport,
 {
@@ -292,7 +290,7 @@ const _: () = {
     );
     assert!(
         size_of::<Domain<'static, dope_net::tcp::Tcp, (), ()>>()
-            == size_of::<storage::Table<'static, dope_net::tcp::Tcp, KeyTag<0>>>()
+            == size_of::<Table<'static, dope_net::tcp::Tcp, KeyTag<0>>>()
                 + size_of::<cell::Cell<Option<Claim<'static, KeyTag<0>>>>>()
                 + size_of::<[usize; 2]>()
     );
@@ -411,13 +409,8 @@ impl<'d, T: dope_net::Transport, C, O, ID: Identity> attempt::Connected<'d, T, I
         _: &region::Token<region::Identity<'d, 1>>,
     ) -> Result<attempt::Connection, Self::Error> {
         let mut entry = self.table.try_slot(key)?;
-        let state = storage::Node::state(&mut entry);
-        Ok(if matches!(state.phase(), Phase::Submitted) {
-            state.pending = Pending::Connected;
-            attempt::Connection::Applied(())
-        } else {
-            attempt::Connection::Stale
-        })
+        let state = Node::state(&mut entry);
+        Ok(state.connect())
     }
 
     fn activation<'source, 'w, W>(
@@ -425,7 +418,7 @@ impl<'d, T: dope_net::Transport, C, O, ID: Identity> attempt::Connected<'d, T, I
         key: attempt::Id<'d, ID>,
         _: (),
         control: &types::Control<'w, 'd, ID, W>,
-        peers: &'source AddressTable<'d, ID, T::Prepared>,
+        peers: &'source pool::raw::AddressTable<'d, ID, T::Prepared>,
         lifetime: conn::Lifetime<'d, ID>,
         ready: ready::Target<'d>,
     ) -> conn::Activation<'source, 'd, ID, Self::Receipt>

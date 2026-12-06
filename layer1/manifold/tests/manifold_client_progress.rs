@@ -1,6 +1,6 @@
 use dope_core::{
     driver::schedule::clock::Deadline,
-    executor::{Build as _, session::Session},
+    executor::{Build as _, session::PROPAGATE},
 };
 pub mod common;
 
@@ -76,24 +76,25 @@ fn retained_input_progress() {
                 core.driver(),
             )
             .expect("native preparation");
-            Session::run_for(core, host, Duration::from_secs(2), |app| {
-                fibers::TEST
-                    .try_wait(app, &conn, 1)
-                    .expect("client connected");
-                let stream = peer
-                    .accept_for(GUARD)
-                    .expect("accept")
-                    .expect("connected peer");
-                stream.write_all(b"x").expect("retained input");
-                fibers::TEST
-                    .try_wait(app, &burst.resumed.handle(), 1)
-                    .expect("input resume");
-                fibers::TEST
-                    .try_wait(app, &burst.drained.handle(), 1)
-                    .expect("remaining requests");
-                stream
-            })
-            .expect("application lifecycle")
+            PROPAGATE
+                .run_for(core, host, Duration::from_secs(2), |app| {
+                    fibers::TEST
+                        .try_wait(app, &conn, 1)
+                        .expect("client connected");
+                    let stream = peer
+                        .accept_for(GUARD)
+                        .expect("accept")
+                        .expect("connected peer");
+                    stream.write_all(b"x").expect("retained input");
+                    fibers::TEST
+                        .try_wait(app, &burst.resumed.handle(), 1)
+                        .expect("input resume");
+                    fibers::TEST
+                        .try_wait(app, &burst.drained.handle(), 1)
+                        .expect("remaining requests");
+                    stream
+                })
+                .expect("application lifecycle")
         })
         .expect("native lifecycle");
     reports.assert_empty();
@@ -214,7 +215,7 @@ fn exhaustion_keeps_timeout() {
                     )
                     .expect("connector installation");
                 let now = core.driver().driver_ref().clock().now();
-                Session::run_at(core, engine, now.into(), Duration::from_secs(2), |app| {
+                PROPAGATE.run_at(core, engine, now.into(), Duration::from_secs(2), |app| {
                     app.drive_on(
                         (Deadline::from(now), Duration::from_secs(1)),
                         Until(|| live.handle().hits() == 1),
@@ -309,32 +310,33 @@ fn exhaustion_waits() {
                     session.driver(),
                 )
                 .expect("native preparation");
-                Session::run_for(session, host, Duration::from_secs(2), |case| {
-                    let mut held = [const { None }; 2];
-                    for (index, slot) in held.iter_mut().enumerate() {
+                PROPAGATE
+                    .run_for(session, host, Duration::from_secs(2), |case| {
+                        let mut held = [const { None }; 2];
+                        for (index, slot) in held.iter_mut().enumerate() {
+                            fibers::TEST
+                                .try_wait(case, &conn, index as u32 + 1)
+                                .expect("progress");
+                            *slot = Some(
+                                listener
+                                    .accept_for(GUARD)
+                                    .expect("accept")
+                                    .expect("connected peer"),
+                            );
+                        }
+                        fibers::TEST.try_wait(case, &closed, 1).expect("progress");
                         fibers::TEST
-                            .try_wait(case, &conn, index as u32 + 1)
-                            .expect("progress");
-                        *slot = Some(
-                            listener
-                                .accept_for(GUARD)
-                                .expect("accept")
-                                .expect("connected peer"),
-                        );
-                    }
-                    fibers::TEST.try_wait(case, &closed, 1).expect("progress");
-                    fibers::TEST
-                        .try_pause(case, BACKOFF.saturating_mul(4))
-                        .expect("retain the healthy connection");
-                    assert_eq!((conn.hits(), closed.hits(), notice.hits()), (2, 1, 0));
+                            .try_pause(case, BACKOFF.saturating_mul(4))
+                            .expect("retain the healthy connection");
+                        assert_eq!((conn.hits(), closed.hits(), notice.hits()), (2, 1, 0));
 
-                    drop(held);
-                    fibers::TEST.try_wait(case, &notice, 1).expect("progress");
-                    fibers::TEST
-                        .try_pause(case, BACKOFF.saturating_mul(4))
-                        .expect("observe terminal admission");
-                })
-                .expect("application lifecycle")
+                        drop(held);
+                        fibers::TEST.try_wait(case, &notice, 1).expect("progress");
+                        fibers::TEST
+                            .try_pause(case, BACKOFF.saturating_mul(4))
+                            .expect("observe terminal admission");
+                    })
+                    .expect("application lifecycle")
             })
             .expect("native lifecycle");
         reports.assert_empty();
@@ -388,30 +390,31 @@ fn close_controls_redial() {
                     session.driver(),
                 )
                 .expect("native preparation");
-                Session::run_for(session, host, Duration::from_secs(2), |case| {
-                    fibers::TEST.try_wait(case, &conn, 1).expect("progress");
-                    held[0] = Some(
-                        listener
-                            .accept_for(GUARD)
-                            .expect("accept")
-                            .expect("connected peer"),
-                    );
-                    fibers::TEST.try_wait(case, &closed, 1).expect("progress");
-                    if matches!(kind, Mode::Reconnect) {
-                        fibers::TEST.try_wait(case, &conn, 2).expect("progress");
-                        held[1] = Some(
+                PROPAGATE
+                    .run_for(session, host, Duration::from_secs(2), |case| {
+                        fibers::TEST.try_wait(case, &conn, 1).expect("progress");
+                        held[0] = Some(
                             listener
                                 .accept_for(GUARD)
                                 .expect("accept")
                                 .expect("connected peer"),
                         );
-                    } else {
-                        fibers::TEST
-                            .try_pause(case, BACKOFF.saturating_mul(4))
-                            .expect("runtime pause");
-                    }
-                })
-                .expect("application lifecycle")
+                        fibers::TEST.try_wait(case, &closed, 1).expect("progress");
+                        if matches!(kind, Mode::Reconnect) {
+                            fibers::TEST.try_wait(case, &conn, 2).expect("progress");
+                            held[1] = Some(
+                                listener
+                                    .accept_for(GUARD)
+                                    .expect("accept")
+                                    .expect("connected peer"),
+                            );
+                        } else {
+                            fibers::TEST
+                                .try_pause(case, BACKOFF.saturating_mul(4))
+                                .expect("runtime pause");
+                        }
+                    })
+                    .expect("application lifecycle")
             })
             .expect("native lifecycle");
         reports.assert_empty();
@@ -491,7 +494,7 @@ fn quiesce_before_retire() {
                     core.driver(),
                 )
                 .expect("connector installation");
-            let output = Session::run_for(core, engine, Duration::from_secs(2), |app| {
+            let output = PROPAGATE.run_for(core, engine, Duration::from_secs(2), |app| {
                 fibers::TEST.try_wait(app, &conn, 1).expect("progress");
                 fibers::TEST.try_wait(app, &quiesced, 1).expect("progress");
                 fibers::TEST.try_wait(app, &retired, 1).expect("progress");

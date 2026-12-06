@@ -9,7 +9,7 @@ pub struct Bound<'app, 'd: 'app, P: ?Sized, T = ()> {
     owner: marker::PhantomData<(*mut &'app (), *mut &'d (), *mut P)>,
 }
 
-impl<'app, 'd: 'app, P: ?Sized> Bound<'app, 'd, P> {
+impl<'app, 'd, P: ?Sized> Bound<'app, 'd, P> {
     pub(in crate::client) const fn new() -> Self {
         Self {
             value: (),

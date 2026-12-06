@@ -76,125 +76,124 @@ fn error_keeps_terminal() {
     socket.nonblock(true);
     let peer = socket.local_addr().expect("server address");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-    let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-    Executor(source, settings)
-        .try_run(&mut teardown, |core| {
+    recovery::Teardown::new([Id::fixed::<0>()])
+        .try_run(Executor(source, settings), |core| {
             let endpoint = plan
                 .bind::<_, owner::Owned>(Auth::default(), core.driver())
                 .expect("client endpoint");
             let remote = endpoint.local_addr();
-            session::Session::run_for(core, endpoint, TIMEOUT, |app| {
-                let bound: Bound<Span> = TIMEOUT.into();
-                let handle = loop {
-                    let mut turn = app.turn(bound).expect("connect turn");
-                    if let Some((mut endpoint, step)) = turn.step() {
-                        assert!(matches!(endpoint.authority(), Err(NoServer)));
-                        let handle = endpoint
-                            .connect(
-                                step.now(),
-                                peer,
-                                &auth,
-                                Options::try_from(params.clone()).expect("client options"),
-                                original.as_slice().to_vec(),
-                            )
-                            .expect("native client connection");
-                        turn.wait(bound, Duration::from_millis(10))
-                            .expect("connect progress");
-                        break handle;
-                    }
-                    turn.wait(bound, Duration::from_millis(10))
-                        .expect("connect admission");
-                };
-                let mut buffer = [0; 2048];
-                loop {
-                    let mut turn = app.turn(bound).expect("handshake turn");
-                    if let Some(wire) =
-                        recv(&socket, remote, &mut buffer).expect("client handshake wire")
-                    {
-                        let _ = receive_open(&mut server, wire, &socket, remote)
-                            .expect("client protected input");
-                        server
-                            .send(&socket, remote)
-                            .expect("server handshake output");
-                    }
-                    let ready = turn.step().is_some_and(|(endpoint, _)| {
-                        assert!(endpoint.handler().errors.is_empty());
-                        assert!(endpoint.handler().certificates.is_empty());
-                        endpoint
-                            .inspect(handle)
-                            .is_some_and(|(_, _, view)| view.output().lifecycle.state.is_ready())
-                            && !server.tls.is_handshaking()
-                    });
-                    if ready {
-                        let _ = turn.finish().expect("handshake settlement");
-                        break;
-                    }
-                    turn.wait(bound, Duration::from_millis(10))
-                        .expect("handshake wait");
-                }
-                loop {
-                    let mut turn = app.turn(bound).expect("transaction turn");
-                    if let Some((mut endpoint, step)) = turn.step() {
-                        let result = endpoint
-                            .connections(step.now())
-                            .run(handle, |conn| {
-                                let (_, mut conn) = conn?;
-                                conn.close(Code::from_u8(7), b"normal error".to_vec());
-                                Ok::<_, errors::Access>(Err::<(), u8>(7))
-                            })
-                            .expect("original connection");
-                        assert_eq!(result, Err(7));
-                        turn.wait(bound, Duration::from_millis(10))
-                            .expect("terminal publication progress");
-                        break;
-                    }
-                    turn.wait(bound, Duration::from_millis(10))
-                        .expect("transaction admission");
-                }
-                'terminal: loop {
-                    let turn = app.turn(bound).expect("terminal wire turn");
-                    if let Some(wire) =
-                        recv(&socket, remote, &mut buffer).expect("terminal datagram")
-                    {
-                        let Some(wire) = server
-                            .receive(wire, &socket, remote, None)
-                            .expect("terminal epoch")
-                        else {
+            session::PROPAGATE
+                .run_for(core, endpoint, TIMEOUT, |app| {
+                    let bound: Bound<Span> = TIMEOUT.into();
+                    let handle = loop {
+                        let mut turn = app.turn(bound).expect("connect turn");
+                        if let Some((mut endpoint, step)) = turn.step() {
+                            assert!(matches!(endpoint.authority(), Err(NoServer)));
+                            let handle = endpoint
+                                .connect(
+                                    step.now(),
+                                    peer,
+                                    &auth,
+                                    Options::try_from(params.clone()).expect("client options"),
+                                    original.as_slice().to_vec(),
+                                )
+                                .expect("native client connection");
                             turn.wait(bound, Duration::from_millis(10))
-                                .expect("terminal wire wait");
-                            continue;
-                        };
-                        let opened = server.open(wire).expect("authenticated terminal");
-                        let mut frames = Frames::new(opened.body());
-                        while let Some(frame) = frames.next() {
-                            let frame = frame.expect("authenticated frame");
-                            if let Item::AppClose { code, reason } = frame {
-                                assert_eq!(code, 7);
-                                assert_eq!(reason, b"normal error");
-                                assert!(
-                                    frames
-                                        .rest()
-                                        .iter()
-                                        .all(|byte| *byte == frame::TYPE_PADDING)
-                                );
-                                let _ = turn.finish().expect("terminal wire settlement");
-                                break 'terminal;
-                            }
-                            assert!(
-                                matches!(frame, Item::Ping | Item::Padding | Item::Ack { .. }),
-                                "unexpected pre-close frame: {frame:?}"
-                            );
+                                .expect("connect progress");
+                            break handle;
                         }
+                        turn.wait(bound, Duration::from_millis(10))
+                            .expect("connect admission");
+                    };
+                    let mut buffer = [0; 2048];
+                    loop {
+                        let mut turn = app.turn(bound).expect("handshake turn");
+                        if let Some(wire) =
+                            recv(&socket, remote, &mut buffer).expect("client handshake wire")
+                        {
+                            let _ = receive_open(&mut server, wire, &socket, remote)
+                                .expect("client protected input");
+                            server
+                                .send(&socket, remote)
+                                .expect("server handshake output");
+                        }
+                        let ready = turn.step().is_some_and(|(endpoint, _)| {
+                            assert!(endpoint.handler().errors.is_empty());
+                            assert!(endpoint.handler().certificates.is_empty());
+                            endpoint.inspect(handle).is_some_and(|(_, _, view)| {
+                                view.output().lifecycle.state.is_ready()
+                            }) && !server.tls.is_handshaking()
+                        });
+                        if ready {
+                            let _ = turn.finish().expect("handshake settlement");
+                            break;
+                        }
+                        turn.wait(bound, Duration::from_millis(10))
+                            .expect("handshake wait");
                     }
-                    turn.wait(bound, Duration::from_millis(10))
-                        .expect("terminal wire wait");
-                }
-                stop.fire().expect("shutdown");
-                app.run(TIMEOUT).map(|_| ())
-            })
-            .expect("native retirement")
-            .expect("application");
+                    loop {
+                        let mut turn = app.turn(bound).expect("transaction turn");
+                        if let Some((mut endpoint, step)) = turn.step() {
+                            let result = endpoint
+                                .connections(step.now())
+                                .run(handle, |conn| {
+                                    let (_, mut conn) = conn?;
+                                    conn.close(Code::from_u8(7), b"normal error".to_vec());
+                                    Ok::<_, errors::Access>(Err::<(), u8>(7))
+                                })
+                                .expect("original connection");
+                            assert_eq!(result, Err(7));
+                            turn.wait(bound, Duration::from_millis(10))
+                                .expect("terminal publication progress");
+                            break;
+                        }
+                        turn.wait(bound, Duration::from_millis(10))
+                            .expect("transaction admission");
+                    }
+                    'terminal: loop {
+                        let turn = app.turn(bound).expect("terminal wire turn");
+                        if let Some(wire) =
+                            recv(&socket, remote, &mut buffer).expect("terminal datagram")
+                        {
+                            let Some(wire) = server
+                                .receive(wire, &socket, remote, None)
+                                .expect("terminal epoch")
+                            else {
+                                turn.wait(bound, Duration::from_millis(10))
+                                    .expect("terminal wire wait");
+                                continue;
+                            };
+                            let opened = server.open(wire).expect("authenticated terminal");
+                            let mut frames = Frames::new(opened.body());
+                            while let Some(frame) = frames.next() {
+                                let frame = frame.expect("authenticated frame");
+                                if let Item::AppClose { code, reason } = frame {
+                                    assert_eq!(code, 7);
+                                    assert_eq!(reason, b"normal error");
+                                    assert!(
+                                        frames
+                                            .rest()
+                                            .iter()
+                                            .all(|byte| *byte == frame::TYPE_PADDING)
+                                    );
+                                    let _ = turn.finish().expect("terminal wire settlement");
+                                    break 'terminal;
+                                }
+                                assert!(
+                                    matches!(frame, Item::Ping | Item::Padding | Item::Ack { .. }),
+                                    "unexpected pre-close frame: {frame:?}"
+                                );
+                            }
+                        }
+                        turn.wait(bound, Duration::from_millis(10))
+                            .expect("terminal wire wait");
+                    }
+                    stop.fire().expect("shutdown");
+                    app.run(TIMEOUT).map(|_| ())
+                })
+                .expect("native retirement")
+                .expect("application");
         })
-        .expect("driver retirement");
-    teardown.verify().expect("native receive retirement");
+        .expect("driver retirement")
+        .expect("native receive retirement");
 }

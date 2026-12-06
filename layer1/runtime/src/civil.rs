@@ -75,8 +75,9 @@ impl Source for System {
                 });
             }
         };
-        let nanos = u64::try_from(duration.as_nanos())
-            .map_err(|_| Error::NanosecondsOverflow { duration })?;
+        let Ok(nanos) = u64::try_from(duration.as_nanos()) else {
+            return Err(Error::NanosecondsOverflow { duration });
+        };
         Ok(time::Unix::new(nanos))
     }
 }

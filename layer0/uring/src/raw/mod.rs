@@ -6,7 +6,6 @@ use std::{
     mem,
     num::NonZero,
     os::fd::{AsFd, AsRawFd as _, BorrowedFd, OwnedFd},
-    ptr,
 };
 
 use dope_sys::{
@@ -69,41 +68,6 @@ pub(crate) fn pipe(flags: libc::c_int) -> Result<(OwnedFd, OwnedFd), pipe::Error
             .map_err(pipe::Error::Open)?;
         Ok(fds.assume_init().into())
     }
-}
-
-/// Transfers an anonymous writable mapping, including a successful null address.
-pub(crate) fn try_map<const FLAGS: libc::c_int>(
-    bytes: NonZero<usize>,
-) -> Result<*mut libc::c_void, Errno> {
-    const { assert!(FLAGS & !libc::MAP_NORESERVE == 0) };
-    // SAFETY: mmap validates this nonempty anonymous mapping request.
-    let address = unsafe {
-        libc::mmap(
-            ptr::null_mut(),
-            bytes.get(),
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | FLAGS,
-            -1,
-            0,
-        )
-    };
-    if address == libc::MAP_FAILED {
-        // SAFETY: mmap just failed on this thread without an intervening call.
-        Err(unsafe { kernel::raw::Code::last::<Backend>().into() })
-    } else {
-        Ok(address)
-    }
-}
-
-/// # Safety
-/// `address` and `bytes` name one complete live mapping owned by the caller.
-/// Success consumes the mapping; failure leaves ownership with the caller.
-pub(crate) unsafe fn try_unmap<E: From<Errno>>(
-    address: *mut libc::c_void,
-    bytes: NonZero<usize>,
-) -> Result<(), E> {
-    // SAFETY: this complete live mapping belongs to the caller; munmap returns zero or -1.
-    unsafe { kernel::raw::Status::new(libc::munmap(address, bytes.get())).try_zero::<Backend, E>() }
 }
 
 /// A deferred request whose host retains every encoded address.

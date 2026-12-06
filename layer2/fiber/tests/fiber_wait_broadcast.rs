@@ -1,4 +1,3 @@
-use dope::core::dope_sys::io::reactor::event::Reclaimed;
 use dope::core::driver::settings::Config;
 use dope::manifold::timing::Throughput;
 use o3::base::num::Epoch;
@@ -116,7 +115,5 @@ fn wakes_after_cancellation() {
             };
         })
         .expect("driver lifecycle");
-    for event in reports.0 {
-        assert!(matches!(event, Reclaimed::Shutdown));
-    }
+    reports.assert_only_shutdowns();
 }

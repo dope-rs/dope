@@ -6,7 +6,7 @@ use std::{cell::UnsafeCell, mem, pin, ptr};
 use crate::network::{
     conn::{
         egress::{credit, exec, reserve::demand},
-        pool::{Key, Physical},
+        pool::Physical,
     },
     listener::{
         self,
@@ -33,8 +33,8 @@ use o3::{
     },
 };
 
-pub(in crate::network::listener) mod direct;
 pub(in crate::network::listener) mod geometry;
+pub(in crate::network::listener) mod raw;
 
 pub(in crate::network::listener) const WRITE_BUF_CAP: usize = 16 * 1024;
 
@@ -79,13 +79,15 @@ pub(in crate::network::listener) struct Header {
     pub(in crate::network::listener) bytes: [mem::MaybeUninit<u8>; WRITE_BUF_CAP],
 }
 
-impl Header {
-    fn new() -> Self {
+impl Default for Header {
+    fn default() -> Self {
         Self {
             bytes: [mem::MaybeUninit::uninit(); WRITE_BUF_CAP],
         }
     }
+}
 
+impl Header {
     pub(in crate::network::listener) fn as_slice(self: pin::Pin<&Self>) -> &[mem::MaybeUninit<u8>] {
         &self.get_ref().bytes
     }
@@ -102,10 +104,10 @@ pub(in crate::network::listener) struct Flight<B, K, P: position::State> {
     pub(in crate::network::listener) message: mem::MaybeUninit<msg::Header>,
 }
 
-impl<B, K, P: position::State> Flight<B, K, P> {
-    fn new() -> Self {
+impl<B, K, P: position::State> Default for Flight<B, K, P> {
+    fn default() -> Self {
         Self {
-            header: Header::new(),
+            header: Header::default(),
             source: mem::MaybeUninit::uninit(),
             position: mem::MaybeUninit::uninit(),
             iovecs: [mem::MaybeUninit::uninit(); listener::IOV_CAP],
@@ -120,11 +122,6 @@ enum Supply<T, G> {
 }
 
 type DirectSupply<'d, ID, T> = Supply<T, listener::raw::Gate<'d, UnsafeCell<T>, ID>>;
-pub(in crate::network::listener) type Home<'d, B, K> =
-    ptr::NonNull<UnsafeCell<Flight<B, K, <B as data::raw::Payload<'d>>::Position>>>;
-pub(in crate::network::listener) type BodySlot<'a, B, K> =
-    o3::mem::slot::Occupied<'a, (B, mem::MaybeUninit<K>)>;
-
 pub(in crate::network::listener) struct Arena<'d, ID: Identity, B: data::raw::Payload<'d>, K: Copy>
 {
     direct: DirectSupply<'d, ID, Flight<B, K, B::Position>>,
@@ -138,27 +135,25 @@ impl<'d, ID: Identity, B: data::raw::Payload<'d>, K: Copy> Arena<'d, ID, B, K> {
         driver: driver::Reference<'d>,
     ) -> Result<(Self, demand::Setup<listener::Reserve<M>>), alloc::Error> {
         let (setup, direct, headers) = shape.into_parts();
-        let home = || UnsafeCell::new(Flight::new());
         let store = match direct {
-            Some(count) if count.get() == lanes.count().raw() => {
-                Supply::Fixed(array::raw::Block::try_new(lanes.count(), ())?.repeat_with(home))
-            }
-            count => Supply::Shared(recycle::Store::try_from_fn(
-                capacity::Count::new(count.map_or(0, |count| count.get())),
-                |_| home(),
-            )?),
+            Some(count) if count.get() == lanes.count().raw() => Supply::Fixed(
+                array::raw::Block::try_new(lanes.count(), ())?.repeat_with(UnsafeCell::default),
+            ),
+            count => Supply::Shared(recycle::Store::try_new(capacity::Count::new(
+                count.map_or(0, |count| count.get()),
+            ))?),
         };
         let (count, h_lanes) = match headers {
             Some(count) => (count.get(), Some(lanes)),
             None => (0, None),
         };
-        let headers = recycle::Store::try_from_fn(capacity::Count::new(count), |_| Header::new())?;
+        let headers = recycle::Store::try_new(capacity::Count::new(count))?;
         let direct = match store {
             Supply::Fixed(cells) => Supply::Fixed(cells),
             Supply::Shared(store) => Supply::Shared(listener::raw::Gate::try_new(
                 store,
                 driver,
-                direct.map(|_| lanes),
+                direct.and(Some(lanes)),
             )?),
         };
         let headers = listener::raw::Gate::try_new(headers, driver, h_lanes)?;
@@ -181,7 +176,7 @@ impl<'d, ID: Identity, B: data::raw::Payload<'d>, K: Copy> Arena<'d, ID, B, K> {
         }
         let home = if let Some(home) = send.home() {
             let _ = self.headers.cancel(physical, target);
-            DirectSlot { home }
+            home
         } else {
             let Supply::Shared(gate) = &self.direct else {
                 return Err(Deferred::Absent);
@@ -197,20 +192,6 @@ impl<'d, ID: Identity, B: data::raw::Payload<'d>, K: Copy> Arena<'d, ID, B, K> {
         };
         lane.cancel(token);
         Ok(home)
-    }
-
-    /// # Safety
-    /// The key is this arena's original admitted connection vacancy.
-    pub(in crate::network::listener) unsafe fn home(
-        &self,
-        key: Key<'d, ID>,
-    ) -> Option<Home<'d, B, K>> {
-        let Supply::Fixed(cells) = &self.direct else {
-            return None;
-        };
-        Some(ptr::NonNull::from(unsafe {
-            cells.get_unchecked(key.lane().index().get() as usize)
-        }))
     }
 
     pub(in crate::network::listener) fn cancel_body(
@@ -237,9 +218,9 @@ impl<'d, ID: Identity, B: data::raw::Payload<'d>, K: Copy> Arena<'d, ID, B, K> {
     pub(in crate::network::listener) fn release(
         &self,
         slot: DirectSlot<'d, B, K>,
-    ) -> Option<Home<'d, B, K>> {
+    ) -> Option<DirectSlot<'d, B, K>> {
         match &self.direct {
-            Supply::Fixed(_) => Some(slot.home),
+            Supply::Fixed(_) => Some(slot),
             Supply::Shared(gate) => {
                 let entry = slot
                     .home
@@ -270,7 +251,7 @@ const _: () = {
 };
 
 pub(in crate::network::listener) struct DirectSlot<'d, B: data::raw::Payload<'d>, K: Copy> {
-    pub(in crate::network::listener) home: Home<'d, B, K>,
+    pub(in crate::network::listener) home: ptr::NonNull<UnsafeCell<Flight<B, K, B::Position>>>,
 }
 
 pub(in crate::network::listener) enum Deferred {

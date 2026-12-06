@@ -18,7 +18,7 @@ use {
             route::{Id, KeyTag, Tag},
             settings::claim::Needs,
         },
-        executor::session::Session,
+        executor::session::PROPAGATE,
     },
     dope_manifold::{
         app::env::Bundle,
@@ -80,12 +80,13 @@ fn impossible_send() {
                     session.driver(),
                 )
                 .expect("native preparation");
-                Session::run_for(session, host, Duration::from_secs(2), |case| {
-                    fibers::TEST
-                        .try_wait(case, &closed, 1)
-                        .expect("progress wait");
-                })
-                .expect("application lifecycle")
+                PROPAGATE
+                    .run_for(session, host, Duration::from_secs(2), |case| {
+                        fibers::TEST
+                            .try_wait(case, &closed, 1)
+                            .expect("progress wait");
+                    })
+                    .expect("application lifecycle")
             })
             .expect("native lifecycle");
         reports.assert_empty();
@@ -152,17 +153,18 @@ fn flight_flushes_input() {
                             Bundle<Tcp, Identity, Profile<2000>>,
                         >(plan, catalog, logic, session.driver())
                         .expect("native preparation");
-                        Session::run_for(session, host, Duration::from_secs(2), |case| {
-                            fibers::TEST
-                                .try_wait(case, &flushed, 1)
-                                .expect("input flush wait");
-                            assert_eq!(canceled.hits(), 0);
-                            assert_eq!(closed.hits(), 0);
-                            fibers::TEST
-                                .try_wait(case, &closed, 1)
-                                .expect("progress wait")
-                        })
-                        .expect("application lifecycle")
+                        PROPAGATE
+                            .run_for(session, host, Duration::from_secs(2), |case| {
+                                fibers::TEST
+                                    .try_wait(case, &flushed, 1)
+                                    .expect("input flush wait");
+                                assert_eq!(canceled.hits(), 0);
+                                assert_eq!(closed.hits(), 0);
+                                fibers::TEST
+                                    .try_wait(case, &closed, 1)
+                                    .expect("progress wait")
+                            })
+                            .expect("application lifecycle")
                     })
                     .expect("native lifecycle");
                 reports.assert_empty();
@@ -274,7 +276,7 @@ fn check_retirement(shutdown: bool, fault: Option<Errno>) {
                 )
                 .expect("client installation");
 
-            let result = Session::run_for(
+            let result = PROPAGATE.run_for(
                 runtime,
                 queued::Host {
                     inner: host,
@@ -369,40 +371,41 @@ fn check_transmit<const TAKE: bool, const REPORT: bool>() {
                     core.driver(),
                 )
                 .expect("client installation");
-            Session::run_for(core, native, scenario::TIMEOUT, |app| {
-                let ready = fibers::TEST.try_wait(app, &probe, 1);
-                assert!(
-                    ready.is_ok(),
-                    "connect: {ready:?}; callbacks: {:?}",
-                    probe.errors.values(),
-                );
-                let peer = listener
-                    .accept_for(scenario::TIMEOUT)
-                    .expect("accept peer")
-                    .expect("connected peer");
-                peer.shutdown(net::Shutdown::Write).expect("receive EOF");
-                let eof = fibers::TEST.try_wait(app, &probe.eof, 1);
-                assert!(
-                    eof.is_ok(),
-                    "EOF: {eof:?}; callbacks: {:?}",
-                    probe.errors.values(),
-                );
-                Backend::reset::<peer::Error>(&peer).expect("reset on close");
-                drop(peer);
-                probe.release.hit();
-                probe
-                    .target
-                    .get()
-                    .expect("connected readiness target")
-                    .wake();
-                let closed = fibers::TEST.try_wait(app, &probe.closed, 1);
-                assert!(
-                    closed.is_ok(),
-                    "retirement: {closed:?}; callbacks: {:?}",
-                    probe.errors.values(),
-                );
-            })
-            .expect("client lifecycle");
+            PROPAGATE
+                .run_for(core, native, scenario::TIMEOUT, |app| {
+                    let ready = fibers::TEST.try_wait(app, &probe, 1);
+                    assert!(
+                        ready.is_ok(),
+                        "connect: {ready:?}; callbacks: {:?}",
+                        probe.errors.values(),
+                    );
+                    let peer = listener
+                        .accept_for(scenario::TIMEOUT)
+                        .expect("accept peer")
+                        .expect("connected peer");
+                    peer.shutdown(net::Shutdown::Write).expect("receive EOF");
+                    let eof = fibers::TEST.try_wait(app, &probe.eof, 1);
+                    assert!(
+                        eof.is_ok(),
+                        "EOF: {eof:?}; callbacks: {:?}",
+                        probe.errors.values(),
+                    );
+                    Backend::reset::<peer::Error>(&peer).expect("reset on close");
+                    drop(peer);
+                    probe.release.hit();
+                    probe
+                        .target
+                        .get()
+                        .expect("connected readiness target")
+                        .wake();
+                    let closed = fibers::TEST.try_wait(app, &probe.closed, 1);
+                    assert!(
+                        closed.is_ok(),
+                        "retirement: {closed:?}; callbacks: {:?}",
+                        probe.errors.values(),
+                    );
+                })
+                .expect("client lifecycle");
             let errors = probe.errors.values().expect("callback observations");
             assert!(errors.is_empty(), "{errors:?}");
             let events = probe.events.values().expect("lifecycle observations");

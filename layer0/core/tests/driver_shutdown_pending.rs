@@ -4,7 +4,7 @@ use crate::common::{
     wake::Seen,
 };
 use dope_core::driver::settings::Config;
-use dope_core::executor::session::Session;
+use dope_core::executor::session::PROPAGATE;
 use dope_test::harness::Executor;
 use std::{
     cell::Cell,
@@ -45,22 +45,25 @@ fn reports_pending() {
                     .expect("latched shutdown bytes");
                 assert_eq!(seen.0.get(), 0);
             } else {
-                Session::run(core, (), |_| {}).expect("empty quiescence rearms shutdown");
+                PROPAGATE
+                    .run(core, (), |_| {})
+                    .expect("empty quiescence rearms shutdown");
                 assert_eq!(observed.get(), 0);
                 assert_eq!(seen.0.get(), 0);
                 notify.write_all(&[1]).expect("resumed shutdown");
-                Session::run(core, (), |app| {
-                    app.drive_on(
-                        Duration::from_secs(1),
-                        Seen {
-                            count: &observed,
-                            expected: 1,
-                            first: None,
-                        },
-                    )
-                    .expect("resumed shutdown delivery");
-                })
-                .expect("observer retirement");
+                PROPAGATE
+                    .run(core, (), |app| {
+                        app.drive_on(
+                            Duration::from_secs(1),
+                            Seen {
+                                count: &observed,
+                                expected: 1,
+                                first: None,
+                            },
+                        )
+                        .expect("resumed shutdown delivery");
+                    })
+                    .expect("observer retirement");
                 assert_eq!(observed.get(), 1);
             }
         })

@@ -30,7 +30,7 @@ pub mod topology;
 mod wire;
 
 use lookup::{create, refresh};
-use net::{stream, udp};
+use net::{Udp, stream};
 
 type Stream<'life, 's, 'd, ID, const LANES: usize, const N: usize> = Machine<
     'd,
@@ -72,7 +72,7 @@ pub struct Resolver<
 > {
     #[pin]
     #[app]
-    datagram: udp::Udp<'life, 's, 'd, DatagramTag, LANES, ADDRESSES, R>,
+    datagram: Udp<'life, 's, 'd, DatagramTag, LANES, ADDRESSES, R>,
     #[pin]
     #[app]
     stream: Stream<'life, 's, 'd, StreamTag, LANES, ADDRESSES>,
@@ -92,7 +92,7 @@ unsafe impl<
 > lending::raw::Resume<'d> for Resolver<'life, 's, 'd, DatagramTag, StreamTag, LANES, ADDRESSES, R>
 where
     Self: executor::raw::App<'d>,
-    udp::Udp<'life, 's, 'd, DatagramTag, LANES, ADDRESSES, R>: lending::raw::Resume<'d>,
+    Udp<'life, 's, 'd, DatagramTag, LANES, ADDRESSES, R>: lending::raw::Resume<'d>,
     Stream<'life, 's, 'd, StreamTag, LANES, ADDRESSES>: lending::raw::Resume<'d>,
 {
 }
@@ -102,7 +102,7 @@ pub struct Handle<'app, 's, 'd: 'app, R: ?Sized, const LANES: usize, const ADDRE
     bound: client::Bound<'app, 'd, R>,
 }
 
-impl<'app, 's, 'd: 'app, R: ?Sized, const LANES: usize, const ADDRESSES: usize>
+impl<'app, 's, 'd, R: ?Sized, const LANES: usize, const ADDRESSES: usize>
     Handle<'app, 's, 'd, R, LANES, ADDRESSES>
 {
     fn new(

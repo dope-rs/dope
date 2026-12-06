@@ -1,9 +1,9 @@
-use crate::reply::recv::groups;
 use crate::reply::{
     self, Progress, Work, layout, order,
-    recv::attach,
+    recv::{attach, groups},
     retain::{
-        grant::{self, entries, payload},
+        self,
+        grant::{self, amounts, entries},
         pool,
     },
     usage::{self, amount},
@@ -17,8 +17,8 @@ use o3::{
         capacity,
         index::Initialized,
     },
-    mem,
 };
+
 use std::num::NonZero;
 
 pub struct Lane<
@@ -154,20 +154,23 @@ impl<'s, 'd, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
             .view(self.index)
             .ends
             .head()?;
-        let entry = slab::Store::value_ptr(unsafe {
+        let entry = unsafe {
             depot::raw::Proof::<_, Initialized<order::raw::Queues>>::new((
                 &self.arena.slots,
                 key.index().into(),
             ))
-        });
+        }
+        .into();
         unsafe { (*entry).member.tag.as_ref() }
     }
 
     pub fn admission<'loan>(
         self,
         token: &'loan mut region::Token<region::Identity<'d>>,
-    ) -> Result<groups::Admitted<Self, &'loan mut region::Token<region::Identity<'d>>>, slab::Vacancy>
-    {
+    ) -> Result<
+        groups::raw::Admitted<Self, &'loan mut region::Token<region::Identity<'d>>>,
+        slab::Vacancy,
+    > {
         if self.arena.slots.is_full() {
             return Err(if self.arena.is_exhausted() {
                 slab::Vacancy::IdentityExhausted
@@ -178,17 +181,18 @@ impl<'s, 'd, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
         if !pool::Lane::new(self).can_admit() {
             return Err(slab::Vacancy::Full);
         }
-        Ok(groups::Admitted { lane: self, token })
+        Ok(groups::raw::Admitted { lane: self, token })
     }
 }
 
-impl<'s, 'd, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
-    Lane<'s, 'd, D, A, E, K, ONE, KINDS>
+impl<D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
+    Lane<'_, '_, D, A, E, K, ONE, KINDS>
 {
     /// # Safety
     /// Consume one unchanged reservation from this lane exactly once.
     pub unsafe fn release(self, usage: usage::Usage) {
-        unsafe { pool::Lane::new(self).release(payload::Failure::new(usage)) };
+        let lanes = self.arena.backing.resources.lanes();
+        unsafe { retain::Reservation::release(lanes, self.index, amounts::Failure::new(usage)) };
     }
 }
 impl<'s, 'd, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
@@ -197,8 +201,34 @@ impl<'s, 'd, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
     pub fn reserve<'a, const N: usize>(
         self,
         token: &'a mut region::Token<region::Identity<'d>>,
-    ) -> Result<groups::Reserved<'a, 's, 'd, Self, E, K, KINDS, N>, attach::Error> {
-        let slots = &self.arena.slots;
+    ) -> Result<groups::raw::Reserved<'a, 's, 'd, D, A, E, K, ONE, KINDS, N>, attach::Error> {
+        self.group::<N>()?.reserve(token)
+    }
+
+    pub fn group<const N: usize>(self) -> Result<reply::raw::Group<Self, N>, attach::Error> {
+        if N != 0 {
+            let capacity =
+                grant::Plan::<1>::entry_limit(self.arena.slots.capacity(), self.arena.capacity());
+            if N >= capacity {
+                return Err(attach::Error::Oversized {
+                    requested: NonZero::<usize>::MIN.saturating_add(N),
+                    capacity: layout::Entries::new(capacity),
+                });
+            }
+        }
+        Ok(reply::raw::Group(self))
+    }
+}
+
+impl<'s, 'd, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize, const N: usize>
+    reply::raw::Group<Lane<'s, 'd, D, A, E, K, ONE, KINDS>, N>
+{
+    pub fn reserve<'a>(
+        &self,
+        token: &'a mut region::Token<region::Identity<'d>>,
+    ) -> Result<groups::raw::Reserved<'a, 's, 'd, D, A, E, K, ONE, KINDS, N>, attach::Error> {
+        let lane = self.0;
+        let slots = &lane.arena.slots;
         let full = || attach::Error::Full {
             len: slots.len(),
             capacity: layout::Entries::new(slots.capacity()),
@@ -209,38 +239,31 @@ impl<'s, 'd, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
                 slab::Vacancy::Full => full(),
             })?
         } else {
-            let needed = NonZero::<usize>::MIN.saturating_add(N);
-            let capacity = grant::Plan::<1>::entry_limit(slots.capacity(), self.arena.capacity());
-            if needed.get() > capacity {
-                return Err(attach::Error::Oversized {
-                    requested: needed,
-                    capacity: layout::Entries::new(capacity),
-                });
-            }
+            let needed = entries::Group::<N>::VALUE.get();
             let usable = slots.remaining().get();
-            if needed.get() > usable {
+            if needed > usable {
                 return Err(attach::Error::IdentityExhausted);
             }
-            if needed.get() > usable - self.arena.inflight().get() {
+            if needed > usable - lane.arena.inflight().get() {
                 return Err(full());
             }
             // SAFETY: usable excludes retired positions, inflight covers live and reserved slots,
             // and the exclusive token preserves the admitted N+1 vacancies.
             unsafe { slab::raw::Vacant::claim(slots) }
         };
-        let credit = pool::Registration::try_new(pool::Lane::new(self), entries::Group::<N>::VALUE)
-            .map_err(|cause| attach::Error::Capacity {
-                lane: self.index,
-                cause,
-            })?;
-        Ok(groups::Reserved {
-            lane: self,
-            token,
-            terminal,
-            credit,
-        })
+        let accounts = &lane.arena.backing.resources.lanes().credits;
+        accounts
+            .state(lane.index)
+            .entries::<true, N>(entries::Group::VALUE)
+            .map_err(|cause| attach::Error::entries(lane.index, cause))?;
+        // SAFETY: the charged group and every required vacancy belong to this exclusive lane loan.
+        Ok(unsafe { groups::raw::Reserved::charged(lane, token, terminal) })
     }
+}
 
+impl<'d, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
+    Lane<'_, 'd, D, A, E, K, ONE, KINDS>
+{
     pub(in crate::reply) fn append<const N: usize>(
         self,
         token: &mut region::Token<region::Identity<'d>>,
@@ -262,12 +285,11 @@ impl<'s, 'd, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
                     prior.index().into(),
                 ))
             };
-            unsafe { (*slab::Store::value_ptr(live)).member.next = Some(first) };
+            unsafe { (*live.into()).member.next = Some(first) };
         }
         ends::Cell::append(unsafe {
             depot::raw::Proof::new((&lane.ends, Some(first), Some(last), prior))
         });
-        lane.depth.0 =
-            capacity::Count::new(lane.depth.0.raw() + mem::raw::Amount::get(count)[0] as u32);
+        lane.depth.0 = capacity::Count::new(lane.depth.0.raw() + count.get() as u32);
     }
 }

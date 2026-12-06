@@ -1,11 +1,11 @@
-mod servers;
+mod sealed;
 
 use std::{mem, net, num, time};
 
 use o3::{base::time::Positive, depot::array::copy};
 
 pub(crate) const MAX_SERVERS: usize = 4;
-pub(crate) use servers::{Configured, Selected};
+pub(crate) use sealed::{Configured, Selected};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]

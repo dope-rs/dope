@@ -117,7 +117,6 @@ fn eof_holds_gated_tail() {
                 );
             },
         )
-        .result()
         .expect("listener lifecycle");
     assert!(wire.writes.take().iter().all(Result::is_ok));
     assert_eq!(eof.hits(), 1);
@@ -193,7 +192,6 @@ fn eof_flushes_control() {
                 assert!(Peer::try_read_all(&peer).expect("peer EOF").is_empty());
             },
         )
-        .result()
         .expect("listener lifecycle");
     assert!(matches!(wire.writes.take().as_slice(), [Ok(())]));
     assert_eq!(wire.eof_count(), 0);

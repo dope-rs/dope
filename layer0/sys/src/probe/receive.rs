@@ -1,9 +1,7 @@
-use std::net;
-
 use o3::base::num::bounded;
 
 use crate::{
-    io::reactor::complete::message,
+    io::{reactor::complete::message, socket::addr},
     probe::{self, cleanup, session},
 };
 
@@ -76,11 +74,11 @@ pub struct Corrupt;
 
 /// Native framing and address failures retain their original evidence.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
-pub enum Failure<C, L, E> {
+pub enum Failure<C, L> {
     Payload(Corrupt),
     Frame(message::Error<C, L>),
     Truncated,
-    Address(E),
+    Address(addr::Error),
 }
 
 /// Verifies probe data while borrowing the native frame only for this call.
@@ -90,9 +88,5 @@ pub trait Receive {
 
     fn bytes(actual: &[u8], want: &[u8]) -> Result<(), Corrupt>;
 
-    fn message<const NAME: usize, E>(
-        bytes: &[u8],
-        want: &[u8],
-        parse: impl FnOnce(&[u8]) -> Result<net::SocketAddr, E>,
-    ) -> Result<(), Failure<Self::Capacity, Self::Length, E>>;
+    fn message(bytes: &[u8], want: &[u8]) -> Result<(), Failure<Self::Capacity, Self::Length>>;
 }

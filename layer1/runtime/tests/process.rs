@@ -1,4 +1,4 @@
-use dope_core::executor::{self, Build as _, session::Session};
+use dope_core::executor::{self, Build as _, session::PROPAGATE};
 pub mod common;
 use std::{cell, convert::Infallible, iter, rc::Rc, time};
 
@@ -342,9 +342,11 @@ fn workers_shutdown() {
                 let request = Executor(context, QUIC)
                     .try_run(&mut reported, |core| {
                         for _ in 0..installs {
-                            Session::run(core, Empty {}, |_| ()).expect("repeated installation");
+                            PROPAGATE
+                                .run(core, Empty {}, |_| ())
+                                .expect("repeated installation");
                         }
-                        let result = Session::run(core, Empty {}, |app| {
+                        let result = PROPAGATE.run(core, Empty {}, |app| {
                             let drain = gate.open().expect("worker gate");
                             let request = app.run(()).expect("worker shutdown");
                             drain.finish().expect("worker drain");
@@ -374,7 +376,7 @@ fn terminal_failure() {
     let failed = cpus[0];
     for signal in [false, true] {
         let runtime = process::Runtime::pinned(cpus).expect("two process workers");
-        let error = runtime
+        let faults: Vec<_> = runtime
             .run(cpus, |cpu, context| {
                 assert_eq!(context.cpu(), cpu);
                 let terminal = context.terminal();
@@ -384,7 +386,7 @@ fn terminal_failure() {
                 let mut reported = Report(None);
                 let request = Executor(context, QUIC)
                     .try_run(&mut reported, |core| {
-                        let result = Session::run(core, Empty {}, |app| {
+                        let result = PROPAGATE.run(core, Empty {}, |app| {
                             if cpu == failed {
                                 let error = terminal.fail();
                                 let request = app.run(()).expect("worker shutdown");
@@ -408,8 +410,9 @@ fn terminal_failure() {
                 assert!(reported.0.is_none(), "native reclamation: {:?}", reported.0);
                 request
             })
-            .expect_err("reported entry failure");
-        let faults: Vec<_> = error.faults().collect();
+            .err()
+            .map(|error| error.faults().collect())
+            .expect("reported entry failure");
         if signal {
             assert!(matches!(
                 faults.as_slice(),
@@ -453,7 +456,7 @@ fn cancel_gated_startup() {
                     let mut reported = Report(None);
                     let request = Executor(context, topology::PROFILE_CONFIG)
                         .try_run(&mut reported, |core| {
-                            let result = Session::run(core, Empty {}, |app| {
+                            let result = PROPAGATE.run(core, Empty {}, |app| {
                                 if matches!(mode, Cancellation::AfterInstall) {
                                     Watch::try_term().expect("installed termination");
                                 }
@@ -475,18 +478,17 @@ fn cancel_gated_startup() {
         };
         match mode {
             Cancellation::ObserverFailure => {
-                let error = Tracker::fail_after(2, run).expect_err("observer allocation");
-                let mut failures = 0;
-                for failure in error.faults() {
-                    assert!(matches!(
-                        failure,
-                        execute::Fault::Control(execute::Cause::Allocation(
-                            alloc::Error::Exhausted
-                        ))
-                    ));
-                    failures += 1;
-                }
-                assert_eq!(failures, 1);
+                let mut faults = Tracker::fail_after(2, run)
+                    .err()
+                    .map(|error| error.faults())
+                    .expect("observer allocation");
+                assert!(matches!(
+                    faults.next(),
+                    Some(execute::Fault::Control(execute::Cause::Allocation(
+                        alloc::Error::Exhausted
+                    )))
+                ));
+                assert!(faults.next().is_none());
             }
             _ => {
                 let result = run();

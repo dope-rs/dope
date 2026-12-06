@@ -1,8 +1,9 @@
 use std::{mem, net};
 
+use dope_sys::io::socket::addr;
 use o3::buffer::bytes::scope;
 
-use crate::io::{datagram, socket};
+use crate::io::datagram;
 
 pub enum Decoded<'d> {
     Packet {
@@ -10,7 +11,7 @@ pub enum Decoded<'d> {
         payload: datagram::Received<'d>,
     },
     Address {
-        error: socket::Error,
+        error: addr::Error,
         buffer: datagram::Received<'d>,
     },
     Rejected(datagram::Failure<'d>),

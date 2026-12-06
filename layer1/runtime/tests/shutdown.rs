@@ -3,7 +3,7 @@ pub mod common;
 use common::{runtime::topology::PROFILE_CONFIG, scenario::app::Empty};
 use dope_core::{
     driver::life::domain::Place,
-    executor::{Build as _, session::Session},
+    executor::{Build as _, session::PROPAGATE},
 };
 use dope_runtime::shutdown;
 use dope_test::{harness::scenario::TIMEOUT, reclaim::Events};
@@ -19,7 +19,7 @@ fn delivers_readiness() {
         &mut observed,
         |_, _, scope| {
             trigger.fire().expect("readiness shutdown");
-            let result = Session::run_for(scope, Empty {}, TIMEOUT, |app| app.run(()).map(|_| ()));
+            let result = PROPAGATE.run_for(scope, Empty {}, TIMEOUT, |app| app.run(()).map(|_| ()));
             assert!(
                 matches!(result, Ok(Ok(()))),
                 "readiness drive and teardown: {result:?}"

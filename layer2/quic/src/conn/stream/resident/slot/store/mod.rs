@@ -2,13 +2,13 @@ use crate::{conn::stream::resident::slot, wire::stream};
 use o3::depot::queue::{indexed::keyed, links};
 use o3::{alloc, depot};
 use slot::plane;
-use std::{marker, mem, num::NonZero, ops::ControlFlow};
+use std::{marker, mem, ops::ControlFlow};
 
 pub(crate) mod recv;
 
 pub(in crate::conn) struct Active<'a, S, V: slot::Reusable, A: Default, P: plane::Policy<S>> {
-    entry: slot::Occupied<'a, S, V, A>,
-    plane: &'a mut plane::Plane<S, P>,
+    pub(super) entry: slot::Occupied<'a, S, V, A>,
+    pub(super) plane: &'a mut plane::Plane<S, P>,
 }
 
 impl<S, V: slot::Reusable, A: Default, P: plane::Policy<S>> Active<'_, S, V, A, P> {
@@ -25,31 +25,17 @@ impl<S, V: slot::Reusable, A: Default, P: plane::Policy<S>> Active<'_, S, V, A, 
     }
 
     pub(in crate::conn) fn deactivate(mut self) {
-        // SAFETY: Active owns this exact member with both original root loans.
-        let member = unsafe {
-            keyed::Slot::from_source(depot::raw::Proof::new(slot::Activity::new(
-                &mut self.entry,
-                &mut self.plane.core.queue,
-            )))
-        };
-        self.plane
-            .policy
-            .remove(member, &mut self.plane.core.length);
+        let (member, policy, length) = slot::raw::member(&mut self);
+        policy.remove(member, length);
     }
 }
 
 impl<S, V: slot::Reusable, A: Default> Active<'_, S, V, A, plane::RoundRobin<S>> {
     pub(in crate::conn) fn advance(&mut self) -> ControlFlow<()> {
-        let next = {
-            // SAFETY: advancing borrows this still-owned exact member.
-            let member = unsafe {
-                keyed::Slot::from_source(depot::raw::Proof::new(slot::Activity::new(
-                    &mut self.entry,
-                    &mut self.plane.core.queue,
-                )))
-            };
-            member.successor().map(slot::Activity::handle)
-        };
+        let next = slot::raw::member(self)
+            .0
+            .successor()
+            .map(slot::Activity::handle);
         self.plane.policy.cursor = next
             .or_else(|| slot::Activity::new(&mut self.entry, &mut self.plane.core.queue).front());
         match next {
@@ -67,15 +53,7 @@ impl<S, V: slot::Reusable, A: Default> Active<'_, S, V, A, plane::HeadOnly> {
 
     pub(in crate::conn) fn move_to_back(mut self) {
         self.plane.policy.remaining -= 1;
-        // SAFETY: this guard retains the exact active member and its original
-        // queue; moving it preserves membership, initialization and length.
-        let member = unsafe {
-            keyed::Slot::from_source(depot::raw::Proof::new(slot::Activity::new(
-                &mut self.entry,
-                &mut self.plane.core.queue,
-            )))
-        };
-        member.move_to_back();
+        slot::raw::member(&mut self).0.move_to_back();
     }
 }
 
@@ -109,11 +87,8 @@ impl<S, V: slot::Reusable, A: Default> Pool<S, V, A, plane::RoundRobin<S>> {
         let Some(key) = self.plane.policy.cursor else {
             return self.front();
         };
-        // SAFETY: the root's private cursor is updated only from a retained
-        // member or neighbor, and removal repairs it before releasing the slot.
-        let index = slot::Index(unsafe { NonZero::new_unchecked(key.index().wrapping_add(1)) });
         Some(Active {
-            entry: slot::Occupied::new(&mut self.storage, index),
+            entry: slot::Occupied::new(&mut self.storage, key.position),
             plane: &mut self.plane,
         })
     }
@@ -235,7 +210,7 @@ where
     }
 }
 
-impl<'a, Side, Value, Auxiliary, Policy, O> Occupied<'a, Side, Value, Auxiliary, Policy, O>
+impl<Side, Value, Auxiliary, Policy, O> Occupied<'_, Side, Value, Auxiliary, Policy, O>
 where
     Value: slot::Reusable,
     Auxiliary: Default,
@@ -259,6 +234,10 @@ where
 
     pub(in crate::conn) fn position_mut(&mut self) -> &mut Auxiliary {
         self.entry.aux_mut()
+    }
+
+    pub(in crate::conn::stream) fn index(&self) -> usize {
+        self.entry.node.get()
     }
 
     pub(in crate::conn) fn set_active(&mut self, active: bool) {
@@ -288,7 +267,7 @@ where
         init: Value::Init,
     ) -> Option<Occupied<'a, Side, Value, Auxiliary, Policy>> {
         Some(Occupied {
-            entry: self.owner.storage.insert(self.id, init)?,
+            entry: slot::raw::insert(&mut self.owner.storage, self.id, init)?,
             plane: &mut self.owner.plane,
             operation: marker::PhantomData,
         })
@@ -314,7 +293,6 @@ unsafe impl<'a, S, V: slot::Reusable, A: Default, P: plane::Policy<S>>
     type Output = Active<'a, S, V, A, P>;
 
     unsafe fn project(self, index: links::Index) -> Self::Output {
-        let index = slot::Index(unsafe { NonZero::new_unchecked(index.raw().wrapping_add(1)) });
         const {
             assert!(mem::size_of::<Active<'_, S, V, A, P>>() == 3 * mem::size_of::<usize>());
         }
@@ -333,12 +311,11 @@ unsafe impl<'a, S, V: slot::Reusable, A: Default, P: plane::Policy<S>, O>
     type Output = Occupied<'a, S, V, A, P, O>;
 
     unsafe fn project(self, handle: slot::Handle<S>) -> Self::Output {
-        let index = slot::Index(unsafe { NonZero::new_unchecked(handle.index().wrapping_add(1)) });
         const {
             assert!(mem::size_of::<Occupied<'_, S, V, A, P, O>>() == 3 * mem::size_of::<usize>());
         }
         Occupied {
-            entry: slot::Occupied::new(&mut self.storage, index),
+            entry: slot::Occupied::new(&mut self.storage, handle.position),
             plane: &mut self.plane,
             operation: marker::PhantomData,
         }

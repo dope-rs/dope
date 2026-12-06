@@ -21,7 +21,7 @@ pub enum Error {
     Adopt(adopt::Error),
     Listening(<crate::Backend as option::Source>::Listening),
     FastOpen(num::NonZero<i32>),
-    Address(socket::Error),
+    Address(addr::Error),
     LocalAddress(addr::Local<Errno>),
     Setup(Setup),
     System {
@@ -32,6 +32,12 @@ pub enum Error {
         operation: Operation,
         cause: result::Kernel,
     },
+}
+
+impl From<addr::Error> for Error {
+    fn from(error: addr::Error) -> Self {
+        Self::Address(error)
+    }
 }
 
 impl Error {

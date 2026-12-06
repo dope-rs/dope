@@ -1,6 +1,6 @@
 use std::{mem, num};
 
-use o3::alloc;
+use o3::{alloc, depot::arena::slab};
 
 use crate::{
     driver::schedule::ready::task::{self, owner},
@@ -36,6 +36,7 @@ pub enum PrepareError {
 pub enum Error<Source> {
     Task(task::Error),
     Owner(OwnerError<Source>),
+    IdentityExhausted,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -100,6 +101,18 @@ impl<Source> RetireError<Source> {
             Self::Foreign { .. } => RetireCause::Foreign,
             Self::Stale { .. } => RetireCause::Stale,
             Self::Busy { tasks, .. } => RetireCause::Busy { tasks: *tasks },
+        }
+    }
+}
+
+impl<Source> From<slab::Vacancy> for Error<Source> {
+    fn from(cause: slab::Vacancy) -> Self {
+        match cause {
+            slab::Vacancy::Full => Self::Task(task::Error::Capacity {
+                requested: num::NonZero::<usize>::MIN,
+                available: 0,
+            }),
+            slab::Vacancy::IdentityExhausted => Self::IdentityExhausted,
         }
     }
 }

@@ -11,7 +11,6 @@ use dope_core::{
     executor::session,
 };
 use dope_test::harness::Executor;
-use dope_test::reclaim::Events;
 
 use common::{
     driver::support::Configure as _,
@@ -48,9 +47,8 @@ fn ready_turn_contracts() {
             .with_domains(settings::Domain::ONE)
             .with_ready(size + 1)
             .expect("application and root slots");
-        let mut reports = Events(Vec::new());
         Executor((), config)
-            .try_run(&mut reports, |core| {
+            .try_clean(|core| {
                 let driver = core.driver().driver_ref();
                 let slots = (0..size)
                     .map(|index| {
@@ -70,27 +68,28 @@ fn ready_turn_contracts() {
                 let mut seen = Vec::with_capacity(expected.len());
                 let count = Cell::new(0);
 
-                let first = session::Session::run(
-                    core,
-                    Ready {
-                        slots,
-                        action,
-                        seen: &mut seen,
-                        count: &count,
-                    },
-                    |app| {
-                        app.drive_on(
-                            Duration::from_secs(5),
-                            Seen {
-                                count: &count,
-                                expected: expected.len(),
-                                first: None,
-                            },
-                        )
-                        .expect("ready owner drive")
-                    },
-                )
-                .expect("ready owner retirement");
+                let first = session::PROPAGATE
+                    .run(
+                        core,
+                        Ready {
+                            slots,
+                            action,
+                            seen: &mut seen,
+                            count: &count,
+                        },
+                        |app| {
+                            app.drive_on(
+                                Duration::from_secs(5),
+                                Seen {
+                                    count: &count,
+                                    expected: expected.len(),
+                                    first: None,
+                                },
+                            )
+                            .expect("ready owner drive")
+                        },
+                    )
+                    .expect("ready owner retirement");
                 assert_eq!(
                     seen,
                     expected
@@ -108,6 +107,5 @@ fn ready_turn_contracts() {
                 assert!(!driver.ready().has_ready());
             })
             .expect("native retirement");
-        reports.assert_empty();
     }
 }

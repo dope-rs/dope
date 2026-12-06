@@ -2,7 +2,7 @@ use std::task;
 
 use crate::{
     app::{creation, receive::Failure},
-    client::{app, close, conn, session},
+    client::{Destination, app, close, conn, session},
     network::{
         conn::{
             egress,
@@ -25,12 +25,12 @@ use o3::{base::marker::ThreadBound, mem::rc};
 mod retained;
 pub use retained::Retained;
 
-pub type Active<'a, 'w, 'd, ID, N, W> = (
+type Active<'a, 'w, 'd, ID, N, W> = (
     &'a mut N,
     &'a <<N as app::Application<'w, 'd, W, ID>>::Continuation as Mode<'w, 'd, W, N, ID>>::Storage,
     &'a mut session::Connection<'w, 'd, ID, N, W>,
 );
-pub type Ingress<'a, 'r, 'w, 'd, ID, W> = (
+type Ingress<'a, 'r, 'w, 'd, ID, W> = (
     &'a mut types::Control<'w, 'd, ID, W>,
     &'a mut conn::Closing,
     &'a mut conn::Work,
@@ -74,7 +74,7 @@ where
         chunk: Chunk<'w, 'd, W>,
         receipt: <Self::Observation as session::Observation<'d, N, N::ConnState, ID>>::Receipt,
         work: Work<'turn, 'd>,
-        destination: session::Destination<'_, 'd, ID, N::Send>,
+        output: Destination<'_, 'd, N::Send, ID>,
         driver: &mut driver::Local<'d>,
     ) -> Result<(), Failure>;
 
@@ -83,7 +83,7 @@ where
         ingress: Ingress<'_, '_, 'w, 'd, ID, W>,
         work: Work<'turn, 'd>,
         permit: Permit<'turn, 'd>,
-        destination: session::Destination<'_, 'd, ID, N::Send>,
+        output: Destination<'_, 'd, N::Send, ID>,
         driver: &mut driver::Local<'d>,
     ) -> Result<(), Failure>;
 
@@ -92,7 +92,7 @@ where
         close: &mut conn::Packed,
         work: Work<'turn, 'd>,
         pending: pending::Handle<'_, 'd, ID>,
-        destination: session::Destination<'_, 'd, ID, N::Send>,
+        output: Destination<'_, 'd, N::Send, ID>,
         request: close::Reason,
         driver: &mut driver::Local<'d>,
     ) -> task::Poll<()>;
@@ -170,7 +170,7 @@ where
         chunk: Chunk<'w, 'd, W>,
         _: (),
         _: Work<'turn, 'd>,
-        (id, _, _): session::Destination<'_, 'd, ID, N::Send>,
+        Destination { id, .. }: Destination<'_, 'd, N::Send, ID>,
         driver: &mut driver::Local<'d>,
     ) -> Result<(), Failure> {
         app.chunk(id, chunk, driver.region_token())
@@ -181,7 +181,7 @@ where
         _: Ingress<'_, '_, 'w, 'd, ID, W>,
         _: Work<'turn, 'd>,
         _: Permit<'turn, 'd>,
-        _: session::Destination<'_, 'd, ID, N::Send>,
+        _: Destination<'_, 'd, N::Send, ID>,
         _: &mut driver::Local<'d>,
     ) -> Result<(), Failure> {
         Ok(())
@@ -192,7 +192,7 @@ where
         _: &mut conn::Packed,
         work: Work<'turn, 'd>,
         pending: pending::Handle<'_, 'd, ID>,
-        (id, _, _): session::Destination<'_, 'd, ID, N::Send>,
+        Destination { id, .. }: Destination<'_, 'd, N::Send, ID>,
         request: close::Reason,
         driver: &mut driver::Local<'d>,
     ) -> task::Poll<()> {

@@ -1,5 +1,5 @@
 use dope_core::dope_sys::io::reactor::event::{Entry, Item, Report, Retryable, kind::Recv};
-use std::{marker::PhantomData, net, ops::ControlFlow, pin, task::Poll};
+use std::{marker::PhantomData, ops::ControlFlow, pin, task::Poll};
 
 use dope_core::{
     driver::{
@@ -19,20 +19,14 @@ use dope_core::{
 };
 use o3::base::cell::region;
 
-use crate::network::datagram::{Delivery, Tag, packet};
+use crate::network::datagram::{Delivery, Received, Tag, packet};
 
 mod drain;
 pub mod raw;
-mod sender;
 mod step;
 
 pub use drain::Drain;
-pub use sender::Sender;
 pub use step::Step;
-
-/// Packet delivery begins only after the mutable receive-state loan has ended.
-pub(super) type Received<'turn, 'd> =
-    Result<(net::SocketAddr, packet::Packet<'turn, 'd>), ReceiveError>;
 
 #[pin_project::pin_project]
 pub struct Receive<'d, ID: Identity> {
@@ -163,7 +157,7 @@ impl<'d, ID: Identity> Receive<'d, ID> {
         match receive::Registration::try_acquire(target) {
             Ok(reg) => match reg.resume() {
                 Ok(Poll::Ready(retry)) => {
-                    if this.retry.is_none() && this.arm.try_resume() == arm::Resume::Resumed {
+                    if this.retry.is_none() && this.arm.resume() == arm::Resume::Resumed {
                         *this.retry = Some(retry);
                     }
                 }
@@ -172,7 +166,9 @@ impl<'d, ID: Identity> Receive<'d, ID> {
                     this.arm.resume();
                 }
             },
-            Err(receive::Absent) => this.arm.resume(),
+            Err(receive::Absent) => {
+                this.arm.resume();
+            }
         }
     }
 

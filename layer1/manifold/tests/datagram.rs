@@ -1,4 +1,4 @@
-use dope_core::executor::session::Session;
+use dope_core::executor::session::PROPAGATE;
 use o3::base::num::Epoch;
 pub mod common;
 
@@ -85,7 +85,7 @@ fn shares_one_credit() {
             .expect("endpoint bind");
             let address = endpoint.local_addr();
             assert_eq!(peer.send_to(&[9], address).expect("initial packet"), 1);
-            let result = Session::run_for(scope, endpoint, Duration::from_secs(2), |app| {
+            let result = PROPAGATE.run_for(scope, endpoint, Duration::from_secs(2), |app| {
                 let ((), allocs) = Tracker::usage(|| {
                     let mut bytes = [0; 2];
                     for expected in [1, 2, 3] {

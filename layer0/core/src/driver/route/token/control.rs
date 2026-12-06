@@ -16,8 +16,7 @@ impl From<Control> for num::NonZero<u64> {
 impl Control {
     pub(crate) const fn new(kind: kind::Code, slot: indices::SlotIndex) -> Self {
         let raw = token::metadata(Route::FRAMEWORK, kind, slot);
-        // SAFETY: the nonzero framework route occupies the high byte.
-        Self(unsafe { num::NonZero::<u64>::new_unchecked(raw) })
+        Self(num::NonZero::<u64>::MIN.saturating_add(raw - 1))
     }
 
     pub const fn slot(self) -> indices::SlotIndex {
@@ -29,11 +28,10 @@ impl TryFrom<u64> for Control {
     type Error = u64;
 
     fn try_from(raw: u64) -> Result<Self, Self::Error> {
-        if (raw >> route::SHIFT) as u8 != route::FRAMEWORK {
-            return Err(raw);
+        match num::NonZero::new(raw) {
+            Some(word) if (word.get() >> route::SHIFT) as u8 == route::FRAMEWORK => Ok(Self(word)),
+            _ => Err(raw),
         }
-        // SAFETY: a framework-tagged high byte makes the complete word nonzero.
-        Ok(Self(unsafe { num::NonZero::<u64>::new_unchecked(raw) }))
     }
 }
 

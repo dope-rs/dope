@@ -191,8 +191,7 @@ impl Pool {
                 available: state.available(),
             });
         };
-        // SAFETY: admission bounds the nonzero request by the free count.
-        let wanted = unsafe { num::NonZero::<u32>::new_unchecked(count.get() as u32) };
+        let wanted = num::NonZero::<u32>::MIN.saturating_add((count.get() - 1) as u32);
         let mut tail = state.head;
         for _ in 1..wanted.get() {
             tail = slots.next(tail);

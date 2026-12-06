@@ -9,7 +9,7 @@ use dope::core::driver::{
     settings::claim::Needs,
     storage,
 };
-use dope::core::executor::{Build as _, session::Session};
+use dope::core::executor::{Build as _, session::PROPAGATE};
 use dope::core::io::transfer::Length as _;
 use dope::manifold::network::wire::{open, terminal};
 use dope::manifold::timing::Balanced;
@@ -97,7 +97,7 @@ fn reconnects() {
                         let store = plan.try_build(core.driver().storage()).expect("client port storage");
                         let handle = store.handle();
                         let machine = store.machine_in(wire, core.driver()).expect("TLS machine");
-                        let result = Session::run_for(core, machine, TIMEOUT, |app| {
+                        let result = PROPAGATE.run_for(core, machine, TIMEOUT, |app| {
                                 for _ in 0..2 {
                                     let stream = app.drive(dope_fiber::fiber!('_ => async move {
                                         handle.connect(addr).await

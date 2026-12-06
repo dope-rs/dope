@@ -36,14 +36,14 @@ fn abandons_late_data() {
             .expect("send direction");
         assert!(matches!(
             streams.sender().abandon_with(local, code, &mut Capture(&mut released)),
-            Err(abandon::Error::Access(Access::StreamState)),
+            Err(abandon::Error::Access(Access::State)),
         ));
         let beyond = streams
             .registry().resolve_send(Id::new(32).expect("beyond ID"))
             .expect("send direction");
         assert!(matches!(
             streams.sender().abandon_with(beyond, code, &mut Capture(&mut released)),
-            Err(abandon::Error::Access(Access::StreamLimit)),
+            Err(abandon::Error::Access(Access::Limit)),
         ));
         let send = streams.registry().resolve_send(id).expect("peer send direction");
         streams

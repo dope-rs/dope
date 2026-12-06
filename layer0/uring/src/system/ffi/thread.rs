@@ -9,7 +9,7 @@ use o3::base::num::bounded;
 use crate::{Backend, system};
 
 impl Thread for Backend {
-    type Timer = system::Timer;
+    type Timer = system::ffi::Timer;
     type Receiver = system::ffi::Receiver;
     type Cpus = system::ffi::Cpus;
 

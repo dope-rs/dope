@@ -1,5 +1,6 @@
 use crate::conn;
 use crate::conn::output::control::{kind, owner};
+use crate::conn::output::delivery;
 use crate::conn::wire::path;
 use crate::conn::wire::path::probe::Error;
 use crate::wire::varint;
@@ -7,11 +8,17 @@ use o3::depot::{array::copy, capacity};
 use std::num::NonZero;
 
 pub(super) mod raw;
-pub(super) mod storage;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
 pub(in crate::conn) struct Key(NonZero<u64>);
+
+impl Key {
+    fn issue(next: NonZero<u64>, data: [u8; 8]) -> Result<(Self, NonZero<u64>), Error> {
+        let after = next.checked_add(1).ok_or(Error::Keys { data, next })?;
+        Ok((Self(next), after))
+    }
+}
 
 /// A position selected in an original ready prefix; publication retains its owner.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -46,76 +53,95 @@ pub(super) struct Entry<K, S = ()> {
     pub(super) path: Option<path::Key>,
 }
 
-#[derive(Clone, Copy)]
-#[repr(transparent)]
-struct Flags(u8);
-
-impl Flags {
-    const STATELESS_RESET_RECEIVED: u8 = 1 << 0;
-    const RETRY_PROCESSED: u8 = 1 << 1;
-
-    const fn new() -> Self {
-        Self(0)
-    }
-
-    fn reset(&mut self) {
-        self.0 |= Self::STATELESS_RESET_RECEIVED;
-    }
-
-    const fn is_reset(self) -> bool {
-        self.0 & Self::STATELESS_RESET_RECEIVED != 0
-    }
-
-    fn retry(&mut self) {
-        self.0 |= Self::RETRY_PROCESSED;
-    }
-
-    const fn is_retry(self) -> bool {
-        self.0 & Self::RETRY_PROCESSED != 0
+impl<K, S> Entry<K, S> {
+    fn new(key: Key, data: [u8; 8], path: Option<path::Key>, sent: S) -> Self {
+        Self {
+            key,
+            data,
+            path,
+            sent,
+            control: None,
+        }
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Retirement {
+    sequence: varint::VarInt,
+    control: Option<owner::Key<kind::RetireCid>>,
+}
+
+impl From<varint::VarInt> for Retirement {
+    fn from(sequence: varint::VarInt) -> Self {
+        Self {
+            sequence,
+            control: None,
+        }
+    }
+}
+
+pub(super) trait Pending {
+    type Kind;
+    fn record(&mut self) -> (delivery::Control, &mut Option<owner::Key<Self::Kind>>);
+}
+
+impl Pending for Retirement {
+    type Kind = kind::RetireCid;
+    fn record(&mut self) -> (delivery::Control, &mut Option<owner::Key<Self::Kind>>) {
+        (
+            delivery::Control::RetireConnectionId(self.sequence),
+            &mut self.control,
+        )
+    }
+}
+
+impl Pending for Entry<owner::Key<kind::PathResponse>> {
+    type Kind = kind::PathResponse;
+    fn record(&mut self) -> (delivery::Control, &mut Option<owner::Key<Self::Kind>>) {
+        (delivery::Control::PathResponse(self.key), &mut self.control)
+    }
+}
+
+impl Pending for Entry<owner::Key<kind::Challenge>, Sent> {
+    type Kind = kind::Challenge;
+    fn record(&mut self) -> (delivery::Control, &mut Option<owner::Key<Self::Kind>>) {
+        let record = match self.path {
+            Some(_) => delivery::Control::PathValidation(self.key),
+            None => delivery::Control::PathChallenge(self.key),
+        };
+        (record, &mut self.control)
+    }
+}
+
+const RESET: u8 = 1;
+const RETRY: u8 = 2;
+
 pub struct State {
     pub(super) challenges:
-        storage::Split<Entry<owner::Key<kind::Challenge>, Sent>, { conn::MAX_PATH_TOKENS }>,
+        raw::Split<Entry<owner::Key<kind::Challenge>, Sent>, { conn::MAX_PATH_TOKENS }>,
     pub(super) response_controls:
-        storage::Split<Entry<owner::Key<kind::PathResponse>>, { conn::MAX_PATH_TOKENS }>,
-    pub(super) retirements: storage::Split<
-        (varint::VarInt, Option<owner::Key<kind::RetireCid>>),
-        { conn::MAX_PENDING_RETIRE_CONNECTION_IDS },
-    >,
+        raw::Split<Entry<owner::Key<kind::PathResponse>>, { conn::MAX_PATH_TOKENS }>,
+    pub(super) retirements: raw::Split<Retirement, { conn::MAX_PENDING_RETIRE_CONNECTION_IDS }>,
     retired: u64,
-    flags: Flags,
+    flags: u8,
     next_control_key: NonZero<u64>,
 }
 
 impl State {
     pub(super) fn new() -> Self {
         Self {
-            challenges: storage::Split::new(),
-            response_controls: storage::Split::new(),
-            retirements: storage::Split::new(),
+            challenges: raw::Split::new(),
+            response_controls: raw::Split::new(),
+            retirements: raw::Split::new(),
             retired: 0,
-            flags: Flags::new(),
+            flags: 0,
             next_control_key: NonZero::<u64>::MIN,
         }
     }
 
-    fn key(next: NonZero<u64>) -> Option<(Key, NonZero<u64>)> {
-        Some((Key(next), next.checked_add(1)?))
-    }
-
     /// Ready-prefix admission already installed this retirement's owner.
     pub(super) fn ack_retire(&mut self, sequence: varint::VarInt) {
-        if let Some(index) = self
-            .retirements
-            .ready()
-            .iter()
-            .position(|entry| entry.0 == sequence)
-        {
-            // SAFETY: this original ready prefix selected the unchanged index.
-            unsafe { storage::raw::remove::<_, _, true>(&mut self.retirements, index) };
-        }
+        self.retirements.acknowledge(sequence);
     }
 
     /// Keeps an inclusive no-reuse cutoff, including after retirement ACK.
@@ -129,7 +155,12 @@ impl State {
         let mut retiring =
             copy::Vec::<varint::VarInt, { conn::MAX_PENDING_RETIRE_CONNECTION_IDS }>::new();
         for (sequence, keep) in entries {
-            if keep || self.retirements.iter().any(|entry| entry.0 == sequence) {
+            if keep
+                || self
+                    .retirements
+                    .iter()
+                    .any(|entry| entry.sequence == sequence)
+            {
                 continue;
             }
             retiring
@@ -137,29 +168,19 @@ impl State {
                 .ok_or(capacity::Reason::Full)?
                 .insert(sequence);
         }
-        if retiring.is_empty() {
-            self.retired = end;
-            return Ok(());
-        }
-        let values = &mut self.retirements.values;
-        if let Some(next) = values.try_grow(retiring.len())? {
-            // SAFETY: the complete group retained this unchanged owner.
-            unsafe { storage::raw::replace(values, next) };
-        }
-        for &sequence in retiring.iter() {
-            // SAFETY: the same group admission retains every appended vacancy.
-            unsafe { storage::raw::push(values, (sequence, None)) };
+        if !retiring.is_empty() {
+            self.retirements.try_extend(&retiring)?;
         }
         self.retired = end;
         Ok(())
     }
 
     pub(in crate::conn) fn record_reset(&mut self) {
-        self.flags.reset();
+        self.flags |= RESET;
     }
 
     pub(in crate::conn) fn record_retry(&mut self) {
-        self.flags.retry();
+        self.flags |= RETRY;
     }
 
     pub(in crate::conn) fn try_probe(
@@ -170,31 +191,8 @@ impl State {
         if self.challenges.iter().any(|probe| probe.data == data) {
             return Err(Error::Duplicate { data });
         }
-        let values = &mut self.challenges.values;
-        let spare = values
-            .try_grow(1)
-            .map_err(|reason| Error::Capacity { data, reason })?;
-        let next = self.next_control_key;
-        let Some((key, after)) = State::key(next) else {
-            return Err(Error::Keys { data, next });
-        };
-        self.next_control_key = after;
-        if let Some(next) = spare {
-            unsafe { storage::raw::replace(values, next) };
-        }
-        unsafe {
-            storage::raw::push(
-                values,
-                Entry {
-                    key,
-                    data,
-                    control: None,
-                    sent: Sent::Pending,
-                    path,
-                },
-            )
-        };
-        Ok(())
+        self.challenges
+            .try_append(&mut self.next_control_key, data, path, Sent::Pending)
     }
 
     pub(in crate::conn) fn try_pair(
@@ -209,50 +207,17 @@ impl State {
                 return Err(Error::Duplicate { data: *value });
             }
         }
-        let next = self.next_control_key;
-        let Some((first, next)) = State::key(next) else {
-            return Err(Error::Keys {
+        let (first, next) = Key::issue(self.next_control_key, data[0])?;
+        let (second, after) = Key::issue(next, data[1])?;
+        self.challenges
+            .try_extend(&[
+                Entry::new(first, data[0], Some(paths[0]), Sent::Pending),
+                Entry::new(second, data[1], Some(paths[1]), Sent::Pending),
+            ])
+            .map_err(|reason| Error::Capacity {
                 data: data[0],
-                next,
-            });
-        };
-        let Some((second, after)) = State::key(next) else {
-            return Err(Error::Keys {
-                data: data[1],
-                next,
-            });
-        };
-        let values = &mut self.challenges.values;
-        let spare = values.try_grow(2).map_err(|reason| Error::Capacity {
-            data: data[0],
-            reason,
-        })?;
-        if let Some(next) = spare {
-            unsafe { storage::raw::replace(values, next) };
-        }
-        // SAFETY: the whole pair retains two vacancies in this unchanged owner.
-        unsafe {
-            storage::raw::push(
-                values,
-                Entry {
-                    key: first,
-                    data: data[0],
-                    control: None,
-                    sent: Sent::Pending,
-                    path: Some(paths[0]),
-                },
-            );
-            storage::raw::push(
-                values,
-                Entry {
-                    key: second,
-                    data: data[1],
-                    control: None,
-                    sent: Sent::Pending,
-                    path: Some(paths[1]),
-                },
-            );
-        }
+                reason,
+            })?;
         self.next_control_key = after;
         Ok(())
     }
@@ -269,32 +234,8 @@ impl State {
         {
             return Ok(());
         }
-        let values = &mut self.response_controls.values;
-        let spare = match values.try_grow(1) {
-            Ok(spare) => spare,
-            Err(reason) => return Err(Error::Capacity { data, reason }),
-        };
-        let next = self.next_control_key;
-        let Some((key, after)) = State::key(next) else {
-            return Err(Error::Keys { data, next });
-        };
-        self.next_control_key = after;
-        if let Some(next) = spare {
-            unsafe { storage::raw::replace(values, next) };
-        }
-        unsafe {
-            storage::raw::push(
-                values,
-                Entry {
-                    key,
-                    data,
-                    control: None,
-                    sent: (),
-                    path,
-                },
-            )
-        };
-        Ok(())
+        self.response_controls
+            .try_append(&mut self.next_control_key, data, path, ())
     }
 
     pub(in crate::conn) const fn next_key(&self) -> NonZero<u64> {
@@ -306,11 +247,11 @@ impl State {
     }
 
     pub fn is_reset(&self) -> bool {
-        self.flags.is_reset()
+        self.flags & RESET != 0
     }
 
     pub(in crate::conn) fn is_retry(&self) -> bool {
-        self.flags.is_retry()
+        self.flags & RETRY != 0
     }
 
     pub(in crate::conn) fn has_work(&self) -> bool {
@@ -332,4 +273,3 @@ impl State {
 
 const _: () = assert!(std::mem::size_of::<Key>() == 8);
 const _: () = assert!(std::mem::size_of::<State>() == 248);
-const _: () = assert!(std::mem::size_of::<Flags>() == 1);

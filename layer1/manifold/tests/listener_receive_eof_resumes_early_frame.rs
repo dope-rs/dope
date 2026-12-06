@@ -93,6 +93,5 @@ fn eof_resumes_early_frame() {
                 assert_eq!(reply, want);
             },
         )
-        .result()
         .expect("listener lifecycle");
 }

@@ -105,8 +105,8 @@ where
     }
 }
 
-impl<'storage, 's, 'd, P, const LANES: usize, const ADDRESSES: usize, B>
-    Discovery<'storage, 's, 'd, P, LANES, ADDRESSES, B>
+impl<'d, P, const LANES: usize, const ADDRESSES: usize, B>
+    Discovery<'_, '_, 'd, P, LANES, ADDRESSES, B>
 where
     P: refresh::Policy,
 {
@@ -328,8 +328,8 @@ where
     }
 }
 
-impl<'storage, 's, 'd, P, const LANES: usize, const ADDRESSES: usize, B> discover::Output
-    for Discovery<'storage, 's, 'd, P, LANES, ADDRESSES, B>
+impl<P, const LANES: usize, const ADDRESSES: usize, B> discover::Output
+    for Discovery<'_, '_, '_, P, LANES, ADDRESSES, B>
 where
     P: refresh::Policy,
 {
@@ -337,8 +337,8 @@ where
     type Error = error::Error<error::Completion<ADDRESSES>>;
 }
 
-impl<'storage, 's, 'd, P, const LANES: usize, const ADDRESSES: usize, B> discover::RefreshAt<'d>
-    for Discovery<'storage, 's, 'd, P, LANES, ADDRESSES, B>
+impl<'d, P, const LANES: usize, const ADDRESSES: usize, B> discover::RefreshAt<'d>
+    for Discovery<'_, '_, 'd, P, LANES, ADDRESSES, B>
 where
     P: refresh::Policy,
 {
@@ -357,9 +357,9 @@ where
     }
 }
 
-impl<'storage, 's, 'd, P, const LANES: usize, const ADDRESSES: usize, B>
+impl<'d, P, const LANES: usize, const ADDRESSES: usize, B>
     discover::PollAt<'d, net::SocketAddr, net::SocketAddr, ADDRESSES>
-    for Discovery<'storage, 's, 'd, P, LANES, ADDRESSES, B>
+    for Discovery<'_, '_, 'd, P, LANES, ADDRESSES, B>
 where
     P: refresh::Policy,
 {

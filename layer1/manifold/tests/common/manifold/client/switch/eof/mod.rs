@@ -1,6 +1,6 @@
 use crate::common::manifold::client::Case;
 use dope_manifold::app::{Maintain, Park};
-use dope_manifold::client::app::SendEvents;
+use dope_manifold::client::{Destination, app::SendEvents};
 use dope_manifold::network::conn::egress::metadata::Queue;
 use std::{cell::Cell, ops::ControlFlow, rc::Rc};
 
@@ -193,11 +193,7 @@ impl<'w, 'd: 'w> session::Parser<'w, 'd, Identity> for Case<Eof<'d>> {
     fn decode<A: work::Admission>(
         &mut self,
         input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, Identity>,
-        _: (
-            conn::Id<'d, KeyTag<0>>,
-            ready::Target<'d>,
-            Queue<'_, 'd, Self::Send>,
-        ),
+        _: Destination<'_, 'd, Self::Send>,
         _: &resident::Budget<'d>,
         work: &mut A,
         close: &conn::Closing,
@@ -219,11 +215,7 @@ impl<'w, 'd: 'w> session::Parser<'w, 'd, Identity> for Case<Eof<'d>> {
     fn decode_eof<A: work::Admission>(
         &mut self,
         input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, Identity>,
-        _: (
-            conn::Id<'d, KeyTag<0>>,
-            ready::Target<'d>,
-            Queue<'_, 'd, Self::Send>,
-        ),
+        _: Destination<'_, 'd, Self::Send>,
         _: &resident::Budget<'d>,
         work: &mut A,
         close: &impl close::Request,

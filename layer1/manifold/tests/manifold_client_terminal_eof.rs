@@ -18,7 +18,7 @@ use {
             route::{KeyTag, Tag},
             schedule::clock::Deadline,
         },
-        executor::session::Session,
+        executor::session::PROPAGATE,
     },
     dope_manifold::{
         app::{env::Bundle, receive},
@@ -97,13 +97,14 @@ fn eof_retries_finish() {
                             Bundle<Tcp, wire::Identity, Balanced>,
                         >(plan, catalog, app, session.driver())
                         .expect("native preparation");
-                        Session::run_for(session, host, Duration::from_secs(2), |case| {
-                            fibers::TEST.try_wait(case, &blocked, 1).expect("progress");
-                            fibers::TEST.try_wait(case, &commit, 1).expect("progress");
-                            fibers::TEST.try_wait(case, &settled, 1).expect("progress");
-                            fibers::TEST.try_wait(case, &closed, 1).expect("progress");
-                        })
-                        .expect("application lifecycle")
+                        PROPAGATE
+                            .run_for(session, host, Duration::from_secs(2), |case| {
+                                fibers::TEST.try_wait(case, &blocked, 1).expect("progress");
+                                fibers::TEST.try_wait(case, &commit, 1).expect("progress");
+                                fibers::TEST.try_wait(case, &settled, 1).expect("progress");
+                                fibers::TEST.try_wait(case, &closed, 1).expect("progress");
+                            })
+                            .expect("application lifecycle")
                     })
                     .expect("native lifecycle");
                 reports.assert_empty();
@@ -194,12 +195,8 @@ fn eof_waits_and_cancels() {
                             )
                             .expect("native preparation");
                             let now = session.driver().driver_ref().clock().now();
-                            Session::run_at(
-                                session,
-                                host,
-                                now.into(),
-                                Duration::from_secs(2),
-                                |app| {
+                            PROPAGATE
+                                .run_at(session, host, now.into(), Duration::from_secs(2), |app| {
                                     app.drive_on(
                                         (Deadline::from(now), GUARD),
                                         Until(|| blocked.hits() >= 1),
@@ -218,9 +215,8 @@ fn eof_waits_and_cancels() {
                                         app.drive_on((at, GUARD), Until(|| closed.hits() >= 1))
                                             .expect("blocked EOF connection closed");
                                     }
-                                },
-                            )
-                            .expect("application lifecycle")
+                                })
+                                .expect("application lifecycle")
                         })
                         .expect("native lifecycle");
                     reports.assert_empty();
@@ -281,41 +277,42 @@ fn eof_commits_then_settles() {
                         Bundle<Tcp, wire::Identity, Balanced>,
                     >(plan, catalog, app, session.driver())
                     .expect("native preparation");
-                    Session::run_for(session, host, Duration::from_secs(2), |case| {
-                        fibers::TEST.try_wait(case, &conn, 1).expect("progress");
-                        let stream = listener
-                            .accept_for(GUARD)
-                            .expect("accept terminal peer")
-                            .expect("connected terminal peer");
-                        stream.set_nodelay(true).expect("terminal nodelay");
-                        stream
-                            .read_wait(Some(GUARD))
-                            .expect("terminal read deadline");
-                        stream
-                            .write_wait(Some(GUARD))
-                            .expect("terminal write deadline");
-                        if split {
-                            stream.write_all(b"T").expect("write terminal input");
-                            fibers::TEST.try_wait(case, &partial, 1).expect("progress");
-                            stream.write_all(b"T").expect("fill terminal input");
-                        } else {
-                            stream.write_all(b"TT").expect("write full terminal input");
-                        }
-                        fibers::TEST.try_wait(case, &full, 1).expect("progress");
-                        if !split {
-                            assert_eq!(partial.hits(), 0, "first input fills the limit");
-                        }
-                        if excess {
-                            stream.write_all(b"X").expect("exceed terminal capacity");
-                        } else {
-                            stream.shutdown(Shutdown::Write).expect("terminal EOF");
-                            fibers::TEST.try_wait(case, &commit, 1).expect("progress");
-                            fibers::TEST.try_wait(case, &settled, 1).expect("progress");
-                        }
-                        fibers::TEST.try_wait(case, &closed, 1).expect("progress");
-                        stream
-                    })
-                    .expect("application lifecycle")
+                    PROPAGATE
+                        .run_for(session, host, Duration::from_secs(2), |case| {
+                            fibers::TEST.try_wait(case, &conn, 1).expect("progress");
+                            let stream = listener
+                                .accept_for(GUARD)
+                                .expect("accept terminal peer")
+                                .expect("connected terminal peer");
+                            stream.set_nodelay(true).expect("terminal nodelay");
+                            stream
+                                .read_wait(Some(GUARD))
+                                .expect("terminal read deadline");
+                            stream
+                                .write_wait(Some(GUARD))
+                                .expect("terminal write deadline");
+                            if split {
+                                stream.write_all(b"T").expect("write terminal input");
+                                fibers::TEST.try_wait(case, &partial, 1).expect("progress");
+                                stream.write_all(b"T").expect("fill terminal input");
+                            } else {
+                                stream.write_all(b"TT").expect("write full terminal input");
+                            }
+                            fibers::TEST.try_wait(case, &full, 1).expect("progress");
+                            if !split {
+                                assert_eq!(partial.hits(), 0, "first input fills the limit");
+                            }
+                            if excess {
+                                stream.write_all(b"X").expect("exceed terminal capacity");
+                            } else {
+                                stream.shutdown(Shutdown::Write).expect("terminal EOF");
+                                fibers::TEST.try_wait(case, &commit, 1).expect("progress");
+                                fibers::TEST.try_wait(case, &settled, 1).expect("progress");
+                            }
+                            fibers::TEST.try_wait(case, &closed, 1).expect("progress");
+                            stream
+                        })
+                        .expect("application lifecycle")
                 })
                 .expect("native lifecycle");
             reports.assert_empty();

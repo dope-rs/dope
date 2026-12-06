@@ -27,6 +27,16 @@ pub struct Storage<S> {
     partials: usize,
 }
 
+impl<S> storage::Access<S> for Storage<S> {
+    fn source(&self) -> &S {
+        &self.source
+    }
+
+    fn edit(&mut self) -> storage::Edit<'_, S> {
+        storage::Edit::new(&mut self.source)
+    }
+}
+
 pub struct Head {
     pub(crate) suffix: *const u8,
 }
@@ -72,16 +82,9 @@ impl Codec for Decode {
         )
     }
 
-    fn source<S: buffer::raw::Source>(storage: &Storage<S>) -> &S {
-        &storage.source
-    }
-    fn edit<S>(storage: &mut Storage<S>) -> storage::Edit<'_, S> {
-        storage::Edit::new(&mut storage.source)
-    }
-
     fn restart<'a, 'd, S>(&self, storage: &'a mut Storage<S>, _: &State) -> storage::Edit<'a, S> {
         storage.partials = 0;
-        Self::edit(storage)
+        storage::Access::edit(storage)
     }
 }
 

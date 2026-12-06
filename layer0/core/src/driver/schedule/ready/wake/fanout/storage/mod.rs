@@ -15,6 +15,7 @@ use o3::{
 use crate::driver::schedule::ready::wake::fanout::storage;
 
 mod lease;
+mod sealed;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 #[repr(transparent)]
@@ -88,10 +89,10 @@ impl<W> Registry<W> {
                 if !ptr::eq(active, self) {
                     return Err(storage::Reject::Active);
                 }
-                active.view(key).initialize(active.epoch.get(), value);
+                sealed::view(active, key).initialize(active.epoch.get(), value);
             }
             None => {
-                let key = self.try_insert(value)?;
+                let key = sealed::insert(self, value)?;
                 lease.set(self, key);
             }
         }
@@ -126,48 +127,13 @@ impl<W> Registry<W> {
             self.cursor.set(self.links.first());
         }
         let index = self.cursor.get()?;
-        let view = self.view(Key(index));
+        let view = sealed::view(self, Key(index));
         self.cursor.set(view.hook().next_index());
-        Some(view.step(self.draining.get()))
+        Some(sealed::step(&view, self.draining.get()))
     }
 
     pub fn has_pending(&self) -> bool {
         self.cursor.get().is_some() || self.draining.get() != self.epoch.get()
-    }
-    fn try_insert(&self, value: W) -> Result<Key, storage::Reject>
-    where
-        W: Copy,
-    {
-        let Some(view) =
-            (unsafe { resident::raw::View::reserve_back(&self.free, self.entries.as_ref()) })
-        else {
-            return Err(storage::Reject::Full);
-        };
-        let index = *view.key();
-        unsafe { depot::raw::Hooks::chain_push(self.entries.as_ref(), &self.links, index) };
-        view.initialize(self.epoch.get(), value);
-        Ok(Key(index))
-    }
-
-    fn view(&self, key: Key) -> resident::raw::View<'_, Entry<W>> {
-        unsafe { resident::raw::View::new(self.entries.as_ref(), key.0) }
-    }
-}
-
-impl<W> Registry<W> {
-    fn retire(&self, key: Key) {
-        let view = self.view(key);
-        if self.cursor.get() == Some(*view.key()) {
-            self.cursor.set(view.hook().next_index());
-        }
-        let last = view.hook().prev_index().is_none() && view.hook().next_index().is_none();
-        let vacant = unsafe {
-            depot::raw::Hooks::chain_unlink(self.entries.as_ref(), &self.links, *view.key())
-        };
-        if last {
-            self.draining.set(self.epoch.get());
-        }
-        self.free.recycle(vacant);
     }
 }
 
@@ -189,18 +155,6 @@ impl<W> Entry<W> {
         self.delivered.set(epoch | PRESENT);
     }
 
-    fn step(&self, epoch: u64) -> Step<W> {
-        let state = self.delivered.get();
-        if state & !PRESENT >= epoch {
-            return Step::Idle;
-        }
-        self.delivered.set(epoch);
-        if state & PRESENT == 0 {
-            return Step::Idle;
-        }
-        // SAFETY: PRESENT is the payload initialization tag.
-        Step::Item(unsafe { self.value.take() })
-    }
     fn reset(&self) {
         self.delivered.set(self.delivered.get() & PRESENT);
     }

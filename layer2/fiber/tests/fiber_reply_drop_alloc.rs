@@ -1,10 +1,5 @@
 use dope::{core::driver::settings::Config, manifold::timing::Throughput};
-use dope_fiber::reply::{
-    self, Work,
-    layout::Layout,
-    recv::attach::Error,
-    usage::{Bytes, Usage},
-};
+use dope_fiber::reply::{self, Work, layout::Layout, recv::attach::Error, usage::Bytes};
 use dope_test::harness::Executor;
 use dope_test::{alloc, reclaim::Events};
 
@@ -30,16 +25,11 @@ fn drop_allocates_none() {
     region::Token::scope(|mut token| {
         let layout = support::layout(1, 4, [[4, 1, 4]; 2]).expect("reply layout");
         {
-            let arena = reply::raw::Storage::<Counted<'_>, Usage>::try_new(layout, token.proof())
-                .expect("reply storage")
-                .try_arena::<Counted<'_>, ()>()
-                .expect("reply arena");
+            let arena = Counted::try_arena(layout, token.proof()).expect("reply arena");
             let lane = arena.try_lane(reply::raw::LaneIndex::ZERO);
             let lane = (lane).expect("lane exists");
             {
-                let reply =
-                    reply::raw::Receiver::try_new(lane, &mut token, [recv::Accepted::Payload], ())
-                        .expect("reply registration");
+                let reply = Counted::try_receiver(lane, &mut token).expect("reply registration");
                 for _ in 0..4 {
                     assert!(
                         reply::raw::Push::new(lane, &mut token)
@@ -71,30 +61,17 @@ fn mixed_lanes_release() {
             let proof = session.driver().region_token().proof();
             let layout = support::layout(2, 2, [[6; 3], [3; 3]]).expect("reply layout");
             {
-                let arena = reply::raw::Storage::<Counted<'_>, Usage>::try_new(layout, proof)
-                    .expect("reply storage")
-                    .try_arena::<Counted<'_>, ()>()
-                    .expect("reply arena");
+                let arena = Counted::try_arena(layout, proof).expect("reply arena");
                 let left = arena
                     .try_lane(reply::raw::LaneIndex::ZERO)
                     .expect("left lane");
                 let right = arena
                     .try_lane(reply::raw::LaneIndex::new::<1>())
                     .expect("right lane");
-                let left_rx = reply::raw::Receiver::try_new(
-                    left,
-                    session.driver().region_token(),
-                    [recv::Accepted::Payload],
-                    (),
-                )
-                .expect("left reply");
-                let right_rx = reply::raw::Receiver::try_new(
-                    right,
-                    session.driver().region_token(),
-                    [recv::Accepted::Payload],
-                    (),
-                )
-                .expect("right reply");
+                let left_rx = Counted::try_receiver(left, session.driver().region_token())
+                    .expect("left reply");
+                let right_rx = Counted::try_receiver(right, session.driver().region_token())
+                    .expect("right reply");
                 for _ in 0..3 {
                     assert!(
                         reply::raw::Push::new(left, session.driver().region_token())
@@ -166,20 +143,10 @@ fn mixed_lanes_release() {
                 assert_eq!(arena.inflight().get(), 0);
                 let released = drain.released.drain(..);
                 assert!(released.map(|lane| lane.index().get()).eq([0]));
-                let next_l = reply::raw::Receiver::try_new(
-                    left,
-                    session.driver().region_token(),
-                    [recv::Accepted::Payload],
-                    (),
-                )
-                .expect("left reply");
-                let next_r = reply::raw::Receiver::try_new(
-                    right,
-                    session.driver().region_token(),
-                    [recv::Accepted::Payload],
-                    (),
-                )
-                .expect("right reply");
+                let next_l = Counted::try_receiver(left, session.driver().region_token())
+                    .expect("left reply");
+                let next_r = Counted::try_receiver(right, session.driver().region_token())
+                    .expect("right reply");
                 for _ in 0..3 {
                     assert!(
                         reply::raw::Push::new(left, session.driver().region_token())
@@ -208,26 +175,17 @@ fn owner_holds_credits() {
         let drops = Drops::new();
         let mut reports = Events(Vec::with_capacity(1));
 
-        Executor((), Config::for_profile::<Throughput>()).try_run(
-            &mut reports,
-            |session| {
+        Executor((), Config::for_profile::<Throughput>())
+            .try_run(&mut reports, |session| {
                 let proof = session.driver().region_token().proof();
                 let layout = support::layout(1, if forget { 1 } else { 4 }, [[4, 1, 4]; 2])
                     .expect("reply layout");
                 {
-                    let arena = reply::raw::Storage::<Counted<'_>, Usage>::try_new(layout, proof)
-                        .expect("reply storage")
-                        .try_arena::<Counted<'_>, ()>()
-                        .expect("reply arena");
+                    let arena = Counted::try_arena(layout, proof).expect("reply arena");
                     let lane = arena.try_lane(reply::raw::LaneIndex::ZERO);
                     let lane = (lane).expect("lane exists");
-                    let response = reply::raw::Receiver::try_new(
-                        lane,
-                        session.driver().region_token(),
-                        [recv::Accepted::Payload],
-                        (),
-                    )
-                    .expect("reply registration");
+                    let response = Counted::try_receiver(lane, session.driver().region_token())
+                        .expect("reply registration");
                     for index in 0..3 {
                         let value = if forget && index == 0 {
                             Counted::mixed(&drops)
@@ -277,7 +235,7 @@ fn owner_holds_credits() {
                             assert_eq!(drops.count(), 2);
                             assert_eq!(arena.inflight().get(), 1);
                             assert!(matches!(
-                                reply::raw::Receiver::try_new(lane, session.driver().region_token(), [recv::Accepted::Payload], ()),
+                                Counted::try_receiver(lane, session.driver().region_token()),
                                 Err(Error::Full { len, capacity })
                                     if len.get() == 1 && capacity.get() == 1
                             ));
@@ -295,7 +253,8 @@ fn owner_holds_credits() {
                     assert!(released.map(|lane| lane.index().get()).eq([0]));
                     assert!((arena.work()) == (Work::Idle));
                 };
-            }).expect("native lifecycle");
+            })
+            .expect("native lifecycle");
         reports.assert_stop();
 
         assert_eq!(drops.count(), if forget { 2 } else { 3 });
@@ -311,11 +270,7 @@ fn batch_drops_before_pool() {
         region::Token::scope(|mut token| {
             let layout = support::layout(1, 4, [[4, 1, 4]; 2]).expect("reply layout");
             {
-                let arena =
-                    reply::raw::Storage::<Counted<'_>, Usage>::try_new(layout, token.proof())
-                        .expect("reply storage")
-                        .try_arena::<Counted<'_>, ()>()
-                        .expect("reply arena");
+                let arena = Counted::try_arena(layout, token.proof()).expect("reply arena");
                 let lane = arena.try_lane(reply::raw::LaneIndex::ZERO);
                 let lane = (lane).expect("lane exists");
                 let batch = {

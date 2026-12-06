@@ -26,12 +26,12 @@ use crate::{
         },
         listener::{
             self, conn, handler,
-            writer::{self, phase, timers::Event},
+            writer::{phase, timers::Event},
         },
     },
 };
 
-pub(in crate::network::listener) fn admit<'watch, 'w, 'd: 'w, ID, A, E>(
+pub(in crate::network::listener) fn sweep<'watch, 'w, 'd: 'w, const SEAL: bool, ID, A, E>(
     mut root: pin::Pin<&mut listener::Listener<'watch, 'w, 'd, ID, A, E>>,
     turn: schedule::Turn<'_, 'd>,
     driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
@@ -40,7 +40,7 @@ pub(in crate::network::listener) fn admit<'watch, 'w, 'd: 'w, ID, A, E>(
     A: handler::Application<'w, 'd, ID>,
     E: env::Spec<Wire = A::Wire>,
 {
-    if !root.as_ref().project_ref().schedule.is_sealing() {
+    if !root.as_mut().project().schedule.sweep::<SEAL>().is_active() {
         return;
     }
     loop {
@@ -48,11 +48,12 @@ pub(in crate::network::listener) fn admit<'watch, 'w, 'd: 'w, ID, A, E>(
             return;
         };
         let this = root.as_mut().project();
-        let Some(index) = this.schedule.take_seal(this.owner.pool.slab.capacity()) else {
+        let capacity = this.owner.pool.slab.capacity();
+        let Some(index) = this.schedule.sweep::<SEAL>().take(capacity) else {
             break;
         };
         let keys = *this.owner.pool.keys;
-        let (slab, egress, mut call) = this.parts(turn);
+        let (slab, egress, mut call) = listener::Dispatch::parts(this, turn);
         let _ = permit.into_parts();
         let Some((mut resident, mut recv)) = tail::Slot::at::<
             <<<A::Wire as wire::Spec>::Receive as Policy<A::Wire>>::Reserve as reserve::Kind<
@@ -63,10 +64,12 @@ pub(in crate::network::listener) fn admit<'watch, 'w, 'd: 'w, ID, A, E>(
             continue;
         };
         let key = recv.rearm.key();
-        resident.get_mut().close_after();
+        if SEAL {
+            resident.get_mut().close_after();
+        }
         let (output, queue) = egress.lanes.bind_mut(key);
-        let close = {
-            phase::current(
+        if SEAL
+            && phase::current(
                 &mut resident,
                 &mut recv,
                 call.app.as_ref(),
@@ -74,55 +77,11 @@ pub(in crate::network::listener) fn admit<'watch, 'w, 'd: 'w, ID, A, E>(
                 queue,
                 call.writer.pending.bound(key),
                 None,
-            ) == Readiness::Due
-        };
-        if close {
-            let _ = writer::finish::<false, ID, A>(
-                resident,
-                recv,
-                (ControlFlow::Break(true), false),
-                &mut call,
-                output,
-                queue,
-                driver,
-            );
-        }
-    }
-}
-
-pub(in crate::network::listener) fn shutdown<'watch, 'w, 'd: 'w, ID, A, E>(
-    mut root: pin::Pin<&mut listener::Listener<'watch, 'w, 'd, ID, A, E>>,
-    turn: schedule::Turn<'_, 'd>,
-    driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-) where
-    ID: Identity + 'd,
-    A: handler::Application<'w, 'd, ID>,
-    E: env::Spec<Wire = A::Wire>,
-{
-    if !root.as_ref().project_ref().schedule.is_closing() {
-        return;
-    }
-    loop {
-        let Some(permit) = turn.reborrow().maint().lease() else {
-            return;
-        };
-        let this = root.as_mut().project();
-        let Some(index) = this.schedule.take_close(this.owner.pool.slab.capacity()) else {
-            break;
-        };
-        let keys = *this.owner.pool.keys;
-        let (slab, egress, mut call) = this.parts(turn);
-        let _ = permit.into_parts();
-        let Some((resident, recv)) = tail::Slot::at::<
-            <<<A::Wire as wire::Spec>::Receive as Policy<A::Wire>>::Reserve as reserve::Kind<
-                A::Wire,
-            >>::Store<<A::Input as input::Mode<A::Wire>>::Storage>,
-            _,
-        >(slab, keys, index) else {
+            ) != Readiness::Due
+        {
             continue;
-        };
-        let (output, queue) = egress.lanes.bind_mut(recv.rearm.key());
-        let _ = writer::finish::<false, ID, A>(
+        }
+        let _ = listener::raw::settle::<false, ID, A>(
             resident,
             recv,
             (ControlFlow::Break(true), false),
@@ -171,7 +130,7 @@ fn expired<'watch, 'w, 'd: 'w, ID, A, E>(
     E: env::Spec<Wire = A::Wire>,
 {
     let this = root.project();
-    let (slab, egress, mut call) = this.parts(turn);
+    let (slab, egress, mut call) = listener::Dispatch::parts(this, turn);
     let Ok((mut resident, mut recv)) = slab.try_entry(key) else {
         return;
     };
@@ -264,7 +223,7 @@ fn expired<'watch, 'w, 'd: 'w, ID, A, E>(
         ) == Readiness::Due
     };
     if close {
-        let _ = writer::finish::<false, ID, A>(
+        let _ = listener::raw::settle::<false, ID, A>(
             resident,
             recv,
             (ControlFlow::Break(true), false),

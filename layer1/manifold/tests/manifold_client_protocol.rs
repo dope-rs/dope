@@ -1,7 +1,7 @@
 use dope_core::executor::Build as _;
 use dope_core::{
     driver::{life::creation, schedule::clock::Deadline},
-    executor::session::Session,
+    executor::session::PROPAGATE,
 };
 use std::convert::Infallible;
 pub mod common;
@@ -118,7 +118,7 @@ fn run<C: observe::Input<E>, E: PartialEq>(
                     )
                     .expect("create connector");
 
-                let result = Session::run_for(runtime, host, Duration::from_secs(2), |app| {
+                let result = PROPAGATE.run_for(runtime, host, Duration::from_secs(2), |app| {
                     fibers::TEST.try_wait(app, &gate, 1).expect("connect");
                     let first = listener
                         .accept_for(GUARD)
@@ -217,20 +217,21 @@ fn retained_eof_send_close() {
                                 layout, catalog, handler, session.driver()
                             )
                             .expect("native preparation");
-                            Session::run_for(session, host, Duration::from_secs(2), |case| {
-                                fibers::TEST
-                                    .try_wait(case, &conn, 1)
-                                    .expect("progress wait");
-                                fibers::TEST
-                                    .try_wait(case, &parked, 2)
-                                    .expect("progress wait");
-                                assert_eq!(closed.hits(), 0);
-                                release.hit();
-                                fibers::TEST
-                                    .try_wait(case, &closed, 1)
-                                    .expect("progress wait");
-                            })
-                            .expect("application lifecycle")
+                            PROPAGATE
+                                .run_for(session, host, Duration::from_secs(2), |case| {
+                                    fibers::TEST
+                                        .try_wait(case, &conn, 1)
+                                        .expect("progress wait");
+                                    fibers::TEST
+                                        .try_wait(case, &parked, 2)
+                                        .expect("progress wait");
+                                    assert_eq!(closed.hits(), 0);
+                                    release.hit();
+                                    fibers::TEST
+                                        .try_wait(case, &closed, 1)
+                                        .expect("progress wait");
+                                })
+                                .expect("application lifecycle")
                         })
                         .expect("native lifecycle");
                     reports.assert_empty();
@@ -313,7 +314,7 @@ runtime.driver(),
 ).expect("install EOF connector");
 
                             let now = runtime.driver().driver_ref().clock().now();
-                            let result = Session::run_at(runtime,
+                            let result = PROPAGATE.run_at(runtime,
                                 host,
                                 now.into(),
                                 Duration::from_secs(2),

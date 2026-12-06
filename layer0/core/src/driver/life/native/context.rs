@@ -71,17 +71,14 @@ impl<V: receive::Receive> receive::Context<V> for Context {
         use dope_sys::io::reactor::complete::message;
         use o3::base::num::bounded;
 
-        use crate::{
-            driver::receive::{Capacity, Length},
-            io::socket::Addr,
-        };
+        use crate::driver::receive::{Capacity, Length};
 
         if mode == receive::Mode::Data {
             return V::bytes(bytes, want).map_err(|receive::Corrupt| {
                 result::ProbeError::new(result::Probe::Receive, result::Violation::CorruptPayload)
             });
         }
-        V::message::<{ Addr::STORAGE_CAPACITY }, _>(bytes, want, Addr::try_parse).map_err(|error| {
+        V::message(bytes, want).map_err(|error| {
             let fault = match error {
                 receive::Failure::Payload(receive::Corrupt) => result::Violation::CorruptPayload,
                 receive::Failure::Truncated => result::Violation::TruncatedFrame,

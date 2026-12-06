@@ -1,3 +1,4 @@
+use dope_core::driver::route::table::entries::{occupied, vacant};
 use dope_core::driver::{
     receive::credit,
     route::{SLOT_MASK, table::conn},
@@ -7,7 +8,7 @@ pub use loan::Loan;
 use o3::depot::queue::pool;
 pub(in crate::network::conn::pool::recv) use seal::Seal;
 
-use crate::network::conn::event;
+use crate::network::conn::{event, pool::recv};
 
 mod loan;
 pub mod queue;
@@ -15,11 +16,18 @@ pub mod raw;
 mod seal;
 pub mod tail;
 
+type Selected<'a, 'd, T, ID, S, P, R> = (tail::Slot<'a, T, ID, S>, recv::Borrow<'a, 'd, ID, P, R>);
+type Stored<'d, T, ID, S, P, R> = tail::Table<T, ID, S, recv::State<'d, P, R>>;
+type Current<'a, 'd, T, ID, S, P, R> =
+    raw::Row<'a, occupied::Entry<'a, T, ID>, S, recv::State<'d, P, R>>;
+type Vacant<'a, 'd, T, ID, S, P, R> =
+    raw::Row<'a, vacant::Entry<'a, T, ID>, S, recv::State<'d, P, R>>;
+
 pub struct Parking<'d, R = ()> {
     pub(crate) events: pool::Lanes<event::Completion<'d, R>>,
 }
 
-impl<'d, R> Parking<'d, R> {
+impl<R> Parking<'_, R> {
     pub(crate) fn try_new(
         conns: conn::Capacity,
         bufs: settings::Buffers,

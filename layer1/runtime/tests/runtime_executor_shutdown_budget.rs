@@ -1,4 +1,4 @@
-use dope_core::executor::{Build as _, session::Session};
+use dope_core::executor::{Build as _, session::PROPAGATE};
 use dope_test::reclaim::Events;
 pub mod common;
 
@@ -26,9 +26,9 @@ fn starts_after_call() {
                         .now()
                         .try_add(time::Duration::from_millis(1))
                         .expect("manual start deadline");
-                    Session::run_at(sess, app, start, timeout, |_| elapse(timeout))
+                    PROPAGATE.run_at(sess, app, start, timeout, |_| elapse(timeout))
                 } else {
-                    Session::run_for(sess, app, timeout, |_| elapse(timeout))
+                    PROPAGATE.run_for(sess, app, timeout, |_| elapse(timeout))
                 };
                 assert!(
                     result.is_ok(),

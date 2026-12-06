@@ -1,6 +1,5 @@
 use dope_core::driver::schedule::ready::task::pool;
 use dope_test::harness::Executor;
-use dope_test::reclaim::Events;
 
 use crate::common::driver::support::{Configure as _, Targets as _};
 
@@ -19,9 +18,8 @@ fn drop_releases() {
     .with_ready(2)
     .expect("ready capacity");
 
-    let mut reports = Events(Vec::new());
     Executor((), config)
-        .try_run(&mut reports, |core| {
+        .try_clean(|core| {
             let dref = core.driver().driver_ref();
             let slot = (dref.ready().make_slot(dref.target())).expect("root ready slot");
             let root = task::Parent::from(slot.target());
@@ -40,7 +38,6 @@ fn drop_releases() {
             assert!(root.try_admit().is_ok(), "released task slot");
         })
         .expect("native retirement");
-    reports.assert_empty();
 }
 
 #[test]
@@ -50,9 +47,8 @@ fn domain_atomic() {
     .with_ready(65_536 + 3)
     .expect("ready capacity");
 
-    let mut reports = Events(Vec::new());
     Executor((), config)
-        .try_run(&mut reports, |core| {
+        .try_clean(|core| {
             let dref = core.driver().driver_ref();
             let slot = (dref.ready().make_slot(dref.target())).expect("root ready slot");
             let root = task::Parent::from(slot.target());
@@ -103,7 +99,6 @@ fn domain_atomic() {
             }
         })
         .expect("native retirement");
-    reports.assert_empty();
 }
 
 #[test]
@@ -118,9 +113,8 @@ fn domain_reclaims() {
         .with_domains(settings::Domain::ONE))
     .with_ready(3)
     .expect("ready capacity");
-    let mut reports = Events(Vec::new());
     Executor((), config)
-        .try_run(&mut reports, |core| {
+        .try_clean(|core| {
             let (_, context, control) = core.split();
             let turn = control.begin();
             let driver = context.context();
@@ -175,7 +169,6 @@ fn domain_reclaims() {
             assert!(parent.try_admit().is_ok());
         })
         .expect("native retirement");
-    reports.assert_empty();
 }
 
 #[test]
@@ -185,9 +178,8 @@ fn domains_interleave() {
     .with_ready(4)
     .expect("ready capacity");
 
-    let mut reports = Events(Vec::new());
     Executor((), config)
-        .try_run(&mut reports, |core| {
+        .try_clean(|core| {
             let dref = core.driver().driver_ref();
             let slot = (dref.ready().make_slot(dref.target())).expect("root ready slot");
             let root = task::Parent::from(slot.target());
@@ -221,5 +213,4 @@ fn domains_interleave() {
             drop(second);
         })
         .expect("native retirement");
-    reports.assert_empty();
 }

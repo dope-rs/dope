@@ -11,7 +11,7 @@ use dope::{
         driver::route::Id,
         executor::{
             drive::clock::{Bound, Span},
-            session::Session,
+            session::PROPAGATE,
         },
     },
     runtime::shutdown,
@@ -56,8 +56,7 @@ fn groups_keep_storage() {
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         let settings = retry::Events::settings(32, (serve.as_ref(), dial.as_ref()))
             .expect("actual native claims");
-        let mut teardown = recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]);
-        Executor(source, settings).try_run(&mut teardown, |core| {
+        recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]).try_run(Executor(source, settings), |core| {
             let mut srv_log = Events::default();
             let mut cli_log = Events::default();
             let (server, client, bound) = {
@@ -68,7 +67,7 @@ fn groups_keep_storage() {
                 (server, client, bound)
             };
             let remote = server.local_addr();
-            Session::run_for(core, Pair { server, client }, TIMEOUT, |app| {
+            PROPAGATE.run_for(core, Pair { server, client }, TIMEOUT, |app| {
                     let handles = once(app, bound, WAIT, |Step(mut peers, step)| {
                         (0..conns)
                             .map(|ordinal| {
@@ -239,7 +238,8 @@ fn groups_keep_storage() {
             assert!(srv_log.transmitted.is_empty(), "{:?}", srv_log.transmitted);
             assert!(cli_log.error.is_none(), "{:?}", cli_log.error);
             assert!(cli_log.transmitted.is_empty(), "{:?}", cli_log.transmitted);
-        }).expect("driver retirement");
-        teardown.verify().expect("native retirement");
+        })
+        .expect("driver retirement")
+        .expect("native retirement");
     }
 }

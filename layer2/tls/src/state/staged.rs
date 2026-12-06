@@ -18,7 +18,7 @@ pub(super) enum Staged<'d> {
     Released,
 }
 
-impl<'d> Staged<'d> {
+impl Staged<'_> {
     pub(super) fn copy(&mut self, plain: &[u8]) -> Result<(), error::Error> {
         let recv = match mem::replace(self, Self::Released) {
             Self::Ready(recv) => recv,

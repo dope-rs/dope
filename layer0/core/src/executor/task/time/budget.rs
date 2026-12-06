@@ -155,7 +155,7 @@ impl<'d> Budget<'d> {
     }
 }
 
-impl<'budget, 'd: 'budget> Scope<'budget, 'd> {
+impl<'d> Scope<'_, 'd> {
     /// Copies this scope's selected deadline and exact elapsed cause.
     pub const fn checkpoint(&self) -> clock::Check<'d, Elapsed> {
         clock::Check::new(self.deadline, self.elapsed)

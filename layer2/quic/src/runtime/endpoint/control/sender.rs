@@ -1,19 +1,18 @@
 use crate::{
     conn::{
         id,
-        output::transmit::{self, packet::try_pooled},
-        wire::path::local::routes,
+        output::transmit::{self, packet::sealed::try_pooled},
     },
     errors,
     proto::datagram::{self, Sealed},
     runtime::{
-        endpoint::{Host, Interest, SendError, native::buffers, owner, udp},
+        endpoint::{Host, SendError, owner, udp},
         mux::{auth, handler, router},
     },
     stream,
 };
 use o3::{buffer::Residency as _, mem};
-use std::{num, pin, time};
+use std::{net, num, pin, time};
 
 /// Exclusive pooled-output admission retaining its endpoint and clock sample.
 #[must_use = "a sender retains one vacant endpoint output position"]
@@ -26,7 +25,7 @@ pub struct Sender<
     B: stream::Recv,
     M: auth::Mode<'d, ID, Identity = id::Driver<'d>>,
 > {
-    slot: buffers::Vacant<'a, Sealed<'pool>, Interest<'d, H, ID, B>>,
+    slot: mem::raw::Vacant<'a, (net::SocketAddr, Sealed<'pool>)>,
     mux: pin::Pin<&'a mut router::Router<'d, H, ID, B, M>>,
     now: time::Instant,
 }
@@ -76,8 +75,8 @@ where
                 errors::SendFailure::Admission(packet, transmit::Admission::Datagram(cause)),
             ));
         }
-        let index = match state.select(handle) {
-            Ok(index) => index,
+        let (index, slot) = match state.select(handle) {
+            Ok(selected) => selected,
             Err(errors::Access::Closed | errors::Access::InvalidHandle) => {
                 return Err(mem::Rejected::new(
                     self,
@@ -85,16 +84,9 @@ where
                 ));
             }
         };
-        let peer;
-        let result = {
-            let storage =
-                &mut unsafe { state.table.registry.entries.get_unchecked_mut(index.get()) }.value;
-            let slot: &mut routes::Resident<'d, A, H::Connection, DOMAIN, B> =
-                unsafe { mem::raw::Storage::project_mut(storage) };
-            peer = slot.peer_addr;
-            let mtu = slot.max_packet_bytes.get() as usize;
-            try_pooled(&mut slot.conn, packet, self.now, mtu, peer)
-        };
+        let peer = slot.peer_addr;
+        let mtu = slot.max_packet_bytes.get() as usize;
+        let result = try_pooled(&mut slot.conn, packet, self.now, mtu, peer);
         state
             .table
             .settle(&mut state.binding, index, self.now, None);
@@ -102,7 +94,7 @@ where
             Ok(sent) => sent,
             Err(error) => return Err(mem::Rejected::new(self, error)),
         };
-        self.slot.insert((peer.addr(), buffers::Entry { packet }));
+        self.slot.insert((peer.addr(), packet));
         Ok(())
     }
 }

@@ -1,4 +1,4 @@
-use crate::wire::packet::{cid, decode};
+use crate::wire::packet::{self, cid, decode};
 use o3::{
     alloc,
     buffer::{
@@ -92,13 +92,8 @@ impl<'wire> Negotiation<'wire> {
         if actual != 0 {
             return Err(Error::Version { actual });
         }
-        let ids = super::Ids::decode(wire).map_err(Error::Packet)?;
-        let Some(versions) = wire.get(ids.end()..) else {
-            return Err(Error::Packet(decode::Error::Underflow {
-                actual: wire.len(),
-                required: ids.end(),
-            }));
-        };
+        let ids = packet::raw::Ids::decode(wire).map_err(Error::Packet)?;
+        let versions = ids.tail();
         if versions.is_empty() || !versions.len().is_multiple_of(4) {
             return Err(Error::List {
                 actual: versions.len(),

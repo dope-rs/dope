@@ -6,7 +6,7 @@ use std::net;
 
 use dope_sys::io::socket::addr;
 
-use crate::{Backend, io::socket};
+use crate::Backend;
 
 #[derive(Clone, Copy)]
 #[repr(transparent)]
@@ -18,14 +18,8 @@ impl Addr {
         Self(addr::Storage::from_addr(native.as_addr()))
     }
 
-    pub fn into_std(self) -> Result<net::SocketAddr, socket::Error> {
-        self.0.to_std().map_err(socket::Error::from)
-    }
-
-    pub(crate) const STORAGE_CAPACITY: usize = addr::CAPACITY;
-
-    pub(crate) fn try_parse(name: &[u8]) -> Result<net::SocketAddr, socket::Error> {
-        addr::Internet::try_parse(name).map_err(socket::Error::from)
+    pub fn into_std(self) -> Result<net::SocketAddr, addr::Error> {
+        self.0.to_std()
     }
 }
 

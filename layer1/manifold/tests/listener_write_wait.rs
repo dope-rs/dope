@@ -13,7 +13,7 @@ use common::manifold::listener::defer::{
     preamble::{self, FRAMES, HANDSHAKE, PREFIX},
     script::{self, BODY_LEN},
 };
-use dope_core::executor::session::Session;
+use dope_core::executor::session::PROPAGATE;
 use dope_core::{
     driver::{
         route::{self, FrameworkTag, KeyTag, Tag, kind, table::conn::Capacity},
@@ -107,31 +107,34 @@ fn reports_early_frames() {
                 )
                 .expect("native preparation");
             let addr = native.local_addr();
-            Session::run_for(core, native, Duration::from_secs(2), |app| {
-                Peer::at(addr)
-                    .with(
-                        |stream| {
-                            stream.write_all(HANDSHAKE)?;
-                            Peer::try_read_all(stream)
-                        },
-                        |peer| {
-                            fibers::TEST
-                                .try_wait(app, &gate, 1)
-                                .expect("drive progress");
-                            let got = peer
-                                .finish()
-                                .expect("finish client peer")
-                                .expect("client peer failed");
-                            let want: Vec<u8> = FRAMES
-                                .iter()
-                                .flat_map(|frame| iter::once(PREFIX).chain(frame.iter().copied()))
-                                .collect();
-                            assert_eq!(got, want);
-                        },
-                    )
-                    .expect("spawn handshake peer");
-            })
-            .expect("application lifecycle");
+            PROPAGATE
+                .run_for(core, native, Duration::from_secs(2), |app| {
+                    Peer::at(addr)
+                        .with(
+                            |stream| {
+                                stream.write_all(HANDSHAKE)?;
+                                Peer::try_read_all(stream)
+                            },
+                            |peer| {
+                                fibers::TEST
+                                    .try_wait(app, &gate, 1)
+                                    .expect("drive progress");
+                                let got = peer
+                                    .finish()
+                                    .expect("finish client peer")
+                                    .expect("client peer failed");
+                                let want: Vec<u8> = FRAMES
+                                    .iter()
+                                    .flat_map(|frame| {
+                                        iter::once(PREFIX).chain(frame.iter().copied())
+                                    })
+                                    .collect();
+                                assert_eq!(got, want);
+                            },
+                        )
+                        .expect("spawn handshake peer");
+                })
+                .expect("application lifecycle");
         })
         .expect("native lifecycle");
     reports.assert_empty();
@@ -189,92 +192,93 @@ fn recycle_resumes_waiter() {
                 )
                 .expect("native preparation");
             let addr = native.local_addr();
-            Session::run_for(core, native, Duration::from_secs(2), |app| {
-                let peers = [(); 2].map(|()| {
-                    let peer = Peer::at(addr).try_connect().expect("connect peer");
-                    peer.set_nodelay(true).expect("peer nodelay");
-                    peer.write_wait(Some(GUARD)).expect("peer write timeout");
-                    peer.write_all(b"open").expect("open wire");
-                    peer.shutdown(Shutdown::Write).expect("peer half-close");
-                    peer.nonblock(true);
-                    peer
-                });
-                fibers::TEST
-                    .try_wait(app, &done, 2)
-                    .expect("drive progress");
-                let third = Peer::at(addr).try_connect().expect("third peer");
-                third.set_nodelay(true).expect("peer nodelay");
-                third.write_wait(Some(GUARD)).expect("peer write timeout");
-                third.write_all(b"open").expect("open wire");
-                third.shutdown(Shutdown::Write).expect("peer half-close");
-                third.nonblock(true);
-                fibers::TEST
-                    .try_wait(app, &deferred, 1)
-                    .expect("drive progress");
-                assert_eq!(done.hits(), 2);
-                for peer in peers {
-                    let started = time::Instant::now();
-                    let mut received = 0;
-                    let mut bytes = [0; 4096];
-                    loop {
-                        assert!(started.elapsed() < GUARD, "peer drain timeout");
-                        match peer.read(&mut bytes) {
-                            Ok(0) => break,
-                            Ok(count) => received += count,
-                            Err(error) => {
-                                assert!(
-                                    matches!(error, peer::Error::Syscall(error)
+            PROPAGATE
+                .run_for(core, native, Duration::from_secs(2), |app| {
+                    let peers = [(); 2].map(|()| {
+                        let peer = Peer::at(addr).try_connect().expect("connect peer");
+                        peer.set_nodelay(true).expect("peer nodelay");
+                        peer.write_wait(Some(GUARD)).expect("peer write timeout");
+                        peer.write_all(b"open").expect("open wire");
+                        peer.shutdown(Shutdown::Write).expect("peer half-close");
+                        peer.nonblock(true);
+                        peer
+                    });
+                    fibers::TEST
+                        .try_wait(app, &done, 2)
+                        .expect("drive progress");
+                    let third = Peer::at(addr).try_connect().expect("third peer");
+                    third.set_nodelay(true).expect("peer nodelay");
+                    third.write_wait(Some(GUARD)).expect("peer write timeout");
+                    third.write_all(b"open").expect("open wire");
+                    third.shutdown(Shutdown::Write).expect("peer half-close");
+                    third.nonblock(true);
+                    fibers::TEST
+                        .try_wait(app, &deferred, 1)
+                        .expect("drive progress");
+                    assert_eq!(done.hits(), 2);
+                    for peer in peers {
+                        let started = time::Instant::now();
+                        let mut received = 0;
+                        let mut bytes = [0; 4096];
+                        loop {
+                            assert!(started.elapsed() < GUARD, "peer drain timeout");
+                            match peer.read(&mut bytes) {
+                                Ok(0) => break,
+                                Ok(count) => received += count,
+                                Err(error) => {
+                                    assert!(
+                                        matches!(error, peer::Error::Syscall(error)
                                 if error.is_block() || error.is_intr()),
-                                    "read peer: {error:?}"
-                                );
-                                app.drive(fibers::Yield::new()).expect("drive peer");
+                                        "read peer: {error:?}"
+                                    );
+                                    app.drive(fibers::Yield::new()).expect("drive peer");
+                                }
                             }
                         }
+                        assert_eq!(received, BODY_LEN + 1);
                     }
-                    assert_eq!(received, BODY_LEN + 1);
-                }
-                fibers::TEST
-                    .try_wait(app, &done, 3)
-                    .expect("drive progress");
-                fibers::TEST
-                    .try_wait(app, &closed, 2)
-                    .expect("drive progress");
-                let fourth = Peer::at(addr).try_connect().expect("fourth peer");
-                fourth.set_nodelay(true).expect("peer nodelay");
-                fourth.write_wait(Some(GUARD)).expect("peer write timeout");
-                fourth.write_all(b"open").expect("open wire");
-                fourth.shutdown(Shutdown::Write).expect("peer half-close");
-                fourth.nonblock(true);
-                fibers::TEST
-                    .try_wait(app, &done, 4)
-                    .expect("drive progress");
-                assert_eq!(deferred.hits(), 1);
-                for peer in [third, fourth] {
-                    let started = time::Instant::now();
-                    let mut received = 0;
-                    let mut bytes = [0; 4096];
-                    loop {
-                        assert!(started.elapsed() < GUARD, "peer drain timeout");
-                        match peer.read(&mut bytes) {
-                            Ok(0) => break,
-                            Ok(count) => received += count,
-                            Err(error) => {
-                                assert!(
-                                    matches!(error, peer::Error::Syscall(error)
+                    fibers::TEST
+                        .try_wait(app, &done, 3)
+                        .expect("drive progress");
+                    fibers::TEST
+                        .try_wait(app, &closed, 2)
+                        .expect("drive progress");
+                    let fourth = Peer::at(addr).try_connect().expect("fourth peer");
+                    fourth.set_nodelay(true).expect("peer nodelay");
+                    fourth.write_wait(Some(GUARD)).expect("peer write timeout");
+                    fourth.write_all(b"open").expect("open wire");
+                    fourth.shutdown(Shutdown::Write).expect("peer half-close");
+                    fourth.nonblock(true);
+                    fibers::TEST
+                        .try_wait(app, &done, 4)
+                        .expect("drive progress");
+                    assert_eq!(deferred.hits(), 1);
+                    for peer in [third, fourth] {
+                        let started = time::Instant::now();
+                        let mut received = 0;
+                        let mut bytes = [0; 4096];
+                        loop {
+                            assert!(started.elapsed() < GUARD, "peer drain timeout");
+                            match peer.read(&mut bytes) {
+                                Ok(0) => break,
+                                Ok(count) => received += count,
+                                Err(error) => {
+                                    assert!(
+                                        matches!(error, peer::Error::Syscall(error)
                                 if error.is_block() || error.is_intr()),
-                                    "read peer: {error:?}"
-                                );
-                                app.drive(fibers::Yield::new()).expect("drive peer");
+                                        "read peer: {error:?}"
+                                    );
+                                    app.drive(fibers::Yield::new()).expect("drive peer");
+                                }
                             }
                         }
+                        assert_eq!(received, BODY_LEN + 1);
                     }
-                    assert_eq!(received, BODY_LEN + 1);
-                }
-                fibers::TEST
-                    .try_wait(app, &closed, 4)
-                    .expect("drive progress");
-            })
-            .expect("application lifecycle");
+                    fibers::TEST
+                        .try_wait(app, &closed, 4)
+                        .expect("drive progress");
+                })
+                .expect("application lifecycle");
         })
         .expect("native lifecycle");
     reports.assert_empty();

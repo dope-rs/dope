@@ -1,15 +1,16 @@
 use crate::core::driver::schedule::ready::wake::store;
 use crate::net::error;
 use crate::net::error::read;
-use crate::net::port;
+use crate::net::port::Input;
 use crate::net::port::entry;
 use crate::net::port::result;
 use dope::manifold::network::conn::event;
+use o3::base::cell::region;
 use std::cell;
 use std::mem;
 pub(in crate::net) struct State<'d, E> {
     pub(super) terminal: TerminalCell<E>,
-    pub(super) input: cell::UnsafeCell<port::State>,
+    pub(super) input: Input<'d>,
     pub(super) recv: store::Slot<'d>,
     pub(in crate::net) send: store::Slot<'d>,
     pub(super) detached: cell::Cell<bool>,
@@ -36,13 +37,13 @@ pub(crate) enum Detach {
     Repeated,
 }
 
-impl<E> Default for State<'_, E> {
-    fn default() -> Self {
+impl<'d, E> State<'d, E> {
+    pub(super) fn new(region: &region::Token<region::Identity<'d>>) -> Self {
         use std::cell::Cell;
 
         Self {
             terminal: TerminalCell::open(),
-            input: cell::UnsafeCell::new(port::State::default()),
+            input: Input::new(region),
             recv: store::Slot::empty(),
             send: store::Slot::empty(),
             detached: Cell::new(false),
@@ -62,8 +63,7 @@ impl<'d, E> State<'d, E> {
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        // SAFETY: mutation is synchronous and never lends a payload reference.
-        unsafe { &*self.input.get() }.queue.is_empty()
+        self.input.is_empty()
     }
 
     pub(crate) fn eof(&self) {

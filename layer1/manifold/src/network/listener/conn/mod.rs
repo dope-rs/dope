@@ -3,7 +3,7 @@ use crate::network::conn::egress::credit::Access as _;
 use crate::network::listener::conn::deadline::Kind;
 use std::ops::ControlFlow;
 use std::{
-    mem::{MaybeUninit, align_of, size_of},
+    mem::{align_of, size_of},
     task,
 };
 
@@ -17,10 +17,10 @@ use dope_core::{
     },
     io::transfer,
 };
-use dope_net::link::egress::{Entries, Resident, data};
+use dope_net::link::egress::{Entries, data};
 use o3::{
     base::{Either, num::bounded},
-    mem::{self, Rejected},
+    mem::{self, Rejected, slot::Occupied},
 };
 
 use crate::network::{
@@ -39,15 +39,7 @@ use crate::network::{
     listener::{
         Queue,
         runtime::accept,
-        writer::{
-            flow,
-            memory::{
-                self,
-                direct::{Direct, Progress, advance_send},
-            },
-            state,
-            timers::Schedule,
-        },
+        writer::{flow, memory, state, timers::Schedule},
     },
     wire::{self, receive::discard},
 };
@@ -55,6 +47,9 @@ use crate::network::{
 pub mod write;
 use write::body;
 pub mod deadline;
+
+type Tagged<'a, S, G, K> = Occupied<'a, (egress::NonEmpty<S, G>, K)>;
+type Sent<T> = Result<(), Rejected<T, body::Error>>;
 
 pub enum Failure {
     Option(dope_core::Errno),
@@ -126,7 +121,7 @@ pub struct Ref<'a, 'w, 'd: 'w, ID: Identity, W: wire::Spec + 'w + 'd> {
     control: &'a types::Control<'w, 'd, ID, W>,
 }
 
-impl<'a, 'w, 'd: 'w, ID: Identity, W: wire::Spec + 'w + 'd> Ref<'a, 'w, 'd, ID, W> {
+impl<'a, 'w, 'd, ID: Identity, W: wire::Spec + 'w + 'd> Ref<'a, 'w, 'd, ID, W> {
     pub(super) fn new(control: &'a types::Control<'w, 'd, ID, W>) -> Self {
         Self { control }
     }
@@ -144,7 +139,7 @@ pub struct Drained<'a, 'w, 'd: 'w, ID: Identity, W: wire::Spec + 'w + 'd> {
     control: &'a mut types::Control<'w, 'd, ID, W>,
 }
 
-impl<'w, 'd: 'w, ID: Identity, W: wire::Spec + 'w + 'd> Drained<'_, 'w, 'd, ID, W> {
+impl<'w, 'd, ID: Identity, W: wire::Spec + 'w + 'd> Drained<'_, 'w, 'd, ID, W> {
     pub fn id(&self) -> Id<'d, ID> {
         Id(self.control.key())
     }
@@ -210,7 +205,7 @@ pub struct Ctx<
     pub(in crate::network::listener) work: app::Work<'a, 'd>,
 }
 
-impl<'a, 'w, 'd: 'w, ID: Identity, W, B, K, M> Ctx<'a, 'w, 'd, ID, W, B, K, M>
+impl<'a, 'w, 'd, ID: Identity, W, B, K, M> Ctx<'a, 'w, 'd, ID, W, B, K, M>
 where
     W: wire::Spec + 'w + 'd,
     B: data::raw::Payload<'d>,
@@ -302,9 +297,9 @@ where
 
     pub fn try_send<'body, S, const BRANCH: u8>(
         &mut self,
-        value: body::Slot<'body, S, M::Bound, K>,
+        value: Tagged<'body, S, M::Bound, K>,
         driver: &mut driver::Local<'d>,
-    ) -> body::Admission<'body, S, M::Bound, K>
+    ) -> Sent<Tagged<'body, S, M::Bound, K>>
     where
         B: 'd,
         K: 'd,
@@ -337,21 +332,10 @@ where
             driver.region_token(),
         ) {
             Ok(home) => {
-                let geometry = value.0.geometry();
-                let (value, tag) = value.into_inner();
-                let frame = unsafe { &mut *home.home.as_ref().get() };
-                frame.source.write((
-                    <S as mem::raw::Convert<B, BRANCH>>::into(value.into_inner()),
-                    MaybeUninit::new(tag),
-                ));
-                frame.position.write(B::Position::default());
-                self.state.send.begin(Direct {
-                    home,
-                    body: Some(geometry.wire()),
-                    progress: Progress::new(geometry.wire()),
-                });
+                use memory::raw::Direct;
+                Direct::begin_body::<S, M::Bound, BRANCH>(&mut self.state.send, home, value);
                 schedule.ensure_send(self.source, now);
-                advance_send(
+                memory::raw::advance_send(
                     self.source,
                     &mut self.state.send,
                     self.slots,
@@ -426,18 +410,9 @@ where
                     ));
                 };
                 let (value, tag) = value.into_inner();
-                token
-                    .borrow_mut(&self.queue.pool.store.node(index).cell)
-                    .value
-                    .write((
-                        Either::Right(<S as mem::raw::Convert<B, BRANCH>>::into(
-                            value.into_inner(),
-                        )),
-                        MaybeUninit::new(tag),
-                    ));
-                unsafe {
-                    self.queue.publish(token, index, geometry, Resident::ZERO);
-                }
+                let body = <S as mem::raw::Convert<B, BRANCH>>::into(value.into_inner());
+                self.queue
+                    .commit(token, index, Either::Right(body), tag, geometry);
                 outcome::Progress::Idle
             }
         };

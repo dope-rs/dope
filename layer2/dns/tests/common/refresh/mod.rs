@@ -201,8 +201,8 @@ impl<'d, B> executor::raw::Layout<'d> for Resolution<'_, '_, '_, 'd, B> {
 
 // SAFETY: this leaf holds the exact discovery through shutdown and native quiescence.
 // It submits no native operation and receives no route; its provider retains those owners.
-unsafe impl<'observe, 'app, 's: 'app, 'd: 'app, B> executor::raw::App<'d>
-    for Resolution<'observe, 'app, 's, 'd, B>
+unsafe impl<'app, 's: 'app, 'd: 'app, B> executor::raw::App<'d>
+    for Resolution<'_, 'app, 's, 'd, B>
 {
     const ROUTES: settings::Routes = settings::Routes::EMPTY;
     const PARK: bool = true;

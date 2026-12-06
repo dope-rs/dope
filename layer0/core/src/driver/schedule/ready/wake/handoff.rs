@@ -101,13 +101,13 @@ impl<'d, G, const N: usize> Queue<'d, G, resident::Fixed<N>> {
     }
 }
 
-impl<'target, 'd: 'target, G, L> Default for Registration<'target, 'd, G, L> {
+impl<G, L> Default for Registration<'_, '_, G, L> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<'target, 'd: 'target, G, L> Registration<'target, 'd, G, L> {
+impl<G, L> Registration<'_, '_, G, L> {
     pub const fn new() -> Self {
         Self {
             inner: resident::Lease::new(),

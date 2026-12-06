@@ -6,16 +6,11 @@ mod mode;
 pub use cause::Cause;
 pub use mode::Mode;
 
-use std::{convert::Infallible, marker::PhantomData, mem::MaybeUninit, ptr};
+use std::{convert::Infallible, marker::PhantomData};
 
-use o3::{
-    buffer::{Residency, hold::evidence, segments},
-    depot::queue::pool,
-    mem::slot,
-};
+use o3::buffer::hold::evidence;
 
-use crate::stream::{self, outbound, send};
-use send::admit::Source;
+use crate::stream::send::admit::Source;
 
 pub(crate) struct Bound<'a, I, E> {
     pub(crate) sink: &'a mut E,
@@ -79,100 +74,3 @@ impl<I, O: Observer<I>> Sink<I> for O {
 impl Sink for () {
     type Mode = evidence::Off;
 }
-
-/// Affine queue mutation awaiting its budget and mode-selected evidence.
-pub(crate) struct Batch<M: Mode> {
-    pub(crate) budget: stream::Charge,
-    pub(crate) proof: M::Projection,
-}
-
-impl<M: Mode> Batch<M> {
-    pub(crate) fn wire_bytes(wire: usize) -> Self {
-        Self {
-            budget: stream::Charge {
-                wire_bytes: wire,
-                ..stream::Charge::default()
-            },
-            proof: M::Projection::default(),
-        }
-    }
-
-    fn owned(&mut self, logical: usize, resident: usize) {
-        for proof in self.proof.as_mut() {
-            proof.logical_bytes += logical;
-            proof.resident_bytes += resident;
-            proof.owners += 1;
-        }
-    }
-
-    pub(crate) fn release<'a, 'd>(
-        &mut self,
-        mut front: pool::Front<'a, send::Buffer<'d>, ()>,
-        buffers: &mut outbound::BufferCache,
-    ) -> pool::raw::Lane<'a, send::Buffer<'d>> {
-        let value = ptr::from_mut(front.get_mut());
-        let lane = front.forget();
-        // SAFETY: this same exclusive Map/Lanes loan retains the allocation.
-        // Forget changed only disjoint links and free counters. No admission,
-        // observer or failure occurs before every original field is consumed.
-        // The accumulated evidence is a subset of this admitted stream's owners.
-        let (resident, segments) = unsafe {
-            match &mut *value {
-                send::Buffer::Inline(_) => (0, 1),
-                send::Buffer::Copied(owner) => {
-                    let resident = owner.resident();
-                    if M::ENABLED {
-                        self.owned(owner.as_slice().len(), resident);
-                    }
-                    buffers.recycle(ptr::read(owner).into_vec());
-                    (resident, 1)
-                }
-                send::Buffer::Owned(owner) => {
-                    let resident = owner.capacity();
-                    if M::ENABLED {
-                        self.owned(owner.len(), resident);
-                    }
-                    ptr::drop_in_place(owner);
-                    (resident, 1)
-                }
-                send::Buffer::Allocated(owner) => {
-                    let resident = owner.capacity();
-                    if M::ENABLED {
-                        self.owned(owner.len(), resident);
-                    }
-                    ptr::drop_in_place(owner);
-                    (resident, 1)
-                }
-                send::Buffer::Complete(owner) => {
-                    let resident = owner.resident();
-                    if M::ENABLED {
-                        self.owned(resident, resident);
-                    }
-                    ptr::drop_in_place(owner);
-                    (resident, 1)
-                }
-                send::Buffer::Retained(source) => {
-                    let resident = source.resident();
-                    let segments = source.count().get() as usize;
-                    let owner = slot::raw::Vacant::new(
-                        &mut *ptr::from_mut(source)
-                            .cast::<MaybeUninit<segments::raw::Data<'d, (), Infallible>>>(),
-                    )
-                    .assume_init();
-                    M::retained(&mut self.proof, owner);
-                    (resident, segments)
-                }
-            }
-        };
-        self.budget.resident_bytes += resident;
-        self.budget.segments += segments;
-        lane
-    }
-}
-
-const _: () = {
-    assert!(core::mem::size_of::<Batch<evidence::Off>>() == core::mem::size_of::<stream::Charge>());
-    assert!(
-        core::mem::size_of::<Batch<evidence::On>>() == 2 * core::mem::size_of::<stream::Charge>()
-    );
-};

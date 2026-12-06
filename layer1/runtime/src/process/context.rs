@@ -44,16 +44,6 @@ impl<'run> executor::Build for Context<'run> {
         config: settings::Config,
         place: &'p mut domain::Place<Self::Shutdown>,
     ) -> Result<domain::Generation<'p, Self::Shutdown>, executor::Error<'p>> {
-        let terminal = self.terminal();
-        domain::Generation::try_registered_seed(
-            config,
-            self.seed,
-            self.shutdown,
-            <Self::Shutdown as executor::Startup>::INTEREST,
-            place,
-        )
-        .inspect_err(|_| {
-            let _ = terminal.fail();
-        })
+        self.shutdown.try_bind(config, self.seed, place)
     }
 }

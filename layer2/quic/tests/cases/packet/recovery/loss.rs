@@ -107,16 +107,7 @@ fn retires_lossy_datagrams() {
                     }
                     let mut turn = app.turn(bound).expect("datagram progress turn");
                     if let Some((endpoint, _)) = turn.step() {
-                        assert!(
-                            endpoint.handler().received.is_empty(),
-                            "{:?}",
-                            endpoint.handler().received
-                        );
-                        assert!(
-                            endpoint.handler().socket_failures.is_none(),
-                            "{:?}",
-                            endpoint.handler().socket_failures
-                        );
+                        endpoint.handler().assert_io();
                         let (_, _, view) = endpoint.inspect(handle).expect("server");
                         assert!(view.output().lifecycle.state.is_ready());
                         if view.output().datagrams.is_empty()

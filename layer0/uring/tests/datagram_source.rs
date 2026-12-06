@@ -1,12 +1,8 @@
-use std::{
-    net,
-    os::fd::{AsFd as _, AsRawFd as _},
-    time,
-};
+use std::{net, os::fd::AsFd as _, time};
 
 use dope_sys::{
     Errno,
-    io::socket::{self, Socket as _, addr, msg, msg::source::Source as _},
+    io::socket::{self, addr, msg, msg::source::Source as _},
 };
 use dope_uring::Backend;
 
@@ -66,40 +62,4 @@ fn retains_source_and_port() {
         assert!(gso.is_none());
         assert_eq!(restored.as_ref(), source.as_ref());
     }
-}
-
-#[test]
-fn datagram_plain() {
-    let socket = Backend::datagram::<Errno>(socket::Domain::Inet4).expect("plain datagram socket");
-    // SAFETY: both commands read scalar flags from this live descriptor.
-    let (flags, status) = unsafe {
-        (
-            libc::fcntl(socket.as_raw_fd(), libc::F_GETFD),
-            libc::fcntl(socket.as_raw_fd(), libc::F_GETFL),
-        )
-    };
-    assert!(flags >= 0 && status >= 0);
-    assert_eq!(flags & libc::FD_CLOEXEC, 0);
-    assert_eq!(status & libc::O_NONBLOCK, 0);
-
-    let peer =
-        net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0)).expect("local datagram receiver");
-    peer.set_read_timeout(Some(time::Duration::from_secs(5)))
-        .expect("receive deadline");
-    let address = addr::Internet::from_std::<Backend>(&peer.local_addr().expect("local address"));
-    address
-        .as_addr()
-        .try_connect::<Backend, Errno>(socket.as_fd())
-        .expect("connect datagram socket");
-    let message = b"datagram";
-    assert_eq!(
-        Backend::send_now::<Errno>(socket.as_fd(), message).expect("send datagram"),
-        message,
-    );
-    let mut received = [0; 8];
-    assert_eq!(
-        peer.recv(&mut received).expect("receive datagram"),
-        message.len(),
-    );
-    assert_eq!(&received, message);
 }

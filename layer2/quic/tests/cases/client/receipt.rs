@@ -84,76 +84,80 @@ fn retains_stage_receipt() {
                 .expect("client endpoint");
                 (server, client, timeout)
             };
-            session::Session::run_for(core, DatagramApp { server, client }, TIMEOUT, |app| {
-                {
-                    let mut packet = arena.try_acquire(32).expect("first packet");
-                    packet.payload_mut().fill(1);
-                    let retained = loop {
-                        let mut turn = app.turn(())?;
-                        if let Some((mut ends, step)) = turn.step() {
-                            assert!(!timeout.is_due(step.now()), "pooled admission timed out");
-                            assert_eq!(ends.client.failure(), None);
-                            assert!(ends.client.protocol().error.is_none());
-                            assert!(ends.server.handler().error.is_none());
-                            if ends.client.protocol().connected == 1
-                                && ends.server.handler().connected.len() == 1
-                            {
-                                match ends.client.try_pooled(
-                                    step.now(),
-                                    SlotId::from_index(0),
-                                    packet,
-                                ) {
-                                    Ok(()) => {
-                                        let _ = ends.client.take();
-                                        let mut second =
-                                            arena.try_acquire(32).expect("second packet");
-                                        second.payload_mut().fill(2);
-                                        let pointer = second.payload().as_ptr();
-                                        let Err(SendFailure::Full(second)) = ends
-                                            .client
-                                            .try_pooled(step.now(), SlotId::from_index(0), second)
-                                        else {
-                                            panic!("one occupied native output position");
-                                        };
-                                        assert_eq!(second.payload().as_ptr(), pointer);
-                                        assert_eq!(second.payload(), &[2; 32]);
-                                        assert_eq!(arena.available(), 0);
-                                        assert_eq!(ends.client.take(), Receipt::Idle);
-                                        turn.finish()?;
-                                        break second;
+            session::PROPAGATE
+                .run_for(core, DatagramApp { server, client }, TIMEOUT, |app| {
+                    {
+                        let mut packet = arena.try_acquire(32).expect("first packet");
+                        packet.payload_mut().fill(1);
+                        let retained = loop {
+                            let mut turn = app.turn(())?;
+                            if let Some((mut ends, step)) = turn.step() {
+                                assert!(!timeout.is_due(step.now()), "pooled admission timed out");
+                                assert_eq!(ends.client.failure(), None);
+                                assert!(ends.client.protocol().error.is_none());
+                                assert!(ends.server.handler().error.is_none());
+                                if ends.client.protocol().connected == 1
+                                    && ends.server.handler().connected.len() == 1
+                                {
+                                    match ends.client.try_pooled(
+                                        step.now(),
+                                        SlotId::from_index(0),
+                                        packet,
+                                    ) {
+                                        Ok(()) => {
+                                            let _ = ends.client.take();
+                                            let mut second =
+                                                arena.try_acquire(32).expect("second packet");
+                                            second.payload_mut().fill(2);
+                                            let pointer = second.payload().as_ptr();
+                                            let Err(SendFailure::Full(second)) =
+                                                ends.client.try_pooled(
+                                                    step.now(),
+                                                    SlotId::from_index(0),
+                                                    second,
+                                                )
+                                            else {
+                                                panic!("one occupied native output position");
+                                            };
+                                            assert_eq!(second.payload().as_ptr(), pointer);
+                                            assert_eq!(second.payload(), &[2; 32]);
+                                            assert_eq!(arena.available(), 0);
+                                            assert_eq!(ends.client.take(), Receipt::Idle);
+                                            turn.finish()?;
+                                            break second;
+                                        }
+                                        Err(SendFailure::Full(returned)) => packet = returned,
+                                        Err(_) => panic!("live pooled output"),
                                     }
-                                    Err(SendFailure::Full(returned)) => packet = returned,
-                                    Err(_) => panic!("live pooled output"),
                                 }
                             }
-                        }
-                        turn.wait((), Duration::from_millis(1))?;
-                    };
-                    wait_for(app, (), Duration::from_millis(1), |Step(ends, step)| {
-                        assert!(!timeout.is_due(step.now()), "native return timed out");
-                        assert_eq!(ends.client.failure(), None);
-                        arena.available() == 1
-                    })?;
-                    for expected in [Receipt::Ready, Receipt::Idle] {
-                        once(app, (), Duration::from_millis(1), |Step(mut ends, step)| {
-                            assert!(!timeout.is_due(step.now()), "receipt turn timed out");
-                            assert_eq!(ends.client.take(), expected);
-                            if expected == Receipt::Ready {
-                                assert_eq!(ends.client.take(), Receipt::Idle);
-                            } else {
-                                ends.client.seal();
-                            }
+                            turn.wait((), Duration::from_millis(1))?;
+                        };
+                        wait_for(app, (), Duration::from_millis(1), |Step(ends, step)| {
+                            assert!(!timeout.is_due(step.now()), "native return timed out");
+                            assert_eq!(ends.client.failure(), None);
+                            arena.available() == 1
                         })?;
+                        for expected in [Receipt::Ready, Receipt::Idle] {
+                            once(app, (), Duration::from_millis(1), |Step(mut ends, step)| {
+                                assert!(!timeout.is_due(step.now()), "receipt turn timed out");
+                                assert_eq!(ends.client.take(), expected);
+                                if expected == Receipt::Ready {
+                                    assert_eq!(ends.client.take(), Receipt::Idle);
+                                } else {
+                                    ends.client.seal();
+                                }
+                            })?;
+                        }
+                        assert_eq!(retained.payload(), &[2; 32]);
+                        assert_eq!(arena.available(), 1);
                     }
-                    assert_eq!(retained.payload(), &[2; 32]);
-                    assert_eq!(arena.available(), 1);
-                }
-                assert_eq!(arena.available(), 2);
-                stop.fire().expect("shutdown signal");
-                app.run(TIMEOUT).map(|_| ())
-            })
-            .expect("session finish")
-            .expect("application finish");
+                    assert_eq!(arena.available(), 2);
+                    stop.fire().expect("shutdown signal");
+                    app.run(TIMEOUT).map(|_| ())
+                })
+                .expect("session finish")
+                .expect("application finish");
             assert_eq!(protocol.connected, 1);
             assert_eq!(protocol.closed, protocol.connected.count_ones());
             assert!(protocol.error.is_none(), "{:?}", protocol.error);

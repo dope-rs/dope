@@ -94,7 +94,7 @@ pub struct Connections<'d>(
     pub conn::Workspace,
 );
 
-impl<'d> Connections<'d> {
+impl Connections<'_> {
     pub fn try_new(
         server: options::Options,
         client: options::Options,

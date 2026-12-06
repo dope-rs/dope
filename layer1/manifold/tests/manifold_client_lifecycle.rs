@@ -83,12 +83,13 @@ fn age_timeout_is_typed() {
                     session.driver(),
                 )
                 .expect("native preparation");
-                session::Session::run_for(session, host, Duration::from_secs(2), |case| {
-                    fibers::TEST
-                        .try_wait(case, &ready, 2)
-                        .expect("progress wait")
-                })
-                .expect("application lifecycle")
+                session::PROPAGATE
+                    .run_for(session, host, Duration::from_secs(2), |case| {
+                        fibers::TEST
+                            .try_wait(case, &ready, 2)
+                            .expect("progress wait")
+                    })
+                    .expect("application lifecycle")
             })
             .expect("native lifecycle");
         reports.assert_empty();
@@ -142,20 +143,21 @@ fn drains_over_turn_limit() {
                     session.driver(),
                 )
                 .expect("native preparation");
-                session::Session::run_for(session, host, Duration::from_secs(2), |case| {
-                    for (index, slot) in held.iter_mut().enumerate() {
-                        fibers::TEST
-                            .try_wait(case, &ready, index as u32 + 1)
-                            .expect("connect");
-                        *slot = Some(
-                            listener
-                                .accept_for(GUARD)
-                                .expect("accept")
-                                .expect("connected peer"),
-                        );
-                    }
-                })
-                .expect("application lifecycle")
+                session::PROPAGATE
+                    .run_for(session, host, Duration::from_secs(2), |case| {
+                        for (index, slot) in held.iter_mut().enumerate() {
+                            fibers::TEST
+                                .try_wait(case, &ready, index as u32 + 1)
+                                .expect("connect");
+                            *slot = Some(
+                                listener
+                                    .accept_for(GUARD)
+                                    .expect("accept")
+                                    .expect("connected peer"),
+                            );
+                        }
+                    })
+                    .expect("application lifecycle")
             })
             .expect("native lifecycle");
         reports.assert_empty();
@@ -220,14 +222,15 @@ fn shutdown_skips_discovery() {
             let pool = pool.discover(lookup, watch, at);
             let now = runtime.driver().driver_ref().clock().now();
             let snapshot = Snapshot::<Endpoint<u32, net::SocketAddr>, 1>::empty(Revision::new(1));
-            session::Session::run_at(
-                runtime,
-                Limited { inner: pool },
-                now.into(),
-                Duration::from_secs(2),
-                |_| pending.set(Some(snapshot)),
-            )
-            .expect("shutdown completes with ready discovery");
+            session::PROPAGATE
+                .run_at(
+                    runtime,
+                    Limited { inner: pool },
+                    now.into(),
+                    Duration::from_secs(2),
+                    |_| pending.set(Some(snapshot)),
+                )
+                .expect("shutdown completes with ready discovery");
         })
         .expect("native lifecycle");
     assert!(pending.take().is_some(), "shutdown preserves source work");
@@ -272,10 +275,11 @@ fn idle_timeout_redials() {
                         session.driver(),
                     )
                     .expect("native preparation");
-                    session::Session::run_for(session, host, Duration::from_secs(2), |case| {
-                        fibers::TEST.try_wait(case, &gate, 2)
-                    })
-                    .expect("application lifecycle")
+                    session::PROPAGATE
+                        .run_for(session, host, Duration::from_secs(2), |case| {
+                            fibers::TEST.try_wait(case, &gate, 2)
+                        })
+                        .expect("application lifecycle")
                 })
                 .expect("native lifecycle");
             reports.assert_empty();

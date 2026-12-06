@@ -7,13 +7,14 @@ use dope::{
         dope_sys::table::closed::File,
         driver::{
             route::{self, KeyTag, kind::Kind},
-            settings::{self, claim},
+            settings::{self, claim, errors},
         },
         io::datagram::ReceiveError,
     },
     manifold::timing::Balanced,
 };
-use dope_dns::{config, storage, topology::Plan};
+use dope_dns::{config, storage, topology};
+use topology::Plan;
 
 pub struct Received<'a>(&'a mut Vec<ReceiveError>);
 
@@ -29,15 +30,23 @@ type Prepared<'a, const O: usize, const L: usize, const A: usize> = (
     settings::Config,
 );
 
+#[derive(Debug)]
+pub enum Prepare {
+    Storage(storage::Error),
+    Resolver(topology::Prepare),
+    Claim(errors::Claim),
+}
+
 pub(crate) fn prepare<const OUTBOUND: usize, const LANES: usize, const ADDRESSES: usize>(
     config: config::Config,
     received: &mut Vec<ReceiveError>,
-) -> Prepared<'_, OUTBOUND, LANES, ADDRESSES> {
-    let storage = storage::Plan::new(config).expect("DNS storage");
-    let resolver = Plan::new(Default::default(), Received(received)).expect("DNS resolver");
-    let needs = claim::Needs::from_tree(&resolver).expect("DNS resource claim");
-    let layout = needs.resolve::<Balanced>().expect("DNS layout");
-    (storage, resolver, layout)
+) -> Result<Prepared<'_, OUTBOUND, LANES, ADDRESSES>, Prepare> {
+    let storage = storage::Plan::new(config).map_err(Prepare::Storage)?;
+    let resolver = Plan::new(Default::default(), Received(received)).map_err(Prepare::Resolver)?;
+    let layout = claim::Needs::from_tree(&resolver)
+        .and_then(|needs| needs.resolve::<Balanced>())
+        .map_err(Prepare::Claim)?;
+    Ok((storage, resolver, layout))
 }
 
 pub(crate) fn shutdown(report: crate::common::Reported) -> Result<(), crate::common::Reported> {

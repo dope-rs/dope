@@ -5,15 +5,12 @@ use dope_manifold::{
     app::receive::Failure,
     client::session::{
         Connection, Parser,
-        codec::{Codec, staging::Buffered, storage::Edit},
+        codec::{Codec, staging::Buffered},
         response::work::Admission,
     },
     network::wire,
 };
-use o3::{
-    buffer,
-    buffer::{resident, resident::staging},
-};
+use o3::buffer::{resident, resident::staging};
 
 pub mod errors;
 
@@ -50,12 +47,6 @@ impl<const N: usize> Codec for Pending<N> {
     fn input<'d, S>(&self, source: S, _: resident::Budget<'d>) -> (S, ()) {
         (source, ())
     }
-    fn source<S: buffer::raw::Source>(storage: &S) -> &S {
-        storage
-    }
-    fn edit<S>(storage: &mut S) -> Edit<'_, S> {
-        Edit::new(storage)
-    }
 }
 
 /// A zero-sized codec that treats every inbound byte as a protocol failure.
@@ -73,12 +64,6 @@ impl Codec for Outbound {
 
     fn input<'d, S>(&self, source: S, _: resident::Budget<'d>) -> (S, ()) {
         (source, ())
-    }
-    fn source<S: buffer::raw::Source>(storage: &S) -> &S {
-        storage
-    }
-    fn edit<S>(storage: &mut S) -> Edit<'_, S> {
-        Edit::new(storage)
     }
 }
 

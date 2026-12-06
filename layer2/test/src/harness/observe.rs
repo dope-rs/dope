@@ -9,7 +9,7 @@ use dope_core::{
         route::{self, KeyTag, kind},
         schedule, settings,
     },
-    executor::session::Session,
+    executor::session::PROPAGATE,
 };
 use o3::depot::array;
 
@@ -88,12 +88,14 @@ impl<T, const N: usize> Trace<T, N> {
     /// Borrows the observations in insertion order.
     pub fn values(&self) -> Result<cell::Ref<'_, [T]>, Error> {
         let failure = self.failure.take();
-        let error = failure.as_ref().map(|(_, error)| *error);
+        let error = failure.as_ref().map(|first| first.1);
         self.failure.set(failure);
         if let Some(error) = error {
             return Err(error);
         }
-        let values = self.values.try_borrow().map_err(|_| Error::Borrowed)?;
+        let Ok(values) = self.values.try_borrow() else {
+            return Err(Error::Borrowed);
+        };
         Ok(cell::Ref::map(values, |values| values.as_slice()))
     }
 }
@@ -104,7 +106,7 @@ impl<'d, const N: usize> Trace<route::Erased<'d, kind::Any>, N> {
         core: &mut life::Core<'env, 'd, (), impl Report<Event = crate::Reported>>,
     ) -> Result<Self, session::Error<()>> {
         let values = Self::new();
-        Session::run_for(core, &values, TIMEOUT, |_| ())?;
+        PROPAGATE.run_for(core, &values, TIMEOUT, |_app| ())?;
         Ok(values)
     }
 

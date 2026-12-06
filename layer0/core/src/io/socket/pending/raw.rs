@@ -25,8 +25,7 @@ pub struct Owner<'d, K: Flight, P = <Backend as admit::Native>::Permit> {
     permit: P,
 }
 
-pub(in crate::io::socket) type Completion<'slot, 'd, P, V> =
-    Result<(slot::Occupied<'slot, Descriptor<'d>>, V), slot::Occupied<'slot, P>>;
+use crate::io::socket::Completion;
 
 impl<'d, K: Flight, P> Owner<'d, K, P> {
     pub const fn fd(&self) -> &Descriptor<'d> {
@@ -73,7 +72,7 @@ impl<'d> Owner<'d, kind::Tuning> {
         if !self.flight.is_pending() {
             return Ok(());
         }
-        engine::Cancel::cancel(driver.native().as_mut(), &self.permit, self.fd.index())
+        engine::Cancel::cancel(&mut *driver.backend, &self.permit, self.fd.index())
     }
 }
 
@@ -81,8 +80,8 @@ impl<'d> Owner<'d, kind::Connect, ()> {
     pub fn try_cancel(
         &mut self,
         driver: &mut driver::Local<'d>,
-    ) -> Result<(), flight::cancel::Error> {
-        driver.native().try_stop_at(&mut self.flight, &self.fd)?;
+    ) -> Result<(), admit::Error<crate::CancelRejection>> {
+        driver.try_stop_at(&mut self.flight, &self.fd)?;
         Ok(())
     }
 

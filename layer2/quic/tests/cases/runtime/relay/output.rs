@@ -123,7 +123,7 @@ fn frames_pooled_segments() {
                 (server, client, bound)
             };
             let (remote, local) = (server.local_addr(), client.local_addr());
-            session::Session::run_for(core, App { server, client }, TIMEOUT, |app| {
+            session::PROPAGATE.run_for(core, App { server, client }, TIMEOUT, |app| {
                 once(app, bound, WAIT, |Step(mut ends, step)| {
                     ends.client
                         .connect(step.now(), physical, &auth, params, vec![0x64; 8])

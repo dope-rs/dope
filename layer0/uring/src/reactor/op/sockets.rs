@@ -36,6 +36,15 @@ pub(crate) fn shutdown(file: sq::Fixed, how: How) -> sq::Entry {
 }
 
 pub(crate) fn set_option(file: sq::Fixed, option: Kind, value: &libc::c_int) -> sq::Borrowed<'_> {
+    sq::Borrowed::new(option_entry(file, option, value))
+}
+
+pub(crate) fn keep_alive(file: sq::Fixed) -> sq::Entry {
+    const ENABLED: &libc::c_int = &1;
+    option_entry(file, Kind::KeepAlive, ENABLED)
+}
+
+fn option_entry(file: sq::Fixed, option: Kind, value: &libc::c_int) -> sq::Entry {
     use crate::reactor::ring::ffi;
 
     let (level, name) = Backend::option(option);
@@ -43,7 +52,7 @@ pub(crate) fn set_option(file: sq::Fixed, option: Kind, value: &libc::c_int) -> 
     let fields = entry.fields();
     fields.index = mem::size_of::<libc::c_int>() as u32;
     fields.address3 = ptr::from_ref(value) as u64;
-    sq::Borrowed::new(entry)
+    entry
 }
 
 pub(crate) fn peer_uid<const N: usize>(

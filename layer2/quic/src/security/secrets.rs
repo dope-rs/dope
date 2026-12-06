@@ -1,17 +1,13 @@
-use o3::{
-    alloc,
-    base::{marker::ThreadBound, time::Positive},
-    buffer::write,
-};
+use o3::{alloc, base::time::Positive, buffer::write};
 use std::net;
 use write::Sink as _;
 
-use aws_lc_rs::hmac;
 use subtle::ConstantTimeEq as _;
 use zeroize::Zeroize as _;
 
 use crate::{
     proto::{epoch, path},
+    security::crypto::Context,
     wire::packet::cid,
 };
 
@@ -43,54 +39,22 @@ pub(crate) fn encode_socket_addr(addr: net::SocketAddr) -> [u8; SOCKET_ADDR_LEN]
     encoded
 }
 
-/// Exclusively owns a SHA-256 context and retains its 32-byte output proof.
-#[derive(Debug)]
-pub(super) struct Context {
-    inner: hmac::Context,
-    _bound: ThreadBound,
-}
-
-impl Context {
-    pub(super) fn new(secret: &[u8; 32]) -> Self {
-        let key = hmac::Key::new(hmac::HMAC_SHA256, secret);
-        Self {
-            inner: hmac::Context::with_key(&key),
-            _bound: ThreadBound::NEW,
-        }
+fn address(
+    secret: &[u8; 32],
+    direct: &[u8],
+    relayed: &[u8],
+    peer: &path::Peer,
+    expiry: u64,
+) -> Context {
+    let mut ctx = Context::new(secret);
+    let ticket = peer.ticket();
+    ctx.update(if ticket.is_some() { relayed } else { direct });
+    ctx.update(&encode_socket_addr(peer.addr()));
+    if let Some(ticket) = ticket {
+        ctx.update(ticket.as_bytes());
     }
-
-    /// Direct capabilities retain their original bytes. Relayed capabilities
-    /// use a distinct domain and bind the complete opaque return path.
-    fn address(
-        secret: &[u8; 32],
-        direct: &[u8],
-        relayed: &[u8],
-        peer: &path::Peer,
-        expiry: u64,
-    ) -> Self {
-        let mut ctx = Self::new(secret);
-        let ticket = peer.ticket();
-        ctx.update(if ticket.is_some() { relayed } else { direct });
-        ctx.update(&encode_socket_addr(peer.addr()));
-        if let Some(ticket) = ticket {
-            ctx.update(ticket.as_bytes());
-        }
-        ctx.update(&expiry.to_be_bytes());
-        ctx
-    }
-
-    pub(super) fn update(&mut self, bytes: &[u8]) {
-        self.inner.update(bytes);
-    }
-
-    pub(super) fn finish(self) -> [u8; TOKEN_TAG_LEN] {
-        const { assert!(TOKEN_TAG_LEN <= 32, "tag") };
-        let tag = self.inner.sign();
-        // SAFETY: new selects HMAC_SHA256 and no operation replaces that
-        // algorithm. AWS-LC's successful sign returns its 32-byte tag; the
-        // fixed prefix is read while the exclusively owned tag remains live.
-        unsafe { tag.as_ref().as_ptr().cast::<[u8; TOKEN_TAG_LEN]>().read() }
-    }
+    ctx.update(&expiry.to_be_bytes());
+    ctx
 }
 
 #[derive(Clone)]
@@ -179,7 +143,7 @@ impl Retry {
         cid: cid::Ref<'_>,
         expiry: u64,
     ) -> [u8; TOKEN_TAG_LEN] {
-        let mut ctx = Context::address(&self.0, b"qretrytok", b"qretrytok-relay", peer, expiry);
+        let mut ctx = address(&self.0, b"qretrytok", b"qretrytok-relay", peer, expiry);
         ctx.update(&[odcid.length().get()]);
         ctx.update(odcid.into_slice());
         ctx.update(&[cid.length().get()]);
@@ -229,6 +193,6 @@ impl Address<'_> {
     }
 
     fn tag(&self, peer: &path::Peer, expiry: u64) -> [u8; TOKEN_TAG_LEN] {
-        Context::address(self.0, b"qnewtoken", b"qnewtoken-relay", peer, expiry).finish()
+        address(self.0, b"qnewtoken", b"qnewtoken-relay", peer, expiry).finish()
     }
 }

@@ -8,7 +8,7 @@ use crate::{
     driver::{
         life::{
             self,
-            native::{Loan, drain},
+            native::{drain, sealed},
         },
         schedule,
         schedule::{
@@ -173,7 +173,7 @@ impl<'turn, 'd> Guard<'turn, 'd> {
     }
 }
 
-impl<'turn, 'd> Reactor<'turn, 'd> {
+impl<'d> Reactor<'_, 'd> {
     /// Returns native buffers and notifies current receive waiters.
     pub(crate) fn reclaim(
         &self,
@@ -184,7 +184,7 @@ impl<'turn, 'd> Reactor<'turn, 'd> {
             assert!(1 < REACTORS);
             assert!(REACTORS < usize::MAX);
         }
-        Loan::new(&mut ctx.local).reclaim(schedule::LIMIT);
+        sealed::reclaim(&mut ctx.local, schedule::LIMIT);
         let total = self.quota.remaining();
         let base = total / REACTORS;
         let extra = total % REACTORS;

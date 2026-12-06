@@ -54,12 +54,14 @@ impl State {
         if token.is_empty() || token.len() > MAX_ADDRESS_TOKEN_BYTES {
             return;
         }
-        let mut wire = self
-            .address_token
-            .take()
-            .map(|(token, _)| token.into_wire())
-            .unwrap_or_default();
-        wire.clear();
+        let mut wire = match self.address_token.take() {
+            Some((previous, _)) => {
+                let mut wire = previous.into_wire();
+                wire.clear();
+                wire
+            }
+            None => Vec::new(),
+        };
         let Ok(reserved) = Reserved::try_exact(&mut wire, token.len()) else {
             return;
         };
@@ -89,13 +91,8 @@ impl State {
 impl<A> State<Option<A>> {
     /// Moves the final authority edge while its connection is being retired.
     pub(in crate::conn) fn take_final(&mut self) -> Option<(life::Token, A, net::SocketAddr)> {
-        let auth = self.address_token_authority.take()?;
-        match self.address_token.take() {
-            Some((token, peer)) => Some((token, auth, peer)),
-            None => {
-                self.address_token_authority = Some(auth);
-                None
-            }
-        }
+        self.address_token_authority.as_ref()?;
+        let (token, peer) = self.address_token.take()?;
+        Some((token, self.address_token_authority.take()?, peer))
     }
 }

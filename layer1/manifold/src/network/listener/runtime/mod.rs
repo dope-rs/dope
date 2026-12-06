@@ -1,8 +1,12 @@
 use self::accept::Accept;
-use crate::app::receive::Resources;
+use crate::app::{env, receive::Resources};
+use crate::network::conn::egress::exec;
 use crate::{
     network::{
-        conn::{pool, slot::types},
+        conn::{
+            pool::{self, pending},
+            slot::types,
+        },
         listener::{
             self, Connections, conn, handler,
             writer::{memory, timers},
@@ -12,6 +16,7 @@ use crate::{
     timing,
 };
 use dope_core::driver::{retained::flight, route::Identity, schedule::Turn};
+use dope_net::link::egress::data;
 use o3::depot::heap;
 use std::pin::Pin;
 
@@ -57,7 +62,7 @@ where
     pub(super) deadlines: timers::Schedule<'d, ID>,
 }
 
-impl<'w, 'd: 'w, ID: Identity + 'd, A> Owner<'w, 'd, ID, A>
+impl<'w, 'd, ID: Identity + 'd, A> Owner<'w, 'd, ID, A>
 where
     A: handler::Application<'w, 'd, ID>,
 {
@@ -91,23 +96,15 @@ pub(super) struct Dispatch<
     pub(super) writer: Writer<'a, 'd, ID, A::Egress, A::EgressTag>,
 }
 
-pub(super) struct Writer<
-    'a,
-    'd,
-    ID: Identity,
-    B: dope_net::link::egress::data::raw::Payload<'d>,
-    K: Copy,
-> {
+pub(super) struct Writer<'a, 'd, ID: Identity, B: data::raw::Payload<'d>, K: Copy> {
     pub(super) timers: &'a mut timers::Schedule<'d, ID>,
     pub(super) writes: &'a mut memory::Arena<'d, ID, B, K>,
     pub(super) flights: &'a flight::raw::Slots<'d, ID>,
-    pub(super) pending: &'a pool::pending::Queue<'d, ID>,
+    pub(super) pending: &'a pending::Queue<'d, ID>,
     pub(super) turn: Turn<'a, 'd>,
 }
 
-impl<'d, ID: Identity + 'd, B: dope_net::link::egress::data::raw::Payload<'d>, K: Copy>
-    Writer<'_, 'd, ID, B, K>
-{
+impl<'d, ID: Identity + 'd, B: data::raw::Payload<'d>, K: Copy> Writer<'_, 'd, ID, B, K> {
     pub(super) fn scope<'a, 'w: 'a, W, M>(
         &'a mut self,
         source: &'a mut types::Control<'w, 'd, ID, W>,
@@ -118,7 +115,7 @@ impl<'d, ID: Identity + 'd, B: dope_net::link::egress::data::raw::Payload<'d>, K
     where
         'd: 'w,
         W: wire::Spec + 'w + 'd,
-        M: crate::network::conn::egress::exec::Mode,
+        M: exec::Mode,
     {
         let schedule = source.io().has_owner().then_some(&mut *self.timers);
         let pending = self.pending.bound(key);
@@ -136,7 +133,7 @@ impl<'d, ID: Identity + 'd, B: dope_net::link::egress::data::raw::Payload<'d>, K
 }
 
 type Parts<'a, 'watch, 'w, 'd, ID, A> = (
-    &'a mut pool::Resident<
+    &'a mut crate::network::Resident<
         'w,
         'd,
         ID,
@@ -148,25 +145,27 @@ type Parts<'a, 'watch, 'w, 'd, ID, A> = (
     Dispatch<'a, 'watch, 'w, 'd, ID, A>,
 );
 
-impl<'a, 'watch, 'w, 'd: 'w, ID, A, E> listener::Fields<'a, 'watch, 'w, 'd, ID, A, E>
+impl<'a, 'watch, 'w, 'd, ID, A> Dispatch<'a, 'watch, 'w, 'd, ID, A>
 where
     ID: Identity + 'd,
     A: handler::Application<'w, 'd, ID>,
-    E: crate::app::env::Spec<Wire = A::Wire>,
 {
-    pub(super) fn parts(self, turn: Turn<'a, 'd>) -> Parts<'a, 'watch, 'w, 'd, ID, A> {
-        let (slab, io) = self.owner.pool.parts();
+    pub(super) fn parts<E: env::Spec<Wire = A::Wire>>(
+        fields: listener::Fields<'a, 'watch, 'w, 'd, ID, A, E>,
+        turn: Turn<'a, 'd>,
+    ) -> Parts<'a, 'watch, 'w, 'd, ID, A> {
+        let (slab, io) = fields.owner.pool.parts();
         (
             slab,
             io.egress,
             Dispatch {
-                app: self.app,
-                accept: self.accept,
-                authority: self.receive_authority,
+                app: fields.app,
+                accept: fields.accept,
+                authority: fields.receive_authority,
                 runtime: io.runtime,
                 writer: Writer {
-                    timers: &mut self.owner.deadlines,
-                    writes: &mut self.owner.writes,
+                    timers: &mut fields.owner.deadlines,
+                    writes: &mut fields.owner.writes,
                     flights: io.flights,
                     pending: io.pending,
                     turn,

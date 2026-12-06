@@ -29,7 +29,7 @@ use {
         },
         executor::{
             drive,
-            session::{self, Session},
+            session::{self, PROPAGATE},
         },
         io::{
             event::net::accept::Failure,
@@ -115,7 +115,7 @@ fn forced_releases_owner() {
                     .try_connect()
                     .expect("connect peer");
                 peer.write_all(b"request").expect("write request");
-                let result = Session::run_for(session, listener, Duration::ZERO, |app| {
+                let result = PROPAGATE.run_for(session, listener, Duration::ZERO, |app| {
                     fibers::TEST
                         .try_wait(app, &admitted, 1)
                         .expect("drive progress");
@@ -213,26 +213,25 @@ fn forced_detaches_credit() {
                 peer.write_wait(Some(GUARD)).expect("peer write timeout");
                 peer.write_all(b"held receive credit")
                     .expect("write retained-credit request");
-                let result = Session::run_for(session, listener, Duration::ZERO, |app| {
+                let result = PROPAGATE.run_for(session, listener, Duration::ZERO, |app| {
                     fibers::TEST
                         .try_wait(app, &retained, 1)
                         .expect("drive progress");
                     Ok::<(), drive::Error>(())
                 });
-                let failure = result
-                    .expect_err("zero-duration quiescence must time out after forced cleanup");
                 assert!(
                     matches!(
-                        &failure,
-                        session::Error::Quiesce {
+                        result,
+                        Err(session::Error::Quiesce {
                             output: Ok(()),
                             drive: drive::Error::QuiescenceTimeout,
                             disarm: None,
-                        }
+                        })
                     ),
-                    "quiescence must preserve completed shutdown and its timeout: {failure:?}"
+                    "quiescence must preserve completed shutdown and its timeout: {result:?}"
                 );
-                Session::run_for(session, Empty {}, Duration::from_secs(2), |_| {})
+                PROPAGATE
+                    .run_for(session, Empty {}, Duration::from_secs(2), |_| {})
                     .expect("drain retained-credit executor");
                 drop(peer);
             }
@@ -240,26 +239,28 @@ fn forced_detaches_credit() {
         .expect("native lifecycle");
     let mut accepts = 0;
     for report in reports.into_events().expect("reclaimed events") {
-        let error = match report {
+        if matches!(
+            report,
             Reclaimed::Accept {
-                result: Err(Failure::Syscall(error)),
+                result: Err(Failure::Syscall(Errno::CANCELED)),
                 flow: Flow::Last,
                 ..
-            } => {
-                accepts += 1;
-                error
             }
-            Reclaimed::Recv {
-                result: Err(error),
-                flow: Flow::Last,
-                ..
-            } => error,
-            _ => panic!("unexpected forced retirement: {report:?}"),
-        };
-        assert!(
-            error.is_canceled(),
-            "unexpected forced retirement: {error:?}"
-        );
+        ) {
+            accepts += 1;
+        } else {
+            assert!(
+                matches!(
+                    report,
+                    Reclaimed::Recv {
+                        result: Err(Errno::CANCELED),
+                        flow: Flow::Last,
+                        ..
+                    }
+                ),
+                "unexpected forced retirement: {report:?}"
+            );
+        }
     }
     assert_eq!(accepts, pending, "each pending accept retires once");
 }
@@ -276,7 +277,6 @@ fn shutdown_scans_capacity() {
             Identity,
             |case| assert!(case.inspect().local_addr().ip().is_loopback()),
         )
-        .result()
         .expect("listener lifecycle");
 }
 
@@ -309,7 +309,6 @@ fn reply_drains_first() {
                     .expect("peer spawn failed");
             },
         )
-        .result()
         .expect("listener lifecycle");
 }
 
@@ -343,23 +342,24 @@ fn control_closes_idle() {
                     .expect("install listener");
 
                 let addr = listener.local_addr();
-                Session::run_for(
-                    session,
-                    host::Host {
-                        listener,
-                        id,
-                        checked: None,
-                    },
-                    Duration::from_secs(2),
-                    |app| {
-                        let peer = Peer::at(addr).try_connect().expect("connect");
-                        fibers::TEST
-                            .try_wait(app, &closed, 1)
-                            .expect("drive progress");
-                        drop(peer);
-                    },
-                )
-                .expect("close idle peer");
+                PROPAGATE
+                    .run_for(
+                        session,
+                        host::Host {
+                            listener,
+                            id,
+                            checked: None,
+                        },
+                        Duration::from_secs(2),
+                        |app| {
+                            let peer = Peer::at(addr).try_connect().expect("connect");
+                            fibers::TEST
+                                .try_wait(app, &closed, 1)
+                                .expect("drive progress");
+                            drop(peer);
+                        },
+                    )
+                    .expect("close idle peer");
             }
         })
         .expect("native lifecycle");
@@ -403,44 +403,45 @@ fn reinstall_rejects_stale() {
                         .expect("install same route");
 
                     let addr = listener.local_addr();
-                    Session::run_for(
-                        session,
-                        host::Host {
-                            listener,
-                            id: Rc::clone(&wanted),
-                            checked: Some((Rc::clone(&matched), checked.clone())),
-                        },
-                        Duration::from_secs(2),
-                        |app| {
-                            let peer = Peer::at(addr).try_connect().expect("connect");
-                            fibers::TEST.try_wait(app, &accepted, 1).expect("accept");
-                            let current = observed.get().expect("accepted id");
-                            if let Some(old) = previous {
-                                wanted.set(Some(old));
-                                fibers::TEST
-                                    .try_wait(app, &checked, 1)
-                                    .expect("query old id");
-                                assert!(
-                                    !matched.get(),
-                                    "previous installation id accessed new connection"
-                                );
-                                peer.write_all(b"x").expect("write after stale close");
-                                fibers::TEST
-                                    .try_wait(app, &received, 1)
-                                    .expect("receive after stale close");
-                                assert_eq!(closed.hits(), 0, "old id closed new connection");
-                                wanted.set(Some(current));
-                                fibers::TEST
-                                    .try_wait(app, &closed, 1)
-                                    .expect("close current id");
-                                assert!(matched.get(), "current id must select its connection");
-                            } else {
-                                previous = Some(current);
-                            }
-                            Backend::reset::<Error>(peer).expect("reset peer");
-                        },
-                    )
-                    .expect("retire listener");
+                    PROPAGATE
+                        .run_for(
+                            session,
+                            host::Host {
+                                listener,
+                                id: Rc::clone(&wanted),
+                                checked: Some((Rc::clone(&matched), checked.clone())),
+                            },
+                            Duration::from_secs(2),
+                            |app| {
+                                let peer = Peer::at(addr).try_connect().expect("connect");
+                                fibers::TEST.try_wait(app, &accepted, 1).expect("accept");
+                                let current = observed.get().expect("accepted id");
+                                if let Some(old) = previous {
+                                    wanted.set(Some(old));
+                                    fibers::TEST
+                                        .try_wait(app, &checked, 1)
+                                        .expect("query old id");
+                                    assert!(
+                                        !matched.get(),
+                                        "previous installation id accessed new connection"
+                                    );
+                                    peer.write_all(b"x").expect("write after stale close");
+                                    fibers::TEST
+                                        .try_wait(app, &received, 1)
+                                        .expect("receive after stale close");
+                                    assert_eq!(closed.hits(), 0, "old id closed new connection");
+                                    wanted.set(Some(current));
+                                    fibers::TEST
+                                        .try_wait(app, &closed, 1)
+                                        .expect("close current id");
+                                    assert!(matched.get(), "current id must select its connection");
+                                } else {
+                                    previous = Some(current);
+                                }
+                                Backend::reset::<Error>(peer).expect("reset peer");
+                            },
+                        )
+                        .expect("retire listener");
                 };
             }
         })
@@ -490,49 +491,50 @@ fn buffers_resume_peer() {
                 )
                 .expect("build listener");
             let address = listener.local_addr();
-            Session::run_for(session, listener, GUARD, |app| {
-                let holder = Peer::at(address).try_connect().expect("holding peer");
-                for count in 1..=2 {
-                    holder.write_all(b"H").expect("hold native buffer");
+            PROPAGATE
+                .run_for(session, listener, GUARD, |app| {
+                    let holder = Peer::at(address).try_connect().expect("holding peer");
+                    for count in 1..=2 {
+                        holder.write_all(b"H").expect("hold native buffer");
+                        fibers::TEST
+                            .try_wait(app, &received, count)
+                            .expect("drive progress");
+                    }
+                    let idle = Peer::at(address).try_connect().expect("idle peer");
                     fibers::TEST
-                        .try_wait(app, &received, count)
+                        .try_wait(app, &accepted, 2)
                         .expect("drive progress");
-                }
-                let idle = Peer::at(address).try_connect().expect("idle peer");
-                fibers::TEST
-                    .try_wait(app, &accepted, 2)
-                    .expect("drive progress");
-                let waiting = Peer::at(address).try_connect().expect("waiting peer");
-                waiting
-                    .write_all(b"N")
-                    .expect("input with both buffers held");
-                fibers::TEST
-                    .try_wait(app, &accepted, 3)
-                    .expect("drive progress");
-                assert_eq!(received.hits(), 2);
-                {
-                    let listener = app.inspect();
-                    assert_eq!(listener.len().get(), 3);
-                    let held = &listener.handler().held;
-                    let [first, second] = held.take();
-                    assert_eq!(first.as_ref().map(|bytes| bytes.as_ref()), Some(&b"H"[..]));
-                    assert_eq!(second.as_ref().map(|bytes| bytes.as_ref()), Some(&b"H"[..]));
-                    held.set([None, second]);
-                    drop(first);
-                }
-                fibers::TEST
-                    .try_wait(app, &received, 3)
-                    .expect("drive progress");
-                {
-                    let listener = app.inspect();
-                    assert_eq!(listener.len().get(), 3);
-                    let [first, second] = listener.handler().held.take();
-                    assert_eq!(first.as_ref().map(|bytes| bytes.as_ref()), Some(&b"N"[..]));
-                    assert_eq!(second.as_ref().map(|bytes| bytes.as_ref()), Some(&b"H"[..]));
-                }
-                drop((holder, idle, waiting));
-            })
-            .expect("retire every native receive");
+                    let waiting = Peer::at(address).try_connect().expect("waiting peer");
+                    waiting
+                        .write_all(b"N")
+                        .expect("input with both buffers held");
+                    fibers::TEST
+                        .try_wait(app, &accepted, 3)
+                        .expect("drive progress");
+                    assert_eq!(received.hits(), 2);
+                    {
+                        let listener = app.inspect();
+                        assert_eq!(listener.len().get(), 3);
+                        let held = &listener.handler().held;
+                        let [first, second] = held.take();
+                        assert_eq!(first.as_ref().map(|bytes| bytes.as_ref()), Some(&b"H"[..]));
+                        assert_eq!(second.as_ref().map(|bytes| bytes.as_ref()), Some(&b"H"[..]));
+                        held.set([None, second]);
+                        drop(first);
+                    }
+                    fibers::TEST
+                        .try_wait(app, &received, 3)
+                        .expect("drive progress");
+                    {
+                        let listener = app.inspect();
+                        assert_eq!(listener.len().get(), 3);
+                        let [first, second] = listener.handler().held.take();
+                        assert_eq!(first.as_ref().map(|bytes| bytes.as_ref()), Some(&b"N"[..]));
+                        assert_eq!(second.as_ref().map(|bytes| bytes.as_ref()), Some(&b"H"[..]));
+                    }
+                    drop((holder, idle, waiting));
+                })
+                .expect("retire every native receive");
         })
         .expect("native lifecycle");
     assert!(

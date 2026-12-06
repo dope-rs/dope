@@ -81,9 +81,8 @@ fn pin_keeps_address() {
         )))
         .expect("native resources");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-    let mut teardown = recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]);
-    Executor(source, settings)
-        .try_run(&mut teardown, |core| {
+    recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()])
+        .try_run(Executor(source, settings), |core| {
             let (server, client) = {
                 let driver = core.driver();
                 (
@@ -96,92 +95,93 @@ fn pin_keeps_address() {
                 )
             };
             let remote = server.local_addr();
-            session::Session::run_for(core, Borrowed { server, client }, TIMEOUT, |app| {
-                let bound: Bound<Span> = TIMEOUT.into();
-                let handle = loop {
-                    let mut turn = app.turn(bound).expect("connection turn");
-                    if let Some((mut ends, step)) = turn.step() {
-                        let handle = ends
-                            .client
-                            .connect(step.now(), remote, &auth, params.clone(), vec![0x42; 8])
-                            .expect("borrowed handler connection");
+            session::PROPAGATE
+                .run_for(core, Borrowed { server, client }, TIMEOUT, |app| {
+                    let bound: Bound<Span> = TIMEOUT.into();
+                    let handle = loop {
+                        let mut turn = app.turn(bound).expect("connection turn");
+                        if let Some((mut ends, step)) = turn.step() {
+                            let handle = ends
+                                .client
+                                .connect(step.now(), remote, &auth, params.clone(), vec![0x42; 8])
+                                .expect("borrowed handler connection");
+                            turn.wait(bound, Duration::from_millis(10))
+                                .expect("connection progress");
+                            break handle;
+                        }
                         turn.wait(bound, Duration::from_millis(10))
-                            .expect("connection progress");
-                        break handle;
-                    }
-                    turn.wait(bound, Duration::from_millis(10))
-                        .expect("connection admission");
-                };
-                loop {
-                    let turn = app.turn(bound).expect("handshake turn");
-                    if local.ready.len() == 1 && peer.ready.len() == 1 {
-                        let _ = turn.finish().expect("handshake settlement");
-                        break;
-                    }
-                    turn.wait(bound, Duration::from_millis(10))
-                        .expect("handshake wait");
-                }
-                assert_eq!(local.created.get(), 1);
-                assert_eq!(peer.created.get(), 1);
-                for counts in [&local, &peer] {
-                    let ready = counts.ready.take();
-                    assert_eq!(ready, [0]);
-                    counts.ready.set(ready);
-                }
-                loop {
-                    let mut turn = app.turn(bound).expect("datagram admission turn");
-                    if let Some((mut ends, step)) = turn.step() {
-                        ends.client
-                            .connections(step.now())
-                            .try_datagram(handle, b"pinned e2e".to_vec())
-                            .expect("retained connection datagram");
+                            .expect("connection admission");
+                    };
+                    loop {
+                        let turn = app.turn(bound).expect("handshake turn");
+                        if local.ready.len() == 1 && peer.ready.len() == 1 {
+                            let _ = turn.finish().expect("handshake settlement");
+                            break;
+                        }
                         turn.wait(bound, Duration::from_millis(10))
-                            .expect("datagram progress");
-                        break;
+                            .expect("handshake wait");
                     }
-                    turn.wait(bound, Duration::from_millis(10))
-                        .expect("datagram admission");
-                }
-                loop {
-                    let turn = app.turn(bound).expect("datagram receive turn");
-                    if peer.bytes.len() == 1 {
-                        let _ = turn.finish().expect("datagram settlement");
-                        break;
+                    assert_eq!(local.created.get(), 1);
+                    assert_eq!(peer.created.get(), 1);
+                    for counts in [&local, &peer] {
+                        let ready = counts.ready.take();
+                        assert_eq!(ready, [0]);
+                        counts.ready.set(ready);
                     }
-                    turn.wait(bound, Duration::from_millis(10))
-                        .expect("datagram wait");
-                }
-                loop {
-                    let mut turn = app.turn(bound).expect("close turn");
-                    if let Some((mut ends, step)) = turn.step() {
-                        assert_eq!(
-                            ends.client.connections(step.now()).try_close(handle),
-                            Ok(())
-                        );
+                    loop {
+                        let mut turn = app.turn(bound).expect("datagram admission turn");
+                        if let Some((mut ends, step)) = turn.step() {
+                            ends.client
+                                .connections(step.now())
+                                .try_datagram(handle, b"pinned e2e".to_vec())
+                                .expect("retained connection datagram");
+                            turn.wait(bound, Duration::from_millis(10))
+                                .expect("datagram progress");
+                            break;
+                        }
                         turn.wait(bound, Duration::from_millis(10))
-                            .expect("close progress");
-                        break;
+                            .expect("datagram admission");
                     }
-                    turn.wait(bound, Duration::from_millis(10))
-                        .expect("close admission");
-                }
-                loop {
-                    let turn = app.turn(bound).expect("local terminal turn");
-                    if local.retired.len() == 1 {
-                        let _ = turn.finish().expect("local terminal settlement");
-                        break;
+                    loop {
+                        let turn = app.turn(bound).expect("datagram receive turn");
+                        if peer.bytes.len() == 1 {
+                            let _ = turn.finish().expect("datagram settlement");
+                            break;
+                        }
+                        turn.wait(bound, Duration::from_millis(10))
+                            .expect("datagram wait");
                     }
-                    turn.wait(bound, Duration::from_millis(10))
-                        .expect("local terminal wait");
-                }
-                stop.fire().expect("shutdown");
-                app.run(TIMEOUT).map(|_| ())
-            })
-            .expect("native retirement")
-            .expect("application");
+                    loop {
+                        let mut turn = app.turn(bound).expect("close turn");
+                        if let Some((mut ends, step)) = turn.step() {
+                            assert_eq!(
+                                ends.client.connections(step.now()).try_close(handle),
+                                Ok(())
+                            );
+                            turn.wait(bound, Duration::from_millis(10))
+                                .expect("close progress");
+                            break;
+                        }
+                        turn.wait(bound, Duration::from_millis(10))
+                            .expect("close admission");
+                    }
+                    loop {
+                        let turn = app.turn(bound).expect("local terminal turn");
+                        if local.retired.len() == 1 {
+                            let _ = turn.finish().expect("local terminal settlement");
+                            break;
+                        }
+                        turn.wait(bound, Duration::from_millis(10))
+                            .expect("local terminal wait");
+                    }
+                    stop.fire().expect("shutdown");
+                    app.run(TIMEOUT).map(|_| ())
+                })
+                .expect("native retirement")
+                .expect("application");
         })
-        .expect("driver retirement");
-    teardown.verify().expect("both native receives retire once");
+        .expect("driver retirement")
+        .expect("both native receives retire once");
     assert_eq!(local.shutting.take(), [(1, 0)]);
     assert_eq!(local.retired.take(), [(2, 1)]);
     assert_eq!(peer.shutting.take(), [(1, 0)]);

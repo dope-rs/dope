@@ -1,5 +1,4 @@
-use dope_net::link::egress::{Entries, Resident, Shortage};
-use o3::mem;
+use dope_net::link::egress::{Credit, Entries, Resident, Shortage};
 use std::mem::size_of;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -27,6 +26,10 @@ impl Amount {
         Resident::new(self.0 as u32)
     }
 
+    pub(super) const fn components(self) -> [u32; 2] {
+        [self.entries().raw(), self.resident().raw()]
+    }
+
     pub(crate) const fn checked_sub(self, removed: Self) -> Result<Self, Shortage> {
         Ok(Self::new(
             match self.entries().checked_sub(removed.entries()) {
@@ -41,10 +44,9 @@ impl Amount {
     }
 }
 
-// SAFETY: both packed u32 components are immutable and cover the complete two-axis amount.
-unsafe impl mem::raw::Amount<2, u32> for Amount {
-    fn get(self) -> [u32; 2] {
-        [(self.0 >> Self::SHIFT) as u32, self.0 as u32]
+impl From<Amount> for Credit {
+    fn from(amount: Amount) -> Self {
+        Self::new(amount.entries(), amount.resident())
     }
 }
 

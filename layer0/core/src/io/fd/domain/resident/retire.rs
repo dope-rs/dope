@@ -100,7 +100,7 @@ impl<'a> Release<'a> {
     ) -> Self {
         let slot = id.slot();
         let index = SlotIndex::from(slot);
-        let entry = store.at(resident::Bound::slot(slot));
+        let entry = store.rows.at(slot);
         let phase = entry.phase();
         Self {
             store,

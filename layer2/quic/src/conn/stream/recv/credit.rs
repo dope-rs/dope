@@ -1,13 +1,6 @@
 use o3::base::cell::region::Identity;
 
-use crate::conn::{
-    self,
-    stream::{
-        Streams,
-        state::{State, streams},
-    },
-};
-use o3::depot;
+use crate::conn;
 use std::{mem, num::NonZero};
 
 use crate::{
@@ -28,6 +21,14 @@ pub struct Credit<'conn, const CONNECTION: bool = true> {
 }
 
 impl<'conn, const CONNECTION: bool> Credit<'conn, CONNECTION> {
+    pub fn release<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
+        self,
+        access: &mut Access<'conn, 'd, DOMAIN, B, TRACKED>,
+    ) {
+        map::raw::release(self, access);
+        access.machine.mark(conn::Effects::STREAMS);
+    }
+
     pub fn len(&self) -> usize {
         self.credit.len()
     }
@@ -225,39 +226,3 @@ const _: () = {
     assert!(mem::size_of::<Detached>() == 3 * mem::size_of::<u64>());
     assert!(mem::size_of::<Detached<false>>() == mem::size_of::<Detached>());
 };
-
-impl<'conn, const CONNECTION: bool> Credit<'conn, CONNECTION> {
-    pub fn release<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
-        self,
-        access: &mut Access<'conn, 'd, DOMAIN, B, TRACKED>,
-    ) {
-        let credit = self.credit;
-        if let Some(bytes) = NonZero::new(credit.bytes) {
-            let conn = &mut access.machine;
-            let ctrl = &mut conn.protocol.control;
-            let Streams { state, events } = &mut conn.streams;
-            let local = state.local();
-            let State {
-                resident: table,
-                receive: recv,
-                ..
-            } = state;
-            let starts = recv.initial_stream_data;
-            let map = &mut recv.map;
-            // SAFETY: Access and credit retain the same invariant connection brand.
-            // This positive debt prevents the original occupied epoch's reclamation.
-            let entry =
-                unsafe { depot::raw::Project::project(&mut map.core, *credit.handle.0.value()) };
-            let slot = map::Occupied {
-                entry,
-                arena: &map.ranges,
-            };
-            let id = slot.id();
-            let base = starts.credit(streams::Relative::new(id, local));
-            let free = bytes.get() as u64;
-            let retired = slot.finish(base, free, ctrl, table, events);
-            state.finish_recv::<CONNECTION>(free, retired, ctrl);
-        }
-        access.machine.mark(conn::Effects::STREAMS);
-    }
-}

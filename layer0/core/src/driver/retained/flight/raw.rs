@@ -29,7 +29,7 @@ use crate::{
         event::{Member, net::Owned},
         fd::handles,
         fs,
-        socket::{self, msg, option, pending},
+        socket::{self, msg, option, peer, pending},
         transfer,
     },
 };
@@ -95,6 +95,17 @@ impl<'d, Tag: route::Tag> Slots<'d, Tag> {
             class: marker::PhantomData,
         })
     }
+    pub(crate) fn admit<'a, C: Class + kind::Flight>(
+        &self,
+        driver: &'a mut driver::Local<'d>,
+        target: route::Operation<'d, Tag, C>,
+    ) -> Result<(driver::Admission<'a>, flight::Reserved<'d, C>), result::SubmitError> {
+        // SAFETY: the fixed native queue admission cannot reenter the flight free list.
+        let front = unsafe { self.front(target) }?;
+        let native = driver.try_admit()?;
+        Ok((native, front.into()))
+    }
+
     pub(in crate::driver::retained::flight) fn new(
         slots: storage::raw::Slots<'d, Target, INDEX_BITS, GENERATION_BITS>,
         driver: driver::Invariant<'d>,
@@ -113,10 +124,7 @@ impl<'d, Tag: route::Tag + route::Select<kind::Recv>> Slots<'d, Tag> {
         fd: &handles::Descriptor<'d>,
         target: route::Target<'d, Tag>,
     ) -> Result<flight::Flight<'d, kind::Recv>, result::SubmitError> {
-        // SAFETY: native admission cannot access this group's free list.
-        let front = unsafe { self.front(target.operation::<kind::Recv>()) }?;
-        let native = driver.native().try_admit()?;
-        let reserved = flight::Reserved::from(front);
+        let (native, reserved) = self.admit(driver, target.operation::<kind::Recv>())?;
         Guard::<Host<Backend>>::recv(native, fd.slot(), flight::Echo::from(&reserved));
         Ok(reserved.into())
     }
@@ -129,10 +137,7 @@ impl<'d, Tag: route::Tag + route::Select<kind::Send>> Slots<'d, Tag> {
         fd: &handles::Descriptor<'d>,
         target: route::Target<'d, Tag>,
     ) -> Result<flight::Flight<'d, kind::Send>, result::SubmitError> {
-        // SAFETY: native admission cannot access this group's free list.
-        let front = unsafe { self.front(target.operation::<kind::Send>()) }?;
-        let native = driver.native().try_admit()?;
-        let reserved = flight::Reserved::from(front);
+        let (native, reserved) = self.admit(driver, target.operation::<kind::Send>())?;
         Guard::<Host<Backend>>::shutdown(native, fd.slot(), flight::Echo::from(&reserved));
         Ok(reserved.into())
     }
@@ -145,10 +150,7 @@ impl<'d, Tag: route::Tag> Slots<'d, Tag> {
         fd: &handles::Datagram<'d>,
         target: route::Operation<'d, Tag, kind::Recv>,
     ) -> Result<flight::Flight<'d, kind::Recv>, result::SubmitError> {
-        // SAFETY: native admission cannot access this group's free list.
-        let front = unsafe { self.front(target) }?;
-        let native = driver.native().try_admit()?;
-        let reserved = flight::Reserved::from(front);
+        let (native, reserved) = self.admit(driver, target)?;
         Guard::<Host<Backend>>::recv_msg(native, fd, flight::Echo::from(&reserved));
         Ok(reserved.into())
     }
@@ -161,10 +163,7 @@ impl<'d, Tag: route::Tag> Slots<'d, Tag> {
         fd: &handles::Descriptor<'d>,
         target: route::Operation<'d, Tag, kind::Accept>,
     ) -> Result<flight::Flight<'d, kind::Accept>, result::SubmitError> {
-        // SAFETY: native admission cannot access this group's free list.
-        let front = unsafe { self.front(target) }?;
-        let native = driver.native().try_admit()?;
-        let reserved = flight::Reserved::from(front);
+        let (native, reserved) = self.admit(driver, target)?;
         Guard::<Host<Backend>>::accept_multi(native, fd.slot(), flight::Echo::from(&reserved));
         Ok(reserved.into())
     }
@@ -185,10 +184,7 @@ impl<'d, Tag: route::Tag> Slots<'d, Tag> {
         'd: 'r,
         Tag: route::Select<kind::Send>,
     {
-        // SAFETY: native admission cannot access this group's free list.
-        let front = unsafe { self.front(target.operation::<kind::Send>()) }?;
-        let native = context.native().try_admit()?;
-        let reserved = flight::Reserved::from(front);
+        let (native, reserved) = self.admit(context, target.operation::<kind::Send>())?;
         // SAFETY: the caller retains this descriptor and immutable prefix.
         unsafe {
             admit::raw::Retain::<Host<Backend>>::send(
@@ -215,10 +211,7 @@ impl<'d, Tag: route::Tag> Slots<'d, Tag> {
         'd: 'r,
         Tag: route::Select<kind::Send>,
     {
-        // SAFETY: native admission cannot access this group's free list.
-        let front = unsafe { self.front(target.operation::<kind::Send>()) }?;
-        let native = context.native().try_admit()?;
-        let reserved = flight::Reserved::from(front);
+        let (native, reserved) = self.admit(context, target.operation::<kind::Send>())?;
         // SAFETY: the caller retains this descriptor and immutable message graph.
         unsafe {
             admit::raw::Retain::<Host<Backend>>::send_msg(
@@ -241,10 +234,7 @@ impl<'d, Tag: route::Tag> Slots<'d, Tag> {
         peer: &mut addr::Storage,
         target: route::Operation<'d, Tag, kind::Accept>,
     ) -> Result<flight::Flight<'d, kind::Accept>, result::SubmitError> {
-        // SAFETY: native admission cannot access this group's free list.
-        let front = unsafe { self.front(target) }?;
-        let native = context.native().try_admit()?;
-        let reserved = flight::Reserved::from(front);
+        let (native, reserved) = self.admit(context, target)?;
         // SAFETY: the caller retains this listener and exclusive peer output.
         unsafe {
             admit::raw::Retain::<Host<Backend>>::accept(
@@ -268,10 +258,7 @@ impl<'d, Tag: route::Tag> Slots<'d, Tag> {
         'd: 'r,
     {
         let (raw, target) = entry.into_parts();
-        // SAFETY: native admission cannot access this group's free list.
-        let front = unsafe { self.front(target) }?;
-        let native = context.native().try_admit()?;
-        let reserved = flight::Reserved::from(front);
+        let (native, reserved) = self.admit(context, target)?;
         // SAFETY: the caller retains every file request borrow through completion.
         unsafe {
             admit::raw::Retain::<Host<Backend>>::file(native, raw, flight::Echo::from(&reserved))
@@ -281,6 +268,54 @@ impl<'d, Tag: route::Tag> Slots<'d, Tag> {
 }
 
 impl<'d, Tag: route::Tag> Slots<'d, Tag> {
+    pub fn tune(
+        &self,
+        driver: &mut driver::Local<'d>,
+        target: route::Target<'d, Tag>,
+        fd: handles::Descriptor<'d>,
+        options: option::Set,
+    ) -> Result<option::Tuning<'d>, pending::Rejection<'d>>
+    where
+        Tag: route::Select<kind::Tuning>,
+    {
+        let slot = fd.slot();
+        // SAFETY: the submitted descriptor and its branded flight stay owned through completion.
+        // The native queue cannot reenter the free list or relocate its pinned option values.
+        unsafe {
+            admit::raw::Socket::<Host<Backend>, { option::MAX_STREAM_OPTIONS }>::tune(
+                &mut *driver.backend,
+                (self, target.operation::<kind::Tuning>()),
+                (fd, driver.driver.brand),
+                slot,
+                options.non_empty().map(option::NonEmpty::split),
+                &mut driver.retry,
+            )
+        }
+    }
+
+    pub fn peer(
+        &self,
+        driver: &mut driver::Local<'d>,
+        target: route::Target<'d, Tag>,
+        fd: handles::Descriptor<'d>,
+    ) -> Result<peer::Query<'d>, pending::Rejection<'d>>
+    where
+        Tag: route::Select<kind::Tuning>,
+    {
+        let slot = fd.slot();
+        // SAFETY: the same branded descriptor and flight retain the native output until completion.
+        // The native queue cannot reenter this group's free list.
+        unsafe {
+            admit::raw::Socket::<Host<Backend>, { option::MAX_STREAM_OPTIONS }>::peer(
+                &mut *driver.backend,
+                (self, target.operation::<kind::Tuning>()),
+                (fd, driver.driver.brand),
+                slot,
+                &mut driver.retry,
+            )
+        }
+    }
+
     /// # Safety
     /// The descriptor, target and slots belong to this driver's scope. Retain the
     /// exact address and descriptor through terminal completion or quiescence.
@@ -345,12 +380,12 @@ impl<'d, Tag: route::Tag, B> Backing<'d, Tag, B> {
         Option<slot::Occupied<'slot, storage::raw::Retiring<B, true>>>,
         Member<'event, 'd, Owned<'d>, S>,
     > {
-        match done.get().completion.attachment(&self.slots) {
+        match done.get().completion.sink().attachment(&self.slots) {
             Some(true) => {}
             Some(false) => return Ok(None),
             None => return Err(done),
         }
-        let complete = Owned::consume(done.into_slot());
+        let (complete, ()) = done.take().0.completion.into_parts();
         // SAFETY: same-group admission proves B's allocation layout; ATTACHED
         // retains initialization after any intervening quiescent Finish.
         Ok(Some(unsafe {

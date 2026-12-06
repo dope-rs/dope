@@ -3,21 +3,23 @@ use crate::conn::output::journals::table::Table;
 use crate::conn::output::transmit::packet::records::Frames;
 use crate::conn::output::{
     control::{encode, journal::storage},
-    journals::{self, pools},
+    journals::{self, pools, window},
 };
 use crate::conn::stream::state::{State, transmit::log};
+use crate::conn::wire::crypto::tx::stores;
+use crate::proto::recovery::numbers::Space;
 use crate::stream;
 use o3::depot::capacity;
-use std::num::NonZero;
+use std::{marker::PhantomData, num::NonZero};
 
 pub(in crate::conn::output) struct Record<K> {
-    pub(in crate::conn::output) kind: std::marker::PhantomData<K>,
+    pub(in crate::conn::output) kind: PhantomData<K>,
     pub(in crate::conn::output) pending: usize,
     pub(in crate::conn::output) sent: u64,
     pub(in crate::conn::output) next: NonZero<usize>,
 }
 
-impl<K: crate::proto::recovery::numbers::Space> Record<K> {
+impl<K: Space> Record<K> {
     /// # Safety
     /// The same frozen emission retains its Machine, selected owners, exact admitted counts
     /// and nonzero inner length through stream and packet admission without mutation.
@@ -31,8 +33,8 @@ impl<K: crate::proto::recovery::numbers::Space> Record<K> {
         protocol: &mut conn::Protocol<DOMAIN>,
         state: &mut State<'_, B>,
         frames: &mut Frames<'_, CONTROLS, STREAMS>,
-        sent: &journals::Sent,
-        crypto: Option<crate::conn::wire::crypto::tx::stores::Key>,
+        sent: &journals::Packet<(), ()>,
+        crypto: Option<stores::Key>,
     ) {
         let Table {
             rings,
@@ -41,12 +43,8 @@ impl<K: crate::proto::recovery::numbers::Space> Record<K> {
             flight,
         } = &mut protocol.egress.recovery.packet_journals;
         let window = K::EPOCH.bind_mut(rings);
-        let capacity = window.block.extent().get();
-        let ring = window.block.state_mut();
-        let physical = ring.physical(capacity, ring.len.get());
         // SAFETY: admission retained this vacant tail through sealing.
-        let packet =
-            unsafe { (&mut *window.block.as_mut_ptr().add(physical)).write(sent.tracked(crypto)) };
+        let (packet, count) = unsafe { window::raw::tail(window, sent.tracked(crypto)) };
         let charged = packet.flight();
         if STREAMS != 0 {
             // SAFETY: these are the unchanged selections and approved scalar totals.
@@ -93,7 +91,6 @@ impl<K: crate::proto::recovery::numbers::Space> Record<K> {
         }
         *len = self.next.get();
         *flight += charged;
-        let state = window.block.state_mut();
-        state.len = capacity::Count::new(state.len.raw() + 1);
+        *count = capacity::Count::new(count.raw() + 1);
     }
 }

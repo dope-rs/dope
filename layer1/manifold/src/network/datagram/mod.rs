@@ -7,7 +7,11 @@ use dope_core::{
     },
     io::{datagram, event},
 };
-use o3::{base::num::bounded::Overflow, buffer::bytes::bounded, mem};
+use o3::{
+    base::num::bounded::Overflow,
+    buffer::{bytes::bounded, resident::Charge},
+    mem,
+};
 
 pub mod group;
 pub mod packet;
@@ -15,10 +19,21 @@ pub mod plan;
 mod prepared;
 pub mod send;
 pub mod socket;
+use send::flights;
 
 type Tag<ID, K> = <ID as route::Materialize<K>>::With;
 type Delivery<'event, 'd, ID, T> =
     ControlFlow<event::Dispatch<'event, 'd, PhantomData<ID>>, Option<T>>;
+type Received<'turn, 'd> =
+    Result<(net::SocketAddr, packet::Packet<'turn, 'd>), datagram::ReceiveError>;
+type Queued<'d, B, M> = (
+    send::Payload<B>,
+    (Option<Charge<'d>>, <M as send::Mode>::Queued),
+);
+type Flight<'d, B, M> = (
+    send::Payload<B>,
+    (<M as send::Mode>::Flight, flights::Message<'d>),
+);
 
 pub use prepared::Prepared;
 pub const GSO_LIMITS: Option<datagram::GsoLimits> = datagram::GSO_LIMITS;

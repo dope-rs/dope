@@ -71,9 +71,8 @@ fn reject_reuses_slot() {
             .seal(&[0_u8; 1200])
             .expect("Initial");
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-        let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-        Executor(source, settings)
-            .try_run(&mut teardown, |core| {
+        recovery::Teardown::new([Id::fixed::<0>()])
+            .try_run(Executor(source, settings), |core| {
                 let endpoint = plan
                     .bind(
                         Reject {
@@ -85,90 +84,94 @@ fn reject_reuses_slot() {
                     )
                     .expect("rejecting endpoint");
                 let remote = endpoint.local_addr();
-                session::Session::run_for(core, endpoint, TIMEOUT, |app| {
-                    let bound: Bound<Span> = TIMEOUT.into();
-                    let (first, rejected) = Tracker::activity(|| {
+                session::PROPAGATE
+                    .run_for(core, endpoint, TIMEOUT, |app| {
+                        let bound: Bound<Span> = TIMEOUT.into();
+                        let (first, rejected) = Tracker::activity(|| {
+                            assert_eq!(
+                                socket.send_to(&initial, remote).expect("first Initial"),
+                                initial.len()
+                            );
+                            loop {
+                                let mut turn = app.turn(bound).expect("rejected input turn");
+                                let first = turn.step().and_then(|(endpoint, _)| {
+                                    if endpoint.handler().attempts.len() != 1 {
+                                        return None;
+                                    }
+                                    assert_eq!(endpoint.len(), 0);
+                                    assert!(endpoint.handler().closed.is_empty());
+                                    let first = endpoint.handler().attempts[0];
+                                    assert!(endpoint.inspect(first).is_none());
+                                    Some(first)
+                                });
+                                if let Some(first) = first {
+                                    let _ = turn.finish().expect("rejection settlement");
+                                    break first;
+                                }
+                                turn.wait(bound, Duration::from_millis(10))
+                                    .expect("rejection wait");
+                            }
+                        });
+                        assert_eq!(rejected.allocations, rejected.deallocations);
+                        assert_eq!(rejected.allocated_bytes, rejected.deallocated_bytes);
                         assert_eq!(
-                            socket.send_to(&initial, remote).expect("first Initial"),
+                            socket.send_to(&initial, remote).expect("same Initial"),
                             initial.len()
                         );
-                        loop {
-                            let mut turn = app.turn(bound).expect("rejected input turn");
-                            let first = turn.step().and_then(|(endpoint, _)| {
-                                if endpoint.handler().attempts.len() != 1 {
-                                    return None;
-                                }
-                                assert_eq!(endpoint.len(), 0);
-                                assert!(endpoint.handler().closed.is_empty());
-                                let first = endpoint.handler().attempts[0];
+                        let second = loop {
+                            let mut turn = app.turn(bound).expect("replacement turn");
+                            let second = turn.step().and_then(|(mut endpoint, step)| {
+                                let second = endpoint.sole()?;
+                                assert_eq!(second.index(), first.index());
+                                assert_eq!(second.generation(), first.generation() + 1);
+                                assert_eq!(endpoint.handler().attempts, [first, second]);
                                 assert!(endpoint.inspect(first).is_none());
-                                Some(first)
+                                assert_eq!(
+                                    endpoint.connections(step.now()).try_close(second),
+                                    Ok(())
+                                );
+                                assert_eq!(
+                                    endpoint.connections(step.now()).try_close(second),
+                                    Err(errors::Access::Closed)
+                                );
+                                Some(second)
                             });
-                            if let Some(first) = first {
-                                let _ = turn.finish().expect("rejection settlement");
-                                break first;
+                            if let Some(second) = second {
+                                turn.wait(bound, Duration::from_millis(10))
+                                    .expect("close progress");
+                                break second;
                             }
                             turn.wait(bound, Duration::from_millis(10))
-                                .expect("rejection wait");
-                        }
-                    });
-                    assert_eq!(rejected.allocations, rejected.deallocations);
-                    assert_eq!(rejected.allocated_bytes, rejected.deallocated_bytes);
-                    assert_eq!(
-                        socket.send_to(&initial, remote).expect("same Initial"),
-                        initial.len()
-                    );
-                    let second = loop {
-                        let mut turn = app.turn(bound).expect("replacement turn");
-                        let second = turn.step().and_then(|(mut endpoint, step)| {
-                            let second = endpoint.sole()?;
-                            assert_eq!(second.index(), first.index());
-                            assert_eq!(second.generation(), first.generation() + 1);
-                            assert_eq!(endpoint.handler().attempts, [first, second]);
-                            assert!(endpoint.inspect(first).is_none());
-                            assert_eq!(endpoint.connections(step.now()).try_close(second), Ok(()));
-                            assert_eq!(
-                                endpoint.connections(step.now()).try_close(second),
-                                Err(errors::Access::Closed)
-                            );
-                            Some(second)
-                        });
-                        if let Some(second) = second {
-                            turn.wait(bound, Duration::from_millis(10))
-                                .expect("close progress");
-                            break second;
-                        }
-                        turn.wait(bound, Duration::from_millis(10))
-                            .expect("replacement wait");
-                    };
-                    loop {
-                        let mut turn = app.turn(bound).expect("retirement turn");
-                        let retired = turn.step().is_some_and(|(endpoint, _)| {
-                            if endpoint.handler().closed.is_empty() {
-                                return false;
+                                .expect("replacement wait");
+                        };
+                        loop {
+                            let mut turn = app.turn(bound).expect("retirement turn");
+                            let retired = turn.step().is_some_and(|(endpoint, _)| {
+                                if endpoint.handler().closed.is_empty() {
+                                    return false;
+                                }
+                                assert!(matches!(
+                                    endpoint.handler().closed.as_slice(),
+                                    [(closed, app)] if *closed == second && app == b"connection"
+                                ));
+                                assert_eq!(endpoint.handler().certificates, 0);
+                                true
+                            });
+                            if retired {
+                                let _ = turn.finish().expect("retirement settlement");
+                                break;
                             }
-                            assert!(matches!(
-                                endpoint.handler().closed.as_slice(),
-                                [(closed, app)] if *closed == second && app == b"connection"
-                            ));
-                            assert_eq!(endpoint.handler().certificates, 0);
-                            true
-                        });
-                        if retired {
-                            let _ = turn.finish().expect("retirement settlement");
-                            break;
+                            turn.wait(bound, Duration::from_millis(10))
+                                .expect("retirement wait");
                         }
-                        turn.wait(bound, Duration::from_millis(10))
-                            .expect("retirement wait");
-                    }
-                    stop.fire().expect("shutdown");
-                    app.run(TIMEOUT).map(|_| ())
-                })
-                .expect("native retirement")
-                .expect("application");
+                        stop.fire().expect("shutdown");
+                        app.run(TIMEOUT).map(|_| ())
+                    })
+                    .expect("native retirement")
+                    .expect("application");
             })
-            .expect("driver retirement");
-        teardown.verify().expect("native receive retires once");
+            .expect("driver retirement")
+            .expect("native receive retires once");
     });
     assert_eq!(total.allocations, total.deallocations);
     assert_eq!(total.allocated_bytes, total.deallocated_bytes);

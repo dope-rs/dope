@@ -1,6 +1,11 @@
 use std::{mem, os::fd};
 
-use crate::driver::route::{indices, table::bounds};
+use dope_sys::{engine, io::reactor::complete::Observe};
+
+use crate::{
+    Backend, Engine,
+    driver::route::{indices, table::bounds},
+};
 
 mod cause;
 mod error;
@@ -8,6 +13,16 @@ pub mod fault;
 
 pub use cause::Cause;
 pub use error::Error;
+
+trait Native {
+    type Observation;
+    type Error;
+}
+
+impl Native for Backend {
+    type Observation = <Engine as Observe>::Observation;
+    type Error = <Engine as engine::raw::Poll>::Error;
+}
 
 /// Exact reactor operation that failed on a readiness-queue backend.
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]

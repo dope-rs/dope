@@ -1,4 +1,4 @@
-use dope_core::executor::{Build as _, Requested, session::Session};
+use dope_core::executor::{Build as _, Requested, session::PROPAGATE};
 use dope_test::{harness::scenario::TIMEOUT, reclaim::Events};
 pub mod common;
 
@@ -34,24 +34,25 @@ fn manual_observes_drop() {
                 .try_add(time::Duration::from_millis(1))
                 .expect("manual start deadline");
             assert!(
-                Session::run_at(
-                    sess,
-                    Count {
-                        stops: Rc::clone(&stops),
-                        ends: Rc::clone(&ends),
-                        root: Some((Rc::clone(&root), Rc::clone(&ordered)))
-                    },
-                    start,
-                    TIMEOUT,
-                    |app| {
-                        let alive = app
-                            .drive_on((start, TIMEOUT), ReadyDrop(Rc::clone(&root)))
-                            .expect("manual fixed point");
-                        assert!(clock::Deadline::from(clock.now()) == start);
-                        assert!(alive, "root is alive when polled");
-                    }
-                )
-                .is_ok()
+                PROPAGATE
+                    .run_at(
+                        sess,
+                        Count {
+                            stops: Rc::clone(&stops),
+                            ends: Rc::clone(&ends),
+                            root: Some((Rc::clone(&root), Rc::clone(&ordered)))
+                        },
+                        start,
+                        TIMEOUT,
+                        |app| {
+                            let alive = app
+                                .drive_on((start, TIMEOUT), ReadyDrop(Rc::clone(&root)))
+                                .expect("manual fixed point");
+                            assert!(clock::Deadline::from(clock.now()) == start);
+                            assert!(alive, "root is alive when polled");
+                        }
+                    )
+                    .is_ok()
             );
         },
         |result| result.expect("executor completion"),
@@ -85,26 +86,27 @@ fn terminal_drops_root() {
         &mut reports,
         |_, _, sess| {
             assert!(
-                Session::run_for(
-                    sess,
-                    Count {
-                        stops: Rc::clone(&stops),
-                        ends: Rc::clone(&ends),
-                        root: None
-                    },
-                    TIMEOUT,
-                    |app| {
-                        assert!(matches!(
-                            app.drive(Dropped {
-                                dropped: Rc::clone(&drop),
-                                valid: Rc::clone(&valid),
-                            }),
-                            Err(drive::Error::Shutdown)
-                        ));
-                        assert!(drop.get(), "root drops before application shutdown");
-                    }
-                )
-                .is_ok()
+                PROPAGATE
+                    .run_for(
+                        sess,
+                        Count {
+                            stops: Rc::clone(&stops),
+                            ends: Rc::clone(&ends),
+                            root: None
+                        },
+                        TIMEOUT,
+                        |app| {
+                            assert!(matches!(
+                                app.drive(Dropped {
+                                    dropped: Rc::clone(&drop),
+                                    valid: Rc::clone(&valid),
+                                }),
+                                Err(drive::Error::Shutdown)
+                            ));
+                            assert!(drop.get(), "root drops before application shutdown");
+                        }
+                    )
+                    .is_ok()
             );
         },
         |result| result.expect("executor completion"),
@@ -148,46 +150,47 @@ fn drain_orders_completion() {
             (),
             &mut reports,
             |_, _, sess| {
-                let result = Session::run(
-                    sess,
-                    DrainProbe {
-                        begun: Rc::clone(&begun),
-                        forced: Rc::clone(&forced),
-                        remaining: left,
-                        deadline: None,
-                        shutdown: None,
-                    },
-                    |app| {
-                        let root = Outcome {
-                            output,
-                            polls: &polls,
-                            dropped: &dropped,
-                            begun: &begun,
-                        };
-                        if !draining {
-                            return match app.drive_until(root).expect("root or shutdown") {
+                let result = PROPAGATE
+                    .run(
+                        sess,
+                        DrainProbe {
+                            begun: Rc::clone(&begun),
+                            forced: Rc::clone(&forced),
+                            remaining: left,
+                            deadline: None,
+                            shutdown: None,
+                        },
+                        |app| {
+                            let root = Outcome {
+                                output,
+                                polls: &polls,
+                                dropped: &dropped,
+                                begun: &begun,
+                            };
+                            if !draining {
+                                return match app.drive_until(root).expect("root or shutdown") {
+                                    ControlFlow::Break(output) => output,
+                                    ControlFlow::Continue(request) => {
+                                        let _: Requested<shutdown::Source> = request;
+                                        Ok(())
+                                    }
+                                };
+                            }
+                            match app.drive_drain(config, root).expect("root or shutdown") {
                                 ControlFlow::Break(output) => output,
-                                ControlFlow::Continue(request) => {
-                                    let _: Requested<shutdown::Source> = request;
+                                ControlFlow::Continue(report) => {
+                                    let expected = if left == usize::MAX {
+                                        drain::Outcome::Forced
+                                    } else {
+                                        drain::Outcome::Quiesced
+                                    };
+                                    assert!(report.outcome() == expected);
                                     Ok(())
                                 }
-                            };
-                        }
-                        match app.drive_drain(config, root).expect("root or shutdown") {
-                            ControlFlow::Break(output) => output,
-                            ControlFlow::Continue(report) => {
-                                let expected = if left == usize::MAX {
-                                    drain::Outcome::Forced
-                                } else {
-                                    drain::Outcome::Quiesced
-                                };
-                                assert!(report.outcome() == expected);
-                                Ok(())
                             }
-                        }
-                    },
-                )
-                .expect("application cleanup");
+                        },
+                    )
+                    .expect("application cleanup");
                 assert_eq!(result, if output.is_pending() { Ok(()) } else { Err(19) });
             },
             |result| result.expect("executor completion"),

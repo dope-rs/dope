@@ -1,4 +1,4 @@
-use dope::core::executor::{Build as _, session::Session};
+use dope::core::executor::{Build as _, session::PROPAGATE};
 use rustls::ServerConnection;
 use std::{mem::MaybeUninit, num::NonZero, time::Duration};
 
@@ -24,7 +24,8 @@ use dope_test::{
     reclaim::Reports,
 };
 use dope_tls::tls::{Tls, endpoint::layout::Staged};
-use o3::buffer::{self, hold, resident, storage::Shared, write::consume::Consume};
+use o3::buffer::storage::{Owned, Shared};
+use o3::buffer::{self, hold, resident, write::consume::Consume};
 
 use crate::common::{
     fiber::{App, Bound, FIRST, MAX_CONNECTIONS, Peer},
@@ -168,7 +169,7 @@ fn run_credit(body: &'static [u8], recv: Receive, joined: bool, fail: bool, esca
                         Ok::<(), Error>(())
                     },
                     |peers| {
-                        let driven = Session::run_for(scope, App { pool }, TIMEOUT, |app| {
+                        let driven = PROPAGATE.run_for(scope, App { pool }, TIMEOUT, |app| {
                             let held = app.drive(accept.accept());
                             let held = held.expect("drive held connection accept");
                             let mut held = held.ok().expect("accept held connection");
@@ -216,6 +217,16 @@ fn run_credit(body: &'static [u8], recv: Receive, joined: bool, fail: bool, esca
                                     assert_eq!(next, body);
                                 });
                                 assert_eq!(alloc, (0, 0));
+                                let view = buffer::View::new(&*first)
+                                    .get(1..body.len())
+                                    .expect("retained subrange");
+                                let mut copy = MaybeUninit::<Owned<resident::Budget<'_>>>::uninit();
+                                hold::raw::Retain::try_copy(view, &budget, &mut copy)
+                                    .expect("copy the selected TLS bytes");
+                                // SAFETY: the successful copy initialized exactly this output.
+                                let copy = unsafe { copy.assume_init() };
+                                assert_eq!(copy.as_ref(), &body[1..]);
+                                assert_ne!(copy.as_ref().as_ptr(), view.as_slice().as_ptr());
                             }
                             assert_eq!(first.as_ref(), body);
 

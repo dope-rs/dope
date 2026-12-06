@@ -3,7 +3,7 @@ use std::task;
 use dope_core::driver::{
     self,
     route::{Identity, KeyTag},
-    schedule::{app::Work, ready},
+    schedule::app::Work,
 };
 use o3::{
     base::{cell::region, marker::ThreadBound, time::Positive},
@@ -13,18 +13,17 @@ use o3::{
 use crate::{
     app::receive::Failure,
     client::{
+        Destination,
         app::{self, resume},
         close, conn,
     },
-    network::{
-        conn::egress::{self, metadata::Queue},
-        wire,
-    },
+    network::{conn::egress, wire},
 };
 
 use codec::{
     Codec as _,
     staging::{self, Buffer as _},
+    storage::Access as _,
 };
 use response::work;
 
@@ -45,7 +44,7 @@ where
         <N::Continuation as resume::Mode<'w, 'd, W, N, ID>>::Pending,
 }
 
-impl<'w, 'd: 'w, ID, N, W> AsMut<N::ConnState> for Connection<'w, 'd, ID, N, W>
+impl<'w, 'd, ID, N, W> AsMut<N::ConnState> for Connection<'w, 'd, ID, N, W>
 where
     ID: Identity + 'd,
     W: wire::Spec + 'd,
@@ -90,8 +89,6 @@ pub trait Observation<'d, A, S, ID: Identity = KeyTag<0>> {
 impl<'d, A, S, ID: Identity> Observation<'d, A, S, ID> for () {
     type Receipt = ();
 }
-
-pub type Destination<'a, 'd, ID, B> = (conn::Id<'d, ID>, ready::Target<'d>, Queue<'a, 'd, B>);
 
 pub trait Parser<'w, 'd: 'w, W, ID: Identity + 'd = KeyTag<0>>:
     app::Application<'w, 'd, W, ID, Continuation = resume::Retained>
@@ -141,7 +138,7 @@ where
     fn decode<A: work::Admission>(
         &mut self,
         conn: &mut Connection<'w, 'd, ID, Self, W>,
-        destination: Destination<'_, 'd, ID, Self::Send>,
+        output: Destination<'_, 'd, Self::Send, ID>,
         budget: &resident::Budget<'d>,
         work: &mut A,
         close: &conn::Closing,
@@ -151,7 +148,7 @@ where
     fn decode_eof<A: work::Admission>(
         &mut self,
         conn: &mut Connection<'w, 'd, ID, Self, W>,
-        destination: Destination<'_, 'd, ID, Self::Send>,
+        output: Destination<'_, 'd, Self::Send, ID>,
         budget: &resident::Budget<'d>,
         work: &mut A,
         close: &impl close::Request,
@@ -166,7 +163,7 @@ type Parts<'a, 'd, C, S, A, P> = (
     &'a mut response::raw::Pending<P>,
 );
 
-impl<'w, 'd: 'w, ID, N, W> Connection<'w, 'd, ID, N, W>
+impl<'w, 'd, ID, N, W> Connection<'w, 'd, ID, N, W>
 where
     ID: Identity + 'd,
     W: wire::Spec + 'd,
@@ -191,11 +188,11 @@ where
     }
 
     pub fn limit(&self) -> staging::Limit {
-        N::Codec::source(&self.input.0).stage.limit()
+        self.input.0.source().stage.limit()
     }
 
     pub fn direct(&mut self) -> &mut response::raw::Pending<N::Pending> {
-        N::Codec::edit(&mut self.input.0).0.direct();
+        self.input.0.edit().0.direct();
         &mut self.continuation
     }
 
@@ -206,7 +203,7 @@ where
     }
 
     pub(in crate::client) fn is_empty(&self) -> bool {
-        let source = N::Codec::source(&self.input.0);
+        let source = self.input.0.source();
         source.as_ref().is_empty()
             && !matches!(
                 &source.received,
@@ -218,12 +215,12 @@ where
     pub(in crate::client) fn discard(&mut self, codec: &N::Codec) {
         let (storage, state) = &mut self.input;
         let source = if matches!(
-            N::Codec::source(storage).received,
+            (*storage).source().received,
             codec::Received::Chunk { active: true, .. }
         ) {
             codec.restart(storage, state)
         } else {
-            N::Codec::edit(storage)
+            storage.edit()
         };
         match &mut source.0.received {
             codec::Received::Staged { pending, .. } => *pending = None,
@@ -247,7 +244,7 @@ where
         work: &mut A,
         duplex: bool,
     ) -> Result<bool, Failure> {
-        let source = N::Codec::edit(&mut self.input.0).0;
+        let source = self.input.0.edit().0;
         if duplex && let codec::Received::Staged { target, .. } = &mut source.received {
             *target = None;
         }
@@ -266,12 +263,12 @@ where
     }
 
     pub fn preserve(&mut self) -> Result<(), Failure> {
-        N::Codec::edit(&mut self.input.0).0.preserve(None)?;
+        self.input.0.edit().0.preserve(None)?;
         Ok(())
     }
 
     pub fn wait(&mut self, target: Option<usize>) -> Result<bool, Failure> {
-        let source = N::Codec::edit(&mut self.input.0).0;
+        let source = self.input.0.edit().0;
         let left = source.as_ref().len();
         let target = match target {
             Some(target) => {
@@ -300,7 +297,7 @@ where
     }
 
     pub fn wait_eof(&mut self) -> Result<bool, Failure> {
-        let source = N::Codec::edit(&mut self.input.0).0;
+        let source = self.input.0.edit().0;
         if let staging::Bound::Buffered(retained) = source.stage.limit().0
             && source.as_ref().len() == retained.get() as usize
         {

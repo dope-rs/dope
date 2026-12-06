@@ -6,7 +6,6 @@ use crate::conn::{
 use crate::stream::outbound;
 use o3::depot::arena::slab::key;
 use o3::depot::{
-    self,
     arena::slab::key::Generation,
     capacity::{Count, Reason},
     queue::links,
@@ -22,6 +21,8 @@ pub(super) struct Queues {
     pub(super) retry: links::raw::Chain,
     pub(super) reclaim: links::raw::Chain,
     pub(super) probe: ProbeQueue,
+    pub(super) ledger: Ledger,
+    pub(super) work: log::RetryLedger,
 }
 
 pub(super) struct Ledger {
@@ -59,7 +60,7 @@ pub(in crate::conn) fn reserve(
             })?;
         }
     }
-    if let Err(reason) = state.deliveries.try_grow(fresh.len()) {
+    if let Err(reason) = log::raw::try_grow(&mut state.deliveries, fresh.len()) {
         return Err(ReserveError::Capacity {
             reason,
             records: fresh.len(),
@@ -90,13 +91,10 @@ pub(in crate::conn) struct Journal {
     pub(super) nodes: compact::raw::Core<log::Node, Generation<{ u32::MAX }>>,
     pub(super) groups: compact::raw::Core<log::Group, Generation<{ u32::MAX }>>,
     pub(super) queues: Queues,
-    pub(super) ledger: Ledger,
-    pub(super) retry_work: log::RetryLedger,
 }
 
 impl Journal {
     pub(in crate::conn) fn new(capacity: capacity::Capacity<capacity::Stream>) -> Self {
-        let ledger = Ledger::new(capacity);
         Self {
             nodes: compact::raw::Core::empty(Count::new(capacity.as_u32())),
             groups: compact::raw::Core::empty(Count::new(capacity.as_u32())),
@@ -107,43 +105,14 @@ impl Journal {
                     chain: links::raw::Chain::new(),
                     cursor: None,
                 },
+                ledger: Ledger::new(capacity),
+                work: log::RetryLedger::default(),
             },
-            ledger,
-            retry_work: log::RetryLedger::default(),
         }
     }
 
     pub(in crate::conn) fn has_room(&self, needed: usize) -> bool {
-        self.ledger.has_room(needed)
-    }
-
-    fn try_grow(&mut self, upper: usize) -> Result<(), Reason> {
-        if !self.ledger.has_room(upper) {
-            return Err(Reason::Full);
-        }
-        while self.groups.available().get() < upper {
-            let Some(head) = self.queues.reclaim.first() else {
-                return Err(Reason::Full);
-            };
-            unsafe { log::raw::reclaim::<true>(self, head) };
-        }
-        while self.nodes.available().get() < upper {
-            let Some(head) = self.queues.reclaim.first() else {
-                return Err(Reason::Full);
-            };
-            unsafe { log::raw::reclaim::<false>(self, head) };
-        }
-        let count = Count::new(upper as u32);
-        let limit = Count::new(u32::from(self.ledger.limit));
-        let groups = unsafe { self.groups.try_grow(count, limit) }?;
-        let nodes = unsafe { self.nodes.try_grow(count, limit) }?;
-        if let Some(spare) = groups {
-            unsafe { self.groups.replace(spare) };
-        }
-        if let Some(spare) = nodes {
-            unsafe { self.nodes.replace(spare) };
-        }
-        Ok(())
+        self.queues.ledger.has_room(needed)
     }
 
     pub(in crate::conn) fn resident(&self) -> usize {
@@ -156,19 +125,17 @@ impl Journal {
     }
 
     pub(in crate::conn) fn has_retry(&self) -> bool {
-        !self.retry_work.is_empty()
+        !self.queues.work.is_empty()
     }
 
     pub(in crate::conn) fn has_floor(&self, bytes: usize, minimum: usize) -> bool {
-        self.retry_work.has_floor(bytes, minimum)
+        self.queues.work.has_floor(bytes, minimum)
     }
 
     pub(in crate::conn) fn arm_probes(&mut self) {
-        let Some(scan) = log::Scan::<true>::first(self) else {
-            self.queues.probe.cursor = None;
-            return;
-        };
-        self.queues.probe.cursor = Some(scan.get().0);
+        self.queues.probe.cursor = log::raw::Scan::<true>::first(self)
+            .as_ref()
+            .map(log::raw::Scan::position);
     }
 
     pub(in crate::conn) fn probe_work(&self) -> log::ProbeWork {
@@ -178,55 +145,14 @@ impl Journal {
     }
 
     pub(in crate::conn) fn cancel(&mut self, key: key::Handle<log::GroupTag>) {
-        let Some(value) = self.groups.get(key.index(), key.generation()) else {
-            return;
-        };
-        if value.active {
-            let group = unsafe { depot::raw::Proof::new((&mut self.groups, key)) };
-            log::raw::cancel(
-                group,
-                &self.nodes,
-                &mut self.queues,
-                &mut self.ledger,
-                &mut self.retry_work,
-            );
+        if let Some(group) = log::raw::active_group(&mut self.groups, key) {
+            log::raw::cancel(group, &self.nodes, &mut self.queues);
         }
     }
 
     pub(in crate::conn) fn lose(&mut self, handle: key::Handle<NodeTag>) {
-        let Some(value) = self.nodes.get(handle.index(), handle.generation()) else {
-            return;
-        };
-        let parent = value.group;
-        let mut node = unsafe { depot::raw::Proof::new((&mut self.nodes, handle)) };
-        let mut group = unsafe { depot::raw::Proof::new((&mut self.groups, parent)) };
-        if compact::raw::read(&node).is_acked(*node.key()) {
-            return;
-        }
-        if !compact::raw::read(&group).active {
-            log::raw::remove_node::<false>(
-                node,
-                &mut group,
-                &mut self.queues,
-                &mut self.ledger,
-                &mut self.retry_work,
-            );
-            log::raw::retire_group(group, &self.queues);
-            return;
-        }
-        let value = compact::raw::read(&node);
-        if value.carriers == 0 || !value.delivery.is_linked(log::raw::index(*node.key()).get()) {
-            return;
-        }
-        if value.carriers > 1 {
-            compact::raw::write(&mut node).carriers -= 1;
-        } else {
-            log::raw::transfer::<false>(
-                &mut node,
-                &mut group,
-                &mut self.queues,
-                &mut self.retry_work,
-            );
+        if let Some(pending) = log::raw::Pending::take(self, handle) {
+            pending.lose();
         }
     }
 }

@@ -171,8 +171,6 @@ impl<R: roles::Protocol, ID: route::Identity> Runtime<'_, '_, R, ID> {
 
 impl<'w, 'd, R: roles::Protocol + 'w, ID: route::Identity + 'w>
     open::Runtime<'w, 'd, tls::Tls<R>, ID> for Runtime<'w, 'd, R, ID>
-where
-    'd: 'w,
 {
     fn is_ready(&self) -> bool {
         self.ready().is_some()

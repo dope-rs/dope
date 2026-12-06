@@ -366,11 +366,11 @@ pub(super) struct Observed<'a, 'watch, 'w, 'd: 'w> {
     pub(super) seen: &'a Seen<'d>,
     pub(super) pending: Option<event::Retained<'d, PhantomData<Route>>>,
 }
-impl<'w, 'd: 'w> executor::raw::Layout<'d> for Observed<'_, '_, 'w, 'd> {
+impl<'d> executor::raw::Layout<'d> for Observed<'_, '_, '_, 'd> {
     type Scope = PhantomData<Route>;
     type ParkPlan = ();
 }
-impl<'w, 'd: 'w> Observed<'_, '_, 'w, 'd> {
+impl<'d> Observed<'_, '_, '_, 'd> {
     fn replay(
         self: Pin<&mut Self>,
         turn: schedule::Turn<'_, 'd>,
@@ -391,7 +391,7 @@ impl<'w, 'd: 'w> Observed<'_, '_, 'w, 'd> {
 // delayed. Shutdown returns it to that same listener before native retirement.
 // Pressure operations use the disjoint MAX slot on this same route; Server owns
 // that descriptor and its flight group until this installed owner is retired.
-unsafe impl<'w, 'd: 'w> executor::raw::App<'d> for Observed<'_, '_, 'w, 'd> {
+unsafe impl<'d> executor::raw::App<'d> for Observed<'_, '_, '_, 'd> {
     const ROUTES: settings::Routes = settings::Routes::singleton::<Route>();
     const WAKE_ROUTES: settings::Routes = Self::ROUTES;
     const PARK: bool = true;

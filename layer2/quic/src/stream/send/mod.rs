@@ -50,7 +50,7 @@ pub enum Buffer<'d> {
     Retained(segments::raw::Data<'d, (), Infallible>),
 }
 
-impl<'d> Buffer<'d> {
+impl Buffer<'_> {
     pub fn inline(bytes: &[u8]) -> Result<Self, consume::Error> {
         inline::Bytes::from_slice(bytes).map(Self::Inline)
     }
@@ -95,13 +95,13 @@ impl<'d> From<segments::raw::Data<'d, (), Infallible>> for Buffer<'d> {
     }
 }
 
-impl<'d> From<storage::Owned> for Buffer<'d> {
+impl From<storage::Owned> for Buffer<'_> {
     fn from(body: storage::Owned) -> Self {
         Self::Allocated(body)
     }
 }
 
-impl<'d> From<storage::Exact> for Buffer<'d> {
+impl From<storage::Exact> for Buffer<'_> {
     fn from(body: storage::Exact) -> Self {
         Self::Complete(body)
     }

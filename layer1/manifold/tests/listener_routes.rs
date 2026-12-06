@@ -11,10 +11,10 @@ use {
             socket::option::Source as _,
         },
         driver::{
-            route::{self, FrameworkTag, KeyTag, Tag, kind, table::conn::Capacity},
+            route::{FrameworkTag, KeyTag, Tag, kind, table::conn::Capacity},
             settings::{Resource as _, claim::Needs},
         },
-        executor::session::{self, Session},
+        executor::session::{self, PROPAGATE},
         io::{event::net::accept, socket::Backlog},
     },
     dope_manifold::{
@@ -111,71 +111,72 @@ fn local_slots_reuse() {
                     .expect("second listener");
 
                 let b = right.local_addr();
-                Session::run_for(
-                    session,
-                    trace::Pair {
-                        first: left,
-                        second: right,
-                    },
-                    Duration::from_secs(2),
-                    |host| {
-                        let held = Peer::at(a).try_connect().expect("first peer");
-                        let extra = burst.then(|| a.connect_n(2).expect("burst peers"));
-                        let waiting =
-                            burst.then(|| Peer::at(b).try_connect().expect("queued second peer"));
-                        fibers::TEST
-                            .try_wait(host, &accepted[0], 1)
-                            .expect("first accept");
-                        let peer = waiting
-                            .unwrap_or_else(|| Peer::at(b).try_connect().expect("second peer"));
-                        if let Some(extra) = extra {
-                            for peer in extra {
-                                Backend::reset::<Error>(peer).expect("surplus reset");
-                            }
-                            Backend::reset::<Error>(peer).expect("second reset");
-                            drop(held);
+                PROPAGATE
+                    .run_for(
+                        session,
+                        trace::Pair {
+                            first: left,
+                            second: right,
+                        },
+                        Duration::from_secs(2),
+                        |host| {
+                            let held = Peer::at(a).try_connect().expect("first peer");
+                            let extra = burst.then(|| a.connect_n(2).expect("burst peers"));
+                            let waiting = burst
+                                .then(|| Peer::at(b).try_connect().expect("queued second peer"));
                             fibers::TEST
-                                .try_wait(host, &first.closed, 1)
-                                .expect("first close");
-                            let want = accepted[1].hits();
-                            if want != 0 {
+                                .try_wait(host, &accepted[0], 1)
+                                .expect("first accept");
+                            let peer = waiting
+                                .unwrap_or_else(|| Peer::at(b).try_connect().expect("second peer"));
+                            if let Some(extra) = extra {
+                                for peer in extra {
+                                    Backend::reset::<Error>(peer).expect("surplus reset");
+                                }
+                                Backend::reset::<Error>(peer).expect("second reset");
+                                drop(held);
                                 fibers::TEST
-                                    .try_wait(host, &second.closed, want)
-                                    .expect("second close");
+                                    .try_wait(host, &first.closed, 1)
+                                    .expect("first close");
+                                let want = accepted[1].hits();
+                                if want != 0 {
+                                    fibers::TEST
+                                        .try_wait(host, &second.closed, want)
+                                        .expect("second close");
+                                }
+                                let peer = Peer::at(a).try_connect().expect("first recovery");
+                                peer.write_all(b"first").expect("first data");
+                                fibers::TEST
+                                    .try_wait(host, &first.received, 1)
+                                    .expect("first receive");
+                                let peer = Peer::at(b).try_connect().expect("second recovery");
+                                peer.write_all(b"second").expect("second data");
+                                fibers::TEST
+                                    .try_wait(host, &second.received, 1)
+                                    .expect("second receive");
+                                return;
                             }
-                            let peer = Peer::at(a).try_connect().expect("first recovery");
-                            peer.write_all(b"first").expect("first data");
                             fibers::TEST
-                                .try_wait(host, &first.received, 1)
-                                .expect("first receive");
-                            let peer = Peer::at(b).try_connect().expect("second recovery");
-                            peer.write_all(b"second").expect("second data");
+                                .try_wait(host, &accepted[1], 1)
+                                .expect("second accept");
+                            assert_eq!(first.closed.hits(), 0);
+                            drop(peer);
                             fibers::TEST
-                                .try_wait(host, &second.received, 1)
-                                .expect("second receive");
-                            return;
-                        }
-                        fibers::TEST
-                            .try_wait(host, &accepted[1], 1)
-                            .expect("second accept");
-                        assert_eq!(first.closed.hits(), 0);
-                        drop(peer);
-                        fibers::TEST
-                            .try_wait(host, &second.closed, 1)
-                            .expect("second close");
-                        let peer = Peer::at(b).try_connect().expect("reused peer");
-                        fibers::TEST
-                            .try_wait(host, &accepted[1], 2)
-                            .expect("reuse accept");
-                        assert_eq!(first.closed.hits(), 0);
-                        drop(peer);
-                        fibers::TEST
-                            .try_wait(host, &second.closed, 2)
-                            .expect("reuse close");
-                        drop(held);
-                    },
-                )
-                .expect("both listeners retire");
+                                .try_wait(host, &second.closed, 1)
+                                .expect("second close");
+                            let peer = Peer::at(b).try_connect().expect("reused peer");
+                            fibers::TEST
+                                .try_wait(host, &accepted[1], 2)
+                                .expect("reuse accept");
+                            assert_eq!(first.closed.hits(), 0);
+                            drop(peer);
+                            fibers::TEST
+                                .try_wait(host, &second.closed, 2)
+                                .expect("reuse close");
+                            drop(held);
+                        },
+                    )
+                    .expect("both listeners retire");
             })
             .expect("native lifecycle");
         if burst {
@@ -262,7 +263,7 @@ fn control_keeps_failure() {
                 }
 
                 if !retiring && !timeout && consts::OS != "macos" {
-                    let done = session::Observed::run(session, host, |app| app.drive_until(wait));
+                    let done = session::OBSERVE.run(session, host, |app| app.drive_until(wait));
                     let result = watch.finish(done);
                     assert!(matches!(
                         result,
@@ -270,7 +271,7 @@ fn control_keeps_failure() {
                     ));
                     return Ok::<(), creation::Error>(());
                 }
-                let done = session::Observed::run_for(
+                let done = session::OBSERVE.run_for(
                     session,
                     host,
                     if timeout && consts::OS != "macos" {
@@ -327,62 +328,46 @@ fn burst_recovers() {
     let trace = Rc::new(trace::Trace::default());
     let gate = Gate::new();
     let setup = Listener::<Borrowed>::new::<1>(Default::default()).per_ip(PerIp::UNLIMITED);
-    let (logic, wiring) = (
-        App::<true> {
-            trace: trace.clone(),
-            gate: gate.clone(),
-        },
-        Identity,
-    );
+    let app = App::<true> {
+        trace: trace.clone(),
+        gate: gate.clone(),
+    };
     let settings = setup
         .settings::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>>()
         .expect("listener layout");
-    let (result, reports) = {
-        let mut reports = Reports::new(settings, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-        let outcome = Executor((), settings)
-            .try_run(&mut reports, |session| {
-                let install =
-                    setup.into_install::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>, _>(wiring);
-                let hash = random::HashState::new(
+    let mut reports = Reports::new(settings, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+    Executor((), settings)
+        .try_run(&mut reports, |session| {
+            let watch = listener::Watch::new();
+            let native = setup
+                .try_build::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>, _>(
+                    app,
+                    Identity,
+                    &watch,
                     session.driver(),
-                    listener::Domain::for_listener(<KeyTag<0> as route::App>::ID.raw()),
-                );
-                let watch = listener::Watch::new();
-                let prepared = install
-                    .prepare::<_, _, _>(hash, session.driver())
-                    .map_err(Failure::Install)?;
-                let native = prepared
-                    .build(logic, &watch, session.driver())
-                    .map_err(Failure::Install)?;
-                Session::run_for(session, native, Duration::from_secs(2), |running| {
-                    let case = running;
-
-                    let held = Peer::at(case.inspect().local_addr())
-                        .try_connect()
-                        .expect("first peer");
-                    let extra = Peer::at(case.inspect().local_addr())
-                        .try_connect()
-                        .expect("burst peer");
+                )
+                .map_err(Failure::Install)?;
+            PROPAGATE
+                .run_for(session, native, Duration::from_secs(2), |case| {
+                    let peer = Peer::at(case.inspect().local_addr());
+                    let held = peer.try_connect().expect("first peer");
+                    let extra = peer.try_connect().expect("burst peer");
                     fibers::TEST.try_wait(case, &gate, 1).expect("first accept");
                     Backend::reset::<Error>(extra).expect("surplus reset");
                     drop(held);
                     fibers::TEST
                         .try_wait(case, &trace.closed, 1)
                         .expect("first close");
-                    let peer = Peer::at(case.inspect().local_addr())
-                        .try_connect()
-                        .expect("recovery peer");
-                    peer.write_all(b"recovered").expect("recovery data");
+                    let recovery = peer.try_connect().expect("recovery peer");
+                    recovery.write_all(b"recovered").expect("recovery data");
                     fibers::TEST
                         .try_wait(case, &trace.received, 1)
                         .expect("recovery receive");
                 })
                 .map_err(Failure::Application)
-            })
-            .expect("native lifecycle");
-        (outcome, reports)
-    };
-    result.expect("listener run");
+        })
+        .expect("native lifecycle")
+        .expect("listener run");
     assert!(
         reports.events().expect("reclamation").iter().all(|event| {
             matches!(event, Reclaimed::AcceptRoute {

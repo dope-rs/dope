@@ -88,7 +88,7 @@ fn resumes_buffered_owners() {
                 .expect("client endpoint");
                 (client, bound)
             };
-            let outcome = session::Session::run_for(core, client, TIMEOUT, |app| {
+            let outcome = session::PROPAGATE.run_for(core, client, TIMEOUT, |app| {
                 let mut stale: Option<Vec<u8>> = None;
                 for (index, (reset, stopped)) in
                     [(0x91, 0x92), (0xa1, 0xa2)].into_iter().enumerate()

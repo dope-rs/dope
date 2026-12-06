@@ -9,12 +9,13 @@ pub mod timing;
 
 use std::{marker::PhantomData, mem, num};
 
-use app::creation;
+use app::{creation, env};
+use client::conn::engine::Machine;
 /// The route identity vocabulary every manifold generic is parameterized by.
 pub use dope_core::driver::route;
 use dope_core::{
-    dope_sys::table::token::host,
-    driver::{retained::flight, route::table, schedule::clock},
+    dope_sys::{engine::admit, table::token::host},
+    driver::{result::poll, retained::flight, route::table, schedule::clock},
 };
 use dope_net::link::egress::ResidentSize;
 use o3::{
@@ -32,8 +33,20 @@ type Received<'d> =
 type Shared<'d> = bounded::Value<storage::Shared<provided::raw::Owner<'d, ()>>>;
 
 type Family<T> = PhantomData<fn() -> T>;
+type Pooled<'w, 'd, ID, N, E, R, I, const ENDPOINTS: usize, F, X, H> = Machine<
+    'w,
+    'd,
+    ID,
+    N,
+    service::Pool<'d, ID, <E as env::Spec>::Transport, R, I, ENDPOINTS, F>,
+    E,
+    X,
+    H,
+>;
 
 type Flights<'d, ID> = flight::raw::Slots<'d, ID>;
+type CancelRejection =
+    <dope_core::Backend as admit::Native>::Error<(flight::Echo, admit::Cause<poll::Cause>)>;
 
 /// Preserves a caller's typed factory failure without erasing the framework's
 /// own construction failure.

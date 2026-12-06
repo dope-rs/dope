@@ -38,7 +38,7 @@ impl<const ID: u8, R: receive::Policy> Plan<ID, R> {
     }
 
     pub(crate) const fn capacity(&self) -> capacity::Limit<{ mux::MAX_CONNECTIONS }> {
-        self.endpoint.mux().conns()
+        self.endpoint.capacity.conns()
     }
 }
 

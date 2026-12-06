@@ -11,7 +11,7 @@ use dope::{
     core::{
         Errno,
         driver::settings,
-        executor::{Build as _, session::Session, task::PollFn},
+        executor::{Build as _, session::PROPAGATE, task::PollFn},
         io::datagram::ReceiveError,
         platform::thread::Join,
     },
@@ -42,15 +42,18 @@ use crate::common::{
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
 
+type Answer = Result<Option<SocketAddr>, Error<error::Completion<1>>>;
+
 #[test]
 fn reclaims_live_lane() {
     let server = Peer::new(FILTER, 2).expect("two-lane peer");
     let servers = config::Servers::try_new([server.addr]).expect("configured DNS peer");
-    let ((result, received), worker) = Join::scope(server, STACK, |worker| {
+    let (lookup, worker) = Join::scope(server, STACK, |worker| {
         let result = resolve_configured::<2>("api.example:443", fixture::configure(servers, 1));
         (result, worker.finish())
     })
     .expect("two-lane worker start");
+    let (result, received) = lookup.expect("two-lane fixture plan");
     assert_eq!(worker.expect("live lane response"), 2);
     assert!(received.is_empty());
     check(result, Ok(1));
@@ -67,11 +70,12 @@ fn reports_receive_errors() {
     let payload = vec![0; capacity + 1];
     let server = Peer::new(Mode::Oversized(&payload), 2).expect("oversized datagram peer");
     let servers = config::Servers::try_new([server.addr]).expect("configured DNS peer");
-    let ((result, received), worker) = Join::scope(server, STACK, |worker| {
+    let (lookup, worker) = Join::scope(server, STACK, |worker| {
         let result = resolve_configured::<1>("api.example:443", fixture::configure(servers, 1));
         (result, worker.finish())
     })
     .expect("DNS worker start");
+    let (result, received) = lookup.expect("datagram fixture plan");
     assert_eq!(worker.expect("oversized peer finished"), 2);
     check(result, Ok(11));
     assert_eq!(
@@ -204,7 +208,7 @@ fn response_scenarios() {
         })
         .expect("DNS worker start");
         worker.expect("DNS fixture server must finish");
-        check(out, want);
+        check(out.expect("response fixture plan"), want);
         assert!(
             start.elapsed() < Duration::from_secs(2),
             "retry waited for timeout"
@@ -223,11 +227,12 @@ fn retries_bad_cookie_once() {
         let servers = config::Servers::try_new([server.addr]).expect("cookie challenge server");
         let mut config = fixture::configure(servers, 1);
         config.bind = SocketAddr::from((bind, 0));
-        let ((result, received), worker) = Join::scope(server, STACK, |worker| {
+        let (lookup, worker) = Join::scope(server, STACK, |worker| {
             let result = resolve_configured::<1>("api.example:443", config);
             (result, worker.finish())
         })
         .expect("cookie worker start");
+        let (result, received) = lookup.expect("cookie fixture plan");
         check(result, Ok(8));
         assert!(received.is_empty(), "cookie source receive failed");
         assert_eq!(worker.expect("cookie exchange"), 4);
@@ -249,7 +254,7 @@ fn bounds_alias_deadline() {
     })
     .expect("DNS worker start");
     let count = worker.expect("DNS fixture server must finish");
-    check(out, Err(Kind::Timeout));
+    check(out.expect("alias fixture plan"), Err(Kind::Timeout));
     assert!(count >= 3, "alias chain did not span multiple hops");
     assert!(
         elapsed + Duration::from_millis(60) >= total,
@@ -269,7 +274,7 @@ fn kernel_failures() {
     let servers = config::Servers::try_new([bad]).expect("fixture server list must be valid");
     let out = resolve("api.example:443", servers, 1, limit, limit);
     let elapsed = start.elapsed();
-    let errno = match out {
+    let errno = match out.expect("kernel fixture plan") {
         Err(Error::Query {
             kind: Kind::Transport { errno },
             ..
@@ -296,7 +301,7 @@ fn kernel_failures() {
     })
     .expect("DNS worker start");
     worker.expect("DNS fixture server must finish");
-    check(out, Ok(5));
+    check(out.expect("retry fixture plan"), Ok(5));
     assert!(elapsed < limit, "kernel retry waited for timeout");
 }
 
@@ -320,7 +325,7 @@ fn cycles_servers() {
         })
         .expect("cyclic resolver worker start");
         assert_eq!(worker.expect("complete cyclic resolver fixture"), 3);
-        check(out, Ok(4));
+        check(out.expect("cyclic fixture plan"), Ok(4));
     }
 }
 
@@ -349,11 +354,11 @@ fn fills_maximum_query() {
         })
         .expect("maximum-name worker start");
         worker.expect("the peer must observe the complete maximum-name query");
-        check(out, Ok(want));
+        check(out.expect("maximum-name fixture plan"), Ok(want));
     }
 }
 
-fn check(out: Result<Option<SocketAddr>, Error<error::Completion<1>>>, want: Result<u8, Kind>) {
+fn check(out: Answer, want: Result<u8, Kind>) {
     match want {
         Ok(last) => {
             let address = out.expect("resolved address");
@@ -371,27 +376,24 @@ fn resolve(
     tries: u8,
     attempt: Duration,
     total: Duration,
-) -> Result<Option<SocketAddr>, Error<error::Completion<1>>> {
+) -> Result<Answer, fixture::Prepare> {
     let mut config = fixture::configure(servers, tries);
     config.query.attempt_timeout = attempt;
     config.query.total_timeout = total;
-    let (result, received) = resolve_configured::<1>(target, config);
+    let (result, received) = resolve_configured::<1>(target, config)?;
     assert!(
         received.is_empty(),
         "unexpected DNS receive failure: {received:?}"
     );
-    result
+    Ok(result)
 }
 
 fn resolve_configured<const LANES: usize>(
     target: &str,
     cfg: config::Config,
-) -> (
-    Result<Option<SocketAddr>, Error<error::Completion<1>>>,
-    Vec<ReceiveError>,
-) {
+) -> Result<(Answer, Vec<ReceiveError>), fixture::Prepare> {
     let mut received = Vec::new();
-    let (storage, plan, layout) = fixture::prepare::<4, LANES, 1>(cfg, &mut received);
+    let (storage, plan, layout) = fixture::prepare::<4, LANES, 1>(cfg, &mut received)?;
     let mut reports = Events::default();
     let resolved = ().run(
         layout,
@@ -401,7 +403,7 @@ fn resolve_configured<const LANES: usize>(
         |plan, storage, core| {
             let resolver = plan.bind(storage.pinned().get_ref(), core.driver())?;
             let now = (LANES == 2).then(|| core.driver().driver_ref().clock().now());
-            Ok::<_, creation::Error>(Session::run_for(
+            Ok::<_, creation::Error>(PROPAGATE.run_for(
                 core,
                 resolver,
                 TIMEOUT,
@@ -509,5 +511,5 @@ fn resolve_configured<const LANES: usize>(
         .expect("DNS install")
         .expect("DNS session")
         .expect("DNS lookup application");
-    (resolved, received)
+    Ok((resolved, received))
 }

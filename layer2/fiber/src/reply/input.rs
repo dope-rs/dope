@@ -9,8 +9,6 @@ use crate::reply::usage::InsertError;
 use crate::reply::usage::amount;
 use o3::depot;
 use o3::mem::slot;
-use std::mem::MaybeUninit;
-use std::ptr;
 pub enum Target<'a, 's, 'd, D, A: amount::Amount> {
     Single(Single<'a, 's, 'd, D, A>),
     Collected(Collected<'a, 's, 'd, D, A>),
@@ -99,25 +97,22 @@ impl<'a, 's, 'd, D, A: amount::Amount> Collected<'a, 's, 'd, D, A> {
 }
 
 pub(in crate::reply) trait Source<D> {
-    fn write(self, place: &mut MaybeUninit<D>);
+    fn into_item<A>(self, charge: A) -> (D, A);
 }
 
 impl<D> Source<D> for D {
-    fn write(self, place: &mut MaybeUninit<D>) {
-        place.write(self);
+    fn into_item<A>(self, charge: A) -> (D, A) {
+        (self, charge)
     }
 }
 
 impl<D> Source<D> for slot::Occupied<'_, D> {
-    fn write(self, place: &mut MaybeUninit<D>) {
-        let mut source = self.into_uninit();
-        // SAFETY: source and destination are disjoint exclusive loans. The consumed owner
-        // leaves destruction of the moved value to the destination.
-        unsafe { ptr::copy_nonoverlapping(source.get_mut().as_ptr(), place.as_mut_ptr(), 1) };
+    fn into_item<A>(self, charge: A) -> (D, A) {
+        (self.into_inner(), charge)
     }
 }
 
-impl<'a, 's, 'd, D, A: amount::Amount> Target<'a, 's, 'd, D, A> {
+impl<D, A: amount::Amount> Target<'_, '_, '_, D, A> {
     pub(in crate::reply) fn insert<V: Source<D>>(
         self,
         value: V,
@@ -145,14 +140,12 @@ impl<D, A: amount::Amount> Collected<'_, '_, '_, D, A> {
         accepted: [Option<recv::Accepted>; 1],
         signal: S,
     ) -> Result<S, InsertError<V>> {
-        let mut slot = match reply::raw::Vacant::reserve(
+        let slot = match reply::raw::Vacant::reserve(
             self.items, self.owner, self.key, amount, accepted, signal,
         ) {
             Ok(slot) => slot,
             Err(cause) => return Err(cause.insert(value)),
         };
-        value.write(slot.get_mut());
-        // SAFETY: the admitted footprint came from this exact source before its consuming move.
-        Ok(unsafe { slot.publish() })
+        Ok(slot.insert(value))
     }
 }

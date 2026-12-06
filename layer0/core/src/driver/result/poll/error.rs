@@ -2,11 +2,11 @@ use std::mem;
 
 use dope_sys::engine;
 
-use crate::{Engine, driver::result::poll};
+use crate::{Backend, Engine, driver::result::poll};
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 #[repr(transparent)]
-pub struct Error(<Engine as engine::raw::Poll>::Error);
+pub struct Error(<Backend as poll::Native>::Error);
 
 impl Error {
     pub(crate) const fn from_backend(error: <Engine as engine::raw::Poll>::Error) -> Self {

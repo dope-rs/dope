@@ -1,7 +1,7 @@
 use std::num::NonZero;
 
-use dope::manifold::client::session::codec::{Codec, staging, storage};
-use o3::buffer::{self, resident, resident::staging::Plan, write::consume::scope};
+use dope::manifold::client::session::codec::{Codec, staging};
+use o3::buffer::{resident, resident::staging::Plan, write::consume::scope};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -46,13 +46,5 @@ impl Codec for Prefix {
 
     fn input<'d, S>(&self, source: S, _: resident::Budget<'d>) -> (S, ()) {
         (source, ())
-    }
-
-    fn source<S: buffer::raw::Source>(storage: &S) -> &S {
-        storage
-    }
-
-    fn edit<S>(storage: &mut S) -> storage::Edit<'_, S> {
-        storage::Edit::new(storage)
     }
 }

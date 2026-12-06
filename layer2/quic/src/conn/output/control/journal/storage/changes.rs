@@ -1,32 +1,11 @@
-use crate::conn;
-use crate::conn::output::control::journal::storage::{self, Set};
-use crate::conn::output::control::{kind, owner, revision};
+use crate::conn::output::control::{journal::storage::sealed, kind, owner};
 use crate::conn::output::{control, delivery};
 use crate::conn::wire::path::local;
 use crate::wire::varint::VarInt;
-use o3::depot;
-use o3::depot::arena::slab::key::Generation;
-use o3::depot::{capacity::Count, queue::links};
-use std::slice;
+use o3::depot::capacity::Count;
+use sealed::Action;
 
-struct Change<'a> {
-    owner: &'a mut Option<owner::Key<kind::NewCid>>,
-    record: local::Announcement,
-    action: Action,
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum Action {
-    Insert,
-    Revise {
-        index: links::Index,
-        next: Generation<{ revision::MAX }>,
-    },
-    Recycle(links::Index),
-    Retire(links::Index),
-}
-
-enum Carrier {
+pub(super) enum Carrier {
     Empty,
     Vacant,
     Occupied(u32),
@@ -34,7 +13,11 @@ enum Carrier {
 }
 
 impl Carrier {
-    fn select(&mut self, phase: local::Publication, action: Option<Action>) -> Option<Action> {
+    pub(super) fn select(
+        &mut self,
+        phase: local::Publication,
+        action: Option<Action>,
+    ) -> Option<Action> {
         match (phase, action) {
             (_, None) => {
                 if !matches!(self, Self::Covered(_)) {
@@ -64,7 +47,7 @@ impl Carrier {
         }
     }
 
-    fn admission(&self) -> Option<Count> {
+    pub(super) fn admission(&self) -> Option<Count> {
         match *self {
             Self::Empty => None,
             Self::Vacant => Some(1),
@@ -75,71 +58,15 @@ impl Carrier {
     }
 }
 
-impl Action {
-    pub(super) fn admission(&self) -> u32 {
-        match self {
-            Self::Insert | Self::Retire(_) => 1,
-            Self::Revise { .. } | Self::Recycle(_) => 0,
-        }
-    }
-
-    pub(super) fn commit<Kind>(
-        self,
-        set: &mut Set,
-        record: delivery::Control,
-        owner: &mut Option<owner::Key<Kind>>,
-    ) {
-        match self {
-            Self::Revise { index, next } => {
-                // SAFETY: classification retains this exact row and next revision.
-                unsafe { storage::raw::replace_at(set, index, next, record) };
-                return;
-            }
-            Self::Recycle(index) | Self::Retire(index) => {
-                // SAFETY: this classified member remains in the same root.
-                let (_, slot) = unsafe { storage::raw::entry(set, index) };
-                let lane = control::kind(slot.record);
-                let status = slot.status;
-                unsafe { storage::raw::remove_at(set, index, lane, status) };
-            }
-            Self::Insert => {}
-        }
-        // SAFETY: the whole change group completed its original capacity admission.
-        *owner = Some(unsafe { storage::raw::insert(set, record) });
-    }
-
-    pub(super) fn classify<Kind>(
-        set: &Set,
-        owner: Option<owner::Key<Kind>>,
-        record: delivery::Control,
-    ) -> Option<Self> {
-        let Some(owner) = owner else {
-            return Some(Self::Insert);
-        };
-        let parts = owner.inner();
-        let Some(slot) = set.slots.get(parts.index(), parts.generation()) else {
-            return Some(Self::Insert);
-        };
-        if slot.record == record {
-            return None;
-        }
-        // SAFETY: the successful occupied lookup excludes the compact sentinel.
-        let index = unsafe { depot::raw::Word::from_offset(parts.index() as usize) };
-        let action = match slot.revision.checked_add(1) {
-            Some(next) => Action::Revise { index, next },
-            None if parts.generation().get() == owner::MAX => Action::Retire(index),
-            None => Action::Recycle(index),
-        };
-        Some(action)
-    }
-}
-
 pub(in crate::conn) fn has_change(
     pending: &control::State,
     owner: Option<owner::Key<kind::MaxData>>,
     limit: VarInt,
 ) -> bool {
-    Action::classify(&pending.storage, owner, delivery::Control::MaxData(limit)).is_some()
+    pending
+        .storage
+        .entry(owner)
+        .is_none_or(|row| row.record != delivery::Control::MaxData(limit))
 }
 
 pub(in crate::conn) fn admission(pending: &control::State, local: &local::State) -> Option<Count> {
@@ -159,46 +86,5 @@ pub(in crate::conn) fn queue_cids(
     pending: &mut control::State,
     local: &mut local::State,
 ) -> Result<(), control::Admission> {
-    let mut changes = [const { None }; conn::MAX_ACTIVE_CONNECTION_IDS];
-    let mut carrier = Carrier::Empty;
-    let mut fallback = None;
-    for (slot, (record, phase, owner)) in changes.iter_mut().zip(local.iter_mut()) {
-        let action = Action::classify(
-            &pending.storage,
-            *owner,
-            delivery::Control::NewConnectionId(record),
-        );
-        if let Some(action) = carrier.select(phase, action) {
-            let target = match phase {
-                local::Publication::Awaiting => slot,
-                local::Publication::Available => &mut fallback,
-            };
-            *target = Some(Change {
-                owner,
-                record,
-                action,
-            });
-        }
-    }
-    let Some(records) = carrier.admission() else {
-        return Ok(());
-    };
-    pending.storage.try_reserve(records)?;
-    let selected = match carrier {
-        Carrier::Covered(_) => &mut changes[..],
-        _ => slice::from_mut(&mut fallback),
-    };
-    for Change {
-        owner,
-        record,
-        action,
-    } in selected.iter_mut().flatten()
-    {
-        action.commit(
-            &mut pending.storage,
-            delivery::Control::NewConnectionId(*record),
-            owner,
-        );
-    }
-    Ok(())
+    sealed::queue_cids(&mut pending.storage, local)
 }

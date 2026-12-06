@@ -88,12 +88,6 @@ pub(in crate::conn) enum Migration {
     Committed,
 }
 
-pub(in crate::conn) enum Admission {
-    Validate,
-    Respond,
-    Preserve,
-}
-
 /// A newer non-probing packet selected under the original packet owner.
 pub(in crate::conn) struct Intent(header::Number);
 
@@ -146,7 +140,10 @@ impl State {
         token: Option<[u8; 8]>,
         control: &mut control::State,
     ) -> Result<conn::Effects<TRACKED>, capacity::Reason> {
-        let Some((kind, item)) = self.address.validation() else {
+        let Some((kind, item)) = state::Validation::next(
+            self.address.candidate.as_mut(),
+            self.address.previous.as_mut(),
+        ) else {
             return Ok(conn::Effects::none());
         };
         if now < item.deadline {
@@ -156,30 +153,15 @@ impl State {
         if !item.is_expired(now, pto)
             && let Some(data) = token
             && control.probe.try_probe(data, Some(path)).is_ok()
-            && let Some(item) = (match kind {
-                state::Validation::Candidate => self.address.candidate.as_mut(),
-                state::Validation::Previous => self.address.previous.as_mut(),
-            })
             && item.retry(pto).is_some()
         {
             return Ok(conn::Effects::from_bits(conn::Effects::TRANSMIT));
         }
-        self.try_expire(kind, path, control)
-    }
-
-    fn try_expire<const TRACKED: usize>(
-        &mut self,
-        kind: state::Validation,
-        path: Key,
-        control: &mut control::State,
-    ) -> Result<conn::Effects<TRACKED>, capacity::Reason> {
         match kind {
             state::Validation::Candidate => {
                 control.abandon(path);
                 if control.probe.has_response(path) {
-                    if let Some(item) = self.address.candidate.as_mut() {
-                        item.stop();
-                    }
+                    item.stop();
                 } else {
                     self.peer.try_abandon(control)?;
                     self.address.candidate = None;
@@ -345,16 +327,12 @@ impl State {
         retire: decode::Retire,
         control: &mut control::State,
     ) -> Result<Migration, peer::Error> {
-        let previous = self
-            .address
-            .previous
-            .and_then(|item| self.address.get(item.path()))
-            .map(|route| {
-                (
-                    route.address,
-                    *self.peer.previous().unwrap_or_else(|| self.peer.id()),
-                )
-            });
+        let previous = self.address.previous.map(|item| {
+            (
+                item.path(),
+                *self.peer.previous().unwrap_or_else(|| self.peer.id()),
+            )
+        });
         let pending = self.candidate();
         let result = self.peer.accept(
             update,
@@ -366,10 +344,12 @@ impl State {
         if let (Migration::Committed, Some((path, address))) = (result, pending) {
             self.migrate(path, address, control);
         }
-        let previous = previous
-            .filter(|(address, _)| Some(*address) != self.address.active)
-            .map(|(_, cid)| cid);
-        if let Some(previous) = previous
+        let previous = previous.filter(|entry| {
+            self.address
+                .get(entry.0)
+                .is_some_and(|route| Some(route.address) != self.address.active)
+        });
+        if let Some((_, previous)) = previous
             && self.peer.previous().unwrap_or_else(|| self.peer.id()) != &previous
             && let Some(path) = self.address.previous.as_mut()
         {

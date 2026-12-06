@@ -1,17 +1,18 @@
 use std::{
     cell::Cell,
-    env, fs,
+    fs, path,
     process::{Command, Stdio},
     time::Duration,
 };
 
+use clap::{arg, value_parser};
 use dope_test::harness::Executor;
 use dope_test::harness::support::file;
 
 use crate::common::{
     recovery,
     retry::{BIND, ENDPOINT},
-    suite::openssl::{COMMANDS, Events, Identity},
+    suite::openssl::{CERT, Events, KEY},
 };
 use dope::{
     core::{
@@ -34,46 +35,49 @@ use dope_quic::{
     },
 };
 use dope_test::harness::scenario::TIMEOUT;
+use dope_tls::config::Ext as _;
+use rustls::{ServerConfig, pki_types::PrivatePkcs8KeyDer};
 
 #[test]
 #[ignore = "external: requires OpenSSL with QUIC support"]
 fn verified_handshake() {
-    let base = env::temp_dir();
+    let mut args = clap::Command::new("quic-interop")
+        .arg(
+            arg!([program])
+                .env("DOPE_TEST_OPENSSL")
+                .default_value("/usr/bin/openssl")
+                .value_parser(value_parser!(path::PathBuf)),
+        )
+        .try_get_matches_from(["quic-interop"])
+        .expect("OpenSSL configuration");
+    let program = args
+        .remove_one::<path::PathBuf>("program")
+        .expect("OpenSSL program");
+    let program = path::absolute(program).expect("OpenSSL executable path");
     let cleanup = Cell::new(None);
-    let root = file::Directory::try_with(&base, "quic-openssl", |result| cleanup.set(Some(result)))
+    let root = file::Directory::try_new("quic-openssl", |result| cleanup.set(Some(result)))
         .expect("temporary path");
-    for args in COMMANDS {
-        let output = Command::new("openssl")
-            .args(args)
-            .current_dir(root.path())
-            .output()
-            .expect("OpenSSL certificate command");
-        assert!(output.status.success(), "{args:?}: {output:?}");
-    }
-    let identity = Identity {
-        key: fs::read(root.path().join("key.der")).expect("DER private key"),
-        chain: [fs::read(root.path().join("cert.der")).expect("DER certificate")],
-    };
-    let plan = server::Plan::<0, receive::Copied>::new(
-        BIND,
-        identity.server().expect("server TLS"),
-        Options::default(),
-        ENDPOINT,
-    )
-    .expect("server plan");
+    fs::write(root.path().join("cert.der"), CERT.as_ref()).expect("peer trust anchor");
+    let mut tls = ServerConfig::try_tls13()
+        .expect("TLS13 server builder")
+        .with_no_client_auth()
+        .with_single_cert(vec![CERT], PrivatePkcs8KeyDer::from(KEY).into())
+        .expect("server certificate");
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let plan = server::Plan::<0, receive::Copied>::new(BIND, tls, Options::default(), ENDPOINT)
+        .expect("server plan");
     let settings = Needs::from_tree(plan.as_ref())
         .expect("server claim")
         .apply_to(Config::driver(settings::Datagram::fixed::<2, 65_535>()))
         .expect("original receive extent");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-    let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-    Executor(source, settings)
-        .try_run(&mut teardown, |core| {
+    recovery::Teardown::new([Id::fixed::<0>()])
+        .try_run(Executor(source, settings), |core| {
             let mut events = Events::default();
             let endpoint = plan
                 .bind(&mut events, core.driver())
                 .expect("QUIC endpoint");
-            let mut peer = Command::new("openssl")
+            let mut peer = Command::new(program)
                 .args([
                     "s_client",
                     "-quic",
@@ -81,8 +85,8 @@ fn verified_handshake() {
                     &endpoint.local_addr().to_string(),
                     "-alpn",
                     "h3",
-                    "-CAfile",
-                    "cert.pem",
+                    "-CAstore",
+                    "cert.der",
                     "-verify_ip",
                     "127.0.0.1",
                     "-verify_return_error",
@@ -96,58 +100,59 @@ fn verified_handshake() {
                 .spawn()
                 .expect("OpenSSL peer");
             let bound: Bound<Span> = Duration::from_secs(10).into();
-            session::Session::run_for(core, endpoint, TIMEOUT, |app| {
-                loop {
-                    let detail =
-                        fs::read_to_string(root.path().join("stderr")).expect("peer diagnostic");
-                    let mut turn = app.turn(bound).expect("OpenSSL handshake deadline");
-                    let verified = if let Some((endpoint, _)) = turn.step() {
-                        let events = endpoint.handler();
-                        assert!(
-                            events.received_error.is_none(),
-                            "{:?}",
-                            events.received_error
-                        );
-                        assert!(events.transmitted.is_none(), "{:?}", events.transmitted);
-                        assert!(events.receive_error.is_none(), "{:?}", events.receive_error);
-                        assert!(events.rejected.is_none(), "{:?}", events.rejected);
-                        assert!(events.failed.is_none());
-                        if let Some(&handle) = events.established.first()
-                            && detail.contains("Verification: OK")
-                            && events.sent > 0
-                        {
-                            let (_, _, conn) =
-                                endpoint.inspect(handle).expect("established connection");
-                            assert!(conn.output().cc.metrics().current_mtu() >= 1200);
-                            assert_eq!(events.established.len(), 1);
-                            assert_eq!(events.certificates, 0);
-                            true
+            session::PROPAGATE
+                .run_for(core, endpoint, TIMEOUT, |app| {
+                    loop {
+                        let detail = fs::read_to_string(root.path().join("stderr"))
+                            .expect("peer diagnostic");
+                        let mut turn = app.turn(bound).expect("OpenSSL handshake deadline");
+                        let verified = if let Some((endpoint, _)) = turn.step() {
+                            let events = endpoint.handler();
+                            assert!(
+                                events.received_error.is_none(),
+                                "{:?}",
+                                events.received_error
+                            );
+                            assert!(events.transmitted.is_none(), "{:?}", events.transmitted);
+                            assert!(events.receive_error.is_none(), "{:?}", events.receive_error);
+                            assert!(events.rejected.is_none(), "{:?}", events.rejected);
+                            assert!(events.failed.is_none());
+                            if let Some(&handle) = events.established.first()
+                                && detail.contains("Verification: OK")
+                                && events.sent > 0
+                            {
+                                let (_, _, conn) =
+                                    endpoint.inspect(handle).expect("established connection");
+                                assert!(conn.output().cc.metrics().current_mtu() >= 1200);
+                                assert_eq!(events.established.len(), 1);
+                                assert_eq!(events.certificates, 0);
+                                true
+                            } else {
+                                false
+                            }
                         } else {
                             false
+                        };
+                        if verified {
+                            let _ = turn.finish().expect("finish verified observations");
+                            break;
                         }
-                    } else {
-                        false
-                    };
-                    if verified {
-                        let _ = turn.finish().expect("finish verified observations");
-                        break;
+                        assert!(
+                            peer.try_wait().expect("peer status").is_none(),
+                            "OpenSSL exited before verification: {detail}"
+                        );
+                        turn.wait(bound, Duration::from_millis(2))
+                            .expect("OpenSSL receive wait");
                     }
-                    assert!(
-                        peer.try_wait().expect("peer status").is_none(),
-                        "OpenSSL exited before verification: {detail}"
-                    );
-                    turn.wait(bound, Duration::from_millis(2))
-                        .expect("OpenSSL receive wait");
-                }
-                if peer.try_wait().expect("peer status").is_none() {
-                    peer.kill().expect("stop OpenSSL");
-                }
-                peer.wait().expect("reap OpenSSL");
-                stop.fire().expect("shutdown");
-                app.run(TIMEOUT).map(|_| ())
-            })
-            .expect("session retirement")
-            .expect("native application");
+                    if peer.try_wait().expect("peer status").is_none() {
+                        peer.kill().expect("stop OpenSSL");
+                    }
+                    peer.wait().expect("reap OpenSSL");
+                    stop.fire().expect("shutdown");
+                    app.run(TIMEOUT).map(|_| ())
+                })
+                .expect("session retirement")
+                .expect("native application");
             assert!(
                 events.received_error.is_none(),
                 "{:?}",
@@ -158,8 +163,8 @@ fn verified_handshake() {
             assert!(events.rejected.is_none(), "{:?}", events.rejected);
             assert!(events.failed.is_none());
         })
-        .expect("driver retirement");
-    teardown.verify().expect("native retirement");
+        .expect("driver retirement")
+        .expect("native retirement");
     drop(root);
     cleanup
         .take()

@@ -3,7 +3,6 @@ use crate::{
     runtime::mux,
 };
 use o3::depot::{
-    self,
     array::{self, Index},
     queue::links,
 };
@@ -42,8 +41,8 @@ impl Ordinal {
             assert!(mux::MAX_CONNECTIONS <= u16::MAX as usize + 1);
             assert!(conn::MAX_ACTIVE_CONNECTION_IDS < 16);
         }
-        let value = ((row.get() << 4) | ordinal.index()) as u32;
-        unsafe { <links::Index as depot::raw::Compact>::from_raw(value) }
+        let position = num::NonZero::<u32>::MIN.saturating_add(ordinal.index() as u32);
+        links::Index::from(position | (row.raw() << 4))
     }
 
     pub(super) fn pop(mask: &mut u8) -> Option<Self> {

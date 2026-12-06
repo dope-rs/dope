@@ -1,6 +1,5 @@
-pub(crate) use controls::Control;
+pub(crate) use ffi::Control;
 
-mod controls;
+mod ffi;
 pub(crate) mod probe;
 mod reuse;
-mod source;

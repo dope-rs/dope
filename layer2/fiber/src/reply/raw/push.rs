@@ -5,7 +5,7 @@ use crate::reply::{
 };
 use o3::{
     base::cell::region,
-    depot::{self, arena::slab, index::Initialized},
+    depot::{self, index::Initialized},
     mem::slot,
 };
 
@@ -36,12 +36,13 @@ impl<'a, 's: 'a, 'd, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: u
     ) -> Self {
         let queues = token.borrow_mut(&lane.arena.order);
         let front = queues.route(lane.index).front().map(|front| {
-            let entry = slab::Store::value_ptr(unsafe {
+            let entry = unsafe {
                 depot::raw::Proof::<_, Initialized<order::raw::Queues>>::new((
                     &lane.arena.slots,
                     front.key().index().into(),
                 ))
-            });
+            }
+            .into();
             (front, entry)
         });
         Self {
@@ -130,9 +131,7 @@ impl<D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
     /// # Safety
     /// The cutoff was observed in this original arena.
     pub unsafe fn is_cutoff(&self, cutoff: order::Cutoff) -> bool {
-        self.front
-            .as_ref()
-            .is_some_and(|(front, _)| Some(front.key()) == cutoff.key())
+        matches!(&self.front, Some((front, _)) if Some(front.key()) == cutoff.key())
     }
 }
 

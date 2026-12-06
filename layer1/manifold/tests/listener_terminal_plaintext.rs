@@ -75,7 +75,6 @@ fn resumes_owned_plaintext() {
                     .expect("peer");
             },
         )
-        .result()
         .expect("listener lifecycle");
     wire.check();
     assert!(
@@ -128,7 +127,6 @@ fn retires_plaintext() {
                     .expect("peer");
             },
         )
-        .result()
         .expect("listener lifecycle");
     wire.check();
     assert!(

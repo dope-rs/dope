@@ -9,7 +9,7 @@ use std::{num::NonZero, ops};
 pub(super) struct Prefix<'wire> {
     pub(super) first: u8,
     pub(super) kind: Type,
-    pub(super) ids: packet::Ids<'wire>,
+    pub(super) ids: packet::raw::Ids<'wire>,
 }
 
 impl<'wire> Prefix<'wire> {
@@ -26,7 +26,7 @@ impl<'wire> Prefix<'wire> {
         if ver != packet::QUIC_V1 {
             return Err(decode::Error::Version { actual: ver });
         }
-        let ids = packet::Ids::decode(input)?;
+        let ids = packet::raw::Ids::decode(input)?;
         Ok(Self { first, kind, ids })
     }
 
@@ -38,7 +38,7 @@ impl<'wire> Prefix<'wire> {
     }
 
     pub(super) fn initial(self) -> Result<Layout<'wire, ops::Range<usize>>, decode::Error> {
-        let input = self.ids.input;
+        let input = self.ids.bytes();
         let mut pos = self.ids.end();
         let size = decode_length(input, &mut pos)?;
         let end = pos + size.get() as usize;
@@ -59,7 +59,7 @@ impl<'wire> Prefix<'wire> {
     /// Decoding the length consumes at least one byte, proving a nonempty packet extent.
     /// The admitted slice offset plus a 62-bit length fits usize.
     fn measure<T>(self, mut pos: usize, token: T) -> Result<Layout<'wire, T>, decode::Error> {
-        let size = decode_length(self.ids.input, &mut pos)?;
+        let size = decode_length(self.ids.bytes(), &mut pos)?;
         let length = size.get() as usize;
         let total = pos + length;
         let total = NonZero::<usize>::MIN.saturating_add(total - 1);
@@ -91,16 +91,16 @@ fn decode_length(input: &[u8], pos: &mut usize) -> Result<varint::VarInt, decode
 
 #[derive(Clone)]
 pub(super) struct Layout<'wire, T = ()> {
-    pub(super) ids: packet::Ids<'wire>,
+    pub(super) ids: packet::raw::Ids<'wire>,
     pub(super) token: T,
     pub(super) pn_offset: NonZero<usize>,
     pub(super) length: usize,
     pub(super) packet_len: NonZero<usize>,
 }
 
-impl<'wire, T> Layout<'wire, T> {
+impl<T> Layout<'_, T> {
     pub(super) fn complete(self) -> Result<Self, decode::Error> {
-        consume::Error::check(self.packet_len.get(), self.ids.input.len())
+        consume::Error::check(self.packet_len.get(), self.ids.bytes().len())
             .map_err(decode::Error::Packet)?;
         Ok(self)
     }
@@ -108,7 +108,7 @@ impl<'wire, T> Layout<'wire, T> {
     pub(super) fn into_read(self, shape: Shape) -> Read {
         Read {
             proof: Proof {
-                scid: self.ids.scid,
+                ids: self.ids.ends(),
                 pn_offset: self.pn_offset,
             },
             len: self.packet_len,

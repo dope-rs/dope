@@ -39,7 +39,7 @@ pub struct Server<'peer> {
     stage: Stage,
 }
 
-impl<'peer> Server<'peer> {
+impl Server<'_> {
     pub fn new() -> Result<(Self, [SocketAddr; 2]), server::Failure> {
         let (address, listener, udp) = socket::bind().map_err(server::Failure::Io)?;
         let (other, fallback, socket) = socket::bind().map_err(server::Failure::Io)?;

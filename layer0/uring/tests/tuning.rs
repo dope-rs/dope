@@ -247,7 +247,8 @@ fn tuning_pins() {
     use std::{mem, num::NonZero};
 
     use dope_sys::io::socket::option::tuning::{
-        self, Create as _, Occupied as _, Quiesce as _, Table as _, raw::State as _,
+        self, Create as _, Occupied as _, Table as _,
+        raw::{Quiesce as _, State as _},
     };
 
     type Table = <Backend as tuning::Source>::Table<NonZero<u64>, 7>;
@@ -429,15 +430,11 @@ fn split_options_complete() {
                 while let Some(entry) = ring.pop() {
                     let parts = entry.into_parts();
                     assert_eq!(parts.token, Token(3));
-                    let code = parts
-                        .outcome
-                        .bytes()
-                        .expect("native outcome")
-                        .expect_err("empty fixed slot");
-                    if code == Errno::CANCELED {
+                    let outcome = parts.outcome.bytes().expect("native outcome");
+                    if outcome == Err(Errno::CANCELED) {
                         canceled += 1;
                     } else {
-                        assert_eq!(code, Errno::BAD_DESCRIPTOR);
+                        assert_eq!(outcome, Err(Errno::BAD_DESCRIPTOR));
                         failed += 1;
                     }
                     assert!(failed + canceled <= 3, "duplicate completion");

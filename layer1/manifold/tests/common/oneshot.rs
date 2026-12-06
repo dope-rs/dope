@@ -18,7 +18,7 @@ use o3::buffer::storage::Shared;
 use crate::common::Reported;
 
 pub struct Owner<'a, 'd> {
-    pub pool: &'a mut oneshot::Pool<'d, KeyTag<23>, u16, socket::Inet, Shared>,
+    pub pool: &'a mut oneshot::raw::Pool<'d, KeyTag<23>, u16, socket::Inet, Shared>,
     pub released: &'a mut usize,
 }
 
@@ -46,7 +46,7 @@ unsafe impl<'d> executor::raw::App<'d> for Owner<'_, 'd> {
 }
 
 pub struct Failure<'a, 'd> {
-    pub pool: &'a mut oneshot::Pool<'d, KeyTag<23>, (), socket::Inet, Shared>,
+    pub pool: &'a mut oneshot::raw::Pool<'d, KeyTag<23>, (), socket::Inet, Shared>,
     pub observed: &'a Cell<Option<Result<(), oneshot::Error>>>,
 }
 

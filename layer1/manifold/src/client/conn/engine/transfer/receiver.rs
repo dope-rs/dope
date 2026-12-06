@@ -1,5 +1,5 @@
 use crate::client::close::Request as _;
-use crate::client::conn::engine::ops::close::gate;
+use crate::client::conn::engine::ops::close::{gate, sealed::close_entry};
 use crate::client::session::Observation as _;
 use dope_core::dope_sys::io::reactor::event::Report;
 
@@ -9,6 +9,7 @@ use crate::{
         receive::{self, Owned},
     },
     client::{
+        Destination,
         app::{self, resume::Mode},
         attempt,
         conn::{
@@ -123,7 +124,6 @@ pub(in crate::client::conn::engine) fn read<
                 Ok(delivery) => delivery,
                 Err(cause) => break 'receive Err(cause),
             };
-            let (_, queue) = io.egress.lanes.bind_mut(key);
             let queued = recv.storage.has_queued();
             let conn = &mut **resident.get_mut();
             conn.state.record_recv(driver.driver_ref().clock().now());
@@ -170,7 +170,11 @@ pub(in crate::client::conn::engine) fn read<
                 input,
                 receipt,
                 turn.reborrow().app(),
-                (id, ready, queue),
+                Destination {
+                    id,
+                    ready,
+                    pool: &io.egress.lanes.pool,
+                },
                 driver.context(),
             );
             let done = match result {
@@ -241,7 +245,7 @@ where
             driver.context(),
         );
         if let Some(reason) = gate::ready(&state.app, &**resident.get(), driver.context()) {
-            return close::close_entry::<true, _, _, _, _, _, _>(
+            return close_entry::<true, _, _, _, _, _, _>(
                 state,
                 target,
                 (resident, recv),

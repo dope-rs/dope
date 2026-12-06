@@ -3,9 +3,12 @@ use std::{marker, mem, task, time};
 use vacancy::Vacancy;
 
 use crate::driver::schedule::{
-    clock::timer::{
+    clock::{
         self,
-        heap::{self, IDLE, Lease, Minimum, State},
+        timer::{
+            self,
+            heap::{self, IDLE, Lease, Minimum, State},
+        },
     },
     ready::{wake, wake::resident::slot},
 };
@@ -115,6 +118,28 @@ impl<'d> Min<'_, 'd, time::Instant, slot::Slot, timer::Tag> {
     ) {
         self.clear(slot);
         self.resident(slot).clear();
+    }
+
+    pub(in crate::driver::schedule::clock::timer) fn poll_clear(
+        &mut self,
+        lease: &Lease<'d, timer::Tag>,
+        clock: clock::Clock<'_, 'd>,
+    ) -> task::Poll<()> {
+        let slot = lease.slot();
+        let due = match self.core.phase(slot) {
+            State::Idle => return task::Poll::Pending,
+            State::Fired => true,
+            State::Armed(pos) => {
+                self.core.resident(slot).clear();
+                self.core.remove_at(pos).1 <= clock.now().into_raw()
+            }
+        };
+        self.core.write_state(slot, IDLE);
+        if due {
+            task::Poll::Ready(())
+        } else {
+            task::Poll::Pending
+        }
     }
 
     pub(in crate::driver::schedule::clock::timer) fn poll_alarm(

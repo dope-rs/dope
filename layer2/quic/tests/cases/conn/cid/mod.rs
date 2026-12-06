@@ -54,9 +54,8 @@ fn ack_recycles_cids() {
     let active = Socket::bind(BIND).expect("peer");
     active.nonblock(true);
     let (source, stop) = shutdown::Pair::new().expect("shutdown").split();
-    let mut teardown = Teardown::new([Id::fixed::<0>()]);
-    Executor(source, settings)
-        .try_run(&mut teardown, |core| {
+    Teardown::new([Id::fixed::<0>()])
+        .try_run(Executor(source, settings), |core| {
             let deadline = core
                 .driver_ref()
                 .clock()
@@ -67,85 +66,89 @@ fn ack_recycles_cids() {
                 .bind(ReplyEvents::default(), core.driver())
                 .expect("bind");
             let remote = endpoint.local_addr();
-            session::Session::run_for(core, endpoint, TIMEOUT, |app| {
-                let mut received = handshake(app, &mut peer, &active, remote, &initial, deadline)
-                    .expect("peer handshake");
-                let handle = establish(app, &mut peer, &active, remote, deadline, &mut received)
-                    .expect("established connection");
-                let _ = settle(app, &mut peer, &active, remote, deadline, handle, received)
-                    .expect("initial ACK settlement");
-                let mut buffer = [0; 2048];
-                for (sequence, floor, expected, dest) in
-                    [(2, 2, 0, 2), (1, 0, 1, 2), (3, 3, 2, 3), (67, 67, 3, 67)]
-                {
-                    let notice = protocol::notice(sequence, floor).expect("CID notice");
-                    udp::send(&active, remote, &peer.packet(&notice).expect("CID packet"))
-                        .expect("send datagram");
-                    let mut retired = false;
-                    loop {
-                        for _ in 0..32 {
-                            let Some(packet) =
-                                udp::recv(&active, remote, &mut buffer).expect("receive datagram")
-                            else {
-                                break;
-                            };
-                            let Some(wire) = peer
-                                .receive(packet, &active, remote, None)
-                                .expect("peer input")
-                            else {
-                                continue;
-                            };
-                            let target: [u8; 8] = wire[1..9].try_into().expect("destination CID");
-                            let opened = peer.open(wire).expect("authenticated output");
-                            for item in Frames::new(opened.body()) {
-                                let frame = item.expect("native frame");
-                                if let Item::Retire(sequence) = frame {
-                                    assert_eq!(target, [0x59, dest, 0, 0, 0, 0, 0, 0]);
-                                    assert_eq!(sequence, expected);
-                                    retired = true;
-                                } else {
-                                    assert!(matches!(
-                                        frame,
-                                        Item::Padding
-                                            | Item::Ping
-                                            | Item::Done
-                                            | Item::Ack { .. }
-                                            | Item::Crypto { .. }
-                                            | Item::NewToken(_)
-                                            | Item::NewCid { .. }
-                                    ));
+            session::PROPAGATE
+                .run_for(core, endpoint, TIMEOUT, |app| {
+                    let mut received =
+                        handshake(app, &mut peer, &active, remote, &initial, deadline)
+                            .expect("peer handshake");
+                    let handle =
+                        establish(app, &mut peer, &active, remote, deadline, &mut received)
+                            .expect("established connection");
+                    let _ = settle(app, &mut peer, &active, remote, deadline, handle, received)
+                        .expect("initial ACK settlement");
+                    let mut buffer = [0; 2048];
+                    for (sequence, floor, expected, dest) in
+                        [(2, 2, 0, 2), (1, 0, 1, 2), (3, 3, 2, 3), (67, 67, 3, 67)]
+                    {
+                        let notice = protocol::notice(sequence, floor).expect("CID notice");
+                        udp::send(&active, remote, &peer.packet(&notice).expect("CID packet"))
+                            .expect("send datagram");
+                        let mut retired = false;
+                        loop {
+                            for _ in 0..32 {
+                                let Some(packet) = udp::recv(&active, remote, &mut buffer)
+                                    .expect("receive datagram")
+                                else {
+                                    break;
+                                };
+                                let Some(wire) = peer
+                                    .receive(packet, &active, remote, None)
+                                    .expect("peer input")
+                                else {
+                                    continue;
+                                };
+                                let target: [u8; 8] =
+                                    wire[1..9].try_into().expect("destination CID");
+                                let opened = peer.open(wire).expect("authenticated output");
+                                for item in Frames::new(opened.body()) {
+                                    let frame = item.expect("native frame");
+                                    if let Item::Retire(sequence) = frame {
+                                        assert_eq!(target, [0x59, dest, 0, 0, 0, 0, 0, 0]);
+                                        assert_eq!(sequence, expected);
+                                        retired = true;
+                                    } else {
+                                        assert!(matches!(
+                                            frame,
+                                            Item::Padding
+                                                | Item::Ping
+                                                | Item::Done
+                                                | Item::Ack { .. }
+                                                | Item::Crypto { .. }
+                                                | Item::NewToken(_)
+                                                | Item::NewCid { .. }
+                                        ));
+                                    }
                                 }
+                                let ack = peer
+                                    .packet(&bytes::ack(opened.number().get()).expect("ACK number"))
+                                    .expect("ACK");
+                                udp::send(&active, remote, &ack).expect("send datagram");
                             }
-                            let ack = peer
-                                .packet(&bytes::ack(opened.number().get()).expect("ACK number"))
-                                .expect("ACK");
-                            udp::send(&active, remote, &ack).expect("send datagram");
+                            let end = app.inspect();
+                            assert!(end.handler().errors.is_empty());
+                            let (_, _, conn) = end.inspect(handle).expect("live connection");
+                            assert!(conn.output().lifecycle.state.is_ready());
+                            if retired
+                                && conn
+                                    .output()
+                                    .recovery
+                                    .packet_journals
+                                    .count(Epoch::Application)
+                                    == 0
+                            {
+                                break;
+                            }
+                            advance(app, deadline).expect("QUIC turn");
                         }
-                        let end = app.inspect();
-                        assert!(end.handler().errors.is_empty());
-                        let (_, _, conn) = end.inspect(handle).expect("live connection");
-                        assert!(conn.output().lifecycle.state.is_ready());
-                        if retired
-                            && conn
-                                .output()
-                                .recovery
-                                .packet_journals
-                                .count(Epoch::Application)
-                                == 0
-                        {
-                            break;
-                        }
-                        advance(app, deadline).expect("QUIC turn");
                     }
-                }
-                stop.fire().expect("shutdown");
-                app.run(TIMEOUT).map(|_| ())
-            })
-            .expect("session")
-            .expect("retirement scenario");
+                    stop.fire().expect("shutdown");
+                    app.run(TIMEOUT).map(|_| ())
+                })
+                .expect("session")
+                .expect("retirement scenario");
         })
-        .expect("retirement");
-    teardown.verify().expect("native completion");
+        .expect("retirement")
+        .expect("native completion");
 }
 
 #[test]
@@ -164,8 +167,7 @@ fn challenge_owns_cid() {
     let target = probe.local_addr().expect("candidate address");
     let other = third.local_addr().expect("third address");
     let (source, stop) = shutdown::Pair::new().expect("shutdown").split();
-    let mut teardown = Teardown::new([Id::fixed::<0>()]);
-    Executor(source, settings).try_run(&mut teardown, |core| {
+    Teardown::new([Id::fixed::<0>()]).try_run(Executor(source, settings), |core| {
         let deadline = core
             .driver_ref()
             .clock()
@@ -176,7 +178,7 @@ fn challenge_owns_cid() {
             .bind(ReplyEvents::default(), core.driver())
             .expect("bind");
         let remote = endpoint.local_addr();
-        session::Session::run_for(core, endpoint, TIMEOUT, |app| {
+        session::PROPAGATE.run_for(core, endpoint, TIMEOUT, |app| {
             let mut received = handshake(app, &mut peer, &active, remote, &initial, deadline).expect("peer handshake");
             let handle = establish(app, &mut peer, &active, remote, deadline, &mut received).expect("established connection");
             let mut buffer = [0; 2048];
@@ -226,8 +228,9 @@ fn challenge_owns_cid() {
             stop.fire().expect("shutdown");
             app.run(TIMEOUT).map(|_| ())
         }).expect("session").expect("candidate scenario");
-    }).expect("retirement");
-    teardown.verify().expect("native completion");
+    })
+    .expect("retirement")
+    .expect("native completion");
 }
 
 #[test]
@@ -256,9 +259,8 @@ fn accepts_opaque_peer_cids() {
     let active = Socket::bind(BIND).expect("peer");
     active.nonblock(true);
     let (source, stop) = shutdown::Pair::new().expect("shutdown").split();
-    let mut teardown = Teardown::new([Id::fixed::<0>()]);
-    Executor(source, settings)
-        .try_run(&mut teardown, |core| {
+    Teardown::new([Id::fixed::<0>()])
+        .try_run(Executor(source, settings), |core| {
             let deadline = core
                 .driver_ref()
                 .clock()
@@ -269,48 +271,51 @@ fn accepts_opaque_peer_cids() {
                 .bind(ReplyEvents::default(), core.driver())
                 .expect("bind");
             let remote = endpoint.local_addr();
-            session::Session::run_for(core, endpoint, TIMEOUT, |app| {
-                let mut received = handshake(app, &mut peer, &active, remote, &initial, deadline)
-                    .expect("peer handshake");
-                let handle = establish(app, &mut peer, &active, remote, deadline, &mut received)
-                    .expect("established connection");
-                let mut buffer = vec![0; initial.len()];
-                for sequence in 1..=2 {
-                    let id = cid::Id::try_from([sequence; 9]).expect("opaque CID");
-                    let notice = protocol::notice_with_id(sequence, sequence, id.as_ref_id())
-                        .expect("notice");
-                    udp::send(&active, remote, &peer.packet(&notice).expect("CID packet"))
-                        .expect("send datagram");
-                    loop {
-                        if let Some(packet) =
-                            udp::recv(&active, remote, &mut buffer).expect("receive datagram")
-                            && let Some(short) = peer
-                                .receive(packet, &active, remote, None)
-                                .expect("peer input")
-                            && short.get(1..10) == Some(id.as_slice())
-                        {
-                            break;
+            session::PROPAGATE
+                .run_for(core, endpoint, TIMEOUT, |app| {
+                    let mut received =
+                        handshake(app, &mut peer, &active, remote, &initial, deadline)
+                            .expect("peer handshake");
+                    let handle =
+                        establish(app, &mut peer, &active, remote, deadline, &mut received)
+                            .expect("established connection");
+                    let mut buffer = vec![0; initial.len()];
+                    for sequence in 1..=2 {
+                        let id = cid::Id::try_from([sequence; 9]).expect("opaque CID");
+                        let notice = protocol::notice_with_id(sequence, sequence, id.as_ref_id())
+                            .expect("notice");
+                        udp::send(&active, remote, &peer.packet(&notice).expect("CID packet"))
+                            .expect("send datagram");
+                        loop {
+                            if let Some(packet) =
+                                udp::recv(&active, remote, &mut buffer).expect("receive datagram")
+                                && let Some(short) = peer
+                                    .receive(packet, &active, remote, None)
+                                    .expect("peer input")
+                                && short.get(1..10) == Some(id.as_slice())
+                            {
+                                break;
+                            }
+                            advance(app, deadline).expect("QUIC turn");
                         }
-                        advance(app, deadline).expect("QUIC turn");
+                        let end = app.inspect();
+                        assert!(end.handler().errors.is_empty());
+                        assert!(
+                            end.inspect(handle)
+                                .expect("same connection")
+                                .2
+                                .output()
+                                .lifecycle
+                                .state
+                                .is_ready()
+                        );
                     }
-                    let end = app.inspect();
-                    assert!(end.handler().errors.is_empty());
-                    assert!(
-                        end.inspect(handle)
-                            .expect("same connection")
-                            .2
-                            .output()
-                            .lifecycle
-                            .state
-                            .is_ready()
-                    );
-                }
-                stop.fire().expect("shutdown");
-                app.run(TIMEOUT).map(|_| ())
-            })
-            .expect("session")
-            .expect("opaque CID scenario");
+                    stop.fire().expect("shutdown");
+                    app.run(TIMEOUT).map(|_| ())
+                })
+                .expect("session")
+                .expect("opaque CID scenario");
         })
-        .expect("retirement");
-    teardown.verify().expect("native completion");
+        .expect("retirement")
+        .expect("native completion");
 }

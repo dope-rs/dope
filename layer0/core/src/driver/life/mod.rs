@@ -6,15 +6,14 @@ use std::{marker, mem, pin, time};
 
 use dope_sys::table::{self, Slots as _, reclaim::Queue as _};
 use dope_sys::{
-    engine::{self, Pending as _, admit, register},
+    engine::{self, register},
     kernel::Fatal,
 };
-use finish::Finish;
-use native::drain;
+use native::{drain, sealed};
 use o3::base::cell::{brand, region};
 
 use crate::{
-    Backend, Engine, Reported,
+    Engine, Reported,
     driver::{
         self, Local, Native,
         result::poll,
@@ -59,10 +58,7 @@ impl<'d, Report: event::Report<Event = Reported>> Lifecycle<'d, Report> {
     }
 
     /// Reports one exact cancellation rejection to this scope's mandatory observer.
-    pub fn rejected(
-        &mut self,
-        failure: &<Backend as admit::Native>::Error<(flight::Echo, admit::Cause<poll::Cause>)>,
-    ) {
+    pub fn rejected(&mut self, failure: &crate::CancelRejection) {
         self.report.report(failure.into());
     }
 
@@ -113,16 +109,7 @@ impl<'d, Report: event::Report<Event = Reported>> Lifecycle<'d, Report> {
         timeout: Option<time::Duration>,
     ) -> Result<(), poll::Error> {
         work.reclaim(self);
-        let owner = self.driver_ref();
-        let busy =
-            self.local.retry || self.pending || owner.has_deferred() || owner.ready().has_ready();
-        let mut native = native::Loan::new(&mut self.local);
-        // SAFETY: The lifecycle retains this driver's registered storage and branded
-        // flight owners throughout maintenance and native completion processing.
-        unsafe { engine::raw::Poll::wait(native.as_mut(), work.quota, timeout, busy) }
-            .map_err(poll::Error::from_backend)?;
-        self.local.retry = false;
-        Ok(())
+        sealed::wait(&mut self.local, work, timeout, self.pending)
     }
 
     pub fn release<T>(&mut self, owner: T) {
@@ -141,7 +128,7 @@ impl<'d, Report: event::Report<Event = Reported>> Lifecycle<'d, Report> {
     }
 
     fn finish<const STOP: bool, const RESUME: bool>(&mut self) {
-        native::Loan::new(&mut self.local).reclaim(usize::MAX);
+        sealed::reclaim(&mut self.local, usize::MAX);
         drain::routes(&mut self.local);
         if let Err(cause) =
             crate::Engine::finish::<STOP, RESUME, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _>(self)
@@ -192,7 +179,7 @@ pub struct Core<'env: 'd, 'd, Q, Report> {
     environment: marker::PhantomData<&'env mut &'env ()>,
 }
 
-impl<'env: 'd, 'd, Q, Report: event::Report<Event = Reported>> Core<'env, 'd, Q, Report> {
+impl<'env, 'd, Q, Report: event::Report<Event = Reported>> Core<'env, 'd, Q, Report> {
     pub(crate) fn install<'app, D>(
         &'app mut self,
         start: clock::Sample,
@@ -215,48 +202,6 @@ impl<'env: 'd, 'd, Q, Report: event::Report<Event = Reported>> Core<'env, 'd, Q,
             stored,
             install,
         }
-    }
-
-    /// # Safety
-    /// Resume only the exact stopped head and plan returned by child native finish.
-    /// Transfer final destruction of that head; its enclosing owner must not drop it again.
-    pub(crate) unsafe fn resume<'app, D, S>(
-        &'app mut self,
-        backing: pin::Pin<&'app executor::raw::Backing<'d, D, S>>,
-    ) -> session::App<'app, 'env, 'd, D, Report, Q, S>
-    where
-        'd: 'app,
-        D: executor::raw::App<'d>,
-        S: lending::raw::Project<App = D>,
-    {
-        let stored = backing.pin();
-        // SAFETY: child native finish ended the loans of this exact stopped parent.
-        unsafe {
-            D::released(lending::raw::Project::exclusive(
-                self.token.pin_mut(stored).project().app,
-            ))
-        };
-        let install = Install::new(backing, self.driver_ref());
-        session::App {
-            core: self,
-            stored,
-            install,
-        }
-    }
-
-    pub(crate) fn shutdown<'app, D>(
-        app: &mut session::App<'app, 'env, 'd, D, Report, Q>,
-        start: clock::Sample,
-    ) where
-        'd: 'app,
-        D: executor::raw::App<'d>,
-    {
-        let (token, driver, schedule) = app.core.split();
-        let turn = schedule.begin_at(start);
-        let mut owner = lending::raw::Project::exclusive(token.pin_mut(app.stored).project().app);
-        // SAFETY: the generative client body ended before shutdown of its owner.
-        unsafe { D::released(owner.as_mut()) };
-        D::shutdown(owner, turn.turn(), driver);
     }
 
     pub fn drive<R>(&mut self, root: R) -> Result<R::Output, drive::Error>
@@ -304,51 +249,6 @@ impl<'env: 'd, 'd, Q, Report: event::Report<Event = Reported>> Core<'env, 'd, Q,
     pub fn quiesce(&mut self) {
         self.lifecycle.finish::<true, true>();
         self.lifecycle.finish::<false, true>();
-    }
-
-    pub(crate) fn finish<'app, H, T, C: Copy>(
-        app: session::App<
-            'app,
-            'env,
-            'd,
-            H::Joined<T>,
-            Report,
-            Q,
-            impl lending::raw::Project<App = H::Joined<T>>,
-        >,
-        forced: bool,
-        source: C,
-    ) -> (H::Retired, H::Time<C>, Option<dope_sys::Errno>)
-    where
-        'd: 'app,
-        H: lending::raw::Head<'d>,
-        T: executor::raw::App<'d>,
-    {
-        let session::App {
-            core,
-            stored,
-            install,
-        } = app;
-        core.pending = None;
-        let result = {
-            let mut finish = Finish::new(&mut core.lifecycle, forced);
-            let mut stored = core.token.pin_mut(stored).project();
-            // SAFETY: the sole stopped App consumed its root and Install after native suspension.
-            let (head, source) = unsafe {
-                H::retire::<T, C>(
-                    lending::raw::Project::exclusive(stored.app.as_mut()),
-                    install,
-                    &mut finish,
-                    stored.park,
-                    source,
-                )
-            };
-            // SAFETY: final traversal ended every loan into this exact backing.
-            unsafe { lending::raw::Project::release(stored.app) };
-            (head, source, finish.disarm_error())
-        };
-        core.lifecycle.finish::<false, true>();
-        result
     }
 
     fn run_storage<S, I, F, R, E, Reject>(
@@ -406,8 +306,9 @@ mod epochs;
 struct Root<'native, 'env, Q, Report> {
     flights: &'native mut flight::Arena,
     resident: &'native mut resident::Arena,
-    source: &'native domain::Source<Q>,
-    report: &'env mut Report,
+    source: &'native domain::raw::Source<Q>,
+    report: &'native mut Report,
+    environment: marker::PhantomData<&'env mut &'env ()>,
 }
 
 impl<'env, Q, Report: event::Report<Event = Reported>> Root<'_, 'env, Q, Report> {
@@ -444,8 +345,8 @@ impl<'env, Q, Report: event::Report<Event = Reported>> Root<'_, 'env, Q, Report>
             },
             token,
             pending: None,
-            source: &self.source.value,
-            environment: marker::PhantomData,
+            source: self.source.owner(),
+            environment: self.environment,
         }
     }
 }

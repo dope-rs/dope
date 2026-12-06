@@ -1,11 +1,11 @@
 use std::{marker, ops};
 
 use dope_core::{
-    dope_sys::io::reactor::event::Report,
+    dope_sys::{engine::admit, io::reactor::event::Report},
     driver::{
         self, life,
         result::SubmitCause,
-        retained::flight::{self, cancel},
+        retained::flight,
         route::{Identity, indices, lease},
         schedule,
     },
@@ -13,10 +13,7 @@ use dope_core::{
 };
 use o3::{buffer, mem::Return};
 
-use crate::file::read::{
-    Buffer, CreateError, Error, FREE, Port, Release, Slot, WORK,
-    entry::{Phase, Reply, Scratch},
-};
+use crate::file::read::{self, Buffer, CreateError, Error, FREE, Port, Release, Slot, WORK};
 
 /// The installed owner retains the port and native flight group until Finish.
 pub struct Reader<'p, 'd, ID: Identity, R: Return = Release<Buffer<'d>>> {
@@ -24,7 +21,7 @@ pub struct Reader<'p, 'd, ID: Identity, R: Return = Release<Buffer<'d>>> {
     _route: lease::Owner<'d, ID>,
     flights: flight::raw::Slots<'d, ID>,
     pub(super) closing: Option<indices::SlotIndex>,
-    pub(super) free: Option<Box<Scratch>>,
+    pub(super) free: Option<Box<read::raw::Scratch>>,
 }
 
 impl<ID: Identity, R: Return> Unpin for Reader<'_, '_, ID, R> {}
@@ -95,19 +92,24 @@ impl<'p, 'd, ID: Identity, R: Return<Item: buffer::raw::Target>> Reader<'p, 'd, 
                 slot
             };
             let entry = slot.state();
-            let canceled = entry.reply.get() != Reply::Waiting;
+            let canceled = entry.reply.get() != read::raw::Reply::Waiting;
             let stop = canceled || !port.accepting.get();
-            match entry.phase.replace(Phase::Queued) {
-                Phase::Queued => {
+            match entry.phase.replace(read::raw::Phase::Queued) {
+                read::raw::Phase::Queued => {
                     let admitted = if canceled {
                         Err(Error::Cancelled)
                     } else if stop {
                         Err(Error::Shutdown)
                     } else {
-                        entry.submit(&self.flights, &mut self.free, driver.context())
+                        read::raw::Entry::submit(
+                            &slot,
+                            &self.flights,
+                            &mut self.free,
+                            driver.context(),
+                        )
                     };
                     match admitted {
-                        Ok(flight) => entry.phase.set(Phase::Active {
+                        Ok(flight) => entry.phase.set(read::raw::Phase::Active {
                             flight,
                             stopping: false,
                         }),
@@ -124,28 +126,30 @@ impl<'p, 'd, ID: Identity, R: Return<Item: buffer::raw::Target>> Reader<'p, 'd, 
                         }
                     }
                 }
-                Phase::Active {
+                read::raw::Phase::Active {
                     mut flight,
                     mut stopping,
                 } => {
-                    let mut retry = false;
-                    let mut rejected = None;
-                    if stop && !stopping {
-                        let result = flight.stop(driver.context());
-                        retry = matches!(result, Ok(cancel::Outcome::Deferred));
-                        stopping = !retry;
-                        rejected = result.err();
-                    }
-                    entry.phase.set(Phase::Active { flight, stopping });
-                    if let Some(ref cause) = rejected {
-                        driver.rejected(cause);
-                    }
-                    if retry {
-                        slot.push::<WORK>(());
-                        return;
+                    let failure = if stop && !stopping {
+                        let failure = flight.stop(driver.context()).err();
+                        stopping = !matches!(failure, Some(admit::Error::Full(_)));
+                        failure
+                    } else {
+                        None
+                    };
+                    entry
+                        .phase
+                        .set(read::raw::Phase::Active { flight, stopping });
+                    match failure {
+                        Some(admit::Error::Full(_)) => {
+                            slot.push::<WORK>(());
+                            return;
+                        }
+                        Some(admit::Error::Rejected(ref cause)) => driver.rejected(cause),
+                        None => {}
                     }
                 }
-                Phase::Done => entry.phase.set(Phase::Done),
+                read::raw::Phase::Done => entry.phase.set(read::raw::Phase::Done),
             }
         }
     }

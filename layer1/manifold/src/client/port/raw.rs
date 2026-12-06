@@ -1,11 +1,32 @@
 use std::{cell, mem, mem::MaybeUninit, ops::ControlFlow, task};
 
-use dope_core::driver::{route::KeyTag, schedule::ready};
+use dope_core::driver::route::{Identity, KeyTag};
+use dope_core::driver::schedule::ready;
 
+use crate::client::port::Drain;
+use crate::network::conn::egress::credit;
 use crate::{
     client::{close, conn, port::error},
     network::conn::{egress, identity},
 };
+
+pub(super) fn discard<B, ID: Identity, K: Copy>(
+    drain: Drain<'_, '_, '_, '_, B, ID, K>,
+) -> egress::Cleared {
+    let queue = drain.slot.queue();
+    let account = credit::Lane::new(queue).account();
+    let mut head = account.state().links.head();
+    while let Some(index) = head {
+        let Some(_permit) = drain.work.permit() else {
+            return egress::Cleared::Retry;
+        };
+        let node = queue.pool.store.node(index);
+        // SAFETY: the exclusive token keeps this head current. The remaining tuple field
+        // drops the payload in its slot before the next permit.
+        head = unsafe { node.retire(queue, account, index, drain.token) }.0;
+    }
+    drain.done()
+}
 
 pub(super) struct Entry<'d, I: identity::Identity> {
     pub(super) state: cell::Cell<State>,
@@ -48,7 +69,7 @@ impl WriteState {
 
 #[derive(Clone, Copy)]
 pub(super) struct Publication<'d, I: identity::Identity> {
-    pub(super) connection: I,
+    connection: I,
     pub(super) ready: ready::Target<'d>,
 }
 
@@ -68,7 +89,7 @@ pub(super) struct Transaction<I: identity::Identity> {
     generation: Generation,
 }
 
-impl<'d, I: identity::Identity> Default for Entry<'d, I> {
+impl<I: identity::Identity> Default for Entry<'_, I> {
     fn default() -> Self {
         Self {
             state: cell::Cell::new(State::Idle),

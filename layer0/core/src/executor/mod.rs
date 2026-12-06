@@ -1,6 +1,6 @@
-use dope_sys::io::reactor::event;
+use dope_sys::{io::reactor::event, memory::Cleanup};
 use o3::mem::slot::Occupied;
-use std::{convert, marker, num::NonZero, ops::ControlFlow};
+use std::{convert, marker, num::NonZero, ops::ControlFlow, os::fd};
 
 use crate::driver::{
     life::{self, creation, domain},
@@ -24,7 +24,6 @@ pub mod work;
 pub trait Startup<Q = Self>: Sized {
     type Error;
     type Target;
-    const INTEREST: register::Interest = register::Interest::Readable;
 
     /// Publishes installation readiness or preserves its exact notification failure.
     fn installed(&self) -> Result<(), Self::Error> {
@@ -57,7 +56,6 @@ impl Startup for () {
 impl<Q: Startup> Startup<Q> for (&Q, &Slot<'_>) {
     type Error = Q::Error;
     type Target = convert::Infallible;
-    const INTEREST: register::Interest = Q::INTEREST;
 
     fn observed(&self, request: Requested<Q>) -> ControlFlow<()> {
         let _ = self.0.observed(request);
@@ -77,7 +75,7 @@ pub(crate) fn failed<Q: Startup>(source: &Q) {
 }
 
 #[must_use]
-pub struct Requested<Q>(crate::driver::LocalMarker<Q>);
+pub struct Requested<Q>(crate::LocalMarker<Q>);
 
 impl<Q> Requested<Q> {
     pub(crate) const fn new() -> Self {
@@ -104,6 +102,34 @@ pub enum Error<'p> {
     Refused(result::Refused),
     Cleanup(Occupied<'p, crate::Resources>),
     Release(Occupied<'p, crate::Released>),
+}
+
+impl<E> Error<'_>
+where
+    crate::Resources: Cleanup<storage::Failure, Error = E>,
+    storage::Failure: From<E>,
+{
+    pub fn kind(&self) -> Kind<'_> {
+        match self {
+            Self::Refused(error) => Kind::Refused(error),
+            Self::Cleanup(state) => Kind::Cleanup {
+                primary: state.primary(),
+                cleanup: storage::Failure::from(Cleanup::<storage::Failure>::failure(&**state)),
+            },
+            Self::Release(state) => release_kind::<crate::ReleasePrimary, _>(&**state),
+        }
+    }
+}
+
+fn release_kind<P, R: Cleanup<P>>(state: &R) -> Kind<'_>
+where
+    storage::Removal: From<P>,
+    storage::Mapping: From<R::Error>,
+{
+    Kind::Release {
+        primary: state.primary().into(),
+        cleanup: state.failure().into(),
+    }
 }
 
 impl From<result::Refused> for Error<'_> {
@@ -139,7 +165,7 @@ pub trait Build: Sized {
         config: settings::Config,
         plan: S,
         input: I,
-        report: &'env mut Report,
+        report: &mut Report,
         body: F,
         finish: impl for<'cause> FnOnce(Result<R, creation::Cause<'cause, &'cause S::Error>>) -> T,
     ) -> T
@@ -158,36 +184,31 @@ pub trait Build: Sized {
         let mut place = domain::Place::default();
         let native = match self.try_build(config, &mut place) {
             Ok(native) => native,
-            Err(cause) => {
-                let output = finish(Err(creation::Cause::Create(cause.kind())));
-                drop(cause);
-                drop(body);
-                drop(input);
-                drop(plan);
-                return output;
-            }
+            Err(cause) => return finish(Err(creation::Cause::Create(cause.kind()))),
         };
-        native.run_native(
-            plan,
-            input,
-            body,
-            report,
-            domain::Rejected::before_run,
-            |_, result, closed| {
-                domain::observed(result, closed, |outcome| match outcome {
-                    Ok(Ok(output)) => finish(Ok(output)),
-                    Ok(Err(rejected)) => finish(Err(creation::Cause::Domain(
-                        domain::Cause::Storage(&rejected.cause),
-                    ))),
-                    Err((failure, retained)) => {
-                        finish(Err(creation::Cause::Domain(domain::Cause::Close {
-                            storage: retained.as_ref().err().map(|rejected| &rejected.cause),
-                            failure,
-                        })))
-                    }
-                })
-            },
-        )
+        match native.try_run(plan, input, body, report) {
+            Ok(value) => finish(Ok(value)),
+            Err(error) => finish(Err(creation::Cause::Domain(
+                error.cause().map_storage(|rejected| &rejected.cause),
+            ))),
+        }
+    }
+}
+
+/// A descriptor registered directly at startup with no terminal failure target.
+pub trait Source: Startup<Target = convert::Infallible> + fd::AsFd {
+    const INTEREST: register::Interest = register::Interest::Readable;
+}
+
+impl<Q: Source> Build for Q {
+    type Shutdown = Self;
+
+    fn try_build<'p>(
+        self,
+        config: settings::Config,
+        place: &'p mut domain::Place<Q>,
+    ) -> Result<domain::Generation<'p, Q>, Error<'p>> {
+        domain::Generation::try_bind(config, (), self, Self::INTEREST, place)
     }
 }
 

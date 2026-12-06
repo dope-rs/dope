@@ -62,7 +62,7 @@ impl<'d> release::Sink<id::Handle<id::Driver<'d>, 0>> for Pin<&mut Reject<'d>> {
     type Mode = evidence::Off;
 }
 
-impl<'d, I, P> events::Certificate<I, P> for Pin<&mut Reject<'d>> {
+impl<I, P> events::Certificate<I, P> for Pin<&mut Reject<'_>> {
     fn certificate(&mut self, _: I, _: P, _: &rustls::Error) {
         self.certificates += 1;
     }

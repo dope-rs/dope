@@ -149,7 +149,7 @@ fn saturated_progress() {
                         (server, client, timeout)
                     };
 
-                    session::Session::run_for(
+                    session::PROPAGATE.run_for(
                         core,
                         App {
                             server,

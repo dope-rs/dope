@@ -74,16 +74,7 @@ fn loss_preserves_epochs() {
                     }
                     let mut turn = app.turn(bound).expect("flight observation turn");
                     if let Some((endpoint, step)) = turn.step() {
-                        assert!(
-                            endpoint.handler().received.is_empty(),
-                            "{:?}",
-                            endpoint.handler().received
-                        );
-                        assert!(
-                            endpoint.handler().socket_failures.is_none(),
-                            "{:?}",
-                            endpoint.handler().socket_failures
-                        );
+                        endpoint.handler().assert_io();
                         let (_, _, view) = endpoint.inspect(handle).expect("server");
                         assert!(view.output().lifecycle.state.is_ready());
                         if messages.len() == count
@@ -182,32 +173,14 @@ fn loss_preserves_epochs() {
                         }
                         let mut turn = app.turn(bound).expect("feedback turn");
                         if let Some((endpoint, _)) = turn.step() {
-                            assert!(
-                                endpoint.handler().received.is_empty(),
-                                "{:?}",
-                                endpoint.handler().received
-                            );
-                            assert!(
-                                endpoint.handler().socket_failures.is_none(),
-                                "{:?}",
-                                endpoint.handler().socket_failures
-                            );
+                            endpoint.handler().assert_io();
                         }
                         turn.wait(bound, Duration::from_millis(10))
                             .expect("feedback wait");
                     }
 
                     observed = once(app, bound, WAIT, |Step(endpoint, step)| {
-                        assert!(
-                            endpoint.handler().received.is_empty(),
-                            "{:?}",
-                            endpoint.handler().received
-                        );
-                        assert!(
-                            endpoint.handler().socket_failures.is_none(),
-                            "{:?}",
-                            endpoint.handler().socket_failures
-                        );
+                        endpoint.handler().assert_io();
                         let (_, _, view) = endpoint.inspect(handle).expect("server");
                         assert!(view.output().lifecycle.state.is_ready());
                         let window = view.output().cc.metrics().window();

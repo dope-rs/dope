@@ -17,7 +17,7 @@ pub(crate) struct Pool<
     D: demand::Mode = demand::Fallible,
     P: position::State = (),
 > {
-    pub(crate) store: store::Slab<'d, T, K, P>,
+    pub(crate) store: store::raw::Slab<'d, T, K, P>,
     pub(crate) credit: credit::Pool<'d, M>,
     pub(crate) mode: D,
 }
@@ -28,7 +28,7 @@ impl<'d, T, K: Copy> Pool<'d, T, K> {
         store: arena::Store<'d>,
     ) -> Result<Self, alloc::Error> {
         Ok(Self {
-            store: store::Slab::try_new(token, store.config.entries())?,
+            store: store::raw::Slab::try_new(token, store.config.entries())?,
             credit: credit::Pool {
                 store,
                 mode: metadata::Local,
@@ -46,7 +46,7 @@ impl<'d, T, K: Copy, D: demand::Mode, P: position::State> Pool<'d, T, K, credit:
         owner: driver::Reference<'d>,
     ) -> Result<Self, create::Error> {
         Ok(Self {
-            store: store::Slab::try_new(token, store.config.entries())
+            store: store::raw::Slab::try_new(token, store.config.entries())
                 .map_err(create::Error::Allocation)?,
             credit: credit::Pool::try_driver(token, store, owner)?,
             mode,

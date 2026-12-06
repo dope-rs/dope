@@ -3,7 +3,7 @@ use dope::{
     manifold::network::listener::{Domain, Watch},
 };
 use dope_core::{Backend, dope_sys::io::socket::option::Source as _};
-use dope_core::{driver::route::KeyTag, executor::session::Session};
+use dope_core::{driver::route::KeyTag, executor::session::PROPAGATE};
 use dope_test::harness::scenario;
 pub mod common;
 
@@ -84,7 +84,7 @@ fn fiber_listener_roundtrip() {
                     peer.write_wait(Some(GUARD)).expect("client write timeout");
                     peer.write_all(b"abcdefg")
                         .expect("client prefix must be written");
-                    let driven = Session::run_for(core, listener, scenario::TIMEOUT, |app| -> Result<(), drive::Error> {
+                    let driven = PROPAGATE.run_for(core, listener, scenario::TIMEOUT, |app| -> Result<(), drive::Error> {
                             let accepted = app.drive(pool.accept())?;
                             let mut stream = accepted.ok().expect("listener must accept the peer");
                             app.drive(dope_fiber::fiber!('_ => async move {
@@ -223,7 +223,7 @@ fn cancellation_reuses_slot() {
                             core.driver(),
                         ).expect("listener installation");
                         let handle = listener.handle();
-                        Session::run_for(core,
+                        PROPAGATE.run_for(core,
                             listener,
                             scenario::TIMEOUT,
                             |app| -> Result<(), drive::Error> {

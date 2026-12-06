@@ -101,39 +101,10 @@ impl TryFrom<u8> for Len {
     }
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) struct Span {
-    start: u8,
-    len: Len,
-}
-
-impl Span {
-    pub(super) const fn new(start: u8, len: Len) -> Self {
-        Self { start, len }
-    }
-
-    pub(super) fn range(self) -> ops::Range<usize> {
-        let start = usize::from(self.start);
-        start..start + usize::from(self.len.get())
-    }
-
-    /// # Safety
-    /// This span was admitted in this exact input, whose extent is unchanged.
-    pub(super) unsafe fn get<'wire>(self, input: &'wire [u8]) -> Ref<'wire> {
-        use o3::buffer::bytes::bounded::raw::Input;
-
-        // SAFETY: the retained owner admits the range, and Len bounds the
-        // resulting CID by CAPACITY without another dynamic admission.
-        let proof = unsafe { Input::new(input.get_unchecked(self.range())) };
-        Ref(proof.into_prefix())
-    }
-}
-
 /// A validated connection ID borrowing its wire storage.
 #[repr(transparent)]
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
-pub struct Ref<'wire>(bytes::Prefix<'wire, CAPACITY>);
+pub struct Ref<'wire>(pub(super) bytes::Prefix<'wire, CAPACITY>);
 
 impl<'wire> Ref<'wire> {
     pub fn new(bytes: &'wire [u8]) -> Result<Self, consume::Error> {
@@ -190,5 +161,4 @@ impl PartialEq<Vec<u8>> for Ref<'_> {
 const _: () = assert!(CAPACITY < 1usize << u8::BITS);
 const _: () = assert!(mem::size_of::<Id>() == CAPACITY + 1);
 const _: () = assert!(mem::size_of::<Len>() == 1);
-const _: () = assert!(mem::size_of::<Span>() == 2);
-const _: () = assert!(mem::size_of::<Ref<'static>>() == mem::size_of::<&[u8]>());
+const _: () = assert!(mem::size_of::<Ref<'_>>() == mem::size_of::<&[u8]>());

@@ -67,9 +67,8 @@ pub struct Output<
 }
 
 impl<
-    'a,
     'w,
-    'd: 'a + 'w,
+    'd,
     ID: Identity,
     W: wire::Spec + 'w + 'd,
     B: data::raw::Payload<'d>,
@@ -80,7 +79,7 @@ impl<
     S,
     const OWNED: bool,
     const MEASURED: bool,
-> Drop for Output<'a, 'w, 'd, ID, W, B, K, M, Q, G, OWNED, MEASURED, S>
+> Drop for Output<'_, 'w, 'd, ID, W, B, K, M, Q, G, OWNED, MEASURED, S>
 {
     fn drop(&mut self) {
         if OWNED {
@@ -95,7 +94,7 @@ impl<
 impl<
     'a,
     'w,
-    'd: 'a + 'w,
+    'd,
     ID: Identity,
     W: wire::Spec + 'w + 'd,
     B: data::raw::Payload<'d>,
@@ -118,7 +117,7 @@ impl<
 impl<
     'a,
     'w,
-    'd: 'a + 'w,
+    'd,
     ID: Identity,
     W: wire::Spec + 'w + 'd,
     B: data::raw::Payload<'d>,
@@ -153,7 +152,7 @@ impl<
 impl<
     'a,
     'w,
-    'd: 'a + 'w,
+    'd,
     ID: Identity,
     W: wire::Spec + 'w + 'd,
     B: data::raw::Payload<'d>,
@@ -224,7 +223,7 @@ impl<
 impl<
     'a,
     'w,
-    'd: 'a + 'w,
+    'd,
     ID: Identity,
     W: wire::Spec + 'w + 'd,
     B: data::raw::Payload<'d>,
@@ -264,7 +263,7 @@ impl<
 impl<
     'a,
     'w,
-    'd: 'a + 'w,
+    'd,
     ID: Identity,
     W: wire::Spec + 'w + 'd,
     B: data::raw::Payload<'d>,
@@ -273,33 +272,6 @@ impl<
     G: bound::Bound,
 > Output<'a, 'w, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G>
 {
-    /// # Safety
-    /// Geometry describes this exact immutable body under Convert.
-    /// Total is its wire length plus the initialized prefix in this output.
-    pub unsafe fn try_commit<'out, T: mem::raw::Convert<B>>(
-        output: slot::Occupied<'out, Self>,
-        body: T,
-        geometry: Geometry,
-        total: transfer::NonZero,
-        tag: K,
-        end: End,
-    ) -> Result<(), egress::Failure> {
-        let output = Output::stage(output, body);
-        let charge = Charge::new(
-            transfer::Len::from_nonzero(geometry.wire()).into(),
-            geometry.resident().into(),
-        );
-        if let bound::Limit::AtMost(maximum, _) = G::LIMIT
-            && charge.resident().get() > maximum
-        {
-            Output::reject(output);
-            return Err(egress::Failure::Bound { charge, maximum });
-        }
-        let written = memory::Len::from(output.written());
-        Output::publish(output, written, geometry, total, tag, end);
-        Ok(())
-    }
-
     pub fn stage<'out, T: mem::raw::Convert<B>>(
         output: slot::Occupied<'out, Self>,
         body: T,
@@ -315,7 +287,7 @@ impl<
 impl<
     'a,
     'w,
-    'd: 'a + 'w,
+    'd,
     ID: Identity,
     W: wire::Spec + 'w + 'd,
     B: data::raw::Payload<'d>,
@@ -324,6 +296,31 @@ impl<
     G: bound::Bound,
 > Output<'a, 'w, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G, true>
 {
+    /// # Safety
+    /// Geometry describes the exact immutable body staged in this output.
+    /// Total is its wire length plus the initialized prefix in this output.
+    pub unsafe fn try_commit(
+        output: slot::Occupied<'_, Self>,
+        geometry: Geometry,
+        total: transfer::NonZero,
+        tag: K,
+        end: End,
+    ) -> Result<(), egress::Failure> {
+        let charge = Charge::new(
+            transfer::Len::from_nonzero(geometry.wire()).into(),
+            geometry.resident().into(),
+        );
+        if let bound::Limit::AtMost(maximum, _) = G::LIMIT
+            && charge.resident().get() > maximum
+        {
+            Output::reject(output);
+            return Err(egress::Failure::Bound { charge, maximum });
+        }
+        let written = memory::Len::from(output.written());
+        Claim::publish(output, written, geometry, total, tag, end);
+        Ok(())
+    }
+
     pub fn measure<'out>(
         mut output: slot::Occupied<'out, Self>,
     ) -> Measured<
@@ -365,7 +362,7 @@ impl<
 impl<
     'a,
     'w,
-    'd: 'a + 'w,
+    'd,
     ID: Identity,
     W: wire::Spec + 'w + 'd,
     B: data::raw::Payload<'d>,
@@ -473,7 +470,7 @@ impl<
                 return Err(Failure::Mismatch(Cause::Wire(WireError::Total(cause))));
             }
         };
-        Self::publish(output, written, geometry, total, tag, end);
+        Claim::publish(output, written, geometry, total, tag, end);
         Ok(())
     }
 }

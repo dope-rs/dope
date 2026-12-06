@@ -6,6 +6,7 @@ use dope_core::driver::{
     route::{Identity, KeyTag},
     settings::{self, Domain, DomainSum, claim, errors},
 };
+use dope_net::Transport;
 use dope_runtime::random;
 use o3::base::time::Positive;
 use session::{
@@ -15,7 +16,10 @@ use session::{
 
 use crate::{
     app::env,
-    client::{session, side},
+    client::{
+        session,
+        side::{self, startup},
+    },
     network::{client, wire},
     service,
     service::{discover, sync},
@@ -112,12 +116,9 @@ impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W>
         limits: ingress::Plan<S>,
         failure: H,
         app: N,
-        set: service::Snapshot<
-            service::Endpoint<I, <<E as env::Spec>::Transport as dope_net::Transport>::Addr>,
-            ENDPOINTS,
-        >,
+        set: service::Snapshot<service::Endpoint<I, <E::Transport as Transport>::Addr>, ENDPOINTS>,
         driver: &mut driver::Local<'d>,
-    ) -> client::config::Preparation<
+    ) -> client::Preparation<
         'w,
         'd,
         ID,
@@ -136,23 +137,18 @@ impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W>
         S: Source<'d, Authority = A::Authority>,
         E: env::Spec,
         E::Wire: wire::Spec + 'd,
-        E::Transport: dope_net::Transport,
         I: Eq,
         R: sync::Policy,
         W: change::Prepare<'w, 'd, ID, E::Wire>,
     {
-        self.state
-            .prepare::<N, R, I, E, ENDPOINTS, discover::Silent<MAX>, side::Disabled, S, H, ID>(
-                limits,
-                failure,
-                app,
-                client::Seed {
-                    feedback: discover::Silent,
-                    snapshot: Some(set),
-                },
-                side::Disabled,
-                driver,
-            )
+        self.state.prepare(
+            limits,
+            (failure, app),
+            discover::Silent,
+            Some(set),
+            side::Disabled,
+            driver,
+        )
     }
 
     pub fn watch<'w, N, S, H, D, R, I, E, const ENDPOINTS: usize>(
@@ -160,13 +156,10 @@ impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W>
         limits: ingress::Plan<S>,
         failure: H,
         app: N,
-        set: service::Snapshot<
-            service::Endpoint<I, <<E as env::Spec>::Transport as dope_net::Transport>::Addr>,
-            ENDPOINTS,
-        >,
+        set: service::Snapshot<service::Endpoint<I, <E::Transport as Transport>::Addr>, ENDPOINTS>,
         demand: D,
         driver: &mut driver::Local<'d>,
-    ) -> client::config::Preparation<
+    ) -> client::Preparation<
         'w,
         'd,
         ID,
@@ -185,24 +178,19 @@ impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W>
         S: Source<'d, Authority = A::Authority>,
         E: env::Spec,
         E::Wire: wire::Spec + 'd,
-        E::Transport: dope_net::Transport,
         I: Eq,
         R: sync::Policy,
         D: discover::Demand<'d, Endpoint = I>,
         W: change::Prepare<'w, 'd, ID, E::Wire>,
     {
-        self.state
-            .prepare::<N, R, I, E, ENDPOINTS, discover::Watched<D>, side::Disabled, S, H, ID>(
-                limits,
-                failure,
-                app,
-                client::Seed {
-                    feedback: discover::Gate::new(demand),
-                    snapshot: Some(set),
-                },
-                side::Disabled,
-                driver,
-            )
+        self.state.prepare(
+            limits,
+            (failure, app),
+            discover::Gate::new(demand),
+            Some(set),
+            side::Disabled,
+            driver,
+        )
     }
 
     pub fn discover<'w, N, S, H, R, I, E, const ENDPOINTS: usize>(
@@ -211,30 +199,25 @@ impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W>
         failure: H,
         app: N,
         driver: &mut driver::Local<'d>,
-    ) -> client::config::Preparation<'w, 'd, ID, N, E, R, I, ENDPOINTS, (), side::Disabled, H>
+    ) -> client::Preparation<'w, 'd, ID, N, E, R, I, ENDPOINTS, (), side::Disabled, H>
     where
         'd: 'w,
         N: session::Parser<'w, 'd, E::Wire, ID, Codec: codec::Codec<Staging = A::Staging>>,
         S: Source<'d, Authority = A::Authority>,
         E: env::Spec,
         E::Wire: wire::Spec + 'd,
-        E::Transport: dope_net::Transport,
         I: Eq,
         R: sync::Policy,
         W: change::Prepare<'w, 'd, ID, E::Wire>,
     {
-        self.state
-            .prepare::<N, R, I, E, ENDPOINTS, (), side::Disabled, S, H, ID>(
-                limits,
-                failure,
-                app,
-                client::Seed {
-                    feedback: discover::Notify::new(),
-                    snapshot: None,
-                },
-                side::Disabled,
-                driver,
-            )
+        self.state.prepare(
+            limits,
+            (failure, app),
+            discover::Notify::new(),
+            None,
+            side::Disabled,
+            driver,
+        )
     }
 }
 
@@ -253,12 +236,9 @@ impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W>
         failure: H,
         app: N,
         mode: side::Enabled<G>,
-        set: service::Snapshot<
-            service::Endpoint<I, <<E as env::Spec>::Transport as dope_net::Transport>::Addr>,
-            ENDPOINTS,
-        >,
+        set: service::Snapshot<service::Endpoint<I, <E::Transport as Transport>::Addr>, ENDPOINTS>,
         driver: &mut driver::Local<'d>,
-    ) -> client::config::Preparation<
+    ) -> client::Preparation<
         'd,
         'd,
         ID,
@@ -274,26 +254,21 @@ impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W>
     where
         N: session::Parser<'d, 'd, E::Wire, ID, Codec: codec::Codec<Staging = A::Staging>>,
         S: Source<'d, Authority = A::Authority>,
-        side::Enabled<G>: side::startup::Startup<'d, ID>,
+        side::Enabled<G>: startup::Startup<'d, ID>,
         E: env::Spec,
         E::Wire: wire::Spec + 'd,
-        E::Transport: dope_net::Transport,
         I: Eq,
         R: sync::Policy,
         W: change::Prepare<'d, 'd, ID, E::Wire>,
     {
-        self.state
-            .prepare::<N, R, I, E, ENDPOINTS, discover::Silent<MAX>, _, S, H, ID>(
-                limits,
-                failure,
-                app,
-                client::Seed {
-                    feedback: discover::Silent,
-                    snapshot: Some(set),
-                },
-                mode,
-                driver,
-            )
+        self.state.prepare(
+            limits,
+            (failure, app),
+            discover::Silent,
+            Some(set),
+            mode,
+            driver,
+        )
     }
 }
 

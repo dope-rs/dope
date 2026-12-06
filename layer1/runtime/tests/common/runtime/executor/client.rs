@@ -104,7 +104,7 @@ pub struct Client<'app, 'd: 'app> {
     pub value: u8,
 }
 
-impl<'app, 'd: 'app> Client<'app, 'd> {
+impl<'app, 'd> Client<'app, 'd> {
     pub fn parts(&self) -> (&Bound<'app, 'd, App>, u8) {
         (&self.lease, self.value)
     }

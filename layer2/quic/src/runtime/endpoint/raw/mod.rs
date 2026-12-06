@@ -1,17 +1,16 @@
 use crate::conn::wire::packet::Destination as _;
-use crate::runtime::endpoint::native::Front;
 use dope::core::{control, executor, io::datagram};
 use o3::{
     alloc::{self, VecExt as _},
     buffer::{
-        self,
         bytes::bounded::{self, Value},
         write,
     },
     depot::{capacity, queue::ring},
-    mem,
 };
 use std::{num::NonZero, pin, time};
+mod app;
+mod buffers;
 mod gso;
 pub(in crate::runtime) use gso::Gso;
 
@@ -23,7 +22,7 @@ use crate::{
     },
     proto::{datagram::Size, path::Peer},
     runtime::{
-        endpoint::{self, Endpoint, Payload, Transport, native::buffers::Entry, owner, udp},
+        endpoint::{self, Transport, owner},
         mux::{
             self, auth, handler,
             output::{Flight, Flush},
@@ -54,7 +53,7 @@ pub unsafe trait Control<'d, const ID: u8, B: stream::Recv = Vec<u8>>:
 
 // SAFETY: the private view retains this exact installed root and grants no replacement authority.
 unsafe impl<'d, const ID: u8, H, B, T, A, M> control::raw::Project<'d>
-    for Endpoint<'d, ID, H, B, A, M, T>
+    for endpoint::Endpoint<'d, ID, H, B, A, M, T>
 where
     T: Transport<'d, ID, Buffer = B>,
     H: handler::Handler<'d, ID, B, id::Driver<'d>>,
@@ -76,55 +75,18 @@ where
     }
 }
 
-// SAFETY: admission consumes the same queue head, transferring its exact extent, residency and GSO shape.
-unsafe impl<Q, B, R> mem::raw::Convert<datagram::raw::Payload<Payload<Q, B, R>>> for Front<'_> {
-    fn into(self) -> datagram::raw::Payload<Payload<Q, B, R>> {
-        self.0.remove().into_payload()
-    }
-}
-
-// SAFETY: every variant retains its exact source extent and resident owner.
-unsafe impl<Q: buffer::raw::Source, B: buffer::raw::Source, R> buffer::raw::Source
-    for Payload<Q, B, R>
+pub(in crate::runtime::endpoint) fn split<'v, 'd, const ID: u8, H, B, A, M, T>(
+    view: &'v mut endpoint::Control<'_, 'd, ID, H, B, A, M, T>,
+) -> endpoint::Split<'v, 'd, ID, H, B, M::Mode>
+where
+    H: Control<'d, ID, B>,
+    B: receive::Storage<'d>,
+    M: owner::Binding<'d, ID>,
+    T: Transport<'d, ID, Buffer = B>,
 {
-}
-
-// SAFETY: admission consumes the original Retry suffix and allocation together.
-unsafe impl<Q, B, R> mem::raw::Convert<Payload<Q, B, R>> for retry::Suffix {
-    fn into(self) -> Payload<Q, B, R> {
-        Payload::Retry(self)
-    }
-}
-
-// SAFETY: no instance can expose a byte range.
-unsafe impl buffer::raw::Source for udp::NoBuffer {}
-
-// SAFETY: the pending entry retains the exact stable source through shared access.
-unsafe impl<Q: buffer::raw::Source> buffer::raw::Source for Entry<Q> {}
-
-// SAFETY: the transparent entry's original packet, visible range, residency and
-// lifetime move unchanged after admission succeeds.
-unsafe impl<Q, B, R> mem::raw::Convert<Payload<Q, B, R>> for Entry<Q> {
-    fn into(self) -> Payload<Q, B, R> {
-        Payload::Pooled(self.packet)
-    }
-}
-
-// SAFETY: the Vec's source extent and resident allocation move unchanged after admission.
-unsafe impl<Q, B, R> mem::raw::Convert<Payload<Q, B, R>> for Vec<u8> {
-    fn into(self) -> Payload<Q, B, R> {
-        Payload::Owned(self)
-    }
-}
-
-// SAFETY: the receipt does not participate in the immutable native buffer extent.
-unsafe impl<B: buffer::raw::Source, R> buffer::raw::Source for udp::Packet<B, R> {}
-
-// SAFETY: the native owner retains both fields unchanged through retirement.
-unsafe impl<Q, B, R> mem::raw::Convert<Payload<Q, B, R>> for udp::Packet<B, R> {
-    fn into(self) -> Payload<Q, B, R> {
-        Payload::Udp(self)
-    }
+    let mux = view.endpoint.as_mut().project().mux.project();
+    // SAFETY: Project::root issued this control for the same exclusively borrowed pinned handler.
+    (unsafe { H::root(mux.handler) }, mux.state)
 }
 
 pub(crate) struct Storage {

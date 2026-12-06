@@ -6,7 +6,7 @@ use {
     },
     dope_core::{
         driver::route::{FrameworkTag, KeyTag, Tag, kind},
-        executor::session::Session,
+        executor::session::PROPAGATE,
     },
     dope_manifold::{
         app::env::Bundle,
@@ -80,7 +80,6 @@ fn released_stays_sealed() {
                 }
             },
         )
-        .result()
         .expect("listener lifecycle");
 }
 
@@ -175,7 +174,6 @@ fn persists_then_clears() {
                     );
                 },
             )
-            .result()
             .expect("listener lifecycle");
     }
 }
@@ -240,7 +238,7 @@ fn drain_bound() {
                     );
                 }
             },
-        ).result().expect("listener lifecycle");
+        ).expect("listener lifecycle");
     }
 }
 
@@ -295,7 +293,6 @@ fn past_keeps_own_bounds() {
                 );
             },
         )
-        .result()
         .expect("listener lifecycle");
 }
 
@@ -369,7 +366,6 @@ fn past_keeps_peer_bounds() {
                 assert!(position(Event::Close(0)) < position(Event::Close(1)));
             },
         )
-        .result()
         .expect("listener lifecycle");
 }
 
@@ -420,7 +416,6 @@ fn overdue_stays_admitted() {
                 assert_eq!(closed.hits(), 0, "overdue application work remains valid");
             },
         )
-        .result()
         .expect("listener lifecycle");
 }
 
@@ -474,7 +469,7 @@ fn retained_honors_deadline() {
                 .expect("listener installation");
             let addr = listener.local_addr();
             let start = session.driver().driver_ref().clock().now().into();
-            let expired = Session::run_at(session,
+            let expired = PROPAGATE.run_at(session,
                                     Observed {
                                         listener,
                                         state: Rc::clone(&observed),

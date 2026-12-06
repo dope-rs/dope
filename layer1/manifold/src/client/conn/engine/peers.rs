@@ -1,4 +1,4 @@
-use crate::client::conn::engine::ops::close::gate;
+use crate::client::conn::engine::ops::close::{gate, sealed::close_entry};
 use crate::client::conn::engine::{
     RecvStore, State,
     drive::policy::finish,
@@ -24,7 +24,7 @@ use crate::{
                 recv::{
                     controls::{self, Control},
                     delivery, reserve,
-                    storage::queue::Ops as _,
+                    storage::{self, queue::Ops as _},
                 },
             },
         },
@@ -59,7 +59,7 @@ where
     pub(crate) state: State<'w, 'd, ID, N, S, E, X, F>,
 }
 
-impl<'w, 'd: 'w, ID: Identity + 'd, N, S, E, X, F> Peers<'w, 'd, ID, N, S, E, X, F>
+impl<'w, 'd, ID: Identity + 'd, N, S, E, X, F> Peers<'w, 'd, ID, N, S, E, X, F>
 where
     E: env::Spec,
     E::Wire: wire::Spec + 'd,
@@ -73,10 +73,13 @@ where
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) {
         let pool = &mut *self.links.pool;
-        if let Err((mut resident, recv, cause)) =
-            pool.slab
-                .flush_recv(*pool.keys, &pool.flights, &mut pool.runtime, turn, driver)
-        {
+        if let Err(((mut resident, recv), cause)) = storage::raw::flush(
+            &mut pool.slab,
+            &pool.flights,
+            &mut pool.runtime,
+            turn,
+            driver,
+        ) {
             let state = &mut resident.get_mut().state;
             let error = self.state.controller.rejected(state.owner.attempt(), cause);
             conn::Closing::apply(
@@ -88,7 +91,7 @@ where
     }
 }
 
-impl<'w, 'd: 'w, ID: Identity + 'd, N, S, E, X, F> Peers<'w, 'd, ID, N, S, E, X, F>
+impl<'w, 'd, ID: Identity + 'd, N, S, E, X, F> Peers<'w, 'd, ID, N, S, E, X, F>
 where
     E: env::Spec,
     E::Wire: wire::Spec + 'd,
@@ -382,7 +385,7 @@ where
             driver.context(),
         );
         if let Some(reason) = gate::ready(&state.app, slot, driver.context()) {
-            drop(close::close_entry::<true, _, _, _, _, _, _>(
+            drop(close_entry::<true, _, _, _, _, _, _>(
                 state,
                 wake,
                 (resident, recv),

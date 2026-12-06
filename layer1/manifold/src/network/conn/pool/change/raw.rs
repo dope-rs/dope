@@ -1,5 +1,5 @@
 use crate::network::conn::egress::storage;
-use dope_core::dope_sys::io::reactor::event::{Connect, Entry, Report, kind};
+use dope_core::dope_sys::io::reactor::event::Report;
 use std::{
     mem::{ManuallyDrop, MaybeUninit},
     ptr,
@@ -11,13 +11,13 @@ use dope_core::driver::{
     self, life,
     retained::flight,
     route::{
-        self, Identity, lease,
+        Identity, lease,
         table::{self, conn},
     },
 };
 use dope_core::io::{
     fd::{handles, outbound::Reserved},
-    socket::{self, option, pending},
+    socket,
 };
 use dope_net::Resource;
 use dope_net::link::egress::data;
@@ -30,7 +30,6 @@ use crate::network::conn::{
         pending::Queue,
         recv::{input, storage::tail},
     },
-    setup::{self, Phase, Setup},
     slot::types,
 };
 
@@ -72,127 +71,6 @@ impl<'d> Native<'d> {
             }
         }
     }
-}
-
-pub(crate) fn tuned<'d>(
-    setup: &mut Setup<'d>,
-    done: &Entry<flight::Complete<'d>, kind::Tuning, Result<u32, dope_core::Errno>>,
-    closing: bool,
-) -> setup::Completion {
-    let phase = &raw mut setup.phase;
-    if !matches!(setup.phase, Phase::Tuning) {
-        return setup::Completion::Stale;
-    }
-    // SAFETY: the selected phase owns this initialized native field.
-    let item = unsafe { &mut *setup.payload.tuning };
-    // SAFETY: this exclusive enum loan owns the initialized selected field.
-    let item = unsafe {
-        slot::raw::Vacant::new(
-            &mut *ptr::from_mut(item).cast::<MaybeUninit<pending::raw::Owner<'d, kind::Tuning>>>(),
-        )
-        .assume_init()
-    };
-    let (fd, outcome) = match option::Tuning::complete(item, done) {
-        Ok(result) => result,
-        Err(item) => {
-            item.into_uninit();
-            return setup::Completion::Stale;
-        }
-    };
-    fd.into_uninit();
-    let (tag, result) = match outcome {
-        Ok(_) if !closing => (Phase::Connected, setup::Completion::Ready),
-        Ok(_) => (Phase::Idle, setup::Completion::Cancelled),
-        Err(error) => (Phase::Idle, setup::Completion::Failed(error)),
-    };
-    // SAFETY: The native union retains its common payload start. complete consumed the
-    // flight and permit, leaving only the descriptor prefix initialized.
-    unsafe { phase.write(tag) };
-    result
-}
-
-pub(crate) fn connected<'d>(
-    setup: &mut Setup<'d>,
-    done: &Entry<flight::Complete<'d>, kind::Connect, Result<(), Connect>>,
-) -> setup::Completion<Connect> {
-    let phase = &raw mut setup.phase;
-    if !matches!(setup.phase, Phase::Connecting) {
-        return setup::Completion::Stale;
-    }
-    // SAFETY: the selected phase owns this initialized native field.
-    let item = unsafe { &mut *setup.payload.connecting };
-    // SAFETY: this exclusive enum loan owns the initialized selected field.
-    let item = unsafe {
-        slot::raw::Vacant::new(
-            &mut *ptr::from_mut(item)
-                .cast::<MaybeUninit<pending::raw::Owner<'d, kind::Connect, ()>>>(),
-        )
-        .assume_init()
-    };
-    let (fd, outcome) = match pending::raw::Owner::complete(item, done) {
-        Ok(result) => result,
-        Err(item) => {
-            item.into_uninit();
-            return setup::Completion::Stale;
-        }
-    };
-    fd.into_uninit();
-    let (tag, result) = match outcome {
-        Ok(()) => (Phase::Connected, setup::Completion::Ready),
-        Err(error) => (Phase::Idle, setup::Completion::Failed(error)),
-    };
-    // SAFETY: the native completion left the same descriptor prefix initialized.
-    unsafe { phase.write(tag) };
-    result
-}
-
-pub(crate) fn created<'w, 'd: 'w, ID: Identity + 'w, A: socket::Prepared, W: wire::Spec + 'w>(
-    control: &mut types::Control<'w, 'd, ID, W>,
-    made: slot::Occupied<'_, handles::CreatedSlot<'d>>,
-    token: route::Erased<'d, kind::Socket>,
-    opts: &option::Set,
-    addr: &A,
-    flights: &flight::raw::Slots<'d, ID>,
-    driver: &mut driver::Local<'d>,
-) -> setup::Submission {
-    let target = control.key.target();
-    let setup = &mut control.engine.establish;
-    let phase = &raw mut setup.phase;
-    if !matches!(setup.phase, Phase::Creating) {
-        return setup::Submission::Pending;
-    }
-    // SAFETY: the selected phase owns this initialized native field.
-    let item = unsafe { &mut *setup.payload.creating };
-    // SAFETY: the exclusive Setup loan owns this exact initialized Creation.
-    let item = unsafe {
-        slot::raw::Vacant::new(
-            &mut *ptr::from_mut(item).cast::<MaybeUninit<handles::Creation<'d>>>(),
-        )
-        .assume_init()
-    };
-    let fd = match handles::CreatedSlot::join(made, item, token) {
-        Ok(fd) => fd,
-        Err(item) => {
-            item.into_uninit();
-            return setup::Submission::Pending;
-        }
-    };
-    // SAFETY: Links installed this address before publishing the resident;
-    // its backing remains exclusive until terminal native completion.
-    let result = unsafe { flights.try_connect(driver, target, &fd, opts, addr) };
-    fd.into_uninit();
-    let (tag, result) = match result {
-        Ok(flight) => {
-            // SAFETY: join left the descriptor in this union. The full payload owns its flight tail.
-            unsafe { pending::raw::Owner::install(&mut *(&raw mut setup.payload).cast(), flight) }
-                .into_uninit();
-            (Phase::Connecting, setup::Submission::Pending)
-        }
-        Err(cause) => (Phase::Idle, setup::Submission::Failed(cause)),
-    };
-    // SAFETY: the selected payload has been completely initialized for tag.
-    unsafe { phase.write(tag) };
-    result
 }
 
 pub(crate) struct Storage<
@@ -252,14 +130,14 @@ impl<'d, ID: Identity, B: data::raw::Payload<'d>, K: Copy, const IOV: usize, D: 
         let slab = tail::Table::<
             ManuallyDrop<types::Entry<'w, 'd, ID, W, S>>,
             ID,
-            input::Tail<'w, 'd, W, M>,
+            pool::Tail<'w, 'd, W, M>,
             _,
         >::try_new(capacity)?;
         let receive = driver.receive();
         let limits = domain::Limits::new(capacity, retain, bytes, receive.buffer_len());
         let runtime = end.try_runtime(limits)?;
         let slab =
-            slab.try_storage::<input::Store<W, M>, C>(receive.buffers(), driver.driver_ref())?;
+            slab.try_storage::<pool::Store<W, M>, C>(receive.buffers(), driver.driver_ref())?;
         Ok((
             Prepared {
                 slab,
@@ -292,7 +170,7 @@ pub(crate) struct Prepared<
     pending: Queue<'d, ID>,
 }
 
-impl<'w, 'd: 'w, ID, W, S, M, B, K, const IOV: usize, D, O, C>
+impl<'w, 'd, ID, W, S, M, B, K, const IOV: usize, D, O, C>
     Prepared<'w, 'd, ID, W, S, M, B, K, IOV, D, O, C>
 where
     ID: Identity + 'w,
@@ -317,26 +195,19 @@ where
                 },
             ));
         }
-        let addresses = outbound::AddressTable::try_new(slots).map_err(Resource::Allocation)?;
-        let reservation = Reserved::<ID>::try_new(driver, files).map_err(Resource::Descriptor)?;
-        let flights = match driver.storage().try_flights(flights) {
-            Ok(flights) => flights.slots(),
-            Err(error) => {
-                drop(addresses);
-                return Err(Resource::Allocation(error));
-            }
-        };
         Ok(outbound::Prepared {
+            addresses: pool::raw::AddressTable::try_new(slots).map_err(Resource::Allocation)?,
+            reservation: Reserved::<ID>::try_new(driver, files).map_err(Resource::Descriptor)?,
+            flights: driver
+                .storage()
+                .try_flights(flights)
+                .map_err(Resource::Allocation)?
+                .slots(),
             prepared: self,
-            flights,
-            reservation,
-            addresses,
         })
     }
 
-    /// # Safety
-    /// The owning Listener or Links must install lifecycle handling before submission.
-    pub(crate) unsafe fn bind(
+    pub(crate) fn bind(
         mut self,
         route: lease::Claim<'d, ID>,
         flights: flight::raw::Slots<'d, ID>,

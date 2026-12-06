@@ -78,8 +78,8 @@ impl State {
             self.pacer
                 .packet_sent(bytes, now, self.cc.window(), self.cc.mtu());
         }
-        if let Some((number, probe)) = probe {
-            self.probe = Some((number, probe));
+        if probe.is_some() {
+            self.probe = probe;
         }
     }
 
@@ -91,7 +91,9 @@ impl State {
         number: Option<Packet>,
     ) {
         self.cc.packet_acked(bytes, sent, flight);
-        if let Some((_, probe)) = self.probe.take_if(|(tracked, _)| Some(*tracked) == number) {
+        if let Some(number) = number
+            && let Some(probe) = self.take_probe(number)
+        {
             self.pmtud.probe_acked();
             self.cc.set_mtu(probe.get() as u64);
         }
@@ -104,8 +106,17 @@ impl State {
     /// Returns the tracked PMTU probe exempt from congestion reduction.
     /// Its journal still accounts for flight.
     pub(in crate::conn) fn packet_lost(&mut self, number: Packet) -> Option<pmtud::Probe> {
-        let (_, probe) = self.probe.take_if(|(tracked, _)| *tracked == number)?;
+        let probe = self.take_probe(number)?;
         self.pmtud.probe_lost(probe);
+        Some(probe)
+    }
+
+    fn take_probe(&mut self, number: Packet) -> Option<pmtud::Probe> {
+        let (tracked, probe) = self.probe?;
+        if tracked != number {
+            return None;
+        }
+        self.probe = None;
         Some(probe)
     }
 

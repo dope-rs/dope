@@ -18,7 +18,6 @@ use dope_core::driver::{
 };
 
 use dope_test::harness::Executor;
-use dope_test::reclaim::Events;
 
 use crate::common::wake::{FOUR_LANES, MANY_LANES};
 
@@ -26,9 +25,8 @@ use crate::common::wake::{FOUR_LANES, MANY_LANES};
 fn exhaustion_keeps_owner() {
     const COUNT: usize = schedule::LIMIT + 1;
 
-    let mut reports = Events(Vec::new());
     Executor((), settings::Config::default())
-        .try_run(&mut reports, |core| {
+        .try_clean(|core| {
             let (_, driver, schedule) = core.split();
             let driver = driver.driver_ref();
             let targets = driver.targets::<KeyTag<0>>();
@@ -125,14 +123,11 @@ fn exhaustion_keeps_owner() {
             assert!(!turn.is_exhausted());
         })
         .expect("native retirement");
-    reports.assert_empty();
 }
 #[test]
 fn empty_costs_no_budget() {
-    let mut reports = Events(Vec::new());
-
     Executor((), settings::Config::default())
-        .try_run(&mut reports, |core| {
+        .try_clean(|core| {
             let (_, life, schedule) = core.split();
             let turn = schedule.begin();
             let driver = life.context();
@@ -163,5 +158,4 @@ fn empty_costs_no_budget() {
             assert!(!turn.is_exhausted());
         })
         .expect("native retirement");
-    reports.assert_empty();
 }

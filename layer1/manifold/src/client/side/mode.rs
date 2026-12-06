@@ -35,10 +35,10 @@ impl<'d, ID: Identity> Mode<'d, ID> for side::Disabled {
     type Transport<P: socket::Prepared> = ();
 }
 
-impl<'d, ID: Identity + 'd, I> Mode<'d, ID> for side::Enabled<&registry::Registry<'d, I, ID>>
+impl<'d, ID: Identity + 'd, I> Mode<'d, ID> for side::Enabled<&registry::Table<'d, I, ID>>
 where
     I: data::raw::StableOwner<'d> + 'd,
 {
     type Transport<P: socket::Prepared> =
-        Transport<'d, oneshot::Pool<'d, ID, side::Ticket<'d, ID>, P, I>>;
+        Transport<'d, oneshot::raw::Pool<'d, ID, side::Ticket<'d, ID>, P, I>>;
 }

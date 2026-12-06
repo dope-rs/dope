@@ -24,10 +24,6 @@ impl<'wire> Header<'wire> {
             .is_some_and(|first| first & 0x80 == 0 && first & packet::FIXED_BIT != 0)
     }
 
-    pub(in crate::runtime::mux) fn len(&self) -> usize {
-        self.wire.len()
-    }
-
     pub(in crate::runtime::mux) fn dcid<L: LocalRoute>(&self) -> Option<&'wire [u8]> {
         let first = *self.wire.first()?;
         if first & 0x80 != 0 {

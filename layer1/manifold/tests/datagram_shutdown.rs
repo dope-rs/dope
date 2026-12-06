@@ -8,7 +8,7 @@ use {
     dope_core::{
         dope_sys::io::reactor::{complete::flags::Flow, event::Reclaimed},
         driver::route::{FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table::Parts},
-        executor::{drive, session::Session},
+        executor::{drive, session::PROPAGATE},
     },
     dope_manifold::network::datagram::plan::{self, Config},
     dope_test::{fibers, harness::signals::Gate, reclaim::Reports},
@@ -61,7 +61,7 @@ fn settles_queue_and_flight() {
                     Mode::Queue => Duration::from_secs(2),
                     Mode::Flight => Duration::ZERO,
                 };
-                let result = Session::run_for(session, endpoint, timeout, |app| {
+                let result = PROPAGATE.run_for(session, endpoint, timeout, |app| {
                     let progress = fibers::TEST.try_wait(app, &queued, 1);
                     assert_eq!(errors.take(), []);
                     progress.expect("progress wait");

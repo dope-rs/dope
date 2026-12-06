@@ -12,7 +12,6 @@ use dope_core::{
         poll::{self, Poll as _},
         socket::{How, Socket, record},
     },
-    driver::{life::domain, settings},
 };
 use o3::base::marker::ThreadBound;
 
@@ -216,26 +215,11 @@ impl executor::Startup for &Main {
     fn failed(target: &Self::Target) {
         match *target {}
     }
-
-    const INTEREST: register::Interest = register::Interest::Closed;
 }
 
 /// Observes terminal shutdown without consuming lifecycle records.
-impl executor::Build for &Main {
-    type Shutdown = Self;
-
-    fn try_build<'p>(
-        self,
-        config: settings::Config,
-        place: &'p mut domain::Place<Self::Shutdown>,
-    ) -> Result<domain::Generation<'p, Self::Shutdown>, executor::Error<'p>> {
-        domain::Generation::try_registered(
-            config,
-            self,
-            <Self as executor::Startup>::INTEREST,
-            place,
-        )
-    }
+impl executor::Source for &Main {
+    const INTEREST: register::Interest = register::Interest::Closed;
 }
 
 fn wait(

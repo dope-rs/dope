@@ -21,7 +21,7 @@ use crate::network::{
         event::{Completion, ControlRecv, Disposition, ParkRecv},
         pool::{
             self, pending,
-            recv::{Rearm, input, storage::queue},
+            recv::{Rearm, Vacancy, input, storage::queue},
         },
         slot::{recv::Capture, types},
     },
@@ -172,7 +172,7 @@ pub(crate) trait Control<'d, const EOF: bool>: Sized {
 
     fn result(&self) -> Result<Len, Errno>;
 
-    fn park<R>(value: Native<'d, Self>, place: queue::Vacancy<'_, 'd, R>);
+    fn park<R>(value: Native<'d, Self>, place: Vacancy<'_, 'd, R>);
 
     fn apply<'w, const FRESH: bool, ID: Identity + 'w, W: wire::Spec + 'w + 'd>(
         value: Occupied<'_, Native<'d, Self>>,
@@ -197,7 +197,7 @@ impl<'d, const EOF: bool> Control<'d, EOF> for () {
         }
     }
 
-    fn park<R>(value: Native<'d, Self>, place: queue::Vacancy<'_, 'd, R>) {
+    fn park<R>(value: Native<'d, Self>, place: Vacancy<'_, 'd, R>) {
         if EOF {
             place.append(Completion::Eof(value));
         } else {
@@ -237,7 +237,7 @@ impl<'d, const EOF: bool> Control<'d, EOF> for Errno {
         Err(*self)
     }
 
-    fn park<R>(value: Native<'d, Self>, place: queue::Vacancy<'_, 'd, R>) {
+    fn park<R>(value: Native<'d, Self>, place: Vacancy<'_, 'd, R>) {
         place.append(Completion::Failed(value));
     }
 
@@ -262,7 +262,7 @@ impl<'d, const EOF: bool> Control<'d, EOF> for Retryable {
         Err((*self).into())
     }
 
-    fn park<R>(value: Native<'d, Self>, place: queue::Vacancy<'_, 'd, R>) {
+    fn park<R>(value: Native<'d, Self>, place: Vacancy<'_, 'd, R>) {
         place.append(Completion::Starved(value));
     }
 
@@ -292,7 +292,7 @@ impl<'d, const EOF: bool> Control<'d, EOF> for Exhausted<'d> {
         Err(Errno::NO_BUFFER_SPACE)
     }
 
-    fn park<R>(value: Native<'d, Self>, place: queue::Vacancy<'_, 'd, R>) {
+    fn park<R>(value: Native<'d, Self>, place: Vacancy<'_, 'd, R>) {
         place.append(Completion::Exhausted(value));
     }
 
@@ -307,7 +307,7 @@ impl<'d, const EOF: bool> Control<'d, EOF> for Exhausted<'d> {
     where
         'd: 'w,
     {
-        let (token, flow, exhausted) = value.into_inner().into_batch();
+        let (token, flow, limit) = value.into_inner().into_batch();
         let engine = &mut control.engine;
         if engine.recv.arm.has_waiter() || (!FRESH && !end) {
             if arm {
@@ -326,7 +326,7 @@ impl<'d, const EOF: bool> Control<'d, EOF> for Exhausted<'d> {
                 return Ok(None);
             }
         };
-        match entry.exhausted(exhausted) {
+        match entry.exhausted(limit) {
             Ok(Poll::Ready(trial)) => {
                 if engine.recv.arm.probe().is_needed() {
                     trial.commit();

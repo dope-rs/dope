@@ -6,10 +6,10 @@ use o3::{base::cell::region, depot::arena::slab::key};
 pub struct Id<'s, 'd, D, K = key::Parts> {
     pub(in crate::executor::task::storage) key: K,
     _proof: region::Identity<'s>,
-    domain: super::Domain<'d, D>,
+    domain: super::Marker<'d, D>,
 }
 
-impl<'s, 'd, D, K> Id<'s, 'd, D, K> {
+impl<'s, D, K> Id<'s, '_, D, K> {
     pub(super) const fn new(key: K, proof: region::Identity<'s>) -> Self {
         Self {
             key,

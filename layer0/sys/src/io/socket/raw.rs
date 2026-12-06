@@ -334,6 +334,11 @@ pub(super) fn observed(storage: &Buffer, len: usize) -> Result<net::SocketAddr, 
     unsafe { decode::<false>(ptr::from_ref(storage).cast(), len) }
 }
 
+pub(super) fn check_inet<E: From<Error>>(storage: &Buffer, len: usize) -> Result<(), E> {
+    // SAFETY: the kernel filled the header when the reported extent covers it.
+    unsafe { is_ipv4::<false, E>(ptr::from_ref(storage).cast(), len) }.map(drop)
+}
+
 pub(super) fn decoded(address: Addr<'_>) -> Result<net::SocketAddr, Error> {
     // SAFETY: the admitted length and native fields belong to this borrowed address.
     let (address, len) = address.parts();
@@ -345,17 +350,41 @@ unsafe fn decode<const ADMITTED: bool>(
     bytes: *const u8,
     actual: usize,
 ) -> Result<net::SocketAddr, Error> {
+    if unsafe { is_ipv4::<ADMITTED, Error>(bytes, actual)? } {
+        let v = unsafe { bytes.cast::<libc::sockaddr_in>().read_unaligned() };
+        Ok(net::SocketAddrV4::new(
+            net::Ipv4Addr::from(u32::from_be(v.sin_addr.s_addr)),
+            u16::from_be(v.sin_port),
+        )
+        .into())
+    } else {
+        let v = unsafe { bytes.cast::<libc::sockaddr_in6>().read_unaligned() };
+        Ok(net::SocketAddrV6::new(
+            net::Ipv6Addr::from(v.sin6_addr.s6_addr),
+            u16::from_be(v.sin6_port),
+            v.sin6_flowinfo,
+            v.sin6_scope_id,
+        )
+        .into())
+    }
+}
+
+// SAFETY: the family field is readable when its extent fits, regardless of alignment.
+unsafe fn is_ipv4<const ADMITTED: bool, E: From<Error>>(
+    bytes: *const u8,
+    actual: usize,
+) -> Result<bool, E> {
     if !ADMITTED && actual > CAPACITY {
-        return Err(Error::Storage {
+        return Err(E::from(Error::Storage {
             actual,
             capacity: CAPACITY,
-        });
+        }));
     }
     if actual < FAMILY_BYTES {
-        return Err(Error::Header {
+        return Err(E::from(Error::Header {
             actual,
             required: FAMILY_BYTES,
-        });
+        }));
     }
     let family = unsafe {
         bytes
@@ -363,40 +392,19 @@ unsafe fn decode<const ADMITTED: bool>(
             .cast::<libc::sa_family_t>()
             .read_unaligned()
     } as libc::c_int;
-    match family {
-        libc::AF_INET => {
-            let v = unsafe { read::<libc::sockaddr_in>(bytes, actual, family)? };
-            Ok(net::SocketAddrV4::new(
-                net::Ipv4Addr::from(u32::from_be(v.sin_addr.s_addr)),
-                u16::from_be(v.sin_port),
-            )
-            .into())
-        }
-        libc::AF_INET6 => {
-            let v = unsafe { read::<libc::sockaddr_in6>(bytes, actual, family)? };
-            Ok(net::SocketAddrV6::new(
-                net::Ipv6Addr::from(v.sin6_addr.s6_addr),
-                u16::from_be(v.sin6_port),
-                v.sin6_flowinfo,
-                v.sin6_scope_id,
-            )
-            .into())
-        }
-        _ => Err(Error::Unsupported { family, actual }),
-    }
-}
-
-// SAFETY: the selected native type has integer fields initialized when its complete extent fits.
-unsafe fn read<T: Copy>(bytes: *const u8, actual: usize, family: i32) -> Result<T, Error> {
-    let required = mem::size_of::<T>();
+    let (ipv4, required) = match family {
+        libc::AF_INET => (true, mem::size_of::<libc::sockaddr_in>()),
+        libc::AF_INET6 => (false, mem::size_of::<libc::sockaddr_in6>()),
+        _ => return Err(E::from(Error::Unsupported { family, actual })),
+    };
     if actual < required {
-        return Err(Error::Address {
+        return Err(E::from(Error::Address {
             family,
             actual,
             required,
-        });
+        }));
     }
-    Ok(unsafe { bytes.cast::<T>().read_unaligned() })
+    Ok(ipv4)
 }
 
 pub(super) fn apply<S: kernel::raw::Source + ?Sized, E: From<Errno>, const CONNECT: bool>(

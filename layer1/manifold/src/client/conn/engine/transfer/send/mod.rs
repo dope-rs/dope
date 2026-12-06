@@ -71,7 +71,7 @@ type Submission<'a, 'd, ID, B> = (
     pending::Handle<'a, 'd, ID>,
     &'a mut Option<Lease<'d, { client::IOV_CAP }>>,
     engine::Queue<'a, 'd, B>,
-    &'a recycle::Store<Entry<{ client::IOV_CAP }>>,
+    &'a recycle::Store<Entry<'d, { client::IOV_CAP }>>,
     &'a flight::raw::Slots<'d, ID>,
 );
 

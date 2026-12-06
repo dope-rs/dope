@@ -9,7 +9,6 @@ use crate::net::port::entry;
 use crate::net::port::result;
 use crate::net::port::state;
 use crate::net::port::table::Table;
-use crate::net::port::table::queues;
 use dope::core::driver::route;
 use dope::manifold::client::{app, conn};
 use dope::manifold::network::conn::egress;
@@ -26,7 +25,7 @@ pub(crate) enum Quiescence {
     Ready,
 }
 
-impl<'a, 'd, R, E, I: identity::Identity> Channel<'a, 'd, R, E, I> {
+impl<'d, R, E, I: identity::Identity> Channel<'_, 'd, R, E, I> {
     pub(crate) fn push(
         self,
         token: I,
@@ -39,7 +38,7 @@ impl<'a, 'd, R, E, I: identity::Identity> Channel<'a, 'd, R, E, I> {
         if self.port.shutting_down.get() {
             return state::Push::Closed(chunk);
         }
-        let Some(entry) = queues::Bound::get(&self.port.entries, token) else {
+        let Some(entry) = self.port.store.bound(token) else {
             return state::Push::Closed(chunk);
         };
         let Some(input) = port::Chunk::new(chunk) else {
@@ -52,10 +51,7 @@ impl<'a, 'd, R, E, I: identity::Identity> Channel<'a, 'd, R, E, I> {
         let terminal = state.terminal.0.replace(state::Terminal::Closed);
         match terminal {
             state::Terminal::Open => {
-                // SAFETY: this row was selected from this same port owner.
-                if let Err((chunk, cause)) =
-                    unsafe { self.port.recv.push(&state.input, input, region) }
-                {
+                if let Err((chunk, cause)) = entry.push(input, region) {
                     state.terminal.0.set(state::Terminal::LocalFailed(cause));
                     state.recv.wake_once();
                     state.send.wake_once();
@@ -73,7 +69,7 @@ impl<'a, 'd, R, E, I: identity::Identity> Channel<'a, 'd, R, E, I> {
     }
 
     pub(crate) fn end(self, token: I, end: terminal::End) {
-        if let Some(entry) = queues::Bound::get(&self.port.entries, token) {
+        if let Some(entry) = self.port.store.bound(token) {
             match end {
                 terminal::End::Read => entry.state.eof(),
                 terminal::End::Both => entry.state.begin_close(),
@@ -82,32 +78,32 @@ impl<'a, 'd, R, E, I: identity::Identity> Channel<'a, 'd, R, E, I> {
     }
 
     pub(crate) fn closed(self, token: I) {
-        if let Some(entry) = queues::Bound::get(&self.port.entries, token) {
+        if let Some(entry) = self.port.store.bound(token) {
             entry.state.close();
         }
     }
 
     pub(crate) fn fail_edge(self, token: I, error: read::Edge<E>) {
-        if let Some(entry) = queues::Bound::get(&self.port.entries, token) {
+        if let Some(entry) = self.port.store.bound(token) {
             entry.state.fail_edge(error);
         }
     }
 
     pub(crate) fn fail_receive(self, token: I, error: event::ParkError) {
-        if let Some(entry) = queues::Bound::get(&self.port.entries, token) {
+        if let Some(entry) = self.port.store.bound(token) {
             entry.state.fail_receive(error);
         }
     }
 
     pub(crate) fn sync_send(self, token: I, flight: egress::Pending) {
-        if let Some(entry) = queues::Bound::get(&self.port.entries, token) {
+        if let Some(entry) = self.port.store.bound(token) {
             entry.requests.sync(flight);
             entry.state.send.wake_once();
         }
     }
 
     pub(crate) fn close_send(self, token: I, send: storage::Shared<resident::State<'d>>) {
-        let Some(entry) = queues::Bound::get(&self.port.entries, token) else {
+        let Some(entry) = self.port.store.bound(token) else {
             return;
         };
         entry.requests.fail_closed(send);
@@ -115,18 +111,21 @@ impl<'a, 'd, R, E, I: identity::Identity> Channel<'a, 'd, R, E, I> {
     }
 
     pub(crate) fn retire_send(self, token: I) {
-        if let Some(entry) = queues::Bound::get(&self.port.entries, token) {
+        if let Some(entry) = self.port.store.bound(token) {
             entry.requests.retire();
             entry.state.send.wake_once();
         }
     }
 
     pub(crate) fn is_held(&self, token: I) -> bool {
-        queues::Bound::get(&self.port.entries, token).is_some_and(|entry| entry.state.is_held())
+        self.port
+            .store
+            .bound(token)
+            .is_some_and(|entry| entry.state.is_held())
     }
 
     pub(crate) fn quiescence(self, token: I) -> Quiescence {
-        let Some(entry) = queues::Bound::get(&self.port.entries, token) else {
+        let Some(entry) = self.port.store.bound(token) else {
             return Quiescence::Ready;
         };
         match (
@@ -150,11 +149,10 @@ impl<'a, 'd, R, E, I: identity::Identity> Channel<'a, 'd, R, E, I> {
     ) -> result::Recv<R, E> {
         use crate::net::port::result::Recv;
 
-        let Some(bound) = queues::Bound::get(&self.port.entries, token) else {
+        let Some(bound) = self.port.store.bound(token) else {
             return Recv::Closed;
         };
-        // SAFETY: this row was selected from this same port owner.
-        let (chunk, empty) = unsafe { self.port.recv.pop_state(&bound.state.input, region) };
+        let (chunk, empty) = bound.pop(region);
         let result = match chunk {
             Some(chunk) => Recv::Ready(chunk),
             None => match bound.state.terminal.receive() {
@@ -171,13 +169,13 @@ impl<'a, 'd, R, E, I: identity::Identity> Channel<'a, 'd, R, E, I> {
             bound.state.recv.set(wake);
         }
         if matches!(result, Recv::Ready(_)) && empty && bound.drain_waiting.take() {
-            self.port.deferred.notify(&self.port.entries, &bound);
+            bound.notify();
         }
         result
     }
 
     pub(crate) fn clear_recv(self, token: I) {
-        if let Some(entry) = queues::Bound::get(&self.port.entries, token) {
+        if let Some(entry) = self.port.store.bound(token) {
             entry.state.recv.clear();
         }
     }
@@ -195,7 +193,7 @@ impl<'a, 'd, R, E, I: identity::Identity> Channel<'a, 'd, R, E, I> {
                 payload: storage::Shared::<resident::State<'_>>::from(bytes),
             });
         }
-        let Some(bound) = queues::Bound::get(&self.port.entries, token) else {
+        let Some(bound) = self.port.store.bound(token) else {
             return StageSend::Failed(error::Write::ConnectionUnavailable {
                 payload: Some(storage::Shared::<resident::State<'_>>::from(bytes)),
             });
@@ -220,12 +218,12 @@ impl<'a, 'd, R, E, I: identity::Identity> Channel<'a, 'd, R, E, I> {
             StageSend::Failed(error) => return StageSend::Failed(error),
         }
         bound.state.send.set(wake);
-        self.port.deferred.notify(&self.port.entries, &bound);
+        bound.notify();
         StageSend::Staged
     }
 
     pub(crate) fn cancel_send(self, token: I) {
-        let Some(entry) = queues::Bound::get(&self.port.entries, token) else {
+        let Some(entry) = self.port.store.bound(token) else {
             return;
         };
         entry.requests.cancel();
@@ -233,7 +231,7 @@ impl<'a, 'd, R, E, I: identity::Identity> Channel<'a, 'd, R, E, I> {
     }
 
     pub(crate) fn send_status(self, token: I, wake: wake::Waker<'d>) -> result::SendStatus<'d> {
-        let Some(entry) = queues::Bound::get(&self.port.entries, token) else {
+        let Some(entry) = self.port.store.bound(token) else {
             use crate::net::port::result::SendStatus;
 
             return SendStatus::Failed(error::Write::ConnectionUnavailable { payload: None });
@@ -255,7 +253,7 @@ impl<'a, 'd, R, E, I: identity::Identity> Channel<'a, 'd, R, E, I> {
     }
 
     pub(crate) fn close(self, token: I) {
-        let Some(bound) = queues::Bound::get(&self.port.entries, token) else {
+        let Some(bound) = self.port.store.bound(token) else {
             return;
         };
         let first = bound.state.detach();
@@ -264,11 +262,9 @@ impl<'a, 'd, R, E, I: identity::Identity> Channel<'a, 'd, R, E, I> {
             return;
         }
         if !bound.state.is_empty() {
-            self.port
-                .cleanup
-                .push(&self.port.entries, &bound, |entry| &entry.cleanup);
+            bound.queue_close();
         }
-        self.port.deferred.notify(&self.port.entries, &bound);
+        bound.notify();
     }
 }
 

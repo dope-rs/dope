@@ -1,5 +1,4 @@
 use dope_test::harness::Executor;
-use dope_test::reclaim::Events;
 use std::{cell::Cell, pin::pin, rc::Rc, task::Poll};
 
 use dope::core::driver::{
@@ -32,10 +31,8 @@ static ALLOCATOR: alloc::Tracker = Tracker::new();
 
 #[test]
 fn indexed_construction() {
-    let mut reports = Events::default();
-
     Executor((), Config::for_profile::<Throughput>())
-        .try_run(&mut reports, |session| {
+        .try_clean(|session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -92,15 +89,12 @@ fn indexed_construction() {
             assert_eq!(drops.get(), 8);
         })
         .expect("native lifecycle");
-    reports.assert_empty();
 }
 
 #[test]
 fn construction_has_ceiling() {
-    let mut reports = Events::default();
-
     Executor((), Config::for_profile::<Throughput>())
-        .try_run(&mut reports, |session| {
+        .try_clean(|session| {
             let driver = session.driver();
             let core = driver.driver_ref();
             let root = core.ready().make_slot(
@@ -143,15 +137,12 @@ fn construction_has_ceiling() {
             assert_eq!(allocs, 0);
         })
         .expect("native lifecycle");
-    reports.assert_empty();
 }
 
 #[test]
 fn batches_share_ceiling() {
-    let mut reports = Events::default();
-
     Executor((), Config::for_profile::<Throughput>())
-        .try_run(&mut reports, |session| {
+        .try_clean(|session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -203,15 +194,12 @@ fn batches_share_ceiling() {
             };
         })
         .expect("native lifecycle");
-    reports.assert_empty();
 }
 
 #[test]
 fn idle_retargets_root() {
-    let mut reports = Events::default();
-
     Executor((), Config::for_profile::<Throughput>())
-        .try_run(&mut reports, |session| {
+        .try_clean(|session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -267,14 +255,12 @@ fn idle_retargets_root() {
             assert_eq!(polls.get(), 1);
         })
         .expect("native lifecycle");
-    reports.assert_empty();
 }
 
 #[test]
 fn nested_wake_reaches_root() {
-    let mut reports = Events::default();
     Executor((), Config::for_profile::<Throughput>())
-        .try_run(&mut reports, |session| {
+        .try_clean(|session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -338,7 +324,6 @@ fn nested_wake_reaches_root() {
             assert_eq!((polls.get(), drops.get()), (3, 1));
         })
         .expect("native lifecycle");
-    reports.assert_empty();
 }
 
 #[test]
@@ -346,9 +331,8 @@ fn rejects_foreign_wake() {
     use dope::core::executor::task::PollFn;
     use std::{mem, pin::Pin};
 
-    let mut reports = Events::default();
     Executor((), Config::for_profile::<Throughput>())
-        .try_run(&mut reports, |session| {
+        .try_clean(|session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -398,16 +382,14 @@ fn rejects_foreign_wake() {
             assert!(outputs.eq([7]));
         })
         .expect("native lifecycle");
-    reports.assert_empty();
 }
 
 #[test]
 fn changed_root_reclaims() {
     use dope::core::executor::task::batch::{Error, RootError};
 
-    let mut reports = Events::default();
     Executor((), Config::for_profile::<Throughput>())
-        .try_run(&mut reports, |session| {
+        .try_clean(|session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -472,5 +454,4 @@ fn changed_root_reclaims() {
             assert!(matches!(poll, Poll::Ready(Ok(_))));
         })
         .expect("native lifecycle");
-    reports.assert_empty();
 }

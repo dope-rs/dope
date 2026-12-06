@@ -1,11 +1,11 @@
-use std::{cell, mem, net, ops::ControlFlow, pin};
+use std::{cell, mem, net, ops::ControlFlow};
 
 use dope_sys::{
     io::reactor::{
         complete::flags::Flow,
         event::{self, kind},
     },
-    io::socket::addr::{Length, Storage},
+    io::socket::addr::{self, Length, Storage},
     table::{Slots as _, reclaim::Queue as _},
 };
 
@@ -17,7 +17,7 @@ use crate::{
         retained::{accept, arm, flight},
         route,
     },
-    io::{event::net::accept::Failure, fd::domain::retire, socket},
+    io::{event::net::accept::Failure, fd::domain::retire},
 };
 
 pub mod raw;
@@ -53,7 +53,6 @@ impl Readiness {
     }
 }
 
-#[pin_project::pin_project(!Unpin)]
 pub struct Lane<'d, Tag>
 where
     Tag: route::Tag<Class = kind::Accept>,
@@ -82,7 +81,7 @@ pub struct Slots<'d, Tag>
 where
     Tag: route::Tag<Class = kind::Accept>,
 {
-    lanes: pin::Pin<Box<[Lane<'d, Tag>]>>,
+    lanes: Box<[Lane<'d, Tag>]>,
     active: usize,
 }
 
@@ -91,30 +90,14 @@ where
     Tag: route::Tag<Class = kind::Accept>,
 {
     pub fn new(lanes: Box<[Lane<'d, Tag>]>) -> Self {
-        Self {
-            lanes: Box::into_pin(lanes),
-            active: 0,
-        }
+        Self { lanes, active: 0 }
     }
 
     pub fn get_mut(&mut self, index: usize) -> Option<Entry<'_, 'd, Tag>> {
-        // SAFETY: the selected lane remains pinned in this owned allocation.
-        let lane = unsafe { self.lanes.as_mut().get_unchecked_mut() }.get_mut(index)?;
         Some(Entry {
-            lane: unsafe { pin::Pin::new_unchecked(lane) },
+            lane: self.lanes.get_mut(index)?,
             active: &mut self.active,
         })
-    }
-
-    fn iter_mut(
-        &mut self,
-    ) -> impl DoubleEndedIterator<Item = pin::Pin<&mut Lane<'d, Tag>>> + ExactSizeIterator + '_
-    {
-        // SAFETY: the boxed slice keeps every lane at a stable address, and
-        // the iterator exposes each exclusive borrow only as pinned.
-        unsafe { self.lanes.as_mut().get_unchecked_mut() }
-            .iter_mut()
-            .map(|lane| unsafe { pin::Pin::new_unchecked(lane) })
     }
 
     pub fn capacity(&self) -> usize {
@@ -130,8 +113,8 @@ where
         &mut self,
         driver: &mut life::Lifecycle<'d, impl event::Report<Event = crate::Reported>>,
     ) {
-        for lane in self.iter_mut() {
-            lane.project().state.stop(driver);
+        for lane in &mut self.lanes {
+            lane.state.stop(driver);
         }
     }
 
@@ -147,8 +130,8 @@ where
         &mut self,
         proof: &mut finish::Finish<'_, 'd, impl event::Report<Event = crate::Reported>>,
     ) {
-        for lane in self.iter_mut() {
-            lane.project().state.finish(proof);
+        for lane in &mut self.lanes {
+            lane.state.finish(proof);
         }
         self.active = 0;
     }
@@ -161,7 +144,7 @@ pub struct Entry<'a, 'd, Tag>
 where
     Tag: route::Tag<Class = kind::Accept>,
 {
-    lane: pin::Pin<&'a mut Lane<'d, Tag>>,
+    lane: &'a mut Lane<'d, Tag>,
     active: &'a mut usize,
 }
 
@@ -169,8 +152,8 @@ impl<'a, 'd, Tag> Entry<'a, 'd, Tag>
 where
     Tag: route::Tag<Class = kind::Accept>,
 {
-    pub fn begin(mut self) -> Option<accept::raw::Arming<'a, 'd, Tag>> {
-        if self.lane.as_mut().project().state.prepare().is_break() {
+    pub fn begin(self) -> Option<accept::raw::Arming<'a, 'd, Tag>> {
+        if self.lane.state.prepare().is_break() {
             return None;
         }
         Some(accept::raw::Arming::new(self))
@@ -179,9 +162,8 @@ where
     /// Retires an operation while borrowing its owner's active count.
     /// The matching lane must have reached native terminal completion.
     /// Empty owners and pending flights cannot grant terminal access.
-    pub fn retire(mut self, token: route::Erased<'d, kind::Accept>) -> Retire<'a, 'd, Tag> {
-        let lane = self.lane.as_mut().project();
-        let retired = match lane.state.complete(token, Flow::Last) {
+    pub fn retire(self, token: route::Erased<'d, kind::Accept>) -> Retire<'a, 'd, Tag> {
+        let retired = match self.lane.state.complete(token, Flow::Last) {
             arm::Disposition::Discard => return Retire::Stale,
             arm::Disposition::Deliver | arm::Disposition::Probe => {
                 Retired::Terminal(Terminal { lane: self.lane })
@@ -199,10 +181,9 @@ where
         result: Result<flight::Flight<'d, kind::Accept>, result::SubmitError>,
         closed: retire::Completed,
     ) -> arm::Submission {
-        let lane = self.lane.as_mut().project();
-        let result = lane.state.apply(result);
+        let result = self.lane.state.apply(result);
         if let arm::Submission::Armed = result {
-            *lane.closed = closed;
+            self.lane.closed = closed;
             *self.active += 1;
         }
         result
@@ -232,7 +213,7 @@ pub struct Terminal<'a, 'd, Tag>
 where
     Tag: route::Tag<Class = kind::Accept>,
 {
-    lane: pin::Pin<&'a mut Lane<'d, Tag>>,
+    lane: &'a mut Lane<'d, Tag>,
 }
 
 impl<'d, Tag> Terminal<'_, 'd, Tag>
@@ -251,9 +232,8 @@ where
                 && self.lane.closed != driver.driver_ref().descriptors().retirement().completed())
     }
 
-    pub fn into_addr(self) -> Result<net::SocketAddr, socket::Error> {
-        let storage = self.lane.project().addr.get_mut();
-        storage.to_std().map_err(socket::Error::from)
+    pub fn into_addr(self) -> Result<net::SocketAddr, addr::Error> {
+        self.lane.addr.get_mut().to_std()
     }
 }
 
@@ -269,12 +249,9 @@ const _: () = {
                 == mem::align_of::<(arm::State<'d, Tag>, Storage<Length>, retire::Completed)>()
         );
         assert!(
-            mem::size_of::<Slots<'d, Tag>>()
-                == mem::size_of::<(pin::Pin<Box<[Lane<'d, Tag>]>>, usize)>()
+            mem::size_of::<Slots<'d, Tag>>() == mem::size_of::<(Box<[Lane<'d, Tag>]>, usize)>()
         );
-        assert!(
-            mem::align_of::<Slots<'d, Tag>>() == mem::align_of::<pin::Pin<Box<[Lane<'d, Tag>]>>>()
-        );
+        assert!(mem::align_of::<Slots<'d, Tag>>() == mem::align_of::<Box<[Lane<'d, Tag>]>>());
         assert!(mem::size_of::<Terminal<'a, 'd, Tag>>() == mem::size_of::<usize>());
         assert!(mem::size_of::<Entry<'a, 'd, Tag>>() == 2 * mem::size_of::<usize>());
         assert!(mem::size_of::<Option<Entry<'a, 'd, Tag>>>() == 2 * mem::size_of::<usize>());

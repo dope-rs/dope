@@ -1,14 +1,13 @@
 use crate::errors::detail;
-use std::{mem, ops, ptr, slice};
+use std::{ops, slice};
 
-use o3::alloc::{self, VecExt as _};
 use o3::buffer::write::{self, Sink as _};
 
 use crate::conn::stream::resident::slot::store::recv::map;
 use crate::stream;
 use crate::wire::{
     frame,
-    ranges::{self, inserts},
+    ranges::{self, inserts, sealed},
     varint,
 };
 use frame::body;
@@ -38,7 +37,7 @@ pub(crate) enum Piece<'body, B: stream::Recv> {
 }
 
 impl<'body, B: stream::Recv> Piece<'body, B> {
-    fn try_new(
+    pub(super) fn try_new(
         part: inserts::Part,
         place: Placement,
         payload: stream::Payload<'body, stream::Projection<B>>,
@@ -57,7 +56,7 @@ impl<'body, B: stream::Recv> Piece<'body, B> {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum Placement {
+pub(super) enum Placement {
     Ready,
     Gap,
 }
@@ -94,82 +93,14 @@ fn limit(error: detail::Ranges) -> stream::Capacity {
     }
 }
 
-impl<'body, B: stream::Recv> Prepared<'body, B> {
-    fn pieces(&self) -> &[Piece<'body, B>] {
-        match self {
-            Self::Empty => &[],
-            Self::One(piece) => slice::from_ref(piece),
-            Self::Many(pieces) => pieces,
-        }
-    }
-
-    fn try_append(
-        &mut self,
-        parts: &[inserts::Part],
-        place: Placement,
-        data: stream::Payload<'body, B>,
-        layout: stream::Layout,
-    ) -> Result<(), ranges::Error> {
-        let Some((last, prefix)) = parts.split_last() else {
-            return Ok(());
-        };
-        if matches!(self, Self::Empty) && prefix.is_empty() {
-            *self = Self::One(Piece::try_new(
-                *last,
-                place,
-                data.try_project(last.extent(layout))?,
-            )?);
-            return Ok(());
-        }
-        let count = parts.len();
-        let append = |pieces: &mut Vec<Piece<'body, B>>| -> Result<(), ranges::Error> {
-            for part in prefix {
-                let piece = Piece::try_new(*part, place, data.try_slice(part.extent(layout))?)?;
-                // SAFETY: both callers reserve count = prefix.len() + 1 slots
-                // in this exact vector. Each source inserts once; construction
-                // cannot access the retained vector or change its capacity.
-                unsafe { alloc::raw::Vacant::new(pieces) }.insert(piece);
-            }
-            let piece = Piece::try_new(*last, place, data.try_project(last.extent(layout))?)?;
-            // SAFETY: the same reservation retains the final source's slot.
-            unsafe { alloc::raw::Vacant::new(pieces) }.insert(piece);
-            Ok(())
-        };
-        match self {
-            Self::Many(pieces) => {
-                pieces
-                    .try_grow(count)
-                    .map_err(|error| stream::Capacity::Allocation {
-                        error,
-                        requested: count,
-                    })?;
-                append(pieces)
-            }
-            Self::Empty | Self::One(_) => {
-                let required = self.pieces().len() + count;
-                let mut pieces =
-                    Vec::try_new(required).map_err(|error| stream::Capacity::Allocation {
-                        error,
-                        requested: required,
-                    })?;
-                if let Self::One(piece) = mem::replace(self, Self::Empty) {
-                    // SAFETY: required includes this old owner and all new spans.
-                    unsafe { alloc::raw::Vacant::new(&mut pieces) }.insert(piece);
-                }
-                let result = append(&mut pieces);
-                *self = Self::Many(pieces);
-                result
-            }
-        }
-    }
-
+impl<B: stream::Recv> Prepared<'_, B> {
+    /// The segmented consumer reserves one node for each prepared piece.
     pub(crate) fn slots(&self) -> usize {
-        self.pieces()
-            .iter()
-            .filter(|piece| {
-                <B::Ready as map::raw::Queue<B>>::SEGMENTED || matches!(piece, Piece::Gap { .. })
-            })
-            .count()
+        match self {
+            Self::Empty => 0,
+            Self::One(_) => 1,
+            Self::Many(pieces) => pieces.len(),
+        }
     }
 }
 
@@ -207,10 +138,6 @@ impl Record {
         self.len as usize
     }
 
-    pub(super) const fn bounded_len(self) -> u16 {
-        self.len
-    }
-
     pub(crate) const fn bytes(self) -> usize {
         self.bytes as usize
     }
@@ -238,35 +165,37 @@ impl Record {
         data: &ops::Range<usize>,
         out: &mut write::raw::Spare<'_>,
     ) -> Result<(), detail::Copying> {
-        let extent = inserts::Input::new(offset, self);
+        let extent = offset.get()..self.end(offset);
         let Plan {
             next,
             segments,
             parts,
         } = plan;
-        let Some(source) = Plan::try_parts::<false>(*next, segments, parts, extent)
+        let Some(source) = Plan::try_parts::<false>(*next, segments, parts, &extent)
             .map_err(|error| detail::Copying::Range(limit(error)))?
         else {
             return Ok(());
         };
         let (parts, place) = source.parts();
-        match place {
-            Placement::Ready => {
-                for part in parts {
-                    out.write_slice(body::part(body, data, part.range())?)?;
-                }
-                *next = extent.end();
-                Plan::drain(next, segments);
-            }
-            Placement::Gap => {
-                for part in parts {
-                    out.write_slice(body::part(body, data, part.range())?)?;
-                    Plan::try_gap(segments, *part)
+        let through = match place {
+            Placement::Ready => parts.len(),
+            Placement::Gap => parts.len().min(segments.capacity() - segments.len() + 1),
+        };
+        for (index, part) in parts[..through].iter().enumerate() {
+            let copy = match body::part(body, data, part.range()) {
+                Ok(bytes) => out.write_slice(bytes).map_err(detail::Copying::Capacity),
+                Err(error) => Err(detail::Copying::Projection(error)),
+            };
+            if let Err(error) = copy {
+                if matches!(place, Placement::Gap) {
+                    sealed::merge(segments, &parts[..index])
                         .map_err(|error| detail::Copying::Range(limit(error)))?;
                 }
+                return Err(error);
             }
         }
-        Ok(())
+        Plan::try_apply(next, segments, extent.end, parts, place)
+            .map_err(|error| detail::Copying::Range(limit(error)))
     }
 
     pub(crate) fn prepare<'body, B: stream::Recv>(
@@ -277,20 +206,12 @@ impl Record {
         prepared: &mut Prepared<'body, B>,
     ) -> Result<(), ranges::Error> {
         let layout = data.layout();
-        let extent = inserts::Input::new(offset, self);
-        let Plan {
-            next,
-            segments,
-            parts,
-        } = plan;
-        let Some(source) =
-            Plan::try_parts::<false>(*next, segments, parts, extent).map_err(limit)?
-        else {
+        let extent = offset.get()..self.end(offset);
+        let Some(source) = plan.try_select::<false>(&extent).map_err(limit)? else {
             return Ok(());
         };
         let (parts, place) = source.parts();
-        Plan::try_apply(next, segments, extent, parts, place).map_err(limit)?;
-        prepared.try_append(parts, place, data, layout)
+        sealed::append(prepared, parts, place, data, layout)
     }
 }
 
@@ -333,44 +254,56 @@ impl Plan<'_> {
         offset: varint::VarInt,
         record: Record,
     ) -> Result<Added, detail::Ranges> {
-        let extent = inserts::Input::new(offset, record);
-        let Self {
-            next,
-            segments,
-            parts,
-        } = self;
-        let Some(source) = Self::try_parts::<true>(*next, segments, parts, extent)? else {
-            return Ok(Added {
-                record: record.with_bytes(0),
-            });
+        let extent = offset.get()..record.end(offset);
+        let bytes = match self.try_select::<true>(&extent)? {
+            Some(source) => source
+                .parts()
+                .0
+                .last()
+                .map_or(0, |part| part.compact_end() as usize),
+            None => 0,
         };
-        let (parts, place) = source.parts();
-        Self::try_apply(next, segments, extent, parts, place)?;
-        let bytes = parts.last().map_or(0, |part| part.compact_end() as usize);
         Ok(Added {
             record: record.with_bytes(bytes),
         })
+    }
+
+    fn try_select<const ADMIT: bool>(
+        &mut self,
+        extent: &ops::Range<u64>,
+    ) -> Result<Option<Parts<'_>>, detail::Ranges> {
+        let Some(source) = Self::try_parts::<ADMIT>(self.next, self.segments, self.parts, extent)?
+        else {
+            return Ok(None);
+        };
+        let (parts, place) = source.parts();
+        Self::try_apply(&mut self.next, self.segments, extent.end, parts, place)?;
+        Ok(Some(source))
     }
 
     fn try_parts<'a, const ADMIT: bool>(
         next: u64,
         segments: &[ops::Range<u64>],
         parts: &'a mut Vec<inserts::Part>,
-        extent: inserts::Input,
+        extent: &ops::Range<u64>,
     ) -> Result<Option<Parts<'a>>, detail::Ranges> {
-        if extent.len() == 0 || extent.end() <= next {
+        if extent.is_empty() || extent.end <= next {
             return Ok(None);
         }
-        let prefix = extent.start() <= next;
-        if prefix && !segments.first().is_some_and(|seg| seg.start < extent.end()) {
-            return Ok(Some(Parts::Prefix(extent.part(next..extent.end(), 0))));
+        let prefix = extent.start <= next;
+        if prefix && segments.first().is_none_or(|seg| seg.start >= extent.end) {
+            return Ok(Some(Parts::Prefix(inserts::Part::new(
+                extent.start,
+                next..extent.end,
+                0,
+            ))));
         }
         let cap = if ADMIT && !prefix {
             ranges::MAX - segments.len()
         } else {
             ranges::MAX
         };
-        inserts::try_collect(parts, segments.iter().cloned(), extent, next, cap)?;
+        sealed::collect(parts, segments, extent, next, cap)?;
         Ok(Some(if prefix {
             Parts::Ready(parts)
         } else {
@@ -381,36 +314,18 @@ impl Plan<'_> {
     fn try_apply(
         next: &mut u64,
         segments: &mut Vec<ops::Range<u64>>,
-        extent: inserts::Input,
+        end: u64,
         parts: &[inserts::Part],
         place: Placement,
     ) -> Result<(), detail::Ranges> {
         match place {
             Placement::Ready => {
-                *next = extent.end();
+                *next = end;
                 Self::drain(next, segments);
+                Ok(())
             }
-            Placement::Gap => {
-                for &part in parts {
-                    Self::try_gap(segments, part)?;
-                }
-            }
+            Placement::Gap => sealed::merge(segments, parts),
         }
-        Ok(())
-    }
-
-    fn try_gap(
-        segments: &mut Vec<ops::Range<u64>>,
-        part: inserts::Part,
-    ) -> Result<(), detail::Ranges> {
-        let part = part.start()..part.end();
-        alloc::Gap::partition(segments, |seg| seg.start < part.start)
-            .try_insert(part)
-            .map_err(|_| detail::Ranges::Ranges {
-                current: segments.len(),
-                additional: 1,
-                capacity: segments.capacity(),
-            })
     }
 
     fn drain(next: &mut u64, segments: &mut Vec<ops::Range<u64>>) {
@@ -423,15 +338,7 @@ impl Plan<'_> {
             count += 1;
         }
         if count != 0 {
-            let keep = segments.len() - count;
-            // SAFETY: traversal counted a prefix of this unchanged exclusive
-            // vector. Range<u64> owns no drop state. Moving the retained suffix
-            // and shortening the initialized length removes exactly that prefix.
-            unsafe {
-                let base = segments.as_mut_ptr();
-                ptr::copy(base.add(count), base, keep);
-                segments.set_len(keep);
-            }
+            segments.drain(..count);
         }
     }
 }

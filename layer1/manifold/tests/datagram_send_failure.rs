@@ -10,7 +10,7 @@ use {
             retained::flight,
             route::{FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table::Parts},
         },
-        executor::session::Session,
+        executor::session::PROPAGATE,
         io::socket::install::Install,
     },
     dope_manifold::network::datagram::{
@@ -34,11 +34,12 @@ fn settles_exact_owner() {
     let addr = net::SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], 9));
     let expected = vec![b"send-correlation-owner-1".to_vec(), vec![2; 2000]];
     let source = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0)).expect("shutdown socket");
-    let error = source
+    let native = source
         .send_to(&expected[0], addr)
-        .expect_err("incompatible native destination");
-    let error = dope_core::Errno::try_from(error.raw_os_error().expect("native send error"))
-        .expect("errno");
+        .err()
+        .and_then(|error| error.raw_os_error())
+        .expect("incompatible native destination");
+    let error = dope_core::Errno::try_from(native).expect("errno");
     let settled = Gate::new();
     let received = Gate::new();
     let errors = Cell::new(Vec::new());
@@ -99,7 +100,7 @@ fn settles_exact_owner() {
                 (socket, flights, retained)
             };
 
-            let outcome = Session::run_for(
+            let outcome = PROPAGATE.run_for(
                 core,
                 terminal::Observed {
                     endpoint,
@@ -146,10 +147,9 @@ fn settles_exact_owner() {
     for (index, (event, expected)) in events.iter().zip(&expected).enumerate() {
         assert_eq!(event.addr, addr);
         assert_eq!(event.payload.as_ref(), expected.as_slice());
-        let errno = match (&event.outcome, index == 1 && datagram::GSO_LIMITS.is_some()) {
-            (Outcome::Failed(errno), false) | (Outcome::GsoFailed(errno), true) => *errno,
-            _ => panic!("native send failure"),
-        };
-        assert_eq!(errno, error);
+        assert!(matches!(
+            (&event.outcome, index == 1 && datagram::GSO_LIMITS.is_some()),
+            (Outcome::Failed(errno), false) | (Outcome::GsoFailed(errno), true) if *errno == error
+        ));
     }
 }

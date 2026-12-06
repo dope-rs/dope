@@ -52,9 +52,8 @@ fn reuses_opaque_peer_cid() {
         .expect("client");
         let settings = Events::settings(32, plan.as_ref()).expect("claims");
         let (source, stop) = shutdown::Pair::new().expect("shutdown").split();
-        let mut teardown = Teardown::new([Id::fixed::<0>()]);
-        Executor(source, settings)
-            .try_run(&mut teardown, |core| {
+        Teardown::new([Id::fixed::<0>()])
+            .try_run(Executor(source, settings), |core| {
                 let deadline = core
                     .driver_ref()
                     .clock()
@@ -65,134 +64,150 @@ fn reuses_opaque_peer_cid() {
                     .bind::<_, owner::Owned>(Auth::default(), core.driver())
                     .expect("bind");
                 let remote = endpoint.local_addr();
-                session::Session::run_for(core, endpoint, TIMEOUT, |app| {
-                    let handle = once(app, (), WAIT, |Step(mut end, step)| {
-                        let now = step.now();
-                        if resumed {
-                            let saved = again.take().expect("saved connection");
-                            let failure = end
-                                .reconnect(
-                                    now,
-                                    Options::try_datagram::<1500>().expect("transport options"),
-                                    saved,
-                                    routing::Shard::from_index(0x64),
-                                )
-                                .expect_err("wrong shard");
-                            assert!(matches!(failure.error(), errors::Connect::InvalidConfig));
-                            let saved = failure.into_parts().1.expect("same owner");
-                            let handle = end
-                                .reconnect(now, options, saved, routing::Plain)
-                                .map_err(|failure| failure.into_parts().0)
-                                .expect("plain reconnect");
-                            assert!(
-                                end.inspect(handle)
-                                    .expect("reconnect")
-                                    .2
-                                    .peer()
-                                    .transport_params
-                                    .as_ref()
-                                    .is_some()
-                            );
-                            handle
-                        } else {
-                            end.connect(now, addr, &auth, options, packet::CID.to_vec())
-                                .expect("plain connection")
-                        }
-                    })
-                    .expect("connect");
-                    let mut buf = [0; 2048];
-                    let mut server = loop {
-                        if let Some(wire) =
-                            udp::recv(&socket, remote, &mut buf).expect("receive datagram")
-                        {
-                            let packet = long::Admission::try_new(wire).expect("Initial");
-                            assert_eq!(packet.token(), if resumed { &[0x45][..] } else { &[] });
-                            let (mut server, _) = packet::accept(
-                                &policy, &params, opaque, None, packet, &socket, remote,
-                            )
-                            .expect("Initial");
-                            server.send(&socket, remote).expect("handshake flight");
-                            break server;
-                        }
-                        advance(app, deadline).expect("QUIC turn");
-                    };
-                    loop {
-                        if let Some(wire) =
-                            udp::recv(&socket, remote, &mut buf).expect("receive datagram")
-                        {
-                            let _ = server
-                                .receive(wire, &socket, remote, None)
-                                .expect("TLS input");
-                            server.send(&socket, remote).expect("TLS reply");
-                        }
-                        let end = app.inspect();
-                        assert!(end.handler().errors.is_empty());
-                        let (_, _, view) = end.inspect(handle).expect("same connection");
-                        if resumed && view.output().lifecycle.state.is_ready() {
-                            assert!(view.tls().peer.is_early());
-                            break;
-                        }
-                        if !resumed && view.output().lifecycle.handshake_confirmed {
-                            break;
-                        }
-                        advance(app, deadline).expect("QUIC turn");
-                    }
-                    if !resumed {
-                        let ticket = cache.take_tls13_ticket(&name).expect("ticket");
-                        assert_eq!(ticket.max_early_data_size(), u32::MAX);
-                        let cached =
-                            param::Codec::decode(&ticket.quic_params()).expect("cached parameters");
-                        assert_eq!(
-                            cached.identity().initial().map(cid::Id::as_slice),
-                            Some(opaque.as_slice())
-                        );
-                        cache.insert_tls13_ticket(name.clone(), ticket);
-                        for value in [0x42, 0x45] {
-                            udp::send(
-                                &socket,
-                                remote,
-                                &server
-                                    .packet(&[frame::TYPE_NEW_TOKEN, 1, value])
-                                    .expect("token packet"),
-                            )
-                            .expect("send datagram");
-                            until(app, (), WAIT, |Step(mut end, step)| {
-                                let now = step.now();
-                                assert!(!deadline.is_due(now));
-                                assert!(end.handler().errors.is_empty());
+                session::PROPAGATE
+                    .run_for(core, endpoint, TIMEOUT, |app| {
+                        let handle = once(app, (), WAIT, |Step(mut end, step)| {
+                            let now = step.now();
+                            if resumed {
+                                let saved = again.take().expect("saved connection");
                                 let saved = end
-                                    .connections(now)
-                                    .run(handle, |conn| {
-                                        conn.expect("live connection").1.try_saved()
+                                    .reconnect(
+                                        now,
+                                        Options::try_datagram::<1500>().expect("transport options"),
+                                        saved,
+                                        routing::Shard::from_index(0x64),
+                                    )
+                                    .err()
+                                    .and_then(|failure| {
+                                        assert!(matches!(
+                                            failure.error(),
+                                            errors::Connect::InvalidConfig
+                                        ));
+                                        failure.into_parts().1
                                     })
-                                    .expect("save");
-                                let saved = saved?;
-                                if value == 0x45 {
-                                    let failure = end
-                                        .reconnect(
-                                            now,
-                                            Options::try_datagram::<1500>()
-                                                .expect("transport options"),
-                                            saved,
-                                            routing::Plain,
-                                        )
-                                        .expect_err("occupied client");
-                                    assert!(matches!(failure.error(), errors::Connect::Capacity));
-                                    again = Some(failure.into_parts().1.expect("retained owner"));
-                                }
-                                Some(())
-                            })
-                            .expect("save");
+                                    .expect("wrong shard returns the same owner");
+                                let handle = end
+                                    .reconnect(now, options, saved, routing::Plain)
+                                    .map_err(|failure| failure.into_parts().0)
+                                    .expect("plain reconnect");
+                                assert!(
+                                    end.inspect(handle)
+                                        .expect("reconnect")
+                                        .2
+                                        .peer()
+                                        .transport_params
+                                        .as_ref()
+                                        .is_some()
+                                );
+                                handle
+                            } else {
+                                end.connect(now, addr, &auth, options, packet::CID.to_vec())
+                                    .expect("plain connection")
+                            }
+                        })
+                        .expect("connect");
+                        let mut buf = [0; 2048];
+                        let mut server = loop {
+                            if let Some(wire) =
+                                udp::recv(&socket, remote, &mut buf).expect("receive datagram")
+                            {
+                                let packet = long::Admission::try_new(wire).expect("Initial");
+                                assert_eq!(packet.token(), if resumed { &[0x45][..] } else { &[] });
+                                let (mut server, _) = packet::accept(
+                                    &policy, &params, opaque, None, packet, &socket, remote,
+                                )
+                                .expect("Initial");
+                                server.send(&socket, remote).expect("handshake flight");
+                                break server;
+                            }
+                            advance(app, deadline).expect("QUIC turn");
+                        };
+                        loop {
+                            if let Some(wire) =
+                                udp::recv(&socket, remote, &mut buf).expect("receive datagram")
+                            {
+                                let _ = server
+                                    .receive(wire, &socket, remote, None)
+                                    .expect("TLS input");
+                                server.send(&socket, remote).expect("TLS reply");
+                            }
+                            let end = app.inspect();
+                            assert!(end.handler().errors.is_empty());
+                            let (_, _, view) = end.inspect(handle).expect("same connection");
+                            if resumed && view.output().lifecycle.state.is_ready() {
+                                assert!(view.tls().peer.is_early());
+                                break;
+                            }
+                            if !resumed && view.output().lifecycle.handshake_confirmed {
+                                break;
+                            }
+                            advance(app, deadline).expect("QUIC turn");
                         }
-                    }
-                    stop.fire().expect("shutdown");
-                    app.run(TIMEOUT).map(|_| ())
-                })
-                .expect("session")
-                .expect("reconnect scenario");
+                        if !resumed {
+                            let ticket = cache.take_tls13_ticket(&name).expect("ticket");
+                            assert_eq!(ticket.max_early_data_size(), u32::MAX);
+                            let cached = param::Codec::decode(&ticket.quic_params())
+                                .expect("cached parameters");
+                            assert_eq!(
+                                cached.identity().initial().map(cid::Id::as_slice),
+                                Some(opaque.as_slice())
+                            );
+                            cache.insert_tls13_ticket(name.clone(), ticket);
+                            for value in [0x42, 0x45] {
+                                udp::send(
+                                    &socket,
+                                    remote,
+                                    &server
+                                        .packet(&[frame::TYPE_NEW_TOKEN, 1, value])
+                                        .expect("token packet"),
+                                )
+                                .expect("send datagram");
+                                until(app, (), WAIT, |Step(mut end, step)| {
+                                    let now = step.now();
+                                    assert!(!deadline.is_due(now));
+                                    assert!(end.handler().errors.is_empty());
+                                    let saved = end
+                                        .connections(now)
+                                        .run(handle, |conn| {
+                                            conn.expect("live connection").1.try_saved()
+                                        })
+                                        .expect("save");
+                                    let saved = saved?;
+                                    if value == 0x45 {
+                                        again = end
+                                            .reconnect(
+                                                now,
+                                                Options::try_datagram::<1500>()
+                                                    .expect("transport options"),
+                                                saved,
+                                                routing::Plain,
+                                            )
+                                            .err()
+                                            .and_then(|failure| {
+                                                assert!(matches!(
+                                                    failure.error(),
+                                                    errors::Connect::Capacity
+                                                ));
+                                                failure.into_parts().1
+                                            });
+                                        assert!(
+                                            again.is_some(),
+                                            "occupied client returns its owner"
+                                        );
+                                    }
+                                    Some(())
+                                })
+                                .expect("save");
+                            }
+                        }
+                        stop.fire().expect("shutdown");
+                        app.run(TIMEOUT).map(|_| ())
+                    })
+                    .expect("session")
+                    .expect("reconnect scenario");
             })
-            .expect("retirement");
-        teardown.verify().expect("native completion");
+            .expect("retirement")
+            .expect("native completion");
         if !resumed {
             let mut buf = [0; 2048];
             while udp::recv_from(&socket, &mut buf)

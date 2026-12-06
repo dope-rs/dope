@@ -157,7 +157,7 @@ where
     }
 }
 
-impl<'group, 'd, F, const N: usize> Vacant<'group, 'd, F, N> {
+impl<F, const N: usize> Vacant<'_, '_, F, N> {
     /// Fills the proven task-domain vacancy and schedules its initial poll.
     pub fn insert(self, fiber: F) {
         let this = self.group.project();
@@ -169,7 +169,7 @@ impl<'group, 'd, F, const N: usize> Vacant<'group, 'd, F, N> {
 }
 
 #[pin_project::pinned_drop]
-impl<'d, F, const N: usize> PinnedDrop for Group<'d, F, N> {
+impl<F, const N: usize> PinnedDrop for Group<'_, F, N> {
     fn drop(self: pin::Pin<&mut Self>) {
         let mut this = self.project();
         let mut live = this.ready.live();
@@ -216,7 +216,7 @@ pub struct Drain<'group, 'out, 'call, 'turn, 'd: 'turn, F, const N: usize> {
     initial: bool,
 }
 
-impl<'group, 'out, 'call, 'turn, 'd: 'turn, F, const N: usize>
+impl<'group, 'out, 'call, 'turn, 'd, F, const N: usize>
     Drain<'group, 'out, 'call, 'turn, 'd, F, N>
 {
     fn new(
@@ -269,35 +269,17 @@ impl<'group, 'out, 'call, 'turn, 'd: 'turn, F, const N: usize>
     }
 }
 
-impl<'turn, 'd: 'turn, F: Fiber<'d>, const N: usize> Iterator
-    for Drain<'_, '_, '_, 'turn, 'd, F, N>
-{
+impl<'d, F: Fiber<'d>, const N: usize> Iterator for Drain<'_, '_, '_, '_, 'd, F, N> {
     type Item = F::Output;
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             let mut state = self.ready.members.get();
-            let member = if self.initial {
-                let member = if let Some(index) = state.current.first() {
-                    state.current.remove(index);
-                    self.ready.members.set(state);
-                    Member::Fresh(index)
-                } else {
-                    let Some(endpoint) = self.endpoint.as_mut() else {
-                        break;
-                    };
-                    let Some(index) = endpoint.pop() else {
-                        break;
-                    };
-                    Member::Woken(index)
-                };
-                self.initial = false;
-                member
-            } else if let Some(index) = state.current.first() {
-                let Some(_permit) = self.context.work().permit() else {
+            let member = if let Some(index) = state.current.first() {
+                if !self.initial && self.context.work().permit().is_none() {
                     self.context.requeue();
                     return None;
-                };
+                }
                 state.current.remove(index);
                 self.ready.members.set(state);
                 Member::Fresh(index)
@@ -305,17 +287,25 @@ impl<'turn, 'd: 'turn, F: Fiber<'d>, const N: usize> Iterator
                 let Some(endpoint) = self.endpoint.as_mut() else {
                     break;
                 };
-                match endpoint.next(self.context.work()) {
-                    app::Next::Item(wake, _permit) => Member::Woken(wake),
-                    app::Next::Empty => break,
-                    app::Next::Exhausted(_) => {
-                        self.context.requeue();
-                        return None;
+                if self.initial {
+                    let Some(index) = endpoint.pop() else {
+                        break;
+                    };
+                    Member::Woken(index)
+                } else {
+                    match endpoint.next(self.context.work()) {
+                        app::Next::Item(wake, _permit) => Member::Woken(wake),
+                        app::Next::Empty => break,
+                        app::Next::Exhausted(_) => {
+                            self.context.requeue();
+                            return None;
+                        }
                     }
                 }
             };
+            self.initial = false;
 
-            let completed = match member {
+            let done = match member {
                 Member::Fresh(index) => {
                     let binding = match self.bindings.start(self.root, index) {
                         Ok(binding) => binding,
@@ -339,7 +329,7 @@ impl<'turn, 'd: 'turn, F: Fiber<'d>, const N: usize> Iterator
                         .poll_member(index, self.slots.as_mut(), self.context, binding)
                 }
             };
-            if let Some((index, output)) = completed {
+            if let Some((index, output)) = done {
                 self.output.get_mut().completed.insert(index);
                 return Some(output);
             }

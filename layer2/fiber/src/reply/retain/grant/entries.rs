@@ -1,50 +1,36 @@
 //! Registration capacity ownership.
 
-use o3::mem;
 use std::mem::size_of;
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(in crate::reply) struct Unit;
 
 /// Command entries followed by one distinct terminal entry.
 #[derive(Clone, Copy, Eq, PartialEq)]
-pub(in crate::reply) struct Group<const N: usize>;
+pub(in crate::reply) struct Group<const N: usize>(());
 
 impl<const N: usize> Group<N> {
     pub(in crate::reply) const VALUE: Self = {
         assert!(N < usize::MAX);
-        Self
+        Self(())
     };
+
+    pub(in crate::reply) const fn get(self) -> usize {
+        N + 1
+    }
 }
 
 #[derive(Clone, Copy)]
 pub(in crate::reply) struct Entries(u32);
 
-// SAFETY: Unit represents exactly one entry.
-unsafe impl mem::raw::Amount<1, usize> for Unit {
-    fn get(self) -> [usize; 1] {
-        [1]
-    }
-}
-
-// SAFETY: this amount includes exactly N command entries and one terminal entry.
-unsafe impl<const N: usize> mem::raw::Amount<1, usize> for Group<N> {
-    fn get(self) -> [usize; 1] {
-        const { assert!(N < usize::MAX) };
-        [N + 1]
-    }
-}
-
 impl Entries {
     pub(in crate::reply) const EMPTY: Self = Self(0);
 
     /// Admits the entry units this exact amount carries.
-    pub(in crate::reply) fn admit(self, amount: impl mem::raw::Amount<1, usize>) -> Self {
-        Self(self.0 + amount.get()[0] as u32)
+    pub(in crate::reply) fn admit<const N: usize>(self, amount: Group<N>) -> Self {
+        Self(self.0 + amount.get() as u32)
     }
 
     /// Releases the entry units this exact amount carries.
-    pub(in crate::reply) fn release(self, amount: impl mem::raw::Amount<1, usize>) -> Self {
-        Self(self.0 - amount.get()[0] as u32)
+    pub(in crate::reply) fn release<const N: usize>(self, amount: Group<N>) -> Self {
+        Self(self.0 - amount.get() as u32)
     }
 
     pub(in crate::reply) const fn get(self) -> usize {
@@ -52,4 +38,4 @@ impl Entries {
     }
 }
 
-const _: [(); size_of::<Unit>()] = [(); 0];
+const _: [(); size_of::<Group<0>>()] = [(); 0];

@@ -14,7 +14,7 @@ use dope_core::{
     },
     executor::{
         drive,
-        session::{Cause, Session},
+        session::{Cause, PROPAGATE},
     },
     io::{
         event::net::accept::Failure,
@@ -264,16 +264,17 @@ fn terminal_accept_identity() {
                     arm::Submission::Armed
                 ));
             }
-            let (peer, captured) = Session::run(
-                core,
-                Capture {
-                    flights: &flights,
-                    done: &observed,
-                },
-                |app| Next(&observed).connect(app, address).expect("accept peer"),
-            )
-            .ok()
-            .expect("accept session");
+            let (peer, captured) = PROPAGATE
+                .run(
+                    core,
+                    Capture {
+                        flights: &flights,
+                        done: &observed,
+                    },
+                    |app| Next(&observed).connect(app, address).expect("accept peer"),
+                )
+                .ok()
+                .expect("accept session");
             let (mut retired, flow, outcome) = captured.into_batch();
             assert_eq!(flow, Flow::Last);
             let accepted = outcome.expect("accepted slot");
@@ -284,7 +285,7 @@ fn terminal_accept_identity() {
             let (spare, _) = Install::adopt_bound(core.driver(), spare).expect("outbound install");
             drop(spare);
             assert!(!capacity.can_defer(core.split().1));
-            assert!(Session::run(core, (), |_| ()).is_ok());
+            assert!(PROPAGATE.run(core, (), |_| ()).is_ok());
             assert!(matches!(
                 lanes.get_mut(0).expect("lane").retire(retired),
                 accept::Retire::Done(accept::Retired::Terminal(_))
@@ -325,16 +326,17 @@ fn terminal_accept_identity() {
                         false
                     }
                 };
-                let (next, captured) = Session::run(
-                    core,
-                    Capture {
-                        flights: &flights,
-                        done: &observed,
-                    },
-                    |app| Next(&observed).connect(app, address).expect("accept peer"),
-                )
-                .ok()
-                .expect("accept session");
+                let (next, captured) = PROPAGATE
+                    .run(
+                        core,
+                        Capture {
+                            flights: &flights,
+                            done: &observed,
+                        },
+                        |app| Next(&observed).connect(app, address).expect("accept peer"),
+                    )
+                    .ok()
+                    .expect("accept session");
                 let (token, flow, outcome) = captured.into_batch();
                 assert_eq!(flow, Flow::Last);
                 let accepted = outcome.expect("accepted slot");
@@ -352,7 +354,7 @@ fn terminal_accept_identity() {
                 assert_eq!(done.can_defer(&capacity, core.split().1), OS == "macos");
                 retired = token;
                 drop(next);
-                assert!(Session::run(core, (), |_| ()).is_ok());
+                assert!(PROPAGATE.run(core, (), |_| ()).is_ok());
             }
             drop(peer);
 
@@ -365,16 +367,17 @@ fn terminal_accept_identity() {
                     arm::Submission::Armed
                 ));
             }
-            let (peer, captured) = Session::run(
-                core,
-                Capture {
-                    flights: &flights,
-                    done: &observed,
-                },
-                |app| Next(&observed).connect(app, address).expect("accept peer"),
-            )
-            .ok()
-            .expect("accept session");
+            let (peer, captured) = PROPAGATE
+                .run(
+                    core,
+                    Capture {
+                        flights: &flights,
+                        done: &observed,
+                    },
+                    |app| Next(&observed).connect(app, address).expect("accept peer"),
+                )
+                .ok()
+                .expect("accept session");
             let (token, flow, outcome) = captured.into_batch();
             assert_eq!(flow, Flow::Last);
             lanes.stop(core.split().1);
@@ -386,7 +389,7 @@ fn terminal_accept_identity() {
             assert_eq!(lanes.active(), 0);
             drop(outcome);
             drop(peer);
-            assert!(Session::run(core, (), |_| ()).is_ok());
+            assert!(PROPAGATE.run(core, (), |_| ()).is_ok());
 
             core.split().1.release(listener);
         })
@@ -440,17 +443,18 @@ fn installed_owner_retires() {
             assert!(state.begin().is_none());
             assert_eq!(lanes.active(), 1);
             assert!(matches!(
-                Session::run_for(
-                    core,
-                    common::driver::accept::Owner {
-                        lanes: &mut lanes,
-                        state: &mut state
-                    },
-                    Duration::ZERO,
-                    |_| (),
-                )
-                .as_ref()
-                .map_err(|failure| failure.cause()),
+                PROPAGATE
+                    .run_for(
+                        core,
+                        common::driver::accept::Owner {
+                            lanes: &mut lanes,
+                            state: &mut state
+                        },
+                        Duration::ZERO,
+                        |_| (),
+                    )
+                    .as_ref()
+                    .map_err(|failure| failure.cause()),
                 Err(Cause::Quiesce {
                     drive: drive::Error::QuiescenceTimeout,
                     ..

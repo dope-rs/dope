@@ -1,5 +1,5 @@
 use crate::reply;
-use crate::reply::retain::grant::payload;
+use crate::reply::retain::grant::amounts;
 use crate::reply::retain::pool;
 use dope::core::driver::schedule::ready;
 use std::cell;
@@ -7,7 +7,7 @@ use std::mem;
 #[derive(Clone, Copy)]
 pub(super) struct Wait {
     pub(super) key: reply::raw::Index,
-    pub(super) request: Option<payload::Requested>,
+    pub(super) request: Option<amounts::Requested>,
 }
 
 pub(super) struct Wake<'region> {
@@ -17,7 +17,7 @@ pub(super) struct Wake<'region> {
 }
 
 impl Wake<'_> {
-    pub(super) fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self {
             target: cell::Cell::new(None),
             waiting: cell::Cell::new(None),

@@ -1,4 +1,4 @@
-use dope_core::executor::session::Session;
+use dope_core::executor::session::PROPAGATE;
 pub mod common;
 
 use crate::common::{
@@ -98,14 +98,15 @@ fn pending_drop_pins() {
                     core.driver(),
                 )
                 .expect("actual attempt consumer");
-                Session::run_for(core, app, Duration::from_secs(2), |app| {
-                    app.drive_on(
-                        GUARD,
-                        Until(|| trace.failed.values().expect("failures").len() == 1),
-                    )
-                    .expect("actual receipt");
-                })
-                .expect("native retirement");
+                PROPAGATE
+                    .run_for(core, app, Duration::from_secs(2), |app| {
+                        app.drive_on(
+                            GUARD,
+                            Until(|| trace.failed.values().expect("failures").len() == 1),
+                        )
+                        .expect("actual receipt");
+                    })
+                    .expect("native retirement");
                 checked(&audit, &trace, 1);
             })
             .expect("native lifecycle");
@@ -197,14 +198,15 @@ fn rejected_keeps_owner() {
                     core.driver(),
                 )
                 .expect("actual attempt consumer");
-                Session::run_for(core, app, Duration::from_secs(2), |app| {
-                    app.drive_on(
-                        GUARD,
-                        Until(|| trace.failed.values().expect("failures").len() == 1),
-                    )
-                    .expect("actual receipt");
-                })
-                .expect("native retirement");
+                PROPAGATE
+                    .run_for(core, app, Duration::from_secs(2), |app| {
+                        app.drive_on(
+                            GUARD,
+                            Until(|| trace.failed.values().expect("failures").len() == 1),
+                        )
+                        .expect("actual receipt");
+                    })
+                    .expect("native retirement");
                 checked(&audit, &trace, 1);
             })
             .expect("native lifecycle");
@@ -250,14 +252,15 @@ fn reclaims_forgotten() {
                         core.driver(),
                     )
                     .expect("actual attempt consumer");
-                    Session::run_for(core, app, Duration::from_secs(2), |app| {
-                        app.drive_on(
-                            GUARD,
-                            Until(|| trace.failed.values().expect("failures").len() == 1),
-                        )
-                        .expect("actual receipt");
-                    })
-                    .expect("native retirement");
+                    PROPAGATE
+                        .run_for(core, app, Duration::from_secs(2), |app| {
+                            app.drive_on(
+                                GUARD,
+                                Until(|| trace.failed.values().expect("failures").len() == 1),
+                            )
+                            .expect("actual receipt");
+                        })
+                        .expect("native retirement");
                     checked(&audit, &trace, 1);
                     let lease = source
                         .try_reserve()
@@ -369,14 +372,15 @@ fn retains_rejected_outcome() {
                     core.driver(),
                 )
                 .expect("actual attempt consumer");
-                Session::run_for(core, app, Duration::from_secs(2), |app| {
-                    app.drive_on(
-                        GUARD,
-                        Until(|| trace.failed.values().expect("failures").len() == 2),
-                    )
-                    .expect("two real generation reports");
-                })
-                .expect("native retirement");
+                PROPAGATE
+                    .run_for(core, app, Duration::from_secs(2), |app| {
+                        app.drive_on(
+                            GUARD,
+                            Until(|| trace.failed.values().expect("failures").len() == 2),
+                        )
+                        .expect("two real generation reports");
+                    })
+                    .expect("native retirement");
                 checked(&audit, &trace, 2);
             })
             .expect("native lifecycle");

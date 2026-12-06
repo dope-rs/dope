@@ -55,7 +55,7 @@ pub struct Bound<'app, 'd, H, T> {
     tail: mem::ManuallyDrop<T>,
 }
 
-impl<'app, 'd, H, T> Bound<'app, 'd, H, T> {
+impl<'app, H, T> Bound<'app, '_, H, T> {
     pub(crate) const fn new(head: Borrowed<'app, H>, tail: T) -> Self {
         const {
             assert!(mem::size_of::<Self>() == mem::size_of::<(pin::Pin<&'app mut H>, T)>());
@@ -117,7 +117,7 @@ where
     }
 }
 
-impl<'parent, 'd, H, T> Bound<'parent, 'd, H, T>
+impl<'d, H, T> Bound<'_, 'd, H, T>
 where
     H: executor::raw::App<'d>,
     T: executor::raw::App<'d>,

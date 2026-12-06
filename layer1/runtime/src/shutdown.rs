@@ -1,12 +1,7 @@
 use std::{convert::Infallible, os::fd};
 
 use crate::process::control::{self, Main};
-use dope_core::{
-    Errno,
-    dope_sys::io::socket::record,
-    driver::{life::domain, settings},
-    executor,
-};
+use dope_core::{Errno, dope_sys::io::socket::record, executor};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CreateError {
@@ -62,22 +57,7 @@ impl Pair {
     }
 }
 
-impl executor::Build for Source {
-    type Shutdown = Source;
-
-    fn try_build<'p>(
-        self,
-        config: settings::Config,
-        place: &'p mut domain::Place<Self::Shutdown>,
-    ) -> Result<domain::Generation<'p, Self::Shutdown>, executor::Error<'p>> {
-        domain::Generation::try_registered(
-            config,
-            self,
-            <Self as executor::Startup>::INTEREST,
-            place,
-        )
-    }
-}
+impl executor::Source for Source {}
 
 impl executor::Startup for Source {
     type Error = Infallible;

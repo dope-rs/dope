@@ -1,9 +1,11 @@
 //! Thread-owned SHA-256 through AWS-LC with native DIT disabled.
 //! Enabling DIT requires a new audit of native HMAC extraction and HKDF expansion.
 
-use aws_lc_rs::{digest, error::Unspecified, hkdf, hmac};
+use aws_lc_rs::{error::Unspecified, hkdf, hmac};
 use o3::base::marker::ThreadBound;
 use zeroize::Zeroizing;
+
+use crate::security::crypto::sealed::digests;
 
 /// A SHA-256 pseudorandom key owned by its constructing thread.
 #[derive(Debug)]
@@ -45,8 +47,6 @@ pub trait Digest {
 
 impl Digest for [u8] {
     fn sha256(&self) -> [u8; 32] {
-        let value = digest::digest(&digest::SHA256, self);
-        // SAFETY: SHA256 initializes exactly 32 bytes in this still-owned digest.
-        unsafe { value.as_ref().as_ptr().cast::<[u8; 32]>().read() }
+        digests::hash(self)
     }
 }

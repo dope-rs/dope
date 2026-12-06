@@ -23,16 +23,6 @@ use dope_test::harness::{
     signals::{Gate, Progress as _},
 };
 
-fn expect_success(event: Observation<'_>) {
-    assert!(matches!(
-        event,
-        Observation::Deadline(Ok(()))
-            | Observation::Write(Ok(()))
-            | Observation::Owned(Ok(()))
-            | Observation::Replay
-    ));
-}
-
 #[test]
 fn keeps_write_failure() {
     use dope_manifold::network::{conn::egress, listener::conn::Failure};
@@ -73,7 +63,6 @@ fn keeps_write_failure() {
                     .expect("drive progress");
             },
         )
-        .result()
         .expect("listener lifecycle");
 }
 
@@ -91,7 +80,7 @@ fn hard_abort_wins() {
                 retired: done.clone(),
                 events: Rc::clone(&events),
                 ingress: Ingress::Fail,
-                observe: expect_success,
+                observe: Ingress::success,
             },
             Rc::clone(&wire),
             |case| {
@@ -116,7 +105,6 @@ fn hard_abort_wins() {
                     .expect("peer spawn");
             },
         )
-        .result()
         .expect("listener lifecycle");
     wire.check();
     assert_eq!(wire.eof_count(), 0);
@@ -131,53 +119,60 @@ fn hard_abort_wins() {
     );
 }
 
-#[test]
-fn app_failure_wins() {
+fn exchange<const COUNT: usize>(
+    ingress: Ingress,
+    mode: wire::Mode,
+    request: &[u8],
+    reply: &[u8],
+) -> Vec<Event> {
     let close = Gate::new();
-    let done = Gate::new();
-    let events = Rc::new(Cell::new(Vec::new()));
-    let wire = Rc::new(wire::Probe::new(Rc::clone(&events), Mode::CleanOnData));
-    let setup = Listener::<receive::Coupled>::new::<1>(Default::default());
-    setup
+    let retired = Gate::new();
+    let wire = Rc::new(wire::Probe::new(Rc::default(), mode));
+    Listener::<receive::Coupled>::new::<COUNT>(Default::default())
         .run::<Bundle<Tcp, Wire, Throughput>, _, _, _>(
             Probe::<_> {
                 close: close.clone(),
-                retired: done.clone(),
-                events: Rc::clone(&events),
-                ingress: Ingress::Fail,
-                observe: expect_success,
+                retired: retired.clone(),
+                events: Rc::clone(&wire.events),
+                ingress,
+                observe: Ingress::success,
             },
             Rc::clone(&wire),
             |case| {
-                Peer::at(case.inspect().local_addr())
-                    .exchange(b"clean terminal application failure".to_vec(), |peer| {
-                        fibers::TEST
-                            .try_wait(case, &close, 1)
-                            .expect("drive progress");
-                        fibers::TEST
-                            .try_wait(case, &done, 1)
-                            .expect("drive progress");
-                        assert!(
-                            peer.finish()
-                                .expect("peer finish")
-                                .expect("peer I/O")
-                                .is_empty()
-                        );
-                    })
-                    .expect("peer spawn");
+                Peer::at(case.inspect().local_addr()).exchange(request.to_vec(), |peer| {
+                    fibers::TEST
+                        .try_wait(case, &close, 1)
+                        .map_err(|cause| ("close", cause))?;
+                    fibers::TEST
+                        .try_wait(case, &retired, 1)
+                        .map_err(|cause| ("retire", cause))?;
+                    let received = peer
+                        .finish()
+                        .map(|io| io.map(|bytes| assert_eq!(bytes, reply)));
+                    Ok::<_, (&str, fibers::Run)>(received)
+                })
             },
         )
-        .result()
-        .expect("listener lifecycle");
+        .expect("listener lifecycle")
+        .expect("peer spawn")
+        .expect("drive progress")
+        .expect("peer finish")
+        .expect("peer I/O");
     wire.check();
-    assert!(
-        events.take().as_slice()
-            == [
-                Event::Chunk(b"clean terminal application failure".to_vec()),
-                Event::Close,
-                Event::Application(receive::Failure::Contract),
-                Event::Retired,
-            ]
+    wire.events.take()
+}
+
+#[test]
+fn app_failure_wins() {
+    let request = b"clean terminal application failure";
+    assert_eq!(
+        exchange::<1>(Ingress::Fail, Mode::CleanOnData, request, b""),
+        [
+            Event::Chunk(request.to_vec()),
+            Event::Close,
+            Event::Application(receive::Failure::Contract),
+            Event::Retired,
+        ]
     );
 }
 
@@ -195,7 +190,7 @@ fn keeps_accept_failure() {
                 retired: done.clone(),
                 events: Rc::clone(&events),
                 ingress: Ingress::AcceptFailure(cause),
-                observe: expect_success,
+                observe: Ingress::success,
             },
             Rc::clone(&wire),
             |case| {
@@ -208,7 +203,6 @@ fn keeps_accept_failure() {
                 assert!(Peer::try_read_all(&peer).expect("peer EOF").is_empty());
             },
         )
-        .result()
         .expect("listener lifecycle");
     wire.check();
     assert!(events.take().as_slice() == [Event::Close, Event::Application(cause), Event::Retired,]);
@@ -230,7 +224,7 @@ fn drains_scoped_tail() {
                 close: close.clone(),
                 retired: done.clone(),
                 events: Rc::clone(&events),
-                observe: expect_success,
+                observe: Ingress::success,
             },
             Rc::clone(&wire),
             |case| {
@@ -247,7 +241,6 @@ fn drains_scoped_tail() {
                     .expect("peer spawn");
             },
         )
-        .result()
         .expect("listener lifecycle");
     wire.check();
     let events = events.take();
@@ -276,107 +269,35 @@ fn drains_scoped_tail() {
 
 #[test]
 fn sends_control_first() {
+    let request = b"application abort";
     for closing in [None, Some(Fault::Closing)] {
-        let close = Gate::new();
-        let done = Gate::new();
-        let events = Rc::new(Cell::new(Vec::new()));
-        let wire = Rc::new(wire::Probe::new(
-            Rc::clone(&events),
-            Mode::FailOnData {
-                closing: closing.is_some(),
-            },
-        ));
-        let setup = Listener::<receive::Coupled>::new::<4>(Default::default());
-        setup
-            .run::<Bundle<Tcp, Wire, Throughput>, _, _, _>(
-                Probe::<_> {
-                    close: close.clone(),
-                    retired: done.clone(),
-                    events: Rc::clone(&events),
-                    ingress: Ingress::Fail,
-                    observe: expect_success,
-                },
-                Rc::clone(&wire),
-                |case| {
-                    Peer::at(case.inspect().local_addr())
-                        .exchange(b"application abort".to_vec(), |peer| {
-                            fibers::TEST
-                                .try_wait(case, &close, 1)
-                                .expect("drive progress");
-                            fibers::TEST
-                                .try_wait(case, &done, 1)
-                                .expect("drive progress");
-                            assert_eq!(
-                                peer.finish().expect("peer finish").expect("peer I/O"),
-                                b"!"
-                            );
-                        })
-                        .expect("peer spawn");
-                },
-            )
-            .result()
-            .expect("listener lifecycle");
-        wire.check();
-        assert!(
-            events.take().as_slice()
-                == [
-                    Event::Chunk(b"application abort".to_vec()),
-                    Event::ControlPrepared,
-                    Event::ControlSent,
-                    Event::Wire(Fault::Protocol, closing, 0),
-                    Event::Close,
-                    Event::Retired,
-                ]
+        let mode = Mode::FailOnData {
+            closing: closing.is_some(),
+        };
+        assert_eq!(
+            exchange::<4>(Ingress::Fail, mode, request, b"!"),
+            [
+                Event::Chunk(request.to_vec()),
+                Event::ControlPrepared,
+                Event::ControlSent,
+                Event::Wire(Fault::Protocol, closing, 0),
+                Event::Close,
+                Event::Retired,
+            ]
         );
     }
 }
 
 #[test]
 fn abandons_stalled_control() {
-    let close = Gate::new();
-    let done = Gate::new();
-    let events = Rc::new(Cell::new(Vec::new()));
-    let wire = Rc::new(wire::Probe::new(Rc::clone(&events), Mode::StallOnData));
-    let setup = Listener::<receive::Coupled>::new::<4>(Default::default());
-    setup
-        .run::<Bundle<Tcp, Wire, Throughput>, _, _, _>(
-            Probe::<_> {
-                close: close.clone(),
-                retired: done.clone(),
-                events: Rc::clone(&events),
-                ingress: Ingress::Close,
-                observe: expect_success,
-            },
-            Rc::clone(&wire),
-            |case| {
-                Peer::at(case.inspect().local_addr())
-                    .exchange(b"stalled terminal control".to_vec(), |peer| {
-                        fibers::TEST
-                            .try_wait(case, &close, 1)
-                            .expect("drive progress");
-                        fibers::TEST
-                            .try_wait(case, &done, 1)
-                            .expect("drive progress");
-                        assert!(
-                            peer.finish()
-                                .expect("peer finish")
-                                .expect("peer I/O")
-                                .is_empty()
-                        );
-                    })
-                    .expect("peer spawn");
-            },
-        )
-        .result()
-        .expect("listener lifecycle");
-    wire.check();
-    assert!(
-        events.take().as_slice()
-            == [
-                Event::Chunk(b"stalled terminal control".to_vec()),
-                Event::Wire(Fault::Protocol, None, 0),
-                Event::Close,
-                Event::Retired,
-            ]
+    let request = b"stalled terminal control";
+    assert_eq!(
+        exchange::<4>(Ingress::Close, Mode::StallOnData, request, b""),
+        [
+            Event::Chunk(request.to_vec()),
+            Event::Wire(Fault::Protocol, None, 0),
+            Event::Close,
+            Event::Retired,
+        ]
     );
 }

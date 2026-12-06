@@ -17,15 +17,13 @@ use dope_core::driver::{
         wake::{Drain, handoff},
     },
 };
+use dope_test::alloc::Tracker;
 use dope_test::harness::Executor;
-use dope_test::{alloc::Tracker, reclaim::Events};
 
 #[test]
 fn fifo_cancel_and_alloc() {
-    let mut reports = Events(Vec::new());
-
     Executor((), settings::Config::default())
-        .try_run(&mut reports, |core| {
+        .try_clean(|core| {
             let driver = core.driver();
 
             let driver = driver.driver_ref();
@@ -78,15 +76,12 @@ fn fifo_cancel_and_alloc() {
             assert!(!driver.ready().has_ready());
         })
         .expect("native retirement");
-    reports.assert_empty();
 }
 
 #[test]
 fn foreign_keeps_owner() {
-    let mut reports = Events(Vec::new());
-
     Executor((), settings::Config::default())
-        .try_run(&mut reports, |core| {
+        .try_clean(|core| {
             let driver = core.driver();
 
             let driver = driver.driver_ref();
@@ -138,15 +133,12 @@ fn foreign_keeps_owner() {
             assert!(!driver.ready().has_ready());
         })
         .expect("native retirement");
-    reports.assert_empty();
 }
 
 #[test]
 fn drain_keeps_grants() {
-    let mut reports = Events(Vec::new());
-
     Executor((), settings::Config::default())
-        .try_run(&mut reports, |core| {
+        .try_clean(|core| {
             let (_, life, schedule) = core.split();
             let turn = schedule.begin();
             let driver = life.context();
@@ -188,5 +180,4 @@ fn drain_keeps_grants() {
             assert!(!driver.ready().has_ready());
         })
         .expect("native retirement");
-    reports.assert_empty();
 }

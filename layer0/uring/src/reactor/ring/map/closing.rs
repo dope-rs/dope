@@ -21,7 +21,7 @@ pub struct Closing<T> {
 impl<T> Closing<T> {
     pub(crate) fn close(
         fd: ring::ffi::Fd,
-        maps: map::Set,
+        maps: ring::ffi::Map,
         local: Invariant<T>,
     ) -> Result<(), Self> {
         match maps.try_close() {

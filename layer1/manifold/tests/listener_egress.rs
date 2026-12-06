@@ -1,4 +1,4 @@
-use dope_core::executor::session::Session;
+use dope_core::executor::session::PROPAGATE;
 pub mod common;
 
 #[global_allocator]
@@ -16,7 +16,7 @@ use common::{
     },
     scenario::case::{Failure, Listener},
 };
-use dope_core::driver::route::{self, FrameworkTag, KeyTag, Tag, kind};
+use dope_core::driver::route::{FrameworkTag, KeyTag, Tag, kind};
 use dope_manifold::network::{
     conn::egress::{self, Pending},
     wire::Identity,
@@ -31,7 +31,6 @@ use dope_net::{
     link::egress::{Config, Credit, Entries, Resident, ResidentSize},
     tcp::Tcp,
 };
-use dope_runtime::random;
 use dope_test::harness::Executor;
 use dope_test::{
     alloc::Tracker,
@@ -121,7 +120,6 @@ fn releases_on_send_abort() {
                         .expect("spawn egress peer");
                 },
             )
-            .result()
             .expect("listener lifecycle");
         let events = events.values().expect("egress observations");
         assert!(matches!(&*events, [
@@ -169,7 +167,6 @@ fn unbounded_uses_fallback() {
                     .expect("spawn egress peer");
             },
         )
-        .result()
         .expect("listener lifecycle");
 }
 
@@ -240,7 +237,6 @@ fn bounded_uses_queue() {
                     .expect("spawn egress peer");
             },
         )
-        .result()
         .expect("listener lifecycle");
 }
 
@@ -253,44 +249,34 @@ fn bounded_needs_egress() {
             { write::HEADER_CAPACITY as u32 - 1 },
         >()));
     let entered = Cell::new(false);
-    let (logic, wiring) = (
-        Bounded {
-            closed: Gate::new(),
-            retired: Gate::new(),
-            called: Rc::new(Cell::new(false)),
-            observe: |_| entered.set(true),
-        },
-        Identity,
-    );
+    let app = Bounded {
+        closed: Gate::new(),
+        retired: Gate::new(),
+        called: Rc::new(Cell::new(false)),
+        observe: |_| entered.set(true),
+    };
     let settings = setup
         .settings::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>>()
         .expect("bounded listener resource claim");
-    let (result, reports) = {
-        let mut reports = Reports::new(settings, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-        let outcome = Executor((), settings)
-            .try_run(&mut reports, |session| {
-                let install =
-                    setup.into_install::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>, _>(wiring);
-                let hash = random::HashState::new(
+    let mut reports = Reports::new(settings, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+    let result = Executor((), settings)
+        .try_run(&mut reports, |session| {
+            let watch = listener::Watch::new();
+            let native = setup
+                .try_build::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>, _>(
+                    app,
+                    Identity,
+                    &watch,
                     session.driver(),
-                    listener::Domain::for_listener(<KeyTag<0> as route::App>::ID.raw()),
-                );
-                let watch = listener::Watch::new();
-                let prepared = install
-                    .prepare::<_, _, _>(hash, session.driver())
-                    .map_err(Failure::Install)?;
-                let native = prepared
-                    .build(logic, &watch, session.driver())
-                    .map_err(Failure::Install)?;
-                Session::run_for(session, native, Duration::from_secs(2), |running| {
-                    let _case = running;
+                )
+                .map_err(Failure::Install)?;
+            PROPAGATE
+                .run_for(session, native, Duration::from_secs(2), |_| {
                     entered.set(true)
                 })
                 .map_err(Failure::Application)
-            })
-            .expect("native lifecycle");
-        (outcome, reports)
-    };
+        })
+        .expect("native lifecycle");
     assert!(matches!(
         result,
         Err(Failure::Install(
@@ -310,44 +296,34 @@ fn unbounded_needs_direct() {
             { 2 * write::HEADER_CAPACITY as u32 },
         >()));
     let entered = Cell::new(false);
-    let (logic, wiring) = (
-        Direct {
-            closed: Gate::new(),
-            retired: Gate::new(),
-            body: Cell::new(None),
-            observe: |_| entered.set(true),
-        },
-        Identity,
-    );
+    let app = Direct {
+        closed: Gate::new(),
+        retired: Gate::new(),
+        body: Cell::new(None),
+        observe: |_| entered.set(true),
+    };
     let settings = setup
         .settings::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>>()
         .expect("unbounded listener resource claim");
-    let (result, reports) = {
-        let mut reports = Reports::new(settings, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-        let outcome = Executor((), settings)
-            .try_run(&mut reports, |session| {
-                let install =
-                    setup.into_install::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>, _>(wiring);
-                let hash = random::HashState::new(
+    let mut reports = Reports::new(settings, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+    let result = Executor((), settings)
+        .try_run(&mut reports, |session| {
+            let watch = listener::Watch::new();
+            let native = setup
+                .try_build::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>, _>(
+                    app,
+                    Identity,
+                    &watch,
                     session.driver(),
-                    listener::Domain::for_listener(<KeyTag<0> as route::App>::ID.raw()),
-                );
-                let watch = listener::Watch::new();
-                let prepared = install
-                    .prepare::<_, _, _>(hash, session.driver())
-                    .map_err(Failure::Install)?;
-                let native = prepared
-                    .build(logic, &watch, session.driver())
-                    .map_err(Failure::Install)?;
-                Session::run_for(session, native, Duration::from_secs(2), |running| {
-                    let _case = running;
+                )
+                .map_err(Failure::Install)?;
+            PROPAGATE
+                .run_for(session, native, Duration::from_secs(2), |_| {
                     entered.set(true)
                 })
                 .map_err(Failure::Application)
-            })
-            .expect("native lifecycle");
-        (outcome, reports)
-    };
+        })
+        .expect("native lifecycle");
     assert!(matches!(
         result,
         Err(Failure::Install(creation::Error::Config(
@@ -391,7 +367,6 @@ fn stored_custody() {
                     .expect("spawn peer");
             },
         )
-        .result()
         .expect("listener lifecycle");
     assert!(matches!(&*events.values().expect("stored observations"), [
         Event::Stored(before, 0, Pending::Absent),

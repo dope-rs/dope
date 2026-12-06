@@ -46,7 +46,7 @@ where
         ) {
             return arm::Submission::Deferred;
         }
-        let lane = self.entry.lane.as_mut().project();
+        let lane = &mut *self.entry.lane;
         let peer = lane.addr.get_mut();
         *peer = Storage::<Length>::empty();
         let closed = driver.driver_ref().descriptors().retirement().completed();

@@ -105,7 +105,7 @@ fn retains_mixed_pull() {
                 .expect("client endpoint");
                 (first, second, client, bound)
             };
-            let outcome = session::Session::run_for(
+            let outcome = session::PROPAGATE.run_for(
                 core,
                 StreamApp {
                     first,

@@ -7,8 +7,7 @@ use crate::{
     errors,
     runtime::{
         endpoint::{self, Control, Endpoint, Schedule, Transport, owner},
-        mux::{self, builder, handler, output},
-        receive::Input,
+        mux::{self, builder, handler, output, router::ingress},
         routing,
     },
     stream,
@@ -254,12 +253,12 @@ where
             let received = 'receive: {
                 let mut target = dst.endpoint.as_mut().project();
                 for prefix in transfer.chunks_mut(segment) {
-                    if let Err(error) = <stream::RecvBuffer<'d, false> as Input<'d>>::recv(
-                        target.mux.as_mut(),
+                    if let Err(error) = ingress::receive(
+                        target.mux.as_mut().project(),
                         plan.local,
                         Packet::from_prefix(prefix),
                         retainer,
-                        now,
+                        now.into_raw(),
                     ) {
                         break 'receive Err(error);
                     }

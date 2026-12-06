@@ -1,20 +1,17 @@
-#![allow(unsafe_code)]
-
 use crate::runtime::mux::handler::{Observe, SocketEvent};
 use crate::{
     conn::{
         self, id,
-        life::{options, tls::clients},
-        wire::{ingress::events, path::local::routes},
+        life::{Reconnect, options, tls::clients},
+        wire::path::local::routes,
     },
     errors,
     proto::datagram::Size,
     runtime::{
         mux::{self, app::BATCH_QUANTUM, auth, handler, output::Flight},
-        receive,
         routing::{LocalRoute as _, PeerRoute, Plain},
     },
-    stream::{self, release, retain},
+    stream::{self, release},
     wire::packet::{cid, long::retry},
 };
 use dope::core::{
@@ -25,39 +22,26 @@ use dope::core::{
     },
     io::datagram,
 };
-use dope::manifold::network::datagram::packet::{Packet, Retainer};
 use o3::{
     alloc,
     base::{cell::region::Identity, time::Positive},
-    buffer::{self, storage::provided::Mutable},
-    depot::{self, capacity, heap, queue::links},
+    depot::{capacity, heap},
     mem::quota,
 };
-use std::{net, pin, time};
+use std::{net, ops::Deref, pin, time};
 
-mod initial;
+pub(in crate::runtime) mod ingress;
 mod opening;
 pub(crate) use opening::Opening;
 mod owned;
-mod phase;
-mod reply;
 #[deny(unsafe_code)]
 pub(crate) mod routing;
-mod set;
-mod state;
+#[allow(unsafe_code)]
+mod sealed;
 
-use crate::runtime::mux::router::{phase::Phase, routing::issuer::Source as _};
+use crate::runtime::mux::router::{routing::issuer::Source as _, sealed::phase::Phase};
 pub use owned::Owned;
-pub use set::Set;
-pub use state::State;
-
-pub(crate) type HandlerState<'d, A, H, const ID: u8, B> = State<
-    'd,
-    A,
-    <H as handler::Handler<'d, ID, B, <A as auth::Mode<'d, ID>>::Identity>>::Connection,
-    ID,
-    B,
->;
+pub use sealed::{set::Set, state::State};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum Step {
@@ -139,7 +123,7 @@ pub struct Router<
 > where
     H: handler::Handler<'d, DOMAIN, B, A::Identity>,
 {
-    pub(crate) state: HandlerState<'d, A, H, DOMAIN, B>,
+    pub(crate) state: State<'d, A, H::Connection, DOMAIN, B>,
     pub(in crate::runtime) server: Option<A::Server>,
     pub(in crate::runtime) retry: Option<retry::Key>,
     #[pin]
@@ -189,8 +173,71 @@ impl<
             let conn = open
                 .request(dcid, options)
                 .try_direct(auth.try_clone()?, Plain, None)?;
-            open.install(mux.handler, scope, conn, tls, peer.into(), None)
+            routes::Table::install(open, mux.handler, scope, conn, tls, peer.into(), None)
         })
+    }
+
+    pub(crate) fn route_in<R, Q>(
+        self: pin::Pin<&mut Self>,
+        scope: Identity<'_>,
+        peer: net::SocketAddr,
+        quota: Q,
+        options: &mut options::Options,
+        route: R,
+        now: time::Instant,
+    ) -> Result<id::Handle<A::Identity, DOMAIN>, errors::Connect>
+    where
+        R: PeerRoute,
+        Q: auth::Admission<A::Session, Authority: Deref<Target = clients::Authority>>,
+    {
+        let this = self.project();
+        let (open, client) = Opening::client(this.state, options, route, now)?;
+        let (auth, tls) = quota.reserve()?;
+        let conn = client.try_direct(auth.try_clone()?, route, None)?;
+        routes::Table::install(open, this.handler, scope, conn, tls, peer.into(), None)
+    }
+
+    pub(crate) fn reconnect_in<R, Q>(
+        self: pin::Pin<&mut Self>,
+        scope: Identity<'_>,
+        quota: Q,
+        options: &mut options::Options,
+        again: Reconnect,
+        route: R,
+        now: time::Instant,
+    ) -> Result<id::Handle<A::Identity, DOMAIN>, errors::Reconnect>
+    where
+        R: PeerRoute,
+        Q: auth::Admission<A::Session>,
+    {
+        if !quota.matches(again.auth()) {
+            return Err(errors::Reconnect::retained(
+                errors::Preflight::AuthorityMismatch,
+                again,
+            ));
+        }
+        if !again.matches_path(route) {
+            return Err(errors::Reconnect::retained(
+                errors::Preflight::InvalidConfig,
+                again,
+            ));
+        }
+        let tls = match quota.reserve() {
+            Ok((_, tls)) => tls,
+            Err(error) => return Err(errors::Reconnect::retained(error, again)),
+        };
+        let this = self.project();
+        let (open, client) = match Opening::client(this.state, options, route, now) {
+            Ok(admitted) => admitted,
+            Err(error) => return Err(errors::Reconnect::retained(error, again)),
+        };
+        let peer = again.peer();
+        let (token, auth) = again.into_parts();
+        let conn = client
+            .try_direct(auth, route, Some(token))
+            .map_err(errors::Reconnect::consumed)?;
+        routes::Table::install(open, this.handler, scope, conn, tls, peer.into(), None)
+            .map_err(errors::Reconnect::consumed)
     }
 
     pub(in crate::runtime) fn connections(
@@ -282,40 +329,19 @@ impl<
         }
         Ok(&mut this.state.outgoing.pending)
     }
-}
-
-impl<
-    'd,
-    A: auth::Mode<'d, DOMAIN>,
-    H: handler::Handler<'d, DOMAIN, B, A::Identity>,
-    const DOMAIN: u8,
-    B: stream::Recv,
-> Router<'d, H, DOMAIN, B, A>
-where
-    for<'h> pin::Pin<&'h mut H>: release::Sink<id::Handle<A::Identity, DOMAIN>>,
-{
     pub(in crate::runtime) fn shutdown(self: pin::Pin<&mut Self>) {
         self.project().state.lifecycle.shutting_down = true;
     }
 
-    pub(in crate::runtime) fn retire(self: pin::Pin<&mut Self>, now: time::Instant) -> Step {
+    pub(in crate::runtime) fn retire(self: pin::Pin<&mut Self>, now: time::Instant) -> Step
+    where
+        for<'h> pin::Pin<&'h mut H>: release::Sink<id::Handle<A::Identity, DOMAIN>>,
+    {
         let mut this = self.project();
-        let entries = this.state.table.registry.entries.len();
-        let index = this.state.lifecycle.cursor;
-        if index < entries {
-            this.state.lifecycle.cursor += 1;
-            'row: {
-                let raw = index;
-                let domain = this.state.binding.domain;
-                let table = &mut this.state.table;
-                let storage = &unsafe { table.registry.entries.get_unchecked(raw) }.value;
-                if storage.get().is_none() {
-                    break 'row;
-                }
-                let index = unsafe { <links::Index as depot::raw::Compact>::from_raw(raw as u32) };
-                let handle = domain.handle(index.position(), storage.metadata().get());
-                Identity::scope_mut(table, |brand, state| {
-                    state.retire(index, handle, this.handler.as_mut(), brand, now);
+        if let Some(row) = this.state.retiring() {
+            if let Some((index, handle)) = row {
+                Identity::scope_mut(&mut this.state.table, |brand, table| {
+                    table.retire(index, handle, this.handler.as_mut(), brand, now);
                 });
             }
             return Step::Driven;
@@ -339,53 +365,10 @@ where
         proof: &Finish<'_, 'd, impl Report<Event = crate::Reported>>,
     ) where
         A: auth::Mode<'d, DOMAIN, Identity = id::Driver<'d>>,
+        for<'h> pin::Pin<&'h mut H>: release::Sink<id::Handle<id::Driver<'d>, DOMAIN>>,
     {
         self.as_mut().shutdown();
         let now = proof.clock().now().into();
         while self.as_mut().retire(now).is_driven() {}
-    }
-}
-
-impl<'d, A, H, const DOMAIN: u8, B> Router<'d, H, DOMAIN, B, A>
-where
-    A: auth::Mode<'d, DOMAIN, Identity = id::Driver<'d>>,
-    H: handler::Handler<'d, DOMAIN, B, id::Driver<'d>>,
-    B: receive::Input<'d>,
-    for<'h, 'peer> pin::Pin<&'h mut H>:
-        events::Sink<id::Handle<id::Driver<'d>, DOMAIN>, &'peer net::SocketAddr>,
-{
-    pub(in crate::runtime) fn receive<
-        'turn,
-        T: Mutable<'d, Account: retain::Retain<'d>> + buffer::raw::Store,
-    >(
-        mut self: pin::Pin<&mut Self>,
-        now: clock::Moment<'d>,
-        from: net::SocketAddr,
-        input: Packet<'turn, 'd, T>,
-        keep: Retainer<'d>,
-    ) {
-        let len = input.len();
-        if let Err(error) = B::recv(self.as_mut(), from, input, keep, now)
-            && let Some(observer) = H::observer(self.handler_mut(), handler::Interest::Transport)
-        {
-            observer.observe(SocketEvent::Packet(from, error, len));
-        }
-    }
-}
-
-impl<'d, H, const ID: u8, M> Router<'d, H, ID, Vec<u8>, M>
-where
-    M: auth::Mode<'d, ID>,
-    H: handler::Handler<'d, ID, Vec<u8>, M::Identity>,
-    for<'h, 'peer> pin::Pin<&'h mut H>:
-        events::Sink<id::Handle<M::Identity, ID>, &'peer net::SocketAddr>,
-{
-    pub(in crate::runtime) fn recv(
-        self: pin::Pin<&mut Self>,
-        now: clock::Moment<'d>,
-        addr: net::SocketAddr,
-        packet: &mut [u8],
-    ) -> Result<(), errors::Receive> {
-        self.recv_input(addr, packet, (), now.into_raw())
     }
 }

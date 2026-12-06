@@ -3,19 +3,17 @@ use std::{collections::HashSet, num::NonZero};
 
 use dope_core::driver::{Binding, schedule::ready::task::owner};
 use dope_test::harness::Executor;
-use dope_test::reclaim::Events;
 
 pub mod common;
 use common::rt::profile;
 
 #[test]
 fn interleaves_issuance() {
-    let mut events = Events(Vec::new());
     Executor(
         (),
         settings::Config::for_profile::<profile::Datagram<2, 8>>(),
     )
-    .try_run(&mut events, |core| {
+    .try_clean(|core| {
         let driver = core.driver().driver_ref();
         let binding = Binding::new(driver.timer(), owner::Capacity::new(NonZero::<u32>::MIN));
         let mut issued = HashSet::new();
@@ -32,5 +30,4 @@ fn interleaves_issuance() {
         }
     })
     .expect("native retirement");
-    events.assert_empty();
 }

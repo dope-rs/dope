@@ -58,14 +58,11 @@ fn keeps_positive_remainder() {
 
 #[test]
 fn progress_keeps_bounds() {
-    let mut state = progress::State::new(Len::fixed::<7>());
-
+    let state = progress::State::new(Len::fixed::<7>());
+    let next = state.try_extend(Len::fixed::<3>()).expect("prefix");
     assert!(state.left() == Len::fixed::<7>());
-    let step = state.reserve(Len::fixed::<3>());
-    assert!(step.amount() == Len::fixed::<3>());
-    step.commit();
-    assert!(state.left() == Len::fixed::<4>());
-    assert!(state.len() == Len::fixed::<3>());
+    assert!(next.left() == Len::fixed::<4>());
+    assert!(next.len() == Len::fixed::<3>());
 }
 
 #[test]

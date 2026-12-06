@@ -1,5 +1,4 @@
 use dope_test::harness::Executor;
-use dope_test::reclaim::Events;
 pub mod common;
 
 #[global_allocator]
@@ -19,13 +18,12 @@ use crate::common::rt::profile;
 
 #[test]
 fn layout() {
-    let mut reports = Events(Vec::new());
     Executor(
         (),
         settings::Config::for_profile::<profile::Datagram<2, 64>>()
             .with_domains(settings::Domain::ONE),
     )
-    .try_run(&mut reports, |core| {
+    .try_clean(|core| {
         let ctx = core.driver();
         let (budget, alloc) = Tracker::usage(|| ctx.storage().budget(storage::Resident::bytes(64)));
         let budget = (budget).expect("the snapshot driver must reserve 64 resident bytes");
@@ -77,5 +75,4 @@ fn layout() {
         assert_eq!(owner.remaining(), 0);
     })
     .expect("native retirement");
-    reports.assert_empty();
 }

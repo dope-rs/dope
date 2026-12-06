@@ -8,22 +8,20 @@ use dope_core::driver::{
     schedule::ready::wake::Waker,
     settings,
 };
+use dope_test::alloc::Tracker;
 use dope_test::harness::Executor;
-use dope_test::{alloc::Tracker, reclaim::Events};
 use o3::base::num::Epoch;
 use settings::demands::slots;
 
 #[test]
 fn reuses_slot_no_alloc() {
-    let mut reports = Events(Vec::new());
-
     let config = settings::Config::default();
     let config = config.set_schedule(settings::Schedule::new(
         config.schedule().ready(),
         slots::Slots::fixed::<1>(),
     ));
     Executor((), config)
-        .try_run(&mut reports, |core| {
+        .try_clean(|core| {
             let (_, life, schedule) = core.split();
             let mut turn = schedule.begin();
             let driver = life.context();
@@ -53,5 +51,4 @@ fn reuses_slot_no_alloc() {
             assert_eq!(alloc, (0, 0));
         })
         .expect("native retirement");
-    reports.assert_empty();
 }

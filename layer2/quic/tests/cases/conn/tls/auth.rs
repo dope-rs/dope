@@ -11,7 +11,7 @@ use dope::{
     core::{
         control,
         driver::{route::Id, schedule::clock},
-        executor::session::Session,
+        executor::session::PROPAGATE,
     },
     runtime::shutdown,
 };
@@ -248,8 +248,7 @@ fn authenticates_peer_keys() {
         let settings = retry::Events::settings(64, (server.as_ref(), client.as_ref()))
             .expect("both endpoint claims");
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-        let mut teardown = recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]);
-        Executor(source, settings).try_run(&mut teardown, |core| {
+        recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]).try_run(Executor(source, settings), |core| {
             let (server, client, timeout) = {
                 let timeout = core
                     .driver_ref()
@@ -267,7 +266,7 @@ fn authenticates_peer_keys() {
                 (server, client, timeout)
             };
             let remote = server.local_addr();
-            Session::run_for(core,
+            PROPAGATE.run_for(core,
                     Mutual {
                         server, client, timeout,
                         connect: Some((remote, auth, cli_opts, dcid)),
@@ -327,9 +326,8 @@ fn authenticates_peer_keys() {
                         result.map(|_| ())
                     },
                 ).expect("native session retirement").expect("authentication application");
-        }).expect("native driver retirement");
-        teardown
-            .verify()
-            .expect("both endpoint receives retire once");
+        })
+        .expect("native driver retirement")
+        .expect("both endpoint receives retire once");
     }
 }

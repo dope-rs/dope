@@ -1,4 +1,4 @@
-use std::{mem, pin, time};
+use std::{pin, time};
 
 use dope::{
     core::{driver::route::Identity, io::datagram::source::Source},
@@ -42,12 +42,11 @@ struct Candidate<'ledger, 's, const N: usize> {
 
 struct Ready<'ledger, 's, const N: usize> {
     claim: ledger::Claim<'ledger, 's>,
-    slot: &'ledger mut state::Row<'s, N>,
+    active: state::Active<'ledger, 's, N>,
     live: &'ledger mut stream::Live,
     ids: &'ledger mut tx::Table<'s>,
     lane: Index,
     family: family::Version,
-    probe: state::Attempt<'s>,
 }
 
 impl<'ledger, 's, const N: usize> Udp<'ledger, 's, N> {
@@ -74,7 +73,7 @@ impl<'ledger, 's, const N: usize> Udp<'ledger, 's, N> {
             return Finish::Done(Submission::Deferred);
         };
         let branch = index::Branch::new(ready.lane, ready.family);
-        let req = ready.probe.request();
+        let req = &*ready.active.request;
         let server = req.server();
         let name = req.name();
         let lease = match ready.ids.try_udp(branch, server, random) {
@@ -161,7 +160,7 @@ impl<'ledger, 's, const N: usize> Tcp<'ledger, 's, N> {
                 };
             }
         };
-        let req = ready.probe.request();
+        let req = &*ready.active.request;
         let value = frames::Builder::new(self.id, req.name(), ready.family).tcp();
         let frame = match egress::NonEmpty::try_new(stream::Frame::new(value, self.id)) {
             Ok(frame) => frame,
@@ -235,56 +234,34 @@ impl<'ledger, 's, const N: usize> Candidate<'ledger, 's, N> {
             return None;
         };
         let slot = query.branch_mut(family);
-        let value = mem::replace(&mut slot.value, state::Branch::Empty);
-        let probe = match value {
-            state::Branch::Pending(probe) => probe,
-            value => {
-                slot.value = value;
-                claim.commit();
-                return None;
-            }
+        let Some(active) = state::Active::pending(slot) else {
+            claim.commit();
+            return None;
         };
-        if probe.deadline() <= now {
-            slot.value = state::Branch::Pending(probe);
+        if active.request.deadline <= now {
             return None;
         }
         Some(Ready {
             claim,
-            slot,
+            active,
             live,
             ids,
             lane,
             family,
-            probe,
         })
     }
 }
 
-impl<'ledger, 's, const N: usize> Ready<'ledger, 's, N> {
+impl<'s, const N: usize> Ready<'_, 's, N> {
     fn commit(self, lease: tx::Lease<'s>) {
-        let Self {
-            claim, slot, probe, ..
-        } = self;
-        slot.value = state::Branch::Waiting {
-            attempt: probe,
-            transaction: lease,
-        };
-        claim.commit();
+        self.active.bind(lease);
+        self.claim.commit();
     }
 
     fn fail(self, cause: error::Kind) -> Index {
-        let Self {
-            claim,
-            slot,
-            live,
-            lane,
-            probe,
-            ..
-        } = self;
-        probe.release(live);
-        slot.value = state::Branch::Failed(cause);
-        claim.commit();
-        lane
+        self.active.finish(self.live, state::Branch::Failed(cause));
+        self.claim.commit();
+        self.lane
     }
 
     fn reject(self, cancel: tx::Occupied, cause: error::Kind) -> Index {
@@ -293,18 +270,10 @@ impl<'ledger, 's, const N: usize> Ready<'ledger, 's, N> {
     }
 
     fn defer(self, cancel: tx::Occupied) {
-        let Self {
-            slot, ids, probe, ..
-        } = self;
-        ids.release_tcp(cancel);
-        slot.value = state::Branch::Pending(probe);
+        self.ids.release_tcp(cancel);
     }
 
     fn rollback(self, lease: tx::Udp<'s>) {
-        let Self {
-            slot, ids, probe, ..
-        } = self;
-        ids.release(lease.into());
-        slot.value = state::Branch::Pending(probe);
+        self.ids.release(lease.into());
     }
 }

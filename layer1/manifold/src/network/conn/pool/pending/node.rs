@@ -5,15 +5,9 @@ use dope_core::driver::route::{Identity, KeyTag};
 use crate::network::conn::pool;
 
 pub(in crate::network::conn::pool::pending) struct Node<'d, ID: Identity> {
-    pub(in crate::network::conn::pool::pending) next: cell::Cell<Next<'d, ID>>,
+    pub(in crate::network::conn::pool::pending) next: cell::Cell<Option<pool::Physical<'d, ID>>>,
     pub(in crate::network::conn::pool::pending) state: cell::Cell<State>,
     pub(in crate::network::conn::pool::pending) capacity: cell::Cell<bool>,
-}
-
-#[derive(Clone, Copy)]
-pub(in crate::network::conn::pool::pending) enum Next<'d, ID: Identity> {
-    End,
-    Slot(pool::Physical<'d, ID>),
 }
 
 #[derive(Clone, Copy)]
@@ -24,10 +18,10 @@ pub(in crate::network::conn::pool::pending) enum State {
     Awakened,
 }
 
-impl<'d, ID: Identity> Default for Node<'d, ID> {
+impl<ID: Identity> Default for Node<'_, ID> {
     fn default() -> Self {
         Self {
-            next: cell::Cell::new(Next::End),
+            next: cell::Cell::new(None),
             state: cell::Cell::new(State::Idle),
             capacity: cell::Cell::new(false),
         }
@@ -35,7 +29,7 @@ impl<'d, ID: Identity> Default for Node<'d, ID> {
 }
 
 const _: () = {
-    assert!(mem::size_of::<Next<'static, KeyTag<0>>>() == mem::size_of::<u32>());
+    assert!(mem::size_of::<Option<pool::Physical<'static, KeyTag<0>>>>() == mem::size_of::<u32>());
     assert!(mem::size_of::<State>() == 1);
     assert!(mem::size_of::<Node<'static, KeyTag<0>>>() == mem::size_of::<u64>());
 };

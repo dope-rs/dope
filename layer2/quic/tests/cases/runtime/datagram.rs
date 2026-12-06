@@ -127,7 +127,7 @@ fn slot_returns() {
                 (server, client, bound)
             };
             let remote = server.local_addr();
-            let driven = session::Session::run_for(core, App { server, client }, TIMEOUT, |app| {
+            let driven = session::PROPAGATE.run_for(core, App { server, client }, TIMEOUT, |app| {
                 let auth = tls::client(key).expect("client TLS");
                 let handle = loop {
                     let mut turn = app.turn(bound)?;

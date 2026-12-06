@@ -25,7 +25,7 @@ pub(crate) struct Peer<'a, 's, 'd, const LANES: usize, const N: usize> {
     pub(super) index: index::Server,
 }
 
-impl<'a, 's, 'd, const LANES: usize, const N: usize> Peer<'a, 's, 'd, LANES, N> {
+impl<'d, const LANES: usize, const N: usize> Peer<'_, '_, 'd, LANES, N> {
     pub(crate) fn submit<ID: Identity>(
         self,
         token: &mut region::Token<region::Identity<'d, 1>>,

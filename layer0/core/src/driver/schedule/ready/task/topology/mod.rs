@@ -115,7 +115,7 @@ pub struct Slot<'d, I: raw::Index> {
     pub(in crate::driver::schedule::ready) endpoint: cell::OnceCell<Endpoint<'d, I>>,
 }
 
-impl<'d, I: raw::Index> Default for Slot<'d, I> {
+impl<I: raw::Index> Default for Slot<'_, I> {
     fn default() -> Self {
         Self::new()
     }
@@ -211,13 +211,13 @@ impl<'a> Root<'a> {
     ) -> Option<ready::ReservedKey<'a>> {
         let index = ready::TaskIndex::new(key);
         let task = slots.resident(index);
-        let topology = Self::at(slots, task.bound().record().topology());
+        let topology = Self::at(slots, task.record().topology());
         if let Some(queued) = task.state().queued() {
             topology.remove(task, queued);
         }
         let root = topology.lanes.0;
-        let next = root.payload().word(2).wrapping_sub(1);
-        root.payload().set_word(2, next);
+        let next = root.flags().wrapping_sub(1);
+        root.set_flags(next);
         if next as u32 == 0 && next & CLOSED_MASK != 0 {
             let index = ready::FreeIndex::from_code(root.index);
             let key = ready::TopologyKey::new(index, root.generation());
@@ -233,7 +233,7 @@ impl<'a> Root<'a> {
         self,
         key: ready::TopologyKey<'a>,
     ) -> Option<ready::ReservedKey<'a>> {
-        if self.lanes.0.payload().word(2) as u32 == 0 {
+        if self.lanes.0.flags() as u32 == 0 {
             Some(self.lanes.0.unroot(key))
         } else {
             self.lanes.close();
@@ -242,21 +242,36 @@ impl<'a> Root<'a> {
     }
 
     pub(in crate::driver::schedule::ready) fn activate(
-        self,
-        index: ready::TaskIndex,
-    ) -> task::Activation {
-        let task = self.slots.resident(index);
-        let Some(vacant) = task.state().vacant() else {
-            return task::Activation::Coalesced;
-        };
-        let lane = Lanes::active(self.lanes.0.payload().word(2));
-        self.push(index, task, lane, vacant);
-        task::Activation::Queued
+        slots: &'a Slots,
+        task: Resident<'a, state::Task>,
+    ) -> Option<ready::Stored> {
+        let vacant = task.state().vacant()?;
+        let record = task.record();
+        let root = Self::at(slots, record.topology());
+        let side = Lanes::active(root.lanes.0.flags());
+        let index = ready::TaskIndex::from_code(task.index);
+        let mut links = root.lanes.links(side);
+        task.set_link(ready::Link {
+            next: None,
+            prev: links.prev,
+        });
+        if let Some(prev) = links.prev {
+            let tail = root.slots.resident(prev);
+            let mut link = tail.link();
+            link.next = Some(index);
+            tail.set_link(link);
+        } else {
+            links.next = Some(index);
+        }
+        links.prev = Some(index);
+        root.lanes.set_links(side, links);
+        vacant.queue(side);
+        Some(record.parent())
     }
 
     pub(in crate::driver::schedule::ready) fn begin(self) -> Option<state::Lane> {
-        let payload = self.lanes.0.payload();
-        let state = payload.word(2);
+        let root = self.lanes.0;
+        let state = root.flags();
         if state & DRAINING_MASK != 0 {
             return None;
         }
@@ -269,16 +284,16 @@ impl<'a> Root<'a> {
     }
 
     pub(in crate::driver::schedule::ready) fn finish(self) {
-        let state = self.lanes.0.payload().word(2);
-        self.lanes.0.payload().set_word(2, state & !DRAINING_MASK);
+        let state = self.lanes.0.flags();
+        self.lanes.0.set_flags(state & !DRAINING_MASK);
     }
 
     pub(in crate::driver::schedule::ready) fn peek(self) -> Option<u32> {
-        self.peek_side(Lanes::front(self.lanes.0.payload().word(2)))
+        self.peek_side(Lanes::front(self.lanes.0.flags()))
     }
 
     pub(in crate::driver::schedule::ready) fn peek_side(self, side: state::Lane) -> Option<u32> {
-        Some(self.head(side)?.bound().record().local())
+        Some(self.head(side)?.record().local())
     }
 
     fn head(self, side: state::Lane) -> Option<Resident<'a, state::Task>> {
@@ -289,58 +304,33 @@ impl<'a> Root<'a> {
         self.lanes.is_empty()
     }
 
-    fn push(
-        self,
-        index: ready::TaskIndex,
-        task: Resident<'a, state::Task>,
-        side: state::Lane,
-        vacant: state::Vacant<'a>,
-    ) {
-        let mut links = self.lanes.links(side);
-        task.bound().set_link(ready::Link {
-            next: None,
-            prev: links.prev,
-        });
-        if let Some(prev) = links.prev {
-            let tail = self.slots.resident(prev);
-            let mut link = tail.bound().link();
-            link.next = Some(index);
-            tail.bound().set_link(link);
-        } else {
-            links.next = Some(index);
-        }
-        links.prev = Some(index);
-        self.lanes.set_links(side, links);
-        vacant.queue(side);
-    }
-
     fn remove(self, task: Resident<'a, state::Task>, queued: state::Queued<'a>) {
         let side = queued.lane();
-        let link = task.bound().link();
+        let link = task.link();
         let mut root = self.lanes.links(side);
         if let Some(prev) = link.prev {
             let prev = self.slots.resident(prev);
-            let mut links = prev.bound().link();
+            let mut links = prev.link();
             links.next = link.next;
-            prev.bound().set_link(links);
+            prev.set_link(links);
         } else {
             root.next = link.next;
         }
         if let Some(next) = link.next {
             let next = self.slots.resident(next);
-            let mut links = next.bound().link();
+            let mut links = next.link();
             links.prev = link.prev;
-            next.bound().set_link(links);
+            next.set_link(links);
         } else {
             root.prev = link.prev;
         }
         self.lanes.set_links(side, root);
         queued.clear();
         if root.next.is_none() {
-            let payload = self.lanes.0.payload();
-            let state = payload.word(2);
+            let root = self.lanes.0;
+            let state = root.flags();
             if Lanes::active(state) != side {
-                payload.set_word(2, state & !PAUSED_MASK);
+                root.set_flags(state & !PAUSED_MASK);
             }
         }
     }
@@ -353,27 +343,27 @@ impl Lanes<'_> {
         } else {
             state ^ (ACTIVE_MASK | PAUSED_MASK | DRAINING_MASK)
         };
-        self.0.payload().set_word(2, next);
+        self.0.set_flags(next);
     }
 
     /// The root and Staged own distinct slots, bounding the prior count below u32::MAX - 1.
     fn attach<'d>(self, staged: Staged<'d>) -> ready::TaskKey<'d> {
-        let state = self.0.payload().word(2);
-        self.0.payload().set_word(2, state + 1);
+        let state = self.0.flags();
+        self.0.set_flags(state + 1);
         staged.attach()
     }
 
     fn close(self) {
-        let state = self.0.payload().word(2);
-        self.0.payload().set_word(2, state | CLOSED_MASK);
+        let state = self.0.flags();
+        self.0.set_flags(state | CLOSED_MASK);
     }
 
     fn links(self, side: state::Lane) -> ready::Link {
-        ready::Link::from_word(self.0.payload().word(side.index()))
+        self.0.links(side)
     }
 
     fn set_links(self, side: state::Lane, links: ready::Link) {
-        self.0.payload().set_word(side.index(), links.word());
+        self.0.set_links(side, links);
     }
 
     fn head(self, side: state::Lane) -> Option<ready::TaskIndex> {
@@ -415,7 +405,7 @@ impl<'d, I: raw::Index> Drain<'_, 'd, I> {
 
     fn take(&self, root: Root<'_>, task: Resident<'_, state::Task>) -> Wake<'d, I> {
         let wake = Wake {
-            local: raw::restore(task.bound().record().local()),
+            local: raw::restore(task.record().local()),
             key: ready::Key::from_index(task.index, task.generation()),
         };
         root.remove(task, task.state().bind(self.side));
@@ -439,7 +429,7 @@ impl<'d, I: raw::Index> Drain<'_, 'd, I> {
             return app::Next::Empty;
         };
         let Some(permit) = work.permit() else {
-            return app::Next::Exhausted(raw::restore(task.bound().record().local()));
+            return app::Next::Exhausted(raw::restore(task.record().local()));
         };
         app::Next::Item(self.take(topology, task), permit)
     }

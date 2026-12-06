@@ -117,7 +117,6 @@ fn send_replays_receive() {
                         .expect("drive progress");
                 },
             )
-            .result()
             .expect("listener lifecycle");
         assert_eq!(
             (opened.hits(), first.hits(), second.hits(), closed.hits()),
@@ -243,7 +242,6 @@ fn receive_gated<const DRAIN: bool>(gate: bool) {
                 );
             },
         )
-        .result()
         .expect("listener lifecycle");
 }
 
@@ -359,7 +357,6 @@ fn reservation_tracks_send() {
                 }
             },
         )
-        .result()
         .expect("listener lifecycle");
     assert_eq!(&*seen.values().expect("borrowed input"), b"ABC");
     assert_eq!(

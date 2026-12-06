@@ -103,7 +103,16 @@ impl<F> Task<F> {
     where
         F: Fiber<'d>,
     {
-        let mut state = self.project().state;
+        Self::poll_slot(self.project().state, context)
+    }
+
+    fn poll_slot<'d>(
+        mut state: pin::Pin<&mut Option<F>>,
+        context: &mut context::Context<'_, 'd>,
+    ) -> Poll<F::Output>
+    where
+        F: Fiber<'d>,
+    {
         let Some(fiber) = state.as_mut().as_pin_mut() else {
             return Poll::Pending;
         };
@@ -170,7 +179,7 @@ pub struct PollFn<'d, F> {
     driver: marker::PhantomData<&'d mut &'d ()>,
 }
 
-impl<'d, F> Unpin for PollFn<'d, F> {}
+impl<F> Unpin for PollFn<'_, F> {}
 
 impl<'d, F> PollFn<'d, F> {
     pub const fn new<T>(

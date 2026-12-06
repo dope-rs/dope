@@ -19,10 +19,7 @@ use o3::{
         time::{Nanos, Positive, Unix},
     },
     buffer::pool,
-    depot::{
-        self,
-        index::{Initialized, Ordinal, set},
-    },
+    depot::index::{Ordinal, set},
     mem::{Lease, Return, quota},
 };
 
@@ -30,7 +27,7 @@ use crate::{
     config, lookup,
     lookup::error,
     net::entropy,
-    storage::queries::state::poll,
+    storage::queries::{ledger::sealed, state::poll},
     wire::{frames, tx::Id},
 };
 
@@ -42,7 +39,6 @@ pub(crate) mod stream;
 pub(crate) mod tx;
 
 type Index = Ordinal<index::LaneTag, u16>;
-type Bound<Q> = depot::raw::Proof<(Q, Index), Initialized<()>>;
 
 type Entry<'s> = set::Entry<
     &'s set::State<index::Branch, u16, { config::MAX_SERVERS + 1 }>,
@@ -168,22 +164,11 @@ impl<'s, 'd, const LANES: usize, const N: usize> Queries<'s, 'd, LANES, N> {
         self.lanes.contains(set::Id::at::<0>(), lane)
     }
 
-    fn take<'queries, 'loan>(
-        &'queries self,
-        plane: set::Id<2>,
-        token: &'loan mut region::Token<region::Identity<'d, 1>>,
-    ) -> Option<(
-        Removed<'queries>,
-        Bound<&'loan mut ledger::Ledger<'s, LANES, N>>,
-    )>
-    where
-        'queries: 'loan,
-    {
-        let removed = set::Entry::take_front(&self.lanes, plane)?;
-        let index = removed.index();
-        // SAFETY: construction gives this set and ledger the same immutable lane extent.
-        let lane = unsafe { Bound::new((self.get_mut(token), index)) };
-        Some((removed, lane))
+    fn take(&self, plane: set::Id<2>) -> Option<Selected<'_, 's, 'd, LANES, N>> {
+        Some(Selected {
+            queries: self,
+            removed: set::Entry::take_front(&self.lanes, plane)?,
+        })
     }
 
     pub(crate) fn cleanup(
@@ -191,13 +176,13 @@ impl<'s, 'd, const LANES: usize, const N: usize> Queries<'s, 'd, LANES, N> {
         token: &mut region::Token<region::Identity<'d, 1>>,
         work: app::Work<'_, '_>,
     ) -> ops::ControlFlow<()> {
-        while let Some((removed, lane)) = self.take(set::Id::at::<0>(), token) {
+        while let Some(lane) = self.take(set::Id::at::<0>()) {
             let Some(_permit) = work.permit() else {
-                removed.restore();
+                lane.removed.restore();
                 return ops::ControlFlow::Break(());
             };
-            ledger::Ledger::retire_lane(lane);
-            removed.insert(set::Id::at::<1>());
+            sealed::retire(&lane, token);
+            lane.removed.insert(set::Id::at::<1>());
         }
         ops::ControlFlow::Continue(())
     }
@@ -206,15 +191,15 @@ impl<'s, 'd, const LANES: usize, const N: usize> Queries<'s, 'd, LANES, N> {
         &self,
         token: &mut region::Token<region::Identity<'d, 1>>,
     ) -> Option<Lane<'_, 's, 'd, LANES, N>> {
-        let removed = match set::Entry::take_front(&self.lanes, set::Id::at::<1>()) {
-            Some(removed) => removed,
+        let lane = match self.take(set::Id::at::<1>()) {
+            Some(lane) => lane,
             None => {
-                let (removed, lane) = self.take(set::Id::at::<0>(), token)?;
-                ledger::Ledger::retire_lane(lane);
-                removed
+                let lane = self.take(set::Id::at::<0>())?;
+                sealed::retire(&lane, token);
+                lane
             }
         };
-        Some(Lane::new(self, removed))
+        Some(Lane(Lease::new(lane, ())))
     }
 
     pub(crate) fn admit_udp<ID: Identity>(
@@ -394,50 +379,24 @@ type Removed<'queries> = set::Entry<
     set::Id<2>,
 >;
 
-pub(crate) struct Lane<'queries, 's, 'd, const LANES: usize, const N: usize> {
+struct Selected<'queries, 's, 'd, const LANES: usize, const N: usize> {
     queries: &'queries Queries<'s, 'd, LANES, N>,
-    removed: Lease<Cancel<'queries>>,
+    removed: Removed<'queries>,
 }
 
-struct Cancel<'queries>(Removed<'queries>);
+pub(crate) struct Lane<'queries, 's, 'd, const LANES: usize, const N: usize>(
+    Lease<Selected<'queries, 's, 'd, LANES, N>>,
+);
 
-impl Return for Cancel<'_> {
+impl<const LANES: usize, const N: usize> Return for Selected<'_, '_, '_, LANES, N> {
     type Item = ();
 
     fn return_item(self, (): Self::Item) {
-        self.0.insert(set::Id::at::<0>());
+        self.removed.insert(set::Id::at::<0>());
     }
 }
 
-impl<'queries, 's, 'd, const LANES: usize, const N: usize> Lane<'queries, 's, 'd, LANES, N> {
-    pub(in crate::storage::queries) fn new(
-        queries: &'queries Queries<'s, 'd, LANES, N>,
-        removed: Removed<'queries>,
-    ) -> Self {
-        Self {
-            queries,
-            removed: Lease::new(Cancel(removed), ()),
-        }
-    }
-
-    fn read<'a>(
-        &'a self,
-        token: &'a region::Token<region::Identity<'d, 1>>,
-    ) -> Bound<&'a ledger::Ledger<'s, LANES, N>> {
-        let index = self.removed.sink().0.index();
-        // SAFETY: this retained lane belongs to the exact queries owner being borrowed.
-        unsafe { Bound::new((token.borrow(&self.queries.inner), index)) }
-    }
-
-    fn write<'a>(
-        &'a self,
-        token: &'a mut region::Token<region::Identity<'d, 1>>,
-    ) -> Bound<&'a mut ledger::Ledger<'s, LANES, N>> {
-        let index = self.removed.sink().0.index();
-        // SAFETY: this retained lane belongs to the exact queries owner being borrowed.
-        unsafe { Bound::new((self.queries.get_mut(token), index)) }
-    }
-
+impl<'d, const LANES: usize, const N: usize> Lane<'_, '_, 'd, LANES, N> {
     pub(crate) fn start(
         &self,
         token: &mut region::Token<region::Identity<'d, 1>>,
@@ -446,10 +405,19 @@ impl<'queries, 's, 'd, const LANES: usize, const N: usize> Lane<'queries, 's, 'd
         name: &crate::host::Name,
         now: clock::Moment<'d>,
     ) -> Result<(), clock::Range<Positive>> {
-        let lane = self.write(token);
-        let config = self.queries.config;
+        let lane = self.0.sink();
+        let config = lane.queries.config;
         let hard = now.try_add(config.query.total_timeout)?;
-        ledger::Ledger::start(lane, reason, unix, now, hard, name, config);
+        let (slot, _) = sealed::write(lane, token);
+        *slot = ledger::Slot::Query(state::Query::new(
+            reason,
+            unix,
+            now,
+            hard,
+            name,
+            config,
+            slot.entries(),
+        ));
         Ok(())
     }
 
@@ -458,14 +426,14 @@ impl<'queries, 's, 'd, const LANES: usize, const N: usize> Lane<'queries, 's, 'd
         token: &mut region::Token<region::Identity<'d, 1>>,
         now: Instant,
     ) -> poll::State<N> {
-        let retry = state::Retry::from_config(self.queries.config);
-        let (slot, reg) = ledger::Ledger::write(self.write(token));
+        let lane = self.0.sink();
+        let retry = state::Retry::from_config(lane.queries.config);
+        let (slot, reg) = sealed::write(lane, token);
         slot.poll(now, retry, reg)
     }
 
     pub(crate) fn is_ready(&self, token: &region::Token<region::Identity<'d, 1>>) -> bool {
-        let (slot, reg) = ledger::Ledger::read(self.read(token));
-        slot.is_ready(reg.stream_failure.is_some())
+        sealed::is_ready(self.0.sink(), token)
     }
 }
 

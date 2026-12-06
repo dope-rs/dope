@@ -29,7 +29,7 @@ fn reports_nul_position() {
 #[test]
 fn reports_allocation() {
     for allowed in 0..2 {
-        let opened = Tracker::fail_after(allowed, || fs::Dir::open(env!("CARGO_MANIFEST_DIR")));
+        let opened = Tracker::fail_after(allowed, || fs::Dir::open("."));
         assert!(matches!(
             opened,
             Err(fs::open::Error::Allocation(o3::alloc::Error::Exhausted))
@@ -44,16 +44,15 @@ fn preserves_open_failure() {
         Err(fs::open::Error::Directory(fault)) if fault.code().get() == libc::ENOENT
     ));
 
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
     assert!(matches!(
-        fs::Dir::open(manifest),
+        fs::Dir::open("Cargo.toml"),
         Err(fs::open::Error::Directory(fault)) if fault.code().get() == libc::ENOTDIR
     ));
 }
 
 #[test]
 fn owns_cloexec_directory() {
-    let (opened, (allocs, _)) = Tracker::usage(|| fs::Dir::open(env!("CARGO_MANIFEST_DIR")));
+    let (opened, (allocs, _)) = Tracker::usage(|| fs::Dir::open("."));
     let dir = (opened).expect("the package dir must open");
     assert_eq!(allocs, 2);
     let fd = dir.as_fd();
@@ -120,7 +119,7 @@ fn relative_admission() {
             limit: 255
         })
     );
-    let dir = fs::Dir::open(env!("CARGO_MANIFEST_DIR")).expect("package directory");
+    let dir = fs::Dir::open(".").expect("package directory");
     let suffix = Component::parse_bytes(b".gz").expect("suffix");
     let options = open::Options::new(open::Access::Read);
     let path = Relative::parse(&bytes[..255]).expect("253 byte leaf");
@@ -146,7 +145,7 @@ fn paths_retain_dir() {
     use fs::path;
 
     let (fd, name) = {
-        let opened = fs::Dir::open(env!("CARGO_MANIFEST_DIR"));
+        let opened = fs::Dir::open(".");
         let dir = (opened).expect("required fixture outcome");
         let fd = dir.as_fd().as_raw_fd();
         let name = path::Component::parse_os("Cargo".as_ref());

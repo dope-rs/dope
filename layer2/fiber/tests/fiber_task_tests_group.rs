@@ -1,5 +1,4 @@
 use dope_test::harness::Executor;
-use dope_test::reclaim::Events;
 use std::{cell::Cell, mem::MaybeUninit, pin::Pin, rc::Rc};
 
 use dope::core::driver::{
@@ -28,10 +27,8 @@ static ALLOCATOR: alloc::Tracker = Tracker::new();
 
 #[test]
 fn self_wake_waits_for_turn() {
-    let mut reports = Events::default();
-
     Executor((), Config::for_profile::<Throughput>())
-        .try_run(&mut reports, |session| {
+        .try_clean(|session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -76,15 +73,12 @@ fn self_wake_waits_for_turn() {
             };
         })
         .expect("native lifecycle");
-    reports.assert_empty();
 }
 
 #[test]
 fn polls_ready_members() {
-    let mut reports = Events::default();
-
     Executor((), Config::for_profile::<Throughput>())
-        .try_run(&mut reports, |session| {
+        .try_clean(|session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -148,15 +142,12 @@ fn polls_ready_members() {
             });
         })
         .expect("native lifecycle");
-    reports.assert_empty();
 }
 
 #[test]
 fn stale_wake_misses_reuse() {
-    let mut reports = Events::default();
-
     Executor((), Config::for_profile::<Throughput>())
-        .try_run(&mut reports, |session| {
+        .try_clean(|session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -261,15 +252,12 @@ fn stale_wake_misses_reuse() {
             };
         })
         .expect("native lifecycle");
-    reports.assert_empty();
 }
 
 #[test]
 fn hot_path_allocates_none() {
-    let mut reports = Events::default();
-
     Executor((), Config::for_profile::<Throughput>())
-        .try_run(&mut reports, |session| {
+        .try_clean(|session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -333,5 +321,4 @@ fn hot_path_allocates_none() {
             assert_eq!(next, 17);
         })
         .expect("native lifecycle");
-    reports.assert_empty();
 }

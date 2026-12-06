@@ -58,7 +58,7 @@ impl<const N: usize> Addresses<N> {
         port: u16,
     ) -> array::Vec<service::Endpoint<net::SocketAddr, net::SocketAddr>, N> {
         let mut peers = array::Vec::new();
-        peers.map_from(&self.values, |_, address| {
+        peers.map_from(&self.values, |address| {
             let addr = net::SocketAddr::new(*address, port);
             service::Endpoint::new(addr, addr)
         });

@@ -117,7 +117,7 @@ impl<'d> release::Observer<id::Handle<id::Driver<'d>, 0>> for Pin<&mut &mut Capt
     }
 }
 
-impl<'d, I, P> events::Certificate<I, P> for Pin<&mut &mut Capture<'d>> {
+impl<I, P> events::Certificate<I, P> for Pin<&mut &mut Capture<'_>> {
     fn certificate(&mut self, _: I, _: P, error: &rustls::Error) {
         self.as_mut()
             .get_mut()

@@ -4,6 +4,7 @@ mod lane;
 mod push;
 mod receiver;
 mod storage;
+mod terminal;
 mod vacant;
 
 pub use arena::Arena;
@@ -12,11 +13,12 @@ pub use lane::Lane;
 pub use push::Push;
 pub use receiver::Receiver;
 pub use storage::Storage;
+pub(in crate::reply) use terminal::Terminal;
 pub use vacant::Vacant;
 
 use crate::reply::{
-    self, Item, Work, layout, order,
-    retain::{self, grant::payload, pool},
+    self, Work, layout, order,
+    retain::{self, grant::amounts, pool},
     usage::{self, amount},
 };
 use dope::{
@@ -24,9 +26,13 @@ use dope::{
     manifold::client::conn,
 };
 use o3::{
-    alloc::{self, tail},
+    alloc,
     base::num::bounded,
-    depot::{self, arena::slab::key, queue::links},
+    depot::{
+        self,
+        arena::{linked, slab::key},
+        queue::links,
+    },
     mem::rc,
 };
 use std::{
@@ -38,9 +44,12 @@ use std::{
     ptr, task,
 };
 
+/// A lane with capacity for N commands and one terminal reply.
+pub struct Group<L, const N: usize>(L);
+
 pub struct Failed<C> {
     pub(in crate::reply) value: C,
-    pub(in crate::reply) amount: payload::Failure,
+    pub(in crate::reply) amount: amounts::Failure,
 }
 
 pub(crate) struct State<E, const KINDS: usize = 1> {
@@ -55,7 +64,7 @@ pub struct Slot<'a, 's, 'd, D, A: amount::Amount, E = D, const KINDS: usize = 1>
     pub(in crate::reply) index: Index,
 }
 
-impl<'s, 'd, D, A: amount::Amount, E, const KINDS: usize> Slot<'_, 's, 'd, D, A, E, KINDS> {
+impl<'d, D, A: amount::Amount, E, const KINDS: usize> Slot<'_, '_, 'd, D, A, E, KINDS> {
     pub(super) fn end<const DRAINING: bool, F: From<E>>(
         &mut self,
         wake: Option<Waker<'d>>,
@@ -81,7 +90,7 @@ impl<'s, 'd, D, A: amount::Amount, E, const KINDS: usize> Slot<'_, 's, 'd, D, A,
 
     pub(in crate::reply) fn release(&mut self, Failed { value, amount }: Failed<E>) -> E {
         let key = unsafe { self.backing.resources.key(self.index) };
-        unsafe { pool::Payload::new(&mut self.state.owner.sum, key).remove(amount) }.release();
+        unsafe { self.state.owner.sum.refund::<true, _>(key, amount) };
         value
     }
 }
@@ -105,8 +114,7 @@ impl<'s, 'd, D, A: usage::ValueAmount, E, const KINDS: usize> Slot<'_, 's, 'd, D
             return Ok(ControlFlow::Break(()));
         };
         let key = unsafe { self.backing.resources.key(self.index) };
-        let claim =
-            unsafe { pool::Payload::new(&mut owner.sum, key).remove(front.1) }.try_node()?;
+        let claim = unsafe { owner.sum.try_node(key, front.1) }?;
         let value = depot::raw::Arena::fifo_detach(unsafe {
             depot::raw::Proof::new(((&self.backing.items, &mut owner.data), index))
         });
@@ -120,31 +128,31 @@ impl<'s, 'd, D, A: usage::ValueAmount, E, const KINDS: usize> Slot<'_, 's, 'd, D
 }
 
 impl<E, const KINDS: usize> State<E, KINDS> {
-    pub(in crate::reply) fn drain<D, A: amount::Amount>(
+    pub(in crate::reply) fn drain<'d, D, A: amount::Amount>(
         &mut self,
-        items: &depot::raw::Arena<Item<D, A>, (), false>,
-        key: pool::Key<'_, '_>,
+        backing: &Backing<'d, D, A>,
+        key: pool::Key<'_, 'd>,
     ) -> Work {
-        if let Some((index, front)) = unsafe { items.fifo_front(&self.owner.data) } {
-            let amount = front.1;
-            let node = depot::raw::Arena::fifo_detach(unsafe {
-                depot::raw::Proof::new(((items, &mut self.owner.data), index))
-            });
-            let pending = !self.owner.data.is_empty()
-                || matches!(self.end, End::Failed(_) | End::DrainingFailed(_));
-            drop(node);
-            unsafe { pool::Payload::new(&mut self.owner.sum, key).remove(amount) }.retire();
-            return if pending { Work::Pending } else { Work::Idle };
+        if let Some(head) = self.owner.data.head() {
+            // SAFETY: the retiring slot owns this live FIFO and this exact resource key.
+            unsafe { backing.retire_head(&mut self.owner, key, head) };
+            return if !self.owner.data.is_empty()
+                || matches!(self.end, End::Failed(_) | End::DrainingFailed(_))
+            {
+                Work::Pending
+            } else {
+                Work::Idle
+            };
         }
         if let Some(Failed { value, amount }) = self.end.take_failure() {
             drop(value);
-            unsafe { pool::Payload::new(&mut self.owner.sum, key).remove(amount) }.retire();
+            unsafe { self.owner.sum.refund::<false, _>(key, amount) };
         }
         Work::Idle
     }
 }
 
-const _: [(); size_of::<Item<(), usage::Usage>>()] = [(); size_of::<usage::Usage>()];
+const _: [(); size_of::<reply::Item<(), usage::Usage>>()] = [(); size_of::<usage::Usage>()];
 const _: [(); size_of::<Failed<u64>>()] = [(); size_of::<(u64, usage::Usage)>()];
 
 pub enum End<E> {
@@ -191,7 +199,7 @@ impl<E> End<E> {
 impl<E> End<E> {
     /// # Safety
     /// This is the selected Open end; value owns this same admitted amount.
-    pub unsafe fn fail(&mut self, value: E, amount: payload::Failure) {
+    pub unsafe fn fail(&mut self, value: E, amount: amounts::Failure) {
         *self = Self::Failed(Failed { value, amount });
     }
 
@@ -201,7 +209,7 @@ impl<E> End<E> {
     where
         E: From<&'cause C>,
     {
-        unsafe { self.fail(E::from(cause), payload::Failure::empty()) };
+        unsafe { self.fail(E::from(cause), amounts::Failure::empty()) };
     }
 }
 
@@ -414,13 +422,28 @@ pub(in crate::reply) struct Backing<'region, D, A: amount::Amount> {
 }
 
 impl<'region, D, A: amount::Amount> Backing<'region, D, A> {
+    /// # Safety
+    /// The head belongs to this owner's FIFO in this backing and is charged to its key.
+    pub(in crate::reply) unsafe fn retire_head<const KINDS: usize>(
+        &self,
+        owner: &mut pool::Owner<KINDS>,
+        key: pool::Key<'_, 'region>,
+        head: linked::raw::Index,
+    ) {
+        let node = depot::raw::Arena::fifo_detach(unsafe {
+            depot::raw::Proof::new(((&self.items, &mut owner.data), head))
+        });
+        let amount = node.get().1;
+        drop(node);
+        unsafe { owner.sum.refund::<false, _>(key, amount) };
+    }
+
     pub(in crate::reply) fn try_new<const ONE: bool>(
         layout: layout::Layout<ONE>,
     ) -> Result<Self, alloc::Error> {
-        let slots = pool::Slots::try_new(layout)?;
+        let lanes = pool::Lanes::try_new(layout)?;
         let items = depot::raw::Arena::try_new(layout.data_limit::<A>())?;
-        let memory = tail::Plan::try_new(layout.entries())?.try_allocate()?;
-        let resource = pool::Storage::new(layout, slots, memory);
+        let resource = pool::Storage::try_new(layout, lanes)?;
         Ok(Self {
             items,
             resources: resource,
@@ -438,7 +461,7 @@ impl<'a, E: From<&'a C>, C> From<Cause<'a, C>> for End<E> {
     fn from(cause: Cause<'a, C>) -> Self {
         Self::Failed(Failed {
             value: cause.0.into(),
-            amount: payload::Failure::empty(),
+            amount: amounts::Failure::empty(),
         })
     }
 }

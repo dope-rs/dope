@@ -15,7 +15,7 @@ pub struct Empty<'d> {
     brand: marker::PhantomData<*mut &'d ()>,
 }
 
-impl<'d> TryFrom<&Direct> for Empty<'d> {
+impl TryFrom<&Direct> for Empty<'_> {
     /// The direct pool has no capacity to exhaust, so acquisition is total.
     type Error = rc::Error;
 

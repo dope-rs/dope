@@ -8,7 +8,7 @@ use dope::core::{
     },
     executor::{
         self,
-        session::{self, Session},
+        session::{self, PROPAGATE},
     },
 };
 use dope_fiber::{
@@ -16,12 +16,14 @@ use dope_fiber::{
     reply::{
         Work, layout,
         layout::{Capacity, Data, Entries, Lanes, Layout, Limit},
+        raw::{Arena, Lane, Receiver, Storage},
+        recv::{Accepted, attach},
         usage,
         usage::{Bytes, Usage},
     },
 };
 use dope_test::harness::scenario;
-use o3::mem::rc;
+use o3::{alloc, base::cell::region, mem::rc};
 
 pub(crate) fn limit(data: usize, bytes: usize, values: usize) -> layout::Limit {
     Limit::new(Data::new(data), Bytes::new(bytes), values)
@@ -85,6 +87,20 @@ impl Drops {
 }
 
 impl<'a> Counted<'a> {
+    pub fn try_arena<'d>(
+        layout: Layout,
+        proof: region::Identity<'d>,
+    ) -> Result<Arena<'d, Self, Usage>, alloc::Error> {
+        Storage::try_new(layout, proof)?.try_arena()
+    }
+
+    pub fn try_receiver<'s, 'd>(
+        lane: Lane<'s, 'd, Self, Usage>,
+        token: &mut region::Token<region::Identity<'d>>,
+    ) -> Result<Receiver<&'s Arena<'d, Self, Usage>>, attach::Error> {
+        Receiver::try_new(lane, token, [Accepted::Payload], ())
+    }
+
     pub const fn data(drops: &'a Drops) -> Self {
         Self {
             failure: None,
@@ -178,7 +194,7 @@ impl<'scope, 'region, 'a, D: usage::Footprint> Maintenance<'scope, 'region, 'a, 
         &mut self,
         session: &mut life::Core<'_, 'region, (), impl Report<Event = crate::common::Reported>>,
     ) -> Result<(), session::Error<()>> {
-        Session::run_for(session, self, scenario::TIMEOUT, |_| ())
+        PROPAGATE.run_for(session, self, scenario::TIMEOUT, |_| ())
     }
 }
 

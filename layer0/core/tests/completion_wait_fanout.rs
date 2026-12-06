@@ -11,14 +11,11 @@ use dope_core::driver::{
 use o3::base::num::Epoch;
 
 use dope_test::harness::Executor;
-use dope_test::reclaim::Events;
 
 #[test]
 fn reuse_is_bounded() {
-    let mut reports = Events(Vec::new());
-
     Executor((), settings::Config::default())
-        .try_run(&mut reports, |core| {
+        .try_clean(|core| {
             let (_, life, schedule) = core.split();
             let turn = schedule.begin();
             let driver = life.context();
@@ -74,5 +71,4 @@ fn reuse_is_bounded() {
             assert!(!driver.ready().has_ready());
         })
         .expect("native retirement");
-    reports.assert_empty();
 }

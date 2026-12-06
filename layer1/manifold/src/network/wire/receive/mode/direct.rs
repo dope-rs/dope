@@ -8,7 +8,7 @@ pub struct Direct<'d, ID: Identity> {
     proof: marker::PhantomData<route::Target<'d, ID>>,
 }
 
-impl<'d, ID: Identity> Direct<'d, ID> {
+impl<ID: Identity> Direct<'_, ID> {
     pub(crate) const NEW: Self = Self {
         proof: marker::PhantomData,
     };

@@ -5,10 +5,9 @@ use dope_core::Errno;
 use dope_core::driver::{
     self,
     route::{Identity, KeyTag},
-    schedule::ready,
     settings::{self, claim::Needs, errors},
 };
-use dope_manifold::client::app::failure::Observed;
+use dope_manifold::client::{Destination, app::failure::Observed};
 use dope_manifold::timing;
 use dope_manifold::{
     app::receive,
@@ -17,10 +16,7 @@ use dope_manifold::{
         close, conn,
         session::{self, response::work},
     },
-    network::{
-        conn::egress::{Pending, metadata::Queue},
-        wire,
-    },
+    network::{conn::egress::Pending, wire},
 };
 use dope_manifold::{
     client::{attempt, conn::open},
@@ -167,11 +163,7 @@ where
     fn decode<A: work::Admission>(
         &mut self,
         input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, W>,
-        _: (
-            conn::Id<'d, KeyTag<0>>,
-            ready::Target<'d>,
-            Queue<'_, 'd, Self::Send>,
-        ),
+        _: Destination<'_, 'd, Self::Send>,
         _: &resident::Budget<'d>,
         work: &mut A,
         _: &conn::Closing,
@@ -183,11 +175,7 @@ where
     fn decode_eof<A: work::Admission>(
         &mut self,
         input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, W>,
-        _: (
-            conn::Id<'d, KeyTag<0>>,
-            ready::Target<'d>,
-            Queue<'_, 'd, Self::Send>,
-        ),
+        _: Destination<'_, 'd, Self::Send>,
         _: &resident::Budget<'d>,
         work: &mut A,
         close: &impl close::Request,

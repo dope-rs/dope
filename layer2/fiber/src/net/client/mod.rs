@@ -101,7 +101,7 @@ pub struct Port<'w, 'd: 'w, T: net::Transport, W: wire::Spec, ID: Identity = Key
     pending: Attempts<'w, 'd, T, W, ID>,
 }
 
-impl<'w, 'd: 'w, T: net::Transport, W: wire::Spec, ID: Identity> Port<'w, 'd, T, W, ID> {
+impl<'w, 'd, T: net::Transport, W: wire::Spec, ID: Identity> Port<'w, 'd, T, W, ID> {
     pub fn handle(&self) -> Handle<'_, 'w, 'd, T, W, ID> {
         Handle { port: self }
     }
@@ -184,7 +184,7 @@ impl<T: net::Transport, W: wire::Spec, ID: Identity> Clone for Handle<'_, '_, '_
     }
 }
 
-impl<'scope, 'w, 'd: 'w, T: net::Transport, W: wire::Spec, ID: Identity>
+impl<'scope, 'w, 'd, T: net::Transport, W: wire::Spec, ID: Identity>
     Handle<'scope, 'w, 'd, T, W, ID>
 {
     pub fn connect(self, addr: T::Addr) -> Connect<'scope, 'w, 'd, T, W, ID> {

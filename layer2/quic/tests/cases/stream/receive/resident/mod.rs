@@ -21,7 +21,7 @@ use dope::{
                 self,
                 clock::{Bound, Span},
             },
-            session::Session,
+            session::PROPAGATE,
         },
         io::datagram::payload::Len,
     },
@@ -96,31 +96,32 @@ fn reused_slot_is_clear() {
             };
             let remote = server.local_addr();
             let auth = tls::client(key).expect("client TLS");
-            driven = Session::run_for(core, Pair { server, client }, TIMEOUT, |app| {
-                let bound: Bound<Span> = TIMEOUT.into();
-                let key = loop {
-                    let mut turn = app.turn(bound).map_err(runtime::Error::Drive)?;
-                    if let Some((mut peers, step)) = turn.step() {
-                        if matches!(&peers.server.handler().0, Some(Err(_))) {
-                            return Err(runtime::Error::TerminalClose);
+            driven = PROPAGATE
+                .run_for(core, Pair { server, client }, TIMEOUT, |app| {
+                    let bound: Bound<Span> = TIMEOUT.into();
+                    let key = loop {
+                        let mut turn = app.turn(bound).map_err(runtime::Error::Drive)?;
+                        if let Some((mut peers, step)) = turn.step() {
+                            if matches!(&peers.server.handler().0, Some(Err(_))) {
+                                return Err(runtime::Error::TerminalClose);
+                            }
+                            let key = peers
+                                .client
+                                .connect(step.now(), remote, &auth, params, vec![0x42; 8])
+                                .expect("client connection");
+                            turn.finish().map_err(runtime::Error::Drive)?;
+                            break key;
                         }
-                        let key = peers
-                            .client
-                            .connect(step.now(), remote, &auth, params, vec![0x42; 8])
-                            .expect("client connection");
-                        turn.finish().map_err(runtime::Error::Drive)?;
-                        break key;
-                    }
-                    turn.wait(bound, WAIT).map_err(runtime::Error::Drive)?;
-                };
-                slot::reused(app, key, bound)?;
-                let streams = backing::released(app, key, bound)?;
-                let terminal = duplex::directions(app, key, bound, streams)?;
-                terminal::close(app, key, bound, terminal)?;
-                stop.fire().map_err(runtime::Error::Signal)?;
-                app.run(bound).map(|_| ()).map_err(runtime::Error::Drive)
-            })
-            .expect("session completion");
+                        turn.wait(bound, WAIT).map_err(runtime::Error::Drive)?;
+                    };
+                    slot::reused(app, key, bound)?;
+                    let streams = backing::released(app, key, bound)?;
+                    let terminal = duplex::directions(app, key, bound, streams)?;
+                    terminal::close(app, key, bound, terminal)?;
+                    stop.fire().map_err(runtime::Error::Signal)?;
+                    app.run(bound).map(|_| ()).map_err(runtime::Error::Drive)
+                })
+                .expect("session completion");
         },
         |native| native.expect("driver retirement"),
     );
@@ -171,216 +172,225 @@ fn releases_final_size_hold() {
                 .bind(&mut events, core.driver())
                 .expect("receiver endpoint");
             let remote = server.local_addr();
-            driven = Session::run_for(core, server, TIMEOUT, |app| {
-                'input: {
-                    let bound: Bound<Span> = TIMEOUT.into();
-                    let mut buffer = [0; 2048];
-                    assert_eq!(
-                        socket.send_to(&initial, remote).expect("Initial send"),
-                        initial.len()
-                    );
-                    loop {
-                        let mut turn = app.turn(bound)?;
-                        if let Some((endpoint, _)) = turn.step()
-                            && matches!(&endpoint.handler().0, Some(Err(_)))
-                        {
-                            break 'input;
-                        }
-                        if let Some(wire) =
-                            recv(&socket, remote, &mut buffer).expect("native TLS output")
-                            && let Some(wire) = peer
-                                .receive(wire, &socket, remote, None)
-                                .expect("TLS flight")
-                        {
-                            peer.open(wire).expect("native application protection");
-                        }
-                        if !peer.tls.is_handshaking() {
-                            let _ = turn.finish()?;
-                            break;
-                        }
-                        turn.wait(bound, Duration::from_millis(10))?;
-                    }
-                    let finish = peer.finish(None).expect("Finished once");
-                    assert_eq!(
-                        socket.send_to(&finish, remote).expect("Finished send"),
-                        finish.len()
-                    );
-                    let handle = loop {
-                        let mut turn = app.turn(bound)?;
-                        let ready = if let Some((endpoint, _)) = turn.step() {
-                            if matches!(&endpoint.handler().0, Some(Err(_))) {
+            driven = PROPAGATE
+                .run_for(core, server, TIMEOUT, |app| {
+                    'input: {
+                        let bound: Bound<Span> = TIMEOUT.into();
+                        let mut buffer = [0; 2048];
+                        assert_eq!(
+                            socket.send_to(&initial, remote).expect("Initial send"),
+                            initial.len()
+                        );
+                        loop {
+                            let mut turn = app.turn(bound)?;
+                            if let Some((endpoint, _)) = turn.step()
+                                && matches!(&endpoint.handler().0, Some(Err(_)))
+                            {
                                 break 'input;
                             }
-                            endpoint.sole().filter(|handle| {
-                                endpoint.inspect(*handle).is_some_and(|(_, _, view)| {
-                                    view.output().lifecycle.state.is_ready()
-                                })
-                            })
-                        } else {
-                            None
-                        };
-                        if let Some(handle) = ready {
-                            let _ = turn.finish()?;
-                            break handle;
-                        }
-                        turn.wait(bound, Duration::from_millis(10))?;
-                    };
-                    let input = peer.packet(bytes::HELD_FIN).expect("held FIN packet");
-                    assert_eq!(
-                        socket.send_to(&input, remote).expect("held FIN send"),
-                        input.len()
-                    );
-                    let stream = Id::new(0).expect("peer Bidi0");
-                    loop {
-                        let mut turn = app.turn(bound)?;
-                        if let Some((mut endpoint, step)) = turn.step() {
-                            if matches!(&endpoint.handler().0, Some(Err(_))) {
-                                break 'input;
+                            if let Some(wire) =
+                                recv(&socket, remote, &mut buffer).expect("native TLS output")
+                                && let Some(wire) = peer
+                                    .receive(wire, &socket, remote, None)
+                                    .expect("TLS flight")
+                            {
+                                peer.open(wire).expect("native application protection");
                             }
-                            let held = endpoint.connections(step.now()).run(handle, |conn| {
-                                let (terminal, mut conn) = conn.expect("live terminal owner");
-                                let receive = conn
-                                    .registry()
-                                    .resolve_recv(stream)
-                                    .expect("receive direction");
-                                let (held, eof) = conn.receiver().hold_eof(receive);
-                                let Some(held) = held else { return false };
-                                assert!(eof);
-                                assert_eq!(held.as_ref(), b"held!");
-                                assert!(matches!(conn.receiver().hold_eof(receive), (None, true)));
-                                terminal.0.push(held.detach(&mut conn));
-                                assert!(terminal.1.is_empty());
-                                let send = conn
-                                    .registry()
-                                    .resolve_send(stream)
-                                    .expect("reply direction");
-                                conn.sender().finish(send).expect("reply FIN");
-                                true
-                            });
-                            if held {
-                                turn.finish()?;
-                                break;
-                            }
-                        }
-                        turn.wait(bound, WAIT)?;
-                    }
-                    loop {
-                        let mut turn = app.turn(bound)?;
-                        if let Some(packet) = recv_open(&mut peer, &socket, remote, &mut buffer)
-                            .expect("authenticated reply")
-                        {
-                            let largest = VarInt::try_from(packet.number().get())
-                                .expect("ACK packet number")
-                                .pack();
-                            let width = largest.as_ref().len();
-                            let mut ack = [0; 12];
-                            ack[0] = frame::TYPE_ACK;
-                            ack[1..1 + width].copy_from_slice(largest.as_ref());
-                            let ack = peer.packet(&ack[..width + 4]).expect("reply ACK packet");
-                            assert_eq!(
-                                socket.send_to(&ack, remote).expect("reply ACK send"),
-                                ack.len()
-                            );
-                        }
-                        if let Some((endpoint, _)) = turn.step() {
-                            if matches!(&endpoint.handler().0, Some(Err(_))) {
-                                break 'input;
-                            }
-                            let (_, terminal, view) =
-                                endpoint.inspect(handle).expect("held connection");
-                            assert_eq!(terminal.0.len(), 1);
-                            assert_eq!(terminal.0[0].as_ref(), b"held!");
-                            if view.try_done(stream) == Ok(true) {
+                            if !peer.tls.is_handshaking() {
                                 let _ = turn.finish()?;
                                 break;
                             }
+                            turn.wait(bound, Duration::from_millis(10))?;
                         }
-                        turn.wait(bound, Duration::from_millis(10))?;
-                    }
-                    let number = peer.numbers[2];
-                    let repeat = peer
-                        .packet(bytes::HELD_FIN)
-                        .expect("fresh packet with original FIN");
-                    assert_eq!(
-                        socket.send_to(&repeat, remote).expect("duplicate FIN send"),
-                        repeat.len()
-                    );
-                    loop {
-                        let mut turn = app.turn(bound)?;
-                        if let Some((endpoint, _)) = turn.step()
-                            && matches!(&endpoint.handler().0, Some(Err(_)))
-                        {
-                            break 'input;
+                        let finish = peer.finish(None).expect("Finished once");
+                        assert_eq!(
+                            socket.send_to(&finish, remote).expect("Finished send"),
+                            finish.len()
+                        );
+                        let handle = loop {
+                            let mut turn = app.turn(bound)?;
+                            let ready = if let Some((endpoint, _)) = turn.step() {
+                                if matches!(&endpoint.handler().0, Some(Err(_))) {
+                                    break 'input;
+                                }
+                                endpoint.sole().filter(|handle| {
+                                    endpoint.inspect(*handle).is_some_and(|(_, _, view)| {
+                                        view.output().lifecycle.state.is_ready()
+                                    })
+                                })
+                            } else {
+                                None
+                            };
+                            if let Some(handle) = ready {
+                                let _ = turn.finish()?;
+                                break handle;
+                            }
+                            turn.wait(bound, Duration::from_millis(10))?;
+                        };
+                        let input = peer.packet(bytes::HELD_FIN).expect("held FIN packet");
+                        assert_eq!(
+                            socket.send_to(&input, remote).expect("held FIN send"),
+                            input.len()
+                        );
+                        let stream = Id::new(0).expect("peer Bidi0");
+                        loop {
+                            let mut turn = app.turn(bound)?;
+                            if let Some((mut endpoint, step)) = turn.step() {
+                                if matches!(&endpoint.handler().0, Some(Err(_))) {
+                                    break 'input;
+                                }
+                                let held = endpoint.connections(step.now()).run(handle, |conn| {
+                                    let (terminal, mut conn) = conn.expect("live terminal owner");
+                                    let receive = conn
+                                        .registry()
+                                        .resolve_recv(stream)
+                                        .expect("receive direction");
+                                    let (held, eof) = conn.receiver().hold_eof(receive);
+                                    let Some(held) = held else { return false };
+                                    assert!(eof);
+                                    assert_eq!(held.as_ref(), b"held!");
+                                    assert!(matches!(
+                                        conn.receiver().hold_eof(receive),
+                                        (None, true)
+                                    ));
+                                    terminal.0.push(held.detach(&mut conn));
+                                    assert!(terminal.1.is_empty());
+                                    let send = conn
+                                        .registry()
+                                        .resolve_send(stream)
+                                        .expect("reply direction");
+                                    conn.sender().finish(send).expect("reply FIN");
+                                    true
+                                });
+                                if held {
+                                    turn.finish()?;
+                                    break;
+                                }
+                            }
+                            turn.wait(bound, WAIT)?;
                         }
-                        let mut acked = None;
-                        if let Some(packet) = recv_open(&mut peer, &socket, remote, &mut buffer)
-                            .expect("authenticated duplicate ACK")
-                        {
-                            let body = packet.body();
-                            if matches!(body.first(), Some(&frame::TYPE_ACK | &frame::TYPE_ACK_ECN))
-                                && let Some(Item::Ack { largest, .. }) =
-                                    Frames::new(body).read().expect("ACK ranges")
+                        loop {
+                            let mut turn = app.turn(bound)?;
+                            if let Some(packet) = recv_open(&mut peer, &socket, remote, &mut buffer)
+                                .expect("authenticated reply")
                             {
-                                acked = Some(largest);
+                                let largest = VarInt::try_from(packet.number().get())
+                                    .expect("ACK packet number")
+                                    .pack();
+                                let width = largest.as_ref().len();
+                                let mut ack = [0; 12];
+                                ack[0] = frame::TYPE_ACK;
+                                ack[1..1 + width].copy_from_slice(largest.as_ref());
+                                let ack = peer.packet(&ack[..width + 4]).expect("reply ACK packet");
+                                assert_eq!(
+                                    socket.send_to(&ack, remote).expect("reply ACK send"),
+                                    ack.len()
+                                );
                             }
-                        }
-                        if acked == Some(number) {
-                            let _ = turn.finish()?;
-                            break;
-                        }
-                        turn.wait(bound, Duration::from_millis(10))?;
-                    }
-                    loop {
-                        let mut turn = app.turn(bound)?;
-                        if let Some((mut endpoint, step)) = turn.step() {
-                            if matches!(&endpoint.handler().0, Some(Err(_))) {
-                                break 'input;
-                            }
-                            endpoint.connections(step.now()).run(handle, |conn| {
-                                let (terminal, mut conn) = conn.expect("same terminal owner");
-                                let receive = conn
-                                    .registry()
-                                    .resolve_recv(stream)
-                                    .expect("receive direction");
-                                assert!(matches!(conn.receiver().hold_eof(receive), (None, true)));
-                                assert_eq!(conn.view().try_done(stream), Ok(true));
+                            if let Some((endpoint, _)) = turn.step() {
+                                if matches!(&endpoint.handler().0, Some(Err(_))) {
+                                    break 'input;
+                                }
+                                let (_, terminal, view) =
+                                    endpoint.inspect(handle).expect("held connection");
                                 assert_eq!(terminal.0.len(), 1);
                                 assert_eq!(terminal.0[0].as_ref(), b"held!");
-                                assert!(terminal.1.is_empty());
-                            });
-                            turn.finish()?;
-                            break;
+                                if view.try_done(stream) == Ok(true) {
+                                    let _ = turn.finish()?;
+                                    break;
+                                }
+                            }
+                            turn.wait(bound, Duration::from_millis(10))?;
                         }
-                        turn.wait(bound, WAIT)?;
-                    }
-                    let reset = peer
-                        .packet(bytes::HELD_BAD_RESET)
-                        .expect("invalid final size packet");
-                    assert_eq!(
-                        socket.send_to(&reset, remote).expect("invalid RESET send"),
-                        reset.len()
-                    );
-                    loop {
-                        let mut turn = app.turn(bound)?;
-                        if let Some((mut endpoint, step)) = turn.step() {
-                            if matches!(&endpoint.handler().0, Some(Err(_))) {
+                        let number = peer.numbers[2];
+                        let repeat = peer
+                            .packet(bytes::HELD_FIN)
+                            .expect("fresh packet with original FIN");
+                        assert_eq!(
+                            socket.send_to(&repeat, remote).expect("duplicate FIN send"),
+                            repeat.len()
+                        );
+                        loop {
+                            let mut turn = app.turn(bound)?;
+                            if let Some((endpoint, _)) = turn.step()
+                                && matches!(&endpoint.handler().0, Some(Err(_)))
+                            {
                                 break 'input;
                             }
-                            let access = endpoint
-                                .connections(step.now())
-                                .run(handle, |result| result.map(drop));
-                            if access == Err(errors::Access::InvalidHandle) {
+                            let mut acked = None;
+                            if let Some(packet) = recv_open(&mut peer, &socket, remote, &mut buffer)
+                                .expect("authenticated duplicate ACK")
+                            {
+                                let body = packet.body();
+                                if matches!(
+                                    body.first(),
+                                    Some(&frame::TYPE_ACK | &frame::TYPE_ACK_ECN)
+                                ) && let Some(Item::Ack { largest, .. }) =
+                                    Frames::new(body).read().expect("ACK ranges")
+                                {
+                                    acked = Some(largest);
+                                }
+                            }
+                            if acked == Some(number) {
+                                let _ = turn.finish()?;
+                                break;
+                            }
+                            turn.wait(bound, Duration::from_millis(10))?;
+                        }
+                        loop {
+                            let mut turn = app.turn(bound)?;
+                            if let Some((mut endpoint, step)) = turn.step() {
+                                if matches!(&endpoint.handler().0, Some(Err(_))) {
+                                    break 'input;
+                                }
+                                endpoint.connections(step.now()).run(handle, |conn| {
+                                    let (terminal, mut conn) = conn.expect("same terminal owner");
+                                    let receive = conn
+                                        .registry()
+                                        .resolve_recv(stream)
+                                        .expect("receive direction");
+                                    assert!(matches!(
+                                        conn.receiver().hold_eof(receive),
+                                        (None, true)
+                                    ));
+                                    assert_eq!(conn.view().try_done(stream), Ok(true));
+                                    assert_eq!(terminal.0.len(), 1);
+                                    assert_eq!(terminal.0[0].as_ref(), b"held!");
+                                    assert!(terminal.1.is_empty());
+                                });
                                 turn.finish()?;
                                 break;
                             }
-                            assert!(matches!(access, Ok(()) | Err(errors::Access::Closed)));
+                            turn.wait(bound, WAIT)?;
                         }
-                        turn.wait(bound, WAIT)?;
+                        let reset = peer
+                            .packet(bytes::HELD_BAD_RESET)
+                            .expect("invalid final size packet");
+                        assert_eq!(
+                            socket.send_to(&reset, remote).expect("invalid RESET send"),
+                            reset.len()
+                        );
+                        loop {
+                            let mut turn = app.turn(bound)?;
+                            if let Some((mut endpoint, step)) = turn.step() {
+                                if matches!(&endpoint.handler().0, Some(Err(_))) {
+                                    break 'input;
+                                }
+                                let access = endpoint
+                                    .connections(step.now())
+                                    .run(handle, |result| result.map(drop));
+                                if access == Err(errors::Access::InvalidHandle) {
+                                    turn.finish()?;
+                                    break;
+                                }
+                                assert!(matches!(access, Ok(()) | Err(errors::Access::Closed)));
+                            }
+                            turn.wait(bound, WAIT)?;
+                        }
                     }
-                }
-                Ok::<(), drive::Error>(())
-            })
-            .expect("native terminal session retirement");
+                    Ok::<(), drive::Error>(())
+                })
+                .expect("native terminal session retirement");
         })
         .expect("native lifecycle");
     teardown

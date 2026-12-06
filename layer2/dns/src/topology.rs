@@ -24,7 +24,7 @@ use session::ingress;
 
 use crate::{
     Report, config,
-    net::{entropy, stream, udp},
+    net::{Udp, entropy, stream},
     storage::{self, queries::index},
     wire::frames,
 };
@@ -125,7 +125,7 @@ impl<
         let udp_rng = entropy::Datagram::new(
             random::Root::try_acquire(driver).map_err(creation::Error::RootExhausted)?,
         );
-        let datagram = udp::Udp::bind(
+        let datagram = Udp::bind(
             self.datagram,
             self.packets,
             storage,

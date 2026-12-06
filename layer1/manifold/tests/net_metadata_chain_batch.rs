@@ -24,17 +24,15 @@ fn rollback_reuses() {
         let stored = Store::try_new(
             egress::Config::shared(egress::Credit::fixed::<4, 0>()),
             NonZero::<usize>::MIN,
-        );
-        let stored = (stored).expect("required fixture outcome");
-        let arena = Arena::<&[u8]>::try_new(&token, stored);
-        let arena = (arena).expect("required fixture outcome");
-        let lane = arena.get(LANE).expect("lane");
-        let queue = lane.queue();
+        )
+        .expect("metadata store");
+        let arena = Arena::<&[u8]>::try_new(&token, stored).expect("metadata arena");
+        let queue = arena.get(LANE).expect("lane").queue();
 
         let ((), alloc) = Tracker::usage(|| {
             assert!(matches!(queue.try_enqueue(&mut token, A), Ok(())));
-            let plan = batch::Plan::new(egress::Entries::new(2), egress::Resident::new(0));
-            let plan = (plan).expect("required fixture outcome");
+            let plan = batch::Plan::new(egress::Entries::new(2), egress::Resident::ZERO)
+                .expect("two payloads");
             let b = NonEmpty::try_new(B).expect("nonempty B");
             let c = NonEmpty::try_new(C).expect("nonempty C");
             let mut sink = batch::Draft::try_new(queue, &mut token, plan).expect("batch admission");
@@ -48,8 +46,8 @@ fn rollback_reuses() {
                 assert_eq!(value.len(), want.len());
             }
 
-            let plan = batch::Plan::new(egress::Entries::new(3), egress::Resident::new(0));
-            let plan = (plan).expect("required fixture outcome");
+            let plan = batch::Plan::new(egress::Entries::new(3), egress::Resident::ZERO)
+                .expect("three payloads");
             let mut sink = batch::Draft::try_new(queue, &mut token, plan).expect("batch admission");
             for value in [A, B] {
                 let load = NonEmpty::try_new(value).expect("nonempty owner");
@@ -66,12 +64,12 @@ fn rollback_reuses() {
             for value in [A, B, C, D] {
                 assert!(matches!(queue.try_enqueue(&mut token, value), Ok(())));
             }
-            let denied = queue.try_enqueue(&mut token, REJECTED);
-            let Err(denied) = denied else {
-                panic!("full queue must reject admission");
-            };
-            assert!(*denied.error() == LANE.capacity::<1, 0>(egress::Charge::of(&REJECTED)));
-            let denied = denied.into_parts().0;
+            let (denied, cause) = queue
+                .try_enqueue(&mut token, REJECTED)
+                .err()
+                .map(|failure| failure.into_parts())
+                .expect("full queue");
+            assert_eq!(cause, LANE.capacity::<1, 0>(egress::Charge::of(&REJECTED)));
             assert_eq!(denied.as_ptr(), REJECTED.as_ptr());
             assert_eq!(denied.len(), REJECTED.len());
 
@@ -92,21 +90,17 @@ fn admission_keeps_queue() {
         let stored = Store::try_new(
             egress::Config::shared(egress::Credit::fixed::<1, 0>()),
             NonZero::<usize>::MIN,
-        );
-        let stored = (stored).expect("required fixture outcome");
-        let arena = Arena::<&[u8]>::try_new(&token, stored);
-        let arena = (arena).expect("required fixture outcome");
-        let lane = arena.get(LANE).expect("lane");
-        let queue = lane.queue();
+        )
+        .expect("metadata store");
+        let arena = Arena::<&[u8]>::try_new(&token, stored).expect("metadata arena");
+        let queue = arena.get(LANE).expect("lane").queue();
 
         let ((), alloc) = Tracker::usage(|| {
-            let plan = batch::Plan::new(egress::Entries::new(2), egress::Resident::new(0));
-            let plan = (plan).expect("required fixture outcome");
-            let denied = batch::Draft::try_new(queue, &mut token, plan);
-            let Err(cause) = denied else {
-                panic!("batch admission must reject");
-            };
-            assert!(cause == LANE.credit::<2, 0>(1));
+            let plan = batch::Plan::new(egress::Entries::new(2), egress::Resident::ZERO)
+                .expect("two payloads");
+            assert!(matches!(batch::Draft::try_new(queue, &mut token, plan),
+                Err(cause) if cause == LANE.credit::<2, 0>(1)
+            ));
             assert!(queue.is_empty());
         });
 
@@ -117,8 +111,7 @@ fn admission_keeps_queue() {
 #[test]
 fn resident_once() {
     region::Token::scope(|mut token| {
-        let bufs = pool::Pool::try_new(2, D.len());
-        let bufs = (bufs).expect("required fixture outcome");
+        let bufs = pool::Pool::try_new(2, D.len()).expect("two cursor buffers");
         let bytes = 2 * D.len();
         let stored = Store::try_new(
             egress::Config::shared(egress::Credit::new(
@@ -126,17 +119,15 @@ fn resident_once() {
                 egress::Resident::new(bytes as u32),
             )),
             NonZero::<usize>::MIN,
-        );
-        let stored = (stored).expect("required fixture outcome");
-        let arena = Arena::<pool::Cursor>::try_new(&token, stored);
-        let arena = (arena).expect("required fixture outcome");
-        let lane = arena.get(LANE).expect("lane");
-        let queue = lane.queue();
+        )
+        .expect("metadata store");
+        let arena = Arena::<pool::Cursor>::try_new(&token, stored).expect("metadata arena");
+        let queue = arena.get(LANE).expect("lane").queue();
 
         let ((), alloc) = Tracker::usage(|| {
             let plan =
-                batch::Plan::new(egress::Entries::new(2), egress::Resident::new(bytes as u32));
-            let plan = (plan).expect("required fixture outcome");
+                batch::Plan::new(egress::Entries::new(2), egress::Resident::new(bytes as u32))
+                    .expect("resident batch");
             let a = bufs.try_cursor(A).expect("buffer fixture");
             let b = bufs.try_cursor(B).expect("buffer fixture");
             let a = NonEmpty::try_new(a).ok().expect("nonempty A");

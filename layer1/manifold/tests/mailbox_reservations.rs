@@ -10,7 +10,7 @@ use dope_core::{
     },
     executor::{
         Build as _,
-        session::Session,
+        session::PROPAGATE,
         task::{
             Task,
             context::{Context, PollResult},
@@ -32,10 +32,7 @@ use o3::{
 };
 
 use crate::common::{
-    manifold::{
-        client::{Report, connect::dial::empty::Trace as Attempts},
-        root::Until,
-    },
+    manifold::{client::Report, root::Until},
     scenario::{
         case::attempt::{Mailbox, Observe},
         ports::Loopback,
@@ -61,7 +58,7 @@ fn avoids_allocation() {
                 .bind(SlotIndex::ZERO, Epoch::INITIAL)
                 .dispatch();
             let ready = driver.ready().make_slot(dispatch).expect("ready slot");
-            let (_, lifecycle, work) = core.split();
+            let (_, life, work) = core.split();
             let cost = Tracker::during(|| {
                 for value in 0..10_000 {
                     let lease = mailbox
@@ -70,8 +67,7 @@ fn avoids_allocation() {
                         .start(value, Loopback(0).target());
                     let task = pin!(Task::new(lease));
                     let turn = work.begin();
-                    let mut cx =
-                        Context::new(ready.target(), turn.turn().app(), lifecycle.context());
+                    let mut cx = Context::new(ready.target(), turn.turn().app(), life.context());
                     assert!(matches!(
                         cx.try_poll(task),
                         PollResult::Polled(Poll::Pending)
@@ -113,7 +109,7 @@ fn returns_reservations() {
             ));
             let second = Cell::new(None);
             let audit = Report::default();
-            let attempts = Attempts::default();
+            let attempts = Default::default();
             let machine = Observe::prepare(
                 mailbox,
                 &audit,
@@ -154,14 +150,15 @@ fn returns_reservations() {
                 core.driver(),
             )
             .expect("attempt consumer");
-            Session::run_for(core, machine, GUARD, |app| {
-                app.drive_on(
-                    GUARD,
-                    Until(|| attempts.failed.values().expect("attempts").len() == 2),
-                )
-                .expect("two native reports");
-            })
-            .expect("machine retirement");
+            PROPAGATE
+                .run_for(core, machine, GUARD, |app| {
+                    app.drive_on(
+                        GUARD,
+                        Until(|| attempts.failed.values().expect("attempts").len() == 2),
+                    )
+                    .expect("two native reports");
+                })
+                .expect("machine retirement");
             drop(
                 mailbox
                     .try_reserve()
@@ -199,11 +196,10 @@ fn wakes_latest() {
                 .start(9, Loopback(0).target());
             let mut task = pin!(Task::new(lease));
             {
-                let (_, lifecycle, work) = core.split();
+                let (_, life, work) = core.split();
                 for slot in [&earlier, &latest] {
                     let turn = work.begin();
-                    let mut cx =
-                        Context::new(slot.target(), turn.turn().app(), lifecycle.context());
+                    let mut cx = Context::new(slot.target(), turn.turn().app(), life.context());
                     assert!(matches!(
                         cx.try_poll(task.as_mut()),
                         PollResult::Polled(Poll::Pending)
@@ -213,7 +209,7 @@ fn wakes_latest() {
 
             let settled = Cell::new(None);
             let audit = Report::default();
-            let attempts = Attempts::default();
+            let attempts = Default::default();
             let machine = Observe::prepare(
                 mailbox,
                 &audit,
@@ -228,20 +224,21 @@ fn wakes_latest() {
                 core.driver(),
             )
             .expect("attempt consumer");
-            Session::run_for(core, machine, GUARD, |app| {
-                app.drive_on(GUARD, Until(|| settled.get().is_some()))
-                    .expect("native report");
-            })
-            .expect("machine retirement");
+            PROPAGATE
+                .run_for(core, machine, GUARD, |app| {
+                    app.drive_on(GUARD, Until(|| settled.get().is_some()))
+                        .expect("native report");
+                })
+                .expect("machine retirement");
             let waiter = settled.take().expect("registered waiter");
             assert!(waiter == Waker::from(latest.target()));
             assert_eq!(Tracker::during(|| waiter.wake()), (0, 0));
             let trace = Trace::<_, 1>::try_drain(core).expect("ready dispatch");
             assert!(trace.matches(&[second]).expect("exact dispatch"));
 
-            let (_, lifecycle, work) = core.split();
+            let (_, life, work) = core.split();
             let turn = work.begin();
-            let mut cx = Context::new(latest.target(), turn.turn().app(), lifecycle.context());
+            let mut cx = Context::new(latest.target(), turn.turn().app(), life.context());
             let cost = Tracker::during(|| {
                 let done = match cx.try_poll(task.as_mut()) {
                     PollResult::Polled(Poll::Ready(done)) => Some(done),

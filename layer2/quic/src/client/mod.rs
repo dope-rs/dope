@@ -1,6 +1,7 @@
 use std::{net, num, time};
 
 pub use bridge::Bridge;
+use control::Control;
 pub use dialer::Dialer;
 use dope::core::driver::schedule::clock;
 use o3::base::{cell::region::Identity, num::bounded};
@@ -9,6 +10,8 @@ use crate::conn::{
     id,
     life::{options, tls::clients},
 };
+use crate::runtime::mux::router;
+use crate::{proto::datagram, runtime::endpoint};
 
 mod auth;
 mod bridge;
@@ -18,6 +21,29 @@ mod dialer;
 pub mod life;
 pub mod protocol;
 pub mod raw;
+
+type Split<'view, 'd, const ID: u8, P, M> = (
+    <P as raw::Control<'d>>::View<'view>,
+    &'view life::Table<'d, ID>,
+    &'view mut router::State<'d, M, (), ID, <P as protocol::Protocol<'d>>::Receive>,
+);
+
+/// The dialer binds its protocol bridge and receive storage to the same endpoint.
+type Endpoint<'pool, 'd, const ID: u8, P, B, A> = endpoint::Endpoint<
+    'd,
+    ID,
+    Bridge<'d, ID, P, B>,
+    <P as protocol::Protocol<'d>>::Receive,
+    endpoint::Idle,
+    A,
+    endpoint::Native<
+        'd,
+        ID,
+        Bridge<'d, ID, P, B>,
+        <P as protocol::Protocol<'d>>::Receive,
+        datagram::Sealed<'pool>,
+    >,
+>;
 
 /// Stable identity of one configured remote endpoint.
 ///
@@ -99,7 +125,7 @@ pub struct AttemptScope<'scope, 'd> {
     _brand: Identity<'scope>,
 }
 
-impl<'scope, 'd> AttemptScope<'scope, 'd> {
+impl<'d> AttemptScope<'_, 'd> {
     pub fn id(&self) -> AttemptId {
         self.id
     }
@@ -144,6 +170,36 @@ pub struct RetryScope<'scope> {
 }
 
 impl<'scope> RetryScope<'scope> {
+    fn new(
+        brand: Identity<'scope>,
+        previous: AttemptId,
+        ordinal: num::NonZero<u32>,
+        restart: bool,
+    ) -> Result<Self, Exhausted> {
+        let prior = bounded::raw::NonZeroU32::new(previous.generation.get())
+            .ok_or(Exhausted::Generation)?;
+        let next = if restart {
+            num::NonZero::<u32>::MIN
+        } else {
+            ordinal.checked_add(1).ok_or(Exhausted::Ordinal)?
+        };
+        Ok(Self {
+            domain: previous.domain,
+            slot: previous.slot,
+            prior,
+            previous_ordinal: ordinal,
+            next_ordinal: next,
+            _brand: brand,
+        })
+    }
+
+    fn next_state(&self) -> AttemptState {
+        AttemptState {
+            generation: num::NonZero::<u32>::MIN.saturating_add(self.prior.get()),
+            ordinal: self.next_ordinal,
+        }
+    }
+
     pub fn previous_id(&self) -> AttemptId {
         AttemptId {
             domain: self.domain,
@@ -157,11 +213,7 @@ impl<'scope> RetryScope<'scope> {
     }
 
     pub fn next_id(&self) -> AttemptId {
-        AttemptId {
-            domain: self.domain,
-            slot: self.slot,
-            generation: num::NonZero::<u32>::MIN.saturating_add(self.prior.get()),
-        }
+        self.next_state().id(self.domain, self.slot)
     }
 
     pub fn next_attempt(&self) -> u32 {
@@ -193,93 +245,19 @@ pub(in crate::client) struct AttemptState {
     ordinal: num::NonZero<u32>,
 }
 
-#[derive(Clone, Copy)]
-pub(in crate::client) struct Successor {
-    next: AttemptState,
-    prior: bounded::raw::NonZeroU32<1, { u32::MAX - 1 }>,
-    ordinal: num::NonZero<u32>,
-}
-
-impl Successor {
-    pub(in crate::client) const fn state(self) -> AttemptState {
-        self.next
-    }
-
-    pub(in crate::client) fn retry_scope<'scope>(
-        self,
-        brand: Identity<'scope>,
-        domain: id::Domain,
-        slot: SlotId,
-    ) -> RetryScope<'scope> {
-        RetryScope {
-            domain,
-            slot,
-            prior: self.prior,
-            previous_ordinal: self.ordinal,
-            next_ordinal: self.next.ordinal_raw(),
-            _brand: brand,
-        }
-    }
-}
-
 impl AttemptState {
     pub(in crate::client) fn initial() -> Self {
-        Self::from_parts(num::NonZero::<u32>::MIN, num::NonZero::<u32>::MIN)
-    }
-
-    fn from_parts(epoch: num::NonZero<u32>, ordinal: num::NonZero<u32>) -> Self {
         Self {
-            generation: epoch,
-            ordinal,
+            generation: num::NonZero::<u32>::MIN,
+            ordinal: num::NonZero::<u32>::MIN,
         }
-    }
-
-    fn generation(self) -> num::NonZero<u32> {
-        self.generation
-    }
-
-    fn ordinal_raw(self) -> num::NonZero<u32> {
-        self.ordinal
     }
 
     pub(in crate::client) fn id(self, domain: id::Domain, slot: SlotId) -> AttemptId {
         AttemptId {
             domain,
             slot,
-            generation: self.generation(),
-        }
-    }
-
-    pub(in crate::client) fn try_next(self, restart: bool) -> Result<Successor, Exhausted> {
-        let prior =
-            bounded::raw::NonZeroU32::new(self.generation().get()).ok_or(Exhausted::Generation)?;
-        let epoch = num::NonZero::<u32>::MIN.saturating_add(prior.get());
-        let ordinal = if restart {
-            num::NonZero::<u32>::MIN
-        } else {
-            self.ordinal_raw()
-                .checked_add(1)
-                .ok_or(Exhausted::Ordinal)?
-        };
-        Ok(Successor {
-            next: Self::from_parts(epoch, ordinal),
-            prior,
-            ordinal: self.ordinal_raw(),
-        })
-    }
-
-    pub(in crate::client) fn scope<'scope, 'd>(
-        self,
-        brand: Identity<'scope>,
-        domain: id::Domain,
-        slot: SlotId,
-        started: clock::Moment<'d>,
-    ) -> AttemptScope<'scope, 'd> {
-        AttemptScope {
-            id: self.id(domain, slot),
-            ordinal: self.ordinal_raw(),
-            started_at: started,
-            _brand: brand,
+            generation: self.generation,
         }
     }
 }
@@ -342,8 +320,6 @@ const _: () = {
     assert!(std::mem::size_of::<AttemptState>() == std::mem::size_of::<u64>());
     assert!(std::mem::align_of::<AttemptState>() == std::mem::align_of::<u64>());
     assert!(std::mem::size_of::<Option<AttemptState>>() == std::mem::size_of::<u64>());
-    assert!(std::mem::size_of::<Successor>() == 2 * std::mem::size_of::<u64>());
-    assert!(!std::mem::needs_drop::<Successor>());
     assert!(
         std::mem::size_of::<AttemptScope<'static, 'static>>()
             == std::mem::size_of::<(AttemptId, u32, time::Instant)>()

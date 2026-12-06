@@ -31,9 +31,7 @@ pub(super) enum Link<'life, 's, 'd: 'life, ID: Identity, const LANES: usize, con
     Retiring(Retiring<'life, 's, 'd, ID, LANES, N>),
 }
 
-impl<'life, 's, 'd: 'life, ID: Identity, const LANES: usize, const N: usize>
-    Link<'life, 's, 'd, ID, LANES, N>
-{
+impl<'d, ID: Identity, const LANES: usize, const N: usize> Link<'_, '_, 'd, ID, LANES, N> {
     pub(super) const fn token(self) -> conn::Id<'d, ID> {
         match self {
             Self::Open(bind) => bind.token,

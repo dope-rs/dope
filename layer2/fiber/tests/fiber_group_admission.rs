@@ -1,6 +1,5 @@
 use dope::manifold::timing::Throughput;
 use dope_test::harness::Executor;
-use dope_test::reclaim::Events;
 use o3::base::num::Epoch;
 use std::{cell::Cell, mem::MaybeUninit, pin::Pin, time::Instant};
 
@@ -22,9 +21,8 @@ pub mod common;
 fn transfers_one_credit() {
     {
         let config = Config::for_profile::<Throughput>();
-        let mut reports = Events::default();
         Executor((), config)
-            .try_run(&mut reports, |core| {
+            .try_clean(|core| {
                 let (_, context, schedule) = core.split();
                 let turn = schedule.begin_at(Sample::new(Instant::now()));
                 let driver = context.context();
@@ -71,7 +69,6 @@ fn transfers_one_credit() {
                 assert!(!group.is_ready());
             })
             .expect("driver lifecycle");
-        reports.assert_empty();
     }
 }
 
@@ -83,9 +80,8 @@ fn seed_failure_drops() {
 
     {
         let config = Config::for_profile::<Tight>();
-        let mut reports = Events::default();
         Executor((), config)
-            .try_run(&mut reports, |core| {
+            .try_clean(|core| {
                 let driver = core.driver();
                 let core = driver.driver_ref();
                 let targets = core.targets::<KeyTag<0>>();
@@ -144,7 +140,6 @@ fn seed_failure_drops() {
                 assert_eq!((polls.get(), drops.get()), (0, 5));
             })
             .expect("driver lifecycle");
-        reports.assert_empty();
     }
 }
 
@@ -156,9 +151,8 @@ fn seed_partial_drop() {
 
     {
         let config = Config::for_profile::<Throughput>();
-        let mut reports = Events::default();
         Executor((), config)
-            .try_run(&mut reports, |core| {
+            .try_clean(|core| {
                 let (_, context, schedule) = core.split();
                 let turn = schedule.begin_at(Sample::new(Instant::now()));
                 let driver = context.context();
@@ -244,6 +238,5 @@ fn seed_partial_drop() {
                 assert!(matches!(root.take(), schedule::ready::Readiness::Idle));
             })
             .expect("driver lifecycle");
-        reports.assert_empty();
     }
 }

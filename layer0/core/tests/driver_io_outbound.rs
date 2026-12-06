@@ -1,10 +1,15 @@
 use dope_core::{
     driver,
     driver::route::{Identity, KeyTag},
-    io::fd::outbound::{Error, Reserved},
+    io::{
+        fd::{
+            handles::Descriptor,
+            outbound::{Error, Reserved},
+        },
+        socket::install::Install,
+    },
 };
 use dope_test::harness::Executor;
-use dope_test::reclaim::Events;
 use o3::depot::arena::slab::Vacancy;
 
 use crate::common::driver::support::Targets as _;
@@ -43,12 +48,11 @@ fn assert_capacity<'d, ID: Identity>(
 
 #[test]
 fn rejects_empty_slots() {
-    let mut reports = Events(Vec::new());
     Executor(
         (),
         settings::Config::for_profile::<profile::Datagram<2, 8>>(),
     )
-    .try_run(&mut reports, |core| {
+    .try_clean(|core| {
         let access = core.driver();
         assert!(matches!(
             Reserved::<KeyTag<ROUTE>>::try_new(access, EMPTY),
@@ -56,18 +60,16 @@ fn rejects_empty_slots() {
         ));
     })
     .expect("native retirement");
-    reports.assert_empty();
 }
 
 #[test]
 fn reports_capacity() {
-    let mut reports = Events(Vec::new());
     Executor(
         (),
         settings::Config::for_profile::<profile::Datagram<2, 8>>()
             .with_files(settings::FileSlots::fixed::<2, 1>()),
     )
-    .try_run(&mut reports, |core| {
+    .try_clean(|core| {
         let access = core.driver();
         assert!(matches!(
             Reserved::<KeyTag<ROUTE>>::try_new(access, TWO),
@@ -78,17 +80,15 @@ fn reports_capacity() {
         ));
     })
     .expect("native retirement");
-    reports.assert_empty();
 }
 
 #[test]
 fn issues_owned_slots() {
-    let mut reports = Events(Vec::new());
     Executor(
         (),
         settings::Config::for_profile::<profile::Datagram<2, 8>>(),
     )
-    .try_run(&mut reports, |core| {
+    .try_clean(|core| {
         let access = core.driver();
         let held = Reserved::<KeyTag<ROUTE>>::try_new(access, ONE).expect("outbound reservation");
         let driver = access.driver_ref();
@@ -102,18 +102,16 @@ fn issues_owned_slots() {
         ));
     })
     .expect("native retirement");
-    reports.assert_empty();
 }
 
 #[test]
 fn reclaims_unused() {
-    let mut reports = Events(Vec::new());
     Executor(
         (),
         settings::Config::for_profile::<profile::Datagram<2, 8>>()
             .with_files(settings::FileSlots::fixed::<2, 1>()),
     )
-    .try_run(&mut reports, |core| {
+    .try_clean(|core| {
         let (_, driver, control) = core.split();
         let mut turn = control.begin();
         {
@@ -135,18 +133,16 @@ fn reclaims_unused() {
         assert_capacity(&second, access.driver_ref(), ONE);
     })
     .expect("native retirement");
-    reports.assert_empty();
 }
 
 #[test]
 fn waits_for_last_fd() {
-    let mut reports = Events(Vec::new());
     Executor(
         (),
         settings::Config::for_profile::<profile::Datagram<2, 8>>()
             .with_files(settings::FileSlots::fixed::<2, 3>()),
     )
-    .try_run(&mut reports, |core| {
+    .try_clean(|core| {
         let (_, driver, control) = core.split();
         let mut turn = control.begin();
         let access = driver.context();
@@ -187,18 +183,16 @@ fn waits_for_last_fd() {
         assert_capacity(&next, access.driver_ref(), THREE);
     })
     .expect("native retirement");
-    reports.assert_empty();
 }
 
 #[test]
 fn releases_unsubmitted() {
-    let mut reports = Events(Vec::new());
     Executor(
         (),
         settings::Config::for_profile::<profile::Datagram<2, 8>>()
             .with_files(settings::FileSlots::fixed::<2, 300>()),
     )
-    .try_run(&mut reports, |core| {
+    .try_clean(|core| {
         let access = core.driver();
         let held = Reserved::<KeyTag<ROUTE>>::try_new(access, THREE_HUNDRED)
             .expect("outbound reservation");
@@ -226,18 +220,16 @@ fn releases_unsubmitted() {
         ));
     })
     .expect("native retirement");
-    reports.assert_empty();
 }
 
 #[test]
 fn enforces_slot_authority() {
-    let mut reports = Events(Vec::new());
     Executor(
         (),
         settings::Config::for_profile::<profile::Datagram<2, 8>>()
             .with_files(settings::FileSlots::fixed::<2, 1>()),
     )
-    .try_run(&mut reports, |core| {
+    .try_clean(|core| {
         let access = core.driver();
         let held = Reserved::<KeyTag<ROUTE>>::try_new(access, ONE).expect("outbound reservation");
         let owner = access
@@ -256,18 +248,16 @@ fn enforces_slot_authority() {
         assert!(matches!(held.bind(owner), Err(Vacancy::Full)));
     })
     .expect("native retirement");
-    reports.assert_empty();
 }
 
 #[test]
 fn enforces_route_domain() {
-    let mut reports = Events(Vec::new());
     Executor(
         (),
         settings::Config::for_profile::<profile::Datagram<2, 8>>()
             .with_files(settings::FileSlots::fixed::<2, 2>()),
     )
-    .try_run(&mut reports, |core| {
+    .try_clean(|core| {
         let access = core.driver();
         {
             let first = Reserved::<KeyTag<ROUTE>>::try_new(access, ONE).expect("first domain");
@@ -284,18 +274,16 @@ fn enforces_route_domain() {
         assert_capacity(&reused, access.driver_ref(), ONE);
     })
     .expect("native retirement");
-    reports.assert_empty();
 }
 
 #[test]
 fn reuses_released_groups() {
-    let mut reports = Events(Vec::new());
     Executor(
         (),
         settings::Config::for_profile::<profile::Datagram<2, 8>>()
             .with_files(settings::FileSlots::fixed::<2, 8>()),
     )
-    .try_run(&mut reports, |core| {
+    .try_clean(|core| {
         let access = core.driver();
         let (first, third) = {
             let first = Reserved::<KeyTag<ROUTE>>::try_new(access, THREE).expect("first");
@@ -315,18 +303,19 @@ fn reuses_released_groups() {
         assert_capacity(&third, access.driver_ref(), ONE);
     })
     .expect("native retirement");
-    reports.assert_empty();
 }
 
 #[test]
 fn reuses_fragmented_groups() {
-    let mut reports = Events(Vec::new());
     Executor(
         (),
         settings::Config::for_profile::<profile::Datagram<2, 8>>()
             .with_files(settings::FileSlots::fixed::<2, 10>()),
     )
-    .try_run(&mut reports, |core| {
+    .try_clean(|core| {
+        let (solo, _) =
+            Install::bind_udp(core.driver(), common::LOCALHOST, common::DATAGRAM).expect("socket");
+        let physical = solo.index();
         let access = core.driver();
         let (upper, lowest, lower) = {
             let highest = Reserved::<KeyTag<ROUTE>>::try_new(access, TWO).expect("highest");
@@ -353,20 +342,24 @@ fn reuses_fragmented_groups() {
         assert_capacity(&hole, access.driver_ref(), TWO);
         assert_capacity(&upper, access.driver_ref(), TWO);
         assert_capacity(&lower, access.driver_ref(), TWO);
+        core.split().1.release(Descriptor::from(solo));
+        core.quiesce();
+        let (reused, _) =
+            Install::bind_udp(core.driver(), common::LOCALHOST, common::DATAGRAM).expect("reuse");
+        assert_eq!(reused.index(), physical);
+        core.split().1.release(Descriptor::from(reused));
     })
     .expect("native retirement");
-    reports.assert_empty();
 }
 
 #[test]
 fn collects_free_slots() {
-    let mut reports = Events(Vec::new());
     Executor(
         (),
         settings::Config::for_profile::<profile::Datagram<2, 8>>()
             .with_files(settings::FileSlots::fixed::<2, 8>()),
     )
-    .try_run(&mut reports, |core| {
+    .try_clean(|core| {
         let access = core.driver();
         let (second, third) = {
             let first = Reserved::<KeyTag<ROUTE>>::try_new(access, THREE).expect("first");
@@ -385,17 +378,15 @@ fn collects_free_slots() {
         assert_capacity(&held, access.driver_ref(), EIGHT);
     })
     .expect("native retirement");
-    reports.assert_empty();
 }
 
 #[test]
 fn rolls_back_route() {
-    let mut reports = Events(Vec::new());
     Executor(
         (),
         settings::Config::for_profile::<profile::Datagram<2, 8>>(),
     )
-    .try_run(&mut reports, |core| {
+    .try_clean(|core| {
         let access = core.driver();
         assert!(
             Owner::<KeyTag<ROUTE>>::try_reserve(access).is_ok(),
@@ -415,5 +406,4 @@ fn rolls_back_route() {
         route.release(access);
     })
     .expect("native retirement");
-    reports.assert_empty();
 }

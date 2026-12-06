@@ -54,6 +54,18 @@ pub enum Observation<'d> {
     Failure(Option<&'d conn::Failure>),
 }
 
+impl Ingress {
+    pub fn success(event: Observation<'_>) {
+        assert!(matches!(
+            event,
+            Observation::Deadline(Ok(()))
+                | Observation::Write(Ok(()))
+                | Observation::Owned(Ok(()))
+                | Observation::Replay
+        ));
+    }
+}
+
 pub enum Ingress {
     Fail,
     AcceptFailure(receive::Failure),

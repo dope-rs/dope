@@ -1,6 +1,6 @@
-use o3::buffer::{self, resident};
+use o3::buffer::resident;
 
-use crate::client::session::codec::{Codec, staging::Direct, storage::Edit};
+use crate::client::session::codec::{Codec, staging::Direct};
 
 pub struct Bytes;
 
@@ -15,14 +15,6 @@ impl Codec for Bytes {
 
     fn input<'d, S>(&self, source: S, _: resident::Budget<'d>) -> (S, ()) {
         (source, ())
-    }
-
-    fn source<S: buffer::raw::Source>(storage: &S) -> &S {
-        storage
-    }
-
-    fn edit<S>(storage: &mut S) -> Edit<'_, S> {
-        Edit::new(storage)
     }
 }
 

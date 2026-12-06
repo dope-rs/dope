@@ -1,4 +1,4 @@
-use dope_core::executor::session::Session;
+use dope_core::executor::session::PROPAGATE;
 pub mod common;
 
 use std::time::Duration;
@@ -52,13 +52,14 @@ fn batched_keeps_cause() {
                         .expect("install listener");
 
                     let addr = listener.local_addr();
-                    let result = Session::run_for(scope, listener, Duration::from_secs(2), |app| {
-                        let peer = Peer::at(addr).try_connect().expect("connect peer");
-                        peer.write_all(b"failure").expect("write receive");
-                        fibers::TEST
-                            .try_wait(app, &state.closed, 1)
-                            .expect("drive failed receive");
-                    });
+                    let result =
+                        PROPAGATE.run_for(scope, listener, Duration::from_secs(2), |app| {
+                            let peer = Peer::at(addr).try_connect().expect("connect peer");
+                            peer.write_all(b"failure").expect("write receive");
+                            fibers::TEST
+                                .try_wait(app, &state.closed, 1)
+                                .expect("drive failed receive");
+                        });
                     assert!(result.is_ok(), "finish failed receive");
                 };
                 state.check();
@@ -98,13 +99,14 @@ fn scoped_keeps_cause() {
                         .expect("install listener");
 
                     let addr = listener.local_addr();
-                    let result = Session::run_for(scope, listener, Duration::from_secs(2), |app| {
-                        let peer = Peer::at(addr).try_connect().expect("connect peer");
-                        peer.write_all(b"failure").expect("write receive");
-                        fibers::TEST
-                            .try_wait(app, &state.closed, 1)
-                            .expect("drive failed receive");
-                    });
+                    let result =
+                        PROPAGATE.run_for(scope, listener, Duration::from_secs(2), |app| {
+                            let peer = Peer::at(addr).try_connect().expect("connect peer");
+                            peer.write_all(b"failure").expect("write receive");
+                            fibers::TEST
+                                .try_wait(app, &state.closed, 1)
+                                .expect("drive failed receive");
+                        });
                     assert!(result.is_ok(), "finish failed receive");
                 };
                 state.check();

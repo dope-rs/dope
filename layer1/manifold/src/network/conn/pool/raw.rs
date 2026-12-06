@@ -1,9 +1,19 @@
-use std::{mem::MaybeUninit, ptr::NonNull};
+use std::{
+    marker,
+    mem::{self, MaybeUninit},
+    ptr::NonNull,
+};
 
-use dope_core::driver::{route::Identity, schedule::clock};
+use dope_core::{
+    driver::{
+        route::{self, Identity, KeyTag, indices, table},
+        schedule::clock,
+    },
+    io::socket,
+};
 use o3::{
-    alloc,
-    depot::{capacity, heap},
+    alloc::{self, array},
+    depot::{self, capacity, heap, index::Stored},
 };
 
 use crate::network::{
@@ -40,7 +50,7 @@ pub(crate) struct TimerSlot<'a, 'd, ID: Identity, K: Copy + Ord, L: Copy, const 
     position: u32,
 }
 
-impl<'d, ID: Identity, K: Copy + Ord, L: Copy> Timers<'d, ID, K, L> {
+impl<ID: Identity, K: Copy + Ord, L: Copy> Timers<'_, ID, K, L> {
     pub(crate) fn try_new(cap: capacity::Count) -> Result<Self, heap::Error> {
         Ok(Self {
             heap: heap::raw::Capacity::try_new(cap)?.repeat(MaybeUninit::uninit())?,
@@ -164,7 +174,7 @@ impl<'a, 'd, ID: Identity, K: Copy + Ord, L: Copy> TimerSlot<'a, 'd, ID, K, L, f
     }
 }
 
-impl<'a, 'd, ID: Identity, K: Copy + Ord, L: Copy> TimerSlot<'a, 'd, ID, K, L, true> {
+impl<'d, ID: Identity, K: Copy + Ord, L: Copy> TimerSlot<'_, 'd, ID, K, L, true> {
     pub(crate) fn key(&self) -> pool::Key<'d, ID> {
         self.key
     }
@@ -182,5 +192,84 @@ impl<'a, 'd, ID: Identity, K: Copy + Ord, L: Copy> TimerSlot<'a, 'd, ID, K, L, t
     pub(crate) fn remove(self) {
         // SAFETY: removal consumes the initialized member. Its Copy resident has no destructor.
         unsafe { heap::raw::Source::remove(&mut self.table.heap, self.position as usize) };
+    }
+}
+
+// SAFETY: every compact route slot round-trips with both owner brands intact;
+// scalar conversions are deterministic and cannot panic or reenter storage.
+unsafe impl<ID: Identity> depot::raw::Compact for pool::Physical<'_, ID> {
+    const MAX: u32 = route::SLOT_MASK as u32;
+
+    fn into_raw(self) -> u32 {
+        self.lane.index().get()
+    }
+
+    unsafe fn from_raw(raw: u32) -> Self {
+        use o3::depot::raw::Compact;
+        Self {
+            // SAFETY: Compact bounds `raw` by Self::MAX.
+            lane: unsafe { <indices::SlotIndex as Compact>::from_raw(raw) },
+            brand: marker::PhantomData,
+        }
+    }
+}
+
+const _: () = {
+    assert!(mem::size_of::<pool::Physical<'static, KeyTag<0>>>() == mem::size_of::<u32>());
+    assert!(mem::align_of::<pool::Physical<'static, KeyTag<0>>>() == mem::align_of::<u32>());
+};
+
+// SAFETY: the driver identity stores the complete target, including its route and epoch.
+unsafe impl<'d, ID: Identity> depot::raw::Key for pool::Key<'d, ID> {
+    type Raw = route::raw::Identity<'d, ID>;
+
+    const VACANT: Self::Raw = Self::Raw::VACANT;
+
+    fn index(self) -> usize {
+        self.lane().index().into_usize()
+    }
+
+    fn into_raw(self) -> Self::Raw {
+        Self::Raw::from_target(self.target())
+    }
+
+    fn from_raw(stored: Stored<Self>) -> Self {
+        // SAFETY: the depot stored this occupied encoding in this exact key domain.
+        Self::from_target(unsafe { stored.into_raw().target() })
+    }
+}
+
+pub(crate) struct AddressTable<'d, ID: Identity, A: socket::Prepared> {
+    slots: array::raw::Block<MaybeUninit<A>, capacity::Count>,
+    route: marker::PhantomData<route::Target<'d, ID>>,
+}
+
+impl<'d, ID: Identity, A: socket::Prepared> AddressTable<'d, ID, A> {
+    pub(super) fn try_new(cap: table::Capacity) -> Result<Self, alloc::Error> {
+        Ok(Self {
+            slots: array::raw::Block::try_new(cap.count(), ())?,
+            route: marker::PhantomData,
+        })
+    }
+
+    /// # Safety
+    /// The outgoing connection holds this table's vacancy at this key until publication.
+    pub(crate) unsafe fn write(&mut self, key: pool::Key<'d, ID>, peer: A) {
+        // SAFETY: the retained vacancy supplies the unique physical address cell.
+        unsafe { self.slots.get_unchecked_mut(key.index().into_usize()) }.write(peer);
+    }
+
+    pub(crate) fn prepared<'w, W: wire::Spec + 'w>(&self, control: &Control<'w, 'd, ID, W>) -> &A
+    where
+        'd: 'w,
+        ID: 'w,
+    {
+        // SAFETY: Links writes the address before publishing this live connection.
+        // The table loan excludes replacement while the socket operation reads its cell.
+        unsafe {
+            self.slots
+                .get_unchecked(control.key.index().into_usize())
+                .assume_init_ref()
+        }
     }
 }

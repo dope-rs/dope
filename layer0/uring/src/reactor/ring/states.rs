@@ -99,7 +99,7 @@ impl<T: token::Codec, L: memory::raw::Canary, P: Copy + From<Primary> + From<mem
     }
 
     fn canary(ring: Ring<T>, primary: P, buffers: Canary<L>) -> Result<P, Self> {
-        let cleanup = match buffers.try_close() {
+        let cleanup = match buffers::Pending::from(buffers).try_close() {
             Ok(()) => {
                 return Pending::close_raw(ring.into_release(()), primary)
                     .map_err(|pending| Self(State::Unbound(pending)));

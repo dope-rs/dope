@@ -350,9 +350,8 @@ fn early_replay_and_tickets() {
                     Vec::new()
                 };
                 let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-                let mut teardown = recovery::Teardown::new([route::Id::fixed::<0>()]);
-                Executor(source, settings)
-                    .try_run(&mut teardown, |core| {
+                recovery::Teardown::new([route::Id::fixed::<0>()])
+                    .try_run(Executor(source, settings), |core| {
                         let mut relaylog = relay::Events::default();
                         let exhaust = (resumed && limit == Some(4)) || close;
                         let (endpoint, bound) = {
@@ -370,364 +369,377 @@ fn early_replay_and_tickets() {
                             (endpoint, bound)
                         };
                         let remote = endpoint.local_addr();
-                        session::Session::run_for(core, endpoint, TIMEOUT, |app| {
-                            udp::send(&socket, remote, &initial).expect("send datagram");
-                            if let Some(early) = &early {
-                                udp::send(&socket, remote, early).expect("send datagram");
-                            }
-                            if exhaust {
-                                let credited = initial.len() + early.as_ref().map_or(0, Vec::len);
-                                budget::exhaust(
-                                    app,
-                                    &socket,
-                                    &initial,
-                                    &mut input,
-                                    credited as u64,
-                                    close.then_some(&peer),
-                                    bound,
-                                );
-                                stop.fire().expect("amplification shutdown");
-                                return app.run(TIMEOUT).map(|_| ());
-                            }
-                            let mut tlsdone = None;
-                            let mut received = Vec::new();
-                            let (finish, handle) = loop {
-                                if read
-                                    && let Some(wire) = udp::recv(&socket, remote, &mut input)
-                                        .expect("receive datagram")
-                                {
-                                    peer.receive(wire, &socket, remote, None)
-                                        .expect("handshake epochs");
-                                    if tlsdone.is_none() {
-                                        match peer.finish(None) {
-                                            Err(packet::Error::NotDone) => {}
-                                            result => {
-                                                tlsdone = Some(result.expect("client Finished"))
+                        session::PROPAGATE
+                            .run_for(core, endpoint, TIMEOUT, |app| {
+                                udp::send(&socket, remote, &initial).expect("send datagram");
+                                if let Some(early) = &early {
+                                    udp::send(&socket, remote, early).expect("send datagram");
+                                }
+                                if exhaust {
+                                    let credited =
+                                        initial.len() + early.as_ref().map_or(0, Vec::len);
+                                    budget::exhaust(
+                                        app,
+                                        &socket,
+                                        &initial,
+                                        &mut input,
+                                        credited as u64,
+                                        close.then_some(&peer),
+                                        bound,
+                                    );
+                                    stop.fire().expect("amplification shutdown");
+                                    return app.run(TIMEOUT).map(|_| ());
+                                }
+                                let mut tlsdone = None;
+                                let mut received = Vec::new();
+                                let (finish, handle) = loop {
+                                    if read
+                                        && let Some(wire) = udp::recv(&socket, remote, &mut input)
+                                            .expect("receive datagram")
+                                    {
+                                        peer.receive(wire, &socket, remote, None)
+                                            .expect("handshake epochs");
+                                        if tlsdone.is_none() {
+                                            match peer.finish(None) {
+                                                Err(packet::Error::NotDone) => {}
+                                                result => {
+                                                    tlsdone = Some(result.expect("client Finished"))
+                                                }
                                             }
                                         }
                                     }
-                                }
-                                let mut turn = app.turn(bound).expect("early turn");
-                                if let Some((mut endpoint, step)) = turn.step() {
-                                    let now = step.now();
-                                    healthy(endpoint.handler());
-                                    if let Some(handle) =
-                                        endpoint.handler().created.first().copied()
-                                    {
-                                        assert_live(
-                                            endpoint.connections(now),
-                                            handle,
-                                            |mut conn| {
-                                                assert!(
-                                                    !conn
-                                                        .view()
-                                                        .output()
-                                                        .lifecycle
-                                                        .state
-                                                        .is_ready()
-                                                );
-                                                if resumed {
-                                                    let stream =
-                                                        conn.registry()
+                                    let mut turn = app.turn(bound).expect("early turn");
+                                    if let Some((mut endpoint, step)) = turn.step() {
+                                        let now = step.now();
+                                        healthy(endpoint.handler());
+                                        if let Some(handle) =
+                                            endpoint.handler().created.first().copied()
+                                        {
+                                            assert_live(
+                                                endpoint.connections(now),
+                                                handle,
+                                                |mut conn| {
+                                                    assert!(
+                                                        !conn
+                                                            .view()
+                                                            .output()
+                                                            .lifecycle
+                                                            .state
+                                                            .is_ready()
+                                                    );
+                                                    if resumed {
+                                                        let stream = conn
+                                                            .registry()
                                                             .resolve_recv(Id::new(0).expect(
                                                                 "peer bidirectional stream",
                                                             ))
                                                             .expect("incoming stream direction");
-                                                    conn.receiver()
-                                                        .recv(stream, &mut received)
-                                                        .expect("early receive capacity");
-                                                    assert!(received.len() <= earlylen);
-                                                }
-                                            },
-                                        );
-                                        if resumed
-                                            && limit.is_none()
-                                            && counts != [0]
-                                            && received.len() == earlylen
-                                        {
-                                            assert_eq!(received, &expected[..earlylen]);
-                                            let _ =
-                                                turn.finish().expect("finish early identity turn");
-                                            stop.fire().expect("early identity shutdown");
-                                            return app.run(TIMEOUT).map(|_| ());
-                                        }
-                                        if (!resumed || received.len() == earlylen)
-                                            && let Some(finish) = tlsdone.take()
-                                        {
-                                            if resumed && disable {
-                                                let ((), count) = Tracker::count(|| {
-                                                    endpoint
-                                                        .authority()
-                                                        .expect("same live authority")
-                                                        .reject_early();
-                                                });
-                                                assert_eq!(count, 0);
+                                                        conn.receiver()
+                                                            .recv(stream, &mut received)
+                                                            .expect("early receive capacity");
+                                                        assert!(received.len() <= earlylen);
+                                                    }
+                                                },
+                                            );
+                                            if resumed
+                                                && limit.is_none()
+                                                && counts != [0]
+                                                && received.len() == earlylen
+                                            {
+                                                assert_eq!(received, &expected[..earlylen]);
+                                                let _ = turn
+                                                    .finish()
+                                                    .expect("finish early identity turn");
+                                                stop.fire().expect("early identity shutdown");
+                                                return app.run(TIMEOUT).map(|_| ());
                                             }
-                                            let _ = turn.finish().expect("finish early turn");
-                                            break (finish, handle);
+                                            if (!resumed || received.len() == earlylen)
+                                                && let Some(finish) = tlsdone.take()
+                                            {
+                                                if resumed && disable {
+                                                    let ((), count) = Tracker::count(|| {
+                                                        endpoint
+                                                            .authority()
+                                                            .expect("same live authority")
+                                                            .reject_early();
+                                                    });
+                                                    assert_eq!(count, 0);
+                                                }
+                                                let _ = turn.finish().expect("finish early turn");
+                                                break (finish, handle);
+                                            }
                                         }
                                     }
+                                    turn.wait(bound, Duration::from_millis(10))
+                                        .expect("early wait");
+                                };
+                                if resumed {
+                                    assert_eq!(received, &expected[..earlylen]);
                                 }
-                                turn.wait(bound, Duration::from_millis(10))
-                                    .expect("early wait");
-                            };
-                            if resumed {
-                                assert_eq!(received, &expected[..earlylen]);
-                            }
-                            udp::send(&socket, remote, &finish).expect("send datagram");
-                            wait_for(app, bound, WAIT, |Step(mut endpoint, step)| {
-                                let now = step.now();
-                                healthy(endpoint.handler());
-                                let (_, _, view) =
-                                    endpoint.inspect(handle).expect("same live connection");
-                                if view.output().lifecycle.state.is_ready() {
-                                    if resumed {
-                                        assert_eq!(view.tls().peer.is_early(), earlylen != 0);
-                                    }
-                                    if resumed && limit.is_some() {
-                                        assert_live(
-                                            endpoint.connections(now),
-                                            handle,
-                                            |mut conn| {
-                                                for expected in [1, 5] {
+                                udp::send(&socket, remote, &finish).expect("send datagram");
+                                wait_for(app, bound, WAIT, |Step(mut endpoint, step)| {
+                                    let now = step.now();
+                                    healthy(endpoint.handler());
+                                    let (_, _, view) =
+                                        endpoint.inspect(handle).expect("same live connection");
+                                    if view.output().lifecycle.state.is_ready() {
+                                        if resumed {
+                                            assert_eq!(view.tls().peer.is_early(), earlylen != 0);
+                                        }
+                                        if resumed && limit.is_some() {
+                                            assert_live(
+                                                endpoint.connections(now),
+                                                handle,
+                                                |mut conn| {
+                                                    for expected in [1, 5] {
+                                                        assert_eq!(
+                                                            conn.sender()
+                                                                .open_bidi()
+                                                                .map(|stream| stream.id().get()),
+                                                            Ok(expected),
+                                                        );
+                                                    }
                                                     assert_eq!(
                                                         conn.sender()
                                                             .open_bidi()
                                                             .map(|stream| stream.id().get()),
-                                                        Ok(expected),
+                                                        Err(stream::Error::PeerLimit),
                                                     );
-                                                }
-                                                assert_eq!(
-                                                    conn.sender()
-                                                        .open_bidi()
-                                                        .map(|stream| stream.id().get()),
-                                                    Err(stream::Error::PeerLimit),
-                                                );
-                                                for expected in [3, 7] {
+                                                    for expected in [3, 7] {
+                                                        assert_eq!(
+                                                            conn.sender()
+                                                                .open_uni()
+                                                                .map(|stream| stream.id().get()),
+                                                            Ok(expected),
+                                                        );
+                                                    }
                                                     assert_eq!(
                                                         conn.sender()
                                                             .open_uni()
                                                             .map(|stream| stream.id().get()),
-                                                        Ok(expected),
+                                                        Err(stream::Error::PeerLimit),
                                                     );
-                                                }
-                                                assert_eq!(
+                                                    let stream = conn
+                                                        .registry()
+                                                        .resolve_bidi(
+                                                            Id::new(0)
+                                                                .expect("original peer stream"),
+                                                        )
+                                                        .expect("original response stream");
                                                     conn.sender()
-                                                        .open_uni()
-                                                        .map(|stream| stream.id().get()),
-                                                    Err(stream::Error::PeerLimit),
-                                                );
-                                                let stream = conn
-                                                    .registry()
-                                                    .resolve_bidi(
-                                                        Id::new(0).expect("original peer stream"),
-                                                    )
-                                                    .expect("original response stream");
-                                                conn.sender()
-                                                    .send(stream.send(), b"late-1rtt")
-                                                    .expect("established response credit");
-                                            },
-                                        );
-                                    }
-                                    true
-                                } else {
-                                    false
-                                }
-                            })
-                            .expect("establishment turn");
-                            if resumed {
-                                let data = if limit.is_some() {
-                                    &[frame::TYPE_MAX_STREAMS_BIDI, 3][..]
-                                } else {
-                                    frames
-                                };
-                                let next = peer
-                                    .packet(data)
-                                    .expect("one-RTT continues application packet numbers");
-                                udp::send(&socket, remote, &next).expect("send datagram");
-                            }
-                            let mut late = Vec::new();
-                            let mut dropped: Option<(u64, usize)> = None;
-                            let mut ackwire = None;
-                            'appwire: loop {
-                                if (!resumed || limit.is_some())
-                                    && ackwire.is_none()
-                                    && let Some(wire) = udp::recv(&socket, remote, &mut input)
-                                        .expect("receive datagram")
-                                    && let Some(wire) = peer
-                                        .receive(wire, &socket, remote, None)
-                                        .expect("server packet epochs")
-                                    && let Some(ack) = application_ack(
-                                        &mut peer,
-                                        wire,
-                                        cache.map(Arc::as_ref),
-                                        &mut dropped,
-                                        resumed,
-                                        &mut late,
-                                    )
-                                {
-                                    if cache.is_some() {
-                                        ackwire = Some(ack);
-                                    } else {
-                                        udp::send(&socket, remote, &ack).expect("send datagram");
-                                    }
-                                }
-                                let mut turn = app.turn(bound).expect("application turn");
-                                let complete = if let Some((mut endpoint, step)) = turn.step() {
-                                    let now = step.now();
-                                    healthy(endpoint.handler());
-                                    if let Some(cache) = cache {
-                                        let (_, _, view) =
-                                            endpoint.inspect(handle).expect("same ticket server");
-                                        assert!(view.output().lifecycle.state.is_ready());
-                                        if dropped.is_some() {
-                                            assert_ne!(
-                                                view.output()
-                                                    .recovery
-                                                    .packet_journals
-                                                    .count(Epoch::Application),
-                                                0
-                                            );
-                                            assert!(
-                                                view.next_timer().is_some(),
-                                                "retained packet timer"
+                                                        .send(stream.send(), b"late-1rtt")
+                                                        .expect("established response credit");
+                                                },
                                             );
                                         }
-                                        if let Some(ack) = ackwire.take() {
-                                            let pending = view
-                                                .output()
-                                                .recovery
-                                                .packet_journals
-                                                .count(Epoch::Application);
-                                            let _ = turn
-                                                .finish()
-                                                .expect("finish ticket retransmission turn");
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                })
+                                .expect("establishment turn");
+                                if resumed {
+                                    let data = if limit.is_some() {
+                                        &[frame::TYPE_MAX_STREAMS_BIDI, 3][..]
+                                    } else {
+                                        frames
+                                    };
+                                    let next = peer
+                                        .packet(data)
+                                        .expect("one-RTT continues application packet numbers");
+                                    udp::send(&socket, remote, &next).expect("send datagram");
+                                }
+                                let mut late = Vec::new();
+                                let mut dropped: Option<(u64, usize)> = None;
+                                let mut ackwire = None;
+                                'appwire: loop {
+                                    if (!resumed || limit.is_some())
+                                        && ackwire.is_none()
+                                        && let Some(wire) = udp::recv(&socket, remote, &mut input)
+                                            .expect("receive datagram")
+                                        && let Some(wire) = peer
+                                            .receive(wire, &socket, remote, None)
+                                            .expect("server packet epochs")
+                                        && let Some(ack) = application_ack(
+                                            &mut peer,
+                                            wire,
+                                            cache.map(Arc::as_ref),
+                                            &mut dropped,
+                                            resumed,
+                                            &mut late,
+                                        )
+                                    {
+                                        if cache.is_some() {
+                                            ackwire = Some(ack);
+                                        } else {
                                             udp::send(&socket, remote, &ack)
                                                 .expect("send datagram");
-                                            loop {
-                                                let mut turn =
-                                                    app.turn(bound).expect("ticket ACK turn");
-                                                if let Some((endpoint, _)) = turn.step() {
-                                                    healthy(endpoint.handler());
-                                                    let (_, _, view) = endpoint
-                                                        .inspect(handle)
-                                                        .expect("same retained ticket connection");
-                                                    assert!(
-                                                        view.output().lifecycle.state.is_ready()
-                                                    );
-                                                    if view
-                                                        .output()
+                                        }
+                                    }
+                                    let mut turn = app.turn(bound).expect("application turn");
+                                    let complete = if let Some((mut endpoint, step)) = turn.step() {
+                                        let now = step.now();
+                                        healthy(endpoint.handler());
+                                        if let Some(cache) = cache {
+                                            let (_, _, view) = endpoint
+                                                .inspect(handle)
+                                                .expect("same ticket server");
+                                            assert!(view.output().lifecycle.state.is_ready());
+                                            if dropped.is_some() {
+                                                assert_ne!(
+                                                    view.output()
                                                         .recovery
                                                         .packet_journals
-                                                        .count(Epoch::Application)
-                                                        < pending
-                                                    {
-                                                        assert!(
-                                                            cache
-                                                                .take_tls13_ticket(
-                                                                    &ServerName::IpAddress(
-                                                                        Ipv4Addr::LOCALHOST.into()
-                                                                    ),
-                                                                )
-                                                                .is_some()
-                                                        );
-                                                        let _ = turn
-                                                            .finish()
-                                                            .expect("finish ticket ACK turn");
-                                                        break 'appwire;
-                                                    }
-                                                }
-                                                turn.wait(bound, Duration::from_millis(10))
-                                                    .expect("ticket ACK wait");
+                                                        .count(Epoch::Application),
+                                                    0
+                                                );
+                                                assert!(
+                                                    view.next_timer().is_some(),
+                                                    "retained packet timer"
+                                                );
                                             }
-                                        }
-                                        false
-                                    } else if resumed && limit.is_none() {
-                                        assert_live(
-                                            endpoint.connections(now),
-                                            handle,
-                                            |mut conn| {
-                                                let stream = conn
-                                                    .registry()
-                                                    .resolve_recv(
-                                                        Id::new(0).expect("original peer stream"),
-                                                    )
-                                                    .expect("incoming stream direction");
-                                                conn.receiver()
-                                                    .recv(stream, &mut late)
-                                                    .expect("one-RTT receive capacity");
-                                                assert!(late.len() <= expected.len());
-                                                late.len() == expected.len()
-                                            },
-                                        )
-                                    } else if resumed {
-                                        if late.len() == 9 {
+                                            if let Some(ack) = ackwire.take() {
+                                                let pending = view
+                                                    .output()
+                                                    .recovery
+                                                    .packet_journals
+                                                    .count(Epoch::Application);
+                                                let _ = turn
+                                                    .finish()
+                                                    .expect("finish ticket retransmission turn");
+                                                udp::send(&socket, remote, &ack)
+                                                    .expect("send datagram");
+                                                loop {
+                                                    let mut turn =
+                                                        app.turn(bound).expect("ticket ACK turn");
+                                                    if let Some((endpoint, _)) = turn.step() {
+                                                        healthy(endpoint.handler());
+                                                        let (_, _, view) =
+                                                            endpoint.inspect(handle).expect(
+                                                                "same retained ticket connection",
+                                                            );
+                                                        assert!(
+                                                            view.output()
+                                                                .lifecycle
+                                                                .state
+                                                                .is_ready()
+                                                        );
+                                                        if view
+                                                            .output()
+                                                            .recovery
+                                                            .packet_journals
+                                                            .count(Epoch::Application)
+                                                            < pending
+                                                        {
+                                                            assert!(
+                                                                cache
+                                                                    .take_tls13_ticket(
+                                                                        &ServerName::IpAddress(
+                                                                            Ipv4Addr::LOCALHOST
+                                                                                .into()
+                                                                        ),
+                                                                    )
+                                                                    .is_some()
+                                                            );
+                                                            let _ = turn
+                                                                .finish()
+                                                                .expect("finish ticket ACK turn");
+                                                            break 'appwire;
+                                                        }
+                                                    }
+                                                    turn.wait(bound, Duration::from_millis(10))
+                                                        .expect("ticket ACK wait");
+                                                }
+                                            }
+                                            false
+                                        } else if resumed && limit.is_none() {
                                             assert_live(
                                                 endpoint.connections(now),
                                                 handle,
-                                                |mut conn| match conn
-                                                    .sender()
-                                                    .open_bidi()
-                                                    .map(|stream| stream.id().get())
-                                                {
-                                                    Ok(id) => {
-                                                        assert_eq!(id, 9);
-                                                        true
-                                                    }
-                                                    Err(stream::Error::PeerLimit) => false,
-                                                    result => {
-                                                        result.expect("one-RTT stream admission");
-                                                        false
-                                                    }
+                                                |mut conn| {
+                                                    let stream = conn
+                                                        .registry()
+                                                        .resolve_recv(
+                                                            Id::new(0)
+                                                                .expect("original peer stream"),
+                                                        )
+                                                        .expect("incoming stream direction");
+                                                    conn.receiver()
+                                                        .recv(stream, &mut late)
+                                                        .expect("one-RTT receive capacity");
+                                                    assert!(late.len() <= expected.len());
+                                                    late.len() == expected.len()
                                                 },
                                             )
-                                        } else {
-                                            false
-                                        }
-                                    } else if let quic::Connection::Client(client) = &peer.tls {
-                                        if client.tls13_tickets_received() > 0 {
-                                            if disable {
-                                                endpoint
-                                                    .authority()
-                                                    .expect("disable before resumed accept")
-                                                    .reject_early();
+                                        } else if resumed {
+                                            if late.len() == 9 {
+                                                assert_live(
+                                                    endpoint.connections(now),
+                                                    handle,
+                                                    |mut conn| match conn
+                                                        .sender()
+                                                        .open_bidi()
+                                                        .map(|stream| stream.id().get())
+                                                    {
+                                                        Ok(id) => {
+                                                            assert_eq!(id, 9);
+                                                            true
+                                                        }
+                                                        Err(stream::Error::PeerLimit) => false,
+                                                        result => {
+                                                            result
+                                                                .expect("one-RTT stream admission");
+                                                            false
+                                                        }
+                                                    },
+                                                )
+                                            } else {
+                                                false
                                             }
-                                            true
+                                        } else if let quic::Connection::Client(client) = &peer.tls {
+                                            if client.tls13_tickets_received() > 0 {
+                                                if disable {
+                                                    endpoint
+                                                        .authority()
+                                                        .expect("disable before resumed accept")
+                                                        .reject_early();
+                                                }
+                                                true
+                                            } else {
+                                                false
+                                            }
                                         } else {
                                             false
                                         }
                                     } else {
                                         false
+                                    };
+                                    if complete {
+                                        let _ = turn.finish().expect("finish application turn");
+                                        break;
                                     }
-                                } else {
-                                    false
-                                };
-                                if complete {
-                                    let _ = turn.finish().expect("finish application turn");
-                                    break;
+                                    turn.wait(bound, Duration::from_millis(10))
+                                        .expect("application wait");
                                 }
-                                turn.wait(bound, Duration::from_millis(10))
-                                    .expect("application wait");
-                            }
-                            if resumed {
-                                assert_eq!(
-                                    late,
-                                    if limit.is_some() {
-                                        &b"late-1rtt"[..]
-                                    } else {
-                                        expected
-                                    }
-                                );
-                            }
-                            stop.fire().expect("shutdown");
-                            app.run(TIMEOUT).map(|_| ())
-                        })
-                        .expect("native retirement")
-                        .expect("application");
+                                if resumed {
+                                    assert_eq!(
+                                        late,
+                                        if limit.is_some() {
+                                            &b"late-1rtt"[..]
+                                        } else {
+                                            expected
+                                        }
+                                    );
+                                }
+                                stop.fire().expect("shutdown");
+                                app.run(TIMEOUT).map(|_| ())
+                            })
+                            .expect("native retirement")
+                            .expect("application");
                         healthy(&relaylog);
                     })
-                    .expect("driver retirement");
-                teardown.verify().expect("endpoint retirement");
+                    .expect("driver retirement")
+                    .expect("endpoint retirement");
             }
         }
     }

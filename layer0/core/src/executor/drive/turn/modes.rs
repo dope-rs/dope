@@ -5,16 +5,22 @@ use std::{
     pin,
 };
 
-use dope_sys::{engine::Mode, io::reactor::event::Report};
+use dope_sys::{
+    engine::Mode,
+    io::reactor::event::{self, Report},
+};
 use o3::{
     base::cell::{brand, region},
     mem::slot,
 };
 
 use crate::{
-    driver::schedule::{self, app},
+    driver::{
+        retained::flight,
+        schedule::{self, app},
+    },
     executor::{self, drive::turn::scope::Core},
-    io::event::{Dispatch, Output},
+    io::event::Dispatch,
     topology::lending,
 };
 
@@ -34,15 +40,15 @@ pub struct App<
 
 pub(crate) struct Boot;
 
-impl<'scope, 'turn, 'app, 'd: 'app, D, P, R, Q, O> Mode<'d, Q, O>
-    for Core<'scope, 'd, App<'turn, 'app, 'd, D, P>, R>
+impl<'scope, 'app, 'd: 'app, D, P, R, Q, O> Mode<'d, Q, O>
+    for Core<'scope, 'd, App<'_, 'app, 'd, D, P>, R>
 where
     D: executor::raw::App<'d>,
     P: lending::raw::Project<App = D>,
     R: Report<Event = crate::Reported>,
     O: executor::Startup<Q>,
 {
-    type Event = Output<'d>;
+    type Event = event::raw::Completion<'d, flight::Complete<'d>>;
     type Held = ();
     type Work = schedule::Turn<'scope, 'd>;
     type Pending<'p>
@@ -97,7 +103,7 @@ where
     fn park(&mut self) {
         self.turn.expire();
         drop(self.mode.state.take());
-        self.park_native();
+        executor::raw::Flat::run(self);
     }
 
     fn observed(observer: &O) -> ControlFlow<()> {
@@ -110,7 +116,7 @@ where
     R: Report<Event = crate::Reported>,
     O: executor::Startup<Q>,
 {
-    type Event = Output<'d>;
+    type Event = event::raw::Completion<'d, flight::Complete<'d>>;
     type Held = Infallible;
     type Work = schedule::Turn<'scope, 'd>;
     type Pending<'p>

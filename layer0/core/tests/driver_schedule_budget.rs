@@ -1,6 +1,5 @@
 use dope_core::io::{fd::handles::Descriptor, socket::install::Install};
 use dope_test::harness::Executor;
-use dope_test::reclaim::Events;
 use o3::base::num::Epoch;
 
 use crate::common::driver::support::Drain as _;
@@ -72,31 +71,32 @@ fn resume_refunds_delivery() {
             let mut seen = [false; COUNT];
             let total = Cell::new(0);
 
-            session::Session::run(
-                core,
-                Shutdown {
-                    socket: Descriptor::from(socket),
-                    targets,
-                    seen: &mut seen,
-                    total: &total,
-                },
-                |app| {
-                    let first = app
-                        .drive_on(
-                            Duration::from_secs(1),
-                            Seen {
-                                count: &total,
-                                expected: COUNT,
-                                first: None,
-                            },
-                        )
-                        .expect("terminal shutdown completions");
-                    if consts::OS == "macos" {
-                        assert_eq!(first, COUNT);
-                    }
-                },
-            )
-            .expect("shutdown owner retirement");
+            session::PROPAGATE
+                .run(
+                    core,
+                    Shutdown {
+                        socket: Descriptor::from(socket),
+                        targets,
+                        seen: &mut seen,
+                        total: &total,
+                    },
+                    |app| {
+                        let first = app
+                            .drive_on(
+                                Duration::from_secs(1),
+                                Seen {
+                                    count: &total,
+                                    expected: COUNT,
+                                    first: None,
+                                },
+                            )
+                            .expect("terminal shutdown completions");
+                        if consts::OS == "macos" {
+                            assert_eq!(first, COUNT);
+                        }
+                    },
+                )
+                .expect("shutdown owner retirement");
             assert_eq!(total.get(), COUNT);
             assert!(seen.into_iter().all(|seen| seen));
         })
@@ -109,9 +109,8 @@ fn reserve_is_atomic() {
     let config = settings::Config::for_profile::<profile::Datagram<2, 8>>()
         .with_domains(settings::Domain::ONE);
 
-    let mut reports = Events(Vec::new());
     Executor((), config)
-        .try_run(&mut reports, |core| {
+        .try_clean(|core| {
             {
                 let (_, _, turn) = core.split();
                 {
@@ -201,7 +200,6 @@ fn reserve_is_atomic() {
             };
         })
         .expect("native retirement");
-    reports.assert_empty();
 }
 
 #[test]
@@ -209,9 +207,8 @@ fn maint_share_is_nested() {
     let config = settings::Config::for_profile::<profile::Datagram<2, 8>>()
         .with_domains(settings::Domain::ONE);
 
-    let mut reports = Events(Vec::new());
     Executor((), config)
-        .try_run(&mut reports, |core| {
+        .try_clean(|core| {
             let (_, _, turn) = core.split();
             let active = turn.begin();
             let work = active.turn().maint();
@@ -248,7 +245,6 @@ fn maint_share_is_nested() {
             assert_eq!(work.remaining(), schedule::LIMIT - 4);
         })
         .expect("native retirement");
-    reports.assert_empty();
 }
 
 #[test]
@@ -256,9 +252,8 @@ fn app_share_returns_unused() {
     let config = settings::Config::for_profile::<profile::Datagram<2, 8>>()
         .with_domains(settings::Domain::ONE);
 
-    let mut reports = Events(Vec::new());
     Executor((), config)
-        .try_run(&mut reports, |core| {
+        .try_clean(|core| {
             let (_, _, turn) = core.split();
             let active = turn.begin();
             let work = active.turn().app();
@@ -285,5 +280,4 @@ fn app_share_returns_unused() {
             assert!(!active.is_exhausted());
         })
         .expect("native retirement");
-    reports.assert_empty();
 }

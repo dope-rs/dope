@@ -97,25 +97,26 @@ fn check(widths: &[usize], targets: usize, lengths: &[usize], lost: usize) {
         .try_run(&mut teardown, |core| {
             let mut events = Events::default();
             let server = plan.bind(&mut events, core.driver()).expect("bound server");
-            session::Session::run_for(core, server, TIMEOUT, |app| {
-                let remote = app.inspect().get_ref().local_addr();
-                for (index, peer) in peers.iter_mut().enumerate() {
-                    udp::send(
-                        &sockets[index % targets],
-                        remote,
-                        &peer.initial().expect("Initial"),
-                    )
-                    .expect("send datagram");
-                }
-                let owner = transfer(app, &sockets, remote, &mut peers, lengths, lost);
-                if targets == 1 && peers.len() == 4 {
-                    check_partial_receive(app, &sockets[0], remote, &mut peers[0], owner);
-                }
-                stop.fire().expect("shutdown signal");
-                app.run(TIMEOUT).map(|_| ())
-            })
-            .expect("session retirement")
-            .expect("native application");
+            session::PROPAGATE
+                .run_for(core, server, TIMEOUT, |app| {
+                    let remote = app.inspect().get_ref().local_addr();
+                    for (index, peer) in peers.iter_mut().enumerate() {
+                        udp::send(
+                            &sockets[index % targets],
+                            remote,
+                            &peer.initial().expect("Initial"),
+                        )
+                        .expect("send datagram");
+                    }
+                    let owner = transfer(app, &sockets, remote, &mut peers, lengths, lost);
+                    if targets == 1 && peers.len() == 4 {
+                        check_partial_receive(app, &sockets[0], remote, &mut peers[0], owner);
+                    }
+                    stop.fire().expect("shutdown signal");
+                    app.run(TIMEOUT).map(|_| ())
+                })
+                .expect("session retirement")
+                .expect("native application");
             assert!(events.error.is_none(), "{:?}", events.error);
             assert!(events.transmitted.is_empty(), "{:?}", events.transmitted);
         })

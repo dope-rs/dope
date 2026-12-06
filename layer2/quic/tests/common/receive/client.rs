@@ -85,7 +85,7 @@ impl<'d, const DOMAIN: u8> release::Sink<id::Handle<id::Driver<'d>, DOMAIN>>
     type Mode = evidence::Off;
 }
 
-impl<'d, I, P, const DOMAIN: u8> events::Certificate<I, P> for Pin<&mut &mut Server<'d, DOMAIN>> {
+impl<I, P, const DOMAIN: u8> events::Certificate<I, P> for Pin<&mut &mut Server<'_, DOMAIN>> {
     fn certificate(&mut self, _: I, _: P, error: &rustls::Error) {
         self.as_mut()
             .get_mut()
@@ -98,7 +98,7 @@ impl<'d, I, P, const DOMAIN: u8> events::Certificate<I, P> for Pin<&mut &mut Ser
     }
 }
 
-impl<'d, P, const DOMAIN: u8> events::Packet<P> for Pin<&mut &mut Server<'d, DOMAIN>> {
+impl<P, const DOMAIN: u8> events::Packet<P> for Pin<&mut &mut Server<'_, DOMAIN>> {
     fn packet(&mut self, _: P, _: usize, error: &Diagnostic) {
         self.as_mut()
             .get_mut()

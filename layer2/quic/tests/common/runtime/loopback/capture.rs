@@ -318,7 +318,7 @@ impl<'d, const ID: u8> release::Sink<id::Handle<id::Driver<'d>, ID>> for Pin<&mu
     type Mode = evidence::Off;
 }
 
-impl<'d, I, P, const ID: u8> events::Certificate<I, P> for Pin<&mut Capture<'d, ID>> {
+impl<I, P, const ID: u8> events::Certificate<I, P> for Pin<&mut Capture<'_, ID>> {
     fn certificate(&mut self, _: I, _: P, _: &rustls::Error) {
         self.events.certificates.set(true);
     }

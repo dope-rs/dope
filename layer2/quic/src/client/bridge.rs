@@ -9,18 +9,17 @@ use crate::client;
 use crate::client::life;
 use crate::client::protocol;
 use crate::conn::{
-    self, id, scope,
+    id, scope,
     stream::{BoundEvent, Event},
-    wire::{ingress::events, path::local::routes},
+    wire::ingress::events,
 };
 use crate::errors::detail::Diagnostic;
-use crate::runtime::mux::{self, auth, router};
+use crate::runtime::mux;
 use crate::{errors, stream::release};
 use dope::core::driver::schedule::clock;
 use dope::manifold::network::datagram::send;
 use mux::handler::{self, Delivery, Observe, writable};
 use o3::buffer::hold::evidence;
-use o3::mem;
 use std::{net::SocketAddr, time};
 use writable::Interest as _;
 
@@ -144,7 +143,11 @@ impl<'d, const DOMAIN: u8, P: protocol::Protocol<'d>, B: client::Backoff> Bridge
         (Some(protocol::Stream::Readable { id, data, end }), end)
     }
 
-    fn drain_close(mut self: pin::Pin<&mut Self>, scope: Identity<'_>, budget: usize) -> usize {
+    pub(super) fn drain_close(
+        mut self: pin::Pin<&mut Self>,
+        scope: Identity<'_>,
+        budget: usize,
+    ) -> usize {
         let mut left = budget;
         while left != 0 {
             let this = self.as_mut().project();
@@ -157,60 +160,21 @@ impl<'d, const DOMAIN: u8, P: protocol::Protocol<'d>, B: client::Backoff> Bridge
         left
     }
 
-    pub(super) fn drain_events(mut self: pin::Pin<&mut Self>, budget: usize) -> usize {
-        Identity::scope(|scope| {
-            let mut left = self.as_mut().drain_close(scope.reborrow(), budget);
-            while left != 0 {
-                let this = self.as_mut().project();
-                let Some((slot, _)) = this.table.ready(scope.reborrow()) else {
-                    break;
-                };
-                left -= 1;
-                protocol::Protocol::connect(this.protocol, slot);
-            }
-            budget - left
-        })
+    pub(super) fn connect<'scope>(
+        self: pin::Pin<&'scope mut Self>,
+        scope: Identity<'scope>,
+    ) -> Option<id::Handle<id::Driver<'d>, DOMAIN>> {
+        let this = self.project();
+        let (slot, handle) = this.table.ready(scope)?;
+        protocol::Protocol::connect(this.protocol, slot);
+        Some(handle)
     }
 
-    pub(super) fn drain_ready<A>(
-        mut self: pin::Pin<&mut Self>,
-        state: &mut router::State<'d, A, (), DOMAIN, P::Receive>,
-        now: time::Instant,
-        budget: usize,
-    ) -> usize
-    where
-        A: auth::Mode<'d, DOMAIN, Identity = id::Driver<'d>>,
-    {
+    pub(super) fn drain_events(mut self: pin::Pin<&mut Self>) {
         Identity::scope(|scope| {
-            let mut left = self.as_mut().drain_close(scope.reborrow(), budget);
-            while left != 0 {
-                let this = self.as_mut().project();
-                let Some((slot, handle)) = this.table.ready(scope.reborrow()) else {
-                    break;
-                };
-                left -= 1;
-                protocol::Protocol::connect(this.protocol, slot);
-                let index = match state.select(handle) {
-                    Ok(index) => index,
-                    Err(errors::Access::Closed) => continue,
-                    Err(cause @ errors::Access::InvalidHandle) => {
-                        this.table.fail(protocol::Failure::Access(cause));
-                        break;
-                    }
-                };
-                {
-                    let storage =
-                        &mut unsafe { state.table.registry.entries.get_unchecked_mut(index.get()) }
-                            .value;
-                    let slot: &mut routes::Slot<'d, (), DOMAIN, P::Receive, A::Session> =
-                        unsafe { mem::raw::Storage::project_mut(storage) };
-                    slot.flags.notification = routes::Notification::Ready;
-                    slot.conn.mark(conn::Effects::NOTIFY);
-                }
-                state.table.settle(&mut state.binding, index, now, None);
-            }
-            budget - left
-        })
+            self.as_mut().drain_close(scope.reborrow(), usize::MAX);
+            while self.as_mut().connect(scope.reborrow()).is_some() {}
+        });
     }
 }
 

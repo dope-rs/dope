@@ -9,7 +9,7 @@ use o3::{
     },
 };
 
-use crate::executor::task::storage::caps;
+use crate::{driver::schedule::Domain, executor::task::storage::caps};
 
 pub mod direct;
 mod id;
@@ -18,8 +18,7 @@ pub mod schedule;
 
 pub use id::Id;
 
-type Domain<'d, D = ()> =
-    marker::PhantomData<(crate::driver::schedule::Domain<'d, D>, ThreadBound)>;
+type Marker<'d, D = ()> = marker::PhantomData<(Domain<'d, D>, ThreadBound)>;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 #[repr(u8)]
@@ -33,10 +32,10 @@ pub enum Capacity {
 pub struct Slab<'d, F, const N: usize, D, S: slab::Storage = slab::Inline<N>> {
     #[pin]
     pub(in crate::executor::task::storage) inner: slab::Pinned<F, D, { u32::MAX }, false, 1, S>,
-    driver: Domain<'d>,
+    driver: Marker<'d>,
 }
 
-impl<'d, F, const N: usize, D> Slab<'d, F, N, D> {
+impl<F, const N: usize, D> Slab<'_, F, N, D> {
     pub fn new() -> Self {
         let _ = caps::Tasks::<N>::new();
         Self {
@@ -46,13 +45,13 @@ impl<'d, F, const N: usize, D> Slab<'d, F, N, D> {
     }
 }
 
-impl<'d, F, const N: usize, D> Default for Slab<'d, F, N, D> {
+impl<F, const N: usize, D> Default for Slab<'_, F, N, D> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<'d, F, const N: usize, D, S: slab::Storage> Slab<'d, F, N, D, S>
+impl<F, const N: usize, D, S: slab::Storage> Slab<'_, F, N, D, S>
 where
     S::Plane<F, { u32::MAX }, entries::Exclusive>:
         slab::HeapPlane<F, { u32::MAX }, entries::Exclusive>,

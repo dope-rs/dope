@@ -9,15 +9,14 @@ use dope_core::driver::{
     route::{KeyTag, indices::SlotIndex, table::conn},
     schedule::ready::Readiness,
 };
+use dope_test::alloc::Tracker;
 use dope_test::harness::Executor;
-use dope_test::{alloc::Tracker, reclaim::Events};
 use o3::base::num::Epoch;
 
 #[test]
 fn take_keeps_ready() {
-    let mut reports = Events(Vec::new());
     Executor((), settings::Config::default())
-        .try_run(&mut reports, |core| {
+        .try_clean(|core| {
             let driver = core.driver();
             let site = driver.driver_ref();
             let target = site
@@ -70,14 +69,12 @@ fn take_keeps_ready() {
             assert_eq!(activity.finish(), [0; 4].into());
         })
         .expect("native retirement");
-    reports.assert_empty();
 }
 
 #[test]
 fn revoke_keeps_ready() {
-    let mut reports = Events(Vec::new());
     Executor((), settings::Config::default())
-        .try_run(&mut reports, |core| {
+        .try_clean(|core| {
             let driver = core.driver();
             let site = driver.driver_ref();
             let target = site
@@ -114,16 +111,14 @@ fn revoke_keeps_ready() {
             }
         })
         .expect("native retirement");
-    reports.assert_empty();
 }
 
 #[test]
 fn detach_keeps_ready() {
     use common::contract::credits;
     use dope_core::executor::session;
-    let mut reports = Events(Vec::new());
     Executor((), settings::Config::default())
-        .try_run(&mut reports, |core| {
+        .try_clean(|core| {
             let site = core.driver().driver_ref();
             let target = site
                 .targets::<KeyTag<0>>()
@@ -149,16 +144,17 @@ fn detach_keeps_ready() {
                 assert!(slot.is_active());
                 assert!(!slot.is_held());
 
-                session::Session::run(
-                    core,
-                    credits::Owner {
-                        storage,
-                        ready: &ready,
-                        target,
-                    },
-                    |_| (),
-                )
-                .expect("credit owner retirement");
+                session::PROPAGATE
+                    .run(
+                        core,
+                        credits::Owner {
+                            storage,
+                            ready: &ready,
+                            target,
+                        },
+                        |_| (),
+                    )
+                    .expect("credit owner retirement");
                 assert!(matches!(
                     control.arm(target, ready.target()),
                     Err(Arm::Stale(_))
@@ -166,5 +162,4 @@ fn detach_keeps_ready() {
             }
         })
         .expect("native retirement");
-    reports.assert_empty();
 }

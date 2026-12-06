@@ -1,22 +1,11 @@
 //! Reply arena capacity and per-reply limits.
 
-use std::marker;
-use std::mem::MaybeUninit;
-
-use crate::reply::Item;
-use crate::reply::retain;
-use crate::reply::retain::Held;
-use crate::reply::retain::Output;
-use crate::reply::retain::Retained;
 use crate::reply::retain::grant;
 use crate::reply::usage;
 use crate::reply::usage::amount;
-use o3::depot::arena::linked;
 use o3::depot::capacity;
-use o3::mem::slot;
 use std::mem;
 use std::num::NonZero;
-use std::ptr;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Capacity {
     lanes: Lanes,
@@ -339,48 +328,3 @@ impl<const ONE: bool> Layout<ONE> {
 
 const _: [(); mem::size_of::<Error>()] = [(); 3 * mem::size_of::<usize>()];
 const _: [(); mem::size_of::<Result<Layout, Error>>()] = [(); mem::size_of::<Layout>()];
-
-impl<'out, 'arena: 'out, 'region: 'arena, D: 'out, A: amount::Amount>
-    Output<'out, 'arena, 'region, D, A> for Layout<false>
-{
-    type Place = slot::raw::Vacant<'out, Retained<'arena, 'region, D>>;
-    type Value = slot::Occupied<'out, Retained<'arena, 'region, D>>;
-
-    fn store(
-        mut place: Self::Place,
-        item: linked::raw::Live<Item<D, A>, linked::raw::Borrow<'arena, Item<D, A>, false>>,
-        held: Held<'arena, 'region>,
-    ) -> Self::Value {
-        let target = place.get_mut().as_mut_ptr();
-        // SAFETY: this exclusive vacant destination has disjoint value and held fields.
-        // The live source is a distinct slot and take_into initializes value before recycling.
-        unsafe {
-            ptr::addr_of_mut!((*target).held).write(held);
-            let value = &mut *ptr::addr_of_mut!((*target).value).cast::<MaybeUninit<D>>();
-            item.take_into(value);
-        }
-        // SAFETY: both destination fields now have their sole initialized owners.
-        unsafe { place.assume_init() }
-    }
-}
-
-impl<'out, 'arena, 'region: 'arena, D, A> Output<'out, 'arena, 'region, D, A> for Layout<true>
-where
-    D: 'arena,
-    A: usage::ValueAmount + 'arena,
-{
-    type Place = ();
-    type Value = retain::raw::Node<'arena, 'region, D, A, Held<'arena, 'region>>;
-
-    fn store(
-        _: (),
-        value: linked::raw::Live<Item<D, A>, linked::raw::Borrow<'arena, Item<D, A>, false>>,
-        held: Held<'arena, 'region>,
-    ) -> Self::Value {
-        retain::raw::Node {
-            value,
-            _claim: held,
-            _region: marker::PhantomData,
-        }
-    }
-}

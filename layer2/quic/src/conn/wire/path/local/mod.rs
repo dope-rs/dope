@@ -1,5 +1,6 @@
-use o3::depot::{self, array};
+use o3::depot::array;
 mod ordinal;
+pub(in crate::conn) mod raw;
 pub(crate) mod routes;
 
 use std::{
@@ -447,20 +448,3 @@ const _: () = {
     assert!(size_of::<Phase>() == 1);
     assert!(!needs_drop::<Phase>());
 };
-
-// SAFETY: successful encoding retained this original initialized metadata and
-// generation under the packet's exclusive owner until publication.
-unsafe impl depot::raw::Project<array::Index<{ conn::MAX_ACTIVE_CONNECTION_IDS }>> for &mut State {
-    type Output = ();
-
-    unsafe fn project(self, index: array::Index<{ conn::MAX_ACTIVE_CONNECTION_IDS }>) {
-        let cell = &mut index.get_mut(&mut self.cids.slots).cid;
-        let mut cid: mem::raw::Occupied<'_, Cid> =
-            unsafe { depot::raw::Project::<_, Cid>::project(cell, ()) };
-        let cid = cid.get_mut();
-        if cid.phase == Phase::Awaiting {
-            cid.phase = Phase::Available;
-        }
-        self.cids.largest_sent = self.cids.largest_sent.max(cid.sequence);
-    }
-}

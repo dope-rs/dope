@@ -42,13 +42,12 @@ pub struct Control<
     C: client::ConfigSource,
     R: routing::PeerRoute,
 {
-    inner: pin::Pin<&'step mut client::Dialer<'pool, 'd, ID, P, B, A, C, R>>,
+    pub(super) inner: pin::Pin<&'step mut client::Dialer<'pool, 'd, ID, P, B, A, C, R>>,
 }
 
-impl<'step, 'pool, 'd, const ID: u8, P, B, A, C, R> ops::Deref
-    for Control<'step, 'pool, 'd, ID, P, B, A, C, R>
+impl<'pool, 'd, const ID: u8, P, B, A, C, R> ops::Deref
+    for Control<'_, 'pool, 'd, ID, P, B, A, C, R>
 where
-    'd: 'step,
     P: protocol::Protocol<'d>,
     B: client::Backoff,
     A: owner::Binding<'d, ID>,
@@ -67,12 +66,6 @@ where
 #[must_use = "a sender retains one vacant endpoint output position"]
 pub struct Sender<S>(S);
 
-impl<S> Sender<S> {
-    pub(super) fn new(inner: S) -> Self {
-        Self(inner)
-    }
-}
-
 type Pooled<'a, 'pool, 'd, const ID: u8, P, B, M> = Sender<
     endpoint::Sender<
         'a,
@@ -85,11 +78,11 @@ type Pooled<'a, 'pool, 'd, const ID: u8, P, B, M> = Sender<
     >,
 >;
 
-type Split<'view, 'd, const ID: u8, P, M> = (
-    <P as client::raw::Control<'d>>::View<'view>,
-    &'view Table<'d, ID>,
+type Parts<'view, 'd, const ID: u8, P, B, M> = (
+    pin::Pin<&'view mut client::Bridge<'d, ID, P, B>>,
     &'view mut router::State<'d, M, (), ID, <P as protocol::Protocol<'d>>::Receive>,
 );
+type Received<T> = Result<Option<(client::AttemptId, T)>, errors::Access>;
 
 impl<'pool, 'd, const ID: u8, P, B, M> Pooled<'_, 'pool, 'd, ID, P, B, M>
 where
@@ -110,6 +103,14 @@ where
         let Some(handle) = self.0.handler().table.handle(slot) else {
             return Err(Rejected::new(self, errors::SendFailure::Closed(packet)));
         };
+        self.send(handle, packet)
+    }
+
+    fn send(
+        self,
+        handle: id::Handle<id::Driver<'d>, ID>,
+        packet: datagram::Packet<'pool>,
+    ) -> Result<(), Rejected<Self, errors::SendFailure<datagram::Packet<'pool>>>> {
         match self.0.try_send(handle, packet) {
             Ok(()) => Ok(()),
             Err(rejected) => {
@@ -117,33 +118,21 @@ where
                 if matches!(cause, errors::SendFailure::Closed(_)) {
                     sender.close(handle);
                 }
-                Err(Rejected::new(Self::new(sender), cause))
+                Err(Rejected::new(Self(sender), cause))
             }
         }
     }
 }
 
-impl<'step, 'pool, 'd, const ID: u8, P, B, A, C, R> Control<'step, 'pool, 'd, ID, P, B, A, C, R>
+impl<'pool, 'd, const ID: u8, P, B, A, C, R> Control<'_, 'pool, 'd, ID, P, B, A, C, R>
 where
-    'd: 'step,
     P: protocol::Protocol<'d>,
     B: client::Backoff,
     A: owner::Binding<'d, ID>,
     C: client::ConfigSource,
     R: routing::PeerRoute,
 {
-    pub(super) fn new(
-        inner: pin::Pin<&'step mut client::Dialer<'pool, 'd, ID, P, B, A, C, R>>,
-    ) -> Self {
-        Self { inner }
-    }
-
-    pub fn connections<'view>(
-        &'view mut self,
-    ) -> (
-        &'view Table<'d, ID>,
-        &'view mut router::State<'d, A::Mode, (), ID, P::Receive>,
-    ) {
+    pub(super) fn parts(&mut self) -> Parts<'_, 'd, ID, P, B, A::Mode> {
         let mux = self
             .inner
             .as_mut()
@@ -152,7 +141,16 @@ where
             .project()
             .mux
             .project();
-        let (bridge, state) = (mux.handler, mux.state);
+        (mux.handler, mux.state)
+    }
+
+    pub fn connections<'view>(
+        &'view mut self,
+    ) -> (
+        &'view Table<'d, ID>,
+        &'view mut router::State<'d, A::Mode, (), ID, P::Receive>,
+    ) {
+        let (bridge, state) = self.parts();
         (&bridge.into_ref().get_ref().table, state)
     }
 
@@ -182,19 +180,11 @@ where
         slot: client::SlotId,
         data: Vec<u8>,
     ) -> Result<(), errors::SendFailure<Vec<u8>>> {
-        let now = now.into_raw();
-        let mux = self
-            .inner
-            .as_mut()
-            .project()
-            .endpoint
-            .project()
-            .mux
-            .project();
-        let Some(handle) = mux.handler.as_ref().get_ref().table.handle(slot) else {
+        let (table, state) = self.connections();
+        let Some(handle) = table.handle(slot) else {
             return Err(errors::SendFailure::Closed(data));
         };
-        router::Set::new(mux.state, now).try_datagram(handle, data)
+        router::Set::new(state, now.into_raw()).try_datagram(handle, data)
     }
 
     pub fn with_conn<T>(
@@ -205,30 +195,21 @@ where
             Result<(&'scope mut (), scope::Access<'scope, 'd, ID, P::Receive>), errors::Access>,
         ) -> T,
     ) -> T {
-        let endpoint = self.inner.as_mut().project().endpoint;
-        let Some(handle) = endpoint.as_ref().get_ref().handler().table.handle(slot) else {
+        let (table, state) = self.connections();
+        let Some(handle) = table.handle(slot) else {
             return op(Err(errors::Access::Closed));
         };
-        let state = endpoint.project().mux.project().state;
         router::Set::new(state, now.into_raw()).run(handle, op)
     }
 
     /// Consumes at most one datagram; Push, empty, or closing returns `Ok(None)`.
     /// Stale sources yield `InvalidHandle`, lose readiness, and retain payloads for native cleanup.
     /// Live sources with more payloads rejoin the ready tail under the same generation.
-    pub fn datagram(&mut self, now: clock::Moment<'d>) -> protocol::Pulled<P::Receive> {
+    pub fn datagram(&mut self, now: clock::Moment<'d>) -> Received<P::Receive> {
         if P::DATAGRAMS == Delivery::Push {
             return Ok(None);
         }
-        let mux = self
-            .inner
-            .as_mut()
-            .project()
-            .endpoint
-            .project()
-            .mux
-            .project();
-        let (bridge, state) = (mux.handler, mux.state);
+        let (bridge, state) = self.parts();
         state
             .table
             .datagram(&mut state.binding, bridge, now.into_raw())
@@ -240,19 +221,11 @@ where
     pub fn recv_stream(
         &mut self,
         now: clock::Moment<'d>,
-    ) -> protocol::Pulled<protocol::Stream<P::Receive>> {
+    ) -> Received<protocol::Stream<P::Receive>> {
         if P::STREAMS == Delivery::Push {
             return Ok(None);
         }
-        let mux = self
-            .inner
-            .as_mut()
-            .project()
-            .endpoint
-            .project()
-            .mux
-            .project();
-        let (bridge, state) = (mux.handler, mux.state);
+        let (bridge, state) = self.parts();
         state
             .table
             .pull_stream(&mut state.binding, bridge, now.into_raw())
@@ -265,7 +238,7 @@ where
     ) -> Result<Pooled<'view, 'pool, 'd, ID, P, B, A::Mode>, SendError> {
         let inner =
             endpoint::Sender::try_new(self.inner.as_mut().project().endpoint, now.into_raw())?;
-        Ok(Sender::new(inner))
+        Ok(Sender(inner))
     }
 
     pub fn try_pooled(
@@ -279,50 +252,33 @@ where
         let Some(handle) = endpoint.as_ref().get_ref().handler().table.handle(slot) else {
             return Err(errors::SendFailure::Closed(packet));
         };
-        let sender = match endpoint::Sender::try_new(endpoint.as_mut(), now) {
-            Ok(sender) => Sender::new(sender),
-            Err(SendError::Full) => {
-                return Err(errors::SendFailure::Full(packet));
-            }
+        match endpoint::Sender::try_new(endpoint.as_mut(), now) {
+            Ok(sender) => Sender(sender)
+                .send(handle, packet)
+                .map_err(Rejected::discard),
+            Err(SendError::Full) => Err(errors::SendFailure::Full(packet)),
             Err(SendError::Closed) => {
                 let state = endpoint.project().mux.project().state;
                 let _ = router::Set::new(state, now).try_close(handle);
-                return Err(errors::SendFailure::Closed(packet));
+                Err(errors::SendFailure::Closed(packet))
             }
-        };
-        sender.try_send(slot, packet).map_err(Rejected::discard)
+        }
     }
 }
 
-impl<'step, 'pool, 'd, const ID: u8, P, B, A, C, R> Control<'step, 'pool, 'd, ID, P, B, A, C, R>
+impl<'d, const ID: u8, P, B, A, C, R> Control<'_, '_, 'd, ID, P, B, A, C, R>
 where
-    'd: 'step,
     P: client::raw::Control<'d>,
     B: client::Backoff,
     A: owner::Binding<'d, ID>,
     C: client::ConfigSource,
     R: routing::PeerRoute,
 {
-    pub fn split(&mut self) -> Split<'_, 'd, ID, P, A::Mode> {
-        let mux = self
-            .inner
-            .as_mut()
-            .project()
-            .endpoint
-            .project()
-            .mux
-            .project();
-        let (bridge, state) = (mux.handler, mux.state);
-        let (protocol, life) = bridge.split();
-        // SAFETY: both fields belong to the exact installed, pinned dialer.
-        let protocol = unsafe { <P as client::raw::Control<'d>>::root(protocol) };
-        (protocol, life, state)
+    pub fn split(&mut self) -> client::Split<'_, 'd, ID, P, A::Mode> {
+        client::raw::split(self)
     }
 
     pub fn protocol_mut(&mut self) -> <P as client::raw::Control<'d>>::View<'_> {
-        let mux = self.inner.as_mut().project().endpoint.project().mux;
-        let protocol = mux.handler_mut().split().0;
-        // SAFETY: this control retains the exact installed dialer's pinned protocol.
-        unsafe { <P as client::raw::Control<'d>>::root(protocol) }
+        self.split().0
     }
 }

@@ -92,25 +92,14 @@ where
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let mut this = owner.project();
+        let receive = this.socket.as_mut().receive();
         let received = match event.select() {
-            Selected::RecvData(member) => {
-                member.complete::<false>(this.socket.as_mut().receive(), &mut *driver)?
-            }
-            Selected::RecvEof(member) => {
-                member.complete::<true>(this.socket.as_mut().receive(), &mut *driver)?
-            }
-            Selected::RecvCancelled(member) => {
-                member.complete::<false>(this.socket.as_mut().receive(), &mut *driver)?
-            }
-            Selected::RecvExhausted(member) => {
-                member.complete::<false>(this.socket.as_mut().receive(), &mut *driver)?
-            }
-            Selected::RecvStarved(member) => {
-                member.complete::<false>(this.socket.as_mut().receive(), &mut *driver)?
-            }
-            Selected::RecvFailed(member) => {
-                member.complete::<false>(this.socket.as_mut().receive(), &mut *driver)?
-            }
+            Selected::RecvData(member) => member.complete::<false>(receive, driver)?,
+            Selected::RecvEof(member) => member.complete::<true>(receive, driver)?,
+            Selected::RecvCancelled(member) => member.complete::<false>(receive, driver)?,
+            Selected::RecvExhausted(member) => member.complete::<false>(receive, driver)?,
+            Selected::RecvStarved(member) => member.complete::<false>(receive, driver)?,
+            Selected::RecvFailed(member) => member.complete::<false>(receive, driver)?,
             Selected::SendOwned(member) => {
                 this.socket.sender_mut().complete(member)?;
                 return ControlFlow::Continue(());

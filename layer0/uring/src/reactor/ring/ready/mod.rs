@@ -15,7 +15,6 @@ use dope_sys::{
         ready::Error,
         register::{Registered as _, Registry as _},
     },
-    table::token,
 };
 use o3::base::num::bounded;
 
@@ -192,6 +191,5 @@ impl<T, L: memory::raw::Receive> Close for Ready<T, L> {
     }
 }
 
-mod bind;
 mod create;
 mod wait;

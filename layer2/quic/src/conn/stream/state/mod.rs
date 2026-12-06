@@ -2,7 +2,11 @@ use crate::conn::stream::{
     Count, Error,
     event::queue::{Pending, Permit, Push},
     resident::{Key, slot::store::recv::map},
-    state::{resident::table, streams::closed, transmit::queue},
+    state::{
+        resident::{events, table},
+        streams::closed,
+        transmit::queue,
+    },
 };
 use crate::conn::{
     self,
@@ -49,7 +53,6 @@ impl Stop {
         peer: &mut conn::PeerState<TRACKED>,
         observer: &mut release::Bound<'_, I, E>,
     ) -> Result<(), Error> {
-        // An ACK can retire the stream after its STOP was admitted.
         if state.is_send_done(id) {
             return Ok(());
         }
@@ -73,8 +76,7 @@ impl Stop {
             &mut peer.reconcile,
             observer,
         );
-        if let Some((hold, event)) =
-            resident::events::State::<true>::new(&mut state.resident).hold(token, id)
+        if let Some((hold, event)) = events::State::<true>::new(&mut state.resident).hold(token, id)
             && matches!(
                 events.push_stopped(hold, token, id, self.code),
                 Push::Rollback
@@ -172,7 +174,7 @@ impl Local {
     }
 }
 
-impl<'d, B: stream::Recv> State<'d, B> {
+impl<B: stream::Recv> State<'_, B> {
     pub(in crate::conn) const fn local(&self) -> Initiator {
         self.local_initiated.next[0].initiator()
     }
@@ -188,14 +190,14 @@ impl<'d, B: stream::Recv> State<'d, B> {
         let stream = streams::Relative::new(id, self.local());
         let dir = stream.direction();
         if !access.allows(stream) {
-            return Err(detail::Access::StreamState);
+            return Err(detail::Access::State);
         }
         if stream.is_local() {
             if stream.number() >= *dir.bind(&self.local_initiated.opened) {
-                return Err(detail::Access::StreamState);
+                return Err(detail::Access::State);
             }
         } else if stream.number() >= dir.bind(&self.peer_initiated.published).get() {
-            return Err(detail::Access::StreamLimit);
+            return Err(detail::Access::Limit);
         }
         Ok(())
     }
@@ -210,12 +212,19 @@ impl<'d, B: stream::Recv> State<'d, B> {
             }
     }
 
-    pub(in crate::conn) fn is_recv_eof(&self, id: Id) -> bool {
-        self.resident
+    pub(in crate::conn) fn has_recv_fin<const DELIVERED: bool>(&self, id: Id) -> bool {
+        let received = self
+            .resident
             .find::<false>(id)
             .and_then(|(_key, slot)| self.receive.map.current(slot))
-            .is_some_and(|resolved| resolved.state().is_eof())
-            || self.is_recv_done(id)
+            .is_some_and(|entry| {
+                if DELIVERED {
+                    entry.state().is_eof()
+                } else {
+                    entry.state().final_size().is_some()
+                }
+            });
+        received || self.is_recv_done(id)
     }
 
     pub(in crate::conn) fn is_recv_done(&self, id: Id) -> bool {

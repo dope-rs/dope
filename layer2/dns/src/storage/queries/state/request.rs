@@ -9,6 +9,7 @@ use crate::{
 
 pub(in crate::storage::queries) struct Request<'s> {
     name: host::Name,
+    pub(in crate::storage::queries) deadline: time::Instant,
     valid_until: Option<time::Instant>,
     hops: reply::Hops,
     attempt: Probe,
@@ -37,10 +38,12 @@ impl Probe {
 impl<'s> Request<'s> {
     pub(in crate::storage::queries::state) fn new(
         name: host::Name,
+        deadline: time::Instant,
         server: config::Selected<'s>,
     ) -> Self {
         Self {
             name,
+            deadline,
             valid_until: None,
             hops: reply::Hops::ZERO,
             attempt: Probe::ZERO,
@@ -109,18 +112,17 @@ impl<'s> Request<'s> {
     }
 
     pub(in crate::storage::queries::state) fn retry(
-        mut self,
+        &mut self,
         attempt: Probe,
         live: &mut stream::Live,
-    ) -> Self {
+    ) {
         self.attempt = attempt;
         self.cookie_retry = false;
         self.server = self.server.next();
-        self.stream = match self.stream {
+        self.stream = match self.stream.take() {
             None => None,
             Some(lease) => Some(live.transfer(lease, self.server.index())),
         };
-        self
     }
 
     pub(in crate::storage::queries::state) fn try_alias(
@@ -149,11 +151,11 @@ impl<'s> Request<'s> {
         ops::ControlFlow::Continue(())
     }
 
-    pub(in crate::storage::queries::state) fn release(self, live: &mut stream::Live) {
-        if let Some(lease) = self.stream {
+    pub(in crate::storage::queries::state) fn release(&mut self, live: &mut stream::Live) {
+        if let Some(lease) = self.stream.take() {
             live.release(lease);
         }
     }
 }
 
-const _: () = assert!(mem::size_of::<Request<'static>>() == 296);
+const _: () = assert!(mem::size_of::<Request<'static>>() == 304);

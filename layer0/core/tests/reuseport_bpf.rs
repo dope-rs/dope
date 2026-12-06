@@ -14,7 +14,7 @@ use dope_core::{
         route::{KeyTag, Tag, indices::SlotIndex},
         settings::FileSlots,
     },
-    executor::{Build as _, session::Session},
+    executor::{Build as _, session::PROPAGATE},
     io::{datagram, fd::handles::Descriptor, socket::install::Install},
 };
 use dope_sys::io::socket::route::{
@@ -101,58 +101,59 @@ fn routes_packets() {
                 });
                 let output = Cell::new(None);
                 let seen = Cell::new(0);
-                Session::run(
-                    core,
-                    Received {
-                        sockets,
-                        packet: &output,
-                        seen: &seen,
-                    },
-                    |app| {
-                        for packet in packets {
-                            for sender in &senders {
-                                let mut address = loopback;
-                                if packet.broadcast {
-                                    address.set_ip([127, 255, 255, 255].into());
-                                }
-                                address.set_port(addr.port());
-                                sender
-                                    .send_to(&packet.bytes, address)
-                                    .expect("send datagram");
-                                seen.set(0);
-                                app.drive_on(
-                                    Duration::from_secs(1),
-                                    Window {
-                                        seen: &seen,
-                                        deadline: Instant::now() + Duration::from_millis(100),
-                                    },
-                                )
-                                .expect("routed receive window");
-                                assert_eq!(
-                                    seen.get(),
-                                    usize::from(packet.worker.is_some()),
-                                    "missing or duplicate packet"
-                                );
-                                if let Some((worker, decoded)) = output.take() {
-                                    assert_eq!(packet.worker, Some(worker), "wrong worker");
-                                    let (source, payload) = match decoded {
-                                        datagram::Decoded::Packet { source, payload } => {
-                                            Ok((source, payload))
-                                        }
-                                        other => Err(mem::discriminant(&other)),
+                PROPAGATE
+                    .run(
+                        core,
+                        Received {
+                            sockets,
+                            packet: &output,
+                            seen: &seen,
+                        },
+                        |app| {
+                            for packet in packets {
+                                for sender in &senders {
+                                    let mut address = loopback;
+                                    if packet.broadcast {
+                                        address.set_ip([127, 255, 255, 255].into());
                                     }
-                                    .expect("complete datagram");
+                                    address.set_port(addr.port());
+                                    sender
+                                        .send_to(&packet.bytes, address)
+                                        .expect("send datagram");
+                                    seen.set(0);
+                                    app.drive_on(
+                                        Duration::from_secs(1),
+                                        Window {
+                                            seen: &seen,
+                                            deadline: Instant::now() + Duration::from_millis(100),
+                                        },
+                                    )
+                                    .expect("routed receive window");
                                     assert_eq!(
-                                        source,
-                                        sender.local_addr().expect("sender address")
+                                        seen.get(),
+                                        usize::from(packet.worker.is_some()),
+                                        "missing or duplicate packet"
                                     );
-                                    assert_eq!(payload.as_ref(), packet.bytes);
+                                    if let Some((worker, decoded)) = output.take() {
+                                        assert_eq!(packet.worker, Some(worker), "wrong worker");
+                                        let (source, payload) = match decoded {
+                                            datagram::Decoded::Packet { source, payload } => {
+                                                Ok((source, payload))
+                                            }
+                                            other => Err(mem::discriminant(&other)),
+                                        }
+                                        .expect("complete datagram");
+                                        assert_eq!(
+                                            source,
+                                            sender.local_addr().expect("sender address")
+                                        );
+                                        assert_eq!(payload.as_ref(), packet.bytes);
+                                    }
                                 }
                             }
-                        }
-                    },
-                )
-                .expect("routed owner retirement");
+                        },
+                    )
+                    .expect("routed owner retirement");
             },
             |native| native.expect("routed retirement"),
         );

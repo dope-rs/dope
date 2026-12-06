@@ -15,7 +15,10 @@ fn takes_distinct_vacancies() {
     let prepared = (builder.try_batch([2])).expect("two slots must prepare");
     let activity = prepare.finish();
     assert_eq!(activity.allocations, 2);
-    assert_eq!(activity.allocated_bytes, 14 * mem::size_of::<usize>());
+    assert_eq!(
+        activity.allocated_bytes,
+        14 * mem::size_of::<usize>() + mem::size_of::<std::alloc::Layout>()
+    );
     let [slots] = prepared.groups();
     let tracker = Tracker::begin();
     let first = (slots.try_vacancy()).expect("first vacancy");

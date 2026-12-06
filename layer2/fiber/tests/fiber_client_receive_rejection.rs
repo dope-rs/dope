@@ -1,7 +1,7 @@
 use dope::core::driver::route::Id;
 use dope::core::driver::route::table::conn::Capacity;
-use dope::core::driver::{settings::claim::Needs, storage::Value};
-use dope::core::executor::{Build as _, drive, session::Session};
+use dope::core::driver::settings::claim::Needs;
+use dope::core::executor::{Build as _, drive, session::PROPAGATE};
 use dope::manifold::network::conn::event::ParkError;
 use dope::manifold::network::wire::domain;
 use dope::manifold::timing::Balanced;
@@ -30,59 +30,56 @@ fn keeps_receive_rejection() {
     let mut reports = Reports::new(setup, [Id::fixed::<0>()]);
     ().run(
         setup,
-        Value::new(plan),
         (),
+        plan,
         &mut reports,
-        |(), loan, core| {
-            let port = loan
-                .pinned()
-                .get_ref()
-                .try_build(core.driver().storage())
-                .expect("port");
+        |plan, _, core| {
+            let port = plan.try_build(core.driver().storage()).expect("port");
             {
                 let machine = port
                     .machine_in(domain::Local::new(&state), core.driver())
                     .expect("machine construction");
-                let peer = Session::run_for(core, machine, scenario::TIMEOUT, |app| {
-                    let mut io = app
-                        .drive(port.handle().connect(addr))?
-                        .ok()
-                        .expect("connect");
-                    let peer = listener
-                        .accept_for(scenario::TIMEOUT)
-                        .expect("accept")
-                        .expect("connected peer");
-                    peer.set_nodelay(true).expect("peer nodelay");
-                    peer.read_wait(Some(scenario::TIMEOUT))
-                        .expect("peer read timeout");
-                    peer.write_wait(Some(scenario::TIMEOUT))
-                        .expect("peer write timeout");
-                    peer.write_all(b"p").expect("prefix");
-                    fibers::TEST
-                        .try_wait(app, &state.received.handle(), 1)
-                        .expect("receive prefix");
-                    peer.write_all(b"r").expect("registration input");
-                    fibers::TEST
-                        .try_wait(app, &state.rejected.handle(), 1)
-                        .expect("register rejection");
-                    let prefix = app
-                        .drive(io.read())?
-                        .ok()
-                        .flatten()
-                        .expect("buffered prefix");
-                    assert_eq!(prefix.as_ref(), b"p");
-                    drop(prefix);
-                    assert!(matches!(
-                        app.drive( io.read())?,
-                        Err(Read::Receive(ParkError::Register(
-                            entry::Error::Index { index: 1, capacity }
-                        ))) if capacity == Capacity::fixed::<1>()
-                    ));
-                    assert!(matches!(app.drive(io.read())?, Ok(None)));
-                    Ok::<_, drive::Error>(peer)
-                })
-                .expect("quiescence")
-                .expect("fiber completion");
+                let peer = PROPAGATE
+                    .run_for(core, machine, scenario::TIMEOUT, |app| {
+                        let mut io = app
+                            .drive(port.handle().connect(addr))?
+                            .ok()
+                            .expect("connect");
+                        let peer = listener
+                            .accept_for(scenario::TIMEOUT)
+                            .expect("accept")
+                            .expect("connected peer");
+                        peer.set_nodelay(true).expect("peer nodelay");
+                        peer.read_wait(Some(scenario::TIMEOUT))
+                            .expect("peer read timeout");
+                        peer.write_wait(Some(scenario::TIMEOUT))
+                            .expect("peer write timeout");
+                        peer.write_all(b"p").expect("prefix");
+                        fibers::TEST
+                            .try_wait(app, &state.received.handle(), 1)
+                            .expect("receive prefix");
+                        peer.write_all(b"r").expect("registration input");
+                        fibers::TEST
+                            .try_wait(app, &state.rejected.handle(), 1)
+                            .expect("register rejection");
+                        let prefix = app
+                            .drive(io.read())?
+                            .ok()
+                            .flatten()
+                            .expect("buffered prefix");
+                        assert_eq!(prefix.as_ref(), b"p");
+                        drop(prefix);
+                        assert!(matches!(
+                            app.drive( io.read())?,
+                            Err(Read::Receive(ParkError::Register(
+                                entry::Error::Index { index: 1, capacity }
+                            ))) if capacity == Capacity::fixed::<1>()
+                        ));
+                        assert!(matches!(app.drive(io.read())?, Ok(None)));
+                        Ok::<_, drive::Error>(peer)
+                    })
+                    .expect("quiescence")
+                    .expect("fiber completion");
                 assert_eq!(peer.read(&mut [0]).expect("closed peer"), 0);
             }
         },

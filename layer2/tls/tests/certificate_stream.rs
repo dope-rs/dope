@@ -8,7 +8,7 @@ use dope::core::driver::{
     settings::claim::Needs,
     storage,
 };
-use dope::core::executor::{Build as _, session::Session};
+use dope::core::executor::{Build as _, session::PROPAGATE};
 use dope::manifold::network::wire::{open, terminal};
 use dope::manifold::timing::Balanced;
 use dope::net::tcp::Tcp;
@@ -35,7 +35,7 @@ fn endpoint_reports_cause() {
                 let store = plan.try_build(core.driver().storage()).expect("client storage");
                 let handle = store.handle();
                 let machine = store.machine_in(wire, core.driver()).expect("TLS machine");
-                let result = Session::run_for(core, machine, TIMEOUT, |app| {
+                let result = PROPAGATE.run_for(core, machine, TIMEOUT, |app| {
                         let result = app.drive(dope_fiber::fiber!('_ => async move {
                             let opened = handle.connect(addr).await;
                             assert!(opened.is_ok(), "client connection: {:?}", opened.as_ref().err().map(|cause| cause.map_ref(open::Error::cause)));

@@ -1,4 +1,4 @@
-use dope::core::{driver::settings::Config, executor::session::Session};
+use dope::core::{driver::settings::Config, executor::session::PROPAGATE};
 pub mod common;
 
 use std::{array, cell::Cell};
@@ -72,13 +72,14 @@ fn connection_selects_lane() {
                             session.driver(),
                         )
                         .expect("client machine");
-                    Session::run_for(session, client, scenario::TIMEOUT, |app| {
-                        fibers::TEST
-                            .try_wait(app, &ready, 2)
-                            .expect("connection progress");
-                        assert!(checked.get(), "second connection checked");
-                    })
-                    .expect("client teardown");
+                    PROPAGATE
+                        .run_for(session, client, scenario::TIMEOUT, |app| {
+                            fibers::TEST
+                                .try_wait(app, &ready, 2)
+                                .expect("connection progress");
+                            assert!(checked.get(), "second connection checked");
+                        })
+                        .expect("client teardown");
                     for attempt in attempts {
                         let _ = attempt.cancel();
                     }

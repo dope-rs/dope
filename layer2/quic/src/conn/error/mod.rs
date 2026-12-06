@@ -112,6 +112,12 @@ impl Error {
     }
 }
 
+impl From<Fault> for Error {
+    fn from(error: Fault) -> Self {
+        Self::Frame(error)
+    }
+}
+
 impl From<param::Error> for Error {
     fn from(error: param::Error) -> Self {
         Self::Parameter(error)

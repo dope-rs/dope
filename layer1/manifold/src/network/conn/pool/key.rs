@@ -8,10 +8,7 @@ use {
 };
 
 use dope_core::driver::route::{self, Identity, KeyTag, indices, lease, table};
-use o3::{
-    base::num::bounded,
-    depot::{self, index},
-};
+use o3::base::num::bounded;
 
 /// Exact-generation connection authority bound to its driver lifetime and route.
 #[derive(Clone, Copy, Debug)]
@@ -128,26 +125,6 @@ const _: () = {
             == mem::size_of::<Option<Key<'static, KeyTag<0>>>>()
     );
 };
-
-// SAFETY: the niche raw form preserves the complete route target identity.
-unsafe impl<'d, ID: Identity> depot::raw::Key for Key<'d, ID> {
-    type Raw = Option<Self>;
-
-    const VACANT: Self::Raw = None;
-
-    fn index(self) -> usize {
-        self.lane().index().get() as usize
-    }
-
-    fn into_raw(self) -> Self::Raw {
-        Some(self)
-    }
-
-    fn from_raw(raw: index::Stored<Self>) -> Self {
-        // SAFETY: Stored proves Some(Key); the transparent key retains its nonzero epoch niche.
-        unsafe { mem::transmute(raw.into_raw()) }
-    }
-}
 
 const _: () = {
     assert!(

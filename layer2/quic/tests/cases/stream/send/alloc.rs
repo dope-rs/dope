@@ -120,12 +120,12 @@ fn delayed_ack() {
                             ),
                         }
                     }
-                    let acknowledgements = match (has_next, &mut next_ack) {
+                    let acks = match (has_next, &mut next_ack) {
                         (true, Some(packets)) => packets,
                         _ => &mut pending,
                     };
-                    if !acknowledgements.contains(&number) {
-                        acknowledgements.push(number);
+                    if !acks.contains(&number) {
+                        acks.push(number);
                     }
                     if victim2 {
                         let frames = bytes::ack(number).expect("probe PN");
@@ -149,16 +149,7 @@ fn delayed_ack() {
                 }
                 let mut turn = app.turn(bound).expect("delayed ACK turn");
                 if let Some((mut endpoint, step)) = turn.step() {
-                    assert!(
-                        endpoint.handler().received.is_empty(),
-                        "{:?}",
-                        endpoint.handler().received
-                    );
-                    assert!(
-                        endpoint.handler().socket_failures.is_none(),
-                        "{:?}",
-                        endpoint.handler().socket_failures
-                    );
+                    endpoint.handler().assert_io();
                     let (_, _, view) = endpoint.inspect(handle).expect("server");
                     assert!(view.output().lifecycle.state.is_ready());
                     if next.is_none()

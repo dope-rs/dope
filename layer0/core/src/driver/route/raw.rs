@@ -31,11 +31,12 @@ unsafe impl depot::raw::Compact for indices::SlotIndex {
     const MAX: u32 = route::SLOT_MASK as u32;
 
     fn into_raw(self) -> u32 {
-        self.raw()
+        self.stored().get() - 1
     }
 
     unsafe fn from_raw(raw: u32) -> Self {
-        indices::SlotIndex::from_field(u64::from(raw))
+        // SAFETY: Compact admits exactly the numeric indices through MAX.
+        unsafe { indices::SlotIndex::encode(raw) }
     }
 }
 
@@ -192,16 +193,6 @@ impl Packed {
             thread,
             meta,
         }
-    }
-
-    /// # Safety
-    /// `words` must have been written by [`Self::words`] for a dispatch payload.
-    pub(crate) const unsafe fn restore(words: [u64; 2], thread: ThreadBound) -> Self {
-        Self::from_words(
-            unsafe { num::NonZero::<u64>::new_unchecked(words[0]) },
-            words[1],
-            thread,
-        )
     }
 
     pub(crate) const fn target(self) -> route::Token {

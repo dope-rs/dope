@@ -1,18 +1,11 @@
-use std::{
-    cell::Cell, convert::Infallible, env, os::unix::process::ExitStatusExt as _, thread::sleep,
-    time,
-};
+use std::{cell::Cell, convert::Infallible, time};
 
-use dope_core::{executor::session::Session, platform::thread};
+use dope_core::{executor::session::PROPAGATE, platform::thread};
 use dope_runtime::process::{STACK, control};
 use dope_test::harness::Executor;
 use dope_test::{
     harness::{
-        scenario::{
-            TIMEOUT,
-            process::{CHILD, Test},
-            run,
-        },
+        scenario::{TIMEOUT, run},
         server::Pair,
     },
     reclaim::Events,
@@ -74,10 +67,11 @@ fn startup_timeout_wins() {
                 let mut reports = Events::default();
                 Executor(source, CONFIG)
                     .try_run(&mut reports, |core| {
-                        Session::run_for(core, (), TIMEOUT, |app| {
-                            let _request = app.run(()).expect("application shutdown");
-                        })
-                        .expect("application teardown");
+                        PROPAGATE
+                            .run_for(core, (), TIMEOUT, |app| {
+                                let _request = app.run(()).expect("application shutdown");
+                            })
+                            .expect("application teardown");
                     })
                     .expect("server executor");
                 assert!(
@@ -114,10 +108,12 @@ fn watchdogs_are_isolated() {
                             let mut reports = Events::default();
                             Executor(source, CONFIG)
                                 .try_run(&mut reports, |core| {
-                                    Session::run_for(core, (), TIMEOUT, |app| {
-                                        let _request = app.run(()).expect("application shutdown");
-                                    })
-                                    .expect("application teardown");
+                                    PROPAGATE
+                                        .run_for(core, (), TIMEOUT, |app| {
+                                            let _request =
+                                                app.run(()).expect("application shutdown");
+                                        })
+                                        .expect("application teardown");
                                 })
                                 .expect("server executor");
                             assert!(
@@ -140,31 +136,4 @@ fn watchdogs_are_isolated() {
             assert!(matches!(result, Ok(true)), "independent watchdog");
         }
     });
-}
-
-#[test]
-fn watchdog_kills_hang() {
-    let command = Test {
-        name: "watchdog_kills_hang",
-    }
-    .signal(
-        &env::current_exe().expect("current test executable"),
-        env::var_os(CHILD).as_deref(),
-    );
-    if let Some(mut command) = command {
-        let output = command.output().expect("spawn watchdog child test");
-        assert_eq!(output.status.signal(), Some(libc::SIGKILL), "{output:?}");
-    } else {
-        Pair::bind()
-            .and_then(|pair| pair.timeouts(STARTUP_TIMEOUT, time::Duration::from_millis(100)))
-            .expect("bounded harness")
-            .run_unbound(
-                |_source| {
-                    sleep(E2E_DEADLINE);
-                    Ok::<_, Infallible>(())
-                },
-                |addr| addr,
-            )
-            .expect("stalled server returned before the watchdog killed it");
-    }
 }

@@ -17,7 +17,7 @@ use crate::{
             self, conn,
             handler::Application,
             runtime::{control, ingress, policies},
-            writer::{self, phase},
+            writer::phase,
         },
     },
 };
@@ -49,7 +49,7 @@ pub(in crate::network::listener) unsafe fn activate<'turn, 'w, 'd: 'w, ID: Ident
     }
     {
         let fields = listener.as_mut().project();
-        let (slab, egress, mut call) = fields.parts(turn);
+        let (slab, egress, mut call) = listener::Dispatch::parts(fields, turn);
         let key = pool::Key::from_target(target);
         let Ok((mut resident, mut recv)) = slab.try_entry(key) else {
             return;
@@ -84,7 +84,7 @@ pub(in crate::network::listener) unsafe fn activate<'turn, 'w, 'd: 'w, ID: Ident
             ) == Readiness::Due
         };
         if close {
-            let _ = writer::finish::<false, ID, A>(
+            let _ = listener::raw::settle::<false, ID, A>(
                 resident,
                 recv,
                 (ControlFlow::Break(true), false),

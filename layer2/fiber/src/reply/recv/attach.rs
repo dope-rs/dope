@@ -27,4 +27,33 @@ pub enum Error {
     },
 }
 
+impl Error {
+    pub(in crate::reply) fn entries(
+        lane: reply::raw::LaneIndex,
+        error: fair::Cause<usize>,
+    ) -> Self {
+        let cause = match error {
+            fair::Cause::Overflow {
+                held,
+                requested: want,
+                ..
+            } => fair::Cause::Overflow {
+                axis: fair::Axis::<2>::ALL[0],
+                held,
+                requested: want,
+            },
+            fair::Cause::Exhausted {
+                required,
+                available: free,
+                ..
+            } => fair::Cause::Exhausted {
+                axis: fair::Axis::<2>::ALL[0],
+                required,
+                available: free,
+            },
+        };
+        Self::Capacity { lane, cause }
+    }
+}
+
 const _: [(); mem::size_of::<Error>()] = [(); 5 * mem::size_of::<usize>()];

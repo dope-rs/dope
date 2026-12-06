@@ -6,7 +6,7 @@ pub use prefix::Prefix;
 
 use dope_net::link::egress::{self, lane};
 
-use crate::network::conn::egress::reserve::Capacity;
+use crate::network::conn::egress::reserve::{Capacity, Geometry as _};
 
 mod prefix;
 
@@ -31,16 +31,7 @@ pub struct Fallible;
 
 /// Storage used by an execution contract with a guaranteed final path.
 pub struct Guaranteed<G: bound::Bound, const PREFIX: usize> {
-    capacity: Option<(Capacity<PREFIX>, G::Finite)>,
-}
-
-impl<G: bound::Bound, const PREFIX: usize> Guaranteed<G, PREFIX> {
-    pub(crate) const fn bounds(&self) -> Option<(G::Finite, Capacity<PREFIX>)> {
-        match self.capacity {
-            Some((capacity, proof)) => Some((proof, capacity)),
-            None => None,
-        }
-    }
+    pub(super) queued: Option<G::Finite>,
 }
 
 /// Exact configuration and route capacity awaiting storage construction.
@@ -82,32 +73,22 @@ impl Mode for Fallible {
 impl<G: bound::Bound, const PREFIX: usize> Mode for Guaranteed<G, PREFIX> {
     type Bound = G;
     fn provision(config: egress::Config, routes: conn::Capacity) -> Provision<Self> {
-        const { assert!(PREFIX > 0 && PREFIX <= transfer::MAX_BYTES) }
         let mut setup = Setup {
             config,
             routes,
-            mode: Self { capacity: None },
+            mode: Self { queued: None },
         };
-        let bound::Limit::AtMost(body, proof) = G::LIMIT else {
+        let Some((capacity, proof)) = (const { Capacity::<PREFIX>::for_bound::<G>() }) else {
             return Provision::Direct(setup);
         };
-        let Some(total) = PREFIX.checked_add(body) else {
-            return Provision::Direct(setup);
-        };
-        if total > transfer::MAX_BYTES {
-            return Provision::Direct(setup);
-        }
-        let chunk = transfer::NonZero::fixed_size::<PREFIX>();
-        let body = body as u32;
-        let resident = egress::Resident::new(total as u32);
-        let req = egress::Credit::new(egress::Entries::new(2), resident);
+        let req = egress::Credit::new(egress::Entries::new(2), capacity.resident());
         if !config.fits_all(routes.into(), req) {
             return Provision::Direct(setup);
         }
-        let Some(headers) = setup.config.chunks(chunk) else {
+        let Some(headers) = config.chunks(transfer::NonZero::fixed_size::<PREFIX>()) else {
             return Provision::Direct(setup);
         };
-        setup.mode.capacity = Some((Capacity::from_valid(body), proof));
+        setup.mode.queued = Some(proof);
         Provision::Queued { setup, headers }
     }
 }
@@ -120,5 +101,6 @@ const _: () = {
     assert!(
         mem::align_of::<Setup<Fallible>>() == mem::align_of::<(egress::Config, conn::Capacity)>()
     );
-    assert!(mem::size_of::<Guaranteed<bound::AtMost<0>, 1>>() == mem::size_of::<u32>());
+    assert!(mem::size_of::<Guaranteed<bound::AtMost<0>, 1>>() == 1);
+    assert!(mem::size_of::<Guaranteed<bound::Unbounded, 1>>() == 0);
 };

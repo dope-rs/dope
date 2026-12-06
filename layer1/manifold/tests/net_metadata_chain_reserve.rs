@@ -69,24 +69,26 @@ fn reservation_returns_all() {
         let arena = Arena::<pool::Cursor>::try_new(&token, stored).expect("arena fixture");
         let queue = arena.get(LANE).expect("lane fixture").queue();
         let ((), alloc) = Tracker::usage(|| {
-            let value = bufs.try_cursor(b"").expect("buffer fixture");
-            let rejected = NonEmpty::try_new(value).err().expect("empty rejected");
-            let (empty, cause) = rejected.into_parts();
-            assert!(matches!(cause, load::Error::Empty(_)));
-            assert!(empty.as_ref().is_empty());
-            assert_eq!(egress::Charge::of(&empty).bytes(), egress::WireBytes::ZERO);
-            drop(empty);
+            {
+                let value = bufs.try_cursor(b"").expect("buffer fixture");
+                let rejected = NonEmpty::try_new(value).err().expect("empty rejected");
+                let (empty, cause) = rejected.into_parts();
+                assert!(matches!(cause, load::Error::Empty(_)));
+                assert!(empty.as_ref().is_empty());
+                assert_eq!(egress::Charge::of(&empty).bytes(), egress::WireBytes::ZERO);
+            }
 
             let value = bufs.try_cursor(B).expect("buffer fixture");
             let pointer = value.as_ref().as_ptr();
             assert!(queue.try_enqueue(&mut token, value).is_ok());
             let value = bufs.try_cursor(A).expect("buffer fixture");
             let charge = egress::Charge::of(&value);
-            let rejected = queue
+            let (value, cause) = queue
                 .try_enqueue(&mut token, value)
-                .expect_err("full queue");
-            assert!(*rejected.error() == LANE.capacity::<1, 4>(charge));
-            let (value, _) = rejected.into_parts();
+                .err()
+                .map(|failure| failure.into_parts())
+                .expect("full queue");
+            assert_eq!(cause, LANE.capacity::<1, 4>(charge));
             assert_eq!(value.as_ref(), A);
             {
                 let front = queue.take_front(&mut token).expect("original owner");

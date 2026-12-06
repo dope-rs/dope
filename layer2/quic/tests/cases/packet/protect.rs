@@ -93,15 +93,14 @@ fn protection_failures() {
         socket.nonblock(true);
         let address = socket.local_addr().expect("peer address");
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-        let mut teardown = Teardown::new([Id::fixed::<0>()]);
-        Executor(source, settings)
-            .try_run(&mut teardown, |core| {
+        Teardown::new([Id::fixed::<0>()])
+            .try_run(Executor(source, settings), |core| {
                 let mut faults = sealer::Faults::default();
                 let endpoint = plan
                     .bind(&mut faults, core.driver())
                     .expect("bound endpoint");
                 let remote = endpoint.local_addr();
-                session::Session::run_for(core, endpoint, TIMEOUT, |app| {
+                session::PROPAGATE.run_for(core, endpoint, TIMEOUT, |app| {
                     let bound: Bound<Span> = TIMEOUT.into();
                     let wait = Duration::from_millis(10);
                     udp::send(&socket, remote, &peer.initial().expect("client Initial"))
@@ -293,7 +292,7 @@ fn protection_failures() {
                 assert!(faults.receive_error.is_none(), "{:?}", faults.receive_error);
                 assert!(faults.rejected.is_none(), "{:?}", faults.rejected);
             })
-            .expect("driver retirement");
-        teardown.verify().expect("native retirement");
+            .expect("driver retirement")
+            .expect("native retirement");
     }
 }

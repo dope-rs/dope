@@ -3,7 +3,7 @@ use crate::{
     proto::recovery::{numbers, pmtud},
     wire::packet::cid,
 };
-use std::{mem, num, time};
+use std::{mem, num, ops::Deref, time};
 
 use o3::depot::{array::copy, capacity};
 
@@ -157,6 +157,20 @@ pub(in crate::conn::wire::path) enum Validation {
     Previous,
 }
 
+impl Validation {
+    pub(in crate::conn::wire::path) fn next<T: Deref<Target = Candidate>>(
+        current: Option<T>,
+        previous: Option<T>,
+    ) -> Option<(Self, T)> {
+        let pending = |item: &T| !item.proof.is_validated() && !item.is_stopped();
+        match (current.filter(pending), previous.filter(pending)) {
+            (Some(next), Some(old)) if old.deadline < next.deadline => Some((Self::Previous, old)),
+            (Some(next), _) => Some((Self::Candidate, next)),
+            (None, old) => old.map(|item| (Self::Previous, item)),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(in crate::conn::wire::path) struct Observed {
     pub(in crate::conn::wire::path) key: path::Key,
@@ -228,18 +242,8 @@ impl State {
         self.policy.allows(active, source)
     }
 
-    pub(in crate::conn::wire::path) fn validation(&self) -> Option<(Validation, &Candidate)> {
-        self.candidate
-            .as_ref()
-            .map(|item| (Validation::Candidate, item))
-            .into_iter()
-            .chain(
-                self.previous
-                    .as_ref()
-                    .map(|item| (Validation::Previous, item)),
-            )
-            .filter(|(_, item)| !item.proof.is_validated() && !item.is_stopped())
-            .min_by_key(|(_, item)| item.deadline)
+    fn validation(&self) -> Option<&Candidate> {
+        Validation::next(self.candidate.as_ref(), self.previous.as_ref()).map(|entry| entry.1)
     }
 
     pub(in crate::conn::wire::path) fn key_for(&self, address: Peer) -> Option<path::Key> {
@@ -359,12 +363,12 @@ impl State {
     }
 
     pub(in crate::conn) fn deadline(&self) -> Option<time::Instant> {
-        self.validation().map(|(_, item)| item.deadline)
+        self.validation().map(|item| item.deadline)
     }
 
     pub fn is_retry_due(&self, now: time::Instant) -> bool {
         self.validation()
-            .is_some_and(|(_, item)| now >= item.deadline && item.attempt.left() != 0)
+            .is_some_and(|item| now >= item.deadline && item.attempt.left() != 0)
     }
 
     pub fn overhead(&self) -> usize {

@@ -3,7 +3,7 @@ use std::time;
 
 use dope_core::{
     Errno,
-    driver::{result, retained::flight, schedule::clock},
+    driver::{result, schedule::clock},
     io::transfer,
 };
 use o3::base::time::Positive;
@@ -11,7 +11,7 @@ use o3::base::time::Positive;
 use crate::network::conn::oneshot::Cancellation;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Error<C = flight::cancel::Failure> {
+pub enum Error<C = crate::CancelRejection> {
     Submit(result::SubmitError),
     Socket(Create),
     Option(Errno),
@@ -35,7 +35,7 @@ pub enum Error<C = flight::cancel::Failure> {
 
 const _: () = assert!(
     std::mem::size_of::<Error>()
-        == std::mem::size_of::<Result<clock::Range, (Cancellation, flight::cancel::Failure)>>()
+        == std::mem::size_of::<Result<clock::Range, (Cancellation, crate::CancelRejection)>>()
 );
 
 impl<C: Copy> From<(Cancellation, &C)> for Error<C> {

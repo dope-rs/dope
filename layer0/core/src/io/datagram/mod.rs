@@ -1,6 +1,6 @@
 use std::{cell, marker, mem, net, num};
 
-use dope_sys::io::socket::{gso, msg::Flags, route};
+use dope_sys::io::socket::{addr, gso, msg::Flags, route};
 use gso::{Mode, Source};
 use o3::{
     base::num::bounded::Overflow,
@@ -18,7 +18,7 @@ use o3::{
 use crate::{
     Backend,
     driver::result,
-    io::{socket, socket::msg, transfer},
+    io::{socket::msg, transfer},
 };
 
 mod decoded;
@@ -69,7 +69,7 @@ pub enum Cause {
 pub enum ReceiveError {
     Submit(result::SubmitError),
     Socket(crate::Errno),
-    Address(socket::Error),
+    Address(addr::Error),
     Rejected(Cause),
     Truncated(Cause),
 }
@@ -86,14 +86,14 @@ pub(crate) enum Projection<'id> {
         source: net::SocketAddr,
         payload: scope::Range<'id>,
     },
-    Address(socket::Error),
+    Address(addr::Error),
     Rejected(Cause),
     Truncated(Cause),
 }
 
 impl<'id> Projection<'id> {
     pub(crate) const PREFIX_LEN: usize = 4 * mem::size_of::<u32>();
-    pub(crate) const NAME_LEN: usize = socket::Addr::STORAGE_CAPACITY;
+    pub(crate) const NAME_LEN: usize = addr::CAPACITY;
     pub(crate) const MIN_LEN: usize = Self::PREFIX_LEN + Self::NAME_LEN;
 
     pub(crate) fn parse(view: scope::View<'_, 'id>) -> Self {
@@ -133,7 +133,7 @@ impl<'id> Projection<'id> {
             }
         };
         let name = &buffer[Self::PREFIX_LEN..Self::PREFIX_LEN + name_len];
-        let source = match socket::Addr::try_parse(name) {
+        let source = match addr::Internet::try_parse(name) {
             Ok(source) => source,
             Err(error) => return Self::Address(error),
         };

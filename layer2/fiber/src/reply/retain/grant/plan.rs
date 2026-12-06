@@ -7,12 +7,14 @@ pub(in crate::reply) struct Plan<const N: usize> {
 }
 
 impl Plan<1> {
+    pub(in crate::reply::retain) const RESERVE: [usize; 1] = [1];
+
     /// Orders retire before their entries and need no separate credit.
     pub(in crate::reply) fn slots(entries: NonZero<u32>, lanes: NonZero<u32>) -> Self {
         let shared = Self::entry_limit(entries.get() as usize, lanes) - 1;
         Self {
             shared: [shared],
-            reserve: [1],
+            reserve: Self::RESERVE,
         }
     }
     pub(in crate::reply) fn entry_limit(entries: usize, lanes: NonZero<u32>) -> usize {

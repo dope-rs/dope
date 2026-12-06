@@ -1,13 +1,15 @@
 use crate::{
-    conn::{self, wire::path},
+    conn::{self, life::status::phase, wire::path},
     wire::{
         packet::{self, header, header::widths, kind},
         varint,
     },
 };
 
+use std::num::NonZero;
+
 pub(in crate::conn) mod ack;
-pub(super) mod app;
+pub(in crate::conn::output::transmit) mod raw;
 
 pub(in crate::conn::output::transmit) fn limit_for<K: kind::Long>(
     path: &path::State,
@@ -54,5 +56,34 @@ pub(in crate::conn::output::transmit) fn short_for(
         0
     } else {
         limit
+    }
+}
+
+pub(in crate::conn::output::transmit) struct Close<'a> {
+    code: varint::VarInt,
+    reason: Option<&'a [u8]>,
+    room: NonZero<usize>,
+}
+
+impl<'a> Close<'a> {
+    pub(in crate::conn::output::transmit) fn admit(
+        close: &'a phase::Close,
+        epoch: conn::Epoch,
+        limit: NonZero<usize>,
+    ) -> Option<Self> {
+        let (code, reason) = match close {
+            phase::Close::LocalApplication {
+                error_code: code,
+                reason,
+            } if epoch == conn::Epoch::Application => (*code.as_varint(), Some(reason.as_slice())),
+            phase::Close::LocalApplication { .. } => (conn::APPLICATION_ERROR, None),
+            phase::Close::LocalTransport(code) => (*code, None),
+            phase::Close::PeerApplication { .. } | phase::Close::PeerTransport { .. } => {
+                return None;
+            }
+        };
+        let head = 1 + usize::from(code.encoded_len()) + usize::from(reason.is_none());
+        let room = NonZero::new(limit.get().checked_sub(head)?)?;
+        Some(Self { code, reason, room })
     }
 }

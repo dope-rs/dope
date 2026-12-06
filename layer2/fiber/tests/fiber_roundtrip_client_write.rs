@@ -2,25 +2,23 @@ use std::{net::Shutdown, time::Duration};
 
 use dope::{
     core::{
-        driver::{
-            route::{Id, table::conn::Capacity},
-            settings::claim::Needs,
-            storage::Value,
-        },
-        executor::{Build as _, drive, session::Session},
+        driver::route::table::conn::Capacity,
+        executor::{drive, session::PROPAGATE},
     },
-    manifold::{network::wire::Identity, timing::Balanced},
+    manifold::network::wire::Identity,
     net::tcp::Tcp,
 };
 use dope_fiber::net::client::Plan;
 use dope_test::{
     fibers,
     harness::{peer::TcpScript, scenario},
-    reclaim::Reports,
 };
 
 pub mod common;
-use common::network::rounds::{CopyTo as _, client::MAX_CONN};
+use common::network::rounds::{
+    CopyTo as _,
+    client::{MAX_CONN, Runtime},
+};
 
 #[test]
 fn keeps_following_writes() {
@@ -40,20 +38,10 @@ fn keeps_following_writes() {
             let addr = server.addr();
 
             let plan = Plan::<Tcp, Identity>::new(Capacity::fixed::<MAX_CONN>(), Identity);
-            let runtime = Needs::from_tree(&plan)
-                .and_then(|needs| needs.resolve::<Balanced>())
-                .expect("runtime configuration");
-            let mut reports = Reports::<_>::new(runtime, [Id::fixed::<0>()]);
-
-            ().run(
-                runtime,
-                Value::new(plan),
-                (),
-                &mut reports,
-                |(), loan, core| {
-                    let store = loan
-                        .pinned()
-                        .get_ref()
+            let Runtime(executor, mut reports) = Runtime::try_new(&plan).expect("client runtime");
+            executor
+                .try_run(&mut reports, move |core| {
+                    let store = plan
                         .try_build(core.driver().storage())
                         .expect("client port storage");
                     {
@@ -62,26 +50,26 @@ fn keeps_following_writes() {
                             .expect("connector machine must be constructed");
                         let conn = store.handle();
 
-                        let driven = Session::run_for(core, port, scenario::TIMEOUT, |app| {
-                            let opened = app.drive(conn.connect(addr))?;
-                            let mut io = opened.ok().expect("client connection must succeed");
-                            let sent = app.drive(dope_fiber::fiber!('_ => async move {
+                        let driven = PROPAGATE
+                            .run_for(core, port, scenario::TIMEOUT, |app| {
+                                let opened = app.drive(conn.connect(addr))?;
+                                let mut io = opened.ok().expect("client connection must succeed");
+                                let sent = app.drive(dope_fiber::fiber!('_ => async move {
                             let output = fibers::TEST.poll_once(io.write_all(b"discarded")).await;
                             assert!(output.is_none());
                             io.write_all(b"kept").await?;
                             io.write_all(b"old").await?;
                             io.write_all(b"new").await
                         }))?;
-                            assert!(sent.is_ok(), "following writes must succeed");
-                            Ok::<(), drive::Error>(())
-                        })
-                        .expect("write test application must finish");
+                                assert!(sent.is_ok(), "following writes must succeed");
+                                Ok::<(), drive::Error>(())
+                            })
+                            .expect("write test application must finish");
                         driven.expect("write fiber stalled");
                     }
                     server.finish().expect("write server must finish");
-                },
-                |native| native.expect("driver lifecycle"),
-            );
+                })
+                .expect("driver lifecycle");
             reports.assert_empty();
         },
     )
@@ -106,20 +94,10 @@ fn writes_after_receive_eof() {
         let addr = server.addr();
 
         let plan = Plan::<Tcp, Identity>::new(Capacity::fixed::<MAX_CONN>(), Identity);
-        let runtime = Needs::from_tree(&plan)
-            .and_then(|needs| needs.resolve::<Balanced>())
-            .expect("runtime configuration");
-        let mut reports = Reports::<_>::new(runtime, [Id::fixed::<0>()]);
-
-        ().run(
-            runtime,
-            Value::new(plan),
-            (),
-            &mut reports,
-            |(), loan, core| {
-                let store = loan
-                    .pinned()
-                    .get_ref()
+        let Runtime(executor, mut reports) = Runtime::try_new(&plan).expect("client runtime");
+        executor
+            .try_run(&mut reports, move |core| {
+                let store = plan
                     .try_build(core.driver().storage())
                     .expect("client port storage");
                 {
@@ -127,7 +105,7 @@ fn writes_after_receive_eof() {
                         .expect("connector machine must be constructed");
                     let conn = store.handle();
 
-                    let driven = Session::run_for(core, port, scenario::TIMEOUT, |app| {
+                    let driven = PROPAGATE.run_for(core, port, scenario::TIMEOUT, |app| {
                         let opened = app.drive(conn.connect(addr))?;
                         let mut io = opened.ok().expect("client connection must succeed");
                         app.drive(dope_fiber::fiber!('_ => async move {
@@ -145,9 +123,8 @@ fn writes_after_receive_eof() {
                     driven.expect("half-close fiber stalled");
                 }
                 server.finish().expect("half-close server must finish");
-            },
-            |native| native.expect("driver lifecycle"),
-        );
+            })
+            .expect("driver lifecycle");
         reports.assert_empty();
     }).expect("half-close server must start");
 }

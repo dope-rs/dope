@@ -6,7 +6,7 @@ use std::{
 
 use o3::mem::{self, Return};
 
-use crate::driver::schedule::ready::wake::fanout::storage::{Key, Registry};
+use crate::driver::schedule::ready::wake::fanout::storage::{Key, Registry, sealed};
 
 /// A linear persistent subscription in a [`Registry`].
 #[repr(transparent)]
@@ -21,7 +21,7 @@ impl<W> Return for Bound<'_, W> {
     type Item = Key;
 
     fn return_item(self, key: Self::Item) {
-        self.0.retire(key);
+        sealed::retire(self.0, key);
     }
 }
 

@@ -8,13 +8,14 @@ use common::{
     wake::Seen,
 };
 use dope_core::{
+    dope_sys::engine::admit,
     driver::{
         result::{SubmitCause, poll::Commit},
-        retained::flight::{self, cancel},
+        retained::flight,
         route::{KeyTag, Tag, indices::SlotIndex},
         settings,
     },
-    executor::session::Session,
+    executor::session::PROPAGATE,
     io::{
         fd::handles::Descriptor,
         socket::{Inet, install::Install, option, pending},
@@ -145,18 +146,19 @@ fn full_queue_retries_once() {
                         admitted + usize::from(wait),
                     )
                 };
-                Session::run(core, owner, |app| {
-                    app.drive_on(
-                        Duration::from_secs(1),
-                        Seen {
-                            count: &events,
-                            expected,
-                            first: None,
-                        },
-                    )
-                    .expect("publication retry");
-                })
-                .expect("native owner retirement");
+                PROPAGATE
+                    .run(core, owner, |app| {
+                        app.drive_on(
+                            Duration::from_secs(1),
+                            Seen {
+                                count: &events,
+                                expected,
+                                first: None,
+                            },
+                        )
+                        .expect("publication retry");
+                    })
+                    .expect("native owner retirement");
                 assert_eq!(events.get(), expected, "idle receives have no CQE");
             })
             .expect("native retirement");
@@ -208,12 +210,12 @@ fn cancel_retries_once() {
                 }
                 let mut stopped = 0;
                 for flight in &mut flights {
-                    let outcome = flight.try_stop(driver.context()).expect("cancel admission");
-                    if matches!(outcome, cancel::Outcome::Deferred) {
+                    let outcome = flight.try_cancel(driver.context());
+                    if matches!(outcome, Err(admit::Error::Full(_))) {
                         break;
                     }
                     assert!(
-                        matches!(outcome, cancel::Outcome::Submitted),
+                        matches!(outcome, Ok(admit::Cancelled::Submitted)),
                         "receive has no prior terminal"
                     );
                     stopped += 1;
@@ -225,8 +227,8 @@ fn cancel_retries_once() {
                 assert!(matches!(driver.commit(turn.reactor()), Ok(Commit::Pending)));
                 assert!(matches!(driver.commit(turn.reactor()), Ok(Commit::Drained)));
                 assert!(matches!(
-                    flights[stopped].try_stop(driver.context()),
-                    Ok(cancel::Outcome::Submitted)
+                    flights[stopped].try_cancel(driver.context()),
+                    Ok(admit::Cancelled::Submitted)
                 ));
                 (
                     CancelQueue {
@@ -237,18 +239,19 @@ fn cancel_retries_once() {
                     stopped + 1,
                 )
             };
-            Session::run(core, owner, |app| {
-                app.drive_on(
-                    Duration::from_secs(1),
-                    Seen {
-                        count: &events,
-                        expected,
-                        first: None,
-                    },
-                )
-                .expect("cancellation retry");
-            })
-            .expect("native owner retirement");
+            PROPAGATE
+                .run(core, owner, |app| {
+                    app.drive_on(
+                        Duration::from_secs(1),
+                        Seen {
+                            count: &events,
+                            expected,
+                            first: None,
+                        },
+                    )
+                    .expect("cancellation retry");
+                })
+                .expect("native owner retirement");
             assert_eq!(
                 events.get(),
                 expected,
@@ -365,21 +368,16 @@ fn socket_retries_once() {
                                 Err(cause) => Err((fd.into_inner(), cause)),
                             }
                         } else {
-                            option::Tuning::try_new(
-                                driver.context(),
-                                &controls,
-                                target,
-                                fd,
-                                options,
-                            )
-                            .map(|tuning| {
-                                match tuning {
-                                    option::Tuning::Applied(fd) => Some(fd),
-                                    option::Tuning::Pending(_) => None,
-                                }
-                                .expect("receive SQ is full")
-                            })
-                            .map_err(|error| error.into_parts())
+                            controls
+                                .tune(driver.context(), target, fd, options)
+                                .map(|tuning| {
+                                    match tuning {
+                                        option::Tuning::Applied(fd) => Some(fd),
+                                        option::Tuning::Pending(_) => None,
+                                    }
+                                    .expect("receive SQ is full")
+                                })
+                                .map_err(|error| error.into_parts())
                         };
                         selected = Some(match result {
                             Ok(fd) => (fd, false),
@@ -404,27 +402,28 @@ fn socket_retries_once() {
                     }
                     (idle, socket, started.len())
                 };
-                Session::run(
-                    core,
-                    SocketQueue {
-                        idle,
-                        started: &mut started,
-                        socket,
-                        events: &events,
-                    },
-                    |app| {
-                        app.drive_on(
-                            Duration::from_secs(1),
-                            Seen {
-                                count: &events,
-                                expected,
-                                first: None,
-                            },
-                        )
-                        .expect("socket publication retry");
-                    },
-                )
-                .expect("native owner retirement");
+                PROPAGATE
+                    .run(
+                        core,
+                        SocketQueue {
+                            idle,
+                            started: &mut started,
+                            socket,
+                            events: &events,
+                        },
+                        |app| {
+                            app.drive_on(
+                                Duration::from_secs(1),
+                                Seen {
+                                    count: &events,
+                                    expected,
+                                    first: None,
+                                },
+                            )
+                            .expect("socket publication retry");
+                        },
+                    )
+                    .expect("native owner retirement");
                 assert_eq!(events.get(), expected, "idle receives have no CQE");
             })
             .expect("native retirement");

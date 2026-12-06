@@ -2,11 +2,13 @@ use std::{
     mem::{align_of, size_of},
     os::fd,
     path::Path,
-    ptr,
 };
 
 use dope_sys::io::file::{File as _, Mode, Open};
-use o3::{alloc, mem, mem::rc};
+use o3::{
+    alloc,
+    mem::{Boxed, rc},
+};
 
 use crate::{
     Backend,
@@ -14,7 +16,7 @@ use crate::{
 };
 
 pub struct Dir {
-    inner: mem::raw::Owner<Header>,
+    inner: Boxed<fd::OwnedFd>,
 }
 
 impl Dir {
@@ -34,7 +36,7 @@ impl Dir {
 
     pub(in crate::io::fs) fn try_new(file: fd::OwnedFd) -> Result<Self, alloc::Exhausted> {
         Ok(Self {
-            inner: Header::try_new(file)?,
+            inner: Boxed::try_new(file)?,
         })
     }
 
@@ -69,7 +71,7 @@ impl Dir {
 
 impl fd::AsFd for Dir {
     fn as_fd(&self) -> fd::BorrowedFd<'_> {
-        self.inner.get().file.as_fd()
+        self.inner.get().as_fd()
     }
 }
 
@@ -78,34 +80,3 @@ const _: () = {
     assert!(size_of::<Option<Dir>>() == size_of::<usize>());
     assert!(align_of::<Dir>() == align_of::<usize>());
 };
-
-struct Header {
-    count: mem::raw::Count,
-    file: fd::OwnedFd,
-}
-
-impl Header {
-    fn try_new(file: fd::OwnedFd) -> Result<mem::raw::Owner<Self>, alloc::Exhausted> {
-        let header: Box<Self> = alloc::BoxExt::try_new(Self {
-            count: mem::raw::Count::one(),
-            file,
-        })?;
-        // SAFETY: the allocation transfers its one initialized counted edge.
-        Ok(unsafe { mem::raw::Owner::from_raw(ptr::NonNull::from(Box::leak(header))) })
-    }
-}
-
-// SAFETY: every owner refers to this header's stable, private count.
-unsafe impl mem::raw::Edge for Header {
-    fn count(&self) -> &mem::raw::Count {
-        &self.count
-    }
-}
-
-// SAFETY: the last edge transfers the original Box and its owned descriptor.
-unsafe impl mem::raw::Target for Header {
-    unsafe fn destroy(pointer: ptr::NonNull<Self>) {
-        // SAFETY: the transferred `Box` frees this exact header and its owned descriptor.
-        unsafe { drop(Box::from_raw(pointer.as_ptr())) };
-    }
-}

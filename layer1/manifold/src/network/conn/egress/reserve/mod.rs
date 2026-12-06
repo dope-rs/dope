@@ -102,14 +102,19 @@ impl<D: demand::Mode, const N: usize> From<&D> for Prefix<N> {
 pub struct Capacity<const PREFIX: usize>(NonZero<u32>);
 
 impl<const PREFIX: usize> Capacity<PREFIX> {
-    const fn from_valid(body: u32) -> Self {
-        // SAFETY: Proof admits body only when PREFIX + body <= MAX_BYTES,
-        // whose bound is strictly below u32::MAX.
-        Self(unsafe { NonZero::<u32>::new_unchecked(body + 1) })
+    const fn for_bound<G: bound::Bound>() -> Option<(Self, G::Finite)> {
+        let prefix = transfer::NonZero::fixed_size::<PREFIX>().into_nonzero();
+        let bound::Limit::AtMost(body, proof) = G::LIMIT else {
+            return None;
+        };
+        if body > transfer::MAX_BYTES - PREFIX {
+            return None;
+        }
+        Some((Self(prefix.saturating_add(body as u32)), proof))
     }
 
     pub(crate) const fn body(self) -> u32 {
-        self.0.get() - 1
+        self.0.get() - PREFIX as u32
     }
 }
 
@@ -119,7 +124,7 @@ impl<const BYTES: usize> Geometry for Capacity<BYTES> {
     const PREFIX: Resident = Resident::new(BYTES as u32);
 
     fn resident(self) -> Resident {
-        Resident::new(BYTES as u32 + self.body())
+        Resident::new(self.0.get())
     }
 }
 
@@ -169,9 +174,11 @@ impl<G: bound::Bound, const N: usize> TryFrom<&demand::Guaranteed<G, N>> for Cap
     type Error = ();
 
     fn try_from(mode: &demand::Guaranteed<G, N>) -> Result<Self, Self::Error> {
-        match mode.bounds() {
-            Some((_, capacity)) => Ok(capacity),
-            None => Err(()),
+        if mode.queued.is_some()
+            && let Some((capacity, _)) = (const { Self::for_bound::<G>() })
+        {
+            return Ok(capacity);
         }
+        Err(())
     }
 }

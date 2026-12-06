@@ -24,7 +24,7 @@ use crate::common::{
 };
 
 fn reserve<'d>(
-    registry: &registry::Registry<'d, Shared>,
+    registry: &registry::Table<'d, Shared>,
     targets: [conn::Id<'d, KeyTag<0>>; 2],
     bytes: &[u8],
     ready: ready::Target<'d>,
@@ -47,7 +47,7 @@ enum Phase {
 pub struct Retry<'a, 'd, M> {
     #[pin]
     inner: M,
-    registry: &'a registry::Registry<'d, Shared>,
+    registry: &'a registry::Table<'d, Shared>,
     events: &'a Cell<Events<'d>>,
     done: LocalGateRef<'a>,
     audit: &'a client::Report,
@@ -58,7 +58,7 @@ pub struct Retry<'a, 'd, M> {
 impl<'a, 'd, M> Retry<'a, 'd, M> {
     pub fn new(
         inner: M,
-        registry: &'a registry::Registry<'d, Shared>,
+        registry: &'a registry::Table<'d, Shared>,
         events: &'a Cell<Events<'d>>,
         done: LocalGateRef<'a>,
         audit: &'a client::Report,

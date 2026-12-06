@@ -7,7 +7,7 @@ use crate::common::{
     runtime::relay,
 };
 use dope::{
-    core::{driver::route::Id, executor::session::Session},
+    core::{driver::route::Id, executor::session::PROPAGATE},
     runtime::shutdown,
 };
 use dope_quic::{
@@ -39,9 +39,8 @@ fn bad_domain_drops() {
         .seal(&[0x01])
         .expect("malformed token domain");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-    let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-    Executor(source, settings)
-        .try_run(&mut teardown, |core| {
+    recovery::Teardown::new([Id::fixed::<0>()])
+        .try_run(Executor(source, settings), |core| {
             let mut events = relay::Events::default();
             let timeout = core
                 .driver_ref()
@@ -53,32 +52,33 @@ fn bad_domain_drops() {
                 .bind(&mut events, core.driver())
                 .expect("server endpoint");
             let remote = server.local_addr();
-            Session::run_for(core, server, TIMEOUT, |app| {
-                for packet in [initial.as_slice(), &relay::NEGOTIATION] {
-                    assert_eq!(
-                        socket.send_to(packet, remote).expect("native input"),
-                        packet.len()
-                    );
-                }
-                let mut buffer = [0; 2048];
-                wait_for(app, (), Duration::from_millis(1), |Step(server, step)| {
-                    assert!(!timeout.is_due(step.now()), "token admission timed out");
-                    if let Some(wire) =
-                        recv(&socket, remote, &mut buffer).expect("admission barrier")
-                    {
-                        version::Negotiation::decode(&*wire)
-                            .expect("version negotiation follows dropped token");
-                        assert!(server.is_empty());
-                        assert!(server.handler().created.is_empty());
-                        return true;
+            PROPAGATE
+                .run_for(core, server, TIMEOUT, |app| {
+                    for packet in [initial.as_slice(), &relay::NEGOTIATION] {
+                        assert_eq!(
+                            socket.send_to(packet, remote).expect("native input"),
+                            packet.len()
+                        );
                     }
-                    false
-                })?;
-                stop.fire().expect("shutdown signal");
-                app.run(TIMEOUT).map(|_| ())
-            })
-            .expect("session retirement")
-            .expect("application completion");
+                    let mut buffer = [0; 2048];
+                    wait_for(app, (), Duration::from_millis(1), |Step(server, step)| {
+                        assert!(!timeout.is_due(step.now()), "token admission timed out");
+                        if let Some(wire) =
+                            recv(&socket, remote, &mut buffer).expect("admission barrier")
+                        {
+                            version::Negotiation::decode(&*wire)
+                                .expect("version negotiation follows dropped token");
+                            assert!(server.is_empty());
+                            assert!(server.handler().created.is_empty());
+                            return true;
+                        }
+                        false
+                    })?;
+                    stop.fire().expect("shutdown signal");
+                    app.run(TIMEOUT).map(|_| ())
+                })
+                .expect("session retirement")
+                .expect("application completion");
             assert!(events.created.is_empty());
             assert!(events.received.is_empty(), "{:?}", events.received);
             assert!(events.diagnostics.is_none(), "{:?}", events.diagnostics);
@@ -94,6 +94,6 @@ fn bad_domain_drops() {
                 events.socket_failures
             );
         })
-        .expect("native driver retirement");
-    teardown.verify().expect("exact receive retirement");
+        .expect("native driver retirement")
+        .expect("exact receive retirement");
 }

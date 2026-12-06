@@ -18,23 +18,23 @@ use o3::depot::{
 use crate::client::attempt::{
     self,
     queue::{
-        self,
-        entry::Entry,
-        mailbox,
-        storage::{self, Node, Resident, Table},
+        self, mailbox,
+        storage::{
+            self, Resident,
+            sealed::{Entry, Node, Table},
+        },
     },
 };
-use crate::network::conn::pool;
 
 /// # Safety
 /// The caller retains this table's initialized, unborrowed slot at index.
-pub(in crate::client::attempt::queue) unsafe fn admit<'a, 'd, T: Transport, ID: Identity>(
+pub(super) unsafe fn admit<'a, 'd, T: Transport, ID: Identity>(
     table: &'a Table<'d, T, ID>,
     index: links::Index,
 ) -> Resident<'a, 'd, T, ID> {
     // SAFETY: the retained proof admits the original resident without a second busy probe.
     let live = unsafe { depot::raw::Proof::<_, index::Unborrowed<()>>::new((&table.nodes, index)) };
-    slab::Cell::from_live(live)
+    slab::raw::Occupied::from(live)
 }
 
 fn id<'d, ID: Identity>(index: links::Index, epoch: Generation) -> attempt::Id<'d, ID> {
@@ -43,7 +43,7 @@ fn id<'d, ID: Identity>(index: links::Index, epoch: Generation) -> attempt::Id<'
     }
 }
 
-fn pop<'a, 'd, const CANCELLED: bool, T: Transport, ID: Identity>(
+pub(super) fn pop<'a, 'd, const CANCELLED: bool, T: Transport, ID: Identity>(
     table: &'a Table<'d, T, ID>,
 ) -> Option<(attempt::Id<'d, ID>, Resident<'a, 'd, T, ID>)> {
     let index = table.heads[CANCELLED as usize].first()?;
@@ -58,25 +58,6 @@ fn pop<'a, 'd, const CANCELLED: bool, T: Transport, ID: Identity>(
         );
     }
     Some((id(index, row.key().generation()), row))
-}
-
-pub(in crate::client::attempt::queue) fn cancelled<'d, T: Transport, ID: Identity>(
-    table: &Table<'d, T, ID>,
-) -> Option<(attempt::Id<'d, ID>, pool::Key<'d, ID>)> {
-    let (key, mut row) = pop::<true, _, _>(table)?;
-    // SAFETY: only cancellation publishes to the second head, retaining the binding.
-    let binding = unsafe { Node::state(&mut row).cancel() };
-    row.discard();
-    Some((key, binding))
-}
-
-pub(in crate::client::attempt::queue) fn open<'d, T: Transport, ID: Identity>(
-    table: &Table<'d, T, ID>,
-) -> Option<(attempt::Id<'d, ID>, attempt::StreamTarget<T>)> {
-    let (key, mut row) = pop::<false, _, _>(table)?;
-    table.clear(key);
-    // SAFETY: only initialized Queued plans reach this lane.
-    Some((key, unsafe { Node::state(&mut row).open() }))
 }
 
 pub(in crate::client::attempt::queue) fn defer<'d, T: Transport, ID: Identity>(
@@ -111,7 +92,7 @@ pub(in crate::client::attempt::queue) fn reserve<'a, 'd, T: Transport, C, O, ID:
     domain: &'a mailbox::Domain<'d, T, C, O, ID>,
 ) -> Result<mailbox::Vacant<'a, 'd, T, C, O, ID>, slab::Vacancy> {
     let table = &domain.table;
-    let free = table.nodes.try_vacancy()?.reserve();
+    let free = slab::raw::Vacant::try_from(&table.nodes)?.reserve();
     // SAFETY: both planes are allocated to the same capacity at domain admission.
     let slot = unsafe { domain.slots.get_unchecked(free.index().get()) };
     slot.state.set(State::Reserved);
@@ -141,7 +122,7 @@ pub(in crate::client::attempt::queue) fn publish<'a, 'd, T: Transport, C, O, ID:
 }
 
 // SAFETY: construction validates the immutable slab extent and its two private heads.
-unsafe impl<'d, T: Transport, ID: Identity> depot::raw::TagStore for Table<'d, T, ID> {
+unsafe impl<T: Transport, ID: Identity> depot::raw::TagStore for Table<'_, T, ID> {
     type Head = links::raw::Chain;
     type Heads = [links::raw::Chain; 2];
     fn heads(&self) -> &Self::Heads {
@@ -150,9 +131,8 @@ unsafe impl<'d, T: Transport, ID: Identity> depot::raw::TagStore for Table<'d, T
     unsafe fn hook(&self, index: links::Index) -> &tagged::raw::Hook {
         // SAFETY: the private link retains initialization; hook is disjoint from payload access.
         unsafe {
-            let node = slab::Cell::value_ptr(depot::raw::Proof::<_, index::Initialized<()>>::new(
-                (&self.nodes, index),
-            ));
+            let node =
+                depot::raw::Proof::<_, index::Initialized<()>>::new((&self.nodes, index)).into();
             &(*node).hook
         }
     }

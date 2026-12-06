@@ -8,7 +8,7 @@ pub mod conn;
 mod current;
 pub mod entries;
 mod key;
-mod slab;
+mod sealed;
 
 use std::{hash, marker};
 
@@ -88,7 +88,7 @@ impl<Tag: route::Tag> hash::Hash for Parts<Tag> {
 pub use capacity::Capacity;
 pub use current::Current;
 pub use key::Key;
-pub use slab::Slab;
+pub use sealed::slab::Slab;
 
 const _: () = {
     assert!(std::mem::size_of::<Parts<route::KeyTag<1>>>() == 2 * std::mem::size_of::<u64>());

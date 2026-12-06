@@ -10,18 +10,27 @@ pub enum Error {
     Underflow { actual: usize, required: usize },
 }
 
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Width {
+    One = 1,
+    Two = 2,
+    Four = 4,
+    Eight = 8,
+}
+
 /// A truncated wire integer; both lengths are bounded by its eight-byte width.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Underflow {
     actual: u8,
-    required: NonZero<u8>,
+    required: Width,
 }
 
 impl From<Underflow> for Error {
     fn from(error: Underflow) -> Self {
         Self::Underflow {
             actual: usize::from(error.actual),
-            required: usize::from(error.required.get()),
+            required: error.required as usize,
         }
     }
 }
@@ -43,15 +52,15 @@ pub(crate) struct Stored(NonZero<u64>);
 
 impl From<VarInt> for Stored {
     fn from(value: VarInt) -> Self {
-        // SAFETY: minimal-width tagging never encodes zero with the two-byte tag.
-        // Flipping that tag bit therefore maps every admitted integer to nonzero.
-        Self(unsafe { NonZero::new_unchecked(value.0 ^ (1 << VarInt::TAG_SHIFT)) })
+        Self(raw::niche(value))
     }
 }
 
 impl Stored {
+    const NICHE: u64 = 1 << VarInt::TAG_SHIFT;
+
     pub(crate) const fn get(self) -> VarInt {
-        VarInt(self.0.get() ^ (1 << VarInt::TAG_SHIFT))
+        VarInt(self.0.get() ^ Self::NICHE)
     }
 }
 
@@ -126,26 +135,22 @@ pub(crate) struct Decoded<'wire> {
 
 impl<'wire> Decoded<'wire> {
     pub(crate) fn parse(input: &'wire [u8]) -> Result<Self, Underflow> {
-        let first = *input.first().ok_or(Underflow {
-            actual: 0,
-            required: NonZero::<u8>::MIN,
-        })?;
-        match first >> 6 {
-            0 => Self::read::<1>(input),
-            1 => Self::read::<2>(input),
-            2 => Self::read::<4>(input),
-            _ => Self::read::<8>(input),
-        }
+        let value = match input.first().map(|byte| byte >> 6) {
+            Some(0) => Self::read::<1>(input).ok_or(Width::One),
+            Some(1) => Self::read::<2>(input).ok_or(Width::Two),
+            Some(2) => Self::read::<4>(input).ok_or(Width::Four),
+            Some(_) => Self::read::<8>(input).ok_or(Width::Eight),
+            None => Err(Width::One),
+        };
+        value.map_err(|required| Underflow {
+            actual: input.len() as u8,
+            required,
+        })
     }
 
-    fn read<const N: usize>(input: &'wire [u8]) -> Result<Self, Underflow> {
-        let Some((bytes, rest)) = input.split_first_chunk::<N>() else {
-            return Err(Underflow {
-                actual: input.len() as u8,
-                required: NonZero::<u8>::MIN.saturating_add((N - 1) as u8),
-            });
-        };
-        Ok(Self::from_parts(bytes, rest))
+    fn read<const N: usize>(input: &'wire [u8]) -> Option<Self> {
+        let (bytes, rest) = input.split_first_chunk::<N>()?;
+        Some(Self::from_parts(bytes, rest))
     }
 
     fn from_parts<const N: usize>(bytes: &[u8; N], rest: &'wire [u8]) -> Self {
@@ -261,6 +266,13 @@ impl VarInt {
     pub fn decode(input: &[u8]) -> Result<(Self, usize), Error> {
         let decoded = Decoded::parse(input)?;
         Ok((decoded.value, input.len() - decoded.rest.len()))
+    }
+
+    /// Advances past one integer or returns its required width without consuming input.
+    pub fn take(input: &mut &[u8]) -> Result<Self, Width> {
+        let decoded = Decoded::parse(input).map_err(|short| short.required)?;
+        *input = decoded.rest;
+        Ok(decoded.value)
     }
 
     pub(crate) fn skip(input: &[u8]) -> Result<&[u8], Error> {

@@ -1,9 +1,6 @@
 use std::cmp;
 
-use crate::network::conn::egress::credit::{
-    store::Nodes,
-    tree::{Index, Node, Oldest},
-};
+use crate::network::conn::egress::credit::tree::{Index, Node, Nodes, Oldest};
 
 enum Tilt {
     Left(Index),
@@ -43,14 +40,13 @@ impl<'a, 'b> Edit<'a, 'b> {
     fn update(&mut self, index: Index) {
         let node = self.0.get(index);
         let (left, right) = (node.left, node.right);
-        let own = Some(Oldest {
+        let own = Oldest {
             ticket: node.ticket,
             lane: index,
-        });
-        let oldest = Oldest::best(
-            Oldest::best(Oldest::at(self.0, left), own),
-            Oldest::at(self.0, right),
-        );
+        };
+        let oldest = own
+            .earlier(Oldest::at(self.0, left))
+            .earlier(Oldest::at(self.0, right));
         let height = cmp::max(Node::height(self.0, left), Node::height(self.0, right)) + 1;
         let node = self.0.get_mut(index);
         node.height = height;

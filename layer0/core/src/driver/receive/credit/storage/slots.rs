@@ -1,11 +1,13 @@
 use std::{marker, num};
 
-use o3::depot;
+use o3::{alloc::tail, depot::arena::linked::chain};
 
 use crate::driver::{
-    receive::credit::{storage, storage::error},
+    receive::credit::{sealed::groups, storage, storage::error},
     route::indices,
 };
+
+type Block<'a, C, E> = tail::raw::View<'a, chain::Node<storage::Group<C>, E>, E>;
 
 /// Exact active storage with exclusive retirement authority.
 ///
@@ -13,9 +15,8 @@ use crate::driver::{
 /// Retirement consumes the active authority exactly once.
 #[must_use = "dropping slots retires their group"]
 pub struct Slots<'owner, T: Copy, S: Copy, C> {
-    pub(super) group: &'owner storage::Group<C>,
-    pub(super) entries: &'owner [storage::Entry<T, S, C>],
-    pub(super) capacity: num::NonZero<u32>,
+    pub(in crate::driver::receive::credit) block: Block<'owner, C, storage::Entry<T, S, C>>,
+    pub(in crate::driver::receive::credit) capacity: num::NonZero<u32>,
 }
 
 impl<'owner, T: Copy, S: Copy, C> Slots<'owner, T, S, C> {
@@ -24,16 +25,18 @@ impl<'owner, T: Copy, S: Copy, C> Slots<'owner, T, S, C> {
         index: indices::SlotIndex,
     ) -> Result<storage::Slot<'_, 'owner, T, S, C>, error::Index> {
         Ok(storage::Slot {
-            entry: self.entries.get(index.raw() as usize).ok_or(error::Index {
-                requested: index,
-                capacity: self.capacity,
-            })?,
+            entry: groups::entries(self)
+                .get(index.raw() as usize)
+                .ok_or(error::Index {
+                    requested: index,
+                    capacity: self.capacity,
+                })?,
             active: marker::PhantomData,
         })
     }
 
     pub fn iter(&self) -> impl Iterator<Item = storage::Slot<'_, 'owner, T, S, C>> {
-        self.entries.iter().map(|entry| storage::Slot {
+        groups::entries(self).iter().map(|entry| storage::Slot {
             entry,
             active: marker::PhantomData,
         })
@@ -43,23 +46,8 @@ impl<'owner, T: Copy, S: Copy, C> Slots<'owner, T, S, C> {
 impl<T: Copy, S: Copy, C> Drop for Slots<'_, T, S, C> {
     fn drop(&mut self) {
         let owners = self.iter().filter(|slot| slot.is_held()).count();
-        self.group.attachment.set(storage::Attachment::Retired);
-        self.group.retire(owners);
-    }
-}
-
-// SAFETY: the loan keeps this exact initialized logical extent active until the slot is released.
-unsafe impl<'a, 'owner, T: Copy, S: Copy, C> depot::raw::Project<usize>
-    for &'a Slots<'owner, T, S, C>
-{
-    type Output = storage::Slot<'a, 'owner, T, S, C>;
-
-    unsafe fn project(self, index: usize) -> Self::Output {
-        // SAFETY: the caller proves index lies in this active logical extent.
-        let entry = unsafe { self.entries.get_unchecked(index) };
-        storage::Slot {
-            entry,
-            active: marker::PhantomData,
-        }
+        let group = &self.block.header().value;
+        group.attachment.set(storage::Attachment::Retired);
+        group.retire(owners);
     }
 }

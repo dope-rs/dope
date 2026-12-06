@@ -56,19 +56,12 @@ impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
 
     pub fn try_eof(&self, id: Id) -> Result<bool, Error> {
         Access::Receive.check(id, self.conn.peer.local)?;
-        Ok(self.conn.streams.is_recv_eof(id))
+        Ok(self.conn.streams.has_recv_fin::<true>(id))
     }
 
     pub fn try_fin(&self, id: Id) -> Result<bool, Error> {
         Access::Receive.check(id, self.conn.peer.local)?;
-        let streams = &self.conn.streams;
-        Ok(streams
-            .resident
-            .find::<false>(id)
-            .and_then(|(_, slot)| streams.receive.map.current(slot))
-            .and_then(|entry| entry.state().final_size())
-            .is_some()
-            || streams.is_recv_done(id))
+        Ok(self.conn.streams.has_recv_fin::<false>(id))
     }
 
     pub fn try_open(&self, id: Id) -> Result<bool, Error> {

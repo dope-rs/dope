@@ -19,7 +19,11 @@ use crate::{
         route,
         route::{indices, indices::SlotIndex},
     },
-    io::fd::{Returned, domain, domain::resident, handles, identity},
+    io::fd::{
+        Returned, domain,
+        domain::{Outbound, resident},
+        handles, identity,
+    },
 };
 
 const GENERATION_SHIFT: u32 = route::SLOT_BITS;
@@ -75,7 +79,7 @@ pub(crate) struct View<'a> {
     pub(super) thread: ThreadBound,
 }
 
-impl<'a> View<'a> {
+impl View<'_> {
     pub(crate) fn retire(&self, id: identity::Identity<'_>) {
         let release = Release::new(&self.domain.resident, id);
         let slot = id.slot();
@@ -91,7 +95,7 @@ impl<'a> View<'a> {
     pub(crate) fn unopened(&self, id: identity::Identity<'_, handles::OutboundSlot>) {
         let release = Release::new(&self.domain.resident, id.physical());
         release.release();
-        self.domain.release_slot(id.slot());
+        Outbound::from(self.domain).release_slot(id.slot());
     }
 
     pub(crate) fn creating(&self, id: identity::Identity<'_, handles::OutboundSlot>) {
@@ -101,7 +105,7 @@ impl<'a> View<'a> {
             domain::Close::Settled => release.release(),
             domain::Close::Released => {
                 release.release();
-                self.domain.release_slot(id.slot());
+                Outbound::from(self.domain).release_slot(id.slot());
             }
         }
     }
@@ -112,7 +116,7 @@ impl<'a> View<'a> {
         let store = &self.domain.resident;
         let slot = handles::PhysicalSlot::from(accepted);
         let index = SlotIndex::from(slot);
-        let entry = store.at(resident::Bound::slot(slot));
+        let entry = store.rows.at(slot);
         if entry.is_exhausted() {
             entry.set_status(Phase::QUARANTINED, false);
             return handles::Reclaimed::Quarantined(slot);
@@ -127,7 +131,7 @@ impl<'a> View<'a> {
         match domain::Closures::from(self.domain).created(slot) {
             domain::Close::Submit => self.domain.resident.enqueue(slot.into()),
             domain::Close::Settled => {}
-            domain::Close::Released => self.domain.release_slot(slot),
+            domain::Close::Released => Outbound::from(self.domain).release_slot(slot),
         }
     }
 
@@ -153,7 +157,7 @@ impl<'a> View<'a> {
     }
 }
 
-impl<'d> Pending<'d> {
+impl Pending<'_> {
     fn new(inner: Retirement, class: handles::Retirement) -> Self {
         let packed = pack(&inner)
             | if class == handles::Retirement::Standalone {
@@ -199,7 +203,7 @@ impl<'d> reclaim::Queue for View<'d> {
         }
         let inner = unpack(raw & ITEM_MASK);
         let store = &self.domain.resident;
-        let Some(entry) = store.entry(inner.index()) else {
+        let Some(entry) = store.rows.get(inner.index()) else {
             return host::Closed::Missing;
         };
         let meta = entry.words.meta().get();
@@ -245,7 +249,7 @@ impl<'d> reclaim::View for View<'d> {
     fn submitted(&self, flight: Self::Flight) {
         let token = flight.into_inner();
         let store = &self.domain.resident;
-        let entry = store.at(resident::Bound::retirement(&token));
+        let entry = store.rows.at(&token);
         let link = (entry.words.identity().get() & resident::LINK_MASK) as u32;
         store.pending.commit(token.side(), link);
         store.inflight.set(store.inflight.get().submit());
@@ -265,7 +269,7 @@ impl<'d> reclaim::View for View<'d> {
                 let inner = unpack(close.0);
                 let slot = handles::PhysicalSlot::from_index(inner.index());
                 let store = &view.domain.resident;
-                let entry = store.at(resident::Bound::retirement(&inner));
+                let entry = store.rows.at(&inner);
                 entry.commit(store, inner.side());
                 if !view.domain.accept.contains(SlotIndex::from(slot)) {
                     domain::Closures::from(view.domain).complete(slot);
@@ -274,7 +278,7 @@ impl<'d> reclaim::View for View<'d> {
             Kind::Retire(retire) => {
                 let (inner, solo) = retire.into_parts();
                 let store = &view.domain.resident;
-                let entry = store.at(resident::Bound::retirement(&inner));
+                let entry = store.rows.at(&inner);
                 entry.commit(store, inner.side());
                 if let Reuse::Reusable = reuse(&entry) {
                     domain::Outbound::from(view.domain).release_one(solo);

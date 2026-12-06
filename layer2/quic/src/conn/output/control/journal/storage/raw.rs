@@ -15,7 +15,7 @@ use control::journal::State;
 use control::{owner, revision};
 use o3::depot::{
     self,
-    arena::slab::key::{Generation, Handle, Parts},
+    arena::slab::key::{Generation, Parts},
     index::Initialized,
     queue::links,
 };
@@ -28,17 +28,28 @@ pub(in crate::conn::output::control) unsafe fn entry(
     index: links::Index,
 ) -> (revision::Key, &Slot) {
     let (epoch, slot) = compact::raw::Core::project(unsafe {
-        depot::raw::Proof::<_, Initialized<()>>::new((&set.slots, index))
+        depot::raw::Proof::<_, Initialized<()>>::new((&set.rows.slots, index))
     });
     let key = revision::Key::new(Parts::new(index.raw(), epoch), slot.revision);
     (key, slot)
 }
 
+/// # Safety
+/// This exact journal retains the occupied index through its final edit or reclamation.
+pub(super) unsafe fn occupied(
+    set: &mut Set,
+    index: links::Index,
+) -> compact::raw::Occupied<'_, Slot, Generation<{ owner::MAX }>> {
+    let live =
+        unsafe { depot::raw::Proof::<_, Initialized<()>>::new(((&mut set.rows.slots, ()), index)) };
+    compact::raw::Core::project_mut(live).0
+}
+
 /// Every initialized row retains its own hook through these short operations.
-unsafe impl depot::raw::Hooks for Set {
+unsafe impl depot::raw::Hooks for compact::raw::Core<Slot, Generation<{ owner::MAX }>> {
     unsafe fn hook_raw(&self, index: links::Index) -> &links::Hook {
         &compact::raw::Core::project(unsafe {
-            depot::raw::Proof::<_, Initialized<()>>::new((&self.slots, index))
+            depot::raw::Proof::<_, Initialized<()>>::new((self, index))
         })
         .1
         .hook
@@ -51,13 +62,16 @@ pub(super) unsafe fn insert<Kind>(set: &mut Set, record: delivery::Control) -> o
     let lane = control::kind(record);
     let parts = {
         let live = unsafe {
-            compact::raw::insert::<_, control::Tag, _, (), { owner::MAX }>(&mut set.slots, record)
+            compact::raw::insert::<_, control::Tag, _, (), { owner::MAX }>(
+                &mut set.rows.slots,
+                record,
+            )
         };
         live.key().parts()
     };
     let index = unsafe { depot::raw::Word::from_offset(parts.index() as usize) };
     unsafe { move_ready(set, index, None, lane) };
-    change(set, None, lane);
+    set.rows.change(&mut set.bits, None, lane);
     owner::Key::new(parts)
 }
 
@@ -66,23 +80,18 @@ pub(super) unsafe fn insert<Kind>(set: &mut Set, record: delivery::Control) -> o
 pub(super) unsafe fn replace_at(
     set: &mut Set,
     index: links::Index,
+    (old, status): (Option<control::Lane>, Status),
     next: Generation<{ revision::MAX }>,
     record: delivery::Control,
 ) {
-    let (old, status) = {
-        let (_, slot) = unsafe { entry(set, index) };
-        (control::kind(slot.record), slot.status)
-    };
     let new = control::kind(record);
     match status {
         Status::InFlight { .. } => unsafe { leave_flight(set, index, new) },
         Status::Queued => unsafe { move_ready(set, index, old, new) },
     }
-    change(set, old, new);
-    let mut live = unsafe {
-        compact::raw::project::<_, control::Tag, { owner::MAX }, ()>(&mut set.slots, index)
-    };
-    let slot = compact::raw::write(&mut live);
+    set.rows.change(&mut set.bits, old, new);
+    let mut live = unsafe { occupied(set, index) };
+    let slot = live.value_mut();
     slot.revision = next;
     slot.record = record;
     slot.status = Status::Queued;
@@ -97,27 +106,37 @@ unsafe fn move_ready(
     if old == new {
         return;
     }
-    if let Some(lane) = old {
-        unsafe { depot::raw::Hooks::<0>::chain_unlink(set, lane.bind(&set.ready), index) };
-        if lane.bind(&set.ready).is_empty() {
+    let slots = &set.rows.slots;
+    let hook = unsafe { depot::raw::Hooks::<0>::hook_raw(slots, index) };
+    let vacant = if let Some(lane) = old {
+        let chain = lane.bind(&set.ready);
+        let (vacant, _) = unsafe { chain.detach_hook::<false, 0, _>(slots, index, hook) };
+        if chain.is_empty() {
             set.ready_bits &= !lane.bit();
         }
-    }
+        vacant
+    } else {
+        links::Detached::from_source(unsafe { depot::raw::Proof::new((hook, index)) })
+    };
     if let Some(lane) = new {
-        unsafe { depot::raw::Hooks::<0>::chain_push(set, lane.bind(&set.ready), index) };
+        unsafe { depot::raw::Hooks::<0>::push(slots, vacant, lane.bind(&set.ready)) };
         set.ready_bits |= lane.bit();
     }
 }
 
 unsafe fn leave_flight(set: &mut Set, index: links::Index, ready: Option<control::Lane>) {
-    let next = unsafe { entry(set, index) }.1.hook.next_index();
-    let cursor = &mut set.flight.cursor;
-    if *cursor == Some(index) {
-        *cursor = next;
+    let slots = &set.rows.slots;
+    let hook = unsafe { depot::raw::Hooks::<0>::hook_raw(slots, index) };
+    if set.flight.cursor == Some(index) {
+        set.flight.cursor = hook.next_index();
     }
-    let detached = unsafe { depot::raw::Hooks::<0>::chain_unlink(set, &set.flight.chain, index) };
+    let (detached, _) = unsafe {
+        set.flight
+            .chain
+            .detach_hook::<false, 0, _>(slots, index, hook)
+    };
     if let Some(lane) = ready {
-        unsafe { depot::raw::Hooks::<0>::push(set, detached, lane.bind(&set.ready)) };
+        unsafe { depot::raw::Hooks::<0>::push(slots, detached, lane.bind(&set.ready)) };
         set.ready_bits |= lane.bit();
     }
 }
@@ -134,29 +153,8 @@ pub(super) unsafe fn remove_at(
         Status::InFlight { .. } => unsafe { leave_flight(set, index, None) },
         Status::Queued => unsafe { move_ready(set, index, lane, None) },
     }
-    change(set, lane, None);
-    let live = unsafe {
-        compact::raw::project::<_, control::Tag, { owner::MAX }, ()>(&mut set.slots, index)
-    };
-    compact::raw::discard(live);
-}
-
-fn change(set: &mut Set, old: Option<control::Lane>, new: Option<control::Lane>) {
-    if old == new {
-        return;
-    }
-    if let Some(lane) = old {
-        let count = lane.bind(&set.kind_counts) - 1;
-        *lane.bind_mut(&mut set.kind_counts) = count;
-        if count == 0 {
-            set.bits &= !lane.bit();
-        }
-    }
-    if let Some(lane) = new {
-        let count = lane.bind(&set.kind_counts) + 1;
-        *lane.bind_mut(&mut set.kind_counts) = count;
-        set.bits |= lane.bit();
-    }
+    set.rows.change(&mut set.bits, lane, None);
+    unsafe { occupied(set, index) }.discard();
 }
 
 /// # Safety
@@ -169,12 +167,12 @@ pub(in crate::conn::output) unsafe fn commit<B: Recv>(
     peer: &mut state::Peer,
 ) {
     let parts = key.parts().0;
-    let handle = Handle::<control::Tag, { owner::MAX }>::from_parts(parts);
-    let record = {
-        let live =
-            unsafe { depot::raw::Proof::<_, Initialized<()>>::new((&mut set.slots, handle)) };
-        compact::raw::read(&live).record
-    };
+    let index = unsafe { depot::raw::Word::from_offset(parts.index() as usize) };
+    let slots = &set.rows.slots;
+    let (_, slot) = compact::raw::Core::project(unsafe {
+        depot::raw::Proof::<_, Initialized<()>>::new((slots, index))
+    });
+    let record = slot.record;
     match record {
         delivery::Control::MaxData(limit) => receive.connection_window.publish(limit),
         delivery::Control::MaxStreamData(_, handle, limit) => {
@@ -186,19 +184,19 @@ pub(in crate::conn::output) unsafe fn commit<B: Recv>(
         }
         _ => {}
     }
-    let index = unsafe { depot::raw::Word::from_offset(parts.index() as usize) };
     let status = match state {
         State::Ready => {
             let flight = &set.flight;
             if let Some(lane) = control::kind(record) {
                 let chain = lane.bind(&set.ready);
-                let detached = unsafe { depot::raw::Hooks::<0>::chain_unlink(set, chain, index) };
-                unsafe { depot::raw::Hooks::<0>::push(set, detached, &flight.chain) };
+                let (detached, _) =
+                    unsafe { chain.detach_hook::<false, 0, _>(slots, index, &slot.hook) };
+                unsafe { depot::raw::Hooks::<0>::push(slots, detached, &flight.chain) };
                 if chain.is_empty() {
                     set.ready_bits &= !lane.bit();
                 }
             } else {
-                unsafe { depot::raw::Hooks::<0>::chain_push(set, &flight.chain, index) };
+                unsafe { flight.chain.link_back::<0, _>(slots, index, &slot.hook) };
             }
             Status::InFlight {
                 carriers: NonZero::<u16>::MIN,
@@ -206,17 +204,33 @@ pub(in crate::conn::output) unsafe fn commit<B: Recv>(
             }
         }
         State::Probe { carriers, round } => {
-            let next = unsafe { entry(set, index) }.1.hook.next_index();
-            set.flight.cursor = next;
+            set.flight.cursor = slot.hook.next_index();
             Status::InFlight {
                 carriers,
                 probe_round: round,
             }
         }
     };
-    let mut live =
-        unsafe { depot::raw::Proof::<_, Initialized<()>>::new((&mut set.slots, handle)) };
-    compact::raw::write(&mut live).status = status;
+    unsafe { occupied(set, index) }.value_mut().status = status;
+}
+
+fn carrier(
+    set: &Set,
+    handle: revision::Key,
+) -> Option<(links::Index, &delivery::Control, NonZero<u16>, u32)> {
+    let (parts, revision) = handle.parts();
+    let (index, slot) = set.rows.locate(parts)?;
+    if slot.revision != revision {
+        return None;
+    }
+    let Status::InFlight {
+        carriers,
+        probe_round: round,
+    } = slot.status
+    else {
+        return None;
+    };
+    Some((index, &slot.record, carriers, round))
 }
 
 pub(in crate::conn) fn ack<B, J, E>(
@@ -232,18 +246,13 @@ where
     J: Copy,
     E: release::Sink<J>,
 {
-    let (parts, revision) = handle.parts();
-    let Some(slot) = pending.storage.slots.get(parts.index(), parts.generation()) else {
+    let Some((index, &record, carriers, round)) = carrier(&pending.storage, handle) else {
         return Ok(());
     };
-    if slot.revision != revision {
-        return Ok(());
-    }
-    let status = slot.status;
-    let Status::InFlight { .. } = status else {
-        return Ok(());
+    let status = Status::InFlight {
+        carriers,
+        probe_round: round,
     };
-    let record = slot.record;
     let retire = match record {
         delivery::Control::ResetStream(id, _, _) => Some(id),
         delivery::Control::RetireConnectionId(serial) => {
@@ -252,7 +261,6 @@ where
         }
         _ => None,
     };
-    let index = unsafe { depot::raw::Word::from_offset(parts.index() as usize) };
     unsafe { remove_at(&mut pending.storage, index, control::kind(record), status) };
     if let Some(id) = retire {
         acks::retire_reset(streams, events, id, pending, evidence, identity)?;
@@ -265,23 +273,13 @@ pub(in crate::conn) fn lose<B: Recv>(
     handle: revision::Key,
     streams: &mut state::State<'_, B>,
 ) {
-    let (parts, revision) = handle.parts();
-    let Some(slot) = set.slots.get(parts.index(), parts.generation()) else {
+    let Some((index, &record, carriers, round)) = carrier(set, handle) else {
         return;
     };
-    if slot.revision != revision {
-        return;
-    }
-    let Status::InFlight {
+    let status = Status::InFlight {
         carriers,
         probe_round: round,
-    } = slot.status
-    else {
-        return;
     };
-    let record = slot.record;
-    let status = slot.status;
-    let index = unsafe { depot::raw::Word::from_offset(parts.index() as usize) };
     if matches!(
         record,
         delivery::Control::PathValidation(_) | delivery::Control::PathResponse(_)
@@ -298,9 +296,7 @@ pub(in crate::conn) fn lose<B: Recv>(
         unsafe { leave_flight(set, index, control::kind(record)) };
         Status::Queued
     };
-    let key = Handle::<control::Tag, { owner::MAX }>::from_parts(parts);
-    let mut live = unsafe { depot::raw::Proof::<_, Initialized<()>>::new((&mut set.slots, key)) };
-    compact::raw::write(&mut live).status = status;
+    unsafe { occupied(set, index) }.value_mut().status = status;
     if matches!(status, Status::Queued) {
         match record {
             delivery::Control::DataBlocked(_) => streams.transmit.retry_data(),

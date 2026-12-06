@@ -8,7 +8,7 @@ use dope::{
         executor::{
             Build as _,
             drive::{self, clock},
-            session::Session,
+            session::{PROPAGATE, Session},
         },
     },
     manifold::{
@@ -45,7 +45,8 @@ fn stops_pending_datagram() {
         { refresh::OUTBOUND },
         { refresh::LANES },
         { refresh::ADDRESSES },
-    >(config, &mut received);
+    >(config, &mut received)
+    .expect("datagram fixture plan");
     let mut reports = Events::default();
     ().run(
         layout,
@@ -57,7 +58,7 @@ fn stops_pending_datagram() {
             let owner = plan
                 .bind(storage.pinned().get_ref(), core.driver())
                 .expect("DNS install");
-            let (result, ()) = Session::lend(core, owner, |core, head| {
+            let (result, ()) = PROPAGATE.lend(core, owner, |core, head| {
                 let resolver = head.root_client();
                 let mut session = match Session::admit(core, head, None) {
                     Ok(session) => session,
@@ -171,7 +172,8 @@ fn refresh_cases() {
         let run = Run::new(allow, limit);
         let mut received = Vec::new();
         let (storage, plan, layout) =
-            fixture::prepare::<OUTBOUND, LANES, ADDRESSES>(config, &mut received);
+            fixture::prepare::<OUTBOUND, LANES, ADDRESSES>(config, &mut received)
+                .expect("refresh fixture plan");
         let mut reports = Events::default();
         let outcome = ().run(
             layout,
@@ -185,7 +187,7 @@ fn refresh_cases() {
                 let target =
                     Target::parse("service.example:443").map_err(refresh::Setup::Target)?;
                 let now = core.driver().driver_ref().clock().now();
-                let (result, ()) = Session::lend(core, owner, |core, head| {
+                let (result, ()) = PROPAGATE.lend(core, owner, |core, head| {
                     let resolver = head.root_client();
                     let mut session = match Session::admit(core, head, Some(now.into())) {
                         Ok(session) => session,

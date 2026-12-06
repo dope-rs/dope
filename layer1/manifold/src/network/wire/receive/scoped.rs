@@ -30,7 +30,7 @@ pub struct Head<'s, 'w, 'd: 'w, W: wire::Spec + 'w> {
     pending: Pending<'s>,
 }
 
-impl<'s, 'w, 'd: 'w, W: wire::Spec + 'w> Input<'s, 'w, 'd, W> {
+impl<'s, 'w, 'd, W: wire::Spec + 'w> Input<'s, 'w, 'd, W> {
     pub fn try_new(
         chunk: &'s mut Chunk<'w, 'd, W, Disabled>,
         budget: &'s resident::Budget<'d>,
@@ -66,7 +66,7 @@ impl<'s, 'w, 'd: 'w, W: wire::Spec + 'w> Input<'s, 'w, 'd, W> {
     }
 }
 
-impl<'s, 'w, 'd: 'w, W: wire::Spec + 'w> Head<'s, 'w, 'd, W> {
+impl<'s, 'w, 'd, W: wire::Spec + 'w> Head<'s, 'w, 'd, W> {
     pub const fn len(&self) -> transfer::NonZero {
         self.len
     }

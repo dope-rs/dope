@@ -11,13 +11,13 @@ use std::{
 };
 
 use dope::core::{
+    dope_sys::io::socket::addr,
     driver::Seed,
     driver::{
         self,
         route::{Identity, KeyTag},
         schedule::ready,
     },
-    io::socket,
 };
 use dope::manifold::app::env::Bundle;
 use dope::manifold::app::receive::{Borrowed, Outcome};
@@ -72,7 +72,7 @@ pub struct Reply<'r> {
 pub enum Event {
     Open(dope_tls::Error),
     Wire((dope_tls::Error, Option<dope_tls::Error>)),
-    Peer(socket::Error),
+    Peer(addr::Error),
     Copy(storage::AllocError),
     Write(Result<(), error::Admission>),
     Header(consume::Error),

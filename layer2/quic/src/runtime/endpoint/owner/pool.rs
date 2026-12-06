@@ -51,7 +51,7 @@ impl<'tls, const ID: u8> Binding<'tls, ID> {
         R: receive::Policy,
     {
         plan.admit(None)?;
-        let server = self.server(plan.packet());
+        let server = self.server(plan.packet);
         let socket = plan.open::<H, owner::Pooled<'tls, routing::Plain>, _, _>(
             Source::Bind(bind),
             udp::Off,
@@ -88,7 +88,7 @@ impl<'tls, const ID: u8> Binding<'tls, ID> {
         R: receive::Policy,
     {
         plan.admit(bind.framing())?;
-        let server = self.server(plan.packet());
+        let server = self.server(plan.packet);
         let (lease, route) = bind.into_parts();
         let socket = plan.open::<H, owner::Pooled<'tls, routing::Routed>, _, _>(
             Source::Adopt(lease),
@@ -126,7 +126,7 @@ impl<'tls, const ID: u8> Binding<'tls, ID> {
         R: receive::Policy,
     {
         plan.admit(Some(bind.framing()))?;
-        let server = self.server(plan.packet());
+        let server = self.server(plan.packet);
         let (address, route) = bind.into_parts();
         let socket = plan.open::<H, owner::Pooled<'tls, routing::SingleRoute>, _, _>(
             Source::Bind(address),

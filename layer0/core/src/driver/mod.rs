@@ -1,31 +1,31 @@
-use std::{cell::Cell, marker, mem, num, ptr, time};
+use std::{marker, mem, ptr};
 
 use dope_sys::table::permit::Queue as _;
 use dope_sys::{
-    engine, kernel, memory::Context as _, memory::buffer::Access, table::Slots as _,
+    engine::{self, admit},
+    io::reactor::{Full, event::kind::Connect},
+    kernel,
+    memory::Context as _,
+    memory::buffer::Access,
+    table::Slots as _,
     thread::Thread as _,
 };
-use o3::{
-    base::{cell::region, marker::ThreadBound, num::Epoch},
-    buffer::{self, storage::provided::native},
-};
+use o3::base::cell::region;
 use route::table;
 
 use crate::{
-    Engine,
+    Backend, Engine,
     driver::{
-        life::native::Loan,
+        life::native::{host, sealed::shared::Shared},
         retained::flight,
-        route::{lease::Registry, queues},
-        schedule::{
-            clock,
-            clock::{timer, timer::heap},
-            ready,
-            ready::{task::owner, wake::resident::slot},
-            sequence,
-        },
+        route::{indices, lease::Registry},
+        schedule::{clock, clock::timer, ready, ready::task::owner, sequence},
     },
-    io::{fd::access, transfer},
+    io::{
+        fd::{access, handles},
+        socket::install::slot,
+        transfer,
+    },
 };
 
 /// Two seed words acquired from the selected operating-system backend.
@@ -46,6 +46,14 @@ impl Seed {
     /// Applies the owning layer's key derivation without adding seed storage.
     pub fn map(&self, derive: impl FnOnce([u64; 2]) -> [u64; 2]) -> Self {
         Self(derive(self.0))
+    }
+}
+
+impl TryFrom<()> for Seed {
+    type Error = crate::Errno;
+
+    fn try_from(_: ()) -> Result<Self, Self::Error> {
+        Self::acquire()
     }
 }
 
@@ -71,26 +79,12 @@ type ReceiveArena = <Engine as engine::Buffer>::Arena<Shared>;
 type ReceiveRoot<'d> = <Engine as engine::Buffer>::Root<'d, Shared>;
 type Native<'d> = &'d mut Engine;
 
-/// Mutable driver-local authority owned by one generative scope.
-pub struct Local<'d> {
-    pub(crate) driver: Reference<'d>,
-    pub(crate) backend: Native<'d>,
-    pub(crate) retry: bool,
-    pub(crate) flights: &'d flight::Arena,
-    pub(in crate::driver) resident: Alloc<'d>,
-    pub(in crate::driver) routes: Registry,
-    pub(crate) region: (
-        region::Token<region::Identity<'d>>,
-        region::Token<region::Identity<'d, 1>>,
-    ),
-}
-
-pub(crate) type LocalMarker<T> = marker::PhantomData<(fn(T) -> T, ThreadBound)>;
+type Admission<'a> = <Engine as admit::Admit<host::Host<Backend>>>::Admission<'a>;
 
 /// Keeps every derived capability in the exact driver lifetime that issued it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 #[repr(transparent)]
-pub(crate) struct Invariant<'d>(LocalMarker<&'d ()>);
+pub(crate) struct Invariant<'d>(crate::LocalMarker<&'d ()>);
 
 #[must_use = "application binding must be consumed during startup"]
 pub struct Binding<'d> {
@@ -257,13 +251,23 @@ const _: () = {
     );
 };
 
+/// Mutable driver-local authority owned by one generative scope.
+pub struct Local<'d> {
+    pub(crate) driver: Reference<'d>,
+    pub(crate) backend: Native<'d>,
+    pub(crate) retry: bool,
+    pub(crate) flights: &'d flight::Arena,
+    pub(in crate::driver) resident: Alloc<'d>,
+    pub(in crate::driver) routes: Registry,
+    pub(crate) region: (
+        region::Token<region::Identity<'d>>,
+        region::Token<region::Identity<'d, 1>>,
+    ),
+}
+
 impl<'d> Local<'d> {
     pub fn storage(&mut self) -> storage::Context<'_, 'd> {
         storage::Context::new(self)
-    }
-
-    pub(crate) fn native(&mut self) -> Loan<'_, 'd> {
-        Loan::new(self)
     }
 
     pub fn region_token(&mut self) -> &mut region::Token<region::Identity<'d>> {
@@ -299,59 +303,57 @@ impl<'d> Local<'d> {
     pub fn driver_ref(&self) -> Reference<'d> {
         self.driver
     }
-}
 
-pub(crate) struct Shared<B = <Engine as engine::Buffer>::Context> {
-    random_seed: Seed,
-    pub(in crate::driver) schedule: schedule::State,
-    pub(in crate::driver) receive: crate::Permits,
-    buffer: B,
-    pub(in crate::driver) retire: queues::Pending,
-    pub(in crate::driver) generations: [Cell<Option<Epoch>>; route::CAPACITY],
-    pub(in crate::driver) sequence: sequence::Owner,
-    timer: heap::raw::Store<time::Instant, slot::Slot, timer::Tag>,
-}
-
-impl<B> Shared<B> {
-    pub(in crate::driver) const fn random_seed(&self) -> &Seed {
-        &self.random_seed
+    pub(crate) fn try_admit(&mut self) -> Result<Admission<'_>, Full> {
+        match admit::Admit::<host::Host<Backend>>::try_admit(&mut *self.backend) {
+            Ok(native) => Ok(native),
+            Err(full) => {
+                self.retry = true;
+                Err(full)
+            }
+        }
     }
 
-    pub(crate) fn buffer(&self) -> &B {
-        &self.buffer
+    pub(crate) fn try_stop_at(
+        &mut self,
+        flight: &mut flight::Flight<'d, Connect>,
+        fd: &handles::Descriptor<'d>,
+    ) -> Result<admit::Cancelled, admit::Error<crate::CancelRejection>> {
+        self.cancel::<2>(flight.key(), flight.is_pending(), Some(fd.slot()))
     }
 
-    pub(in crate::driver) fn timer(
-        &self,
-    ) -> &heap::raw::Store<time::Instant, slot::Slot, timer::Tag> {
-        &self.timer
-    }
-}
-
-impl<T, B: buffer::raw::Fixed<T>> buffer::raw::Fixed<T> for Shared<B> {
-    fn resident(&self) -> num::NonZero<u32> {
-        buffer::raw::Fixed::resident(&self.buffer)
-    }
-
-    unsafe fn project<'a, 'id>(
-        &'a self,
-        item: &'a mut T,
-        limit: buffer::raw::Limit<'id>,
-    ) -> buffer::raw::Projection<'a, 'id> {
-        // SAFETY: Shared retains this exact native context beside its arena;
-        // the caller supplies its uniquely owned completed item and resident limit.
-        unsafe { buffer::raw::Fixed::project(&self.buffer, item, limit) }
-    }
-}
-
-// SAFETY: Shared keeps this exact native mapping and admitted receive geometry
-// alive until the driver has ended every native and issued buffer access.
-unsafe impl<B: native::raw::Context> native::raw::Context for Shared<B> {
-    fn resident(&self) -> num::NonZero<u32> {
-        self.buffer.resident()
+    fn cancel<const FAMILY: u8>(
+        &mut self,
+        echo: flight::Echo,
+        pending: bool,
+        slot: Option<handles::PhysicalSlot>,
+    ) -> Result<admit::Cancelled, admit::Error<crate::CancelRejection>> {
+        let result =
+            admit::Backend::try_cancel::<FAMILY>(&mut *self.backend, echo, pending, slot.as_ref());
+        if matches!(result, Err(admit::Error::Full(_))) {
+            self.retry = true;
+        }
+        result
     }
 
-    fn buffer_ptr(&self, bid: u16) -> *mut u8 {
-        self.buffer.buffer_ptr(bid)
+    pub(crate) fn install<H, E>(
+        &mut self,
+        hold: slot::Reserved<'d>,
+        handle: H,
+    ) -> Result<handles::Descriptor<'d>, result::Kernel>
+    where
+        Engine: engine::Install<handles::OwnedSlot, H, Error = E>,
+        E: Into<<crate::Backend as kernel::Source>::Failure<indices::SlotIndex>>,
+    {
+        let state = &mut *self.backend;
+        let slot = handles::OwnedSlot::from(hold.slot());
+        if let Err(error) = engine::Install::install(state, slot, handle) {
+            drop(hold);
+            let cause: <crate::Backend as kernel::Source>::Failure<indices::SlotIndex> =
+                error.into();
+            return Err(result::Kernel::native(cause));
+        }
+        let (driver, slot) = hold.commit();
+        Ok(handles::Descriptor::from_slot(slot, driver))
     }
 }

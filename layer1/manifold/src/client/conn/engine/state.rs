@@ -1,4 +1,4 @@
-use crate::client::conn::engine::ops::close::gate;
+use crate::client::conn::engine::ops::close::{gate, sealed::close_entry};
 use crate::client::conn::engine::{
     Queue, Slot, Storage, liveness,
     ops::{close, fail},
@@ -11,6 +11,7 @@ use crate::client::conn::engine::{
 use crate::{
     app::{env, receive},
     client::{
+        Destination,
         app::{self, request::Mode as _, resume},
         attempt,
         close::{Directive, Reason, Request as _},
@@ -58,7 +59,7 @@ where
     pub(super) connection_lifetime: Option<Positive>,
 }
 
-impl<'w, 'd: 'w, ID: Identity + 'd, N, S, E, X, F> State<'w, 'd, ID, N, S, E, X, F>
+impl<'w, 'd, ID: Identity + 'd, N, S, E, X, F> State<'w, 'd, ID, N, S, E, X, F>
 where
     E: env::Spec,
     E::Wire: wire::Spec + 'd,
@@ -136,7 +137,6 @@ where
                         conn.state.work.request_next();
                         break 'resume;
                     };
-                    let (_, queue) = io.egress.lanes.bind_mut(key);
                     let queued = recv.storage.has_queued();
                     let done = <N::Continuation as resume::Mode<'w, 'd, E::Wire, N, ID>>::resume(
                         (&mut self.app, &self.ingress, &mut active.conn),
@@ -150,7 +150,11 @@ where
                         ),
                         turn.reborrow().app(),
                         permit,
-                        (id, ready, queue),
+                        Destination {
+                            id,
+                            ready,
+                            pool: &io.egress.lanes.pool,
+                        },
                         driver.context(),
                     );
                     let urgency = gate::take_urgency(&mut conn.control, &mut conn.state.closing);
@@ -200,7 +204,7 @@ where
                         }
                     };
                     if let Some(reason) = reason {
-                        let Some(pair) = close::close_entry::<true, _, _, _, _, _, _>(
+                        let Some(pair) = close_entry::<true, _, _, _, _, _, _>(
                             self,
                             target,
                             (resident, recv),
@@ -281,7 +285,7 @@ where
                 None => gate::ready(&self.app, &**resident.get(), driver.context()),
             };
             if let Some(reason) = reason {
-                drop(close::close_entry::<true, _, _, _, _, _, _>(
+                drop(close_entry::<true, _, _, _, _, _, _>(
                     self,
                     target,
                     (resident, recv),

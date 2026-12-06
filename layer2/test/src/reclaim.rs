@@ -78,9 +78,21 @@ impl<const ROUTES: usize> Reports<ROUTES> {
 pub struct Events(pub Vec<crate::Reported>);
 
 impl Events {
+    #[track_caller]
     pub fn assert_empty(&self) {
         assert!(
             self.0.is_empty(),
+            "unexpected reclaimed operations: {:?}",
+            self.0
+        );
+    }
+
+    #[track_caller]
+    pub fn assert_only_shutdowns(&self) {
+        assert!(
+            self.0
+                .iter()
+                .all(|event| matches!(event, Reclaimed::Shutdown)),
             "unexpected reclaimed operations: {:?}",
             self.0
         );

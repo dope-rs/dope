@@ -11,7 +11,11 @@ use crate::{
     },
     io::{
         event::net::{accept, socket},
-        fd::{domain, domain::retire, handles, identity, lease, outbound, states},
+        fd::{
+            domain,
+            domain::{Outbound, retire},
+            handles, identity, lease, states,
+        },
     },
 };
 
@@ -22,13 +26,6 @@ pub(crate) struct Access<'d>(driver::Reference<'d>);
 impl<'d> Access<'d> {
     pub(crate) const fn new(driver: driver::Reference<'d>) -> Self {
         Self(driver)
-    }
-
-    pub(crate) fn try_reserve<B: route::Tag>(
-        &self,
-        count: table::Capacity,
-    ) -> Result<outbound::Reserved<'d, B>, outbound::Error> {
-        domain::Outbound::try_map::<B>(self.0, count)
     }
 
     pub(crate) fn acquire(
@@ -109,7 +106,7 @@ impl<'d> Slots<flight::Complete<'d>> for Access<'d> {
         if state.get().phase() == states::Phase::CREATING_ONE {
             state.set(states::SlotState::route(states::Phase::FAILED_ONE, owner));
         } else {
-            domain.release_slot(slot);
+            Outbound::from(domain).release_slot(slot);
         }
     }
 

@@ -1,7 +1,8 @@
-use std::net;
-
 use dope_sys::{
-    io::reactor::complete::message::{Cut, Output as _},
+    io::{
+        reactor::complete::message::{Cut, Output as _},
+        socket::addr,
+    },
     probe::receive::{self, Corrupt, Failure},
 };
 
@@ -17,19 +18,15 @@ impl receive::Receive for Payload {
         if actual == want { Ok(()) } else { Err(Corrupt) }
     }
 
-    fn message<const NAME: usize, E>(
-        bytes: &[u8],
-        want: &[u8],
-        parse: impl FnOnce(&[u8]) -> Result<net::SocketAddr, E>,
-    ) -> Result<(), Failure<Self::Capacity, Self::Length, E>> {
-        let output = Output::<NAME, 0>::parse(bytes).map_err(Failure::Frame)?;
+    fn message(bytes: &[u8], want: &[u8]) -> Result<(), Failure<Self::Capacity, Self::Length>> {
+        let output = Output::<{ addr::CAPACITY }, 0>::parse(bytes).map_err(Failure::Frame)?;
         match (output.payload_cut(), output.name_cut()) {
             (Cut::Complete, Cut::Complete) => {}
             (Cut::Complete, Cut::Truncated)
             | (Cut::Truncated, Cut::Complete)
             | (Cut::Truncated, Cut::Truncated) => return Err(Failure::Truncated),
         }
-        let source = parse(output.name()).map_err(Failure::Address)?;
+        let source = addr::Internet::try_parse(output.name()).map_err(Failure::Address)?;
         if !source.ip().is_loopback() {
             return Err(Failure::Payload(Corrupt));
         }

@@ -224,16 +224,7 @@ fn blocked_control_and_fin() {
                         }
                         let mut turn = app.turn(bound).expect("blocked retransmission turn");
                         if let Some((endpoint, _)) = turn.step() {
-                            assert!(
-                                endpoint.handler().received.is_empty(),
-                                "{:?}",
-                                endpoint.handler().received
-                            );
-                            assert!(
-                                endpoint.handler().socket_failures.is_none(),
-                                "{:?}",
-                                endpoint.handler().socket_failures
-                            );
+                            endpoint.handler().assert_io();
                         }
                         if expected.iter().all(|expected| {
                             observed
@@ -287,16 +278,7 @@ fn blocked_control_and_fin() {
                     }
                     let mut turn = app.turn(bound).expect("FIN retransmission turn");
                     if let Some((endpoint, _)) = turn.step() {
-                        assert!(
-                            endpoint.handler().received.is_empty(),
-                            "{:?}",
-                            endpoint.handler().received
-                        );
-                        assert!(
-                            endpoint.handler().socket_failures.is_none(),
-                            "{:?}",
-                            endpoint.handler().socket_failures
-                        );
+                        endpoint.handler().assert_io();
                     }
                     if packets.len() == 2 {
                         let _ = turn.finish().expect("finish FIN retransmission");
@@ -422,16 +404,7 @@ fn stopped_limit() {
                     }
                     let mut turn = app.turn(bound).expect("connection credit publication turn");
                     if let Some((endpoint, _)) = turn.step() {
-                        assert!(
-                            endpoint.handler().received.is_empty(),
-                            "{:?}",
-                            endpoint.handler().received
-                        );
-                        assert!(
-                            endpoint.handler().socket_failures.is_none(),
-                            "{:?}",
-                            endpoint.handler().socket_failures
-                        );
+                        endpoint.handler().assert_io();
                     }
                     if maximum == Some(limit) {
                         let _ = turn.finish().expect("finish connection credit publication");

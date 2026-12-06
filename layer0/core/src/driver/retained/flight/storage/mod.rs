@@ -56,8 +56,8 @@ pub struct Lease<'owner, T: Copy, const INDEX_BITS: u32 = 32, const GENERATION_B
     live: mem::Lease<raw::Live<'owner, T, INDEX_BITS, GENERATION_BITS, { raw::ATTACHED }>>,
 }
 
-impl<'owner, T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32>
-    Lease<'owner, T, INDEX_BITS, GENERATION_BITS>
+impl<T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32>
+    Lease<'_, T, INDEX_BITS, GENERATION_BITS>
 {
     pub fn is_pending(&self) -> bool {
         self.live.sink().is_pending()

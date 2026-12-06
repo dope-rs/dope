@@ -235,10 +235,10 @@ unsafe impl<'d, L: executor::raw::App<'d>> executor::raw::App<'d> for App<'_, L>
     }
 }
 
-pub type AcceptPool<'a, 'w, 'd> = Pool<'d, Accept<'a, 'w, 'd, Identity>, (), bool, Tasks>;
+type Accepts<'a, 'w, 'd> = Pool<'d, Accept<'a, 'w, 'd, Identity>, (), bool, Tasks>;
 
 pub struct CancelFirst<'s, 'a, 'w, 'd: 'w> {
-    pub tasks: Scope<'s, Pin<&'s mut AcceptPool<'a, 'w, 'd>>>,
+    pub tasks: Scope<'s, Pin<&'s mut Accepts<'a, 'w, 'd>>>,
     pub owner: owner::Owner<Tasks>,
     pub handle: server::Handle<'a, 'w, 'd, Identity>,
     pub accepted: &'a Cell<bool>,
@@ -247,7 +247,7 @@ pub struct CancelFirst<'s, 'a, 'w, 'd: 'w> {
     pub first: Option<Id<'s, 'd, (), external::Key<Epoch>>>,
 }
 
-impl<'a, 'w, 'd: 'w> root::Root<'d> for CancelFirst<'_, 'a, 'w, 'd> {
+impl<'a, 'w, 'd> root::Root<'d> for CancelFirst<'_, 'a, 'w, 'd> {
     type Output = Result<
         (
             <Accept<'a, 'w, 'd, Identity> as Fiber<'d>>::Output,

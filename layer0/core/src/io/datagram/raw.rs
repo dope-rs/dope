@@ -86,7 +86,7 @@ impl<'batch> GsoBatch<'batch> {
     }
 }
 
-impl<'packet, 'batch> GsoPacket<'packet, 'batch> {
+impl GsoPacket<'_, '_> {
     pub fn capacity(&self) -> usize {
         self.batch.capacity as usize
     }
@@ -210,7 +210,7 @@ impl<P> Payload<P> {
     /// Preserve the payload extent and optional segment pairing through
     /// submission and retries; conversion must preserve backing and length.
     pub unsafe fn into_parts(self) -> (Value<P>, Option<GsoSegment>) {
-        (self.payload, self.gso.map(|(segment, _)| segment))
+        (self.payload, self.gso.unzip().0)
     }
 }
 

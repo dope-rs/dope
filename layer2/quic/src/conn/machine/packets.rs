@@ -2,7 +2,11 @@ use crate::{
     conn::{
         self, Effects, Machine,
         output::transmit::{self, Admission, batch},
-        wire::{ingress, packet, path::probe},
+        wire::{
+            ingress::{self, events},
+            packet,
+            path::probe,
+        },
     },
     errors,
     proto::recovery::pmtud,
@@ -90,7 +94,7 @@ impl<'d, const DOMAIN: u8, B: stream::Recv> Packets<'_, 'd, DOMAIN, B, 0> {
             Datagram::protected(wire),
             (),
             now,
-            ingress::events::Datagram::new(&mut (), (), (), len),
+            events::Datagram::new(&mut (), (), (), len),
         )
         .0
     }
@@ -157,19 +161,6 @@ impl<'d, const DOMAIN: u8, B: stream::Recv> Packets<'_, 'd, DOMAIN, B, 0> {
                 } else {
                     conn::MAX_BATCH_PACKETS
                 });
-        bytes.clear();
-        ranges.clear();
-        let result = batch::fill::<DOMAIN, B, 0, _, 0, 1>(
-            self.0,
-            &mut (&mut *bytes, &mut *ranges),
-            &(),
-            now,
-            packets,
-            maximum,
-            &mut [],
-        );
-        // SAFETY: only successful publication appended to these cleared, exclusively held owners.
-        let packets = unsafe { packet::raw::packets(bytes.as_mut_slice(), ranges.as_slice()) };
-        (packets, result)
+        packet::raw::fill(self.0, bytes, ranges, now, packets, maximum)
     }
 }

@@ -1,51 +1,57 @@
 use crate::network::conn::egress::storage::Storage;
 use o3::base::num::Epoch;
-use std::mem::ManuallyDrop;
+use std::marker;
 
 use crate::network::{
-    conn::{Rearm, egress::reserve::demand, slot::types},
+    Receive, Resident, Slot, Store, Tail,
+    conn::{Rearm, egress::reserve::demand},
     wire,
 };
 use dope_core::driver::{
     receive::credit::Take,
     retained::flight,
-    route::{self, Identity, lease},
+    route::{self, Identity, indices, lease},
     schedule::ready,
 };
 use dope_net::link::egress::data;
 use o3::depot::arena::slab::external::errors;
 
-use crate::network::conn::pool::recv::{
-    input,
-    storage::{queue::Ops as _, tail},
-};
 use crate::network::wire::receive::{Policy, reserve::Kind as _};
+use recv::{input, storage::queue::Ops as _};
 
 pub mod change;
 mod key;
 pub mod outbound;
 pub mod pending;
-mod physical;
 pub(crate) mod raw;
 pub mod recv;
 pub mod send;
 pub use key::Key;
 pub(crate) use key::Keyspace;
-pub use physical::Physical;
+
+/// Intrusive scheduler identity retaining its driver and route brands.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct Physical<'d, ID: Identity> {
+    lane: indices::SlotIndex,
+    brand: marker::PhantomData<route::Target<'d, ID>>,
+}
+
+impl<'d, ID: Identity> Physical<'d, ID> {
+    /// Projects a live connection key into its branded physical storage lane.
+    pub const fn bind(key: Key<'d, ID>) -> Self {
+        Self {
+            lane: key.lane(),
+            brand: marker::PhantomData,
+        }
+    }
+
+    pub(crate) const fn lane(self) -> indices::SlotIndex {
+        self.lane
+    }
+}
 
 type Lookup<T, ID> = Result<T, errors::Lookup<Epoch, ID>>;
-
-pub(crate) type Resident<'w, 'd, ID, W, S, M, C = ()> = tail::Table<
-    ManuallyDrop<types::Entry<'w, 'd, ID, W, S>>,
-    ID,
-    input::Tail<'w, 'd, W, M>,
-    recv::State<'d, input::Store<W, M>, C>,
->;
-
-pub(crate) type Slot<'a, 'w, 'd, ID, W, S, M> =
-    tail::Slot<'a, ManuallyDrop<types::Entry<'w, 'd, ID, W, S>>, ID, input::Tail<'w, 'd, W, M>>;
-
-pub(crate) type Receive<'a, 'd, ID, W, M, C = ()> = recv::Borrow<'a, 'd, ID, input::Store<W, M>, C>;
 
 type Selected<'a, 'w, 'd, ID, W, S, M, C> =
     (Slot<'a, 'w, 'd, ID, W, S, M>, Receive<'a, 'd, ID, W, M, C>);
@@ -103,7 +109,7 @@ pub(crate) struct Connections<
     pub(crate) pending: pending::Queue<'d, ID>,
 }
 
-impl<'w, 'd: 'w, ID, W, S, M, B, K, const IOV: usize, D, O, C> Drop
+impl<'w, 'd, ID, W, S, M, B, K, const IOV: usize, D, O, C> Drop
     for Connections<'w, 'd, ID, W, S, M, B, K, IOV, D, O, C>
 where
     ID: Identity + 'w,
@@ -118,7 +124,7 @@ where
     }
 }
 
-impl<'w, 'd: 'w, ID, W, S, M, B, K, const IOV: usize, D, O, C>
+impl<'w, 'd, ID, W, S, M, B, K, const IOV: usize, D, O, C>
     Connections<'w, 'd, ID, W, S, M, B, K, IOV, D, O, C>
 where
     ID: Identity + 'w,

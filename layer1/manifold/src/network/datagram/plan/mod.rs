@@ -12,8 +12,8 @@ use o3::buffer;
 use crate::{
     app::creation,
     network::datagram::{
-        self, Tag, packet,
-        send::{self, flights, pending},
+        self, Flight, Tag, packet,
+        send::{self, pending},
     },
 };
 
@@ -149,7 +149,7 @@ impl<ID: Identity, M: send::Mode> Plan<ID, M> {
         let pending = pending::Pending::try_new(config.pending_sends.into_table(), budget)
             .map_err(creation::Error::Allocation)?;
         let send = flight::Need::new(flight::Capacity::table(config.in_flight_sends.into_table()))
-            .with_tail::<flights::Backing<'d, B, M>>();
+            .with_tail::<Flight<'d, B, M>>();
         let recv = flight::Need::<Tag<ID, Recv>>::new(receive);
         Ok(datagram::Prepared {
             pending,

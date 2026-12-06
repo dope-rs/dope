@@ -1,4 +1,4 @@
-use dope_core::executor::session::Session;
+use dope_core::executor::session::PROPAGATE;
 pub mod common;
 
 use std::{net::Shutdown, rc::Rc, time::Duration};
@@ -61,7 +61,6 @@ fn flushes_after_plaintext() {
                     .expect("peer spawn failed");
             },
         )
-        .result()
         .expect("listener lifecycle");
 }
 
@@ -96,7 +95,6 @@ fn fence_drains_first() {
                     .expect("peer spawn failed");
             },
         )
-        .result()
         .expect("listener lifecycle");
 }
 
@@ -135,7 +133,6 @@ fn write_half_keeps_receive() {
                     .expect("peer spawn failed");
             },
         )
-        .result()
         .expect("listener lifecycle");
 }
 
@@ -186,7 +183,6 @@ fn drains_reply_and_eof() {
                         .expect("spawn drain peer");
                 },
             )
-            .result()
             .expect("listener lifecycle");
         let observed = faults.values().expect("listener observations");
         assert!(observed.is_empty(), "{observed:?}");
@@ -234,10 +230,11 @@ fn quiesces_buffered_send() {
                             core.driver(),
                         )
                         .expect("native preparation");
-                    Session::run_for(core, native, Duration::from_secs(2), |app| {
-                        fibers::TEST.try_wait(app, &chunk, 1)
-                    })
-                    .expect("application lifecycle")
+                    PROPAGATE
+                        .run_for(core, native, Duration::from_secs(2), |app| {
+                            fibers::TEST.try_wait(app, &chunk, 1)
+                        })
+                        .expect("application lifecycle")
                 })
                 .expect("native lifecycle");
             reports.assert_empty();

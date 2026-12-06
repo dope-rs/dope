@@ -13,6 +13,7 @@ use {
     },
     dope_core::{
         control,
+        dope_sys::io::socket::addr,
         driver::{route::KeyTag, schedule::clock},
         executor::root,
         io::socket::{
@@ -139,7 +140,7 @@ type Connection<'d, R> = Machine<
 #[derive(Debug)]
 pub enum Failure {
     Trace(Error),
-    Address(socket::Error),
+    Address(addr::Error),
     Lane,
     Endpoint,
     Marker,

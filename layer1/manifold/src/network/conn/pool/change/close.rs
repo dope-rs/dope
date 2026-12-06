@@ -11,7 +11,6 @@ use dope_core::driver::{
         Absent, Registration,
         credit::{Id, Slot, Take},
     },
-    retained::flight::cancel::Outcome,
     route::Identity,
 };
 use dope_core::{Errno, io::transfer::Len};
@@ -35,7 +34,7 @@ pub(crate) enum Kind {
 
 pub(crate) fn prepare<'a, 'w, 'd: 'w, ID, W, M, C: 'a>(
     control: &mut types::Control<'w, 'd, ID, W>,
-    tail: <input::Tail<'w, 'd, W, M> as tail::Store>::Borrow<'_>,
+    tail: <pool::Tail<'w, 'd, W, M> as tail::Store>::Borrow<'_>,
     recv: &mut pool::Receive<'a, 'd, ID, W, M, C>,
     runtime: &mut W::Runtime<'w, 'd, ID>,
     pending: &pending::Queue<'d, ID>,
@@ -79,7 +78,7 @@ where
                 break 'prepare None;
             }
         }
-        match <input::Store<W, M> as storage::raw::Mode>::credit::<C>(&recv.storage).map(Slot::take)
+        match <pool::Store<W, M> as storage::raw::Mode>::credit::<C>(&recv.storage).map(Slot::take)
         {
             Some(Take::Ready(wake)) => {
                 let rearm = control
@@ -119,14 +118,14 @@ where
         let engine = &mut control.engine;
         if let Some(active) = engine.active.get_mut() {
             if engine.lifecycle.close.is_discarded() && engine.lifecycle.close.can_cancel() {
-                match active.flight.try_stop(driver.context()) {
-                    Ok(Outcome::Submitted | Outcome::Queued | Outcome::Completed) => {
+                match active.flight.try_cancel(driver.context()) {
+                    Ok(_) => {
                         engine.lifecycle.close.mark_cancel();
                     }
-                    Ok(Outcome::Deferred) => {
+                    Err(admit::Error::Full(_)) => {
                         break 'prepare Some(control.io().wake_target());
                     }
-                    Err(ref cause) => {
+                    Err(admit::Error::Rejected(ref cause)) => {
                         engine.lifecycle.close.deny_cancel();
                         driver.rejected(cause);
                     }

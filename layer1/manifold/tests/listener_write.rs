@@ -71,7 +71,6 @@ fn queued_writes_survive() {
                     .expect("spawn admission peer");
             },
         )
-        .result()
         .expect("listener lifecycle");
     assert!(matches!(events.take().as_slice(), [
         admit::Event::Chunk(len),
@@ -118,7 +117,6 @@ fn direct_recycles_bodies() {
                     .expect("peer spawn failed");
             },
         )
-        .result()
         .expect("listener lifecycle");
     use body::{Event, State};
     let events = events.take();
@@ -194,7 +192,6 @@ fn changed_body_commits() {
                     .expect("peer spawn failed");
             },
         )
-        .result()
         .expect("listener lifecycle");
     let events = events.take();
     assert!(
@@ -240,7 +237,6 @@ fn bounded_zero_rolls_back() {
                         .expect("peer spawn failed");
                 },
             )
-            .result()
             .expect("listener lifecycle");
         let attempts = attempts.take();
         assert!(
@@ -339,7 +335,6 @@ fn waiters_preserve_grants() {
                 assert_eq!(Peer::try_read_all(&third).expect("refunded pair"), b"BC");
             },
         )
-        .result()
         .expect("listener lifecycle");
     let seen = seen.take();
     assert!(seen.chunks.iter().all(|len| *len != 0));

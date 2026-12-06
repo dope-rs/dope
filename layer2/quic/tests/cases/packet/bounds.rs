@@ -70,9 +70,8 @@ fn crypto_range_bound() {
     let mut write =
         sealer::Raw::initial(&INITIAL_DCID, rustls::Side::Client, 0).expect("client Initial keys");
     let (source, stop) = shutdown::Pair::new().expect("shutdown").split();
-    let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-    Executor(source, settings)
-        .try_run(&mut teardown, |core| {
+    recovery::Teardown::new([Id::fixed::<0>()])
+        .try_run(Executor(source, settings), |core| {
             let (endpoint, timeout) = {
                 let driver = core.driver();
                 let timeout = driver
@@ -88,91 +87,90 @@ fn crypto_range_bound() {
                 )
             };
             let remote = endpoint.local_addr();
-            session::Session::run_for(core, endpoint, TIMEOUT, |app| {
-                for number in 0..=256 {
-                    let frames = bytes::crypto(
-                        VarInt::new(number * 2 + 1).expect("original gap offset"),
-                        &[number as u8],
-                    )
-                    .expect("original CRYPTO range");
-                    let packet = peer::Initial::new(&INITIAL_DCID, &CLIENT_SCID, number)
-                        .seal_with(&frames, &mut write)
-                        .expect("original protected Initial");
-                    assert_eq!(
-                        socket.send_to(&packet, remote).expect("Initial send"),
-                        packet.len()
-                    );
-                    loop {
-                        let acked = if number < 256 {
-                            let mut buffer = [0; 2048];
-                            if let Some(wire) =
-                                recv(&socket, remote, &mut buffer).expect("native Initial ACK")
-                            {
-                                let long::Parsed::Initial(packet) =
-                                    long::Parsed::parse(wire).expect("complete native Initial ACK")
-                                else {
-                                    panic!("Initial packet");
-                                };
-                                let packet = packet
-                                    .decrypt(&read, next)
-                                    .expect("authenticated Initial ACK");
-                                next = next.max(packet.number() + 1);
-                                let mut acked = None;
-                                for item in Frames::new(packet.body()) {
-                                    match item.expect("Initial frame") {
-                                        Item::Padding => {}
-                                        Item::Ack { largest, .. } => acked = Some(largest),
-                                        item => panic!("unexpected Initial frame {item:?}"),
+            session::PROPAGATE
+                .run_for(core, endpoint, TIMEOUT, |app| {
+                    for number in 0..=256 {
+                        let frames = bytes::crypto(
+                            VarInt::new(number * 2 + 1).expect("original gap offset"),
+                            &[number as u8],
+                        )
+                        .expect("original CRYPTO range");
+                        let packet = peer::Initial::new(&INITIAL_DCID, &CLIENT_SCID, number)
+                            .seal_with(&frames, &mut write)
+                            .expect("original protected Initial");
+                        assert_eq!(
+                            socket.send_to(&packet, remote).expect("Initial send"),
+                            packet.len()
+                        );
+                        loop {
+                            let acked = if number < 256 {
+                                let mut buffer = [0; 2048];
+                                if let Some(wire) =
+                                    recv(&socket, remote, &mut buffer).expect("native Initial ACK")
+                                {
+                                    let long::Parsed::Initial(packet) = long::Parsed::parse(wire)
+                                        .expect("complete native Initial ACK")
+                                    else {
+                                        panic!("Initial packet");
+                                    };
+                                    let packet = packet
+                                        .decrypt(&read, next)
+                                        .expect("authenticated Initial ACK");
+                                    next = next.max(packet.number() + 1);
+                                    let mut acked = None;
+                                    for item in Frames::new(packet.body()) {
+                                        match item.expect("Initial frame") {
+                                            Item::Padding => {}
+                                            Item::Ack { largest, .. } => acked = Some(largest),
+                                            item => panic!("unexpected Initial frame {item:?}"),
+                                        }
                                     }
+                                    acked
+                                } else {
+                                    None
                                 }
-                                acked
                             } else {
                                 None
-                            }
-                        } else {
-                            None
-                        };
-                        let mut turn = app.turn(()).expect("native CRYPTO turn");
-                        let rejected = if let Some((endpoint, step)) = turn.step() {
-                            assert!(!timeout.is_due(step.now()), "CRYPTO range deadline");
-                            let errors = &endpoint.handler().errors;
-                            if number < 256 {
-                                assert!(errors.is_empty(), "accepted CRYPTO range: {errors:?}");
-                                false
-                            } else if errors.is_empty() {
-                                false
+                            };
+                            let mut turn = app.turn(()).expect("native CRYPTO turn");
+                            let rejected = if let Some((endpoint, step)) = turn.step() {
+                                assert!(!timeout.is_due(step.now()), "CRYPTO range deadline");
+                                let errors = &endpoint.handler().errors;
+                                if number < 256 {
+                                    assert!(errors.is_empty(), "accepted CRYPTO range: {errors:?}");
+                                    false
+                                } else if errors.is_empty() {
+                                    false
+                                } else {
+                                    assert!(
+                                        matches!(
+                                            errors.as_slice(),
+                                            [dope_quic::errors::Receive::Packet(
+                                                conn::Error::CryptoBufferExceeded
+                                            )]
+                                        ),
+                                        "range limit: {errors:?}"
+                                    );
+                                    true
+                                }
                             } else {
-                                assert!(
-                                    matches!(
-                                        errors.as_slice(),
-                                        [dope_quic::errors::Receive::Packet(
-                                            conn::Error::CryptoBufferExceeded
-                                        )]
-                                    ),
-                                    "range limit: {errors:?}"
-                                );
-                                true
+                                false
+                            };
+                            if acked == Some(number) || rejected {
+                                let _ = turn.finish().expect("finish CRYPTO observation");
+                                break;
                             }
-                        } else {
-                            false
-                        };
-                        if acked == Some(number) || rejected {
-                            let _ = turn.finish().expect("finish CRYPTO observation");
-                            break;
+                            turn.wait((), Duration::from_millis(10))
+                                .expect("native CRYPTO wait");
                         }
-                        turn.wait((), Duration::from_millis(10))
-                            .expect("native CRYPTO wait");
                     }
-                }
-                stop.fire().expect("shutdown");
-                app.run(TIMEOUT).map(|_| ())
-            })
-            .expect("native session retirement")
-            .expect("native CRYPTO application");
+                    stop.fire().expect("shutdown");
+                    app.run(TIMEOUT).map(|_| ())
+                })
+                .expect("native session retirement")
+                .expect("native CRYPTO application");
         })
-        .expect("native driver retirement");
-    teardown
-        .verify()
+        .expect("native driver retirement")
         .expect("native completion and cancellation");
 }
 
@@ -218,7 +216,9 @@ fn crypto_reassembly() {
         }
         let tail = bytes::crypto(VarInt::new(2).expect("original suffix offset"), &suffix)
             .expect("original CRYPTO suffix");
-        let prefix = bytes::crypto(VarInt::ZERO, &crypto[..2]).expect("original CRYPTO prefix");
+        let overlap = [crypto[0], crypto[1], !crypto[2]];
+        let head = if pending { &crypto[..2] } else { &overlap[..] };
+        let prefix = bytes::crypto(VarInt::ZERO, head).expect("original CRYPTO prefix");
         let mut write = sealer::Raw::initial(&INITIAL_DCID, rustls::Side::Client, 0)
             .expect("client Initial keys");
         let inputs = [
@@ -249,8 +249,7 @@ fn crypto_reassembly() {
             )))
             .expect("actual native receive capacity");
         let (source, stop) = shutdown::Pair::new().expect("shutdown").split();
-        let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-        Executor(source, settings).try_run(&mut teardown, |core| {
+        recovery::Teardown::new([Id::fixed::<0>()]).try_run(Executor(source, settings), |core| {
             let (endpoint, timeout) = {
                 let driver = core.driver();
                 let timeout = driver
@@ -266,7 +265,7 @@ fn crypto_reassembly() {
                 )
             };
             let remote = endpoint.local_addr();
-            session::Session::run_for(core, endpoint, TIMEOUT, |app| {
+            session::PROPAGATE.run_for(core, endpoint, TIMEOUT, |app| {
                 let mut flights = [None, None];
                 for (number, packet) in inputs.into_iter().enumerate() {
                     assert_eq!(socket.send_to(&packet, remote).expect("Initial send"), packet.len());
@@ -348,9 +347,8 @@ fn crypto_reassembly() {
                 stop.fire().expect("shutdown");
                 app.run(TIMEOUT).map(|_| ())
             }).expect("native session retirement").expect("native CRYPTO application");
-        }).expect("native driver retirement");
-        teardown
-            .verify()
-            .expect("native completion and cancellation");
+        })
+        .expect("native driver retirement")
+        .expect("native completion and cancellation");
     }
 }

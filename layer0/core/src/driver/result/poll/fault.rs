@@ -10,9 +10,10 @@ use dope_sys::{
 use o3::base::num::bounded;
 
 use crate::{
-    Engine,
+    Backend, Engine,
     driver::{
         receive,
+        result::poll,
         retained::flight,
         route::{self, indices::SlotIndex},
     },
@@ -20,7 +21,7 @@ use crate::{
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 #[repr(transparent)]
-pub struct Observation(<Engine as complete::Observe>::Observation);
+pub struct Observation(<Backend as poll::Native>::Observation);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]

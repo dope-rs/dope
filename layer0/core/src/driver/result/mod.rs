@@ -3,10 +3,9 @@ pub mod poll;
 use std::{convert, mem};
 
 use dope_sys::{
-    io::reactor::{Full, complete},
-    kernel,
-    memory::Cleanup,
-    probe,
+    io::reactor::{self, Full, complete, ready::store},
+    io::socket::addr,
+    kernel, probe,
     ring::prepare::Feature,
 };
 use o3::{alloc, buffer::pool, depot::arena::slab::Vacancy};
@@ -21,8 +20,7 @@ use crate::{
         settings::errors,
         storage,
     },
-    executor,
-    io::{socket, transfer},
+    io::transfer,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,7 +134,7 @@ pub enum Violation {
         available: receive::Length,
     },
     TruncatedFrame,
-    InvalidAddress(socket::Error),
+    InvalidAddress(addr::Error),
     NonterminalCancellation(fault::Observation),
     EscapedSlot(bounds::Slot),
     ResidualWork {
@@ -259,10 +257,8 @@ const _: () = {
     );
 };
 
-type ReleasePrimary = ((IoOperation, Kernel), crate::RemoveSlot);
-
 /// Construction failures without an outstanding native retirement.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Refused {
     Plan(errors::Config),
     Allocation(alloc::Error),
@@ -275,36 +271,41 @@ pub enum Refused {
 }
 
 impl Refused {
-    pub(crate) fn kernel(operation: IoOperation, cause: Kernel) -> Self {
-        Self::Native(storage::Failure::Kernel { operation, cause })
+    pub(crate) fn kernel(op: IoOperation, cause: Kernel) -> Self {
+        Self::Native(storage::Failure::Kernel {
+            operation: op,
+            cause,
+        })
     }
 }
 
-impl<E> executor::Error<'_>
-where
-    crate::Resources: Cleanup<storage::Failure, Error = E>,
-    storage::Failure: From<E>,
-{
-    pub fn kind(&self) -> executor::Kind<'_> {
-        match self {
-            Self::Refused(error) => executor::Kind::Refused(error),
-            Self::Cleanup(state) => executor::Kind::Cleanup {
-                primary: state.primary(),
-                cleanup: storage::Failure::from(Cleanup::<storage::Failure>::failure(&**state)),
-            },
-            Self::Release(state) => release_kind::<ReleasePrimary, _>(&**state),
+impl From<storage::Failure> for Refused {
+    fn from(cause: storage::Failure) -> Self {
+        Self::Native(cause)
+    }
+}
+
+impl From<crate::ReleasePrimary> for Refused {
+    fn from(primary: crate::ReleasePrimary) -> Self {
+        Self::Removal(primary.into())
+    }
+}
+
+impl From<store::Create> for Refused {
+    fn from(error: store::Create) -> Self {
+        use store::Create;
+
+        match error {
+            Create::Buffer(cause) => Self::Buffer(cause),
+            Create::Allocation(cause) => Self::Allocation(cause),
+            Create::Queue(cause) => Self::Queue(cause),
+            Create::Reactor(reactor::Create::Open(cause)) => {
+                Self::kernel(IoOperation::ReactorCreate, cause.into())
+            }
+            Create::Reactor(reactor::Create::Cloexec(cause)) => {
+                Self::ReactorCloexec(Cloexec::Set(cause))
+            }
         }
-    }
-}
-
-fn release_kind<P, R: Cleanup<P>>(state: &R) -> executor::Kind<'_>
-where
-    storage::Removal: From<P>,
-    storage::Mapping: From<R::Error>,
-{
-    executor::Kind::Release {
-        primary: state.primary().into(),
-        cleanup: state.failure().into(),
     }
 }
 

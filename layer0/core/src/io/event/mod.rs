@@ -1,4 +1,4 @@
-use std::{marker::PhantomData, mem, ops, os::fd::OwnedFd, ptr, task::Poll};
+use std::{mem, ops, os::fd::OwnedFd};
 
 use o3::{
     buffer::{bytes::bounded::Value, storage::provided},
@@ -7,25 +7,21 @@ use o3::{
 
 use crate::{
     Errno,
-    driver::{
-        receive,
-        retained::flight::Complete,
-        route::{self, kind::Class},
-    },
+    driver::{receive, retained::flight::Complete, route},
     io::{fd::handles, transfer},
 };
 
-use dope_sys::io::reactor::{
-    complete::flags::Flow,
-    event::{self, Connect, Entry, Item, Kind, Retryable, kind},
-};
+use dope_sys::io::reactor::event::{self, Connect, Entry, Item, Kind, Retryable, kind};
 
 pub mod net;
+mod sealed;
+pub use sealed::member::Member;
 
-use crate::io::event::net::{Owned, socket};
+use crate::io::event::net::{Owned, accept, socket};
 
-pub(crate) type Output<'d> = event::raw::Completion<'d, Complete<'d>>;
+type Output<'d> = event::raw::Completion<'d, Complete<'d>>;
 type Received<'d> = Value<provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, ()>>>;
+type Arm<'event, 'd, K, V, S> = Member<'event, 'd, Entry<Complete<'d>, K, V>, S>;
 
 #[must_use]
 pub struct Dispatch<'event, 'd, S: route::Selection = route::Route> {
@@ -40,39 +36,26 @@ pub struct Retained<'d, S: route::Selection> {
     route: S,
 }
 
-#[repr(transparent)]
-pub struct Member<'event, 'd, T, S: route::Selection = route::Route> {
-    dispatch: Dispatch<'event, 'd, S>,
-    value: PhantomData<fn() -> T>,
-}
-
 #[repr(u8)]
 pub enum Selected<'event, 'd, S: route::Selection = route::Route> {
-    Accept(Member<'event, 'd, event::Accepted<Complete<'d>>, S>),
-    RecvData(Member<'event, 'd, Entry<Complete<'d>, kind::Recv, Item<Received<'d>>>, S>),
-    RecvEof(Member<'event, 'd, Entry<Complete<'d>, kind::Recv, Item<()>>, S>),
-    RecvCancelled(Member<'event, 'd, Entry<Complete<'d>, kind::Recv, Item<()>>, S>),
-    RecvExhausted(
-        Member<'event, 'd, Entry<Complete<'d>, kind::Recv, Item<receive::Exhausted<'d>>>, S>,
+    Accept(
+        Arm<'event, 'd, kind::Accept, Item<Result<handles::Descriptor<'d>, accept::Failure>>, S>,
     ),
-    RecvStarved(Member<'event, 'd, Entry<Complete<'d>, kind::Recv, Item<Retryable>>, S>),
-    RecvFailed(Member<'event, 'd, Entry<Complete<'d>, kind::Recv, Item<Errno>>, S>),
-    Send(Member<'event, 'd, Entry<Complete<'d>, kind::Send, Result<transfer::Len, Errno>>, S>),
+    RecvData(Arm<'event, 'd, kind::Recv, Item<Received<'d>>, S>),
+    RecvEof(Arm<'event, 'd, kind::Recv, Item<()>, S>),
+    RecvCancelled(Arm<'event, 'd, kind::Recv, Item<()>, S>),
+    RecvExhausted(Arm<'event, 'd, kind::Recv, Item<receive::Exhausted<'d>>, S>),
+    RecvStarved(Arm<'event, 'd, kind::Recv, Item<Retryable>, S>),
+    RecvFailed(Arm<'event, 'd, kind::Recv, Item<Errno>, S>),
+    Send(Arm<'event, 'd, kind::Send, Result<transfer::Len, Errno>, S>),
     SendOwned(Member<'event, 'd, Owned<'d>, S>),
-    Socket(
-        Member<
-            'event,
-            'd,
-            Entry<Complete<'d>, kind::Socket, Result<handles::CreatedSlot<'d>, socket::Failure>>,
-            S,
-        >,
-    ),
-    Tuning(Member<'event, 'd, Entry<Complete<'d>, kind::Tuning, Result<u32, Errno>>, S>),
-    Connect(Member<'event, 'd, Entry<Complete<'d>, kind::Connect, Result<(), Connect>>, S>),
-    Open(Member<'event, 'd, Entry<Complete<'d>, kind::Open, Result<OwnedFd, Errno>>, S>),
-    Write(Member<'event, 'd, Entry<Complete<'d>, kind::Write, Result<transfer::Len, Errno>>, S>),
-    Read(Member<'event, 'd, Entry<Complete<'d>, kind::Read, Result<transfer::Len, Errno>>, S>),
-    Sync(Member<'event, 'd, Entry<Complete<'d>, kind::Sync, Result<(), Errno>>, S>),
+    Socket(Arm<'event, 'd, kind::Socket, Result<handles::CreatedSlot<'d>, socket::Failure>, S>),
+    Tuning(Arm<'event, 'd, kind::Tuning, Result<u32, Errno>, S>),
+    Connect(Arm<'event, 'd, kind::Connect, Result<(), Connect>, S>),
+    Open(Arm<'event, 'd, kind::Open, Result<OwnedFd, Errno>, S>),
+    Write(Arm<'event, 'd, kind::Write, Result<transfer::Len, Errno>, S>),
+    Read(Arm<'event, 'd, kind::Read, Result<transfer::Len, Errno>, S>),
+    Sync(Arm<'event, 'd, kind::Sync, Result<(), Errno>, S>),
 }
 
 fn route(event: &Output<'_>) -> route::Route {
@@ -127,21 +110,6 @@ impl<'event, 'd, S: route::Selection> Dispatch<'event, 'd, S> {
         }
     }
 
-    pub fn into_event(self) -> slot::Occupied<'event, Output<'d>> {
-        self.event
-    }
-
-    pub fn retain(self) -> (Retained<'d, S>, slot::raw::Vacant<'event, Output<'d>>) {
-        let (event, vacant) = self.event.take();
-        (
-            Retained {
-                event,
-                route: self.route,
-            },
-            vacant,
-        )
-    }
-
     pub fn select(self) -> Selected<'event, 'd, S> {
         match self.event.as_ref() {
             Kind::Accept(_) => Selected::Accept(Member::new(self)),
@@ -162,6 +130,21 @@ impl<'event, 'd, S: route::Selection> Dispatch<'event, 'd, S> {
             Kind::Sync(_) => Selected::Sync(Member::new(self)),
         }
     }
+
+    pub fn into_event(self) -> slot::Occupied<'event, Output<'d>> {
+        self.event
+    }
+
+    pub fn retain(self) -> (Retained<'d, S>, slot::raw::Vacant<'event, Output<'d>>) {
+        let (event, vacant) = self.event.take();
+        (
+            Retained {
+                event,
+                route: self.route,
+            },
+            vacant,
+        )
+    }
 }
 
 impl<'d, S: route::Selection> Retained<'d, S> {
@@ -181,43 +164,6 @@ impl<'d, S: route::Selection> ops::Deref for Dispatch<'_, 'd, S> {
 
     fn deref(&self) -> &Self::Target {
         &self.event
-    }
-}
-
-impl<'event, 'd, T, S: route::Selection> Member<'event, 'd, T, S> {
-    fn new(dispatch: Dispatch<'event, 'd, S>) -> Self {
-        Self {
-            dispatch,
-            value: PhantomData,
-        }
-    }
-
-    pub fn route(&self) -> route::Route {
-        self.dispatch.route.into_route()
-    }
-
-    pub fn into_event(self) -> slot::Occupied<'event, Output<'d>> {
-        self.dispatch.into_event()
-    }
-
-    pub fn dispatch(self) -> Dispatch<'event, 'd, S> {
-        self.dispatch
-    }
-}
-
-impl<'event, 'd, S: route::Selection>
-    Member<'event, 'd, Entry<Complete<'d>, kind::Send, Result<transfer::Len, Errno>>, S>
-{
-    pub fn take_routed(
-        self,
-    ) -> (
-        route::Erased<'d, kind::Send, S>,
-        Result<transfer::Len, Errno>,
-    ) {
-        let scope = self.dispatch.route;
-        let (done, _) = self.take();
-        let (target, result) = done.into_parts();
-        (target.with_marker(scope), result)
     }
 }
 
@@ -247,108 +193,9 @@ impl<'event, 'd, S: route::Selection> Selected<'event, 'd, S> {
     }
 }
 
-impl<'event, 'd, S: route::Selection>
-    Member<'event, 'd, Entry<Complete<'d>, kind::Recv, Item<Received<'d>>>, S>
-{
-    pub fn consume(
-        self,
-    ) -> (
-        route::Erased<'d, kind::Recv, S>,
-        Flow,
-        slot::Occupied<'event, Received<'d>>,
-    ) {
-        let scope = self.dispatch.route;
-        let (target, flow, value) =
-            Entry::<Complete<'d>, kind::Recv, Item<Received<'d>>>::consume(self.into_slot());
-        (target.with_marker(scope), flow, value)
-    }
-}
-
 const _: () = {
+    assert!(mem::size_of::<Option<Output<'static>>>() == mem::size_of::<Output<'static>>());
+    assert!(mem::align_of::<Option<Output<'static>>>() == mem::align_of::<Output<'static>>());
     assert!(mem::size_of::<Dispatch<'static, 'static>>() == 2 * mem::size_of::<usize>());
     assert!(mem::size_of::<Selected<'static, 'static>>() == 3 * mem::size_of::<usize>());
 };
-
-#[repr(C)]
-struct Payload<T> {
-    tag: u8,
-    value: T,
-}
-
-impl<'event, 'd, T, S: route::Selection> Member<'event, 'd, T, S> {
-    pub fn get(&self) -> &T {
-        let payload = ptr::from_ref::<Output<'d>>(&self.dispatch.event).cast::<Payload<T>>();
-        // SAFETY: private selection fixes T to this live repr(u8) variant.
-        unsafe { &(*payload).value }
-    }
-
-    pub fn into_slot(self) -> slot::Occupied<'event, T> {
-        let payload = self
-            .dispatch
-            .event
-            .into_uninit()
-            .get_mut()
-            .as_mut_ptr()
-            .cast::<Payload<T>>();
-        // SAFETY: selection proves this complete initialized payload.
-        let value = unsafe { &raw mut (*payload).value };
-        unsafe { slot::raw::Vacant::new(&mut *value.cast::<mem::MaybeUninit<T>>()).assume_init() }
-    }
-
-    pub fn take(self) -> (T, slot::raw::Vacant<'event, Output<'d>>) {
-        let mut vacant = self.dispatch.event.into_uninit();
-        let payload = vacant.get_mut().as_mut_ptr().cast::<Payload<T>>();
-        // SAFETY: selection proves the payload; the vacant owner cannot drop it.
-        let value = unsafe { (&raw const (*payload).value).read() };
-        (value, vacant)
-    }
-}
-
-impl<'event, 'd, S: route::Selection>
-    Member<'event, 'd, Entry<Complete<'d>, kind::Recv, Item<receive::Exhausted<'d>>>, S>
-{
-    pub fn register(
-        self,
-        register: receive::Registration<'d>,
-    ) -> Result<Poll<receive::Attempt<'d>>, (Self, receive::Stale)> {
-        let Dispatch { event, route } = self.dispatch;
-        let mut vacant = event.into_uninit();
-        type Exhausted<'d> = Payload<Entry<Complete<'d>, kind::Recv, Item<receive::Exhausted<'d>>>>;
-        let payload = vacant.get_mut().as_mut_ptr().cast::<Exhausted<'d>>();
-        // SAFETY: selection proves the initialized Entry; Event's Drop is disarmed.
-        let entry = unsafe { &raw mut (*payload).value };
-        let entry = unsafe {
-            slot::raw::Vacant::new(&mut *entry.cast::<mem::MaybeUninit<
-                Entry<Complete<'d>, kind::Recv, Item<receive::Exhausted<'d>>>,
-            >>()).assume_init()
-        };
-        let (_, _, proof) =
-            Entry::<Complete<'d>, kind::Recv, Item<receive::Exhausted<'d>>>::consume(entry);
-        let (proof, field) = proof.take();
-        match register.exhausted(proof) {
-            Ok(attempt) => Ok(attempt),
-            Err((proof, cause)) => {
-                field.insert(proof).into_uninit();
-                // SAFETY: the only moved field is initialized again; headers are unchanged.
-                let event = unsafe { vacant.assume_init() };
-                Err((Self::new(Dispatch { event, route }), cause))
-            }
-        }
-    }
-}
-
-impl<'event, 'd, ID: route::Identity> Member<'event, 'd, Owned<'d>, PhantomData<ID>> {
-    pub fn operation(&self) -> route::Operation<'d, <ID as route::Materialize<kind::Send>>::With> {
-        let owned = self.get();
-        let target = owned.token();
-        route::Operation::new(
-            route::Token::from_flight(
-                target.epoch(),
-                target.slot(),
-                <kind::Send as Class>::CODE,
-                ID::ROUTE,
-            ),
-            route::Brand::new(owned.driver),
-        )
-    }
-}

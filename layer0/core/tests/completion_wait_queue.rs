@@ -16,15 +16,14 @@ use dope_core::driver::{
     route::{KeyTag, indices::SlotIndex},
     schedule::ready::{Readiness, wake, wake::queue},
 };
+use dope_test::alloc::Tracker;
 use dope_test::harness::Executor;
-use dope_test::{alloc::Tracker, reclaim::Events};
 
 use crate::common::wake::{ONE_LANE, THREE_LANES, TWO_LANES};
 
 #[test]
 fn scoped_index_wakes() {
-    let mut reports = Events(Vec::new());
-    Executor((), settings::Config::default()).try_run(&mut reports, |core| {
+    Executor((), settings::Config::default()).try_clean(|core| {
         let driver = core.driver();
 
         let driver = driver.driver_ref();
@@ -43,15 +42,14 @@ fn scoped_index_wakes() {
                 assert!(matches!(slot.take(), Readiness::Ready));
                 assert!(!driver.ready().has_ready());
             }).expect("scoped queue");
-    }).expect("native retirement");
-    reports.assert_empty();
+    })
+    .expect("native retirement");
 }
 
 #[test]
 fn cancel_wakes_successor() {
-    let mut reports = Events(Vec::new());
     Executor((), settings::Config::default())
-        .try_run(&mut reports, |core| {
+        .try_clean(|core| {
             let driver = core.driver();
 
             let driver = driver.driver_ref();
@@ -90,15 +88,12 @@ fn cancel_wakes_successor() {
             .expect("scoped queue");
         })
         .expect("native retirement");
-    reports.assert_empty();
 }
 
 #[test]
 fn lanes_keep_fifo() {
-    let mut reports = Events(Vec::new());
-
     Executor((), settings::Config::default())
-        .try_run(&mut reports, |core| {
+        .try_clean(|core| {
             let driver = core.driver();
 
             let driver = driver.driver_ref();
@@ -148,15 +143,12 @@ fn lanes_keep_fifo() {
             }
         })
         .expect("native retirement");
-    reports.assert_empty();
 }
 
 #[test]
 fn next_is_round_robin() {
-    let mut reports = Events(Vec::new());
-
     Executor((), settings::Config::default())
-        .try_run(&mut reports, |core| {
+        .try_clean(|core| {
             let driver = core.driver();
 
             let driver = driver.driver_ref();
@@ -199,15 +191,12 @@ fn next_is_round_robin() {
             assert_eq!(alloc, (0, 0));
         })
         .expect("native retirement");
-    reports.assert_empty();
 }
 
 #[test]
 fn wake_reserves_rearm() {
-    let mut reports = Events(Vec::new());
-
     Executor((), settings::Config::default())
-        .try_run(&mut reports, |core| {
+        .try_clean(|core| {
             let driver = core.driver();
 
             let driver = driver.driver_ref();
@@ -259,15 +248,12 @@ fn wake_reserves_rearm() {
             ));
         })
         .expect("native retirement");
-    reports.assert_empty();
 }
 
 #[test]
 fn failed_move_keeps_owner() {
-    let mut reports = Events(Vec::new());
-
     Executor((), settings::Config::default())
-        .try_run(&mut reports, |core| {
+        .try_clean(|core| {
             let driver = core.driver();
 
             let driver = driver.driver_ref();
@@ -304,15 +290,12 @@ fn failed_move_keeps_owner() {
             assert!(!driver.ready().has_ready());
         })
         .expect("native retirement");
-    reports.assert_empty();
 }
 
 #[test]
 fn hot_path_has_no_alloc() {
-    let mut reports = Events(Vec::new());
-
     Executor((), settings::Config::default())
-        .try_run(&mut reports, |core| {
+        .try_clean(|core| {
             let driver = core.driver();
 
             let driver = driver.driver_ref();
@@ -337,5 +320,4 @@ fn hot_path_has_no_alloc() {
             assert!(!driver.ready().has_ready());
         })
         .expect("native retirement");
-    reports.assert_empty();
 }

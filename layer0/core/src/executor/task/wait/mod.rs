@@ -1,23 +1,18 @@
-use std::{cell, marker, mem, num, pin::Pin, ptr};
-
-use o3::{base::marker::ThreadBound, depot};
+use std::{cell, pin::Pin};
 
 use crate::{
     driver,
-    driver::{
-        route::table::conn,
-        schedule::{app, ready::wake},
-    },
+    driver::schedule::{app, ready::wake},
     executor::task::context,
 };
 
 mod capacity;
 mod length;
-mod target;
+mod sealed;
 
 pub use capacity::Capacity;
 pub use length::Length;
-use target::{Active, Target};
+pub use sealed::links::{Queue, Slot, Waiter};
 
 /// Exact registration state of a caller-owned waiter.
 #[must_use = "registration state must be consumed"]
@@ -28,7 +23,7 @@ pub enum Registration {
     Active,
 }
 
-const _: () = assert!(core::mem::size_of::<Registration>() == core::mem::size_of::<u8>());
+const _: () = assert!(std::mem::size_of::<Registration>() == core::mem::size_of::<u8>());
 
 /// Exact reason a caller-owned waiter could not be registered.
 pub enum Error<'d> {
@@ -68,105 +63,6 @@ pub enum WakeStatus {
     Pending,
 }
 
-/// An inline bounded FIFO of caller-owned waiters with O(1) operations.
-#[repr(align(2))]
-pub struct Queue<'d> {
-    links: depot::raw::Links<cell::Cell<Option<Active<'d>>>>,
-    len: cell::Cell<usize>,
-    capacity: Capacity,
-}
-
-impl<'d> Queue<'d> {
-    pub const fn new(_: driver::Reference<'d>, capacity: Capacity) -> Self {
-        Self {
-            links: depot::raw::Links::new(),
-            len: cell::Cell::new(0),
-            capacity,
-        }
-    }
-
-    pub const fn for_conns(driver: driver::Reference<'d>, capacity: conn::Capacity) -> Self {
-        Self::new(driver, Capacity::new(capacity.count().get() as usize))
-    }
-
-    pub fn try_register<'target, 'poll>(
-        &'target self,
-        waiter: Pin<&Waiter<'target, 'd>>,
-        context: &context::Context<'poll, 'd>,
-    ) -> Result<(), Error<'d>> {
-        let target = Target::queue(self);
-        let Some(wake) = waiter.replace(target, context.completion()) else {
-            return Ok(());
-        };
-        if self.len.get() >= self.capacity.get() {
-            return Err(Error::QueueFull {
-                capacity: self.capacity,
-                wake,
-            });
-        }
-        let (previous, vacant) = waiter.vacate();
-        vacant.enqueue(self, wake);
-        if let Some(previous) = previous {
-            previous.wake();
-        }
-        Ok(())
-    }
-
-    pub fn wake(&self, work: app::Work<'_, 'd>) -> WakeStatus {
-        while let Some(lease) = work.lease() {
-            let Some(wake) = self.pop() else {
-                return WakeStatus::Complete;
-            };
-            let _permit = lease.commit();
-            wake.wake();
-        }
-        if self.len.get() != 0 {
-            WakeStatus::Pending
-        } else {
-            WakeStatus::Complete
-        }
-    }
-
-    /// Releases every registered waiter when its owner becomes terminal.
-    pub fn wake_all(&self) {
-        while let Some(wake) = self.pop() {
-            wake.wake();
-        }
-    }
-
-    pub fn wake_one(&self, work: app::Work<'_, 'd>) -> WakeStatus {
-        let Some(lease) = work.lease() else {
-            return if self.len.get() != 0 {
-                WakeStatus::Pending
-            } else {
-                WakeStatus::Complete
-            };
-        };
-        if let Some(wake) = self.pop() {
-            let _permit = lease.commit();
-            wake.wake();
-        }
-        WakeStatus::Complete
-    }
-
-    pub fn len(&self) -> Length {
-        Length::new(self.len.get())
-    }
-
-    fn detach(&self, entry: Pin<&depot::raw::Entry<cell::Cell<Option<Active<'d>>>>>) {
-        // SAFETY: the active registration identifies this exact linked queue.
-        unsafe { self.links.remove(entry) };
-        self.len.set(self.len.get() - 1);
-    }
-
-    fn pop(&self) -> Option<wake::Waker<'d>> {
-        let entry = self.links.front()?;
-        let active = entry.value().take();
-        self.detach(entry);
-        active.map(|active| active.wake)
-    }
-}
-
 /// A notification snapshots the waiter count; re-registration cannot extend it.
 pub struct Notifier<'d> {
     queue: Queue<'d>,
@@ -189,6 +85,10 @@ impl<'d> Notifier<'d> {
         self.queue.try_register(waiter, context)
     }
 
+    pub fn contains(&self, waiter: &Waiter<'_, 'd>) -> bool {
+        self.queue.contains(waiter)
+    }
+
     /// Starts a new round with the current waiter count.
     pub fn notify(&self) {
         self.remaining.set(self.queue.len().get());
@@ -207,217 +107,7 @@ impl<'d> Notifier<'d> {
     }
 }
 
-/// A one-word endpoint containing at most one caller-owned waiter.
-#[repr(align(2))]
-pub struct Slot<'d> {
-    waiter: cell::Cell<Option<Link<'d>>>,
-    thread: marker::PhantomData<ThreadBound>,
-}
-
-#[derive(Clone, Copy)]
-#[repr(transparent)]
-struct Link<'d>(ptr::NonNull<depot::raw::Entry<cell::Cell<Option<Active<'d>>>>>);
-
-impl<'d> Link<'d> {
-    fn entry(&self) -> Pin<&depot::raw::Entry<cell::Cell<Option<Active<'d>>>>> {
-        // SAFETY: an occupied slot retains its pinned waiter until it unlinks itself.
-        unsafe { Pin::new_unchecked(self.0.as_ref()) }
-    }
-}
-
-impl<'d> Slot<'d> {
-    pub const fn new() -> Self {
-        Self {
-            waiter: cell::Cell::new(None),
-            thread: marker::PhantomData,
-        }
-    }
-
-    pub fn try_register<'target, 'poll>(
-        &'target self,
-        waiter: Pin<&Waiter<'target, 'd>>,
-        context: &context::Context<'poll, 'd>,
-    ) -> Result<(), Error<'d>> {
-        let target = Target::slot(self);
-        let Some(wake) = waiter.replace(target, context.completion()) else {
-            return Ok(());
-        };
-        if self.waiter.get().is_some() {
-            return Err(Error::SlotFull(wake));
-        }
-        let (previous, vacant) = waiter.vacate();
-        vacant.bind(self, wake);
-        if let Some(previous) = previous {
-            previous.wake();
-        }
-        Ok(())
-    }
-
-    fn take(&self) -> Option<wake::Waker<'d>> {
-        let link = self.waiter.take()?;
-        let active = link.entry().value().take();
-        active.map(|active| active.wake)
-    }
-
-    pub fn wake_one(&self, work: app::Work<'_, 'd>) -> WakeStatus {
-        let Some(lease) = work.lease() else {
-            return if self.waiter.get().is_some() {
-                WakeStatus::Pending
-            } else {
-                WakeStatus::Complete
-            };
-        };
-        if let Some(wake) = self.take() {
-            let _permit = lease.commit();
-            wake.wake();
-        }
-        WakeStatus::Complete
-    }
-
-    pub fn wake(&self) {
-        if let Some(wake) = self.take() {
-            wake.wake();
-        }
-    }
-}
-
-impl Default for Slot<'_> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// A caller-owned pinned registration; its invariant target borrow outlives unlinking.
-#[pin_project::pin_project(PinnedDrop)]
-#[repr(C)]
-pub struct Waiter<'target, 'd> {
-    #[pin]
-    entry: depot::raw::Entry<cell::Cell<Option<Active<'d>>>>,
-    thread: ThreadBound,
-    target: marker::PhantomData<cell::Cell<&'target ()>>,
-}
-
-struct Vacant<'a, 'target, 'd> {
-    waiter: Pin<&'a Waiter<'target, 'd>>,
-}
-
-impl<'target, 'd> Vacant<'_, 'target, 'd> {
-    fn enqueue(self, queue: &'target Queue<'d>, wake: wake::Waker<'d>) {
-        self.waiter.entry.value().set(Some(Active {
-            target: Target::queue(queue),
-            wake,
-        }));
-        // SAFETY: vacating detached this pinned entry; the invariant target borrow
-        // and Waiter::drop keep it live until it removes itself from this queue.
-        unsafe { queue.links.push_back(self.waiter.entry()) };
-        queue.len.set(queue.len.get() + 1);
-    }
-
-    fn bind(self, slot: &'target Slot<'d>, wake: wake::Waker<'d>) {
-        self.waiter.entry.value().set(Some(Active {
-            target: Target::slot(slot),
-            wake,
-        }));
-        slot.waiter.set(Some(Link(ptr::NonNull::from(
-            self.waiter.entry().get_ref(),
-        ))));
-    }
-}
-
-impl Default for Waiter<'_, '_> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<'target, 'd> Waiter<'target, 'd> {
-    pub const fn new() -> Self {
-        Self {
-            entry: depot::raw::Entry::new(cell::Cell::new(None)),
-            thread: ThreadBound::NEW,
-            target: marker::PhantomData,
-        }
-    }
-
-    fn entry(self: Pin<&Self>) -> Pin<&depot::raw::Entry<cell::Cell<Option<Active<'d>>>>> {
-        self.project_ref().entry
-    }
-
-    fn replace(&self, target: Target<'d>, wake: wake::Waker<'d>) -> Option<wake::Waker<'d>> {
-        match self.entry.value().take() {
-            Some(previous) if previous.target == target => {
-                let changed = previous.wake != wake;
-                self.entry.value().set(Some(Active { target, wake }));
-                if changed {
-                    previous.wake.wake();
-                }
-                None
-            }
-            previous => {
-                self.entry.value().set(previous);
-                Some(wake)
-            }
-        }
-    }
-
-    fn vacate<'a>(self: Pin<&'a Self>) -> (Option<wake::Waker<'d>>, Vacant<'a, 'target, 'd>) {
-        let Some(active) = self.entry.value().take() else {
-            return (None, Vacant { waiter: self });
-        };
-        self.unlink(&active);
-        (Some(active.wake), Vacant { waiter: self })
-    }
-
-    fn unlink<'a>(self: Pin<&'a Self>, active: &Active<'d>) {
-        let tagged = active.target.pointer;
-        let pointer = tagged.map_addr(|addr| {
-            // SAFETY: removing the tag from a live aligned endpoint cannot produce zero.
-            unsafe { num::NonZero::<usize>::new_unchecked(addr.get() & !1) }
-        });
-        if tagged.addr().get() & 1 == 0 {
-            // SAFETY: this pinned waiter retains its queue's invariant target borrow.
-            let queue: &'a Queue<'d> = unsafe { pointer.cast::<Queue<'d>>().as_ref() };
-            queue.detach(self.entry());
-        } else {
-            // SAFETY: the same target borrow keeps this exact slot live and unmoved.
-            let slot: &'a Slot<'d> = unsafe { pointer.cast::<Slot<'d>>().as_ref() };
-            slot.waiter.set(None);
-        }
-    }
-
-    pub fn unregister(self: Pin<&Self>) {
-        let _ = self.vacate();
-    }
-
-    pub fn registration(&self) -> Registration {
-        // SAFETY: this shared observation neither mutates the cell nor calls user code.
-        match unsafe { &*self.entry.value().as_ptr() } {
-            Some(_) => Registration::Active,
-            None => Registration::Vacant,
-        }
-    }
-}
-
-#[pin_project::pinned_drop]
-impl PinnedDrop for Waiter<'_, '_> {
-    fn drop(self: Pin<&mut Self>) {
-        self.as_ref().unregister();
-    }
-}
-
-const _: () = {
-    assert!(mem::align_of::<Queue<'static>>() >= 2);
-    assert!(mem::align_of::<Slot<'static>>() >= 2);
-    assert!(mem::size_of::<Option<Active<'static>>>() == 3 * mem::size_of::<usize>());
-    assert!(
-        mem::size_of::<Option<wake::Waker<'static>>>() == mem::size_of::<wake::Waker<'static>>()
-    );
-    assert!(mem::size_of::<Option<Link<'static>>>() == mem::size_of::<usize>());
-    assert!(mem::size_of::<Queue<'static>>() == 4 * mem::size_of::<usize>());
-    assert!(
-        mem::size_of::<Notifier<'static>>()
-            == mem::size_of::<Queue<'static>>() + mem::size_of::<usize>()
-    );
-    assert!(mem::size_of::<Slot<'static>>() == mem::size_of::<usize>());
-    assert!(mem::size_of::<Waiter<'static, 'static>>() == 5 * mem::size_of::<usize>());
-};
+const _: () = assert!(
+    std::mem::size_of::<Notifier<'static>>()
+        == std::mem::size_of::<Queue<'static>>() + std::mem::size_of::<usize>()
+);

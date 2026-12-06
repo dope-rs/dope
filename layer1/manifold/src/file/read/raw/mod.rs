@@ -16,10 +16,7 @@ use dope_core::{
 };
 use o3::{buffer, mem::Return};
 
-use crate::file::read::{
-    Error, FREE, MetadataError, Port, Reader, WORK,
-    entry::{Active, Phase, Results, Scratch},
-};
+use crate::file::read::{Error, FREE, MetadataError, Port, Reader, WORK};
 
 #[derive(Clone, Copy)]
 pub enum Kind {
@@ -29,7 +26,11 @@ pub enum Kind {
     Metadata,
 }
 
+mod entry;
 mod input;
+
+use entry::{Active, Results};
+pub(super) use entry::{Entry, Phase, Reply, Scratch};
 pub(super) use input::Input;
 
 // SAFETY: installation retains the port's fixed request slots and the flight

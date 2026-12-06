@@ -6,7 +6,7 @@ use dope_sys::{
 };
 
 use crate::{
-    Backend, Engine, driver,
+    Backend, driver,
     driver::{
         life::native::{self, host::Host},
         retained::flight,
@@ -14,24 +14,21 @@ use crate::{
     io::{fd::handles, socket::msg},
 };
 
-type Native<'a> = <Engine as admit::Admit<Host<Backend>>>::Admission<'a>;
-
 /// Native capacity retained while its owner initializes the final message slot.
 #[repr(transparent)]
 pub struct Admission<'a, 'd> {
-    native: Native<'a>,
+    native: driver::Admission<'a>,
     driver: driver::Invariant<'d>,
 }
 
 impl<'a, 'd> Admission<'a, 'd> {
     pub fn try_new(context: &'a mut driver::Local<'d>) -> Result<Self, Full> {
         const {
-            assert!(mem::size_of::<Self>() == mem::size_of::<Native<'a>>());
-            assert!(mem::align_of::<Self>() == mem::align_of::<Native<'a>>());
+            assert!(mem::size_of::<Self>() == mem::size_of::<driver::Admission<'a>>());
+            assert!(mem::align_of::<Self>() == mem::align_of::<driver::Admission<'a>>());
         }
-        let local = context;
-        let driver = local.driver.brand;
-        let native = native::Loan::new(local).try_admit()?;
+        let driver = context.driver.brand;
+        let native = context.try_admit()?;
         Ok(Self { native, driver })
     }
 

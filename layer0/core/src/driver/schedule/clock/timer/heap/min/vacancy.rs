@@ -8,7 +8,7 @@ pub struct Vacancy<'a, 'id, P: Ord, R, Tag = ()> {
     pub(super) free: heap::raw::Free,
 }
 
-impl<'a, 'id, P: Ord, R, Tag> Vacancy<'a, 'id, P, R, Tag> {
+impl<'id, P: Ord, R, Tag> Vacancy<'_, 'id, P, R, Tag> {
     /// Leases the proved vacant resident slot in constant time.
     pub fn lease(self, item: R) -> Lease<'id, Tag> {
         let slot = self.heap.core.lease(item, self.free);

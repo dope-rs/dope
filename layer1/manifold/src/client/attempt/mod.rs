@@ -6,7 +6,7 @@ use crate::client::{
 };
 use crate::network::conn::event::ConnectError;
 use crate::network::{
-    conn::{pool::outbound::AddressTable, slot::types},
+    conn::{pool, slot::types},
     wire,
 };
 pub(crate) use contract::Contract;
@@ -62,6 +62,12 @@ impl<ID: Identity> Id<'_, ID> {
         Self {
             handle: storage::Key::new(bounded::raw::U32::from_one(slot.into()), epoch),
         }
+    }
+
+    pub(crate) fn next(self) -> Option<Self> {
+        Some(Self {
+            handle: storage::Key::new(self.index(), self.generation().checked_add(1)?),
+        })
     }
 
     pub const fn generation(self) -> key::Generation {
@@ -159,7 +165,7 @@ where
         key: Id<'d, ID>,
         target: Self::Target,
         control: &types::Control<'w, 'd, ID, W>,
-        peers: &'source AddressTable<'d, ID, T::Prepared>,
+        peers: &'source pool::raw::AddressTable<'d, ID, T::Prepared>,
         lifetime: conn::Lifetime<'d, ID>,
         ready: ready::Target<'d>,
     ) -> M::Activation<'source, 'd, ID, Self::Receipt, Self::Target>
@@ -191,7 +197,7 @@ pub struct Completion<'source, 'd, ID: Identity = KeyTag<0>, R = ()> {
     owner: marker::PhantomData<&'source ()>,
 }
 
-impl<'source, 'd, ID: Identity, R> Completion<'source, 'd, ID, R> {
+impl<'d, ID: Identity, R> Completion<'_, 'd, ID, R> {
     pub const fn id(&self) -> Id<'d, ID> {
         self.key
     }

@@ -12,6 +12,12 @@ use dope_quic::conn::{
 };
 use std::ops::ControlFlow;
 
+fn foreign<T, U>(result: Result<U, hold::ReleaseError<T>>) -> T {
+    let error = result.err().expect("release on a foreign connection");
+    assert_eq!(error.kind(), hold::ErrorKind::ForeignConnection);
+    error.into_inner()
+}
+
 pub(super) fn reused<'case: 'd, 'd>(
     app: &mut session::App<'_, '_, 'd, Pair<'case, 'd>, recovery::Teardown<2>, shutdown::Source>,
     client: id::Handle<id::Driver<'d>, 1>,
@@ -123,27 +129,14 @@ pub(super) fn reused<'case: 'd, 'd>(
                             Ok((None, true))
                         ));
                     }
-                    let held = held.detach(&mut conn);
-                    let held = {
-                        let error = held
-                            .release(&mut sender)
-                            .expect_err("foreign connection preserves the receipt");
-                        assert_eq!(error.kind(), hold::ErrorKind::ForeignConnection);
-                        error.into_inner()
-                    };
+                    let held = foreign(held.detach(&mut conn).release(&mut sender));
                     assert_eq!(held.as_ref(), &b"first"[read - len..read]);
                     let (buffer, credit) = held.into_parts();
                     let credit = credit
                         .release_conn(&mut conn)
                         .map_err(|error| error.kind())
                         .expect("same connection returns connection credit");
-                    let credit = {
-                        let error = credit
-                            .release(&mut sender)
-                            .expect_err("foreign connection preserves stream credit");
-                        assert_eq!(error.kind(), hold::ErrorKind::ForeignConnection);
-                        error.into_inner()
-                    };
+                    let credit = foreign(credit.release(&mut sender));
                     assert_eq!(credit.len(), len);
                     credit
                         .release(&mut conn)

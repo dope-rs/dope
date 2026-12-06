@@ -26,21 +26,21 @@ use dope_test::harness::Executor;
 use dope_test::harness::scenario::TIMEOUT;
 
 #[test]
-fn reports_send_failure() {
+fn reports_send_failure() -> Result<(), &'static str> {
     let (_, public) = peer::raw(0x2d).expect("raw identity");
     let dest = net::SocketAddr::from((net::Ipv6Addr::LOCALHOST, 9));
     let native = net::UdpSocket::bind(BIND)
         .expect("IPv4 error oracle")
         .send_to(b"family", dest)
-        .expect_err("IPv4 socket cannot send to IPv6");
+        .err()
+        .ok_or("IPv4 socket cannot send to IPv6")?;
     let expected = Errno::try_from(native.raw_os_error().expect("native error code"))
         .expect("native address-family error");
     let plan = Plan::<1>::new(BIND, ENDPOINT).expect("IPv4 client endpoint");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let settings = Events::settings(8, plan.as_ref()).expect("driver claims");
-    let mut teardown = recovery::Teardown::new([Id::fixed::<1>()]);
-    Executor(source, settings)
-        .try_run(&mut teardown, |core| {
+    recovery::Teardown::new([Id::fixed::<1>()])
+        .try_run(Executor(source, settings), |core| {
             let mut events = failure::Events::new(
                 writable::On,
                 [failure::Send {
@@ -69,7 +69,7 @@ fn reports_send_failure() {
                 .expect("bound client");
                 (client, bound)
             };
-            let outcome = session::Session::run_for(core, client, TIMEOUT, |app| {
+            let outcome = session::PROPAGATE.run_for(core, client, TIMEOUT, |app| {
                 loop {
                     let mut turn = app.turn(bound)?;
                     if let Some((client, _)) = turn.step() {
@@ -98,6 +98,7 @@ fn reports_send_failure() {
                 .expect("session completion")
                 .expect("application completion");
         })
-        .expect("native driver retirement");
-    teardown.verify().expect("exact receive retirement");
+        .expect("native driver retirement")
+        .expect("exact receive retirement");
+    Ok(())
 }

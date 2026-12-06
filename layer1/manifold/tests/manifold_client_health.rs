@@ -109,34 +109,35 @@ fn due_backoff_progresses() {
             let now = session.driver().driver_ref().clock().now();
             let due = now.clamp_add(backoff);
             let host = Exhausted::new(pool, due, &injected, &events);
-            session::Session::run_at(session, host, now.into(), Duration::from_secs(2), |app| {
-                app.drive_on((Deadline::from(now), GUARD), Until(|| conn.hits() == 2))
-                    .expect("initial connections");
-                let [first, retained] = [(); 2].map(|()| {
-                    server
-                        .accept_for(GUARD)
-                        .expect("accept initial peer")
-                        .expect("initial peer")
-                });
-                drop(first);
-                app.drive_on(
-                    (Deadline::from(now), GUARD),
-                    Until(|| Events::snapshot(&events).closed.len() == 1),
-                )
-                .expect("one retired epoch");
-                let initial = chosen.values().expect("initial attempts").len();
-                app.drive_on((due, GUARD), Root(&polls))
-                    .expect("fixed point after due backoff");
-                assert_eq!(
-                    injected.get(),
-                    Injection::Done,
-                    "both ready targets consumed"
-                );
-                assert_eq!(initial, 2);
-                assert_eq!(chosen.values().expect("prepared attempts").len(), 3);
-                retained
-            })
-            .expect("exhausted-maintenance client")
+            session::PROPAGATE
+                .run_at(session, host, now.into(), Duration::from_secs(2), |app| {
+                    app.drive_on((Deadline::from(now), GUARD), Until(|| conn.hits() == 2))
+                        .expect("initial connections");
+                    let [first, retained] = [(); 2].map(|()| {
+                        server
+                            .accept_for(GUARD)
+                            .expect("accept initial peer")
+                            .expect("initial peer")
+                    });
+                    drop(first);
+                    app.drive_on(
+                        (Deadline::from(now), GUARD),
+                        Until(|| Events::snapshot(&events).closed.len() == 1),
+                    )
+                    .expect("one retired epoch");
+                    let initial = chosen.values().expect("initial attempts").len();
+                    app.drive_on((due, GUARD), Root(&polls))
+                        .expect("fixed point after due backoff");
+                    assert_eq!(
+                        injected.get(),
+                        Injection::Done,
+                        "both ready targets consumed"
+                    );
+                    assert_eq!(initial, 2);
+                    assert_eq!(chosen.values().expect("prepared attempts").len(), 3);
+                    retained
+                })
+                .expect("exhausted-maintenance client")
         })
         .expect("native lifecycle");
     drop(result);
@@ -176,44 +177,45 @@ fn stale_epoch_is_ignored() {
                     session.driver(),
                 )
                 .expect("native preparation");
-                session::Session::run_for(session, host, Duration::from_secs(2), |case| {
-                    fibers::TEST
-                        .try_wait(case, &conn, 2)
-                        .expect("progress wait");
-                    let [first, second] = [(); 2].map(|()| {
-                        server
+                session::PROPAGATE
+                    .run_for(session, host, Duration::from_secs(2), |case| {
+                        fibers::TEST
+                            .try_wait(case, &conn, 2)
+                            .expect("progress wait");
+                        let [first, second] = [(); 2].map(|()| {
+                            server
+                                .accept_for(GUARD)
+                                .expect("accept initial peer")
+                                .expect("initial peer")
+                        });
+                        drop(first);
+                        fibers::TEST
+                            .try_wait(case, &closed, 1)
+                            .expect("progress wait");
+                        fibers::TEST
+                            .try_wait(case, &conn, 3)
+                            .expect("progress wait");
+                        let probe = server
                             .accept_for(GUARD)
-                            .expect("accept initial peer")
-                            .expect("initial peer")
-                    });
-                    drop(first);
-                    fibers::TEST
-                        .try_wait(case, &closed, 1)
-                        .expect("progress wait");
-                    fibers::TEST
-                        .try_wait(case, &conn, 3)
-                        .expect("progress wait");
-                    let probe = server
-                        .accept_for(GUARD)
-                        .expect("accept probe peer")
-                        .expect("probe peer");
-                    let start = Instant::now();
-                    drop(second);
-                    fibers::TEST
-                        .try_wait(case, &closed, 2)
-                        .expect("progress wait");
-                    fibers::TEST
-                        .try_wait(case, &conn, 4)
-                        .expect("progress wait");
-                    let latency = start.elapsed();
-                    let next = server
-                        .accept_for(GUARD)
-                        .expect("accept next peer")
-                        .expect("next peer");
-                    assert!(latency < BACKOFF / 2);
-                    (probe, next)
-                })
-                .expect("application lifecycle")
+                            .expect("accept probe peer")
+                            .expect("probe peer");
+                        let start = Instant::now();
+                        drop(second);
+                        fibers::TEST
+                            .try_wait(case, &closed, 2)
+                            .expect("progress wait");
+                        fibers::TEST
+                            .try_wait(case, &conn, 4)
+                            .expect("progress wait");
+                        let latency = start.elapsed();
+                        let next = server
+                            .accept_for(GUARD)
+                            .expect("accept next peer")
+                            .expect("next peer");
+                        assert!(latency < BACKOFF / 2);
+                        (probe, next)
+                    })
+                    .expect("application lifecycle")
             })
             .expect("native lifecycle");
         reports.assert_empty();
@@ -272,7 +274,7 @@ fn next_endpoint_connects() {
                     .expect("create connector");
 
                 let result =
-                    session::Session::run_for(runtime, host, Duration::from_secs(2), |app| {
+                    session::PROPAGATE.run_for(runtime, host, Duration::from_secs(2), |app| {
                         fibers::TEST.try_wait(app, &gate, 1).expect("driver wait");
                         drop(
                             server
@@ -363,7 +365,7 @@ fn recovery_keeps_turn() {
                     .expect("install round robin connector");
 
                 let now = runtime.driver().driver_ref().clock().now();
-                let result = session::Session::run_at(
+                let result = session::PROPAGATE.run_at(
                     runtime,
                     host,
                     now.into(),

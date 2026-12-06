@@ -20,7 +20,7 @@ pub struct Reservation<'turn, 'd> {
     quota: quota::Lease<'turn, Domain<'d>>,
 }
 
-impl<'turn, 'd> Reservation<'turn, 'd> {
+impl<'d> Reservation<'_, 'd> {
     pub fn permit(&mut self) -> Option<Permit<'_, 'd>> {
         self.quota.take()?.commit();
         Some(Permit::new())
@@ -90,7 +90,7 @@ impl<'turn, 'd> Work<'turn, 'd> {
     }
 }
 
-impl<'turn, 'd> Permit<'turn, 'd> {
+impl Permit<'_, '_> {
     fn new() -> Self {
         Self {
             proof: marker::PhantomData,

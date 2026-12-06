@@ -1,23 +1,18 @@
-use std::{mem::MaybeUninit, ops::ControlFlow};
+use std::ops::ControlFlow;
 
 use dope_core::driver::{
     route::{Identity, KeyTag},
     schedule::app,
 };
-use dope_core::io::transfer;
-use dope_net::link::egress::{Charge, Config, Entries, Rejection, Resident, data, lane};
+use dope_net::link::egress::{Charge, Config, Entries, Rejection, data, lane};
 use o3::{
     alloc,
     base::{Either, cell::region},
-    depot,
-    mem::{self, Rejected, quota, slot::Occupied},
+    mem::{self, Rejected},
 };
 
 use crate::client::{app::request, close, conn};
-use crate::network::conn::egress::{
-    metadata::{arena, pool::store::index::Index},
-    reserve::error::Capacity,
-};
+use crate::network::conn::egress::{metadata::arena, reserve::error::Capacity};
 use crate::network::conn::{
     egress::{self, credit},
     identity::Identity as _,
@@ -27,17 +22,20 @@ pub mod batch;
 pub mod error;
 mod plan;
 mod raw;
+mod sealed;
 mod sender;
 mod slot;
 
 pub use plan::Plan;
+pub use sealed::{
+    drain::Drain,
+    pause::{Head, Pause},
+};
 pub use sender::Sender;
 pub use slot::Slot;
 
-type Bound<'a, 'd, B, K, ID> = (
-    arena::Slot<'a, 'd, B, K, raw::Entry<'d, conn::Id<'d, ID>>>,
-    raw::Transaction<conn::Id<'d, ID>>,
-);
+type Lane<'a, 'd, B, K, ID> = arena::Slot<'a, 'd, B, K, raw::Entry<'d, conn::Id<'d, ID>>>;
+type Bound<'a, 'd, B, K, ID> = (Lane<'a, 'd, B, K, ID>, raw::Transaction<conn::Id<'d, ID>>);
 
 /// A connector-side request port bound to one exact driver route.
 ///
@@ -62,8 +60,12 @@ impl<'d, B: data::raw::Payload<'d>, ID: Identity, K: Copy> Port<'d, B, ID, K> {
         )
     }
 
+    fn slot(&self, conn: conn::Id<'d, ID>) -> Option<Lane<'_, 'd, B, K, ID>> {
+        self.arena.get(lane::Lane::from_slot(conn.slot()))
+    }
+
     fn entry(&self, conn: conn::Id<'d, ID>) -> Option<Bound<'_, 'd, B, K, ID>> {
-        let slot = self.arena.get(lane::Lane::from_slot(conn.slot()))?;
+        let slot = self.slot(conn)?;
         let proof = slot.state().transaction(conn)?;
         Some((slot, proof))
     }
@@ -92,7 +94,7 @@ impl<'d, B: data::raw::Payload<'d>, ID: Identity, K: Copy> Port<'d, B, ID, K> {
         active: &conn::Activation<'_, 'd, ID, R>,
     ) -> Result<(), error::Open> {
         let conn = active.connection();
-        let Some(slot) = self.arena.get(lane::Lane::from_slot(conn.slot())) else {
+        let Some(slot) = self.slot(conn) else {
             return Err(error::Open::Unknown);
         };
         slot.state().try_activate(conn, active.ready())
@@ -106,7 +108,7 @@ impl<'d, B: data::raw::Payload<'d>, ID: Identity, K: Copy> Port<'d, B, ID, K> {
         tag: K,
     ) -> Result<(), Rejected<B, error::Write>> {
         let charge = Charge::of(&body);
-        let Some(slot) = self.arena.get(lane::Lane::from_slot(conn.slot())) else {
+        let Some(slot) = self.slot(conn) else {
             return Err(Rejected::new(body, error::Write::Unknown));
         };
         let entry = slot.state();
@@ -134,16 +136,14 @@ impl<'d, B: data::raw::Payload<'d>, ID: Identity, K: Copy> Port<'d, B, ID, K> {
                 ));
             }
         };
-        let cell = token.borrow_mut(&queue.pool.store.node(index).cell);
-        cell.value.write((body, MaybeUninit::new(tag)));
-        unsafe { queue.publish(token, index, geometry, Resident::ZERO) };
+        queue.commit(token, index, body, tag, geometry);
         entry.mark_ready(proof);
         Ok(())
     }
 
     /// Retires this generation; full close supersedes write-half shutdown.
     pub fn close(&self, conn: conn::Id<'d, ID>, rule: close::Directive) {
-        let Some(slot) = self.arena.get(lane::Lane::from_slot(conn.slot())) else {
+        let Some(slot) = self.slot(conn) else {
             return;
         };
         slot.state().close(conn, rule);
@@ -151,16 +151,13 @@ impl<'d, B: data::raw::Payload<'d>, ID: Identity, K: Copy> Port<'d, B, ID, K> {
 
     /// Consumes this generation's pending close independently of payload draining.
     pub fn take_close(&self, conn: conn::Id<'d, ID>) -> Option<close::Directive> {
-        self.arena
-            .get(lane::Lane::from_slot(conn.slot()))?
-            .state()
-            .take_close(conn)
+        self.slot(conn)?.state().take_close(conn)
     }
 
     /// Orders write-half shutdown after all payloads already admitted for this
     /// exact connection generation.
     pub fn finish_write(&self, conn: conn::Id<'d, ID>) -> Result<(), error::Shutdown> {
-        let Some(slot) = self.arena.get(lane::Lane::from_slot(conn.slot())) else {
+        let Some(slot) = self.slot(conn) else {
             return Err(error::Shutdown::Unknown);
         };
         slot.state().shutdown(conn)
@@ -172,7 +169,7 @@ impl<'d, B: data::raw::Payload<'d>, ID: Identity, K: Copy> Port<'d, B, ID, K> {
         work: app::Work<'turn, 'd>,
         token: &'token mut region::Token<region::Identity<'d>>,
     ) -> ControlFlow<egress::Cleared, Drain<'entry, 'token, 'turn, 'd, B, ID, K>> {
-        let Some(slot) = self.arena.get(lane::Lane::from_slot(conn.slot())) else {
+        let Some(slot) = self.slot(conn) else {
             return ControlFlow::Break(egress::Cleared::Done);
         };
         slot.state().retire(conn)?;
@@ -190,212 +187,13 @@ impl<'d, B: data::raw::Payload<'d>, ID: Identity> Port<'d, B, ID> {
         &'entry self,
         requests: &mut request::Requests<'_, 'turn, 'd, B, ID>,
     ) -> Option<Sender<'entry, 'd, B, ID>> {
-        let (slot, proof) = {
-            let mut pause = Pause::try_new(self, requests)?;
-            if pause.advance().is_break() {
-                return None;
-            }
-            while pause.advance().is_continue() {}
-            (pause.slot, pause.transaction)
-        };
+        let mut pause = Pause::try_new(self, requests)?;
+        if pause.advance().is_break() {
+            return None;
+        }
+        while pause.advance().is_continue() {}
+        let (slot, proof) = pause.bound;
         Some(Sender::new(slot, proof))
-    }
-}
-
-pub struct Pause<
-    'entry,
-    'view,
-    'token,
-    'turn,
-    'd,
-    B: data::raw::Payload<'d>,
-    ID: Identity,
-    K: Copy = (),
-> {
-    slot: arena::Slot<'entry, 'd, B, K, raw::Entry<'d, conn::Id<'d, ID>>>,
-    transaction: raw::Transaction<conn::Id<'d, ID>>,
-    drain: &'view mut request::Requests<'token, 'turn, 'd, B, ID>,
-}
-
-pub struct Head<
-    'head,
-    'entry,
-    'view,
-    'token,
-    'turn,
-    'd,
-    B: data::raw::Payload<'d>,
-    ID: Identity,
-    K: Copy,
-> {
-    source: &'head mut Pause<'entry, 'view, 'token, 'turn, 'd, B, ID, K>,
-    index: Index<'d>,
-    permit: app::Permit<'turn, 'd>,
-}
-
-impl<'entry, 'view, 'token, 'turn, 'd, B: data::raw::Payload<'d>, ID: Identity, K: Copy>
-    Pause<'entry, 'view, 'token, 'turn, 'd, B, ID, K>
-{
-    pub fn try_new(
-        port: &'entry Port<'d, B, ID, K>,
-        requests: &'view mut request::Requests<'token, 'turn, 'd, B, ID>,
-    ) -> Option<Self> {
-        let conn = requests.connection();
-        let slot = port.arena.get(lane::Lane::from_slot(conn.slot()))?;
-        Some(Self {
-            transaction: slot.state().suspend(conn)?,
-            slot,
-            drain: requests,
-        })
-    }
-
-    pub fn head(&mut self) -> Option<(K, Head<'_, 'entry, 'view, 'token, 'turn, 'd, B, ID, K>)> {
-        let index = self.slot.queue().state().links.head()?;
-        let permit = self.drain.permit()?;
-        let node = self.slot.queue().pool.store.node(index);
-        let cell = self.drain.region.borrow(&node.cell);
-        let tag = unsafe { cell.value.assume_init_ref().1.assume_init() };
-        Some((
-            tag,
-            Head {
-                source: self,
-                index,
-                permit,
-            },
-        ))
-    }
-
-    fn advance_head(&mut self, head: Index<'d>, permit: app::Permit<'turn, 'd>) -> ControlFlow<()> {
-        let source = self.slot.queue();
-        let node = source.pool.store.node(head);
-        let geometry = {
-            let cell = self.drain.region.borrow(&node.cell);
-            unsafe { cell.geometry() }
-        };
-        let index = match self.drain.reserve(permit, geometry) {
-            Ok(index) => index,
-            Err(request::Capacity::Waiting) => return ControlFlow::Break(()),
-            Err(request::Capacity::Rejected(cause)) => {
-                self.drain
-                    .close(close::Directive::cut_retry(close::Reason::Egress(cause)));
-                return ControlFlow::Break(());
-            }
-        };
-        let value = {
-            let cell = self.drain.region.borrow_mut(&node.cell);
-            cell.remaining = transfer::Len::ZERO;
-            unsafe { depot::raw::EndsPop::advance(&source.state().links, cell.next) };
-            unsafe { cell.value.assume_init_read().0 }
-        };
-        self.drain
-            .queue
-            .commit(self.drain.region, index, value, geometry);
-        node.release(
-            source,
-            head,
-            credit::Lane::new(source).account(),
-            self.drain.region,
-        );
-        ControlFlow::Continue(())
-    }
-}
-
-impl<'turn, 'd, B: data::raw::Payload<'d>, ID: Identity> Pause<'_, '_, '_, 'turn, 'd, B, ID> {
-    pub fn advance(&mut self) -> ControlFlow<()> {
-        if !self.slot.state().is_suspended(self.transaction) {
-            return ControlFlow::Break(());
-        }
-        let Some(head) = self.slot.queue().state().links.head() else {
-            return ControlFlow::Break(());
-        };
-        let Some(permit) = self.drain.permit() else {
-            return ControlFlow::Break(());
-        };
-        self.advance_head(head, permit)
-    }
-}
-
-impl<'d, B: data::raw::Payload<'d>, ID: Identity, K: Copy> Head<'_, '_, '_, '_, '_, 'd, B, ID, K> {
-    pub fn region(&mut self) -> &mut region::Token<region::Identity<'d>> {
-        self.source.drain.region
-    }
-
-    pub fn advance(self) -> ControlFlow<()> {
-        let Self {
-            source,
-            index,
-            permit,
-        } = self;
-        if !source.slot.state().is_suspended(source.transaction) {
-            return ControlFlow::Break(());
-        }
-        source.advance_head(index, permit)
-    }
-
-    pub fn discard(self) -> ControlFlow<()> {
-        let Self {
-            source,
-            index,
-            permit: _permit,
-        } = self;
-        if !source.slot.state().is_suspended(source.transaction) {
-            return ControlFlow::Break(());
-        }
-        let queue = source.slot.queue();
-        let node = queue.pool.store.node(index);
-        let account = credit::Lane::new(queue).account();
-        // SAFETY: the suspended transaction still owns its selected head.
-        let (_, body) = unsafe { node.retire(queue, account, index, source.drain.region) };
-        drop(body);
-        ControlFlow::Continue(())
-    }
-}
-
-impl<'d, B: data::raw::Payload<'d>, ID: Identity, K: Copy> Drop
-    for Pause<'_, '_, '_, '_, 'd, B, ID, K>
-{
-    fn drop(&mut self) {
-        let entry = self.slot.state();
-        entry.restore(self.transaction);
-        if self.slot.queue().is_empty()
-            && matches!(entry.take_signal(self.transaction), raw::Signal::Shutdown)
-        {
-            self.drain.finish_write();
-        }
-    }
-}
-
-pub struct Drain<'entry, 'token, 'turn, 'd, B, ID: Identity, K: Copy = ()> {
-    slot: arena::Slot<'entry, 'd, B, K, raw::Entry<'d, conn::Id<'d, ID>>>,
-    token: &'token mut region::Token<region::Identity<'d>>,
-    work: app::Work<'turn, 'd>,
-}
-
-impl<B, ID: Identity, K: Copy> Drain<'_, '_, '_, '_, B, ID, K> {
-    pub fn take(&mut self) -> quota::Admission<Occupied<'_, B>> {
-        let Some(work) = self.work.lease() else {
-            return quota::Admission::Exhausted;
-        };
-        let queue = self.slot.queue();
-        let account = credit::Lane::new(queue).account();
-        let Some(index) = account.state().links.head() else {
-            drop(work);
-            return quota::Admission::Empty;
-        };
-        let _permit = work.commit();
-        let node = queue.pool.store.node(index);
-        // SAFETY: this exclusive token retains the same front through retirement.
-        let (_, body) = unsafe { node.retire(queue, account, index, self.token) };
-        quota::Admission::Item(body.split().0)
-    }
-
-    pub fn finish(self) -> egress::Cleared {
-        if self.slot.queue().is_empty() {
-            self.slot.state().state.set(raw::State::Retired);
-            egress::Cleared::Done
-        } else {
-            egress::Cleared::Retry
-        }
     }
 }
 
@@ -411,7 +209,7 @@ impl<'d, L: data::raw::Payload<'d>, R: data::raw::Payload<'d>, ID: Identity>
     where
         V: mem::raw::Convert<Either<L, R>, BRANCH>,
     {
-        let Some(slot) = self.arena.get(lane::Lane::from_slot(conn.slot())) else {
+        let Some(slot) = self.slot(conn) else {
             return Err(error::Unsent::Unknown {
                 connection: conn,
                 load,
@@ -439,6 +237,7 @@ impl<'d, L: data::raw::Payload<'d>, R: data::raw::Payload<'d>, ID: Identity>
             token,
             index,
             mem::raw::Convert::<_, BRANCH>::into(load.into_inner()),
+            (),
             geometry,
         );
         entry.mark_ready(proof);

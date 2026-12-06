@@ -4,14 +4,15 @@ use crate::manifold::network::conn::identity;
 use crate::net::error;
 use crate::net::port::result;
 use crate::net::port::state;
-use crate::net::port::table::queues;
 use dope::core::driver::route::Identity;
 use dope::core::driver::schedule::ready::wake::store;
 use dope::manifold::network::conn::egress;
 use dope::manifold::network::conn::egress::reserve::exact;
+use o3::base::cell::region;
 use o3::buffer::resident;
 use o3::buffer::storage;
 use std::cell;
+use std::cell::Cell;
 use std::mem::align_of;
 use std::mem::size_of;
 pub(in crate::net) enum Request<'d> {
@@ -44,14 +45,39 @@ pub(crate) struct Staged<'a, 'd> {
     flight: egress::Pending,
 }
 
+pub(in crate::net::port) struct Links<I> {
+    deferred: Cell<Option<I>>,
+    cleanup: Cell<Option<I>>,
+}
+
+impl<I: Copy> Links<I> {
+    const fn new() -> Self {
+        Self {
+            deferred: Cell::new(None),
+            cleanup: Cell::new(None),
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.cleanup.get().is_none() && self.deferred.get().is_none()
+    }
+
+    pub(super) fn next<const CLEANUP: bool>(&self) -> &Cell<Option<I>> {
+        if CLEANUP {
+            &self.cleanup
+        } else {
+            &self.deferred
+        }
+    }
+}
+
 pub(in crate::net) struct Entry<'d, E, I: identity::Identity> {
     pub(super) token: cell::Cell<Option<I>>,
     pub(in crate::net) state: state::State<'d, E>,
     pub(super) root_wake: cell::Cell<Option<wake::RootWaker<'d>>>,
     pub(in crate::net) requests: RequestState<'d>,
-    pub(super) deferred: queues::Link<I, queues::Deferred>,
+    pub(super) links: Links<I>,
     pub(super) drain_waiting: cell::Cell<bool>,
-    pub(super) cleanup: queues::Link<I, queues::Cleanup>,
 }
 
 impl<'d> RequestState<'d> {
@@ -233,22 +259,21 @@ const _: () = {
     assert!(align_of::<Presence>() == align_of::<bool>());
 };
 
-impl<E, I: identity::Identity> Default for Entry<'_, E, I> {
-    fn default() -> Self {
+impl<'d, E, I: identity::Identity> Entry<'d, E, I> {
+    pub(super) fn new(region: &region::Token<region::Identity<'d>>) -> Self {
         use std::cell::Cell;
 
         use crate::net::port::state::State;
         Self {
             token: Cell::new(None),
-            state: State::default(),
+            state: State::new(region),
             root_wake: Cell::new(None),
             requests: RequestState {
                 state: Cell::new(Request::Idle),
                 close: Cell::new(false),
             },
-            deferred: queues::Link::new(),
+            links: Links::new(),
             drain_waiting: Cell::new(false),
-            cleanup: queues::Link::new(),
         }
     }
 }

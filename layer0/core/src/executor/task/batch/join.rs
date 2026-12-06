@@ -129,7 +129,7 @@ fn poll_slot<'d, F: Fiber<'d>>(
     }
 }
 
-impl<'pool, 'd, F, const N: usize> Fiber<'d> for Join<'pool, 'd, F, N>
+impl<'d, F, const N: usize> Fiber<'d> for Join<'_, 'd, F, N>
 where
     F: Fiber<'d>,
 {

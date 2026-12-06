@@ -2,16 +2,12 @@
 
 use std::mem::size_of;
 
-use crate::reply;
-use crate::reply::retain::grant::payload;
-use crate::reply::retain::pool;
+use crate::reply::retain::grant::amounts;
 use crate::reply::usage::amount;
-use o3::depot;
-use o3::depot::arena::linked;
-use o3::depot::arena::slab;
-use o3::depot::index::Initialized;
+use o3::depot::{self, arena::linked, index::Initialized};
 use std::mem;
-type Item<C, A> = (C, payload::Value<A>);
+type Registered<'s, A, P> = depot::raw::Proof<(&'s A, raw::Index), Initialized<P>>;
+type Item<C, A> = (C, amounts::Value<A>);
 
 pub mod input;
 pub mod layout;
@@ -44,12 +40,6 @@ pub struct BatchIter<'batch, C, A: amount::Amount> {
     inner: Option<linked::Iter<'batch, Item<C, A>>>,
 }
 
-impl<'batch, C, A: amount::Amount> BatchIter<'batch, C, A> {
-    pub(in crate::reply) const fn new(inner: Option<linked::Iter<'batch, Item<C, A>>>) -> Self {
-        Self { inner }
-    }
-}
-
 impl<'batch, C, A: amount::Amount> Iterator for BatchIter<'batch, C, A> {
     type Item = &'batch C;
 
@@ -60,99 +50,30 @@ impl<'batch, C, A: amount::Amount> Iterator for BatchIter<'batch, C, A> {
 }
 
 pub struct Batch<'s, 'd, D, A: amount::Amount, E = D, K = ()> {
-    contents: Option<Terminal<'s, 'd, D, A, E, K>>,
+    contents: Option<raw::Terminal<'s, 'd, D, A, E, K>>,
 }
 
-struct Terminal<'s, 'd, D, A: amount::Amount, E, K> {
-    arena: &'s reply::raw::Arena<'d, D, A, E, K>,
-    index: raw::Index,
-}
-
-impl<'s, 'd, D, A: amount::Amount, E, K> Terminal<'s, 'd, D, A, E, K> {
-    fn owner(&self) -> *mut pool::Owner {
-        let live = unsafe {
-            depot::raw::Proof::<_, Initialized<Self>>::new((&self.arena.slots, self.index.into()))
-        };
-        let entry = slab::Store::value_ptr(live);
-        unsafe { &raw mut (*entry).state.owner }
-    }
-
-    fn len(&self) -> Length {
-        unsafe { &*self.owner() }.len()
-    }
-
-    fn usage(&self) -> usage::Usage {
-        unsafe { &*self.owner() }.usage()
-    }
-
-    fn iter(&self) -> linked::Iter<'_, Item<D, A>> {
-        unsafe { self.arena.backing.items.fifo_iter(&(*self.owner()).data) }
-    }
-}
-
-impl<D, A: amount::Amount, E, K> Drop for Terminal<'_, '_, D, A, E, K> {
-    fn drop(&mut self) {
-        unsafe { self.arena.backing.resources.key(self.index) }.defer_retire();
-    }
-}
-
-impl<'s, 'd, D, A: amount::Amount, E, K> Batch<'s, 'd, D, A, E, K> {
+impl<D, A: amount::Amount, E, K> Batch<'_, '_, D, A, E, K> {
     pub fn front(&mut self) -> Option<impl AsRef<D>> {
-        let terminal = self.contents.as_mut()?;
-        let index = unsafe { &*terminal.owner() }.data.head()?;
-        Some(Front { terminal, index })
+        self.contents.as_mut()?.front()
     }
-}
 
-struct Front<'a, 's, 'd, D, A: amount::Amount, E, K> {
-    terminal: &'a mut Terminal<'s, 'd, D, A, E, K>,
-    index: linked::raw::Index,
-}
-
-impl<D, A: amount::Amount, E, K> Front<'_, '_, '_, D, A, E, K> {
-    fn item(&self) -> &Item<D, A> {
-        depot::raw::Arena::value(unsafe {
-            depot::raw::Proof::<_, Initialized<Self>>::new((
-                &self.terminal.arena.backing.items,
-                self.index,
-            ))
-        })
-    }
-}
-
-impl<D, A: amount::Amount, E, K> AsRef<D> for Front<'_, '_, '_, D, A, E, K> {
-    fn as_ref(&self) -> &D {
-        &self.item().0
-    }
-}
-
-impl<D, A: amount::Amount, E, K> Drop for Front<'_, '_, '_, D, A, E, K> {
-    fn drop(&mut self) {
-        let amount = self.item().1;
-        let owner = unsafe { &mut *self.terminal.owner() };
-        let backing = &self.terminal.arena.backing;
-        let node = depot::raw::Arena::fifo_detach(unsafe {
-            depot::raw::Proof::new(((&backing.items, &mut owner.data), self.index))
-        });
-        drop(node);
-        let key = unsafe { backing.resources.key(self.terminal.index) };
-        unsafe { pool::Payload::new(&mut owner.sum, key).remove(amount) }.retire();
-    }
-}
-
-impl<'s, 'd, C, A: amount::Amount, E, K> Batch<'s, 'd, C, A, E, K> {
     pub fn len(&self) -> Length {
-        self.contents.as_ref().map_or(Length::ZERO, Terminal::len)
+        self.contents
+            .as_ref()
+            .map_or(Length::ZERO, |slot| slot.owner().sum.len())
     }
 
     pub fn usage(&self) -> usage::Usage {
         self.contents
             .as_ref()
-            .map_or(usage::Usage::ZERO, Terminal::usage)
+            .map_or(usage::Usage::ZERO, |slot| slot.owner().sum.usage())
     }
 
-    pub fn iter(&self) -> BatchIter<'_, C, A> {
-        BatchIter::new(self.contents.as_ref().map(Terminal::iter))
+    pub fn iter(&self) -> BatchIter<'_, D, A> {
+        BatchIter {
+            inner: self.contents.as_ref().map(raw::Terminal::iter),
+        }
     }
 }
 

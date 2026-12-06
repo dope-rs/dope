@@ -17,7 +17,8 @@ use crate::conn::{
 use crate::errors::detail;
 use crate::stream;
 use crate::wire::frame;
-use record::{Kind, Status, build::Datagrams};
+use o3::base::Either;
+use record::{Kind, Status, records::Datagrams};
 
 pub(super) fn reserve<B: stream::Recv>(
     records: &mut record::Records<'_, '_, '_, '_, '_, '_, '_, '_>,
@@ -88,8 +89,15 @@ pub(super) fn deliver<
     for record in records {
         let id = record.id;
         match &record.kind {
-            Kind::Datagram(data) if data.payload.is_some() && !dgrams.publish() => {
-                return frames::Disposition::Drop;
+            Kind::Datagram(data) if data.payload.is_some() => {
+                let value = match &mut dgrams.values {
+                    Either::Left(one) => one.take(),
+                    Either::Right(many) => many.next(),
+                };
+                let Some(value) = value else {
+                    return frames::Disposition::Drop;
+                };
+                dgrams.queue.push_back(value);
             }
             Kind::Stream(stream) => match stream.admission {
                 Status::Drop => {}

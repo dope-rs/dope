@@ -2,14 +2,10 @@ use crate::{
     app::{env, receive},
     network::{
         conn::{
-            pool::{change, recv::storage::tail},
             setup,
             slot::types::{self, Readiness},
         },
-        listener::{
-            self, conn, handler,
-            writer::{self, phase},
-        },
+        listener::{self, conn, handler, writer::phase},
     },
 };
 use dope_core::{
@@ -22,7 +18,6 @@ use dope_core::{
     },
     io::event::Member,
 };
-use o3::depot;
 
 type Tuning<'event, 'd, K> =
     Member<'event, 'd, Entry<flight::Complete<'d>, kind::Tuning, Result<u32, dope_core::Errno>>, K>;
@@ -50,39 +45,32 @@ where
 {
     let done = member.get();
     let this = root.project();
-    let parsed = match this.owner.pool.keys.parse(done.token()) {
+    let keys = *this.owner.pool.keys;
+    let parsed = match keys.parse(done.token()) {
         Ok(key) => key,
         Err(_) => return Err(member),
     };
-    let (slab, egress, mut call) = this.parts(turn);
-    let tail::Table {
-        slab: nodes,
-        tail,
-        storage,
-    } = slab;
-    let mut entry = match nodes.access().try_occupied(parsed.parts()) {
-        Ok(entry) => entry,
+    let (slab, egress, mut call) = listener::Dispatch::parts(this, turn);
+    let mut row = match slab.try_row(parsed.connection()) {
+        Ok(row) => row,
         Err(_) => return Err(member),
     };
-    let key = parsed.connection();
-    let engine = &mut entry.get_mut().control.engine;
+    let engine = &mut row.get_mut().control.engine;
     let closing = engine.lifecycle.is_closing();
-    let done = change::raw::tuned(&mut engine.establish, done, closing);
+    let done = setup::raw::tuned(&mut engine.establish, done, closing);
     if matches!(done, setup::Completion::Stale) {
         return Err(member);
     }
-    let resident = tail::Slot { entry, tail };
-    // SAFETY: the admitted slot and receive storage belong to this same table.
-    let recv = unsafe { depot::raw::Proof::new((storage, key)) }.into();
+    let (resident, recv) = row.select(keys);
     if matches!(done, setup::Completion::Ready) {
         finish(resident, recv, &mut call, egress, driver);
         return Ok(());
     }
-    let (output, queue) = egress.lanes.bind_mut(key);
+    let (output, queue) = egress.lanes.bind_mut(recv.rearm.key());
     if let setup::Completion::Failed(error) = done {
         output.fail(conn::Failure::Tuning(error));
     }
-    let _ = writer::finish::<false, ID, A>(
+    let _ = listener::raw::settle::<false, ID, A>(
         resident,
         recv,
         (ControlFlow::Break(true), false),
@@ -164,7 +152,7 @@ pub(super) fn finish<'a, 'watch, 'w, 'd: 'w, ID, A>(
             }
         }
     }
-    let _ = writer::finish::<false, ID, A>(
+    let _ = listener::raw::settle::<false, ID, A>(
         resident,
         recv,
         (ControlFlow::Break(true), false),

@@ -1,4 +1,4 @@
-use dope_core::dope_sys::io::reactor::event::{Kind, Report, kind};
+use dope_core::dope_sys::io::reactor::event::{Entry, Item, Kind, Report, kind};
 use dope_core::{dope_sys::io::reactor::event, io::event::Selected};
 use std::{
     cell::Cell,
@@ -21,7 +21,10 @@ use dope_core::{
         route, schedule, settings,
     },
     executor::{self, drive, root, session},
-    io::{event::Dispatch, fd::handles},
+    io::{
+        event::{Dispatch, net::accept},
+        fd::handles::Descriptor,
+    },
 };
 
 pub struct Capture<'a, 'd, ID: route::App> {
@@ -111,12 +114,15 @@ pub enum Failure {
     Kind,
 }
 
-impl<'a, 'd> Next<'a, 'd> {
+type Completion<'d> =
+    Entry<flight::Complete<'d>, kind::Accept, Item<Result<Descriptor<'d>, accept::Failure>>>;
+
+impl<'d> Next<'_, 'd> {
     pub fn connect<'life, D, Q, R: Report<Event = crate::common::Reported>>(
         self,
         app: &mut session::App<'_, 'life, 'd, D, R, Q>,
         address: SocketAddr,
-    ) -> Result<(TcpStream, event::Accepted<flight::Complete<'d>>), Failure>
+    ) -> Result<(TcpStream, Completion<'d>), Failure>
     where
         D: executor::raw::App<'d>,
         Q: executor::Startup,
@@ -160,9 +166,9 @@ unsafe impl<'d> executor::raw::App<'d> for Owner<'_, 'd> {
 }
 
 pub struct Accepted<'a, 'd> {
-    pub listener: handles::Descriptor<'d>,
+    pub listener: Descriptor<'d>,
     pub flight: flight::Flight<'d, kind::Accept>,
-    pub result: &'a Cell<Option<handles::Descriptor<'d>>>,
+    pub result: &'a Cell<Option<Descriptor<'d>>>,
     pub count: &'a Cell<usize>,
 }
 

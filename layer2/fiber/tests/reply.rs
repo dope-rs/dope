@@ -104,15 +104,13 @@ fn rejects_live_pressure() {
                         .is_ok()
                 );
             }
-            let row = reply::raw::Push::new(first, &mut token)
-                .try_push(Counted::mixed(&drops))
-                .expect_err("collection must reject live pressure");
+            let row = reply::raw::Push::new(first, &mut token).try_push(Counted::mixed(&drops));
             assert!(matches!(
                 &row,
-                usage::InsertError::Capacity {
+                Err(usage::InsertError::Capacity {
                     cause: usage::Capacity::Unavailable(cause),
                     ..
-                } if cause.into_parts() == (
+                }) if cause.into_parts() == (
                     usage::Resource::Items,
                     1,
                     0
@@ -120,16 +118,13 @@ fn rejects_live_pressure() {
             ));
             let mut cause = Counted::from(&Cause::new(7, &drops));
             cause.bytes = 1;
-            let cause = reply::raw::Push::new(first, &mut token)
-                .try_fail(cause)
-                .err()
-                .expect("collection failure must reject live pressure");
+            let cause = reply::raw::Push::new(first, &mut token).try_fail(cause);
             assert!(matches!(
                 &cause,
-                usage::InsertError::Capacity {
+                Err(usage::InsertError::Capacity {
                     cause: usage::Capacity::Unavailable(cause),
                     ..
-                } if cause.into_parts() == (
+                }) if cause.into_parts() == (
                     usage::Resource::Bytes,
                     1,
                     0

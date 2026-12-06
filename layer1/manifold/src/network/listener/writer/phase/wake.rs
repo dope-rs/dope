@@ -10,7 +10,7 @@ use crate::network::{
         self,
         conn::{self, deadline::Kind},
         handler,
-        writer::{self, flow, memory::direct::advance_send, phase::send::acknowledge},
+        writer::{flow, memory},
     },
     wire::send::reclaim,
 };
@@ -19,19 +19,19 @@ use o3::depot::arena::pool::recycle;
 use std::{ops::ControlFlow, pin};
 
 #[derive(Clone, Copy)]
-pub(super) enum Wake {
+pub(in crate::network::listener) enum Wake {
     Maintenance(flow::Flow),
     Io,
     Progress,
 }
 
 impl Wake {
-    pub(super) fn advance<'scope, 'w, 'd: 'w, ID, A>(
+    pub(in crate::network::listener) fn advance<'scope, 'w, 'd: 'w, ID, A>(
         self,
         mut app: pin::Pin<&mut A>,
         app_conn: &mut A::Conn,
         mut scope: conn::Ctx<'scope, 'w, 'd, ID, A::Wire, A::Egress, A::EgressTag, A::EgressMode>,
-        slots: &recycle::Store<storage::Entry<{ listener::IOV_CAP }>>,
+        slots: &recycle::Store<storage::Entry<'d, { listener::IOV_CAP }>>,
         driver: &mut driver::Local<'d>,
     ) -> Option<flow::Flow>
     where
@@ -67,7 +67,7 @@ impl Wake {
             match flow {
                 flow::Flow::Inflight => Ok(flow::Flow::Inflight),
                 flow::Flow::Done => Ok(flow::Flow::Done),
-                flow::Flow::Plain => match advance_send(
+                flow::Flow::Plain => match memory::raw::advance_send(
                     scope.source,
                     &mut scope.state.send,
                     scope.slots,
@@ -118,7 +118,7 @@ impl Wake {
                     ) {
                         ControlFlow::Break(done) => done,
                         ControlFlow::Continue((advance, head, bytes)) => {
-                            acknowledge(
+                            listener::raw::acknowledge(
                                 app.as_mut(),
                                 key,
                                 scope.queue,
@@ -164,7 +164,7 @@ impl Wake {
             Ok(result) => result,
             Err(failure) => {
                 let body = scope.state.send.retire(Some(failure), scope.writes);
-                writer::release(app.as_mut(), key, body, handler::Disposition::Closed);
+                listener::raw::release_body(app.as_mut(), key, body, handler::Disposition::Closed);
                 flow::Flow::Clear
             }
         };
@@ -181,7 +181,7 @@ impl Wake {
                     timer.cancel(scope.source, Kind::Send);
                 };
                 let body = scope.state.send.sent(scope.writes);
-                writer::release(app.as_mut(), key, body, handler::Disposition::Sent);
+                listener::raw::release_body(app.as_mut(), key, body, handler::Disposition::Sent);
                 if A::NOTIFY {
                     events::Wake::Sent.dispatch::<ID, A>(app.as_mut(), app_conn, scope, driver);
                 }

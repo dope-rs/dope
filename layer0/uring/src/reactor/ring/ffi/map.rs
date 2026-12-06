@@ -1,48 +1,124 @@
-use std::{mem, num, ptr, sync::atomic};
+use std::{
+    marker, mem,
+    num::{self, NonZero},
+    ptr,
+    sync::atomic,
+};
 
-use dope_sys::ring::layout::{Layout, Region};
+use dope_sys::{
+    io::Close,
+    ring::{
+        create::Cause,
+        layout::{Layout, Region},
+    },
+};
 use o3::base::num::bounded;
 
 use crate::{
     Mapping,
-    reactor::{ring::map, sq},
+    reactor::{
+        cq, mappings,
+        ring::{self, Axis, Cleanup, Error, Ring, map},
+        sq,
+    },
 };
 
 #[derive(Debug)]
 pub(crate) struct Map {
-    address: ptr::NonNull<libc::c_void>,
-    len: num::NonZero<usize>,
+    rings: mappings::Buffer<u8>,
+    entries: mappings::Buffer<u8>,
 }
 
 impl Map {
-    pub(crate) fn new(region: Region, len: num::NonZero<usize>) -> Result<Self, map::Open> {
-        let address = crate::raw::try_map::<0>(len).map_err(|code| {
+    fn reserve(region: Region, len: NonZero<usize>) -> Result<mappings::Buffer<u8>, map::Open> {
+        let owned = mappings::Region::reserve::<0>(len).map_err(|code| {
             map::Open::Failure(Mapping::Syscall {
                 region,
                 len,
                 code: code.into(),
             })
         })?;
-        let Some(address) = ptr::NonNull::new(address) else {
-            let failure = Mapping::Null { region, len };
-            // SAFETY: mmap returned this live mapping with the exact length.
-            return match unsafe { crate::raw::try_unmap(address, len) } {
-                Ok(()) => Err(map::Open::Failure(failure)),
-                Err(code) => Err(map::Open::Cleanup {
-                    failure,
-                    unmap: map::Unmap::new(address, len, code),
-                }),
-            };
+        match owned.admit() {
+            Ok(buffer) => Ok(buffer),
+            Err(null) => {
+                let failure = Mapping::Null { region, len };
+                Err(match null.try_close() {
+                    Ok(()) => map::Open::Failure(failure),
+                    Err(unmap) => map::Open::Cleanup { failure, unmap },
+                })
+            }
+        }
+    }
+
+    /// Reserves liburing 2.6's 320-byte shared header allowance without the SQ index array.
+    pub(in crate::reactor::ring) fn open<T>(
+        sq_count: NonZero<u32>,
+        cq_count: NonZero<u32>,
+        taskrun: bool,
+    ) -> Result<Ring<T>, Error> {
+        use crate::reactor::ring::ffi;
+
+        let sq = Axis::round(Region::Submission, sq_count)?;
+        let cq = Axis::round(Region::Completion, cq_count)?;
+        let sqe_len = Self::extent::<sq::Entry>(Region::Entries, 0, sq.entries())?;
+        let ring_len = Self::extent::<cq::Entry<()>>(Region::Completion, 320, cq.entries())?;
+        let sqes = Self::reserve(Region::Entries, sqe_len).map_err(|open| open.recover(None))?;
+        let rings = match Self::reserve(Region::Submission, ring_len) {
+            Ok(rings) => rings,
+            Err(open) => return Err(open.recover(Some(sqes))),
         };
-        Ok(Self { address, len })
+        let maps = Self {
+            rings,
+            entries: sqes,
+        };
+        let mut flags = ffi::SETUP_SUBMIT_ALL
+            | ffi::SETUP_SINGLE_ISSUER
+            | ffi::SETUP_NO_SQARRAY
+            | ffi::SETUP_CQSIZE
+            | ffi::SETUP_NO_MMAP;
+        if taskrun {
+            flags |= ffi::SETUP_DEFER_TASKRUN | ffi::SETUP_TASKRUN_FLAG;
+        }
+        let mut params = ffi::Parameters {
+            flags,
+            cq_entries: cq_count.get(),
+            ..ffi::Parameters::default()
+        };
+        params.sq_off.user_address = maps.entries.as_ptr() as u64;
+        params.cq_off.user_address = maps.rings.as_ptr() as u64;
+        let fd = match ffi::Fd::setup(sq_count, &mut params) {
+            Ok(fd) => fd,
+            Err(cause) => {
+                return Err(Cleanup::finish(None, Cause::Setup(cause), maps.try_close()));
+            }
+        };
+        let (sq, cq) = match maps.queues(sq, cq, &params) {
+            Ok(queues) => queues,
+            Err(cause) => {
+                return Err(Cleanup::finish(
+                    Some(fd),
+                    Cause::Layout(cause),
+                    maps.try_close(),
+                ));
+            }
+        };
+        Ok(Ring {
+            fd,
+            mapped: map::Mapped {
+                sq,
+                completion: cq,
+                maps,
+            },
+            features: params.features,
+            local: marker::PhantomData,
+        })
     }
 
-    pub(crate) fn address(&self) -> u64 {
-        const { assert!(usize::BITS <= u64::BITS) };
-        self.address.as_ptr() as usize as u64
+    pub(in crate::reactor::ring) fn try_close(self) -> Result<(), map::Closing> {
+        map::Closing::close(self.entries, Some(self.rings))
     }
 
-    pub(in crate::reactor::ring) fn extent<T>(
+    fn extent<T>(
         region: Region,
         offset: u32,
         entries: num::NonZero<u32>,
@@ -66,7 +142,7 @@ impl Map {
         bounded::U64::clamp(value as u64)
     }
 
-    pub(in crate::reactor::ring) fn at<T>(
+    fn at<T>(
         &self,
         region: Region,
         offset: u32,
@@ -75,20 +151,20 @@ impl Map {
         let end = Self::extent::<T>(region, offset, count)?.get();
         let start = offset as usize;
         let align = mem::align_of::<T>();
-        if !start.is_multiple_of(align) || end > self.len.get() {
+        if !start.is_multiple_of(align) || end > self.rings.bytes().get() {
             return Err(Layout::Offset {
                 region,
                 offset: bounded::raw::U32::clamp(start),
                 bytes: Self::size(end - start),
-                maximum: Self::size(self.len.get()),
+                maximum: Self::size(self.rings.bytes().get()),
                 alignment: Self::size(align),
             });
         }
         // SAFETY: the nonempty field lies in this mapping, aligned to its ABI type.
-        Ok(unsafe { self.address.cast::<u8>().add(start).cast::<T>() })
+        Ok(unsafe { self.rings.base().add(start).cast::<T>() })
     }
 
-    pub(in crate::reactor::ring) fn indices(
+    fn indices(
         &self,
         region: Region,
         head: u32,
@@ -100,19 +176,28 @@ impl Map {
         ])
     }
 
-    pub(in crate::reactor::ring) fn sqes(&self) -> ptr::NonNull<sq::Entry> {
-        self.address.cast()
-    }
-
-    pub(crate) fn into_region(self) -> map::Region {
-        map::Region::new(self.address.as_ptr(), self.len)
-    }
-
-    pub(crate) fn release(region: map::Region) -> Result<(), map::Unmap> {
-        // SAFETY: Unmap owns this complete live mmap region until success.
-        match unsafe { crate::raw::try_unmap(region.address(), region.len()) } {
-            Ok(()) => Ok(()),
-            Err(code) => Err(map::Unmap::new(region.address(), region.len(), code)),
-        }
+    fn queues(
+        &self,
+        submit: Axis,
+        complete: Axis,
+        params: &ring::ffi::Parameters,
+    ) -> Result<(sq::raw::State, cq::raw::State), Layout> {
+        let input = Region::Submission;
+        let finish = Region::Completion;
+        submit.check(input, params.sq_entries)?;
+        complete.check(finish, params.cq_entries)?;
+        let sq = self.indices(input, params.sq_off.head, params.sq_off.tail)?;
+        let flags = self.at(input, params.sq_off.flags, NonZero::<u32>::MIN)?;
+        let cq = self.indices(finish, params.cq_off.head, params.cq_off.tail)?;
+        let entries = self.at(finish, params.cq_off.cqes, complete.entries())?;
+        // SAFETY: the SQE mapping starts on a page boundary and was allocated for this exact axis.
+        // Both rings' aligned fields and the entire CQ array are in the live shared mapping.
+        // The sole caller transfers both mappings with these states into the same exclusive Ring.
+        Ok(unsafe {
+            (
+                sq::raw::State::new(submit, sq, flags, self.entries.base().cast()),
+                cq::raw::State::new(complete, cq, entries),
+            )
+        })
     }
 }

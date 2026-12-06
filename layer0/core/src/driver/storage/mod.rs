@@ -93,11 +93,11 @@ where
     Root: Plan,
     Leaf: Plan,
 {
-    fn get<'life, 'p, 'd>(self, root: &'life Root::Output<'p, 'd>) -> &'life Leaf::Output<'p, 'd>
+    fn get<'life, 'p: 'life, 'd: 'p>(
+        self,
+        root: &'life Root::Output<'p, 'd>,
+    ) -> &'life Leaf::Output<'p, 'd>
     where
-        'd: 'p,
-        'p: 'life,
-        'd: 'life,
         Self: 'd,
         Root: 'd,
         Leaf: 'd;
@@ -193,7 +193,7 @@ pub struct Loan<'a, 'p: 'a, 'd: 'p, S: Plan + 'd> {
     value: pin::Pin<&'a S::Output<'p, 'd>>,
 }
 
-impl<'a, 'p: 'a, 'd: 'p, S: Plan + 'd> Loan<'a, 'p, 'd, S> {
+impl<'a, 'p, 'd, S: Plan + 'd> Loan<'a, 'p, 'd, S> {
     pub(in crate::driver) fn new(value: pin::Pin<&'a S::Output<'p, 'd>>) -> Self {
         Self { value }
     }

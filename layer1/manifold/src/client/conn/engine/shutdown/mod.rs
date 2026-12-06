@@ -17,7 +17,7 @@ use crate::{
         conn::engine::{
             self, liveness,
             ops::{
-                close::{self, Finalize},
+                close::{Finalize, sealed::close_entry},
                 fail,
             },
         },
@@ -30,7 +30,7 @@ use crate::{
 pub(in crate::client) mod state;
 
 fn settle<'d, I: data::raw::StableOwner<'d> + 'd, ID: Identity + 'd>(
-    registry: &registry::Registry<'d, I, ID>,
+    registry: &registry::Table<'d, I, ID>,
     done: oneshot::Progress<side::Ticket<'d, ID>>,
 ) {
     if let oneshot::Progress::Complete {
@@ -50,7 +50,7 @@ pub(crate) trait Drain<'d> {
     );
 }
 
-impl<'w, 'd: 'w, ID: Identity + 'd, A, S, E, F> Drain<'d>
+impl<'w, 'd, ID: Identity + 'd, A, S, E, F> Drain<'d>
     for engine::Machine<'w, 'd, ID, A, S, E, side::Disabled, F>
 where
     A: app::Application<'w, 'd, E::Wire, ID>,
@@ -93,8 +93,8 @@ where
     }
 }
 
-impl<'w, 'd: 'w, ID: Identity + 'd, A, S, E, I, F> Drain<'d>
-    for engine::Machine<'w, 'd, ID, A, S, E, side::Enabled<&registry::Registry<'d, I, ID>>, F>
+impl<'w, 'd, ID: Identity + 'd, A, S, E, I, F> Drain<'d>
+    for engine::Machine<'w, 'd, ID, A, S, E, side::Enabled<&registry::Table<'d, I, ID>>, F>
 where
     A: app::Application<'w, 'd, E::Wire, ID>,
     A::Failure: fail::Fail<'w, 'd, E::Wire, ID, A, S, E::Transport>,
@@ -192,7 +192,7 @@ fn retire<'w, 'd: 'w, ID, N, S, E, X, F>(
     let Ok((resident, recv)) = slab.try_entry(key) else {
         return;
     };
-    drop(close::close_entry::<true, _, _, _, _, _, _>(
+    drop(close_entry::<true, _, _, _, _, _, _>(
         &mut this.peers.state,
         this.drive.target(),
         (resident, recv),

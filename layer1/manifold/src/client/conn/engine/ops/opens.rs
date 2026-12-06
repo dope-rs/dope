@@ -1,9 +1,6 @@
 use crate::client::attempt::Contract as _;
 use crate::client::conn::open;
-use std::{
-    convert::Infallible,
-    mem::{ManuallyDrop, MaybeUninit},
-};
+use std::convert::Infallible;
 
 use crate::{
     app::env,
@@ -12,18 +9,12 @@ use crate::{
         attempt::{self, queue::mailbox},
         close::{self, Directive},
         conn::{
-            self, Closing,
+            Closing,
             engine::{self, liveness},
         },
-        deadline, side,
+        deadline,
     },
-    network::{
-        conn::{setup, slot::types},
-        wire::{
-            self,
-            open::{Error, Runtime as _},
-        },
-    },
+    network::wire::{self, open::Error},
     service::{
         self,
         bindings::failures::{self, start, start::Sink as _},
@@ -31,15 +22,11 @@ use crate::{
     },
     timing,
 };
-use dope_core::{
-    driver::{
-        self, result,
-        route::{Identity, table::entries::vacant},
-        schedule::{self, clock},
-    },
-    io::{fd::handles, socket::Prepared as _},
+use dope_core::driver::{
+    self,
+    route::Identity,
+    schedule::{self, clock},
 };
-use o3::depot::{self, arena::slab, index::Initialized};
 
 pub(crate) enum Step<'d> {
     Continue,
@@ -93,7 +80,7 @@ pub(in crate::client::conn::engine) trait Phase<'d, ID: Identity> {
     ) -> Step<'d>;
 }
 
-impl<'source, 'w, 'd: 'w, ID, N, E, X, F, C, O> Phase<'d, ID>
+impl<'source, 'w, 'd, ID, N, E, X, F, C, O> Phase<'d, ID>
     for engine::Peers<'w, 'd, ID, N, &'source mailbox::Domain<'d, E::Transport, C, O, ID>, E, X, F>
 where
     ID: Identity + 'd,
@@ -153,9 +140,8 @@ where
         };
         let target = drive.target();
         let state = &mut self.state;
-        let (conn, cause) = match self.links.stage(key, &plan, driver) {
-            open::Attempt::Submitted(mut staged) => {
-                let slot = &mut **staged.get_mut();
+        let (conn, cause) = match self.links.open(key, &plan, driver) {
+            open::Attempt::Submitted(slot) => {
                 let conn = slot.key();
                 match state.controller.bind(key, conn) {
                     Ok(()) => {
@@ -166,14 +152,12 @@ where
                             now,
                             <E::Timing as timing::Policy>::CONNECT_DEADLINE,
                         );
-                        drop(staged.publish());
                         drive.reset_retry();
                         return Step::Continue;
                     }
                     Err(cause) => {
-                        let resident = staged.publish().into_mut();
                         Closing::apply(
-                            resident.state.closing.state.get_mut(),
+                            slot.state.closing.state.get_mut(),
                             Directive::reconnect(close::Reason::Transport),
                         );
                         (conn, cause)
@@ -220,7 +204,7 @@ where
     }
 }
 
-impl<'w, 'd: 'w, ID, A, E, X, R, I, const N: usize, D, F> Phase<'d, ID>
+impl<'w, 'd, ID, A, E, X, R, I, const N: usize, D, F> Phase<'d, ID>
     for engine::Peers<'w, 'd, ID, A, service::Pool<'d, ID, E::Transport, R, I, N, D>, E, X, F>
 where
     ID: Identity + 'd,
@@ -277,77 +261,5 @@ where
             service::Opening::Backoff(at) => Step::Backoff(at),
             service::Opening::Idle => Step::Idle,
         }
-    }
-}
-
-type Staged<'a, 'w, 'd, ID, N, W> = open::Attempt<
-    vacant::Staged<'a, ManuallyDrop<engine::Slot<'w, 'd, ID, N, W>>, ID>,
-    Error<'w, W>,
->;
-
-impl<'w, 'd: 'w, ID: Identity + 'd, N, E> liveness::Links<'w, 'd, ID, N, E>
-where
-    E: env::Spec,
-    E::Wire: wire::Spec + 'd,
-    N: app::Application<'w, 'd, E::Wire, ID>,
-{
-    pub(crate) fn stage(
-        &mut self,
-        attempt: attempt::Id<'d, ID>,
-        plan: &attempt::StreamTarget<E::Transport>,
-        driver: &mut driver::Local<'d>,
-    ) -> Staged<'_, 'w, 'd, ID, N, E::Wire> {
-        use open::Attempt::{Deferred, Failed, Submitted};
-        let pool = &mut *self.pool;
-        let lease = match pool.pending.reserve(&mut pool.slab.slab, self.primary) {
-            Ok(lease) => lease,
-            Err(slab::Vacancy::Full) => return Deferred(open::Deferred::Capacity),
-            Err(slab::Vacancy::IdentityExhausted) => {
-                return Failed(open::Failure::IdentityExhausted);
-            }
-        };
-        let key = pool.keys.bind_table(lease.key());
-        let fd = match self.outbound.bind(key.target()) {
-            Ok(fd) => fd,
-            Err(slab::Vacancy::Full) => return Deferred(open::Deferred::Capacity),
-            Err(slab::Vacancy::IdentityExhausted) => {
-                return Failed(open::Failure::IdentityExhausted);
-            }
-        };
-        // SAFETY: the address table and vacancy use the same admitted Links extent.
-        let address: &mut MaybeUninit<<E::Transport as dope_net::Transport>::Prepared> = unsafe {
-            depot::raw::Proof::<_, Initialized<()>>::new((
-                &mut self.addresses,
-                key.index().into_usize(),
-            ))
-        }
-        .into();
-        let (wire, send) = match pool.runtime.try_open() {
-            Ok(Some(opened)) => opened,
-            Ok(None) => return Deferred(open::Deferred::WireBackpressure),
-            Err(error) => return Failed(open::Failure::Wire(error)),
-        };
-        let open =
-            match handles::Creation::try_new(driver, &pool.flights, fd, plan.peer.stream_spec()) {
-                Ok(open) => open,
-                Err(error) => {
-                    let outcome = match error.cause() {
-                        result::SubmitCause::Full => Deferred(open::Deferred::Submission(error)),
-                        result::SubmitCause::IdentityExhausted => {
-                            Failed(open::Failure::Submission(error))
-                        }
-                    };
-                    drop(lease);
-                    pool.runtime.retry(wire, send);
-                    return outcome;
-                }
-            };
-        let state = conn::State::opening(side::Primary::new(attempt), plan.options);
-        address.write(plan.peer);
-        let setup = setup::Setup::creating(open);
-        setup.ready_handle().set_target(key.target().dispatch());
-        Submitted(lease.stage(ManuallyDrop::new(types::Entry::new(
-            setup, wire, send, key, state,
-        ))))
     }
 }

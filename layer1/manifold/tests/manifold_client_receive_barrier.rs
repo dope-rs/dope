@@ -1,6 +1,6 @@
 use dope_core::dope_sys::io::reactor::complete::flags::Flow;
 use dope_core::executor::Build as _;
-use dope_core::{driver::life::creation, executor::session::Session};
+use dope_core::{driver::life::creation, executor::session::PROPAGATE};
 use std::convert::Infallible;
 pub mod common;
 
@@ -131,7 +131,7 @@ source,
 runtime.driver(),
 ).expect("create transition connector");
 
-                let result = Session::run_for(runtime, host, Duration::from_secs(2), |running| {
+                let result = PROPAGATE.run_for(runtime, host, Duration::from_secs(2), |running| {
                     running
                         .drive_on(GUARD, Until(|| target.get().is_some()))
                         .expect("native connection");
@@ -431,7 +431,7 @@ fn run<W>(
                     renewal: None,
                     pending: None,
                 };
-                let result = Session::run_for(runtime, host, Duration::from_secs(2), |running| {
+                let result = PROPAGATE.run_for(runtime, host, Duration::from_secs(2), |running| {
                     running
                         .drive_on(GUARD, Until(|| target.get().is_some()))
                         .expect("native connection");

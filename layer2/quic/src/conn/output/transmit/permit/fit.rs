@@ -138,8 +138,10 @@ pub(in crate::conn) fn can_probe<'d, const DOMAIN: u8, B: stream::Recv, const TR
     match epoch {
         conn::Epoch::Initial => {
             <kind::Initial as seals::LongKind>::write_key(&conn.protocol.handshake.keys).is_some()
-                && crypto::<kind::Initial, false, DOMAIN, B, TRACKED>(conn, max)
-                    .is_some_and(|(_, _, elicits)| elicits)
+                && matches!(
+                    crypto::<kind::Initial, false, DOMAIN, B, TRACKED>(conn, max),
+                    Some((_, _, true))
+                )
         }
         conn::Epoch::Handshake => {
             <kind::Handshake as seals::LongKind>::write_key(&conn.protocol.handshake.keys).is_some()

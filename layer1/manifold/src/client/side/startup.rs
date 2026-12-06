@@ -48,7 +48,7 @@ impl<'d, ID: Identity + 'd> Startup<'d, ID> for side::Disabled {
     }
 }
 
-impl<'d, ID: Identity + 'd, I> Startup<'d, ID> for side::Enabled<&registry::Registry<'d, I, ID>>
+impl<'d, ID: Identity + 'd, I> Startup<'d, ID> for side::Enabled<&registry::Table<'d, I, ID>>
 where
     I: data::raw::StableOwner<'d> + 'd,
 {
@@ -62,7 +62,8 @@ where
     {
         let capacity = caps.primary();
         let total = caps.total();
-        let io = oneshot::Pool::prepare(indices::Edge::from(capacity), capacity.into(), driver)?;
+        let io =
+            oneshot::raw::Pool::prepare(indices::Edge::from(capacity), capacity.into(), driver)?;
         Ok((self, Transport::new(io), total))
     }
 

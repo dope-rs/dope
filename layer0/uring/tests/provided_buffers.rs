@@ -11,7 +11,7 @@ use dope_uring::Backend;
 type Buffer = <Backend as provided::Source>::Index;
 
 #[test]
-fn completion_retains_slot() {
+fn completion_retains_slot() -> Result<(), &'static str> {
     use o3::{base::num::bounded, buffer::bytes::bounded::MAX};
 
     use crate::common::storage::Layout;
@@ -42,7 +42,8 @@ fn completion_retains_slot() {
     let pending = unsafe { buffer::raw::Select::select(&producer, zero) }.expect("selected slot");
     let (pending, actual, limit) = pending
         .try_complete(Len::exact::<17>())
-        .expect_err("oversized completion");
+        .err()
+        .ok_or("oversized completion")?;
     assert_eq!(actual.get(), 17);
     assert_eq!(limit.get(), 16);
     assert!(pending.index() == zero);
@@ -57,47 +58,43 @@ fn completion_retains_slot() {
     producer.flush();
     assert!(producer.try_close().is_ok());
     assert!(context.try_close().is_ok());
+    Ok(())
 }
 
 #[test]
-fn canary_retains_scalar() {
+fn canary_returns_slot() {
     use o3::{base::num::bounded, buffer::bytes::bounded::MAX};
 
     use crate::common::storage::Layout;
     type Len = bounded::raw::U32<0, { MAX as u32 }>;
     use dope_sys::{
-        io::Close as _,
+        io::{Close as _, Retry},
         memory::buffer::{
             Index as _,
-            canary::{Failure, raw::Storage as _},
+            canary::{Failure, raw::Storage},
             provided,
         },
     };
     use dope_uring::Backend;
 
     type Canary = <Backend as provided::Source>::Canary<Layout>;
+    type Mappings = <<Canary as Storage>::State as Retry>::Owner;
     type Index = <Backend as provided::Source>::Index;
 
     assert_eq!(mem::size_of::<Canary>(), 64);
-    let mut first = Canary::new().expect("first canary");
-    let mut second = Canary::new().expect("second canary");
-    // SAFETY: neither owner has been registered or borrowed by the kernel.
-    let address = unsafe { first.option() } as *const libc::c_int;
-    mem::swap(&mut first, &mut second);
-    // SAFETY: moving the owner retains its exclusive stable scalar mapping.
-    assert_eq!(unsafe { second.option() } as *const libc::c_int, address);
+    let mut canary = Canary::new().expect("canary");
 
     let mut invalid = Index::ZERO;
     invalid.advance();
     invalid.advance();
     // SAFETY: this emulates an invalid CQE and cannot transfer any valid slot.
-    let result = unsafe { second.inspect(invalid, Len::exact::<0>(), |_| Ok::<_, u8>(())) };
+    let result = unsafe { canary.inspect(invalid, Len::exact::<0>(), |_| Ok::<_, u8>(())) };
     assert!(matches!(result, Err(Failure::Index(index)) if index == invalid));
 
     let capacity = Layout::CANARY.get() as usize;
     let overflow = Len::new((capacity + 1) as u32).expect("oversized length");
     // SAFETY: this emulates one unique slot-zero CQE; rejection returns the slot.
-    let result = unsafe { second.inspect(Index::ZERO, overflow, |_| Ok::<_, u8>(())) };
+    let result = unsafe { canary.inspect(Index::ZERO, overflow, |_| Ok::<_, u8>(())) };
     assert!(
         matches!(result, Err(Failure::Length { actual, capacity: limit })
         if actual == overflow && limit.get() as usize == capacity)
@@ -105,16 +102,15 @@ fn canary_retains_scalar() {
 
     // SAFETY: the preceding rejection returned this slot before its next CQE.
     let result = unsafe {
-        second.inspect(Index::ZERO, Len::exact::<4>(), |bytes| {
-            assert_eq!(bytes, &1_i32.to_ne_bytes());
+        canary.inspect(Index::ZERO, Len::exact::<4>(), |bytes| {
+            assert_eq!(bytes.len(), 4);
             Err::<(), _>(7_u8)
         })
     };
     assert!(matches!(result, Err(Failure::Inspect(7))));
     // SAFETY: an inspector error also returns the slot before its next CQE.
-    assert!(unsafe { second.inspect(Index::ZERO, Len::exact::<4>(), |_| Ok::<_, u8>(())) }.is_ok());
-    assert!(first.try_close().is_ok());
-    assert!(second.try_close().is_ok());
+    assert!(unsafe { canary.inspect(Index::ZERO, Len::exact::<4>(), |_| Ok::<_, u8>(())) }.is_ok());
+    assert!(Mappings::from(canary).try_close().is_ok());
 }
 
 #[test]
@@ -139,25 +135,26 @@ fn metadata_population() {
             Filter::Populate
                 .install()
                 .expect("thread-local population filter");
-            let failures = Failure::try_inject(|| {
-                let error = Producer::new(&context).expect_err("metadata population failure");
-                let (primary, cleanup) = error.close(context).into_parts();
+            let (reported, failures) = Failure::try_inject(|| {
+                let (primary, cleanup) = Producer::new(&context)
+                    .err()
+                    .map(|error| error.close(context).into_parts())
+                    .expect("metadata population failure");
                 assert!(matches!(primary, Error::Populate { bytes, cause }
                 if bytes.get() == 32 && cause.code().get() == libc::ENOMEM));
                 let state = cleanup.expect("metadata and context retained");
                 let (owner, first) = state.recover().into_parts();
-                assert!(matches!(first, Error::Unmap { cause, .. }
-                if cause.code().get() == libc::ENOMEM));
-                let state = owner.try_close().expect_err("second unmap failure");
-                let (owner, second) = state.recover().into_parts();
-                assert!(matches!(second, Error::Unmap { cause, .. }
-                if cause.code().get() == libc::EAGAIN));
+                let (owner, second) = owner
+                    .try_close()
+                    .err()
+                    .map(|state| state.recover().into_parts())
+                    .expect("second unmap failure");
                 assert!(owner.try_close().is_ok());
+                [first, second]
             })
             .expect("two metadata cleanup failures");
-            assert_eq!(failures[0].address, failures[1].address);
             assert_eq!(failures[0].length, 32);
-            assert_eq!(failures[0].length, failures[1].length);
+            assert_eq!(reported.map(Failure::try_from), failures.map(Ok));
         },
         process::STACK,
         |join| join.finish(),

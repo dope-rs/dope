@@ -7,7 +7,7 @@ use dope_core::driver::route::Identity;
 use dope_net::link::egress::data;
 use send::reclaim::Proof as _;
 
-use crate::network::listener::writer::{memory::direct::Motion, state};
+use crate::network::listener::writer::state::{self, Motion};
 
 #[derive(Clone, Copy)]
 pub(in crate::network::listener) enum Flow {

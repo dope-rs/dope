@@ -23,7 +23,7 @@ pub struct Accept<'scope, 'w, 'd: 'w, W: wire::Spec + 'w, ID: Identity = KeyTag<
     waiter: wait::Waiter<'scope, 'd>,
 }
 
-impl<'scope, 'w, 'd: 'w, W: wire::Spec + 'w, ID: Identity> Accept<'scope, 'w, 'd, W, ID> {
+impl<'scope, 'w, 'd, W: wire::Spec + 'w, ID: Identity> Accept<'scope, 'w, 'd, W, ID> {
     pub(super) fn new(host: server::Handle<'scope, 'w, 'd, W, ID>) -> Self {
         Self {
             host,
@@ -32,9 +32,7 @@ impl<'scope, 'w, 'd: 'w, W: wire::Spec + 'w, ID: Identity> Accept<'scope, 'w, 'd
     }
 }
 
-impl<'scope, 'w, 'd: 'w, W: wire::Spec + 'w, ID: Identity> Fiber<'d>
-    for Accept<'scope, 'w, 'd, W, ID>
-{
+impl<'scope, 'w, 'd, W: wire::Spec + 'w, ID: Identity> Fiber<'d> for Accept<'scope, 'w, 'd, W, ID> {
     type Output = Result<net::Io<'scope, 'w, 'd, W, conn::Id<'d, ID>>, Error<'d>>;
 
     fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {

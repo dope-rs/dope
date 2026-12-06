@@ -1,13 +1,13 @@
 use crate::reply::{
     self,
     order::{self, Depth},
-    retain::{grant::payload, pool},
+    retain::{grant::amounts, pool},
     usage::{self, Footprint, amount::Amount},
 };
 use o3::mem::{Lease, lease};
 
 type Reserved<'a, 's, 'd, E, K, const KINDS: usize> = (
-    Lease<order::raw::Refund<'a, 's, 'd, payload::Failure, KINDS>, lease::Open>,
+    Lease<order::raw::Refund<'a, 's, 'd, amounts::Failure, KINDS>, lease::Open>,
     order::raw::Slot<'a, 's, 'd, K>,
     &'a mut reply::raw::End<E>,
     &'a mut reply::raw::Signal<'d>,
@@ -56,7 +56,7 @@ impl<'a, 's, 'd, E, K, const KINDS: usize> Failure<'a, 's, 'd, E, K, KINDS> {
             end,
             signal,
         } = self;
-        let amount = payload::Failure::new(usage);
+        let amount = amounts::Failure::new(usage);
         let accepted = owner.acceptance;
         let lease = order::raw::Refund::try_new(owner, order.key, amount, accepted)?;
         Ok((lease, order, end, signal))

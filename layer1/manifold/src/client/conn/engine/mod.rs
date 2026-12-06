@@ -12,7 +12,10 @@ use crate::{
                 reserve::demand,
                 storage::{self, Lease},
             },
-            pool::recv::{Borrow, input, storage::tail},
+            pool::{
+                self,
+                recv::{self, input, storage::tail},
+            },
             slot::types,
         },
         wire::{
@@ -66,23 +69,9 @@ type Record<'w, 'd, ID, N, W> =
 
 type Slot<'w, 'd, ID, N, W> = types::Entry<'w, 'd, ID, W, Record<'w, 'd, ID, N, W>>;
 
-type Resident<'a, 'w, 'd, ID, N, W> = tail::Slot<
-    'a,
-    ManuallyDrop<Slot<'w, 'd, ID, N, W>>,
-    ID,
-    <<Owned as input::Mode<W>>::Kind as input::Kind<W>>::Tail<'w, 'd>,
->;
-
-type Receive<'a, 'w, 'd, ID, N, W> = Borrow<'a, 'd, ID, RecvStore<W>, Receipt<'w, 'd, ID, N, W>>;
-
 type Selected<'a, 'w, 'd, ID, N, W> = (
-    Resident<'a, 'w, 'd, ID, N, W>,
-    Receive<'a, 'w, 'd, ID, N, W>,
+    tail::Slot<'a, ManuallyDrop<Slot<'w, 'd, ID, N, W>>, ID, ()>,
+    recv::Borrow<'a, 'd, ID, RecvStore<W>, Receipt<'w, 'd, ID, N, W>>,
 );
-type Io<'a, 'w, 'd, ID, B, W> = crate::network::conn::pool::Io<
-    'a,
-    'd,
-    ID,
-    Egress<'d, ID, B>,
-    <W as wire::Spec>::Runtime<'w, 'd, ID>,
->;
+type Io<'a, 'w, 'd, ID, B, W> =
+    pool::Io<'a, 'd, ID, Egress<'d, ID, B>, <W as wire::Spec>::Runtime<'w, 'd, ID>>;

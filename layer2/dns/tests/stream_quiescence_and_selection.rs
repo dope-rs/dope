@@ -8,7 +8,10 @@ use common::{
     stream,
 };
 use dope::{
-    core::executor::{Build as _, session::Session},
+    core::executor::{
+        Build as _,
+        session::{PROPAGATE, Session},
+    },
     manifold::service::discover::{self, RefreshAt as _},
 };
 use dope_dns::{Target, config, lookup::refresh};
@@ -22,7 +25,8 @@ fn tcp_quiet_selection() {
     let (storage, plan, layout) = fixture::prepare::<OUTBOUND, LANES, ADDRESSES>(
         fixture::configure(servers, 2),
         &mut received,
-    );
+    )
+    .expect("stream fixture plan");
     let run = Run::new(false, 1);
     let mut reports = Events::default();
     let outcome = ().run(
@@ -36,7 +40,7 @@ fn tcp_quiet_selection() {
                 .map_err(Setup::Install)?;
             let target = Target::parse("service.example:443").map_err(Setup::Target)?;
             let now = core.driver_ref().clock().now();
-            let (result, ()) = Session::lend(core, owner, |core, head| {
+            let (result, ()) = PROPAGATE.lend(core, owner, |core, head| {
                 let resolver = head.root_client();
                 let mut session = match Session::admit(core, head, Some(now.into())) {
                     Ok(session) => session,

@@ -1,13 +1,11 @@
-use std::{net, num};
+use std::num;
 
 use dope::core::driver::settings::{self, errors};
-use dope::core::io::datagram::payload::{self, Wire as _};
-use dope::manifold::{self, network::datagram::plan};
-use dope_sys::io::socket::route::selector::PrefixPlan;
+use dope::core::io::datagram::payload;
+use dope::manifold;
 use o3::base::time::Positive;
 
 use crate::proto::cid::Rotation;
-use crate::proto::datagram::Size;
 use crate::runtime::mux::builder;
 
 #[derive(Clone, Copy)]
@@ -48,23 +46,6 @@ pub enum Error {
     Datagram(manifold::ConfigError),
 }
 
-/// Validated endpoint settings retained after its lower plans are constructed.
-#[derive(Clone, Copy)]
-pub(crate) struct Validated {
-    pub(super) capacity: builder::Plan,
-    receive: settings::Datagram,
-    packet: Size,
-    framing: Option<(PrefixPlan, num::NonZero<u16>)>,
-    cid_rotation: Rotation,
-}
-
-/// Validated endpoint settings paired with their datagram construction inputs.
-#[derive(Clone, Copy)]
-pub(crate) struct Validation {
-    config: Validated,
-    datagram: plan::Config,
-}
-
 impl Config {
     /// Driver baseline for a QUIC endpoint with a validated datagram layout.
     pub const fn driver(receive: settings::Datagram) -> settings::Config {
@@ -76,92 +57,5 @@ impl Config {
             settings::Domain::ONE,
             settings::Progress::Prompt,
         )
-    }
-
-    pub(crate) fn validated(
-        self,
-        framing: Option<(PrefixPlan, net::SocketAddr)>,
-    ) -> Result<Validation, Error> {
-        let bytes = match framing {
-            Some((prefix, _)) => self
-                .outgoing_capacity
-                .checked_mul(usize::from(prefix.extent().get()))
-                .and_then(|extra| self.outgoing_bytes_capacity.checked_add(extra))
-                .ok_or(Error::OutgoingPrefix {
-                    packets: self.outgoing_capacity,
-                    bytes: self.outgoing_bytes_capacity,
-                    prefix: prefix.extent(),
-                })?,
-            None => self.outgoing_bytes_capacity,
-        };
-        let mut capacity = builder::Plan::try_new(self.max_conns, self.outgoing_capacity, bytes)
-            .map_err(Error::Capacity)?;
-        capacity.opening_lifetime = self.opening_lifetime;
-        if self.outgoing_bytes_capacity < 1200 {
-            return Err(Error::OutgoingBytes {
-                got: self.outgoing_bytes_capacity,
-                min: 1200,
-            });
-        }
-        let buffers =
-            settings::Buffers::try_from(self.packet_buffer_slots.max(2)).map_err(Error::Receive)?;
-        let Some(packet) = Size::new(self.packet_buffer_bytes) else {
-            return Err(Error::PacketBytes {
-                got: self.packet_buffer_bytes,
-            });
-        };
-        let bytes = num::NonZero::<u16>::from(packet);
-        let bytes = match framing {
-            Some((prefix, address)) => address
-                .try_extent(bytes.into(), usize::from(prefix.extent().get()))
-                .map_err(Error::Extent)?,
-            None => bytes,
-        };
-        let receive = settings::Datagram::new(buffers, payload::Len::from(bytes));
-        let datagram =
-            plan::Config::new(capacity.outgoing(), capacity.bytes(), capacity.outgoing())
-                .map_err(Error::Datagram)?;
-        Ok(Validation {
-            config: Validated {
-                capacity,
-                receive,
-                packet,
-                framing: framing.map(|(prefix, address)| (prefix, address.maximum())),
-                cid_rotation: self.cid_rotation,
-            },
-            datagram,
-        })
-    }
-}
-
-impl Validated {
-    pub(crate) const fn connections(self) -> usize {
-        self.capacity.connections()
-    }
-
-    pub(crate) const fn capacity(self) -> builder::Plan {
-        self.capacity
-    }
-
-    pub(crate) const fn receive(self) -> settings::Datagram {
-        self.receive
-    }
-
-    pub(crate) const fn packet(self) -> Size {
-        self.packet
-    }
-
-    pub(crate) const fn framing(self) -> Option<(PrefixPlan, num::NonZero<u16>)> {
-        self.framing
-    }
-
-    pub(crate) const fn cid_rotation(self) -> Rotation {
-        self.cid_rotation
-    }
-}
-
-impl Validation {
-    pub(super) const fn into_parts(self) -> (Validated, plan::Config) {
-        (self.config, self.datagram)
     }
 }

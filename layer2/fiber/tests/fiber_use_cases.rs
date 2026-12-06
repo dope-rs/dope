@@ -3,7 +3,7 @@ use dope::core::executor::task::{
     context::wake::{RootWaker, Waker},
     storage::{Scope, fixed::schedule},
 };
-use dope::core::{driver::schedule::clock::Sample, executor::session::Session};
+use dope::core::{driver::schedule::clock::Sample, executor::session::PROPAGATE};
 use dope_test::harness::Executor;
 use dope_test::{harness::scenario, reclaim::Events};
 use o3::base::num::Epoch;
@@ -47,7 +47,7 @@ fn preserves_batch_child() {
         let mut reports = Events(Vec::new());
         Executor((), Config::for_profile::<Tasks>())
             .try_run(&mut reports, |session| {
-                let count = (((Session::run_for(session, (), scenario::TIMEOUT, |app| {
+                let count = (((PROPAGATE.run_for(session, (), scenario::TIMEOUT, |app| {
                     app.drive(dope_fiber::fiber!('_ => async move {
                         const N: usize = LIMIT;
                         let mut domain = Pool::<N>::acquire().await?;
@@ -259,7 +259,7 @@ fn consumes_exact_wake() {
                     .dispatch();
                 let root = (driver.ready().make_slot(target)).expect("application ready slot");
                 root.activate();
-                let result = Session::run_for(
+                let result = PROPAGATE.run_for(
                     session,
                     WakeProbe {
                         wake: &wake,

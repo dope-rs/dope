@@ -60,7 +60,7 @@ pub struct Context<'poll, 'd: 'poll> {
     requeue: cell::Cell<Requeue>,
 }
 
-impl<'poll, 'd: 'poll> Context<'poll, 'd> {
+impl<'poll, 'd> Context<'poll, 'd> {
     pub(crate) fn from_waker(
         wake: wake::Waker<'d>,
         root: wake::RootWaker<'d>,
@@ -196,7 +196,7 @@ impl<'poll, 'd: 'poll> Context<'poll, 'd> {
     }
 }
 
-impl<'poll, 'd: 'poll> Drop for Context<'poll, 'd> {
+impl Drop for Context<'_, '_> {
     fn drop(&mut self) {
         if self.requeue.get() == Requeue::Requested {
             self.wake.wake();

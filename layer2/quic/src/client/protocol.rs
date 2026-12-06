@@ -11,8 +11,6 @@ use crate::runtime::receive::Storage;
 use crate::wire::stream::Id;
 use crate::{client, conn, errors};
 
-pub(crate) type Pulled<T> = Result<Option<(client::AttemptId, T)>, errors::Access>;
-
 /// Permanent failure retained by the exact client endpoint.
 /// Further attempts are disabled; existing connections retain their close obligations.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

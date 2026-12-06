@@ -16,7 +16,7 @@ use dope_core::{
         schedule::ready,
         settings,
     },
-    executor::session::Session,
+    executor::session::PROPAGATE,
     io::socket::{Listener, install::Install},
 };
 use dope_test::harness::Executor;
@@ -61,56 +61,57 @@ fn multishot_slot_reuse() {
                 .expect("multishot accept");
             let captured = Cell::new(None);
             assert!(
-                Session::run(
-                    core,
-                    Capture {
-                        flights: &flights,
-                        done: &captured,
-                    },
-                    |app| {
-                        let mut previous: Option<ready::Handle<'_>> = None;
-                        for round in 0..8 {
-                            let (mut peer, done) =
-                                Next(&captured).connect(app, address).expect("accept peer");
-                            let (token, flow, outcome) = done.into_batch();
-                            assert!(accept.matches(token));
-                            assert_eq!(flow, Flow::More);
-                            let fd = outcome.expect("accepted slot");
-                            assert_eq!(fd.index(), SlotIndex::ZERO);
-                            if round == 7 {
-                                let (_peer, done) =
+                PROPAGATE
+                    .run(
+                        core,
+                        Capture {
+                            flights: &flights,
+                            done: &captured,
+                        },
+                        |app| {
+                            let mut previous: Option<ready::Handle<'_>> = None;
+                            for round in 0..8 {
+                                let (mut peer, done) =
                                     Next(&captured).connect(app, address).expect("accept peer");
                                 let (token, flow, outcome) = done.into_batch();
                                 assert!(accept.matches(token));
-                                assert_eq!(flow, Flow::Last);
-                                assert!(matches!(outcome, Err(error) if error.is_resource()));
-                            }
-                            let driver = fd.driver();
-                            let current = fd.ready_handle();
-                            let ready = driver
-                                .targets::<KeyTag<1>>()
-                                .bind(SlotIndex::ZERO, Epoch::INITIAL)
-                                .dispatch();
-                            current.set_target(ready);
-                            if let Some(stale) = previous {
-                                stale.activate();
+                                assert_eq!(flow, Flow::More);
+                                let fd = outcome.expect("accepted slot");
+                                assert_eq!(fd.index(), SlotIndex::ZERO);
+                                if round == 7 {
+                                    let (_peer, done) =
+                                        Next(&captured).connect(app, address).expect("accept peer");
+                                    let (token, flow, outcome) = done.into_batch();
+                                    assert!(accept.matches(token));
+                                    assert_eq!(flow, Flow::Last);
+                                    assert!(matches!(outcome, Err(error) if error.is_resource()));
+                                }
+                                let driver = fd.driver();
+                                let current = fd.ready_handle();
+                                let ready = driver
+                                    .targets::<KeyTag<1>>()
+                                    .bind(SlotIndex::ZERO, Epoch::INITIAL)
+                                    .dispatch();
+                                current.set_target(ready);
+                                if let Some(stale) = previous {
+                                    stale.activate();
+                                    assert!(!driver.ready().has_ready());
+                                }
+                                current.activate();
+                                assert!(driver.ready().has_ready());
+                                drop(fd);
                                 assert!(!driver.ready().has_ready());
+                                previous = Some(current);
+                                assert_eq!(
+                                    app.drive_on(Duration::from_secs(1), Eof(&mut peer))
+                                        .expect("close progress")
+                                        .expect("closed peer"),
+                                    0,
+                                );
                             }
-                            current.activate();
-                            assert!(driver.ready().has_ready());
-                            drop(fd);
-                            assert!(!driver.ready().has_ready());
-                            previous = Some(current);
-                            assert_eq!(
-                                app.drive_on(Duration::from_secs(1), Eof(&mut peer))
-                                    .expect("close progress")
-                                    .expect("closed peer"),
-                                0,
-                            );
-                        }
-                    },
-                )
-                .is_ok()
+                        },
+                    )
+                    .is_ok()
             );
             drop(accept);
             core.split().1.release(listener);

@@ -104,9 +104,8 @@ fn retires_client_reset() {
         socket.nonblock(true);
         let address = socket.local_addr().expect("server address");
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-        let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-        Executor(source, settings)
-            .try_run(&mut teardown, |core| {
+        recovery::Teardown::new([Id::fixed::<0>()])
+            .try_run(Executor(source, settings), |core| {
                 let mut events = relay::Events::default();
                 let deadline = core
                     .driver_ref()
@@ -118,222 +117,234 @@ fn retires_client_reset() {
                     .bind::<_, owner::Owned>(&mut events, core.driver())
                     .expect("install");
                 let remote = endpoint.local_addr();
-                session::Session::run_for(core, endpoint, TIMEOUT, |app| {
-                    let mut peers: Vec<(Session, _, cid::Id)> = Vec::new();
-                    let mut buffer = [0; 2048];
-                    for index in 0..count {
-                        let original =
-                            cid::Id::try_from([0x83 + index as u8; 8]).expect("original CID");
-                        let local = cid::Id::try_from([0xa5 + index as u8; 9]).expect("server CID");
-                        let token = [0xc1 + index as u8; 16];
-                        let handle = once(app, (), WAIT, |Step(mut endpoint, step)| {
-                            assert!(!deadline.is_due(step.now()), "connect deadline");
-                            endpoint
-                                .connect(
-                                    step.now(),
-                                    address,
-                                    &auth,
-                                    Options::try_from(params.clone()).expect("options"),
-                                    original.as_slice().to_vec(),
-                                )
-                                .expect("connect")
-                        })
-                        .expect("connect");
-                        loop {
-                            if let Some(wire) =
-                                udp::recv(&socket, remote, &mut buffer).expect("receive datagram")
-                            {
-                                let selected = peer_idx(wire);
-                                if selected == peers.len() {
-                                    assert_eq!(selected, index);
-                                    let intro =
-                                        long::Admission::try_new(wire).expect("client Initial");
-                                    assert_eq!(intro.dcid().into_slice(), original.as_slice());
-                                    let source = intro.scid().into_owned();
-                                    if replace && index == 0 {
-                                        udp::send(
-                                            &socket,
-                                            remote,
-                                            &reset(0x40, Some(source), [0xff; 16]),
-                                        )
-                                        .expect("send datagram");
-                                    }
-                                    let (peer, tail) = packet::accept(
-                                        &server,
-                                        &params,
-                                        local,
-                                        Some(&token),
-                                        intro,
-                                        &socket,
-                                        remote,
-                                    )
-                                    .expect("client Initial");
-                                    assert!(tail.is_none());
-                                    peers.push((peer, handle, source));
-                                } else {
-                                    let peer = &mut peers[selected].0;
-                                    if let Some(short) =
-                                        peer.receive(wire, &socket, remote, None).expect("flight")
-                                    {
-                                        peer.open(short).expect("authenticated packet");
-                                    }
-                                }
-                                peers[selected]
-                                    .0
-                                    .send(&socket, remote)
-                                    .expect("server flight");
-                            }
-                            if peers
-                                .get(index)
-                                .is_some_and(|(peer, _, _)| !peer.tls.is_handshaking())
-                                && let Some((_, _, view)) = app.inspect().inspect(handle)
-                                && view.output().lifecycle.state.is_ready()
-                            {
-                                assert_eq!(
-                                    view.peer()
-                                        .transport_params
-                                        .as_ref()
-                                        .expect("TLS parameters")
-                                        .identity()
-                                        .reset(),
-                                    Some(token)
-                                );
-                                break;
-                            }
-                            advance(app, deadline).expect("peer exchange");
-                        }
-                        if index != usize::from(collide) {
-                            continue;
-                        }
-                        if replace {
-                            udp::send(&socket, remote, &reset(0x40, Some(peers[0].2), [0xab; 16]))
-                                .expect("send datagram");
-                            while app.inspect().handler().received.is_empty() {
-                                advance(app, deadline).expect("peer exchange");
-                            }
-                            assert!(matches!(
-                                app.inspect().handler().received.as_slice(),
-                                [errors::Receive::Packet(conn::Error::Crypto(
-                                    error::Error::Decrypt(rustls::Error::DecryptError)
-                                ))]
-                            ));
-                            assert!(
-                                app.inspect()
-                                    .inspect(peers[0].1)
-                                    .expect("unknown token leaves owner live")
-                                    .2
-                                    .output()
-                                    .lifecycle
-                                    .state
-                                    .is_ready()
-                            );
-                        }
-                        let dest = if collide { Some(peers[1].2) } else { None };
-                        let packet = reset(first, dest, [0xc1; 16]);
-                        udp::send(&socket, remote, &packet).expect("send datagram");
-                        wait_for(app, (), WAIT, |Step(mut endpoint, step)| {
-                            assert!(!deadline.is_due(step.now()), "reset deadline");
-                            let access = endpoint
-                                .connections(step.now())
-                                .run(peers[0].1, |conn| conn.map(drop));
-                            if access == Err(errors::Access::Closed) {
-                                return true;
-                            }
-                            access.expect("matching reset must retain the closing row");
-                            false
-                        })
-                        .expect("matching reset");
-                        if collide {
-                            once(app, (), WAIT, |Step(mut endpoint, step)| {
-                                assert!(!deadline.is_due(step.now()), "DATAGRAM deadline");
+                session::PROPAGATE
+                    .run_for(core, endpoint, TIMEOUT, |app| {
+                        let mut peers: Vec<(Session, _, cid::Id)> = Vec::new();
+                        let mut buffer = [0; 2048];
+                        for index in 0..count {
+                            let original =
+                                cid::Id::try_from([0x83 + index as u8; 8]).expect("original CID");
+                            let local =
+                                cid::Id::try_from([0xa5 + index as u8; 9]).expect("server CID");
+                            let token = [0xc1 + index as u8; 16];
+                            let handle = once(app, (), WAIT, |Step(mut endpoint, step)| {
+                                assert!(!deadline.is_due(step.now()), "connect deadline");
                                 endpoint
-                                    .connections(step.now())
-                                    .try_datagram(peers[1].1, vec![7])
-                                    .expect("unrelated connection DATAGRAM");
+                                    .connect(
+                                        step.now(),
+                                        address,
+                                        &auth,
+                                        Options::try_from(params.clone()).expect("options"),
+                                        original.as_slice().to_vec(),
+                                    )
+                                    .expect("connect")
                             })
-                            .expect("other connection");
-                            'delivered: loop {
+                            .expect("connect");
+                            loop {
                                 if let Some(wire) = udp::recv(&socket, remote, &mut buffer)
                                     .expect("receive datagram")
                                 {
                                     let selected = peer_idx(wire);
-                                    let peer = &mut peers[selected].0;
-                                    if let Some(opened) = receive_open(peer, wire, &socket, remote)
-                                        .expect("authenticated DATAGRAM")
-                                    {
-                                        let mut frames = Frames::new(opened.body());
-                                        while let Some(&tag) = frames.rest().first() {
-                                            match frames
-                                                .read()
-                                                .expect("native frame")
-                                                .expect("frame")
-                                            {
-                                                Item::Datagram(payload) => {
-                                                    assert_eq!(tag, frame::TYPE_DATAGRAM);
-                                                    assert_eq!(selected, 1);
-                                                    assert_eq!(payload, &[7]);
-                                                    break 'delivered;
-                                                }
-                                                Item::Crypto { offset, data } => peer
-                                                    .crypto_data(Epoch::Application, offset, data)
-                                                    .expect("TLS"),
-                                                other => assert!(
-                                                    matches!(
-                                                        other,
-                                                        Item::Padding
-                                                            | Item::Ping
-                                                            | Item::Ack { .. }
-                                                            | Item::NewCid { .. }
-                                                            | Item::Retire(_)
-                                                    ),
-                                                    "{other:?}"
-                                                ),
-                                            }
+                                    if selected == peers.len() {
+                                        assert_eq!(selected, index);
+                                        let intro =
+                                            long::Admission::try_new(wire).expect("client Initial");
+                                        assert_eq!(intro.dcid().into_slice(), original.as_slice());
+                                        let source = intro.scid().into_owned();
+                                        if replace && index == 0 {
+                                            udp::send(
+                                                &socket,
+                                                remote,
+                                                &reset(0x40, Some(source), [0xff; 16]),
+                                            )
+                                            .expect("send datagram");
+                                        }
+                                        let (peer, tail) = packet::accept(
+                                            &server,
+                                            &params,
+                                            local,
+                                            Some(&token),
+                                            intro,
+                                            &socket,
+                                            remote,
+                                        )
+                                        .expect("client Initial");
+                                        assert!(tail.is_none());
+                                        peers.push((peer, handle, source));
+                                    } else {
+                                        let peer = &mut peers[selected].0;
+                                        if let Some(short) = peer
+                                            .receive(wire, &socket, remote, None)
+                                            .expect("flight")
+                                        {
+                                            peer.open(short).expect("authenticated packet");
                                         }
                                     }
+                                    peers[selected]
+                                        .0
+                                        .send(&socket, remote)
+                                        .expect("server flight");
+                                }
+                                if peers
+                                    .get(index)
+                                    .is_some_and(|(peer, _, _)| !peer.tls.is_handshaking())
+                                    && let Some((_, _, view)) = app.inspect().inspect(handle)
+                                    && view.output().lifecycle.state.is_ready()
+                                {
+                                    assert_eq!(
+                                        view.peer()
+                                            .transport_params
+                                            .as_ref()
+                                            .expect("TLS parameters")
+                                            .identity()
+                                            .reset(),
+                                        Some(token)
+                                    );
+                                    break;
                                 }
                                 advance(app, deadline).expect("peer exchange");
                             }
-                            assert!(
-                                app.inspect()
-                                    .inspect(peers[1].1)
-                                    .expect("other connection remains live")
-                                    .2
-                                    .output()
-                                    .lifecycle
-                                    .state
-                                    .is_ready()
-                            );
-                        }
-                        if replace {
+                            if index != usize::from(collide) {
+                                continue;
+                            }
+                            if replace {
+                                udp::send(
+                                    &socket,
+                                    remote,
+                                    &reset(0x40, Some(peers[0].2), [0xab; 16]),
+                                )
+                                .expect("send datagram");
+                                while app.inspect().handler().received.is_empty() {
+                                    advance(app, deadline).expect("peer exchange");
+                                }
+                                assert!(matches!(
+                                    app.inspect().handler().received.as_slice(),
+                                    [errors::Receive::Packet(conn::Error::Crypto(
+                                        error::Error::Decrypt(rustls::Error::DecryptError)
+                                    ))]
+                                ));
+                                assert!(
+                                    app.inspect()
+                                        .inspect(peers[0].1)
+                                        .expect("unknown token leaves owner live")
+                                        .2
+                                        .output()
+                                        .lifecycle
+                                        .state
+                                        .is_ready()
+                                );
+                            }
+                            let dest = if collide { Some(peers[1].2) } else { None };
+                            let packet = reset(first, dest, [0xc1; 16]);
                             udp::send(&socket, remote, &packet).expect("send datagram");
                             wait_for(app, (), WAIT, |Step(mut endpoint, step)| {
-                                assert!(!deadline.is_due(step.now()), "retirement deadline");
+                                assert!(!deadline.is_due(step.now()), "reset deadline");
                                 let access = endpoint
                                     .connections(step.now())
                                     .run(peers[0].1, |conn| conn.map(drop));
-                                if access == Err(errors::Access::InvalidHandle) {
+                                if access == Err(errors::Access::Closed) {
                                     return true;
                                 }
-                                assert_eq!(access, Err(errors::Access::Closed));
+                                access.expect("matching reset must retain the closing row");
                                 false
                             })
-                            .expect("duplicate reset");
+                            .expect("matching reset");
+                            if collide {
+                                once(app, (), WAIT, |Step(mut endpoint, step)| {
+                                    assert!(!deadline.is_due(step.now()), "DATAGRAM deadline");
+                                    endpoint
+                                        .connections(step.now())
+                                        .try_datagram(peers[1].1, vec![7])
+                                        .expect("unrelated connection DATAGRAM");
+                                })
+                                .expect("other connection");
+                                'delivered: loop {
+                                    if let Some(wire) = udp::recv(&socket, remote, &mut buffer)
+                                        .expect("receive datagram")
+                                    {
+                                        let selected = peer_idx(wire);
+                                        let peer = &mut peers[selected].0;
+                                        if let Some(opened) =
+                                            receive_open(peer, wire, &socket, remote)
+                                                .expect("authenticated DATAGRAM")
+                                        {
+                                            let mut frames = Frames::new(opened.body());
+                                            while let Some(&tag) = frames.rest().first() {
+                                                match frames
+                                                    .read()
+                                                    .expect("native frame")
+                                                    .expect("frame")
+                                                {
+                                                    Item::Datagram(payload) => {
+                                                        assert_eq!(tag, frame::TYPE_DATAGRAM);
+                                                        assert_eq!(selected, 1);
+                                                        assert_eq!(payload, &[7]);
+                                                        break 'delivered;
+                                                    }
+                                                    Item::Crypto { offset, data } => peer
+                                                        .crypto_data(
+                                                            Epoch::Application,
+                                                            offset,
+                                                            data,
+                                                        )
+                                                        .expect("TLS"),
+                                                    other => assert!(
+                                                        matches!(
+                                                            other,
+                                                            Item::Padding
+                                                                | Item::Ping
+                                                                | Item::Ack { .. }
+                                                                | Item::NewCid { .. }
+                                                                | Item::Retire(_)
+                                                        ),
+                                                        "{other:?}"
+                                                    ),
+                                                }
+                                            }
+                                        }
+                                    }
+                                    advance(app, deadline).expect("peer exchange");
+                                }
+                                assert!(
+                                    app.inspect()
+                                        .inspect(peers[1].1)
+                                        .expect("other connection remains live")
+                                        .2
+                                        .output()
+                                        .lifecycle
+                                        .state
+                                        .is_ready()
+                                );
+                            }
+                            if replace {
+                                udp::send(&socket, remote, &packet).expect("send datagram");
+                                wait_for(app, (), WAIT, |Step(mut endpoint, step)| {
+                                    assert!(!deadline.is_due(step.now()), "retirement deadline");
+                                    let access = endpoint
+                                        .connections(step.now())
+                                        .run(peers[0].1, |conn| conn.map(drop));
+                                    if access == Err(errors::Access::InvalidHandle) {
+                                        return true;
+                                    }
+                                    assert_eq!(access, Err(errors::Access::Closed));
+                                    false
+                                })
+                                .expect("duplicate reset");
+                            }
                         }
-                    }
-                    assert_eq!(app.inspect().handler().created.len(), count);
-                    {
-                        let endpoint = app.inspect();
-                        assert_eq!(endpoint.handler().established, endpoint.handler().created);
-                    }
-                    if replace {
-                        assert_ne!(peers[0].1, peers[1].1);
-                    }
-                    stop.fire().expect("shutdown");
-                    app.run(TIMEOUT).map(|_| ())
-                })
-                .expect("native retirement")
-                .expect("application");
+                        assert_eq!(app.inspect().handler().created.len(), count);
+                        {
+                            let endpoint = app.inspect();
+                            assert_eq!(endpoint.handler().established, endpoint.handler().created);
+                        }
+                        if replace {
+                            assert_ne!(peers[0].1, peers[1].1);
+                        }
+                        stop.fire().expect("shutdown");
+                        app.run(TIMEOUT).map(|_| ())
+                    })
+                    .expect("native retirement")
+                    .expect("application");
                 assert!(
                     events.socket_failures.is_none(),
                     "{:?}",
@@ -354,8 +365,8 @@ fn retires_client_reset() {
                     assert!(events.received.is_empty(), "{:?}", events.received);
                 }
             })
-            .expect("driver retirement");
-        teardown.verify().expect("receive reclaimed");
+            .expect("driver retirement")
+            .expect("receive reclaimed");
     }
 }
 
@@ -402,8 +413,7 @@ fn checks_reset_tails() {
         let socket = Socket::bind(BIND).expect("peer socket");
         socket.nonblock(true);
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-        let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-        Executor(source, settings).try_run(&mut teardown, |core| {
+        recovery::Teardown::new([Id::fixed::<0>()]).try_run(Executor(source, settings), |core| {
             let mut events = relay::Events::default();
             let deadline = core
                 .driver_ref()
@@ -413,7 +423,7 @@ fn checks_reset_tails() {
                 .expect("deadline");
             let endpoint = plan.bind(&mut events, core.driver()).expect("install");
             let remote = endpoint.local_addr();
-            session::Session::run_for(core, endpoint, TIMEOUT, |app| {
+            session::PROPAGATE.run_for(core, endpoint, TIMEOUT, |app| {
                     assert!(
                         handshake(app, &mut peer, &socket, remote, &initial, deadline).expect("peer exchange").is_empty()
                     );
@@ -601,7 +611,8 @@ false
             } else {
                 assert!(events.received.is_empty(), "{:?}", events.received);
             }
-        }).expect("driver retirement");
-        teardown.verify().expect("receive reclaimed");
+        })
+        .expect("driver retirement")
+        .expect("receive reclaimed");
     }
 }

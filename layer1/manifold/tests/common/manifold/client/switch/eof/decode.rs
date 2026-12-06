@@ -1,10 +1,7 @@
 use std::{cell::Cell, rc::Rc};
 
-use dope_manifold::client::session::codec::{Codec, staging::Buffered, storage};
-use o3::buffer::{
-    self,
-    resident::{self, staging},
-};
+use dope_manifold::client::session::codec::{Codec, staging::Buffered};
+use o3::buffer::resident::{self, staging};
 
 use crate::common::manifold::client::switch;
 
@@ -39,14 +36,6 @@ impl Codec for Decode {
                 finishes: 0,
             },
         )
-    }
-
-    fn source<S: buffer::raw::Source>(storage: &S) -> &S {
-        storage
-    }
-
-    fn edit<S>(storage: &mut S) -> storage::Edit<'_, S> {
-        storage::Edit::new(storage)
     }
 }
 

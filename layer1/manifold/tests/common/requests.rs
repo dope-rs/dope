@@ -3,12 +3,12 @@ use std::net::IpAddr;
 use {
     crate::common::contract::Pair,
     dope_core::{
+        dope_sys::io::socket::addr,
         driver::{
             self, Seed,
             receive::credit,
             route::{Identity, table::conn::Capacity},
         },
-        io::socket,
     },
     dope_manifold::{
         app::receive::{self, limits::Budget},
@@ -79,7 +79,7 @@ impl State {
 pub enum Event {
     RecvCredit,
     SendCredit,
-    Peer(socket::Error),
+    Peer(addr::Error),
     Chunk,
     Wire(*const u8, Option<*const u8>),
 }

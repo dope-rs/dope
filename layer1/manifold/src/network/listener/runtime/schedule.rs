@@ -2,7 +2,7 @@ use dope_core::driver::route::{indices, table};
 
 use crate::network::listener::runtime;
 
-enum Sweep {
+pub(super) enum Sweep {
     Open,
     Active(usize),
     Done,
@@ -15,7 +15,11 @@ impl Sweep {
         }
     }
 
-    fn take(&mut self, cap: table::Capacity) -> Option<indices::SlotIndex> {
+    pub(super) fn is_active(&self) -> bool {
+        matches!(self, Self::Active(_))
+    }
+
+    pub(super) fn take(&mut self, cap: table::Capacity) -> Option<indices::SlotIndex> {
         let Self::Active(index) = self else {
             return None;
         };
@@ -52,11 +56,12 @@ impl Schedule {
         self.admission.start();
     }
 
-    pub(in crate::network::listener) fn take_seal(
-        &mut self,
-        cap: table::Capacity,
-    ) -> Option<indices::SlotIndex> {
-        self.admission.take(cap)
+    pub(super) fn sweep<const SEAL: bool>(&mut self) -> &mut Sweep {
+        if SEAL {
+            &mut self.admission
+        } else {
+            &mut self.shutdown
+        }
     }
 
     pub(in crate::network::listener) fn is_open(&self) -> bool {
@@ -64,18 +69,11 @@ impl Schedule {
     }
 
     pub(in crate::network::listener) fn is_sealing(&self) -> bool {
-        matches!(self.admission, Sweep::Active(_))
-    }
-
-    pub(in crate::network::listener) fn take_close(
-        &mut self,
-        cap: table::Capacity,
-    ) -> Option<indices::SlotIndex> {
-        self.shutdown.take(cap)
+        self.admission.is_active()
     }
 
     pub(in crate::network::listener) fn is_closing(&self) -> bool {
-        matches!(self.shutdown, Sweep::Active(_))
+        self.shutdown.is_active()
     }
 
     pub(in crate::network::listener) fn is_done(&self) -> bool {

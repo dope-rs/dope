@@ -57,192 +57,193 @@ fn retains_local_reset() {
     let socket = Socket::bind(BIND).expect("raw peer socket");
     socket.nonblock(true);
     let settings = retry::Events::settings(32, plan.as_ref()).expect("native claims");
-    let mut teardown = recovery::Teardown::new([route::Id::fixed::<0>()]);
-    Executor((), settings)
-        .try_run(&mut teardown, |core| {
+    recovery::Teardown::new([route::Id::fixed::<0>()])
+        .try_run(Executor((), settings), |core| {
             let mut events = Events::default();
             let endpoint = plan
                 .bind(&mut events, core.driver())
                 .expect("server endpoint");
             let remote = endpoint.local_addr();
-            session::Session::run_for(core, endpoint, TIMEOUT, |app| {
-                let bound: Bound<Span> = Duration::from_secs(5).into();
-                let initial = peer.initial().expect("client Initial");
-                assert_eq!(
-                    socket.send_to(&initial, remote).expect("Initial send"),
-                    initial.len()
-                );
-                let mut buffer = [0; 2048];
-                let finished = loop {
-                    if let Some(wire) =
-                        recv(&socket, remote, &mut buffer).expect("server handshake")
-                    {
-                        assert!(
-                            peer.receive(wire, &socket, remote, None)
-                                .expect("server TLS input")
-                                .is_none()
-                        );
-                        match peer.finish(None) {
-                            Ok(finished) => break finished,
-                            Err(packet::Error::NotDone) => {}
-                            Err(error) => panic!("client Finished: {error:?}"),
-                        }
-                    }
-                    let mut turn = app.turn(bound).expect("handshake turn");
-                    let _ = turn.step();
-                    turn.wait(bound, Duration::from_millis(10))
-                        .expect("handshake wait");
-                };
-                assert_eq!(
-                    socket.send_to(&finished, remote).expect("Finished send"),
-                    finished.len()
-                );
-                let server = until(app, bound, WAIT, |Step(endpoint, _)| {
-                    assert!(
-                        endpoint.handler().transmitted.is_empty(),
-                        "{:?}",
-                        endpoint.handler().transmitted
+            session::PROPAGATE
+                .run_for(core, endpoint, TIMEOUT, |app| {
+                    let bound: Bound<Span> = Duration::from_secs(5).into();
+                    let initial = peer.initial().expect("client Initial");
+                    assert_eq!(
+                        socket.send_to(&initial, remote).expect("Initial send"),
+                        initial.len()
                     );
-                    if let Some(&handle) = endpoint.handler().established.first() {
-                        let (_, _, view) = endpoint.inspect(handle).expect("installed server");
-                        if view.output().lifecycle.state.is_ready() {
-                            return Some(handle);
-                        }
-                    }
-                    None
-                })
-                .expect("server ready");
-                let reset = Id::new(0).expect("client bidirectional stream");
-                let announce = peer
-                    .packet(&[frame::TYPE_STREAM_BASE | 3, 0, 0])
-                    .expect("empty FIN ciphertext");
-                assert_eq!(
-                    socket
-                        .send_to(&announce, remote)
-                        .expect("stream announcement"),
-                    announce.len()
-                );
-                wait_for(app, bound, WAIT, |Step(mut endpoint, step)| {
-                    assert_live(endpoint.connections(step.now()), server, |conn| {
-                        let recv = conn
-                            .registry()
-                            .resolve_recv(reset)
-                            .expect("announced receive direction");
-                        conn.registry().is_recv_eof(recv)
-                    })
-                })
-                .expect("stream announcement");
-                let live = once(app, bound, WAIT, |Step(mut endpoint, step)| {
-                    assert_live(endpoint.connections(step.now()), server, |mut conn| {
-                        let reset = conn
-                            .registry()
-                            .resolve_send(reset)
-                            .expect("reset send direction");
-                        let live = conn.sender().open_uni().expect("independent live stream");
-                        conn.sender()
-                            .send(reset, b"discarded")
-                            .expect("reset bytes");
-                        conn.sender().send(live, b"survives").expect("live bytes");
-                        conn.sender().finish(live).expect("live final size");
-                        conn.sender()
-                            .reset(reset, Code::ZERO, &mut ())
-                            .expect("local reset");
-                        live.id()
-                    })
-                })
-                .expect("local reset");
-                let mut frames = vec![frame::TYPE_STOP_SENDING, 0];
-                frames.extend_from_slice(&[0xff; 8]);
-                let stop_buf = peer.packet(&frames).expect("STOP ciphertext");
-                assert_eq!(
-                    socket.send_to(&stop_buf, remote).expect("STOP send"),
-                    stop_buf.len()
-                );
-                wait_for(app, bound, WAIT, |Step(endpoint, _)| {
-                    assert!(
-                        endpoint.handler().transmitted.is_empty(),
-                        "{:?}",
-                        endpoint.handler().transmitted
-                    );
-                    endpoint.handler().streams.iter().any(|(owner, event)| {
-                        *owner == server
-                            && matches!(event, Event::Stopped { id, error_code }
-                        if *id == reset && *error_code == Code::MAX)
-                    })
-                })
-                .expect("STOP before RESET ACK");
-                let mut reset_at = None;
-                let mut received = [0; 8];
-                let mut final_at = None;
-                while reset_at.is_none() || final_at != Some(8) || received != *b"survives" {
-                    if let Some(packet) = recv_open(&mut peer, &socket, remote, &mut buffer)
-                        .expect("server application protection")
-                    {
-                        let number = packet.number().get();
-                        let mut frames = Frames::new(packet.body());
-                        while let Some(item) =
-                            frames.next_event(&mut peer).expect("application frame")
+                    let mut buffer = [0; 2048];
+                    let finished = loop {
+                        if let Some(wire) =
+                            recv(&socket, remote, &mut buffer).expect("server handshake")
                         {
-                            match item {
-                                Item::Reset { id, code, size } => {
-                                    assert_eq!((id, code), (reset.get(), 0));
-                                    if let Some(previous) = reset_at.replace((code, size)) {
-                                        assert_eq!(previous, (code, size));
-                                    }
-                                }
-                                Item::Stream {
-                                    id,
-                                    offset,
-                                    fin,
-                                    data,
-                                } => {
-                                    assert_eq!(id, live.get());
-                                    let start =
-                                        usize::try_from(offset).expect("small stream offset");
-                                    let end = start.checked_add(data.len()).expect("stream end");
-                                    assert_eq!(b"survives".get(start..end), Some(data));
-                                    received
-                                        .get_mut(start..end)
-                                        .expect("live range")
-                                        .copy_from_slice(data);
-                                    if fin {
-                                        assert_eq!(end, 8);
-                                        final_at = Some(end);
-                                    }
-                                }
-                                other => assert!(
-                                    other.is_flow() || matches!(other, Item::Ack { .. }),
-                                    "unexpected stream frame {other:?}"
-                                ),
+                            assert!(
+                                peer.receive(wire, &socket, remote, None)
+                                    .expect("server TLS input")
+                                    .is_none()
+                            );
+                            match peer.finish(None) {
+                                Ok(finished) => break finished,
+                                Err(packet::Error::NotDone) => {}
+                                Err(error) => panic!("client Finished: {error:?}"),
                             }
                         }
-                        let ack = bytes::ack(number).expect("observed packet number");
-                        let ack = peer.packet(&ack).expect("explicit RESET/live ACK");
-                        assert_eq!(socket.send_to(&ack, remote).expect("ACK send"), ack.len());
-                    }
-                    let mut turn = app.turn(bound).expect("RESET/live turn");
-                    if let Some((endpoint, _)) = turn.step() {
+                        let mut turn = app.turn(bound).expect("handshake turn");
+                        let _ = turn.step();
+                        turn.wait(bound, Duration::from_millis(10))
+                            .expect("handshake wait");
+                    };
+                    assert_eq!(
+                        socket.send_to(&finished, remote).expect("Finished send"),
+                        finished.len()
+                    );
+                    let server = until(app, bound, WAIT, |Step(endpoint, _)| {
                         assert!(
                             endpoint.handler().transmitted.is_empty(),
                             "{:?}",
                             endpoint.handler().transmitted
                         );
+                        if let Some(&handle) = endpoint.handler().established.first() {
+                            let (_, _, view) = endpoint.inspect(handle).expect("installed server");
+                            if view.output().lifecycle.state.is_ready() {
+                                return Some(handle);
+                            }
+                        }
+                        None
+                    })
+                    .expect("server ready");
+                    let reset = Id::new(0).expect("client bidirectional stream");
+                    let announce = peer
+                        .packet(&[frame::TYPE_STREAM_BASE | 3, 0, 0])
+                        .expect("empty FIN ciphertext");
+                    assert_eq!(
+                        socket
+                            .send_to(&announce, remote)
+                            .expect("stream announcement"),
+                        announce.len()
+                    );
+                    wait_for(app, bound, WAIT, |Step(mut endpoint, step)| {
+                        assert_live(endpoint.connections(step.now()), server, |conn| {
+                            let recv = conn
+                                .registry()
+                                .resolve_recv(reset)
+                                .expect("announced receive direction");
+                            conn.registry().is_recv_eof(recv)
+                        })
+                    })
+                    .expect("stream announcement");
+                    let live = once(app, bound, WAIT, |Step(mut endpoint, step)| {
+                        assert_live(endpoint.connections(step.now()), server, |mut conn| {
+                            let reset = conn
+                                .registry()
+                                .resolve_send(reset)
+                                .expect("reset send direction");
+                            let live = conn.sender().open_uni().expect("independent live stream");
+                            conn.sender()
+                                .send(reset, b"discarded")
+                                .expect("reset bytes");
+                            conn.sender().send(live, b"survives").expect("live bytes");
+                            conn.sender().finish(live).expect("live final size");
+                            conn.sender()
+                                .reset(reset, Code::ZERO, &mut ())
+                                .expect("local reset");
+                            live.id()
+                        })
+                    })
+                    .expect("local reset");
+                    let mut frames = vec![frame::TYPE_STOP_SENDING, 0];
+                    frames.extend_from_slice(&[0xff; 8]);
+                    let stop_buf = peer.packet(&frames).expect("STOP ciphertext");
+                    assert_eq!(
+                        socket.send_to(&stop_buf, remote).expect("STOP send"),
+                        stop_buf.len()
+                    );
+                    wait_for(app, bound, WAIT, |Step(endpoint, _)| {
+                        assert!(
+                            endpoint.handler().transmitted.is_empty(),
+                            "{:?}",
+                            endpoint.handler().transmitted
+                        );
+                        endpoint.handler().streams.iter().any(|(owner, event)| {
+                            *owner == server
+                                && matches!(event, Event::Stopped { id, error_code }
+                        if *id == reset && *error_code == Code::MAX)
+                        })
+                    })
+                    .expect("STOP before RESET ACK");
+                    let mut reset_at = None;
+                    let mut received = [0; 8];
+                    let mut final_at = None;
+                    while reset_at.is_none() || final_at != Some(8) || received != *b"survives" {
+                        if let Some(packet) = recv_open(&mut peer, &socket, remote, &mut buffer)
+                            .expect("server application protection")
+                        {
+                            let number = packet.number().get();
+                            let mut frames = Frames::new(packet.body());
+                            while let Some(item) =
+                                frames.next_event(&mut peer).expect("application frame")
+                            {
+                                match item {
+                                    Item::Reset { id, code, size } => {
+                                        assert_eq!((id, code), (reset.get(), 0));
+                                        if let Some(previous) = reset_at.replace((code, size)) {
+                                            assert_eq!(previous, (code, size));
+                                        }
+                                    }
+                                    Item::Stream {
+                                        id,
+                                        offset,
+                                        fin,
+                                        data,
+                                    } => {
+                                        assert_eq!(id, live.get());
+                                        let start =
+                                            usize::try_from(offset).expect("small stream offset");
+                                        let end =
+                                            start.checked_add(data.len()).expect("stream end");
+                                        assert_eq!(b"survives".get(start..end), Some(data));
+                                        received
+                                            .get_mut(start..end)
+                                            .expect("live range")
+                                            .copy_from_slice(data);
+                                        if fin {
+                                            assert_eq!(end, 8);
+                                            final_at = Some(end);
+                                        }
+                                    }
+                                    other => assert!(
+                                        other.is_flow() || matches!(other, Item::Ack { .. }),
+                                        "unexpected stream frame {other:?}"
+                                    ),
+                                }
+                            }
+                            let ack = bytes::ack(number).expect("observed packet number");
+                            let ack = peer.packet(&ack).expect("explicit RESET/live ACK");
+                            assert_eq!(socket.send_to(&ack, remote).expect("ACK send"), ack.len());
+                        }
+                        let mut turn = app.turn(bound).expect("RESET/live turn");
+                        if let Some((endpoint, _)) = turn.step() {
+                            assert!(
+                                endpoint.handler().transmitted.is_empty(),
+                                "{:?}",
+                                endpoint.handler().transmitted
+                            );
+                        }
+                        if reset_at.is_some() && final_at == Some(8) && received == *b"survives" {
+                            let _ = turn.finish().expect("finish RESET/live");
+                            break;
+                        }
+                        turn.wait(bound, Duration::from_millis(10))
+                            .expect("RESET/live wait");
                     }
-                    if reset_at.is_some() && final_at == Some(8) && received == *b"survives" {
-                        let _ = turn.finish().expect("finish RESET/live");
-                        break;
-                    }
-                    turn.wait(bound, Duration::from_millis(10))
-                        .expect("RESET/live wait");
-                }
-                assert_eq!(reset_at.map(|value| value.0), Some(0));
-            })
-            .expect("session retirement");
+                    assert_eq!(reset_at.map(|value| value.0), Some(0));
+                })
+                .expect("session retirement");
             assert!(events.error.is_none(), "{:?}", events.error);
             assert!(events.transmitted.is_empty(), "{:?}", events.transmitted);
         })
-        .expect("native lifecycle");
-    teardown.verify().expect("native retirement");
+        .expect("native lifecycle")
+        .expect("native retirement");
 }
 
 fn resets<'d>(

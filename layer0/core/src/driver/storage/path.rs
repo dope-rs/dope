@@ -7,11 +7,11 @@ use crate::driver::{storage, storage::Path};
 pub struct Here;
 
 impl<S: storage::Plan> Path<S, S> for Here {
-    fn get<'life, 'p, 'd>(self, root: &'life S::Output<'p, 'd>) -> &'life S::Output<'p, 'd>
+    fn get<'life, 'p: 'life, 'd: 'p>(
+        self,
+        root: &'life S::Output<'p, 'd>,
+    ) -> &'life S::Output<'p, 'd>
     where
-        'd: 'p,
-        'p: 'life,
-        'd: 'life,
         Self: 'd,
         S: 'd,
     {

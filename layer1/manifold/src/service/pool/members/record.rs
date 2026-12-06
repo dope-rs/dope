@@ -1,6 +1,8 @@
+use o3::base::cell::region;
 use o3::depot::queue::round::set;
 
 use crate::service::{
+    discover,
     health::{Failures, Generation, Next},
     pool::{
         MemberKey, Target,
@@ -12,8 +14,7 @@ use crate::service::{
 pub(super) struct Health {
     pub(super) generation: Generation,
     pub(super) failures: Failures,
-    pub(super) idle: Idle,
-    pub(super) ready: Ready,
+    pub(super) phase: Phase,
     /// Desired members retain scheduling hints; retired members have no demand.
     /// Dial admission and retirement check the current source under its region token.
     pub(super) demand: Option<Demand>,
@@ -28,8 +29,7 @@ impl Health {
         Self {
             generation: Generation::INITIAL,
             failures: Failures::new(),
-            idle: Idle::Exhausted,
-            ready: Ready::Healthy,
+            phase: Phase::Dial(Ready::Healthy),
             demand: Some(Demand::Both),
             owners: 0,
         }
@@ -49,15 +49,14 @@ impl Health {
         match self.generation.next() {
             Next::Advanced(epoch) => {
                 self.generation = epoch;
-                self.idle = Idle::Exhausted;
                 if let Ready::Healthy = ready {
                     self.failures = Failures::new();
                 }
-                self.ready = ready;
+                self.phase = Phase::Dial(ready);
                 Ok(())
             }
             Next::Exhausted => {
-                self.idle = Idle::Exhausted;
+                self.phase = Phase::Exhausted;
                 Err(Exhausted)
             }
         }
@@ -73,6 +72,14 @@ pub(in crate::service::pool) enum Demand {
 }
 
 impl Demand {
+    pub(super) fn current<'d, D: discover::Demand<'d>>(
+        source: &D,
+        id: &D::Endpoint,
+        token: &region::Token<region::Identity<'d, 1>>,
+    ) -> Self {
+        Self::new(source.is_eligible(id, token), source.is_retained(id, token))
+    }
+
     pub(in crate::service::pool) const fn new(eligible: bool, retained: bool) -> Self {
         match (eligible, retained) {
             (false, false) => Self::Absent,
@@ -87,17 +94,17 @@ impl Demand {
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Ready {
     Healthy,
     Probe,
 }
 
-/// Only unscheduled residents use this state; the order owns scheduled eligibility.
-#[derive(Clone, Copy)]
-pub(super) enum Idle {
+/// A dialable probe is available while linked and in flight while unlinked.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Phase {
+    Dial(Ready),
     Backoff,
-    Probing,
     Exhausted,
 }
 
@@ -136,7 +143,7 @@ impl<I, A> Record<I, A> {
         let set::State::Idle(entry) = entry.state() else {
             return Update::Ignored;
         };
-        if !matches!(entry.get().health.idle, Idle::Probing) {
+        if entry.get().health.phase != Phase::Dial(Ready::Probe) {
             return Update::Ignored;
         }
         match Self::try_resume(entry, Ready::Probe) {
@@ -148,6 +155,6 @@ impl<I, A> Record<I, A> {
 
 const _: [(); size_of::<Health>()] = [(); size_of::<(Generation, [u8; 4])>()];
 const _: [(); size_of::<Ready>()] = [(); 1];
-const _: [(); size_of::<Idle>()] = [(); 1];
+const _: [(); size_of::<Phase>()] = [(); 1];
 const _: [(); size_of::<Option<Demand>>()] = [(); size_of::<bool>()];
 const _: [(); size_of::<Record<u32, u32>>()] = [(); size_of::<Health>() + size_of::<[u32; 2]>()];

@@ -20,13 +20,16 @@ use crate::common::{self, wake::Seen};
 use dope_core::{
     Errno,
     driver::{
-        life::{Core, Lifecycle, domain},
+        life::{Core, Lifecycle},
         retained::flight,
         route::{self, KeyTag},
         schedule::Turn,
         settings,
     },
-    executor::{self, Build, root, session::Session},
+    executor::{
+        self, drive, root,
+        session::{self, PROPAGATE},
+    },
     io::{
         event,
         fd::handles::{Datagram, Descriptor},
@@ -40,17 +43,26 @@ use dope_core::{
 use o3::mem::slot;
 
 type Completion<'d> = Entry<flight::Complete<'d>, kind::Tuning, Result<u32, Errno>>;
+type SessionError = session::Error<Result<usize, drive::Error>>;
+type Unexpected = (route::Token, Result<u32, Errno>);
 
 #[derive(Debug)]
-pub enum Failure {
-    Unexpected(route::Token, Result<u32, Errno>),
+pub enum Mismatch {
     Missing,
     Authority,
 }
 
+#[derive(Debug)]
+pub enum Failure<'e> {
+    Drive(drive::Error),
+    Session(slot::Occupied<'e, SessionError>),
+    Unexpected(Unexpected),
+    Complete(Mismatch),
+}
+
 pub struct Tuned<'a, 'd, ID: route::Identity, const N: usize> {
     pub targets: [Option<route::Operation<'d, ID, kind::Tuning>>; N],
-    pub done: &'a mut Result<[Option<Completion<'d>>; N], Failure>,
+    pub done: &'a mut Result<[Option<Completion<'d>>; N], Unexpected>,
     pub count: &'a Cell<usize>,
 }
 
@@ -88,7 +100,7 @@ unsafe impl<'d, ID: route::Identity, const N: usize> executor::raw::App<'d>
             {
                 slots[index] = Some(done);
             } else {
-                *this.done = Err(Failure::Unexpected(done.token().into(), done.outcome()));
+                *this.done = Err((done.token().into(), done.outcome()));
             }
         }
         this.count.set(this.count.get() + 1);
@@ -96,11 +108,12 @@ unsafe impl<'d, ID: route::Identity, const N: usize> executor::raw::App<'d>
     }
 }
 
-pub(crate) fn try_wait<'d, ID: route::Identity, const N: usize, P>(
+pub(crate) fn try_wait<'e, 'd, ID: route::Identity, const N: usize, P>(
     core: &mut Core<'_, 'd, (), impl Report<Event = common::Reported>>,
     targets: [Option<route::Operation<'d, ID, kind::Tuning>>; N],
     pending: P,
-) -> Result<(P, [Option<Completion<'d>>; N]), Failure> {
+    error: &'e mut MaybeUninit<SessionError>,
+) -> Result<(P, [Option<Completion<'d>>; N]), Failure<'e>> {
     let count = Cell::new(0);
     let mut done = Ok([const { None }; N]);
     let seen = Seen {
@@ -108,44 +121,42 @@ pub(crate) fn try_wait<'d, ID: route::Identity, const N: usize, P>(
         expected: targets.iter().flatten().count(),
         first: None,
     };
-    let result = Session::run(
-        core,
-        Tuned {
-            targets,
-            done: &mut done,
-            count: &count,
-        },
-        |app| app.drive_on(Duration::from_secs(1), seen),
-    );
-    match result {
-        Ok(Ok(_)) => done.map(|completions| (pending, completions)),
-        failure => {
-            drop(pending);
-            panic!("native tuning wait: {failure:?}");
-        }
-    }
+    PROPAGATE
+        .run(
+            core,
+            Tuned {
+                targets,
+                done: &mut done,
+                count: &count,
+            },
+            |app| app.drive_on(Duration::from_secs(1), seen),
+        )
+        .map_err(|cause| Failure::Session(slot::raw::Vacant::new(error).insert(cause)))?
+        .map_err(Failure::Drive)?;
+    Ok((pending, done.map_err(Failure::Unexpected)?))
 }
 
 pub(crate) fn try_complete<'place, 'd>(
     owner: slot::Occupied<'place, pending::raw::Owner<'d, kind::Tuning>>,
     done: Option<Completion<'d>>,
-) -> Result<(slot::Occupied<'place, Descriptor<'d>>, Result<(), Errno>), Failure> {
-    Tuning::complete(owner, &done.ok_or(Failure::Missing)?).map_err(|_| Failure::Authority)
+) -> Result<(slot::Occupied<'place, Descriptor<'d>>, Result<(), Errno>), Mismatch> {
+    Tuning::complete(owner, &done.ok_or(Mismatch::Missing)?).map_err(|_| Mismatch::Authority)
 }
 
 impl<'d, ID: route::Identity> Tuned<'_, 'd, ID, 1> {
-    pub fn try_settle(
+    pub fn try_settle<'e>(
         core: &mut Core<'_, 'd, (), impl Report<Event = common::Reported>>,
         target: route::Operation<'d, ID, kind::Tuning>,
         tuning: Tuning<'d>,
-    ) -> Result<(Descriptor<'d>, Result<(), Errno>), Failure> {
+        error: &'e mut MaybeUninit<SessionError>,
+    ) -> Result<(Descriptor<'d>, Result<(), Errno>), Failure<'e>> {
         match tuning {
             Tuning::Applied(fd) => Ok((fd, Ok(()))),
             Tuning::Pending(pending) => {
                 let mut place = MaybeUninit::uninit();
                 let owner = slot::raw::Vacant::new(&mut place).insert(pending);
-                let (owner, [done]) = try_wait(core, [Some(target)], owner)?;
-                let (fd, outcome) = try_complete(owner, done)?;
+                let (owner, [done]) = try_wait(core, [Some(target)], owner, error)?;
+                let (fd, outcome) = try_complete(owner, done).map_err(Failure::Complete)?;
                 Ok((fd.into_inner(), outcome))
             }
         }
@@ -220,21 +231,7 @@ impl executor::Startup for Notified<'_> {
     }
 }
 
-impl Build for Notified<'_> {
-    type Shutdown = Self;
-    fn try_build<'p>(
-        self,
-        config: settings::Config,
-        place: &'p mut domain::Place<Self::Shutdown>,
-    ) -> Result<domain::Generation<'p, Self>, executor::Error<'p>> {
-        domain::Generation::try_registered(
-            config,
-            self,
-            <Self as executor::Startup>::INTEREST,
-            place,
-        )
-    }
-}
+impl executor::Source for Notified<'_> {}
 
 pub struct Bind<'a>(pub &'a Cell<usize>);
 
@@ -273,17 +270,12 @@ impl<'d> root::Root<'d> for Query<'_, 'd> {
         let (this, _, _, driver) = context.into_parts();
         let this = this.get_mut();
         let result = match this.fd.take() {
-            Some(fd) => Some(peer::Query::try_new(driver, this.flights, this.target, fd)),
+            Some(fd) => Some(this.flights.peer(driver, this.target, fd)),
             None => None,
         };
         let probe = if matches!(&result, Some(Ok(peer::Query::Pending(_)))) {
             match this.probe.as_deref_mut().and_then(Option::take) {
-                Some(listener) => Some(peer::Query::try_new(
-                    driver,
-                    this.flights,
-                    this.target,
-                    listener,
-                )),
+                Some(listener) => Some(this.flights.peer(driver, this.target, listener)),
                 None => None,
             }
         } else {

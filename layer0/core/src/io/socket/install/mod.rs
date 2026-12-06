@@ -56,7 +56,7 @@ fn reserve_datagram<'d, 'a>(
     Ok((reserve(driver)?, capacity))
 }
 
-impl<'borrow, 'd> Install<'borrow, 'd> {
+impl<'d> Install<'_, 'd> {
     fn bind<F>(
         self,
         addr: net::SocketAddr,
@@ -115,8 +115,7 @@ impl<'borrow, 'd> Install<'borrow, 'd> {
     fn finish(self, handle: socket::Handle) -> Result<(Descriptor<'d>, net::SocketAddr), Error> {
         let local = socket::View::local(handle.owned().as_fd(), &mut addr::Storage::empty())
             .map_err(Error::LocalAddress)?
-            .into_std()
-            .map_err(Error::Address)?;
+            .into_std()?;
         Ok((self.install(handle.into_inner())?, local))
     }
 
@@ -125,7 +124,7 @@ impl<'borrow, 'd> Install<'borrow, 'd> {
         crate::Engine: engine::Install<OwnedSlot, H, Error = E>,
         E: Into<<crate::Backend as kernel::Source>::Failure<SlotIndex>>,
     {
-        match self.driver.native().install(self.reservation, handle) {
+        match self.driver.install(self.reservation, handle) {
             Ok(fd) => Ok(fd),
             Err(cause) => Err(Error::kernel(Operation::FixedFile, cause)),
         }
@@ -140,7 +139,7 @@ const _: () = {
     assert!(mem::align_of::<Install<'static, 'static>>() == mem::align_of::<usize>());
 };
 
-impl<'borrow, 'd> Install<'borrow, 'd> {
+impl<'d> Install<'_, 'd> {
     /// Binds a Unix listener without converting its address to an Internet address.
     pub fn bind_unix(
         driver: &mut driver::Local<'d>,
@@ -190,9 +189,7 @@ impl<'borrow, 'd> Install<'borrow, 'd> {
         let mut peer = addr::Storage::empty();
         crate::Backend::peer_addr::<Errno>(handle.owned().as_fd(), &mut peer)
             .map_err(Error::validate)?;
-        peer.to_std()
-            .map_err(socket::Error::from)
-            .map_err(Error::Address)?;
+        peer.check_inet::<Error>()?;
         entry.install(handle.into_inner())
     }
 

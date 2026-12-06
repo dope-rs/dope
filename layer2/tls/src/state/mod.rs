@@ -3,7 +3,7 @@ use o3::buffer::{pool, write};
 use std::io;
 
 pub(crate) mod buffers;
-pub(crate) mod direct;
+pub(crate) mod sealed;
 pub(crate) mod staged;
 
 struct Output<'a>(write::raw::Spare<'a>);

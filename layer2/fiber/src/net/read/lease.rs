@@ -10,7 +10,7 @@ pub struct Lease<'io, 'w, 'd: 'w, W: wire::Spec + 'w> {
     _io: marker::PhantomData<&'io mut ()>,
 }
 
-impl<'io, 'w, 'd: 'w, W: wire::Spec + 'w> Lease<'io, 'w, 'd, W> {
+impl<'w, 'd, W: wire::Spec + 'w> Lease<'_, 'w, 'd, W> {
     pub(crate) fn new(cursor: Chunk<'w, 'd, W>) -> Self {
         Self {
             cursor,
@@ -19,7 +19,7 @@ impl<'io, 'w, 'd: 'w, W: wire::Spec + 'w> Lease<'io, 'w, 'd, W> {
     }
 }
 
-impl<'w, 'd: 'w, W: wire::Spec + 'w> ops::Deref for Lease<'_, 'w, 'd, W> {
+impl<'w, 'd, W: wire::Spec + 'w> ops::Deref for Lease<'_, 'w, 'd, W> {
     type Target = Chunk<'w, 'd, W>;
 
     fn deref(&self) -> &Self::Target {
@@ -27,7 +27,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'w> ops::Deref for Lease<'_, 'w, 'd, W> {
     }
 }
 
-impl<'w, 'd: 'w, W: wire::Spec + 'w> consume::Consume for Lease<'_, 'w, 'd, W>
+impl<'w, 'd, W: wire::Spec + 'w> consume::Consume for Lease<'_, 'w, 'd, W>
 where
     Chunk<'w, 'd, W>: consume::Consume,
 {

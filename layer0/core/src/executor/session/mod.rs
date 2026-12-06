@@ -1,16 +1,15 @@
-use dope_sys::io::reactor::event;
 use std::{convert::Infallible, marker, mem, ops::ControlFlow, pin, time};
+
+use dope_sys::io::reactor::event;
 
 use crate::{
     Errno,
     driver::{
         self, life,
+        life::domain,
         schedule::clock::{Deadline, Sample},
         settings::claim::Needs,
     },
-};
-
-use crate::{
     executor::{
         self, InstallError,
         drive::{self, clock},
@@ -24,7 +23,67 @@ mod error;
 pub(crate) mod run;
 
 pub use app::App;
-pub use error::{Error, Returned, Shutdown};
+pub use error::Error;
+
+#[derive(Debug)]
+pub struct Shutdown {
+    pub drive: drive::Error,
+    pub disarm: Option<Errno>,
+}
+
+impl Shutdown {
+    pub fn cause<X>(&self) -> Cause<'_, X> {
+        Cause::Quiesce {
+            drive: &self.drive,
+            disarm: self.disarm,
+        }
+    }
+
+    fn after(drive: Option<drive::Error>, disarm: Option<Errno>) -> Option<Self> {
+        match drive {
+            Some(drive) => Some(Self { drive, disarm }),
+            None => disarm.map(|errno| Self {
+                drive: drive::Error::TimerDisarm(errno),
+                disarm: None,
+            }),
+        }
+    }
+}
+
+mod sealed;
+pub(in crate::executor::session) use sealed::Sealed;
+
+pub trait Returned: Sealed + Sized {
+    type Value<R>;
+    type Retained<R>;
+
+    fn closed<R, X>(output: R, shutdown: Option<Shutdown>) -> Outcome<R, X, Self>;
+}
+
+impl Returned for Mode<false> {
+    type Value<R> = R;
+    type Retained<R> = R;
+
+    fn closed<R, X>(output: R, shutdown: Option<Shutdown>) -> Outcome<R, X, Self> {
+        match shutdown {
+            Some(Shutdown { drive, disarm }) => Err(Error::Quiesce {
+                output,
+                drive,
+                disarm,
+            }),
+            None => Ok(output),
+        }
+    }
+}
+
+impl Returned for Mode<true> {
+    type Value<R> = (R, Option<Shutdown>);
+    type Retained<R> = Infallible;
+
+    fn closed<R, X>(output: R, shutdown: Option<Shutdown>) -> Outcome<R, X, Self> {
+        Ok((output, shutdown))
+    }
+}
 
 /// Exact runtime failures borrowed independently of retained application output.
 #[derive(Debug)]
@@ -40,56 +99,13 @@ pub enum Cause<'a, X = Infallible> {
     },
 }
 
-pub type Session<'i, 'env, 'd, Q, Report, H = ()> = Running<'i, 'env, 'd, Q, Report, H, ()>;
-pub type Observed<'i, 'env, 'd, Q, Report> = Running<'i, 'env, 'd, Q, Report, (), Shutdown>;
-
-pub struct Running<'i, 'env: 'd, 'd: 'i, Q: 'd, Report, H, M> {
+pub struct Session<'i, 'env: 'd, 'd: 'i, Q: 'd, Report, H = ()> {
     core: &'i mut life::Core<'env, 'd, Q, Report>,
     head: H,
     start: Sample,
-    mode: marker::PhantomData<fn() -> M>,
 }
 
-enum State<H, E, B, R, C, X> {
-    Rejected(E),
-    Clock(B),
-    Ran {
-        head: H,
-        output: R,
-        quiesce: Result<C, drive::Error>,
-        disarm: Option<Errno>,
-    },
-    Install {
-        head: H,
-        cause: InstallError<X>,
-        disarm: Option<Errno>,
-    },
-}
-
-#[must_use]
-#[repr(transparent)]
-pub struct Completed<'i, H, E, R, C = clock::Wall, X = Infallible, B = drive::Error> {
-    state: State<H, E, B, R, C, X>,
-    source: marker::PhantomData<*mut &'i ()>,
-}
-
-type Retired<'i, 'd, H, E, R, C, Q, B = drive::Error> = Completed<
-    'i,
-    <H as lending::raw::Head<'d>>::Retired,
-    E,
-    R,
-    C,
-    <Q as executor::Startup>::Error,
-    B,
->;
-type Driven<T, Q> = Result<ControlFlow<T, executor::Requested<Q>>, drive::Error>;
-pub type Outcome<R, X = Infallible, M = Shutdown> =
-    Result<<M as Returned>::Value<R>, Error<<M as Returned>::Retained<R>, X>>;
-pub type LoanResult<E, R, X = Infallible, M = Shutdown> =
-    Result<<M as Returned>::Value<R>, lending::Error<E, <M as Returned>::Retained<R>, X>>;
-type Bound<'d> = clock::Bound<clock::Span, Deadline<'d>>;
-
-impl<'i, 'env: 'd, 'd: 'i, Q: executor::Startup, H, Report: event::Report<Event = crate::Reported>>
+impl<'i, 'env, 'd, Q: executor::Startup, H, Report: event::Report<Event = crate::Reported>>
     Session<'i, 'env, 'd, Q, Report, H>
 where
     H: lending::raw::Head<'d>,
@@ -111,12 +127,7 @@ where
         start: Option<Deadline<'d>>,
     ) -> Result<Self, drive::Error> {
         let start = clock::sample(core.driver_ref().clock(), start)?;
-        Ok(Self {
-            core,
-            head,
-            start,
-            mode: marker::PhantomData,
-        })
+        Ok(Self { core, head, start })
     }
 
     pub fn driver(&mut self) -> &mut driver::Local<'d> {
@@ -208,33 +219,32 @@ where
         let state = match admitted {
             Err(cause) => {
                 let now = app.core.driver_ref().clock().now().into_raw();
-                life::Core::shutdown(&mut app, Sample::new(now));
-                let (head, _, disarm) = life::Core::finish::<H, T, _>(app, true, ());
-                State::Install {
+                domain::raw::shutdown(&mut app, Sample::new(now));
+                let (head, _, disarm) = domain::raw::finish::<H, T, _>(app, true, ());
+                State::Installed {
                     head,
-                    cause,
+                    result: Err(cause),
                     disarm,
                 }
             }
             Ok(()) => {
                 let output = run(&mut app);
                 let source = timeout.into();
-                life::Core::shutdown(&mut app, source.start());
+                domain::raw::shutdown(&mut app, source.start());
                 let (head, quiesce, disarm) = match run::quiesce(&mut app, source) {
                     Ok(()) => {
                         let (head, source, disarm) =
-                            life::Core::finish::<H, T, _>(app, false, source);
+                            domain::raw::finish::<H, T, _>(app, false, source);
                         (head, Ok(source), disarm)
                     }
                     Err(cause) => {
-                        let (head, _, disarm) = life::Core::finish::<H, T, _>(app, true, ());
+                        let (head, _, disarm) = domain::raw::finish::<H, T, _>(app, true, ());
                         (head, Err(cause), disarm)
                     }
                 };
-                State::Ran {
+                State::Installed {
                     head,
-                    output,
-                    quiesce,
+                    result: Ok((output, quiesce)),
                     disarm,
                 }
             }
@@ -246,155 +256,145 @@ where
     }
 }
 
-impl<'i, E, R, C, X> Completed<'i, (), E, R, C, X> {
-    pub fn finish(self) -> LoanResult<E, R, X, ()> {
-        self.close::<()>()
-    }
-}
-
-impl<E, R, C, X, B: Into<drive::Error>> Completed<'_, (), E, R, C, X, B> {
-    fn close<M: Returned>(self) -> LoanResult<E, R, X, M> {
-        match self.state {
-            State::Rejected(error) => Err(lending::Error::Build(error)),
-            State::Clock(error) => Err(lending::Error::Run(Error::Drive(error.into()))),
-            State::Ran {
-                output,
-                quiesce,
-                disarm,
-                ..
-            } => M::closed(output, Shutdown::after(quiesce.err(), disarm))
-                .map_err(lending::Error::Run),
-            State::Install { cause, disarm, .. } => {
-                Err(lending::Error::Run(Error::Install { cause, disarm }))
-            }
-        }
-    }
-}
-
-impl<
-    'i,
-    'env: 'd,
-    'd: 'i,
-    Q: executor::Startup,
-    Report: event::Report<Event = crate::Reported>,
-    M: Returned,
-> Running<'i, 'env, 'd, Q, Report, (), M>
+impl<const OBSERVE: bool> Mode<OBSERVE>
+where
+    Self: Returned,
 {
-    pub fn run<D, R>(
-        core: &'i mut life::Core<'env, 'd, Q, Report>,
+    pub fn run<'env: 'd, 'd, Q, Report, D, R>(
+        self,
+        core: &mut life::Core<'env, 'd, Q, Report>,
         app: D,
         run: impl for<'app> FnOnce(&mut App<'app, 'env, 'd, D, Report, Q>) -> R,
-    ) -> Outcome<R, Q::Error, M>
+    ) -> Outcome<R, Q::Error, Self>
     where
         D: executor::raw::App<'d>,
+        Q: executor::Startup,
+        Report: event::Report<Event = crate::Reported>,
     {
         Session::start(core, (), None)?
             .with_app::<clock::Wall, _, Infallible, _, Infallible>(app, clock::wall(), run)
-            .close::<M>()
+            .finish(self)
             .map_err(Error::from)
     }
 
-    pub fn run_for<D, R>(
-        core: &'i mut life::Core<'env, 'd, Q, Report>,
+    pub fn run_for<'env: 'd, 'd, Q, Report, D, R>(
+        self,
+        core: &mut life::Core<'env, 'd, Q, Report>,
         app: D,
         timeout: time::Duration,
         run: impl for<'app> FnOnce(&mut App<'app, 'env, 'd, D, Report, Q>) -> R,
-    ) -> Outcome<R, Q::Error, M>
+    ) -> Outcome<R, Q::Error, Self>
     where
         D: executor::raw::App<'d>,
+        Q: executor::Startup,
+        Report: event::Report<Event = crate::Reported>,
     {
         Session::start(core, (), None)?
             .with_app::<clock::Bound<clock::Span>, _, Infallible, _, Infallible>(app, timeout, run)
-            .close::<M>()
+            .finish(self)
             .map_err(Error::from)
     }
 
-    pub fn run_at<D, R>(
-        core: &'i mut life::Core<'env, 'd, Q, Report>,
+    pub fn run_at<'env: 'd, 'd, Q, Report, D, R>(
+        self,
+        core: &mut life::Core<'env, 'd, Q, Report>,
         app: D,
         start: Deadline<'d>,
         timeout: time::Duration,
         run: impl for<'app> FnOnce(&mut App<'app, 'env, 'd, D, Report, Q>) -> R,
-    ) -> Outcome<R, Q::Error, M>
+    ) -> Outcome<R, Q::Error, Self>
     where
         D: executor::raw::App<'d>,
+        Q: executor::Startup,
+        Report: event::Report<Event = crate::Reported>,
     {
         let session = Session::start(core, (), Some(start))?;
         let clock = session.core.driver_ref().clock();
         session
             .with_app::<Bound<'d>, _, Infallible, _, Infallible>(app, (clock, timeout), run)
-            .close::<M>()
+            .finish(self)
             .map_err(Error::from)
     }
 
-    pub fn lend<O, E, R, D, C>(
-        core: &'i mut life::Core<'env, 'd, Q, Report>,
+    pub fn lend<'env: 'd, 'd, Q, Report, O, E, R, D, C>(
+        self,
+        core: &mut life::Core<'env, 'd, Q, Report>,
         owner: O,
         body: impl for<'loan> FnOnce(
             &'loan mut life::Core<'env, 'd, Q, Report>,
             lending::raw::Borrowed<'loan, O>,
         ) -> (Completed<'loan, O::ParkPlan, E, R, C, Q::Error>, D),
-    ) -> (LoanResult<E, R, Q::Error, M>, D)
+    ) -> (LoanResult<E, R, Q::Error, Self>, D)
     where
         O: lending::Root<'d> + lending::raw::Resume<'d>,
         C: clock::Time,
         Q: executor::Startup,
+        Report: event::Report<Event = crate::Reported>,
     {
         let mut owner = pin::pin!(mem::ManuallyDrop::new(owner));
         let head = lending::raw::Borrowed::new(lending::raw::Project::exclusive(owner.as_mut()));
         let (Completed { state, .. }, data) = body(core, head);
-        let result = match state {
-            State::Rejected(error) => {
-                // SAFETY: the body loan ended without installing an application owner.
-                unsafe { lending::raw::Project::release(owner.as_mut()) };
-                Err(lending::Error::Build(error))
-            }
-            State::Clock(error) => {
-                // SAFETY: clock rejection ended the body loan before installation.
-                unsafe { lending::raw::Project::release(owner.as_mut()) };
-                Err(lending::Error::Run(Error::Drive(error)))
-            }
-            State::Ran {
-                head: park,
-                output,
-                quiesce,
+        (
+            sealed::finish::<Self, _, _, _, _, _, _, _>(core, owner.as_mut(), state),
+            data,
+        )
+    }
+}
+
+pub struct Mode<const OBSERVE: bool>;
+
+pub const PROPAGATE: Mode<false> = Mode;
+pub const OBSERVE: Mode<true> = Mode;
+
+enum State<H, E, B, R, C, X> {
+    Rejected(E),
+    Clock(B),
+    Installed {
+        head: H,
+        result: Result<(R, Result<C, drive::Error>), InstallError<X>>,
+        disarm: Option<Errno>,
+    },
+}
+
+#[must_use]
+#[repr(transparent)]
+pub struct Completed<'i, H, E, R, C = clock::Wall, X = Infallible, B = drive::Error> {
+    state: State<H, E, B, R, C, X>,
+    source: marker::PhantomData<*mut &'i ()>,
+}
+
+type Retired<'i, 'd, H, E, R, C, Q, B = drive::Error> = Completed<
+    'i,
+    <H as lending::raw::Head<'d>>::Retired,
+    E,
+    R,
+    C,
+    <Q as executor::Startup>::Error,
+    B,
+>;
+type Driven<T, Q> = Result<ControlFlow<T, executor::Requested<Q>>, drive::Error>;
+type Outcome<R, X, M> = Result<<M as Returned>::Value<R>, Error<<M as Returned>::Retained<R>, X>>;
+type LoanResult<E, R, X, M> =
+    Result<<M as Returned>::Value<R>, lending::Error<E, <M as Returned>::Retained<R>, X>>;
+type Bound<'d> = clock::Bound<clock::Span, Deadline<'d>>;
+
+impl<E, R, C, X, B: Into<drive::Error>> Completed<'_, (), E, R, C, X, B> {
+    pub fn finish<M: Returned>(self, _mode: M) -> LoanResult<E, R, X, M> {
+        match self.state {
+            State::Rejected(error) => Err(lending::Error::Build(error)),
+            State::Clock(error) => Err(lending::Error::Run(Error::Drive(error.into()))),
+            State::Installed {
+                result: Ok((output, quiesce)),
                 disarm,
-            } => {
-                let backing = pin::pin!(executor::raw::Backing::prepared(
-                    &core.token,
-                    lending::raw::Project::exclusive(owner.as_mut()),
-                    park,
-                ));
-                // SAFETY: the body loan ended; this final run owns destruction of the pinned head.
-                let mut app = unsafe { core.resume(backing.as_ref()) };
-                let failure = match quiesce {
-                    Ok(source) => run::quiesce(&mut app, source).err(),
-                    Err(cause) => Some(cause),
-                };
-                let ((), (), cleanup) = life::Core::finish::<(), _, _>(app, failure.is_some(), ());
-                M::closed(output, Shutdown::after(failure, disarm.or(cleanup)))
-                    .map_err(lending::Error::Run)
-            }
-            State::Install {
-                head: park,
-                cause,
+                ..
+            } => M::closed(output, Shutdown::after(quiesce.err(), disarm))
+                .map_err(lending::Error::Run),
+            State::Installed {
+                result: Err(cause),
                 disarm,
-            } => {
-                let backing = pin::pin!(executor::raw::Backing::prepared(
-                    &core.token,
-                    lending::raw::Project::exclusive(owner.as_mut()),
-                    park,
-                ));
-                // SAFETY: failed child cleanup ended its loans; this final run owns head destruction.
-                let app = unsafe { core.resume(backing.as_ref()) };
-                let ((), (), cleanup) = life::Core::finish::<(), _, _>(app, true, ());
-                Err(lending::Error::Run(Error::Install {
-                    cause,
-                    disarm: disarm.or(cleanup),
-                }))
-            }
-        };
-        (result, data)
+                ..
+            } => Err(lending::Error::Run(Error::Install { cause, disarm })),
+        }
     }
 }
 

@@ -1,5 +1,4 @@
 use crate::driver::life::finish;
-pub mod cancel;
 mod complete;
 mod echo;
 pub mod raw;
@@ -8,7 +7,7 @@ use std::{marker, mem};
 
 pub use complete::Complete;
 use dope_sys::{
-    engine::admit::Cancelled,
+    engine::admit,
     io::reactor::event::{
         self, Report, fault,
         kind::{self, Native, Witness},
@@ -353,7 +352,7 @@ impl host::raw::Drain for Arena {
     type Reported = event::Reclaimed<
         Self::Fault,
         poll::Cause,
-        cancel::Failure,
+        crate::CancelRejection,
         route::Token,
         handles::PhysicalSlot,
         accept::Failure,
@@ -420,17 +419,23 @@ impl<'d, C: Class> Flight<'d, C> {
     pub fn try_cancel(
         &mut self,
         driver: &mut driver::Local<'d>,
-    ) -> Result<Cancelled, cancel::Error> {
-        driver.native().try_cancel(self)
-    }
-}
-
-impl<'d, C: Class> Flight<'d, C> {
-    /// Cancellation reserves no new flight, so capacity refusal is queue fullness.
-    pub fn try_stop(
-        &mut self,
-        driver: &mut driver::Local<'d>,
-    ) -> Result<cancel::Outcome, cancel::Failure> {
-        cancel::Outcome::try_from(self.try_cancel(driver))
+    ) -> Result<admit::Cancelled, admit::Error<crate::CancelRejection>> {
+        let echo = self.key();
+        let pending = self.is_pending();
+        match C::KIND {
+            Kind::Accept => driver.cancel::<0>(echo, pending, None),
+            Kind::Recv => driver.cancel::<1>(echo, pending, None),
+            Kind::Send | Kind::Connect => driver.cancel::<2>(echo, pending, None),
+            Kind::Unspecified
+            | Kind::Socket
+            | Kind::Shutdown
+            | Kind::Open
+            | Kind::OneShot
+            | Kind::TaskQueue
+            | Kind::Tuning
+            | Kind::Write
+            | Kind::Read
+            | Kind::Sync => driver.cancel::<3>(echo, pending, None),
+        }
     }
 }

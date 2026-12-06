@@ -1,4 +1,4 @@
-use crate::client::conn::engine::ops::close::gate;
+use crate::client::conn::engine::ops::close::{gate, sealed::close_entry};
 use crate::{
     app::{env, receive},
     client::{
@@ -289,7 +289,7 @@ where
         };
         reason
     };
-    match close::close_entry::<true, _, _, _, _, _, _>(
+    match close_entry::<true, _, _, _, _, _, _>(
         state,
         target,
         (resident, recv),

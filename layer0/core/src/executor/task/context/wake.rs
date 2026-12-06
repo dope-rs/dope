@@ -13,7 +13,7 @@ pub struct RootWaker<'d> {
     target: ready::Target<'d>,
 }
 
-impl<'d> RootWaker<'d> {
+impl RootWaker<'_> {
     pub fn wake(self) {
         self.target.wake();
     }

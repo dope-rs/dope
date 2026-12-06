@@ -416,8 +416,7 @@ fn early_credit_and_output() {
                 socket.nonblock(true);
                 let peer = socket.local_addr().expect("server address");
                 let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-                let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-                Executor(source, settings).try_run(&mut teardown, |core| {
+                recovery::Teardown::new([Id::fixed::<0>()]).try_run(Executor(source, settings), |core| {
                     let (endpoint, bound) = {
                         let driver = core.driver();
                         let bound: Bound<Span> = Duration::from_secs(2).into();
@@ -428,7 +427,7 @@ fn early_credit_and_output() {
                         )
                     };
                     let remote = endpoint.local_addr();
-                    session::Session::run_for(core, endpoint, TIMEOUT, |app| {
+                    session::PROPAGATE.run_for(core, endpoint, TIMEOUT, |app| {
                             let mut payload = (resumed && queued != 0).then(|| {
                                 if policy == Some(Same) {
                                     b"native".to_vec()
@@ -695,8 +694,9 @@ fn early_credit_and_output() {
                             stop.fire().expect("shutdown");
                             app.run(TIMEOUT).map(|_| ())
                     }).expect("native retirement").expect("application");
-                }).expect("driver retirement");
-                teardown.verify().expect("endpoint retirement");
+                })
+                .expect("driver retirement")
+                .expect("endpoint retirement");
                 if !resumed {
                     let ticket = cache
                         .take_tls13_ticket(name)

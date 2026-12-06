@@ -13,14 +13,7 @@ use crate::network::{
             deadline::Kind,
             write::{self, Deferred, End, error::Admission},
         },
-        writer::{
-            flow,
-            memory::{
-                self,
-                direct::{Direct, Progress, advance_send},
-            },
-            state, timers,
-        },
+        writer::{flow, memory, state, timers},
     },
     wire,
 };
@@ -50,7 +43,7 @@ pub(super) struct Writer<
     pub(super) driver: &'a mut driver::Local<'d>,
 }
 
-impl<'a, 'w, 'd: 'a + 'w, ID: Identity, W: wire::Spec + 'w + 'd, B: data::raw::Payload<'d>, K: Copy>
+impl<'a, 'w, 'd, ID: Identity, W: wire::Spec + 'w + 'd, B: data::raw::Payload<'d>, K: Copy>
     Writer<'a, 'w, 'd, ID, W, B, K>
 {
     pub(super) fn reserve<M: exec::Mode, Q, G: bound::Bound>(
@@ -185,14 +178,11 @@ impl<'a, 'w, 'd: 'a + 'w, ID: Identity, W: wire::Spec + 'w + 'd, B: data::raw::P
         work: app::Lease<'a, 'd>,
         end: End,
     ) {
-        self.send.begin(Direct {
-            home,
-            body,
-            progress: Progress::new(total),
-        });
+        self.send.begin(home, total, body);
         self.schedule
             .ensure_send(self.source, self.driver.driver_ref().clock().now());
-        let progress = advance_send(self.source, self.send, slots, self.pending, self.driver);
+        let progress =
+            memory::raw::advance_send(self.source, self.send, slots, self.pending, self.driver);
         let _permit = work.commit();
         self.end(end);
         if !matches!(progress, outcome::Progress::Submitted) {

@@ -110,93 +110,94 @@ fn reuses_sender_vacancy() {
                 .expect("client endpoint");
                 (server, client, bound)
             };
-            let outcome = session::Session::run_for(core, App { server, client }, TIMEOUT, |app| {
-                let first = SlotId::from_index(0);
-                let second = SlotId::from_index(1);
-                loop {
-                    let mut turn = app.turn(bound)?;
-                    if let Some((ends, _)) = turn.step() {
-                        let client = &ends.client;
-                        if client.protocol().error.is_some() {
-                            return Ok(());
-                        }
-                        assert_eq!(client.failure(), None);
-                        if client.protocol().connected == 0b11 {
-                            turn.finish()?;
-                            break;
-                        }
-                    }
-                    turn.wait(bound, Duration::from_millis(1))?;
-                }
-                let mut packet = arena
-                    .try_acquire(PAYLOAD.len())
-                    .expect("original packet owner");
-                packet.payload_mut().copy_from_slice(PAYLOAD);
-                loop {
-                    let mut turn = app.turn(bound)?;
-                    if let Some((mut ends, step)) = turn.step() {
-                        let client = &mut ends.client;
-                        if client.protocol().error.is_some() {
-                            return Ok(());
-                        }
-                        client
-                            .try_datagram(step.now(), first, vec![0])
-                            .expect("first connection queue");
-                        let pointer = packet.payload().as_ptr();
-                        let sender = client
-                            .try_sender(step.now())
-                            .expect("native sender vacancy");
-                        let rejected = match sender.try_send(first, packet) {
-                            Err(rejected) => rejected,
-                            Ok(()) => panic!("queued connection unexpectedly accepted packet"),
-                        };
-                        let (sender, cause) = rejected.into_parts();
-                        let SendFailure::Full(returned) = cause else {
-                            panic!("first connection rejection was not Full");
-                        };
-                        assert_eq!(returned.payload().as_ptr(), pointer);
-                        assert_eq!(arena.available(), 0);
-                        assert_eq!(sender.protocol().connected, 0b11);
-                        match sender.try_send(second, returned) {
-                            Ok(()) => {
+            let outcome =
+                session::PROPAGATE.run_for(core, App { server, client }, TIMEOUT, |app| {
+                    let first = SlotId::from_index(0);
+                    let second = SlotId::from_index(1);
+                    loop {
+                        let mut turn = app.turn(bound)?;
+                        if let Some((ends, _)) = turn.step() {
+                            let client = &ends.client;
+                            if client.protocol().error.is_some() {
+                                return Ok(());
+                            }
+                            assert_eq!(client.failure(), None);
+                            if client.protocol().connected == 0b11 {
                                 turn.finish()?;
                                 break;
                             }
-                            Err(rejected) => {
-                                let (_, cause) = rejected.into_parts();
-                                let SendFailure::Full(returned) = cause else {
-                                    panic!("second connection rejection was not Full");
-                                };
-                                packet = returned;
+                        }
+                        turn.wait(bound, Duration::from_millis(1))?;
+                    }
+                    let mut packet = arena
+                        .try_acquire(PAYLOAD.len())
+                        .expect("original packet owner");
+                    packet.payload_mut().copy_from_slice(PAYLOAD);
+                    loop {
+                        let mut turn = app.turn(bound)?;
+                        if let Some((mut ends, step)) = turn.step() {
+                            let client = &mut ends.client;
+                            if client.protocol().error.is_some() {
+                                return Ok(());
+                            }
+                            client
+                                .try_datagram(step.now(), first, vec![0])
+                                .expect("first connection queue");
+                            let pointer = packet.payload().as_ptr();
+                            let sender = client
+                                .try_sender(step.now())
+                                .expect("native sender vacancy");
+                            let rejected = match sender.try_send(first, packet) {
+                                Err(rejected) => rejected,
+                                Ok(()) => panic!("queued connection unexpectedly accepted packet"),
+                            };
+                            let (sender, cause) = rejected.into_parts();
+                            let SendFailure::Full(returned) = cause else {
+                                panic!("first connection rejection was not Full");
+                            };
+                            assert_eq!(returned.payload().as_ptr(), pointer);
+                            assert_eq!(arena.available(), 0);
+                            assert_eq!(sender.protocol().connected, 0b11);
+                            match sender.try_send(second, returned) {
+                                Ok(()) => {
+                                    turn.finish()?;
+                                    break;
+                                }
+                                Err(rejected) => {
+                                    let (_, cause) = rejected.into_parts();
+                                    let SendFailure::Full(returned) = cause else {
+                                        panic!("second connection rejection was not Full");
+                                    };
+                                    packet = returned;
+                                }
                             }
                         }
+                        turn.wait(bound, Duration::from_millis(1))?;
                     }
-                    turn.wait(bound, Duration::from_millis(1))?;
-                }
-                loop {
-                    let mut turn = app.turn(bound)?;
-                    if let Some((ends, _)) = turn.step() {
-                        if ends.client.protocol().error.is_some() {
-                            return Ok(());
+                    loop {
+                        let mut turn = app.turn(bound)?;
+                        if let Some((ends, _)) = turn.step() {
+                            if ends.client.protocol().error.is_some() {
+                                return Ok(());
+                            }
+                            assert_eq!(ends.client.failure(), None);
                         }
-                        assert_eq!(ends.client.failure(), None);
+                        let count = observed
+                            .borrow()
+                            .datagrams
+                            .iter()
+                            .filter(|(_, data)| data.as_slice() == PAYLOAD)
+                            .count();
+                        if count != 0 && arena.available() == 1 {
+                            assert_eq!(count, 1, "original payload was delivered once");
+                            let _ = turn.finish()?;
+                            break;
+                        }
+                        turn.wait(bound, Duration::from_millis(1))?;
                     }
-                    let count = observed
-                        .borrow()
-                        .datagrams
-                        .iter()
-                        .filter(|(_, data)| data.as_slice() == PAYLOAD)
-                        .count();
-                    if count != 0 && arena.available() == 1 {
-                        assert_eq!(count, 1, "original payload was delivered once");
-                        let _ = turn.finish()?;
-                        break;
-                    }
-                    turn.wait(bound, Duration::from_millis(1))?;
-                }
-                stop.fire().expect("one successful shutdown");
-                app.run(TIMEOUT).map(|_| ())
-            });
+                    stop.fire().expect("one successful shutdown");
+                    app.run(TIMEOUT).map(|_| ())
+                });
             assert!(events.error.is_none(), "{:?}", events.error);
             let observed = observed.borrow();
             assert!(observed.error.is_none(), "{:?}", observed.error);

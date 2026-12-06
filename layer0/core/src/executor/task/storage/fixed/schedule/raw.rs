@@ -31,7 +31,7 @@ pub(in crate::executor::task::storage) struct Node<'d, F, T: Copy> {
     target: T,
 }
 
-impl<'d, F, T: Copy> Node<'d, F, T> {
+impl<F, T: Copy> Node<'_, F, T> {
     // SAFETY: node addresses this exclusive original allocation, initialized or vacant.
     unsafe fn field<P: Variant<F>>(node: *mut Self) -> *mut P::Value {
         const {
@@ -49,9 +49,8 @@ impl<'d, F, T: Copy> Node<'d, F, T> {
 }
 
 /// # Safety
-/// Value is this initialized F variant at the same base. Its discriminant and
-/// safe field mutations preserve F validity. It owns every selected destructor
-/// and preserves all structural pinning obligations.
+/// Value is the initialized F variant at its base, owning its drops and structural pins.
+/// Its discriminant and safe field mutations must keep F valid.
 pub unsafe trait Variant<F> {
     type Value;
 }
@@ -415,7 +414,7 @@ impl<'a, 'd, F, T: Copy, Q: Placement<'a, 'd>> Drop for Vacant<'a, 'd, F, T, Q> 
     }
 }
 
-impl<'a, 'd, F, T: Copy, Source: 'a, P: Variant<F>> Return for State<'a, 'd, F, T, Source, P> {
+impl<'a, F, T: Copy, Source: 'a, P: Variant<F>> Return for State<'a, '_, F, T, Source, P> {
     type Item = ();
 
     fn return_item(self, (): ()) {

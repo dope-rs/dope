@@ -32,7 +32,7 @@ pub struct Queue<'scope, 'w, 'd: 'w, W: wire::Spec, F, ID: Identity> {
     pub(super) failed: F,
 }
 
-impl<'scope, 'w, 'd: 'w, W: wire::Spec + 'd, F, ID: Identity> Queue<'scope, 'w, 'd, W, F, ID> {
+impl<'d, W: wire::Spec + 'd, F, ID: Identity> Queue<'_, '_, 'd, W, F, ID> {
     fn sync_send(
         &self,
         conn: &conn::Ctx<'_, '_, 'd, ID, W, storage::Shared<resident::State<'d>>, (), Fallible>,
@@ -43,8 +43,7 @@ impl<'scope, 'w, 'd: 'w, W: wire::Spec + 'd, F, ID: Identity> Queue<'scope, 'w, 
     }
 }
 
-impl<'scope, 'w, 'd: 'w, W, F, ID: Identity> handler::Application<'w, 'd, ID>
-    for Queue<'scope, 'w, 'd, W, F, ID>
+impl<'w, 'd, W, F, ID: Identity> handler::Application<'w, 'd, ID> for Queue<'_, 'w, 'd, W, F, ID>
 where
     W: wire::Spec + 'd,
     F: FnMut(open::Error<'w, W>),
@@ -135,8 +134,7 @@ where
     }
 }
 
-impl<'scope, 'w, 'd: 'w, W, F, ID: Identity> events::Activity<'w, 'd, ID, Self>
-    for Queue<'scope, 'w, 'd, W, F, ID>
+impl<'w, 'd, W, F, ID: Identity> events::Activity<'w, 'd, ID, Self> for Queue<'_, 'w, 'd, W, F, ID>
 where
     W: wire::Spec + 'd,
     F: FnMut(open::Error<'w, W>),
@@ -164,8 +162,7 @@ where
     }
 }
 
-impl<'scope, 'w, 'd: 'w, W, F, ID: Identity> events::Closing<'w, 'd, ID, Self>
-    for Queue<'scope, 'w, 'd, W, F, ID>
+impl<'w, 'd, W, F, ID: Identity> events::Closing<'w, 'd, ID, Self> for Queue<'_, 'w, 'd, W, F, ID>
 where
     W: wire::Spec + 'd,
     F: FnMut(open::Error<'w, W>),
@@ -209,7 +206,7 @@ where
     }
 }
 
-impl<'scope, 'w, 'd: 'w, W, F, ID: Identity>
+impl<'scope, 'w, 'd, W, F, ID: Identity>
     failures::Policy<'w, 'd, Queue<'scope, 'w, 'd, W, F, ID>, ID>
     for Queue<'scope, 'w, 'd, W, F, ID>
 where

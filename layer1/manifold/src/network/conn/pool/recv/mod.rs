@@ -5,7 +5,10 @@ use dope_core::driver::{
     retained::flight,
     route::{Identity, KeyTag, indices::SlotIndex},
 };
-use o3::{depot::queue::indexed::fifo, mem::slot};
+use o3::{
+    depot::{arena::linked, queue::indexed::fifo},
+    mem::slot,
+};
 
 use crate::network::{
     conn::{event, pool, slot::types},
@@ -17,6 +20,9 @@ pub mod delivery;
 pub mod input;
 pub mod reserve;
 pub mod storage;
+
+type Vacancy<'a, 'd, R> =
+    linked::raw::Vacant<event::Completion<'d, R>, linked::raw::Bound<'a, event::Completion<'d, R>>>;
 
 type Queue = fifo::List<(), SlotIndex>;
 
@@ -30,7 +36,7 @@ pub(crate) struct Borrow<'a, 'd: 'a, ID: Identity, P: storage::raw::Mode, R: 'a 
     pub(crate) storage: P::Bound<'a, 'd, R>,
 }
 
-impl<'s, 'd: 's, ID: Identity, P: storage::raw::Mode, R> Borrow<'s, 'd, ID, P, R> {
+impl<'d, ID: Identity, P: storage::raw::Mode, R> Borrow<'_, 'd, ID, P, R> {
     pub(crate) fn reject(
         &mut self,
         bytes: slot::Occupied<'_, crate::Received<'d>>,

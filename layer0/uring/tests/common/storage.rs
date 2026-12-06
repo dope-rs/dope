@@ -43,7 +43,7 @@ unsafe impl memory::raw::Receive for Layout {
     }
 }
 
-// SAFETY: the fixed two-entry layout has one native scalar in each slot.
+// SAFETY: the fixture uses exactly two receive slots.
 unsafe impl memory::raw::Canary for Layout {
     const LAYOUT: Self = Self::fixed::<2, 4>();
 }

@@ -1,6 +1,6 @@
+use crate::common::Reported;
+use dope_test::reclaim;
 use std::{net, time};
-
-use dope_test::reclaim::Reports;
 
 use dope_core::{
     driver::{
@@ -35,33 +35,11 @@ pub use listener::Listener;
 
 #[derive(Debug)]
 pub enum Failure<R> {
+    Layout(errors::Claim),
+    Native(String),
     Install(creation::Error),
     Application(Error<R>),
-}
-
-pub enum Run<R> {
-    Complete(R),
-    Layout(errors::Claim),
-    Application(Failure<R>),
-    Reclaim(Reports<1>),
-}
-
-#[derive(Debug)]
-pub enum RunError<'a, R> {
-    Layout(&'a errors::Claim),
-    Application(&'a Failure<R>),
-    Reclaim(&'a Reports<1>),
-}
-
-impl<R> Run<R> {
-    pub fn result(&self) -> Result<&R, RunError<'_, R>> {
-        Err(match self {
-            Self::Complete(output) => return Ok(output),
-            Self::Layout(error) => RunError::Layout(error),
-            Self::Application(error) => RunError::Application(error),
-            Self::Reclaim(reports) => RunError::Reclaim(reports),
-        })
-    }
+    Reclaim(Result<Vec<Reported>, reclaim::Error>),
 }
 
 #[derive(Debug)]

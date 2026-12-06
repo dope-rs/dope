@@ -14,7 +14,7 @@ use dope::core::{
     },
     executor::{
         drive::clock::{Bound, Span},
-        session::Session,
+        session::PROPAGATE,
     },
 };
 use dope::runtime::shutdown;
@@ -43,13 +43,11 @@ use std::{sync::Arc, time::Duration};
 fn drop_retires_router() {
     use crate::common::suite::peers::tls;
     use dope_quic::runtime::mux::builder;
-    use dope_test::reclaim::Events;
     use std::pin::pin;
 
     let auth = tls::client([0x42; 32]).expect("client authority");
-    let mut events = Events::default();
     Executor((), settings::Config::default())
-        .try_run(&mut events, |core| {
+        .try_clean(|core| {
             let mut calls = Counter::<0>::default();
             let handle = {
                 let driver = core.driver();
@@ -64,7 +62,6 @@ fn drop_retires_router() {
             assert_eq!(calls.closed, [handle]);
         })
         .expect("driver");
-    events.assert_empty();
 }
 
 #[test]
@@ -108,104 +105,109 @@ fn alias_and_handle_owners() {
                 let mut events = Counter::default();
                 let endpoint = plan.bind(&mut events, core.driver()).expect("install");
                 let remote = endpoint.local_addr();
-                let first = Session::run_for(core, endpoint, TIMEOUT, |app| {
-                    let bound: Bound<Span> = TIMEOUT.into();
-                    let mut first: Option<id::Handle<id::Driver<'_>, 0>> = None;
-                    for row in 0..=usize::from(prior.is_some()) {
-                        udp::send(&socket, remote, &initial).expect("send datagram");
-                        let (handle, received) = loop {
-                            let mut turn = app.turn(bound).expect("install");
-                            if let Some((mut endpoint, step)) = turn.step()
-                                && let Some(handle) = endpoint.sole()
-                            {
-                                let received = {
-                                    let (_, _, view) = endpoint.inspect(handle).expect("installed");
-                                    let mut cids = view.path().local.cids();
-                                    assert_ne!(cids.next().expect("issued CID").1, dcid.as_slice());
-                                    assert!(cids.next().is_none());
-                                    view.output().activity.amplification_received
-                                };
-                                assert_eq!(endpoint.handler().created, row + 1);
-                                if let Some(foreign) = prior
-                                    && row == 0
-                                {
-                                    assert_eq!(foreign.position(), handle.position());
-                                    assert_eq!(foreign.generation(), handle.generation());
-                                    assert_ne!(foreign.domain(), handle.domain());
-                                    assert_eq!(
-                                        endpoint.connections(step.now()).try_close(foreign),
-                                        Err(Access::InvalidHandle)
-                                    );
-                                    assert!(endpoint.handler().closed.is_empty());
-                                }
-                                turn.finish().expect("installed");
-                                break (handle, received);
-                            }
-                            turn.wait(bound, Duration::from_millis(10)).expect("wait");
-                        };
-                        if let Some(previous) = first {
-                            assert_eq!(handle.index(), previous.index());
-                            assert_eq!(handle.generation(), previous.generation() + 1);
-                            break;
-                        } else {
-                            first = Some(handle);
-                        }
-                        if prior.is_some() {
+                let first = PROPAGATE
+                    .run_for(core, endpoint, TIMEOUT, |app| {
+                        let bound: Bound<Span> = TIMEOUT.into();
+                        let mut first: Option<id::Handle<id::Driver<'_>, 0>> = None;
+                        for row in 0..=usize::from(prior.is_some()) {
                             udp::send(&socket, remote, &initial).expect("send datagram");
-                        }
-                        wait_for(app, bound, WAIT, |Step(mut endpoint, step)| {
-                            let (_, _, view) = endpoint.inspect(handle).expect("live alias");
-                            let output = view.output();
-                            if prior.is_none()
-                                || output.activity.amplification_received
-                                    >= received + initial.len() as u64
-                            {
-                                if output.recovery.rtt.smoothed_rtt.is_some() {
-                                    assert_eq!(endpoint.sole(), Some(handle));
-                                    assert_eq!(endpoint.handler().created, row + 1);
-                                    endpoint
-                                        .connections(step.now())
-                                        .try_close(handle)
-                                        .expect("own handle");
-                                    return true;
-                                }
-                                if let Some(wire) = udp::recv(&socket, remote, &mut buffer)
-                                    .expect("receive datagram")
+                            let (handle, received) = loop {
+                                let mut turn = app.turn(bound).expect("install");
+                                if let Some((mut endpoint, step)) = turn.step()
+                                    && let Some(handle) = endpoint.sole()
                                 {
-                                    let _ = peer
-                                        .receive(wire, &socket, remote, None)
-                                        .expect("TLS flight");
+                                    let received = {
+                                        let (_, _, view) =
+                                            endpoint.inspect(handle).expect("installed");
+                                        let mut cids = view.path().local.cids();
+                                        assert_ne!(
+                                            cids.next().expect("issued CID").1,
+                                            dcid.as_slice()
+                                        );
+                                        assert!(cids.next().is_none());
+                                        view.output().activity.amplification_received
+                                    };
+                                    assert_eq!(endpoint.handler().created, row + 1);
+                                    if let Some(foreign) = prior
+                                        && row == 0
+                                    {
+                                        assert_eq!(foreign.position(), handle.position());
+                                        assert_eq!(foreign.generation(), handle.generation());
+                                        assert_ne!(foreign.domain(), handle.domain());
+                                        assert_eq!(
+                                            endpoint.connections(step.now()).try_close(foreign),
+                                            Err(Access::InvalidHandle)
+                                        );
+                                        assert!(endpoint.handler().closed.is_empty());
+                                    }
+                                    turn.finish().expect("installed");
+                                    break (handle, received);
                                 }
-                            }
-                            false
-                        })
-                        .expect("own close");
-                        loop {
-                            let mut turn = app.turn(bound).expect("retire");
-                            if let Some((mut endpoint, step)) = turn.step()
-                                && endpoint.is_empty()
-                            {
-                                assert_eq!(endpoint.handler().closed.last(), Some(&handle));
-                                assert_eq!(endpoint.handler().closed.len(), row + 1);
-                                assert!(endpoint.inspect(handle).is_none());
-                                endpoint.connections(step.now()).run(handle, |conn| {
-                                    assert!(matches!(conn, Err(Access::InvalidHandle)))
-                                });
-                                if !turn.finish().expect("retired") && prior.is_none() {
-                                    app.complete(bound).expect("first native completion");
-                                }
+                                turn.wait(bound, Duration::from_millis(10)).expect("wait");
+                            };
+                            if let Some(previous) = first {
+                                assert_eq!(handle.index(), previous.index());
+                                assert_eq!(handle.generation(), previous.generation() + 1);
                                 break;
+                            } else {
+                                first = Some(handle);
                             }
-                            turn.wait(bound, Duration::from_millis(10)).expect("wait");
+                            if prior.is_some() {
+                                udp::send(&socket, remote, &initial).expect("send datagram");
+                            }
+                            wait_for(app, bound, WAIT, |Step(mut endpoint, step)| {
+                                let (_, _, view) = endpoint.inspect(handle).expect("live alias");
+                                let output = view.output();
+                                if prior.is_none()
+                                    || output.activity.amplification_received
+                                        >= received + initial.len() as u64
+                                {
+                                    if output.recovery.rtt.smoothed_rtt.is_some() {
+                                        assert_eq!(endpoint.sole(), Some(handle));
+                                        assert_eq!(endpoint.handler().created, row + 1);
+                                        endpoint
+                                            .connections(step.now())
+                                            .try_close(handle)
+                                            .expect("own handle");
+                                        return true;
+                                    }
+                                    if let Some(wire) = udp::recv(&socket, remote, &mut buffer)
+                                        .expect("receive datagram")
+                                    {
+                                        let _ = peer
+                                            .receive(wire, &socket, remote, None)
+                                            .expect("TLS flight");
+                                    }
+                                }
+                                false
+                            })
+                            .expect("own close");
+                            loop {
+                                let mut turn = app.turn(bound).expect("retire");
+                                if let Some((mut endpoint, step)) = turn.step()
+                                    && endpoint.is_empty()
+                                {
+                                    assert_eq!(endpoint.handler().closed.last(), Some(&handle));
+                                    assert_eq!(endpoint.handler().closed.len(), row + 1);
+                                    assert!(endpoint.inspect(handle).is_none());
+                                    endpoint.connections(step.now()).run(handle, |conn| {
+                                        assert!(matches!(conn, Err(Access::InvalidHandle)))
+                                    });
+                                    if !turn.finish().expect("retired") && prior.is_none() {
+                                        app.complete(bound).expect("first native completion");
+                                    }
+                                    break;
+                                }
+                                turn.wait(bound, Duration::from_millis(10)).expect("wait");
+                            }
                         }
-                    }
-                    if let Some(stop) = shutdown {
-                        stop.fire().expect("shutdown");
-                        let _ = app.run(TIMEOUT).expect("application");
-                    }
-                    first.expect("first installation")
-                })
-                .expect("native retirement");
+                        if let Some(stop) = shutdown {
+                            stop.fire().expect("shutdown");
+                            let _ = app.run(TIMEOUT).expect("application");
+                        }
+                        first.expect("first installation")
+                    })
+                    .expect("native retirement");
                 assert!(events.received.is_none(), "{:?}", events.received);
                 assert_eq!(events.certificates, 0);
                 prior = Some(first);
@@ -267,79 +269,79 @@ fn shares_server_cid() {
     let socket = Socket::bind(BIND).expect("peer socket");
     socket.nonblock(true);
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-    let mut teardown = recovery::Teardown::new([route::Id::fixed::<0>()]);
-    Executor(source, settings)
-        .try_run(&mut teardown, |core| {
+    recovery::Teardown::new([route::Id::fixed::<0>()])
+        .try_run(Executor(source, settings), |core| {
             let mut events = Counter::default();
             let endpoint = plan.bind(&mut events, core.driver()).expect("install");
             let remote = endpoint.local_addr();
-            Session::run_for(core, endpoint, TIMEOUT, |app| {
-                let bound: Bound<Span> = TIMEOUT.into();
-                let mut issued = None;
-                let mut buffer = [0; 2048];
-                udp::send(&socket, remote, &peer.initial().expect("Initial"))
-                    .expect("send datagram");
-                while peer.tls.is_handshaking() {
-                    if let Some(wire) =
-                        udp::recv(&socket, remote, &mut buffer).expect("receive datagram")
-                    {
-                        if let Ok(long::Parsed::Initial(header)) =
-                            long::raw::Sequence::first(&mut &mut *wire)
+            PROPAGATE
+                .run_for(core, endpoint, TIMEOUT, |app| {
+                    let bound: Bound<Span> = TIMEOUT.into();
+                    let mut issued = None;
+                    let mut buffer = [0; 2048];
+                    udp::send(&socket, remote, &peer.initial().expect("Initial"))
+                        .expect("send datagram");
+                    while peer.tls.is_handshaking() {
+                        if let Some(wire) =
+                            udp::recv(&socket, remote, &mut buffer).expect("receive datagram")
                         {
-                            let header = header.scid();
-                            assert_ne!(header.as_slice(), original.as_slice());
-                            if let Some(previous) = issued.replace(header) {
-                                assert_eq!(header.as_slice(), previous.as_slice());
+                            if let Ok(long::Parsed::Initial(header)) =
+                                long::raw::Sequence::first(&mut &mut *wire)
+                            {
+                                let header = header.scid();
+                                assert_ne!(header.as_slice(), original.as_slice());
+                                if let Some(previous) = issued.replace(header) {
+                                    assert_eq!(header.as_slice(), previous.as_slice());
+                                }
                             }
+                            let _ = peer
+                                .receive(wire, &socket, remote, None)
+                                .expect("TLS flight");
                         }
-                        let _ = peer
-                            .receive(wire, &socket, remote, None)
-                            .expect("TLS flight");
+                        app.turn(bound)
+                            .expect("handshake")
+                            .wait(bound, Duration::from_millis(10))
+                            .expect("wait");
                     }
-                    app.turn(bound)
-                        .expect("handshake")
-                        .wait(bound, Duration::from_millis(10))
-                        .expect("wait");
-                }
-                let issued = issued.expect("server Initial");
-                let offer = param::Codec::decode(
-                    peer.tls
-                        .quic_transport_parameters()
-                        .expect("peer parameters"),
-                )
-                .expect("parameters");
-                assert_eq!(
-                    offer.identity().initial().map(|cid| cid.as_slice()),
-                    Some(issued.as_slice())
-                );
-                udp::send(&socket, remote, &peer.finish(None).expect("Finished"))
-                    .expect("send datagram");
-                loop {
-                    let endpoint = app.inspect();
-                    if let Some((_, _, view)) =
-                        endpoint.sole().and_then(|key| endpoint.inspect(key))
-                        && view.output().lifecycle.state.is_ready()
-                    {
-                        assert!(
-                            view.path()
-                                .local
-                                .cids()
-                                .any(|(_, cid)| cid == issued.as_slice())
-                        );
-                        break;
+                    let issued = issued.expect("server Initial");
+                    let offer = param::Codec::decode(
+                        peer.tls
+                            .quic_transport_parameters()
+                            .expect("peer parameters"),
+                    )
+                    .expect("parameters");
+                    assert_eq!(
+                        offer.identity().initial().map(|cid| cid.as_slice()),
+                        Some(issued.as_slice())
+                    );
+                    udp::send(&socket, remote, &peer.finish(None).expect("Finished"))
+                        .expect("send datagram");
+                    loop {
+                        let endpoint = app.inspect();
+                        if let Some((_, _, view)) =
+                            endpoint.sole().and_then(|key| endpoint.inspect(key))
+                            && view.output().lifecycle.state.is_ready()
+                        {
+                            assert!(
+                                view.path()
+                                    .local
+                                    .cids()
+                                    .any(|(_, cid)| cid == issued.as_slice())
+                            );
+                            break;
+                        }
+                        app.turn(bound)
+                            .expect("establish")
+                            .wait(bound, Duration::from_millis(10))
+                            .expect("wait");
                     }
-                    app.turn(bound)
-                        .expect("establish")
-                        .wait(bound, Duration::from_millis(10))
-                        .expect("wait");
-                }
-                stop.fire().expect("shutdown");
-                app.run(TIMEOUT).map(|_| ())
-            })
-            .expect("native retirement")
-            .expect("application");
+                    stop.fire().expect("shutdown");
+                    app.run(TIMEOUT).map(|_| ())
+                })
+                .expect("native retirement")
+                .expect("application");
             assert!(events.received.is_none(), "{:?}", events.received);
         })
-        .expect("driver retirement");
-    teardown.verify().expect("receive reclaimed");
+        .expect("driver retirement")
+        .expect("receive reclaimed");
 }

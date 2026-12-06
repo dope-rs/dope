@@ -1,12 +1,8 @@
 use crate::conn::output::transmit::packet::{records, seals};
 use crate::conn::output::{
-    control::encode::{self, Transaction as _},
+    control::encode,
     journals::{self, Transmission},
-    transmit::{
-        Admission,
-        builder::{ack, app::terminal},
-        permit::fit,
-    },
+    transmit::{Admission, builder, permit::fit},
 };
 use crate::conn::stream::state::transmit::{
     self,
@@ -71,14 +67,13 @@ pub(in crate::conn::output::transmit::packet) unsafe fn write<
         return Ok(None);
     }
     let close = if let Some(close) = close {
-        let Some((code, fixed)) = terminal::admit(close, K::EPOCH, limit) else {
+        let Some(close) = builder::Close::admit(close, K::EPOCH, limit) else {
             return Ok(None);
         };
-        Some((close, code, fixed))
+        Some(close)
     } else {
         None
     };
-    let room = limit;
     let limit = limit.get();
     let prefix = target.prefix();
     let start = prefix.len();
@@ -108,19 +103,19 @@ pub(in crate::conn::output::transmit::packet) unsafe fn write<
         let (_, storage) = unsafe { out.spare_parts() };
         let body = unsafe { slice::from_raw_parts_mut(storage.as_mut_ptr().add(body), limit) };
         let mut frames = write::raw::Slice::uninit(body);
-        if let Some((close, code, fixed)) = close {
-            // SAFETY: the original fit and truncation retain this complete close extent.
-            unsafe {
-                terminal::write_close(
-                    close,
-                    conn.peer.local,
-                    &mut frames,
-                    room,
-                    fixed,
-                    code,
-                    K::EPOCH,
-                )
-            }?;
+        if let Some(close) = close {
+            // SAFETY: fit admitted this close in the same packet body.
+            unsafe { builder::raw::close(close, &mut frames) }?;
+            if K::TYPE == LONG_INITIAL
+                && matches!(conn.peer.local, Initiator::Client)
+                && frames.as_ref().len() < limit
+            {
+                let pad = limit - frames.as_ref().len();
+                // SAFETY: this packet retains the complete admitted Initial body.
+                unsafe {
+                    encode::raw::Transaction::fill_exact(&mut frames, pad, frame::TYPE_PADDING)
+                }?;
+            }
             flight = false;
         } else if K::TYPE == LONG_ZERO_RTT {
             if PTO {
@@ -156,7 +151,7 @@ pub(in crate::conn::output::transmit::packet) unsafe fn write<
             let end = if PTO { limit - 1 } else { limit };
             ack = if K::TYPE == LONG_INITIAL {
                 unsafe {
-                    ack::append::<kind::Initial, ACK, _>(
+                    builder::raw::ack::<kind::Initial, ACK, _>(
                         &conn.receive.packet_numbers,
                         now,
                         &mut frames,
@@ -165,7 +160,7 @@ pub(in crate::conn::output::transmit::packet) unsafe fn write<
                 }?
             } else {
                 unsafe {
-                    ack::append::<kind::Handshake, ACK, _>(
+                    builder::raw::ack::<kind::Handshake, ACK, _>(
                         &conn.receive.packet_numbers,
                         now,
                         &mut frames,
@@ -210,7 +205,9 @@ pub(in crate::conn::output::transmit::packet) unsafe fn write<
                 && frames.as_ref().len() < limit;
             if padded {
                 let needed = limit - frames.as_ref().len();
-                unsafe { frames.fill_exact(needed, frame::TYPE_PADDING) }?;
+                unsafe {
+                    encode::raw::Transaction::fill_exact(&mut frames, needed, frame::TYPE_PADDING)
+                }?;
             }
             flight = elicit || padded;
         }
@@ -297,7 +294,7 @@ pub(in crate::conn::output::transmit::packet) unsafe fn write<
         .map_err(Admission::Protection)?;
     Commit::commit(out);
     let crypto = prepared.map(Prepared::commit);
-    let sent = journals::Sent::sealed(
+    let sent = journals::Packet::sealed(
         number,
         Transmission::new(K::TYPE == LONG_ZERO_RTT, elicit, flight),
         bytes,
@@ -335,7 +332,7 @@ pub(in crate::conn::output::transmit::packet) unsafe fn write<
 }
 
 pub(in crate::conn::output::transmit::packet) unsafe fn probe<
-    W: encode::Transaction,
+    W: encode::raw::Transaction,
     const S: usize,
 >(
     state: &mut transmit::State<'_>,
@@ -346,7 +343,8 @@ pub(in crate::conn::output::transmit::packet) unsafe fn probe<
 ) -> Result<bool, W::ExactError> {
     let mut work = state.deliveries.probe_work();
     while let Some(vacant) = streams.vacancy() {
-        let Some(next) = (unsafe { log::probe(state, &mut work, vacant.as_slice(), out, limit) })?
+        let Some(next) =
+            (unsafe { log::raw::Scan::probe(state, &mut work, vacant.as_slice(), out, limit) })?
         else {
             break;
         };

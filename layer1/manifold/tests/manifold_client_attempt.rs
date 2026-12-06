@@ -1,4 +1,4 @@
-use dope_core::executor::{Build as _, session::Session};
+use dope_core::executor::{Build as _, session::PROPAGATE};
 pub mod common;
 
 use std::{rc::Rc, time::Duration};
@@ -200,7 +200,7 @@ fn cancel_before_reuse() {
                 .expect("connector construction");
 
                 let start = clock::Deadline::from(sess.driver().driver_ref().clock().now());
-                let result = Session::run_at(sess, core, start, Duration::from_secs(2), |app| {
+                let result = PROPAGATE.run_at(sess, core, start, Duration::from_secs(2), |app| {
                     app.drive_on(start, Cancellation { lease: Some(lease) })
                         .expect("cancellation drive");
                     assert!(source.has_room(), "cancelled generation must retire");
@@ -279,7 +279,7 @@ fn cancel_retires_connected() {
                     )
                     .expect("connector construction");
 
-                Session::run_for(session, engine, Duration::from_secs(2), |app| {
+                PROPAGATE.run_for(session, engine, Duration::from_secs(2), |app| {
                     fibers::TEST
                         .try_pause(app, Duration::from_millis(100))
                         .expect("quiet connected peer");
@@ -369,7 +369,7 @@ fn late_connect_retires() {
                     let due = start
                         .try_add(Throughput::CONNECT_DEADLINE.get())
                         .expect("connect deadline");
-                    let result = Session::run_at(
+                    let result = PROPAGATE.run_at(
                         session,
                         Observed {
                             listener: engine,

@@ -1,4 +1,4 @@
-use dope_manifold::client::app::SendEvents;
+use dope_manifold::client::{Destination, app::SendEvents};
 use dope_manifold::network::conn::egress::metadata::Queue;
 use dope_manifold::network::wire::terminal;
 use o3::mem::slot;
@@ -338,11 +338,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, const TAKE: bool, const REPORT: bool>
     fn decode<A: work::Admission>(
         &mut self,
         input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, W>,
-        _: (
-            conn::Id<'d, KeyTag<0>>,
-            ready::Target<'d>,
-            Queue<'_, 'd, Shared>,
-        ),
+        _: Destination<'_, 'd, Shared>,
         _: &resident::Budget<'d>,
         work: &mut A,
         _: &conn::Closing,
@@ -359,11 +355,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, const TAKE: bool, const REPORT: bool>
     fn decode_eof<A: work::Admission>(
         &mut self,
         input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, W>,
-        _: (
-            conn::Id<'d, KeyTag<0>>,
-            ready::Target<'d>,
-            Queue<'_, 'd, Shared>,
-        ),
+        _: Destination<'_, 'd, Shared>,
         _: &resident::Budget<'d>,
         work: &mut A,
         close: &impl close::Request,

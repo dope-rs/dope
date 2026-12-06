@@ -6,7 +6,7 @@ use rustls::{Error, HandshakeKind, pki_types::CertificateDer, quic};
 use crate::conn::life::options::capacity;
 use crate::conn::life::tls::clients;
 use crate::conn::wire::crypto::tx;
-use crate::conn::wire::ingress::events;
+use crate::conn::wire::ingress::{events, frames};
 use crate::conn::{self, stream::state, wire};
 use crate::proto::param;
 use crate::security::{crypto, qkdf};
@@ -55,9 +55,11 @@ impl<const DOMAIN: u8> Handshake<DOMAIN, ()> {
 
 impl<const DOMAIN: u8, A> Handshake<DOMAIN, A> {
     pub fn certs(&self) -> Option<&[CertificateDer<'_>]> {
-        (!self.tls.is_handshaking())
-            .then(|| self.tls.peer_certificates())
-            .flatten()
+        if self.tls.is_handshaking() {
+            None
+        } else {
+            self.tls.peer_certificates()
+        }
     }
 
     pub(in crate::conn) fn try_new(
@@ -77,7 +79,8 @@ impl<const DOMAIN: u8, A> Handshake<DOMAIN, A> {
     }
 
     pub(in crate::conn) fn try_start(&mut self) -> Result<(), conn::Error> {
-        self.advance().map(|_| ())
+        self.advance()?;
+        Ok(())
     }
 
     pub(in crate::conn) fn early_params(&self) -> Option<Result<&[u8], conn::Error>> {
@@ -184,119 +187,116 @@ impl<const DOMAIN: u8, A> Handshake<DOMAIN, A> {
     }
 }
 
-impl<const DOMAIN: u8> conn::Protocol<DOMAIN> {
-    pub(in crate::conn::wire) fn read_crypto<'d, B, J, F, E, const TRACKED: usize>(
-        &mut self,
-        meta: &wire::ingress::frames::PacketMeta,
-        data: &[u8],
-        streams: &mut state::State<'d, B>,
-        peer: &mut conn::PeerState<TRACKED>,
-        observer: &mut events::Datagram<'_, J, F, E>,
-    ) -> Result<(), conn::Error>
-    where
-        B: Recv,
-        J: Copy,
-        F: Copy,
-        E: events::Sink<J, F>,
-    {
-        let epoch = meta.epoch();
-        let now = meta.now;
-        let Self {
-            egress,
-            control: ctrl,
-            handshake: session,
-            path,
-        } = self;
-        let local = peer.local;
-        let params = &mut peer.transport_params;
-        if matches!(session.progress.state, State::Failed) {
+pub(in crate::conn::wire) fn read<'d, B, J, F, E, const DOMAIN: u8, const TRACKED: usize>(
+    protocol: &mut conn::Protocol<DOMAIN>,
+    meta: &frames::PacketMeta,
+    data: &[u8],
+    streams: &mut state::State<'d, B>,
+    peer: &mut conn::PeerState<TRACKED>,
+    observer: &mut events::Datagram<'_, J, F, E>,
+) -> Result<(), conn::Error>
+where
+    B: Recv,
+    J: Copy,
+    F: Copy,
+    E: events::Sink<J, F>,
+{
+    let epoch = meta.epoch();
+    let now = meta.now;
+    let conn::Protocol {
+        egress,
+        control: ctrl,
+        handshake: session,
+        path,
+    } = protocol;
+    let local = peer.local;
+    let params = &mut peer.transport_params;
+    if matches!(session.progress.state, State::Failed) {
+        return Err(conn::Error::ProtocolViolation);
+    }
+    if epoch != session.progress.read {
+        session.progress.state = State::Failed;
+        return Err(conn::Error::Tls(wire::Tls::Epoch(epoch)));
+    }
+    if let Err(error) = session.tls.read_hs(data) {
+        session.progress.state = State::Failed;
+        if matches!(
+            error,
+            Error::InvalidCertificate(_)
+                | Error::InvalidCertRevocationList(_)
+                | Error::NoCertificatesPresented
+                | Error::UnsupportedNameType
+        ) {
+            observer.certificate(&error);
+        }
+        return Err(conn::Error::Handshake(wire::Handshake {
+            error,
+            alert: session.tls.alert(),
+        }));
+    }
+    let change = session.advance()?;
+    if change.reject_early {
+        peer.reconcile.insert(conn::Effects::EARLY_DATA_REJECTED);
+        peer.reconcile.project(conn::DeadlineMode::Exact);
+        if conn::Epoch::Application
+            .bind(&egress.recovery.spaces)
+            .largest_acked
+            .is_some()
+        {
             return Err(conn::Error::ProtocolViolation);
         }
-        if epoch != session.progress.read {
-            session.progress.state = State::Failed;
-            return Err(conn::Error::Tls(wire::Tls::Epoch(epoch)));
-        }
-        if let Err(error) = session.tls.read_hs(data) {
-            session.progress.state = State::Failed;
-            if matches!(
-                error,
-                Error::InvalidCertificate(_)
-                    | Error::InvalidCertRevocationList(_)
-                    | Error::NoCertificatesPresented
-                    | Error::UnsupportedNameType
-            ) {
-                observer.certificate(&error);
-            }
-            return Err(conn::Error::Handshake(wire::Handshake {
-                error,
-                alert: session.tls.alert(),
-            }));
-        }
-        let change = session.advance()?;
-        if change.reject_early {
-            peer.reconcile.insert(conn::Effects::EARLY_DATA_REJECTED);
-            peer.reconcile.project(conn::DeadlineMode::Exact);
-            if conn::Epoch::Application
-                .bind(&egress.recovery.spaces)
-                .largest_acked
-                .is_some()
-            {
-                return Err(conn::Error::ProtocolViolation);
-            }
-            egress
-                .recovery
-                .packet_journals
-                .requeue::<true, DOMAIN, B>(ctrl, session, streams);
-            streams.transmit.reject_early(ctrl)?;
-            egress.try_update(&session.keys, streams.local(), now)?;
-        }
-        if change.done {
-            let keys = session.keys.try_pending()?;
-            let encoded = session.tls.quic_transport_parameters();
-            let early = session.peer.is_early();
-            let remote =
-                param::Codec::decode(encoded.ok_or(conn::Error::TransportParameterMismatch)?)?;
-            finish::try_check_peer(&remote, path, params.as_ref(), local, early)?;
-            let id = remote.identity();
-            let flow = remote.flow();
-            let timing = remote.timing();
-            keys.activate();
-            if matches!(local, Initiator::Client)
-                && let Some(token) = id.reset()
-            {
-                path.peer.set_token(token);
-            }
-            let mut counts = [flow.bidi_count(), flow.uni_count()];
-            let transmit = &mut streams.transmit;
-            if early {
-                for (count, previous) in counts.iter_mut().zip(streams.local_initiated.peer_max) {
-                    *count = (*count).max(previous);
-                }
-                transmit.peer.data_credit.raise(flow.initial_data(), ctrl);
-            } else {
-                transmit.peer.data_credit.replace(flow.initial_data(), ctrl);
-            }
-            transmit.set_credit(&remote, local, early, ctrl);
-            streams.local_initiated.peer_max = counts;
-            egress
-                .cc
-                .set_peer_max(flow.udp_max())
-                .ok_or(conn::Error::TransportParameterMismatch)?;
-            egress.recovery.peer_max_ack_delay =
-                time::Duration::from_millis(u64::from(timing.ack_ms()));
-            path.local.issue(id.cid_limit(), &mut egress.derived);
-            *params = Some(remote);
-            egress.lifecycle.state = conn::State::Established;
-            egress.lifecycle.deadline = None;
-            if matches!(local, Initiator::Server) {
-                egress.lifecycle.handshake_confirmed = true;
-            }
-            egress.derived.establish(local);
-        }
-        if change.keys_changed {
-            peer.reconcile.project(conn::DeadlineMode::Exact);
-            egress.try_update(&session.keys, local, now)?;
-        }
-        Ok(())
+        egress
+            .recovery
+            .packet_journals
+            .requeue::<true, DOMAIN, B>(ctrl, session, streams);
+        streams.transmit.reject_early(ctrl)?;
+        egress.try_update(&session.keys, streams.local(), now)?;
     }
+    if change.done {
+        let keys = session.keys.try_pending()?;
+        let encoded = session.tls.quic_transport_parameters();
+        let early = session.peer.is_early();
+        let remote = param::Codec::decode(encoded.ok_or(conn::Error::TransportParameterMismatch)?)?;
+        finish::try_check_peer(&remote, path, params.as_ref(), local, early)?;
+        let id = remote.identity();
+        let flow = remote.flow();
+        let timing = remote.timing();
+        keys.activate();
+        if matches!(local, Initiator::Client)
+            && let Some(token) = id.reset()
+        {
+            path.peer.set_token(token);
+        }
+        let mut counts = [flow.bidi_count(), flow.uni_count()];
+        let transmit = &mut streams.transmit;
+        if early {
+            for (count, previous) in counts.iter_mut().zip(streams.local_initiated.peer_max) {
+                *count = (*count).max(previous);
+            }
+            transmit.peer.data_credit.raise(flow.initial_data(), ctrl);
+        } else {
+            transmit.peer.data_credit.replace(flow.initial_data(), ctrl);
+        }
+        transmit.set_credit(&remote, local, early, ctrl);
+        streams.local_initiated.peer_max = counts;
+        egress
+            .cc
+            .set_peer_max(flow.udp_max())
+            .ok_or(conn::Error::TransportParameterMismatch)?;
+        egress.recovery.peer_max_ack_delay =
+            time::Duration::from_millis(u64::from(timing.ack_ms()));
+        path.local.issue(id.cid_limit(), &mut egress.derived);
+        *params = Some(remote);
+        egress.lifecycle.state = conn::State::Established;
+        egress.lifecycle.deadline = None;
+        if matches!(local, Initiator::Server) {
+            egress.lifecycle.handshake_confirmed = true;
+        }
+        egress.derived.establish(local);
+    }
+    if change.keys_changed {
+        peer.reconcile.project(conn::DeadlineMode::Exact);
+        egress.try_update(&session.keys, local, now)?;
+    }
+    Ok(())
 }

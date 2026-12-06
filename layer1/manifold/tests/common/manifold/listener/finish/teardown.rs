@@ -125,7 +125,7 @@ pub struct App<'w, 'd: 'w, W: wire::Spec + 'w = Teardown> {
 
 impl<
     'w,
-    'd: 'w,
+    'd,
     ID: route::Identity,
     W: wire::Spec<OpenFailure = failure::Never, TerminalFailure = failure::Never> + 'd,
 > Application<'w, 'd, ID> for App<'w, 'd, W>

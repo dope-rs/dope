@@ -5,7 +5,9 @@ use dope_core::executor::task::{Fiber, Race, Task, context::PollCall, time::slee
 
 use crate::fibers::Delay;
 
+#[pin_project::pin_project]
 pub struct Within<'d, F> {
+    #[pin]
     race: Task<Race<F, Delay<'d>>>,
 }
 
@@ -21,9 +23,7 @@ impl<'d, F: Fiber<'d>> Fiber<'d> for Within<'d, F> {
     type Output = Result<Option<F::Output>, sleep::Error>;
     fn poll(call: PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
         let (this, admit) = call.into_admit();
-        // SAFETY: the private race remains pinned and this owner has no Drop.
-        let race = unsafe { this.map_unchecked_mut(|this| &mut this.race) };
-        let (polled, _) = admit.poll(race);
+        let (polled, _) = admit.poll(this.project().race);
         polled.map(|result| match result {
             Either::Left(output) => Ok(Some(output)),
             Either::Right(result) => result.map(|()| None),

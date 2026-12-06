@@ -1,6 +1,7 @@
-use crate::network::conn::pool;
-use crate::network::conn::pool::recv::{input, storage::tail};
-use crate::network::wire;
+use crate::network::{
+    conn::pool::{self, recv::input},
+    wire,
+};
 use dope_core::driver::{
     route::{
         Identity, KeyTag,
@@ -8,50 +9,28 @@ use dope_core::driver::{
     },
     schedule::maint,
 };
-use node::{Next, Node, State};
+use node::{Node, State};
 use o3::{
     alloc,
-    depot::{self, arena::slab, index::Initialized, queue::indexed::fifo::store},
+    depot::{arena::slab, queue::indexed::fifo::store},
 };
 use std::{cell, mem};
 
 mod node;
+mod sealed;
 
 pub(crate) struct Queue<'d, ID: Identity> {
     nodes: store::Store<(), Node<'d, ID>, 1, ()>,
-    topology: cell::Cell<Topology<'d, ID>>,
-    status: cell::Cell<Status>,
-    claimed: cell::Cell<Lock<'d, ID>>,
-    capacity_claim: cell::Cell<Lock<'d, ID>>,
-}
-
-struct Detached<'a, 'd, ID: Identity> {
-    index: pool::Physical<'d, ID>,
-    node: &'a Node<'d, ID>,
+    topology: cell::Cell<Option<Chain<'d, ID>>>,
+    draining: cell::Cell<bool>,
+    claimed: cell::Cell<Option<pool::Physical<'d, ID>>>,
+    capacity_claim: cell::Cell<Option<pool::Physical<'d, ID>>>,
 }
 
 #[derive(Clone, Copy)]
 struct Chain<'d, ID: Identity> {
     head: pool::Physical<'d, ID>,
     tail: pool::Physical<'d, ID>,
-}
-
-#[derive(Clone, Copy)]
-enum Topology<'d, ID: Identity> {
-    Empty,
-    Occupied(Chain<'d, ID>),
-}
-
-#[derive(Clone, Copy)]
-enum Lock<'d, ID: Identity> {
-    Free,
-    Held(pool::Physical<'d, ID>),
-}
-
-#[derive(Clone, Copy)]
-enum Status {
-    Ready,
-    Draining,
 }
 
 #[derive(Clone, Copy)]
@@ -67,21 +46,13 @@ impl<'d, ID: Identity> Queue<'d, ID> {
         slab: &'a mut table::Slab<T, ID>,
         capacity: conn::Capacity,
     ) -> Result<vacant::Entry<'a, T, ID>, slab::Vacancy> {
-        let excluded = match self.claimed.get() {
-            Lock::Free => None,
-            Lock::Held(head) => {
-                let slot = head.lane();
-                if table::Capacity::from(capacity).contains(slot) {
-                    let physical = unsafe { depot::raw::Proof::new((&*slab, slot)) };
-                    table::Slab::current(physical).is_none().then_some(slot)
-                } else {
-                    None
-                }
-            }
-        };
-        let grant = match excluded {
-            Some(slot) => slab.access().try_except(capacity, slot),
-            None => slab.access().try_head(capacity),
+        let grant = if let Some(head) = self.claimed.get()
+            && table::Capacity::from(capacity).contains(head.lane())
+            && sealed::current(slab, head).is_none()
+        {
+            slab.access().try_except(capacity, head.lane())
+        } else {
+            slab.access().try_head(capacity)
         }?;
         Ok(grant.reserve())
     }
@@ -89,10 +60,10 @@ impl<'d, ID: Identity> Queue<'d, ID> {
     pub(crate) fn try_new(capacity: conn::Capacity) -> Result<Self, alloc::Error> {
         Ok(Self {
             nodes: store::Store::try_new(capacity.entries().get())?,
-            topology: cell::Cell::new(Topology::Empty),
-            status: cell::Cell::new(Status::Ready),
-            claimed: cell::Cell::new(Lock::Free),
-            capacity_claim: cell::Cell::new(Lock::Free),
+            topology: cell::Cell::new(None),
+            draining: cell::Cell::new(false),
+            claimed: cell::Cell::new(None),
+            capacity_claim: cell::Cell::new(None),
         })
     }
 
@@ -105,15 +76,14 @@ impl<'d, ID: Identity> Queue<'d, ID> {
 
     pub(crate) fn retire(&self, key: pool::Key<'d, ID>) {
         let index = pool::Physical::bind(key);
-        self.clear_wait(index);
-        let node = self.node(index);
+        let node = self.clear_wait(index);
         if matches!(node.state.get(), State::Awakened) {
             node.state.set(State::Claimed);
         }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        matches!(self.topology.get(), Topology::Empty) && matches!(self.status.get(), Status::Ready)
+        self.topology.get().is_none() && !self.draining.get()
     }
 
     pub(crate) fn has_waiting(&self) -> bool {
@@ -121,80 +91,64 @@ impl<'d, ID: Identity> Queue<'d, ID> {
     }
 
     pub(crate) fn release_send(&self) {
-        if matches!(self.capacity_claim.get(), Lock::Held(_)) {
+        if self.capacity_claim.get().is_some() {
             return;
         }
-        let Some((index, node, ())) = self.nodes.queue::<0>().pop_front() else {
+        let Some((index, node)) = sealed::pop_waiter(self) else {
             return;
         };
-        // SAFETY: this slot belongs to this route and lies within its admitted capacity.
-        let index =
-            unsafe { <pool::Physical<'d, ID> as depot::raw::Compact>::from_raw(index as u32) };
-        self.capacity_claim.set(Lock::Held(index));
+        self.capacity_claim.set(Some(index));
         node.capacity.set(true);
         self.wake(index, node);
     }
 
-    fn clear_wait(&self, index: pool::Physical<'d, ID>) {
-        let slot = self.slot(index);
+    fn clear_wait(&self, index: pool::Physical<'d, ID>) -> &Node<'d, ID> {
+        let slot = sealed::entry(self, index);
         slot.clear::<0>();
-        slot.state().capacity.set(false);
+        let node = slot.state();
+        node.capacity.set(false);
         self.end_capacity(index);
+        node
     }
 
     fn end_capacity(&self, index: pool::Physical<'d, ID>) {
-        if let Lock::Held(held) = self.capacity_claim.get()
+        if let Some(held) = self.capacity_claim.get()
             && held.lane() == index.lane()
         {
-            self.capacity_claim.set(Lock::Free);
+            self.capacity_claim.set(None);
         }
     }
 
     fn wake(&self, index: pool::Physical<'d, ID>, node: &Node<'d, ID>) {
         match node.state.get() {
-            State::Idle => self.enqueue(Detached { index, node }),
+            State::Idle => self.enqueue(index, node),
             State::Queued | State::Awakened => {}
             State::Claimed => node.state.set(State::Awakened),
         }
     }
 
-    fn enqueue(&self, detached: Detached<'_, 'd, ID>) {
-        let Detached { index, node } = detached;
-        node.next.set(Next::End);
+    fn enqueue(&self, index: pool::Physical<'d, ID>, node: &Node<'d, ID>) {
+        node.next.set(None);
         node.state.set(State::Queued);
         let chain = match self.topology.get() {
-            Topology::Empty => Chain {
+            None => Chain {
                 head: index,
                 tail: index,
             },
-            Topology::Occupied(Chain { head, tail }) => {
-                self.node(tail).next.set(Next::Slot(index));
+            Some(Chain { head, tail }) => {
+                sealed::entry(self, tail).state().next.set(Some(index));
                 Chain { head, tail: index }
             }
         };
-        self.topology.set(Topology::Occupied(chain));
-    }
-    fn node(&self, index: pool::Physical<'d, ID>) -> &Node<'d, ID> {
-        self.slot(index).state()
-    }
-
-    fn slot(&self, index: pool::Physical<'d, ID>) -> store::Entry<'_, (), Node<'d, ID>, 1, ()> {
-        // SAFETY: admission binds every link to this queue's route and capacity.
-        unsafe {
-            depot::raw::Proof::<_, Initialized<()>>::new((
-                &self.nodes,
-                index.lane().index().get() as usize,
-            ))
-        }
-        .into()
+        self.topology.set(Some(chain));
     }
 }
 
-impl<'d, ID: Identity> Handle<'_, 'd, ID> {
+impl<ID: Identity> Handle<'_, '_, ID> {
     /// Synchronizes this exact generation's shared-send-capacity wait.
     pub fn wait_send(self, waiting: bool) {
         if waiting {
-            let slot = self.queue.slot(self.index);
+            let slot = sealed::entry(self.queue, self.index);
             slot.state().capacity.set(false);
             if slot.get::<0>().is_none() {
                 slot.push::<0>(());
@@ -207,11 +161,12 @@ impl<'d, ID: Identity> Handle<'_, 'd, ID> {
     /// Retains a resource wake until its send attempt runs, including across
     /// an unrelated receive barrier. Ordinary pending work does not imply it.
     pub fn has_capacity(self) -> bool {
-        self.queue.node(self.index).capacity.get()
+        sealed::entry(self.queue, self.index).state().capacity.get()
     }
 
     pub fn wake(self) {
-        self.queue.wake(self.index, self.queue.node(self.index));
+        let node = sealed::entry(self.queue, self.index).state();
+        self.queue.wake(self.index, node);
     }
 }
 
@@ -227,12 +182,12 @@ where
     M: input::Mode<W>,
 {
     queue: &'a Queue<'d, ID>,
-    topology: Topology<'d, ID>,
+    topology: Option<Chain<'d, ID>>,
     slab: &'a mut pool::Resident<'w, 'd, ID, W, S, M, C>,
     keys: pool::Keyspace<'d, ID>,
 }
 
-impl<'a, 'w, 'd: 'w, ID, W, S, M, C> Round<'a, 'w, 'd, ID, W, S, M, C>
+impl<'a, 'w, 'd, ID, W, S, M, C> Round<'a, 'w, 'd, ID, W, S, M, C>
 where
     ID: Identity + 'w,
     W: wire::Spec + 'w + 'd,
@@ -244,32 +199,29 @@ where
         keys: pool::Keyspace<'d, ID>,
         runtime: &W::Runtime<'w, 'd, ID>,
     ) -> Option<Self> {
-        if matches!(queue.status.get(), Status::Draining) {
+        if queue.draining.get() {
             return None;
         }
         if queue.has_waiting() && W::has_capacity(runtime) {
             queue.release_send();
         }
-        let topology @ Topology::Occupied(_) = queue.topology.get() else {
-            return None;
-        };
-        queue.status.set(Status::Draining);
-        queue.topology.set(Topology::Empty);
+        let chain = queue.topology.take()?;
+        queue.draining.set(true);
         Some(Self {
             queue,
-            topology,
+            topology: Some(chain),
             slab,
             keys,
         })
     }
     fn finish_claim(&mut self) {
-        let Lock::Held(index) = self.queue.claimed.replace(Lock::Free) else {
+        let Some(index) = self.queue.claimed.take() else {
             return;
         };
         self.queue.end_capacity(index);
-        let node = self.queue.node(index);
+        let node = sealed::entry(self.queue, index).state();
         if matches!(node.state.replace(State::Idle), State::Awakened) {
-            self.queue.enqueue(Detached { index, node });
+            self.queue.enqueue(index, node);
         }
     }
 
@@ -278,40 +230,11 @@ where
         work: maint::Work<'_, 'd>,
     ) -> Option<pool::Selected<'_, 'w, 'd, ID, W, S, M, C>> {
         self.finish_claim();
-        let key = loop {
-            let Topology::Occupied(Chain { head, tail }) = self.topology else {
-                return None;
-            };
-            let permit = work.permit()?;
-            let node = self.queue.node(head);
-            self.topology = match node.next.replace(Next::End) {
-                Next::End => Topology::Empty,
-                Next::Slot(next) => Topology::Occupied(Chain { head: next, tail }),
-            };
-            drop(permit);
-            let physical = unsafe { depot::raw::Proof::new((&self.slab.slab, head.lane())) };
-            match table::Slab::current(physical) {
-                Some(key) => {
-                    node.state.set(State::Claimed);
-                    self.queue.claimed.set(Lock::Held(head));
-                    break key;
-                }
-                None => node.state.set(State::Idle),
-            }
-        };
-        let tail::Table {
-            slab,
-            tail,
-            storage,
-        } = &mut *self.slab;
-        // SAFETY: the unchanged exclusively borrowed slab supplied this initialized key.
-        let entry = table::Slab::occupied(unsafe { depot::raw::Proof::new((slab, key.slot())) });
-        let recv = unsafe { depot::raw::Proof::new((storage, self.keys.bind_table(key))) }.into();
-        Some((tail::Slot { entry, tail }, recv))
+        sealed::claim(self, work)
     }
 }
 
-impl<'w, 'd: 'w, ID, W, S, M, C> Drop for Round<'_, 'w, 'd, ID, W, S, M, C>
+impl<'w, 'd, ID, W, S, M, C> Drop for Round<'_, 'w, 'd, ID, W, S, M, C>
 where
     ID: Identity + 'w,
     W: wire::Spec + 'w + 'd,
@@ -319,13 +242,14 @@ where
 {
     fn drop(&mut self) {
         self.finish_claim();
-        if let Topology::Occupied(mut chain) = self.topology {
-            if let Topology::Occupied(next) = self.queue.topology.get() {
-                self.queue.node(chain.tail).next.set(Next::Slot(next.head));
+        if let Some(mut chain) = self.topology {
+            if let Some(next) = self.queue.topology.get() {
+                let tail = sealed::entry(self.queue, chain.tail).state();
+                tail.next.set(Some(next.head));
                 chain.tail = next.tail;
             }
-            self.queue.topology.set(Topology::Occupied(chain));
+            self.queue.topology.set(Some(chain));
         }
-        self.queue.status.set(Status::Ready);
+        self.queue.draining.set(false);
     }
 }

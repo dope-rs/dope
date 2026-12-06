@@ -13,8 +13,7 @@ use crate::{
     tls::{self, Buffered, endpoint, roles},
 };
 
-#[doc(hidden)]
-pub mod stream;
+pub mod sealed;
 #[doc(hidden)]
 pub mod waiters;
 
@@ -51,10 +50,7 @@ pub(in crate::tls) fn release<'w, 'd: 'w, R: roles::Protocol + 'w, ID: route::Id
     }
 }
 
-impl<'w, 'd, R: roles::Protocol + 'w, ID: route::Identity + 'w> Transaction<'_, 'w, 'd, R, ID>
-where
-    'd: 'w,
-{
+impl<'w, R: roles::Protocol + 'w, ID: route::Identity + 'w> Transaction<'_, 'w, '_, R, ID> {
     pub fn complete(self) {
         drop(self.recv);
         release(self.send, self.run, true);

@@ -1,6 +1,6 @@
 //! Bounded, owned file operations retained through native completion.
 
-use std::{cell, marker, mem, num::NonZero, ops, task};
+use std::{cell, marker, num::NonZero, ops};
 
 use dope_core::{
     Backend,
@@ -11,8 +11,7 @@ use dope_core::{
         schedule::ready::wake,
         settings::{self, claim, errors},
     },
-    executor::task::{Fiber, context},
-    io::{fs, fs::path, transfer},
+    io::{fs, transfer},
 };
 use o3::{
     alloc,
@@ -22,12 +21,16 @@ use o3::{
     mem::{Lease, Rejected, Return, credit, lease::Open},
 };
 
-mod entry;
 pub mod raw;
 mod reader;
+mod sealed;
 
-use entry::{Entry, Phase, Reply};
 pub use reader::Reader;
+use sealed::requests;
+pub use sealed::{
+    replies::{Operation, Poll, Ticket},
+    requests::Batch,
+};
 
 const FREE: usize = 0;
 const WORK: usize = 1;
@@ -60,9 +63,83 @@ pub struct Read<R: Return, F = fs::File, O = fs::Offset> {
     length: transfer::NonZero,
 }
 
+impl<R: Return<Item: buffer::raw::Target>> Read<R> {
+    /// Reuses the admitted allocation without filling or copying it.
+    pub fn at(mut self, offset: fs::Offset) -> Self {
+        self.offset = offset;
+        self
+    }
+
+    pub const fn offset(&self) -> fs::Offset {
+        self.offset
+    }
+
+    /// Selects the left allocation without copying its initialized prefix.
+    pub fn try_append(mut self, offset: fs::Offset) -> Result<Self, Rejected<Self, SizeError>> {
+        let left = requests::remaining(&self);
+        let Some(length) = left.nonzero() else {
+            return Err(Rejected::new(self, SizeError::Empty));
+        };
+        self.length = length;
+        self.offset = offset;
+        Ok(self)
+    }
+}
+
+impl<'d> Read<Release<Buffer<'d>>> {
+    pub fn try_allocate(
+        file: fs::File,
+        budget: &resident::Budget<'d>,
+        length: transfer::NonZero,
+        offset: fs::Offset,
+    ) -> Result<Self, storage::AllocError<credit::Error>> {
+        let output = storage::Owned::try_allocate(budget, length.widen().get())?;
+        Ok(Self {
+            file,
+            output: Lease::open(Release::default(), output),
+            offset,
+            length,
+        })
+    }
+}
+
+impl<R: Return<Item: buffer::raw::Target>, F, O> Read<R, F, O> {
+    pub fn try_new(
+        file: F,
+        output: Lease<R, Open>,
+        offset: O,
+    ) -> Result<Self, Rejected<Parts<F, R, O>, SizeError>> {
+        let length = transfer::Len::try_new(buffer::raw::Target::capacity(output.item()))
+            .map_err(SizeError::Overflow)
+            .and_then(|length| length.nonzero().ok_or(SizeError::Empty));
+        let length = match length {
+            Ok(length) => length,
+            Err(cause) => return Err(Rejected::new((file, output, offset), cause)),
+        };
+        Ok(Self {
+            file,
+            output,
+            offset,
+            length,
+        })
+    }
+
+    pub fn into_parts(self) -> Parts<F, R, O> {
+        (self.file, self.output, self.offset)
+    }
+
+    fn prepare(&mut self) {
+        let prefix = buffer::raw::Target::capacity(self.output.item()) - self.length.widen().get();
+        buffer::raw::Target::truncate(self.output.item_mut(), prefix);
+    }
+
+    pub fn output(&self) -> bounded::Value<&[u8]> {
+        bounded::Value::from_raw(requests::initialized(self))
+    }
+}
+
 type Watch<R> = Read<R, <Backend as file::raw::Directory>::Watch, ()>;
 type Parts<F, R, O> = (F, Lease<R, Open>, O);
-pub struct Batch<R: Return>(Watch<R>);
 
 type Meta = (file::Kind, fs::Len, Option<metadata::Identity>);
 
@@ -75,9 +152,9 @@ impl Metadata {
 }
 
 /// The request type fixes its exact reply throughout the slot's lifetime.
-pub trait Request<R: Return>: raw::Input<R> {
-    type Output;
-}
+pub trait Request<R: Return>: raw::Input<R> {}
+
+impl<R: Return, O: raw::Input<R>> Request<R> for O {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -142,60 +219,25 @@ impl<ID: Identity> settings::Resource for Layout<ID> {
     }
 }
 
-type Slot<'a, 'd, R> = store::Entry<'a, (), Entry<'d, R>, 2, ()>;
+type Slot<'a, 'd, R> = store::Entry<'a, (), raw::Entry<'d, R>, 2, ()>;
 
 /// A worker-local request/reply port. Construct once, then install one Reader.
 ///
 /// Slots bound queued, native, and uncollected operations together. Buffer
 /// residency remains charged by each supplied owner, including after completion.
 pub struct Port<'d, R: Return = Release<Buffer<'d>>> {
-    slots: store::Store<(), Entry<'d, R>, 2, ()>,
+    slots: store::Store<(), raw::Entry<'d, R>, 2, ()>,
     capacity: table::Capacity,
     bound: cell::Cell<bool>,
     accepting: cell::Cell<bool>,
     pending: cell::Cell<usize>,
 }
 
-enum Stage<'p, 'd, O: Request<R>, R: Return> {
-    Request { port: &'p Port<'d, R>, request: O },
-    Ticket(Ticket<'p, 'd, O, R>),
-    Done,
-}
-
-#[must_use = "an operation does nothing unless it is driven"]
-pub struct Operation<'p, 'd, O: Request<R>, R: Return = Release<Buffer<'d>>> {
-    stage: Stage<'p, 'd, O, R>,
-}
-
-impl<'p, 'd, O: Request<R>, R: Return> Operation<'p, 'd, O, R> {
-    pub fn new(port: &'p Port<'d, R>, request: O) -> Self {
-        Self {
-            stage: Stage::Request { port, request },
-        }
-    }
-}
-
-impl<O: Request<R>, R: Return> Unpin for Operation<'_, '_, O, R> {}
-
-/// An affine reply registration; dropping it requests cancellation, not reclamation.
-#[must_use = "poll the operation or drop its ticket to cancel it"]
-pub struct Ticket<'p, 'd, O: Request<R>, R: Return = Release<Buffer<'d>>> {
-    slot: Slot<'p, 'd, R>,
-    operation: marker::PhantomData<fn() -> O>,
-}
-
-#[must_use = "a pending operation retains its reply registration"]
-pub enum Poll<'p, 'd, O: Request<R>, R: Return = Release<Buffer<'d>>> {
-    Pending(Ticket<'p, 'd, O, R>),
-    Ready(O::Output),
-}
-
 impl<'d, R: Return<Item: buffer::raw::Target>> Port<'d, R> {
     fn try_new(capacity: table::Capacity) -> Result<Self, CreateError> {
-        let slots = store::Store::<(), Entry<'d, R>, 2, ()>::try_new(capacity.count().get())
+        let slots = store::Store::<(), raw::Entry<'d, R>, 2, ()>::try_new(capacity.count().get())
             .map_err(CreateError::Allocation)?;
-        for (slot, index) in slots.iter().zip(capacity) {
-            slot.state().initialize(index);
+        for slot in slots.iter() {
             slot.push::<FREE>(());
         }
         Ok(Self {
@@ -233,11 +275,11 @@ impl<'d, R: Return<Item: buffer::raw::Target>> Port<'d, R> {
         slot.clear::<WORK>();
         self.pending.set(self.pending.get() - 1);
         let entry = slot.state();
-        if entry.reply.get() == Reply::Detached {
-            entry::discard::<false, _>(slot, true);
+        if entry.reply.get() == raw::Reply::Detached {
+            raw::Entry::discard::<false>(slot, true);
             ops::ControlFlow::Continue(())
         } else {
-            entry.phase.set(Phase::Done);
+            entry.phase.set(raw::Phase::Done);
             if let Some(waiter) = entry.waiter.get() {
                 waiter.wake();
                 ops::ControlFlow::Continue(())
@@ -252,226 +294,11 @@ impl<R: Return> Drop for Port<'_, R> {
     fn drop(&mut self) {
         for slot in self.slots.iter() {
             if slot.get::<FREE>().is_none() {
-                let phase = slot.state().phase.replace(Phase::Queued);
-                let done = matches!(phase, Phase::Done);
+                let phase = slot.state().phase.replace(raw::Phase::Queued);
+                let done = matches!(phase, raw::Phase::Done);
                 drop(phase);
-                entry::discard::<true, _>(&slot, done);
+                raw::Entry::discard::<true>(&slot, done);
             }
-        }
-    }
-}
-
-impl<O: Request<R>, R: Return> Drop for Ticket<'_, '_, O, R> {
-    fn drop(&mut self) {
-        let slot = &self.slot;
-        let entry = slot.state();
-        entry.reply.set(Reply::Detached);
-        if entry.is_done() {
-            entry::discard::<false, _>(slot, true);
-        } else {
-            slot.push::<WORK>(());
-        }
-    }
-}
-
-impl<R: Return<Item: buffer::raw::Target>> Read<R> {
-    /// Reuses the admitted allocation without filling or copying it.
-    pub fn at(mut self, offset: fs::Offset) -> Self {
-        self.offset = offset;
-        self
-    }
-
-    pub const fn offset(&self) -> fs::Offset {
-        self.offset
-    }
-
-    /// Selects the left allocation without copying its initialized prefix.
-    pub fn try_append(mut self, offset: fs::Offset) -> Result<Self, Rejected<Self, SizeError>> {
-        use o3::base::num::bounded;
-
-        let left =
-            buffer::raw::Target::capacity(self.output.item()) - self.output.item().as_ref().len();
-        // SAFETY: the private owner retains try_new's admitted capacity and prefix.
-        let left = transfer::Len::from(unsafe { bounded::raw::U32::from_proven(left as u32) });
-        let Some(length) = left.nonzero() else {
-            return Err(Rejected::new(self, SizeError::Empty));
-        };
-        self.length = length;
-        self.offset = offset;
-        Ok(self)
-    }
-}
-
-impl<'d> Read<Release<Buffer<'d>>> {
-    pub fn try_allocate(
-        file: fs::File,
-        budget: &resident::Budget<'d>,
-        length: transfer::NonZero,
-        offset: fs::Offset,
-    ) -> Result<Self, storage::AllocError<credit::Error>> {
-        let output = storage::Owned::try_allocate(budget, length.widen().get())?;
-        Ok(Self {
-            file,
-            output: Lease::open(Release::default(), output),
-            offset,
-            length,
-        })
-    }
-}
-
-impl<R: Return<Item: buffer::raw::Target>, F, O> Read<R, F, O> {
-    pub fn try_new(
-        file: F,
-        output: Lease<R, Open>,
-        offset: O,
-    ) -> Result<Self, Rejected<Parts<F, R, O>, SizeError>> {
-        let length = transfer::Len::try_new(buffer::raw::Target::capacity(output.item()))
-            .map_err(SizeError::Overflow)
-            .and_then(|length| length.nonzero().ok_or(SizeError::Empty));
-        let length = match length {
-            Ok(length) => length,
-            Err(cause) => return Err(Rejected::new((file, output, offset), cause)),
-        };
-        Ok(Self {
-            file,
-            output,
-            offset,
-            length,
-        })
-    }
-
-    pub fn into_parts(self) -> Parts<F, R, O> {
-        (self.file, self.output, self.offset)
-    }
-
-    fn prepare(&mut self) {
-        let prefix = buffer::raw::Target::capacity(self.output.item()) - self.length.widen().get();
-        buffer::raw::Target::truncate(self.output.item_mut(), prefix);
-    }
-
-    pub fn output(&self) -> bounded::Value<&[u8]> {
-        // SAFETY: the private owner retains its admitted capacity, and initialized
-        // length cannot exceed it. This borrow prevents resubmission or mutation.
-        bounded::Value::from_raw(unsafe { bounded::raw::Input::new(self.output.item().as_ref()) })
-    }
-
-    fn borrow(&mut self) -> (&F, bounded::Value<&mut [mem::MaybeUninit<u8>]>, &O) {
-        let output = self.output.item_mut();
-        // SAFETY: admission retains this positive suffix through native access;
-        // the read operation only initializes bytes and cannot change the backing.
-        let output = bounded::Value::from_raw(unsafe {
-            bounded::raw::Input::new(buffer::raw::Target::spare(output))
-        });
-        (&self.file, output, &self.offset)
-    }
-}
-
-impl<R: Return<Item: buffer::raw::Target>> Batch<R> {
-    pub fn events(&self) -> <Backend as file::raw::Directory>::Events<'_> {
-        // SAFETY: private successful watch completion follows the matching terminal
-        // CQ. Watch preparation discards any prior prefix; errors never yield Batch.
-        unsafe {
-            <Backend as file::raw::Directory>::watch_events(
-                &self.0.file,
-                self.0.output().into_inner(),
-            )
-        }
-    }
-
-    pub fn into_read(self) -> Watch<R> {
-        self.0
-    }
-}
-
-impl<R: Return> Request<R> for fs::raw::OpenRequest {
-    type Output = (Self, Result<fs::File, Error>);
-}
-
-impl<R: Return> Request<R> for fs::raw::OpenRequest<()> {
-    type Output = Result<fs::File, Error>;
-}
-
-impl<R: Return> Request<R> for fs::raw::OpenRequest<fs::Dir> {
-    type Output = (path::Confined, Result<fs::Dir, Error>);
-}
-
-impl<R: Return> Request<R> for Read<R> {
-    type Output = (Self, Result<transfer::Len, Error>);
-}
-
-impl<R: Return> Request<R> for Watch<R> {
-    type Output = Result<Batch<R>, Rejected<Self, Error>>;
-}
-
-impl<R: Return> Request<R> for Metadata {
-    type Output = (fs::File, Result<Meta, MetadataError>);
-}
-
-impl<'p, 'd, O: Request<R>, R: Return> Ticket<'p, 'd, O, R> {
-    pub fn poll<const CANCEL: bool>(self, waiter: Option<wake::Waker<'d>>) -> Poll<'p, 'd, O, R> {
-        if self.is_pending::<CANCEL>(waiter) {
-            Poll::Pending(self)
-        } else {
-            // SAFETY: this same ticket observed terminal completion; no driver call intervenes.
-            Poll::Ready(unsafe { self.complete() })
-        }
-    }
-
-    fn is_pending<const CANCEL: bool>(&self, waiter: Option<wake::Waker<'d>>) -> bool {
-        let entry = self.slot.state();
-        if entry.is_done() {
-            return false;
-        }
-        if CANCEL && entry.reply.replace(Reply::Cancelling) == Reply::Waiting {
-            self.slot.push::<{ WORK }>(());
-        }
-        entry.waiter.set(waiter);
-        true
-    }
-
-    /// # Safety
-    /// This exact ticket just observed Done without an intervening driver call.
-    unsafe fn complete(self) -> O::Output {
-        let entry = self.slot.state();
-        // SAFETY: the original terminal completion initialized this O's result
-        // and ended native access; this ticket is its sole consuming owner.
-        let (request, result) = unsafe {
-            (
-                (*entry.input.get()).as_ptr().cast::<O>().read(),
-                (*entry.result.get()).as_ptr().cast::<O::Result>().read(),
-            )
-        };
-        self.slot.push::<FREE>(());
-        mem::forget(self);
-        unsafe { request.complete(result) }
-    }
-}
-
-impl<'d, O: Request<R>, R: Return<Item: buffer::raw::Target>> Fiber<'d>
-    for Operation<'_, 'd, O, R>
-{
-    type Output = Result<O::Output, Rejected<O, Admission>>;
-
-    fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
-        let (this, context) = call.into_parts();
-        let this = this.get_mut();
-        if let Stage::Ticket(ticket) = &this.stage
-            && ticket.is_pending::<false>(Some(context.completion()))
-        {
-            return task::Poll::Pending;
-        }
-        match mem::replace(&mut this.stage, Stage::Done) {
-            Stage::Request { port, request } => {
-                let ticket = port.try_request(request, Some(context.completion()))?;
-                this.stage = Stage::Ticket(ticket);
-                task::Poll::Pending
-            }
-            Stage::Ticket(ticket) => {
-                // SAFETY: this same ticket observed Done above; consuming its
-                // containing stage neither reenters the driver nor exposes it.
-                task::Poll::Ready(Ok(unsafe { ticket.complete() }))
-            }
-            Stage::Done => task::Poll::Pending,
         }
     }
 }

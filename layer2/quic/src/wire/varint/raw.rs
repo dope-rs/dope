@@ -1,4 +1,10 @@
-use crate::wire::varint::Decoded;
+use crate::wire::varint::{Decoded, Stored, VarInt};
+use std::num::NonZero;
+
+pub(super) fn niche(value: VarInt) -> NonZero<u64> {
+    // SAFETY: minimal-width tagging never encodes zero with the two-byte tag.
+    unsafe { NonZero::new_unchecked(value.0 ^ Stored::NICHE) }
+}
 
 /// Replays one previously admitted integer.
 ///

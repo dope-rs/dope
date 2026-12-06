@@ -83,7 +83,7 @@ impl<'d, const ID: u8> release::Sink<id::Handle<id::Driver<'d>, ID>>
     type Mode = evidence::Off;
 }
 
-impl<'d, I, P, const ID: u8> events::Certificate<I, P> for Pin<&mut &mut Peer<'d, ID>> {
+impl<I, P, const ID: u8> events::Certificate<I, P> for Pin<&mut &mut Peer<'_, ID>> {
     fn certificate(&mut self, _: I, _: P, error: &rustls::Error) {
         let this = self.as_mut().get_mut();
         if this.handle.is_ok() {

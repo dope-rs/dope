@@ -9,15 +9,14 @@ use dope_core::driver::{
     schedule,
     schedule::ready::{Readiness, wake, wake::store},
 };
+use dope_test::alloc::Tracker;
 use dope_test::harness::Executor;
-use dope_test::{alloc::Tracker, reclaim::Events};
 use o3::base::num::Epoch;
 
 #[test]
 fn reuses_ready_pool() {
-    let mut reports = Events(Vec::new());
     Executor((), settings::Config::default())
-        .try_run(&mut reports, |core| {
+        .try_clean(|core| {
             let driver = core.driver().driver_ref();
             let target = driver
                 .targets::<KeyTag<0>>()
@@ -41,15 +40,12 @@ fn reuses_ready_pool() {
             assert_eq!(usage, (0, 0));
         })
         .expect("native retirement");
-    reports.assert_empty();
 }
 
 #[test]
 fn wakes_after_vacancy() {
-    let mut reports = Events(Vec::new());
-
     Executor((), settings::Config::default())
-        .try_run(&mut reports, |core| {
+        .try_clean(|core| {
             let driver = core.driver().driver_ref();
             let target = driver
                 .targets::<KeyTag<0>>()
@@ -68,15 +64,12 @@ fn wakes_after_vacancy() {
             assert!(matches!(ready.take(), Readiness::Ready));
         })
         .expect("native retirement");
-    reports.assert_empty();
 }
 
 #[test]
 fn ignores_retired_wake() {
-    let mut reports = Events(Vec::new());
-
     Executor((), settings::Config::default())
-        .try_run(&mut reports, |core| {
+        .try_clean(|core| {
             let driver = core.driver().driver_ref();
             let target = driver
                 .targets::<KeyTag<0>>()
@@ -98,5 +91,4 @@ fn ignores_retired_wake() {
             assert_eq!(usage, (0, 0));
         })
         .expect("native retirement");
-    reports.assert_empty();
 }

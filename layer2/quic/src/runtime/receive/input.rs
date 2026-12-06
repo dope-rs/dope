@@ -1,81 +1,34 @@
-use crate::stream::retain;
-use dope::core::driver::schedule::clock;
-use o3::buffer;
-use o3::buffer::storage::provided::Mutable;
-use std::net;
-
-use dope::manifold::network::datagram::packet;
-
-use crate::conn::{id, wire::ingress::events};
-use crate::runtime::mux::{auth, handler, router};
-use crate::{errors, stream};
-use std::pin::Pin;
+use crate::stream;
+use dope::manifold::network::datagram::packet::{Packet, Retainer};
+use o3::base::Either;
 
 pub trait Input<'d>: stream::Recv {
-    fn recv<
-        'turn,
-        const ID: u8,
-        H,
-        M,
-        T: Mutable<'d, Account: retain::Retain<'d>> + buffer::raw::Store,
-    >(
-        router: Pin<&mut router::Router<'d, H, ID, Self, M>>,
-        addr: net::SocketAddr,
-        packet: packet::Packet<'turn, 'd, T>,
-        keep: packet::Retainer<'d>,
-        now: clock::Moment<'d>,
-    ) -> Result<(), errors::Receive>
-    where
-        H: handler::Handler<'d, ID, Self, M::Identity>,
-        for<'h, 'peer> Pin<&'h mut H>:
-            events::Sink<id::Handle<M::Identity, ID>, &'peer net::SocketAddr>,
-        M: auth::Mode<'d, ID>;
+    const RETAINS: bool;
+    type Commit;
+
+    fn source<'a>(
+        input: &'a mut Packet<'_, 'd>,
+        keep: Retainer<'d>,
+    ) -> Either<&'a mut [u8], Self::Commit>;
 }
 
-impl<'d> Input<'d> for Vec<u8> {
-    fn recv<
-        'turn,
-        const ID: u8,
-        H,
-        M,
-        T: Mutable<'d, Account: retain::Retain<'d>> + buffer::raw::Store,
-    >(
-        router: Pin<&mut router::Router<'d, H, ID, Self, M>>,
-        addr: net::SocketAddr,
-        mut packet: packet::Packet<'turn, 'd, T>,
-        _: packet::Retainer<'d>,
-        now: clock::Moment<'d>,
-    ) -> Result<(), errors::Receive>
-    where
-        H: handler::Handler<'d, ID, Self, M::Identity>,
-        for<'h, 'peer> Pin<&'h mut H>:
-            events::Sink<id::Handle<M::Identity, ID>, &'peer net::SocketAddr>,
-        M: auth::Mode<'d, ID>,
-    {
-        router.recv(now, addr, packet.as_mut())
+impl Input<'_> for Vec<u8> {
+    const RETAINS: bool = false;
+    type Commit = ();
+
+    fn source<'a>(input: &'a mut Packet<'_, '_>, _: Retainer<'_>) -> Either<&'a mut [u8], ()> {
+        Either::Left(input.as_mut())
     }
 }
 
 impl<'d, const ADAPTIVE: bool> Input<'d> for stream::RecvBuffer<'d, ADAPTIVE> {
-    fn recv<
-        'turn,
-        const ID: u8,
-        H,
-        M,
-        T: Mutable<'d, Account: retain::Retain<'d>> + buffer::raw::Store,
-    >(
-        router: Pin<&mut router::Router<'d, H, ID, Self, M>>,
-        addr: net::SocketAddr,
-        packet: packet::Packet<'turn, 'd, T>,
-        keep: packet::Retainer<'d>,
-        now: clock::Moment<'d>,
-    ) -> Result<(), errors::Receive>
-    where
-        H: handler::Handler<'d, ID, Self, M::Identity>,
-        for<'h, 'peer> Pin<&'h mut H>:
-            events::Sink<id::Handle<M::Identity, ID>, &'peer net::SocketAddr>,
-        M: auth::Mode<'d, ID>,
-    {
-        router.recv_input(addr, packet, keep, now.into_raw())
+    const RETAINS: bool = true;
+    type Commit = Retainer<'d>;
+
+    fn source<'a>(
+        _: &'a mut Packet<'_, 'd>,
+        keep: Retainer<'d>,
+    ) -> Either<&'a mut [u8], Retainer<'d>> {
+        Either::Right(keep)
     }
 }

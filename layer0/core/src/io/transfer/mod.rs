@@ -11,6 +11,7 @@ pub const MAX_BYTES: usize = MAX;
 
 mod nonzero;
 pub mod progress;
+mod sealed;
 mod view;
 
 /// A value which preserves one backend-representable byte-count proof.
@@ -63,7 +64,7 @@ impl Len {
     }
 
     pub const fn from_nonzero(bytes: NonZero) -> Self {
-        Self(bytes.bound().into_u32().widen())
+        Self(sealed::widen(bytes))
     }
 
     pub const fn try_new(bytes: usize) -> Result<Self, bounded::Overflow<{ MAX_BYTES as u32 }>> {

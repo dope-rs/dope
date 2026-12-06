@@ -117,7 +117,7 @@ fn deferred_epochs() {
             let watch = Watch(changes.clone());
             let (host, allocs) = Tracker::counts(|| prepared.discover(source, watch, now));
             assert_eq!(allocs, [0, 0], "attach admitted discovery storage");
-            let result = session::Session::run_at(
+            let result = session::PROPAGATE.run_at(
                 core,
                 host,
                 now.into(),
@@ -233,77 +233,79 @@ fn replacement_retires_all() {
                     let host = host.discover(lookup, watch, at);
 
                     let now = runtime.driver().driver_ref().clock().now();
-                    let outcome = session::Session::run_at(
-                        runtime,
-                        Admission {
-                            pool: Limited { inner: host },
-                            changes,
-                            checked: checked.clone(),
-                            removed: addrs[0],
-                        },
-                        now.into(),
-                        Duration::from_secs(2),
-                        |app| {
-                            app.drive_on(
-                                (Deadline::from(now), Duration::from_secs(2)),
-                                Until(|| Events::snapshot(&events).conn.len() == 2),
-                            )?;
-                            let observed = Events::snapshot(&events);
-                            let original = [observed.conn[0], observed.conn[1]];
-                            pending.set(Some(snapshot(2, 1)));
-                            app.drive_on(
-                                (Deadline::from(now), Duration::from_secs(2)),
-                                Until(|| {
-                                    checked.hits() == 1 + u32::from(<R::State>::AUTHORITATIVE)
-                                        || !audit
-                                            .faults
-                                            .values()
-                                            .is_ok_and(|faults| faults.is_empty())
-                                }),
-                            )?;
-                            if !audit.faults.values().is_ok_and(|faults| faults.is_empty()) {
-                                return Ok(());
-                            }
-                            if !<R::State>::AUTHORITATIVE {
-                                checked.hit();
-                                return Ok(());
-                            }
-                            let retired = || {
+                    let outcome = session::PROPAGATE
+                        .run_at(
+                            runtime,
+                            Admission {
+                                pool: Limited { inner: host },
+                                changes,
+                                checked: checked.clone(),
+                                removed: addrs[0],
+                            },
+                            now.into(),
+                            Duration::from_secs(2),
+                            |app| {
+                                app.drive_on(
+                                    (Deadline::from(now), Duration::from_secs(2)),
+                                    Until(|| Events::snapshot(&events).conn.len() == 2),
+                                )?;
                                 let observed = Events::snapshot(&events);
-                                original.iter().all(|id| {
-                                    observed.closed.iter().any(|(closed, reason)| {
-                                        closed == id && *reason == Reason::EndpointRetired
+                                let original = [observed.conn[0], observed.conn[1]];
+                                pending.set(Some(snapshot(2, 1)));
+                                app.drive_on(
+                                    (Deadline::from(now), Duration::from_secs(2)),
+                                    Until(|| {
+                                        checked.hits() == 1 + u32::from(<R::State>::AUTHORITATIVE)
+                                            || !audit
+                                                .faults
+                                                .values()
+                                                .is_ok_and(|faults| faults.is_empty())
+                                    }),
+                                )?;
+                                if !audit.faults.values().is_ok_and(|faults| faults.is_empty()) {
+                                    return Ok(());
+                                }
+                                if !<R::State>::AUTHORITATIVE {
+                                    checked.hit();
+                                    return Ok(());
+                                }
+                                let retired = || {
+                                    let observed = Events::snapshot(&events);
+                                    original.iter().all(|id| {
+                                        observed.closed.iter().any(|(closed, reason)| {
+                                            closed == id && *reason == Reason::EndpointRetired
+                                        })
                                     })
-                                })
-                            };
-                            let revision = Cell::new(3);
-                            app.drive_on(
-                                (Deadline::from(now), Duration::from_secs(2)),
-                                Until(|| {
-                                    if retired() {
-                                        return true;
-                                    }
-                                    let last = revision.get();
-                                    let ready = pending.take();
-                                    if ready.is_some() {
-                                        pending.set(ready);
-                                    } else if last == 8 {
-                                        return true;
-                                    } else {
-                                        pending.set(Some(snapshot(last, 1 + (last as u32 % 2))));
-                                        revision.set(last + 1);
-                                    }
-                                    false
-                                }),
-                            )?;
-                            assert!(
-                                retired(),
-                                "every original connection retires during replacement"
-                            );
-                            Ok::<(), drive::Error>(())
-                        },
-                    )
-                    .expect("application teardown");
+                                };
+                                let revision = Cell::new(3);
+                                app.drive_on(
+                                    (Deadline::from(now), Duration::from_secs(2)),
+                                    Until(|| {
+                                        if retired() {
+                                            return true;
+                                        }
+                                        let last = revision.get();
+                                        let ready = pending.take();
+                                        if ready.is_some() {
+                                            pending.set(ready);
+                                        } else if last == 8 {
+                                            return true;
+                                        } else {
+                                            pending
+                                                .set(Some(snapshot(last, 1 + (last as u32 % 2))));
+                                            revision.set(last + 1);
+                                        }
+                                        false
+                                    }),
+                                )?;
+                                assert!(
+                                    retired(),
+                                    "every original connection retires during replacement"
+                                );
+                                Ok::<(), drive::Error>(())
+                            },
+                        )
+                        .expect("application teardown");
                     assert!(matches!(audit.values(),
                         Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
                     ));
@@ -374,12 +376,8 @@ fn withdrawal_releases_slot() {
                         .expect("install watched connector");
 
                     let now = runtime.driver().driver_ref().clock().now();
-                    session::Session::run_at(
-                        runtime,
-                        host,
-                        now.into(),
-                        Duration::from_secs(2),
-                        |app| {
+                    session::PROPAGATE
+                        .run_at(runtime, host, now.into(), Duration::from_secs(2), |app| {
                             app.drive_on(
                                 (Deadline::from(now), Duration::from_secs(2)),
                                 Until(|| {
@@ -441,9 +439,8 @@ fn withdrawal_releases_slot() {
                                 assert_eq!(seen.closed, vec![(seen.conn[0], reason)]);
                             }
                             assert_eq!(&*chosen.values().expect("selected endpoints"), &[a, b]);
-                        },
-                    )
-                    .expect("watched application teardown");
+                        })
+                        .expect("watched application teardown");
                 }
                 assert!(matches!(audit.values(),
                     Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
@@ -502,50 +499,51 @@ fn renewal_keeps_epochs() {
                     .expect("install watched connector");
 
                 let now = runtime.driver().driver_ref().clock().now();
-                session::Session::run_at(
-                    runtime,
-                    Limited {
-                        inner: queued::Host {
-                            inner: host,
-                            state: None,
-                            renewal: Some(demand.clone()),
-                            pending: None,
+                session::PROPAGATE
+                    .run_at(
+                        runtime,
+                        Limited {
+                            inner: queued::Host {
+                                inner: host,
+                                state: None,
+                                renewal: Some(demand.clone()),
+                                pending: None,
+                            },
                         },
-                    },
-                    now.into(),
-                    Duration::from_secs(2),
-                    |app| {
-                        app.drive_on(
-                            (Deadline::from(now), Duration::from_secs(2)),
-                            Until(|| opened.hits() == 1),
-                        )
-                        .expect("connect retained endpoint");
-                        assert_eq!(&*chosen.values().expect("selected endpoints"), &[address]);
-                        demand.pending.set(None);
-                        app.drive_on(Deadline::from(now), Until(|| true))
-                            .expect("waiting demand becomes ineligible");
-                        for needed in [true, false] {
-                            demand.withdrawn.set(false);
-                            demand.needed.set(needed);
-                            demand.live.set(None);
+                        now.into(),
+                        Duration::from_secs(2),
+                        |app| {
                             app.drive_on(
                                 (Deadline::from(now), Duration::from_secs(2)),
-                                Until(|| {
-                                    if !demand.withdrawn.get() {
-                                        return false;
-                                    }
-                                    demand.needed.set(true);
-                                    demand.live.set(Some(0));
-                                    true
-                                }),
+                                Until(|| opened.hits() == 1),
                             )
-                            .expect("renew demand before its queued retirement");
-                            assert_eq!(opened.hits(), 1);
-                            assert!(Events::snapshot(&events).closed.is_empty());
-                        }
-                    },
-                )
-                .expect("watched application teardown");
+                            .expect("connect retained endpoint");
+                            assert_eq!(&*chosen.values().expect("selected endpoints"), &[address]);
+                            demand.pending.set(None);
+                            app.drive_on(Deadline::from(now), Until(|| true))
+                                .expect("waiting demand becomes ineligible");
+                            for needed in [true, false] {
+                                demand.withdrawn.set(false);
+                                demand.needed.set(needed);
+                                demand.live.set(None);
+                                app.drive_on(
+                                    (Deadline::from(now), Duration::from_secs(2)),
+                                    Until(|| {
+                                        if !demand.withdrawn.get() {
+                                            return false;
+                                        }
+                                        demand.needed.set(true);
+                                        demand.live.set(Some(0));
+                                        true
+                                    }),
+                                )
+                                .expect("renew demand before its queued retirement");
+                                assert_eq!(opened.hits(), 1);
+                                assert!(Events::snapshot(&events).closed.is_empty());
+                            }
+                        },
+                    )
+                    .expect("watched application teardown");
             }
             assert!(matches!(audit.values(),
                 Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
@@ -594,45 +592,48 @@ fn renewal_sees_withdrawal() {
                         .expect("install watched connector");
 
                     let now = runtime.driver().driver_ref().clock().now();
-                    session::Session::run_at(
-                        runtime,
-                        Limited { inner: host },
-                        now.into(),
-                        Duration::from_secs(2),
-                        |app| {
-                            app.drive_on(
-                                (Deadline::from(now), Duration::from_secs(2)),
-                                Until(|| opened.hits() == 1),
-                            )
-                            .expect("connected endpoint");
-                            demand.pending.set(None);
-                            app.drive_on(Deadline::from(now), Until(|| true))
-                                .expect("settled demand");
-                            let step = Cell::new(0);
-                            app.drive_on(
-                                (Deadline::from(now), Duration::from_secs(2)),
-                                Until(|| {
-                                    if let Some(&retained) = [false, true, false].get(step.get()) {
-                                        assert!(
-                                            Events::snapshot(&events).closed.is_empty(),
-                                            "renewal must preserve the first epoch"
-                                        );
-                                        demand.needed.set(!global || retained);
-                                        demand.live.set((global || retained).then_some(0));
-                                        step.set(step.get() + 1);
-                                    }
-                                    Events::snapshot(&events)
-                                        .closed
-                                        .iter()
-                                        .any(|(_, reason)| *reason == Reason::EndpointRetired)
-                                }),
-                            )
-                            .expect("second withdrawal remains observable");
-                            assert_eq!(step.get(), 3);
-                            assert_eq!(opened.hits(), 1);
-                        },
-                    )
-                    .expect("application teardown");
+                    session::PROPAGATE
+                        .run_at(
+                            runtime,
+                            Limited { inner: host },
+                            now.into(),
+                            Duration::from_secs(2),
+                            |app| {
+                                app.drive_on(
+                                    (Deadline::from(now), Duration::from_secs(2)),
+                                    Until(|| opened.hits() == 1),
+                                )
+                                .expect("connected endpoint");
+                                demand.pending.set(None);
+                                app.drive_on(Deadline::from(now), Until(|| true))
+                                    .expect("settled demand");
+                                let step = Cell::new(0);
+                                app.drive_on(
+                                    (Deadline::from(now), Duration::from_secs(2)),
+                                    Until(|| {
+                                        if let Some(&retained) =
+                                            [false, true, false].get(step.get())
+                                        {
+                                            assert!(
+                                                Events::snapshot(&events).closed.is_empty(),
+                                                "renewal must preserve the first epoch"
+                                            );
+                                            demand.needed.set(!global || retained);
+                                            demand.live.set((global || retained).then_some(0));
+                                            step.set(step.get() + 1);
+                                        }
+                                        Events::snapshot(&events)
+                                            .closed
+                                            .iter()
+                                            .any(|(_, reason)| *reason == Reason::EndpointRetired)
+                                    }),
+                                )
+                                .expect("second withdrawal remains observable");
+                                assert_eq!(step.get(), 3);
+                                assert_eq!(opened.hits(), 1);
+                            },
+                        )
+                        .expect("application teardown");
                 }
                 assert!(matches!(audit.values(),
                     Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
@@ -696,39 +697,40 @@ fn renewal_resumes_dial() {
                     .expect("install watched connector");
 
                 let now = runtime.driver().driver_ref().clock().now();
-                session::Session::run_at(
-                    runtime,
-                    Limited { inner: host },
-                    now.into(),
-                    Duration::from_secs(2),
-                    |app| {
-                        app.drive_on(
-                            (Deadline::from(now), Duration::from_secs(2)),
-                            Until(|| opened.hits() == 1),
-                        )
-                        .expect("one active and one ready dial");
-                        let step = Cell::new(0);
-                        assert!(matches!(
+                session::PROPAGATE
+                    .run_at(
+                        runtime,
+                        Limited { inner: host },
+                        now.into(),
+                        Duration::from_secs(2),
+                        |app| {
                             app.drive_on(
-                                (Deadline::from(now), Duration::from_millis(100)),
-                                Renewal {
-                                    demand: &demand,
-                                    limit: &limit,
-                                    step: &step,
-                                },
-                            ),
-                            Err(drive::Error::Timeout)
-                        ));
-                        assert_eq!(step.get(), 2);
-                        assert_eq!(opened.hits(), 2, "renewal resumes the ready dial");
-                        assert_eq!(
-                            &*chosen.values().expect("selected endpoints"),
-                            &[address, address]
-                        );
-                        assert!(Events::snapshot(&events).closed.is_empty());
-                    },
-                )
-                .expect("application teardown");
+                                (Deadline::from(now), Duration::from_secs(2)),
+                                Until(|| opened.hits() == 1),
+                            )
+                            .expect("one active and one ready dial");
+                            let step = Cell::new(0);
+                            assert!(matches!(
+                                app.drive_on(
+                                    (Deadline::from(now), Duration::from_millis(100)),
+                                    Renewal {
+                                        demand: &demand,
+                                        limit: &limit,
+                                        step: &step,
+                                    },
+                                ),
+                                Err(drive::Error::Timeout)
+                            ));
+                            assert_eq!(step.get(), 2);
+                            assert_eq!(opened.hits(), 2, "renewal resumes the ready dial");
+                            assert_eq!(
+                                &*chosen.values().expect("selected endpoints"),
+                                &[address, address]
+                            );
+                            assert!(Events::snapshot(&events).closed.is_empty());
+                        },
+                    )
+                    .expect("application teardown");
             }
             assert!(matches!(audit.values(),
                 Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
@@ -793,7 +795,7 @@ fn retired_retries() {
 
                 let now = runtime.driver().driver_ref().clock().now();
                 let timer = runtime.driver().driver_ref().timer();
-                let result = session::Session::run_at(
+                let result = session::PROPAGATE.run_at(
                     runtime,
                     host,
                     now.into(),

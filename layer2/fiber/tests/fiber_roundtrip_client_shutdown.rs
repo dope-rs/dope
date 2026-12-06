@@ -1,8 +1,8 @@
 use dope::core::{
-    driver::{settings::claim::Needs, storage},
+    driver::settings::claim::Needs,
     executor::{
         Build as _,
-        session::Session,
+        session::PROPAGATE,
         task::{PollFn, Task, context::Continue},
     },
 };
@@ -47,11 +47,10 @@ fn shutdown_preserves_write() {
             let mut reports = Reports::<_>::new(runtime, [Id::fixed::<0>(), Id::fixed::<1>()]);
             ().run(
                 runtime,
-                storage::Value::new(plans),
                 (),
+                plans,
                 &mut reports,
-                |(), loan, sess| {
-                    let plans = loan.pinned().get_ref();
+                |plans, _, sess| {
                     let first = plans
                         .0
                         .try_build(sess.driver().storage())
@@ -66,7 +65,7 @@ fn shutdown_preserves_write() {
                             let two = second.machine(sess.driver()).expect("second machine");
                             let handle1 = first.handle();
                             let handle2 = second.handle();
-                            let held = Session::run_for(
+                            let held = PROPAGATE.run_for(
                                 sess,
                                 App {
                                     first: one,
@@ -110,7 +109,8 @@ fn shutdown_preserves_write() {
                                 "shutdown completes with both domains retained"
                             );
                             let (mut writer, _second) = held.ok().expect("shutdown");
-                            let wrote = Session::run(sess, (), |app| app.drive(writer.as_mut()))
+                            let wrote = PROPAGATE
+                                .run(sess, (), |app| app.drive(writer.as_mut()))
                                 .ok()
                                 .expect("completed application")
                                 .expect("retained write progresses");

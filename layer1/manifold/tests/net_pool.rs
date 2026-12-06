@@ -7,7 +7,7 @@ use {
             route::{KeyTag, Tag, table::conn},
             settings,
         },
-        executor::session::Session,
+        executor::session::PROPAGATE,
         io::{fd::outbound::Reserved, socket::option},
     },
     dope_test::reclaim::{Events, Reports},
@@ -54,7 +54,7 @@ fn retries_creation_cancel() {
                 settings::FileSlots::fixed::<0, 129>().outbound(),
             )
             .expect("outbound reservation");
-            let mut pool = oneshot::Pool::<Route, u16, socket::Inet, Shared>::prepare(
+            let mut pool = oneshot::raw::Pool::<Route, u16, socket::Inet, Shared>::prepare(
                 base,
                 cap,
                 driver.context(),
@@ -104,7 +104,7 @@ fn retries_creation_cancel() {
             assert!(pool.has_retries(), "full cancellation remains queued");
             let mut released = 0;
             assert!(matches!(
-                Session::run_for(
+                PROPAGATE.run_for(
                     core,
                     common::oneshot::Owner {
                         pool: &mut pool,
@@ -174,7 +174,7 @@ fn oneshot_option_failure() {
                     settings::FileSlots::fixed::<0, 2>().outbound(),
                 )
                 .expect("oneshot descriptor reservation");
-                let mut pool = oneshot::Pool::<Route, (), socket::Inet, Shared>::prepare(
+                let mut pool = oneshot::raw::Pool::<Route, (), socket::Inet, Shared>::prepare(
                     Edge::from(conn::Capacity::fixed::<1>()),
                     cap,
                     &mut *driver,
@@ -200,7 +200,7 @@ fn oneshot_option_failure() {
                 );
                 (held, pool)
             };
-            let result = Session::run(
+            let result = PROPAGATE.run(
                 core,
                 Failure {
                     pool: &mut pool,
@@ -243,12 +243,13 @@ fn oneshot_rejects_outside() {
                 let cap = settings::FileSlots::fixed::<0, 1>().outbound();
                 let held = Reserved::<Route>::try_new(driver.context(), cap)
                     .expect("oneshot descriptor reservation");
-                let mut pool = oneshot::Pool::<Route, Box<u32>, socket::Inet, Shared>::prepare(
-                    Edge::from(conn::Capacity::fixed::<1>()),
-                    cap,
-                    driver.context(),
-                )
-                .expect("oneshot storage");
+                let mut pool =
+                    oneshot::raw::Pool::<Route, Box<u32>, socket::Inet, Shared>::prepare(
+                        Edge::from(conn::Capacity::fixed::<1>()),
+                        cap,
+                        driver.context(),
+                    )
+                    .expect("oneshot storage");
                 let outside = SlotIndex::from(1_u16);
                 let cause = cap.excludes(outside).expect("excluded local position");
                 assert_eq!(pool.try_cancel(outside, &mut *driver).err(), Some(cause));

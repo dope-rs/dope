@@ -1,8 +1,8 @@
 use {
     crate::common::Buffer,
     dope_core::{
+        dope_sys::io::socket::addr,
         driver::{route::Identity, schedule::ready::task::owner},
-        io::socket,
     },
     dope_manifold::{
         app::receive::Failure,
@@ -27,7 +27,7 @@ pub enum Fault {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
-    Peer(socket::Error),
+    Peer(addr::Error),
     Chunk(Vec<u8>),
     Deferred(Vec<u8>),
     Generation(owner::Lane, owner::Generation),

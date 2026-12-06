@@ -62,10 +62,8 @@ fn retains_scalar_failure() {
         .expect("driver configuration");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let stop = Rc::new(Cell::new(Some(stop)));
-    let mut teardown =
-        recovery::Teardown::new([Id::fixed::<SERVER_ROUTE>(), Id::fixed::<CLIENT_ROUTE>()]);
-    Executor(source, config)
-        .try_run(&mut teardown, |core| {
+    recovery::Teardown::new([Id::fixed::<SERVER_ROUTE>(), Id::fixed::<CLIENT_ROUTE>()])
+        .try_run(Executor(source, config), |core| {
             let srv = Rc::new(Events::default());
             let cli = Rc::new(Events::default());
             let srv_net = Observed::default();
@@ -119,18 +117,19 @@ fn retains_scalar_failure() {
                     .expect("bound client");
                 (server, client, timeout)
             };
-            session::Session::run_for(
-                core,
-                App {
-                    server,
-                    client,
-                    timeout,
-                },
-                TIMEOUT,
-                |app| app.run(TIMEOUT).map(|_| ()),
-            )
-            .expect("session completion")
-            .expect("application completion");
+            session::PROPAGATE
+                .run_for(
+                    core,
+                    App {
+                        server,
+                        client,
+                        timeout,
+                    },
+                    TIMEOUT,
+                    |app| app.run(TIMEOUT).map(|_| ()),
+                )
+                .expect("session completion")
+                .expect("application completion");
             assert!(!elapsed.get(), "transmit failure must close before timeout");
             let events = srv.transmit.take();
             assert_eq!(events.len(), 1, "one original transmit failure");
@@ -144,10 +143,10 @@ fn retains_scalar_failure() {
             assert_eq!(before, 0, "failure must precede scalar removal");
             assert_eq!(srv.closed.take(), [handle]);
             assert!(cli.transmit.take().is_empty());
-            let failure = srv_net.finish().expect_err("server transmit failure");
+            let outcome = srv_net.finish();
             assert!(
-                matches!(&failure, Failure::Transmit(cause) if cause == &expected),
-                "{failure:?}"
+                matches!(&outcome, Err(Failure::Transmit(cause)) if cause == &expected),
+                "{outcome:?}"
             );
             cli_net.finish().expect("client output owners settled");
             let failures = fairness.failures.take();
@@ -156,8 +155,6 @@ fn retains_scalar_failure() {
                 "fixture or shutdown failure: {failures:?}"
             );
         })
-        .expect("driver retirement");
-    teardown
-        .verify()
+        .expect("driver retirement")
         .expect("endpoint receive owners retire exactly once");
 }

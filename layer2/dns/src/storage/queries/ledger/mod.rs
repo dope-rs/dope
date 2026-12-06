@@ -1,9 +1,7 @@
 use std::{mem, net, ops, time};
 
-use dope::core::driver::schedule::clock;
 use o3::{
     alloc::VecExt as _,
-    base::time::{Nanos, Unix},
     depot::{self, index::set},
     mem::{Lease, Return, lease::Open},
 };
@@ -12,11 +10,12 @@ use crate::{
     config,
     query::family,
     storage,
-    storage::queries::{Bound, Index, index, state, stream, tx},
+    storage::queries::{Index, index, state, stream, tx},
     wire::tx::Id,
 };
 
 mod registry;
+pub(super) mod sealed;
 mod slot;
 pub(in crate::storage::queries) mod starts;
 pub(in crate::storage::queries) mod waiting;
@@ -39,7 +38,7 @@ pub(in crate::storage::queries) enum Filter {
 }
 
 impl Filter {
-    fn matches(self, probe: &state::Attempt<'_>, lease: &tx::Lease<'_>) -> bool {
+    fn matches(self, req: &state::Request<'_>, lease: &tx::Lease<'_>) -> bool {
         match self {
             Self::Id(want) => lease.id() == want,
             Self::Datagram { id, epoch, server } => {
@@ -51,14 +50,13 @@ impl Filter {
                 else {
                     return false;
                 };
-                let req = probe.request();
                 Id::from_ordinal(removed.index()) == id
                     && *issued == epoch
                     && req.stream().is_none()
                     && req.address() == server
             }
-            Self::Live { id: want, now } => lease.id() == want && now < probe.deadline(),
-            Self::Stream(server) => probe.request().stream() == Some(server),
+            Self::Live { id: want, now } => lease.id() == want && now < req.deadline,
+            Self::Stream(server) => req.stream() == Some(server),
         }
     }
 }
@@ -139,13 +137,13 @@ impl<'s, const LANES: usize, const N: usize> Ledger<'s, LANES, N> {
         lane: Index,
         family: family::Version,
         filter: Filter,
-    ) -> Option<waiting::State<'_, 's, N>> {
+    ) -> Option<waiting::Waiting<'_, 's, N>> {
         let Self { slots, reg, .. } = self;
         let Slot::Query(query) = slots.get_mut(usize::from(lane.raw()))? else {
             return None;
         };
         let hard = query.hard_deadline;
-        waiting::State::try_new(query.branch_mut(family), reg, hard, filter)
+        waiting::Waiting::try_new(query.branch_mut(family), reg, hard, filter)
     }
 
     pub(in crate::storage::queries) fn rollback(
@@ -163,54 +161,6 @@ impl<'s, const LANES: usize, const N: usize> Ledger<'s, LANES, N> {
         if let Some(slot) = self.slots.get_mut(usize::from(lane.raw())) {
             slot.complete(now);
         }
-    }
-
-    pub(in crate::storage::queries) fn read<'a>(
-        lane: Bound<&'a Self>,
-    ) -> (&'a Slot<'s, N>, &'a Registry<'s>) {
-        let (owner, lane) = lane.into_inner();
-        // SAFETY: the proof retains this initialized lane in this exact immutable allocation.
-        let slot = unsafe { owner.slots.get_unchecked(usize::from(lane.raw())) };
-        (slot, &owner.reg)
-    }
-
-    pub(in crate::storage::queries) fn write<'a>(
-        lane: Bound<&'a mut Self>,
-    ) -> (&'a mut Slot<'s, N>, &'a mut Registry<'s>) {
-        let (owner, lane) = lane.into_inner();
-        // SAFETY: the proof retains this initialized lane under the exclusive ledger loan.
-        let slot = unsafe { owner.slots.get_unchecked_mut(usize::from(lane.raw())) };
-        (slot, &mut owner.reg)
-    }
-
-    pub(in crate::storage::queries) fn retire_lane(lane: Bound<&mut Self>) {
-        let (slot, reg) = Self::write(lane);
-        slot.retire(reg);
-        *slot = Slot::Idle {
-            entries: slot.entries(),
-            completion: None,
-        };
-    }
-
-    pub(in crate::storage::queries) fn start<'d>(
-        lane: Bound<&mut Self>,
-        reason: crate::lookup::Reason,
-        unix: Unix<Nanos>,
-        now: clock::Moment<'d>,
-        hard: clock::Deadline<'d>,
-        name: &crate::host::Name,
-        config: &'s config::Validated,
-    ) {
-        let (slot, _) = Self::write(lane);
-        *slot = Slot::Query(state::Query::new(
-            reason,
-            unix,
-            now,
-            hard,
-            name,
-            config,
-            slot.entries(),
-        ));
     }
 }
 

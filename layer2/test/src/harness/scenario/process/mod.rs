@@ -1,4 +1,4 @@
-use std::{path::Path, process, time};
+use std::time;
 
 use dope_core::{Errno, platform::thread};
 use dope_runtime::process::{
@@ -6,12 +6,11 @@ use dope_runtime::process::{
     control::{Main, Outcome, WaitError},
 };
 
-use crate::harness::scenario::native;
+use crate::harness::scenario::sealed;
 
 pub mod deadline;
 mod state;
-
-pub const CHILD: &str = "O3_TEST_CHILD";
+pub mod watchdog;
 
 pub struct Deadline<'scope> {
     worker: Option<(Main, thread::Join<'scope, Outcome<(), WaitError>>)>,
@@ -30,7 +29,7 @@ impl Deadline<'_> {
         thread::Join::scope(
             move || {
                 worker.run(|source| match source.control().wait_until(deadline) {
-                    Err(WaitError::Timeout { .. }) => native::terminate(),
+                    Err(WaitError::Timeout { .. }) => sealed::terminate(),
                     result => result,
                 })
             },
@@ -82,43 +81,6 @@ pub trait Resource {
     fn restore(limits: &Self::Limits) -> Result<(), Errno>;
     fn ignore() -> Result<Self::Handler, Errno>;
     fn signal(handler: Self::Handler) -> Result<(), Errno>;
-}
-
-/// One integration test run in its own child process.
-#[derive(Debug)]
-pub struct Test<'a> {
-    pub name: &'a str,
-}
-
-impl Test<'_> {
-    pub fn run(self, exe: &Path, child: Option<&std::ffi::OsStr>) -> Option<process::Command> {
-        self.invoke(exe, child, false)
-    }
-
-    /// Configures direct child execution so libtest cannot replace its termination signal.
-    pub fn signal(self, exe: &Path, child: Option<&std::ffi::OsStr>) -> Option<process::Command> {
-        self.invoke(exe, child, true)
-    }
-
-    fn invoke(
-        self,
-        exe: &Path,
-        child: Option<&std::ffi::OsStr>,
-        direct: bool,
-    ) -> Option<process::Command> {
-        if child == Some(std::ffi::OsStr::new(self.name)) {
-            return None;
-        }
-        let mut child = process::Command::new(exe);
-        child
-            .args([self.name, "--exact"])
-            .env(CHILD, self.name)
-            .env_remove("__RUST_TEST_INVOKE");
-        if direct {
-            child.env("__RUST_TEST_INVOKE", self.name);
-        }
-        Some(child)
-    }
 }
 
 /// A process-local file-size ceiling for an isolated test child.

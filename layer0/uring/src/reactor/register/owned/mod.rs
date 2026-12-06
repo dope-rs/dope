@@ -58,9 +58,9 @@ enum Publication {
 }
 
 impl Publication {
-    fn publish<T>(self, ring: &Ring<T>) {
+    fn publish<T>(self, ring: &mut Ring<T>) {
         if let Self::Pending = self {
-            ring.publish_completions();
+            ring.completion().publish();
         }
     }
 }
@@ -87,12 +87,6 @@ impl<P, const GROUP: u16, R> Buffered<P, GROUP, R> {
     }
 }
 
-impl<P, const GROUP: u16, T> Buffered<P, GROUP, Ring<T>> {
-    pub(crate) fn split(&mut self) -> (&mut P, &mut Ring<T>) {
-        (&mut self.storage, &mut self.owner)
-    }
-}
-
 impl<T> Registered<T> {
     pub(crate) const fn new(ring: Ring<T>, auth: Authority) -> Self {
         Self {
@@ -106,8 +100,8 @@ impl<T> Registered<T> {
 impl<T> io::Close for Registered<T> {
     type State = Retained<T>;
 
-    fn try_close(self) -> Result<(), Self::State> {
-        self.publication.publish(&self.ring);
+    fn try_close(mut self) -> Result<(), Self::State> {
+        self.publication.publish(&mut self.ring);
         self.ring.into_release(self.auth).try_close()
     }
 }
@@ -244,7 +238,7 @@ impl<T> register::Registered for Registered<T> {
         Some(entry)
     }
     fn publish(&mut self) {
-        mem::replace(&mut self.publication, Publication::Clean).publish(&self.ring);
+        mem::replace(&mut self.publication, Publication::Clean).publish(&mut self.ring);
     }
     fn refresh(&mut self) -> bounded::raw::U32<0, { u32::MAX }> {
         self.publish();

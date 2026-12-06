@@ -11,7 +11,7 @@ pub struct Admission<'call, 'turn, 'd: 'turn> {
     pub(super) context: &'call mut Context<'turn, 'd>,
 }
 
-impl<'call, 'turn, 'd: 'turn> Admission<'call, 'turn, 'd> {
+impl<'call, 'turn, 'd> Admission<'call, 'turn, 'd> {
     pub(crate) fn into_context(self) -> &'call mut Context<'turn, 'd> {
         self.context
     }
@@ -32,6 +32,11 @@ impl<'call, 'turn, 'd: 'turn> Admission<'call, 'turn, 'd> {
         (result, self.context)
     }
 
+    /// Polls the owner's child slot and drops a completed child before returning its output.
+    pub fn poll_slot<F: task::Fiber<'d>>(self, slot: pin::Pin<&mut Option<F>>) -> Poll<F::Output> {
+        task::Task::poll_slot(slot, self.context)
+    }
+
     /// Transfers the existing credit to one child stream and returns the same
     /// context. End drops the child; later admitted calls return `Ready(None)`
     /// without polling it again.
@@ -44,7 +49,7 @@ impl<'call, 'turn, 'd: 'turn> Admission<'call, 'turn, 'd> {
     }
 }
 
-impl<'call, 'turn, 'd: 'turn> Admission<'call, 'turn, 'd> {
+impl<'call, 'turn, 'd> Admission<'call, 'turn, 'd> {
     /// # Safety
     /// Own the unfinished pinned fiber and drop it before exposing its Ready output.
     /// Delegation may return only to the enclosing owner that performs that drop.

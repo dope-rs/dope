@@ -104,8 +104,8 @@ fn immediate_reuses_slot() {
             assert!(client.path_stats(slot).is_none());
             assert!(client.path_stats(SlotId::from_index(1)).is_none());
             let bound: Bound<Span> = REOPEN_TIMEOUT.into();
-            let result: Result<(), drive::Error> =
-                session::Session::run_for(core, Causal { server, client }, TIMEOUT, |app| {
+            let result: Result<(), drive::Error> = session::PROPAGATE
+                .run_for(core, Causal { server, client }, TIMEOUT, |app| {
                     loop {
                         let mut turn = app.turn(bound)?;
                         if let Some((mut ends, step)) = turn.step() {
@@ -203,18 +203,19 @@ fn borrowed_attempt_context() {
             )
             .bind(dial, core.driver())
             .expect("client");
-            session::Session::run_for(core, client, TIMEOUT, |app| {
-                app.inspect().protocol().observe();
-                let elapsed = app.run(Duration::from_millis(20)).err();
-                assert!(
-                    matches!(elapsed, Some(drive::Error::Timeout)),
-                    "{elapsed:?}"
-                );
-                app.inspect().protocol().stop();
-                app.run(TIMEOUT).map(|_| ())
-            })
-            .expect("session retirement")
-            .expect("deferred attempt");
+            session::PROPAGATE
+                .run_for(core, client, TIMEOUT, |app| {
+                    app.inspect().protocol().observe();
+                    let elapsed = app.run(Duration::from_millis(20)).err();
+                    assert!(
+                        matches!(elapsed, Some(drive::Error::Timeout)),
+                        "{elapsed:?}"
+                    );
+                    app.inspect().protocol().stop();
+                    app.run(TIMEOUT).map(|_| ())
+                })
+                .expect("session retirement")
+                .expect("deferred attempt");
         })
         .expect("native retirement");
     teardown.verify().expect("receive retired");
@@ -262,7 +263,7 @@ fn pool_recycles() {
         .bind(dial, driver)
         .expect("pooled client");
         let bound: Bound<Span> = REOPEN_TIMEOUT.into();
-        let result: Result<(), drive::Error> = session::Session::run_for(core, Pooled { server, client }, TIMEOUT, |app| {
+        let result: Result<(), drive::Error> = session::PROPAGATE.run_for(core, Pooled { server, client }, TIMEOUT, |app| {
             loop {
                 let mut turn = app.turn(bound)?;
                 if let Some((mut ends, step)) = turn.step() {
@@ -320,9 +321,8 @@ fn keeps_issuing_shard() {
         .expect("two slots");
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         let settings = Events::settings(32, dial.as_ref()).expect("endpoint claim");
-        let mut teardown = recovery::Teardown::new([Id::fixed::<CLIENT_ROUTE>()]);
-        Executor(source, settings)
-            .try_run(&mut teardown, |core| {
+        recovery::Teardown::new([Id::fixed::<CLIENT_ROUTE>()])
+            .try_run(Executor(source, settings), |core| {
                 let mut events = Pull::<PhantomData<receive::Copied>>::default();
                 let client = build::Builder::sharded(
                     vec![peer],
@@ -338,7 +338,7 @@ fn keeps_issuing_shard() {
                 .expect("routed client");
                 let remote = client.local_addr();
                 let bound: Bound<Span> = TIMEOUT.into();
-                let outcome = session::Session::run_for(core, client, TIMEOUT, |app| {
+                let outcome = session::PROPAGATE.run_for(core, client, TIMEOUT, |app| {
                     let mut opened = false;
                     let mut accepted: Option<Session> = None;
                     let mut key = None;
@@ -463,8 +463,8 @@ fn keeps_issuing_shard() {
                     .expect("session retirement")
                     .expect("routed handshake");
             })
-            .expect("native retirement");
-        teardown.verify().expect("routed receive retired");
+            .expect("native retirement")
+            .expect("routed receive retired");
     }
     assert_eq!(issued.len(), 6);
     issued.sort_unstable();

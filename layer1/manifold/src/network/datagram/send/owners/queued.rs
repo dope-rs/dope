@@ -13,7 +13,7 @@ pub struct Queued<'d, ID: Identity> {
     thread: ThreadBound,
 }
 
-impl<'d, ID: Identity> Queued<'d, ID> {
+impl<ID: Identity> Queued<'_, ID> {
     pub(in crate::network::datagram) const fn new(serial: num::NonZero<u64>) -> Self {
         Self {
             serial,

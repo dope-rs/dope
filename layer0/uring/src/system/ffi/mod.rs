@@ -1,4 +1,7 @@
 mod thread;
+mod timer;
+
+pub(crate) use timer::Timer;
 
 use std::{iter, mem, ops, os::fd, ptr};
 
@@ -9,6 +12,7 @@ use dope_sys::{
         signal::{self, Acquire},
     },
 };
+use linux_raw_sys::general;
 use o3::{
     base::{marker::ThreadBound, num::bounded},
     mem::slot,
@@ -73,18 +77,7 @@ impl DoubleEndedIterator for Cpus {
 impl ExactSizeIterator for Cpus {}
 impl iter::FusedIterator for Cpus {}
 
-// rt_sigprocmask transfers 64 signal bits on these Linux/glibc ABIs.
-// Keep the native byte order. Other ABIs retain the whole libc object.
-const SAVED_MASK_BYTES: usize = if cfg!(all(
-    target_env = "gnu",
-    target_pointer_width = "64",
-    any(target_arch = "aarch64", target_arch = "x86_64")
-)) {
-    size_of::<u64>()
-} else {
-    size_of::<libc::sigset_t>()
-};
-type SavedMask = mem::MaybeUninit<[u8; SAVED_MASK_BYTES]>;
+type SavedMask = mem::MaybeUninit<[u8; general::_NSIG.div_ceil(u8::BITS) as usize]>;
 
 #[derive(Debug)]
 pub struct Receiver {
@@ -100,8 +93,8 @@ impl fd::AsFd for Receiver {
 }
 
 const _: () = {
-    assert!(SAVED_MASK_BYTES <= size_of::<libc::sigset_t>());
-    assert!(mem::size_of::<Option<Receiver>>() == mem::size_of::<Receiver>());
+    assert!(size_of::<SavedMask>() <= size_of::<libc::sigset_t>());
+    assert!(size_of::<Option<Receiver>>() == size_of::<Receiver>());
 };
 
 // SAFETY: PID/TID equality identifies the original thread. Mask installation
@@ -129,9 +122,8 @@ unsafe impl signal::raw::Receiver for Receiver {
         }
         .map_err(Acquire::SignalFd)?;
         let mut previous = mem::MaybeUninit::<libc::sigset_t>::uninit();
-        // SAFETY: the fd already exists; blocking failure leaves the mask unchanged.
-        // Both libc arguments have their full native extent. On success the saved
-        // bytes include every signal bit; MaybeUninit also allows opaque padding.
+        // SAFETY: libc gets a full output object. Its kernel mask occupies the
+        // leading bytes in native word order; SavedMask has byte alignment.
         let previous = unsafe {
             let code = libc::pthread_sigmask(libc::SIG_BLOCK, mask.as_ptr(), previous.as_mut_ptr());
             kernel::raw::Status::new(code)
@@ -166,8 +158,8 @@ unsafe impl signal::raw::Receiver for Receiver {
 
     fn restore(&self) -> Result<(), signal::ReleaseFault> {
         let mut previous = mem::MaybeUninit::<libc::sigset_t>::zeroed();
-        // SAFETY: restore every original mask bit into a full-size libc object.
-        // pthread_sigmask retains its native filtering of NPTL's reserved signals.
+        // SAFETY: the saved kernel bytes fit this native object. libc receives
+        // its full extent, including initialized space beyond the kernel mask.
         unsafe {
             previous
                 .as_mut_ptr()

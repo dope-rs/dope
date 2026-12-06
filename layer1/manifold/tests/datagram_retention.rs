@@ -1,4 +1,4 @@
-use dope_core::executor::session::Session;
+use dope_core::executor::session::PROPAGATE;
 use o3::base::num::Epoch;
 pub mod common;
 
@@ -54,7 +54,7 @@ fn backlog_recycles() {
             };
             let address = endpoint.local_addr();
             let sender = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0)).expect("sender bind");
-            let result = Session::run_for(session, endpoint, Duration::from_secs(2), |app| {
+            let result = PROPAGATE.run_for(session, endpoint, Duration::from_secs(2), |app| {
                 for byte in 0_u8..3 {
                     assert_eq!(sender.send_to(&[byte], address).expect("datagram"), 1);
                     let progress = fibers::TEST.try_wait(app, &received, u32::from(byte) + 1);
@@ -120,7 +120,7 @@ fn retained_is_bounded() {
                 assert!(matches!(sender.send_to(&[1], addr), Ok(1)));
                 assert!(matches!(sender.send_to(&[2], addr), Ok(1)));
 
-                let outcome = Session::run_for(session, endpoint, Duration::from_secs(2), |app| {
+                let outcome = PROPAGATE.run_for(session, endpoint, Duration::from_secs(2), |app| {
                     let progress = fibers::TEST.try_wait(app, &done, 1);
                     assert_eq!(errors.take(), []);
                     progress.expect("progress wait");

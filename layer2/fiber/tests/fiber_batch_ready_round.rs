@@ -4,7 +4,7 @@ use dope::{
         driver::settings::Config,
         executor::{
             Build as _,
-            session::{Error, Session},
+            session::{Error, PROPAGATE},
         },
     },
     manifold::timing::Throughput,
@@ -51,18 +51,19 @@ fn preserves_ready_round() {
                     wakes: &wakes,
                 });
                 let (outputs, (allocs, bytes)) = Tracker::usage(|| {
-                    Session::run_for(session, (), scenario::TIMEOUT, |app| {
-                        app.drive_on(
-                            scenario::TIMEOUT,
-                            dope_fiber::fiber!('_ => async move {
-                                let mut domain = Pool::<WIDTH>::acquire().await?;
-                                Join::from_array(&mut domain, fibers).await
-                            }),
-                        )
-                    })
-                    .expect("batch session failed")
-                    .expect("batch drive failed")
-                    .expect("batch construction failed")
+                    PROPAGATE
+                        .run_for(session, (), scenario::TIMEOUT, |app| {
+                            app.drive_on(
+                                scenario::TIMEOUT,
+                                dope_fiber::fiber!('_ => async move {
+                                    let mut domain = Pool::<WIDTH>::acquire().await?;
+                                    Join::from_array(&mut domain, fibers).await
+                                }),
+                            )
+                        })
+                        .expect("batch session failed")
+                        .expect("batch drive failed")
+                        .expect("batch construction failed")
                 });
                 assert_eq!((allocs, bytes), (0, 0));
                 let outputs = outputs.collect::<Vec<_>>();
@@ -110,7 +111,7 @@ fn preserves_parked_child() {
                 },
             ];
 
-            let outputs = Session::run_for(session, (), scenario::TIMEOUT, |app| {
+            let outputs = PROPAGATE.run_for(session, (), scenario::TIMEOUT, |app| {
                 app.drive(dope_fiber::fiber!('_ => async move {
                     let mut domain = Pool::<2>::acquire().await?;
                     Join::from_array(&mut domain, fibers)

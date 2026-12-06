@@ -3,7 +3,7 @@ use crate::conn::output::delivery;
 use crate::conn::stream::event::queue::{self, readable};
 use crate::conn::stream::resident::slot::store::recv;
 use crate::conn::stream::resident::slot::store::recv::map::{
-    Handle, Held, Node, Side, Tag, recycle, views,
+    self, Handle, Held, Node, Side, Tag, recycle, views,
 };
 use crate::conn::stream::resident::{
     self,
@@ -229,7 +229,7 @@ impl<'map, B: Recv> Occupied<'map, B> {
     /// final capability returns its credit.
     pub(in crate::conn) fn retain(mut self, ctrl: &mut control::State) {
         self.entry.get_mut().state.retire(ctrl);
-        self.borrow().clear();
+        map::raw::clear(&mut self.borrow());
         self.entry.set_active(false);
     }
 

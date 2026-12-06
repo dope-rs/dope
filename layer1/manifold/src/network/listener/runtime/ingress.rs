@@ -91,7 +91,7 @@ where
     };
     let (token, flow, bytes) = member.consume();
     let this = listener.project();
-    let (slab, egress, mut call) = this.parts(turn);
+    let (slab, egress, mut call) = listener::Dispatch::parts(this, turn);
     if let Ok(key) = key
         && let Ok((mut resident, recv)) = slab.try_entry(key.connection())
     {
@@ -153,7 +153,7 @@ pub(in crate::network::listener) fn resume<'watch, 'w, 'd: 'w, ID: Identity + 'd
             break;
         }
         let this = listener.as_mut().project();
-        let (slab, egress, mut call) = this.parts(turn);
+        let (slab, egress, mut call) = listener::Dispatch::parts(this, turn);
         let Ok((mut resident, mut recv)) = slab.try_entry(key) else {
             break;
         };
@@ -307,7 +307,7 @@ pub(in crate::network::listener) fn done<
     let value = member.into_slot();
     let this = listener.project();
     let keys = *this.owner.pool.keys;
-    let (slab, egress, mut call) = this.parts(turn);
+    let (slab, egress, mut call) = listener::Dispatch::parts(this, turn);
     let token = value.token();
     let flow = value.flow();
     if let Ok(key) = keys.parse(token)

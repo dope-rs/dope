@@ -132,7 +132,7 @@ impl<'g, const ID: u8, R: receive::Policy, L: routing::LocalRoute> Plan<'g, ID, 
         mut opts: options::Options,
         ep: endpoint::Plan<ID, R>,
     ) -> Self {
-        opts.cap_udp(ep.packet());
+        opts.cap_udp(ep.packet);
         Self {
             udp: udp::Off,
             bind,
@@ -150,7 +150,7 @@ impl<'g, const ID: u8, R: receive::Policy, L: routing::LocalRoute, U: udp::Proto
 {
     /// Enables segmentation before this server admits traffic; the default is off.
     pub fn enable_gso(mut self) -> Result<Self, manage::GsoError> {
-        self.endpoint.config.capacity.gso = Some(manage::gso_limits()?);
+        self.endpoint.capacity.gso = Some(manage::gso_limits()?);
         Ok(self)
     }
 
@@ -172,7 +172,7 @@ impl<'g, const ID: u8, R: receive::Policy, L: routing::LocalRoute, U: udp::Proto
     }
 
     pub fn binding<'d>(&self, driver: driver::Reference<'d>) -> driver::Binding<'d> {
-        driver::Binding::new(driver.timer(), self.endpoint.owners())
+        driver::Binding::new(driver.timer(), self.endpoint.capacity.owners())
     }
 
     pub fn prepare<'pool, 'd, H>(

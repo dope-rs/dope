@@ -1,4 +1,3 @@
-use dope::core::driver::schedule::ready::task::owner::Capacity;
 use dope::core::{
     driver::{
         self,
@@ -7,11 +6,11 @@ use dope::core::{
         settings::{self, claim, errors::Claim},
     },
     executor::{self, work::Cycle},
-    io::datagram::payload::Wire as _,
+    io::datagram::payload::{self, Wire as _},
 };
 use dope::manifold::{
     app::creation,
-    network::datagram::{Source, plan},
+    network::datagram::{Source, plan, socket},
 };
 use dope_sys::io::socket::route::selector::PrefixPlan;
 use o3::{buffer, mem::quota};
@@ -27,15 +26,17 @@ use crate::{
         life::{accept, status},
     },
     errors,
-    proto::datagram::{Sealed, Size},
+    proto::{
+        cid::Rotation,
+        datagram::{Sealed, Size},
+    },
     runtime::{
         mux::{
             auth, builder, handler, manage,
             output::quantum::{Quantum, Reservation},
             router,
         },
-        receive::{self, Storage},
-        routing,
+        receive, routing,
     },
     stream::{self, release},
     wire::packet::long::retry,
@@ -56,7 +57,14 @@ pub use native::{Native, idle::Idle, run::Run};
 type Interest<'d, H, const ID: u8, B> =
     <H as handler::Handler<'d, ID, B, id::Driver<'d>>>::Writable;
 
+type Split<'view, 'd, const ID: u8, H, B, M> = (
+    <H as raw::Control<'d, ID, B>>::View<'view>,
+    &'view mut router::State<'d, M, <H as handler::Handler<'d, ID, B>>::Connection, ID, B>,
+);
+
 type Wire<Q, U> = Payload<Q, <U as udp::Protocol>::Buffer, <U as udp::Protocol>::Receipt>;
+
+type SocketState<'d, const ID: u8, Q, U> = socket::raw::State<'d, route::KeyTag<ID>, Wire<Q, U>>;
 
 type Host<'d, const ID: u8, H, B, A, M, Q, U> =
     Endpoint<'d, ID, H, B, A, M, Native<'d, ID, H, B, Q, U>>;
@@ -176,14 +184,18 @@ pub(in crate::runtime) trait Schedule<'d> {
 /// Validated, receive-typed resources for exactly one endpoint route.
 #[must_use = "an endpoint plan must be consumed by one endpoint binding"]
 pub struct Plan<const ID: u8, R: receive::Policy> {
-    config: config::Validated,
+    capacity: builder::Plan,
+    layout: settings::Datagram,
+    packet: Size,
+    framing: Option<(PrefixPlan, num::NonZero<u16>)>,
+    cid_rotation: Rotation,
     datagram: plan::Plan<route::KeyTag<ID>>,
     receive: marker::PhantomData<fn() -> R>,
 }
 
 impl<const ID: u8, R: receive::Policy> Plan<ID, R> {
     pub fn new(config: config::Config) -> Result<Self, config::Error> {
-        Ok(Self::from(config.validated(None)?))
+        Self::build(config, config.outgoing_bytes_capacity, None)
     }
 
     /// Reserves the outer datagram extent selected by this socket's routing plan.
@@ -191,7 +203,10 @@ impl<const ID: u8, R: receive::Policy> Plan<ID, R> {
         config: config::Config,
         binding: &routing::Binding<'_>,
     ) -> Result<Self, config::Error> {
-        Ok(Self::from(config.validated(binding.framing())?))
+        match binding.framing() {
+            Some((prefix, address)) => Self::framed(config, prefix, address),
+            None => Self::new(config),
+        }
     }
 
     /// Reserves return-ticket storage for one unsharded native UDP socket.
@@ -199,49 +214,89 @@ impl<const ID: u8, R: receive::Policy> Plan<ID, R> {
         config: config::Config,
         binding: &routing::Single,
     ) -> Result<Self, config::Error> {
-        Ok(Self::from(config.validated(Some(binding.framing()))?))
+        let (prefix, address) = binding.framing();
+        Self::framed(config, prefix, address)
     }
 
-    fn from(value: config::Validation) -> Self {
-        let (config, datagram) = value.into_parts();
-        let datagram = if <R::Buffer<'_> as Storage<'_>>::RETAINS {
-            datagram.retain_slots(config.receive().receive().buffers().into_nonzero().into())
+    fn framed(
+        config: config::Config,
+        prefix: PrefixPlan,
+        address: net::SocketAddr,
+    ) -> Result<Self, config::Error> {
+        let bytes = config
+            .outgoing_capacity
+            .checked_mul(usize::from(prefix.extent().get()))
+            .and_then(|extra| config.outgoing_bytes_capacity.checked_add(extra))
+            .ok_or(config::Error::OutgoingPrefix {
+                packets: config.outgoing_capacity,
+                bytes: config.outgoing_bytes_capacity,
+                prefix: prefix.extent(),
+            })?;
+        Self::build(config, bytes, Some((prefix, address)))
+    }
+
+    fn build(
+        config: config::Config,
+        bytes: usize,
+        framing: Option<(PrefixPlan, net::SocketAddr)>,
+    ) -> Result<Self, config::Error> {
+        let mut capacity =
+            builder::Plan::try_new(config.max_conns, config.outgoing_capacity, bytes)
+                .map_err(config::Error::Capacity)?;
+        capacity.opening_lifetime = config.opening_lifetime;
+        if config.outgoing_bytes_capacity < 1200 {
+            return Err(config::Error::OutgoingBytes {
+                got: config.outgoing_bytes_capacity,
+                min: 1200,
+            });
+        }
+        let buffers = settings::Buffers::try_from(config.packet_buffer_slots.max(2))
+            .map_err(config::Error::Receive)?;
+        let Some(packet) = Size::new(config.packet_buffer_bytes) else {
+            return Err(config::Error::PacketBytes {
+                got: config.packet_buffer_bytes,
+            });
+        };
+        let bytes = num::NonZero::<u16>::from(packet);
+        let bytes = match framing {
+            Some((prefix, address)) => address
+                .try_extent(bytes.into(), usize::from(prefix.extent().get()))
+                .map_err(config::Error::Extent)?,
+            None => bytes,
+        };
+        let receive = settings::Datagram::new(buffers, payload::Len::from(bytes));
+        let datagram =
+            plan::Config::new(capacity.outgoing(), capacity.bytes(), capacity.outgoing())
+                .map_err(config::Error::Datagram)?;
+        let datagram = if <R::Buffer<'_> as receive::Input<'_>>::RETAINS {
+            datagram.retain_slots(buffers.into_nonzero().into())
         } else {
             datagram
         };
-        let datagram = plan::Plan::new(datagram);
-        Self {
-            config,
-            datagram,
+        Ok(Self {
+            capacity,
+            packet,
+            layout: receive,
+            framing: framing.map(|(prefix, address)| (prefix, address.maximum())),
+            cid_rotation: config.cid_rotation,
+            datagram: plan::Plan::new(datagram),
             receive: marker::PhantomData,
-        }
+        })
     }
 
     pub const fn len(&self) -> usize {
-        self.config.connections()
+        self.capacity.connections()
     }
 
     pub const fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    const fn owners(&self) -> Capacity {
-        self.config.capacity().owners()
-    }
-
-    const fn mux(&self) -> builder::Plan {
-        self.config.capacity()
-    }
-
-    pub(crate) const fn packet(&self) -> Size {
-        self.config.packet()
-    }
-
     fn admit(&self, framing: Option<(PrefixPlan, net::SocketAddr)>) -> Result<(), BindError> {
         let framing = framing.map(|(prefix, address)| (prefix, address.maximum()));
-        if self.config.framing() != framing {
+        if self.framing != framing {
             return Err(BindError::Framing {
-                plan: self.config.framing(),
+                plan: self.framing,
                 socket: framing,
             });
         }
@@ -251,11 +306,11 @@ impl<const ID: u8, R: receive::Policy> Plan<ID, R> {
 
 impl<const ID: u8, R: receive::Policy> settings::Resource for Plan<ID, R> {
     fn include_in(&self, needs: claim::Needs) -> Result<claim::Needs, Claim> {
-        let slots = self.owners().into();
+        let slots = self.capacity.owners().into();
         let claim = self
             .datagram
             .claim()
-            .receive(self.config.receive().receive().into())
+            .receive(self.layout.receive().into())
             .schedule(settings::Schedule::new(slots, slots));
         needs.include(claim)
     }
@@ -348,15 +403,16 @@ where
 }
 
 const _: () = {
-    assert!(
-        size_of::<Plan<0, receive::Copied>>()
-            == size_of::<(config::Validated, plan::Plan<route::KeyTag<0>>)>()
+    type Fields = (
+        builder::Plan,
+        settings::Datagram,
+        Size,
+        Option<(PrefixPlan, num::NonZero<u16>)>,
+        Rotation,
+        plan::Config,
     );
-    assert!(
-        align_of::<Plan<0, receive::Copied>>()
-            == align_of::<(config::Validated, plan::Plan<route::KeyTag<0>>)>()
-    );
-    assert!(size_of::<Plan<0, receive::Copied>>() == size_of::<config::Validation>());
+    assert!(size_of::<Plan<0, receive::Copied>>() == size_of::<Fields>());
+    assert!(align_of::<Plan<0, receive::Copied>>() == align_of::<Fields>());
     assert!(size_of::<Plan<0, receive::Copied>>() == size_of::<Plan<0, receive::Retained>>());
 };
 
@@ -386,12 +442,9 @@ impl<const ID: u8, R: receive::Policy> Plan<ID, R> {
         M::Mode: auth::Mode<'d, ID, Random = <id::Driver<'d> as issuer::Binding>::Authority>,
         Q: buffer::Residency + buffer::raw::Source,
     {
-        let Self {
-            config, datagram, ..
-        } = self;
         let (state, retry) =
             router::State::<'d, M::Mode, H::Connection, ID, R::Buffer<'d>>::try_new(
-                config.capacity(),
+                self.capacity,
                 driver,
                 route,
                 server.as_ref(),
@@ -404,13 +457,13 @@ impl<const ID: u8, R: receive::Policy> Plan<ID, R> {
             server,
             retry,
             datagram: {
-                let datagram = datagram.prepare(driver).map_err(BindError::Datagram)?;
+                let datagram = self.datagram.prepare(driver).map_err(BindError::Datagram)?;
                 let now = driver.driver_ref().clock().now().into_raw();
-                rotation = config.cid_rotation().schedule_at(now);
+                rotation = self.cid_rotation.schedule_at(now);
                 datagram.open(source, driver).map_err(BindError::Datagram)?
             },
             rotation,
-            packet: config.packet(),
+            packet: self.packet,
         })
     }
 }

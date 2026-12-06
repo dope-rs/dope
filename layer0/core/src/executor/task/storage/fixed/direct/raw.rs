@@ -7,12 +7,12 @@ use crate::executor::task::storage::fixed::Id;
 #[must_use = "an admission must be consumed by insertion"]
 pub struct Admit<'a, 's, 'd, F, D, S: slab::Storage> {
     pub(in crate::executor::task::storage) slot:
-        slab::raw::Anchor<'a, F, D, { u32::MAX }, false, 1, S>,
+        slab::raw::Anchored<'a, F, D, { u32::MAX }, false, 1, S, false>,
     pub(in crate::executor::task::storage) proof: region::Identity<'s>,
     pub(in crate::executor::task::storage) driver: marker::PhantomData<fn(&'d ()) -> &'d ()>,
 }
 
-impl<'a, 's, 'd, F, D, S: slab::Storage> Admit<'a, 's, 'd, F, D, S> {
+impl<F, D, S: slab::Storage> Admit<'_, '_, '_, F, D, S> {
     pub fn vacant(&mut self) -> slot::raw::Vacant<'_, F> {
         slot::raw::Vacant::new(self.slot.uninit())
     }

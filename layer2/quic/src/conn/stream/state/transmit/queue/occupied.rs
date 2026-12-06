@@ -1,29 +1,23 @@
 use o3::depot::arena::slab::key;
-use o3::{
-    base::num::bounded,
-    buffer::segments::scatter,
-    depot::{arena::linked, queue::pool},
-};
+use o3::{buffer::segments::scatter, depot::arena::linked};
 
 use crate::wire::varint;
 use crate::{
     conn, errors,
-    stream::{outbound, release, send},
+    stream::{Batch, outbound, release, send},
 };
 use conn::stream::event::queue::Pending;
 use conn::stream::{self, resident};
 use conn::{
     output::control,
-    stream::state::transmit::{log, queue},
+    stream::state::transmit::{self, log, queue},
 };
-use control::{encode::Transaction, kind::StreamBlock};
+use control::kind::StreamBlock;
 use log::journal;
 
-use queue::{Data, Handle, Phase, Side, budget};
-use release::Batch;
+use queue::{Data, Handle, Phase, Side};
 use resident::slot::{plane, store};
 use send::admit;
-use std::num::NonZero;
 
 #[derive(Default)]
 pub(in crate::conn::stream) struct Cursor {
@@ -38,7 +32,7 @@ impl Cursor {
     }
 }
 
-impl<'d, P> Occupied<'_, 'd, P> {
+impl<P> Occupied<'_, '_, P> {
     pub(in crate::conn::stream) fn mark_fin(&mut self) {
         if self.entry.get().open().is_ok() {
             self.entry.get_mut().phase = Phase::Marked;
@@ -46,54 +40,8 @@ impl<'d, P> Occupied<'_, 'd, P> {
         }
     }
 
-    /// The packet issuer retains limit in the original output and excludes
-    /// the maximum STREAM header from take before selecting this source.
-    pub(in crate::conn) unsafe fn write<W: Transaction>(
-        &mut self,
-        take: usize,
-        out: &mut W,
-        limit: usize,
-    ) -> Result<Option<outbound::Written>, W::ExactError> {
-        use conn::stream::state::transmit::Prepared;
-
-        let id = self.id();
-        let (_, entry, chunks, _, _, _) = self.split();
-        let (prefix, pending) = entry.pending.split_prefix(take as u64);
-        let range = outbound::Range::new(prefix, entry.boundary(prefix.len() as usize));
-        let before = out.as_ref().len();
-        if range.len() == 0 {
-            let offset = varint::VarInt::from_bounded(bounded::U64::mask(range.offset()));
-            let header = 2
-                + usize::from(id.varint().encoded_len())
-                + if offset == varint::VarInt::ZERO {
-                    0
-                } else {
-                    usize::from(offset.encoded_len())
-                };
-            if header > limit.saturating_sub(before) {
-                return Ok(None);
-            }
-        }
-        let source = Prepared {
-            cursor: &mut entry.cursor,
-            chunks: chunks.into(),
-            range,
-            start: entry.base_offset.get() - entry.front as u64,
-        };
-        // SAFETY: nonempty take was limited by the original packet's remaining
-        // room minus the maximum STREAM header; FIN-only was admitted above.
-        unsafe { source.write(id, out)? };
-        let wire_len = NonZero::<u16>::MIN.saturating_add((out.as_ref().len() - before - 1) as u16);
-        Ok(Some(outbound::Written {
-            pending,
-            wire_len,
-            bytes: range.len_usize() as u16,
-            boundary: range.boundary(),
-        }))
-    }
-
     fn discard<M: release::Mode>(&mut self, log: &mut journal::Journal) -> Batch<M> {
-        let (_, entry, mut chunks, pending, _, buffers) = self.split();
+        let (entry, mut chunks, pending, _, buffers) = transmit::raw::parts(self);
         let unsent = entry.pending.len() as usize;
         if let Some(group) = entry.delivery_group.take() {
             log.cancel(group);
@@ -208,7 +156,7 @@ impl<'d, P> Occupied<'_, 'd, P> {
         control: &mut control::State,
     ) -> Result<(), conn::Error> {
         use crate::wire::varint;
-        let (_, entry, _, pending, _, _) = self.split();
+        let (entry, _, pending, _, _) = transmit::raw::parts(self);
         let reset = match entry.phase() {
             Phase::Deferred(code) => Some(*code),
             Phase::Reset { code, owner } => {
@@ -241,7 +189,7 @@ impl<'d, P> Occupied<'_, 'd, P> {
     }
 }
 
-impl<'d> Occupied<'_, 'd, journal::Insert> {
+impl Occupied<'_, '_, journal::Insert> {
     pub(in crate::conn::stream) fn group(
         &mut self,
     ) -> (Handle, &mut Option<key::Handle<log::GroupTag>>) {
@@ -267,33 +215,7 @@ pub(in crate::conn) struct Occupied<'map, 'd, P = ()> {
     pub(in crate::conn) data: &'map mut Data<'d>,
 }
 
-type Parts<'a, 'd> = (
-    Handle,
-    &'a mut queue::Entry,
-    pool::raw::Lane<'a, send::Buffer<'d>>,
-    &'a mut usize,
-    &'a mut budget::Budget,
-    &'a mut outbound::BufferCache,
-);
-
-impl<'map, 'd, P> Occupied<'map, 'd, P> {
-    pub(in crate::conn::stream) fn split(&mut self) -> Parts<'_, 'd> {
-        use o3::depot;
-
-        let handle = Handle::from_storage(self.entry.handle());
-        // SAFETY: this exclusive capability retains a live entry and the lane allocation
-        // of its original inseparable owner; the fixed domains were allocated together.
-        let lane = unsafe { depot::raw::Proof::new((&mut self.data.lanes, handle.index())) }.into();
-        (
-            handle,
-            self.entry.get_mut(),
-            lane,
-            &mut self.data.pending,
-            &mut self.data.budget,
-            &mut self.data.buffers,
-        )
-    }
-
+impl<P> Occupied<'_, '_, P> {
     pub(in crate::conn) fn id(&self) -> stream::Id {
         self.entry.id()
     }
@@ -305,9 +227,7 @@ impl<'map, 'd, P> Occupied<'map, 'd, P> {
     pub(in crate::conn) fn credit_mut(&mut self) -> &mut queue::Credit<StreamBlock> {
         &mut self.entry.get_mut().credit
     }
-}
 
-impl<P> Occupied<'_, '_, P> {
     pub(in crate::conn::stream) fn refresh(&mut self, changed: bool) {
         let active = {
             let entry = self.entry.get();

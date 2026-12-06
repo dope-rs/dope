@@ -12,9 +12,11 @@ use o3::alloc;
 use std::{convert::Infallible, iter, num::NonZeroUsize};
 
 mod buses;
+mod sealed;
 mod task;
 
-use task::{Entry, Failure, Gated, Parent, Plain, Task};
+use sealed::Parent;
+use task::{Entry, Failure, Gated, Plain, Task};
 
 type Output<X> = control::Outcome<(), Failure<X>>;
 type Builder<I, E, X> = thread::Builder<Task<I, E, X>, Output<X>, Parent>;
@@ -49,55 +51,55 @@ impl Runtime {
     }
 
     /// Runs workers whose application readiness is their executor-install edge.
-    pub fn run<I, R, E, X>(self, items: R, entry: E) -> Result<(), execute::Error<Infallible, X>>
+    pub fn run<R, E, X>(self, items: R, entry: E) -> Result<(), execute::Error<Infallible, X>>
     where
-        R: IntoIterator<Item = I>,
-        R::IntoIter: ExactSizeIterator,
-        I: Send,
-        E: for<'run> Fn(I, process::Context<'run>) -> Result<Requested<process::Shutdown<'run>>, X>
+        R: IntoIterator<Item: Send, IntoIter: ExactSizeIterator>,
+        E: for<'run> Fn(
+                R::Item,
+                process::Context<'run>,
+            ) -> Result<Requested<process::Shutdown<'run>>, X>
             + Clone
             + Send,
         X: Send,
     {
         let values = self.prepare(items, Plain(entry))?;
-        buses::plain(values)
+        sealed::plain(values)
     }
 
     /// Runs workers and supervises an explicit steady-state heartbeat.
-    pub fn run_watched<I, R, N, E, X>(
+    pub fn run_watched<R, N, E, X>(
         self,
         items: R,
         entry: E,
         notify: N,
     ) -> Result<(), execute::Error<N::Error, X>>
     where
-        R: IntoIterator<Item = I>,
-        R::IntoIter: ExactSizeIterator,
-        I: Send,
+        R: IntoIterator<Item: Send, IntoIter: ExactSizeIterator>,
         N: watch::Notify,
-        E: for<'run> Fn(I, process::Context<'run>) -> Result<Requested<process::Shutdown<'run>>, X>
+        E: for<'run> Fn(
+                R::Item,
+                process::Context<'run>,
+            ) -> Result<Requested<process::Shutdown<'run>>, X>
             + Clone
             + Send,
         X: Send,
     {
         let values = self.prepare(items, Plain(entry))?;
-        buses::watched(values, notify)
+        sealed::watched(values, notify)
     }
 
     /// Runs gated workers and supervises an explicit steady-state heartbeat.
-    pub fn watch_gated<I, R, N, E, X>(
+    pub fn watch_gated<R, N, E, X>(
         self,
         items: R,
         entry: E,
         notify: N,
     ) -> Result<(), execute::Error<N::Error, X>>
     where
-        R: IntoIterator<Item = I>,
-        R::IntoIter: ExactSizeIterator,
-        I: Send,
+        R: IntoIterator<Item: Send, IntoIter: ExactSizeIterator>,
         N: watch::Notify,
         E: for<'run> Fn(
-                I,
+                R::Item,
                 process::Context<'run>,
                 gate::Closed<'run>,
             ) -> Result<Requested<process::Shutdown<'run>>, X>
@@ -106,22 +108,21 @@ impl Runtime {
         X: Send,
     {
         let values = self.prepare(items, Gated(entry))?;
-        buses::watched(values, notify)
+        sealed::watched(values, notify)
     }
 
     /// Replicates prior inputs and moves the original owner into the final CPU.
-    pub fn fork_gated<O, T, I, F, R, N, E, X>(
+    pub fn fork_gated<O, I, F, R, N, E, X>(
         self,
         owner: O,
         items: R,
-        issue: impl Fn(&O, T) -> Result<I, F>,
-        finish: impl FnOnce(O, T) -> I,
+        issue: impl Fn(&O, R::Item) -> Result<I, F>,
+        finish: impl FnOnce(O, R::Item) -> I,
         entry: E,
         notify: N,
     ) -> Result<(), execute::Error<N::Error, X, F>>
     where
-        R: IntoIterator<Item = T>,
-        R::IntoIter: ExactSizeIterator,
+        R: IntoIterator<IntoIter: ExactSizeIterator>,
         I: Send,
         N: watch::Notify,
         E: for<'run> Fn(
@@ -159,18 +160,17 @@ impl Runtime {
             count.get() - 1,
             entry,
         )?;
-        buses::watched(values, notify)
+        sealed::watched(values, notify)
     }
 
-    fn prepare<I, R, E, X, S>(
+    fn prepare<R, E, X, S>(
         self,
         items: R,
         entry: E,
-    ) -> Result<Builder<I, E, X>, execute::Cause<S>>
+    ) -> Result<Builder<R::Item, E, X>, execute::Cause<S>>
     where
-        R: IntoIterator<Item = I>,
-        R::IntoIter: ExactSizeIterator,
-        E: Entry<I, X>,
+        R: IntoIterator<IntoIter: ExactSizeIterator>,
+        E: Entry<R::Item, X>,
     {
         let count = self.count();
         let mut items = Input::new(items.into_iter(), count)?;

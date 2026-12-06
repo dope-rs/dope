@@ -286,10 +286,6 @@ impl RootIndex {
     pub(super) fn new(key: &TopologyKey<'_>) -> Self {
         Self(key.key().raw().index_code())
     }
-
-    pub(super) const fn from_code(code: num::NonZero<u32>) -> Self {
-        Self(code)
-    }
 }
 
 const _: () = {

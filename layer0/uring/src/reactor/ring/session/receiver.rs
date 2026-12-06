@@ -2,13 +2,13 @@ use crate::reactor::register::owned;
 use std::{marker, os::fd};
 
 use dope_sys::{
+    io::reactor::complete::flags::Flow,
     memory, probe,
     probe::{
-        Context as _, Stopped,
+        Context as _, State, Stopped,
         cleanup::{Rejection, Release as _},
         receive,
-        receive::Context as _,
-        session::{Empty as _, Occupied as _, Pending as _, Session as _},
+        session::{Checked, Empty as _, Occupied as _, Pending as _, Session as _},
     },
     table::token,
 };
@@ -18,7 +18,7 @@ use crate::{
         buffers::Payload,
         ring::{
             Recover, Released, Session, session,
-            session::{Fault, GROUP, Identity, Inspect, Inspected, Update},
+            session::{Fault, GROUP, Identity, Inspect, Inspected, Update, sealed},
         },
         sq,
     },
@@ -102,7 +102,8 @@ where
             Rejection::Cleanup(Recover::receive(stopped.state, stopped.cause))
         };
         let probe = Self::probe(mode);
-        let sent = pair.send(PAYLOADS[0]).map_err(|cause| (probe, cause));
+        let [mut expected, rest @ ..] = PAYLOADS;
+        let sent = pair.send(expected).map_err(|cause| (probe, cause));
         let (state, ()) = Stopped::attach(state, sent)
             .map_err(Stopped::idle)
             .map_err(Stopped::convert)
@@ -112,26 +113,45 @@ where
             receive::Mode::Message => sq::Entry::recv_msg::<GROUP>(state.slot()),
         };
         let entry = entry.user_data(T::probe(probe));
-        let active = state
+        let mut active = state
             .submit(&entry, probe)
             .map_err(Stopped::idle)
             .map_err(Stopped::convert)
             .map_err(cleanup)?;
-        let mut active = Occupied::next(active, |bytes| {
-            T::Context::inspect(mode, bytes, PAYLOADS[0])
-        })
-        .map_err(Stopped::convert)
-        .map_err(cleanup)?;
-        for bytes in &PAYLOADS[1..] {
-            let sent = pair.send(bytes).map_err(|cause| (probe, cause));
-            let (state, ()) = Stopped::attach(active, sent)
-                .map_err(Stopped::active)
-                .map_err(Stopped::convert)
-                .map_err(cleanup)?;
-            active = state;
-            active = Occupied::next(active, |data| T::Context::inspect(mode, data, bytes))
-                .map_err(Stopped::convert)
-                .map_err(cleanup)?;
+        let mut rest = rest.into_iter();
+        loop {
+            let checked = match sealed::receive(&mut active, mode, expected) {
+                Ok(checked) => checked,
+                Err(cause) => {
+                    return Err(cleanup(Stopped {
+                        state: State::Active(active),
+                        cause: Inspected::<T, L, Inspect<T>>::Wait(cause).into(),
+                    }));
+                }
+            };
+            match checked {
+                (Flow::More, Ok(())) => {}
+                (Flow::More, Err(cause)) => {
+                    return Err(cleanup(Stopped {
+                        state: State::Active(active),
+                        cause: cause.into(),
+                    }));
+                }
+                (Flow::Last, result) => {
+                    return Err(cleanup(Stopped {
+                        state: State::Idle(active.0.state),
+                        cause: result.err().unwrap_or(Checked::Terminated(probe)).into(),
+                    }));
+                }
+            }
+            let Some(next) = rest.next() else { break };
+            expected = next;
+            if let Err(cause) = pair.send(expected) {
+                return Err(cleanup(Stopped {
+                    state: State::Active(active),
+                    cause: (probe, cause).into(),
+                }));
+            }
         }
         let state = active.cancel().map_err(Stopped::convert).map_err(cleanup)?;
         let stopped = match state.try_remove() {

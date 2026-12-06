@@ -10,7 +10,7 @@ use {
     },
     dope_core::{
         driver::route::{FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table::Parts},
-        executor::session::Session,
+        executor::session::PROPAGATE,
     },
     dope_manifold::network::datagram::{
         group::Plan,
@@ -69,7 +69,7 @@ fn charges_complete_slot() {
             let addr = endpoint.local_addr(SlotIndex::ZERO).expect("listener");
             assert!(matches!(sender.send_to(&[], addr), Ok(0)));
 
-            let outcome = Session::run_for(session, endpoint, Duration::from_secs(2), |app| {
+            let outcome = PROPAGATE.run_for(session, endpoint, Duration::from_secs(2), |app| {
                 let progress = fibers::TEST.try_wait(app, &rejected, 1);
                 assert_eq!(errors.take(), []);
                 progress.expect("progress wait");
@@ -132,7 +132,7 @@ fn completion_releases() {
                 .expect("endpoint bind failed")
             };
 
-            let outcome = Session::run_for(session, endpoint, Duration::from_secs(2), |app| {
+            let outcome = PROPAGATE.run_for(session, endpoint, Duration::from_secs(2), |app| {
                 let progress = fibers::TEST.try_wait(app, &released, 1);
                 assert_eq!(errors.take(), []);
                 progress.expect("progress wait");

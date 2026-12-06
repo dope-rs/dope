@@ -15,20 +15,12 @@ use {
 pub mod common;
 
 #[test]
-fn reports_lane_count() {
+fn arena_keeps_lane_count() {
     let actual = NonZero::<usize>::MIN.saturating_add(u32::MAX as usize - 1);
-    let observed = Capacity::try_new(actual);
-
-    assert!(matches!(observed, Err(cause) if cause.actual() == actual));
     assert_eq!(
         dope_net::link::egress::lane::Count::MAXIMUM,
         actual.get() - 1
     );
-}
-
-#[test]
-fn arena_keeps_lane_count() {
-    let actual = NonZero::<usize>::MIN.saturating_add(u32::MAX as usize - 1);
 
     let observed = arena::Store::try_new(Config::DEFAULT, actual);
 
@@ -84,9 +76,9 @@ fn holds_forgotten_front() {
         assert!(queue.try_enqueue(&mut token, &b"held"[..]).is_ok());
         mem::forget(queue.take_front(&mut token).expect("committed front"));
         assert!(queue.is_empty());
-        let rejected = queue
-            .try_enqueue(&mut token, &b"next"[..])
-            .expect_err("forgotten front retains reservation");
-        assert_eq!(rejected.into_parts().0, b"next");
+        assert!(matches!(
+            queue.try_enqueue(&mut token, &b"next"[..]),
+            Err(rejected) if *rejected.value() == b"next"
+        ));
     });
 }

@@ -11,7 +11,7 @@ pub struct Context<'borrow, 'app: 'borrow, 'd: 'app, P: ?Sized> {
     bound: Bound<'app, 'd, P>,
 }
 
-impl<'borrow, 'app: 'borrow, 'd: 'app, P: ?Sized> Context<'borrow, 'app, 'd, P> {
+impl<'borrow, 'app, 'd, P: ?Sized> Context<'borrow, 'app, 'd, P> {
     pub(crate) const fn new(provider: pin::Pin<&'borrow P>) -> Self {
         Self {
             provider,

@@ -12,7 +12,7 @@ use {
             route::{FrameworkTag, KeyTag, Tag, kind, lease},
             settings,
         },
-        executor::{drive, session::Session},
+        executor::{drive, session::PROPAGATE},
         io::socket::install,
     },
     dope_manifold::{
@@ -54,7 +54,7 @@ fn binds_concurrently() {
                 .try_run(&mut events1, |first| {
                     let endpoint =
                         handler::Handler::idle(received.clone(), addr, &errors, first.driver())?;
-                    let result = Session::run_for(first, endpoint, Duration::from_secs(2), |_| {
+                    let result = PROPAGATE.run_for(first, endpoint, Duration::from_secs(2), |_| {
                         let config = scenario::Runtime::quic::<4096, 2048>().config();
                         let mut events2 =
                             Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
@@ -69,7 +69,7 @@ fn binds_concurrently() {
                                 )
                                 .expect("SO_REUSEPORT must permit a second live bind");
                                 assert_eq!(endpoint.local_addr(), addr);
-                                let result = Session::run_for(
+                                let result = PROPAGATE.run_for(
                                     second,
                                     endpoint,
                                     Duration::from_secs(2),
@@ -127,7 +127,7 @@ fn finish_reuses_slot() {
                     )
                     .expect("fixed slot must be reclaimed")
                 };
-                let result = Session::run_for(session, endpoint, Duration::from_secs(2), |_| {});
+                let result = PROPAGATE.run_for(session, endpoint, Duration::from_secs(2), |_| {});
                 assert_eq!(errors.take(), []);
                 assert!(result.is_ok(), "endpoint teardown");
             }
@@ -174,7 +174,9 @@ fn reinstall_keeps_identity() {
                 }
             }
             assert!(
-                Session::run_for(session, Empty {}, Duration::from_secs(2), |_| {}).is_ok(),
+                PROPAGATE
+                    .run_for(session, Empty {}, Duration::from_secs(2), |_| {})
+                    .is_ok(),
                 "uninstalled endpoint retirement"
             );
 
@@ -203,7 +205,7 @@ fn reinstall_keeps_identity() {
                     )
                     .expect("reinstalled endpoint")
                 };
-                let result = Session::run_for(session, endpoint, Duration::from_secs(2), |app| {
+                let result = PROPAGATE.run_for(session, endpoint, Duration::from_secs(2), |app| {
                     let progress = fibers::TEST.try_wait(app, &settled, 1);
                     assert_eq!(errors.take(), []);
                     progress.expect("send completion");
@@ -266,7 +268,9 @@ fn retains_exhaustion() {
                     ));
                 }
                 assert!(
-                    Session::run_for(session, Empty {}, Duration::from_secs(2), |_| {}).is_ok(),
+                    PROPAGATE
+                        .run_for(session, Empty {}, Duration::from_secs(2), |_| {})
+                        .is_ok(),
                     "uninstalled endpoint retirement"
                 );
             }
@@ -296,7 +300,7 @@ fn shutdown_reaps_slot() {
             )
             .expect("first endpoint bind failed")
         };
-        let result = Session::run_for(session, endpoint, Duration::ZERO, |_| {});
+        let result = PROPAGATE.run_for(session, endpoint, Duration::ZERO, |_| {});
         assert_eq!(errors.take(), []);
         assert!(
             matches!(result, Err(dope_core::executor::session::Error::Quiesce { output: (), drive, disarm: None })
@@ -313,7 +317,7 @@ fn shutdown_reaps_slot() {
             )
             .expect("forced endpoint must release its only fixed slot")
         };
-        let result = Session::run_for(session, endpoint, Duration::from_secs(2), |_| {});
+        let result = PROPAGATE.run_for(session, endpoint, Duration::from_secs(2), |_| {});
         assert_eq!(errors.take(), []);
         assert!(result.is_ok(), "endpoint teardown");
     }).expect("native lifecycle");

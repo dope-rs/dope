@@ -4,7 +4,7 @@ use rustls::ServerConnection;
 type Wire = Tls<ServerConnection>;
 use crate::common::fiber::Bound;
 use dope::core::driver::settings::claim::Needs;
-use dope::core::executor::{Build as _, session::Session};
+use dope::core::executor::{Build as _, session::PROPAGATE};
 use dope_test::harness::scenario::TIMEOUT;
 use std::iter;
 pub mod common;
@@ -81,7 +81,7 @@ fn records_share_cursors() {
                     {
                         let accept = pool.handle();
                         peer::Peer::at(addr).with(move |socket| run_client(socket, pubkey), |client| {
-                        let data = Session::run_for(core, App { pool }, TIMEOUT, |app| {
+                        let data = PROPAGATE.run_for(core, App { pool }, TIMEOUT, |app| {
                                 let stream = app.drive(dope_fiber::fiber!('_ => async move {
                                     accept.accept().await
                                 }))?;

@@ -7,7 +7,7 @@ use dope_sys::{
     Errno, engine,
     engine::{
         admit,
-        ring::{Context, config, config::Config, create::Failure},
+        ring::{Context, config, config::Config},
     },
     io::{
         file, pipe,
@@ -103,12 +103,10 @@ type Removed<C> = Result<
     (Removal<C>, sq::Fixed),
     Released<<C as Context>::Token, <C as Context>::Layout, Removal<C>>,
 >;
-type Created<C> = Failure<
-    <Ring<<C as Context>::Token> as create::Create>::Setup,
-    <Ring<<C as Context>::Token> as create::Create>::Map,
-    Cause<C>,
+type Created<C, F> = engine::Rejected<
+    F,
     Retained<C>,
-    Removed<C>,
+    Released<<C as Context>::Token, <C as Context>::Layout, Removal<C>>,
 >;
 
 type Built<C, G> = (

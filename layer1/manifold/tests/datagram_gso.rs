@@ -1,4 +1,4 @@
-use dope_core::executor::session::Session;
+use dope_core::executor::session::PROPAGATE;
 pub mod common;
 
 use std::{
@@ -76,8 +76,8 @@ fn run_case<M: send::Segmented>(
         Some(size) if datagram::GSO_LIMITS.is_none() => {
             let owner = payload.as_ptr();
             let (payload, cause) = Payload::try_gso(payload, size)
-                .map(|_| ())
-                .expect_err("GSO is unavailable")
+                .err()
+                .expect("GSO is unavailable")
                 .into_parts();
             assert_eq!(cause, GsoError::Unavailable);
             assert_eq!(payload.as_ptr(), owner);
@@ -121,7 +121,7 @@ fn run_case<M: send::Segmented>(
             )
             .expect("sender bind");
             let origin = SocketAddr::from((Ipv4Addr::LOCALHOST, sender.local_addr().port()));
-            let outcome = Session::run_for(session, sender, timeout, |app| {
+            let outcome = PROPAGATE.run_for(session, sender, timeout, |app| {
                 let progress = fibers::TEST.try_wait(app, &queued, 1);
                 assert_eq!(errors.take(), []);
                 progress.expect("queue admission");

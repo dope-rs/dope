@@ -5,7 +5,7 @@ use o3::mem::{self, lease::Open};
 
 use crate::client::attempt::{
     self,
-    queue::{Held, storage::Table},
+    queue::{Held, storage::sealed::Table},
 };
 
 /// Retains one exact generation until commit or cancellation.

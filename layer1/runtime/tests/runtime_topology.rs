@@ -2,7 +2,11 @@ use std::{cell::Cell, convert::Infallible, time::Instant};
 
 use dope_core::{
     driver::storage,
-    executor::{Build as _, drive::clock::Wall, session::Session},
+    executor::{
+        Build as _,
+        drive::clock::Wall,
+        session::{PROPAGATE, Session},
+    },
 };
 use dope_test::{
     harness::{Executor, scenario::TIMEOUT},
@@ -24,13 +28,14 @@ fn installs_earlier_clock() {
             let before = Instant::now();
             let start = Session::admit(core, (), None);
             let building = Instant::now();
-            let completed = match start {
+            let bound = match start {
                 Ok(start) => start.with_app::<Wall, _, Infallible, _, _>(Empty {}, Wall, |_| {
                     clock.now().into_raw()
                 }),
                 Err(error) => error,
-            };
-            let bound = completed.finish().expect("owned application");
+            }
+            .finish(PROPAGATE)
+            .expect("owned application");
             assert!((before..=building).contains(&bound));
         })
         .expect("domain");
@@ -57,7 +62,9 @@ fn yields_before_publish() {
             core.drive(YieldOnce(right))
                 .expect("second boot")
                 .expect("second");
-            Session::run_for(core, Empty {}, TIMEOUT, |_| {}).expect("finalize");
+            PROPAGATE
+                .run_for(core, Empty {}, TIMEOUT, |_| {})
+                .expect("finalize");
             assert_eq!((left.get(), right.get()), (2, 2));
         },
         |result| result.expect("yielding domain"),

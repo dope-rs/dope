@@ -1,4 +1,4 @@
-use dope_core::executor::session::Session;
+use dope_core::executor::session::PROPAGATE;
 pub mod common;
 
 use std::{io::Write as _, net::TcpStream, rc::Rc, time::Duration};
@@ -52,7 +52,6 @@ fn replays_owner() {
                     .expect("peer spawn");
             },
         )
-        .result()
         .expect("listener lifecycle");
     let seen = seen.values().expect("scoped observations");
     assert!(
@@ -86,7 +85,7 @@ fn replay_preserves_wake() {
                 .build(logic, &watch, scope.driver())
                 .expect("install listener");
             let addr = listener.local_addr();
-            let result = Session::run_for(
+            let result = PROPAGATE.run_for(
                 scope,
                 Observed {
                     listener,

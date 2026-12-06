@@ -1,6 +1,5 @@
 use dope_test::alloc;
 use dope_test::harness::Executor;
-use dope_test::reclaim::Events;
 pub mod common;
 
 use dope::core::driver::schedule::ready::Readiness;
@@ -26,10 +25,8 @@ static ALLOCATOR: alloc::Tracker = Tracker::new();
 
 #[test]
 fn moves_waiter() {
-    let mut reports = Events::default();
-
     Executor((), Config::for_profile::<Throughput>())
-        .try_run(&mut reports, |session| {
+        .try_clean(|session| {
             let site = session.driver_ref();
             let targets = site.targets::<KeyTag<0>>();
             let start = targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch();
@@ -100,15 +97,12 @@ fn moves_waiter() {
             assert!(woken.matches(&[start, next]).expect("activation trace"));
         })
         .expect("native lifecycle");
-    reports.assert_empty();
 }
 
 #[test]
 fn keeps_replacement_order() {
-    let mut reports = Events::default();
-
     Executor((), Config::for_profile::<Throughput>())
-        .try_run(&mut reports, |session| {
+        .try_clean(|session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -171,15 +165,12 @@ fn keeps_replacement_order() {
             assert_eq!(hot, (0, 0));
         })
         .expect("native lifecycle");
-    reports.assert_empty();
 }
 
 #[test]
 fn preserves_full_source() {
-    let mut reports = Events::default();
-
     Executor((), Config::for_profile::<Throughput>())
-        .try_run(&mut reports, |session| {
+        .try_clean(|session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -241,15 +232,12 @@ fn preserves_full_source() {
             ));
         })
         .expect("native lifecycle");
-    reports.assert_empty();
 }
 
 #[test]
 fn unlinks_on_drop() {
-    let mut reports = Events::default();
-
     Executor((), Config::for_profile::<Throughput>())
-        .try_run(&mut reports, |session| {
+        .try_clean(|session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -295,15 +283,12 @@ fn unlinks_on_drop() {
             assert!(matches!(ready.take(), Readiness::Idle));
         })
         .expect("native lifecycle");
-    reports.assert_empty();
 }
 
 #[test]
 fn keeps_exhausted_waiter() {
-    let mut reports = Events::default();
-
     Executor((), Config::for_profile::<Throughput>())
-        .try_run(&mut reports, |session| {
+        .try_clean(|session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -344,15 +329,12 @@ fn keeps_exhausted_waiter() {
             assert!(matches!(slot.wake_one(work), WakeStatus::Complete));
         })
         .expect("native lifecycle");
-    reports.assert_empty();
 }
 
 #[test]
 fn replaces_occupied_slot() {
-    let mut reports = Events::default();
-
     Executor((), Config::for_profile::<Throughput>())
-        .try_run(&mut reports, |session| {
+        .try_clean(|session| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -405,5 +387,4 @@ fn replaces_occupied_slot() {
             assert_eq!(hot, (0, 0));
         })
         .expect("native lifecycle");
-    reports.assert_empty();
 }

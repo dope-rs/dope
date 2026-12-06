@@ -1,4 +1,4 @@
-use std::{marker, num::NonZero, ops, pin};
+use std::{marker, ops, pin};
 
 use o3::{
     base::{cell::region, num::Epoch},
@@ -6,10 +6,7 @@ use o3::{
 };
 
 use crate::{
-    driver::schedule::{
-        app,
-        ready::task::{self, owner},
-    },
+    driver::schedule::{app, ready::task::owner},
     executor::task::{
         context::wake,
         storage::fixed::{
@@ -71,7 +68,7 @@ impl<'s, 'd, F, const N: usize, D, S: slab::Storage>
 {
     pub fn admit(&mut self) -> Option<direct::raw::Admit<'_, 's, 'd, F, D, S>> {
         Some(direct::raw::Admit {
-            slot: self.source.as_mut().project().inner.vacant()?,
+            slot: slab::raw::Anchored::vacant(self.source.as_mut().project().inner)?,
             proof: self.proof,
             driver: marker::PhantomData,
         })
@@ -81,7 +78,7 @@ impl<'s, 'd, F, const N: usize, D, S: slab::Storage>
         &'a mut self,
         id: &Id<'s, 'd, D, K>,
     ) -> Option<slab::raw::Anchored<'a, F, D, { u32::MAX }, false, 1, S>> {
-        self.source.as_mut().project().inner.anchor(id.key.into())
+        slab::raw::Anchored::at(self.source.as_mut().project().inner, id.key.into())
     }
 
     pub fn remove<K: Copy + Into<key::Parts>>(&mut self, id: Id<'s, 'd, D, K>) -> local::Removal {
@@ -101,11 +98,7 @@ impl<'s, 'a, 'd, F, D, T: Copy, Source> Scope<'s, pin::Pin<&'a mut Pool<'d, F, D
         input: owner::Owner<Source>,
         parent: wake::RootWaker<'d>,
     ) -> Result<schedule::raw::Admission<'_, 's, 'd, F, D, T, Source>, queue::Error<Source>> {
-        Scope {
-            source: self.source.as_mut(),
-            proof: self.proof,
-        }
-        .into_admit(input, parent)
+        self.source.as_mut().admit(self.proof, input, parent)
     }
 
     pub fn into_admit(
@@ -113,39 +106,14 @@ impl<'s, 'a, 'd, F, D, T: Copy, Source> Scope<'s, pin::Pin<&'a mut Pool<'d, F, D
         input: owner::Owner<Source>,
         parent: wake::RootWaker<'d>,
     ) -> Result<schedule::raw::Admission<'a, 's, 'd, F, D, T, Source>, queue::Error<Source>> {
-        let storage = self.source.project();
-        let slot = storage.slots.try_grant().map_err(|_| {
-            queue::Error::Task(task::Error::Capacity {
-                requested: NonZero::<usize>::MIN,
-                available: 0,
-            })
-        })?;
-        let index = slot.index();
-        let parent: wake::Waker<'d> = parent.into();
-        let admit = parent.0.try_admit().map_err(queue::Error::Task)?;
-        let (edge, prepared) = storage
-            .queue
-            .into_ref()
-            .try_prepare(index, input, parent.0)?;
-        // SAFETY: admission and edge retain the same original parent.
-        let binding = unsafe { task::raw::Root::bind(admit, edge) };
-        Ok(schedule::raw::Admission {
-            slot,
-            binding,
-            prepared,
-            proof: self.proof,
-            domain: marker::PhantomData,
-        })
+        self.source.admit(self.proof, input, parent)
     }
 
     pub fn entry(
         &mut self,
         id: &Id<'s, 'd, D, external::Key<Epoch>>,
     ) -> Option<schedule::raw::Record<'_, 'd, F, T, schedule::raw::Attached<'_, 'd, Source>>> {
-        let storage = self.source.as_mut().project();
-        let occupied = storage.slots.try_occupied(id.key).ok()?;
-        // SAFETY: the checked identity retains this allocation and queue index.
-        Some(unsafe { schedule::raw::Record::attach(occupied, storage.queue.into_ref()) })
+        self.source.as_mut().record(id.key)
     }
 
     pub fn remove(&mut self, id: Id<'s, 'd, D, external::Key<Epoch>>) -> local::Removal {
@@ -158,15 +126,13 @@ impl<'s, 'a, 'd, F, D, T: Copy, Source> Scope<'s, pin::Pin<&'a mut Pool<'d, F, D
         }
     }
 }
-impl<'s, 'a, 'd, F, D, T: Copy, Source> Scope<'s, pin::Pin<&'a mut Pool<'d, F, D, T, Source>>> {
+impl<'d, F, D, T: Copy, Source> Scope<'_, pin::Pin<&mut Pool<'d, F, D, T, Source>>> {
     pub fn owners(self: pin::Pin<&Self>) -> pin::Pin<&owned::Queue<'d, Source>> {
         self.get_ref().source.as_ref().owners()
     }
 }
 
-impl<'s, 'a, 'd, F, D, T: Copy, Source: Copy>
-    Scope<'s, pin::Pin<&'a mut Pool<'d, F, D, T, Source>>>
-{
+impl<'d, F, D, T: Copy, Source: Copy> Scope<'_, pin::Pin<&mut Pool<'d, F, D, T, Source>>> {
     pub fn select<'plane, 'turn>(
         self: pin::Pin<&'plane mut Self>,
         scope: owner::Scope<Source>,

@@ -1,20 +1,16 @@
-use dope_sys::io::reactor::event;
-use std::{
-    mem::{self, MaybeUninit},
-    ops::ControlFlow,
-    pin, task,
-};
+use dope_sys::{engine, io::reactor::event};
+use std::{mem, ops::ControlFlow, pin, task};
 
 use o3::base::{
     cell::{brand, region},
     time::Positive,
 };
-use o3::mem::slot;
 
 use crate::{
     client,
     driver::{
         life,
+        retained::flight,
         schedule::{clock::Sample, ready},
     },
     executor::{
@@ -27,6 +23,20 @@ use crate::{
     },
     topology::lending,
 };
+
+type Dispatched<'turn, 'app, 'd, D, Report> = scope::Core<
+    'turn,
+    'd,
+    modes::App<
+        'turn,
+        'app,
+        'd,
+        D,
+        mem::ManuallyDrop<D>,
+        (ControlFlow<(), engine::Drain>, ControlFlow<()>),
+    >,
+    Report,
+>;
 
 pub(crate) enum Outcome<O> {
     Complete(O),
@@ -53,8 +63,7 @@ where
     pub(crate) install: life::Install<'app, 'd>,
 }
 
-impl<'app, 'env: 'd, 'd: 'app, D, Q, Report: event::Report<Event = crate::Reported>>
-    App<'app, 'env, 'd, D, Report, Q>
+impl<'app, 'd, D, Q, Report: event::Report<Event = crate::Reported>> App<'app, '_, 'd, D, Report, Q>
 where
     D: executor::raw::Layout<'d>,
 {
@@ -104,8 +113,7 @@ where
     }
 }
 
-impl<'app, 'env: 'd, 'd: 'app, D, Q, Report: event::Report<Event = crate::Reported>>
-    App<'app, 'env, 'd, D, Report, Q>
+impl<'app, 'd, D, Q, Report: event::Report<Event = crate::Reported>> App<'app, '_, 'd, D, Report, Q>
 where
     D: executor::raw::App<'d>,
     Q: executor::Startup,
@@ -113,34 +121,24 @@ where
     pub fn turn<C: clock::Input<'d>>(
         &mut self,
         source: C,
-    ) -> Result<scope::Dispatched<'_, 'app, 'd, D, Report>, drive::Error> {
+    ) -> Result<Dispatched<'_, 'app, 'd, D, Report>, drive::Error> {
         let source = source
             .admit(self.core.driver_ref().clock())
             .map_err(Into::into)?;
         let observer = self.core.source;
         let tick = source.tick()?;
         let (mut core, pending) = self.begin(tick);
-        let (events, status) = core.dispatch::<Q, Q>(pending, observer)?;
+        let progress = core.dispatch::<Q, Q>(pending, observer)?;
         ready::activate(&mut core, None);
-        let scope::Core {
-            driver,
-            mut turn,
-            mode,
-        } = core;
-        let modes::App {
-            stored,
-            token,
-            state,
-        } = mode;
-        turn.expire();
-        drop(state);
+        core.turn.expire();
+        drop(core.mode.state);
         Ok(scope::Core {
-            driver,
-            turn,
+            driver: core.driver,
+            turn: core.turn,
             mode: modes::App {
-                stored,
-                token,
-                state: (events, status),
+                stored: core.mode.stored,
+                token: core.mode.token,
+                state: progress,
             },
         })
     }
@@ -264,75 +262,72 @@ where
     {
         let slot = block::make_slot(self.core.driver_ref())?;
         let wake = slot.target();
-        let mut place = MaybeUninit::uninit();
-        let mut root = slot::raw::Vacant::new(&mut place).insert(root);
-        let mut first = true;
-        loop {
-            let tick = source.tick()?;
-            let (mut core, pending) = self.begin(tick);
-            let events;
-            let status;
-            let output = 'poll: {
-                let permit = core.turn.turn().app().lease();
-                (events, status) = core.dispatch::<Q, O>(pending, observer)?;
-                let mut observed = slot.take();
-                ready::activate(&mut core, Some((&slot, &mut observed)));
-                if !first && !matches!(observed, ready::Readiness::Ready) {
-                    drop(permit);
-                    break 'poll task::Poll::Pending;
-                }
-                if R::ADMITTED {
-                    let Some(permit) = permit else {
-                        wake.wake();
+        let (output, mut core, events, status) = {
+            let mut root = pin::pin!(root);
+            let mut first = true;
+            loop {
+                let tick = source.tick()?;
+                let (mut core, pending) = self.begin(tick);
+                let events;
+                let status;
+                let output = 'poll: {
+                    let permit = core.turn.turn().app().lease();
+                    (events, status) = core.dispatch::<Q, O>(pending, observer)?;
+                    let mut observed = slot.take();
+                    ready::activate(&mut core, Some((&slot, &mut observed)));
+                    if !first && !matches!(observed, ready::Readiness::Ready) {
+                        drop(permit);
                         break 'poll task::Poll::Pending;
-                    };
-                    let _permit = permit.commit();
-                } else {
-                    drop(permit);
+                    }
+                    if R::ADMITTED {
+                        let Some(permit) = permit else {
+                            wake.wake();
+                            break 'poll task::Poll::Pending;
+                        };
+                        let _permit = permit.commit();
+                    } else {
+                        drop(permit);
+                    }
+                    R::poll(root::Context::new(
+                        root.as_mut(),
+                        wake,
+                        core.turn.turn().app(),
+                        core.driver.context(),
+                    ))
+                };
+                first = false;
+                match output {
+                    task::Poll::Ready(output) => break (output, core, events, status),
+                    task::Poll::Pending => match core.park(events, status)? {
+                        ControlFlow::Break(()) => return Ok(Outcome::Shutdown(None)),
+                        ControlFlow::Continue(true) => core.wait_native(source)?,
+                        ControlFlow::Continue(false) => {}
+                    },
                 }
-                // SAFETY: this final slot retains R at the same address through Drop.
-                let pinned = unsafe { pin::Pin::new_unchecked(root.get_mut()) };
-                R::poll(root::Context::new(
-                    pinned,
-                    wake,
-                    core.turn.turn().app(),
-                    core.driver.context(),
-                ))
-            };
-            first = false;
-            match output {
-                task::Poll::Ready(output) => {
-                    drop(root);
-                    let state = core.complete::<C>(events, status)?;
-                    drop(core);
-                    let state = match state {
-                        ControlFlow::Break(()) => ControlFlow::Break(()),
-                        ControlFlow::Continue(true) => ControlFlow::Continue(()),
-                        ControlFlow::Continue(false) => self.settle(source, observer)?,
-                    };
-                    return Ok(match state {
-                        ControlFlow::Break(()) => Outcome::Shutdown(Some(output)),
-                        ControlFlow::Continue(()) => Outcome::Complete(output),
-                    });
-                }
-                task::Poll::Pending => match core.park(events, status)? {
-                    ControlFlow::Break(()) => return Ok(Outcome::Shutdown(None)),
-                    ControlFlow::Continue(true) => core.wait_native(source)?,
-                    ControlFlow::Continue(false) => {}
-                },
             }
-        }
+        };
+        let state = core.complete::<C>(events, status)?;
+        drop(core);
+        let state = match state {
+            ControlFlow::Break(()) => ControlFlow::Break(()),
+            ControlFlow::Continue(true) => ControlFlow::Continue(()),
+            ControlFlow::Continue(false) => self.settle(source, observer)?,
+        };
+        Ok(match state {
+            ControlFlow::Break(()) => Outcome::Shutdown(Some(output)),
+            ControlFlow::Continue(()) => Outcome::Complete(output),
+        })
     }
 }
 use crate::executor::drive::clock::Time as _;
 
 type Beginning<'turn, 'app, 'd, D, S, Report> = (
     scope::Core<'turn, 'd, modes::App<'turn, 'app, 'd, D, S>, Report>,
-    &'turn mut Option<crate::io::event::Output<'d>>,
+    &'turn mut Option<event::raw::Completion<'d, flight::Complete<'d>>>,
 );
 
-impl<'app, 'env: 'd, 'd: 'app, D, Q, Report: event::Report<Event = crate::Reported>, S>
-    App<'app, 'env, 'd, D, Report, Q, S>
+impl<'app, 'd, D, Q, Report: event::Report<Event = crate::Reported>, S>
+    App<'app, '_, 'd, D, Report, Q, S>
 where
     D: executor::raw::App<'d>,
     S: lending::raw::Project<App = D>,

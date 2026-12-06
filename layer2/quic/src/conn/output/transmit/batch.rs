@@ -1,4 +1,5 @@
 use crate::conn::output::transmit;
+use crate::conn::output::transmit::packet::sealed;
 use crate::conn::output::transmit::permit::fit;
 use crate::conn::output::transmit::{permit, stage};
 use crate::conn::stream::state::receive::control;
@@ -47,19 +48,24 @@ pub(crate) fn fill<
                     conn.protocol.path.address.overhead(),
                     mtu,
                 ) {
-                    Batch::<DOMAIN, B, TRACKED, S, RANGE, TARGETS, (), 0, 0> {
-                        conn,
-                        active,
-                        targets,
-                        now,
-                        progress: (),
-                    }
-                    .emit::<false, 0, true, false, false, false, 0, 0>(
-                        sink,
-                        max,
-                        [],
-                        [],
-                    )?;
+                    sealed::emit::<
+                        false,
+                        0,
+                        true,
+                        false,
+                        false,
+                        false,
+                        0,
+                        0,
+                        _,
+                        _,
+                        _,
+                        _,
+                        _,
+                        _,
+                        0,
+                        0,
+                    >(conn, sink, active, targets, now, max, ([], []))?;
                 }
             }
             return Ok(());
@@ -93,18 +99,16 @@ pub(crate) fn fill<
         active,
         targets,
         now,
-        progress: Progress {
-            remaining: packets,
-            sent: false,
-            handshake_done: false,
-        },
+        remaining: packets,
+        sent: false,
+        handshake_done: false,
     };
     let result = batch.transmit(sink, control, work, mtu, max_len);
     let conn = batch.conn;
-    if batch.progress.handshake_done && matches!(conn.peer.local, Initiator::Server) {
+    if batch.handshake_done && matches!(conn.peer.local, Initiator::Server) {
         conn.discard(conn::Epoch::Handshake);
     }
-    let timing = if batch.progress.sent {
+    let timing = if batch.sent {
         let changed = last != conn.protocol.egress.activity.last_activity;
         match conn.protocol.egress.try_prepare(
             &conn.protocol.handshake.keys,
@@ -135,13 +139,7 @@ pub(crate) fn fill<
     }
 }
 
-pub(super) struct Progress {
-    remaining: usize,
-    sent: bool,
-    handshake_done: bool,
-}
-
-pub(super) struct Batch<
+struct Batch<
     'batch,
     'd,
     const DOMAIN: u8,
@@ -150,15 +148,14 @@ pub(super) struct Batch<
     S: packet::raw::Sink<RANGE>,
     const RANGE: usize,
     const TARGETS: usize,
-    Phase = Progress,
-    const CONTROLS: usize = { conn::PACKET_CONTROL_CAPACITY },
-    const STREAMS: usize = { conn::RECOVERY_STREAM_LIMIT },
 > {
-    pub(super) conn: &'batch mut conn::Machine<'d, DOMAIN, B, TRACKED>,
-    pub(super) active: &'batch S::Destination,
-    pub(super) targets: &'batch mut [Option<SocketAddr>; TARGETS],
-    pub(super) now: time::Instant,
-    progress: Phase,
+    conn: &'batch mut conn::Machine<'d, DOMAIN, B, TRACKED>,
+    active: &'batch S::Destination,
+    targets: &'batch mut [Option<SocketAddr>; TARGETS],
+    now: time::Instant,
+    remaining: usize,
+    sent: bool,
+    handshake_done: bool,
 }
 
 impl<
@@ -193,19 +190,43 @@ impl<
         probes: [pmtud::Probe; P],
         chosen: [numbers::Packet; N],
     ) -> Result<Option<(bool, bool)>, transmit::Admission> {
-        let emitted =
-            self.emit::<LONG, TYPE, false, PTO, ACK, DATAGRAM, P, N>(sink, max, probes, chosen)?;
+        let emitted = sealed::emit::<
+            LONG,
+            TYPE,
+            false,
+            PTO,
+            ACK,
+            DATAGRAM,
+            { conn::PACKET_CONTROL_CAPACITY },
+            { conn::RECOVERY_STREAM_LIMIT },
+            DOMAIN,
+            B,
+            TRACKED,
+            S,
+            RANGE,
+            TARGETS,
+            P,
+            N,
+        >(
+            self.conn,
+            sink,
+            self.active,
+            self.targets,
+            self.now,
+            max,
+            (probes, chosen),
+        )?;
         if emitted.is_some() {
-            self.progress.sent = true;
+            self.sent = true;
             if P == 0 {
-                self.progress.remaining -= 1;
+                self.remaining -= 1;
             }
         }
         Ok(emitted)
     }
 
     fn probes(&mut self, sink: &mut S, mtu: usize) -> Result<bool, transmit::Admission> {
-        let left = self.progress.remaining;
+        let left = self.remaining;
         if left == 0
             || !self
                 .conn
@@ -228,7 +249,7 @@ impl<
             _ => None,
         };
         let floor = left - admitted.unwrap_or(left);
-        while self.progress.remaining != floor
+        while self.remaining != floor
             && self
                 .conn
                 .protocol
@@ -264,7 +285,7 @@ impl<
                 break;
             }
         }
-        Ok(floor != 0 && self.progress.remaining == floor)
+        Ok(floor != 0 && self.remaining == floor)
     }
 
     fn crypto<const TYPE: u8>(
@@ -272,7 +293,7 @@ impl<
         sink: &mut S,
         mtu: usize,
     ) -> Result<bool, transmit::Admission> {
-        let left = self.progress.remaining;
+        let left = self.remaining;
         let keys = &self.conn.protocol.handshake.keys.long;
         let limit = if TYPE == LONG_INITIAL {
             keys.initial().map(|key| key.limit(left))
@@ -283,7 +304,7 @@ impl<
             return Ok(false);
         };
         let floor = left - limit;
-        while self.progress.remaining != floor {
+        while self.remaining != floor {
             let intent = if TYPE == LONG_INITIAL {
                 permit::plan_crypto::<DOMAIN, B, TRACKED, kind::Initial>(self.conn, self.now)
             } else {
@@ -310,11 +331,11 @@ impl<
                 self.conn.protocol.egress.lifecycle.sent_initial = true;
             }
         }
-        Ok(floor != 0 && self.progress.remaining == floor)
+        Ok(floor != 0 && self.remaining == floor)
     }
 
     fn early(&mut self, sink: &mut S, mtu: usize) -> Result<bool, transmit::Admission> {
-        let left = self.progress.remaining;
+        let left = self.remaining;
         if left == 0 || self.conn.protocol.handshake.keys.has_write() {
             return Ok(false);
         }
@@ -322,7 +343,7 @@ impl<
             return Ok(false);
         };
         let floor = left - key.limit(left);
-        while self.progress.remaining != floor && permit::can_send(self.conn, self.now) {
+        while self.remaining != floor && permit::can_send(self.conn, self.now) {
             let Some(max) = self.limit(mtu) else {
                 break;
             };
@@ -333,7 +354,7 @@ impl<
                 break;
             }
         }
-        Ok(floor != 0 && self.progress.remaining == floor)
+        Ok(floor != 0 && self.remaining == floor)
     }
 
     fn transmit(
@@ -362,7 +383,7 @@ impl<
             return Ok(false);
         }
         for _ in 0..4096u32 {
-            if self.progress.remaining == 0 {
+            if self.remaining == 0 {
                 break;
             }
             let Some(intent) = permit::plan_app(self.conn, self.now) else {
@@ -392,13 +413,13 @@ impl<
             let Some((done, flight)) = emitted else {
                 break;
             };
-            self.progress.handshake_done |= done;
+            self.handshake_done |= done;
             if intent == permit::AppIntent::CongestionControlledPacket && !flight {
                 break;
             }
         }
         let payload = self.conn.view().payload_max();
-        while self.progress.remaining != 0 {
+        while self.remaining != 0 {
             let Some(data) = self
                 .conn
                 .protocol
@@ -411,7 +432,7 @@ impl<
             };
             if payload.is_none_or(|max| data.len() > max) {
                 self.conn.protocol.egress.datagrams.pop_front();
-                self.progress.remaining -= 1;
+                self.remaining -= 1;
                 continue;
             }
             if !permit::can_send(self.conn, self.now)
@@ -429,7 +450,7 @@ impl<
                 break;
             }
         }
-        if self.progress.remaining != 0
+        if self.remaining != 0
             && self
                 .conn
                 .receive
@@ -439,7 +460,7 @@ impl<
         {
             self.publish::<false, 0, false, true, false, 0, 0>(sink, max, [], [])?;
         }
-        if self.progress.remaining != 0
+        if self.remaining != 0
             && let Some(probe) = permit::next_probe(self.conn)
             && permit::can_send(self.conn, self.now)
             && let Some(max) = self.limit(max_len)

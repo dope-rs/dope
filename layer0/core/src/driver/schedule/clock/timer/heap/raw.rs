@@ -6,7 +6,19 @@ use o3::{
     depot::{capacity, heap},
 };
 
-use crate::driver::schedule::clock::timer::heap::{FIRED, FREE, IDLE, Min, Slot, State};
+use crate::driver::schedule::clock::timer::{
+    self,
+    heap::{FIRED, FREE, IDLE, Min, Slot, State},
+};
+
+pub(in crate::driver::schedule::clock::timer) fn command<'d, T>(
+    timer: timer::Timer<'d>,
+    op: impl for<'turn> FnOnce(timer::Command<'turn, 'd>) -> T,
+) -> T {
+    // SAFETY: this generation supplies every timer lease; each timer operation
+    // runs one non-reentrant command, and its exclusive loan cannot escape.
+    unsafe { timer.driver.shared.context().timer().loan(op) }
+}
 
 /// Persistent branded heap with non-Copy residents and their Drop obligations.
 /// Preserves the four-plane layout, six-word owner, and 128-byte resident alignment.

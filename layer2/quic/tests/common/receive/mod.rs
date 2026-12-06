@@ -110,7 +110,7 @@ impl<'d, const ID: u8, C> release::Sink<id::Handle<id::Driver<'d>, ID>>
     type Mode = evidence::Off;
 }
 
-impl<'h, 'd, I, P, const ID: u8, C> events::Certificate<I, P> for Pin<&'h mut Events<'d, ID, C>> {
+impl<I, P, const ID: u8, C> events::Certificate<I, P> for Pin<&mut Events<'_, ID, C>> {
     fn certificate(&mut self, _: I, _: P, error: &rustls::Error) {
         self.as_mut()
             .project()
@@ -123,7 +123,7 @@ impl<'h, 'd, I, P, const ID: u8, C> events::Certificate<I, P> for Pin<&'h mut Ev
     }
 }
 
-impl<'h, 'd, P, const ID: u8, C> events::Packet<P> for Pin<&'h mut Events<'d, ID, C>> {
+impl<P, const ID: u8, C> events::Packet<P> for Pin<&mut Events<'_, ID, C>> {
     fn packet(&mut self, _: P, _: usize, detail: &Diagnostic) {
         self.as_mut()
             .project()

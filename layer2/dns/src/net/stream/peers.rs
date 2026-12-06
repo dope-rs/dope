@@ -12,7 +12,7 @@ pub(crate) struct Set<'life, 's, 'd: 'life, const LANES: usize, const N: usize> 
     store: &'life storage::State<'s, 'd, LANES, N>,
 }
 
-impl<'life, 's, 'd: 'life, const LANES: usize, const N: usize> Set<'life, 's, 'd, LANES, N> {
+impl<'life, 's, 'd, const LANES: usize, const N: usize> Set<'life, 's, 'd, LANES, N> {
     pub(crate) const fn new(store: &'life storage::State<'s, 'd, LANES, N>) -> Self {
         Self { store }
     }
@@ -27,9 +27,7 @@ impl<'life, 's, 'd: 'life, const LANES: usize, const N: usize> Set<'life, 's, 'd
     }
 }
 
-impl<'life, 's, 'd: 'life, const LANES: usize, const N: usize> discover::Demand<'d>
-    for Set<'life, 's, 'd, LANES, N>
-{
+impl<'d, const LANES: usize, const N: usize> discover::Demand<'d> for Set<'_, '_, 'd, LANES, N> {
     type Endpoint = index::Server;
 
     fn is_needed(&self, token: &region::Token<region::Identity<'d, 1>>) -> bool {

@@ -88,16 +88,15 @@ fn parks_until_established() {
         let socket = Socket::bind(BIND).expect("client socket");
         socket.nonblock(true);
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-        let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-        Executor(source, settings)
-            .try_run(&mut teardown, |core| {
+        recovery::Teardown::new([Id::fixed::<0>()])
+            .try_run(Executor(source, settings), |core| {
                 let defer = Defer::default();
                 let events = Rc::clone(&defer.state);
                 let endpoint = pool::Binding::<0>::new(&pool)
                     .bind(BIND, defer, plan, core.driver())
                     .expect("same pooled authority");
                 let remote = endpoint.local_addr();
-                let result = session::Session::run_for(core, endpoint, TIMEOUT, |app| {
+                let result = session::PROPAGATE.run_for(core, endpoint, TIMEOUT, |app| {
                     let bound: Bound<Span> = TIMEOUT.into();
                     let mut buffer = [0; 2048];
                     assert_eq!(
@@ -254,7 +253,7 @@ fn parks_until_established() {
                 );
                 result.expect("native retirement").expect("application");
             })
-            .expect("driver retirement");
-        teardown.verify().expect("native receive retirement");
+            .expect("driver retirement")
+            .expect("native receive retirement");
     }
 }

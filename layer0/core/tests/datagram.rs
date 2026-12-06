@@ -67,7 +67,7 @@ fn keeps_next_datagram() {
         let cancel = Cell::new(false);
         let events = Cell::new(0);
 
-        session::Session::run(
+        session::PROPAGATE.run(
             core,
             Datagrams {
                 socket: Descriptor::from(socket),
@@ -160,26 +160,27 @@ fn retires_routed() {
             assert!(matches!(canceled, Cancelled::Submitted | Cancelled::Queued));
             let observed = Cell::new(0);
 
-            session::Session::run(
-                core,
-                Retired {
-                    socket: Descriptor::from(socket),
-                    flight,
-                    observed: &observed,
-                },
-                |app| {
-                    app.drive_on(
-                        Duration::from_secs(1),
-                        Seen {
-                            count: &observed,
-                            expected: 1,
-                            first: None,
-                        },
-                    )
-                    .expect("routed cancellation");
-                },
-            )
-            .expect("routed owner retirement");
+            session::PROPAGATE
+                .run(
+                    core,
+                    Retired {
+                        socket: Descriptor::from(socket),
+                        flight,
+                        observed: &observed,
+                    },
+                    |app| {
+                        app.drive_on(
+                            Duration::from_secs(1),
+                            Seen {
+                                count: &observed,
+                                expected: 1,
+                                first: None,
+                            },
+                        )
+                        .expect("routed cancellation");
+                    },
+                )
+                .expect("routed owner retirement");
             assert_eq!(observed.get(), 1);
         })
         .expect("native retirement");

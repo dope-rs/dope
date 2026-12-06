@@ -1,7 +1,7 @@
 use crate::reply::{
-    self, Batch, Terminal, layout, order,
+    self, Batch, order,
     recv::{self, attach, groups::Members},
-    retain::{self, grant::payload, pool},
+    retain::{self, grant::amounts, pool},
     usage::{self, amount},
 };
 use dope::core::driver::schedule::ready::wake::Waker;
@@ -78,6 +78,15 @@ impl<'s, 'd, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize, co
 impl<'d, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
     Receiver<&reply::raw::Arena<'d, D, A, E, K, ONE, KINDS>>
 {
+    /// # Safety
+    /// The receiver still owns this admission. Exclude all lane and order access
+    /// to its tag until the returned borrow ends.
+    pub unsafe fn tag_mut(&mut self) -> Option<&mut K> {
+        let live =
+            unsafe { depot::raw::Proof::<_, Initialized<Self>>::new((self.arena, self.terminal)) };
+        unsafe { (*reply::raw::Arena::entry(&live)).member.tag.as_mut() }
+    }
+
     pub fn retire_order(self, token: &region::Token<region::Identity<'d>>) -> order::State {
         let order = reply::raw::Arena::order_of(token, unsafe {
             depot::raw::Proof::<_, Initialized<Self>>::new((self.arena, self.terminal))
@@ -88,6 +97,19 @@ impl<'d, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
 
     pub fn retire(self) {
         pool::Lane::new(self.lane()).defer(reply::raw::Retired::new(self.terminal));
+    }
+
+    pub fn retire_in(
+        self,
+        token: &mut region::Token<region::Identity<'d>>,
+    ) -> Option<reply::raw::Released> {
+        let freed = self
+            .arena
+            .retire(token, reply::raw::Retired::new(self.terminal));
+        if freed.is_none() {
+            pool::Lane::new(self.lane()).wake();
+        }
+        freed.map(reply::raw::Released::new)
     }
 }
 
@@ -102,10 +124,12 @@ impl<'s, 'd, D, A: amount::Amount, E, K> Receiver<&'s reply::raw::Arena<'d, D, A
         let mut slot = self.slot(token);
         let result = ready!(slot.end::<false, E>(wake));
         let contents = match result {
-            Ok(()) if !slot.state.owner.data.is_empty() => Some(Terminal {
-                arena: self.arena,
-                index: self.terminal,
-            }),
+            Ok(()) if !slot.state.owner.data.is_empty() => {
+                // SAFETY: Ready transfers this sole admission to the completed batch.
+                Some(reply::raw::Terminal(unsafe {
+                    depot::raw::Proof::new((self.arena, self.terminal))
+                }))
+            }
             result => {
                 unsafe { slot.backing.resources.key(slot.index) }.defer_retire();
                 result?;
@@ -186,10 +210,10 @@ impl<'s, 'd, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
         &self,
         token: &mut region::Token<region::Identity<'d>>,
         wake: Option<Waker<'d>>,
-        place: <layout::Layout<ONE> as retain::Output<'out, 's, 'd, D, A>>::Place,
-    ) -> PollItem<<layout::Layout<ONE> as retain::Output<'out, 's, 'd, D, A>>::Value, F>
+        place: <retain::Held<'s, 'd> as retain::Output<'out, 's, D, A, ONE>>::Place,
+    ) -> PollItem<<retain::Held<'s, 'd> as retain::Output<'out, 's, D, A, ONE>>::Value, F>
     where
-        layout::Layout<ONE>: retain::Output<'out, 's, 'd, D, A>,
+        retain::Held<'s, 'd>: retain::Output<'out, 's, D, A, ONE>,
     {
         let mut slot = self.slot(token);
         ready!(slot.end::<false, F>(wake))?;
@@ -197,20 +221,17 @@ impl<'s, 'd, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
         let Some((index, front)) = (unsafe { slot.backing.items.fifo_front(&owner.data) }) else {
             return task::Poll::Ready(Ok(None));
         };
-        let amount = payload::Value::new(front.1.usage());
-        let (data, retained) = amount.split();
+        let amount = amounts::Value::new(front.1.usage());
         let key = unsafe { slot.backing.resources.key(slot.index) };
-        let held = match key.try_hold(retained) {
+        let held = match key.try_hold(amount.retained()) {
             Ok(held) => held,
             Err(cause) => return task::Poll::Ready(Err(F::from(cause))),
         };
         let item = depot::raw::Arena::fifo_detach(unsafe {
             depot::raw::Proof::new(((&slot.backing.items, &mut owner.data), index))
         });
-        let retained =
-            <layout::Layout<ONE> as retain::Output<'out, 's, 'd, D, A>>::store(place, item, held);
-        unsafe { owner.sum.take(amount) };
-        key.release_data(data);
+        let retained = retain::Output::<'out, 's, D, A, ONE>::store(held, place, item);
+        unsafe { owner.sum.detach(key, amount) };
         task::Poll::Ready(Ok(Some(retained)))
     }
 }
@@ -232,7 +253,7 @@ impl<'d, D, A: amount::Amount, K, const KINDS: usize>
             .into_inner();
             let key = unsafe { slot.backing.resources.key(slot.index) };
             // SAFETY: this removed item still owns its unchanged amount in this slot's sum.
-            unsafe { pool::Payload::new(&mut slot.state.owner.sum, key).remove(amount) }.release();
+            unsafe { slot.state.owner.sum.refund::<true, _>(key, amount) };
             return task::Poll::Ready(Some(value));
         }
         match ready!(slot.end::<true, D>(wake)) {

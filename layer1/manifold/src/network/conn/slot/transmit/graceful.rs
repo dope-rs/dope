@@ -111,7 +111,7 @@ where
                     submit.state.wait_send(true);
                     Progress::Idle
                 }
-                task::Poll::Ready(()) => submit.buffered::<W, true>(&slot.send, driver),
+                task::Poll::Ready(()) => submit.buffered::<W, false>(&slot.send, driver),
             }
         }
     }

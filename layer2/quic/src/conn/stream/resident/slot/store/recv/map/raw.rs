@@ -1,11 +1,25 @@
-use crate::{
-    conn::stream::resident::slot::store::recv::map::{self, views},
-    stream,
+use crate::conn::scope::Access;
+use crate::conn::stream::{
+    Streams,
+    event::queue::{self, readable},
+    recv::credit,
+    resident::slot,
+    state::resident::scopes,
+    state::{State, streams},
 };
+use crate::{
+    conn::stream::resident::slot::store::recv::{
+        self,
+        map::{self, views},
+    },
+    stream,
+    wire::{frame, ranges::plan},
+};
+use map::storage::Bound;
 use o3::alloc::VecExt as _;
 use o3::depot::arena::linked;
-use o3::depot::{self};
-use std::mem;
+use o3::depot::{self, map::Entry};
+use std::{mem, num::NonZero, ops};
 
 use o3::depot::arena::linked::fifo;
 
@@ -251,3 +265,184 @@ fn append(ready: &mut Vec<u8>, mut buffer: Vec<u8>) {
 }
 
 const _: () = assert!(usize::BITS == u64::BITS);
+
+type Reserve<'a, B> =
+    linked::raw::Reserve<map::Node<B>, &'a linked::raw::Store<map::Node<B>>, map::Tag>;
+
+pub(super) fn clear<B: stream::Recv>(view: &mut views::Write<'_, '_, B>) {
+    // SAFETY: this head belongs to the view's arena, which outlives the entry loan.
+    while unsafe { view.arena.pop_front(&mut view.entry.buffer.head) }.is_some() {}
+    view.entry.buffer.ranges = 0;
+    <B::Ready as Queue<B>>::clear(view);
+}
+
+pub(super) fn ranges<'a, B: stream::Recv>(
+    view: &views::Read<'a, B>,
+) -> impl Iterator<Item = ops::Range<u64>> + 'a {
+    // SAFETY: the receive entry retains its original head and arena under this loan.
+    unsafe { view.arena.iter(&view.buffer.head) }.map(|node| node.start..node.end())
+}
+
+fn apply<'a, B: stream::Recv + 'a>(
+    view: &mut views::Write<'a, '_, B>,
+    prepared: recv::Prepared<'_, B>,
+    reserve: &mut Reserve<'a, B>,
+) {
+    match prepared.ranges {
+        plan::Prepared::Empty => {}
+        plan::Prepared::One(value) => piece(view, value, reserve),
+        plan::Prepared::Many(pieces) => {
+            for value in pieces {
+                piece(view, value, reserve);
+            }
+        }
+    }
+    view.entry.state.record(prepared.end, frame::Boundary::More);
+    if let Some(end) = prepared.final_size {
+        view.entry.state.record(end, frame::Boundary::End);
+    }
+}
+
+fn piece<'a, B: stream::Recv + 'a>(
+    view: &mut views::Write<'a, '_, B>,
+    piece: plan::Piece<'_, B>,
+    reserve: &mut Reserve<'a, B>,
+) {
+    match piece {
+        plan::Piece::Ready { part, bytes } => {
+            let end = part.end();
+            <B::Ready as Queue<B>>::append(view, bytes, reserve);
+            view.entry.buffer.next = end;
+            drain(view, reserve);
+        }
+        plan::Piece::Gap { part, bytes } => {
+            let start = part.start();
+            let buffer = &mut view.entry.buffer;
+            let mut cursor = unsafe { view.arena.cursor(&mut buffer.head) };
+            while cursor.current().is_some_and(|node| node.start < start) {
+                cursor.advance();
+            }
+            unsafe {
+                linked::raw::Cursor::insert(depot::raw::Proof::new((
+                    &mut cursor,
+                    linked::raw::Reserve::claim(
+                        depot::raw::Proof::new(&mut *reserve),
+                        map::Node::piece(part, bytes),
+                    ),
+                )))
+            };
+            buffer.ranges += 1;
+        }
+    }
+}
+
+fn drain<'a, B: stream::Recv + 'a>(
+    view: &mut views::Write<'a, '_, B>,
+    reserve: &mut Reserve<'a, B>,
+) {
+    while let Some(entry) = unsafe { view.arena.front_entry(&mut view.entry.buffer.head) } {
+        let start = entry.get().start;
+        if start > view.entry.buffer.next {
+            break;
+        }
+        let end = entry.get().end();
+        let (node, slot) = entry.take();
+        if end > view.entry.buffer.next {
+            let skip = (view.entry.buffer.next - start) as usize;
+            let bytes = node.bytes.into_suffix(skip);
+            <B::Ready as Queue<B>>::push_back(view, bytes, slot, reserve);
+            view.entry.buffer.next = end;
+        } else {
+            unsafe { linked::raw::Reserve::recycle(depot::raw::Proof::new((&mut *reserve, slot))) };
+        }
+        view.entry.buffer.ranges -= 1;
+    }
+}
+
+pub(super) fn publish<'a, 'id, B: stream::Recv + 'a>(
+    bound: Bound<'id, '_, B>,
+    slots: &mut slot::Table<map::Side, recv::Entry<B>, Option<readable::Handle>>,
+    arena: &'a depot::raw::Arena<map::Node<B>, map::Tag>,
+    reserve: &mut Reserve<'a, B>,
+    table: &mut scopes::Committed<'_, 'id>,
+    events: &mut queue::Permit<'_>,
+) {
+    let Bound {
+        index,
+        resident,
+        data,
+    } = bound;
+    let resident = match resident {
+        Entry::Occupied(lease) => lease,
+        Entry::Vacant(fresh) => fresh.commit(),
+    };
+    // SAFETY: the batch retains its original slot table until all prepared rows publish.
+    let node = unsafe { slot::raw::at_mut(slots, index) };
+    let readable = data.readable;
+    apply(
+        &mut views::Write {
+            entry: &mut node.value,
+            arena,
+        },
+        data,
+        reserve,
+    );
+    if readable {
+        let key = resident.local().key();
+        let hold = table.hold(&resident);
+        if matches!(
+            events.push_read(hold, key, &mut node.auxiliary, node.id),
+            queue::Push::Rollback
+        ) {
+            table.refund(&resident);
+        }
+    }
+}
+
+// SAFETY: the original proof holds this exact receive pool, slot and live generation.
+unsafe impl<'a, B: stream::Recv> depot::raw::Project<map::Handle> for &'a mut map::Map<B> {
+    type Output = map::Occupied<'a, B>;
+
+    unsafe fn project(self, handle: map::Handle) -> Self::Output {
+        map::Occupied {
+            entry: unsafe {
+                depot::raw::Project::<_, ()>::project(&mut self.core, *handle.0.value())
+            },
+            arena: &self.ranges,
+        }
+    }
+}
+
+pub(in crate::conn::stream) fn release<
+    'conn,
+    'd,
+    const CONNECTION: bool,
+    const DOMAIN: u8,
+    B: stream::Recv,
+    const TRACKED: usize,
+>(
+    credit: credit::Credit<'conn, CONNECTION>,
+    access: &mut Access<'conn, 'd, DOMAIN, B, TRACKED>,
+) {
+    let credit = credit.credit;
+    if let Some(bytes) = NonZero::new(credit.bytes) {
+        let conn = &mut access.machine;
+        let ctrl = &mut conn.protocol.control;
+        let Streams { state, events } = &mut conn.streams;
+        let local = state.local();
+        let State {
+            resident: table,
+            receive: recv,
+            ..
+        } = state;
+        let starts = recv.initial_stream_data;
+        // SAFETY: Access and credit retain the same invariant connection brand.
+        // This positive debt prevents the original occupied epoch's reclamation.
+        let slot = unsafe { depot::raw::Project::project(&mut recv.map, credit.handle) };
+        let id = slot.id();
+        let base = starts.credit(streams::Relative::new(id, local));
+        let free = bytes.get() as u64;
+        let retired = slot.finish(base, free, ctrl, table, events);
+        state.finish_recv::<CONNECTION>(free, retired, ctrl);
+    }
+}

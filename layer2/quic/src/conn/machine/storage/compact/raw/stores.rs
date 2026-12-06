@@ -98,14 +98,6 @@ where
         Some(unsafe { slot.value.assume_init_ref() })
     }
 
-    pub(in crate::conn) fn entry_at(&self, index: u32) -> Option<(G, &T)> {
-        let slot = slot(self, index)?;
-        if slot.next != compact::raw::NONE {
-            return None;
-        }
-        Some((slot.generation, unsafe { slot.value.assume_init_ref() }))
-    }
-
     pub(in crate::conn) const fn state(&self) -> &State {
         self.slots.state()
     }
@@ -262,11 +254,11 @@ where
     }
 }
 
-impl<'a, T, G, P> Occupied<'a, T, G, P>
+impl<T, G, P> Occupied<'_, T, G, P>
 where
     G: Step,
 {
-    pub(in crate::conn::machine::storage::compact) fn project<Q>(
+    pub(in crate::conn) fn project<Q>(
         live: depot::raw::Proof<(&Self, links::Index), Initialized<Q>>,
     ) -> (G, &T) {
         let (entry, index) = live.into_inner();
@@ -274,7 +266,7 @@ where
         Core::project(live)
     }
 
-    pub(in crate::conn::machine::storage::compact) fn update<Q>(
+    pub(in crate::conn) fn update<Q>(
         live: depot::raw::Proof<(&mut Self, links::Index), Initialized<Q>>,
     ) -> &mut T {
         let (entry, index) = live.into_inner();

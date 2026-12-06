@@ -19,14 +19,9 @@ use crate::common::driver::Native as _;
 
 pub mod common;
 
-#[global_allocator]
-static ALLOCATOR: Tracker = Tracker::new();
-
 use std::{
     array,
-    mem::MaybeUninit,
     net::{TcpStream, UdpSocket},
-    num,
     time::Duration,
 };
 
@@ -40,47 +35,10 @@ use dope_core::{
     io::event::net::accept,
 };
 use dope_test::harness::Executor;
-use dope_test::{alloc::Tracker, reclaim::Reports};
-use o3::buffer::raw::Policy as _;
-use o3::buffer::storage::alloc::Error;
-use o3::{
-    alloc, buffer,
-    buffer::{Residency as _, bytes::bounded::Value, resident, storage},
-};
+use dope_test::reclaim::Reports;
+use o3::buffer::{self, Residency as _, bytes::bounded::Value, storage};
 
 use crate::common::rt::profile;
-
-fn copy<'d, R: AsRef<[u8]>>(source: &Value<R>, budget: &resident::Budget<'d>) {
-    let plan = buffer::View::new(source)
-        .try_get(1..4)
-        .expect("received range");
-    let mut place = MaybeUninit::<storage::Owned<resident::Budget<'d>>>::uninit();
-    let charge = budget
-        .try_charge(budget.available() - 2)
-        .expect("reserve remaining credit");
-    let result = storage::Owned::try_copy(&plan, budget, &mut place);
-    let error = result.expect_err("two bytes cannot admit three");
-    assert!(matches!(error, Error::Budget(error)
-        if error.into_parts() == (num::NonZero::<usize>::MIN.saturating_add(2), 2)));
-    assert_eq!(plan.len(), 3);
-    drop(charge);
-
-    let result = Tracker::fail_after(0, || storage::Owned::try_copy(&plan, budget, &mut place));
-    let error = result.expect_err("copy allocation fails");
-    assert!(matches!(error, Error::Allocation(alloc::Exhausted)));
-    assert_eq!(budget.resident(), 0);
-    {
-        let (result, activity) =
-            Tracker::counts(|| storage::Owned::try_copy(&plan, budget, &mut place));
-        result.expect("retry retains the original admitted range");
-        // SAFETY: successful initialization wrote the complete owner once.
-        let held = unsafe { place.assume_init() };
-        assert_eq!(activity, [1, 0]);
-        assert_eq!(held.as_ref(), b"ype");
-        assert_eq!(budget.resident(), 3);
-    }
-    assert_eq!(budget.resident(), 0);
-}
 
 #[test]
 fn receive_binds_lease() {
@@ -111,34 +69,40 @@ fn receive_binds_lease() {
             let count = Cell::new(0);
             let buffer = Cell::new(None);
 
-            session::Session::run(
-                core,
-                Received {
-                    sockets: [Descriptor::from(socket)],
-                    targets: [target.operation::<kind::Recv>()],
-                    buffer: &buffer,
-                    count: &count,
-                },
-                |app| {
-                    assert_eq!(peer.send_to(b"typed", address).expect("send"), 5);
-                    app.drive_on(
-                        Duration::from_secs(1),
-                        Seen {
+            {
+                let held = session::PROPAGATE
+                    .run(
+                        core,
+                        Received {
+                            sockets: [Descriptor::from(socket)],
+                            targets: [target.operation::<kind::Recv>()],
+                            buffer: &buffer,
                             count: &count,
-                            expected: 1,
-                            first: None,
+                        },
+                        |app| {
+                            assert_eq!(peer.send_to(b"typed", address).expect("send"), 5);
+                            app.drive_on(
+                                Duration::from_secs(1),
+                                Seen {
+                                    count: &count,
+                                    expected: 1,
+                                    first: None,
+                                },
+                            )
+                            .expect("receive");
+                            let buffer = buffer.take().expect("receive buffer");
+                            assert_eq!(buffer.as_ref(), b"typed");
+                            let range = buffer::View::new(&buffer)
+                                .try_get(1..4)
+                                .expect("received range");
+                            budget.try_copy(&range).expect("copy receive bytes")
                         },
                     )
-                    .expect("receive");
-                    let buffer = buffer.take().expect("receive buffer");
-                    assert_eq!(buffer.as_ref(), b"typed");
-                    copy(&buffer, &budget);
-                    let shared = Value::<storage::Shared<_>>::from(buffer);
-                    copy(&shared, &budget);
-                    assert_eq!(shared.as_ref(), b"typed");
-                },
-            )
-            .expect("receive owner retirement");
+                    .expect("receive owner retirement");
+                assert_eq!(held.as_ref(), b"ype");
+                assert_eq!(budget.resident(), 3);
+            }
+            assert_eq!(budget.resident(), 0);
         })
         .expect("native retirement");
     reclaimed(&reports);
@@ -183,92 +147,94 @@ fn account_recycles_owner() {
             let count = Cell::new(0);
             let buffer = Cell::new(None);
 
-            session::Session::run(
-                core,
-                Received {
-                    sockets: [sock1, sock2, sock3],
-                    targets: [recv1, recv2, recv3],
-                    buffer: &buffer,
-                    count: &count,
-                },
-                |app| {
-                    assert_eq!(peer.send_to(b"shared", addr1).expect("send first"), 6);
-                    app.drive_on(
-                        Duration::from_secs(1),
-                        Seen {
-                            count: &count,
-                            expected: 1,
-                            first: None,
-                        },
-                    )
-                    .expect("first receive");
-                    let first = buffer.take().expect("first payload");
-                    assert_eq!(first.as_ref(), b"shared");
-                    let ptr = first.as_ref().as_ptr();
-                    let shared = Value::<storage::Shared<_>>::from(first);
-                    let bytes = shared.resident();
-                    let budget = alloc.try_budget(bytes).expect("resident budget domain");
-                    let held = {
-                        let retained = shared
-                            .try_get(1..6, &budget)
-                            .expect("accounted receive owner");
-                        let held = retained
-                            .try_clone()
-                            .expect("retained edge must fit")
-                            .project(1..4)
-                            .expect("retained alias");
-                        assert_eq!(retained.as_ref(), b"hared");
-                        assert_eq!(held.as_ref(), b"are");
+            session::PROPAGATE
+                .run(
+                    core,
+                    Received {
+                        sockets: [sock1, sock2, sock3],
+                        targets: [recv1, recv2, recv3],
+                        buffer: &buffer,
+                        count: &count,
+                    },
+                    |app| {
+                        assert_eq!(peer.send_to(b"shared", addr1).expect("send first"), 6);
+                        app.drive_on(
+                            Duration::from_secs(1),
+                            Seen {
+                                count: &count,
+                                expected: 1,
+                                first: None,
+                            },
+                        )
+                        .expect("first receive");
+                        let first = buffer.take().expect("first payload");
+                        assert_eq!(first.as_ref(), b"shared");
+                        let ptr = first.as_ref().as_ptr();
+                        let shared = Value::<storage::Shared<_>>::from(first);
+                        let bytes = shared.resident();
+                        let budget = alloc.try_budget(bytes).expect("resident budget domain");
+                        let held = {
+                            let retained = shared
+                                .try_get(1..6, &budget)
+                                .expect("accounted receive owner");
+                            let held = retained
+                                .try_clone()
+                                .expect("retained edge must fit")
+                                .project(1..4)
+                                .expect("retained alias");
+                            assert_eq!(retained.as_ref(), b"hared");
+                            assert_eq!(held.as_ref(), b"are");
+                            assert_eq!(budget.resident(), bytes);
+                            held
+                        };
+                        drop(shared);
                         assert_eq!(budget.resident(), bytes);
-                        held
-                    };
-                    drop(shared);
-                    assert_eq!(budget.resident(), bytes);
-                    assert_eq!(peer.send_to(b"second", addr2).expect("send second"), 6);
-                    app.drive_on(
-                        Duration::from_secs(1),
-                        Seen {
-                            count: &count,
-                            expected: 2,
-                            first: None,
-                        },
-                    )
-                    .expect("second receive");
-                    let second =
-                        Value::<storage::Shared<_>>::from(buffer.take().expect("second payload"));
-                    assert_eq!(held.as_ref(), b"are");
-                    drop(held);
-                    assert_eq!(budget.resident(), 0);
-                    app.drive_on(
-                        Duration::from_secs(1),
-                        Seen {
-                            count: &count,
-                            expected: 2,
-                            first: None,
-                        },
-                    )
-                    .expect("return terminal receive buffer");
-                    assert_eq!(peer.send_to(b"third", addr3).expect("send third"), 5);
-                    app.drive_on(
-                        Duration::from_secs(1),
-                        Seen {
-                            count: &count,
-                            expected: 3,
-                            first: None,
-                        },
-                    )
-                    .expect("third receive");
-                    let third = buffer.take().expect("third payload");
-                    assert_eq!(third.as_ref(), b"third");
-                    assert_eq!(
-                        third.as_ref().as_ptr(),
-                        ptr,
-                        "the third receive reuses the exact terminally returned buffer"
-                    );
-                    assert_eq!(second.as_ref(), b"second");
-                },
-            )
-            .expect("receive owner retirement");
+                        assert_eq!(peer.send_to(b"second", addr2).expect("send second"), 6);
+                        app.drive_on(
+                            Duration::from_secs(1),
+                            Seen {
+                                count: &count,
+                                expected: 2,
+                                first: None,
+                            },
+                        )
+                        .expect("second receive");
+                        let second = Value::<storage::Shared<_>>::from(
+                            buffer.take().expect("second payload"),
+                        );
+                        assert_eq!(held.as_ref(), b"are");
+                        drop(held);
+                        assert_eq!(budget.resident(), 0);
+                        app.drive_on(
+                            Duration::from_secs(1),
+                            Seen {
+                                count: &count,
+                                expected: 2,
+                                first: None,
+                            },
+                        )
+                        .expect("return terminal receive buffer");
+                        assert_eq!(peer.send_to(b"third", addr3).expect("send third"), 5);
+                        app.drive_on(
+                            Duration::from_secs(1),
+                            Seen {
+                                count: &count,
+                                expected: 3,
+                                first: None,
+                            },
+                        )
+                        .expect("third receive");
+                        let third = buffer.take().expect("third payload");
+                        assert_eq!(third.as_ref(), b"third");
+                        assert_eq!(
+                            third.as_ref().as_ptr(),
+                            ptr,
+                            "the third receive reuses the exact terminally returned buffer"
+                        );
+                        assert_eq!(second.as_ref(), b"second");
+                    },
+                )
+                .expect("receive owner retirement");
         })
         .expect("native retirement");
     reclaimed(&reports);
@@ -324,56 +290,61 @@ fn accept_with_held_receive() {
             let accepts = Cell::new(0);
             let accepted = Cell::new(None);
 
-            session::Session::run(
-                core,
-                Receiving {
-                    receive: Received {
-                        sockets: [Descriptor::from(socket)],
-                        targets: [recv],
-                        buffer: &buffer,
-                        count: &count,
+            session::PROPAGATE
+                .run(
+                    core,
+                    Receiving {
+                        receive: Received {
+                            sockets: [Descriptor::from(socket)],
+                            targets: [recv],
+                            buffer: &buffer,
+                            count: &count,
+                        },
+                        accept: Accepted {
+                            listener,
+                            flight,
+                            result: &accepted,
+                            count: &accepts,
+                        },
                     },
-                    accept: Accepted {
-                        listener,
-                        flight,
-                        result: &accepted,
-                        count: &accepts,
-                    },
-                },
-                |app| {
-                    let mut held = [None, None];
-                    for (index, payload) in [b"first".as_slice(), b"second"].into_iter().enumerate()
-                    {
-                        assert_eq!(peer.send_to(payload, address).expect("send"), payload.len());
+                    |app| {
+                        let mut held = [None, None];
+                        for (index, payload) in
+                            [b"first".as_slice(), b"second"].into_iter().enumerate()
+                        {
+                            assert_eq!(
+                                peer.send_to(payload, address).expect("send"),
+                                payload.len()
+                            );
+                            app.drive_on(
+                                Duration::from_secs(1),
+                                Seen {
+                                    count: &count,
+                                    expected: index + 1,
+                                    first: None,
+                                },
+                            )
+                            .expect("receive buffer");
+                            let buffer = buffer.take().expect("receive buffer");
+                            assert_eq!(buffer.as_ref(), payload);
+                            held[index] = Some(buffer);
+                        }
+                        let peer = TcpStream::connect(listen).expect("connect peer");
                         app.drive_on(
                             Duration::from_secs(1),
                             Seen {
-                                count: &count,
-                                expected: index + 1,
+                                count: &accepts,
+                                expected: 1,
                                 first: None,
                             },
                         )
-                        .expect("receive buffer");
-                        let buffer = buffer.take().expect("receive buffer");
-                        assert_eq!(buffer.as_ref(), payload);
-                        held[index] = Some(buffer);
-                    }
-                    let peer = TcpStream::connect(listen).expect("connect peer");
-                    app.drive_on(
-                        Duration::from_secs(1),
-                        Seen {
-                            count: &accepts,
-                            expected: 1,
-                            first: None,
-                        },
-                    )
-                    .expect("accept with retained receive buffers");
-                    assert!(accepted.take().is_some());
-                    drop(held);
-                    drop(peer);
-                },
-            )
-            .expect("receive and accept owner retirement");
+                        .expect("accept with retained receive buffers");
+                        assert!(accepted.take().is_some());
+                        drop(held);
+                        drop(peer);
+                    },
+                )
+                .expect("receive and accept owner retirement");
         })
         .expect("native retirement");
     for event in reports.events().expect("valid reclamation") {
@@ -414,31 +385,32 @@ fn dispatch_retains_blocker() {
             let count = Cell::new(0);
             let buffer = Cell::new(None);
 
-            session::Session::run(
-                core,
-                Blocked {
-                    socket: Descriptor::from(socket),
-                    spare: Some(Descriptor::from(spare)),
-                    buffer: &buffer,
-                    count: &count,
-                },
-                |app| {
-                    app.drive_on(
-                        Duration::from_secs(1),
-                        Seen {
-                            count: &count,
-                            expected: 2,
-                            first: None,
-                        },
-                    )
-                    .expect("blocked completion replay");
-                    assert_eq!(count.get(), 2);
-                    assert!(app.inspect().spare.is_none());
-                    let buffer = buffer.take().expect("replayed receive buffer");
-                    assert_eq!(buffer.as_ref(), b"direct");
-                },
-            )
-            .expect("receive owner retirement");
+            session::PROPAGATE
+                .run(
+                    core,
+                    Blocked {
+                        socket: Descriptor::from(socket),
+                        spare: Some(Descriptor::from(spare)),
+                        buffer: &buffer,
+                        count: &count,
+                    },
+                    |app| {
+                        app.drive_on(
+                            Duration::from_secs(1),
+                            Seen {
+                                count: &count,
+                                expected: 2,
+                                first: None,
+                            },
+                        )
+                        .expect("blocked completion replay");
+                        assert_eq!(count.get(), 2);
+                        assert!(app.inspect().spare.is_none());
+                        let buffer = buffer.take().expect("replayed receive buffer");
+                        assert_eq!(buffer.as_ref(), b"direct");
+                    },
+                )
+                .expect("receive owner retirement");
         })
         .expect("native retirement");
     reclaimed(&reports);

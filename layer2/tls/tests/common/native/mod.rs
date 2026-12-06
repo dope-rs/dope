@@ -7,13 +7,13 @@ use std::{
 
 use rustls::Connection;
 
-use dope::core::io::socket;
+use dope::core::dope_sys::io::socket::addr;
 use dope_test::harness::peer;
 
 #[derive(Debug)]
 pub enum Error {
     Peer(peer::Error),
-    Socket(socket::Error),
+    Socket(addr::Error),
     Io(io::Error),
     Config(dope_tls::Error),
     Tls(rustls::Error),

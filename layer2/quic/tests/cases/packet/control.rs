@@ -268,9 +268,8 @@ fn recycles_control_credit() {
     let settings = retry::Events::settings(64, (server.as_ref(), client.as_ref()))
         .expect("both endpoint claims");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-    let mut teardown = recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]);
-    Executor(source, settings)
-        .try_run(&mut teardown, |core| {
+    recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()])
+        .try_run(Executor(source, settings), |core| {
             let (server, client) = {
                 let driver = core.driver();
                 (
@@ -283,30 +282,29 @@ fn recycles_control_credit() {
                 )
             };
             let remote = server.local_addr();
-            session::Session::run_for(
-                core,
-                ControlRetry {
-                    server,
-                    client,
-                    connect: Some((remote, tls::client(key).expect("client TLS"), cli_opts)),
-                    pending: Some(RetryProgress::Send),
-                    stop: Some(stop),
-                },
-                TIMEOUT,
-                |app| {
-                    let result = app.run(TIMEOUT);
-                    assert!(
-                        app.inspect().get_ref().stop.is_none(),
-                        "native control and credit progress"
-                    );
-                    result.map(|_| ())
-                },
-            )
-            .expect("native session retirement")
-            .expect("control retry application");
+            session::PROPAGATE
+                .run_for(
+                    core,
+                    ControlRetry {
+                        server,
+                        client,
+                        connect: Some((remote, tls::client(key).expect("client TLS"), cli_opts)),
+                        pending: Some(RetryProgress::Send),
+                        stop: Some(stop),
+                    },
+                    TIMEOUT,
+                    |app| {
+                        let result = app.run(TIMEOUT);
+                        assert!(
+                            app.inspect().get_ref().stop.is_none(),
+                            "native control and credit progress"
+                        );
+                        result.map(|_| ())
+                    },
+                )
+                .expect("native session retirement")
+                .expect("control retry application");
         })
-        .expect("native driver retirement");
-    teardown
-        .verify()
+        .expect("native driver retirement")
         .expect("both endpoint completion and cancellation");
 }

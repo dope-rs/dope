@@ -1,6 +1,5 @@
 use dope_core::driver::settings;
 use dope_test::harness::Executor;
-use dope_test::reclaim::Events;
 use o3::depot::queue::resident;
 
 pub mod common;
@@ -27,9 +26,8 @@ fn registries_use_backing() {
     const HANDOFF_ENTRY_BYTES: usize = 16;
     const LANE_BYTES: usize = 16;
 
-    let mut reports = Events(Vec::new());
     Executor((), settings::Config::default())
-        .try_run(&mut reports, |core| {
+        .try_clean(|core| {
             let driver = core.driver();
             let driver = driver.driver_ref();
             let (fanout, alloc) = Tracker::usage(|| Set::try_new(driver, CAPACITY));
@@ -77,5 +75,4 @@ fn registries_use_backing() {
             assert!(fixed.is_empty::<1>());
         })
         .expect("native retirement");
-    reports.assert_empty();
 }

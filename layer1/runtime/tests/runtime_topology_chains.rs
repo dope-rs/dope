@@ -5,7 +5,7 @@ use dope_core::{
     executor::{
         Build as _,
         drive::clock::Wall,
-        session::{Completed, Session},
+        session::{Completed, PROPAGATE, Session},
     },
     topology::lending,
 };
@@ -36,7 +36,7 @@ fn drains_after_client_drop() {
                     address: &address,
                 };
                 if external {
-                    let (result, ()) = Session::lend(session, owner, |core, head| {
+                    let (result, ()) = PROPAGATE.lend(session, owner, |core, head| {
                         let client = head.root_client();
                         let state = pin::pin!(client);
                         let complete = match Session::admit(core, head, None) {
@@ -59,7 +59,7 @@ fn drains_after_client_drop() {
                     assert_eq!(*value, 37);
                     request.as_ref().expect("observed shutdown");
                 } else {
-                    let (result, ()) = Session::lend(session, owner, |core, head| {
+                    let (result, ()) = PROPAGATE.lend(session, owner, |core, head| {
                         let client = head.root_client();
                         let complete = match Session::admit(core, head, None) {
                             Ok(session) => session.with_app::<Wall, _, Infallible, _, _>(
@@ -112,7 +112,7 @@ fn lends_two_providers() {
                 address: &addrs[1],
             };
             let (result, ()) =
-                Session::lend(session, client::Pair::new(first, second), |core, head| {
+                PROPAGATE.lend(session, client::Pair::new(first, second), |core, head| {
                     let (first, second) = head.root_client();
                     let complete = match Session::admit(core, head, None) {
                         Ok(session) => session.with_app::<Wall, _, Infallible, _, _>(
@@ -156,7 +156,7 @@ fn rejects_held_provider() {
                     address: &address,
                 };
                 if issued {
-                    let (result, ()) = Session::lend(session, owner, |core, head| {
+                    let (result, ()) = PROPAGATE.lend(session, owner, |core, head| {
                         let client = head.root_client();
                         let complete = Completed::<_, _, (), Wall>::reject(core, head, 37);
                         drop(client);

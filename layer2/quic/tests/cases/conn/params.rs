@@ -233,9 +233,8 @@ fn preferred_server_only() {
     let socket = Socket::bind(BIND).expect("client socket");
     socket.nonblock(true);
     let (source, stop) = shutdown::Pair::new().expect("shutdown").split();
-    let mut teardown = Teardown::new([Id::fixed::<0>()]);
-    Executor(source, settings)
-        .try_run(&mut teardown, |core| {
+    Teardown::new([Id::fixed::<0>()])
+        .try_run(Executor(source, settings), |core| {
             let deadline = core
                 .driver_ref()
                 .clock()
@@ -244,25 +243,26 @@ fn preferred_server_only() {
                 .expect("deadline");
             let endpoint = plan.bind(Auth::default(), core.driver()).expect("endpoint");
             let remote = endpoint.local_addr();
-            session::Session::run_for(core, endpoint, TIMEOUT, |app| {
-                handshake(app, &mut peer, &socket, remote, &initial, deadline)
-                    .expect("peer exchange");
-                until(app, (), WAIT, |Step(endpoint, step)| {
-                    assert!(!deadline.is_due(step.now()), "parameter deadline");
-                    let error = endpoint.handler().errors.first()?;
-                    assert!(matches!(
-                        error,
-                        errors::Receive::Packet(conn::Error::TransportParameterMismatch)
-                    ));
-                    Some(())
+            session::PROPAGATE
+                .run_for(core, endpoint, TIMEOUT, |app| {
+                    handshake(app, &mut peer, &socket, remote, &initial, deadline)
+                        .expect("peer exchange");
+                    until(app, (), WAIT, |Step(endpoint, step)| {
+                        assert!(!deadline.is_due(step.now()), "parameter deadline");
+                        let error = endpoint.handler().errors.first()?;
+                        assert!(matches!(
+                            error,
+                            errors::Receive::Packet(conn::Error::TransportParameterMismatch)
+                        ));
+                        Some(())
+                    })
+                    .expect("parameter admission");
+                    stop.fire().expect("shutdown");
+                    app.run(TIMEOUT).map(|_| ())
                 })
-                .expect("parameter admission");
-                stop.fire().expect("shutdown");
-                app.run(TIMEOUT).map(|_| ())
-            })
-            .expect("native retirement")
-            .expect("application");
+                .expect("native retirement")
+                .expect("application");
         })
-        .expect("driver retirement");
-    teardown.verify().expect("endpoint retirement");
+        .expect("driver retirement")
+        .expect("endpoint retirement");
 }

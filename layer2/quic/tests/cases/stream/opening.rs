@@ -236,16 +236,7 @@ fn retired_fin_and_resend() {
                 }
                 let mut turn = app.turn(bound).expect("response output turn");
                 if let Some((endpoint, _)) = turn.step() {
-                    assert!(
-                        endpoint.handler().received.is_empty(),
-                        "{:?}",
-                        endpoint.handler().received
-                    );
-                    assert!(
-                        endpoint.handler().socket_failures.is_none(),
-                        "{:?}",
-                        endpoint.handler().socket_failures
-                    );
+                    endpoint.handler().assert_io();
                 }
                 if received == *expected && final_at == Some(8) {
                     let _ = turn.finish().expect("finish response receipt");
@@ -366,16 +357,7 @@ fn retired_fin_and_resend() {
                     }
                     let mut turn = app.turn(bound).expect("rescheduled output turn");
                     if let Some((endpoint, _)) = turn.step() {
-                        assert!(
-                            endpoint.handler().received.is_empty(),
-                            "{:?}",
-                            endpoint.handler().received
-                        );
-                        assert!(
-                            endpoint.handler().socket_failures.is_none(),
-                            "{:?}",
-                            endpoint.handler().socket_failures
-                        );
+                        endpoint.handler().assert_io();
                     }
                     if received[..end] == expected[..end] {
                         let _ = turn.finish().expect("finish rescheduled receipt");

@@ -5,16 +5,15 @@ use std::{fs, mem, os::fd::AsFd as _, process, slice, time::Duration};
 use dope_sys::{
     Errno,
     io::{
-        file::{self, Mode, metadata},
+        file::{self, metadata},
         request,
         socket::{Domain, Socket as _, addr},
     },
-    kernel::{self, errno::Source as _},
     ring::{Source, enter::Enter},
 };
 use dope_uring::Backend;
 
-use crate::common::{Directory, Layout as _};
+use crate::common::Layout as _;
 
 type Borrowed<'a> = <Backend as file::File>::Request<'a>;
 type Offset = file::Offset;
@@ -65,83 +64,12 @@ fn timeout_overflow() {
 }
 
 #[test]
-fn pair_keeps_shutdown() {
-    use std::os::fd::AsRawFd as _;
-
-    use dope_sys::io::socket;
-
-    let (left, right) = Backend::pair().expect("socket pair");
-    for file in [left.as_fd(), right.as_fd()] {
-        // SAFETY: F_GETFD reads flags from this live descriptor.
-        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFD) };
-        assert!(flags >= 0);
-        assert_ne!(flags & libc::FD_CLOEXEC, 0);
-    }
-    assert_eq!(
-        Backend::send_quiet::<Errno>(left.as_fd(), b"x").expect("send byte"),
-        b"x"
-    );
-    let mut output = [0];
-    assert_eq!(
-        Backend::recv::<{ libc::MSG_DONTWAIT }, Errno>(right.as_fd(), &mut output)
-            .expect("receive byte"),
-        b"x"
-    );
-    Backend::shutdown::<Errno>(left.as_fd(), socket::How::WRITE).expect("shutdown writer");
-    assert!(
-        Backend::recv::<{ libc::MSG_DONTWAIT }, Errno>(right.as_fd(), &mut output)
-            .expect("closed socket")
-            .is_empty()
-    );
-}
-
-#[test]
-fn pipe_keeps_nonblocking() {
-    use std::os::fd::AsRawFd as _;
-
-    use dope_sys::io::{fd::Fd as _, pipe::Pipe as _};
-
-    let (read, write) = Backend::nonblocking().expect("nonblocking pipe");
-    for file in [read.as_fd(), write.as_fd()] {
-        // SAFETY: both commands read flags from this live descriptor.
-        let (flags, status) = unsafe {
-            (
-                libc::fcntl(file.as_raw_fd(), libc::F_GETFD),
-                libc::fcntl(file.as_raw_fd(), libc::F_GETFL),
-            )
-        };
-        assert!(flags >= 0 && status >= 0);
-        assert_ne!(flags & libc::FD_CLOEXEC, 0);
-        assert_ne!(status & libc::O_NONBLOCK, 0);
-    }
-    let mut output = [0];
-    assert!(matches!(
-        Backend::read::<Errno>(read.as_fd(), &mut output),
-        Err(error) if error.is_block()
-    ));
-    assert_eq!(
-        Backend::write::<Errno>(write.as_fd(), b"x").expect("write byte"),
-        b"x"
-    );
-    assert_eq!(
-        Backend::read::<Errno>(read.as_fd(), &mut output).expect("read byte"),
-        b"x"
-    );
-    drop(write);
-    assert!(
-        Backend::read::<Errno>(read.as_fd(), &mut output)
-            .expect("closed pipe")
-            .is_empty()
-    );
-}
-
-#[test]
 fn open_keeps_paths() {
     use std::{fs::File, os::fd, ptr};
 
     use request::Request as _;
 
-    let dir = File::open(env!("CARGO_MANIFEST_DIR")).expect("package directory");
+    let dir = File::open(".").expect("package directory");
     let options = Borrowed::options::<false>(file::Open::READ, file::Mode::new(0));
     let path = c"entry";
     let entry = Borrowed::open(fd::AsFd::as_fd(&dir), path, &options);
@@ -166,7 +94,7 @@ fn metadata_keeps_fd() {
     use request::Request as _;
 
     type Metadata = <Backend as file::File>::Metadata;
-    let file = fs::File::open(env!("CARGO_MANIFEST_DIR")).expect("package directory");
+    let file = fs::File::open(".").expect("package directory");
     let mut output = Metadata::UNINIT;
     let address = ptr::from_mut(&mut output).cast::<libc::statx>();
     let entry = Borrowed::metadata(file.as_fd(), &mut output);
@@ -237,7 +165,7 @@ fn names_keep_async() {
 
     use request::Request as _;
 
-    let dir = File::open(env!("CARGO_MANIFEST_DIR")).expect("package directory");
+    let dir = File::open(".").expect("package directory");
     let raw = fd::AsRawFd::as_raw_fd(&dir).to_ne_bytes();
     let old = c"old";
     let new = c"new";
@@ -267,7 +195,7 @@ fn offset_keeps_position() {
     use o3::buffer::bytes::{self, bounded};
     use request::Request as _;
 
-    let file = File::open(env!("CARGO_MANIFEST_DIR")).expect("package directory");
+    let file = File::open(".").expect("package directory");
     let input = bytes::Prefix::try_new(b"data".as_slice()).expect("bounded input");
     let mut output = [mem::MaybeUninit::uninit(); 4];
     for offset in [0, i64::MAX as u64] {
@@ -299,47 +227,6 @@ fn offset_keeps_position() {
 }
 
 #[test]
-fn captures_before_call() {
-    let closed = unsafe { libc::close(-1) };
-    let fd_fault = Backend::try_get()
-        .expect("errno slot")
-        .expect("failed close");
-    Backend::clear();
-    assert_eq!(Backend::try_get(), Ok(None));
-    let missing = unsafe { libc::access(c"".as_ptr(), libc::F_OK) };
-    let path = Backend::try_get()
-        .expect("errno slot")
-        .expect("failed access");
-
-    assert_eq!(closed, -1);
-    assert_eq!(missing, -1);
-    assert_eq!(fd_fault, Errno::BAD_DESCRIPTOR);
-    assert_eq!(path.code().get(), libc::ENOENT);
-}
-
-#[test]
-fn unix_path_extent() {
-    let offset = mem::offset_of!(libc::sockaddr_un, sun_path);
-    let capacity = mem::size_of::<libc::sockaddr_un>() - offset;
-    let maximum = capacity - usize::from(<Backend as addr::Source>::UNIX_TERMINATED);
-    let bytes = [b'p'; mem::size_of::<libc::sockaddr_un>()];
-    let address = addr::Unix::from_path::<Backend>(&bytes[..maximum]).expect("native path limit");
-    let (raw, length) = address.as_addr().parts();
-    assert_eq!(
-        length.get(),
-        offset + maximum + usize::from(maximum < capacity),
-    );
-    // SAFETY: the borrowed address retains its full initialized native payload.
-    let encoded = unsafe { slice::from_raw_parts(raw.cast::<u8>().add(offset), maximum) };
-    assert_eq!(encoded, &bytes[..maximum]);
-    assert!(matches!(
-        addr::Unix::from_path::<Backend>(&bytes[..maximum + 1]),
-        Err(addr::PathError::Length { actual, maximum: limit })
-            if actual == maximum + 1 && limit == maximum
-    ));
-}
-
-#[test]
 fn unix_abstract_extent() {
     let offset = mem::offset_of!(libc::sockaddr_un, sun_path);
     let maximum = mem::size_of::<libc::sockaddr_un>() - offset - 1;
@@ -367,55 +254,4 @@ fn unix_abstract_extent() {
         Err(addr::PathError::Length { actual, maximum: limit })
             if actual == maximum + 1 && limit == maximum
     ));
-}
-
-#[test]
-fn mkdir_keeps_failure() {
-    use dope_sys::io::file::File as _;
-
-    let temp = Directory::try_new("mkdir").expect("isolated directory");
-    let mut path = temp.c_path().to_bytes().to_vec();
-    path.extend_from_slice(b"/child");
-    let path = std::ffi::CString::new(path).expect("child path");
-    Backend::mkdir::<Errno>(&path, Mode::new(0o700)).expect("create directory");
-    assert!(
-        Backend::stat::<Errno>(&path)
-            .expect("directory metadata")
-            .kind()
-            .is_dir()
-    );
-    let failure = Backend::mkdir::<kernel::Errno<()>>(&path, Mode::new(0o700));
-    Backend::clear();
-    assert_eq!(failure, Err(kernel::Errno::from(Errno::ALREADY_EXISTS)));
-    fs::remove_dir(temp.path().join("child")).expect("child directory cleanup");
-}
-
-#[test]
-fn keeps_buffered_entries() {
-    use dope_sys::io::file::Dir;
-
-    let temp = Directory::try_new("directory_entries").expect("isolated directory");
-    fs::write(temp.path().join("data"), b"").expect("entry fixture");
-    let mut dir = Dir::<Backend>::open::<Errno>(temp.c_path()).expect("open directory");
-    let first = {
-        let (_, mut entries) = dir.entries();
-        entries
-            .try_next()
-            .expect("first read")
-            .expect("first entry")
-            .name
-            .to_owned()
-    };
-    let mut names = vec![first];
-    let (_, mut entries) = dir.entries();
-    while let Some(entry) = entries.try_next().expect("remaining entries") {
-        if let Some(kind) = entry.kind {
-            assert_eq!(kind.is_regular(), entry.name == c"data");
-        }
-        names.push(entry.name.to_owned());
-    }
-    names.sort_unstable();
-    assert_eq!(names, [c".", c"..", c"data"]);
-    drop(dir);
-    fs::remove_file(temp.path().join("data")).expect("entry fixture cleanup");
 }

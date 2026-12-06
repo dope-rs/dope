@@ -1,7 +1,7 @@
-use dope_sys::{io::Close, memory};
+use dope_sys::memory;
 pub(crate) use payload::Payload;
 
-use crate::reactor::buffers::{self, Cleanup, Pending};
+use crate::reactor::buffers::{self, Pending};
 
 mod payload;
 
@@ -11,19 +11,11 @@ pub struct Canary<L: memory::raw::Canary> {
     pub(super) context: buffers::raw::Context<L>,
 }
 
-impl<L: memory::raw::Canary> Close for Canary<L> {
-    type State = Cleanup;
-
-    fn try_close(self) -> Result<(), Cleanup> {
-        self.into_mappings().try_close()
-    }
-}
-
-impl<L: memory::raw::Canary> Canary<L> {
-    pub(in crate::reactor) fn into_mappings(self) -> Pending {
-        Pending {
-            current: self.producer.into_region(),
-            context: Some(self.context.into_region()),
+impl<L: memory::raw::Canary> From<Canary<L>> for Pending {
+    fn from(canary: Canary<L>) -> Self {
+        Self {
+            current: canary.producer.into_region(),
+            context: Some(canary.context.into_region()),
         }
     }
 }

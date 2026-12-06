@@ -20,7 +20,7 @@ pub struct Io<'scope, 'w, 'd: 'w, W: wire::Spec + 'w, I: identity::Identity> {
     id: I,
 }
 
-impl<'scope, 'w, 'd: 'w, W: wire::Spec + 'w, I: identity::Identity> Io<'scope, 'w, 'd, W, I> {
+impl<'scope, 'w, 'd, W: wire::Spec + 'w, I: identity::Identity> Io<'scope, 'w, 'd, W, I> {
     pub(crate) fn new(
         port: &'scope Table<'d, Chunk<'w, 'd, W>, terminal::Error<'w, W>, I>,
         id: I,
@@ -62,7 +62,7 @@ struct Registration<'a, 'scope, 'w, 'd: 'w, W: wire::Spec + 'w, I: identity::Ide
     bound: bool,
 }
 
-impl<'a, 'scope, 'w, 'd: 'w, W: wire::Spec + 'w, I: identity::Identity>
+impl<'a, 'scope, 'w, 'd, W: wire::Spec + 'w, I: identity::Identity>
     Registration<'a, 'scope, 'w, 'd, W, I>
 {
     fn new(io: &'a mut Io<'scope, 'w, 'd, W, I>) -> Self {
@@ -90,7 +90,7 @@ struct WriteAll<'a, 'scope, 'w, 'd: 'w, W: wire::Spec + 'w, I: identity::Identit
     state: WriteState<'d>,
 }
 
-impl<'a, 'scope, 'w, 'd: 'w, W: wire::Spec + 'w, I: identity::Identity>
+impl<'a, 'scope, 'w, 'd, W: wire::Spec + 'w, I: identity::Identity>
     WriteAll<'a, 'scope, 'w, 'd, W, I>
 {
     fn new(io: &'a mut Io<'scope, 'w, 'd, W, I>, payload: &'d [u8]) -> Self {
@@ -116,7 +116,7 @@ impl<W: wire::Spec, I: identity::Identity> Drop for WriteAll<'_, '_, '_, '_, W, 
     }
 }
 
-impl<'w, 'd: 'w, W: wire::Spec + 'w, I: identity::Identity> Fiber<'d>
+impl<'w, 'd, W: wire::Spec + 'w, I: identity::Identity> Fiber<'d>
     for WriteAll<'_, '_, 'w, 'd, W, I>
 {
     type Output = Result<(), error::Write<'d>>;
@@ -163,8 +163,8 @@ impl<'w, 'd: 'w, W: wire::Spec + 'w, I: identity::Identity> Fiber<'d>
     }
 }
 
-impl<'a, 'scope, 'w, 'd: 'w, W: wire::Spec + 'w, I: identity::Identity> Fiber<'d>
-    for Registration<'a, 'scope, 'w, 'd, W, I>
+impl<'a, 'w, 'd, W: wire::Spec + 'w, I: identity::Identity> Fiber<'d>
+    for Registration<'a, '_, 'w, 'd, W, I>
 {
     type Output = Received<'a, 'w, 'd, W>;
 

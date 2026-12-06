@@ -22,16 +22,16 @@ use o3::{
 };
 
 use crate::network::datagram::{
-    Delivery, RejectCause, Rejected, Tag,
+    Delivery, Received, RejectCause, Rejected, Tag,
     group::{Member, Payload},
     packet, send,
-    socket::{Complete, Received, Sender},
+    socket::{self, Complete},
 };
 
 #[pin_project::pin_project(!Unpin, PinnedDrop)]
 pub struct State<'d, ID: Identity> {
     pub(super) members: Box<[Member<'d, ID>]>,
-    pub(super) sender: Sender<'d, ID, Payload<'d>, send::Routed>,
+    pub(super) sender: socket::raw::Sender<'d, ID, Payload<'d>, send::Routed>,
     pub(super) flights: flight::raw::Slots<'d, Tag<ID, Recv>>,
     pub(super) owner: lease::Owner<'d, ID>,
     pub(super) ready: fifo::List<SlotIndex>,
@@ -64,12 +64,7 @@ impl<'d, ID: Identity> State<'d, ID> {
                 },
             ));
         };
-        this.sender
-            .try_receive(packet.into_lease(), address, slot)
-            .map_err(|rejected| {
-                let (value, cause) = rejected.into_parts();
-                Rejected::new(packet::Packet::new(value), cause)
-            })?;
+        this.sender.try_receive(packet, address, slot)?;
         if !member.receive.is_live() {
             mark(this.ready, slot);
         }
@@ -125,11 +120,13 @@ impl<'d, ID: Identity> State<'d, ID> {
         ControlFlow::Continue(received?.map(|packet| (slot, packet)))
     }
 
-    pub fn sender(&self) -> &Sender<'d, ID, Payload<'d>, send::Routed> {
+    pub fn sender(&self) -> &socket::raw::Sender<'d, ID, Payload<'d>, send::Routed> {
         &self.sender
     }
 
-    pub fn sender_mut(self: pin::Pin<&mut Self>) -> &mut Sender<'d, ID, Payload<'d>, send::Routed> {
+    pub fn sender_mut(
+        self: pin::Pin<&mut Self>,
+    ) -> &mut socket::raw::Sender<'d, ID, Payload<'d>, send::Routed> {
         self.project().sender
     }
 

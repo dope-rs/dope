@@ -106,26 +106,27 @@ fn stale_ready_is_inert() {
             assert_eq!(alloc, (0, 0));
             let seen = Cell::new(0);
 
-            session::Session::run(
-                core,
-                Activated {
-                    _fd: second.into(),
-                    target: new.dispatch(),
-                    seen: &seen,
-                },
-                |app| {
-                    app.drive_on(
-                        Duration::from_secs(1),
-                        Seen {
-                            count: &seen,
-                            expected: 1,
-                            first: None,
-                        },
-                    )
-                    .expect("current descriptor activation")
-                },
-            )
-            .expect("descriptor owner retirement");
+            session::PROPAGATE
+                .run(
+                    core,
+                    Activated {
+                        _fd: second.into(),
+                        target: new.dispatch(),
+                        seen: &seen,
+                    },
+                    |app| {
+                        app.drive_on(
+                            Duration::from_secs(1),
+                            Seen {
+                                count: &seen,
+                                expected: 1,
+                                first: None,
+                            },
+                        )
+                        .expect("current descriptor activation")
+                    },
+                )
+                .expect("descriptor owner retirement");
             assert_eq!(seen.get(), 1);
             assert!(!site.ready().has_ready());
         })
@@ -215,29 +216,30 @@ fn close_before_fd_reuse() {
             let buffer = Cell::new(None);
             let count = Cell::new(0);
 
-            session::Session::run(
-                core,
-                Received {
-                    sockets: [Descriptor::from(new)],
-                    targets: [new_key.operation::<kind::Recv>()],
-                    buffer: &buffer,
-                    count: &count,
-                },
-                |app| {
-                    app.drive_on(
-                        Duration::from_secs(1),
-                        Seen {
-                            count: &count,
-                            expected: 1,
-                            first: None,
-                        },
-                    )
-                    .expect("receive new");
-                    let buffer = buffer.take().expect("receive completion");
-                    assert_eq!(buffer.as_ref(), b"new");
-                },
-            )
-            .expect("new descriptor retirement");
+            session::PROPAGATE
+                .run(
+                    core,
+                    Received {
+                        sockets: [Descriptor::from(new)],
+                        targets: [new_key.operation::<kind::Recv>()],
+                        buffer: &buffer,
+                        count: &count,
+                    },
+                    |app| {
+                        app.drive_on(
+                            Duration::from_secs(1),
+                            Seen {
+                                count: &count,
+                                expected: 1,
+                                first: None,
+                            },
+                        )
+                        .expect("receive new");
+                        let buffer = buffer.take().expect("receive completion");
+                        assert_eq!(buffer.as_ref(), b"new");
+                    },
+                )
+                .expect("new descriptor retirement");
         })
         .expect("native retirement");
     assert!(
@@ -297,29 +299,30 @@ fn close_retires_generation() {
             let buffer = Cell::new(None);
             let count = Cell::new(0);
 
-            session::Session::run(
-                core,
-                Received {
-                    sockets: [Descriptor::from(current)],
-                    targets: [target.operation::<kind::Recv>()],
-                    buffer: &buffer,
-                    count: &count,
-                },
-                |app| {
-                    app.drive_on(
-                        Duration::from_secs(1),
-                        Seen {
-                            count: &count,
-                            expected: 1,
-                            first: None,
-                        },
-                    )
-                    .expect("current generation receive");
-                    let buffer = buffer.take().expect("current generation buffer");
-                    assert_eq!(buffer.as_ref(), b"current");
-                },
-            )
-            .expect("current generation descriptor retirement");
+            session::PROPAGATE
+                .run(
+                    core,
+                    Received {
+                        sockets: [Descriptor::from(current)],
+                        targets: [target.operation::<kind::Recv>()],
+                        buffer: &buffer,
+                        count: &count,
+                    },
+                    |app| {
+                        app.drive_on(
+                            Duration::from_secs(1),
+                            Seen {
+                                count: &count,
+                                expected: 1,
+                                first: None,
+                            },
+                        )
+                        .expect("current generation receive");
+                        let buffer = buffer.take().expect("current generation buffer");
+                        assert_eq!(buffer.as_ref(), b"current");
+                    },
+                )
+                .expect("current generation descriptor retirement");
         })
         .expect("native retirement");
     let mut events = reports.events().expect("valid reclamation").iter();

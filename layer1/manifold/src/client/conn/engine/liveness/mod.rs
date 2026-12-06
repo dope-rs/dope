@@ -18,8 +18,8 @@ use dope_core::{
     },
     io::socket,
 };
-pub(crate) use links::Links;
 use o3::base::time::Positive;
+pub(crate) use sealed::links::Links;
 
 use crate::{
     app::creation,
@@ -268,7 +268,7 @@ where
 }
 
 impl<'r, 'd, ID: Identity + 'd, P, I> Schedule<'d, ID, P>
-    for side::Enabled<&'r registry::Registry<'d, I, ID>>
+    for side::Enabled<&'r registry::Table<'d, I, ID>>
 where
     P: socket::Prepared,
     I: data::raw::StableOwner<'d> + 'd,
@@ -317,7 +317,7 @@ where
     }
 
     fn earliest(
-        state: &State<'d, ID, P, side::Enabled<&'r registry::Registry<'d, I, ID>>>,
+        state: &State<'d, ID, P, side::Enabled<&'r registry::Table<'d, I, ID>>>,
     ) -> Option<clock::Deadline<'d>> {
         state
             .book
@@ -340,7 +340,7 @@ where
     }
 }
 
-impl<'d, ID: Identity + 'd, P, I> State<'d, ID, P, side::Enabled<&registry::Registry<'d, I, ID>>>
+impl<'d, ID: Identity + 'd, P, I> State<'d, ID, P, side::Enabled<&registry::Table<'d, I, ID>>>
 where
     P: socket::Prepared,
     I: data::raw::StableOwner<'d> + 'd,
@@ -395,7 +395,7 @@ where
     pub(in crate::client) fn finish(
         &mut self,
         proof: &mut Finish<'_, 'd, impl Report<Event = crate::Reported>>,
-        registry: &registry::Registry<'d, I, ID>,
+        registry: &registry::Table<'d, I, ID>,
     ) {
         let mut cursor = 0;
         while let Some(ticket) = self.io.io.finish_next(&mut cursor, proof) {
@@ -404,4 +404,4 @@ where
     }
 }
 
-mod links;
+mod sealed;

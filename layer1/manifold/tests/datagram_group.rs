@@ -1,4 +1,4 @@
-use dope_core::executor::session::Session;
+use dope_core::executor::session::PROPAGATE;
 use {
     dope_core::dope_sys::io::reactor::{complete::flags::Flow, event::Reclaimed},
     o3::base::num::Epoch,
@@ -78,7 +78,7 @@ fn routes_work_budget() {
                 for _ in 0..4 {
                     client.send_to(&[1, 2], front).expect("request burst");
                 }
-                let result = Session::run_for(scope, endpoint, Duration::from_secs(2), |app| {
+                let result = PROPAGATE.run_for(scope, endpoint, Duration::from_secs(2), |app| {
                     let mut bytes = [0; 8];
                     for _ in 0..4 {
                         let result = app.drive_on(
@@ -183,7 +183,7 @@ fn admission_keeps_owner() {
                 let front = endpoint.local_addr(SlotIndex::ZERO).expect("front socket");
                 let outgoing = endpoint.local_addr(slot).expect("selected socket");
                 client.send_to(&[1, 2], front).expect("request");
-                let result = Session::run_for(scope, endpoint, Duration::from_secs(2), |app| {
+                let result = PROPAGATE.run_for(scope, endpoint, Duration::from_secs(2), |app| {
                     let mut bytes = [0; 8];
                     let result = app.drive_on(
                         Duration::from_secs(2),
@@ -220,14 +220,11 @@ fn reports_native_failure() {
     let dropped = Gate::new();
     let outcomes = Cell::new(Vec::new());
     let upstream = (net::Ipv6Addr::LOCALHOST, 9).into();
-    let error = client
-        .send_to(&[1], upstream)
-        .expect_err("incompatible destination");
-    let expected = match error {
-        peer::Error::Syscall(cause) => Ok(cause),
-        other => Err(other),
+    let expected = match client.send_to(&[1], upstream) {
+        Err(peer::Error::Syscall(cause)) => Some(cause),
+        _ => None,
     }
-    .expect("native send failure");
+    .expect("IPv4 sender must reject the IPv6 destination with a native error");
     let runtime = Runtime::quic::<64, 2048>();
     let mut sink = Events::default();
     Executor((), runtime.config())
@@ -254,7 +251,7 @@ fn reports_native_failure() {
             .expect("IPv4 group bind");
             let front = endpoint.local_addr(SlotIndex::ZERO).expect("front socket");
             client.send_to(&[1], front).expect("request");
-            let result = Session::run_for(scope, endpoint, Duration::from_secs(2), |app| {
+            let result = PROPAGATE.run_for(scope, endpoint, Duration::from_secs(2), |app| {
                 let progress = fibers::TEST.try_wait(app, &sent, 2);
                 assert_eq!(errors.take(), []);
                 progress.expect("native send failure");
@@ -308,16 +305,19 @@ fn forced_finish_retains() {
             .expect("group bind");
             let front = endpoint.local_addr(SlotIndex::ZERO).expect("front socket");
             client.send_to(&[1, 2], front).expect("request owner");
-            let result = Session::run_for(scope, endpoint, Duration::ZERO, |app| {
+            let result = PROPAGATE.run_for(scope, endpoint, Duration::ZERO, |app| {
                 let progress = fibers::TEST.try_wait(app, &received, 1);
                 assert_eq!(errors.take(), []);
                 progress.expect("forward admission");
             });
             assert_eq!(errors.take(), []);
-            let error = result.expect_err("forced quiescence timeout");
-            assert!(matches!(error,
-                session::Error::Quiesce { output: (), drive, disarm: None }
-                    if matches!(drive, drive::Error::QuiescenceTimeout)
+            assert!(matches!(
+                result,
+                Err(session::Error::Quiesce {
+                    output: (),
+                    drive: drive::Error::QuiescenceTimeout,
+                    disarm: None
+                })
             ));
         })
         .expect("native lifecycle");

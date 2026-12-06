@@ -12,7 +12,7 @@ use dope_core::{
     },
     io::{
         fd::handles,
-        socket::{self, install::Install},
+        socket::{Config, Reuse, install::Install},
     },
 };
 use o3::{
@@ -25,7 +25,7 @@ use o3::{
 use crate::app::creation;
 use crate::network::datagram::{
     plan, send,
-    socket::{Receive, Sender},
+    socket::{self, Receive},
 };
 
 pub mod raw;
@@ -88,8 +88,8 @@ impl<ID: Identity> Plan<ID> {
             } else {
                 members
             };
-            let config = socket::Config::for_datagram(
-                (slot == SlotIndex::ZERO && addr.port() != 0).then_some(socket::Reuse::Port),
+            let config = Config::for_datagram(
+                (slot == SlotIndex::ZERO && addr.port() != 0).then_some(Reuse::Port),
             );
             let (fd, addr) = Install::bind_udp(owner.driver(), addr, config)
                 .map_err(dope_net::BindingError::Bootstrap)
@@ -102,7 +102,7 @@ impl<ID: Identity> Plan<ID> {
         let floor = claim.next_epoch();
         Ok(raw::State {
             members: storage.into_boxed_slice(),
-            sender: Sender::new(
+            sender: socket::raw::Sender::new(
                 prepared.pending,
                 prepared.capacity,
                 prepared.bytes,

@@ -1,8 +1,8 @@
 pub mod common;
 
-use std::{sync::Arc, time::Duration};
+use std::{process::Termination, sync::Arc, time::Duration};
 
-use common::{Signer, fiber::client::Case, times::Fixed};
+use common::{Signer, fiber::client, times::Fixed};
 use dope_tls::{config::Ext as _, tls::client::Plan};
 use rustls::{
     ClientConfig, HandshakeKind, RootCertStore, ServerConfig,
@@ -10,7 +10,7 @@ use rustls::{
 };
 
 #[test]
-fn clones_resume() {
+fn clones_resume() -> impl Termination {
     let signer = Signer::new([9; 32]);
     let cert = CertificateDer::from(
         signer
@@ -38,12 +38,12 @@ fn clones_resume() {
         .expect("server identity");
     server.time_provider = clock;
 
-    Case {
+    client::Case {
         server,
         plans: [
             (plan.clone(), Some(HandshakeKind::Full)),
             (plan, Some(HandshakeKind::Resumed)),
         ],
     }
-    .run(None);
+    .run(None)
 }

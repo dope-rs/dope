@@ -4,7 +4,7 @@ use rustls::ServerConnection;
 type Wire = Tls<ServerConnection>;
 use crate::common::fiber::Bound;
 use dope::core::driver::settings::claim::Needs;
-use dope::core::executor::{Build as _, session::Session};
+use dope::core::executor::{Build as _, session::PROPAGATE};
 use dope_test::harness::scenario::TIMEOUT;
 pub mod common;
 
@@ -130,7 +130,7 @@ fn assert_end(input: Input) {
                                 }
                             },
                             |client| {
-                                let driven = Session::run_for(core, App { pool }, TIMEOUT, |app| {
+                                let driven = PROPAGATE.run_for(core, App { pool }, TIMEOUT, |app| {
                                     let stream = app.drive(dope_fiber::fiber!('_ => async move {
                                         accept.accept().await
                                     }));

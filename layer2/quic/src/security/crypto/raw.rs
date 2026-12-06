@@ -1,8 +1,7 @@
 #![allow(unsafe_code)]
 
-use crate::security::crypto::error;
 use crate::security::{
-    crypto::{self, op},
+    crypto::{self, error, op},
     qkdf::origin,
 };
 use crate::wire::packet::{self, header, kind};
@@ -23,7 +22,7 @@ pub(crate) unsafe fn seal<K: kind::Kind>(
     let pointer = bytes.as_mut_ptr();
     // SAFETY: the same owner admitted these disjoint initialized regions.
     unsafe {
-        key.seal(
+        key.cipher.seal(
             layout.number(),
             slice::from_raw_parts(pointer.add(start), head_end - start),
             slice::from_raw_parts_mut(pointer.add(head_end), end - head_end),
@@ -49,7 +48,7 @@ pub(crate) unsafe fn mask<K: kind::Kind, A>(
             .add(offset + header::SAMPLE_OFFSET)
             .cast::<[u8; header::SAMPLE_LEN]>();
         let number = slice::from_raw_parts_mut(pointer.add(offset), width);
-        key.mask(sample, &mut *pointer.add(start), number)?;
+        key.cipher.mask(sample, &mut *pointer.add(start), number)?;
     }
     Ok(op::Protected::new(auth))
 }

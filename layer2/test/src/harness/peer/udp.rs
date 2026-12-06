@@ -77,7 +77,7 @@ impl<'a> Socket<'a> {
             socket,
             control,
             read: Cell::new(None),
-            write: Cell::new(control.map(|_| GUARD)),
+            write: Cell::new(control.and(Some(GUARD))),
             nonblocking: Cell::new(false),
             _thread: ThreadBound::NEW,
         }

@@ -1,6 +1,10 @@
-use crate::conn::output::transmit::Admission;
 use crate::conn::wire::packet::Destination;
+use crate::conn::{
+    Machine,
+    output::transmit::{self, Admission, batch},
+};
 use crate::proto::{path::Peer, recovery::pmtud};
+use crate::stream;
 use crate::wire::packet::long::retry;
 use dope::core::io::datagram;
 use o3::{
@@ -10,7 +14,7 @@ use o3::{
         write,
     },
 };
-use std::{mem, ops::Range, slice};
+use std::{mem, ops::Range, slice, time::Instant};
 
 pub(crate) trait Sink<const RANGE: usize> {
     type Destination: Destination;
@@ -45,10 +49,11 @@ pub(crate) trait Sink<const RANGE: usize> {
     ) where
         Self: 'storage;
 
-    fn recycle<'storage>(_: Self::Packet<'storage>)
+    fn recycle<'storage>(packet: Self::Packet<'storage>)
     where
         Self: 'storage,
     {
+        drop(packet);
     }
 }
 
@@ -233,13 +238,30 @@ impl ExactSizeIterator for Packets<'_> {
     }
 }
 
-/// The two slices are the unchanged outputs of this fill, after clearing both owners.
-pub(in crate::conn) unsafe fn packets<'a>(
-    bytes: &'a mut [u8],
-    ranges: &'a [Range<u16>],
-) -> Packets<'a> {
-    Packets {
-        bytes,
-        ranges: ranges.iter(),
-    }
+pub(in crate::conn) fn fill<'a, const DOMAIN: u8, B: stream::Recv>(
+    conn: &mut Machine<'_, DOMAIN, B, 0>,
+    bytes: &'a mut Vec<u8>,
+    ranges: &'a mut Vec<Range<u16>>,
+    now: Instant,
+    packets: usize,
+    maximum: usize,
+) -> (Packets<'a>, Result<(), transmit::Error>) {
+    bytes.clear();
+    ranges.clear();
+    let result = batch::fill(
+        conn,
+        &mut (&mut *bytes, &mut *ranges),
+        &(),
+        now,
+        packets,
+        maximum,
+        &mut [],
+    );
+    (
+        Packets {
+            bytes,
+            ranges: ranges.iter(),
+        },
+        result,
+    )
 }

@@ -2,15 +2,15 @@ use dope_sys::io::reactor::event::{Entry, kind};
 use o3::mem::slot;
 use std::{mem, num::NonZero, time};
 
-use dope_sys::{
-    engine::admit,
-    io::socket::option::{Kind, Value},
-};
+use dope_sys::io::socket::option::{Kind, Value};
 
 use crate::{
-    Backend, Errno,
-    driver::{self, life::native::host::Host, retained::flight, route},
-    io::{fd::handles, socket::pending},
+    Errno,
+    driver::{self, retained::flight},
+    io::{
+        fd::handles,
+        socket::{Completion, pending},
+    },
 };
 
 mod kinds;
@@ -245,32 +245,9 @@ impl<'d> Tuning<'d> {
     pub fn complete<'slot>(
         owner: slot::Occupied<'slot, pending::raw::Owner<'d, kind::Tuning>>,
         done: &Entry<flight::Complete<'d>, kind::Tuning, Result<u32, Errno>>,
-    ) -> pending::raw::Completion<'slot, 'd, pending::raw::Owner<'d, kind::Tuning>, Result<(), Errno>>
-    {
+    ) -> Completion<'slot, 'd, pending::raw::Owner<'d, kind::Tuning>, Result<(), Errno>> {
         let (fd, result) = pending::raw::Owner::complete(owner, done)?;
         Ok((fd, result.and(Ok(()))))
-    }
-
-    pub fn try_new<Tag: route::Tag + route::Select<kind::Tuning>>(
-        driver: &mut driver::Local<'d>,
-        slots: &flight::raw::Slots<'d, Tag>,
-        target: route::Target<'d, Tag>,
-        fd: handles::Descriptor<'d>,
-        opts: Set,
-    ) -> Result<Self, pending::Rejection<'d>> {
-        let slot = fd.slot();
-        // SAFETY: these exact driver-branded owners retain the native slot and
-        // flight until terminal completion; native admission cannot reenter slots.
-        unsafe {
-            admit::raw::Socket::<Host<Backend>, MAX_STREAM_OPTIONS>::tune(
-                &mut *driver.backend,
-                (slots, target.operation::<kind::Tuning>()),
-                (fd, driver.driver.brand),
-                slot,
-                opts.non_empty().map(NonEmpty::split),
-                &mut driver.retry,
-            )
-        }
     }
 }
 

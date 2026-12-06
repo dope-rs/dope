@@ -1,9 +1,6 @@
 use dope::{core::driver::settings::Config, manifold::timing::Throughput};
 use dope_fiber::reply::retain::Reservation;
-use dope_fiber::reply::{
-    self, recv,
-    usage::{Bytes, Usage},
-};
+use dope_fiber::reply::{self, recv, usage::Bytes};
 use dope_test::alloc::{self, Tracker};
 use dope_test::harness::Executor;
 use dope_test::reclaim::Events;
@@ -35,9 +32,8 @@ fn same_reply_wakes() {
     };
 
     let drops = Drops::new();
-    let mut reports = Events::default();
     Executor((), Config::for_profile::<profile::Tasks>())
-        .try_run(&mut reports, |session| {
+        .try_clean(|session| {
             let (_, context, control) = session.split();
             let core = context.driver_ref();
             let route = core
@@ -161,7 +157,6 @@ fn same_reply_wakes() {
             };
         })
         .expect("native lifecycle");
-    reports.assert_empty();
     assert_eq!(drops.count(), 3);
 }
 
@@ -176,9 +171,8 @@ fn wakes_each_waiter() {
     use crate::common::runtime::profile;
 
     let drops = Drops::new();
-    let mut reports = Events::default();
     Executor((), Config::for_profile::<profile::Tasks>())
-        .try_run(&mut reports, |session| {
+        .try_clean(|session| {
             let (_, context, control) = session.split();
             let core = context.driver_ref();
             let routes = [0, 1, 2].map(|index| {
@@ -200,13 +194,8 @@ fn wakes_each_waiter() {
             )
             .expect("reply layout");
             {
-                let arena = reply::raw::Storage::<Counted<'_>, Usage>::try_new(
-                    layout,
-                    driver.region_token().proof(),
-                )
-                .expect("reply storage")
-                .try_arena::<Counted<'_>, ()>()
-                .expect("reply arena");
+                let arena =
+                    Counted::try_arena(layout, driver.region_token().proof()).expect("reply arena");
                 let lanes = [
                     reply::raw::LaneIndex::ZERO,
                     reply::raw::LaneIndex::new::<1>(),
@@ -251,13 +240,7 @@ fn wakes_each_waiter() {
                     retained.1
                 };
                 let replies = [lanes[1], lanes[2]].map(|lane| {
-                    reply::raw::Receiver::try_new(
-                        lane,
-                        driver.region_token(),
-                        [recv::Accepted::Payload],
-                        (),
-                    )
-                    .expect("waiter")
+                    Counted::try_receiver(lane, driver.region_token()).expect("waiter")
                 });
                 let values;
                 let measure = {
@@ -329,7 +312,6 @@ fn wakes_each_waiter() {
             };
         })
         .expect("native lifecycle");
-    reports.assert_empty();
 }
 
 #[test]
@@ -346,9 +328,8 @@ fn cancels_round_frontier() {
     };
 
     let drops = Drops::new();
-    let mut reports = Events::default();
     Executor((), Config::for_profile::<profile::Tasks>())
-        .try_run(&mut reports, |session| {
+        .try_clean(|session| {
             let (_, context, control) = session.split();
             let core = context.driver_ref();
             let routes = [2, 3].map(|index| {
@@ -361,13 +342,8 @@ fn cancels_round_frontier() {
             let layout = layout::Layout::new(capacity(4, 4, 8, 800, 8), limit(1, 500, 1))
                 .expect("reply layout");
             {
-                let arena = reply::raw::Storage::<Counted<'_>, Usage>::try_new(
-                    layout,
-                    driver.region_token().proof(),
-                )
-                .expect("reply storage")
-                .try_arena::<Counted<'_>, ()>()
-                .expect("reply arena");
+                let arena =
+                    Counted::try_arena(layout, driver.region_token().proof()).expect("reply arena");
                 let lanes = [
                     reply::raw::LaneIndex::ZERO,
                     reply::raw::LaneIndex::new::<1>(),
@@ -376,13 +352,7 @@ fn cancels_round_frontier() {
                 ]
                 .map(|index| arena.try_lane(index).expect("reply lane"));
                 let [first, second, third, fourth] = lanes.map(|lane| {
-                    reply::raw::Receiver::try_new(
-                        lane,
-                        driver.region_token(),
-                        [recv::Accepted::Payload],
-                        (),
-                    )
-                    .expect("reply registration")
+                    Counted::try_receiver(lane, driver.region_token()).expect("reply registration")
                 });
                 for (lane, root) in lanes[2..].iter().zip(&roots) {
                     lane.bind_retire(root.target());
@@ -450,7 +420,6 @@ fn cancels_round_frontier() {
             };
         })
         .expect("native lifecycle");
-    reports.assert_empty();
 }
 
 #[test]
@@ -463,19 +432,14 @@ fn keeps_release_order() {
             let proof = session.driver().region_token().proof();
             let layout = support::layout(2, 2, [[2; 3], [1; 3]]).expect("reply layout");
             {
-                let arena = reply::raw::Storage::<Counted<'_>, Usage>::try_new(layout, proof)
-                    .expect("reply storage")
-                    .try_arena::<Counted<'_>, ()>()
-                    .expect("reply arena");
+                let arena = Counted::try_arena(layout, proof).expect("reply arena");
                 let left = (arena.try_lane(reply::raw::LaneIndex::ZERO)).expect("left lane exists");
                 let right =
                     (arena.try_lane(reply::raw::LaneIndex::new::<1>())).expect("right lane exists");
                 let [left_rx, right_rx] = [left, right].map(|lane| {
                     let driver = session.driver();
                     let region = driver.region_token();
-                    let reply =
-                        reply::raw::Receiver::try_new(lane, region, [recv::Accepted::Payload], ())
-                            .expect("reply registration");
+                    let reply = Counted::try_receiver(lane, region).expect("reply registration");
                     assert!(
                         reply::raw::Push::new(lane, region)
                             .try_push(Counted::data(&drops))

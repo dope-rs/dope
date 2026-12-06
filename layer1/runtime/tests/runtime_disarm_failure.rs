@@ -9,7 +9,7 @@ use dope_core::{
     executor::{
         InstallError,
         drive::{self, clock::Wall},
-        session::{Error, Session},
+        session::{Error, PROPAGATE, Session},
     },
     topology::lending,
 };
@@ -40,7 +40,7 @@ fn install_retains_disarm() {
                 stalled: false,
                 cause,
             };
-            let result = Session::run(session, app, |_| called = true);
+            let result = PROPAGATE.run(session, app, |_| called = true);
             assert!(
                 matches!(&result, Err(Error::Install {
                             cause: InstallError::Coordinators { count, limit },
@@ -75,10 +75,10 @@ fn quiesce_disarm_output() {
                 cause,
             };
             {
-                let error =
-                    Session::run_for(session, app, Duration::ZERO, |_| Err::<(), _>(Output(&out)))
-                        .err()
-                        .expect("retained output and cleanup failures");
+                let error = PROPAGATE
+                    .run_for(session, app, Duration::ZERO, |_| Err::<(), _>(Output(&out)))
+                    .err()
+                    .expect("retained output and cleanup failures");
                 assert!(
                     matches!(&error, Error::Quiesce {
                                 output: Err(output),
@@ -116,7 +116,7 @@ fn lending_disarm_drop() {
                 stalled: false,
                 cause,
             };
-            let (result, ()) = Session::lend(session, owner, |core, head| {
+            let (result, ()) = PROPAGATE.lend(session, owner, |core, head| {
                 let client = head.root_client();
                 let state = pin::pin!(client);
                 let complete = match Session::admit(core, head, None) {

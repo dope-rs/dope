@@ -1,0 +1,312 @@
+use std::{
+    mem::{self, MaybeUninit},
+    task,
+};
+
+use dope_core::{driver::schedule::ready, io::transfer};
+use dope_net::link::egress::{self, data, data::position, lane::Lane};
+use o3::{
+    base::cell::region,
+    depot,
+    mem::{Rejected, slot},
+};
+
+use crate::network::conn::egress::{
+    NonEmpty, Pending, credit,
+    metadata::{Front, Local, batch, lane, pool, pool::store::index::Index},
+    reserve::{self, demand, error},
+};
+use credit::Access as _;
+
+pub struct Queue<
+    'a,
+    'd,
+    T,
+    K: Copy = (),
+    M = credit::Ready<'d>,
+    D: demand::Mode = demand::Fallible,
+    P: position::State = <T as data::raw::Payload<'d>>::Position,
+> {
+    pub(crate) pool: &'a pool::Pool<'d, T, K, M, D, P>,
+    pub(crate) lane: Lane,
+}
+
+impl<T, K: Copy, M, D: demand::Mode, P: position::State> Copy for Queue<'_, '_, T, K, M, D, P> {}
+impl<T, K: Copy, M, D: demand::Mode, P: position::State> Clone for Queue<'_, '_, T, K, M, D, P> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<'queue, 'd, T, K: Copy, M, D: demand::Mode, P: position::State>
+    Queue<'queue, 'd, T, K, M, D, P>
+{
+    pub fn is_empty(&self) -> bool {
+        self.state().is_empty()
+    }
+
+    pub fn pending(&self) -> Pending {
+        if self.is_empty() {
+            Pending::Absent
+        } else {
+            Pending::Present
+        }
+    }
+
+    pub fn can_acquire(&self, plan: batch::Plan) -> bool {
+        credit::Lane::new(*self).account().can_charge(plan.amount())
+    }
+
+    pub(crate) fn state(&self) -> &'queue lane::Lane<'d> {
+        credit::Lane::new(*self).account().state()
+    }
+
+    pub(crate) fn append(self, token: &mut region::Token<region::Identity<'d>>, index: Index<'d>) {
+        unsafe {
+            token
+                .borrow_mut(&self.pool.store.node(index).cell)
+                .publish()
+        };
+        self.pool
+            .store
+            .append(token, &self.state().links, index, Some(index));
+    }
+}
+
+impl<'queue, 'd, T, K: Copy, M: credit::Access<'d>, D: demand::Mode, P: position::State>
+    Queue<'queue, 'd, T, K, M, D, P>
+{
+    pub(crate) fn pop_front<'body>(
+        self,
+        token: &'body mut region::Token<region::Identity<'d>>,
+    ) -> Option<slot::Occupied<'body, (T, MaybeUninit<K>)>>
+    where
+        'queue: 'body,
+    {
+        let account = credit::Lane::new(self).account();
+        let index = account.state().links.head()?;
+        let node = self.pool.store.node(index);
+        // SAFETY: the exclusive token retains this queue's observed front.
+        let (_, body) = unsafe { node.retire(self, account, index, token) };
+        Some(body)
+    }
+
+    pub(crate) fn try_one(
+        self,
+        token: &mut region::Token<region::Identity<'d>>,
+        geometry: egress::Geometry,
+    ) -> Result<Index<'d>, egress::Admission> {
+        let amount = credit::Amount::new(egress::Entries::new(1), geometry.resident());
+        let Some(front) = self.pool.store.free.get() else {
+            return Err(egress::Admission::Storage {
+                lane: self.lane,
+                requested: egress::Credit::new(amount.entries(), amount.resident()),
+                available: egress::Entries::new(0),
+            });
+        };
+        self.pool.credit.mode.try_acquire(token, self, amount)?;
+        self.pool.store.take_through(token, front);
+        Ok(front)
+    }
+
+    pub(crate) fn rollback_one(
+        self,
+        token: &mut region::Token<region::Identity<'d>>,
+        index: Index<'d>,
+        resident: egress::Resident,
+    ) {
+        self.pool.store.recycle(token, index);
+        let lane = credit::Lane::new(self);
+        M::refund(
+            token,
+            lane,
+            lane.account(),
+            credit::Amount::new(egress::Entries::new(1), resident),
+        );
+    }
+
+    pub(crate) unsafe fn publish(
+        self,
+        token: &mut region::Token<region::Identity<'d>>,
+        index: Index<'d>,
+        geometry: egress::Geometry,
+        rest: egress::Resident,
+    ) {
+        let cell = token.borrow_mut(&self.pool.store.node(index).cell);
+        unsafe { cell.retain(geometry) };
+        self.pool
+            .store
+            .append(token, &self.state().links, index, Some(index));
+        if rest != egress::Resident::ZERO {
+            let lane = credit::Lane::new(self);
+            M::refund(
+                token,
+                lane,
+                lane.account(),
+                credit::Amount::new(egress::Entries::new(0), rest),
+            );
+        }
+    }
+
+    pub(crate) fn commit(
+        self,
+        token: &mut region::Token<region::Identity<'d>>,
+        index: Index<'d>,
+        body: T,
+        tag: K,
+        geometry: egress::Geometry,
+    ) {
+        let cell = token.borrow_mut(&self.pool.store.node(index).cell);
+        cell.insert(body, tag, geometry);
+        self.pool
+            .store
+            .append(token, &self.state().links, index, Some(index));
+    }
+}
+
+impl<'d, T, M: credit::Access<'d>, D: demand::Mode, P: position::State>
+    Queue<'_, 'd, T, (), M, D, P>
+{
+    pub fn try_enqueue(
+        self,
+        token: &mut region::Token<region::Identity<'d>>,
+        body: T,
+    ) -> Result<(), Rejected<T, egress::Rejection>>
+    where
+        T: data::raw::Payload<'d>,
+    {
+        let charge = egress::Charge::of(&body);
+        let geometry = match charge.try_geometry() {
+            Ok(geometry) => geometry,
+            Err(cause) => return Err(Rejected::new(body, cause.into())),
+        };
+        let amount = credit::Amount::new(egress::Entries::new(1), geometry.resident());
+        if !credit::Lane::new(self).account().fits(amount) {
+            return Err(Rejected::new(
+                body,
+                egress::Rejection::LaneCapacity { charge },
+            ));
+        }
+        let index = match self.try_one(token, geometry) {
+            Ok(index) => index,
+            Err(cause) => {
+                return Err(Rejected::new(
+                    body,
+                    egress::Rejection::Capacity { charge, cause },
+                ));
+            }
+        };
+        self.commit(token, index, body, (), geometry);
+        Ok(())
+    }
+
+    pub fn try_insert(
+        self,
+        token: &mut region::Token<region::Identity<'d>>,
+        load: NonEmpty<T>,
+    ) -> Result<(), error::Capacity<T>> {
+        let geometry = load.geometry();
+        let index = match self.try_one(token, geometry) {
+            Ok(index) => index,
+            Err(cause) => return Err(error::Capacity { load, cause }),
+        };
+        self.commit(token, index, load.into_inner(), (), geometry);
+        Ok(())
+    }
+}
+
+impl<'queue, 'd, T, K: Copy, D: demand::Mode, P: position::State>
+    Queue<'queue, 'd, T, K, credit::Ready<'d>, D, P>
+{
+    pub(crate) fn poll_reserve<Q: reserve::Geometry>(
+        self,
+        token: &mut region::Token<region::Identity<'d>>,
+        bounds: Q,
+        target: ready::Target<'d>,
+    ) -> task::Poll<Result<Q::Slots<'d>, egress::Admission>> {
+        let queued = credit::Queued::new(Q::ENTRIES, bounds.resident());
+        match self.pool.credit.mode.poll(token, self, queued, target) {
+            task::Poll::Pending => return task::Poll::Pending,
+            task::Poll::Ready(Err(cause)) => {
+                return task::Poll::Ready(Err(egress::Admission::Tickets {
+                    lane: self.lane,
+                    cause,
+                }));
+            }
+            task::Poll::Ready(Ok(())) => {}
+        }
+        // SAFETY: the preceding poll charged this exact queue for these slots.
+        task::Poll::Ready(match unsafe { bounds.take(self, token) } {
+            Ok(slots) => Ok(slots),
+            Err(free) => {
+                let lane = credit::Lane::new(self);
+                credit::Ready::refund(token, lane, lane.account(), queued.amount());
+                Err(egress::Admission::Storage {
+                    lane: self.lane,
+                    requested: egress::Credit::new(
+                        queued.amount().entries(),
+                        queued.amount().resident(),
+                    ),
+                    available: free,
+                })
+            }
+        })
+    }
+
+    pub(crate) fn acknowledge<'body>(
+        self,
+        account: credit::Account<'_, 'd>,
+        cursor: &mut Option<Index<'d>>,
+        bytes: &mut transfer::Len,
+        token: &'body mut region::Token<region::Identity<'d>>,
+    ) -> Option<slot::Occupied<'body, (T, MaybeUninit<K>)>>
+    where
+        'queue: 'body,
+    {
+        let amount = bytes.nonzero()?;
+        let index = (*cursor)?;
+        let node = self.pool.store.node(index);
+        let rest = {
+            let cell = token.borrow_mut(&node.cell);
+            let used = transfer::Len::from_nonzero(amount);
+            if let Some(rest) = cell.remaining.checked_sub(used) {
+                cell.remaining = transfer::Len::from_nonzero(rest);
+                return None;
+            }
+            used.abs_diff(cell.remaining)
+        };
+        let (next, body) = unsafe { node.retire(self, account, index, token) };
+        *cursor = next;
+        *bytes = rest;
+        Some(body)
+    }
+}
+
+const _: () = {
+    assert!(
+        mem::size_of::<Queue<'static, 'static, (), (), Local, demand::Fallible, ()>>()
+            == 2 * mem::size_of::<usize>()
+    );
+};
+
+impl<'queue, 'd, T> Queue<'queue, 'd, T, (), Local, demand::Fallible, ()> {
+    pub fn take_front<'token>(
+        self,
+        token: &'token mut region::Token<region::Identity<'d>>,
+    ) -> Option<Front<'queue, 'token, 'd, T>>
+    where
+        'queue: 'token,
+    {
+        let links = &self.state().links;
+        let index = links.head()?;
+        let cell = token.borrow_mut(&self.pool.store.node(index).cell);
+        cell.remaining = transfer::Len::ZERO;
+        // SAFETY: this token detaches the observed front of this queue.
+        unsafe { depot::raw::EndsPop::advance(links, cell.next) };
+        Some(Front {
+            queue: self,
+            index,
+            cell,
+        })
+    }
+}

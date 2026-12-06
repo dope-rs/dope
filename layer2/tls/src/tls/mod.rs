@@ -1,8 +1,8 @@
 use crate::tls::endpoint::{Bound, Pools, Runtime, Sessions};
-use crate::tls::receive::{Batch, Transaction, release, stream::Retained, waiters};
+use crate::tls::receive::{Batch, Transaction, release, sealed::Retained, waiters};
 use crate::{
     error,
-    state::{self, buffers, direct, staged},
+    state::{self, buffers, sealed, staged},
 };
 use dope::core::driver::{route, route::table::conn::Capacity};
 use dope::manifold::network::conn::pool::recv::storage;
@@ -358,11 +358,11 @@ impl<R: roles::Protocol> Policy<Tls<R>> for Tls<R> {
             run,
             recv,
         } = txn;
-        let (staged::Output { chunk, control }, plain) = direct::Input::owned(wire, bytes, recv);
+        let (staged::Output { chunk, control }, plain) = sealed::read(wire, bytes, recv);
         let released = chunk.is_none();
         let output = Batch {
             owned: chunk,
-            plain: plain.into_chunk(),
+            plain: (!plain.is_empty()).then_some(plain),
         };
         finish(wire, send, run, control, released, end);
         output
@@ -390,9 +390,9 @@ impl<R: roles::Protocol> Policy<Tls<R>> for Tls<R> {
                 control: mut result,
             },
             plain,
-        ) = direct::Input::owned(wire, bytes, recv);
+        ) = sealed::read(wire, bytes, recv);
         let mut released = chunk.is_none();
-        let output = match Retained::try_new(chunk, direct::Cursor::new(plain)) {
+        let output = match Retained::try_new(chunk, plain.into()) {
             Ok(output) => output,
             Err(cause) => {
                 wire.failed = true;

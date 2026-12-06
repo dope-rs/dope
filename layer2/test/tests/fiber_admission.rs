@@ -8,7 +8,7 @@ use dope_core::{
         settings::{self, demands::slots::Slots},
     },
     executor::{
-        session::Session,
+        session::PROPAGATE,
         task::{
             PollFn, Ready, Task,
             context::{Context, PollResult},
@@ -108,19 +108,20 @@ fn reports_timer_errors() {
             .resolve(settings::Schedule::new(config.schedule().ready(), timers));
         Executor((), config.set_schedule(schedule))
             .try_run(&mut reports, |core| {
-                Session::run(core, (), |app| {
-                    let harness = Harness::new(guard);
-                    assert!(matches!(
-                        harness.try_run(app, PollFn::new(|_| Poll::<()>::Pending)),
-                        Err(Run::Timer(actual)) if actual == expected
-                    ));
-                    let gate = Gate::new();
-                    assert!(matches!(
-                        harness.try_wait(app, &gate, 1),
-                        Err(Run::Timer(actual)) if actual == expected
-                    ));
-                })
-                .expect("application drive and teardown");
+                PROPAGATE
+                    .run(core, (), |app| {
+                        let harness = Harness::new(guard);
+                        assert!(matches!(
+                            harness.try_run(app, PollFn::new(|_| Poll::<()>::Pending)),
+                            Err(Run::Timer(actual)) if actual == expected
+                        ));
+                        let gate = Gate::new();
+                        assert!(matches!(
+                            harness.try_wait(app, &gate, 1),
+                            Err(Run::Timer(actual)) if actual == expected
+                        ));
+                    })
+                    .expect("application drive and teardown");
             })
             .expect("driver lifecycle");
         assert!(

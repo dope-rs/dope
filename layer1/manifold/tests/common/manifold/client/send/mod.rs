@@ -1,5 +1,5 @@
 use {
-    dope_core::io::socket,
+    dope_core::dope_sys::io::socket::addr,
     dope_manifold::client::close::Reason,
     o3::{alloc, mem::credit::fair},
 };
@@ -19,7 +19,7 @@ pub enum Error {
     Allocation(alloc::Exhausted),
     Lane(usize),
     Capacity(fair::Cause<usize>),
-    Peer(socket::Error),
+    Peer(addr::Error),
     Endpoint(usize),
     MissingPayload,
     FlushPayload(usize),

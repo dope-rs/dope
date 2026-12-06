@@ -23,9 +23,9 @@ impl Capacity {
     pub fn try_nonzero(
         count: num::NonZero<u32>,
     ) -> Result<bounded::raw::NonZeroU32<1, { route::SLOT_MASK as u32 + 1 }>, super::Invalid> {
-        Self::try_from(count.get() as usize)?;
-        // SAFETY: the input retains nonzero and admission proved the unchanged upper bound.
-        Ok(unsafe { bounded::raw::NonZeroU32::from_proven(count) })
+        let maximum = route::SLOT_MASK as usize + 1;
+        bounded::raw::NonZeroU32::new(count.get())
+            .ok_or_else(|| super::Invalid::from_bounds(count.get() as usize, 0, maximum))
     }
 
     pub const fn count(self) -> capacity::Count {

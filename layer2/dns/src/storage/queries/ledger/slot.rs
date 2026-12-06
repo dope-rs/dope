@@ -3,7 +3,6 @@ use std::{mem, time};
 use o3::depot::index::bitmap;
 
 use crate::{
-    lookup::error,
     query::family,
     storage::{
         self,
@@ -39,7 +38,7 @@ impl<'s, const N: usize> Slot<'s, N> {
         })
     }
 
-    pub(in crate::storage::queries::ledger) fn entries(&self) -> [Entry<'s>; 2] {
+    pub(in crate::storage::queries) fn entries(&self) -> [Entry<'s>; 2] {
         match self {
             Self::Idle { entries, .. } => *entries,
             Self::Query(query) => query.entries(),
@@ -78,35 +77,14 @@ impl<'s, const N: usize> Slot<'s, N> {
                 for family in family::Version::ALL {
                     let row = query.branch_mut(family);
                     if row.value.is_stream() {
-                        reg.retire(row);
+                        row.retire(reg);
                         row.value = state::Branch::Failed(cause);
                     }
                 }
             }
             for family in family::Version::ALL {
                 let hard = query.hard_deadline;
-                let slot = query.branch_mut(family);
-                if !slot
-                    .value
-                    .deadline()
-                    .is_some_and(|deadline| deadline <= now)
-                {
-                    continue;
-                }
-                match mem::replace(&mut slot.value, state::Branch::Empty) {
-                    state::Branch::Waiting {
-                        attempt: probe,
-                        transaction: lease,
-                    } => {
-                        reg.ids.release(lease);
-                        probe.retry(retry, hard, now, &mut reg.live, error::Kind::Timeout, slot);
-                    }
-                    state::Branch::Pending(probe) => {
-                        slot.unregister(probe.request());
-                        probe.retry(retry, hard, now, &mut reg.live, error::Kind::Timeout, slot);
-                    }
-                    previous => slot.value = previous,
-                }
+                query.branch_mut(family).expire(now, hard, retry, reg);
             }
             self.complete(now);
         }
@@ -133,7 +111,7 @@ impl<'s, const N: usize> Slot<'s, N> {
     pub(in crate::storage::queries::ledger) fn retire(&mut self, reg: &mut ledger::Registry<'s>) {
         if let Self::Query(query) = self {
             for family in family::Version::ALL {
-                reg.retire(query.branch_mut(family));
+                query.branch_mut(family).retire(reg);
             }
         }
     }

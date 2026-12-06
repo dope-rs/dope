@@ -49,26 +49,27 @@ fn wait_socket<'d, R: Report<Event = <Events as Report>::Event>>(
     let done = Cell::new(None);
     let count = Cell::new(0);
 
-    session::Session::run(
-        core,
-        Socket {
-            target: owner.operation::<kind::Socket>(),
-            done: &done,
-            count: &count,
-        },
-        |app| {
-            app.drive_on(
-                Duration::from_secs(1),
-                Seen {
-                    count: &count,
-                    expected: 1,
-                    first: None,
-                },
-            )
-            .expect("socket creation wait");
-        },
-    )
-    .expect("socket completion owner retirement");
+    session::PROPAGATE
+        .run(
+            core,
+            Socket {
+                target: owner.operation::<kind::Socket>(),
+                done: &done,
+                count: &count,
+            },
+            |app| {
+                app.drive_on(
+                    Duration::from_secs(1),
+                    Seen {
+                        count: &count,
+                        expected: 1,
+                        first: None,
+                    },
+                )
+                .expect("socket creation wait");
+            },
+        )
+        .expect("socket completion owner retirement");
     done.take().expect("socket completion")
 }
 
@@ -81,13 +82,14 @@ fn reclaim(core: &mut life::Core<'_, '_, (), impl Report<Event = <Events as Repo
         install::Error::Slot(Error::Retiring { available: 0 })
     ));
 
-    session::Session::run(core, (), |app| {
-        let (_socket, _) = app
-            .drive_on(Duration::from_secs(1), Rebind)
-            .expect("drive descriptor retirement")
-            .expect("close completion releases the retired slots");
-    })
-    .expect("rebound socket retirement");
+    session::PROPAGATE
+        .run(core, (), |app| {
+            let (_socket, _) = app
+                .drive_on(Duration::from_secs(1), Rebind)
+                .expect("drive descriptor retirement")
+                .expect("close completion releases the retired slots");
+        })
+        .expect("rebound socket retirement");
 }
 
 #[test]

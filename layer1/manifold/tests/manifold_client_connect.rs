@@ -1,5 +1,5 @@
 use crate::common::manifold::client::Report;
-use dope_core::executor::{Build as _, session::Session};
+use dope_core::executor::{Build as _, session::PROPAGATE};
 pub mod common;
 
 use std::{cell::Cell, net::SocketAddr, rc::Rc, time::Duration};
@@ -77,7 +77,7 @@ fn reject_skips_callbacks() {
                     core.driver(),
                 )
                 .expect("attempt admission");
-            let output = Session::run_for(core, engine, Duration::from_secs(2), |case| {
+            let output = PROPAGATE.run_for(core, engine, Duration::from_secs(2), |case| {
                 fibers::TEST.try_wait(case, &gate, 1).expect("progress")
             });
             let held = !source.has_room();
@@ -144,14 +144,15 @@ fn fatal_opens_report_once() {
                         )
                         .expect("connector installation");
 
-                    Session::run_for(session, engine, Duration::from_secs(2), |app| {
-                        assert!(matches!(
-                            app.run(Duration::from_millis(100)),
-                            Err(drive::Error::Timeout)
-                        ));
-                        assert_eq!(gate.hits(), count, "all queued opens complete");
-                    })
-                    .expect("application teardown");
+                    PROPAGATE
+                        .run_for(session, engine, Duration::from_secs(2), |app| {
+                            assert!(matches!(
+                                app.run(Duration::from_millis(100)),
+                                Err(drive::Error::Timeout)
+                            ));
+                            assert_eq!(gate.hits(), count, "all queued opens complete");
+                        })
+                        .expect("application teardown");
                 };
                 assert!(!source.has_room(), "failed attempts retain their leases");
                 for attempt in attempts {
@@ -217,25 +218,26 @@ fn fresh_open_after_idle() {
                 )
                 .expect("connector installation");
 
-                Session::run_for(session, engine, Duration::from_secs(2), |app| {
-                    fibers::TEST
-                        .try_pause(app, Duration::from_millis(100))
-                        .expect("quiet empty engine");
-                    let attempt = source.try_reserve().expect("fresh attempt").start(
-                        (),
-                        StreamTarget::new(
-                            &SocketAddr::from(([127, 0, 0, 1], 9)),
-                            Default::default(),
-                        ),
-                    );
-                    assert!(matches!(
-                        app.run(Duration::from_millis(100)),
-                        Err(drive::Error::Timeout)
-                    ));
-                    assert_eq!(gate.hits(), 1, "fresh opening must run");
-                    let _ = attempt.cancel();
-                })
-                .expect("application teardown");
+                PROPAGATE
+                    .run_for(session, engine, Duration::from_secs(2), |app| {
+                        fibers::TEST
+                            .try_pause(app, Duration::from_millis(100))
+                            .expect("quiet empty engine");
+                        let attempt = source.try_reserve().expect("fresh attempt").start(
+                            (),
+                            StreamTarget::new(
+                                &SocketAddr::from(([127, 0, 0, 1], 9)),
+                                Default::default(),
+                            ),
+                        );
+                        assert!(matches!(
+                            app.run(Duration::from_millis(100)),
+                            Err(drive::Error::Timeout)
+                        ));
+                        assert_eq!(gate.hits(), 1, "fresh opening must run");
+                        let _ = attempt.cancel();
+                    })
+                    .expect("application teardown");
             };
         },
         |native| native.expect("native lifecycle"),
@@ -275,7 +277,7 @@ fn deferred_open_retries() {
                     core.driver(),
                 )
                 .expect("attempt admission");
-            let output = Session::run_for(core, engine, Duration::from_secs(2), |case| {
+            let output = PROPAGATE.run_for(core, engine, Duration::from_secs(2), |case| {
                 fibers::TEST.try_wait(case, &gate, 1).expect("progress")
             });
             let held = !source.has_room();
@@ -334,7 +336,7 @@ fn rejected_credit_closes() {
                             core.driver(),
                         )
                         .expect("attempt admission");
-                    let output = Session::run_for(core, engine, Duration::from_secs(2), |case| {
+                    let output = PROPAGATE.run_for(core, engine, Duration::from_secs(2), |case| {
                         fibers::TEST.try_wait(case, &closed, 1).expect("progress")
                     });
                     let held = !source.has_room();
@@ -408,10 +410,11 @@ fn owned_plan_reused() {
                     session.driver(),
                 )
                 .expect("native preparation");
-            Session::run_for(session, native, Duration::from_secs(2), |app| {
-                fibers::TEST.try_wait(app, &ready, 1)
-            })
-            .expect("service connector application teardown")
+            PROPAGATE
+                .run_for(session, native, Duration::from_secs(2), |app| {
+                    fibers::TEST.try_wait(app, &ready, 1)
+                })
+                .expect("service connector application teardown")
         })
         .expect("native lifecycle");
     result.expect("service connector progress");

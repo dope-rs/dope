@@ -3,7 +3,7 @@ use o3::depot::queue::round::set;
 
 use crate::service::{
     self, pool,
-    pool::members::{Occupied, Record, Records, queues},
+    pool::members::{Occupied, Queue, Record, Records},
 };
 
 enum Vacant<'a, I, A> {
@@ -26,7 +26,7 @@ pub(super) fn try_apply<I: Eq, A, const N: usize>(
     records: &mut Records<I, A>,
     snapshot: service::Snapshot<service::Endpoint<I, A>, N>,
     preserve: bool,
-    queue: &mut queues::Queue<'_>,
+    queue: &mut Queue<'_>,
 ) -> Result<([Option<pool::MemberKey>; N], usize), service::Reconcile> {
     let (entries, retained) = {
         let mut keep = [const { None }; N];
@@ -84,13 +84,15 @@ pub(super) fn try_apply<I: Eq, A, const N: usize>(
 }
 
 impl<I, A> Entry<'_, I, A> {
-    pub(super) fn commit(self, queue: &mut queues::Queue<'_>) -> pool::MemberKey {
+    fn commit(self, queue: &mut Queue<'_>) -> pool::MemberKey {
         match self {
             Entry::Keep { mut entry, value } => {
                 let key = pool::MemberKey(entry.key());
                 let addr = value.into_parts().1;
                 entry.get_mut().addr = addr;
-                queues::Queue::reorder(entry);
+                if let set::State::Ready(entry) = entry.state() {
+                    entry.requeue();
+                }
                 key
             }
             Entry::New { entry, value } => {
@@ -102,7 +104,7 @@ impl<I, A> Entry<'_, I, A> {
 }
 
 impl<I, A> Vacant<'_, I, A> {
-    fn insert(self, value: Record<I, A>, queue: &mut queues::Queue<'_>) -> pool::MemberKey {
+    fn insert(self, value: Record<I, A>, queue: &mut Queue<'_>) -> pool::MemberKey {
         match self {
             Self::Free(entry) => {
                 let entry = entry.insert(value);
@@ -110,8 +112,8 @@ impl<I, A> Vacant<'_, I, A> {
                 entry.insert();
                 member
             }
-            Self::Reuse(entry) => {
-                queue.retire(entry.key());
+            Self::Reuse(mut entry) => {
+                queue.release(&mut entry);
                 let entry = entry.replace(value).0;
                 let member = pool::MemberKey(entry.key());
                 match entry.state() {

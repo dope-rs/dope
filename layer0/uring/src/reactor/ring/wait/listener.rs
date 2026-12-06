@@ -20,7 +20,7 @@ use crate::{
     Backend, Observed, Ring, error,
     reactor::{
         op::sockets,
-        ring::{Accepted, Outcome, Range, Recover, Waiting},
+        ring::{Accepted, Range, Recover, wait},
         sq,
     },
     sockets::probe::Loopback,
@@ -74,7 +74,7 @@ where
             .connect()
             .map_err(|error| probe::Syscall { probe, error })?;
         let entry = sockets::accept(self.range.fixed()).user_data(T::probe(probe));
-        let done = self.submit(&entry, probe)?;
+        let done = wait::run(&mut self.ring, &entry, probe)?;
         <Backend as Fd>::close::<Errno>(client).map_err(|error| probe::Syscall { probe, error })?;
         let result = done.success().map_err(Cause::<T>::Check)?;
         let slot = self
@@ -158,23 +158,9 @@ where
         }
     }
 
-    fn submit(
-        &mut self,
-        entry: &sq::Owned<T>,
-        probe: Identity<T>,
-    ) -> Result<Outcome<T, Identity<T>>, Cause<T>> {
-        use dope_sys::probe::raw::Wait as _;
-        let waiting = Waiting::submit(self, |state| &mut state.ring, entry, probe)
-            .map_err(|stopped| stopped.cause)?;
-        waiting
-            .finish(|state| &mut state.ring)
-            .map(|(_, done)| done)
-            .map_err(|stopped| stopped.cause)
-    }
-
     fn close(&mut self, slot: sq::Fixed, probe: Identity<T>) -> Result<(), Cause<T>> {
         let entry = <Backend as Control>::close(slot, T::probe(probe));
-        self.submit(&entry, probe)?
+        wait::run(&mut self.ring, &entry, probe)?
             .zero()
             .map_err(Cause::<T>::Check)
     }

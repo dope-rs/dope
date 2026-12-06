@@ -8,9 +8,7 @@ use crate::{
         varint::VarInt,
     },
 };
-use o3::alloc;
 use o3::depot;
-use o3::depot::arena::linked;
 use o3::depot::capacity;
 use std::{mem, ops};
 
@@ -49,31 +47,7 @@ pub struct Write<'a, 'b, B: stream::Recv> {
         &'a depot::raw::Arena<map::Node<B>, map::Tag>,
 }
 
-impl<'a, 'b, B: stream::Recv> Write<'a, 'b, B> {
-    pub(in crate::conn::stream::resident::slot::store::recv::map) fn apply<'body>(
-        &mut self,
-        prepared: recv::Prepared<'body, B>,
-        reserve: &mut linked::raw::Reserve<
-            map::Node<B>,
-            &'a linked::raw::Store<map::Node<B>>,
-            map::Tag,
-        >,
-    ) where
-        B: 'a,
-    {
-        self.append(prepared.ranges, reserve);
-        self.entry.state.record(prepared.end, frame::Boundary::More);
-        if let Some(end) = prepared.final_size {
-            self.entry.state.record(end, frame::Boundary::End);
-        }
-    }
-
-    pub(in crate::conn::stream::resident::slot::store::recv::map) fn clear(&mut self) {
-        while unsafe { self.arena.pop_front(&mut self.entry.buffer.head) }.is_some() {}
-        self.entry.buffer.ranges = 0;
-        <B::Ready as map::raw::Queue<B>>::clear(self);
-    }
-
+impl<B: stream::Recv> Write<'_, '_, B> {
     pub(in crate::conn) fn read(&mut self, dst: &mut Vec<u8>) -> Result<usize, stream::Capacity> {
         let count = <B::Ready as map::raw::Queue<B>>::read_into(self, dst)?;
         self.entry.state.deliver(count);
@@ -85,98 +59,6 @@ impl<'a, 'b, B: stream::Recv> Write<'a, 'b, B> {
         let count = bytes.as_ref().len();
         self.entry.state.deliver(count);
         Some((bytes, count))
-    }
-
-    fn append<'body>(
-        &mut self,
-        prepared: plan::Prepared<'body, B>,
-        reserve: &mut linked::raw::Reserve<
-            map::Node<B>,
-            &'a linked::raw::Store<map::Node<B>>,
-            map::Tag,
-        >,
-    ) where
-        B: 'a,
-    {
-        match prepared {
-            plan::Prepared::Empty => {}
-            plan::Prepared::One(piece) => self.piece(piece, reserve),
-            plan::Prepared::Many(pieces) => {
-                for piece in pieces {
-                    self.piece(piece, reserve);
-                }
-            }
-        }
-    }
-
-    fn piece<'body>(
-        &mut self,
-        piece: plan::Piece<'body, B>,
-        reserve: &mut linked::raw::Reserve<
-            map::Node<B>,
-            &'a linked::raw::Store<map::Node<B>>,
-            map::Tag,
-        >,
-    ) where
-        B: 'a,
-    {
-        match piece {
-            plan::Piece::Ready { part, bytes } => {
-                let end = part.end();
-                <B::Ready as map::raw::Queue<B>>::append(self, bytes, reserve);
-                self.entry.buffer.next = end;
-                self.drain(reserve);
-            }
-            plan::Piece::Gap { part, bytes } => {
-                let start = part.start();
-                let buffer = &mut self.entry.buffer;
-                let mut cursor = unsafe { self.arena.cursor(&mut buffer.head) };
-                while cursor.current().is_some_and(|node| node.start < start) {
-                    cursor.advance();
-                }
-                unsafe {
-                    linked::raw::Cursor::insert(depot::raw::Proof::new((
-                        &mut cursor,
-                        linked::raw::Reserve::claim(
-                            depot::raw::Proof::new(&mut *reserve),
-                            map::Node::piece(part, bytes),
-                        ),
-                    )))
-                };
-                buffer.ranges += 1;
-            }
-        }
-    }
-
-    fn drain(
-        &mut self,
-        reserve: &mut linked::raw::Reserve<
-            map::Node<B>,
-            &'a linked::raw::Store<map::Node<B>>,
-            map::Tag,
-        >,
-    ) where
-        B: 'a,
-    {
-        while let Some(entry) = unsafe { self.arena.front_entry(&mut self.entry.buffer.head) } {
-            let start = entry.get().start;
-            if start > self.entry.buffer.next {
-                break;
-            }
-            let end = entry.get().end();
-            let (node, slot) = entry.take();
-            if end > self.entry.buffer.next {
-                let skip = (self.entry.buffer.next - start) as usize;
-                let bytes = node.bytes.into_suffix(skip);
-                <B::Ready as map::raw::Queue<B>>::push_back(self, bytes, slot, reserve);
-                self.entry.buffer.next = end;
-            } else {
-                unsafe {
-                    linked::raw::Reserve::recycle(depot::raw::Proof::new((&mut *reserve, slot)))
-                };
-            }
-            self.entry.buffer.ranges -= 1;
-        }
     }
 }
 
@@ -260,8 +142,8 @@ impl<'a, 'b, 'c, 'body, B: stream::Recv> Input<'a, 'b, 'c, 'body, B> {
 }
 
 pub(in crate::conn::stream::resident::slot::store::recv::map) struct Read<'a, B: stream::Recv> {
-    buffer: &'a recv::Buffer<B>,
-    arena: &'a depot::raw::Arena<map::Node<B>, map::Tag>,
+    pub(super) buffer: &'a recv::Buffer<B>,
+    pub(super) arena: &'a depot::raw::Arena<map::Node<B>, map::Tag>,
 }
 
 impl<'a, B: stream::Recv> Read<'a, B> {
@@ -277,17 +159,15 @@ impl<'a, B: stream::Recv> Read<'a, B> {
         segs: &'b mut Vec<ops::Range<u64>>,
         parts: &'b mut Vec<inserts::Part>,
     ) -> Result<plan::Plan<'b>, detail::Ranges> {
+        let capacity = segs.capacity();
         segs.clear();
-        for node in unsafe { self.arena.iter(&self.buffer.head) } {
-            if segs.len() == segs.capacity() {
-                return Err(detail::Ranges::Ranges {
-                    current: segs.len(),
-                    additional: 1,
-                    capacity: segs.capacity(),
-                });
-            }
-            // SAFETY: the current exclusive owner admitted this exact next slot.
-            unsafe { alloc::raw::Vacant::new(segs) }.insert(node.start..node.end());
+        segs.extend(map::raw::ranges(self).take(capacity));
+        if self.buffer.ranges > capacity {
+            return Err(detail::Ranges::Ranges {
+                current: segs.len(),
+                additional: 1,
+                capacity,
+            });
         }
         parts.clear();
         Ok(plan::Plan::new(self.buffer.next, segs, parts))

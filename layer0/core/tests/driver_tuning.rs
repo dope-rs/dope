@@ -53,17 +53,19 @@ fn empty_preserves_flight() {
                 .driver_ref()
                 .tuned_target::<KeyTag<1>>(SlotIndex::ZERO);
             let target = owner.operation::<kind::Tuning>();
-            let empty = Tuning::try_new(driver, &flights, owner, socket.into(), option::Set::EMPTY);
+            let empty = flights.tune(driver, owner, socket.into(), option::Set::EMPTY);
             let socket = match empty {
                 Ok(Tuning::Applied(socket)) => Some(socket),
                 _ => None,
             }
             .expect("empty tuning applies synchronously");
-            let tuning = Tuning::try_new(driver, &flights, owner, socket, options)
+            let tuning = flights
+                .tune(driver, owner, socket, options)
                 .map_err(|rejected| rejected.into_parts().1)
                 .expect("empty tuning leaves the flight slot available");
             let (socket, outcome) =
-                Tuned::try_settle(core, target, tuning).expect("matching tuning completion");
+                Tuned::try_settle(core, target, tuning, &mut MaybeUninit::uninit())
+                    .expect("matching tuning completion");
             assert_eq!(outcome, Ok(()));
             core.split().1.release(socket);
         })
@@ -97,7 +99,8 @@ fn settled_reuses_flight() {
                 .tuned_target::<KeyTag<1>>(SlotIndex::ZERO);
             let target = owner.operation::<kind::Tuning>();
             for round in 0..2 {
-                let tuning = Tuning::try_new(core.driver(), &flights, owner, socket, options)
+                let tuning = flights
+                    .tune(core.driver(), owner, socket, options)
                     .map_err(|rejected| rejected.into_parts().1)
                     .expect("tuning reuses the sole flight slot");
                 socket = match tuning {
@@ -110,8 +113,13 @@ fn settled_reuses_flight() {
                         }
                         let mut place = MaybeUninit::uninit();
                         let pending = slot::raw::Vacant::new(&mut place).insert(pending);
-                        let (mut pending, [done]) = tuning::try_wait(core, [Some(target)], pending)
-                            .expect("tuning completion and owner retirement");
+                        let (mut pending, [done]) = tuning::try_wait(
+                            core,
+                            [Some(target)],
+                            pending,
+                            &mut MaybeUninit::uninit(),
+                        )
+                        .expect("tuning completion and owner retirement");
                         if round == 1 {
                             let driver = core.split().1;
                             for _ in 0..8 {
@@ -150,8 +158,8 @@ fn settled_reuses_flight() {
 fn failure_reuses_slot() {
     let source = UdpSocket::bind(common::LOCALHOST).expect("source socket");
     let expected =
-        <Backend as Source>::set(source.as_fd(), Kind::NoDelay, &Value::from_enabled(true))
-            .expect_err("TCP option on a UDP socket");
+        <Backend as Source>::set(source.as_fd(), Kind::NoDelay, &Value::from_enabled(true));
+    assert!(expected.is_err(), "TCP option on a UDP socket");
     let setting = option::Buffer::try_from(4096_usize).expect("valid buffer size");
     let options = option::Set::new(Some(setting), None, None, None, None, None, None);
     let invalid = option::Set::new(None, None, Some(option::Switch::On), None, None, None, None);
@@ -182,7 +190,8 @@ fn failure_reuses_slot() {
                 .driver_ref()
                 .tuned_target::<KeyTag<1>>(SlotIndex::ZERO);
             let target = owner.operation::<kind::Tuning>();
-            let (socket, error) = match Tuning::try_new(driver, &flights, owner, socket, invalid) {
+            let mut fault = MaybeUninit::uninit();
+            let (socket, outcome) = match flights.tune(driver, owner, socket, invalid) {
                 Err(rejected) => {
                     let (socket, cause) = rejected.into_parts();
                     let error = match cause {
@@ -190,26 +199,24 @@ fn failure_reuses_slot() {
                         _ => None,
                     }
                     .expect("invalid option preserves its native error");
-                    (socket, error)
+                    (socket, Err(error))
                 }
-                Ok(tuning) => {
-                    let (socket, outcome) = Tuned::try_settle(core, target, tuning)
-                        .expect("matching failed tuning completion");
-                    (socket, outcome.expect_err("TCP option on a UDP socket"))
-                }
+                Ok(tuning) => Tuned::try_settle(core, target, tuning, &mut fault)
+                    .expect("matching failed tuning completion"),
             };
-            assert_eq!(error, expected);
+            assert_eq!(outcome, expected);
             assert_eq!(socket.index(), index);
             let owner = core
                 .driver()
                 .driver_ref()
                 .tuned_target::<KeyTag<2>>(SlotIndex::ZERO);
             let target = owner.operation::<kind::Tuning>();
-            let tuning = Tuning::try_new(core.driver(), &next, owner, socket, options)
+            let tuning = next
+                .tune(core.driver(), owner, socket, options)
                 .map_err(|rejected| rejected.into_parts().1)
                 .expect("failed tuning releases its transaction");
-            let (socket, outcome) =
-                Tuned::try_settle(core, target, tuning).expect("matching next-route completion");
+            let (socket, outcome) = Tuned::try_settle(core, target, tuning, &mut fault)
+                .expect("matching next-route completion");
             assert_eq!(outcome, Ok(()));
             assert_eq!(socket.index(), index);
             core.split().1.release(socket);

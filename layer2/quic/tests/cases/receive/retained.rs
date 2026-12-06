@@ -120,13 +120,13 @@ impl<'d> Receiver<'d> {
                         let payload = vec![0x51; 32];
                         let pointer = payload.as_ptr();
                         let capacity = payload.capacity();
-                        let failed =
-                            Tracker::fail_after(0, || conn.packets().try_datagram(payload))
-                                .expect_err("first pending allocation");
-                        let payload = match failed {
-                            SendFailure::Admission(payload, Admission::Datagrams(_)) => payload,
-                            error => panic!("pending allocation failure: {error:?}"),
-                        };
+                        let payload =
+                            match Tracker::fail_after(0, || conn.packets().try_datagram(payload)) {
+                                Err(SendFailure::Admission(payload, Admission::Datagrams(_))) => {
+                                    payload
+                                }
+                                error => panic!("pending allocation failure: {error:?}"),
+                            };
                         assert_eq!(payload.as_ptr(), pointer);
                         assert_eq!(payload.capacity(), capacity);
                         assert_eq!(payload, [0x51; 32]);
@@ -289,9 +289,8 @@ fn retains_receive_owners() {
         )))
         .expect("native resources");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-    let mut teardown = recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]);
-    Executor(source, settings)
-        .try_run(&mut teardown, |core| {
+    recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()])
+        .try_run(Executor(source, settings), |core| {
             let (server, client, timeout) = {
                 let driver = core.driver();
                 let timeout = driver
@@ -309,39 +308,38 @@ fn retains_receive_owners() {
                 (server, client, timeout)
             };
             let peer = server.local_addr();
-            session::Session::run_for(
-                core,
-                Receiver {
-                    server,
-                    client,
-                    timeout,
-                    connect: Some((peer, auth, params)),
-                    pending: Some(Pending::Queue),
-                    stop: Some(stop),
-                },
-                TIMEOUT,
-                |app| {
-                    let result = app.run(TIMEOUT);
-                    let state = app.inspect();
-                    for error in [
-                        &state.get_ref().server.handler().error,
-                        &state.get_ref().client.handler().error,
-                    ] {
-                        assert!(error.is_none(), "{error:?}");
-                    }
-                    assert!(
-                        app.inspect().get_ref().stop.is_none(),
-                        "original owners consumed"
-                    );
-                    result.map(|_| ())
-                },
-            )
-            .expect("native session retirement")
-            .expect("receive application");
+            session::PROPAGATE
+                .run_for(
+                    core,
+                    Receiver {
+                        server,
+                        client,
+                        timeout,
+                        connect: Some((peer, auth, params)),
+                        pending: Some(Pending::Queue),
+                        stop: Some(stop),
+                    },
+                    TIMEOUT,
+                    |app| {
+                        let result = app.run(TIMEOUT);
+                        let state = app.inspect();
+                        for error in [
+                            &state.get_ref().server.handler().error,
+                            &state.get_ref().client.handler().error,
+                        ] {
+                            assert!(error.is_none(), "{error:?}");
+                        }
+                        assert!(
+                            app.inspect().get_ref().stop.is_none(),
+                            "original owners consumed"
+                        );
+                        result.map(|_| ())
+                    },
+                )
+                .expect("native session retirement")
+                .expect("receive application");
         })
-        .expect("driver retirement");
-    teardown
-        .verify()
+        .expect("driver retirement")
         .expect("both endpoint receives retire once");
 }
 
@@ -452,9 +450,8 @@ fn reuses_pooled_tls() {
             )))
             .expect("native resources");
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-        let mut teardown = recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]);
-        Executor(source, settings)
-            .try_run(&mut teardown, |core| {
+        recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()])
+            .try_run(Executor(source, settings), |core| {
                 let (server, client, timeout) = {
                     let driver = core.driver();
                     let timeout = driver
@@ -472,39 +469,38 @@ fn reuses_pooled_tls() {
                     (server, client, timeout)
                 };
                 let peer = server.local_addr();
-                session::Session::run_for(
-                    core,
-                    Pooled {
-                        server,
-                        client,
-                        timeout,
-                        connect: Some((peer, &cli_pool, params.clone())),
-                        payload: Some(vec![0x7c; 1000]),
-                        stop: Some(stop),
-                    },
-                    TIMEOUT,
-                    |app| {
-                        let result = app.run(TIMEOUT);
-                        let state = app.inspect();
-                        for error in [
-                            &state.get_ref().server.handler().error,
-                            &state.get_ref().client.handler().error,
-                        ] {
-                            assert!(error.is_none(), "{error:?}");
-                        }
-                        assert!(
-                            app.inspect().get_ref().stop.is_none(),
-                            "pooled owners consumed"
-                        );
-                        result.map(|_| ())
-                    },
-                )
-                .expect("pooled session retirement")
-                .expect("pooled native application");
+                session::PROPAGATE
+                    .run_for(
+                        core,
+                        Pooled {
+                            server,
+                            client,
+                            timeout,
+                            connect: Some((peer, &cli_pool, params.clone())),
+                            payload: Some(vec![0x7c; 1000]),
+                            stop: Some(stop),
+                        },
+                        TIMEOUT,
+                        |app| {
+                            let result = app.run(TIMEOUT);
+                            let state = app.inspect();
+                            for error in [
+                                &state.get_ref().server.handler().error,
+                                &state.get_ref().client.handler().error,
+                            ] {
+                                assert!(error.is_none(), "{error:?}");
+                            }
+                            assert!(
+                                app.inspect().get_ref().stop.is_none(),
+                                "pooled owners consumed"
+                            );
+                            result.map(|_| ())
+                        },
+                    )
+                    .expect("pooled session retirement")
+                    .expect("pooled native application");
             })
-            .expect("driver retirement");
-        teardown
-            .verify()
+            .expect("driver retirement")
             .expect("both pooled endpoint receives retire once");
     }
 }

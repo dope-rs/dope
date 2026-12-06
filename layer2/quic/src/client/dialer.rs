@@ -1,47 +1,17 @@
-use dope::core::dope_sys::io::reactor::event::Report;
-use std::{marker::PhantomData, net, ops::ControlFlow, pin, time};
+use std::{marker::PhantomData, net, pin, time};
 
 use dope::core::{
-    control,
-    driver::{
-        life::{Install, Lifecycle, finish::Finish},
-        route::{self, kind},
-        schedule::{self, clock},
-        settings,
-    },
+    driver::{route, schedule::clock},
     executor,
-    io::event::Dispatch,
 };
 use o3::base::cell::region::Identity;
 
-use crate::client::{self, auth::Auth, build, control::Control, life::topology, protocol};
+use crate::client::{self, Endpoint, auth::Auth, build, life::topology, protocol};
 use crate::conn::{
     life::{options, tls::clients},
     wire::path::local::routes::Admission,
 };
-use crate::proto::datagram;
-use crate::runtime::{
-    endpoint::{self, owner},
-    mux::{self, handler::Delivery, router},
-    routing,
-};
-
-/// The dialer binds its protocol bridge and receive storage to the same endpoint.
-type Endpoint<'pool, 'd, const ID: u8, P, B, A> = endpoint::Endpoint<
-    'd,
-    ID,
-    client::Bridge<'d, ID, P, B>,
-    <P as protocol::Protocol<'d>>::Receive,
-    endpoint::Idle,
-    A,
-    endpoint::Native<
-        'd,
-        ID,
-        client::Bridge<'d, ID, P, B>,
-        <P as protocol::Protocol<'d>>::Receive,
-        datagram::Sealed<'pool>,
-    >,
->;
+use crate::runtime::{endpoint::owner, mux::router, routing};
 
 /// Pinned client retaining its packet pool, driver, and TLS owners.
 #[pin_project::pin_project]
@@ -62,7 +32,7 @@ pub struct Dialer<
     pub(in crate::client) limits: build::WorkLimits,
 }
 
-impl<'pool, 'd, const ID: u8, P, B, A, C, R> Dialer<'pool, 'd, ID, P, B, A, C, R>
+impl<'d, const ID: u8, P, B, A, C, R> Dialer<'_, 'd, ID, P, B, A, C, R>
 where
     P: protocol::Protocol<'d>,
     B: client::Backoff,
@@ -146,7 +116,7 @@ where
     }
 
     /// Existing transport deadlines own capacity wakeup.
-    fn next_retry(&self) -> Option<time::Instant> {
+    pub(super) fn next_retry(&self) -> Option<time::Instant> {
         let retry = self.endpoint.handler().table.next_retry()?;
         match self.endpoint.mux.state.admission() {
             Admission::Retained => None,
@@ -154,7 +124,7 @@ where
         }
     }
 
-    fn try_due(
+    pub(super) fn try_due(
         self: pin::Pin<&mut Self>,
         scope: Identity<'_>,
         now: clock::Moment<'d>,
@@ -223,20 +193,19 @@ where
         }
     }
 
-    fn drain_events(self: pin::Pin<&mut Self>, budget: usize) -> usize {
-        let bridge = self.project().endpoint.project().mux.handler_mut();
-        bridge.drain_events(budget)
+    pub(super) fn drain_events(self: pin::Pin<&mut Self>) {
+        let mux = self.project().endpoint.project().mux;
+        mux.handler_mut().drain_events();
     }
 
-    fn drain_ready(self: pin::Pin<&mut Self>, now: time::Instant, budget: usize) -> usize {
+    pub(super) fn drain_ready(self: pin::Pin<&mut Self>, now: time::Instant, budget: usize) {
         let mux = self.project().endpoint.project().mux.project();
-        let (bridge, state) = (mux.handler, mux.state);
-        bridge.drain_ready(state, now, budget)
+        client::raw::drain(mux.handler, mux.state, now, budget);
     }
 }
 
-impl<'pool, 'd, const ID: u8, P, B, A, C, R> executor::raw::Layout<'d>
-    for Dialer<'pool, 'd, ID, P, B, A, C, R>
+impl<'d, const ID: u8, P, B, A, C, R> executor::raw::Layout<'d>
+    for Dialer<'_, 'd, ID, P, B, A, C, R>
 where
     P: protocol::Protocol<'d>,
     B: client::Backoff,
@@ -246,154 +215,4 @@ where
 {
     type Scope = PhantomData<route::KeyTag<ID>>;
     type ParkPlan = ();
-}
-
-// SAFETY: all retained addresses and routes belong to the same pinned endpoint.
-unsafe impl<'pool, 'd, const ID: u8, P, B, A, C, R> executor::raw::App<'d>
-    for Dialer<'pool, 'd, ID, P, B, A, C, R>
-where
-    P: protocol::Protocol<'d>,
-    B: client::Backoff,
-    A: Auth<'d, ID>,
-    C: client::ConfigSource,
-    R: routing::PeerRoute,
-    Endpoint<'pool, 'd, ID, P, B, A>:
-        executor::raw::App<'d, Scope = PhantomData<route::KeyTag<ID>>, ParkPlan = ()>,
-{
-    const ROUTES: settings::Routes =
-        <Endpoint<'pool, 'd, ID, P, B, A> as executor::raw::App<'d>>::ROUTES;
-    const DISPATCH_ROUTES: settings::Routes =
-        <Endpoint<'pool, 'd, ID, P, B, A> as executor::raw::App<'d>>::DISPATCH_ROUTES;
-    const WAKE_ROUTES: settings::Routes =
-        <Endpoint<'pool, 'd, ID, P, B, A> as executor::raw::App<'d>>::WAKE_ROUTES;
-    const COORDS: usize = <Endpoint<'pool, 'd, ID, P, B, A> as executor::raw::App<'d>>::COORDS;
-    const PARK: bool = true;
-
-    unsafe fn park<'a, 'driver, 'turn>(
-        mut owner: pin::Pin<&'a mut Self>,
-        turn: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) where
-        'd: 'driver + 'turn,
-    {
-        unsafe {
-            executor::raw::App::park(
-                owner.as_mut().project().endpoint,
-                turn.reborrow(),
-                &mut *driver,
-            )
-        };
-        let budget = owner.as_ref().get_ref().limits.events.get();
-        let now = driver.driver_ref().clock().now();
-        owner.as_mut().drain_ready(now.into_raw(), budget);
-        let mut changed = false;
-        let mut left = owner.as_ref().get_ref().limits.retries.get();
-        while left != 0 {
-            let Some(did) = Identity::scope(|scope| owner.as_mut().try_due(scope, now)) else {
-                break;
-            };
-            left -= 1;
-            changed |= did;
-        }
-        if changed {
-            unsafe { executor::raw::App::park(owner.project().endpoint, turn, driver) };
-        }
-    }
-
-    fn install(owner: pin::Pin<&mut Self>, install: Install<'_, 'd>) {
-        executor::raw::App::install(owner.project().endpoint, install);
-    }
-
-    unsafe fn activate<'a, 'driver, 'turn>(
-        owner: pin::Pin<&'a mut Self>,
-        target: route::Erased<'d, kind::Any>,
-        turn: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) -> ControlFlow<()>
-    where
-        'd: 'driver + 'turn,
-    {
-        unsafe { executor::raw::App::activate(owner.project().endpoint, target, turn, driver) }
-    }
-
-    fn dispatch<'event>(
-        owner: pin::Pin<&mut Self>,
-        event: Dispatch<'event, 'd, Self::Scope>,
-        turn: schedule::Turn<'_, 'd>,
-        driver: &mut Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
-        executor::raw::App::dispatch(owner.project().endpoint, event, turn, driver)
-    }
-
-    fn shutdown(
-        mut owner: pin::Pin<&mut Self>,
-        turn: schedule::Turn<'_, 'd>,
-        driver: &mut Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) {
-        owner.as_mut().seal();
-        executor::raw::App::shutdown(owner.as_mut().project().endpoint, turn, driver);
-        owner.drain_events(usize::MAX);
-    }
-
-    fn progress<const STOP: bool>(
-        owner: pin::Pin<&Self>,
-        view: executor::raw::Progress<'_, '_, 'd>,
-        mut state: Option<&mut schedule::Waits<'d>>,
-    ) -> ControlFlow<()> {
-        let core = owner.get_ref();
-        let bridge = core.endpoint.handler();
-        if bridge.table.has_events()
-            || ((P::DATAGRAMS == Delivery::Pull || P::STREAMS == Delivery::Pull)
-                && !core.endpoint.mux.state.table.registry.entries.state()[mux::APPLICATION_QUEUE]
-                    .is_empty())
-        {
-            return ControlFlow::Break(());
-        }
-        executor::raw::App::progress::<false>(
-            owner.project_ref().endpoint,
-            view,
-            state.as_deref_mut(),
-        )?;
-        if let Some(waits) = state
-            && let Some(retry_at) = core.next_retry()
-        {
-            waits.until(view.clock().deadline_at(retry_at));
-        }
-        ControlFlow::Continue(())
-    }
-
-    fn finish(
-        mut owner: pin::Pin<&mut Self>,
-        install: Install<'_, 'd>,
-        proof: &mut Finish<'_, 'd, impl Report<Event = crate::Reported>>,
-    ) {
-        executor::raw::App::finish(owner.as_mut().project().endpoint, install, proof);
-        owner.drain_events(usize::MAX);
-    }
-}
-
-// SAFETY: the control contains exactly one exclusive pinned borrow of this
-// installed owner. Its auth parameter retains the same TLS lifetime.
-unsafe impl<'pool, 'd, const ID: u8, P, B, A, C, R> control::raw::Project<'d>
-    for Dialer<'pool, 'd, ID, P, B, A, C, R>
-where
-    P: protocol::Protocol<'d>,
-    B: client::Backoff,
-    A: owner::Binding<'d, ID>,
-    C: client::ConfigSource,
-    R: routing::PeerRoute,
-    Self: executor::raw::App<'d>,
-{
-    type View<'step>
-        = Control<'step, 'pool, 'd, ID, P, B, A, C, R>
-    where
-        Self: 'step,
-        'd: 'step;
-
-    unsafe fn root<'step>(owner: pin::Pin<&'step mut Self>) -> Self::View<'step>
-    where
-        'd: 'step,
-    {
-        Control::new(owner)
-    }
 }

@@ -2,17 +2,13 @@ use crate::{
     process::{
         self,
         control::{self, Mode},
-        failure::{
-            bus::{Event, Read, Report},
-            execute,
-        },
+        failure::{bus::Event, execute},
         gate,
-        runtime::{Builder, Output},
+        runtime::{Builder, Output, sealed::Parent},
     },
     random::{Namespace, derive_seed},
 };
 use dope_core::{
-    Errno,
     driver::Seed,
     executor::Requested,
     platform::{
@@ -20,85 +16,7 @@ use dope_core::{
         thread,
     },
 };
-use o3::alloc;
 use std::marker;
-
-type Native<'a, I, E, X> = thread::Workers<'a, Task<I, E, X>, Output<X>, Parent>;
-
-pub(super) fn stop<I, E, X>(values: &mut Native<'_, I, E, X>) -> Option<Errno> {
-    let mut first = None;
-    for parent in values.parents_mut() {
-        let error = parent.stop();
-        if first.is_none() {
-            first = error;
-        }
-    }
-    first
-}
-
-pub(super) fn finish<S, F, I, E: Entry<I, X>, X>(
-    mut values: Native<'_, I, E, X>,
-    mut failures: Vec<execute::Worker<X>>,
-    outcome: Result<control::Readiness, execute::Cause<S, F>>,
-    stopped: Option<Errno>,
-) -> Result<(), execute::Error<S, X, F>> {
-    let ready = match &outcome {
-        Ok(ready) => *ready,
-        Err(_) => control::Readiness::Cancelled,
-    };
-    for parent in values.parents_mut() {
-        parent.handoff::<E>(ready);
-    }
-    for (parent, output) in values.finish() {
-        let cpu = parent.cpu;
-        let handoff = parent.handoff;
-        let failure = match output {
-            control::Outcome::Done(()) => match handoff {
-                None => continue,
-                Some(source) => execute::Worker::Bus {
-                    cpu,
-                    source: execute::Bus::Read(source),
-                },
-            },
-            control::Outcome::Failed {
-                output: Err(Failure::Affinity(source)),
-                report: bus,
-            } => execute::Worker::Affinity {
-                cpu,
-                source,
-                bus,
-                handoff,
-            },
-            control::Outcome::Failed {
-                output: Err(Failure::Entry(source)),
-                report: bus,
-            } => execute::Worker::Entry {
-                cpu,
-                source,
-                bus,
-                handoff,
-            },
-            control::Outcome::Failed {
-                output: Ok(()),
-                report: Report::Clean,
-            } => execute::Worker::Failed { cpu, handoff },
-            control::Outcome::Failed {
-                output: Ok(()),
-                report: Report::Failed(source),
-            } => execute::Worker::Bus {
-                cpu,
-                source: execute::Bus::Write { source, handoff },
-            },
-        };
-        // SAFETY: scope reserves one slot for each registered worker.
-        // finish yields each started worker once, with at most one failure.
-        unsafe { alloc::raw::Vacant::new(&mut failures) }.insert(failure);
-    }
-    match outcome {
-        Ok(_) => execute::Error::finish(stopped, failures),
-        Err(error) => Err(execute::Error::failed(error, stopped, failures)),
-    }
-}
 
 #[derive(Clone)]
 pub(super) struct Plain<E>(pub(super) E);
@@ -173,12 +91,6 @@ pub(super) struct Task<I, E, X> {
     output: marker::PhantomData<fn() -> X>,
 }
 
-pub(super) struct Parent {
-    pub(super) main: Option<control::Main>,
-    pub(super) cpu: affinity::Cpu,
-    handoff: Option<Read>,
-}
-
 impl<I, E, X> Task<I, E, X> {
     pub(super) fn push<S, F>(
         values: &mut Builder<I, E, X>,
@@ -200,11 +112,7 @@ impl<I, E, X> Task<I, E, X> {
                     entry,
                     output: marker::PhantomData,
                 },
-                Parent {
-                    main: Some(main),
-                    cpu,
-                    handoff: None,
-                },
+                Parent::new(cpu, main),
             )
             .map_err(execute::Cause::Allocation)
     }
@@ -233,26 +141,5 @@ impl<I: Send, E: Entry<I, X>, X: Send> thread::Task for Task<I, E, X> {
             let context = process::Context::new(affinity, seed, shutdown.source);
             entry.run(input, context).map(drop).map_err(Failure::Entry)
         })
-    }
-}
-
-impl Parent {
-    fn stop(&mut self) -> Option<Errno> {
-        match self.main.take()?.stop() {
-            Ok(main) => {
-                self.main = Some(main);
-                None
-            }
-            Err(source) => {
-                self.handoff = Some(Read::Stopped(source));
-                Some(source)
-            }
-        }
-    }
-
-    fn handoff<M: control::Mode>(&mut self, ready: control::Readiness) {
-        if let Some(main) = self.main.take() {
-            self.handoff = main.handoff::<M>(ready);
-        }
     }
 }

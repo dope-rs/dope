@@ -28,11 +28,12 @@ use crate::{
         side::mode::Mode,
     },
     network::{
-        conn::{event, pool::outbound::AddressTable, slot::types},
+        conn::{event, pool, slot::types},
         wire::{self, open::Error},
     },
     service::{self, discover, health, sync},
 };
+use dials::sealed::requeue;
 use discover::{Access as _, Feedback as _};
 use sync::State as _;
 
@@ -202,11 +203,7 @@ where
 
         let present = self.is_present();
         let mut cause = None;
-        let Some(slot) = self.dialer.dials.get(key) else {
-            return;
-        };
-        let dial = unsafe { slot.as_ref() };
-        let Some(target) = dial.active() else {
+        let Some((target, dial)) = self.dialer.dials.retiring(key) else {
             return;
         };
         let update = 'update: {
@@ -238,7 +235,7 @@ where
             }
             update
         };
-        self.dialer.dials.requeue(dial, present);
+        requeue(dial, present);
         if let members::Update::Exhausted = update {
             self.dialer.reject(key, open::Exhaustion::Identity);
         }
@@ -269,18 +266,14 @@ where
             update
         } else {
             let present = self.is_present();
-            let Some(slot) = self.dialer.dials.get(key) else {
-                return;
-            };
-            let dial = unsafe { slot.as_ref() };
-            let Some(target) = dial.active() else {
+            let Some((target, dial)) = self.dialer.dials.retiring(key) else {
                 return;
             };
             let update = self
                 .dialer
                 .members
                 .fail(target, &mut self.dialer.backoff, now);
-            self.dialer.dials.requeue(dial, present);
+            requeue(dial, present);
             update
         };
         if let members::Update::Applied = update
@@ -429,7 +422,7 @@ where
         key: attempt::Id<'d, ID>,
         (): (),
         control: &types::Control<'w, 'd, ID, W>,
-        addrs: &'source AddressTable<'d, ID, T::Prepared>,
+        addrs: &'source pool::raw::AddressTable<'d, ID, T::Prepared>,
         lifetime: Lifetime<'d, ID>,
         ready: ready::Target<'d>,
     ) -> Activation<'source, 'd, ID, Self::Receipt>
@@ -478,7 +471,7 @@ where
         _: attempt::Id<'d, ID>,
         target: Self::Target,
         _: &types::Control<'w, 'd, ID, W>,
-        _: &'source AddressTable<'d, ID, T::Prepared>,
+        _: &'source pool::raw::AddressTable<'d, ID, T::Prepared>,
         lifetime: Lifetime<'d, ID>,
         ready: ready::Target<'d>,
     ) -> (I, conn::Id<'d, ID>, ready::Target<'d>)

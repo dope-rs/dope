@@ -61,7 +61,7 @@ impl<'conn, B: Recv> Registry<'_, 'conn, '_, B> {
     }
 
     pub fn is_recv_eof(&self, stream: id::Identity<'conn, 1>) -> bool {
-        self.streams.is_recv_eof(stream.id())
+        self.streams.has_recv_fin::<true>(stream.id())
     }
 
     pub(in crate::conn) fn is_origin<T>(&self, proof: &credits::Receipt<T>) -> bool {

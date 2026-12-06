@@ -1,15 +1,20 @@
 //! Provided-buffer exhaustion contracts.
 
-use std::{marker, num, task::Poll};
+use std::{marker, task::Poll};
 
 pub use attempt::Attempt;
 use dope_sys::{
     engine::admit,
+    io::reactor::event::{Entry, Item, kind::Recv},
     table::{permit, permit::Queue},
 };
 use o3::{base::num::bounded, depot};
 
-use crate::{Backend, driver, driver::schedule::ready};
+use crate::{
+    Backend, driver,
+    driver::{retained::flight::Complete, route, schedule::ready},
+    io::event::Member,
+};
 
 mod attempt;
 pub mod credit;
@@ -108,6 +113,18 @@ impl<'d> Exhausted<'d> {
     }
 }
 
+impl<'d, S: route::Selection> Member<'_, 'd, Entry<Complete<'d>, Recv, Item<Exhausted<'d>>>, S> {
+    pub fn register(self, reg: Registration<'d>) -> Result<Poll<Attempt<'d>>, (Self, Stale)> {
+        match reg.arm() {
+            Ok(attempt) => {
+                drop(self.into_slot());
+                Ok(attempt)
+            }
+            Err(stale) => Err((self, stale)),
+        }
+    }
+}
+
 impl<'d, P> Registration<'d>
 where
     crate::Permits: Queue<Capability = P>,
@@ -132,15 +149,19 @@ where
         self,
         proof: Exhausted<'d>,
     ) -> Result<Poll<Attempt<'d>>, (Exhausted<'d>, Stale)> {
+        self.arm().map_err(|stale| (proof, stale))
+    }
+
+    fn arm(self) -> Result<Poll<Attempt<'d>>, Stale> {
         let Self { target, permit } = self;
         let (driver, key) = target.receive();
         if !Self::is_live(driver, key) {
-            return Err((proof, Stale));
+            return Err(Stale);
         }
         let store = driver.exhausted();
         match store.try_arm(&permit, Index::from_key(key), key) {
             Ok(()) => Ok(Poll::Ready(Attempt::new(permit, driver))),
-            Err(key) => Self::take(permit, store, driver, key).map_err(|stale| (proof, stale)),
+            Err(key) => Self::take(permit, store, driver, key),
         }
     }
 
@@ -222,11 +243,11 @@ const _: () = {
 /// Compact receive-permit position retaining its ready-arena domain.
 #[derive(Clone, Copy)]
 #[repr(transparent)]
-pub struct Index(ready::DynamicIndex);
+pub struct Index(u32);
 
 impl Index {
-    const fn from_key(key: ready::Stored) -> Self {
-        Self(key.dense())
+    fn from_key(key: ready::Stored) -> Self {
+        Self(key.dense().raw())
     }
 }
 
@@ -236,11 +257,10 @@ unsafe impl depot::raw::Compact for Index {
     const MAX: u32 = u32::MAX - 1;
 
     fn into_raw(self) -> u32 {
-        self.0.raw()
+        self.0
     }
 
     unsafe fn from_raw(raw: u32) -> Self {
-        let code = unsafe { num::NonZero::<u32>::new_unchecked(raw + 1) };
-        Self(ready::DynamicIndex::from_code(code))
+        Self(raw)
     }
 }

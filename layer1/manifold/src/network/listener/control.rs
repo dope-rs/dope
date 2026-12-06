@@ -24,14 +24,13 @@ where
         pin::Pin<&'step mut listener::Listener<'watch, 'w, 'd, ID, A, E>>,
 }
 
-impl<'step, 'watch, 'w, 'd: 'w, ID: Identity, A, E> Control<'step, 'watch, 'w, 'd, ID, A, E>
+impl<'watch, 'w, 'd, ID: Identity, A, E> Control<'_, 'watch, 'w, 'd, ID, A, E>
 where
-    'd: 'step,
     A: handler::Application<'w, 'd, ID>,
     E: env::Spec<Wire = A::Wire>,
 {
     pub fn watch(&self) -> &'watch listener::Watch<'d> {
-        self.inner.as_ref().get_ref().watch()
+        self.inner.watch()
     }
 
     pub fn reconfigure(
@@ -48,7 +47,7 @@ where
     where
         A: listener::raw::Control<'d, ID>,
     {
-        unsafe { <A as listener::raw::Control<'d, ID>>::root(self.inner.as_mut().project().app) }
+        listener::raw::view(self)
     }
 
     pub fn close_after(&mut self, id: conn::Id<'d, ID>) {
@@ -60,7 +59,7 @@ where
     }
 
     pub fn len(&self) -> capacity::Count {
-        self.inner.as_ref().project_ref().owner.pool.slab.len()
+        self.inner.len()
     }
 
     pub fn conn_mut(&mut self, id: conn::Id<'d, ID>) -> Option<&mut A::Conn> {

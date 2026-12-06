@@ -6,7 +6,7 @@ pub struct Current<'a, T, Tag: route::Tag>(
     pub(in crate::driver::route) Occupied<'a, T, route::Epoch, Tag, Interior<true>>,
 );
 
-impl<'a, T, Tag: route::Tag> Current<'a, T, Tag> {
+impl<T, Tag: route::Tag> Current<'_, T, Tag> {
     pub fn key(&self) -> Key<Tag> {
         Key::new(self.0.key())
     }

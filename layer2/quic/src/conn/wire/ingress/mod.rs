@@ -3,6 +3,7 @@ pub mod events;
 pub(in crate::conn) mod frames;
 mod retry;
 pub(crate) use bodies::Policy;
+use bodies::{Commit as _, Packet};
 
 use crate::security::crypto::error;
 use std::time;
@@ -37,8 +38,7 @@ pub(crate) fn receive<
 where
     P: long::Buffer,
     for<'p> &'p mut P: long::raw::Sequence,
-    S: bodies::Policy<P, B>,
-    for<'p> S: bodies::Policy<<&'p mut P as long::raw::Sequence>::First, B>,
+    S: Policy<P, B>,
 {
     let mut token = None;
     let result = 'receive: {
@@ -96,8 +96,8 @@ where
                 Ok(initial) => initial,
                 Err(error) => break 'receive Err(conn::Error::Long(error)),
             };
-            if let Err(error) = policy.try_process(
-                bodies::Packet::long(initial, now),
+            if let Err(error) = S::Prefix::from(policy).try_process(
+                Packet::long(initial, now),
                 input,
                 work,
                 route,
@@ -153,7 +153,7 @@ where
                 }
                 token = None;
                 if let Err(error) = policy.try_process(
-                    bodies::Packet::one_rtt(opened, now, pto),
+                    Packet::one_rtt(opened, now, pto),
                     input,
                     work,
                     route,
@@ -198,7 +198,7 @@ where
                 continue;
             }
             let spaces = &input.receive.packet_numbers.spaces;
-            let result = policy.try_process(
+            let result = S::Prefix::from(policy).try_process(
                 match long {
                     long::Parsed::Initial(long) if accept => {
                         let Some(key) = input.protocol.handshake.keys.initial() else {
@@ -229,7 +229,7 @@ where
                             }
                             input.mark(conn::Effects::TRANSMIT);
                         }
-                        bodies::Packet::long(open, now)
+                        Packet::long(open, now)
                     }
                     long::Parsed::Initial(_) => continue,
                     long::Parsed::ZeroRtt(long) => {
@@ -238,7 +238,7 @@ where
                         };
                         let next = conn::Epoch::Application.bind(spaces).expected_pn();
                         match key.decrypt(long, next) {
-                            Ok(open) => bodies::Packet::long(open, now),
+                            Ok(open) => Packet::long(open, now),
                             Err(OpenError::Crypto(ref error)) if is_repeat(&prior, error) => {
                                 continue;
                             }
@@ -273,7 +273,7 @@ where
                             input.protocol.egress.activity.peer_address_validated = true;
                             input.mark(conn::Effects::TRANSMIT);
                         }
-                        bodies::Packet::long(open, now)
+                        Packet::long(open, now)
                     }
                 },
                 input,

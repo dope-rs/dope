@@ -2,7 +2,7 @@ use crate::{
     conn::{
         self,
         output::control,
-        stream::{Error, SendOutcome, Streams, abandon, id, resident},
+        stream::{Error, SendOutcome, Streams, abandon, id, resident, state::Stop},
     },
     errors::{self, detail},
     stream::{Recv, release, send},
@@ -202,7 +202,7 @@ impl<'a, 'conn, 'd, B: Recv, const TRACKED: usize> Sender<'a, 'conn, 'd, B, TRAC
                 .events
                 .try_reserve(impact.event_slots)
                 .map_err(abandon::Error::Events)?;
-            conn::stream::state::Stop {
+            Stop {
                 code,
                 key: impact.key,
             }

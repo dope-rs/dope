@@ -1,23 +1,17 @@
 use dope_sys::{
-    io::{
-        reactor::{
-            complete::flags::{Flow, Meta as _},
-            submit,
-            submit::Ready as _,
-        },
-        socket::option::Kind,
-    },
+    io::reactor::complete::flags::{Flow, Meta as _},
     kernel,
     probe::{self, Cause, Outcome as _, State, Stopped},
-    ring::{Access as _, enter::Enter as _},
     table::token,
 };
 
 use crate::{
     Ring, error,
     reactor::{
-        op::sockets,
-        ring::{Checked, Identity, ProbeFault, wait::Waiting},
+        ring::{
+            Checked, Identity, ProbeFault,
+            wait::{self, Waiting},
+        },
         sq,
     },
 };
@@ -25,7 +19,6 @@ use crate::{
 impl<S, T: token::Codec> probe::raw::Wait<S> for Waiting<S, T> {
     type Ring = Ring<T>;
     type Owned = sq::Owned<T>;
-    type Target = sq::Fixed;
     type Probe = Identity<T>;
     type Outcome = Checked<T>;
     type Error = kernel::Errno<error::Enter>;
@@ -36,11 +29,9 @@ impl<S, T: token::Codec> probe::raw::Wait<S> for Waiting<S, T> {
         entry: &sq::Owned<T>,
         probe: Identity<T>,
     ) -> Result<Self, Stopped<S, ProbeFault<T>>> {
-        let vacancy = match Self::reserve(ring(&mut state), probe) {
-            Ok(vacancy) => vacancy,
-            Err(cause) => return Err(Stopped { state, cause }),
-        };
-        submit::raw::Vacancy::prepare(vacancy, entry).push();
+        if let Err(cause) = wait::submit(ring(&mut state), entry, probe) {
+            return Err(Stopped { state, cause });
+        }
         Ok(Self { state, probe })
     }
 
@@ -53,7 +44,7 @@ impl<S, T: token::Codec> probe::raw::Wait<S> for Waiting<S, T> {
         let unread = cause.unread();
         report(cause);
         let result = match unread {
-            Some(observed) => Self::acknowledge(ring(&mut state.state), state.probe, observed),
+            Some(observed) => wait::acknowledge(ring(&mut state.state), state.probe, observed),
             None => Ok(()),
         };
         Stopped::attach(state, result).map(|(state, ())| state)
@@ -61,30 +52,17 @@ impl<S, T: token::Codec> probe::raw::Wait<S> for Waiting<S, T> {
 
     fn finish(
         mut self,
-        ring: impl for<'a> Fn(&'a mut S) -> &'a mut Ring<T>,
+        ring: impl for<'a> FnOnce(&'a mut S) -> &'a mut Ring<T>,
     ) -> Result<(S, Checked<T>), Stopped<S, ProbeFault<T>>> {
-        let result = ring(&mut self.state)
-            .enter()
-            .try_wait(None)
-            .map_err(|error| Cause::Enter {
-                probe: self.probe,
-                error,
-            });
-        let (mut waiting, ()) = Stopped::attach(self, result).map_err(Self::owner)?;
-        let result = Self::pop(ring(&mut waiting.state), waiting.probe);
-        Stopped::attach(waiting.state, result)
+        let result = wait::next(ring(&mut self.state), self.probe);
+        Stopped::attach(self.state, result)
     }
 
     fn next(
         mut self,
         ring: impl for<'a> FnOnce(&'a mut S) -> &'a mut Ring<T>,
     ) -> Result<(State<S, Self>, Checked<T>), Stopped<State<S, Self>, ProbeFault<T>>> {
-        let queue = ring(&mut self.state);
-        let result = queue.enter().try_wait(None).map_err(|error| Cause::Enter {
-            probe: self.probe,
-            error,
-        });
-        let result = result.and_then(|()| Self::pop(queue, self.probe));
+        let result = wait::next(ring(&mut self.state), self.probe);
         let (waiting, done) = Stopped::attach(self, result).map_err(Stopped::active)?;
         let state = match done.meta().flow() {
             Flow::Last => State::Idle(waiting.state),
@@ -100,7 +78,7 @@ impl<S, T: token::Codec> probe::raw::Wait<S> for Waiting<S, T> {
         let probe = self.probe;
         let target = T::probe(probe);
         let complete = T::cancel_probe(probe);
-        let vacancy = match Self::reserve(ring(&mut self.state), probe) {
+        let vacancy = match wait::reserve(ring(&mut self.state), probe) {
             Ok(vacancy) => vacancy,
             Err(cause) => return Err(Stopped::active(Stopped { state: self, cause })),
         };
@@ -117,23 +95,6 @@ impl<S, T: token::Codec> probe::raw::Wait<S> for Waiting<S, T> {
                 cause: Cause::Check(done.nonterminal()),
             }),
         }
-    }
-
-    unsafe fn option(
-        mut state: S,
-        access: impl for<'a> FnOnce(&'a mut S) -> (&'a mut Ring<T>, sq::Fixed, &'a libc::c_int),
-        probe: Identity<T>,
-    ) -> Result<Self, Stopped<S, ProbeFault<T>>> {
-        let (ring, slot, value) = access(&mut state);
-        let entry = sockets::set_option(slot, Kind::KeepAlive, value).user_data(T::probe(probe));
-        let vacancy = match Self::reserve(ring, probe) {
-            Ok(vacancy) => vacancy,
-            Err(cause) => return Err(Stopped { state, cause }),
-        };
-        // SAFETY: the caller proves the scalar remains stable in this retained
-        // owner until terminal completion or ring quiescence.
-        unsafe { submit::raw::Vacancy::borrow(vacancy, &entry) }.push();
-        Ok(Self { state, probe })
     }
 
     unsafe fn inspect<E>(

@@ -46,7 +46,7 @@ where
     pub(super) owner: marker::PhantomData<fn(&'w ()) -> &'w ()>,
 }
 
-impl<'w, 'd: 'w, ID: Identity + 'd, E, R, B, K, M> Prepared<'w, 'd, ID, E, R, B, K, M>
+impl<'w, 'd, ID: Identity + 'd, E, R, B, K, M> Prepared<'w, 'd, ID, E, R, B, K, M>
 where
     E: env::Spec,
     E::Transport: Listen,
@@ -128,7 +128,7 @@ where
         let route = route.into_claim();
         // SAFETY: this route owns the committed native reservations. The listener
         // owns the pool through terminal completion before releasing its storage.
-        let pool = unsafe { pool.bind(route, pool_ops) };
+        let pool = pool.bind(route, pool_ops);
         Ok(listener::Listener {
             owner: listener::Owner::try_new::<E::Timing>(pool, writes, base, times)
                 .map_err(creation::Error::Heap)?,

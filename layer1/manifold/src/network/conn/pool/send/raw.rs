@@ -5,7 +5,7 @@ use crate::network::{
             credit,
             metadata::{self, pool::store::index::Index},
             reserve::demand,
-            storage::{Entry, Lease},
+            storage::{self, Entry, Lease},
         },
         event::{SendFailure, SendOutcome, SendSource},
         pool::send::{shutdown, wake},
@@ -28,7 +28,10 @@ use dope_core::{
     },
 };
 use dope_net::link::egress::data;
-use o3::{depot::arena::pool::recycle, mem};
+use o3::{
+    depot::{arena::pool::recycle, array},
+    mem,
+};
 use std::{ops::ControlFlow, task::Poll};
 
 /// # Safety
@@ -129,7 +132,7 @@ pub(crate) unsafe fn complete<
                                 next.state.wait_send(true);
                                 outcome::Progress::Idle
                             }
-                            Poll::Ready(()) => next.buffered::<W, true>(&conn.send, driver),
+                            Poll::Ready(()) => next.buffered::<W, false>(&conn.send, driver),
                         }
                     };
                     (progress, free)
@@ -168,7 +171,7 @@ pub(crate) unsafe fn complete<
                 Source::Queued => {
                     let settled = match (retained, lane.as_mut()) {
                         (Some(sent), Some(lease)) => {
-                            unsafe { lease.prefix(sent) }.map_err(transmit::Invalid::Egress)
+                            lease.prefix(sent).map_err(transmit::Invalid::Egress)
                         }
                         (Some(_), None) => Err(transmit::Invalid::SettleStale),
                         (None, _) => Ok(()),
@@ -208,7 +211,7 @@ pub(crate) fn submit_queue<'w, 'd: 'w, ID, W, T, K, D, const IOV: usize>(
     conn: &mut types::Control<'w, 'd, ID, W>,
     lane: &mut Option<Lease<'d, IOV>>,
     queue: metadata::Queue<'_, 'd, T, K, credit::Ready<'d>, D, T::Position>,
-    buffers: &recycle::Store<Entry<IOV>>,
+    buffers: &recycle::Store<Entry<'d, IOV>>,
     flights: &flight::raw::Slots<'d, ID>,
     driver: &mut driver::Local<'d>,
 ) -> ControlFlow<Attempt, (reclaim::Advance, Index<'d>, transfer::Len)>
@@ -263,17 +266,19 @@ where
         return Break(Attempt::Waiting);
     };
     let mut entry = buffer.get_mut();
-    {
+    let (input, length) = {
         // SAFETY: only descriptor contents change while this pool entry stays pinned.
         let flight = unsafe { entry.as_mut().get_unchecked_mut() };
         let token = &mut driver.regions_mut().0;
         let mut bytes = progress::State::new(transfer::Len::MAX);
         let mut index = head;
+        let mut count = array::Len::<IOV>::ZERO;
         'prefix: loop {
+            let node = queue.pool.store.node(index);
             {
-                let mut cursor = queue.pool.store.chunks(token, index);
+                let mut cursor = node.chunks(token);
                 loop {
-                    let Some(vacant) = flight.iovecs.vacancy() else {
+                    let Some(vacant) = count.vacancy() else {
                         break 'prefix;
                     };
                     let Some(chunk) = bytes.scatter(&mut cursor) else {
@@ -284,16 +289,22 @@ where
                     };
                     // SAFETY: the queue keeps the selected body until the flight is settled.
                     let iovec = unsafe { msg::raw::Iovec::retain(chunk.bytes()) };
-                    vacant.insert(iovec);
+                    vacant.get_mut(&mut flight.iovecs).write(iovec);
+                    count = vacant.commit();
                 }
             }
-            let Some(next) = queue.pool.store.next(token, index) else {
+            let Some(next) = token.borrow(&node.cell).next else {
                 break;
             };
             index = next;
         }
-        flight.bytes = bytes.len();
-    }
+        let length = bytes.len();
+        // SAFETY: the initialized prefix and its owners remain pinned in this flight.
+        let input = unsafe {
+            msg::raw::Vectored::retain((&mut flight.header, &flight.iovecs, count, length))
+        };
+        (input, length)
+    };
     let submit = Submission {
         active,
         state: &mut conn.engine.lifecycle,
@@ -302,17 +313,9 @@ where
         target,
         source: Source::Queued,
     }
-    .input::<W, _>(
-        &mut conn.wire,
-        &mut conn.send,
-        end,
-        entry.vectored(),
-        driver,
-    );
-    let mut lease = Lease {
-        buffer: buffer.into_raw(),
-        head,
-    };
+    .input::<W, _>(&mut conn.wire, &mut conn.send, end, input, driver);
+    // SAFETY: the queue and its unique flight remain owned through completion or quiescence.
+    let mut lease = unsafe { storage::raw::retain(buffer, head, length) };
     let outcome::Handoff { credit, progress } = submit;
     let free = credit.immediate();
     let advance = reclaim::Advance::from(free);
@@ -321,7 +324,7 @@ where
             let prefix = if W::SendStorage::<'w>::RETAINS_DIRECT_INPUT {
                 Ok(())
             } else {
-                unsafe { lease.prefix(free) }
+                lease.prefix(free)
             };
             *lane = Some(lease);
             if let Err(error) = prefix {
@@ -341,12 +344,12 @@ where
         }
         outcome::Progress::Idle => {}
     }
-    if let Err(error) = unsafe { lease.prefix(free) } {
+    if let Err(error) = lease.prefix(free) {
         conn.discard();
         drop(lease);
         return Break(Attempt::Invalid(transmit::Invalid::Egress(error)));
     }
-    let (head, bytes) = unsafe { lease.release() };
+    let (head, bytes) = lease.release();
     Continue((advance, head, bytes))
 }
 

@@ -12,7 +12,7 @@ use dope::{
         dope_sys::io::reactor::{complete::flags::Flow, event::Reclaimed},
         executor::{
             drive,
-            session::{self, Session},
+            session::{self, PROPAGATE},
         },
     },
     runtime::shutdown,
@@ -54,7 +54,7 @@ fn forced_finish_reclaims() {
     observed.stop.set(Some(stop));
     let settings = Events::settings(64, (server.as_ref(), client.as_ref())).expect("driver claims");
     let mut teardown = reclaim::Events::default();
-    let quiescence_timed_out = Executor(source, settings)
+    let timeout = Executor(source, settings)
         .try_run(&mut teardown, |core| {
             let (server, client) = {
                 let driver = core.driver();
@@ -76,10 +76,11 @@ fn forced_finish_reclaims() {
                 .expect("client");
                 (server, client)
             };
+            let outcome = PROPAGATE.run_for(core, App { server, client }, Duration::ZERO, |app| {
+                app.run(TIMEOUT).map(|_| ())
+            });
             matches!(
-                Session::run_for(core, App { server, client }, Duration::ZERO, |app| {
-                    app.run(TIMEOUT).map(|_| ())
-                }),
+                outcome,
                 Err(session::Error::Quiesce {
                     output: Ok(()),
                     drive: drive::Error::QuiescenceTimeout,
@@ -119,7 +120,10 @@ fn forced_finish_reclaims() {
     );
     let failure = observed.unexpected.get();
     assert!(failure.is_none(), "{failure:?}");
-    assert!(quiescence_timed_out);
+    assert!(
+        timeout,
+        "forced quiescence must preserve the application result"
+    );
     assert_eq!(observed.ready.get(), 2);
     assert!(observed.server_closed.get());
     assert!(observed.client_closed.get());

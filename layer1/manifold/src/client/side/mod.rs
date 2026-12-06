@@ -44,7 +44,7 @@ pub struct Capacity(Capacities);
 
 impl Capacity {
     pub fn try_new(primary: conn::Capacity) -> Result<Self, table::Invalid> {
-        let total = conn::Capacity::try_from(primary.scale::<2>())?;
+        let total = conn::Capacity::try_from(primary.scale::<2>().get())?;
         Ok(Self(Capacities { primary, total }))
     }
 
@@ -87,9 +87,9 @@ pub struct Enabled<R> {
     pub(crate) registry: R,
 }
 impl<'r, 'd, I: data::raw::StableOwner<'d> + 'd, ID: Identity>
-    Enabled<&'r registry::Registry<'d, I, ID>>
+    Enabled<&'r registry::Table<'d, I, ID>>
 {
-    pub const fn new(registry: &'r registry::Registry<'d, I, ID>) -> Self {
+    pub const fn new(registry: &'r registry::Table<'d, I, ID>) -> Self {
         Self { registry }
     }
 }

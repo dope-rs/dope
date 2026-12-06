@@ -22,7 +22,7 @@ pub struct Budget<'poll, 'd> {
     work: app::Work<'poll, 'd>,
 }
 
-impl<'poll, 'd: 'poll, R> Context<'poll, 'd, R> {
+impl<'poll, 'd, R> Context<'poll, 'd, R> {
     pub(crate) fn new(
         root: pin::Pin<&'poll mut R>,
         wake: ready::Target<'d>,

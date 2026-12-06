@@ -1,4 +1,4 @@
-use dope_core::executor::session::Session;
+use dope_core::executor::session::PROPAGATE;
 pub mod common;
 
 use std::{cell::Cell, rc::Rc, time, time::Duration};
@@ -23,7 +23,7 @@ fn reuses_route_after_ticks() {
     Executor((), Runtime::throughput().config())
         .try_run(&mut reports, |session| {
             let armed = Interval::every_second(session.driver()).expect("interval ready slot");
-            let result = Session::run_for(
+            let result = PROPAGATE.run_for(
                 session,
                 Host::new(armed, Gate::new()),
                 Duration::from_secs(2),
@@ -37,7 +37,7 @@ fn reuses_route_after_ticks() {
 
             let gate = Gate::new();
             let fired = Interval::every_second(session.driver()).expect("interval ready slot");
-            let result = Session::run_for(
+            let result = PROPAGATE.run_for(
                 session,
                 Host::new(fired, gate.clone()),
                 Duration::from_secs(2),
@@ -47,7 +47,7 @@ fn reuses_route_after_ticks() {
 
             let gate = Gate::new();
             let reused = Interval::every_second(session.driver()).expect("interval ready slot");
-            let result = Session::run_for(
+            let result = PROPAGATE.run_for(
                 session,
                 Host::new(reused, gate.clone()),
                 Duration::from_secs(2),
@@ -85,7 +85,7 @@ fn observes_manual_time() {
             let observed = Rc::new(Cell::new(None));
             let interval = Interval::every_second(session.driver()).expect("interval ready slot");
             let app = Host::recording(interval, Gate::new(), observed.clone());
-            let result = Session::run_at(session, app, start, Duration::from_secs(2), |app| {
+            let result = PROPAGATE.run_at(session, app, start, Duration::from_secs(2), |app| {
                 let now = start
                     .try_add(time::Duration::from_secs(17))
                     .expect("manual turn must fit the clock");

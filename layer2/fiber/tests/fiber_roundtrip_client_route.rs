@@ -5,13 +5,12 @@ use dope::{
         dope_sys::{io::reactor::event::Report, table::token::host},
         driver::{
             retained::flight::Arena,
-            route::{App as _, Id, KeyTag, table::conn::Capacity},
+            route::{App as _, KeyTag, table::conn::Capacity},
             settings::{claim::Needs, errors::Claim},
-            storage::Value,
         },
         executor::{
-            self, Build as _, drive,
-            session::{self, Session},
+            self, drive,
+            session::{self, PROPAGATE},
             task::Task,
         },
         io::fd::outbound,
@@ -31,7 +30,6 @@ use dope_test::{
         peer::{self, AcceptScript},
         scenario,
     },
-    reclaim::Reports,
 };
 use o3::depot::capacity::Count;
 
@@ -39,7 +37,7 @@ pub mod common;
 use common::network::rounds::{
     CopyTo as _,
     client::{
-        Exchange, MAX_CONN,
+        Exchange, MAX_CONN, Runtime,
         gated::{Probe, Wire},
     },
 };
@@ -125,20 +123,10 @@ fn roundtrip() {
             let addr = server.addr();
 
             let plan = Plan::<Tcp, Identity>::new(Capacity::fixed::<MAX_CONN>(), Identity);
-            let runtime = Needs::from_tree(&plan)
-                .and_then(|needs| needs.resolve::<Balanced>())
-                .expect("runtime configuration");
-            let mut reports = Reports::<_>::new(runtime, [Id::fixed::<0>()]);
-
-            ().run(
-                runtime,
-                Value::new(plan),
-                (),
-                &mut reports,
-                |(), loan, core| {
-                    let store = loan
-                        .pinned()
-                        .get_ref()
+            let Runtime(executor, mut reports) = Runtime::try_new(&plan).expect("client runtime");
+            executor
+                .try_run(&mut reports, move |core| {
+                    let store = plan
                         .try_build(core.driver().storage())
                         .expect("client port storage");
                     {
@@ -151,25 +139,25 @@ fn roundtrip() {
                             Err(Error::Descriptor(outbound::Error::Occupied))
                         ));
                         let conn = store.handle();
-                        let driven = Session::run_for(core, port, scenario::TIMEOUT, |app| {
-                            let opened = app.drive(conn.connect(addr))?;
-                            let io = opened
-                                .ok()
-                                .expect("the roundtrip connector must open its connection");
-                            try_ping(app, io).map(|result| {
-                                assert_eq!(result.ok().expect("complete ping roundtrip"), reply)
+                        let driven = PROPAGATE
+                            .run_for(core, port, scenario::TIMEOUT, |app| {
+                                let opened = app.drive(conn.connect(addr))?;
+                                let io = opened
+                                    .ok()
+                                    .expect("the roundtrip connector must open its connection");
+                                try_ping(app, io).map(|result| {
+                                    assert_eq!(result.ok().expect("complete ping roundtrip"), reply)
+                                })
                             })
-                        })
-                        .expect("the connector roundtrip application must tear down cleanly");
+                            .expect("the connector roundtrip application must tear down cleanly");
                         driven.expect("roundtrip fiber stalled");
                     }
                     server
                         .finish()
                         .expect("the roundtrip reply-server thread must join")
                         .expect("the roundtrip reply server must complete its accept");
-                },
-                |native| native.expect("driver lifecycle"),
-            );
+                })
+                .expect("driver lifecycle");
             reports.assert_empty();
         },
     )
@@ -185,20 +173,10 @@ fn reuses_cancelled_slot() {
             let addr = server.addr();
 
             let plan = Plan::<Tcp, Identity>::new(Capacity::fixed::<1>(), Identity);
-            let runtime = Needs::from_tree(&plan)
-                .and_then(|needs| needs.resolve::<Balanced>())
-                .expect("runtime configuration");
-            let mut reports = Reports::<_>::new(runtime, [Id::fixed::<0>()]);
-
-            ().run(
-                runtime,
-                Value::new(plan),
-                (),
-                &mut reports,
-                |(), loan, core| {
-                    let store = loan
-                        .pinned()
-                        .get_ref()
+            let Runtime(executor, mut reports) = Runtime::try_new(&plan).expect("client runtime");
+            executor
+                .try_run(&mut reports, move |core| {
+                    let store = plan
                         .try_build(core.driver().storage())
                         .expect("client port storage");
                     {
@@ -207,27 +185,28 @@ fn reuses_cancelled_slot() {
                             .expect("the cancelled-slot connector must build from its storage");
                         let conn = store.handle();
 
-                        let driven = Session::run_for(core, port, scenario::TIMEOUT, |app| {
-                            let output = app.drive(fibers::TEST.poll_once(conn.connect(addr)))?;
-                            assert!(output.is_none());
-                            let opened = app.drive(conn.connect(addr))?;
-                            let io = opened
-                                .ok()
-                                .expect("the second connection must open after cancellation");
-                            try_ping(app, io).map(|result| {
-                                assert_eq!(result.ok().expect("complete ping roundtrip"), reply)
+                        let driven = PROPAGATE
+                            .run_for(core, port, scenario::TIMEOUT, |app| {
+                                let output =
+                                    app.drive(fibers::TEST.poll_once(conn.connect(addr)))?;
+                                assert!(output.is_none());
+                                let opened = app.drive(conn.connect(addr))?;
+                                let io = opened
+                                    .ok()
+                                    .expect("the second connection must open after cancellation");
+                                try_ping(app, io).map(|result| {
+                                    assert_eq!(result.ok().expect("complete ping roundtrip"), reply)
+                                })
                             })
-                        })
-                        .expect("the cancelled-slot application must tear down cleanly");
+                            .expect("the cancelled-slot application must tear down cleanly");
                         driven.expect("cancel roundtrip fiber stalled");
                     }
                     server
                         .finish()
                         .expect("the reply-server thread must join")
                         .expect("the reply server must complete both accepts");
-                },
-                |native| native.expect("driver lifecycle"),
-            );
+                })
+                .expect("driver lifecycle");
             reports.assert_empty();
         },
     )
@@ -262,18 +241,9 @@ fn reuses_settled_slot() {
 
             let probe = Rc::new(Probe::default());
             let plan = Plan::<Tcp, Wire>::new(Capacity::fixed::<1>(), ());
-            let runtime = Needs::from_tree(&plan)
-                .and_then(|needs| needs.resolve::<Balanced>())
-                .expect("runtime configuration");
-            let mut reports = Reports::<_>::new(runtime, [Id::fixed::<0>()]);
-
-            ().run(
-                runtime,
-                Value::new(plan),
-                (),
-                &mut reports,
-                |(), loan, core| {
-                    let plan = loan.pinned().get_ref();
+            let Runtime(executor, mut reports) = Runtime::try_new(&plan).expect("client runtime");
+            executor
+                .try_run(&mut reports, move |core| {
                     let store = plan
                         .try_build(core.driver().storage())
                         .expect("client port storage");
@@ -283,39 +253,42 @@ fn reuses_settled_slot() {
                             .expect("the settled-cancel connector must build from its storage");
                         let handle = store.handle();
 
-                        let driven = Session::run_for(core, port, scenario::TIMEOUT, |app| {
-                            {
-                                let mut old = Task::new(handle.connect(addr));
-                                let first =
-                                    app.drive(fibers::TEST.poll_once(Pin::new(&mut old)))?;
-                                assert!(first.is_none(), "connect must own a pending ticket");
+                        let driven = PROPAGATE
+                            .run_for(core, port, scenario::TIMEOUT, |app| {
+                                {
+                                    let mut old = Task::new(handle.connect(addr));
+                                    let first =
+                                        app.drive(fibers::TEST.poll_once(Pin::new(&mut old)))?;
+                                    assert!(first.is_none(), "connect must own a pending ticket");
 
+                                    fibers::TEST
+                                        .try_wait(app, &probe.established, 1)
+                                        .expect("bounded progress");
+                                }
                                 fibers::TEST
-                                    .try_wait(app, &probe.established, 1)
+                                    .try_wait(app, &probe.retired, 1)
                                     .expect("bounded progress");
-                            }
-                            fibers::TEST
-                                .try_wait(app, &probe.retired, 1)
-                                .expect("bounded progress");
 
-                            let opened = app.drive(handle.connect(addr))?;
-                            let next = (opened)
-                                .ok()
-                                .expect("the replacement connection must open after retirement");
-                            try_ping(app, next).map(|result| {
-                                assert_eq!(result.ok().expect("complete ping roundtrip"), RESPONSE)
+                                let opened = app.drive(handle.connect(addr))?;
+                                let next = (opened).ok().expect(
+                                    "the replacement connection must open after retirement",
+                                );
+                                try_ping(app, next).map(|result| {
+                                    assert_eq!(
+                                        result.ok().expect("complete ping roundtrip"),
+                                        RESPONSE
+                                    )
+                                })
                             })
-                        })
-                        .expect("the settled-cancel application must tear down cleanly");
+                            .expect("the settled-cancel application must tear down cleanly");
                         driven.expect("settled cancel fiber stalled");
                     }
                     server
                         .finish()
                         .expect("the settled-cancel reply-server thread must join")
                         .expect("the settled-cancel reply server must complete both accepts");
-                },
-                |result| result.expect("driver lifecycle"),
-            );
+                })
+                .expect("driver lifecycle");
             reports.assert_empty();
         },
     )

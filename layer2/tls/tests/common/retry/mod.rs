@@ -95,6 +95,7 @@ pub enum Wait {
 }
 
 pub enum Error {
+    Startup(String),
     Native(native::Error),
     Config(manifold::ConfigError),
     Claim(errors::Claim),
@@ -533,7 +534,26 @@ fn connect<'socket>(address: peer::Peer) -> Result<peer::Stream<'socket>, peer::
 }
 
 impl Case {
-    pub fn run(self) -> Result<(), Error> {
+    pub fn run(self) -> Result<(), (Self, String)> {
+        self.exercise().map_err(|failure| {
+            let cause = match failure {
+                Error::Startup(cause) => cause,
+                Error::Drive(cause) => format!("driver {cause:?}"),
+                Error::Wait(stage, cause) => format!("{stage:?} {cause:?}"),
+                Error::Session(error) => format!("session {:?}", error.cause()),
+                Error::Shutdown(shutdown) => format!(
+                    "session {:?}",
+                    shutdown
+                        .as_ref()
+                        .map(session::Shutdown::cause::<Infallible>)
+                ),
+                error => format!("{:?}", std::mem::discriminant(&error)),
+            };
+            (self, cause)
+        })
+    }
+
+    fn exercise(self) -> Result<(), Error> {
         let case = self;
         let key = Identity::from_seed(&state::SEED).map_err(Error::Tls)?;
         let pubkey = key.public_key();
@@ -652,7 +672,7 @@ impl Case {
                         Peer::try_new(&sockets[0], pubkey)?,
                         Peer::try_new(&sockets[1], pubkey)?,
                     ];
-                    let result = session::Observed::run_for(
+                    let result = session::OBSERVE.run_for(
                         session,
                         server::Observed {
                             listener,
@@ -747,7 +767,7 @@ impl Case {
                 },
                 |outcome| outcome.map_err(|cause| format!("{cause:?}")),
             )
-            .expect("TLS scenario driver");
+            .map_err(Error::Startup)?;
         for event in reports.into_events().map_err(Error::Reclaim)? {
             if case == Case::Partial {
                 match &event {

@@ -17,7 +17,7 @@ use crate::{
         result::{IoOperation, Kernel, poll::fault},
         storage::Mapping,
     },
-    io::{socket, transfer},
+    io::transfer,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,7 +56,7 @@ impl From<probe::Syscall<result::Probe, probe::Creation>> for Failure {
             probe::Creation::Local(addr::Local::Length { actual, capacity }) => {
                 Self::Probe(result::ProbeError::new(
                     cause.probe,
-                    result::Violation::InvalidAddress(socket::Error::Storage { actual, capacity }),
+                    result::Violation::InvalidAddress(addr::Error::Storage { actual, capacity }),
                 ))
             }
         }

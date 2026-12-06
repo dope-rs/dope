@@ -36,7 +36,7 @@ pub(crate) enum Reply<'packet, const N: usize> {
         alias_hops: Hops,
     },
     Alias {
-        name: packet::Expanded<'packet>,
+        name: packet::raw::Expanded<'packet>,
         ttl: u32,
         hops: Hops,
     },

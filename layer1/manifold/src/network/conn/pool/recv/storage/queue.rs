@@ -1,4 +1,4 @@
-use o3::depot::arena::linked;
+use crate::network::conn::pool::recv::Vacancy;
 use std::ops::ControlFlow;
 
 use dope_core::driver::receive::credit;
@@ -6,9 +6,6 @@ use o3::depot::queue::pool;
 use pool::Front;
 
 use crate::network::conn::event;
-
-pub type Vacancy<'a, 'd, R> =
-    linked::raw::Vacant<event::Completion<'d, R>, linked::raw::Bound<'a, event::Completion<'d, R>>>;
 
 pub trait Ops<'lane, 'd: 'lane, R: 'lane = ()> {
     fn events(&mut self) -> Option<&mut pool::raw::Lane<'lane, event::Completion<'d, R>>> {

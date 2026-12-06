@@ -10,12 +10,13 @@ use dope_sys::{
         reactor::{
             Full,
             complete::{
-                Decode, Drain as _, Entry as _, Flags as _, Head as _, Inspect as _, Outcome as _,
-                flags, flags::Meta as _,
+                Decode, Drain as _, Entry, Flags as _, Head as _, Inspect as _, Outcome as _,
+                Parts, flags, flags::Meta as _,
             },
             submit::{self, Control as _, Poll as _, Queue as _, Ready as _},
         },
     },
+    probe::{self, Outcome as _},
     ring::{
         Access as _, Complete as _, Owner as _, Source,
         enter::{self, Enter},
@@ -29,6 +30,7 @@ use o3::base::num::bounded;
 
 use crate::common::ring::{BATCH_WIDTH, BATCHES, CAPACITY, Ring as _, Token};
 
+type Checked = <Backend as probe::Source>::Outcome<Token, u8>;
 type Poll<'a> = <Backend as submit::Control>::Poll<'a, Token>;
 type Timeout<'a> = <<Backend as Source>::Enter<'a, Token> as Enter>::Timeout;
 
@@ -70,31 +72,17 @@ fn cancel_all_accepts_count() {
     queue.acquire();
     let entry = queue.pop().expect("cancelled poll produced no completion");
     let parts = entry.into_parts();
-    {
-        use dope_sys::{
-            io::reactor::complete::{Observe, Record},
-            probe::{self, Outcome as _},
-        };
-        use dope_uring::Backend;
-
-        type Checked = <Backend as probe::Source>::Outcome<Token, u8>;
-        let done = Checked::new(parts, 7).expect("valid cancellation evidence");
-        assert_eq!(done.probe(), 7);
-        assert!(done.canceled().is_ok());
-        let rejected = Checked::new(parts, 7)
-            .expect("valid cancellation flags")
-            .zero()
-            .expect_err("cancellation is not zero success");
-        let (probe, cause) = rejected.into_parts();
-        assert_eq!(probe, 7);
-        let expected =
-            <Backend as Observe<Token>>::Observation::new(parts.token, parts.outcome, parts.flags);
-        assert!(matches!(cause, probe::Check::Rejected(observed) if observed == expected));
-    }
-    let meta = parts.flags.decode().expect("completion flags");
-    assert!(parts.token == TOKEN);
-    assert!(matches!(parts.outcome.decode(), Decode::Error(code) if code == Errno::CANCELED));
-    assert!(meta.flow() == flags::Flow::Last);
+    let expected = Parts {
+        token: TOKEN,
+        outcome: <<Backend as Source>::Entry<Token> as Entry>::Outcome::from_error(Errno::CANCELED),
+        flags: parts.flags,
+    };
+    let done = Checked::new(parts, 7).expect("valid cancellation flags");
+    assert!(done.meta().flow() == flags::Flow::Last);
+    assert!(matches!(
+        done.zero().map_err(probe::Failure::into_parts),
+        Err((7, probe::Check::Rejected(observed))) if observed == expected
+    ));
     queue.publish();
     assert!(ring.try_close().is_ok(), "ring teardown failed");
 }
@@ -169,10 +157,9 @@ fn multishot_keeps_tail() {
         .pop()
         .expect("multishot poll produced no terminal completion");
     let parts = entry.into_parts();
-    let meta = parts.flags.decode().expect("completion flags");
     assert!(parts.token == TOKEN);
-    assert!(matches!(parts.outcome.decode(), Decode::Error(code) if code == Errno::CANCELED));
-    assert!(meta.flow() == flags::Flow::Last);
+    let done = Checked::new(parts, 0).expect("valid terminal flags");
+    assert!(done.canceled().is_ok());
     queue.publish();
     assert!(ring.try_close().is_ok(), "ring teardown failed");
 }

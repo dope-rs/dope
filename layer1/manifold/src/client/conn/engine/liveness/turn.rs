@@ -1,4 +1,4 @@
-use crate::client::conn::engine::ops::close::gate;
+use crate::client::conn::engine::ops::close::{gate, sealed::close_entry};
 use crate::client::session::Observation as _;
 use dope_core::dope_sys::io::reactor::event::Report;
 
@@ -20,10 +20,7 @@ use crate::{
             self,
             engine::{
                 self, liveness,
-                ops::{
-                    close::{self, Finalize},
-                    fail,
-                },
+                ops::{close::Finalize, fail},
             },
         },
         deadline::{self, book},
@@ -145,7 +142,7 @@ fn expire_book<'w, 'd: 'w, ID, N, S, E, X, F>(
         if claimed {
             continue;
         }
-        drop(close::close_entry::<true, _, _, _, _, _, _>(
+        drop(close_entry::<true, _, _, _, _, _, _>(
             &mut peers.state,
             target,
             (resident, recv),

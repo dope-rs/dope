@@ -1,8 +1,22 @@
 use crate::conn::output::control::revision;
-use crate::conn::output::journals::{self, pools::Pools, stack};
+use crate::conn::output::journals::{self, controls, pools::Pools, stack, streams};
 use crate::conn::stream::state::transmit::log::NodeTag;
 use o3::depot::arena::slab::key;
 use std::mem::MaybeUninit;
+
+pub(in crate::conn::output::journals) fn drain<'a>(
+    pools: &'a mut Pools,
+    packet: &mut journals::Packet,
+) -> (
+    stack::raw::Drain<'a, revision::Key, controls::Tag>,
+    stack::raw::Drain<'a, key::Handle<NodeTag>, streams::Tag>,
+) {
+    // SAFETY: every packet head is created empty and can only enter this table.
+    let controls = unsafe { pools.controls.drain(&mut packet.carriers.controls) };
+    // SAFETY: the stream head has the same structural association as above.
+    let streams = unsafe { pools.streams.drain(&mut packet.carriers.streams) };
+    (controls, streams)
+}
 
 /// # Safety
 /// The original table admitted these frozen carriers and retains both owners.

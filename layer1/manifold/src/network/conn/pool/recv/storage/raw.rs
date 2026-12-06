@@ -1,11 +1,20 @@
 use crate::network::wire::receive::mode::Direct;
+use dope_core::dope_sys::io::reactor::event::Report;
+use dope_core::driver::route::table::entries::{occupied, vacant};
 use dope_core::driver::{
-    self,
+    self, life,
     receive::credit,
-    route::{Identity, indices::SlotIndex, table::conn},
-    settings,
+    result::SubmitError,
+    retained::flight,
+    route::{
+        self, Identity,
+        indices::SlotIndex,
+        table::{self, conn},
+    },
+    schedule, settings,
 };
 use dope_net::Resource;
+use o3::mem;
 use o3::{
     depot,
     depot::{
@@ -13,14 +22,29 @@ use o3::{
         queue::{indexed::exact, pool},
     },
 };
+use std::{ops::Deref, ptr};
 
-use crate::network::conn::event;
 use crate::network::conn::pool::recv::storage::queue;
 use crate::network::conn::pool::{
-    Key,
+    Key, Keyspace,
     recv::{self, storage},
 };
-use crate::network::wire::receive::mode::{Disabled, Enabled, Flag, Parking};
+use crate::network::wire::{
+    self,
+    open::Runtime as _,
+    receive::{
+        Chunk,
+        mode::{Disabled, Enabled, Flag, Parking},
+    },
+};
+use crate::network::{self, conn::event};
+use storage::tail;
+
+type Admitted<'a, T, K> = depot::raw::Proof<(&'a mut T, K), Initialized<()>>;
+type Failure<'a, 'w, 'd, ID, W, S, T, P, C> = (
+    storage::Selected<'a, 'd, network::Row<'w, 'd, ID, W, S>, ID, T, P, C>,
+    SubmitError,
+);
 
 pub(in crate::network::conn::pool::recv) fn entry<'a, ID: Identity>(
     rearm: &'a mut recv::Rearm<'_, '_, ID>,
@@ -30,7 +54,7 @@ pub(in crate::network::conn::pool::recv) fn entry<'a, ID: Identity>(
 }
 
 // SAFETY: the input Live retains the original State and a resident of its paired table.
-unsafe impl<'a, 'd: 'a, ID: Identity, P: Mode, R: 'a> depot::raw::Project<Key<'d, ID>>
+unsafe impl<'a, 'd, ID: Identity, P: Mode, R: 'a> depot::raw::Project<Key<'d, ID>>
     for &'a mut recv::State<'d, P, R>
 {
     type Output = recv::Borrow<'a, 'd, ID, P, R>;
@@ -78,7 +102,7 @@ pub unsafe trait Mode: Flag {
 
     /// Retains the original admitted slot's exclusive storage borrow.
     fn bind<'a, 'd: 'a, R: 'a>(
-        slot: depot::raw::Proof<(&'a mut Self::Storage<'d, R>, usize), Initialized<()>>,
+        slot: Admitted<'a, Self::Storage<'d, R>, usize>,
     ) -> Self::Bound<'a, 'd, R>;
 }
 
@@ -102,9 +126,7 @@ unsafe impl storage::raw::Mode for Disabled {
         Ok(())
     }
 
-    fn bind<'a, 'd: 'a, R: 'a>(
-        slot: depot::raw::Proof<(&'a mut (), usize), Initialized<()>>,
-    ) -> Self::Bound<'a, 'd, R> {
+    fn bind<'a, 'd: 'a, R: 'a>(slot: Admitted<'a, (), usize>) -> Self::Bound<'a, 'd, R> {
         slot.into_inner().0
     }
 }
@@ -129,7 +151,7 @@ unsafe impl storage::raw::Mode for Parking {
     }
 
     fn bind<'a, 'd: 'a, R: 'a>(
-        slot: depot::raw::Proof<(&'a mut Self::Storage<'d, R>, usize), Initialized<()>>,
+        slot: Admitted<'a, Self::Storage<'d, R>, usize>,
     ) -> Self::Bound<'a, 'd, R> {
         let (storage, index) = slot.into_inner();
         use o3::depot::raw::Proof;
@@ -168,7 +190,7 @@ unsafe impl storage::raw::Mode for Enabled {
     }
 
     fn bind<'a, 'd: 'a, R: 'a>(
-        slot: depot::raw::Proof<(&'a mut Self::Storage<'d, R>, usize), Initialized<()>>,
+        slot: Admitted<'a, Self::Storage<'d, R>, usize>,
     ) -> Self::Bound<'a, 'd, R> {
         let (storage, index) = slot.into_inner();
         // SAFETY: this mode retains the exact admitted event and credit owners.
@@ -202,4 +224,151 @@ unsafe fn bind_retained<'a, 'd: 'a, R>(
     // capacity; this original owner and its active generation remain borrowed.
     let credit = unsafe { Proof::new((&storage.credit, index)) }.into();
     storage::Loan::new(events, credit)
+}
+
+/// One external slab entry and the two columns of its original connection table.
+pub(crate) struct Row<'a, E, S, R> {
+    pub(super) entry: E,
+    pub(super) tail: &'a mut S,
+    pub(super) storage: &'a mut R,
+}
+
+impl<E, S, R> Deref for Row<'_, E, S, R> {
+    type Target = E;
+
+    fn deref(&self) -> &E {
+        &self.entry
+    }
+}
+
+impl<'a, T, ID: Identity, S, R> Row<'a, vacant::Entry<'a, T, ID>, S, R> {
+    pub(crate) fn publish(self, value: T) -> Row<'a, occupied::Entry<'a, T, ID>, S, R> {
+        Row {
+            entry: self.entry.stage(value).publish(),
+            tail: self.tail,
+            storage: self.storage,
+        }
+    }
+}
+
+impl<'a, 'd: 'a, T, ID: Identity, S, P: Mode, R: 'a>
+    Row<'a, occupied::Entry<'a, T, ID>, S, recv::State<'d, P, R>>
+{
+    pub(crate) fn claim(
+        current: Admitted<'a, storage::Stored<'d, T, ID, S, P, R>, table::Key<ID>>,
+        keys: Keyspace<'d, ID>,
+    ) -> storage::Selected<'a, 'd, T, ID, S, P, R> {
+        let (table, key) = current.into_inner();
+        // SAFETY: the retained exclusive table and its current key identify one initialized row.
+        let live = unsafe { depot::raw::Proof::new((&mut table.slab, key.slot())) };
+        Self {
+            entry: live.into(),
+            tail: &mut table.tail,
+            storage: &mut table.storage,
+        }
+        .with_key(keys.bind_table(key))
+    }
+
+    pub(crate) fn get_mut(&mut self) -> &mut T {
+        self.entry.get_mut()
+    }
+
+    pub(crate) fn select(
+        self,
+        keys: Keyspace<'d, ID>,
+    ) -> storage::Selected<'a, 'd, T, ID, S, P, R> {
+        let key = keys.bind_table(self.entry.key());
+        self.with_key(key)
+    }
+
+    pub(super) fn with_key(self, key: Key<'d, ID>) -> storage::Selected<'a, 'd, T, ID, S, P, R> {
+        // SAFETY: only the original table's constructors couple the three columns.
+        // Its occupied entry supplies the admitted generation and initialized lane.
+        let recv = unsafe { depot::raw::Proof::new((self.storage, key)) }.into();
+        (
+            tail::Slot {
+                entry: self.entry,
+                tail: self.tail,
+            },
+            recv,
+        )
+    }
+}
+
+pub(crate) fn flush<'a, 'w: 'a, 'd: 'w, ID, W, S: 'a, T, P: Mode, C: 'a>(
+    table: &'a mut storage::Stored<'d, network::Row<'w, 'd, ID, W, S>, ID, T, P, C>,
+    flights: &flight::raw::Slots<'d, ID>,
+    runtime: &mut W::Runtime<'w, 'd, ID>,
+    turn: schedule::Turn<'_, 'd>,
+    driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
+) -> Result<(), Failure<'a, 'w, 'd, ID, W, S, T, P, C>>
+where
+    ID: Identity + 'd,
+    W: wire::Spec + 'd,
+{
+    let work = turn.reborrow().maint();
+    if runtime.is_ready() {
+        let Some(lease) = work.lease() else {
+            return Ok(());
+        };
+        if let Some(guard) = runtime.take_ready() {
+            guard.retry();
+            let () = lease.into_parts().1;
+        }
+    }
+    let passes = table.pending();
+    let tail::Table {
+        slab,
+        tail,
+        storage,
+    } = table;
+    let slab = ptr::from_mut(slab);
+    for _ in 0..passes {
+        let Some(lease) = work.lease() else { break };
+        let Some((head, ())) = storage.rearm.pop() else {
+            break;
+        };
+        let () = lease.into_parts().1;
+        let mut head: exact::Entry<'_, (), SlotIndex> = head.into();
+        // SAFETY: rearm contains only occupied rows of this table. Each successful
+        // row loan ends before the next iteration; the failed row leaves the loop.
+        let mut entry =
+            unsafe { depot::raw::Proof::<_, Initialized<()>>::new((&mut *slab, head.index())) }
+                .into();
+        let control = &mut entry.get_mut().control;
+        let retry = match control.engine.recv.stop_pending(driver) {
+            Some(retry) => retry,
+            None => {
+                let key = control.key();
+                match control.submit_recv::<true>(key.target(), flights, driver.context()) {
+                    Ok(retry) => retry,
+                    Err(cause) => {
+                        let row = Row {
+                            entry,
+                            tail,
+                            storage,
+                        };
+                        return Err((row.with_key(key), cause));
+                    }
+                }
+            }
+        };
+        if retry.is_needed() {
+            head.schedule::<true>(());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn split<'a, 'w, 'd: 'w, T, Tag: route::Tag, W: wire::Spec + 'w>(
+    slot: &'a mut tail::Slot<'_, T, Tag, tail::Queued<'w, 'd, W>>,
+) -> (
+    &'a mut T,
+    &'a mut mem::raw::Storage<Chunk<'w, 'd, W, Disabled>>,
+) {
+    // SAFETY: the original occupied entry and tail come from the same fixed-capacity table.
+    let chunk =
+        unsafe { depot::raw::Proof::new((slot.tail.chunks.as_mut(), slot.entry.index() as usize)) }
+            .into();
+    (slot.entry.get_mut(), chunk)
 }

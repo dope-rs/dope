@@ -2,7 +2,6 @@ use dope_core::driver::settings::Config;
 pub mod common;
 
 use std::{
-    env,
     fs::{File, OpenOptions, read_dir, remove_file, write},
     io::{Seek as _, SeekFrom},
     mem::MaybeUninit,
@@ -21,7 +20,7 @@ use dope_core::{
         route::{KeyTag, Target, indices::SlotIndex},
         settings::QueueLayout,
     },
-    executor::session::Session,
+    executor::session::PROPAGATE,
     io::fs::{
         self, Submission,
         open::{Access, Creation, Options},
@@ -51,7 +50,7 @@ fn file_metadata() {
 
     use dope_sys::io::file::File as _;
 
-    let root = file::Directory::try_with(&env::temp_dir(), "file_metadata", |result| {
+    let root = file::Directory::try_new("file_metadata", |result| {
         result.expect("fixture directory cleanup")
     })
     .expect("temporary directory");
@@ -97,8 +96,7 @@ fn file_metadata() {
 fn sync_completes() {
     use dope_core::io::fs::Sync;
 
-    let base = env::temp_dir();
-    let tmp = file::Directory::try_with(&base, "data_sync", |result| {
+    let tmp = file::Directory::try_new("data_sync", |result| {
         result.expect("fixture directory cleanup")
     })
     .expect("temporary directory");
@@ -130,28 +128,29 @@ fn sync_completes() {
             let result = Cell::new(None);
             let count = Cell::new(0);
 
-            Session::run(
-                core,
-                Synced {
-                    file: file.as_fd(),
-                    target: target.operation(),
-                    result: &result,
-                    count: &count,
-                },
-                |app| {
-                    app.drive_on(
-                        Duration::from_secs(1),
-                        Seen {
-                            count: &count,
-                            expected: 1,
-                            first: None,
-                        },
-                    )
-                    .expect("file sync");
-                    assert_eq!(result.take(), Some(Ok(())));
-                },
-            )
-            .expect("file sync owner retirement");
+            PROPAGATE
+                .run(
+                    core,
+                    Synced {
+                        file: file.as_fd(),
+                        target: target.operation(),
+                        result: &result,
+                        count: &count,
+                    },
+                    |app| {
+                        app.drive_on(
+                            Duration::from_secs(1),
+                            Seen {
+                                count: &count,
+                                expected: 1,
+                                first: None,
+                            },
+                        )
+                        .expect("file sync");
+                        assert_eq!(result.take(), Some(Ok(())));
+                    },
+                )
+                .expect("file sync owner retirement");
         })
         .expect("native retirement");
     let reports = reports.0;
@@ -163,8 +162,7 @@ fn sync_completes() {
 
 #[test]
 fn read_at_completes() {
-    let base = env::temp_dir();
-    let tmp = file::Directory::try_with(&base, "bounded_read", |result| {
+    let tmp = file::Directory::try_new("bounded_read", |result| {
         result.expect("fixture directory cleanup")
     })
     .expect("temporary directory");
@@ -210,35 +208,36 @@ fn read_at_completes() {
                 let result = Cell::new(None);
                 let count = Cell::new(0);
 
-                Session::run(
-                    core,
-                    Read {
-                        file: fd,
-                        output: &mut output,
-                        target: target.operation(),
-                        result: &result,
-                        count: &count,
-                    },
-                    |app| {
-                        app.drive_on(
-                            Duration::from_secs(1),
-                            Seen {
-                                count: &count,
-                                expected: 1,
-                                first: None,
-                            },
-                        )
-                        .expect("file read");
-                        assert_eq!(
-                            result
-                                .take()
-                                .expect("read completion")
-                                .map(|len| len.into_raw()),
-                            expected
-                        );
-                    },
-                )
-                .expect("file read owner retirement");
+                PROPAGATE
+                    .run(
+                        core,
+                        Read {
+                            file: fd,
+                            output: &mut output,
+                            target: target.operation(),
+                            result: &result,
+                            count: &count,
+                        },
+                        |app| {
+                            app.drive_on(
+                                Duration::from_secs(1),
+                                Seen {
+                                    count: &count,
+                                    expected: 1,
+                                    first: None,
+                                },
+                            )
+                            .expect("file read");
+                            assert_eq!(
+                                result
+                                    .take()
+                                    .expect("read completion")
+                                    .map(|len| len.into_raw()),
+                                expected
+                            );
+                        },
+                    )
+                    .expect("file read owner retirement");
                 // SAFETY: every byte was initialized before submission, including sentinels.
                 let output = unsafe { output.assume_init_ref() };
                 if expected == Ok(3) {
@@ -256,8 +255,7 @@ fn read_at_completes() {
 
 #[test]
 fn finish_drains_reads() {
-    let base = env::temp_dir();
-    let tmp = file::Directory::try_with(&base, "read_quiescence", |result| {
+    let tmp = file::Directory::try_new("read_quiescence", |result| {
         result.expect("fixture directory cleanup")
     })
     .expect("temporary directory");
@@ -306,8 +304,7 @@ fn finish_drains_reads() {
 
 #[test]
 fn creates_component() {
-    let base = env::temp_dir();
-    let root = file::Directory::try_with(&base, "component_create", |result| {
+    let root = file::Directory::try_new("component_create", |result| {
         result.expect("fixture directory cleanup")
     })
     .expect("temporary path");
@@ -341,40 +338,41 @@ fn creates_component() {
                 let result = Cell::new(None);
                 let count = Cell::new(0);
 
-                Session::run(
-                    core,
-                    Opened {
-                        request,
-                        target: target.operation(),
-                        result: &result,
-                        count: &count,
-                    },
-                    |app| {
-                        app.drive_on(
-                            Duration::from_secs(1),
-                            Seen {
-                                count: &count,
-                                expected: 1,
-                                first: None,
-                            },
-                        )
-                        .expect("file creation");
-                        match result.take().expect("file open completion") {
-                            Ok(file) => {
-                                assert_ne!(attempt, 1);
-                                let metadata =
-                                    File::from(file).metadata().expect("created file metadata");
-                                assert!(metadata.is_file());
-                                assert_eq!(metadata.len(), 0);
+                PROPAGATE
+                    .run(
+                        core,
+                        Opened {
+                            request,
+                            target: target.operation(),
+                            result: &result,
+                            count: &count,
+                        },
+                        |app| {
+                            app.drive_on(
+                                Duration::from_secs(1),
+                                Seen {
+                                    count: &count,
+                                    expected: 1,
+                                    first: None,
+                                },
+                            )
+                            .expect("file creation");
+                            match result.take().expect("file open completion") {
+                                Ok(file) => {
+                                    assert_ne!(attempt, 1);
+                                    let metadata =
+                                        File::from(file).metadata().expect("created file metadata");
+                                    assert!(metadata.is_file());
+                                    assert_eq!(metadata.len(), 0);
+                                }
+                                Err(errno) => {
+                                    assert_eq!(attempt, 1);
+                                    assert_eq!(errno, Errno::ALREADY_EXISTS);
+                                }
                             }
-                            Err(errno) => {
-                                assert_eq!(attempt, 1);
-                                assert_eq!(errno, Errno::ALREADY_EXISTS);
-                            }
-                        }
-                    },
-                )
-                .expect("file open owner retirement");
+                        },
+                    )
+                    .expect("file open owner retirement");
             }
         })
         .expect("native retirement");
@@ -389,8 +387,7 @@ fn creates_component() {
 fn finish_drains_opens() {
     const OPEN_COUNT: usize = 192;
 
-    let base = env::temp_dir();
-    let root = file::Directory::try_with(&base, "quiescence_cq_overflow", |result| {
+    let root = file::Directory::try_new("quiescence_cq_overflow", |result| {
         result.expect("fixture directory cleanup")
     })
     .expect("temporary path");
@@ -480,8 +477,7 @@ fn finish_drains_opens() {
 
 #[test]
 fn reaps_unobserved_open() {
-    let base = env::temp_dir();
-    let root = file::Directory::try_with(&base, "unobserved_open_quiescence", |result| {
+    let root = file::Directory::try_new("unobserved_open_quiescence", |result| {
         result.expect("fixture directory cleanup")
     })
     .expect("temporary path");

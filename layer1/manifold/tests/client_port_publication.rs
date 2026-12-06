@@ -1,5 +1,5 @@
 use crate::common::manifold::client::Report;
-use dope_core::executor::{Build as _, session::Session};
+use dope_core::executor::{Build as _, session::PROPAGATE};
 pub mod common;
 
 use std::{cell::Cell, rc::Rc, time::Duration};
@@ -64,16 +64,17 @@ fn deadline_retires_queue() {
                     core.driver(),
                 )
                 .expect("attempt admission");
-            Session::run_for(core, engine, Duration::from_secs(2), |running| {
-                fibers::TEST
-                    .try_wait(running, &closed, 1)
-                    .expect("immediate retirement");
-                assert_eq!(reason.get(), Some(Reason::EndpointRetired));
-                let stream = peer.accept_for(GUARD).expect("accept").expect("connected");
-                stream.read_wait(Some(GUARD)).expect("peer deadline");
-                assert_eq!(stream.read(&mut [0]).expect("peer closed"), 0);
-            })
-            .expect("engine lifecycle");
+            PROPAGATE
+                .run_for(core, engine, Duration::from_secs(2), |running| {
+                    fibers::TEST
+                        .try_wait(running, &closed, 1)
+                        .expect("immediate retirement");
+                    assert_eq!(reason.get(), Some(Reason::EndpointRetired));
+                    let stream = peer.accept_for(GUARD).expect("accept").expect("connected");
+                    stream.read_wait(Some(GUARD)).expect("peer deadline");
+                    assert_eq!(stream.read(&mut [0]).expect("peer closed"), 0);
+                })
+                .expect("engine lifecycle");
             let _ = attempt.cancel();
         },
         |native| native.expect("native lifecycle"),

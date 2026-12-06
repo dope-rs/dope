@@ -60,10 +60,19 @@ impl Arena {
     }
 
     pub fn try_acquire(&self, payload: usize) -> Result<Packet<'_>, Error> {
-        let source = borrowed::Source::<0>::try_new(&self.pool, payload, conn::TAG_LEN)
-            .map_err(Error::Storage)?;
-        let lease = source.acquire().ok_or(Error::Full(Full))?;
-        Ok(Packet { lease })
+        Ok(Packet {
+            lease: self.acquire(payload)?,
+        })
+    }
+
+    fn acquire<const SUFFIX: usize>(
+        &self,
+        payload: usize,
+    ) -> Result<borrowed::Slice<'_, SUFFIX>, Error> {
+        borrowed::Source::try_new(&self.pool, payload, conn::TAG_LEN)
+            .map_err(Error::Storage)?
+            .acquire()
+            .ok_or(Error::Full(Full))
     }
 
     /// Acquires one exact payload and lends its fixed extent before publishing the packet.
@@ -71,12 +80,11 @@ impl Arena {
         &self,
         write: impl FnOnce(&mut [u8; N]),
     ) -> Result<Packet<'_>, Error> {
-        let mut packet = self.try_acquire(N)?;
-        // SAFETY: this acquisition retains exactly N initialized payload bytes in
-        // its exclusive slot; the callback's borrow ends before the packet moves.
-        let out = unsafe { &mut *packet.payload_mut().as_mut_ptr().cast::<[u8; N]>() };
-        write(out);
-        Ok(packet)
+        let mut lease = self.acquire::<N>(N)?;
+        write(lease.split_mut().1);
+        Ok(Packet {
+            lease: lease.into_whole(),
+        })
     }
 
     pub fn available(&self) -> usize {
@@ -88,7 +96,7 @@ impl Arena {
     }
 }
 
-impl<'pool> Packet<'pool> {
+impl Packet<'_> {
     pub fn payload(&self) -> &[u8] {
         self.lease.as_slice()
     }

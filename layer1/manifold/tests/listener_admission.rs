@@ -11,7 +11,7 @@ use {
     dope_core::{
         dope_sys::io::reactor::{complete::flags::Flow, event::Reclaimed},
         driver::route::{FrameworkTag, KeyTag, Tag, kind},
-        executor::session::Session,
+        executor::session::PROPAGATE,
         io::socket::option,
     },
     dope_manifold::{
@@ -58,7 +58,6 @@ fn readiness_activates() {
             assert_eq!(hits.get(), 1);
             assert!(matches!(peer.peer_addr(), Ok(addr) if addr == case.inspect().local_addr()));
         })
-        .result()
         .expect("listener lifecycle");
 }
 
@@ -93,7 +92,6 @@ fn accepts_once() {
                     matches!(peer.peer_addr(), Ok(addr) if addr == case.inspect().local_addr())
                 );
             })
-            .result()
             .expect("listener lifecycle");
     }
 }
@@ -132,7 +130,7 @@ fn shutdown_cancels_tuning() {
                 .build(logic, &watch, sess.driver())
                 .expect("open cancellation listener");
             let addr = server.local_addr();
-            let result = Session::run_for(
+            let result = PROPAGATE.run_for(
                 sess,
                 Cancel {
                     listener: server,
@@ -207,73 +205,74 @@ fn recovers_exhaustion() {
                 .expect("listener installation");
             let addr = server.local_addr();
             let start = session.driver().driver_ref().clock().now().into();
-            Session::run_at(
-                session,
-                Cancel {
-                    listener: server,
-                    at: CancelAt::Retain(Cell::new(None)),
-                    trace: Rc::new(Trace::default()),
-                    gate: retained.clone(),
-                },
-                start,
-                Duration::from_secs(2),
-                |host| {
-                    let mut peers = vec![Peer::at(addr).try_connect().expect("retained peer")];
-                    host.drive_on(
-                        (start, Duration::from_secs(1)),
-                        Until(|| retained.hits() >= 1),
-                    )
-                    .expect("retain accepted slot");
-                    peers.push(Peer::at(addr).try_connect().expect("waiting peer"));
-                    host.drive_on(
-                        (start, Duration::from_secs(1)),
-                        Until(|| failures.hits() >= 1),
-                    )
-                    .expect("native resource failure");
-                    assert_eq!(accepted.hits(), 0);
-                    assert_eq!(failures.hits(), 1);
-                    peers.push(Peer::at(addr).try_connect().expect("retry peer"));
-                    let before = start
-                        .try_add(Duration::from_millis(9))
-                        .expect("before retry");
-                    host.drive_on(
-                        (before, Duration::from_secs(1)),
-                        Until(|| failures.hits() >= 1),
-                    )
-                    .expect("cooldown fixed point");
-                    assert_eq!(failures.hits(), 1, "no accept retry before deadline");
-                    let due = start
-                        .try_add(Duration::from_millis(10))
-                        .expect("retry deadline");
-                    host.drive_on(
-                        (due, Duration::from_secs(1)),
-                        Until(|| failures.hits() >= 2),
-                    )
-                    .expect("bounded resource retry");
-                    assert_eq!(failures.hits(), 2);
-                    {
-                        let slot = match &host.inspect().get_ref().at {
-                            CancelAt::Retain(slot) => slot.take(),
-                            _ => None,
-                        };
-                        let (flow, accepted) = slot.expect("retain the exact accepted slot");
-                        assert_eq!(flow, Flow::More, "retain only a multishot prefix");
-                        drop(accepted.expect("first native accept"));
-                    }
-                    peers.push(Peer::at(addr).try_connect().expect("recovery peer"));
-                    let due = start
-                        .try_add(Duration::from_millis(20))
-                        .expect("recovery deadline");
-                    host.drive_on(
-                        (due, Duration::from_secs(1)),
-                        Until(|| accepted.hits() >= 1),
-                    )
-                    .expect("same listener recovers");
-                    assert_eq!(failures.hits(), 2);
-                    assert_eq!(accepted.hits(), 1);
-                },
-            )
-            .expect("listener retirement");
+            PROPAGATE
+                .run_at(
+                    session,
+                    Cancel {
+                        listener: server,
+                        at: CancelAt::Retain(Cell::new(None)),
+                        trace: Rc::new(Trace::default()),
+                        gate: retained.clone(),
+                    },
+                    start,
+                    Duration::from_secs(2),
+                    |host| {
+                        let mut peers = vec![Peer::at(addr).try_connect().expect("retained peer")];
+                        host.drive_on(
+                            (start, Duration::from_secs(1)),
+                            Until(|| retained.hits() >= 1),
+                        )
+                        .expect("retain accepted slot");
+                        peers.push(Peer::at(addr).try_connect().expect("waiting peer"));
+                        host.drive_on(
+                            (start, Duration::from_secs(1)),
+                            Until(|| failures.hits() >= 1),
+                        )
+                        .expect("native resource failure");
+                        assert_eq!(accepted.hits(), 0);
+                        assert_eq!(failures.hits(), 1);
+                        peers.push(Peer::at(addr).try_connect().expect("retry peer"));
+                        let before = start
+                            .try_add(Duration::from_millis(9))
+                            .expect("before retry");
+                        host.drive_on(
+                            (before, Duration::from_secs(1)),
+                            Until(|| failures.hits() >= 1),
+                        )
+                        .expect("cooldown fixed point");
+                        assert_eq!(failures.hits(), 1, "no accept retry before deadline");
+                        let due = start
+                            .try_add(Duration::from_millis(10))
+                            .expect("retry deadline");
+                        host.drive_on(
+                            (due, Duration::from_secs(1)),
+                            Until(|| failures.hits() >= 2),
+                        )
+                        .expect("bounded resource retry");
+                        assert_eq!(failures.hits(), 2);
+                        {
+                            let slot = match &host.inspect().get_ref().at {
+                                CancelAt::Retain(slot) => slot.take(),
+                                _ => None,
+                            };
+                            let (flow, accepted) = slot.expect("retain the exact accepted slot");
+                            assert_eq!(flow, Flow::More, "retain only a multishot prefix");
+                            drop(accepted.expect("first native accept"));
+                        }
+                        peers.push(Peer::at(addr).try_connect().expect("recovery peer"));
+                        let due = start
+                            .try_add(Duration::from_millis(20))
+                            .expect("recovery deadline");
+                        host.drive_on(
+                            (due, Duration::from_secs(1)),
+                            Until(|| accepted.hits() >= 1),
+                        )
+                        .expect("same listener recovers");
+                        assert_eq!(failures.hits(), 2);
+                        assert_eq!(accepted.hits(), 1);
+                    },
+                )
+                .expect("listener retirement");
         })
         .expect("native lifecycle");
 
@@ -354,7 +353,6 @@ fn ip_release_keeps_peers() {
                 .try_wait(case, &trace.closed, 5)
                 .expect("drive progress");
         })
-        .result()
         .expect("listener lifecycle");
 }
 
@@ -381,7 +379,6 @@ fn admission_ignores_timing() {
             assert_eq!(trace.accepted.get(), 1);
             peers.clear();
         })
-        .result()
         .expect("listener lifecycle");
 }
 
@@ -418,7 +415,6 @@ fn wire_failure_releases_ip() {
             assert_eq!(accepted.get(), 1);
             assert_eq!(failed.hits(), 1);
         })
-        .result()
         .expect("listener lifecycle");
 }
 
@@ -462,7 +458,6 @@ fn alloc_error_releases_ip() {
 
             assert_eq!(accepted.get(), 1);
         })
-        .result()
         .expect("listener lifecycle");
     assert_eq!(
         &*causes.values().expect("allocation error observations"),

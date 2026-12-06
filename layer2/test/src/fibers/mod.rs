@@ -11,6 +11,7 @@ use crate::harness::{GUARD, signals::Progress};
 mod counted;
 mod delay;
 mod once;
+mod sealed;
 mod until;
 mod within;
 mod r#yield;

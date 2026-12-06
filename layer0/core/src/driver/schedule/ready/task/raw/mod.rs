@@ -36,8 +36,10 @@ impl<'d> State<'d> {
         let (endpoint, local) = edge.into_parts();
         let arena = parent.driver().ready().arena();
         let root = endpoint.key();
-        let task = ready::Task::new(parent.key(), root, local.raw());
-        let staged = arena.entries.slots.task(held, task);
+        let staged = arena
+            .entries
+            .slots
+            .task(held, parent.key(), root, local.raw());
         let child = ready::Root::get(&arena.entries.slots, root).attach(staged);
         Self { parent, child }
     }

@@ -30,19 +30,10 @@ unsafe impl memory::raw::Receive for Receive {
     }
 }
 
-// SAFETY: the fixed two-slot canary has the original datagram capacity;
-// its first slot has room for the scalar used before any receive is submitted.
+// SAFETY: the datagram probe has exactly two receive slots.
 unsafe impl memory::raw::Canary for Receive {
-    const LAYOUT: Self = {
-        const {
-            assert!(
-                std::mem::size_of::<i32>()
-                    <= settings::Receive::MIN_DATAGRAM_SLOT.into_nonzero().get() as usize
-            )
-        };
-        Self(settings::Receive::fixed::<
-            2,
-            { settings::Receive::MIN_DATAGRAM_SLOT.into_nonzero().get() },
-        >())
-    };
+    const LAYOUT: Self = Self(settings::Receive::fixed::<
+        2,
+        { settings::Receive::MIN_DATAGRAM_SLOT.into_nonzero().get() },
+    >());
 }

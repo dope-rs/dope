@@ -2,7 +2,7 @@ use std::{net, task::Poll, time::Duration};
 
 use dope_core::{
     driver::settings,
-    executor::{Build as _, drive, session::Session, task::PollFn},
+    executor::{Build as _, drive, session::PROPAGATE, task::PollFn},
 };
 use dope_test::harness::{
     observe::Trace,
@@ -78,14 +78,15 @@ fn native_is_not_cancelled() {
                     &mut reports,
                     |(), _, core| {
                         let trace = Trace::<_, 0>::new();
-                        Session::run(core, &trace, |app| {
-                            let result = app.drive(PollFn::new(|_| {
-                                socket.shutdown(net::Shutdown::Write).expect("EOF");
-                                Poll::<()>::Pending
-                            }));
-                            assert!(matches!(result, Err(drive::Error::Shutdown)));
-                        })
-                        .expect("application cleanup");
+                        PROPAGATE
+                            .run(core, &trace, |app| {
+                                let result = app.drive(PollFn::new(|_| {
+                                    socket.shutdown(net::Shutdown::Write).expect("EOF");
+                                    Poll::<()>::Pending
+                                }));
+                                assert!(matches!(result, Err(drive::Error::Shutdown)));
+                            })
+                            .expect("application cleanup");
                     },
                     |result| result.expect("executor completion"),
                 );

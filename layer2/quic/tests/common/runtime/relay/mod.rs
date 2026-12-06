@@ -1,6 +1,6 @@
 use crate::common::suite::drive::WAIT;
 use crate::common::{recovery, runtime::Error, suite::peers::packet};
-use dope::core::executor::session::Session;
+use dope::core::executor::session::PROPAGATE;
 use dope::core::{
     driver::route,
     executor::{
@@ -96,6 +96,12 @@ pub struct Events<'d> {
 }
 
 impl Events<'_> {
+    #[track_caller]
+    pub(crate) fn assert_io(&self) {
+        assert!(self.received.is_empty(), "{:?}", self.received);
+        assert!(self.socket_failures.is_none(), "{:?}", self.socket_failures);
+    }
+
     fn settle(&mut self, outcome: &send::Outcome, payload: &[u8]) {
         let error = match outcome {
             send::Outcome::Sent(_) => {
@@ -190,7 +196,7 @@ impl<'d> release::Sink<id::Handle<id::Driver<'d>, 0>> for Pin<&mut &mut Events<'
     type Mode = evidence::Off;
 }
 
-impl<'h, 'd, I, P> events::Certificate<I, P> for Pin<&'h mut &mut Events<'d>> {
+impl<I, P> events::Certificate<I, P> for Pin<&mut &mut Events<'_>> {
     fn certificate(&mut self, _: I, _: P, _: &rustls::Error) {
         self.as_mut().get_mut().certificates += 1;
     }
@@ -200,7 +206,7 @@ impl<'h, 'd, I, P> events::Certificate<I, P> for Pin<&'h mut &mut Events<'d>> {
     }
 }
 
-impl<'h, 'd, P> events::Packet<P> for Pin<&'h mut &mut Events<'d>> {
+impl<P> events::Packet<P> for Pin<&mut &mut Events<'_>> {
     fn packet(&mut self, _: P, _: usize, detail: &detail::Diagnostic) {
         self.as_mut().get_mut().diagnostics = Some(detail.clone());
     }
@@ -257,9 +263,7 @@ impl<'event, 'd, const ID: u8> Observe<SocketEvent<'event, id::Driver<'d>, ID>>
     }
 }
 
-impl<'h, 'd, const ID: u8> release::Sink<id::Handle<id::Driver<'d>, ID>>
-    for Pin<&'h mut &mut Client>
-{
+impl<'d, const ID: u8> release::Sink<id::Handle<id::Driver<'d>, ID>> for Pin<&mut &mut Client> {
     type Mode = evidence::Off;
 }
 
@@ -315,7 +319,7 @@ impl Events<'_> {
                 let mut events = Events::default();
                 let endpoint = plan.bind(&mut events, core.driver()).map_err(Error::Bind)?;
                 let remote = endpoint.local_addr();
-                let native = Session::run_for(core, endpoint, TIMEOUT, |app| {
+                let native = PROPAGATE.run_for(core, endpoint, TIMEOUT, |app| {
                     let bound: Bound<Span> = budget.into();
                     let initial = peer.initial().map_err(Error::Peer)?;
                     send(&socket, remote, None, &initial).map_err(Error::Relay)?;

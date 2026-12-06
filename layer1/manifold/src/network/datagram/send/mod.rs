@@ -1,10 +1,5 @@
 use dope_core::dope_sys::io::reactor::event::kind::Send;
-use std::{
-    borrow::Borrow,
-    marker,
-    mem::{self, MaybeUninit},
-    net, ptr,
-};
+use std::{borrow::Borrow, marker, mem, net};
 
 use dope_core::{
     Errno,
@@ -15,7 +10,7 @@ use dope_core::{
     io::{datagram, datagram::source, socket::msg, transfer},
 };
 use o3::{
-    buffer::{bytes::bounded, pool, resident::Charge},
+    buffer::{bytes::bounded, pool},
     mem::slot,
 };
 
@@ -116,12 +111,6 @@ impl Phase {
             Self::Ready | Self::Deferred | Self::Stopped => Outcome::Shutdown,
         }
     }
-}
-
-pub(super) struct Queued<'d, B = pool::Cursor, M: Mode = Plain> {
-    pub(super) payload: Payload<B>,
-    pub(super) charge: Option<Charge<'d>>,
-    pub(super) control: M::Queued,
 }
 
 const _: () = assert!(mem::size_of::<bounded::Value<Vec<u8>>>() == mem::size_of::<Vec<u8>>());
@@ -270,28 +259,7 @@ const _: () = {
 };
 
 impl<B> Payload<B> {
-    pub fn take(mut owner: slot::Occupied<'_, Self>) -> bounded::Value<B> {
-        let pointer = ptr::NonNull::from(owner.get_mut());
-        let _ = owner.into_uninit();
-        // SAFETY: the consumed slot owns this initialized field; the address has no destructor.
-        unsafe { ptr::addr_of!((*pointer.as_ptr()).value).read() }
-    }
-}
-
-impl<'d, B, M: Mode> Queued<'d, B, M> {
-    pub(in crate::network::datagram) fn retire<'slot>(
-        mut owner: slot::Occupied<'slot, Self>,
-    ) -> slot::Occupied<'slot, Payload<B>> {
-        let pointer = ptr::NonNull::from(owner.get_mut());
-        let _ = owner.into_uninit();
-        // SAFETY: the queue detached this exact entry and the slot keeps its exclusive loan.
-        // The charge and control are consumed once; the payload keeps the remaining destructor.
-        unsafe {
-            drop(ptr::addr_of!((*pointer.as_ptr()).charge).read());
-            drop(ptr::addr_of!((*pointer.as_ptr()).control).read());
-            let payload =
-                ptr::addr_of_mut!((*pointer.as_ptr()).payload).cast::<MaybeUninit<Payload<B>>>();
-            slot::raw::Vacant::new(&mut *payload).assume_init()
-        }
+    pub fn take(owner: slot::Occupied<'_, Self>) -> bounded::Value<B> {
+        owner.into_inner().value
     }
 }

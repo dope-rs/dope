@@ -28,7 +28,7 @@ impl Failure {
     ) -> bool {
         if matches!(self, Self::Capacity { close: Ok(()) }) {
             driver.retire();
-            return driver.context().native().as_mut().can_accept();
+            return driver.context().backend.can_accept();
         }
         self.is_resource() && !matches!(Readiness::from(driver.driver_ref()), Readiness::Ready)
     }

@@ -12,7 +12,7 @@ use dope_core::{
         retained::flight,
         route::{FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind::Any},
     },
-    executor::session::Session,
+    executor::session::PROPAGATE,
     io::{
         fd::handles::Descriptor,
         socket::{Inet, install::Install, option, pending},
@@ -65,26 +65,27 @@ fn completed_connect_cancel() {
             let mut pending = [Some(pending)];
             let mut done = Ok([None]);
             let count = Cell::new(0);
-            Session::run(
-                core,
-                Connected {
-                    pending: &mut pending,
-                    done: &mut done,
-                    count: &count,
-                },
-                |app| {
-                    app.drive_on(
-                        Duration::from_secs(1),
-                        Seen {
-                            count: &count,
-                            expected: 1,
-                            first: None,
-                        },
-                    )
-                    .expect("connect completion");
-                },
-            )
-            .expect("connect owner retirement");
+            PROPAGATE
+                .run(
+                    core,
+                    Connected {
+                        pending: &mut pending,
+                        done: &mut done,
+                        count: &count,
+                    },
+                    |app| {
+                        app.drive_on(
+                            Duration::from_secs(1),
+                            Seen {
+                                count: &count,
+                                expected: 1,
+                                first: None,
+                            },
+                        )
+                        .expect("connect completion");
+                    },
+                )
+                .expect("connect owner retirement");
             let mut pending = pending[0].take().expect("original connection owner");
             pending
                 .get_mut()
@@ -155,26 +156,27 @@ fn matches_native_flight() {
                 fd.into_uninit();
                 // SAFETY: the supplied flight belongs to this exact initialized prefix.
                 pending[index] = Some(unsafe { pending::raw::Owner::install(place, flight) });
-                Session::run(
-                    core,
-                    Connected {
-                        pending: &mut pending,
-                        done: &mut done,
-                        count: &count,
-                    },
-                    |app| {
-                        app.drive_on(
-                            Duration::from_secs(1),
-                            Seen {
-                                count: &count,
-                                expected: index + 1,
-                                first: None,
-                            },
-                        )
-                        .expect("connect completion");
-                    },
-                )
-                .expect("connect owner retirement");
+                PROPAGATE
+                    .run(
+                        core,
+                        Connected {
+                            pending: &mut pending,
+                            done: &mut done,
+                            count: &count,
+                        },
+                        |app| {
+                            app.drive_on(
+                                Duration::from_secs(1),
+                                Seen {
+                                    count: &count,
+                                    expected: index + 1,
+                                    first: None,
+                                },
+                            )
+                            .expect("connect completion");
+                        },
+                    )
+                    .expect("connect owner retirement");
             }
             let [first, second] = pending.map(|owner| owner.expect("original connection owner"));
             let done = done

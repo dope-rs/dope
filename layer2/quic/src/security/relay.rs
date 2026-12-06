@@ -8,7 +8,7 @@ use o3::base::marker::ThreadBound;
 use subtle::ConstantTimeEq as _;
 use zeroize::{Zeroize as _, Zeroizing};
 
-use crate::security::secrets::{self, Context};
+use crate::security::{crypto::Context, secrets};
 
 const BODY_LEN: usize = 15;
 const WIRE_LEN: usize = BODY_LEN + secrets::TOKEN_TAG_LEN;
@@ -106,9 +106,9 @@ impl TryFrom<&[u8]> for Ticket {
     type Error = Reject;
 
     fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
-        let fixed: &[u8; Self::LEN] = bytes.try_into().map_err(|_| Reject::Length {
+        let fixed: &[u8; Self::LEN] = bytes.try_into().or(Err(Reject::Length {
             actual: bytes.len(),
-        })?;
+        }))?;
         Self::try_from(fixed)
     }
 }

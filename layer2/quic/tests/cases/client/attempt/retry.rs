@@ -71,7 +71,7 @@ fn retains_retry_failure() {
                     .expect("bound client");
                     (client, timeout, bound)
                 };
-                let outcome = session::Session::run_for(core, client, TIMEOUT, |app| {
+                let outcome = session::PROPAGATE.run_for(core, client, TIMEOUT, |app| {
                     loop {
                         let mut turn = app.turn(bound)?;
                         let observed = if let Some((mut client, step)) = turn.step() {

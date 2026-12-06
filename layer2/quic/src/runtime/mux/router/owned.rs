@@ -10,7 +10,7 @@ use crate::{
             auth,
             handler::Handler,
             output::Flight,
-            router::{Router, Set, State},
+            router::{Router, Set, State, ingress},
         },
         routing::Plain,
     },
@@ -80,7 +80,13 @@ where
     where
         for<'h, 'p> Pin<&'h mut H>: events::Sink<id::Handle<id::Driver<'d>, ID>, &'p SocketAddr>,
     {
-        self.project().router.recv(now, peer, packet)
+        ingress::receive(
+            self.project().router.project(),
+            peer,
+            packet,
+            (),
+            now.into_raw(),
+        )
     }
 
     pub fn try_output<'r>(

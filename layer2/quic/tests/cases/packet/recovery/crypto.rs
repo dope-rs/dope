@@ -133,72 +133,72 @@ fn recovers_key_phases() {
         socket.nonblock(true);
         let address = socket.local_addr().expect("peer address");
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-        let mut teardown = Teardown::new([Id::fixed::<0>()]);
-        Executor(source, settings)
-            .try_run(&mut teardown, |core| {
+        Teardown::new([Id::fixed::<0>()])
+            .try_run(Executor(source, settings), |core| {
                 let bound: Bound<Span> = Duration::from_secs(30).into();
                 let endpoint = plan
                     .bind(Auth::default(), core.driver())
                     .expect("bound endpoint");
                 let remote = endpoint.local_addr();
-                session::Session::run_for(core, endpoint, TIMEOUT, |app| {
-                    let mut config = options::Config::default();
-                    config.path.params = params;
-                    config.journals.crypto = Capacity::constant::<1>();
-                    if packets == 2 {
-                        config.journals.packet = Capacity::constant::<2>();
-                    }
-                    let options = Options::try_from(config).expect("client journals");
-                    let client = once(app, bound, WAIT, |Step(mut endpoint, step)| {
-                        endpoint
-                            .connect(
-                                step.now(),
-                                address,
-                                &auth,
-                                options,
-                                original.as_slice().to_vec(),
-                            )
-                            .expect("client connection")
+                session::PROPAGATE
+                    .run_for(core, endpoint, TIMEOUT, |app| {
+                        let mut config = options::Config::default();
+                        config.path.params = params;
+                        config.journals.crypto = Capacity::constant::<1>();
+                        if packets == 2 {
+                            config.journals.packet = Capacity::constant::<2>();
+                        }
+                        let options = Options::try_from(config).expect("client journals");
+                        let client = once(app, bound, WAIT, |Step(mut endpoint, step)| {
+                            endpoint
+                                .connect(
+                                    step.now(),
+                                    address,
+                                    &auth,
+                                    options,
+                                    original.as_slice().to_vec(),
+                                )
+                                .expect("client connection")
+                        })
+                        .expect("connect deadline");
+                        let mut flight = Flight {
+                            socket: &socket,
+                            remote,
+                            address,
+                            bound,
+                            handle: client,
+                            peer: &mut srv_peer,
+                        };
+                        client_initial(app, &mut flight, original, packets);
+                        if packets == 2 {
+                            reorder_handshake(app, &mut flight, original, local);
+                        } else {
+                            flight.peer.send(&socket, remote).expect("server flight");
+                        }
+                        client_handshake(app, &mut flight, packets == 2);
+                        let pending = if packets == 1 {
+                            Some(pending_datagram(app, &mut flight))
+                        } else {
+                            None
+                        };
+                        confirm(app, &mut flight, pending, packets == 2);
+                        if packets == 2 {
+                            journal_pressure(app, &mut flight);
+                        }
+                        let server = server_recovery(app, &mut flight, &mut cli_peer);
+                        let verified = packets == 2;
+                        key_update(app, &mut flight, client, verified);
+                        flight.handle = server;
+                        flight.peer = &mut cli_peer;
+                        key_update(app, &mut flight, client, verified);
+                        stop.fire().expect("shutdown");
+                        app.run(TIMEOUT).map(|_| ())
                     })
-                    .expect("connect deadline");
-                    let mut flight = Flight {
-                        socket: &socket,
-                        remote,
-                        address,
-                        bound,
-                        handle: client,
-                        peer: &mut srv_peer,
-                    };
-                    client_initial(app, &mut flight, original, packets);
-                    if packets == 2 {
-                        reorder_handshake(app, &mut flight, original, local);
-                    } else {
-                        flight.peer.send(&socket, remote).expect("server flight");
-                    }
-                    client_handshake(app, &mut flight, packets == 2);
-                    let pending = if packets == 1 {
-                        Some(pending_datagram(app, &mut flight))
-                    } else {
-                        None
-                    };
-                    confirm(app, &mut flight, pending, packets == 2);
-                    if packets == 2 {
-                        journal_pressure(app, &mut flight);
-                    }
-                    let server = server_recovery(app, &mut flight, &mut cli_peer);
-                    let verified = packets == 2;
-                    key_update(app, &mut flight, client, verified);
-                    flight.handle = server;
-                    flight.peer = &mut cli_peer;
-                    key_update(app, &mut flight, client, verified);
-                    stop.fire().expect("shutdown");
-                    app.run(TIMEOUT).map(|_| ())
-                })
-                .expect("native retirement")
-                .expect("application");
+                    .expect("native retirement")
+                    .expect("application");
             })
-            .expect("driver retirement");
-        teardown.verify().expect("endpoint retirement");
+            .expect("driver retirement")
+            .expect("endpoint retirement");
     }
 }
 

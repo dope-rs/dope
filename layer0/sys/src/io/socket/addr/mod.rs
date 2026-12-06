@@ -208,6 +208,10 @@ impl Storage<Socklen> {
 }
 
 impl Storage<Length> {
+    pub fn check_inet<E: From<Error>>(&self) -> Result<(), E> {
+        socket::raw::check_inet(&self.storage, self.len.0 as usize)
+    }
+
     pub fn to_std(&self) -> Result<net::SocketAddr, Error> {
         socket::raw::observed(&self.storage, self.len.0 as usize)
     }

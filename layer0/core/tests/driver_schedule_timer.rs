@@ -57,7 +57,7 @@ fn outlives_scope_drop() {
         .try_run(&mut reports, |core| {
             let timer = {
                 let mut scope = Session::admit::<(), (), ()>(core, (), None)
-                    .map_err(session::Completed::finish)
+                    .map_err(|stopped| stopped.finish(session::PROPAGATE))
                     .expect("scope admission");
                 scope.driver().driver_ref().timer()
             };

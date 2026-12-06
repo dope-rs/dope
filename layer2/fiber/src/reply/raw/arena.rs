@@ -1,4 +1,8 @@
-use crate::reply::{self, Length, Work, order, retain::pool, usage::amount};
+use crate::reply::{
+    self, Length, Registered, Work, order,
+    retain::{grant::entries, pool},
+    usage::amount,
+};
 use dope::core::driver::schedule::app;
 use o3::{
     base::cell::region,
@@ -10,8 +14,6 @@ use o3::{
     },
 };
 use std::{cell, mem::needs_drop, num::NonZero, ptr};
-
-type Registered<'s, A, P> = depot::raw::Proof<(&'s A, reply::raw::Index), Initialized<P>>;
 
 pub struct Arena<
     'd,
@@ -53,7 +55,7 @@ impl<'d, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
     }
 
     pub fn work(&self) -> Work {
-        if self.backing.resources.has_retired() || self.backing.resources.has_pending() {
+        if self.backing.resources.has_work() {
             Work::Pending
         } else {
             Work::Idle
@@ -64,7 +66,7 @@ impl<'d, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
         &self,
         token: &mut region::Token<region::Identity<'d>>,
     ) -> Option<reply::raw::Released> {
-        self.backing.resources.advance();
+        self.backing.resources.lanes().advance();
         for _ in 0..2 {
             let next = self.next.get();
             self.next.set(next.next());
@@ -103,7 +105,7 @@ impl<'d, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
         token: &mut region::Token<region::Identity<'d>>,
     ) -> Option<reply::raw::Lane<'_, 'd, D, A, E, K, ONE, KINDS>> {
         let order = token.borrow_mut(&self.order);
-        let index = if self.backing.resources.shared() != 0 {
+        let index = if self.backing.resources.lanes().credits.shared_slots()[0] != 0 {
             order.next::<0>()
         } else {
             order.next::<1>()
@@ -112,7 +114,7 @@ impl<'d, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
     }
 
     pub fn inflight(&self) -> Length {
-        self.backing.resources.used()
+        self.backing.resources.lanes().credits.used_entries()
     }
 
     pub fn is_exhausted(&self) -> bool {
@@ -123,15 +125,25 @@ impl<'d, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
 impl<'d, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
     Arena<'d, D, A, E, K, ONE, KINDS>
 {
+    pub(in crate::reply) fn entry<P>(
+        bound: &Registered<'_, Self, P>,
+    ) -> *mut reply::raw::Entry<'d, E, K, KINDS> {
+        // SAFETY: this registered entry index belongs to this arena's initialized slots.
+        unsafe {
+            depot::raw::Proof::<_, Initialized<P>>::new((
+                &bound.source().slots,
+                (*bound.key()).into(),
+            ))
+        }
+        .into()
+    }
+
     pub(in crate::reply) fn slot<'a, 's: 'a, P: 'a>(
         _token: &'a mut region::Token<region::Identity<'d>>,
         bound: Registered<'s, Self, P>,
     ) -> reply::raw::Slot<'a, 's, 'd, D, A, E, KINDS> {
-        let arena = *bound.source();
-        let (owner, index) = bound.into_inner();
-        let live =
-            unsafe { depot::raw::Proof::<_, Initialized<P>>::new((&owner.slots, index.into())) };
-        let entry = slab::Store::value_ptr(live);
+        let entry = Self::entry(&bound);
+        let (arena, index) = bound.into_inner();
         unsafe {
             reply::raw::Slot {
                 signal: &mut (*entry).signal,
@@ -150,10 +162,7 @@ impl<'d, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
         _token: &region::Token<region::Identity<'d>>,
         bound: Registered<'_, Self, P>,
     ) -> order::State {
-        let (arena, index) = bound.into_inner();
-        let pointer = slab::Store::value_ptr(unsafe {
-            depot::raw::Proof::<_, Initialized<P>>::new((&arena.slots, index.into()))
-        });
+        let pointer = Self::entry(&bound);
         if unsafe { (*pointer).member.tag.is_some() } {
             order::State::Linked
         } else {
@@ -172,10 +181,13 @@ impl<'d, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
         let (arena, index) = retired.into_inner();
         let key = unsafe { arena.backing.resources.key(index) };
         let lane = key.state().lane();
-        let reserved = key.source().is_reserved();
-        unsafe { key.release_slot() };
+        let accounts = &arena.backing.resources.lanes().credits;
+        let source = accounts.state(lane);
+        let reserved = source.is_reserved();
+        // SAFETY: this retired entry owns exactly one outstanding charge from its lane.
+        unsafe { accounts.release(source, entries::Group::<0>::VALUE) };
         // SAFETY: the consumed retired proof retains this same unborrowed slot.
-        slab::Store::discard(unsafe {
+        slab::raw::Retirement::discard(unsafe {
             depot::raw::Proof::<_, Unborrowed<P>>::new((&arena.slots, index.into()))
         });
         if reserved && order.contains::<0>(lane) {
@@ -197,7 +209,7 @@ impl<'d, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
                 index.into(),
             ))
         };
-        let entry = slab::Store::value_ptr(live);
+        let entry = live.into();
         let key = unsafe { self.backing.resources.key(index) };
         let state = unsafe { &mut (*entry).state };
         if !matches!(state.end, reply::raw::End::Drained) {
@@ -213,15 +225,14 @@ impl<'d, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
                     }
                     _ => state.end = reply::raw::End::Draining,
                 }
-                key.cancel_entry(key.state().lane());
+                key.cancel_entry();
             }
-            if state.drain(&self.backing.items, key) == Work::Pending {
+            if state.drain(&self.backing, key) == Work::Pending {
                 self.backing.resources.defer(retired);
                 return None;
             }
             state.end = reply::raw::End::Drained;
-            key.retire();
-            if unsafe { (*entry).member.tag.is_some() } || !key.is_vacant() {
+            if key.state().retire().is_break() || unsafe { (*entry).member.tag.is_some() } {
                 return None;
             }
         }
@@ -244,7 +255,7 @@ impl<'d, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
                 index.into(),
             ))
         };
-        let entry = slab::Store::value_ptr(live);
+        let entry = live.into();
         if unsafe { (*entry).member.tag.is_some() } {
             return None;
         }
@@ -255,20 +266,21 @@ impl<'d, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
     }
 }
 
-impl<'d, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
-    Arena<'d, D, A, E, K, ONE, KINDS>
+impl<D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
+    Arena<'_, D, A, E, K, ONE, KINDS>
 {
     pub fn pop_tag(
         physical: depot::raw::Proof<(&mut Self, reply::raw::LaneIndex), capacity::Physical>,
     ) -> Option<Option<K>> {
         let (arena, lane) = physical.into_inner();
         let front = arena.order.get_mut().route(lane).front()?;
-        let entry = slab::Store::value_ptr(unsafe {
+        let entry = unsafe {
             depot::raw::Proof::<_, Initialized<Self>>::new((
                 &arena.slots,
                 front.key().index().into(),
             ))
-        });
+        }
+        .into();
         Some(front.pop(unsafe { &mut (*entry).member }).1)
     }
 }
@@ -284,15 +296,12 @@ impl<D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize> Drop
             let slab::Entry::Occupied(mut occupied) = entry else {
                 continue;
             };
-            let index = unsafe { depot::raw::Compact::from_raw(occupied.key().index()) };
-            let key = unsafe { self.backing.resources.key(index) };
-            let state = &mut occupied.get_mut().state;
-            if !matches!(state.end, reply::raw::End::Drained) {
-                key.cancel_entry(key.state().lane());
-                while state.drain(&self.backing.items, key) == Work::Pending {}
-                key.retire();
+            if !matches!(occupied.get().state.end, reply::raw::End::Drained) {
+                let index = unsafe { depot::raw::Compact::from_raw(occupied.key().index()) };
+                let key = unsafe { self.backing.resources.key(index) };
+                let state = &mut occupied.get_mut().state;
+                while state.drain(&self.backing, key) == Work::Pending {}
             }
-            unsafe { key.release_slot() };
             occupied.discard();
         }
     }

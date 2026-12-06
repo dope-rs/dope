@@ -6,7 +6,7 @@ mod sealed;
 
 pub(crate) use sealed::Sealed;
 
-use crate::io::socket::{self, StreamSpec};
+use crate::io::socket::StreamSpec;
 
 /// Validated, byte-stable storage for a retained socket operation.
 pub trait Prepared: Sealed + Copy {
@@ -27,8 +27,8 @@ impl<'a> View<'a> {
         addr::Addr::local::<crate::Backend, Errno>(fd, storage).map(Self)
     }
 
-    pub fn into_std(self) -> Result<net::SocketAddr, socket::Error> {
-        self.0.into_std().map_err(socket::Error::from)
+    pub fn into_std(self) -> Result<net::SocketAddr, addr::Error> {
+        self.0.into_std()
     }
 
     pub(crate) fn native(self) -> addr::Addr<'a> {

@@ -1,15 +1,11 @@
 use crate::core::driver::route::table::conn;
 use crate::core::io::transfer;
 use crate::manifold::app::receive::limits;
-use crate::net::error::read;
 use crate::net::read::Capacity;
 use crate::net::read::Config;
-use o3::base::cell::region;
-use o3::depot::arena::linked;
-use o3::depot::arena::linked::fifo;
 use o3::depot::capacity;
-use std::cell;
-use std::marker;
+use o3::{base::cell::region, depot::arena::linked::fifo};
+use std::cell::Cell;
 use std::mem::size_of;
 use std::num;
 pub(crate) mod active;
@@ -94,98 +90,24 @@ impl<R> Chunk<R> {
     }
 }
 
-#[derive(Default)]
-struct State {
-    queue: fifo::Fifo,
-    bytes: u32,
+const _: () = assert!(size_of::<Chunk<u64>>() == 2 * size_of::<usize>());
+
+pub(in crate::net::port) struct Input<'d> {
+    queue: region::Value<region::Identity<'d>, fifo::Fifo>,
+    bytes: Cell<u32>,
 }
 
-pub(in crate::net::port) struct Queue<'d, R> {
-    storage: linked::raw::Store<Chunk<R>>,
-    shared: cell::Cell<usize>,
-    region: marker::PhantomData<&'d mut region::Token<region::Identity<'d>>>,
-    receive: Config,
-}
-
-impl<'d, R> Queue<'d, R> {
-    pub(in crate::net) fn retention(&self) -> limits::Retention {
-        limits::Retention::new(0, self.receive.slots.get() as usize)
+impl<'d> Input<'d> {
+    pub(in crate::net::port) fn new(token: &region::Token<region::Identity<'d>>) -> Self {
+        Self {
+            queue: token.bind(fifo::Fifo::new()),
+            bytes: Cell::new(0),
+        }
     }
 
-    /// # Safety
-    /// The retained row belongs to this original queue owner.
-    pub(in crate::net::port) unsafe fn push(
-        &self,
-        input: &cell::UnsafeCell<State>,
-        chunk: Chunk<R>,
-        _: &mut region::Token<region::Identity<'d>>,
-    ) -> Result<(), (R, read::Local)> {
-        let Chunk { value, bytes } = chunk;
-        // SAFETY: the matching region token excludes other loans to this row.
-        let state = unsafe { &mut *input.get() };
-        if state.queue.len() >= self.receive.chunks.get() as usize {
-            return Err((
-                value,
-                read::Local::ChunkCountTooLarge {
-                    actual: read::Chunks::new(state.queue.len() + 1),
-                    maximum: read::Chunks::new(self.receive.chunks.get() as usize),
-                },
-            ));
-        }
-        let weight = bytes.into_nonzero();
-        let held = state.bytes;
-        let Some(total) = weight
-            .checked_add(held)
-            .filter(|total| *total <= self.receive.bytes)
-        else {
-            return Err((
-                value,
-                read::Local::BufferedBytesTooLarge {
-                    actual: read::Buffer::new(u64::from(held) + u64::from(weight.get())),
-                    maximum: read::Buffer::new(u64::from(self.receive.bytes.get())),
-                },
-            ));
-        };
-        if !state.queue.is_empty() {
-            let Some(shared) = self.shared.get().checked_sub(1) else {
-                return Err((value, read::Local::RetentionExhausted));
-            };
-            self.shared.set(shared);
-        }
-        state.bytes = total.get();
-        // SAFETY: the retained row owns this partition with unchanged external accounting.
-        let queue =
-            unsafe { linked::raw::Bound::<_, _, false>::new(&mut state.queue, &self.storage) };
-        // SAFETY: the first-row entitlement or shared debit admits this exact slot.
-        unsafe { linked::raw::Vacant::reserve(queue) }.append(Chunk { value, bytes });
-        Ok(())
-    }
-
-    /// # Safety
-    /// The retained row belongs to this original queue owner.
-    pub(in crate::net::port) unsafe fn pop_state(
-        &self,
-        input: &cell::UnsafeCell<State>,
-        _: &mut region::Token<region::Identity<'d>>,
-    ) -> (Option<R>, bool) {
-        // SAFETY: this matching exclusive token retains the row and its arena.
-        let state = unsafe { &mut *input.get() };
-        let held = state.queue.len();
-        let mut queue =
-            unsafe { linked::raw::Bound::<_, _, false>::new(&mut state.queue, &self.storage) };
-        let Some(Chunk { value, bytes }) = queue.pop_front() else {
-            return (None, true);
-        };
-        state.bytes = state.bytes.wrapping_sub(bytes.into_nonzero().get());
-        if held > 1 {
-            self.shared.set(self.shared.get() + 1);
-        }
-        (Some(value), state.queue.is_empty())
+    pub(in crate::net::port) fn is_empty(&self) -> bool {
+        self.bytes.get() == 0
     }
 }
 
-const _: () = {
-    assert!(size_of::<Queue<'_, u64>>() == size_of::<[usize; 6]>());
-    assert!(size_of::<State>() == 4 * size_of::<u32>());
-    assert!(size_of::<Chunk<u64>>() == 2 * size_of::<usize>());
-};
+const _: () = assert!(size_of::<Input<'_>>() == 4 * size_of::<u32>());

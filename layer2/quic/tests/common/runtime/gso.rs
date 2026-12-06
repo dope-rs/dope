@@ -5,7 +5,7 @@ use dope::core::{
     executor::{
         Build as _,
         drive::clock::{Bound, Span},
-        session::{self, Session},
+        session::{self, PROPAGATE},
     },
 };
 use dope::manifold::network::datagram::send;
@@ -64,7 +64,7 @@ pub struct Events<'d, const ID: u8> {
     pub error: Option<Error>,
 }
 
-impl<'d, const ID: u8> Events<'d, ID> {
+impl<const ID: u8> Events<'_, ID> {
     fn fail(&mut self, error: Error) {
         if let Some(prior) = &self.error
             && prior.rank() <= error.rank()
@@ -207,7 +207,7 @@ impl<'d, const ID: u8> release::Sink<id::Handle<id::Driver<'d>, ID>>
     type Mode = evidence::Off;
 }
 
-impl<'d, I, P, const ID: u8> events::Certificate<I, P> for Pin<&mut &mut Events<'d, ID>> {
+impl<I, P, const ID: u8> events::Certificate<I, P> for Pin<&mut &mut Events<'_, ID>> {
     fn certificate(&mut self, _: I, _: P, _: &rustls::Error) {
         let this = self.as_mut().get_mut();
         if let Some(Error::Certificates(count)) = &mut this.error {
@@ -248,7 +248,7 @@ pub struct Pair<'events, 'd, 'pool> {
 type Connections<'a, 'd, const ID: u8> =
     Set<'a, 'd, auth::Owned<Plain, id::Driver<'d>>, (), ID, Vec<u8>>;
 
-impl<'s, 'd> Step<'s, 'd, Pair<'_, 'd, '_>> {
+impl<'d> Step<'_, 'd, Pair<'_, 'd, '_>> {
     pub(crate) fn server(&mut self) -> Connections<'_, 'd, 0> {
         self.0.server.connections(self.1.now())
     }
@@ -303,7 +303,7 @@ impl Pair<'_, '_, '_> {
                 let bound: Bound<Span> = budget.into();
                 let remote = server.local_addr();
                 let session =
-                    Session::run_for(core, Pair { server, client }, TIMEOUT, |app| 'active: {
+                    PROPAGATE.run_for(core, Pair { server, client }, TIMEOUT, |app| 'active: {
                         let client = loop {
                             let mut turn = app.turn(bound).map_err(Error::Drive)?;
                             if let Some((mut peers, step)) = turn.step() {

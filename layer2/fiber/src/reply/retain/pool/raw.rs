@@ -1,12 +1,148 @@
 use crate::reply;
-use crate::reply::retain::pool::state::Resident;
+use crate::reply::retain::grant::{amounts, entries};
+use crate::reply::retain::pool::sealed::Resident;
+use crate::reply::retain::pool::wake::Wake;
+use crate::reply::{Length, layout, retain};
+use o3::alloc;
+use o3::alloc::array;
 use o3::depot;
 use o3::depot::arena::linked::fifo::ends;
+use o3::mem::{self, credit::fair, rc};
 use std::cell;
 use std::marker;
 use std::mem::size_of;
+use std::num::NonZero;
 const END: u32 = u32::MAX - 1;
 const VACANT: u32 = u32::MAX;
+
+struct Row<'region> {
+    wake: Wake<'region>,
+    held: retain::raw::Counts,
+}
+
+pub(in crate::reply) struct Accounts<'region> {
+    slots: array::raw::Block<Row<'region>, NonZero<u32>, retain::raw::Pools>,
+    entries: cell::Cell<entries::Entries>,
+    pub(super) chains: [Round<reply::raw::LaneIndex>; 3],
+}
+
+struct Links<'a, 'region> {
+    accounts: &'a Accounts<'region>,
+    part: fair::Axis<3>,
+}
+
+// SAFETY: every stored lane comes from this exact admitted array, and each axis
+// always uses its own chain and each row's matching link.
+unsafe impl Domain<reply::raw::LaneIndex> for Links<'_, '_> {
+    fn chain(&self) -> &ends::Cell<Slot<reply::raw::LaneIndex>> {
+        &self.accounts.chains[self.part.index()].chain
+    }
+
+    fn link(&self, index: reply::raw::LaneIndex) -> &Link<reply::raw::LaneIndex> {
+        // SAFETY: Axis<3> selects one of the three links in this row.
+        unsafe {
+            self.accounts
+                .wake(index)
+                .links
+                .get_unchecked(self.part.index())
+        }
+    }
+}
+
+impl<'region> Accounts<'region> {
+    pub(super) fn try_new<const ONE: bool>(
+        layout: layout::Layout<ONE>,
+    ) -> Result<Self, alloc::Error> {
+        let pools = retain::raw::Pools::new(layout.admission(), layout.payload());
+        Ok(Self {
+            slots: array::raw::Block::try_new(layout.lane_count(), pools)?.repeat_with(|| {
+                const {
+                    Row {
+                        wake: Wake::new(),
+                        held: retain::raw::Counts::new([0], [0; 3]),
+                    }
+                }
+            }),
+            entries: cell::Cell::new(entries::Entries::EMPTY),
+            chains: [const { Round::new() }; 3],
+        })
+    }
+
+    fn row(&self, lane: reply::raw::LaneIndex) -> &Row<'region> {
+        // SAFETY: lane was admitted against the layout which allocated this array.
+        unsafe { self.slots.get_unchecked(lane.get()) }
+    }
+
+    pub(super) fn wake(&self, lane: reply::raw::LaneIndex) -> &Wake<'region> {
+        &self.row(lane).wake
+    }
+
+    pub(super) fn lane(
+        &self,
+        lane: reply::raw::LaneIndex,
+    ) -> (&Wake<'region>, retain::raw::State<'_>) {
+        let row = self.row(lane);
+        (&row.wake, self.slots.state().state(&row.held))
+    }
+
+    pub(in crate::reply) fn state(&self, lane: reply::raw::LaneIndex) -> retain::raw::State<'_> {
+        self.lane(lane).1
+    }
+
+    pub(super) fn queue(&self, part: fair::Axis<3>, lane: reply::raw::LaneIndex) {
+        Links {
+            accounts: self,
+            part,
+        }
+        .push_back(lane);
+    }
+
+    pub(super) fn advance(&self, part: fair::Axis<3>) -> Option<reply::raw::LaneIndex> {
+        self.chains[part.index()].advance(&Links {
+            accounts: self,
+            part,
+        })
+    }
+
+    pub(in crate::reply) fn shared_slots(&self) -> [usize; 1] {
+        self.slots.state().shared()
+    }
+
+    pub(in crate::reply) fn used_entries(&self) -> Length {
+        Length::new(self.entries.get().get())
+    }
+
+    /// # Safety
+    /// The returning owner consumes its matching source's exact outstanding amount once.
+    pub(in crate::reply::retain) unsafe fn refund<A: mem::raw::Amount<3, usize>>(
+        &self,
+        lane: reply::raw::LaneIndex,
+        amount: A,
+    ) {
+        unsafe { self.state(lane).release(amount) };
+        let units = amount.get();
+        for axis in A::AXES {
+            if units[axis] != 0 {
+                self.chains[axis].refund();
+            }
+        }
+    }
+
+    pub(in crate::reply) fn enter<const N: usize>(&self, amount: entries::Group<N>) {
+        self.entries.set(self.entries.get().admit(amount));
+    }
+
+    /// # Safety
+    /// The caller owns the outstanding entry units issued by this exact lane.
+    pub(in crate::reply) unsafe fn release<const N: usize>(
+        &self,
+        source: retain::raw::State<'_>,
+        amount: entries::Group<N>,
+    ) {
+        unsafe { source.give_entries(amount) };
+        self.entries.set(self.entries.get().release(amount));
+    }
+}
 
 pub(super) struct Queue(ends::Cell);
 
@@ -247,3 +383,70 @@ const _: [(); size_of::<Queue>()] = [(); 2 * size_of::<u32>()];
 const _: [(); size_of::<Link<()>>()] = [(); size_of::<u32>()];
 const _: [(); size_of::<ends::Cell<Slot<()>>>()] = [(); 2 * size_of::<u32>()];
 const _: [(); size_of::<Round<()>>()] = [(); 4 * size_of::<u32>()];
+
+pub(super) struct Edges<T> {
+    count: mem::raw::Count,
+    saved: cell::Cell<T>,
+}
+
+// SAFETY: the operations on this resident domain all use its own embedded count.
+unsafe impl<T> mem::raw::Edge for Edges<T> {
+    fn count(&self) -> &mem::raw::Count {
+        &self.count
+    }
+}
+
+impl<T> Edges<T> {
+    pub(super) const fn new(saved: T) -> Self {
+        Self {
+            count: mem::raw::Count::empty(),
+            saved: cell::Cell::new(saved),
+        }
+    }
+
+    pub(super) fn is_active(&self) -> bool {
+        !mem::raw::Edge::is_empty(self)
+    }
+
+    pub(super) fn try_hold(&self) -> Result<(), rc::Error> {
+        if self.is_active() {
+            // SAFETY: this local domain stays nonempty until the hold completes.
+            unsafe { mem::raw::Edge::try_retain(self) }
+        } else {
+            // SAFETY: publication follows exclusive admission of its first edge.
+            unsafe { mem::raw::Edge::activate(self) };
+            Ok(())
+        }
+    }
+
+    pub(super) fn release(&self) -> rc::Release {
+        // SAFETY: the matching value, byte, or lease owner consumes one live edge.
+        unsafe { mem::raw::Edge::release(self) }
+    }
+}
+
+impl Edges<Option<amounts::Units<true>>> {
+    pub(super) fn try_retain(&self) -> Result<(), rc::Error> {
+        // SAFETY: the byte owner's borrow keeps its edge live during cloning.
+        unsafe { mem::raw::Edge::try_retain(self) }
+    }
+}
+
+impl<const BYTES: bool> Edges<Option<amounts::Units<BYTES>>> {
+    pub(super) fn take_last(&self) -> Option<amounts::Units<BYTES>> {
+        if self.release() != rc::Release::Last {
+            return None;
+        }
+        self.saved.take()
+    }
+
+    pub(super) fn add(&self, amount: amounts::Units<BYTES>) {
+        let previous = self.saved.get().map_or(0, |saved| saved.0.get());
+        let total = previous.wrapping_add(amount.0.get());
+        self.saved.set(NonZero::new(total).map(amounts::Units));
+    }
+}
+
+const _: [(); size_of::<Edges<()>>()] = [(); size_of::<u32>()];
+const _: [(); size_of::<Edges<Option<amounts::Units<false>>>>()] = [(); 2 * size_of::<usize>()];
+const _: [(); size_of::<Edges<Option<amounts::Units<true>>>>()] = [(); 2 * size_of::<usize>()];

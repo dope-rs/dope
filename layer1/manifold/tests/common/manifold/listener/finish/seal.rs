@@ -43,7 +43,7 @@ pub struct App<'a, 'd> {
     writes: &'a Trace<Result<(), Either<Admission, consume::Error>>, 3>,
 }
 
-impl<'a, 'd> App<'a, 'd> {
+impl<'a> App<'a, '_> {
     pub fn new(writes: &'a Trace<Result<(), Either<Admission, consume::Error>>, 3>) -> Self {
         Self {
             phase: Phase::Open,
@@ -211,7 +211,7 @@ pub struct Host<'watch, 'd: 'watch> {
 
 // SAFETY: sealing preserves the installed listener and every admitted connection
 // through the generated native shutdown and finish traversals.
-unsafe impl<'watch, 'd> executor::raw::Drain<'d> for Host<'watch, 'd> {
+unsafe impl<'d> executor::raw::Drain<'d> for Host<'_, 'd> {
     fn begin(
         self: Pin<&mut Self>,
         _: schedule::Turn<'_, 'd>,

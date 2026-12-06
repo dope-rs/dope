@@ -61,30 +61,27 @@ impl<T: Copy, Tag> Slab<T, Tag> {
         stack::raw::Drain::new(self, mem::replace(head, stack::Head::new()))
     }
 
-    pub(in crate::conn::output::journals) fn try_grow(
+    pub(in crate::conn::output::journals) fn plan(
         &mut self,
-        extra: usize,
-    ) -> Result<stack::raw::Growth<'_, T, Tag>, capacity::Reason> {
+        extra: u16,
+    ) -> Result<stack::raw::Growth<'_, T, Tag, Option<storage::Plan>>, capacity::Reason> {
         let state = self.block.state();
         let need = usize::from(state.live)
-            .checked_add(extra)
+            .checked_add(usize::from(extra))
             .ok_or(capacity::Reason::Full)?;
-        let limit = usize::from(state.limit);
-        if need > limit {
-            return Err(capacity::Reason::Full);
-        }
         let resident = usize::from(self.block.extent().0);
         let backing = if need <= resident {
             None
         } else {
-            let plan =
-                storage::Plan::geometric(resident, need, limit).ok_or(capacity::Reason::Full)?;
             Some(
-                array::raw::Block::try_new(Extent(plan.capacity().get() as u16), ())
-                    .map_err(capacity::Reason::Allocation)?,
+                storage::Plan::geometric(resident, need, usize::from(state.limit))
+                    .ok_or(capacity::Reason::Full)?,
             )
         };
-        Ok(stack::raw::Growth::new(self, backing))
+        Ok(stack::raw::Growth {
+            slab: self,
+            backing,
+        })
     }
 
     pub(in crate::conn::output::journals) fn available(&self) -> usize {

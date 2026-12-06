@@ -50,7 +50,7 @@ pub(super) enum Claim<
 
 impl<
     'a,
-    'd: 'a,
+    'd,
     ID: Identity,
     B: data::raw::Payload<'d>,
     K: Copy,
@@ -188,7 +188,7 @@ impl<
     }
 }
 
-impl<'a, 'd: 'a, ID: Identity, B: data::raw::Payload<'d>, K: Copy, M: exec::Mode, G: bound::Bound>
+impl<'a, 'd, ID: Identity, B: data::raw::Payload<'d>, K: Copy, M: exec::Mode, G: bound::Bound>
     Claim<'a, 'd, ID, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G>
 {
     pub(super) fn stage<T: mem::raw::Convert<B>>(
@@ -216,31 +216,33 @@ impl<'a, 'd: 'a, ID: Identity, B: data::raw::Payload<'d>, K: Copy, M: exec::Mode
             }
         }
     }
-}
 
-impl<
-    'a,
-    'w,
-    'd: 'a + 'w,
-    ID: Identity,
-    W: wire::Spec + 'd,
-    B: data::raw::Payload<'d>,
-    K: Copy,
-    M: exec::Mode,
-    G: bound::Bound,
-    const MEASURED: bool,
-> super::Output<'a, 'w, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G, true, MEASURED>
-{
-    pub(super) fn publish(
-        output: mem::slot::Occupied<'_, Self>,
+    pub(super) fn publish<'w, W: wire::Spec + 'w + 'd, const MEASURED: bool>(
+        output: super::Slot<
+            '_,
+            'a,
+            'w,
+            'd,
+            ID,
+            W,
+            B,
+            K,
+            M,
+            reserve::Capacity<HEADER_CAPACITY>,
+            G,
+            true,
+            MEASURED,
+        >,
         written: memory::Len,
         geometry: Geometry,
         total: transfer::NonZero,
         tag: K,
         end: End,
-    ) {
+    ) where
+        'd: 'w,
+    {
         let mut backing = output.into_uninit();
-        // SAFETY: this occupied output owns the staged body, reservation and work lease.
+        // SAFETY: this occupied output owns its staged payload, reservation and work lease.
         let this = unsafe { backing.get_mut().assume_init_mut() };
         let work = unsafe { ptr::read(&this.work) };
         let writer = &mut this.writer;
@@ -261,11 +263,7 @@ impl<
                 let rest = Resident::new(bounds.body() - geometry.resident().raw());
                 match written.nonempty() {
                     Some(len) => {
-                        unsafe {
-                            Claim::<ID, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G>::prefix(
-                                token, queue, first, header, len,
-                            )
-                        };
+                        unsafe { Self::prefix(token, queue, first, header, len) };
                     }
                     None => {
                         writer.writes.headers.wake(header);

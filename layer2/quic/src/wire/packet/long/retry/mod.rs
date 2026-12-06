@@ -1,11 +1,8 @@
-use std::ptr;
-
 use aws_lc_rs::{aead, error};
 use o3::{
     base::marker::ThreadBound,
     buffer::{self, write::Append, write::Sink as _},
 };
-use subtle::ConstantTimeEq as _;
 
 use o3::{alloc, mem::Rejected};
 
@@ -51,9 +48,12 @@ impl Key {
             .seal_in_place_separate_tag(nonce, aead::Aad::from(aad), &mut [])
             .map_err(Crypto::Seal)?;
         let bytes = tag.as_ref();
-        bytes.try_into().map_err(|_| Crypto::Tag {
-            actual: bytes.len(),
-        })
+        let Ok(tag) = bytes.try_into() else {
+            return Err(Crypto::Tag {
+                actual: bytes.len(),
+            });
+        };
+        Ok(tag)
     }
 }
 
@@ -69,11 +69,7 @@ pub enum Fault {
 /// A structurally valid Retry borrowing its wire bytes.
 #[derive(Clone, Copy)]
 pub struct Ref<'wire> {
-    dcid: cid::Ref<'wire>,
-    scid: cid::Ref<'wire>,
-    token: &'wire [u8],
-    header: &'wire [u8],
-    integrity_tag: &'wire [u8; INTEGRITY_TAG_LEN],
+    packet: packet::raw::Ids<'wire>,
 }
 
 /// A destination-bound, integrity-verified Retry.
@@ -85,27 +81,22 @@ pub struct Verified<'wire, 'storage> {
 impl<'wire> Ref<'wire> {
     pub fn decode(input: &'wire [u8]) -> Result<Self, decode::Error> {
         let prefix = super::Prefix::decode(input)?.ensure(super::Type::Retry)?;
-        let Some((header, token, tag)) = prefix.ids.trailer::<INTEGRITY_TAG_LEN>() else {
+        let required = prefix.ids.end() + INTEGRITY_TAG_LEN;
+        if input.len() < required {
             return Err(decode::Error::Underflow {
                 actual: input.len(),
-                required: prefix.ids.end() + INTEGRITY_TAG_LEN,
+                required,
             });
-        };
-        Ok(Self {
-            dcid: prefix.ids.dcid(),
-            scid: prefix.ids.scid(),
-            token,
-            header,
-            integrity_tag: tag,
-        })
+        }
+        Ok(Self { packet: prefix.ids })
     }
 
     pub const fn dcid(self) -> cid::Ref<'wire> {
-        self.dcid
+        self.packet.dcid()
     }
 
     pub const fn scid(self) -> cid::Ref<'wire> {
-        self.scid
+        self.packet.scid()
     }
 
     /// Verifies Retry and promotes its token into `storage`.
@@ -116,37 +107,13 @@ impl<'wire> Ref<'wire> {
         out: &'storage mut Vec<u8>,
     ) -> Result<Option<Verified<'wire, 'storage>>, Fault> {
         out.clear();
-        if self.token.is_empty()
-            || self.dcid.into_slice() != dcid.into_slice()
-            || self.scid.into_slice() == odcid.into_slice()
+        if self.packet.tail().len() == INTEGRITY_TAG_LEN
+            || self.dcid() != dcid
+            || self.scid() == odcid
         {
             return Ok(None);
         }
-        let base = 1 + odcid.len();
-        let total = base + self.header.len();
-        out.write_slices([&[odcid.length().get()], odcid.into_slice(), self.header])
-            .map_err(|error| Fault::Allocation {
-                error,
-                requested: total,
-            })?;
-        let want = Key::try_new()
-            .and_then(|key| key.tag_from_aad(out))
-            .map_err(Fault::Crypto)?;
-        if !bool::from(self.integrity_tag[..].ct_eq(&want[..])) {
-            out.clear();
-            return Ok(None);
-        }
-        let size = self.token.len();
-        // SAFETY: Ref retains token as a suffix of header. The successful
-        // complete write admitted header.len() plus the original CID prefix
-        // in this exact exclusive vector. Token therefore fits its initialized
-        // prefix, and its original immutable source cannot alias that vector.
-        unsafe { ptr::copy_nonoverlapping(self.token.as_ptr(), out.as_mut_ptr(), size) };
-        out.truncate(size);
-        Ok(Some(Verified {
-            scid: self.scid,
-            token: out.as_slice(),
-        }))
+        raw::verify(self, odcid, out)
     }
 }
 
@@ -241,19 +208,12 @@ const _: () = assert!(size_of::<Suffix>() == 4 * size_of::<usize>());
 
 impl AsRef<[u8]> for Suffix {
     fn as_ref(&self) -> &[u8] {
-        // SAFETY: construction appends the first byte after start; exposed
-        // mutations cannot shorten or replace the retained allocation.
-        unsafe { self.storage.get_unchecked(self.start..) }
+        raw::bytes(self)
     }
 }
 
 impl AsMut<[u8]> for Suffix {
     fn as_mut(&mut self) -> &mut [u8] {
-        // SAFETY: the established nonempty suffix belongs to this exclusive
-        // allocation, and a slice cannot resize or replace it.
-        unsafe { self.storage.get_unchecked_mut(self.start..) }
+        raw::bytes_mut(self)
     }
 }
-
-// SAFETY: shared access preserves this exact allocation and suffix extent.
-unsafe impl buffer::raw::Source for Suffix {}

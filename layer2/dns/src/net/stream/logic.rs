@@ -1,5 +1,5 @@
 use dope::manifold::app::{Maintain, Park};
-use dope::manifold::client::app::SendEvents;
+use dope::manifold::client::{Destination, app::SendEvents};
 use dope::manifold::network::conn::egress::metadata::Queue;
 use std::{cell, convert::Infallible};
 
@@ -50,7 +50,7 @@ pub(crate) struct Logic<'life, 's, 'd: 'life, ID: Identity, const LANES: usize, 
     link: cell::Cell<Option<Link<'life, 's, 'd, ID, LANES, N>>>,
 }
 
-impl<'life, 's, 'd: 'life, ID: Identity, const LANES: usize, const N: usize>
+impl<'life, 's, 'd, ID: Identity, const LANES: usize, const N: usize>
     Logic<'life, 's, 'd, ID, LANES, N>
 {
     pub(crate) const fn new(
@@ -106,8 +106,8 @@ impl<'life, 's, 'd: 'life, ID: Identity, const LANES: usize, const N: usize>
     }
 }
 
-impl<'life, 's, 'd: 'life, ID: Identity, const LANES: usize, const N: usize>
-    session::Observation<'d, Self, (), ID> for Logic<'life, 's, 'd, ID, LANES, N>
+impl<'d, ID: Identity, const LANES: usize, const N: usize> session::Observation<'d, Self, (), ID>
+    for Logic<'_, '_, 'd, ID, LANES, N>
 {
     type Receipt = ();
 
@@ -122,8 +122,8 @@ impl<'life, 's, 'd: 'life, ID: Identity, const LANES: usize, const N: usize>
     }
 }
 
-impl<'w, 'life, 's, 'd: 'life + 'w, ID: Identity + 'd, const LANES: usize, const N: usize, W>
-    session::Parser<'w, 'd, W, ID> for Logic<'life, 's, 'd, ID, LANES, N>
+impl<'w, 'd: 'w, ID: Identity + 'd, const LANES: usize, const N: usize, W>
+    session::Parser<'w, 'd, W, ID> for Logic<'_, '_, 'd, ID, LANES, N>
 where
     W: wire::Spec + 'd,
 {
@@ -160,16 +160,13 @@ where
     fn decode<A: work::Admission>(
         &mut self,
         conn: &mut session::Connection<'w, 'd, ID, Self, W>,
-        (id, _, _): (
-            conn::Id<'d, ID>,
-            ready::Target<'d>,
-            Queue<'_, 'd, Self::Send>,
-        ),
+        output: Destination<'_, 'd, Self::Send, ID>,
         _: &resident::Budget<'d>,
         work: &mut A,
         close: &conn::Closing,
         driver: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
+        let id = output.id();
         if !conn.next(work, false)? {
             return Ok(false);
         }
@@ -224,11 +221,7 @@ where
     fn decode_eof<A: work::Admission>(
         &mut self,
         conn: &mut session::Connection<'w, 'd, ID, Self, W>,
-        (id, _, _): (
-            conn::Id<'d, ID>,
-            ready::Target<'d>,
-            Queue<'_, 'd, Self::Send>,
-        ),
+        output: Destination<'_, 'd, Self::Send, ID>,
         _: &resident::Budget<'d>,
         work: &mut A,
         close: &impl close::Request,
@@ -239,15 +232,15 @@ where
         }
         let (storage, _, _, _) = conn.parts();
         if let Err(error) = codec::Prefix::finish(storage.as_ref()) {
-            self.fail(error, id, close);
+            self.fail(error, output.id(), close);
         }
         *conn.clear(&self.codec) = response::raw::Pending::default();
         Ok(true)
     }
 }
 
-impl<'life, 's, 'd: 'life, ID: Identity + 'd, const LANES: usize, const N: usize>
-    SendEvents<'d, Frame, ID> for &mut Logic<'life, 's, 'd, ID, LANES, N>
+impl<'life, 'd: 'life, ID: Identity + 'd, const LANES: usize, const N: usize>
+    SendEvents<'d, Frame, ID> for &mut Logic<'life, '_, 'd, ID, LANES, N>
 {
     fn sent(
         self,
@@ -312,8 +305,8 @@ impl<'d, ID: Identity + 'd, const LANES: usize, const N: usize> app::Prepare<'d,
     }
 }
 
-impl<'w, 'life, 's, 'd: 'life + 'w, ID: Identity + 'd, const LANES: usize, const N: usize, W>
-    app::Application<'w, 'd, W, ID> for Logic<'life, 's, 'd, ID, LANES, N>
+impl<'w, 'd: 'w, ID: Identity + 'd, const LANES: usize, const N: usize, W>
+    app::Application<'w, 'd, W, ID> for Logic<'_, '_, 'd, ID, LANES, N>
 where
     W: wire::Spec + 'd,
 {
@@ -404,8 +397,8 @@ where
     }
 }
 
-impl<'w, 'life, 's, 'd: 'life + 'w, ID: Identity + 'd, const LANES: usize, const N: usize, W>
-    app::Requests<'w, 'd, W, ID> for Logic<'life, 's, 'd, ID, LANES, N>
+impl<'w, 'd: 'w, ID: Identity + 'd, const LANES: usize, const N: usize, W>
+    app::Requests<'w, 'd, W, ID> for Logic<'_, '_, 'd, ID, LANES, N>
 where
     W: wire::Spec + 'd,
 {
@@ -437,8 +430,8 @@ where
     }
 }
 
-impl<'w, 'life, 's, 'd: 'life + 'w, ID: Identity + 'd, const LANES: usize, const N: usize, W>
-    app::Connected<'w, 'd, W, ID, (), index::Server> for Logic<'life, 's, 'd, ID, LANES, N>
+impl<'w, 'd: 'w, ID: Identity + 'd, const LANES: usize, const N: usize, W>
+    app::Connected<'w, 'd, W, ID, (), index::Server> for Logic<'_, '_, 'd, ID, LANES, N>
 where
     W: wire::Spec + 'd,
 {
@@ -463,8 +456,8 @@ where
     }
 }
 
-impl<'w, 'life, 's, 'd: 'life + 'w, ID: Identity + 'd, const LANES: usize, const N: usize, W>
-    app::Exhausted<'w, 'd, W, ID> for Logic<'life, 's, 'd, ID, LANES, N>
+impl<'w, 'd: 'w, ID: Identity + 'd, const LANES: usize, const N: usize, W>
+    app::Exhausted<'w, 'd, W, ID> for Logic<'_, '_, 'd, ID, LANES, N>
 where
     W: wire::Spec + 'd,
 {

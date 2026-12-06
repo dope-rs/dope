@@ -51,16 +51,14 @@ unsafe impl<'a> Sequence for &'a mut &mut [u8] {
     }
 }
 
-pub(super) fn fields<P: buffer::raw::Source>(admit: &Admission<P>) -> (packet::Ids<'_>, &[u8]) {
+pub(super) fn fields<P: buffer::raw::Source>(
+    admit: &Admission<P>,
+) -> (packet::raw::Ids<'_>, &[u8]) {
     // SAFETY: the decoded route and token belong to this unchanged datagram.
     let input = unsafe { admit.packet.as_ref().get_unchecked(admit.route.start..) };
     let token = unsafe { input.get_unchecked(admit.route.token.clone()) };
     (
-        packet::Ids {
-            input,
-            dcid: admit.route.dcid,
-            scid: admit.route.scid,
-        },
+        unsafe { packet::raw::restore(input, admit.route.ids) },
         token,
     )
 }
@@ -69,7 +67,7 @@ pub(super) fn open<P: buffer::raw::Mutable>(
     mut admit: Admission<P>,
     key: &crypto::Key<kind::Initial, origin::Peer, op::Open>,
 ) -> Result<(Admission<Datagram<P>>, Option<error::Error>), conn::Error> {
-    let dcid = admit.route.dcid;
+    let ids = admit.route.ids;
     let mut failure = None;
     loop {
         let start = admit.route.start;
@@ -79,7 +77,7 @@ pub(super) fn open<P: buffer::raw::Mutable>(
         let plain = Protected::<kind::Initial, _>::new(
             packet,
             Proof {
-                scid: admit.route.scid,
+                ids: admit.route.ids,
                 pn_offset: admit.route.pn_offset,
             },
         )
@@ -104,7 +102,7 @@ pub(super) fn open<P: buffer::raw::Mutable>(
         };
         let bytes = admit.packet.as_ref();
         // SAFETY: decryption does not change the admitted first packet's CID bytes.
-        let original = unsafe { dcid.get(bytes) };
+        let original = unsafe { packet::raw::restore(bytes, ids) }.dcid();
         match Route::next(bytes, len.get(), original) {
             Ok(Some(route)) => {
                 failure.get_or_insert(error);
@@ -128,7 +126,7 @@ pub(super) fn scid<K: kind::Long, P: buffer::raw::Source>(
     packet: &Protected<K, P>,
 ) -> cid::Ref<'_> {
     // SAFETY: parsing binds the decoded extent to this exact stable source.
-    unsafe { packet.proof.scid.get(packet.packet.as_ref()) }
+    unsafe { packet::raw::restore(packet.packet.as_ref(), packet.proof.ids) }.scid()
 }
 
 pub(super) fn body<K: kind::Long, P: buffer::raw::Source>(packet: &Decrypted<K, P>) -> &[u8] {

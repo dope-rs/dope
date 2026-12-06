@@ -7,12 +7,13 @@ use crate::{
         receive::{Failure, limits::Retention},
     },
     client::{
+        Destination,
         close::{self, Request as _},
         conn,
         session::{
             self,
             codec::{self, staging},
-            response::{self, work},
+            response::{self, Resume as _, work},
         },
     },
     network::{
@@ -20,7 +21,7 @@ use crate::{
         wire::{self, domain, receive::Chunk},
     },
 };
-use codec::Codec as _;
+use codec::{Codec as _, storage::Access as _};
 use dope_core::driver::{
     self,
     route::{Identity, table::conn::Capacity},
@@ -37,7 +38,7 @@ fn run<'w, 'd: 'w, const CHUNK: bool, ID: Identity + 'd, N, W, A: work::Admissio
     (app, storage, conn): super::Active<'_, 'w, 'd, ID, N, W>,
     (control, close, requests, rearm, pending, queued): super::Ingress<'_, '_, 'w, 'd, ID, W>,
     work: &mut A,
-    (id, ready, sink): session::Destination<'_, 'd, ID, N::Send>,
+    output: Destination<'_, 'd, N::Send, ID>,
     driver: &mut driver::Local<'d>,
 ) -> Result<(), Failure>
 where
@@ -45,19 +46,14 @@ where
     N: session::Parser<'w, 'd, W, ID>,
 {
     let result = 'parse: {
-        match &conn.continuation {
-            response::raw::Pending::Idle(_) => {}
-            response::raw::Pending::InputReady => {
-                conn.continuation = response::raw::Pending::default()
-            }
-            response::raw::Pending::Ready(_) if !CHUNK => {
-                // SAFETY: the matched Ready variant owns this unchanged final payload.
-                let pending = unsafe { response::raw::Ready::new(&mut conn.continuation) };
-                <N::Pending as response::Resume<'d, N, N::ConnState, ID>>::resume(
+        match conn.continuation.poll_resume() {
+            task::Poll::Ready(None) => {}
+            task::Poll::Ready(Some(pending)) if !CHUNK => {
+                N::Pending::resume(
                     pending,
                     app,
                     &mut conn.conn_state,
-                    id,
+                    output.id,
                     work,
                     close,
                     driver,
@@ -66,12 +62,8 @@ where
                     break 'parse Ok(());
                 }
             }
-            response::raw::Pending::InputBlocked | response::raw::Pending::Blocked(_) if !CHUNK => {
-                break 'parse Ok(());
-            }
-            response::raw::Pending::Ready(_)
-            | response::raw::Pending::InputBlocked
-            | response::raw::Pending::Blocked(_) => {
+            task::Poll::Pending if !CHUNK => break 'parse Ok(()),
+            task::Poll::Ready(Some(_)) | task::Poll::Pending => {
                 break 'parse Err(Failure::Contract);
             }
         }
@@ -79,27 +71,15 @@ where
             if !close.status().is_receiving() {
                 break 'parse Ok(());
             }
-            let again = match app.decode(
-                conn,
-                (id, ready, sink),
-                &storage.budget,
-                work,
-                close,
-                driver,
-            ) {
+            let again = match app.decode(conn, output, &storage.budget, work, close, driver) {
                 Ok(again) => again,
                 Err(cause) => {
                     conn.continuation = response::raw::Pending::default();
                     break 'parse Err(cause);
                 }
             };
-            match &conn.continuation {
-                response::raw::Pending::Idle(_) if again => {}
-                response::raw::Pending::Idle(_)
-                | response::raw::Pending::InputReady
-                | response::raw::Pending::InputBlocked
-                | response::raw::Pending::Ready(_)
-                | response::raw::Pending::Blocked(_) => break 'parse Ok(()),
+            if !again || !matches!(conn.continuation, response::raw::Pending::Idle(_)) {
+                break 'parse Ok(());
             }
         }
     };
@@ -230,16 +210,17 @@ where
     }
 
     fn receive<'turn>(
-        (app, storage, conn): super::Active<'_, 'w, 'd, ID, N, W>,
-        (control, close, requests, rearm, pending, queued): super::Ingress<'_, '_, 'w, 'd, ID, W>,
+        mut active: super::Active<'_, 'w, 'd, ID, N, W>,
+        ingress: super::Ingress<'_, '_, 'w, 'd, ID, W>,
         chunk: Chunk<'w, 'd, W>,
         receipt: <N::Observation as session::Observation<'d, N, N::ConnState, ID>>::Receipt,
         mut work: Work<'turn, 'd>,
-        (id, ready, sink): session::Destination<'_, 'd, ID, N::Send>,
+        output: Destination<'_, 'd, N::Send, ID>,
         driver: &mut driver::Local<'d>,
     ) -> Result<(), Failure> {
+        let (app, _, conn) = &mut active;
         let prefix = !conn.is_empty();
-        let received = &mut N::Codec::edit(&mut conn.input.0).0.received;
+        let received = &mut conn.input.0.edit().0.received;
         match received {
             codec::Received::Vacant(_) => {
                 *received = codec::Received::Chunk {
@@ -256,39 +237,28 @@ where
                 return Err(Failure::Contract);
             }
         }
+        let (_, close, ..) = &ingress;
         app.received(
             receipt,
             prefix,
-            id,
+            output.id,
             &mut conn.conn_state,
             close,
             driver.region_token(),
         );
-        run::<true, ID, N, W, _>(
-            (app, storage, conn),
-            (control, close, requests, rearm, pending, queued),
-            &mut work,
-            (id, ready, sink),
-            driver,
-        )
+        run::<true, ID, N, W, _>(active, ingress, &mut work, output, driver)
     }
 
     fn resume<'turn>(
-        (app, storage, conn): super::Active<'_, 'w, 'd, ID, N, W>,
-        (control, close, requests, rearm, pending, queued): super::Ingress<'_, '_, 'w, 'd, ID, W>,
+        active: super::Active<'_, 'w, 'd, ID, N, W>,
+        ingress: super::Ingress<'_, '_, 'w, 'd, ID, W>,
         work: Work<'turn, 'd>,
         permit: Permit<'turn, 'd>,
-        (id, ready, sink): session::Destination<'_, 'd, ID, N::Send>,
+        output: Destination<'_, 'd, N::Send, ID>,
         driver: &mut driver::Local<'d>,
     ) -> Result<(), Failure> {
         let mut work = work::Reserve::new(work, permit);
-        run::<false, ID, N, W, _>(
-            (app, storage, conn),
-            (control, close, requests, rearm, pending, queued),
-            &mut work,
-            (id, ready, sink),
-            driver,
-        )
+        run::<false, ID, N, W, _>(active, ingress, &mut work, output, driver)
     }
 
     fn close<'turn>(
@@ -296,12 +266,13 @@ where
         close: &mut conn::Packed,
         mut work: Work<'turn, 'd>,
         pending: pending::Handle<'_, 'd, ID>,
-        (id, ready, sink): session::Destination<'_, 'd, ID, N::Send>,
+        output: Destination<'_, 'd, N::Send, ID>,
         request: close::Reason,
         driver: &mut driver::Local<'d>,
     ) -> task::Poll<()> {
         use conn::ClosePhase;
 
+        let id = output.id;
         if matches!(close.phase, ClosePhase::Withdrawing | ClosePhase::Requested) {
             close.rule = close.rule.merge(close::Directive::reconnect(request));
             close.phase = ClosePhase::Quarantining;
@@ -319,26 +290,16 @@ where
                     conn.continuation = response::raw::Pending::default();
                 }
             }
-            match &conn.continuation {
-                response::raw::Pending::Ready(_) => {
-                    // SAFETY: quarantine leaves this matched Ready payload unchanged.
-                    let pending = unsafe { response::raw::Ready::new(&mut conn.continuation) };
-                    <N::Pending as response::Resume<'d, N, N::ConnState, ID>>::resume(
-                        pending,
-                        app,
-                        &mut conn.conn_state,
-                        id,
-                        &mut work,
-                        Cell::from_mut(close),
-                        driver,
-                    );
-                }
-                response::raw::Pending::InputReady => {
-                    conn.continuation = response::raw::Pending::default()
-                }
-                response::raw::Pending::Idle(_)
-                | response::raw::Pending::InputBlocked
-                | response::raw::Pending::Blocked(_) => {}
+            if let task::Poll::Ready(Some(pending)) = conn.continuation.poll_resume() {
+                N::Pending::resume(
+                    pending,
+                    app,
+                    &mut conn.conn_state,
+                    id,
+                    &mut work,
+                    Cell::from_mut(close),
+                    driver,
+                );
             }
             if matches!(conn.continuation, response::raw::Pending::InputBlocked)
                 && (!matches!(phase, ClosePhase::Retiring)
@@ -353,7 +314,7 @@ where
                 if matches!(reason, close::Reason::Remote) {
                     match app.decode_eof(
                         conn,
-                        (id, ready, sink),
+                        output,
                         &storage.budget,
                         &mut work,
                         Cell::from_mut(close),

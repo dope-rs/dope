@@ -13,7 +13,6 @@ use crate::{conn, proto::datagram};
 pub(crate) mod batch;
 
 pub(in crate::conn) mod builder;
-mod effects;
 pub(crate) mod packet;
 pub(crate) mod permit;
 mod stage;

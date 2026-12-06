@@ -60,14 +60,17 @@ impl Table {
         let next = NonZero::<usize>::MIN
             .checked_add(self.len)
             .ok_or(Reason::Full)?;
-        if next.get() > self.limit() || !self.pools.can_admit(demand) {
+        if next.get() > self.limit() {
             return Err(Reason::Full);
         }
-        let Self { rings, pools, .. } = self;
-        let ring = epoch.bind_mut(rings).try_grow(pn)?;
-        let pools = pools.try_grow(demand)?;
+        let controls = self.pools.controls.plan(demand.controls.get())?;
+        let streams = self.pools.streams.plan(demand.streams.get())?;
+        let ring = epoch.bind_mut(&mut self.rings).try_grow(pn)?;
+        let controls = controls.try_alloc()?;
+        let streams = streams.try_alloc()?;
         ring.commit();
-        pools.commit();
+        controls.commit();
+        streams.commit();
         Ok(next)
     }
 
@@ -82,8 +85,8 @@ impl Table {
     ) -> Option<time::Instant> {
         let ring = epoch.bind(&self.rings);
         let lowest = largest.saturating_sub(PACKET_THRESHOLD - 1);
-        (lowest..=largest)
-            .filter_map(|pn| ring.get(pn))
+        ring.since(lowest)
+            .take_while(|packet| packet.pn.get() <= largest)
             .map(|packet| packet.sent_time)
             .min()
     }
@@ -117,15 +120,13 @@ impl Table {
             flight,
         } = self;
         let ring = epoch.bind_mut(rings);
-        let len = ring.len();
-        for offset in 0..len {
-            // SAFETY: this lexical pass owns the unchanged window and visits each original row once.
-            let packet = unsafe { ring.packet_at(offset) };
-            *flight -= packet.flight();
-            drop(pools.drain(packet));
-        }
-        // SAFETY: every original packet and both carrier lists have been consumed.
-        unsafe { ring.finish::<false>(len, len, 0, total) };
+        ring.retain::<false, _>(total, |scan| {
+            while let Some(row) = scan.next() {
+                let packet = row.remove();
+                *flight -= packet.flight();
+                drop(pools::raw::drain(pools, packet));
+            }
+        });
     }
 
     pub(in crate::conn) fn requeue<'d, const EARLY: bool, const DOMAIN: u8, B: stream::Recv>(
@@ -141,23 +142,17 @@ impl Table {
             flight,
         } = self;
         let ring = conn::Epoch::Application.bind_mut(rings);
-        let len = ring.len();
-        let mut edge = 0;
-        let mut holes = 0;
-        for offset in 0..len {
-            // SAFETY: the original bounded row is untouched; compaction only writes behind this pass.
-            let packet = unsafe { ring.packet_at(offset) };
-            if !EARLY || packet.transmission.is_early() {
-                removed(offset, &mut edge, &mut holes);
-                *flight -= packet.flight();
-                lose_packet(pools, packet, control, session, streams);
-            } else {
-                // SAFETY: holes refer only to selected original rows preceding this survivor.
-                unsafe { ring.retain::<false>(offset, holes) };
+        ring.retain::<false, _>(total, |scan| {
+            while let Some(mut row) = scan.next() {
+                if !EARLY || row.packet().transmission.is_early() {
+                    let packet = row.remove();
+                    *flight -= packet.flight();
+                    lose_packet(pools, packet, control, session, streams);
+                } else {
+                    row.keep();
+                }
             }
-        }
-        // SAFETY: all survivors have moved once to the pass's retained range.
-        unsafe { ring.finish::<false>(len, edge, holes, total) };
+        });
     }
 }
 
@@ -169,7 +164,7 @@ fn lose_packet<'d, const DOMAIN: u8, B: stream::Recv>(
     streams: &mut State<'d, B>,
 ) {
     let crypto = packet.crypto;
-    let (controls, sends) = pools.drain(packet);
+    let (controls, sends) = pools::raw::drain(pools, packet);
     if let Some(handle) = crypto {
         session.crypto.deliveries.lose(handle);
     }
@@ -178,14 +173,6 @@ fn lose_packet<'d, const DOMAIN: u8, B: stream::Recv>(
     }
     for handle in sends {
         streams.transmit.deliveries.lose(handle);
-    }
-}
-
-fn removed(step: usize, edge: &mut usize, holes: &mut usize) {
-    if step == *edge {
-        *edge += 1;
-    } else {
-        *holes += 1;
     }
 }
 
@@ -237,64 +224,51 @@ pub(in crate::conn) fn try_loss<'d, const DOMAIN: u8, B: stream::Recv>(
                 continue;
             }
             let ring = epoch.bind_mut(rings);
-            let len = ring.len();
-            let mut edge = 0;
-            let mut holes = 0;
-            let mut offset = 0;
-            while offset < len {
-                // SAFETY: this offset is below the original len; compaction writes only into visited rows.
-                let packet = unsafe { ring.packet_at(offset) };
-                let pn = packet.pn.get();
-                if pn >= limit {
-                    if pn > largest {
-                        break;
+            ring.retain::<false, _>(total, |scan| {
+                while let Some(mut row) = scan.next() {
+                    let packet = row.packet();
+                    let pn = packet.pn.get();
+                    if pn >= limit {
+                        if pn > largest {
+                            break;
+                        }
+                        let Some(cutoff) = cutoff else {
+                            break;
+                        };
+                        if packet.sent_time > cutoff {
+                            row.keep();
+                            continue;
+                        }
                     }
-                    let Some(cutoff) = cutoff else {
-                        break;
-                    };
-                    if packet.sent_time > cutoff {
-                        // SAFETY: selected holes precede this retained original row.
-                        unsafe { ring.retain::<false>(offset, holes) };
-                        offset += 1;
-                        continue;
+                    let packet = row.remove();
+                    *flight -= packet.flight();
+                    let sent = packet.sent_time;
+                    let probe = cc::Packet::from_epoch(epoch, packet.pn)
+                        .and_then(|packet| cc.packet_lost(packet));
+                    let reduce = packet.transmission.is_flight() && probe.is_none();
+                    let elicits = packet.transmission.is_eliciting() && reduce;
+                    if let Some(period) = period
+                        && matches!(
+                            epoch.bind_mut(&mut recovery.streaks).lost(
+                                packet.pn,
+                                sent,
+                                elicits,
+                                packet.transmission.has_after(),
+                                period,
+                            ),
+                            recovery::Finding::Persistent
+                        )
+                    {
+                        persist = true;
+                    }
+                    lose_packet(pools, packet, control, session, streams);
+                    any = true;
+                    if reduce {
+                        latest =
+                            Some(latest.map_or(sent, |latest: time::Instant| latest.max(sent)));
                     }
                 }
-                removed(offset, &mut edge, &mut holes);
-                *flight -= packet.flight();
-                let sent = packet.sent_time;
-                let probe = cc::Packet::from_epoch(epoch, packet.pn)
-                    .and_then(|packet| cc.packet_lost(packet));
-                let reduce = packet.transmission.is_flight() && probe.is_none();
-                let elicits = packet.transmission.is_eliciting() && reduce;
-                if let Some(period) = period
-                    && matches!(
-                        epoch.bind_mut(&mut recovery.streaks).lost(
-                            packet.pn,
-                            sent,
-                            elicits,
-                            packet.transmission.has_after(),
-                            period,
-                        ),
-                        recovery::Finding::Persistent
-                    )
-                {
-                    persist = true;
-                }
-                lose_packet(pools, packet, control, session, streams);
-                any = true;
-                if reduce {
-                    latest = Some(latest.map_or(sent, |latest: time::Instant| latest.max(sent)));
-                }
-                offset += 1;
-            }
-            if holes != 0 {
-                for offset in offset..len {
-                    // SAFETY: sorted packet numbers exclude this suffix from selection.
-                    unsafe { ring.retain::<false>(offset, holes) };
-                }
-            }
-            // SAFETY: all selection and delivery effects ended before this terminal layout update.
-            unsafe { ring.finish::<false>(len, edge, holes, total) };
+            });
         }
     }
     if let Some(latest) = latest {
@@ -311,8 +285,8 @@ pub(in crate::conn) fn try_loss<'d, const DOMAIN: u8, B: stream::Recv>(
 
 const _: () = {
     assert!(usize::BITS <= 64);
-    assert!(std::mem::size_of::<Table>() == 15 * std::mem::size_of::<usize>());
+    assert!(size_of::<Table>() == 15 * size_of::<usize>());
 };
 
-mod ack;
+pub(in crate::conn) mod ack;
 pub(in crate::conn::output) mod raw;

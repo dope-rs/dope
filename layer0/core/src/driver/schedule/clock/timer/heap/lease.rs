@@ -12,7 +12,7 @@ pub struct Lease<'id, Tag = ()> {
     brand: marker::PhantomData<fn(&'id Tag) -> &'id Tag>,
 }
 
-impl<'id, Tag> Lease<'id, Tag> {
+impl<Tag> Lease<'_, Tag> {
     pub(super) fn new(slot: num::NonZero<u32>) -> Self {
         Self {
             slot,

@@ -1,5 +1,3 @@
-use std::mem;
-
 use dope_sys::{
     memory,
     memory::{
@@ -12,13 +10,14 @@ use dope_sys::{
 };
 
 use crate::reactor::{
-    buffers::{self, Canary, Create},
+    buffers::{self, Canary, Cleanup, Create},
     cq::Buffer,
 };
 
 impl<L: memory::raw::Canary> canary::raw::Storage for Canary<L> {
     type Layout = L;
     type Index = Buffer;
+    type State = Cleanup;
     type Error = Create;
 
     fn new() -> Result<Self, Create> {
@@ -28,17 +27,6 @@ impl<L: memory::raw::Canary> canary::raw::Storage for Canary<L> {
             Err(state) => return Err(state.close(context)),
         };
         Ok(Self { producer, context })
-    }
-
-    unsafe fn option(&mut self) -> &libc::c_int {
-        const { assert!(mem::align_of::<libc::c_int>() <= 4096) };
-        let value = self.context.as_ptr().cast_mut().cast::<libc::c_int>();
-        // SAFETY: Canary's layout admits this scalar in its page-aligned mapping;
-        // the caller excludes every outstanding kernel access and scalar borrow.
-        unsafe {
-            value.write(1);
-            &*value
-        }
     }
 
     unsafe fn inspect<E>(

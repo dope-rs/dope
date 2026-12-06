@@ -19,7 +19,6 @@ use dope::manifold::network::wire::receive::{
 };
 use dope::manifold::network::wire::send::{Availability, Consume as _, Store as _};
 use dope_test::harness::Executor;
-use dope_test::reclaim::Events;
 use dope_tls::{
     config::keys::Identity,
     tls::{
@@ -213,9 +212,8 @@ fn pool_return() {
 
 #[test]
 fn cancelled_waiter() {
-    let mut reports = Events::default();
     Executor((), settings::Config::default())
-        .try_run(&mut reports, |core| {
+        .try_clean(|core| {
             let driver = core.driver();
             let site = driver.driver_ref();
             let slots =
@@ -333,5 +331,4 @@ fn cancelled_waiter() {
             assert!(!run.is_ready());
         })
         .expect("driver lifecycle");
-    reports.assert_empty();
 }

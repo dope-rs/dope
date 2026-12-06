@@ -30,6 +30,16 @@ impl<P> Pending<P> {
         Ready { pending: self }
     }
 
+    pub(in crate::client) fn poll_resume(&mut self) -> task::Poll<Option<Ready<'_, P>>> {
+        match self {
+            Self::Ready(_) => return task::Poll::Ready(Some(Ready { pending: self })),
+            Self::InputBlocked | Self::Blocked(_) => return task::Poll::Pending,
+            Self::InputReady => *self = Self::default(),
+            Self::Idle(_) => {}
+        }
+        task::Poll::Ready(None)
+    }
+
     pub fn clear(&mut self) -> &mut MaybeUninit<P> {
         *self = Self::Idle(MaybeUninit::uninit());
         // SAFETY: Idle is active. Its repr(u8) payload follows the one-byte
@@ -78,13 +88,7 @@ pub struct Ready<'a, P> {
     pending: &'a mut Pending<P>,
 }
 
-impl<'a, P> Ready<'a, P> {
-    /// # Safety
-    /// The borrowed enum is its initialized Ready variant.
-    pub(in crate::client) unsafe fn new(pending: &'a mut Pending<P>) -> Self {
-        Self { pending }
-    }
-
+impl<P> Ready<'_, P> {
     pub fn get_mut(&mut self) -> &mut P {
         // SAFETY: construction proves Ready, and this borrow cannot outlive self.
         unsafe {

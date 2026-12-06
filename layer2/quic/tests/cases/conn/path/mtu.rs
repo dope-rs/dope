@@ -132,9 +132,8 @@ fn connect(case: Case) {
     socket.nonblock(true);
     let address = socket.local_addr().expect("server address");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-    let mut teardown = Teardown::new([route::Id::fixed::<0>()]);
-    Executor(source, settings)
-        .try_run(&mut teardown, |core| {
+    Teardown::new([route::Id::fixed::<0>()])
+        .try_run(Executor(source, settings), |core| {
             let deadline = core
                 .driver_ref()
                 .clock()
@@ -145,130 +144,134 @@ fn connect(case: Case) {
                 .bind::<_, owner::Owned>(Auth::default(), core.driver())
                 .expect("client endpoint");
             let remote = endpoint.local_addr();
-            session::Session::run_for(core, endpoint, TIMEOUT, |app| {
-                let handle = once(app, (), WAIT, |Step(mut endpoint, step)| {
-                    assert!(!deadline.is_due(step.now()));
-                    let handle = endpoint
-                        .connect(step.now(), address, &auth, options, id.as_slice().to_vec())
-                        .expect("client connection");
-                    if !prefer {
-                        assert_live(endpoint.connections(step.now()), handle, |mut conn| {
-                            assert_eq!(conn.view().payload_max(), None);
-                            assert_eq!(
-                                conn.packets().try_datagram(b"x".to_vec()),
-                                Err(errors::SendFailure::Unsupported(b"x".to_vec()))
-                            );
-                        });
-                    }
-                    handle
-                })
-                .expect("connect");
-                let mut peer = path::Link {
-                    session: server,
-                    handle,
-                    deadline,
-                    remote,
-                };
-                let mut buffer = [0; 65_535];
-                let initial = loop {
-                    if let Some(wire) =
-                        udp::recv(&socket, remote, &mut buffer).expect("receive datagram")
-                    {
-                        assert!(wire.len() >= 1_200);
-                        break wire;
-                    }
-                    cid::advance(app, deadline).expect("peer exchange");
-                };
-                let endpoint = app.inspect();
-                let (_, _, view) = endpoint.inspect(handle).expect("Initial flight");
-                assert!(view.output().recovery.packet_journals.flight() >= 1_200);
-                let _ = peer
-                    .session
-                    .receive(initial, &socket, remote, None)
-                    .expect("server Initial");
-                peer.session
-                    .send(&socket, remote)
-                    .expect("server first flight");
-
-                let mut probe = None;
-                loop {
-                    if let Some(wire) =
-                        udp::recv(&socket, remote, &mut buffer).expect("receive datagram")
-                    {
-                        assert!(wire.len() <= 65_507);
-                        if let Some(wire) = peer
-                            .session
-                            .receive(wire, &socket, remote, None)
-                            .expect("client flight")
-                            && !prefer
+            session::PROPAGATE
+                .run_for(core, endpoint, TIMEOUT, |app| {
+                    let handle = once(app, (), WAIT, |Step(mut endpoint, step)| {
+                        assert!(!deadline.is_due(step.now()));
+                        let handle = endpoint
+                            .connect(step.now(), address, &auth, options, id.as_slice().to_vec())
+                            .expect("client connection");
+                        if !prefer {
+                            assert_live(endpoint.connections(step.now()), handle, |mut conn| {
+                                assert_eq!(conn.view().payload_max(), None);
+                                assert_eq!(
+                                    conn.packets().try_datagram(b"x".to_vec()),
+                                    Err(errors::SendFailure::Unsupported(b"x".to_vec()))
+                                );
+                            });
+                        }
+                        handle
+                    })
+                    .expect("connect");
+                    let mut peer = path::Link {
+                        session: server,
+                        handle,
+                        deadline,
+                        remote,
+                    };
+                    let mut buffer = [0; 65_535];
+                    let initial = loop {
+                        if let Some(wire) =
+                            udp::recv(&socket, remote, &mut buffer).expect("receive datagram")
                         {
-                            let len = wire.len();
-                            let number = peer
+                            assert!(wire.len() >= 1_200);
+                            break wire;
+                        }
+                        cid::advance(app, deadline).expect("peer exchange");
+                    };
+                    let endpoint = app.inspect();
+                    let (_, _, view) = endpoint.inspect(handle).expect("Initial flight");
+                    assert!(view.output().recovery.packet_journals.flight() >= 1_200);
+                    let _ = peer
+                        .session
+                        .receive(initial, &socket, remote, None)
+                        .expect("server Initial");
+                    peer.session
+                        .send(&socket, remote)
+                        .expect("server first flight");
+
+                    let mut probe = None;
+                    loop {
+                        if let Some(wire) =
+                            udp::recv(&socket, remote, &mut buffer).expect("receive datagram")
+                        {
+                            assert!(wire.len() <= 65_507);
+                            if let Some(wire) = peer
                                 .session
-                                .open(wire)
-                                .expect("authenticated client flight")
-                                .number()
-                                .get();
-                            if len > 1_200 {
-                                if matches!(case, Case::Discovery(_)) {
-                                    assert!(
-                                        probe.replace((number, len)).is_none(),
-                                        "one outstanding probe"
-                                    );
-                                } else {
-                                    assert!(!matches!(case, Case::MinimumUdp), "peer UDP limit");
+                                .receive(wire, &socket, remote, None)
+                                .expect("client flight")
+                                && !prefer
+                            {
+                                let len = wire.len();
+                                let number = peer
+                                    .session
+                                    .open(wire)
+                                    .expect("authenticated client flight")
+                                    .number()
+                                    .get();
+                                if len > 1_200 {
+                                    if matches!(case, Case::Discovery(_)) {
+                                        assert!(
+                                            probe.replace((number, len)).is_none(),
+                                            "one outstanding probe"
+                                        );
+                                    } else {
+                                        assert!(
+                                            !matches!(case, Case::MinimumUdp),
+                                            "peer UDP limit"
+                                        );
+                                    }
                                 }
                             }
+                            peer.session.send(&socket, remote).expect("server flight");
                         }
-                        peer.session.send(&socket, remote).expect("server flight");
-                    }
-                    let endpoint = app.inspect();
-                    let errors = &endpoint.handler().errors;
-                    if let Some(error) = errors.first() {
-                        assert!(matches!(case, Case::Preferred { empty: true }));
-                        assert!(matches!(
-                            error,
-                            errors::Receive::Packet(conn::Error::TransportParameterMismatch)
-                        ));
-                        break;
-                    }
-                    let (_, _, view) = endpoint.inspect(handle).expect("live client");
-                    if prefer {
-                        if view.output().lifecycle.state.is_ready() {
-                            assert!(matches!(case, Case::Preferred { empty: false }));
+                        let endpoint = app.inspect();
+                        let errors = &endpoint.handler().errors;
+                        if let Some(error) = errors.first() {
+                            assert!(matches!(case, Case::Preferred { empty: true }));
+                            assert!(matches!(
+                                error,
+                                errors::Receive::Packet(conn::Error::TransportParameterMismatch)
+                            ));
                             break;
                         }
-                    } else if view.output().lifecycle.handshake_confirmed
-                        && (probe.is_some() || !matches!(case, Case::Discovery(_)))
-                    {
-                        break;
+                        let (_, _, view) = endpoint.inspect(handle).expect("live client");
+                        if prefer {
+                            if view.output().lifecycle.state.is_ready() {
+                                assert!(matches!(case, Case::Preferred { empty: false }));
+                                break;
+                            }
+                        } else if view.output().lifecycle.handshake_confirmed
+                            && (probe.is_some() || !matches!(case, Case::Discovery(_)))
+                        {
+                            break;
+                        }
+                        cid::advance(app, deadline).expect("peer exchange");
                     }
-                    cid::advance(app, deadline).expect("peer exchange");
-                }
-                if !prefer {
-                    limits(app, &peer, id.as_slice().len(), case);
-                    match case {
-                        Case::MinimumUdp => foreign_path(app, &mut peer, &socket),
-                        Case::Discovery(ceiling) => discover(
-                            app,
-                            &mut peer,
-                            &socket,
-                            &mut buffer,
-                            id.as_slice().len(),
-                            ceiling,
-                            probe.expect("initial PMTU probe"),
-                        ),
-                        _ => {}
+                    if !prefer {
+                        limits(app, &peer, id.as_slice().len(), case);
+                        match case {
+                            Case::MinimumUdp => foreign_path(app, &mut peer, &socket),
+                            Case::Discovery(ceiling) => discover(
+                                app,
+                                &mut peer,
+                                &socket,
+                                &mut buffer,
+                                id.as_slice().len(),
+                                ceiling,
+                                probe.expect("initial PMTU probe"),
+                            ),
+                            _ => {}
+                        }
                     }
-                }
-                stop.fire().expect("shutdown");
-                app.run(TIMEOUT).map(|_| ())
-            })
-            .expect("session retirement")
-            .expect("client application");
+                    stop.fire().expect("shutdown");
+                    app.run(TIMEOUT).map(|_| ())
+                })
+                .expect("session retirement")
+                .expect("client application");
         })
-        .expect("driver retirement");
-    teardown.verify().expect("endpoint retirement");
+        .expect("driver retirement")
+        .expect("endpoint retirement");
 }
 
 fn limits<'d>(

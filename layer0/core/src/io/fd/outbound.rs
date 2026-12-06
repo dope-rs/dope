@@ -34,14 +34,13 @@ impl<B: route::Tag> Drop for Reserved<'_, B> {
 impl<'d, B: route::Tag> Reserved<'d, B> {
     /// The framework route cannot reserve an application descriptor range.
     pub fn try_new(driver: &driver::Local<'d>, count: table::Capacity) -> Result<Self, Error> {
-        driver.driver_ref().descriptors().try_reserve::<B>(count)
-    }
-
-    pub(crate) fn new(driver: driver::Reference<'d>) -> Self {
-        Self {
+        let driver = driver.driver_ref();
+        domain::Outbound::from(driver.descriptors().domain())
+            .try_assign(route::Id::for_tag::<B>(), count)?;
+        Ok(Self {
             driver,
             brand: PhantomData,
-        }
+        })
     }
 
     /// Binds this route's pool target to its physical descriptor slot.

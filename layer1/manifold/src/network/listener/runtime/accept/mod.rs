@@ -1,5 +1,5 @@
 use dope_core::dope_sys::io::reactor::event::{Report, kind};
-use std::{net, pin};
+use std::pin;
 
 use crate::network::conn::pool;
 use dope_core::{
@@ -18,8 +18,7 @@ use o3::{alloc, base::time::Positive};
 type Route<ID> = <ID as route::Materialize<kind::Accept>>::With;
 type Binding<'n, 'd, ID> = (Accept<'n, 'd, ID, ()>, flight::Need<Route<ID>>);
 
-pub(in crate::network::listener) use peers::Admission;
-use peers::Quota;
+use sealed::peers::{Full, Peers};
 use table::conn::Capacity;
 
 use crate::{
@@ -29,13 +28,15 @@ use crate::{
 
 pub(in crate::network::listener) mod mode;
 pub(in crate::network::listener) mod open;
-mod peers;
-pub(in crate::network::listener) mod phase;
+pub(in crate::network::listener) mod sealed;
+
+#[repr(transparent)]
+pub(in crate::network::listener) struct Admission<'d, ID: Identity>(pool::Physical<'d, ID>);
 
 enum Rejection<E> {
     Unavailable,
     IdentityExhausted,
-    Peer(peers::Full),
+    Peer(Full),
     Application(E),
 }
 
@@ -62,14 +63,14 @@ pub(in crate::network::listener) struct Accept<
     pub(in crate::network::listener) mode: mode::Mode<'d, ID>,
     capacity: Capacity,
     options: option::Set,
-    quota: Quota<'d, ID>,
+    quota: Option<Peers<'d, ID>>,
     pub(in crate::network::listener) watch: &'n Watch<'d>,
     pub(in crate::network::listener) retry: Option<clock::Deadline<'d>>,
 }
 
 pub(in crate::network::listener) struct Prepared<'d, ID: Identity> {
     capacity: Capacity,
-    quota: Quota<'d, ID>,
+    quota: Option<Peers<'d, ID>>,
 }
 
 impl<'d, ID: Identity> Prepared<'d, ID> {
@@ -80,7 +81,10 @@ impl<'d, ID: Identity> Prepared<'d, ID> {
     ) -> Result<Self, creation::Error> {
         Ok(Self {
             capacity,
-            quota: Quota::try_new(capacity.into(), policy, hash)?,
+            quota: match policy.limit() {
+                Some(limit) => Some(Peers::try_new(capacity.into(), limit, hash)?),
+                None => None,
+            },
         })
     }
 
@@ -98,7 +102,7 @@ impl<'d, ID: Identity> Prepared<'d, ID> {
         let total = table::Capacity::from(capacity);
         let edge = indices::Edge::from(capacity);
         let routes = fd.driver().targets::<Route<ID>>();
-        let (flights, mode) = if A::PEER_ADDRESS || quota.is_limited() {
+        let (flights, mode) = if A::PEER_ADDRESS || quota.is_some() {
             let cap = total.count().get().min(MAX_ONESHOT_LANES) as u16;
             let flights = flight::Need::new(flight::Capacity::capped::<MAX_ONESHOT_LANES>(total));
             (flights, mode::Mode::try_oneshot(routes, edge, cap)?)
@@ -152,7 +156,7 @@ impl<'n, 'd, ID: Identity> Accept<'n, 'd, ID, ()> {
     }
 }
 
-impl<'n, 'd, ID: Identity> Accept<'n, 'd, ID> {
+impl<'d, ID: Identity> Accept<'_, 'd, ID> {
     pub(in crate::network::listener) fn failed(self: pin::Pin<&mut Self>, error: AcceptError) {
         self.project().watch.record(error);
     }
@@ -215,14 +219,8 @@ impl<'n, 'd, ID: Identity> Accept<'n, 'd, ID> {
         self: pin::Pin<&mut Self>,
         admit: Admission<'d, ID>,
     ) {
-        self.project().quota.release(admit);
-    }
-
-    fn admit(
-        self: pin::Pin<&mut Self>,
-        key: pool::Key<'d, ID>,
-        ip: net::IpAddr,
-    ) -> Result<Option<Admission<'d, ID>>, peers::Full> {
-        self.project().quota.admit(key, ip)
+        if let Some(peers) = self.project().quota {
+            peers.release(admit);
+        }
     }
 }

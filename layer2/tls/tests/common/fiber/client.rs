@@ -1,6 +1,6 @@
-use dope::core::executor::{Build as _, session::Session};
+use dope::core::executor::{Build as _, session::PROPAGATE};
 use rustls::ClientConnection;
-use std::{io::Write as _, sync::Arc};
+use std::{io::Write as _, process::Termination, sync::Arc};
 
 use dope::core::{
     driver::{
@@ -17,7 +17,10 @@ use dope::manifold::{
 use dope::net::tcp::Tcp;
 use dope_fiber::net::{client, error::read};
 use dope_test::{
-    harness::{peer::AcceptScript, scenario::TIMEOUT},
+    harness::{
+        peer::{self, AcceptScript},
+        scenario::TIMEOUT,
+    },
     reclaim::Reports,
 };
 use dope_tls::tls::{Tls, client::Plan, endpoint};
@@ -40,7 +43,7 @@ pub struct Case<const N: usize> {
 }
 
 impl<const N: usize> Case<N> {
-    pub fn run(self, alpn: Option<&[u8]>) {
+    pub fn run(self, alpn: Option<&[u8]>) -> Result<impl Termination, peer::Spawn> {
         let Self { server, plans } = self;
         let server = Arc::new(server);
         let kinds = plans.each_ref().map(|(_, kind)| *kind);
@@ -103,7 +106,7 @@ impl<const N: usize> Case<N> {
                         let store = plan.try_build(core.driver().storage())?;
                         let handle = store.handle();
                         let machine = store.machine_in(wire, core.driver())?;
-                        Ok::<_, Error>(Session::run_for(core, machine, TIMEOUT, |app| {
+                        Ok::<_, Error>(PROPAGATE.run_for(core, machine, TIMEOUT, |app| {
                             app.drive(dope_fiber::fiber!('_ => async move {
                                 let mut stream = handle.connect(addr).await
                                     .map_err(|cause| Either::Left(format!("{:?}", cause.map_ref(open::Error::cause))))?;
@@ -141,14 +144,13 @@ impl<const N: usize> Case<N> {
             });
                 (reports, server.finish())
             },
-        )
-        .expect("native TLS peer started");
+        )?;
         for report in reports {
             assert!(
                 matches!(&report, Ok(Ok(Ok(events))) if events.is_empty()),
                 "native retirement: {report:?}"
             );
         }
-        peer.expect("peer joined").expect("native TLS peer");
+        Ok(peer)
     }
 }

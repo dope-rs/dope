@@ -1,6 +1,4 @@
 pub(crate) mod ffi;
-mod permit;
-mod timer;
+mod sealed;
 
-pub(crate) use permit::Fifo;
-pub(crate) use timer::Timer;
+pub(crate) use sealed::Fifo;

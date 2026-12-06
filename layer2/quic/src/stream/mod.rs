@@ -1,11 +1,6 @@
 use crate::conn::stream::resident::slot::store::recv::map;
 use crate::errors::detail;
-use dope::net::link;
-use egress::data;
 pub use extent::Extent;
-use link::egress;
-use o3::depot::arena::linked::fifo;
-use o3::mem::Rejected;
 use o3::{
     alloc,
     buffer::{
@@ -17,11 +12,14 @@ use o3::{
 };
 use o3::{alloc::BoxSliceExt as _, buffer::write::consume::Consume as _};
 pub use payload::Payload;
+pub(crate) use sealed::batch::Batch;
+pub use sealed::buffer::RecvBuffer;
 use std::{mem, ops};
 use storage::range;
 
 mod extent;
 mod payload;
+mod sealed;
 
 pub(crate) mod outbound;
 pub mod release;
@@ -77,13 +75,6 @@ pub enum Capacity {
     Range(range::Error),
     Retain(rc::Error),
     Count(capacity::Error),
-}
-
-impl Capacity {
-    pub(crate) fn rejected<T>(rejected: Rejected<T, range::Error>) -> Self {
-        let (_, error) = rejected.into_parts();
-        Self::Range(error)
-    }
 }
 
 impl From<detail::Ranges> for Capacity {
@@ -198,10 +189,7 @@ impl<'d> Retain<'d> for Vec<u8> {
     }
 }
 
-pub(crate) fn try_copied_range(
-    bytes: &[u8],
-    range: ops::Range<usize>,
-) -> Result<Vec<u8>, Capacity> {
+fn try_copied_range(bytes: &[u8], range: ops::Range<usize>) -> Result<Vec<u8>, Capacity> {
     let bound = bytes.len();
     let Some(bytes) = bytes.get(range.clone()) else {
         return Err(Capacity::Range(range::Error::new(range, bound)));
@@ -209,7 +197,10 @@ pub(crate) fn try_copied_range(
     <Vec<u8> as Recv>::try_copy(bytes)
 }
 
-fn try_owned_range(mut bytes: Vec<u8>, range: ops::Range<usize>) -> Result<Vec<u8>, Capacity> {
+fn try_owned_range<S: buffer::raw::Store>(
+    mut bytes: S,
+    range: ops::Range<usize>,
+) -> Result<S, Capacity> {
     buffer::raw::Store::project(
         buffer::raw::Input::try_select(&mut bytes, range).map_err(Capacity::Range)?,
     );
@@ -230,205 +221,3 @@ const _: () = {
 };
 
 const _: () = assert!(mem::size_of::<send::Copied>() == mem::size_of::<Vec<u8>>());
-
-/// Receive storage retaining its original driver lifetime.
-///
-/// A scoped selection cannot be applied through a different receive borrow.
-pub struct RecvBuffer<'d, const ADAPTIVE: bool = true> {
-    storage: RecvStorage<'d>,
-}
-
-enum RecvStorage<'d> {
-    Owned(Vec<u8>),
-    Compact(storage::Shared),
-    Retained(storage::Shared<resident::State<'d>>),
-}
-
-impl<'d, const ADAPTIVE: bool> RecvBuffer<'d, ADAPTIVE> {
-    pub(crate) fn compact(bytes: storage::Shared) -> Self {
-        Self {
-            storage: RecvStorage::Compact(bytes),
-        }
-    }
-
-    pub(crate) fn retained(bytes: storage::Shared<resident::State<'d>>) -> Self {
-        Self {
-            storage: RecvStorage::Retained(bytes),
-        }
-    }
-
-    pub fn len(&self) -> usize {
-        self.as_ref().len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.as_ref().is_empty()
-    }
-
-    pub fn release(self) {
-        drop(self);
-    }
-
-    /// Removes an already delivered prefix without replacing the retained
-    /// owner. This is the in-place half of Store-to-Ready node transfer.
-    pub(crate) fn advance(&mut self, max: usize) -> usize {
-        if max == 0 {
-            return 0;
-        }
-        match &mut self.storage {
-            RecvStorage::Owned(bytes) => bytes.consume_max(max),
-            RecvStorage::Compact(bytes) => bytes.consume_max(max),
-            RecvStorage::Retained(bytes) => bytes.consume_max(max),
-        }
-    }
-}
-
-impl<const ADAPTIVE: bool> AsRef<[u8]> for RecvBuffer<'_, ADAPTIVE> {
-    fn as_ref(&self) -> &[u8] {
-        match &self.storage {
-            RecvStorage::Owned(bytes) => bytes,
-            RecvStorage::Compact(bytes) => bytes.as_ref(),
-            RecvStorage::Retained(bytes) => bytes.as_ref(),
-        }
-    }
-}
-
-// SAFETY: shared access preserves every variant's retained byte extent;
-// changing its contents or range requires an exclusive receive-buffer borrow.
-unsafe impl<const ADAPTIVE: bool> buffer::raw::Source for &mut RecvBuffer<'_, ADAPTIVE> {}
-
-impl<const ADAPTIVE: bool> buffer::Residency for RecvBuffer<'_, ADAPTIVE> {
-    /// Bytes held by the complete backing allocation. Compact fallback owners
-    /// report their exact packet-level accepted-byte capacity; driver owners
-    /// report the receive-slot capacity they retain.
-    fn resident(&self) -> usize {
-        match &self.storage {
-            RecvStorage::Owned(bytes) => bytes.capacity(),
-            RecvStorage::Compact(bytes) => bytes.resident(),
-            RecvStorage::Retained(bytes) => bytes.resident(),
-        }
-    }
-}
-
-impl<'d, const ADAPTIVE: bool> Recv for RecvBuffer<'d, ADAPTIVE> {
-    type Ready = fifo::Fifo<map::Tag>;
-
-    fn layout(&self) -> Layout {
-        match self.storage {
-            RecvStorage::Compact(_) => Layout::Compact,
-            RecvStorage::Owned(_) | RecvStorage::Retained(_) => Layout::Full,
-        }
-    }
-
-    fn try_copy(bytes: &[u8]) -> Result<Self, Capacity> {
-        Ok(Self {
-            storage: RecvStorage::Owned(Vec::<u8>::try_copy(bytes)?),
-        })
-    }
-
-    fn from_vec(bytes: Vec<u8>) -> Self {
-        Self {
-            storage: RecvStorage::Owned(bytes),
-        }
-    }
-
-    fn try_slice(&self, extent: Extent) -> Result<Projection<Self>, Capacity> {
-        let range = extent.range();
-        Ok(Projection::new(match &self.storage {
-            RecvStorage::Owned(bytes) => Self::from_vec(try_copied_range(bytes, range)?),
-            RecvStorage::Compact(bytes) => {
-                let bytes = bytes.try_clone().map_err(Capacity::Retain)?;
-                let bytes = bytes.project(range).map_err(Capacity::rejected)?;
-                Self::compact(bytes)
-            }
-            RecvStorage::Retained(bytes) => {
-                let bytes = bytes.try_clone().map_err(Capacity::Retain)?;
-                let bytes = bytes.project(range).map_err(Capacity::rejected)?;
-                Self {
-                    storage: RecvStorage::Retained(bytes),
-                }
-            }
-        }))
-    }
-
-    fn try_project(self, extent: Extent) -> Result<Projection<Self>, Capacity> {
-        let range = extent.range();
-        Ok(Projection::new(match self.storage {
-            RecvStorage::Owned(bytes) => Self::from_vec(try_owned_range(bytes, range)?),
-            RecvStorage::Compact(bytes) => {
-                let bytes = bytes.project(range).map_err(Capacity::rejected)?;
-                Self::compact(bytes)
-            }
-            RecvStorage::Retained(bytes) => {
-                let bytes = bytes.project(range).map_err(Capacity::rejected)?;
-                Self {
-                    storage: RecvStorage::Retained(bytes),
-                }
-            }
-        }))
-    }
-
-    fn into_suffix(mut self, max: usize) -> Self {
-        self.advance(max);
-        self
-    }
-}
-
-// SAFETY: each variant owns the immutable bytes exposed by RecvBuffer.
-unsafe impl<const ADAPTIVE: bool> buffer::raw::Store for &mut RecvBuffer<'_, ADAPTIVE> {
-    fn empty() -> Option<Self> {
-        None
-    }
-
-    fn restrict(slice: buffer::raw::Input<&mut Self, ops::Range<usize>>) {
-        use buffer::raw::Store;
-
-        let (buffer, range) = slice.into_parts();
-        match &mut buffer.storage {
-            RecvStorage::Owned(bytes) => {
-                // SAFETY: the variant exposes the unchanged bytes of this owner.
-                Store::project(unsafe { buffer::raw::Input::from_parts(bytes, range) });
-            }
-            RecvStorage::Compact(bytes) => {
-                // SAFETY: the variant exposes the unchanged bytes of this owner.
-                Store::project(unsafe { buffer::raw::Input::from_parts(bytes, range) });
-            }
-            RecvStorage::Retained(bytes) => {
-                // SAFETY: the variant exposes the unchanged bytes and driver lifetime.
-                Store::project(unsafe { buffer::raw::Input::from_parts(bytes, range) });
-            }
-        }
-    }
-}
-
-impl<'d, const ADAPTIVE: bool> Retain<'d> for RecvBuffer<'d, ADAPTIVE> {
-    fn try_retain(&mut self) -> Result<storage::Shared<resident::State<'d>>, alloc::Exhausted> {
-        match &mut self.storage {
-            RecvStorage::Owned(bytes) => bytes.try_retain(),
-            RecvStorage::Compact(bytes) => Ok(storage::Shared::<resident::State<'_>>::from(
-                mem::take(bytes),
-            )),
-            RecvStorage::Retained(bytes) => Ok(mem::take(bytes)),
-        }
-    }
-}
-
-// SAFETY: every representation owns or retains its complete immutable receive
-// backing. Moving RecvBuffer does not move those bytes, shared access cannot
-// mutate them, and retained packets carry the driver-domain lifetime.
-unsafe impl<'d, const ADAPTIVE: bool> data::raw::StableOwner<'d> for RecvBuffer<'d, ADAPTIVE> {}
-
-const _: () = {
-    assert!(
-        mem::size_of::<storage::Shared<resident::State<'static>>>() == 4 * mem::size_of::<usize>()
-    );
-    assert!(
-        mem::align_of::<storage::Shared<resident::State<'static>>>() == mem::align_of::<usize>()
-    );
-    assert!(mem::size_of::<RecvBuffer<'static>>() == 4 * mem::size_of::<usize>());
-};
-const _: () = {
-    assert!(
-        mem::size_of::<RecvBuffer<'static, true>>() == mem::size_of::<RecvBuffer<'static, false>>()
-    );
-};

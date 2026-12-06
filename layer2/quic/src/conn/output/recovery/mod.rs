@@ -17,7 +17,9 @@ pub(super) enum Finding {
 
 impl Streak {
     pub(super) fn acknowledged(&mut self, pn: u64) {
-        if self.first.is_some_and(|(first, _)| pn >= first.get()) {
+        if let Some((first, _)) = self.first
+            && pn >= first.get()
+        {
             self.first = None;
         }
     }

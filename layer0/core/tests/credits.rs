@@ -12,14 +12,6 @@ use dope_core::driver::{
 };
 use dope_test::alloc::Tracker;
 
-fn record<C>(context: &(C, &Cell<Option<NonZero<u64>>>), target: NonZero<u64>) {
-    assert_eq!(
-        context.1.replace(Some(target)),
-        None,
-        "an unexpected callback must be observed once"
-    );
-}
-
 #[test]
 fn allocation_reuses_group() {
     let capacity = NonZero::<u32>::MIN.saturating_add(16);
@@ -110,7 +102,6 @@ fn bounds_growth() {
 fn edges_are_exact() {
     let target = NonZero::<u64>::MIN.saturating_add(4);
     let signal = NonZero::<u8>::MIN.saturating_add(8);
-    let sent = Cell::new(None);
     let owner = storage::Owner::<NonZero<u64>, NonZero<u8>, _>::new(41);
     let slots = owner
         .try_slots(NonZero::<u32>::MIN)
@@ -122,11 +113,7 @@ fn edges_are_exact() {
     let (armed, alloc) = Tracker::measure(|| key.arm(target));
     let lease = armed.expect("idle slot");
     assert_eq!(alloc, [0, 0, 0, 0]);
-    lease.release_with(signal, |context, target| {
-        assert_eq!(*context, 41);
-        sent.set(Some(target));
-    });
-    assert_eq!(sent.get(), Some(target));
+    assert_eq!(lease.release(signal), Some((&41, target)));
     assert!(matches!(key.arm(target), Err(error::Arm::Busy)));
     assert_eq!(slot.take(), Some(signal));
     assert_eq!(slot.take(), None);
@@ -139,10 +126,9 @@ fn edges_are_exact() {
 
 #[test]
 fn detach_revokes_ready() {
-    let observed = Cell::new(None);
     let target = NonZero::<u64>::MIN;
     let signal = NonZero::<u8>::MIN;
-    let owner = storage::Owner::<NonZero<u64>, NonZero<u8>, _>::new(((), &observed));
+    let owner = storage::Owner::<NonZero<u64>, NonZero<u8>, _>::new(());
     let key = {
         let slots = owner
             .try_slots(NonZero::<u32>::MIN.saturating_add(2))
@@ -151,10 +137,7 @@ fn detach_revokes_ready() {
             .get(indices::SlotIndex::fixed::<0>())
             .expect("first slot");
         let lease = ready.key().arm(target).expect("idle slot");
-        lease.release_with(signal, |context, value| {
-            assert_eq!(context.0, ());
-            assert_eq!(value, target);
-        });
+        assert_eq!(lease.release(signal), Some((&(), target)));
         ready.detach();
         assert_eq!(ready.take(), None);
         assert!(matches!(ready.key().arm(target), Err(error::Arm::Detached)));
@@ -166,7 +149,7 @@ fn detach_revokes_ready() {
         held.detach();
         assert!(held.is_active());
         assert!(matches!(key.arm(target), Err(error::Arm::Detached)));
-        lease.release_with(signal, record);
+        assert!(lease.release(signal).is_none());
         assert!(!held.is_active());
         let cancel = slots
             .get(indices::SlotIndex::fixed::<2>())
@@ -182,7 +165,6 @@ fn detach_revokes_ready() {
         key
     };
     assert!(matches!(key.arm(target), Err(error::Arm::Stale(_))));
-    assert_eq!(observed.get(), None);
 }
 
 #[test]
@@ -234,10 +216,7 @@ fn keeps_generation() {
             .expect("active slot");
         let key = slot.key();
         let lease = key.arm(first).expect("idle slot");
-        lease.release_with(signal, |context, value| {
-            assert_eq!(*context, ());
-            assert_eq!(value, first);
-        });
+        assert_eq!(lease.release(signal), Some((&(), first)));
         key
     };
     let (result, alloc) = Tracker::measure(|| owner.try_slots(NonZero::<u32>::MIN));
@@ -247,10 +226,7 @@ fn keeps_generation() {
         .get(indices::SlotIndex::fixed::<0>())
         .expect("active slot");
     let lease = slot.key().arm(next).expect("idle next generation");
-    lease.release_with(signal, |context, value| {
-        assert_eq!(*context, ());
-        assert_eq!(value, next);
-    });
+    assert_eq!(lease.release(signal), Some((&(), next)));
     let stale = error::Stale {
         expected: first,
         observed: error::Generation::Active(next),
@@ -264,8 +240,7 @@ fn keeps_generation() {
 fn release_order_pins() {
     for detached in [false, true] {
         for release in [false, true] {
-            let observed = Cell::new(None);
-            let owner = storage::Owner::<NonZero<u64>, NonZero<u8>, _>::new(((), &observed));
+            let owner = storage::Owner::<NonZero<u64>, NonZero<u8>, _>::new(());
             let capacity = NonZero::<u32>::MIN.saturating_add(1);
             let [(old, first), (_, second)] = {
                 let slots = owner.try_slots(capacity).expect("initial allocation");
@@ -285,7 +260,7 @@ fn release_order_pins() {
             let busy = result.expect("two held leases require allocation");
             assert_eq!(alloc, [1, 10 * mem::size_of::<usize>(), 0, 0]);
             if release {
-                first.release_with(NonZero::<u8>::MIN, record);
+                assert!(first.release(NonZero::<u8>::MIN).is_none());
             } else {
                 drop(first);
             }
@@ -295,7 +270,7 @@ fn release_order_pins() {
             if release {
                 drop(second);
             } else {
-                second.release_with(NonZero::<u8>::MIN, record);
+                assert!(second.release(NonZero::<u8>::MIN).is_none());
             }
             let (result, alloc) = Tracker::measure(|| owner.try_slots(capacity));
             let slots = result.expect("fully released group is reusable");
@@ -306,13 +281,12 @@ fn release_order_pins() {
                 Err(error::Arm::Stale(_))
             ));
             drop((slots, busy, other));
-            assert_eq!(observed.get(), None);
         }
     }
 }
 
 #[test]
-fn release_reenters() {
+fn release_precedes_reuse() {
     let owner = storage::Owner::<NonZero<u64>, NonZero<u8>, _>::new(());
     let capacity = NonZero::<u32>::MIN.saturating_add(1);
     let slots = owner.try_slots(capacity).expect("credit storage");
@@ -327,20 +301,24 @@ fn release_reenters() {
         .key()
         .arm(NonZero::<u64>::MIN)
         .expect("second idle slot");
-    lease.release_with(NonZero::<u8>::MIN, |_, _| {
-        drop(slots);
-        let (busy, activity) = Tracker::measure(|| owner.try_slots(capacity));
-        let busy = busy.expect("the surviving lease pins its retired group");
-        assert_eq!(activity[0], 1);
-        drop(held);
-        let (reused, activity) = Tracker::measure(|| owner.try_slots(capacity));
-        let reused = reused.expect("the final lease releases its exact group");
-        assert_eq!(activity, [0; 4]);
-        let expected = error::Stale {
-            expected: NonZero::<u64>::MIN,
-            observed: error::Generation::Active(NonZero::<u64>::MIN.saturating_add(1)),
-        };
-        assert!(matches!(first.arm(NonZero::<u64>::MIN), Err(error::Arm::Stale(cause)) if cause == expected));
-        drop((reused, busy));
-    });
+    assert_eq!(
+        lease.release(NonZero::<u8>::MIN),
+        Some((&(), NonZero::<u64>::MIN))
+    );
+    drop(slots);
+    let (busy, activity) = Tracker::measure(|| owner.try_slots(capacity));
+    let busy = busy.expect("the surviving lease pins its retired group");
+    assert_eq!(activity[0], 1);
+    drop(held);
+    let (reused, activity) = Tracker::measure(|| owner.try_slots(capacity));
+    let reused = reused.expect("the final lease releases its exact group");
+    assert_eq!(activity, [0; 4]);
+    let expected = error::Stale {
+        expected: NonZero::<u64>::MIN,
+        observed: error::Generation::Active(NonZero::<u64>::MIN.saturating_add(1)),
+    };
+    assert!(
+        matches!(first.arm(NonZero::<u64>::MIN), Err(error::Arm::Stale(cause)) if cause == expected)
+    );
+    drop((reused, busy));
 }

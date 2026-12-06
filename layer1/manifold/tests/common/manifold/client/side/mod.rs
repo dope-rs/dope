@@ -56,7 +56,7 @@ impl settings::Resource for Storage {
 
 impl storage::Plan for Storage {
     type Output<'p, 'd>
-        = registry::Registry<'d, Shared>
+        = registry::Table<'d, Shared>
     where
         Self: 'd,
         'd: 'p;
@@ -75,12 +75,12 @@ impl storage::Create for Storage {
         Self: 'd,
         'd: 'p,
     {
-        registry::Registry::try_new(self.0)
+        registry::Table::try_new(self.0)
     }
 }
 
 pub struct Session<'test, 'life, 'd, const EAGER: bool> {
-    pub(crate) registry: &'life registry::Registry<'d, Shared>,
+    pub(crate) registry: &'life registry::Table<'d, Shared>,
     pub(crate) conn: LocalGateRef<'test>,
     pub(crate) pending: Option<conn::Id<'d, KeyTag<0>>>,
     pub(crate) armed: bool,

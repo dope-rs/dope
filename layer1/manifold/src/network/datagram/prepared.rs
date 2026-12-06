@@ -18,8 +18,8 @@ use o3::buffer::{self, pool, resident::Budget};
 use crate::{
     app::creation,
     network::datagram::{
-        self, Source, Tag, packet,
-        send::{self, flights, pending},
+        self, Flight, Source, Tag, packet,
+        send::{self, pending},
         socket,
     },
 };
@@ -38,8 +38,7 @@ pub struct Prepared<
     pub(in crate::network::datagram) capacity: table::Capacity,
     pub(in crate::network::datagram) bytes: NonZero<usize>,
     pub(in crate::network::datagram) space: route::Space<'d, Tag<ID, Send>>,
-    pub(in crate::network::datagram) flights:
-        flight::Need<Routes<ID>, 2, flights::Backing<'d, B, M>>,
+    pub(in crate::network::datagram) flights: flight::Need<Routes<ID>, 2, Flight<'d, B, M>>,
     pub(in crate::network::datagram) retention: packet::Retainer<'d>,
 }
 
@@ -86,7 +85,7 @@ impl<'d, ID: Identity, B: buffer::raw::Source, M: send::Mode> Prepared<'d, ID, B
             receive,
             retention: self.retention,
             recv_flights: recv,
-            sender: socket::Sender::new(
+            sender: socket::raw::Sender::new(
                 self.pending,
                 self.capacity,
                 self.bytes,

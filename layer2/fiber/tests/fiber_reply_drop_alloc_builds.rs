@@ -24,18 +24,13 @@ fn register_allocates_none() {
     region::Token::scope(|mut token| {
         let layout = support::layout(1, 4, [[4, 1, 4]; 2]).expect("reply layout");
         {
-            let arena =
-                reply::raw::Storage::<Counted<'_>, usage::Usage>::try_new(layout, token.proof())
-                    .expect("reply storage")
-                    .try_arena::<Counted<'_>, ()>()
-                    .expect("reply arena");
+            let arena = Counted::try_arena(layout, token.proof()).expect("reply arena");
             let lane = arena.try_lane(reply::raw::LaneIndex::ZERO);
             let lane = (lane).expect("lane exists");
             let measure = Tracker::begin();
             {
                 let replies = array::from_fn::<_, 4, _>(|_| {
-                    reply::raw::Receiver::try_new(lane, &mut token, [recv::Accepted::Payload], ())
-                        .expect("reply")
+                    Counted::try_receiver(lane, &mut token).expect("reply")
                 });
                 for reply in replies.into_iter().rev() {
                     reply.retire();
@@ -55,13 +50,7 @@ fn reject_skips_build() {
         region::Token::scope(|mut token| {
             let layout = support::layout(1, 4, [[4, 1, 4]; 2]).expect("reply layout");
             {
-                let arena = reply::raw::Storage::<Counted<'_>, usage::Usage>::try_new(
-                    layout,
-                    token.proof(),
-                )
-                .expect("reply storage")
-                .try_arena::<Counted<'_>, ()>()
-                .expect("reply arena");
+                let arena = Counted::try_arena(layout, token.proof()).expect("reply arena");
                 let lane = arena
                     .try_lane(reply::raw::LaneIndex::ZERO)
                     .expect("reply lane");

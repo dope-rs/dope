@@ -3,18 +3,16 @@ use std::{marker, mem, num};
 
 pub(crate) use arena::Arena;
 use arena::{
-    cells::{Renewal, Resident, Slots},
-    layout, payload, pool,
+    pool,
+    sealed::{Layout, Link, Renewal, Resident, Slots},
 };
 pub use key::retained::Retained;
 use key::{
-    DispatchKey, FreeIndex, Index, ReservedKey, RootIndex, Staged, TaskIndex, TaskKey, TopologyKey,
+    DispatchKey, FreeIndex, ReservedKey, RootIndex, Staged, TaskIndex, TaskKey, TopologyKey,
 };
 pub(crate) use key::{DynamicIndex, QueueIndex, Stored};
 use kind::Kind;
-use layout::Layout;
 use o3::{base::num::Generation, mem::Lease};
-use payload::{Link, Task};
 use pool::{Chain, Pool};
 use record::Record;
 use task::topology::Root;
@@ -31,7 +29,7 @@ use crate::{
 
 mod arena;
 mod record;
-mod set;
+mod sealed;
 
 pub(super) enum Lane {}
 
@@ -116,7 +114,7 @@ impl PartialEq for Key<'_> {
 
 impl Eq for Key<'_> {}
 
-impl<'d> Key<'d> {
+impl Key<'_> {
     fn from_index(index: num::NonZero<u32>, epoch: Generation) -> Self {
         Self {
             stored: Stored::from_parts(index, epoch),
@@ -380,19 +378,7 @@ pub(crate) fn activate<'app, 'd: 'app, D, Report: event::Report<Event = crate::R
         loop {
             if let Some(target) = arena.target(index) {
                 let target = route::Erased::new(target, access.driver);
-                if D::WAKE_ROUTES.has_route(target.route()) {
-                    // SAFETY: this target belongs to this exact installed pinned root.
-                    let _ = unsafe {
-                        D::activate(
-                            lending::raw::Project::exclusive(
-                                mode.token.pin_mut(mode.stored).project().app,
-                            ),
-                            target,
-                            work.reborrow(),
-                            &mut **driver,
-                        )
-                    };
-                }
+                sealed::deliver(mode, target, work.reborrow(), &mut **driver);
             }
             let Some(next) = set.next(side, &mut budget) else {
                 break;

@@ -90,6 +90,9 @@ impl<'a, 'd, A: auth::Mode<'d, DOMAIN>, C, const DOMAIN: u8, B: stream::Recv>
     }
 
     pub(crate) fn activate(self, alias: Option<(cid::Id, u64)>) {
-        self.root.activate(self.index, self.local, alias, self.now);
+        self.root.table.publish_cids(self.index, self.local, alias);
+        self.root
+            .table
+            .settle(&mut self.root.binding, self.index, self.now, None);
     }
 }

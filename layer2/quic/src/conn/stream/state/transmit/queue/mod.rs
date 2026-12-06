@@ -1,7 +1,6 @@
 //! Connection-owned stream send queue.
 
 use crate::stream::Charge;
-use o3::depot::index::Initialized;
 
 use crate::{
     conn::{
@@ -12,7 +11,7 @@ use crate::{
             state::{
                 resident::{sides, table::Table},
                 streams,
-                transmit::queue,
+                transmit::{self, queue},
             },
         },
     },
@@ -26,7 +25,7 @@ pub(in crate::conn) use credit::Credit;
 pub(in crate::conn) use entry::Entry;
 pub(in crate::conn) use error::Error;
 use o3::depot::queue::pool;
-use o3::{alloc::VecExt as _, buffer::storage::inline, depot};
+use o3::{alloc::VecExt as _, buffer::storage::inline};
 use resident::slot::{self, plane, store};
 use send::admit;
 use std::{mem, num::NonZero};
@@ -96,10 +95,6 @@ pub(in crate::conn) struct Side;
 pub(in crate::conn) struct Handle(pub(in crate::conn::stream) slot::Handle<Side>);
 
 impl Handle {
-    pub(in crate::conn::stream) fn index(self) -> usize {
-        self.0.index() as usize
-    }
-
     pub(in crate::conn::stream) fn from_storage(handle: slot::Handle<Side>) -> Self {
         Self(handle)
     }
@@ -288,7 +283,7 @@ impl<'d> Map<'d> {
             }
         };
         let mut occupied = Occupied { entry, data };
-        let (_, entry, mut chunks, pending, budget, buffers) = occupied.split();
+        let (entry, mut chunks, pending, budget, buffers) = transmit::raw::parts(&mut occupied);
         let Some(append) = entry.pending.try_extend(bytes.len() as u64) else {
             return Err(stream::Error::ValueOutOfRange);
         };
@@ -325,16 +320,8 @@ impl<'d> Map<'d> {
                     },
                 };
                 charge.resident_bytes = buffer.capacity();
-                // SAFETY: the selected cached capacity or fresh exact allocation
-                // covers bytes.len(). This exclusive owner is disjoint from the
-                // input; replacing u8 needs no destruction. Copy initializes the
-                // prefix before its length and final slot are published.
-                unsafe {
-                    buffer
-                        .as_mut_ptr()
-                        .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
-                    buffer.set_len(bytes.len());
-                }
+                buffer.clear();
+                buffer.extend_from_slice(bytes);
                 vacant.append(send::Buffer::Copied(send::Copied(buffer)));
             }
         }
@@ -401,24 +388,6 @@ impl<'d> Map<'d> {
 
     pub fn cached(&self) -> usize {
         self.data.buffers.resident()
-    }
-}
-
-// SAFETY: Live retains the original composite owner, generation and operation;
-// both disjoint field loans remain in the resulting occupied capability.
-unsafe impl<'a, 'd, P> depot::raw::Project<Handle, P> for &'a mut Map<'d> {
-    type Output = Occupied<'a, 'd, P>;
-
-    unsafe fn project(self, handle: Handle) -> Self::Output {
-        use o3::depot;
-
-        let entry =
-            unsafe { depot::raw::Proof::<(_, _), Initialized<P>>::new((&mut self.core, handle.0)) }
-                .into();
-        Occupied {
-            entry,
-            data: &mut self.data,
-        }
     }
 }
 

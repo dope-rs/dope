@@ -4,7 +4,7 @@ use crate::wire::response::aliases::Chain;
 use o3::base::cell::region;
 
 use crate::wire::packet::{
-    self, Bound, Name, Offset, Packet, Part, Read, Record, Records, error, records,
+    self, Bound, Labels, Name, Offset, Packet, Part, Read, Record, Records, error, records,
 };
 
 #[derive(Clone, Copy)]
@@ -152,16 +152,9 @@ impl<'packet> Label<'packet> {
         unsafe { self.decode::<Checked>() }
     }
 
-    /// # Safety
-    /// The position must belong to a completely validated immutable name traversal.
-    pub(super) unsafe fn read(self) -> Part<'packet> {
-        // SAFETY: the caller retains the complete traversal proof for this packet.
-        packet::validated(unsafe { self.decode::<Validated>() })
-    }
-
     /// Validated mode requires a position reached by the immutable traversal.
-    unsafe fn decode<M: Mode>(self) -> Result<Part<'packet>, M::Error> {
-        let Self { packet, position } = self;
+    unsafe fn decode<M: Mode>(&self) -> Result<Part<'packet>, M::Error> {
+        let Self { packet, position } = *self;
         // SAFETY: checked mode validates; otherwise the traversal proves this header.
         let ([length], end) = unsafe { M::array::<1>(packet, position)? };
         if length & 0xc0 == 0xc0 {
@@ -176,6 +169,52 @@ impl<'packet> Label<'packet> {
         Ok(Part::Label(unsafe {
             M::read(packet, end, u16::from(length))?
         }))
+    }
+}
+
+/// Checked compressed name retained in its original immutable packet.
+pub(crate) struct Expanded<'packet> {
+    next: Label<'packet>,
+    remaining: usize,
+}
+
+impl<'packet> Expanded<'packet> {
+    pub(super) fn try_new(mut labels: Labels<'packet>) -> Result<Self, error::Packet> {
+        let next = Label {
+            packet: labels.packet,
+            position: labels.position,
+        };
+        while labels.next().transpose()?.is_some() {}
+        Ok(Self {
+            next,
+            remaining: labels.expanded_len,
+        })
+    }
+
+    pub(crate) fn into_parts(self) -> (Option<usize>, impl Iterator<Item = &'packet [u8]>) {
+        (self.remaining.checked_sub(1), self)
+    }
+}
+
+impl<'packet> Iterator for Expanded<'packet> {
+    type Item = &'packet [u8];
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        loop {
+            // SAFETY: the complete immutable traversal was admitted before
+            // publication. Positive remaining length excludes the terminator.
+            match packet::validated(unsafe { self.next.decode::<Validated>() }) {
+                Part::Pointer { target, .. } => self.next.position = target,
+                Part::Label(label) => {
+                    self.next.position = label.end;
+                    self.remaining -= label.bytes.len() + 1;
+                    return Some(label.bytes);
+                }
+            }
+        }
     }
 }
 

@@ -18,6 +18,17 @@ pub mod support;
 pub struct Executor<B>(pub B, pub Config);
 
 impl<B: Build> Executor<B> {
+    #[track_caller]
+    pub fn try_clean(
+        self,
+        body: impl for<'env, 'd> FnOnce(&mut Core<'env, 'd, B::Shutdown, crate::reclaim::Events>),
+    ) -> Result<(), String> {
+        let mut events = crate::reclaim::Events::default();
+        self.try_run(&mut events, body)?;
+        events.assert_empty();
+        Ok(())
+    }
+
     pub fn try_run<'env, Events, F, R>(
         self,
         reports: &'env mut Events,
@@ -33,7 +44,7 @@ impl<B: Build> Executor<B> {
             (),
             body,
             reports,
-            |body, _, core| body(core),
+            |body, _storage, core| body(core),
             |result| result.map_err(|cause| format!("{cause:?}")),
         )
     }

@@ -14,7 +14,7 @@ use dope_core::{
         route::{KeyTag, Tag, indices::SlotIndex},
         settings::FileSlots,
     },
-    executor::session::Session,
+    executor::session::PROPAGATE,
     io::{
         event::net::accept::Failure,
         socket::{Backlog, Unix, install::Install, peer::Query, pending},
@@ -75,104 +75,105 @@ fn uid_and_retirement() {
                 .expect("native Unix accept");
             let events = Cell::new(None);
             assert!(
-                Session::run(
-                    core,
-                    Capture {
-                        flights: &flights,
-                        done: &events
-                    },
-                    |app| {
-                        for (round, abandon) in [false, true, false].into_iter().enumerate() {
-                            let mut peer = UnixStream::connect(&path).expect("Unix peer");
-                            peer.set_nonblocking(true).expect("peer nonblocking");
-                            let done = match app
-                                .drive_on(Duration::from_secs(1), Next(&events))
-                                .expect("native accept event")
-                            {
-                                Kind::Accept(done) => Some(done),
-                                _ => None,
-                            }
-                            .expect("accept completion");
-                            let (token, _, outcome) = done.into_batch();
-                            assert!(accept.matches(token));
-                            let fd = outcome.expect("same accepted fd");
-                            let index = fd.index();
-                            let (query, probe) = app
-                                .drive_on(
-                                    Duration::from_secs(1),
-                                    tuning::Query {
-                                        flights: &flights,
-                                        target,
-                                        fd: Some(fd),
-                                        probe: if round == 0 {
-                                            Some(&mut listener)
-                                        } else {
-                                            None
-                                        },
-                                        abandon,
-                                    },
-                                )
-                                .expect("peer query progress");
-                            if round == 0 && matches!(&query, Some(Ok(Query::Pending(_)))) {
-                                let error = probe
-                                    .expect("probe query")
-                                    .err()
-                                    .expect("both native flights are occupied");
-                                let (source, cause) = error.into_parts();
-                                assert!(matches!(cause, pending::Cause::Submit(_)));
-                                assert_eq!(source.index(), original);
-                                listener = Some(source);
-                            }
-                            match query {
-                                None => {
-                                    assert!(abandon);
-                                    let done = app
-                                        .drive_on(Duration::from_secs(1), Next(&events))
-                                        .expect("abandoned query terminal");
-                                    assert!(matches!(done, Kind::Tuning(_)));
-                                }
-                                Some(query) => match query
-                                    .map_err(|error| error.into_parts().1)
-                                    .expect("peer query")
+                PROPAGATE
+                    .run(
+                        core,
+                        Capture {
+                            flights: &flights,
+                            done: &events
+                        },
+                        |app| {
+                            for (round, abandon) in [false, true, false].into_iter().enumerate() {
+                                let mut peer = UnixStream::connect(&path).expect("Unix peer");
+                                peer.set_nonblocking(true).expect("peer nonblocking");
+                                let done = match app
+                                    .drive_on(Duration::from_secs(1), Next(&events))
+                                    .expect("native accept event")
                                 {
-                                    Query::Ready(fd, uid) => {
-                                        assert_eq!(uid, Some(expected));
-                                        drop(fd);
-                                    }
-                                    Query::Pending(pending) => {
-                                        let mut place = MaybeUninit::uninit();
-                                        let pending =
-                                            slot::raw::Vacant::new(&mut place).insert(pending);
-                                        let done = match app
+                                    Kind::Accept(done) => Some(done),
+                                    _ => None,
+                                }
+                                .expect("accept completion");
+                                let (token, _, outcome) = done.into_batch();
+                                assert!(accept.matches(token));
+                                let fd = outcome.expect("same accepted fd");
+                                let index = fd.index();
+                                let (query, probe) = app
+                                    .drive_on(
+                                        Duration::from_secs(1),
+                                        tuning::Query {
+                                            flights: &flights,
+                                            target,
+                                            fd: Some(fd),
+                                            probe: if round == 0 {
+                                                Some(&mut listener)
+                                            } else {
+                                                None
+                                            },
+                                            abandon,
+                                        },
+                                    )
+                                    .expect("peer query progress");
+                                if round == 0 && matches!(&query, Some(Ok(Query::Pending(_)))) {
+                                    let error = probe
+                                        .expect("probe query")
+                                        .err()
+                                        .expect("both native flights are occupied");
+                                    let (source, cause) = error.into_parts();
+                                    assert!(matches!(cause, pending::Cause::Submit(_)));
+                                    assert_eq!(source.index(), original);
+                                    listener = Some(source);
+                                }
+                                match query {
+                                    None => {
+                                        assert!(abandon);
+                                        let done = app
                                             .drive_on(Duration::from_secs(1), Next(&events))
-                                            .expect("peer query terminal")
-                                        {
-                                            Kind::Tuning(done) => Some(done),
-                                            _ => None,
-                                        }
-                                        .expect("query completion");
-                                        let (fd, uid) = Query::complete(pending, &done)
-                                            .map_err(|_pending| {
-                                                let token = done.token();
-                                                (token.route(), token.slot(), token.epoch())
-                                            })
-                                            .expect("exact query flight");
-                                        assert_eq!(uid, Ok(Some(expected)));
-                                        assert_eq!(fd.index(), index);
-                                        drop(fd);
+                                            .expect("abandoned query terminal");
+                                        assert!(matches!(done, Kind::Tuning(_)));
                                     }
-                                },
+                                    Some(query) => match query
+                                        .map_err(|error| error.into_parts().1)
+                                        .expect("peer query")
+                                    {
+                                        Query::Ready(fd, uid) => {
+                                            assert_eq!(uid, Some(expected));
+                                            drop(fd);
+                                        }
+                                        Query::Pending(pending) => {
+                                            let mut place = MaybeUninit::uninit();
+                                            let pending =
+                                                slot::raw::Vacant::new(&mut place).insert(pending);
+                                            let done = match app
+                                                .drive_on(Duration::from_secs(1), Next(&events))
+                                                .expect("peer query terminal")
+                                            {
+                                                Kind::Tuning(done) => Some(done),
+                                                _ => None,
+                                            }
+                                            .expect("query completion");
+                                            let (fd, uid) = Query::complete(pending, &done)
+                                                .map_err(|_pending| {
+                                                    let token = done.token();
+                                                    (token.route(), token.slot(), token.epoch())
+                                                })
+                                                .expect("exact query flight");
+                                            assert_eq!(uid, Ok(Some(expected)));
+                                            assert_eq!(fd.index(), index);
+                                            drop(fd);
+                                        }
+                                    },
+                                }
+                                assert_eq!(
+                                    app.drive_on(Duration::from_secs(1), Eof(&mut peer))
+                                        .expect("retirement progress")
+                                        .expect("peer EOF"),
+                                    0,
+                                );
                             }
-                            assert_eq!(
-                                app.drive_on(Duration::from_secs(1), Eof(&mut peer))
-                                    .expect("retirement progress")
-                                    .expect("peer EOF"),
-                                0,
-                            );
-                        }
-                    },
-                )
-                .is_ok()
+                        },
+                    )
+                    .is_ok()
             );
             drop(accept);
             if let Some(listener) = listener {

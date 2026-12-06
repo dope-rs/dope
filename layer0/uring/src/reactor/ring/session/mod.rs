@@ -5,10 +5,7 @@ pub(super) use direct::Direct;
 use dope_sys::{
     io::{
         Close,
-        reactor::{
-            complete::flags::Meta as _,
-            submit::{Control as _, Target as _},
-        },
+        reactor::submit::{Control as _, Target as _},
         socket::Domain,
     },
     kernel, memory,
@@ -33,7 +30,8 @@ use crate::{
         Held,
         buffers::{self, Canary, Payload},
         cq,
-        ring::{Outcome, Recover, Released, Resources, Waiting},
+        op::sockets,
+        ring::{Outcome, Recover, Released, Resources, Waiting, wait},
         sq,
     },
 };
@@ -41,6 +39,7 @@ use crate::{
 mod direct;
 mod pending;
 mod receiver;
+mod sealed;
 
 const GROUP: u16 = <Backend as provided::Source>::CANARY;
 const SLOT: sq::Fixed = sq::Fixed::ZERO;
@@ -118,7 +117,7 @@ impl<T: token::Codec, L: memory::raw::Canary, F> session::Session for Session<T,
         probe: Identity<T>,
     ) -> Result<Pending<T, L, F>, Stopped<Self, Fault<T>>> {
         use dope_sys::probe::raw::Wait as _;
-        Waiting::submit(self, Self::ring, entry, probe).map(Pending::new)
+        Waiting::submit(self, Self::ring, entry, probe).map(Pending)
     }
 }
 
@@ -127,11 +126,11 @@ impl<T: token::Codec, L: memory::raw::Canary> session::Empty for Session<T, L> {
     type Direct = Session<T, L, Direct>;
     type Occupied = Session<T, L, owned::Occupied>;
 
-    fn create(self, probe: Identity<T>) -> Result<Self::Direct, Stopped<Self, Fault<T>>> {
-        use dope_sys::probe::raw::Wait as _;
+    fn create(mut self, probe: Identity<T>) -> Result<Self::Direct, Stopped<Self, Fault<T>>> {
         let entry = sq::Entry::socket(SLOT, Domain::Inet4).user_data(T::probe(probe));
-        let (state, done) = Waiting::submit(self, Self::ring, &entry, probe)?.finish(Self::ring)?;
-        let (state, ()) = Stopped::attach(state, done.zero().map_err(Cause::Check))?;
+        let result = wait::run(self.ring(), &entry, probe)
+            .and_then(|done| done.zero().map_err(Cause::Check));
+        let (state, ()) = Stopped::attach(self, result)?;
         Ok(Session {
             owner: state.owner,
             file: Direct(()),
@@ -239,7 +238,7 @@ where
             owner: ring,
             storage: canary,
         } = owner;
-        let state = match canary.try_close() {
+        let state = match buffers::Pending::from(canary).try_close() {
             Ok(()) => return Ok(ring),
             Err(state) => state,
         };
@@ -252,22 +251,11 @@ impl<T: token::Codec, L: memory::raw::Canary> session::Direct for Session<T, L, 
     type Empty = Session<T, L>;
 
     fn option(self, probe: Identity<T>) -> Result<Self, Stopped<Stage<T, L, Direct>, Fault<T>>> {
-        use dope_sys::{memory::buffer::canary::raw::Storage as _, probe::raw::Wait as _};
-        // SAFETY: this idle session owns the stable scalar mapping; the returned
-        // Pending only permits native progress and retains the exact session.
-        let waiting = unsafe {
-            Waiting::option(
-                self,
-                |state| {
-                    let (canary, ring) = state.owner.split();
-                    (ring, SLOT, canary.option())
-                },
-                probe,
-            )
-        }
-        .map_err(Stopped::idle)?;
-        let (state, done) = Pending::new(waiting).next();
-        let (state, done) = Stopped::attach(state, done)?;
+        use dope_sys::probe::raw::Wait as _;
+        use session::Session as _;
+        let entry = sockets::keep_alive(SLOT).user_data(T::probe(probe));
+        let waiting = self.submit(&entry, probe).map_err(Stopped::idle)?;
+        let (state, done) = waiting.0.next(Self::ring).map_err(Pending::stopped)?;
         match state {
             State::Idle(state) => {
                 let (state, ()) = Stopped::attach(state, done.zero().map_err(Cause::Check))
@@ -275,17 +263,17 @@ impl<T: token::Codec, L: memory::raw::Canary> session::Direct for Session<T, L, 
                 Ok(state)
             }
             State::Active(waiting) => Err(Stopped {
-                state: State::Active(waiting),
+                state: State::Active(Pending(waiting)),
                 cause: Cause::Check(done.unexpected()),
             }),
         }
     }
 
-    fn close(self, probe: Identity<T>) -> Result<Self::Empty, Stopped<Self, Fault<T>>> {
-        use dope_sys::probe::raw::Wait as _;
+    fn close(mut self, probe: Identity<T>) -> Result<Self::Empty, Stopped<Self, Fault<T>>> {
         let entry = Backend::close(SLOT, T::probe(probe));
-        let (state, done) = Waiting::submit(self, Self::ring, &entry, probe)?.finish(Self::ring)?;
-        let (state, ()) = Stopped::attach(state, done.zero().map_err(Cause::Check))?;
+        let result = wait::run(self.ring(), &entry, probe)
+            .and_then(|done| done.zero().map_err(Cause::Check));
+        let (state, ()) = Stopped::attach(self, result)?;
         Ok(Session {
             owner: state.owner,
             file: (),
@@ -297,9 +285,6 @@ impl<T: token::Codec, L: memory::raw::Canary> session::Occupied for Session<T, L
     type Empty = Session<T, L>;
     type Target = sq::Fixed;
     type Remove = kernel::Errno<error::Register<6>>;
-    type Index = cq::Buffer;
-    type Length = <L::Extent as memory::raw::Extent>::Length;
-    type Capacity = <L::Extent as memory::raw::Extent>::Capacity;
 
     fn slot(&self) -> sq::Fixed {
         self.file.slot()
@@ -319,59 +304,6 @@ impl<T: token::Codec, L: memory::raw::Canary> session::Occupied for Session<T, L
             cause: failed.failure,
         })
     }
-
-    fn next<E>(
-        waiting: Pending<T, L, owned::Occupied>,
-        check: impl FnOnce(&[u8]) -> Result<(), E>,
-    ) -> Result<
-        Pending<T, L, owned::Occupied>,
-        Stopped<Stage<T, L, owned::Occupied>, Inspected<T, L, E>>,
-    > {
-        use dope_sys::memory::buffer::canary::raw::Storage as _;
-        use session::Checked;
-
-        let (state, done) = waiting.next();
-        let (state, done) = Stopped::attach(state, done).map_err(Stopped::convert)?;
-        let probe = done.probe();
-        let len: <L::Extent as memory::raw::Extent>::Length = match done.success() {
-            Ok(value) => value.into(),
-            Err(error) => {
-                return Err(Stopped {
-                    state,
-                    cause: Checked::Wait(Cause::Check(error)),
-                });
-            }
-        };
-        let Some(buffer) = done.meta().buffer() else {
-            return Err(Stopped {
-                state,
-                cause: Checked::MissingBuffer(probe),
-            });
-        };
-        match state {
-            State::Active(waiting) => {
-                let (waiting, checked) = waiting.inspect(buffer, len, check);
-                match checked {
-                    Ok(()) => Ok(waiting),
-                    Err(failure) => Err(Stopped {
-                        state: State::Active(waiting),
-                        cause: Checked::Buffer { probe, failure },
-                    }),
-                }
-            }
-            State::Idle(mut state) => {
-                // SAFETY: next consumed the unique terminal CQE for this session.
-                let error = match unsafe { state.owner.storage_mut().inspect(buffer, len, check) } {
-                    Ok(()) => Checked::Terminated(probe),
-                    Err(failure) => Checked::Buffer { probe, failure },
-                };
-                Err(Stopped {
-                    state: State::Idle(state),
-                    cause: error,
-                })
-            }
-        }
-    }
 }
 
 impl<T, L: memory::raw::Canary, F> Close for Session<T, L, F> {
@@ -380,7 +312,7 @@ impl<T, L: memory::raw::Canary, F> Close for Session<T, L, F> {
     fn try_close(self) -> Result<(), Self::State> {
         let Self { owner, file } = self;
         let owned::Buffered { owner, storage } = owner;
-        owned::Closing::close(owner.try_close(), storage.into_mappings())
+        owned::Closing::close(owner.try_close(), storage.into())
             .map_err(|state| Held::new(state, file))
     }
 }

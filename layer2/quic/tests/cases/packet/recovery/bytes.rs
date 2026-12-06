@@ -45,16 +45,7 @@ fn accounts_flight() {
                     }
                     let mut turn = app.turn(bound).expect("ACK settlement turn");
                     if let Some((endpoint, _)) = turn.step() {
-                        assert!(
-                            endpoint.handler().received.is_empty(),
-                            "{:?}",
-                            endpoint.handler().received
-                        );
-                        assert!(
-                            endpoint.handler().socket_failures.is_none(),
-                            "{:?}",
-                            endpoint.handler().socket_failures
-                        );
+                        endpoint.handler().assert_io();
                         let (_, _, view) = endpoint.inspect(handle).expect("server");
                         assert!(view.output().lifecycle.state.is_ready());
                         if view.output().recovery.packet_journals.count(Epoch::Initial) == 0
@@ -113,16 +104,7 @@ fn accounts_flight() {
                     }
                     let mut turn = app.turn(bound).expect("flight turn");
                     if let Some((endpoint, _)) = turn.step() {
-                        assert!(
-                            endpoint.handler().received.is_empty(),
-                            "{:?}",
-                            endpoint.handler().received
-                        );
-                        assert!(
-                            endpoint.handler().socket_failures.is_none(),
-                            "{:?}",
-                            endpoint.handler().socket_failures
-                        );
+                        endpoint.handler().assert_io();
                         let (_, _, view) = endpoint.inspect(handle).expect("server");
                         assert!(view.output().lifecycle.state.is_ready());
                         if view.output().datagrams.is_empty()

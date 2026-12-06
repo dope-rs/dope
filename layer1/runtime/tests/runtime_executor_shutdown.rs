@@ -1,5 +1,5 @@
 use dope_core::{
-    executor::{Build as _, Requested, session::Session},
+    executor::{Build as _, Requested, session::PROPAGATE},
     platform::thread,
 };
 use dope_test::{harness::scenario::TIMEOUT, reclaim::Events};
@@ -61,7 +61,7 @@ fn run_stops_once() {
         &mut reports,
         |_, _, sess| {
             assert!(trig.fire().is_ok(), "fire runtime shutdown");
-            let request = Session::run(
+            let request = PROPAGATE.run(
                 sess,
                 Count {
                     stops: Rc::clone(&stops),
@@ -101,16 +101,17 @@ fn quiescent_precedes_park() {
         (),
         &mut reports,
         |_, _, sess| {
-            Session::run_for(
-                sess,
-                Storm {
-                    calls: Rc::clone(&calls),
-                },
-                TIMEOUT,
-                |app| app.run(()).map(|_| ()),
-            )
-            .expect("application teardown")
-            .expect("application drive");
+            PROPAGATE
+                .run_for(
+                    sess,
+                    Storm {
+                        calls: Rc::clone(&calls),
+                    },
+                    TIMEOUT,
+                    |app| app.run(()).map(|_| ()),
+                )
+                .expect("application teardown")
+                .expect("application drive");
         },
         |result| result.expect("executor completion"),
     );
@@ -133,7 +134,8 @@ fn ready_install_shutdown() {
                     (),
                     &mut reports,
                     |_, _, sess| {
-                        Session::run_for(sess, Empty {}, TIMEOUT, |app| app.run(()).map(|_| ()))
+                        PROPAGATE
+                            .run_for(sess, Empty {}, TIMEOUT, |app| app.run(()).map(|_| ()))
                             .expect("application teardown")
                             .expect("application drive");
                     },
@@ -169,37 +171,38 @@ fn ready_is_not_shutdown() {
         (),
         &mut reports,
         |_, _, session| {
-            Session::run(session, Empty {}, |app| {
-                assert!(matches!(
-                    app.drive_on(time::Duration::from_millis(1), Pending),
-                    Err(drive::Error::Timeout)
-                ));
-                let outcome = worker.run(|source| {
-                    source.installed().expect("publish installation");
-                    for consumed in [false, true] {
-                        if consumed {
-                            main.wait_ready(time::Duration::ZERO)
-                                .expect("installation record");
+            PROPAGATE
+                .run(session, Empty {}, |app| {
+                    assert!(matches!(
+                        app.drive_on(time::Duration::from_millis(1), Pending),
+                        Err(drive::Error::Timeout)
+                    ));
+                    let outcome = worker.run(|source| {
+                        source.installed().expect("publish installation");
+                        for consumed in [false, true] {
+                            if consumed {
+                                main.wait_ready(time::Duration::ZERO)
+                                    .expect("installation record");
+                            }
+                            assert!(matches!(
+                                app.drive_on(time::Duration::from_millis(1), Pending),
+                                Err(drive::Error::Timeout)
+                            ));
                         }
-                        assert!(matches!(
-                            app.drive_on(time::Duration::from_millis(1), Pending),
-                            Err(drive::Error::Timeout)
-                        ));
-                    }
-                    source.terminal().fail().expect("publish terminal failure");
-                    let _request = app
-                        .run(TIMEOUT)
-                        .expect("terminal shutdown before worker cleanup");
-                    main.wait_done(time::Duration::ZERO)
-                        .expect("retained failure record");
-                    Ok::<_, Infallible>(())
-                });
-                assert!(matches!(
-                    outcome,
-                    control::Outcome::Failed { output: Ok(()), .. }
-                ));
-            })
-            .expect("observer cleanup");
+                        source.terminal().fail().expect("publish terminal failure");
+                        let _request = app
+                            .run(TIMEOUT)
+                            .expect("terminal shutdown before worker cleanup");
+                        main.wait_done(time::Duration::ZERO)
+                            .expect("retained failure record");
+                        Ok::<_, Infallible>(())
+                    });
+                    assert!(matches!(
+                        outcome,
+                        control::Outcome::Failed { output: Ok(()), .. }
+                    ));
+                })
+                .expect("observer cleanup");
         },
         |result| result.expect("observer completion"),
     );
@@ -227,7 +230,8 @@ fn cancelled_ready() {
             (),
             &mut reports,
             |_, _, sess| {
-                Session::run_for(sess, Empty {}, TIMEOUT, |app| app.run(()).map(|_| ()))
+                PROPAGATE
+                    .run_for(sess, Empty {}, TIMEOUT, |app| app.run(()).map(|_| ()))
                     .expect("application teardown")
                     .expect("application drive");
             },
@@ -257,19 +261,20 @@ fn drop_finishes_once() {
         |_, _, sess| {
             let clock = sess.driver().driver_ref().clock();
             let before = clock.now();
-            let result = Session::run(
-                sess,
-                Count {
-                    stops: Rc::clone(&stops),
-                    ends: Rc::clone(&ends),
-                    root: None,
-                },
-                |_| {
-                    assert!(clock.now() >= before);
-                    Err::<(), _>(19u8)
-                },
-            )
-            .expect("application cleanup");
+            let result = PROPAGATE
+                .run(
+                    sess,
+                    Count {
+                        stops: Rc::clone(&stops),
+                        ends: Rc::clone(&ends),
+                        root: None,
+                    },
+                    |_| {
+                        assert!(clock.now() >= before);
+                        Err::<(), _>(19u8)
+                    },
+                )
+                .expect("application cleanup");
             assert_eq!(result, Err(19));
         },
         |result| result.expect("executor completion"),
@@ -312,17 +317,18 @@ fn shutdown_ignores_timers() {
             );
 
             assert!(
-                Session::run_for(
-                    sess,
-                    Count {
-                        stops: Rc::clone(&stops),
-                        ends: Rc::clone(&ends),
-                        root: None
-                    },
-                    TIMEOUT,
-                    |_| assert!(clock.now() >= now)
-                )
-                .is_ok(),
+                PROPAGATE
+                    .run_for(
+                        sess,
+                        Count {
+                            stops: Rc::clone(&stops),
+                            ends: Rc::clone(&ends),
+                            root: None
+                        },
+                        TIMEOUT,
+                        |_| assert!(clock.now() >= now)
+                    )
+                    .is_ok(),
                 "application teardown must ignore unrelated timers"
             );
 
@@ -363,11 +369,12 @@ fn drain(config: Positive, count: usize, outcome: drain::Outcome, deadline: bool
                 deadline: deadline.then(|| session.driver().driver_ref().clock().now().into()),
                 shutdown,
             };
-            Session::run(session, probe, |app| {
-                let report = app.run_drain(config).expect("dependent drain");
-                assert!(report.outcome() == outcome, "unexpected drain outcome");
-            })
-            .expect("drain finalization");
+            PROPAGATE
+                .run(session, probe, |app| {
+                    let report = app.run_drain(config).expect("dependent drain");
+                    assert!(report.outcome() == outcome, "unexpected drain outcome");
+                })
+                .expect("drain finalization");
         },
         |result| result.expect("drain worker"),
     );

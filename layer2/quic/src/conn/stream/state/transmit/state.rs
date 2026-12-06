@@ -1,11 +1,11 @@
-use crate::conn::stream::state::transmit::{log, peer, queue};
+use crate::conn::stream::state::transmit::{self, log, peer, queue};
 use crate::conn::{
     self,
     life::options::capacity,
     output::{
         control::{self, encode},
         journals,
-        transmit::{self, packet::records::Frames},
+        transmit::{Admission, packet::records::Frames},
     },
     stream::state::{Local, resident::table::Table, streams},
 };
@@ -15,17 +15,24 @@ use crate::wire::{
     varint::VarInt,
 };
 use log::journal;
-use std::{mem::MaybeUninit, num::NonZero};
 
 pub(in crate::conn) struct State<'d> {
     pub(in crate::conn) scratch_pending: Vec<queue::Handle>,
-    pub(in crate::conn) scratch_start: u8,
-    pub(in crate::conn) scratch_consumed: bool,
-    schedule_phase: u8,
-    pub(super) schedule_remaining: u32,
     pub(in crate::conn) deliveries: journal::Journal,
     pub(in crate::conn) map: queue::Map<'d>,
     pub(in crate::conn) peer: peer::Peer,
+}
+
+/// One loan of the cleared packet scratch covers every frame admitted in this turn.
+pub(super) struct Selection<'a, 'scratch, const C: usize, const S: usize> {
+    packet: &'a mut Frames<'scratch, C, S>,
+    slots: usize,
+}
+
+impl<'a, 'scratch, const C: usize, const S: usize> Selection<'a, 'scratch, C, S> {
+    pub(super) fn into_parts(self) -> (&'a mut Frames<'scratch, C, S>, usize) {
+        (self.packet, self.slots)
+    }
 }
 
 impl<'d> State<'d> {
@@ -37,20 +44,17 @@ impl<'d> State<'d> {
         scratch.clear();
         Self {
             scratch_pending: scratch,
-            scratch_start: 0,
-            scratch_consumed: false,
-            schedule_phase: 0,
-            schedule_remaining: 0,
             deliveries: journal::Journal::new(journal),
             map,
             peer: peer::Peer::new(queue::Credit::new(VarInt::ZERO)),
         }
     }
 
-    /// The active connection lends its cleared BASE_PMTU scratch and the packet's admitted suffix.
+    /// # Safety
+    /// The cleared BASE_PMTU scratch admits all selections in this packet turn.
     pub(in crate::conn) unsafe fn write<
         const EARLY: bool,
-        W: encode::Transaction,
+        W: encode::raw::Transaction,
         const C: usize,
         const S: usize,
     >(
@@ -61,125 +65,10 @@ impl<'d> State<'d> {
         extras: usize,
         capacity: journals::Demand,
         frames: &mut W,
-    ) -> Result<u64, transmit::Admission> {
-        use crate::stream::send;
-
-        let retries = packet.streams.len();
-        let controls = &mut packet.controls;
-        let selected = &mut *packet.selected;
-        let limit = frames.as_ref().len() + frames.remaining();
-        let len = self.scratch_pending.len();
-        let slots = conn::MAX_FRAMES_PER_PACKET - retries - extras;
-        let rows = selected.spare_capacity_mut().as_chunks_mut::<4>().0;
-        let mut next = 0;
-        let mut count = 0;
-        let mut fresh = 0;
-        loop {
-            if next == len {
-                if count == 0 {
-                    self.scratch_consumed = true;
-                }
-                break;
-            }
-            if retries + count >= usize::from(capacity.streams.get())
-                || controls.len() + count == slots
-            {
-                break;
-            }
-            if !self.deliveries.has_room(count + 1) {
-                break;
-            }
-            let index = usize::from(self.scratch_start) + next;
-            let index = if index >= len { index - len } else { index };
-            // SAFETY: the same frozen snapshot has start < len and next < len.
-            let handle = unsafe { *self.scratch_pending.get_unchecked(index) };
-            next += 1;
-            let Some(mut occupied) = self.map.occupied(handle) else {
-                continue;
-            };
-            let (credit, boundary) = {
-                let entry = occupied.state();
-                if !matches!(entry.phase(), queue::Phase::Open | queue::Phase::Marked) {
-                    continue;
-                }
-                (
-                    entry
-                        .credit()
-                        .limit()
-                        .get()
-                        .saturating_sub(entry.pending.start().get()),
-                    entry.boundary(0),
-                )
-            };
-            let budget = if EARLY && unbound {
-                u64::MAX
-            } else {
-                self.peer.budget(fresh)
-            };
-            let flow = credit.min(budget);
-            if flow == 0 && matches!(boundary, send::Boundary::More) {
-                if !EARLY {
-                    let pending = occupied.state().has_pending();
-                    if budget == 0
-                        && controls.len() < usize::from(capacity.controls.get())
-                        && let Some(slot) = controls.vacancy()
-                        && !slot.as_slice().iter().any(encode::Written::is_blocked)
-                    {
-                        encode::blocked(control, &mut self.peer.data_credit, None, frames, slot)?;
-                    }
-                    if credit == 0
-                        && pending
-                        && controls.len() < usize::from(capacity.controls.get())
-                        && controls.len() + count < slots
-                        && let Some(slot) = controls.vacancy()
-                    {
-                        let id = occupied.id();
-                        let credit = occupied.credit_mut();
-                        encode::blocked(control, credit, Some(id), frames, slot)?;
-                    }
-                }
-                continue;
-            }
-            let room = limit.saturating_sub(
-                frames
-                    .as_ref()
-                    .len()
-                    .saturating_add(conn::STREAM_FRAME_OVERHEAD),
-            );
-            let take = flow.min(room as u64) as usize;
-            if take == 0 && matches!(boundary, send::Boundary::More) {
-                break;
-            }
-            let entry = occupied.state();
-            if !entry.has_pending() {
-                continue;
-            }
-            // SAFETY: take leaves the maximum STREAM header in this same
-            // admitted packet; the original occupied entry issues the source.
-            let Some(written) =
-                unsafe { occupied.write(take, frames, limit) }.map_err(|error| {
-                    transmit::Admission::Payload {
-                        error: error.into(),
-                        requested: limit,
-                    }
-                })?
-            else {
-                break;
-            };
-            fresh += u64::from(written.len());
-            // SAFETY: the whole turn admits at most MAX_FRAMES_PER_PACKET four-byte selections.
-            unsafe {
-                *rows.get_unchecked_mut(count) =
-                    written.selection(index as u8).map(MaybeUninit::new);
-            }
-            count += 1;
-            if EARLY && limit.saturating_sub(frames.as_ref().len()) <= conn::STREAM_FRAME_OVERHEAD {
-                break;
-            }
-        }
-        // SAFETY: exactly one complete selection was written for each accepted range.
-        unsafe { selected.set_len(count * 4) };
-        Ok(fresh)
+    ) -> Result<u64, Admission> {
+        let slots = conn::MAX_FRAMES_PER_PACKET - packet.streams.len() - extras;
+        let batch = Selection { packet, slots };
+        transmit::raw::select::<EARLY, _, C, S>(self, control, unbound, batch, capacity, frames)
     }
 
     pub(in crate::conn) fn has_snapshot(&self) -> bool {
@@ -188,13 +77,12 @@ impl<'d> State<'d> {
 
     /// A retained window owns one bounded cleanup turn after its last packet.
     pub(in crate::conn) fn has_work(&self, control: &control::State, permit: bool) -> bool {
-        self.schedule_remaining != 0
-            || !self.scratch_pending.is_empty()
-            || self
-                .map
-                .data
-                .schedule
-                .has_work(&self.map.core, control, permit)
+        self.map.data.schedule.has_work(
+            &self.map.core,
+            !self.scratch_pending.is_empty(),
+            control,
+            permit,
+        )
     }
 
     pub(in crate::conn) fn wake_data(&mut self) {
@@ -222,33 +110,14 @@ impl<'d> State<'d> {
         permit: bool,
         admit: &Local,
     ) -> Result<(), control::Admission> {
-        const {
-            assert!(conn::STREAM_SCHEDULE_WORK_LIMIT <= u8::MAX as usize + 1);
-        }
-        if !self.scratch_consumed && !self.scratch_pending.is_empty() {
-            return Ok(());
-        }
-        self.map.data.schedule.retain(
+        self.map.data.schedule.snapshot(
             &mut self.map.core,
-            &self.scratch_pending,
+            &mut self.scratch_pending,
             &self.peer,
             control,
-            permit,
-        );
-        self.scratch_consumed = false;
-        self.scratch_start = 0;
-        let result = self.fill_snapshot(control, work, permit, admit);
-        if let Some(len) = NonZero::new(self.scratch_pending.len()) {
-            self.scratch_start = (usize::from(self.schedule_phase) % len) as u8;
-        }
-        if self.schedule_remaining == 0 {
-            self.schedule_phase = if self.map.core.length() != 0 {
-                self.schedule_phase.wrapping_add(1)
-            } else {
-                0
-            };
-        }
-        result
+            (work, permit),
+            admit,
+        )
     }
 
     pub(in crate::conn) fn set_credit(

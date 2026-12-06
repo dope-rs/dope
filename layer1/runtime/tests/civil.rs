@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use dope_core::driver::schedule::clock;
 use dope_runtime::civil::{self, Source as _};
-use o3::base::time::{Nanos, Sub, Unix};
+use o3::base::time::{Nanos, Offset, Sub, Unix};
 
 pub mod common;
 use common::civil::Source;
@@ -38,7 +38,7 @@ fn admits_sample_pair() {
         let sample = Source(epoch, raw + elapsed);
         assert!(matches!(
             sample.anchor(&origin),
-            Err(civil::Error::Sub { source: Sub::Range { at, duration } })
+            Err(civil::Error::Sub { source: Sub::Range(Offset { at, duration }) })
                 if at == epoch && duration == elapsed
         ));
         let earlier = raw - elapsed;

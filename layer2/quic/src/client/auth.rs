@@ -24,7 +24,7 @@ impl<'d, const ID: u8> Auth<'d, ID> for clients::Authority {
     }
 }
 
-impl<'tls, 'd, const ID: u8> Auth<'d, ID> for &'tls clients::Pool {
+impl<'d, const ID: u8> Auth<'d, ID> for &clients::Pool {
     type Admission<'a>
         = Self
     where

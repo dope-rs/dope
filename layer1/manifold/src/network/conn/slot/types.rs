@@ -11,7 +11,7 @@ use dope_core::driver::{
 use receive::discard;
 
 use crate::network::conn::slot::transmit::direct;
-use crate::network::conn::{Duplex, Rearm, pool, setup};
+use crate::network::conn::{Duplex, Rearm, Setup, pool};
 use crate::network::wire;
 use crate::network::wire::{receive, terminal};
 
@@ -75,10 +75,7 @@ where
     pub state: S,
 }
 
-impl<'w, 'd, ID: Identity + 'w, W: wire::Spec + 'w> Control<'w, 'd, ID, W>
-where
-    'd: 'w,
-{
+impl<'w, 'd, ID: Identity + 'w, W: wire::Spec + 'w> Control<'w, 'd, ID, W> {
     pub(crate) fn is_recv_done(&self) -> bool {
         self.engine.is_closing() || self.terminal.is_read_done()
     }
@@ -152,10 +149,7 @@ where
     }
 }
 
-impl<'w, 'd, ID: Identity + 'w, W: wire::Spec + 'w> Control<'w, 'd, ID, W>
-where
-    'd: 'w,
-{
+impl<'w, 'd, ID: Identity + 'w, W: wire::Spec + 'w> Control<'w, 'd, ID, W> {
     pub(crate) fn key(&self) -> pool::Key<'d, ID> {
         self.key
     }
@@ -236,9 +230,9 @@ where
     }
 }
 
-impl<'w, 'd: 'w, ID: Identity + 'w, W: wire::Spec + 'w, S> Entry<'w, 'd, ID, W, S> {
+impl<'w, 'd, ID: Identity + 'w, W: wire::Spec + 'w, S> Entry<'w, 'd, ID, W, S> {
     pub(crate) fn new(
-        setup: setup::Setup<'d>,
+        setup: Setup<'d>,
         wire: W::Connection<'w, ID>,
         send: W::SendStorage<'w>,
         key: pool::Key<'d, ID>,
@@ -261,10 +255,7 @@ impl<'w, 'd: 'w, ID: Identity + 'w, W: wire::Spec + 'w, S> Entry<'w, 'd, ID, W, 
     }
 }
 
-impl<'w, 'd, ID: Identity + 'w, W: wire::Spec + 'w, S> ops::Deref for Entry<'w, 'd, ID, W, S>
-where
-    'd: 'w,
-{
+impl<'w, 'd, ID: Identity + 'w, W: wire::Spec + 'w, S> ops::Deref for Entry<'w, 'd, ID, W, S> {
     type Target = Control<'w, 'd, ID, W>;
 
     fn deref(&self) -> &Self::Target {
@@ -272,10 +263,7 @@ where
     }
 }
 
-impl<'w, 'd, ID: Identity + 'w, W: wire::Spec + 'w, S> ops::DerefMut for Entry<'w, 'd, ID, W, S>
-where
-    'd: 'w,
-{
+impl<'w, ID: Identity + 'w, W: wire::Spec + 'w, S> ops::DerefMut for Entry<'w, '_, ID, W, S> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.control
     }

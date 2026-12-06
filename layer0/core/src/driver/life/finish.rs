@@ -104,7 +104,7 @@ pub struct Credit<'a, 'd> {
     borrow: marker::PhantomData<(&'a mut (), driver::Invariant<'d>)>,
 }
 
-impl<'a, 'd> Credit<'a, 'd> {
+impl<'d> Credit<'_, 'd> {
     const fn new(_brand: driver::Invariant<'d>) -> Self {
         Self {
             borrow: marker::PhantomData,

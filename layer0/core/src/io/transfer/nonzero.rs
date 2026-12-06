@@ -44,13 +44,6 @@ impl NonZero {
         self.0
     }
 
-    pub(super) const fn bound(self) -> bounded::raw::NonZeroU32<1, { transfer::MAX_BYTES as u32 }> {
-        // SAFETY: every private constructor retains Len's upper bound, a
-        // const-admitted count, or payload::Len's checked framing extent.
-        // The stored NonZero retains positivity through every projection.
-        unsafe { bounded::raw::NonZeroU32::from_proven(self.0) }
-    }
-
     #[must_use]
     pub const fn widen(self) -> num::NonZero<usize> {
         num::NonZero::<usize>::MIN.saturating_add(self.0.get() as usize - 1)

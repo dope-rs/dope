@@ -201,7 +201,7 @@ fn empty_keeps_quota() {
                 let plan = plan.bind(wire::Identity, hash);
                 {
                     let pool = plan.prepare::<_, _, _, _, sync::Preserve, _, env::Bundle<tcp::Tcp, wire::Identity, Balanced>, 16>(ingress::Plan::none(), failures::Root, setup, mode, snapshot, stage.driver()).expect("install side connector");
-                    session::Session::run_for(stage, Limited { inner: pool }, Duration::from_secs(2), |app| {
+                    session::PROPAGATE.run_for(stage, Limited { inner: pool }, Duration::from_secs(2), |app| {
                         let progress = fibers::TEST.try_wait(app, &ready.handle(), 2);
                         for _ in 0..2 {
                             server
@@ -289,7 +289,7 @@ fn finish_settles_queue() {
                     random::HashState::new(stage.driver(), health::Domain::for_id(0));
                 let result = {
                     let pool = plan.bind(wire::Identity, hash).prepare::<_, _, _, _, sync::Preserve, _, env::Bundle<tcp::Tcp, wire::Identity, Balanced>, 16>(ingress::Plan::none(), failures::Root, setup, Enabled::new(registry), snapshot, stage.driver()).expect("install side client");
-                    session::Session::run_for(stage, Limited { inner: pool }, Duration::ZERO, |app| {
+                    session::PROPAGATE.run_for(stage, Limited { inner: pool }, Duration::ZERO, |app| {
                         fibers::TEST
                                 .try_wait(app, &joined, 2)
                                 .expect("primary connections");
@@ -414,7 +414,7 @@ fn cancel_bounds_retry() {
                     random::HashState::new(stage.driver(), health::Domain::for_id(0));
                 let result = {
                     let pool = plan.bind(wire::Identity, hash).prepare::<_, _, _, _, sync::Preserve, _, env::Bundle<tcp::Tcp, wire::Identity, Balanced>, 16>(ingress::Plan::none(), failures::Root, setup, Enabled::new(registry), snapshot, stage.driver()).expect("install side connector");
-                    session::Session::run_for(stage,
+                    session::PROPAGATE.run_for(stage,
                         Retry::new(pool, registry, &events, done.handle(), &audit),
                         Duration::from_secs(2),
                         |app| fibers::TEST.try_wait(app, &done.handle(), 4),
@@ -512,7 +512,7 @@ fn run<const EAGER: bool>(
                 let plan = plan.bind(wire, hash);
                 {
                     let pool = plan.prepare::<_, _, _, _, sync::Preserve, _, env::Bundle<tcp::Tcp, wire::Identity, Balanced>, 16>(ingress::Plan::none(), failures::Root, setup, mode, snapshot, stage.driver()).expect("install side connector");
-                    session::Session::run_for(stage, pool, Duration::from_secs(2), |app| {
+                    session::PROPAGATE.run_for(stage, pool, Duration::from_secs(2), |app| {
                         fibers::TEST
                                 .try_wait(app, &conn, 1)
                                 .expect("primary connection");

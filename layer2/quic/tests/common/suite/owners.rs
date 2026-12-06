@@ -61,7 +61,7 @@ unsafe impl<'case: 'd, 'd> endpoint::raw::Control<'d, 1> for Capture<'case> {
     }
 }
 
-impl<'case: 'd, 'd> Pair<'case, 'd> {
+impl<'case, 'd> Pair<'case, 'd> {
     pub fn until<R>(
         app: &mut session::App<'_, '_, 'd, Self, recovery::Teardown<2>, shutdown::Source>,
         client: id::Handle<id::Driver<'d>, 1>,
@@ -215,14 +215,12 @@ impl<'event, 'd> Observe<SocketEvent<'event, id::Driver<'d>, 0>> for Pin<&mut &m
     }
 }
 
-impl<'h, 'events, 'd> release::Sink<id::Handle<id::Driver<'d>, 0>>
-    for Pin<&'h mut &'events mut QueuedClose>
-{
+impl<'d> release::Sink<id::Handle<id::Driver<'d>, 0>> for Pin<&mut &mut QueuedClose> {
     type Mode = evidence::Off;
 }
 
-impl<'h, 'events, 'peer, 'd> events::Sink<id::Handle<id::Driver<'d>, 0>, &'peer SocketAddr>
-    for Pin<&'h mut &'events mut QueuedClose>
+impl<'peer, 'd> events::Sink<id::Handle<id::Driver<'d>, 0>, &'peer SocketAddr>
+    for Pin<&mut &mut QueuedClose>
 {
 }
 
@@ -243,12 +241,12 @@ impl<'d> Handler<'d, 0, Vec<u8>, id::Driver<'d>> for Initial {
     }
 }
 
-impl<'h, 'd> release::Sink<id::Handle<id::Driver<'d>, 0>> for Pin<&'h mut Initial> {
+impl<'d> release::Sink<id::Handle<id::Driver<'d>, 0>> for Pin<&mut Initial> {
     type Mode = evidence::Off;
 }
 
-impl<'h, 'peer, 'd> events::Sink<id::Handle<id::Driver<'d>, 0>, &'peer SocketAddr>
-    for Pin<&'h mut Initial>
+impl<'peer, 'd> events::Sink<id::Handle<id::Driver<'d>, 0>, &'peer SocketAddr>
+    for Pin<&mut Initial>
 {
 }
 
@@ -436,13 +434,11 @@ impl<'event, 'd> Observe<SocketEvent<'event, id::Driver<'d>, 0>> for Pin<&mut &m
     }
 }
 
-impl<'h, 'events, 'd> release::Sink<id::Handle<id::Driver<'d>, 0>>
-    for Pin<&'h mut &'events mut Events>
-{
+impl<'d> release::Sink<id::Handle<id::Driver<'d>, 0>> for Pin<&mut &mut Events> {
     type Mode = evidence::Off;
 }
 
-impl<'h, 'events, 'peer, 'd> events::Sink<id::Handle<id::Driver<'d>, 0>, &'peer SocketAddr>
-    for Pin<&'h mut &'events mut Events>
+impl<'peer, 'd> events::Sink<id::Handle<id::Driver<'d>, 0>, &'peer SocketAddr>
+    for Pin<&mut &mut Events>
 {
 }

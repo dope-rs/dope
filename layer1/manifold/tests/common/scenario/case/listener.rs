@@ -1,5 +1,5 @@
 use {
-    crate::common::scenario::case::{Failure, Run},
+    crate::common::scenario::case::Failure,
     dope_core::{
         driver::{
             self,
@@ -7,8 +7,8 @@ use {
             settings::{self, claim::Needs, errors},
         },
         executor::{
-            self, Build as _,
-            session::{self, Session},
+            self,
+            session::{self, PROPAGATE},
         },
         io::socket,
     },
@@ -26,7 +26,7 @@ use {
     },
     dope_net::{link::egress, tcp},
     dope_runtime::random,
-    dope_test::reclaim::Reports,
+    dope_test::{harness::Executor, reclaim::Reports},
     std::{marker, net, time::Duration},
 };
 
@@ -148,7 +148,7 @@ impl<I> Listener<I> {
                 Reports<1>,
             >,
         ) -> R,
-    ) -> Run<R>
+    ) -> Result<R, Failure<R>>
     where
         E: env::Spec<Transport = tcp::Tcp>,
         for<'d> A: handler::Application<'d, 'd, KeyTag<0>, Input = I, Wire = E::Wire>,
@@ -156,30 +156,26 @@ impl<I> Listener<I> {
         for<'d> domain::Local<W, E::Wire>: change::Prepare<'d, 'd, KeyTag<0>, E::Wire>,
         for<'watch, 'd> listener::Listener<'watch, 'd, 'd, KeyTag<0>, A, E>: executor::raw::App<'d>,
     {
-        let config = match self.settings::<KeyTag<0>, E>() {
-            Ok(config) => config,
-            Err(error) => return Run::Layout(error),
-        };
+        let config = self.settings::<KeyTag<0>, E>().map_err(Failure::Layout)?;
         let mut reports = Reports::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-        let result = ().run(
-            config,
-            (),
-            (),
-            &mut reports,
-            |(), _, session| {
+        let output = Executor((), config)
+            .try_run(&mut reports, |session| {
                 let watch = listener::Watch::new();
-                let native = self
-                    .try_build::<KeyTag<0>, _, E, _>(app, wire, &watch, session.driver())
-                    .map_err(Failure::Install)?;
-                Session::run_for(session, native, Duration::from_secs(2), run)
-                    .map_err(Failure::Application)
-            },
-            |result| result.expect("native listener creation and retirement"),
-        );
-        match result {
-            Err(error) => Run::Application(error),
-            Ok(output) if matches!(reports.events(), Ok([])) => Run::Complete(output),
-            Ok(_) => Run::Reclaim(reports),
+                let native =
+                    self.try_build::<KeyTag<0>, _, E, _>(app, wire, &watch, session.driver())?;
+                Ok::<_, creation::Error>(PROPAGATE.run_for(
+                    session,
+                    native,
+                    Duration::from_secs(2),
+                    run,
+                ))
+            })
+            .map_err(Failure::Native)?
+            .map_err(Failure::Install)?
+            .map_err(Failure::Application)?;
+        match reports.into_events() {
+            Ok(events) if events.is_empty() => Ok(output),
+            events => Err(Failure::Reclaim(events)),
         }
     }
 }

@@ -2,7 +2,12 @@ use dope::core::dope_sys::io::reactor::{
     complete::flags::Flow,
     event::{Reclaimed, Report},
 };
-use dope::core::{Errno, driver::route};
+use dope::core::{
+    Errno,
+    driver::{life::Core, route},
+    executor::Build,
+};
+use dope_test::harness::Executor;
 
 #[derive(Debug)]
 pub struct Teardown<const N: usize> {
@@ -22,6 +27,15 @@ impl<const N: usize> Teardown<N> {
         Self {
             state: Ok((expected.map(|id| (id.into(), false)), false)),
         }
+    }
+
+    pub fn try_run<B: Build>(
+        mut self,
+        executor: Executor<B>,
+        body: impl for<'env, 'd> FnOnce(&mut Core<'env, 'd, B::Shutdown, Self>),
+    ) -> Result<Result<(), Error>, String> {
+        executor.try_run(&mut self, body)?;
+        Ok(self.verify())
     }
 
     pub fn verify(self) -> Result<(), Error> {

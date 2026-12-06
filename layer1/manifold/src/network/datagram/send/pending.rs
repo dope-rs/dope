@@ -17,7 +17,7 @@ use o3::{
 };
 
 use crate::network::datagram::{
-    RejectCause,
+    Queued, RejectCause,
     send::{self, Transfer, owners},
 };
 
@@ -27,7 +27,7 @@ pub(in crate::network::datagram) struct Pending<
     B = pool::Cursor,
     M: send::Mode = send::Plain,
 > {
-    queue: ring::Fifo<send::Queued<'d, B, M>>,
+    queue: ring::Fifo<Queued<'d, B, M>>,
     budget: Option<Budget<'d>>,
     series: Series,
     route: marker::PhantomData<fn() -> ID>,
@@ -35,13 +35,13 @@ pub(in crate::network::datagram) struct Pending<
 
 pub(in crate::network::datagram) struct Back<'a, 'd, ID: Identity, B, M: send::Mode> {
     budget: Option<Budget<'d>>,
-    entry: ring::raw::Vacant<'a, send::Queued<'d, B, M>>,
+    entry: ring::raw::Vacant<'a, Queued<'d, B, M>>,
     owner: owners::Queued<'d, ID>,
 }
 
 /// Borrows the initialized head until submission or retirement consumes it.
 pub(in crate::network::datagram) struct Front<'a, 'd, ID: Identity, B, M: send::Mode> {
-    entry: ring::raw::Front<'a, send::Queued<'d, B, M>>,
+    entry: ring::raw::Front<'a, Queued<'d, B, M>>,
     owner: owners::Queued<'d, ID>,
     series: &'a mut Series,
 }
@@ -105,7 +105,7 @@ impl<'d, ID: Identity, B, M: send::Mode> Pending<'d, ID, B, M> {
     }
 }
 
-impl<'a, 'd, ID: Identity, B, M: send::Mode> Back<'a, 'd, ID, B, M> {
+impl<'d, ID: Identity, B, M: send::Mode> Back<'_, 'd, ID, B, M> {
     pub(in crate::network::datagram) fn charge(
         &self,
         size: Option<NonZero<usize>>,
@@ -130,14 +130,13 @@ impl<'a, 'd, ID: Identity, B, M: send::Mode> Back<'a, 'd, ID, B, M> {
         control: M::Queued,
         charge: Option<Charge<'d>>,
     ) -> owners::Queued<'d, ID> {
-        self.entry.push_back(send::Queued {
-            payload: send::Payload {
+        self.entry.push_back((
+            send::Payload {
                 destination: addr,
                 value,
             },
-            charge,
-            control,
-        });
+            (charge, control),
+        ));
         self.owner
     }
 }
@@ -145,10 +144,7 @@ impl<'a, 'd, ID: Identity, B, M: send::Mode> Back<'a, 'd, ID, B, M> {
 impl<'a, 'd, ID: Identity, B, M: send::Mode> Front<'a, 'd, ID, B, M> {
     pub(in crate::network::datagram) fn pop(
         self,
-    ) -> (
-        owners::Queued<'d, ID>,
-        slot::Occupied<'a, send::Queued<'d, B, M>>,
-    ) {
+    ) -> (owners::Queued<'d, ID>, slot::Occupied<'a, Queued<'d, B, M>>) {
         self.series.advance_by(1);
         (self.owner, self.entry.detach())
     }
@@ -184,7 +180,7 @@ const _: () = {
     );
     assert!(
         mem::size_of::<Pending<'_, KeyTag<0>>>()
-            == mem::size_of::<ring::Fifo<send::Queued<'_>>>()
+            == mem::size_of::<ring::Fifo<Queued<'_, pool::Cursor, send::Plain>>>()
                 + mem::size_of::<u64>()
                 + mem::size_of::<Option<Budget<'_>>>()
     );

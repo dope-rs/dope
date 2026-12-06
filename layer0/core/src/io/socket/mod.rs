@@ -7,20 +7,20 @@ pub use addr::{
     unix::Unix,
 };
 pub use backlog::Backlog;
+use dope_sys::io::socket::addr::{Error, Local};
 use dope_sys::{
     Errno,
-    io::{
-        socket,
-        socket::{Socket as _, addr::Local, option::Source as _},
-    },
+    io::socket::{self, Socket as _, option::Source as _},
 };
-pub use error::Error;
 
-use crate::Backend;
+use crate::{Backend, io::fd::handles::Descriptor};
+use o3::mem::slot;
+
+type Completion<'slot, 'd, P, V> =
+    Result<(slot::Occupied<'slot, Descriptor<'d>>, V), slot::Occupied<'slot, P>>;
 
 mod addr;
 mod backlog;
-mod error;
 
 pub mod install;
 pub mod msg;

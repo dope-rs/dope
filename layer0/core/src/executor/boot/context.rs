@@ -12,7 +12,7 @@ pub struct Context<'poll, 'd: 'poll> {
     cause: boot::Cause,
 }
 
-impl<'poll, 'd: 'poll> Context<'poll, 'd> {
+impl<'poll, 'd> Context<'poll, 'd> {
     pub(crate) fn new(
         wake: ready::Target<'d>,
         work: app::Work<'poll, 'd>,

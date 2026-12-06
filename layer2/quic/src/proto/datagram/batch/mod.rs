@@ -5,7 +5,6 @@ use crate::{
     proto::datagram,
 };
 use datagram::batch;
-use o3::depot::{self, arena::linked};
 use o3::{
     buffer::pool::borrowed,
     depot::{
@@ -62,7 +61,7 @@ impl<'pool, const N: usize, const SUFFIX: usize> Source<'pool, N, SUFFIX> {
             };
             guard = vacant.insert(lease);
         };
-        Ok(Writable::new(packets))
+        Ok(Writable { packets })
     }
 }
 
@@ -153,20 +152,12 @@ impl<'pool, const N: usize> Pending<'pool, N> {
             batch::Advance::More
         })
     }
-}
 
-impl<'pool, const N: usize> Pending<'pool, N> {
     pub fn try_append(
         &mut self,
         lane: pool::raw::Lane<'_, datagram::Packet<'pool>>,
     ) -> Result<(), capacity::Shortage> {
-        let mut reserve = mem::ManuallyDrop::new(lane.try_reserve(self.packets.remaining())?);
-        // SAFETY: the exclusive array iterator's unchanged unread suffix has
-        // exactly the reserved count and is consumed once without failure.
-        for packet in &mut self.packets {
-            linked::raw::Reserve::append(unsafe { depot::raw::Proof::new(&mut reserve) }, packet);
-        }
-        Ok(())
+        lane.try_extend(&mut self.packets)
     }
 }
 

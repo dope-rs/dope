@@ -10,10 +10,7 @@ use crate::{
 
 const MAX_POINTER_HOPS: usize = 32;
 
-mod expanded;
-pub(in crate::wire) mod raw;
-
-pub(crate) use expanded::Expanded;
+pub(crate) mod raw;
 
 fn validated<T>(result: Result<T, Infallible>) -> T {
     match result {
@@ -67,7 +64,6 @@ impl<'id> Iterator for Records<'_, 'id> {
 }
 
 /// Callers discard this traversal on its first error.
-#[derive(Clone)]
 struct Labels<'packet> {
     packet: Packet<'packet>,
     position: Offset,
@@ -133,19 +129,7 @@ impl<'packet, 'id> Bound<'packet, 'id> {
         name: Name<'id>,
         expected: &crate::host::Name,
     ) -> Result<bool, error::Packet> {
-        let mut actual = self.labels(name);
-        let mut expected = expected.labels();
-        loop {
-            match (actual.next().transpose()?, expected.next()) {
-                (Some(actual), Some(expected)) => {
-                    if !actual.eq_ignore_ascii_case(expected) {
-                        return Ok(false);
-                    }
-                }
-                (None, None) => return Ok(true),
-                _ => return Ok(false),
-            }
-        }
+        self.labels(name).matches(expected.labels().map(Ok))
     }
 
     pub(in crate::wire) fn compare_host(
@@ -200,19 +184,7 @@ impl<'packet, 'id> Bound<'packet, 'id> {
         actual: Name<'id>,
         expected: Name<'id>,
     ) -> Result<bool, error::Packet> {
-        let mut actual = self.labels(actual);
-        let mut expected = self.labels(expected);
-        loop {
-            match (actual.next().transpose()?, expected.next().transpose()?) {
-                (Some(actual), Some(expected)) => {
-                    if !actual.eq_ignore_ascii_case(expected) {
-                        return Ok(false);
-                    }
-                }
-                (None, None) => return Ok(true),
-                _ => return Ok(false),
-            }
-        }
+        self.labels(actual).matches(self.labels(expected))
     }
 
     pub(in crate::wire) fn compare_root(
@@ -232,8 +204,8 @@ impl<'packet, 'id> Bound<'packet, 'id> {
     pub(in crate::wire) fn expand(
         self,
         name: Name<'id>,
-    ) -> Result<Expanded<'packet>, error::Packet> {
-        Expanded::try_new(self.labels(name))
+    ) -> Result<raw::Expanded<'packet>, error::Packet> {
+        raw::Expanded::try_new(self.labels(name))
     }
 
     fn labels(self, name: Name<'id>) -> Labels<'packet> {
@@ -280,6 +252,21 @@ impl<'id> Record<'id> {
             });
         }
         Ok(name)
+    }
+}
+
+impl Labels<'_> {
+    fn matches<'a>(
+        mut self,
+        mut expected: impl Iterator<Item = Result<&'a [u8], error::Packet>>,
+    ) -> Result<bool, error::Packet> {
+        loop {
+            match (self.next().transpose()?, expected.next().transpose()?) {
+                (Some(actual), Some(want)) if actual.eq_ignore_ascii_case(want) => {}
+                (None, None) => return Ok(true),
+                _ => return Ok(false),
+            }
+        }
     }
 }
 

@@ -4,8 +4,8 @@ use crate::reply::{
     self, layout, order,
     recv::Accepted,
     retain::{
-        grant::payload,
-        pool::{self, Key, Owner, Payload},
+        grant::amounts,
+        pool::{self, Key, Owner},
     },
     usage::Acquire,
 };
@@ -49,16 +49,12 @@ impl<'a, 's, 'd, K> Slot<'a, 's, 'd, K> {
         Self { front, member, key }
     }
 
-    fn cancel_entry(&self) {
-        self.key.cancel_entry(self.key.state().lane());
-    }
-
     pub(in crate::reply) fn finish(self, signal: &mut reply::raw::Signal<'d>) -> order::Depth {
         self.completed(signal).into()
     }
 
     pub fn completed(self, signal: &'a mut reply::raw::Signal<'d>) -> Removed<'a, 's, 'd, K> {
-        self.cancel_entry();
+        self.key.cancel_entry();
         self.remove(After::Wake(signal))
     }
 
@@ -66,7 +62,7 @@ impl<'a, 's, 'd, K> Slot<'a, 's, 'd, K> {
         self,
         lane: pool::Lane<'s, 'd>,
     ) -> Removed<'a, 's, 'd, K> {
-        let after = if self.key.is_vacant() {
+        let after = if self.key.state().is_vacant() {
             After::Retire(self.front.key().index(), lane)
         } else {
             After::Done
@@ -154,12 +150,13 @@ impl Queues {
     ) {
         for lane in self.lanes.iter_mut() {
             while let Some(front) = lane.front() {
-                let entry = slab::Store::value_ptr(unsafe {
+                let entry = unsafe {
                     depot::raw::Proof::<_, Initialized<Self>>::new((
                         slots,
                         front.key().index().into(),
                     ))
-                });
+                }
+                .into();
                 let (_, tag) = front.pop(unsafe { &mut (*entry).member });
                 drop(tag);
             }
@@ -265,9 +262,9 @@ impl<'a, 's, 'd, A, const KINDS: usize> Refund<'a, 's, 'd, A, KINDS> {
         accepted: [Option<Accepted>; KINDS],
     ) -> Result<mem::Lease<Self, lease::Open>, Acquire>
     where
-        A: mem::raw::Amount<3, usize> + Into<payload::Requested>,
+        A: mem::raw::Amount<3, usize> + Into<amounts::Requested>,
     {
-        Payload::new(&mut owner.sum, key).try_acquire(amount, accepted)?;
+        owner.sum.try_acquire(key, amount, accepted)?;
         Ok(mem::Lease::open(
             Self {
                 owner,
@@ -285,6 +282,6 @@ impl<A: mem::raw::Amount<3, usize>, const KINDS: usize> mem::Return
     type Item = A;
 
     fn return_item(self, amount: A) {
-        unsafe { Payload::new(&mut self.owner.sum, self.key).remove(amount) }.release();
+        unsafe { self.owner.sum.refund::<true, _>(self.key, amount) };
     }
 }

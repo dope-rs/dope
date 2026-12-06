@@ -9,13 +9,10 @@ use std::cell::Cell;
 
 use dope_manifold::client::{
     close,
-    session::codec::{self, staging::Buffered, storage},
+    session::codec::{self, staging::Buffered},
 };
 use dope_test::harness::signals::LocalGate;
-use o3::buffer::{
-    self,
-    resident::{self, staging},
-};
+use o3::buffer::resident::{self, staging};
 
 use crate::common::manifold::client::{self, Report, switch};
 
@@ -88,13 +85,5 @@ impl<I: Limit> codec::Codec for Terminal<I> {
 
     fn input<'d, S>(&self, source: S, _: resident::Budget<'d>) -> (S, bool) {
         (source, false)
-    }
-
-    fn source<S: buffer::raw::Source>(storage: &S) -> &S {
-        storage
-    }
-
-    fn edit<S>(storage: &mut S) -> storage::Edit<'_, S> {
-        storage::Edit::new(storage)
     }
 }

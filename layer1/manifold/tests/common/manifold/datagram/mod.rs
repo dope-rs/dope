@@ -1,6 +1,11 @@
 use dope_core::io::datagram;
 use dope_manifold::network::datagram::{RejectCause, packet};
-use o3::{buffer::write::consume, depot::queue::ring};
+use o3::{
+    buffer::{storage::provided::Frozen, write::consume},
+    depot::queue::ring,
+};
+
+use crate::common::Shared;
 
 pub mod budget;
 pub mod expected;
@@ -15,8 +20,7 @@ mod receive;
 
 pub use receive::Receive;
 
-type Retained<'d> =
-    <crate::common::Shared<'d> as o3::buffer::storage::provided::Frozen<'d>>::Account;
+type Retained<'d> = <Shared<'d> as Frozen<'d>>::Account;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {

@@ -62,38 +62,32 @@ where
     let gate = Gate::new();
     let retired = Gate::new();
     let setup = Listener::<I>::new::<64>(Default::default());
-    let run = setup.run::<Bundle<Tcp, Identity, Throughput>, _, _, _>(
-        Payload {
-            gate: gate.clone(),
-            retired: retired.clone(),
-            input: marker::PhantomData,
-            observe,
-        },
-        Identity,
-        |case| {
-            let mut request = PREFIX.to_vec();
-            request.extend_from_slice(PAYLOAD);
-            Peer::at(case.inspect().local_addr()).exchange(request, |peer| {
-                let wait = fibers::TEST.try_wait(case, &retired, 1);
-                (wait, peer.finish(), gate.hits())
-            })
-        },
-    );
-    let (wait, reply, closed) = run
-        .result()
-        .expect("listener lifecycle")
-        .as_ref()
-        .expect("spawn payload peer");
-    wait.as_ref().expect("drive progress");
+    let run = setup
+        .run::<Bundle<Tcp, Identity, Throughput>, _, _, _>(
+            Payload {
+                gate: gate.clone(),
+                retired: retired.clone(),
+                input: marker::PhantomData,
+                observe,
+            },
+            Identity,
+            |case| {
+                let mut request = PREFIX.to_vec();
+                request.extend_from_slice(PAYLOAD);
+                Peer::at(case.inspect().local_addr()).exchange(request, |peer| {
+                    let wait = fibers::TEST.try_wait(case, &retired, 1);
+                    (wait, peer.finish(), gate.hits())
+                })
+            },
+        )
+        .expect("listener lifecycle");
+    let (wait, reply, closed) = run.expect("spawn payload peer");
+    wait.expect("drive progress");
     assert_eq!(
-        reply
-            .as_ref()
-            .expect("finish client peer")
-            .as_ref()
-            .expect("client peer"),
+        reply.expect("finish client peer").expect("client peer"),
         PAYLOAD
     );
-    assert_eq!(*closed, 1);
+    assert_eq!(closed, 1);
 }
 
 #[test]
@@ -150,11 +144,12 @@ fn partial_prefix_finishes() {
                             if !timeout {
                                 socket.write_all(&PREFIX[..PREFIX.len() - 1])?;
                                 socket.read_wait(Some(Duration::from_millis(20)))?;
-                                let error = socket.read(&mut [0]).expect_err(
-                                    "incomplete prefix must keep the connection open",
+                                let read = socket.read(&mut [0]);
+                                assert!(
+                                    read == Err(peer::Error::TimedOut)
+                                        || matches!(read, Err(peer::Error::Syscall(error)) if error.is_block()),
+                                    "incomplete prefix must keep the connection open: {read:?}"
                                 );
-                                assert!(matches!(error, peer::Error::TimedOut)
-                                    || matches!(error, peer::Error::Syscall(error) if error.is_block()));
                                 socket.read_wait(Some(GUARD))?;
                             }
                             let released = (!timeout).then(Instant::now);
@@ -187,6 +182,6 @@ fn partial_prefix_finishes() {
                     )
                     .expect("spawn prefix peer");
             },
-        ).result().expect("listener lifecycle");
+        ).expect("listener lifecycle");
     }
 }

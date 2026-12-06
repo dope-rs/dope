@@ -8,7 +8,7 @@ use {
     },
     dope_core::{
         driver::route::Id,
-        executor::{Build as _, session::Session},
+        executor::{Build as _, session::PROPAGATE},
     },
     dope_manifold::app::env::Bundle,
     dope_net::{link::egress, tcp::Tcp},
@@ -105,40 +105,41 @@ fn credit_grants_source() {
                 )
                 .expect("install client");
 
-            Session::run_for(core, native, Duration::from_secs(2), |app| {
-                fibers::TEST.try_wait(app, &conn, 4).expect("progress wait");
-                let peers = peers.insert(array::from_fn(|index| {
-                    servers[index]
-                        .accept_for(GUARD)
-                        .expect("accept peer")
-                        .expect("connected peer")
-                }));
-                for peer in peers.iter() {
-                    peer.set_nodelay(true).expect("TCP_NODELAY");
-                    peer.read_wait(Some(GUARD)).expect("read deadline");
-                    peer.write_wait(Some(GUARD)).expect("write deadline");
-                }
-                fibers::TEST
-                    .try_wait(app, &moved, 4)
-                    .expect("progress wait");
-                fibers::TEST.try_wait(app, &sent, 4).expect("progress wait");
-                for (&(address, marker), &length) in admitted
-                    .values()
-                    .expect("admitted requests")
-                    .iter()
-                    .zip(order.values().expect("request order").iter())
-                {
-                    let peer = &peers[addrs
+            PROPAGATE
+                .run_for(core, native, Duration::from_secs(2), |app| {
+                    fibers::TEST.try_wait(app, &conn, 4).expect("progress wait");
+                    let peers = peers.insert(array::from_fn(|index| {
+                        servers[index]
+                            .accept_for(GUARD)
+                            .expect("accept peer")
+                            .expect("connected peer")
+                    }));
+                    for peer in peers.iter() {
+                        peer.set_nodelay(true).expect("TCP_NODELAY");
+                        peer.read_wait(Some(GUARD)).expect("read deadline");
+                        peer.write_wait(Some(GUARD)).expect("write deadline");
+                    }
+                    fibers::TEST
+                        .try_wait(app, &moved, 4)
+                        .expect("progress wait");
+                    fibers::TEST.try_wait(app, &sent, 4).expect("progress wait");
+                    for (&(address, marker), &length) in admitted
+                        .values()
+                        .expect("admitted requests")
                         .iter()
-                        .position(|expected| *expected == address)
-                        .expect("connected endpoint")];
-                    let mut bytes = [0; 8];
-                    let bytes = &mut bytes[..length];
-                    peer.read_exact(bytes).expect("read request");
-                    assert!(bytes.iter().all(|byte| *byte == marker));
-                }
-            })
-            .expect("client teardown");
+                        .zip(order.values().expect("request order").iter())
+                    {
+                        let peer = &peers[addrs
+                            .iter()
+                            .position(|expected| *expected == address)
+                            .expect("connected endpoint")];
+                        let mut bytes = [0; 8];
+                        let bytes = &mut bytes[..length];
+                        peer.read_exact(bytes).expect("read request");
+                        assert!(bytes.iter().all(|byte| *byte == marker));
+                    }
+                })
+                .expect("client teardown");
             for attempt in attempts {
                 let _ = attempt.cancel();
             }

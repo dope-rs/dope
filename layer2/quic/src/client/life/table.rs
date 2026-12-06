@@ -60,7 +60,7 @@ impl<'d, const DOMAIN: u8> Table<'d, DOMAIN> {
             .get(attempt.slot.index() as usize)
             .ok_or(errors::Access::Closed)?;
         let handle = row.handle().ok_or(errors::Access::Closed)?;
-        if row.attempt.generation() != attempt.generation {
+        if row.attempt.generation != attempt.generation {
             return Err(errors::Access::InvalidHandle);
         }
         Ok(handle)

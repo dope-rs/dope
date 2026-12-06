@@ -1,5 +1,5 @@
 use dope_core::{
-    executor::session::Session,
+    executor::session::PROPAGATE,
     io::{
         fd::handles::Descriptor,
         socket::{self, install::Install},
@@ -43,19 +43,20 @@ fn bounds_ready_cascade() {
             .dispatch();
         let ready = (driver.ready().make_slot(target)).expect("ready slot");
         ready.activate();
-        Session::run_for(
-            session,
-            Cascade {
-                ready,
-                polls: Rc::clone(&polls),
-                first: Rc::clone(&first),
-                stop: 4,
-            },
-            TIMEOUT,
-            |app| app.run(()).map(|_| ()),
-        )
-        .expect("application teardown")
-        .expect("application drive");
+        PROPAGATE
+            .run_for(
+                session,
+                Cascade {
+                    ready,
+                    polls: Rc::clone(&polls),
+                    first: Rc::clone(&first),
+                    stop: 4,
+                },
+                TIMEOUT,
+                |app| app.run(()).map(|_| ()),
+            )
+            .expect("application teardown")
+            .expect("application drive");
     });
 
     assert_eq!(first.get(), Some(2));
@@ -75,17 +76,18 @@ fn admits_root_and_park() {
             .dispatch();
         let ready = driver.ready().make_slot(target).expect("ready slot");
         ready.activate();
-        let result = Session::run_for(
-            session,
-            Saturate {
-                ready,
-                activated: &active,
-                parked: &parked,
-            },
-            TIMEOUT,
-            |app| matches!(app.drive_until(Admitted), Ok(ControlFlow::Break(true))),
-        )
-        .expect("application teardown");
+        let result = PROPAGATE
+            .run_for(
+                session,
+                Saturate {
+                    ready,
+                    activated: &active,
+                    parked: &parked,
+                },
+                TIMEOUT,
+                |app| matches!(app.drive_until(Admitted), Ok(ControlFlow::Break(true))),
+            )
+            .expect("application teardown");
         assert!(result);
         assert_eq!(active.get(), Some(schedule::LIMIT - 2));
         assert_eq!(parked.get(), Some(0));
@@ -115,18 +117,19 @@ fn preserves_ready_storm() {
         for slot in &slots {
             slot.activate();
         }
-        Session::run_for(
-            session,
-            Storm {
-                ready: slots,
-                polls: Rc::clone(&polls),
-                first: Rc::clone(&first),
-            },
-            TIMEOUT,
-            |app| app.run(()).map(|_| ()),
-        )
-        .expect("application teardown")
-        .expect("application drive");
+        PROPAGATE
+            .run_for(
+                session,
+                Storm {
+                    ready: slots,
+                    polls: Rc::clone(&polls),
+                    first: Rc::clone(&first),
+                },
+                TIMEOUT,
+                |app| app.run(()).map(|_| ()),
+            )
+            .expect("application teardown")
+            .expect("application drive");
     });
 
     assert_eq!(first.get(), Some(256));
@@ -145,17 +148,18 @@ fn keeps_turn_clock_stable() {
             .dispatch();
         let ready = (driver.ready().make_slot(target)).expect("ready slot");
         ready.activate();
-        Session::run_for(
-            session,
-            Clock {
-                ready,
-                stable: Rc::clone(&stable),
-            },
-            TIMEOUT,
-            |app| app.run(()).map(|_| ()),
-        )
-        .expect("application teardown")
-        .expect("application drive");
+        PROPAGATE
+            .run_for(
+                session,
+                Clock {
+                    ready,
+                    stable: Rc::clone(&stable),
+                },
+                TIMEOUT,
+                |app| app.run(()).map(|_| ()),
+            )
+            .expect("application teardown")
+            .expect("application drive");
     });
 
     assert_eq!(stable.get(), Some(true));
@@ -207,7 +211,7 @@ fn retains_deferred_event() {
                     peer.send_to(b"defer", address).is_ok(),
                     "send deferred completion datagram"
                 );
-                let driven = Session::run_for(
+                let driven = PROPAGATE.run_for(
                     session,
                     Fallback {
                         first: Missing {

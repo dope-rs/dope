@@ -15,7 +15,6 @@ use crate::{
         stream::Initiator,
     },
 };
-use builder::app::terminal;
 
 pub(in crate::conn) mod fit;
 pub(in crate::conn::output) mod timer;
@@ -47,25 +46,15 @@ pub(in crate::conn) enum AppIntent {
     CongestionControlledDatagram,
 }
 
-/// One isolated pooled send's checked header and positive wire ceiling.
-pub(in crate::conn) struct Admitted {
-    phase: bool,
-    number: numbers::Packet,
-    limit: NonZero<usize>,
-}
-
-impl Admitted {
-    pub(in crate::conn) fn into_parts(self) -> (bool, numbers::Packet, NonZero<usize>) {
-        (self.phase, self.number, self.limit)
-    }
-}
-
-pub(in crate::conn) enum Pooled {
-    Ready(Admitted),
+pub(in crate::conn::output::transmit) enum Pooled {
+    Ready {
+        number: numbers::Packet,
+        limit: NonZero<usize>,
+    },
     Paced(time::Instant),
 }
 
-pub(in crate::conn) fn is_isolated<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
+fn is_isolated<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
     conn: &conn::Machine<'_, DOMAIN, B, TRACKED>,
 ) -> bool {
     let egress = &conn.protocol.egress;
@@ -73,7 +62,6 @@ pub(in crate::conn) fn is_isolated<const DOMAIN: u8, B: stream::Recv, const TRAC
         && !egress.derived.is_pending()
         && !conn.streams.state.receive.has_ctrl(&conn.protocol.control)
         && !conn.protocol.control.storage.has_sendable()
-        && conn.protocol.handshake.keys.has_write()
         && !egress.recovery.probe.allowance.is_armed()
         && !has_crypto::<kind::Initial, DOMAIN, B, TRACKED>(conn)
         && !has_crypto::<kind::Handshake, DOMAIN, B, TRACKED>(conn)
@@ -99,7 +87,11 @@ pub(in crate::conn) fn next_probe<const DOMAIN: u8, B: stream::Recv, const TRACK
 }
 
 /// Shares admission between direct publication and externally retained retries.
-pub(in crate::conn) fn pooled<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
+pub(in crate::conn::output::transmit) fn pooled<
+    const DOMAIN: u8,
+    B: stream::Recv,
+    const TRACKED: usize,
+>(
     conn: &conn::Machine<'_, DOMAIN, B, TRACKED>,
     now: time::Instant,
     max: NonZero<usize>,
@@ -108,7 +100,6 @@ pub(in crate::conn) fn pooled<const DOMAIN: u8, B: stream::Recv, const TRACKED: 
     if !egress.datagrams.pending_datagrams.is_empty() || !is_isolated(conn) {
         return None;
     }
-    let phase = conn.protocol.handshake.keys.write()?.is_key_phase();
     let number = conn::Epoch::Application
         .bind(&egress.recovery.spaces)
         .next()?;
@@ -131,11 +122,7 @@ pub(in crate::conn) fn pooled<const DOMAIN: u8, B: stream::Recv, const TRACKED: 
         }
         return None;
     }
-    Some(Pooled::Ready(Admitted {
-        phase,
-        number,
-        limit,
-    }))
+    Some(Pooled::Ready { number, limit })
 }
 
 /// Selects GSO only when exact byte ledgers predict a useful train.
@@ -173,7 +160,8 @@ pub(crate) fn gso_len<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
 ) -> Option<usize> {
     let egress = &conn.protocol.egress;
     let path = &conn.protocol.path;
-    if !is_isolated(conn)
+    if !conn.protocol.handshake.keys.has_write()
+        || !is_isolated(conn)
         || conn.receive.packet_numbers.has_ack::<kind::OneRtt>()
         || conn.protocol.control.has_output()
         || !can_send(conn, now)
@@ -295,9 +283,8 @@ pub(crate) fn has_pending<const DOMAIN: u8, B: stream::Recv, const TRACKED: usiz
     conn: &conn::Machine<'_, DOMAIN, B, TRACKED>,
 ) -> bool {
     let egress = &conn.protocol.egress;
-    let handshake = &conn.protocol.handshake;
+    let keys = &conn.protocol.handshake.keys;
     if egress.lifecycle.state.is_closing() {
-        let keys = &handshake.keys;
         return egress.lifecycle.close().is_some()
             && (keys.has_write()
                 || keys.long.handshake().is_some()
@@ -306,27 +293,27 @@ pub(crate) fn has_pending<const DOMAIN: u8, B: stream::Recv, const TRACKED: usiz
     if egress.recovery.probe.allowance.is_armed() {
         return true;
     }
-    if handshake.keys.long.initial().is_some()
-        && has_crypto::<kind::Initial, DOMAIN, B, TRACKED>(conn)
-    {
+    if keys.long.initial().is_some() && has_crypto::<kind::Initial, DOMAIN, B, TRACKED>(conn) {
         return true;
     }
-    if handshake.keys.long.early().is_some() && !handshake.keys.has_write() && has_stream(conn) {
+    if keys.long.early().is_some() && !keys.has_write() && has_stream(conn) {
         return true;
     }
-    if handshake.keys.long.handshake().is_some()
-        && has_crypto::<kind::Handshake, DOMAIN, B, TRACKED>(conn)
-    {
+    if keys.long.handshake().is_some() && has_crypto::<kind::Handshake, DOMAIN, B, TRACKED>(conn) {
         return true;
     }
-    handshake.keys.has_write()
+    keys.has_write()
         && (conn.receive.packet_numbers.has_ack::<kind::OneRtt>()
             || !egress.datagrams.pending_datagrams.is_empty()
             || egress.derived.is_pending()
             || conn.protocol.control.probe.has_work()
             || conn.streams.state.receive.has_ctrl(&conn.protocol.control)
             || !conn.protocol.control.storage.is_empty()
-            || handshake.crypto.has_sendable(conn::Epoch::Application)
+            || conn
+                .protocol
+                .handshake
+                .crypto
+                .has_sendable(conn::Epoch::Application)
             || has_stream(conn)
             || next_probe(conn).is_some())
 }
@@ -336,7 +323,7 @@ pub(crate) fn deadline<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
     now: time::Instant,
 ) -> Option<time::Instant> {
     let egress = &conn.protocol.egress;
-    let handshake = &conn.protocol.handshake;
+    let keys = &conn.protocol.handshake.keys;
     let path = &conn.protocol.path;
     if !has_pending(conn) {
         return None;
@@ -347,7 +334,6 @@ pub(crate) fn deadline<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
             path.address.overhead(),
             egress.cc.metrics().current_mtu() as usize,
         )?;
-        let keys = &handshake.keys;
         let (epoch, limit) = if let Some(write) = keys.write() {
             let epoch = conn::Epoch::Application;
             let number = epoch.bind(&egress.recovery.spaces).next()?;
@@ -369,7 +355,7 @@ pub(crate) fn deadline<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
             let (_, limit, _) = fit::crypto::<kind::Initial, false, DOMAIN, B, TRACKED>(conn, max)?;
             (conn::Epoch::Initial, limit)
         };
-        terminal::admit(close, epoch, limit)?;
+        builder::Close::admit(close, epoch, limit)?;
         return Some(now);
     }
     let amplify = egress.activity.available(path.address.overhead()) != 0;
@@ -389,7 +375,7 @@ pub(crate) fn deadline<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
                 now,
                 CryptoIntent::AckOnly,
             )
-            || (handshake.keys.has_write()
+            || (keys.has_write()
                 && conn
                     .receive
                     .packet_numbers
@@ -399,11 +385,12 @@ pub(crate) fn deadline<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
         return Some(now);
     }
     let recovery = fit::timer_deadline(conn);
-    let ack_at = if handshake.keys.has_write() && amplify {
-        conn.receive
-            .packet_numbers
-            .ack_deadline()
-            .filter(|_| fit::can_app::<false, DOMAIN, B, TRACKED>(conn, now, AppIntent::AckOnly))
+    let ack_at = if keys.has_write()
+        && amplify
+        && let Some(at) = conn.receive.packet_numbers.ack_deadline()
+        && fit::can_app::<false, DOMAIN, B, TRACKED>(conn, now, AppIntent::AckOnly)
+    {
+        Some(at)
     } else {
         None
     };
@@ -411,8 +398,8 @@ pub(crate) fn deadline<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
         conn,
         now,
         CryptoIntent::CongestionControlledPacket,
-    ) || (handshake.keys.long.early().is_some()
-        && !handshake.keys.has_write()
+    ) || (keys.long.early().is_some()
+        && !keys.has_write()
         && conn
             .streams
             .state
@@ -426,7 +413,7 @@ pub(crate) fn deadline<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
             now,
             CryptoIntent::CongestionControlledPacket,
         )
-        || (handshake.keys.has_write() && fit::has_app(conn, now)))
+        || (keys.has_write() && fit::has_app(conn, now)))
     {
         return earliest(recovery, ack_at);
     }
@@ -467,9 +454,12 @@ pub(in crate::conn) fn reconcile<const DOMAIN: u8, B: stream::Recv, const TRACKE
         conn.mark(conn::Effects::SCHEDULER);
         return None;
     }
+    if !conn.protocol.handshake.keys.has_write() {
+        return None;
+    }
     match pooled(conn, now, NonZero::<usize>::MAX)? {
         Pooled::Paced(due) => return Some(due),
-        Pooled::Ready(_) => {}
+        Pooled::Ready { .. } => {}
     }
     conn.streams.events.clear_retry();
     conn.streams.events.set_writable();

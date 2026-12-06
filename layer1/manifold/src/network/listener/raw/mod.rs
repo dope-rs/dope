@@ -1,54 +1,51 @@
+use crate::network::conn::egress::metadata::pool::store::index::Index;
+use crate::network::{
+    conn::{
+        Rearm,
+        egress::credit,
+        pool::{
+            self,
+            change::{self, close},
+            recv::{
+                input,
+                storage::{self, queue::Ops as _, tail},
+            },
+        },
+        slot::{transmit, types::Readiness},
+        state::Ownership,
+    },
+    listener::{
+        self, Listener, Receive, Resident, conn,
+        handler::{self, events},
+        writer::{flow, memory, phase},
+    },
+    wire::{
+        self,
+        receive::{
+            Policy,
+            reserve::{self, Kind as _},
+        },
+    },
+};
 use dope_core::dope_sys::io::reactor::event::Report;
-use std::{ops::ControlFlow, pin, ptr};
-
-use dope_core::{
-    control,
-    driver::{
-        life::{self, finish::Finish},
-        retained::{accept::Readiness, arm},
-        route::{self, Identity, kind::Any},
-        schedule::{self, Turn},
-        settings,
-    },
-    executor,
-    io::event::{Dispatch, Selected},
-};
-use o3::depot::capacity;
-
-use crate::{
-    app::env,
-    network::{
-        conn::{
-            egress::credit,
-            pool::{
-                change::{self, close},
-                recv::{
-                    input,
-                    storage::{self, tail},
-                },
-            },
-            slot::types,
-        },
-        listener::{
-            self, AcceptError, Listener, handler,
-            runtime::{
-                Phase,
-                accept::{mode, open::tune, phase::accept},
-                control::{admit, expire, shutdown},
-                ingress, policies,
-            },
-            writer::{self, phase, phase::send::pump_send},
-        },
-        wire::{
-            self, open,
-            receive::{Policy, reserve::Kind},
-        },
-    },
+use dope_core::driver::{self, life, receive::credit::Slot, result::SubmitCause, route::Identity};
+use dope_core::io::transfer::Len;
+use o3::{base::Either, mem::slot};
+use std::{
+    mem::{ManuallyDrop, MaybeUninit},
+    ops::ControlFlow,
+    pin, ptr,
+    task::Poll,
 };
 
+use crate::app::env;
+use dope_core::{control, executor};
+
+mod dispatch;
 mod owned;
 pub use owned::Owned;
 pub(in crate::network::listener) use owned::{Gate, Lease};
+type Body<'a, B, K> = slot::Occupied<'a, (B, MaybeUninit<K>)>;
 
 /// Restricted access view for an installed listener application.
 /// # Safety
@@ -64,6 +61,19 @@ pub unsafe trait Control<'d, ID: Identity>: Sized {
     unsafe fn root<'step>(app: pin::Pin<&'step mut Self>) -> Self::View<'step>
     where
         'd: 'step;
+}
+
+pub(in crate::network::listener) fn view<'step, 'watch, 'w, 'd: 'w, ID, A, E>(
+    control: &'step mut listener::Control<'_, 'watch, 'w, 'd, ID, A, E>,
+) -> A::View<'step>
+where
+    ID: Identity,
+    A: handler::Application<'w, 'd, ID> + Control<'d, ID>,
+    E: env::Spec<Wire = A::Wire>,
+{
+    // SAFETY: only the installed root issues this exclusive control loan. Projecting
+    // its pinned application preserves the lifetime and grants only its declared view.
+    unsafe { A::root(control.inner.as_mut().project().app) }
 }
 
 // SAFETY: Control cannot move or release the listener or retained buffers.
@@ -87,393 +97,322 @@ where
         listener::Control { inner: owner }
     }
 }
-// SAFETY: Listener retains accepts, receive, send and deadline owners through native quiescence.
-unsafe impl<'watch, 'w, 'd: 'w, ID: Identity, A, E> executor::raw::App<'d>
-    for Listener<'watch, 'w, 'd, ID, A, E>
+
+pub(in crate::network::listener) fn settle<'a, 'watch, 'w, 'd: 'w, const REPLAY: bool, ID, A>(
+    mut resident: Resident<'a, 'w, 'd, ID, A>,
+    mut recv: Receive<'a, 'w, 'd, ID, A>,
+    (step, ended): (ControlFlow<bool, Option<flow::Flow>>, bool),
+    call: &mut listener::Dispatch<'_, 'watch, 'w, 'd, ID, A>,
+    output: &mut conn::Control<'d, A::Egress, A::EgressTag>,
+    queue: listener::Queue<'_, 'd, A::Egress, A::EgressTag, A::EgressMode>,
+    driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
+) -> ControlFlow<()>
 where
+    ID: Identity + 'd,
     A: handler::Application<'w, 'd, ID>,
-    A::Input: policies::Input<A::Wire>,
-    E: env::Spec<Wire = A::Wire>,
 {
-    const ROUTES: settings::Routes = settings::Routes::singleton::<ID>();
-    const WAKE_ROUTES: settings::Routes = Self::ROUTES;
-    const PARK: bool = true;
-
-    fn shutdown(
-        mut app: pin::Pin<&mut Self>,
-        turn: Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) {
-        {
-            let fields = app.as_mut().project();
-            fields.schedule.shutdown();
-            fields.accept.stop_accept(&mut *driver);
-        }
-        shutdown(app, turn, &mut *driver);
-    }
-
-    unsafe fn park<'app, 'driver, 'turn>(
-        mut this: pin::Pin<&'app mut Self>,
-        turn: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) where
-        'd: 'driver + 'turn,
-    {
-        admit(this.as_mut(), turn.reborrow(), driver);
-        shutdown(this.as_mut(), turn.reborrow(), driver);
-        let now = driver.driver_ref().clock().now();
-        for _ in 0..Phase::COUNT {
-            if turn.reborrow().maint().remaining() == 0 {
-                return;
-            }
-            let phase = this.as_mut().project().schedule.next_phase();
-            match phase {
-                Phase::Accept => {
-                    let work = turn.reborrow().maint();
-                    let sent = 'accept: {
-                        let fields = this.as_mut().project();
-                        if fields.accept.as_ref().get_ref().mode.is_stopped() {
-                            let runnable = match &fields.accept.as_ref().get_ref().mode {
-                                mode::Mode::Multishot { arm, .. } => arm.progress().is_break(),
-                                mode::Mode::Oneshot(lanes) => lanes.entries.progress().is_break(),
-                            };
-                            if runnable && let Some(_permit) = work.permit() {
-                                fields.accept.stop_accept(driver);
-                            }
-                            break 'accept Ok(());
-                        }
-                        let this = fields.accept.project();
-                        let ready = match *this.retry {
-                            Some(until) if !until.is_due(driver.driver_ref().clock().now()) => {
-                                false
-                            }
-                            Some(_) => {
-                                *this.retry = None;
-                                true
-                            }
-                            None => true,
-                        };
-                        let Some(fd) = this.fd.as_ref().get_ref() else {
-                            break 'accept Ok(());
-                        };
-                        match this.mode {
-                            mode::Mode::Multishot { arm, .. } => {
-                                if arm.is_live() {
-                                    if arm.progress().is_break()
-                                        && let Some(_permit) = work.permit()
-                                    {
-                                        arm.stop(driver);
-                                    }
-                                    break 'accept Ok(());
-                                }
-                                if !ready
-                                    || fields.owner.pool.slab.available() == capacity::Count::EMPTY
-                                {
-                                    break 'accept Ok(());
-                                }
-                                let Some(work) = work.lease() else {
-                                    break 'accept Ok(());
-                                };
-                                arm.restart();
-                                let Some(arming) = arm.begin() else {
-                                    break 'accept Ok(());
-                                };
-                                let sent = arming.accept(driver.context(), this.flights, fd);
-                                let _ = work.into_parts();
-                                if let arm::Submission::Failed(error) = sent {
-                                    break 'accept Err(error);
-                                }
-                            }
-                            mode::Mode::Oneshot(lanes) => {
-                                if !ready {
-                                    break 'accept Ok(());
-                                }
-                                let mut left = lanes.demand(fields.owner.pool.slab.available());
-                                for _ in 0..lanes.entries.capacity() {
-                                    if left == 0 || work.remaining() == 0 {
-                                        break;
-                                    }
-                                    let Some(mode::Turn {
-                                        ordinal,
-                                        lane,
-                                        cursor,
-                                    }) = lanes.next()
-                                    else {
-                                        break;
-                                    };
-                                    let Some(work) = work.lease() else {
-                                        break;
-                                    };
-                                    let Some(arming) = lane.begin() else {
-                                        continue;
-                                    };
-                                    // SAFETY: the installed listener owner retains this exact
-                                    // pinned lane through terminal completion or quiescence.
-                                    let admitted = unsafe {
-                                        arming.submit(driver.context(), this.flights, fd)
-                                    };
-                                    let _ = work.into_parts();
-                                    match admitted {
-                                        arm::Submission::Armed => left -= 1,
-                                        arm::Submission::Deferred => {
-                                            *cursor = ordinal;
-                                            break;
-                                        }
-                                        arm::Submission::Failed(error) => {
-                                            break 'accept Err(error);
-                                        }
-                                    };
-                                }
-                            }
-                        }
-                        Ok(())
-                    };
-                    if let Err(error) = sent {
-                        this.as_mut()
-                            .project()
-                            .accept
-                            .failed(AcceptError::Submit(error));
-                        this.as_mut().seal(driver);
-                    }
-                }
-                Phase::Ingress => {
-                    Self::flush(this.as_mut(), turn.reborrow(), driver);
-                }
-                Phase::Credit => this
-                    .as_ref()
-                    .project_ref()
-                    .owner
-                    .pool
-                    .egress
-                    .lanes
-                    .pool
-                    .credit
-                    .maintain(driver.context().region_token(), turn.reborrow().maint()),
-                Phase::Dirty => phase::flush_dirty(this.as_mut(), turn.reborrow(), driver),
-                Phase::Deadline => {
-                    expire(this.as_mut(), now, turn.reborrow(), driver);
-                }
-            }
-        }
-    }
-
-    fn progress<const STOP: bool>(
-        app: pin::Pin<&Self>,
-        view: executor::raw::Progress<'_, '_, 'd>,
-        state: Option<&mut schedule::Waits<'d>>,
-    ) -> ControlFlow<()> {
-        let this = app.project_ref();
-        if !this.owner.pool.is_send_idle()
-            || this.owner.pool.slab.pending() != 0
-            || open::Runtime::is_ready(&this.owner.pool.runtime)
-            || this.owner.pool.egress.lanes.pool.credit.has_work()
-            || (STOP && this.schedule.is_closing())
-        {
-            return ControlFlow::Break(());
-        }
-        let retained = STOP
-            && this.schedule.is_done()
-            && (this.accept.is_active() || !this.owner.pool.slab.is_empty());
-        if !retained && this.schedule.is_sealing() {
-            return ControlFlow::Break(());
-        }
-        let accept = this.accept.project_ref();
-        let mut io = false;
-        let retry = match accept.fd.get_ref() {
-            None => None,
-            Some(fd) => {
-                if let Some(until) = accept.retry {
-                    if let mode::Mode::Multishot { arm, .. } = accept.mode {
-                        arm.progress()?;
-                    }
-                    Some(until)
-                } else {
-                    io = 'mode: {
-                        match accept.mode {
-                            mode::Mode::Multishot {
-                                arm,
-                                accepting: open,
-                            } => {
-                                if arm.is_live() {
-                                    break 'mode arm.progress()?;
-                                }
-                                if !*open
-                                    || this.owner.pool.slab.available() == capacity::Count::EMPTY
-                                {
-                                    break 'mode false;
-                                }
-                            }
-                            mode::Mode::Oneshot(lanes) => {
-                                if !lanes.accepting {
-                                    break 'mode lanes.entries.progress()?;
-                                }
-                                if lanes.demand(this.owner.pool.slab.available()) == 0 {
-                                    break 'mode lanes.entries.active() != 0;
-                                }
-                            }
-                        }
-                        Readiness::from(fd.driver()).progress()?
-                    };
-                    None
-                }
-            }
-        };
-        if let Some(waits) = state {
-            if let Some(until) = this.owner.deadlines.earliest() {
-                waits.until(until);
-            }
-            if !retained && let Some(until) = A::deadline(this.app, view.clock()) {
-                waits.until(until);
-            }
-            if let Some(until) = retry {
-                waits.until(*until);
-            }
-            if retained || io || !this.owner.pool.slab.is_empty() {
-                waits.event(view.regions().0.proof());
-            }
-        }
-        ControlFlow::Continue(())
-    }
-
-    fn dispatch<'event>(
-        mut this: pin::Pin<&mut Self>,
-        event: Dispatch<'event, 'd, Self::Scope>,
-        turn: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
-        match event.select() {
-            Selected::RecvData(member) => {
-                ingress::data(this.as_mut(), member, turn.reborrow(), &mut *driver)?;
-            }
-            Selected::RecvEof(member) => ingress::done::<true, _, _, _, _, _>(
-                this.as_mut(),
-                member,
-                turn.reborrow(),
-                &mut *driver,
-            ),
-            Selected::RecvCancelled(member) => ingress::done::<false, _, _, _, _, _>(
-                this.as_mut(),
-                member,
-                turn.reborrow(),
-                &mut *driver,
-            ),
-            Selected::RecvExhausted(member) => ingress::done::<false, _, _, _, _, _>(
-                this.as_mut(),
-                member,
-                turn.reborrow(),
-                &mut *driver,
-            ),
-            Selected::RecvStarved(member) => ingress::done::<false, _, _, _, _, _>(
-                this.as_mut(),
-                member,
-                turn.reborrow(),
-                &mut *driver,
-            ),
-            Selected::RecvFailed(member) => ingress::done::<false, _, _, _, _, _>(
-                this.as_mut(),
-                member,
-                turn.reborrow(),
-                &mut *driver,
-            ),
-            Selected::Send(member) => {
-                let (token, result) = member.take_routed();
-                pump_send(this.as_mut(), token, result, turn.reborrow(), &mut *driver)
-            }
-            Selected::Accept(member) => {
-                let done = member.into_slot();
-                accept(this.as_mut(), done, turn.reborrow(), &mut *driver);
-            }
-            Selected::Tuning(member) => {
-                if let Err(member) = tune(this.as_mut(), member, turn.reborrow(), &mut *driver) {
-                    return ControlFlow::Break(member.dispatch());
-                }
-            }
-            other => return ControlFlow::Break(other.dispatch()),
-        }
-        Self::flush(this.as_mut(), turn.reborrow(), &mut *driver);
-        phase::flush_dirty(this, turn.reborrow(), &mut *driver);
-        ControlFlow::Continue(())
-    }
-
-    fn finish(
-        app: pin::Pin<&mut Self>,
-        _: life::Install<'_, 'd>,
-        finish: &mut Finish<'_, 'd, impl Report<Event = crate::Reported>>,
-    ) {
-        let mut this = app.project();
-        this.accept.finish(finish);
-        let listener::Owner { pool, writes, .. } = this.owner;
-        if let Some(credits) =
-            <<<<A::Wire as wire::Spec>::Receive as Policy<A::Wire>>::Reserve as Kind<A::Wire>>::Store<
-                <A::Input as input::Mode<A::Wire>>::Storage,
-            > as storage::raw::Mode>::credits::<()>(&pool.slab.storage.storage)
-        {
-            finish.credit().detach(credits);
-        }
-        if pool.slab.is_empty() {
-            return;
-        }
-        for index in pool.slab.capacity() {
-            let Some((mut resident, mut recv)) = tail::Slot::at(&mut pool.slab, *pool.keys, index)
-            else {
-                continue;
-            };
-            let key = recv.rearm.key();
-            close::finish_recv::<ID, A::Wire, _, A::Input, ()>(
+    let key = recv.rearm.key();
+    let close = match step {
+        ControlFlow::Break(close) => close,
+        ControlFlow::Continue(observed) => {
+            phase::current(
                 &mut resident,
                 &mut recv,
-                &mut pool.runtime,
-                finish,
-            );
-            let (output, queue) = pool.egress.lanes.bind_mut(key);
-            credit::Lane::new(queue).cancel(finish.region_token());
-            drop(output.send.descriptor.take());
-            let (native, _) = finish.regions();
-            while let Some(body) = queue.take_front(native) {
-                writer::release_payload(
-                    this.app.as_mut(),
+                call.app.as_ref(),
+                &output.send,
+                queue,
+                call.writer.pending.bound(key),
+                observed,
+            ) == Readiness::Due
+        }
+    };
+    'closing: {
+        if !close {
+            break 'closing;
+        }
+        {
+            let conn = &mut **resident.get_mut();
+            conn.io().close();
+            if conn.control.terminal.is_pending() {
+                if conn.control.terminal.has_send() {
+                    call.writer.pending.bound(key).wake();
+                }
+                break 'closing;
+            }
+            let _ = call
+                .writer
+                .writes
+                .cancel_wait(pool::Physical::bind(key), conn.io().wake_target());
+        }
+        credit::Lane::new(queue).cancel(driver.context().region_token());
+        let retry = 'close: {
+            let prepared = {
+                let (conn, tail) = tail::Store::bind(&mut resident);
+                close::prepare::<ID, A::Wire, A::Input, ()>(
+                    &mut conn.control,
+                    tail,
+                    &mut recv,
+                    call.runtime,
+                    call.writer.pending,
+                    driver,
+                )
+            };
+            match prepared {
+                Ok(Poll::Pending) => break 'closing,
+                Ok(Poll::Ready(())) => {}
+                Err(error) => {
+                    let conn = &mut **resident.get_mut();
+                    output.fail(conn::Failure::Receive(error));
+                    break 'close Some(conn.io().wake_target());
+                }
+            }
+            let conn = &mut **resident.get_mut();
+            match conn.control.engine.lifecycle.close.owner {
+                Ownership::Held => {
+                    if conn.io().is_connected()
+                        && !conn.io().is_discarded()
+                        && !conn.control.terminal.is_done()
+                    {
+                        call.writer
+                            .timers
+                            .closing(&conn.control, driver.driver_ref().clock().now());
+                        match transmit::seal(
+                            &mut conn.control,
+                            call.writer.flights,
+                            driver.context(),
+                        ) {
+                            transmit::Finalize::Armed(()) => {
+                                let waiting = conn.send_status().is_waiting();
+                                call.writer.pending.bound(key).wait_send(waiting);
+                                close::release_send::<ID, A::Wire>(
+                                    call.writer.pending,
+                                    call.runtime,
+                                );
+                                if !waiting {
+                                    conn.io().wake_target().wake();
+                                }
+                                break 'closing;
+                            }
+                            transmit::Finalize::Rejected(failure) => {
+                                if matches!(failure.into_error().cause(), SubmitCause::Full) {
+                                    break 'close Some(conn.io().wake_target());
+                                }
+                                let body = output.send.retire(
+                                    Some(conn::Transmit::Rejected(failure)),
+                                    call.writer.writes,
+                                );
+                                release_body(
+                                    call.app.as_mut(),
+                                    key,
+                                    body,
+                                    handler::Disposition::Closed,
+                                );
+                            }
+                            transmit::Finalize::Settled | transmit::Finalize::Abandoned => {}
+                        }
+                    }
+                    if conn.control.terminal.is_pending() {
+                        break 'close None;
+                    }
+                    call.writer.timers.clear(&conn.control);
+                    if conn.io().is_connected() {
+                        events::End::Closing(conn::Id::from_key(key))
+                            .dispatch::<A>(call.app.as_mut(), &mut conn.state.conn);
+                    }
+                    if let Some(admit) = conn.state.admission.take() {
+                        call.accept.as_mut().release(admit);
+                    }
+                    conn.control.engine.lifecycle.close.owner.release();
+                }
+                Ownership::Released => {}
+            }
+            if output.send.descriptor.is_some() {
+                break 'close None;
+            }
+            if let Some(index) = queue.state().links.head() {
+                let Some(_permit) = call.writer.turn.reborrow().maint().permit() else {
+                    break 'close Some(conn.io().wake_target());
+                };
+                let node = queue.pool.store.node(index);
+                let (native, _) = driver.context().regions_mut();
+                let (_, body) = unsafe {
+                    node.retire(queue, credit::Lane::new(queue).account(), index, native)
+                };
+                if !conn.send_status().is_waiting() {
+                    call.writer.pending.bound(key).wait_send(false);
+                }
+                close::release_send::<ID, A::Wire>(call.writer.pending, call.runtime);
+                release_queued(
+                    call.app.as_mut(),
                     key,
                     body,
                     handler::Disposition::Closed,
-                    &writes.headers,
+                    &call.writer.writes.headers,
                 );
+                conn.io().wake_target().wake();
+                break 'closing;
             }
-            let body = output.send.detach(writes);
+            let original = ptr::from_mut(&mut *conn);
+            let Some((native, handle, kind)) = conn.control.engine.establish.terminal() else {
+                break 'close None;
+            };
+            if conn.control.engine.recv.is_armed() {
+                break 'close None;
+            }
+            let active = <<<<A::Wire as wire::Spec>::Receive as Policy<A::Wire>>::Reserve as reserve::Kind<A::Wire>>::Store<<A::Input as input::Mode<A::Wire>>::Storage> as storage::raw::Mode>::credit::<()>(
+                &recv.storage,
+            )
+            .is_some_and(Slot::is_active);
+            if active || recv.storage.has_queued() {
+                break 'close None;
+            }
             recv.rearm.remove();
-            let mut backing = resident.entry.retire().into_uninit();
-            // SAFETY: the withdrawn slot holds the initialized entry until this scope releases it.
-            let types::Entry { control, state } =
-                &mut **unsafe { backing.get_mut().assume_init_mut() };
-            // SAFETY: native work is quiescent and the withdrawn entry owns its control fields.
-            let send = unsafe { change::raw::release::<false, _, _>(control) };
-            pool.pending.retire(key);
-            drop(recv.storage);
+            let retired = resident.into_entry().retire();
+            let transmit = output.send.error();
+            let body = output.send.detach(call.writer.writes);
+            let backing = retired.into_uninit();
+            if matches!(kind, close::Kind::Opening) {
+                unsafe { change::raw::drop_state(original) };
+                output.failure = None;
+            }
+            handle.set_target(key.target().dispatch());
+            // SAFETY: prepare returned Ready, any newly armed send returned through Armed,
+            // and the withdrawn entry still owns the native setup selected above.
+            unsafe { native.consume(driver) };
+            let send = unsafe { change::raw::release::<true, _, _>(&raw mut (*original).control) };
             <<A::Wire as wire::Spec>::Receive as Policy<A::Wire>>::Reserve::release::<ID>(
                 send,
-                &mut pool.runtime,
+                call.runtime,
             );
-            writer::release(this.app.as_mut(), key, body, handler::Disposition::Closed);
-            // SAFETY: the disjoint application state is initialized and has one remaining owner.
-            unsafe { ptr::drop_in_place(state) };
-            output.failure = None;
+            drop(recv.storage);
+            call.writer.pending.retire(key);
+            close::release_send::<ID, A::Wire>(call.writer.pending, call.runtime);
+            release_body(call.app.as_mut(), key, body, handler::Disposition::Closed);
+            if matches!(kind, close::Kind::Connected) {
+                let state = unsafe { &mut *ptr::addr_of_mut!((*original).state) };
+                events::End::Retired(conn::Retired::new(key, output.failure.as_ref(), transmit))
+                    .dispatch::<A>(call.app.as_mut(), &mut state.conn);
+                unsafe { change::raw::drop_state(original) };
+                output.failure = None;
+            }
+            drop(backing);
+            return ControlFlow::Break(());
+        };
+        if !resident.get().send_status().is_waiting() {
+            call.writer.pending.bound(key).wait_send(false);
+        }
+        close::release_send::<ID, A::Wire>(call.writer.pending, call.runtime);
+        if let Some(retry) = retry {
+            retry.wake();
         }
     }
-
-    unsafe fn activate<'app, 'driver, 'turn>(
-        app: pin::Pin<&'app mut Self>,
-        target: route::Erased<'d, Any>,
-        turn: Turn<'turn, 'd>,
-        driver: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) -> ControlFlow<()>
-    where
-        'd: 'driver + 'turn,
-    {
-        let target = driver
-            .driver_ref()
-            .targets::<ID>()
-            .bind(target.slot(), target.epoch());
-        // SAFETY: the activation retains this exact installed listener and its route.
-        unsafe { handler::raw::activate(app, target, turn, &mut *driver) };
+    if ended && resident.get().control.terminal.has_send() {
+        call.writer.pending.bound(key).wake();
+    }
+    if REPLAY {
+        let source = &mut resident.get_mut().control;
+        let queued = recv.storage.has_queued();
+        let closing = source.engine.lifecycle.is_closing();
+        let arm = if source.terminal.is_read_done() {
+            None
+        } else {
+            source.engine.recv.resume(closing)
+        };
+        if arm.is_some_and(Rearm::is_needed) && !queued {
+            recv.rearm.queue();
+        }
+        if queued && !closing && (source.terminal.is_read_done() || !source.engine.recv.is_paused())
+        {
+            source.io().ready_handle().activate();
+        }
+        if closing {
+            call.writer.pending.bound(key).wake();
+        }
+    }
+    if REPLAY || ended {
+        ControlFlow::Continue(())
+    } else {
         ControlFlow::Break(())
     }
+}
+
+pub(in crate::network::listener) fn release_body<'w, 'd: 'w, ID, A>(
+    app: pin::Pin<&mut A>,
+    key: pool::Key<'d, ID>,
+    body: Option<Body<'_, A::Egress, A::EgressTag>>,
+    cause: handler::Disposition,
+) where
+    ID: Identity,
+    A: handler::Application<'w, 'd, ID>,
+{
+    if let Some(body) = body {
+        let (payload, tag) = body.split();
+        released(app, key, payload, tag, cause);
+    }
+}
+
+pub(in crate::network::listener) fn acknowledge<'w, 'd: 'w, ID, A>(
+    mut app: pin::Pin<&mut A>,
+    key: pool::Key<'d, ID>,
+    queue: listener::Queue<'_, 'd, A::Egress, A::EgressTag, A::EgressMode>,
+    (head, mut bytes): (Index<'d>, Len),
+    headers: &Gate<'d, memory::Header, ID>,
+    driver: &mut driver::Local<'d>,
+) where
+    ID: Identity + 'd,
+    A: handler::Application<'w, 'd, ID>,
+{
+    let mut cursor = Some(head);
+    let (native, _) = driver.regions_mut();
+    let account = credit::Lane::new(queue).account();
+    while let Some(body) = queue.acknowledge(account, &mut cursor, &mut bytes, native) {
+        release_queued(app.as_mut(), key, body, handler::Disposition::Sent, headers);
+    }
+}
+
+fn release_queued<'w, 'd: 'w, ID, A>(
+    app: pin::Pin<&mut A>,
+    key: pool::Key<'d, ID>,
+    body: Body<'_, listener::Payload<A::Egress>, A::EgressTag>,
+    cause: handler::Disposition,
+    headers: &Gate<'d, memory::Header, ID>,
+) where
+    ID: Identity,
+    A: handler::Application<'w, 'd, ID>,
+{
+    let (payload, tag) = body.split();
+    let mut payload = ManuallyDrop::new(payload);
+    match payload.get_mut() {
+        Either::Left(header) => {
+            // SAFETY: the disarmed header transfers its only live lease to the issuing gate.
+            headers.wake(unsafe { ptr::read(&header.slot) });
+        }
+        Either::Right(body) => {
+            // SAFETY: the withdrawn queue slot lends the active arm and transfers its destructor.
+            let payload = unsafe {
+                slot::raw::Vacant::new(&mut *ptr::from_mut(body).cast::<MaybeUninit<A::Egress>>())
+                    .assume_init()
+            };
+            released(app, key, payload, tag, cause);
+        }
+    }
+}
+
+fn released<'w, 'd: 'w, ID, A>(
+    app: pin::Pin<&mut A>,
+    key: pool::Key<'d, ID>,
+    payload: slot::Occupied<'_, A::Egress>,
+    tag: slot::Occupied<'_, MaybeUninit<A::EgressTag>>,
+    cause: handler::Disposition,
+) where
+    ID: Identity,
+    A: handler::Application<'w, 'd, ID>,
+{
+    // SAFETY: publication initialized the tag of every application payload before submission.
+    app.released(
+        conn::Id::from_key(key),
+        payload,
+        unsafe { tag.assume_init_read() },
+        cause,
+    );
 }

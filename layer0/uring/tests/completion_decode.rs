@@ -1,6 +1,6 @@
 pub mod common;
 
-use std::{cell::Cell, net::SocketAddr, num};
+use std::{mem, num};
 
 use dope_sys::{
     Errno,
@@ -19,7 +19,7 @@ use o3::base::num::bounded;
 
 use crate::common::{
     cleanup::Host,
-    packets::{Rejected as _, Word as _},
+    packets::{Rejected, Word as _},
 };
 
 type Entry = <Backend as Source>::Entry<()>;
@@ -127,58 +127,51 @@ fn binds_payload_cut() {
 
 #[test]
 fn verifies_probe_payload() {
+    use dope_sys::io::socket::addr;
+
     assert_eq!(Payload::bytes(b"a", b"a"), Ok(()));
     assert_eq!(Payload::bytes(b"a", b"b"), Err(Corrupt));
 
-    let mut storage = [0; PREFIX + 4 + 1];
-    storage
-        .first_chunk_mut::<PREFIX>()
-        .expect("message prefix")
-        .copy_from_slice([4, 0, 1, 0].map(u32::to_ne_bytes).as_flattened());
-    storage[PREFIX..PREFIX + 4].copy_from_slice(b"peer");
-    storage[PREFIX + 4] = b'a';
-    let local = |name: &[u8]| {
-        assert_eq!(name, b"peer");
-        Ok::<_, u8>(SocketAddr::from(([127, 0, 0, 1], 1)))
-    };
-    assert!(Payload::message::<4, _>(&storage, b"a", local).is_ok());
+    let mut storage = [0; PREFIX + addr::CAPACITY + 1];
+    let name = mem::size_of::<libc::sockaddr_in>() as u32;
+    storage[..PREFIX].copy_from_slice([name, 0, 1, 0].map(u32::to_ne_bytes).as_flattened());
+    storage[PREFIX..PREFIX + addr::FAMILY_BYTES]
+        .copy_from_slice(&(libc::AF_INET as libc::sa_family_t).to_ne_bytes());
+    let ip = PREFIX + mem::offset_of!(libc::sockaddr_in, sin_addr);
+    storage[ip] = 127;
+    storage[PREFIX + addr::CAPACITY] = b'a';
+    assert!(Payload::message(&storage, b"a").is_ok());
     assert!(matches!(
-        Payload::message::<4, _>(&storage, b"b", local),
+        Payload::message(&storage, b"b"),
         Err(Failure::Payload(Corrupt))
     ));
+    storage[ip] = 192;
     assert!(matches!(
-        Payload::message::<4, _>(&storage, b"a", |_| {
-            Ok::<_, u8>(SocketAddr::from(([192, 0, 2, 1], 1)))
-        }),
+        Payload::message(&storage, b"a"),
         Err(Failure::Payload(Corrupt))
     ));
+    storage[..mem::size_of::<u32>()].fill(0);
     assert!(matches!(
-        Payload::message::<4, _>(&storage, b"a", |_| Err(7_u8)),
-        Err(Failure::Address(7))
+        Payload::message(&storage, b"a"),
+        Err(Failure::Address(addr::Error::Header {
+            actual: 0,
+            required: addr::FAMILY_BYTES,
+        }))
     ));
 
-    storage
-        .first_chunk_mut::<PREFIX>()
-        .expect("message prefix")
-        .copy_from_slice(
-            [4, 0, 2, libc::MSG_TRUNC as u32]
-                .map(u32::to_ne_bytes)
-                .as_flattened(),
-        );
-    let calls = Cell::new(0);
-    let reject = |_: &[u8]| {
-        calls.set(calls.get() + 1);
-        Err::<SocketAddr, _>(7_u8)
-    };
+    storage[..PREFIX].copy_from_slice(
+        [0, 0, 2, libc::MSG_TRUNC as u32]
+            .map(u32::to_ne_bytes)
+            .as_flattened(),
+    );
     assert!(matches!(
-        Payload::message::<4, u8>(&storage, b"a", &reject),
+        Payload::message(&storage, b"a"),
         Err(Failure::Truncated)
     ));
     assert!(matches!(
-        Payload::message::<4, u8>(&storage[..PREFIX], b"a", &reject),
+        Payload::message(&storage[..PREFIX], b"a"),
         Err(Failure::Frame(Error::Short { .. }))
     ));
-    assert_eq!(calls.get(), 0);
 }
 
 #[test]
@@ -258,6 +251,7 @@ fn keeps_shutdown_mask() {
         libc::POLLRDHUP,
         libc::POLLIN | libc::POLLHUP,
         libc::POLLIN | libc::POLLRDHUP,
+        libc::POLLHUP | libc::POLLRDHUP,
         libc::POLLIN | libc::POLLHUP | libc::POLLRDHUP,
     ] {
         let value = i32::from(bits).native();
@@ -274,11 +268,12 @@ fn keeps_shutdown_mask() {
         -libc::ECANCELED,
     ] {
         let value = i32::native(raw);
-        let returned = value.shutdown().expect_err("invalid shutdown completion");
-        assert_eq!(returned.word(), raw);
-        assert_eq!(value.stopped().is_ok(), raw == -libc::ECANCELED);
-        if let Err(returned) = value.stopped() {
-            assert_eq!(returned.word(), raw);
-        }
+        let stopped = if raw == -libc::ECANCELED {
+            Ok(())
+        } else {
+            Err(raw)
+        };
+        assert_eq!(value.shutdown().map_err(Rejected::word), Err(raw));
+        assert_eq!(value.stopped().map_err(Rejected::word), stopped);
     }
 }

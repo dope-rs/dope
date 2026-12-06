@@ -1,5 +1,3 @@
-use std::marker;
-
 use o3::alloc;
 
 use crate::{
@@ -8,23 +6,19 @@ use crate::{
         route,
         schedule::ready::{
             self, Access, DynamicIndex, Key, QueueIndex, Retained, Stale, TaskParent,
-            key::{self, Detached, DispatchKey, TaskIndex, TaskKey},
-            kind::Kind,
-            set::Set,
-            state, task,
+            key::{self, Detached, DispatchKey, TaskKey},
+            sealed::Set,
+            task,
         },
         settings,
     },
     io::fd::{domain, identity},
 };
-use cells::{Entry, Renewal, Resident, Table};
-use layout::Layout;
+use sealed::{Entry, Layout, Renewal, Table};
 use task::topology::Root;
 
-pub(in crate::driver::schedule::ready) mod cells;
-pub(in crate::driver::schedule::ready) mod layout;
-pub(in crate::driver::schedule::ready) mod payload;
 pub(in crate::driver::schedule::ready) mod pool;
+pub(in crate::driver::schedule::ready) mod sealed;
 
 pub(crate) struct Arena {
     descriptors: domain::Domain,
@@ -59,27 +53,15 @@ impl Arena {
         let header = self.entries.slots.header();
         if let Some(slot) = header.descriptor(index) {
             self.descriptors.target_for(slot, key.epoch())?;
-            return Some(Entry::Dispatch(index));
+            return Some(Entry::dispatch(index));
         }
         if index.get() >= header.capacity.raw() as usize {
             return None;
         }
-        let resident = self.entries.slots.resident(key::Local(index.0));
-        if resident.generation() != key.epoch() {
-            return None;
-        }
-        match resident.kind() {
-            Kind::Dispatch => Some(Entry::Dispatch(index)),
-            Kind::Task => {
-                let task = Resident::<state::Task> {
-                    cell: resident.cell,
-                    index: index.0,
-                    proof: marker::PhantomData,
-                };
-                Some(Entry::Task(task.bound(), TaskIndex::from_code(index.0)))
-            }
-            Kind::Free | Kind::Reserved | Kind::Topology | Kind::Retired => None,
-        }
+        self.entries
+            .slots
+            .resident(key::Local(index.0))
+            .resolve(key)
     }
 
     pub(super) fn free_route<'d>(&'d self, key: DispatchKey<'d>) {
@@ -108,9 +90,9 @@ impl Arena {
         let Some(entry) = self.resolve(key.raw()) else {
             return TaskParent::Stale;
         };
-        match entry {
-            Entry::Task(task, _) => TaskParent::Task(access.bind(task.record().parent())),
-            Entry::Dispatch(_) => TaskParent::Root,
+        match entry.task() {
+            Some(task) => TaskParent::Task(access.bind(task.record().parent())),
+            None => TaskParent::Root,
         }
     }
 
@@ -141,20 +123,14 @@ impl Arena {
     {
         let mut key = key.0;
         while let Some(entry) = self.resolve(key.raw()) {
-            match entry {
-                Entry::Task(task, index) => {
-                    let record = task.record();
-                    let topology = Root::at(&self.entries.slots, record.topology());
-                    if topology.activate(index) != task::Activation::Queued {
-                        break;
-                    }
-                    key = access.bind(record.parent());
-                }
-                Entry::Dispatch(index) => {
-                    self.ready.insert(index);
-                    break;
-                }
-            }
+            let Some(task) = entry.task() else {
+                self.ready.insert(entry.index);
+                break;
+            };
+            let Some(parent) = Root::activate(&self.entries.slots, task) else {
+                break;
+            };
+            key = access.bind(parent);
         }
     }
 
@@ -163,14 +139,12 @@ impl Arena {
         if let Some(slot) = slots.header().descriptor(index) {
             self.descriptors.target_at(slot)
         } else {
-            Some(slots.resident(key::Local(index.0)).payload().dispatch())
+            Some(slots.target(index))
         }
     }
 
     fn try_index(&self, key: ready::Stored) -> Option<DynamicIndex> {
-        match self.resolve(key)? {
-            Entry::Dispatch(index) => Some(index),
-            Entry::Task(_, _) => None,
-        }
+        let entry = self.resolve(key)?;
+        entry.task().is_none().then_some(entry.index)
     }
 }

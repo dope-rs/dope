@@ -8,7 +8,7 @@ use dope::core::driver::{
     route::{Id, KeyTag},
     settings,
 };
-use dope::core::executor::session::Session;
+use dope::core::executor::session::PROPAGATE;
 use dope::manifold::network::datagram::plan::{Config, Plan};
 use dope::manifold::network::datagram::send;
 use dope_quic::{
@@ -69,12 +69,13 @@ fn returns_allocation() {
                 App { socket, sender }
             };
             assert!(
-                Session::run_for(core, app, Duration::from_secs(2), |app| {
-                    fibers::TEST
-                        .try_wait(app, &settled, 1)
-                        .expect("settlement progress");
-                })
-                .is_ok()
+                PROPAGATE
+                    .run_for(core, app, Duration::from_secs(2), |app| {
+                        fibers::TEST
+                            .try_wait(app, &settled, 1)
+                            .expect("settlement progress");
+                    })
+                    .is_ok()
             );
         })
         .expect("domain completion");

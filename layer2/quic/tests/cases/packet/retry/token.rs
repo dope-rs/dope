@@ -15,7 +15,7 @@ use crate::common::{
 };
 use aws_lc_rs::hmac;
 use dope::{
-    core::{driver::route::Id, executor::session::Session},
+    core::{driver::route::Id, executor::session::PROPAGATE},
     runtime::shutdown,
 };
 use dope_quic::{
@@ -129,9 +129,8 @@ fn validates_retry() {
         .expect("server plan");
         let settings = Events::settings(32, plan.as_ref()).expect("endpoint resources");
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-        let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-        Executor(source, settings)
-            .try_run(&mut teardown, |core| {
+        recovery::Teardown::new([Id::fixed::<0>()])
+            .try_run(Executor(source, settings), |core| {
                 let mut events = relay::Events::default();
                 let deadline = core
                     .driver_ref()
@@ -145,88 +144,89 @@ fn validates_retry() {
                 let remote = endpoint.local_addr();
                 let socket = Socket::bind(BIND).expect("client socket");
                 socket.nonblock(true);
-                Session::run_for(core, endpoint, TIMEOUT, |app| {
-                    let initial = Initial::new(&ORIGINAL, &CLIENT, 0)
-                        .seal(&[frame::TYPE_PING])
-                        .expect("Initial");
-                    assert!(initial.len() >= 1200);
-                    udp::send(&socket, remote, &initial).expect("send datagram");
-                    let mut buffer = [0; 2048];
-                    let mut scratch = Vec::new();
-                    let mut valid: Option<(Socket<'_>, Vec<u8>)> = None;
-                    let mut retry_id = None;
-                    wait_for(app, (), WAIT, |Step(server, step)| {
-                        assert!(!deadline.is_due(step.now()), "Retry deadline");
-                        let listener = valid.as_ref().map_or(&socket, |(other, _)| other);
-                        if let Some(wire) =
-                            udp::recv(listener, remote, &mut buffer).expect("receive datagram")
-                        {
-                            if let Some((_, accepted)) = valid.take() {
-                                verified(wire, &OTHER, &SECOND, &mut scratch);
-                                assert!(server.handler().created.is_empty());
-                                udp::send(&socket, remote, &accepted).expect("send datagram");
-                            } else if required && retry_id.is_none() {
-                                assert!(server.handler().created.is_empty());
-                                let proof = verified(wire, &ORIGINAL, &CLIENT, &mut scratch);
-                                assert_token(
-                                    &secret,
-                                    socket.local_addr().expect("client address"),
-                                    &proof,
-                                );
-                                let dest = proof.scid().into_owned();
-                                let mut changed = dest.as_slice().to_owned();
-                                changed[0] ^= 0x80;
-                                let bad = Initial::new(&changed, &CLIENT, 0)
-                                    .token(proof.token())
-                                    .seal(&[frame::TYPE_PING])
-                                    .expect("changed CID");
-                                udp::send(&socket, remote, &bad).expect("send datagram");
-                                let accepted = Initial::new(dest.as_slice(), &CLIENT, 0)
-                                    .token(proof.token())
-                                    .seal(&[frame::TYPE_PING])
-                                    .expect("retry proof");
-                                assert!(accepted.len() >= 1200);
-                                let other = Socket::bind(BIND).expect("second client socket");
-                                other.nonblock(true);
-                                udp::send(&other, remote, &accepted).expect("send datagram");
-                                let fresh = Initial::new(&OTHER, &SECOND, 0)
-                                    .seal(&[frame::TYPE_PING])
-                                    .expect("fresh Initial");
-                                udp::send(&other, remote, &fresh).expect("send datagram");
-                                retry_id = Some(dest);
-                                valid = Some((other, accepted));
-                            } else {
-                                let dcid =
-                                    retry_id.as_ref().map_or(&ORIGINAL[..], cid::Id::as_slice);
-                                let key =
-                                    initial_key(dcid, Side::Client).expect("server Initial key");
-                                assert_eq!(wire.get(5), Some(&(CLIENT.len() as u8)));
-                                assert_eq!(wire.get(6..6 + CLIENT.len()), Some(&CLIENT[..]));
-                                let opened = server_initial(wire, &key)
-                                    .expect("one authenticated server Initial");
-                                let mut frames = Frames::new(opened.body())
-                                    .filter(|item| !matches!(item, Ok(Item::Padding)));
-                                assert!(matches!(
-                                    frames.next(),
-                                    Some(Ok(Item::Ack {
-                                        largest: 0,
-                                        first: 0,
-                                        ..
-                                    }))
-                                ));
-                                assert!(frames.next().is_none(), "unexpected Initial frame");
-                                assert_eq!(server.handler().created.len(), 1);
-                                return true;
+                PROPAGATE
+                    .run_for(core, endpoint, TIMEOUT, |app| {
+                        let initial = Initial::new(&ORIGINAL, &CLIENT, 0)
+                            .seal(&[frame::TYPE_PING])
+                            .expect("Initial");
+                        assert!(initial.len() >= 1200);
+                        udp::send(&socket, remote, &initial).expect("send datagram");
+                        let mut buffer = [0; 2048];
+                        let mut scratch = Vec::new();
+                        let mut valid: Option<(Socket<'_>, Vec<u8>)> = None;
+                        let mut retry_id = None;
+                        wait_for(app, (), WAIT, |Step(server, step)| {
+                            assert!(!deadline.is_due(step.now()), "Retry deadline");
+                            let listener = valid.as_ref().map_or(&socket, |(other, _)| other);
+                            if let Some(wire) =
+                                udp::recv(listener, remote, &mut buffer).expect("receive datagram")
+                            {
+                                if let Some((_, accepted)) = valid.take() {
+                                    verified(wire, &OTHER, &SECOND, &mut scratch);
+                                    assert!(server.handler().created.is_empty());
+                                    udp::send(&socket, remote, &accepted).expect("send datagram");
+                                } else if required && retry_id.is_none() {
+                                    assert!(server.handler().created.is_empty());
+                                    let proof = verified(wire, &ORIGINAL, &CLIENT, &mut scratch);
+                                    assert_token(
+                                        &secret,
+                                        socket.local_addr().expect("client address"),
+                                        &proof,
+                                    );
+                                    let dest = proof.scid().into_owned();
+                                    let mut changed = dest.as_slice().to_owned();
+                                    changed[0] ^= 0x80;
+                                    let bad = Initial::new(&changed, &CLIENT, 0)
+                                        .token(proof.token())
+                                        .seal(&[frame::TYPE_PING])
+                                        .expect("changed CID");
+                                    udp::send(&socket, remote, &bad).expect("send datagram");
+                                    let accepted = Initial::new(dest.as_slice(), &CLIENT, 0)
+                                        .token(proof.token())
+                                        .seal(&[frame::TYPE_PING])
+                                        .expect("retry proof");
+                                    assert!(accepted.len() >= 1200);
+                                    let other = Socket::bind(BIND).expect("second client socket");
+                                    other.nonblock(true);
+                                    udp::send(&other, remote, &accepted).expect("send datagram");
+                                    let fresh = Initial::new(&OTHER, &SECOND, 0)
+                                        .seal(&[frame::TYPE_PING])
+                                        .expect("fresh Initial");
+                                    udp::send(&other, remote, &fresh).expect("send datagram");
+                                    retry_id = Some(dest);
+                                    valid = Some((other, accepted));
+                                } else {
+                                    let dcid =
+                                        retry_id.as_ref().map_or(&ORIGINAL[..], cid::Id::as_slice);
+                                    let key = initial_key(dcid, Side::Client)
+                                        .expect("server Initial key");
+                                    assert_eq!(wire.get(5), Some(&(CLIENT.len() as u8)));
+                                    assert_eq!(wire.get(6..6 + CLIENT.len()), Some(&CLIENT[..]));
+                                    let opened = server_initial(wire, &key)
+                                        .expect("one authenticated server Initial");
+                                    let mut frames = Frames::new(opened.body())
+                                        .filter(|item| !matches!(item, Ok(Item::Padding)));
+                                    assert!(matches!(
+                                        frames.next(),
+                                        Some(Ok(Item::Ack {
+                                            largest: 0,
+                                            first: 0,
+                                            ..
+                                        }))
+                                    ));
+                                    assert!(frames.next().is_none(), "unexpected Initial frame");
+                                    assert_eq!(server.handler().created.len(), 1);
+                                    return true;
+                                }
                             }
-                        }
-                        false
+                            false
+                        })
+                        .expect("Retry");
+                        stop.fire().expect("shutdown");
+                        app.run(TIMEOUT).map(|_| ())
                     })
-                    .expect("Retry");
-                    stop.fire().expect("shutdown");
-                    app.run(TIMEOUT).map(|_| ())
-                })
-                .expect("native retirement")
-                .expect("application");
+                    .expect("native retirement")
+                    .expect("application");
                 assert!(events.received.is_empty(), "{:?}", events.received);
                 assert!(
                     events.socket_failures.is_none(),
@@ -236,8 +236,8 @@ fn validates_retry() {
                 assert!(events.diagnostics.is_none(), "{:?}", events.diagnostics);
                 assert_eq!(events.certificates, 0);
             })
-            .expect("driver retirement");
-        teardown.verify().expect("endpoint retirement");
+            .expect("driver retirement")
+            .expect("endpoint retirement");
     }
 }
 
@@ -277,9 +277,8 @@ fn retry_identity_and_limit() {
         socket.nonblock(true);
         let address = socket.local_addr().expect("server address");
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-        let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-        Executor(source, settings)
-            .try_run(&mut teardown, |core| {
+        recovery::Teardown::new([Id::fixed::<0>()])
+            .try_run(Executor(source, settings), |core| {
                 let mut events = relay::Events::default();
                 let deadline = core
                     .driver_ref()
@@ -291,154 +290,162 @@ fn retry_identity_and_limit() {
                     .bind::<_, owner::Owned>(&mut events, core.driver())
                     .expect("client endpoint");
                 let remote = endpoint.local_addr();
-                Session::run_for(core, endpoint, TIMEOUT, |app| {
-                    let handle = once(app, (), WAIT, |Step(mut endpoint, step)| {
-                        endpoint
-                            .connect(
-                                step.now(),
-                                address,
-                                &auth,
-                                options,
-                                bytes::RFC_DCID.to_vec(),
-                            )
-                            .expect("client connection")
-                    })
-                    .expect("connect");
-                    let old =
-                        initial_key(bytes::RFC_DCID, Side::Server).expect("client Initial key");
-                    let new =
-                        initial_key(bytes::RFC_SCID, Side::Server).expect("retried Initial key");
-                    let mut next = 0;
-                    let mut source = None;
-                    let mut pinged = false;
-                    let mut buffer = [0; 2048];
-                    loop {
-                        let mut turn = app.turn(()).expect("client Retry turn");
-                        if let Some((endpoint, step)) = turn.step() {
-                            assert!(!deadline.is_due(step.now()), "client Retry deadline");
-                            if !endpoint.handler().received.is_empty() {
-                                assert_eq!(len, 1200);
-                                assert!(source.is_some());
-                                let _ = turn.finish().expect("finish oversized token");
-                                break;
-                            }
-                            if let Some(wire) =
-                                udp::recv(&socket, remote, &mut buffer).expect("receive datagram")
-                            {
-                                let wire_len = wire.len();
-                                let packet =
-                                    long::Admission::try_new(wire).expect("client Initial");
-                                let first = next == 0;
-                                let scid = source
-                                    .get_or_insert_with(|| packet.scid().into_owned())
-                                    .as_slice();
-                                assert_eq!(packet.scid().into_slice(), scid);
-                                let retried = packet.dcid().into_slice() == bytes::RFC_SCID;
-                                if retried {
-                                    assert!(!first);
-                                    assert_eq!(packet.token(), token);
-                                    if floor {
-                                        assert_eq!(wire_len, 1200);
-                                    }
-                                } else {
-                                    assert_eq!(packet.dcid().into_slice(), bytes::RFC_DCID);
-                                    assert!(packet.token().is_empty());
-                                    assert!(!pinged);
-                                }
-                                let (packet, failure) = packet
-                                    .decrypt(if retried { &new } else { &old })
-                                    .expect("Initial authentication");
-                                assert!(failure.is_none(), "{failure:?}");
-                                let mut datagram = packet.into_inner();
-                                let acked = {
-                                    let opened = datagram
-                                        .initial()
-                                        .expect("Initial")
-                                        .expect("Initial range");
-                                    let (number, data, body) = opened.into_parts();
-                                    assert_eq!(number, next);
-                                    next += 1;
-                                    let body = &data[body];
-                                    let mut frames = Frames::new(body);
-                                    if pinged
-                                        && let Some(Item::Ack {
-                                            largest,
-                                            count,
-                                            first,
-                                            ecn,
-                                        }) = frames.read().expect("Initial frame")
-                                    {
-                                        assert_eq!(largest, 0);
-                                        if len == 1151 {
-                                            assert_eq!(scid.len(), 8);
-                                            assert_eq!(data[0] & 3, 0, "one-byte packet number");
-                                            assert_eq!(body.len(), 5);
-                                            assert!(!ecn);
-                                            assert_eq!((count, first), (0, 0));
-                                            assert!(frames.rest().is_empty());
-                                        }
-                                        true
-                                    } else {
-                                        false
-                                    }
-                                };
-                                assert!(datagram.into_inner().is_empty());
-                                if first {
-                                    let (_, _, view) =
-                                        endpoint.inspect(handle).expect("client journal");
-                                    let journal = &view.output().recovery.packet_journals;
-                                    assert!(journal.count(Epoch::Initial) > 0);
-                                    assert_eq!(journal.count(Epoch::Application), 0);
-                                    assert!(view.next_timer().is_some());
-                                    let mut changed = scid.to_owned();
-                                    changed[0] ^= 0x80;
-                                    let packets = [
-                                        (bytes::RFC_SCID, &[][..], scid, false),
-                                        (bytes::RFC_DCID, token.as_slice(), scid, false),
-                                        (&[0x55; 8], b"tok", scid, true),
-                                        (
-                                            &[0x5a; 8],
-                                            b"valid-tag-wrong-destination",
-                                            &changed,
-                                            false,
-                                        ),
-                                        (bytes::RFC_SCID, &token, scid, false),
-                                        (&[0x20; 8], b"second-token", scid, false),
-                                    ];
-                                    for &(cid, token, echo, corrupt) in
-                                        if floor { &packets[4..5] } else { &packets }
-                                    {
-                                        let mut retry = try_wire(bytes::RFC_DCID, echo, cid, token)
-                                            .expect("Retry");
-                                        if corrupt {
-                                            *retry.last_mut().expect("Retry tag") ^= 0xff;
-                                        }
-                                        udp::send(&socket, remote, &retry).expect("send datagram");
-                                    }
-                                } else if acked || (retried && floor && len != 1151 && len != 1200)
-                                {
-                                    let _ = turn.finish().expect("finish accepted Retry");
+                PROPAGATE
+                    .run_for(core, endpoint, TIMEOUT, |app| {
+                        let handle = once(app, (), WAIT, |Step(mut endpoint, step)| {
+                            endpoint
+                                .connect(
+                                    step.now(),
+                                    address,
+                                    &auth,
+                                    options,
+                                    bytes::RFC_DCID.to_vec(),
+                                )
+                                .expect("client connection")
+                        })
+                        .expect("connect");
+                        let old =
+                            initial_key(bytes::RFC_DCID, Side::Server).expect("client Initial key");
+                        let new = initial_key(bytes::RFC_SCID, Side::Server)
+                            .expect("retried Initial key");
+                        let mut next = 0;
+                        let mut source = None;
+                        let mut pinged = false;
+                        let mut buffer = [0; 2048];
+                        loop {
+                            let mut turn = app.turn(()).expect("client Retry turn");
+                            if let Some((endpoint, step)) = turn.step() {
+                                assert!(!deadline.is_due(step.now()), "client Retry deadline");
+                                if !endpoint.handler().received.is_empty() {
+                                    assert_eq!(len, 1200);
+                                    assert!(source.is_some());
+                                    let _ = turn.finish().expect("finish oversized token");
                                     break;
-                                } else if retried && !pinged && len != 1200 {
-                                    let mut seal =
-                                        sealer::Raw::initial(bytes::RFC_SCID, Side::Server, 0)
-                                            .expect("server Initial key");
-                                    let ping = Initial::new(scid, bytes::RFC_SCID, 0)
-                                        .seal_with(&[frame::TYPE_PING], &mut seal)
-                                        .expect("PING");
-                                    udp::send(&socket, remote, &ping).expect("send datagram");
-                                    pinged = true;
+                                }
+                                if let Some(wire) = udp::recv(&socket, remote, &mut buffer)
+                                    .expect("receive datagram")
+                                {
+                                    let wire_len = wire.len();
+                                    let packet =
+                                        long::Admission::try_new(wire).expect("client Initial");
+                                    let first = next == 0;
+                                    let scid = source
+                                        .get_or_insert_with(|| packet.scid().into_owned())
+                                        .as_slice();
+                                    assert_eq!(packet.scid().into_slice(), scid);
+                                    let retried = packet.dcid().into_slice() == bytes::RFC_SCID;
+                                    if retried {
+                                        assert!(!first);
+                                        assert_eq!(packet.token(), token);
+                                        if floor {
+                                            assert_eq!(wire_len, 1200);
+                                        }
+                                    } else {
+                                        assert_eq!(packet.dcid().into_slice(), bytes::RFC_DCID);
+                                        assert!(packet.token().is_empty());
+                                        assert!(!pinged);
+                                    }
+                                    let (packet, failure) = packet
+                                        .decrypt(if retried { &new } else { &old })
+                                        .expect("Initial authentication");
+                                    assert!(failure.is_none(), "{failure:?}");
+                                    let mut datagram = packet.into_inner();
+                                    let acked = {
+                                        let opened = datagram
+                                            .initial()
+                                            .expect("Initial")
+                                            .expect("Initial range");
+                                        let (number, data, body) = opened.into_parts();
+                                        assert_eq!(number, next);
+                                        next += 1;
+                                        let body = &data[body];
+                                        let mut frames = Frames::new(body);
+                                        if pinged
+                                            && let Some(Item::Ack {
+                                                largest,
+                                                count,
+                                                first,
+                                                ecn,
+                                            }) = frames.read().expect("Initial frame")
+                                        {
+                                            assert_eq!(largest, 0);
+                                            if len == 1151 {
+                                                assert_eq!(scid.len(), 8);
+                                                assert_eq!(
+                                                    data[0] & 3,
+                                                    0,
+                                                    "one-byte packet number"
+                                                );
+                                                assert_eq!(body.len(), 5);
+                                                assert!(!ecn);
+                                                assert_eq!((count, first), (0, 0));
+                                                assert!(frames.rest().is_empty());
+                                            }
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    };
+                                    assert!(datagram.into_inner().is_empty());
+                                    if first {
+                                        let (_, _, view) =
+                                            endpoint.inspect(handle).expect("client journal");
+                                        let journal = &view.output().recovery.packet_journals;
+                                        assert!(journal.count(Epoch::Initial) > 0);
+                                        assert_eq!(journal.count(Epoch::Application), 0);
+                                        assert!(view.next_timer().is_some());
+                                        let mut changed = scid.to_owned();
+                                        changed[0] ^= 0x80;
+                                        let packets = [
+                                            (bytes::RFC_SCID, &[][..], scid, false),
+                                            (bytes::RFC_DCID, token.as_slice(), scid, false),
+                                            (&[0x55; 8], b"tok", scid, true),
+                                            (
+                                                &[0x5a; 8],
+                                                b"valid-tag-wrong-destination",
+                                                &changed,
+                                                false,
+                                            ),
+                                            (bytes::RFC_SCID, &token, scid, false),
+                                            (&[0x20; 8], b"second-token", scid, false),
+                                        ];
+                                        for &(cid, token, echo, corrupt) in
+                                            if floor { &packets[4..5] } else { &packets }
+                                        {
+                                            let mut retry =
+                                                try_wire(bytes::RFC_DCID, echo, cid, token)
+                                                    .expect("Retry");
+                                            if corrupt {
+                                                *retry.last_mut().expect("Retry tag") ^= 0xff;
+                                            }
+                                            udp::send(&socket, remote, &retry)
+                                                .expect("send datagram");
+                                        }
+                                    } else if acked
+                                        || (retried && floor && len != 1151 && len != 1200)
+                                    {
+                                        let _ = turn.finish().expect("finish accepted Retry");
+                                        break;
+                                    } else if retried && !pinged && len != 1200 {
+                                        let mut seal =
+                                            sealer::Raw::initial(bytes::RFC_SCID, Side::Server, 0)
+                                                .expect("server Initial key");
+                                        let ping = Initial::new(scid, bytes::RFC_SCID, 0)
+                                            .seal_with(&[frame::TYPE_PING], &mut seal)
+                                            .expect("PING");
+                                        udp::send(&socket, remote, &ping).expect("send datagram");
+                                        pinged = true;
+                                    }
                                 }
                             }
+                            turn.wait((), Duration::from_millis(10))
+                                .expect("client Retry wait");
                         }
-                        turn.wait((), Duration::from_millis(10))
-                            .expect("client Retry wait");
-                    }
-                    stop.fire().expect("shutdown");
-                    app.run(TIMEOUT).map(|_| ())
-                })
-                .expect("native retirement")
-                .expect("application");
+                        stop.fire().expect("shutdown");
+                        app.run(TIMEOUT).map(|_| ())
+                    })
+                    .expect("native retirement")
+                    .expect("application");
                 assert!(
                     events.socket_failures.is_none(),
                     "{:?}",
@@ -455,8 +462,8 @@ fn retry_identity_and_limit() {
                     assert!(events.received.is_empty(), "{:?}", events.received);
                 }
             })
-            .expect("driver retirement");
-        teardown.verify().expect("endpoint retirement");
+            .expect("driver retirement")
+            .expect("endpoint retirement");
     }
 }
 
@@ -499,9 +506,8 @@ fn retry_binds_full_route() {
     let framed = relay::frame(Some(ticket), &initial).expect("ticket framing");
     assert_eq!(framed.len(), 1231);
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-    let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-    Executor(source, settings)
-        .try_run(&mut teardown, |core| {
+    recovery::Teardown::new([Id::fixed::<0>()])
+        .try_run(Executor(source, settings), |core| {
             let mut events = relay::Events::default();
             let deadline = core
                 .driver_ref()
@@ -514,62 +520,63 @@ fn retry_binds_full_route() {
                 .expect("relay endpoint");
             let remote = endpoint.local_addr();
             udp::send(&first, remote, &framed).expect("send datagram");
-            Session::run_for(core, endpoint, TIMEOUT, |app| {
-                let mut buffer = [0; 2048];
-                let mut pending: Option<Vec<u8>> = None;
-                let mut sent = false;
-                wait_for(app, (), Duration::ZERO, |Step(server, step)| {
-                    assert!(!deadline.is_due(step.now()), "relay Retry deadline");
-                    if let Some(wire) =
-                        udp::recv(&first, remote, &mut buffer).expect("receive datagram")
-                    {
-                        let inner = wire
-                            .strip_prefix(&ticket.as_bytes()[..])
-                            .expect("reply to original ticket");
-                        if let Some(accepted) = pending.take() {
-                            version::Negotiation::decode(inner).expect("processing barrier");
-                            assert!(
-                                server.handler().created.is_empty(),
-                                "changed route consumed Retry proof"
-                            );
-                            relay::send(&first, remote, Some(ticket), &accepted)
-                                .expect("bound Retry");
-                            sent = true;
-                        } else if !sent {
-                            let mut scratch = Vec::new();
-                            let proof = verified(inner, &dcid, &scid, &mut scratch);
-                            let accepted = Initial::new(proof.scid().into_slice(), &scid, 0)
-                                .token(proof.token())
-                                .seal(&[frame::TYPE_PING])
-                                .expect("retried Initial");
-                            for (socket, route) in [
-                                (&first, Some(changed)),
-                                (&second, Some(ticket)),
-                                (&first, None),
-                            ] {
-                                relay::send(socket, remote, route, &accepted)
-                                    .expect("changed route");
+            PROPAGATE
+                .run_for(core, endpoint, TIMEOUT, |app| {
+                    let mut buffer = [0; 2048];
+                    let mut pending: Option<Vec<u8>> = None;
+                    let mut sent = false;
+                    wait_for(app, (), Duration::ZERO, |Step(server, step)| {
+                        assert!(!deadline.is_due(step.now()), "relay Retry deadline");
+                        if let Some(wire) =
+                            udp::recv(&first, remote, &mut buffer).expect("receive datagram")
+                        {
+                            let inner = wire
+                                .strip_prefix(&ticket.as_bytes()[..])
+                                .expect("reply to original ticket");
+                            if let Some(accepted) = pending.take() {
+                                version::Negotiation::decode(inner).expect("processing barrier");
+                                assert!(
+                                    server.handler().created.is_empty(),
+                                    "changed route consumed Retry proof"
+                                );
+                                relay::send(&first, remote, Some(ticket), &accepted)
+                                    .expect("bound Retry");
+                                sent = true;
+                            } else if !sent {
+                                let mut scratch = Vec::new();
+                                let proof = verified(inner, &dcid, &scid, &mut scratch);
+                                let accepted = Initial::new(proof.scid().into_slice(), &scid, 0)
+                                    .token(proof.token())
+                                    .seal(&[frame::TYPE_PING])
+                                    .expect("retried Initial");
+                                for (socket, route) in [
+                                    (&first, Some(changed)),
+                                    (&second, Some(ticket)),
+                                    (&first, None),
+                                ] {
+                                    relay::send(socket, remote, route, &accepted)
+                                        .expect("changed route");
+                                }
+                                relay::send(&first, remote, Some(ticket), &relay::NEGOTIATION)
+                                    .expect("processing barrier");
+                                pending = Some(accepted);
                             }
-                            relay::send(&first, remote, Some(ticket), &relay::NEGOTIATION)
-                                .expect("processing barrier");
-                            pending = Some(accepted);
                         }
-                    }
-                    if sent && let [handle] = server.handler().created.as_slice() {
-                        let (_, _, view) = server.inspect(*handle).expect("new connection");
-                        assert_eq!(
-                            view.path().ingress().peer(),
-                            Some(Peer::relayed(address, ticket))
-                        );
-                        return true;
-                    }
-                    false
-                })?;
-                stop.fire().expect("shutdown");
-                app.run(TIMEOUT).map(|_| ())
-            })
-            .expect("native retirement")
-            .expect("application");
+                        if sent && let [handle] = server.handler().created.as_slice() {
+                            let (_, _, view) = server.inspect(*handle).expect("new connection");
+                            assert_eq!(
+                                view.path().ingress().peer(),
+                                Some(Peer::relayed(address, ticket))
+                            );
+                            return true;
+                        }
+                        false
+                    })?;
+                    stop.fire().expect("shutdown");
+                    app.run(TIMEOUT).map(|_| ())
+                })
+                .expect("native retirement")
+                .expect("application");
             assert!(events.received.is_empty(), "{:?}", events.received);
             assert!(
                 events.socket_failures.is_none(),
@@ -578,6 +585,6 @@ fn retry_binds_full_route() {
             );
             assert_eq!(events.certificates, 0);
         })
-        .expect("driver retirement");
-    teardown.verify().expect("endpoint retirement");
+        .expect("driver retirement")
+        .expect("endpoint retirement");
 }

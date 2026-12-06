@@ -1,4 +1,4 @@
-use dope_core::executor::{Build as _, session::Session};
+use dope_core::executor::{Build as _, session::PROPAGATE};
 use dope_test::{harness::scenario::TIMEOUT, reclaim::Events};
 pub mod common;
 
@@ -27,49 +27,46 @@ fn timeout_reuses_session() {
             let clock = sess.driver().driver_ref().clock();
             let start = clock.now();
             {
-                let error = Session::run_for(
-                    sess,
-                    Stall {
-                        done: Rc::clone(&done),
-                        gone: Rc::clone(&gone),
-                        out: Rc::clone(&out),
-                    },
-                    time::Duration::ZERO,
-                    |_| {
-                        assert!(clock.now() >= start);
-                        Err::<(), _>(Output(Rc::clone(&out)))
-                    },
-                )
-                .err()
-                .expect("stalled shutdown must report its deadline");
-                assert!(!out.get());
+                let error = PROPAGATE
+                    .run_for(
+                        sess,
+                        Stall {
+                            done: Rc::clone(&done),
+                            gone: Rc::clone(&gone),
+                            out: Rc::clone(&out),
+                        },
+                        time::Duration::ZERO,
+                        |_| {
+                            assert!(clock.now() >= start);
+                            Err::<(), _>(Output(Rc::clone(&out)))
+                        },
+                    )
+                    .err()
+                    .expect("stalled shutdown must report its deadline");
                 assert!(
                     matches!(
                         &error,
                         Error::Quiesce {
+                            output: Err(output),
                             drive: drive::Error::QuiescenceTimeout,
                             disarm: None,
-                            ..
-                        }
+                        } if Rc::ptr_eq(&output.0, &out)
                     ),
                     "unexpected stalled application failure: {:?}",
                     error.cause()
                 );
-                if let Error::Quiesce { output, .. } = error {
-                    let output = output.expect_err("callback failure retained");
-                    assert!(done.get() && gone.get());
-                    assert!(!out.get());
-                    assert!(Rc::ptr_eq(&output.0, &out));
-                }
+                assert!(done.get() && gone.get());
+                assert!(!out.get());
             }
             assert!(out.get());
 
             let reuse = clock.now();
             assert!(
-                Session::run_for(sess, Empty {}, TIMEOUT, |_| {
-                    assert!(clock.now() >= reuse);
-                })
-                .is_ok(),
+                PROPAGATE
+                    .run_for(sess, Empty {}, TIMEOUT, |_| {
+                        assert!(clock.now() >= reuse);
+                    })
+                    .is_ok(),
                 "forced finalization must leave the session reusable"
             );
         },

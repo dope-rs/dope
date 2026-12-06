@@ -4,13 +4,12 @@ use dope::core::executor::task::time::{
     sleep::{Error, Sleep},
 };
 use dope::core::executor::{
-    session::Session,
+    session::PROPAGATE,
     task::{PollFn, Ready, Task},
 };
 use dope::manifold::timing::Throughput;
 use dope_test::harness::Executor;
 use dope_test::harness::scenario;
-use dope_test::reclaim::Events;
 
 pub mod common;
 
@@ -25,8 +24,6 @@ use dope::core::executor::task::time::{budget, clock::Clock};
 
 #[test]
 fn rejects_long_sleep() {
-    let mut reports = Events::default();
-
     Executor((), {
         let config = Config::for_profile::<Throughput>();
         config.set_schedule(Schedule::fixed::<0, 0>().resolve(Schedule::new(
@@ -34,7 +31,7 @@ fn rejects_long_sleep() {
             Slots::fixed::<1>(),
         )))
     })
-    .try_run(&mut reports, |session| {
+    .try_clean(|session| {
         let timer = session.driver_ref().timer();
         assert!(
             matches!(
@@ -47,13 +44,10 @@ fn rejects_long_sleep() {
         );
     })
     .expect("native lifecycle");
-    reports.assert_empty();
 }
 
 #[test]
 fn reuses_timer_slot() {
-    let mut reports = Events::default();
-
     Executor((), {
         let config = Config::for_profile::<Throughput>();
         config.set_schedule(Schedule::fixed::<0, 0>().resolve(Schedule::new(
@@ -61,9 +55,9 @@ fn reuses_timer_slot() {
             Slots::fixed::<1>(),
         )))
     })
-    .try_run(&mut reports, |session| {
+    .try_clean(|session| {
         let timer = session.driver_ref().timer();
-        let done = Session::run_for(session, (), scenario::TIMEOUT, |app| {
+        let done = PROPAGATE.run_for(session, (), scenario::TIMEOUT, |app| {
             app.drive(dope_fiber::fiber!('_ => async move {
                 let started = Clock::now().await;
                 {
@@ -107,24 +101,19 @@ fn reuses_timer_slot() {
         assert!(matches!(done, Ok(Ok(()))), "application drive and teardown");
     })
     .expect("native lifecycle");
-    reports.assert_empty();
 }
 
 #[test]
 fn checks_bound_first() {
-    let mut reports = Events::default();
-
     Executor((), {
             let config = Config::for_profile::<Throughput>();
             config.set_schedule(Schedule::fixed::<0, 0>().resolve(Schedule::new(
                 config.schedule().ready(),
                 Slots::fixed::<1>(),
             )))
-        }).try_run(
-        &mut reports,
-        |session| {
+        }).try_clean(|session| {
             let timer = session.driver_ref().timer();
-            let done = Session::run_for(session, (), scenario::TIMEOUT, |app| {
+            let done = PROPAGATE.run_for(session, (), scenario::TIMEOUT, |app| {
                 app.drive(dope_fiber::fiber!('_ => async move {
                     let started = Clock::now().await;
                     {
@@ -175,14 +164,12 @@ fn checks_bound_first() {
                 }))
             });
             assert!(matches!(done, Ok(Ok(()))), "application drive and teardown");
-        }).expect("native lifecycle");
-    reports.assert_empty();
+        })
+        .expect("native lifecycle");
 }
 
 #[test]
 fn checks_ready_child_time() {
-    let mut reports = Events::default();
-
     Executor((), {
         let config = Config::for_profile::<Throughput>();
         config.set_schedule(Schedule::fixed::<0, 0>().resolve(Schedule::new(
@@ -190,8 +177,8 @@ fn checks_ready_child_time() {
             Slots::fixed::<1>(),
         )))
     })
-    .try_run(&mut reports, |session| {
-        let done = Session::run_for(session, (), scenario::TIMEOUT, |app| {
+    .try_clean(|session| {
+        let done = PROPAGATE.run_for(session, (), scenario::TIMEOUT, |app| {
             app.drive(PollFn::new(|context| {
                 let driver = context.driver();
                 let now = driver.driver_ref().clock().now();
@@ -223,5 +210,4 @@ fn checks_ready_child_time() {
         assert!(matches!(done, Ok(Ok(()))), "application drive and teardown");
     })
     .expect("native lifecycle");
-    reports.assert_empty();
 }

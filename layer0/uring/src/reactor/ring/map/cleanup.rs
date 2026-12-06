@@ -21,7 +21,7 @@ impl Cleanup {
         close: Result<(), map::Closing>,
     ) -> ring::Error {
         match close {
-            Ok(()) => failure.into(),
+            Ok(()) => ring::Error::Refused(failure),
             Err(maps) => ring::Error::Cleanup(Self { fd, failure, maps }),
         }
     }

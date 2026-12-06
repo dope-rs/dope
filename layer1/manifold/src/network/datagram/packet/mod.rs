@@ -1,4 +1,4 @@
-use std::{cell, marker, num::NonZero, ops::Range};
+use std::{cell, marker, num::NonZero};
 
 use dope_core::io::datagram;
 use o3::{
@@ -12,7 +12,7 @@ pub use backlog::Backlog;
 
 #[repr(transparent)]
 pub struct Packet<'turn, 'd, T = crate::Received<'d>> {
-    view: T,
+    pub(super) view: T,
     turn: marker::PhantomData<(cell::Cell<&'turn ()>, &'d (), ThreadBound)>,
 }
 
@@ -28,12 +28,6 @@ pub struct Head<
 > {
     view: T,
     turn: marker::PhantomData<&'a mut Packet<'turn, 'd>>,
-}
-
-#[repr(transparent)]
-pub struct Frozen<'turn, 'd, T = crate::Shared<'d>> {
-    view: T,
-    turn: marker::PhantomData<(cell::Cell<&'turn ()>, &'d (), ThreadBound)>,
 }
 
 pub trait Backing {
@@ -54,7 +48,7 @@ pub struct Retainer<'d> {
     budget: Option<resident::Budget<'d>>,
 }
 
-impl<'turn, 'd> Packet<'turn, 'd> {
+impl<'d> Packet<'_, 'd> {
     pub(super) fn new(view: crate::Received<'d>) -> Self {
         Self {
             view,
@@ -106,6 +100,45 @@ impl<'turn, 'd, T: provided::Mutable<'d>> Packet<'turn, 'd, T> {
     }
 }
 
+impl<T: AsRef<[u8]>> AsRef<[u8]> for Packet<'_, '_, T> {
+    fn as_ref(&self) -> &[u8] {
+        self.view.as_ref()
+    }
+}
+
+impl<T: AsMut<[u8]>> AsMut<[u8]> for Packet<'_, '_, T> {
+    fn as_mut(&mut self) -> &mut [u8] {
+        self.view.as_mut()
+    }
+}
+
+impl<'d, T: provided::Frozen<'d>> Backing for Packet<'_, 'd, T> {
+    type Storage = T;
+
+    fn backing(&self) -> &Self::Storage {
+        &self.view
+    }
+}
+
+// SAFETY: shared access forwards the unchanged source retained by this packet.
+unsafe impl<T: buffer::raw::Source> buffer::raw::Source for Packet<'_, '_, T> {}
+
+// SAFETY: AsMut forwards the same mutable descriptor and performs no writes.
+unsafe impl<T: buffer::raw::Mutable> buffer::raw::Mutable for Packet<'_, '_, T> {}
+
+// SAFETY: the view's Freeze contract preserves bytes and ownership; the turn is moved unchanged.
+unsafe impl<'a, 'd, T: provided::Mutable<'d>> buffer::raw::Freeze for Packet<'a, 'd, T> {
+    type Output = Packet<'a, 'd, T::Frozen>;
+
+    fn freeze(self) -> Self::Output {
+        let Packet { view, turn } = self;
+        Packet {
+            view: view.freeze(),
+            turn,
+        }
+    }
+}
+
 impl<'d> Retainer<'d> {
     pub(super) const fn new(budget: Option<resident::Budget<'d>>) -> Self {
         Self { budget }
@@ -139,18 +172,6 @@ impl<'d> Retainer<'d> {
     }
 }
 
-impl<T: AsRef<[u8]>> AsRef<[u8]> for Packet<'_, '_, T> {
-    fn as_ref(&self) -> &[u8] {
-        self.view.as_ref()
-    }
-}
-
-impl<T: AsMut<[u8]>> AsMut<[u8]> for Packet<'_, '_, T> {
-    fn as_mut(&mut self) -> &mut [u8] {
-        self.view.as_mut()
-    }
-}
-
 impl<T: AsRef<[u8]>> AsRef<[u8]> for Head<'_, '_, '_, T> {
     fn as_ref(&self) -> &[u8] {
         self.view.as_ref()
@@ -164,20 +185,6 @@ impl<T: AsMut<[u8]>> AsMut<[u8]> for Head<'_, '_, '_, T> {
 }
 
 impl<T: buffer::Residency> Backing for Head<'_, '_, '_, T> {
-    type Storage = T;
-
-    fn backing(&self) -> &Self::Storage {
-        &self.view
-    }
-}
-
-impl<T: AsRef<[u8]>> AsRef<[u8]> for Frozen<'_, '_, T> {
-    fn as_ref(&self) -> &[u8] {
-        self.view.as_ref()
-    }
-}
-
-impl<T: buffer::Residency> Backing for Frozen<'_, '_, T> {
     type Storage = T;
 
     fn backing(&self) -> &Self::Storage {
@@ -200,10 +207,10 @@ const _: () = {
             >,
         >() == 3 * word
     );
-    assert!(size_of::<Frozen<'static, 'static>>() == 3 * word);
+    assert!(size_of::<Packet<'static, 'static, crate::Shared<'static>>>() == 3 * word);
     assert!(
         size_of::<
-            Frozen<
+            Packet<
                 'static,
                 'static,
                 provided::raw::Slice<
@@ -238,49 +245,11 @@ const _: () = {
     assert!(size_of::<Option<Cause>>() == size_of::<Cause>());
 };
 
-// SAFETY: shared access forwards the unchanged source retained by this packet.
-unsafe impl<T: buffer::raw::Source> buffer::raw::Source for Packet<'_, '_, T> {}
-
-// SAFETY: AsMut forwards the same mutable descriptor and performs no writes.
-unsafe impl<T: buffer::raw::Mutable> buffer::raw::Mutable for Packet<'_, '_, T> {}
-
-// SAFETY: restriction changes only the original view; the packet retains its
-// driver lifetime, dispatch turn, and thread-bound owner through empty selections.
-unsafe impl<'turn, 'd, T: provided::Mutable<'d> + buffer::raw::Store> buffer::raw::Store
-    for Packet<'turn, 'd, T>
-{
-    fn empty() -> Option<Self> {
-        None
-    }
-
-    fn restrict(slice: buffer::raw::Input<&mut Self, Range<usize>>) {
-        let (packet, range) = slice.into_parts();
-        // SAFETY: view is this packet's exact current extent and original owner.
-        T::project(unsafe { buffer::raw::Input::from_parts(&mut packet.view, range) });
-    }
-}
-
 // SAFETY: shared access forwards the unchanged source retained by this prefix.
 unsafe impl<T: buffer::raw::Source> buffer::raw::Source for Head<'_, '_, '_, T> {}
 
 // SAFETY: AsMut forwards the same mutable descriptor and performs no writes.
 unsafe impl<T: buffer::raw::Mutable> buffer::raw::Mutable for Head<'_, '_, '_, T> {}
-
-// SAFETY: shared access forwards the unchanged frozen source retained by this packet.
-unsafe impl<T: buffer::raw::Source> buffer::raw::Source for Frozen<'_, '_, T> {}
-
-// SAFETY: the view's Freeze contract preserves bytes and ownership; the turn is moved unchanged.
-unsafe impl<'a, 'd, T: provided::Mutable<'d>> buffer::raw::Freeze for Packet<'a, 'd, T> {
-    type Output = Frozen<'a, 'd, T::Frozen>;
-
-    fn freeze(self) -> Self::Output {
-        let Packet { view, turn } = self;
-        Frozen {
-            view: view.freeze(),
-            turn,
-        }
-    }
-}
 
 // SAFETY: the view's Freeze contract preserves bytes and ownership; the head retains its turn borrow.
 unsafe impl<'a, 'turn, 'd, T: provided::Mutable<'d>> buffer::raw::Freeze

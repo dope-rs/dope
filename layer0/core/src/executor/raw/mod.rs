@@ -15,8 +15,12 @@ use crate::{
         schedule,
         settings::{self, claim, errors},
     },
-    executor,
+    executor::{
+        self,
+        drive::turn::{modes, scope},
+    },
     io::event::Dispatch,
+    topology::lending,
 };
 use o3::{
     alloc,
@@ -259,16 +263,22 @@ impl Flat {
         Ok(Count::new(count.coords))
     }
 
-    /// # Safety
-    /// Run the same admitted pinned root with its unchanged census and turn.
-    pub(crate) unsafe fn run<'app, 'driver, 'turn, 'd: 'driver + 'turn, D: App<'d>>(
-        stored: &mut D::ParkPlan,
-        app: pin::Pin<&'app mut D>,
-        turn: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) {
-        let Some(plan) = stored.flat() else {
-            // SAFETY: the installed owner carries this root's admitted turn.
+    pub(crate) fn run<'d, D, P, S, R>(
+        core: &mut scope::Core<'_, 'd, modes::App<'_, '_, 'd, D, P, S>, R>,
+    ) where
+        D: App<'d>,
+        P: lending::raw::Project<App = D>,
+        R: Report<Event = crate::Reported>,
+    {
+        if !D::PARK {
+            return;
+        }
+        let stored = core.mode.token.pin_mut(core.mode.stored).project();
+        let app = lending::raw::Project::exclusive(stored.app);
+        let turn = core.turn.turn();
+        let driver = &mut *core.driver;
+        let Some(plan) = stored.park.flat() else {
+            // SAFETY: the executing turn owns this installed root and its driver.
             unsafe { D::park(app, turn, driver) };
             return;
         };

@@ -1,6 +1,7 @@
 //! Ownership and lifetime contracts.
 
-use std::convert::Infallible;
+use o3::base::marker::ThreadBound;
+use std::{convert::Infallible, marker};
 
 pub mod client;
 pub mod control;
@@ -13,26 +14,29 @@ pub mod topology;
 
 pub use dope_sys::{self, Errno};
 use dope_sys::{
-    engine::{Removal, Source, Storage},
+    engine::{Removal, Source, Storage, admit},
     table::permit,
 };
 use driver::{
     life::native::{Context, Receive, host::Host},
     receive,
-    result::{IoOperation, Kernel},
+    result::{IoOperation, Kernel, poll},
     schedule::ready::Stored,
     storage::Failure,
 };
 pub use o3;
 
+type LocalMarker<T> = marker::PhantomData<(fn(T) -> T, ThreadBound)>;
 type Engine = <Backend as Source<Host<Backend>>>::Backend;
 type Resources = <Backend as Storage<Context, Receive, Failure, (IoOperation, Kernel)>>::Cleanup;
 type Released = <Backend as Storage<Context, Receive, Failure, (IoOperation, Kernel)>>::Release;
 type RemoveSlot = <Backend as Removal>::Slot;
+type ReleasePrimary = ((IoOperation, Kernel), RemoveSlot);
 type Permits = <Backend as permit::Source>::Queue<Stored, receive::Index>;
 use dope_sys::table::token::host;
-use driver::retained::flight::Arena;
+use driver::retained::flight::{Arena, Echo};
 
+type CancelRejection = <Backend as admit::Native>::Error<(Echo, admit::Cause<poll::Cause>)>;
 type Fault = <Arena as host::raw::Drain>::Fault;
 type Reported = <Arena as host::raw::Drain>::Reported;
 

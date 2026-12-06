@@ -2,20 +2,20 @@ use crate::{
     conn,
     stream::{
         self,
-        send::{self, Buffer, Overflow, admit},
+        send::{self, Overflow, admit},
     },
     wire::{stream::Id, varint},
 };
 use o3::{
     alloc,
     base::{cell::region, num::bounded},
-    depot::{self, capacity, queue::pool},
+    depot::capacity,
 };
 use resident::slot::{self, plane, store, store::recv::map};
 use state::{
     resident::table,
     streams::closed,
-    transmit::{queue, queue::budget},
+    transmit::{self, queue, queue::budget},
 };
 use std::{marker::PhantomData, mem};
 
@@ -194,34 +194,7 @@ impl<'d, W: send::raw::Batch<'d>, const TRACKED: usize> Admission<'_, 'd, W, TRA
     }
 
     pub fn commit(self) {
-        use o3::depot::index::Initialized;
-        let Self {
-            owner,
-            map,
-            handle,
-            chunks,
-            append,
-            next,
-            charge,
-            mut effects,
-        } = self;
-        let queue::Map { core, data } = map;
-        // SAFETY: the same exclusive map retained this admitted slot unchanged.
-        let mut entry: Slot<'_> =
-            unsafe { depot::raw::Proof::<_, Initialized<()>>::new((core, handle.0)) }.into();
-        // SAFETY: this row and its native lane retain their original fixed domain.
-        let lane: pool::raw::Lane<'_, Buffer<'d>> =
-            unsafe { depot::raw::Proof::new((&mut data.lanes, handle.index())) }.into();
-        // SAFETY: this private admission retains the original W, count and map.
-        // No source or native store mutation escaped the capacity approval.
-        let nodes = unsafe { lane.reserve(chunks) };
-        let boundary = unsafe { W::publish(owner, nodes) };
-        data.budget.commit(charge, &mut data.buffers);
-        entry.get_mut().append(append, boundary);
-        data.pending = next;
-        queue::Occupied { entry, data }.refresh(true);
-
-        effects.insert(conn::Effects::STREAMS);
+        transmit::raw::publish(self).insert(conn::Effects::STREAMS);
     }
 }
 
@@ -233,7 +206,7 @@ pub struct Discard<'a, 'd, W, const TRACKED: usize = 1> {
     effects: conn::Effects<TRACKED, &'a mut u8>,
 }
 
-impl<'d, W, const TRACKED: usize> Discard<'_, 'd, W, TRACKED> {
+impl<W, const TRACKED: usize> Discard<'_, '_, W, TRACKED> {
     pub fn get(&self) -> &W {
         &self.owner
     }

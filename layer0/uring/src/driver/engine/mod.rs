@@ -1,30 +1,25 @@
 use crate::{
     Backend,
-    driver::{
-        Closing, Key,
-        engine::envelope::Envelope,
-        tuning::{self, Progress},
-    },
-    reactor::{mappings, register::owned, ring::Ready, sq},
+    driver::{Identity, Key, NativeSlot, tuning::Progress},
+    reactor::{Held, mappings, register::owned, ring::Ready, sq},
 };
 use dope_sys::{
     Errno,
     engine::{
-        self, Drain, Failure, Mode, Pending as _,
+        self, Drain, Mode, Pending as _,
         admit::{self, Admit, Context},
-        register,
         ring::{self, Backend as _},
         shutdown::{Cause, Shutdown},
     },
     io::{
-        Close,
+        Cleanup, Close,
         reactor::{
             Full, complete,
             event::{self, fault},
-            submit::{self, Control, Poll as _, Queue as _, Ready as _},
+            submit::Queue as _,
         },
         request,
-        socket::Create,
+        socket::{Create, option::tuning},
     },
     memory::{
         self,
@@ -44,18 +39,17 @@ use o3::{
     mem::{self, slot},
 };
 use std::{convert::Infallible, mem::MaybeUninit, num, ops::ControlFlow, os::fd, time};
-mod drain;
-mod envelope;
 mod parts;
-mod release;
 mod retire;
-mod socket;
+mod sealed;
 
-type Identity<C> = <<C as ring::Context>::Token as token::Codec>::Context;
 type NativeKey<C> = <Identity<C> as host::Context>::Key;
 type NativeControl<C> = <Identity<C> as token::Context>::Control;
-type NativeSlot<C> = <Identity<C> as token::Context>::Slot;
 type NativeReturned<C> = <Identity<C> as host::Context>::Returned;
+type Closing<C> = Held<
+    <Ready<<C as ring::Context>::Token, <C as ring::Context>::Layout> as Close>::State,
+    <<C as ring::Context>::Tuning as tuning::raw::Quiesce>::Storage,
+>;
 type Subject<C, F> = fault::Subject<
     <F as host::Flight>::Token,
     NativeControl<C>,
@@ -76,6 +70,7 @@ type Violation<C, F, S, N, H, J> = fault::Violation<
 type NativeFault<C, F, S, N, H, J> =
     fault::Fault<<F as host::Flight>::Observation, Subject<C, F>, Violation<C, F, S, N, H, J>>;
 type Decoded<T, C, F, S, N, H, J> = Result<Result<T, Errno>, Violation<C, F, S, N, H, J>>;
+type Dispatched<H, F> = Result<(ControlFlow<H, Drain>, ControlFlow<()>), fault::Dispatch<F>>;
 type NativeReport<F, P, K, M, T, V, X> = event::Reclaimed<
     <F as host::Flight>::Fault,
     P,
@@ -170,6 +165,8 @@ where
         pending: bool,
         slot: Option<&<C::Inputs as request::Context>::Target>,
     ) -> Result<admit::Cancelled, admit::Error<Infallible>> {
+        use crate::driver::tuning;
+
         if !pending {
             return Ok(admit::Cancelled::Completed);
         }
@@ -234,7 +231,15 @@ impl<C: ring::Context> Shutdown for Engine<C> {
     type State = owned::Closing<mappings::Region, Closing<C>>;
 
     fn try_shutdown(self, context: <Self as engine::Buffer>::Context) -> Result<(), Self::State> {
-        Self::State::close(self.try_close(), context.into_region())
+        match self.try_close() {
+            Ok(()) => context
+                .try_close()
+                .map_err(|state| owned::Closing(Cleanup::Storage(state))),
+            Err(backend) => Err(owned::Closing(Cleanup::Owner((
+                backend,
+                context.into_region(),
+            )))),
+        }
     }
 }
 
@@ -270,21 +275,6 @@ where
     }
 }
 
-impl<C: ring::Context> engine::raw::Register for Engine<C> {
-    unsafe fn register(&mut self, source: register::Source<'_>) -> Result<(), register::Error> {
-        let entry = <Backend as Control>::Poll::new(source, C::Token::shutdown());
-        let vacancy = self
-            .ring
-            .submission()
-            .try_one()
-            .map_err(register::Error::Full)?;
-        // SAFETY: the caller retains this exact descriptor through quiescence.
-        // These rings have no SQPOLL; the next owned poll submits this entry.
-        unsafe { submit::raw::Vacancy::borrow(vacancy, entry.entry()) }.push();
-        Ok(())
-    }
-}
-
 impl<C, const OPTIONS: usize> Engine<C>
 where
     C: ring::Context<Tuning = crate::driver::raw::Table<NativeKey<C>, OPTIONS>>,
@@ -295,7 +285,7 @@ where
         work: M::Work,
         pending: &mut M::Pending<'p>,
         observer: &O,
-    ) -> engine::Dispatch<M::Held, <Backend as Source>::Poll, F::Fault>
+    ) -> Dispatched<M::Held, F::Fault>
     where
         'd: 'p,
         B: native::raw::Context + 'd,
@@ -312,15 +302,18 @@ where
         M: Mode<'d, Q, O, Event = event::raw::Completion<'d, F>>
             + engine::raw::Owner<'d, Self, D, A>,
     {
-        unsafe { mode.parts() }.0.ring().acquire();
         let mut status = ControlFlow::Continue(());
         let result = {
-            let mut budget = quota.lease_up_to::<event::raw::Completion<'d, F>>(quota.remaining());
+            let mut budget;
             {
-                let (_, _, _, _, _, deferred) = unsafe { mode.parts() };
-                if *deferred && let Some(take) = budget.take() {
+                let loan = sealed::Loan::new(mode);
+                loan.backend.ring.acquire();
+                budget = quota.lease_up_to::<event::raw::Completion<'d, F>>(quota.remaining());
+                if *loan.pending
+                    && let Some(take) = budget.take()
+                {
                     take.commit();
-                    *deferred = false;
+                    *loan.pending = false;
                     status = M::observed(observer);
                 }
             }
@@ -328,43 +321,25 @@ where
                 let Some(take) = budget.take() else {
                     break Ok(ControlFlow::Continue(()));
                 };
-                let mut input = MaybeUninit::uninit();
                 let mut output = MaybeUninit::uninit();
-                let event = {
-                    let (backend, flights, fds, _, source, _) = unsafe { mode.parts() };
-                    let Some(packet) =
-                        Envelope::<'d, C, B, F>::next(slot::raw::Vacant::new(&mut input), backend)
-                    else {
-                        break Ok(ControlFlow::Continue(()));
-                    };
-                    take.commit();
-                    let Some(mut packet) = packet else {
-                        continue;
-                    };
-                    let packet = packet.get_mut();
-                    let output = slot::raw::Vacant::new(&mut output);
-                    match packet.deliver::<Q, O, M, D, A>(
-                        backend,
-                        flights,
-                        &fds,
-                        (source, &mut status),
-                        observer,
-                        output,
-                    ) {
-                        Ok(Some(event)) => event,
-                        Ok(None) => continue,
-                        Err(cause) => {
-                            packet.release(backend, fds.as_ref());
-                            break Err(cause);
-                        }
-                    }
+                let event = match sealed::Packet::<'d, C, B, F>::deliver::<Q, O, M, D, A, _>(
+                    &mut sealed::Loan::new(mode),
+                    take,
+                    &mut status,
+                    observer,
+                    slot::raw::Vacant::new(&mut output),
+                ) {
+                    Some(Ok(Some(event))) => event,
+                    Some(Ok(None)) => continue,
+                    Some(Err(cause)) => break Err(cause),
+                    None => break Ok(ControlFlow::Continue(())),
                 };
                 if let ControlFlow::Break(value) = M::emit(mode, event, work, pending) {
                     break Ok(ControlFlow::Break(value));
                 }
             }
         };
-        let (backend, _, _, _, _, _) = unsafe { mode.parts() };
+        let backend = sealed::Loan::new(mode).backend;
         let complete = backend.ring().refresh();
         backend.ring().flush();
         let events = match result {
@@ -378,12 +353,7 @@ where
                     Drain::Drained
                 })
             }
-            Err(fault) => {
-                return Err(Failure::Completion(fault::Dispatch {
-                    drain: Drain::Pending,
-                    fault,
-                }));
-            }
+            Err(fault) => return Err(fault::Dispatch::new(Drain::Pending, fault)),
         };
         Ok((events, status))
     }
@@ -435,17 +405,23 @@ where
             From<<<Self as table::Retire<'d, A::Retirement>>::Output as IntoIterator>::Item>,
         O: engine::raw::Owner<'d, Self, D, A>,
     {
-        // SAFETY: the owner pairs this engine, flights, descriptor domain and receive loans.
-        let (backend, flights, fds, report, source, pending) = unsafe { owner.parts() };
-        drain::Drain {
-            backend,
-            flights,
-            fds,
-            report,
-            source,
-            pending,
+        let mut loan = sealed::Loan::new(owner);
+        if STOP {
+            <C::Tuning as Progress<C::Token>>::cancel_all(&mut loan.backend.tuning);
+            loan.backend
+                .ring
+                .submit()
+                .map_err(|cause| Cause::File(cause.into()))?;
+            loan.backend
+                .ring
+                .cancel_all()
+                .map_err(|cause| Cause::File(cause.into()))?;
+            loan.drain::<RESUME, true, B>()?;
+            if !tuning::raw::Quiesce::is_quiescent(&loan.backend.tuning) {
+                return Err(Cause::Tuning);
+            }
         }
-        .finish::<STOP, RESUME, B>()
+        loan.finish::<STOP, RESUME, B>()
     }
 }
 
@@ -464,11 +440,10 @@ where
         A: AsRef<D::Driver<'d>>,
         D::Driver<'d>: engine::Pending,
     {
-        // SAFETY: the owner retains this engine with its original descriptor domain.
-        let (backend, _, fds, _, _, _) = unsafe { owner.parts() };
+        let loan = sealed::Loan::new(owner);
         drop(quota);
-        let busy = retry || fds.as_ref().has_deferred() || backend.tuning.has_pending();
-        backend.ring.commit()?;
-        Ok(busy || !backend.ring.submission().is_empty())
+        let busy = retry || loan.fds.as_ref().has_deferred() || loan.backend.tuning.has_pending();
+        loan.backend.ring.commit()?;
+        Ok(busy || !loan.backend.ring.submission().is_empty())
     }
 }

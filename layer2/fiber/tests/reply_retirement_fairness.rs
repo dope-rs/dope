@@ -3,7 +3,6 @@ use dope::core::driver::settings::Config;
 use dope_fiber::reply;
 use dope_fiber::reply::{Work, layout, recv};
 use dope_test::harness::Executor;
-use dope_test::reclaim::Events;
 use o3::mem::slot;
 use std::mem::MaybeUninit;
 
@@ -20,11 +19,10 @@ use common::{
 
 #[test]
 fn retire_lanes_fairly() {
-    let mut reports = Events::default();
     let drops = Drops::new();
     let failures = Drops::new();
     Executor((), Config::for_profile::<profile::Tasks>())
-        .try_run(&mut reports, |scope| {
+        .try_clean(|scope| {
             let (_, context, control) = scope.split();
             let driver = context.context();
             let layout = layout::Layout::new(capacity(2, 2, 10, 10, 10), limit(8, 8, 8))
@@ -103,15 +101,13 @@ fn retire_lanes_fairly() {
             };
         })
         .expect("native lifecycle");
-    reports.assert_empty();
 }
 
 #[test]
 fn retained_order_release() {
-    let mut reports = Events::default();
     let drops = Drops::new();
     Executor((), Config::for_profile::<profile::Tasks>())
-        .try_run(&mut reports, |scope| {
+        .try_clean(|scope| {
             {
                 let (_, context, control) = scope.split();
                 let driver = context.context();
@@ -262,5 +258,4 @@ fn retained_order_release() {
             };
         })
         .expect("native lifecycle");
-    reports.assert_empty();
 }

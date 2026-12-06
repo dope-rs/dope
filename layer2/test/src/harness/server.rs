@@ -150,7 +150,7 @@ impl Pair {
     {
         use crate::harness::scenario::process::Deadline;
 
-        Deadline::with(deadline, |_| {
+        Deadline::with(deadline, |_guard| {
             let (main, worker) = control::Main::try_pair().map_err(run::Error::ShutdownCreate)?;
             let ((outcome, stopped), served) = thread::Join::scope(
                 move || worker.run(server),

@@ -57,57 +57,58 @@ fn routes_initial_dcids() {
         let socket = Socket::bind(BIND).expect("client socket");
         socket.nonblock(true);
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-        let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-        Executor(source, settings)
-            .try_run(&mut teardown, |core| {
+        recovery::Teardown::new([Id::fixed::<0>()])
+            .try_run(Executor(source, settings), |core| {
                 let mut events = Counter::default();
                 let endpoint = plan
                     .bind(&mut events, core.driver())
                     .expect("server endpoint");
                 let remote = endpoint.local_addr();
-                session::Session::run_for(core, endpoint, TIMEOUT, |app| {
-                    let bound: Bound<Span> = TIMEOUT.into();
-                    let mut buffer = [0; 2048];
-                    for (number, &(dcid, scid, count)) in inputs.iter().enumerate() {
-                        let packet = peer::Initial::new(dcid, scid, number as u64)
-                            .seal(&[0])
-                            .expect("authenticated Initial");
-                        let marker = [number as u8, 0xa7];
-                        let request = version::unsupported(&[0x71; 8], &marker, 1200);
-                        let mut expected = version::negotiation(&marker, &[0x71; 8], &[QUIC_V1]);
-                        expected[0] = 0xc0;
-                        for wire in [&packet, &request] {
-                            assert_eq!(
-                                socket.send_to(wire, remote).expect("ordered Initial input"),
-                                wire.len(),
-                            );
-                        }
-                        wait_for(app, bound, WAIT, |Step(endpoint, _)| {
-                            if let Some(wire) =
-                                recv(&socket, remote, &mut buffer).expect("negotiation response")
-                            {
-                                assert_eq!(&*wire, expected);
-                                assert_eq!(endpoint.len(), count);
-                                assert_eq!(endpoint.handler().created, count);
-                                assert!(
-                                    endpoint.handler().received.is_none(),
-                                    "{:?}",
-                                    endpoint.handler().received,
+                session::PROPAGATE
+                    .run_for(core, endpoint, TIMEOUT, |app| {
+                        let bound: Bound<Span> = TIMEOUT.into();
+                        let mut buffer = [0; 2048];
+                        for (number, &(dcid, scid, count)) in inputs.iter().enumerate() {
+                            let packet = peer::Initial::new(dcid, scid, number as u64)
+                                .seal(&[0])
+                                .expect("authenticated Initial");
+                            let marker = [number as u8, 0xa7];
+                            let request = version::unsupported(&[0x71; 8], &marker, 1200);
+                            let mut expected =
+                                version::negotiation(&marker, &[0x71; 8], &[QUIC_V1]);
+                            expected[0] = 0xc0;
+                            for wire in [&packet, &request] {
+                                assert_eq!(
+                                    socket.send_to(wire, remote).expect("ordered Initial input"),
+                                    wire.len(),
                                 );
-                                return true;
                             }
-                            false
-                        })
-                        .expect("Initial admission");
-                    }
-                    stop.fire().expect("shutdown");
-                    app.run(TIMEOUT).map(|_| ())
-                })
-                .expect("native retirement")
-                .expect("application");
+                            wait_for(app, bound, WAIT, |Step(endpoint, _)| {
+                                if let Some(wire) = recv(&socket, remote, &mut buffer)
+                                    .expect("negotiation response")
+                                {
+                                    assert_eq!(&*wire, expected);
+                                    assert_eq!(endpoint.len(), count);
+                                    assert_eq!(endpoint.handler().created, count);
+                                    assert!(
+                                        endpoint.handler().received.is_none(),
+                                        "{:?}",
+                                        endpoint.handler().received,
+                                    );
+                                    return true;
+                                }
+                                false
+                            })
+                            .expect("Initial admission");
+                        }
+                        stop.fire().expect("shutdown");
+                        app.run(TIMEOUT).map(|_| ())
+                    })
+                    .expect("native retirement")
+                    .expect("application");
                 assert!(events.received.is_none(), "{:?}", events.received);
             })
-            .expect("driver retirement");
-        teardown.verify().expect("endpoint retirement");
+            .expect("driver retirement")
+            .expect("endpoint retirement");
     }
 }

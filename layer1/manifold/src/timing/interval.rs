@@ -67,10 +67,7 @@ where
     inner: pin::Pin<&'step mut Interval<'d, ID>>,
 }
 
-impl<'step, 'd, ID: Identity> Control<'step, 'd, ID>
-where
-    'd: 'step,
-{
+impl<ID: Identity> Control<'_, '_, ID> {
     /// Consumes the coalesced tick recorded by the latest activation.
     pub fn take_tick(&mut self) -> Tick {
         let tick = self.inner.as_mut().project().tick;

@@ -51,7 +51,6 @@ fn retains_terminal() {
                     .expect("peer spawn");
             },
         )
-        .result()
         .expect("listener lifecycle");
     assert_eq!(
         (returned.hits(), retired.hits(), cause.get()),

@@ -26,7 +26,7 @@ fn assert_live<'d, A: auth::Mode<'d, ID>, C, const ID: u8, B: Recv, T>(
         .expect("live QUIC connection")
 }
 
-type EndpointSession<T> = Result<session::Outcome<T, Infallible, ()>, Error>;
+type EndpointSession<T> = Result<Result<T, session::Error<T>>, Error>;
 
 fn assert_session<'a, T: Debug>(
     native: Result<EndpointSession<T>, Cause<'a, &'a Infallible>>,
@@ -47,7 +47,7 @@ fn probes_while_streaming() {
     use dope::{
         core::{
             Errno,
-            driver::route,
+            driver::route::Id,
             executor::drive::clock::{Bound, Span},
         },
         manifold::network::datagram::{RejectCause, send::Outcome},
@@ -95,13 +95,8 @@ fn probes_while_streaming() {
     let settings = retry::Events::settings(64, (client.as_ref(), first.as_ref(), second.as_ref()))
         .expect("driver resources");
     let results = ring::Pool::try_new(Count::new(32)).expect("completion storage");
-    let mut teardown = recovery::Teardown::new([
-        route::Id::fixed::<0>(),
-        route::Id::fixed::<1>(),
-        route::Id::fixed::<2>(),
-    ]);
-    Executor((), settings)
-        .try_run(&mut teardown, |core| {
+    recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>(), Id::fixed::<2>()])
+        .try_run(Executor((), settings), |core| {
             let driver = core.driver();
             let deadline = driver
                 .driver_ref()
@@ -124,7 +119,7 @@ fn probes_while_streaming() {
             let serving = first.local_addr();
             let other = second.local_addr();
             let bound: Bound<Span> = TIMEOUT.into();
-            session::Session::run_for(
+            session::PROPAGATE.run_for(
                 core,
                 Peers {
                     first,
@@ -307,6 +302,6 @@ fn probes_while_streaming() {
             )
             .expect("native endpoint retirement");
         })
-        .expect("driver retirement");
-    teardown.verify().expect("all three native routes retired");
+        .expect("driver retirement")
+        .expect("all three native routes retired");
 }

@@ -4,7 +4,7 @@ use std::{marker, num};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Index<'d>(num::NonZero<u32>, marker::PhantomData<fn(&'d ()) -> &'d ()>);
 
-impl<'d> Index<'d> {
+impl Index<'_> {
     pub(super) const fn new(position: num::NonZero<u32>) -> Self {
         Self(position, marker::PhantomData)
     }

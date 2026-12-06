@@ -2,8 +2,8 @@ use crate::security::crypto::error;
 use layout::{Layout, Prefix};
 use std::{marker, mem, num::NonZero, ops};
 
-use crate::wire::packet::header;
-use dope::manifold::network::datagram::packet;
+use crate::wire::packet::{self, header};
+use dope::manifold::network::datagram::packet::{Head, Packet};
 use o3::buffer::write::consume;
 use o3::buffer::{self, storage::provided};
 
@@ -47,9 +47,9 @@ pub trait Buffer: buffer::raw::Mutable + Sized {}
 
 impl Buffer for &mut [u8] {}
 
-impl<'d, T: provided::Mutable<'d>> Buffer for packet::Packet<'_, 'd, T> {}
+impl<'d, T: provided::Mutable<'d>> Buffer for Packet<'_, 'd, T> {}
 
-impl<'d, T: provided::Mutable<'d>> Buffer for packet::Head<'_, '_, 'd, T> {}
+impl<'d, T: provided::Mutable<'d>> Buffer for Head<'_, '_, 'd, T> {}
 
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -77,7 +77,7 @@ impl Type {
 
 #[derive(Clone, Copy)]
 struct Proof {
-    scid: cid::Span,
+    ids: packet::raw::Ends,
     pn_offset: NonZero<usize>,
 }
 
@@ -92,8 +92,7 @@ pub(crate) const fn is_initial_size(len: usize) -> bool {
 
 struct Route {
     start: usize,
-    dcid: cid::Span,
-    scid: cid::Span,
+    ids: packet::raw::Ends,
     token: ops::Range<usize>,
     pn_offset: NonZero<usize>,
     len: NonZero<usize>,
@@ -103,8 +102,7 @@ impl Route {
     fn new(read: Layout<'_, ops::Range<usize>>, start: usize) -> Self {
         Self {
             start,
-            dcid: read.ids.dcid,
-            scid: read.ids.scid,
+            ids: read.ids.ends(),
             token: read.token,
             pn_offset: read.pn_offset,
             len: read.packet_len,

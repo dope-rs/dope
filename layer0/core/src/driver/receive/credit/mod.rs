@@ -3,11 +3,13 @@
 use crate::driver::route::indices;
 
 pub mod error;
+mod sealed;
 pub mod storage;
+pub use sealed::storage::Storage;
 
 use std::mem::{align_of, size_of};
 
-use o3::{depot, mem, mem::lease};
+use o3::{mem, mem::lease};
 
 use crate::{
     driver,
@@ -147,22 +149,6 @@ impl<'d> Control<'d> {
     }
 }
 
-/// Fixed retained-credit storage owned by one driver generation.
-pub struct Storage<'d> {
-    pub(in crate::driver) entries: storage::Slots<'d, ready::Stored, Wake, ready::Arena>,
-    driver: driver::Invariant<'d>,
-}
-
-impl<'d> Storage<'d> {
-    /// Checks the index once and borrows its exact active storage generation.
-    pub fn get(&self, index: indices::SlotIndex) -> Result<Slot<'_, 'd>, error::Index> {
-        Ok(Slot {
-            entry: self.entries.get(index)?,
-            driver: self.driver,
-        })
-    }
-}
-
 /// Borrowed active credit with infallible reads and driver-bound identity.
 #[derive(Clone, Copy)]
 pub struct Slot<'a, 'd> {
@@ -220,7 +206,7 @@ const _: () = {
     assert!(size_of::<route::Operation<'static, route::KeyTag<0>>>() == 2 * size_of::<usize>());
     assert!(size_of::<Control<'static>>() == 2 * size_of::<usize>());
     assert!(size_of::<Id<'static, route::KeyTag<0>>>() == 2 * size_of::<usize>());
-    assert!(size_of::<Storage<'static>>() == 4 * size_of::<usize>());
+    assert!(size_of::<Storage<'static>>() == 2 * size_of::<usize>());
     assert!(size_of::<Pending<'static, route::KeyTag<0>>>() == 4 * size_of::<usize>());
     assert!(
         size_of::<Held<'static, route::KeyTag<0>>>()
@@ -258,9 +244,15 @@ impl<'d> Return<'d> {
 
     fn retry(self) {
         let (notify, lease) = self.lease.into_parts();
-        lease.release_with(Wake::Retry, |owner, target| {
-            owner.credit_ready(Proof::new(target, notify.driver));
-        });
+        notify.release(lease, Wake::Retry);
+    }
+}
+
+impl<'d> Notify<'d> {
+    fn release(self, lease: storage::Lease<'d, ready::Stored, Wake, ready::Arena>, wake: Wake) {
+        if let Some((owner, target)) = lease.release(wake) {
+            owner.credit_ready(Proof::new(target, self.driver));
+        }
     }
 }
 
@@ -268,21 +260,6 @@ impl<'d> mem::Return for Notify<'d> {
     type Item = storage::Lease<'d, ready::Stored, Wake, ready::Arena>;
 
     fn return_item(self, lease: Self::Item) {
-        lease.release_with(Wake::Returned, |owner, target| {
-            owner.credit_ready(Proof::new(target, self.driver));
-        });
-    }
-}
-
-// SAFETY: the returned slot retains the exact active storage loan and driver generation.
-unsafe impl<'a, 'd> depot::raw::Project<usize> for &'a Storage<'d> {
-    type Output = Slot<'a, 'd>;
-
-    unsafe fn project(self, index: usize) -> Self::Output {
-        Slot {
-            // SAFETY: the caller proves this logical index belongs to these active slots.
-            entry: unsafe { depot::raw::Project::project(&self.entries, index) },
-            driver: self.driver,
-        }
+        self.release(lease, Wake::Returned);
     }
 }

@@ -3,7 +3,7 @@ use crate::{
     network::{
         conn::{
             egress::{self, credit, exec, metadata, reserve::error, storage::Storage},
-            pool::{self, send},
+            pool::{self, recv::storage, send},
         },
         listener::{runtime::accept::Accept, writer::memory},
     },
@@ -29,7 +29,9 @@ use o3::{
     depot::capacity,
 };
 use runtime::{Dispatch, Owner};
-use std::{cell::Cell, marker::PhantomData, net, ops::ControlFlow, pin, task::Poll};
+use std::{
+    cell::Cell, convert::Infallible, marker::PhantomData, net, ops::ControlFlow, pin, task::Poll,
+};
 
 pub use control::Control;
 pub use runtime::install::Install;
@@ -68,7 +70,7 @@ type Connections<'w, 'd, ID, A> = pool::Connections<
 
 type Record<'w, 'd, A, ID> = conn::State<'d, ID, <A as handler::Application<'w, 'd, ID>>::Conn>;
 
-type Resident<'a, 'w, 'd, ID, A> = pool::Slot<
+type Resident<'a, 'w, 'd, ID, A> = crate::network::Slot<
     'a,
     'w,
     'd,
@@ -77,7 +79,7 @@ type Resident<'a, 'w, 'd, ID, A> = pool::Slot<
     Record<'w, 'd, A, ID>,
     <A as handler::Application<'w, 'd, ID>>::Input,
 >;
-type Receive<'a, 'w, 'd, ID, A> = pool::Receive<
+type Receive<'a, 'w, 'd, ID, A> = crate::network::Receive<
     'a,
     'd,
     ID,
@@ -146,8 +148,7 @@ where
 }
 
 // SAFETY: Listener owns accept, ingress, send, and deadline phases through finish.
-impl<'watch, 'w, 'd: 'w, ID: Identity, A, E> executor::raw::Layout<'d>
-    for Listener<'watch, 'w, 'd, ID, A, E>
+impl<'w, 'd, ID: Identity, A, E> executor::raw::Layout<'d> for Listener<'_, 'w, 'd, ID, A, E>
 where
     A: handler::Application<'w, 'd, ID>,
     E: env::Spec<Wire = A::Wire>,
@@ -156,7 +157,7 @@ where
     type ParkPlan = ();
 }
 
-impl<'watch, 'w, 'd: 'w, ID: Identity, A, E> Listener<'watch, 'w, 'd, ID, A, E>
+impl<'watch, 'w, 'd, ID: Identity, A, E> Listener<'watch, 'w, 'd, ID, A, E>
 where
     A: handler::Application<'w, 'd, ID>,
     E: env::Spec<Wire = A::Wire>,
@@ -167,10 +168,9 @@ where
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) {
         let fields = self.project();
-        let keys = *fields.owner.pool.keys;
-        let (slab, egress, mut call) = fields.parts(turn);
-        if let Err((resident, recv, cause)) = slab.flush_recv(
-            keys,
+        let (slab, egress, mut call) = Dispatch::parts(fields, turn);
+        if let Err(((resident, recv), cause)) = storage::raw::flush(
+            slab,
             call.writer.flights,
             call.runtime,
             turn.reborrow(),
@@ -178,7 +178,7 @@ where
         ) {
             let (output, queue) = egress.lanes.bind_mut(recv.rearm.key());
             output.fail(conn::Failure::Submit(cause));
-            let _ = writer::finish::<false, ID, A>(
+            let _ = raw::settle::<false, ID, A>(
                 resident,
                 recv,
                 (ControlFlow::Break(true), false),
@@ -259,7 +259,8 @@ where
                 return Err(send::Rejected::Egress(error::Capacity { load, cause }));
             }
         };
-        queue.commit(region, index, Either::Right(load.into_inner()), geometry);
+        let body = Either::Right(load.into_inner());
+        queue.commit(region, index, body, (), geometry);
         pool.pending.bound(key).wake();
         Ok(())
     }
@@ -274,6 +275,7 @@ where
     }
 }
 
+type Observed<T, X> = Result<(T, Option<session::Shutdown>), session::Error<Infallible, X>>;
 type DriveResult<T> = Result<ControlFlow<AcceptError, T>, drive::Error>;
 
 pub struct Watch<'d> {
@@ -325,8 +327,8 @@ impl<'d> Watch<'d> {
 
     pub fn finish<T, X>(
         &self,
-        result: session::Outcome<DriveResult<T>, X>,
-    ) -> session::Outcome<Result<T, ExecutionError>, X> {
+        result: Observed<DriveResult<T>, X>,
+    ) -> Observed<Result<T, ExecutionError>, X> {
         let (output, shutdown) = result?;
         let output = match (self.error(), output) {
             (Some(cause), Err(drive)) => Err(ExecutionError::Accept {

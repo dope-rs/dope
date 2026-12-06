@@ -1,4 +1,4 @@
-use dope_core::executor::{Build as _, session::Session};
+use dope_core::executor::{Build as _, session::PROPAGATE};
 pub mod common;
 
 use std::{cell::Cell, rc::Rc, time::Duration};
@@ -58,7 +58,7 @@ fn wire_failure_wins() {
                         core.driver(),
                     )
                     .expect("native preparation");
-            let result = Session::run_for(core,
+            let result = PROPAGATE.run_for(core,
                 engine,
                 Duration::from_secs(2),
                 |case| {
@@ -160,7 +160,7 @@ fn outgoing<const LATE: bool>() {
                             core.driver(),
                         )
                         .expect("native preparation");
-                    let result = Session::run_for(core, engine, Duration::from_secs(2), |case| {
+                    let result = PROPAGATE.run_for(core, engine, Duration::from_secs(2), |case| {
                         fibers::TEST
                             .try_wait(case, &closed, 1)
                             .expect("drive close");

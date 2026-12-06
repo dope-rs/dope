@@ -6,6 +6,7 @@ use std::{
 };
 
 use dope_core::io::socket;
+use dope_sys::io::socket::addr::PathError;
 use socket::Prepared as _;
 
 #[test]
@@ -36,19 +37,19 @@ fn stream_families() {
 fn path_errors() {
     assert!(matches!(
         socket::Unix::from_path(Path::new("")),
-        Err(socket::Error::PathEmpty)
+        Err(PathError::Empty)
     ));
 
     let long = vec![b'a'; 4_096];
     assert!(matches!(
         socket::Unix::from_path(Path::new(OsStr::from_bytes(&long))),
-        Err(socket::Error::PathLength { actual, maximum })
+        Err(PathError::Length { actual, maximum })
             if actual == long.len() && maximum < actual
     ));
 
     let bytes = b"/tmp/dope\0suffix";
     assert!(matches!(
         socket::Unix::from_path(Path::new(OsStr::from_bytes(bytes))),
-        Err(socket::Error::PathNul { offset: 9 })
+        Err(PathError::Nul { offset: 9 })
     ));
 }

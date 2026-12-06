@@ -3,11 +3,11 @@ use core::{future::Future, marker, mem, pin, ptr, task};
 use o3::base::marker::ThreadBound;
 
 use crate::{
+    executor::task::Fiber,
     executor::task::context::{self, Context},
-    executor::task::{Fiber, future},
 };
 
-pub(super) struct Frame<'call, 'turn, 'd: 'turn, I> {
+struct Frame<'call, 'turn, 'd: 'turn, I> {
     context: &'call mut Context<'turn, 'd>,
     first: bool,
     scope: marker::PhantomData<fn(&mut I) -> &mut I>,
@@ -17,33 +17,44 @@ const _: () = {
     assert!(mem::size_of::<Frame<'static, 'static, 'static, ()>>() == 2 * mem::size_of::<usize>());
 };
 
-impl<'call, 'turn, 'd: 'turn, I> Frame<'call, 'turn, 'd, I> {
-    pub(super) fn new(context: &'call mut Context<'turn, 'd>) -> Self {
-        Self {
-            context,
-            first: true,
-            scope: marker::PhantomData,
-        }
-    }
+#[pin_project::pin_project]
+#[repr(transparent)]
+#[doc(hidden)]
+#[must_use = "futures do nothing unless you `.await` or poll them"]
+pub struct Awaitable<'a, 'd, I, F, const REPEAT: bool> {
+    #[pin]
+    fiber: F,
+    marker: marker::PhantomData<&'a mut Brand<'d, I>>,
 }
 
-impl<'call, 'turn, 'd: 'turn, I> Frame<'call, 'turn, 'd, I> {
-    pub(super) fn poll<F, const REPEAT: bool>(
-        &mut self,
-        fiber: pin::Pin<&mut F>,
-    ) -> task::Poll<F::Output>
-    where
-        F: Fiber<'d>,
-    {
-        let first = mem::replace(&mut self.first, false);
+impl<'d, I, F, const REPEAT: bool> Future for Awaitable<'_, 'd, I, F, REPEAT>
+where
+    F: Fiber<'d>,
+{
+    type Output = F::Output;
+
+    fn poll(
+        self: pin::Pin<&mut Self>,
+        context: &mut task::Context<'_>,
+    ) -> task::Poll<Self::Output> {
+        // SAFETY: the affine brand admits this awaitable only inside its paired
+        // adapter poll, whose waker data is the live frame with the same scope.
+        let frame = unsafe {
+            &mut *context
+                .waker()
+                .data()
+                .cast_mut()
+                .cast::<Frame<'_, '_, 'd, I>>()
+        };
+        let first = mem::replace(&mut frame.first, false);
         if REPEAT && !first {
-            let context::Continue::Permit(_permit) = self.context.try_continue() else {
+            let context::Continue::Permit(_permit) = frame.context.try_continue() else {
                 return task::Poll::Pending;
             };
         }
         F::poll(context::PollCall {
-            fiber,
-            context: &mut *self.context,
+            fiber: self.project().fiber,
+            context: &mut *frame.context,
         })
     }
 }
@@ -66,27 +77,29 @@ impl<'d, I> Brand<'d, I> {
     pub fn awaitable<'a, F, const REPEAT: bool>(
         fiber: F,
         _: &'a mut Self,
-    ) -> future::Awaitable<'a, 'd, I, F, REPEAT> {
-        future::Awaitable {
+    ) -> Awaitable<'a, 'd, I, F, REPEAT> {
+        Awaitable {
             fiber,
             marker: marker::PhantomData,
         }
     }
-}
 
-impl<'d, I, F> FiberAdapter<'d, I, F> {
-    pub fn input<'a, S, A, T, M>(_: &'a S, maker: M) -> M
+    pub fn input<'a, S, A, T, F, M>(_: &'a S, maker: M) -> M
     where
         M: FnOnce((A, &'a S, T)) -> F,
     {
         maker
     }
 
+    pub fn call<A, F>(input: A, maker: impl FnOnce(A) -> F) -> F {
+        maker(input)
+    }
+
     /// # Safety
     /// `future` must be the generated machine for this scope and must not retain or expose its poll waker.
     /// It may await only its affine `Brand` or immediately awaited lexical async scopes obeying this rule.
-    pub unsafe fn new(future: F) -> Self {
-        Self {
+    pub unsafe fn adapt<F>(future: F) -> FiberAdapter<'d, I, F> {
+        FiberAdapter {
             future,
             scope: marker::PhantomData,
             thread: marker::PhantomData,
@@ -127,7 +140,11 @@ where
 
         let (this, context) = call.into_parts();
 
-        let mut frame = Frame::<I>::new(context);
+        let mut frame = Frame::<I> {
+            context,
+            first: true,
+            scope: marker::PhantomData,
+        };
         let data = ptr::from_mut(&mut frame).cast_const().cast();
         let raw = RawWaker::new(data, &BORROWED_VTABLE);
         let waker = mem::ManuallyDrop::new(unsafe { Waker::from_raw(raw) });

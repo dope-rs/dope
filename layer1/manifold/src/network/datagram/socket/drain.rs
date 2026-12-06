@@ -1,5 +1,5 @@
 use crate::network::datagram::{
-    Tag,
+    Flight, Tag,
     send::{self, Mode, Outcome, Owner, flights, pending},
 };
 use dope_core::driver::route::{self, Identity};
@@ -8,7 +8,7 @@ use o3::{buffer, mem::slot};
 
 pub struct Drain<'turn, 'd, ID: Identity, B, M: Mode> {
     pub(super) pending: &'turn mut pending::Pending<'d, ID, B, M>,
-    pub(super) slots: storage::raw::Drain<'turn, flights::Backing<'d, B, M>>,
+    pub(super) slots: storage::raw::Drain<'turn, Flight<'d, B, M>>,
     pub(super) live: &'turn mut u32,
     pub(super) space: route::Space<'d, Tag<ID, Send>>,
     pub(super) phase: send::Phase,
@@ -23,7 +23,7 @@ impl<'d, ID: Identity, B: buffer::raw::Source, M: Mode> Drain<'_, 'd, ID, B, M> 
             return Some((
                 Owner::Queued(owner),
                 self.phase.retirement(),
-                send::Queued::retire(queued),
+                queued.split().0,
             ));
         }
         let entry = self.slots.next()?;
@@ -31,7 +31,7 @@ impl<'d, ID: Identity, B: buffer::raw::Source, M: Mode> Drain<'_, 'd, ID, B, M> 
             .space
             .bind(entry.slot(), entry.epoch())
             .operation::<Send>();
-        let (outcome, payload) = flights::Backing::retire(
+        let (outcome, payload) = flights::retire::<B, M>(
             storage::raw::Retiring::take(entry),
             self.live,
             Outcome::Shutdown,
@@ -42,11 +42,12 @@ impl<'d, ID: Identity, B: buffer::raw::Source, M: Mode> Drain<'_, 'd, ID, B, M> 
     pub fn next_drop(&mut self) -> Option<Outcome> {
         if let Some(front) = self.pending.front() {
             let (_, queued) = front.pop();
-            drop(send::Queued::retire(queued));
+            let payload = queued.split().0;
+            drop(payload);
             return Some(self.phase.retirement());
         }
         let entry = self.slots.next()?;
-        let (outcome, payload) = flights::Backing::retire(
+        let (outcome, payload) = flights::retire::<B, M>(
             storage::raw::Retiring::take(entry),
             self.live,
             Outcome::Shutdown,

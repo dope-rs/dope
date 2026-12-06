@@ -1,4 +1,4 @@
-use dope_core::executor::session::Session;
+use dope_core::executor::session::PROPAGATE;
 pub mod common;
 
 use std::{net::Shutdown, rc::Rc, time::Duration};
@@ -62,33 +62,34 @@ fn plaintext_before_failure() {
                         session.driver(),
                     )
                     .expect("native preparation");
-                    Session::run_for(session, host, Duration::from_secs(2), |case| {
-                        fibers::TEST
-                            .try_wait(case, &conn, 1)
-                            .expect("progress wait");
-                        let stream = listener
-                            .accept_for(GUARD)
-                            .expect("accept plaintext peer")
-                            .expect("connected plaintext peer");
-                        stream.set_nodelay(true).expect("plaintext nodelay");
-                        stream
-                            .read_wait(Some(GUARD))
-                            .expect("plaintext read deadline");
-                        stream
-                            .write_wait(Some(GUARD))
-                            .expect("plaintext write deadline");
-                        stream
-                            .write_all(b"H")
-                            .expect("write head with wire failure");
-                        let result = fibers::TEST.try_wait(case, &closed, 1);
-                        assert!(
-                            result.is_ok(),
-                            "{mode:?}: {result:?}; {:?}",
-                            events.values().expect("terminal events")
-                        );
-                        stream
-                    })
-                    .expect("application lifecycle")
+                    PROPAGATE
+                        .run_for(session, host, Duration::from_secs(2), |case| {
+                            fibers::TEST
+                                .try_wait(case, &conn, 1)
+                                .expect("progress wait");
+                            let stream = listener
+                                .accept_for(GUARD)
+                                .expect("accept plaintext peer")
+                                .expect("connected plaintext peer");
+                            stream.set_nodelay(true).expect("plaintext nodelay");
+                            stream
+                                .read_wait(Some(GUARD))
+                                .expect("plaintext read deadline");
+                            stream
+                                .write_wait(Some(GUARD))
+                                .expect("plaintext write deadline");
+                            stream
+                                .write_all(b"H")
+                                .expect("write head with wire failure");
+                            let result = fibers::TEST.try_wait(case, &closed, 1);
+                            assert!(
+                                result.is_ok(),
+                                "{mode:?}: {result:?}; {:?}",
+                                events.values().expect("terminal events")
+                            );
+                            stream
+                        })
+                        .expect("application lifecycle")
                 })
                 .expect("native lifecycle");
             reports.assert_empty();
@@ -172,38 +173,39 @@ fn parse_partial_and_retry() {
                     session.driver(),
                 )
                 .expect("native preparation");
-                Session::run_for(session, host, Duration::from_secs(2), |case| {
-                    fibers::TEST
-                        .try_wait(case, &conn, 1)
-                        .expect("progress wait");
-                    let stream = listener
-                        .accept_for(GUARD)
-                        .expect("accept plain peer")
-                        .expect("connected plain peer");
-                    stream.set_nodelay(true).expect("plain nodelay");
-                    stream.read_wait(Some(GUARD)).expect("plain read deadline");
-                    stream
-                        .write_wait(Some(GUARD))
-                        .expect("plain write deadline");
-                    stream.write_all(b"P").expect("write partial input");
-                    fibers::TEST
-                        .try_wait(case, &parsed, 1)
-                        .expect("progress wait");
-                    assert!(matches!(
-                        &*events.values().expect("partial input events"),
-                        [Event::Parse { len: 1, .. }]
-                    ));
-                    stream.write_all(b"HH").expect("complete input");
-                    fibers::TEST
-                        .try_wait(case, &parsed, 4)
-                        .expect("progress wait");
-                    stream.shutdown(Shutdown::Write).expect("input EOF");
-                    fibers::TEST
-                        .try_wait(case, &closed, 1)
-                        .expect("progress wait");
-                    stream
-                })
-                .expect("application lifecycle")
+                PROPAGATE
+                    .run_for(session, host, Duration::from_secs(2), |case| {
+                        fibers::TEST
+                            .try_wait(case, &conn, 1)
+                            .expect("progress wait");
+                        let stream = listener
+                            .accept_for(GUARD)
+                            .expect("accept plain peer")
+                            .expect("connected plain peer");
+                        stream.set_nodelay(true).expect("plain nodelay");
+                        stream.read_wait(Some(GUARD)).expect("plain read deadline");
+                        stream
+                            .write_wait(Some(GUARD))
+                            .expect("plain write deadline");
+                        stream.write_all(b"P").expect("write partial input");
+                        fibers::TEST
+                            .try_wait(case, &parsed, 1)
+                            .expect("progress wait");
+                        assert!(matches!(
+                            &*events.values().expect("partial input events"),
+                            [Event::Parse { len: 1, .. }]
+                        ));
+                        stream.write_all(b"HH").expect("complete input");
+                        fibers::TEST
+                            .try_wait(case, &parsed, 4)
+                            .expect("progress wait");
+                        stream.shutdown(Shutdown::Write).expect("input EOF");
+                        fibers::TEST
+                            .try_wait(case, &closed, 1)
+                            .expect("progress wait");
+                        stream
+                    })
+                    .expect("application lifecycle")
             })
             .expect("native lifecycle");
         reports.assert_empty();

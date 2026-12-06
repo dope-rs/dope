@@ -17,7 +17,7 @@ use dope::{
         driver::route::Id,
         executor::{
             drive::clock::{Bound, Span},
-            session::Session,
+            session::PROPAGATE,
         },
     },
     runtime::shutdown,
@@ -105,10 +105,8 @@ fn binds_token_routes() {
         let auth = tls::client(public).expect("client authority");
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
 
-        let mut teardown =
-            recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>(), Id::fixed::<2>()]);
-        Executor(source, settings)
-            .try_run(&mut teardown, |core| {
+        recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>(), Id::fixed::<2>()])
+            .try_run(Executor(source, settings), |core| {
                 let mut events = relay::Events::default();
                 let mut first = Client::default();
                 let mut renewed = Client::default();
@@ -135,7 +133,7 @@ fn binds_token_routes() {
                 let local = client.local_addr();
                 let resumed = renew.local_addr();
                 let bound: Bound<Span> = TIMEOUT.into();
-                Session::run_for(
+                PROPAGATE.run_for(
                     core,
                     TokenRoute {
                         server,
@@ -358,7 +356,7 @@ fn binds_token_routes() {
                 assert!(first.received.is_none(), "{:?}", first.received);
                 assert!(renewed.received.is_none(), "{:?}", renewed.received);
             })
-            .expect("driver retirement");
-        teardown.verify().expect("native retirement");
+            .expect("driver retirement")
+            .expect("native retirement");
     }
 }

@@ -5,7 +5,7 @@ use std::{cell, net, time};
 
 use dope_core::{
     driver::{retained::flight, route, route::indices::SlotIndex},
-    executor::session::Session,
+    executor::session::PROPAGATE,
     io::{fd::handles::Descriptor, socket::install::Install},
 };
 use dope_test::harness::Executor;
@@ -48,35 +48,36 @@ fn forgotten_account() {
                 8
             );
             let count = cell::Cell::new(0);
-            Session::run(
-                core,
-                Forgotten {
-                    socket: Descriptor::from(socket),
-                    count: &count,
-                    account: None,
-                },
-                |app| {
-                    app.drive_on(
-                        time::Duration::from_secs(1),
-                        Seen {
-                            count: &count,
-                            expected: 1,
-                            first: None,
-                        },
-                    )
-                    .expect("native receive");
-                    assert_eq!(count.get(), 1);
-                    let owner = app.inspect();
-                    let (budget, resident) = owner
-                        .account
-                        .as_ref()
-                        .expect("receive account must survive owner leaks")
-                        .as_ref()
-                        .expect("retained receive accounting");
-                    assert_eq!(budget.resident(), *resident);
-                },
-            )
-            .expect("forgotten account owner retirement");
+            PROPAGATE
+                .run(
+                    core,
+                    Forgotten {
+                        socket: Descriptor::from(socket),
+                        count: &count,
+                        account: None,
+                    },
+                    |app| {
+                        app.drive_on(
+                            time::Duration::from_secs(1),
+                            Seen {
+                                count: &count,
+                                expected: 1,
+                                first: None,
+                            },
+                        )
+                        .expect("native receive");
+                        assert_eq!(count.get(), 1);
+                        let owner = app.inspect();
+                        let (budget, resident) = owner
+                            .account
+                            .as_ref()
+                            .expect("receive account must survive owner leaks")
+                            .as_ref()
+                            .expect("retained receive accounting");
+                        assert_eq!(budget.resident(), *resident);
+                    },
+                )
+                .expect("forgotten account owner retirement");
         })
         .expect("native retirement");
     assert!(

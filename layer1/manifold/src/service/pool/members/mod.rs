@@ -3,10 +3,7 @@ use std::{marker::PhantomData, mem, ops::ControlFlow};
 use crate::service::discover;
 use dope_core::driver::{route::Identity, schedule::clock};
 use o3::base::cell::region;
-use o3::{
-    depot,
-    depot::{capacity, queue::round::set},
-};
+use o3::depot::{capacity, queue::round::set};
 use sync::State as _;
 
 use crate::{
@@ -39,11 +36,12 @@ const _: [(); mem::size_of::<Selection<'_, '_, ()>>()] = [(); 32];
 const _: [(); mem::size_of::<Update>()] = [(); 1];
 
 mod entries;
-mod queues;
 mod record;
+mod sealed;
 
 pub(super) use record::Demand;
-use record::{Exhausted, Idle, Ready, Record};
+use record::{Exhausted, Phase, Ready, Record};
+use sealed::queue::Queue;
 
 type Records<I, A> = set::Set<Record<I, A>, Member>;
 type Occupied<'a, I, A> = set::Occupied<'a, Record<I, A>, Member>;
@@ -53,7 +51,7 @@ type Unlinked<'a, I, A> = set::Occupied<'a, Record<I, A>, Member, set::Idle>;
 pub(super) struct Set<'d, I, A, R: sync::Policy> {
     revision: service::Revision,
     pub(in crate::service::pool) records: Records<I, A>,
-    pub(in crate::service::pool) queue: queues::Queue<'d>,
+    pub(in crate::service::pool) queue: Queue<'d>,
     pub(in crate::service::pool) desired: u32,
     policy: PhantomData<R>,
 }
@@ -62,7 +60,7 @@ impl<'d, I, A, R: sync::Policy> Set<'d, I, A, R> {
     pub(in crate::service::pool) fn try_new(
         limit: capacity::Count,
     ) -> Result<Self, service::Error> {
-        let queue = queues::Queue::try_new(limit).map_err(service::Error::Heap)?;
+        let queue = Queue::try_new(limit).map_err(service::Error::Heap)?;
         let records = set::Set::try_new(limit).map_err(service::Error::Allocation)?;
         Ok(Self {
             revision: service::Revision::INITIAL,
@@ -72,11 +70,9 @@ impl<'d, I, A, R: sync::Policy> Set<'d, I, A, R> {
             policy: PhantomData,
         })
     }
-}
 
-impl<'d, I, A, R: sync::Policy> Set<'d, I, A, R> {
     pub(in crate::service::pool) fn contains(&self, member: MemberKey) -> bool {
-        set::Set::contains(unsafe { depot::raw::Proof::new((&self.records, member.0)) })
+        sealed::contains(&self.records, member)
     }
 
     pub(in crate::service::pool) fn is_retained<F: discover::Eligibility<'d, I>>(
@@ -85,9 +81,7 @@ impl<'d, I, A, R: sync::Policy> Set<'d, I, A, R> {
         feedback: &F,
         token: &region::Token<region::Identity<'d, 1>>,
     ) -> bool {
-        let Ok(mut entry) =
-            set::Set::try_entry(unsafe { depot::raw::Proof::new((&mut self.records, member.0)) })
-        else {
+        let Some(mut entry) = sealed::entry(&mut self.records, member) else {
             return false;
         };
         if !feedback.is_retained(&entry.get().id, token) {
@@ -118,11 +112,7 @@ impl<'d, I, A, R: sync::Policy> Set<'d, I, A, R> {
     ) -> bool {
         for record in self.records.values() {
             if record.is_desired()
-                && record.health.demand
-                    != Some(Demand::new(
-                        source.is_eligible(&record.id, token),
-                        source.is_retained(&record.id, token),
-                    ))
+                && record.health.demand != Some(Demand::current(source, &record.id, token))
             {
                 return true;
             }
@@ -141,10 +131,7 @@ impl<'d, I, A, R: sync::Policy> Set<'d, I, A, R> {
                 let Some(previous) = entry.get().health.demand else {
                     continue;
                 };
-                let next = Demand::new(
-                    source.is_eligible(&entry.get().id, token),
-                    source.is_retained(&entry.get().id, token),
-                );
+                let next = Demand::current(source, &entry.get().id, token);
                 changed |= previous.is_retained() && !next.is_retained();
                 entry.get_mut().health.demand = Some(next);
             }
@@ -162,18 +149,13 @@ impl<'d, I, A, R: sync::Policy> Set<'d, I, A, R> {
         feedback: &F,
         token: &region::Token<region::Identity<'d, 1>>,
     ) -> Option<Update> {
-        let Ok(entry) = set::Set::try_entry(unsafe {
-            depot::raw::Proof::new((&mut self.records, target.member.0))
-        }) else {
+        let Some(entry) = sealed::entry(&mut self.records, target.member) else {
             return Some(Update::Missing);
         };
         if feedback.is_eligible(&entry.get().id, token) {
             return None;
         }
-        Some(match Self::settle(entry, &mut self.queue) {
-            Some(entry) => Record::cancel(entry, target),
-            None => Update::Ignored,
-        })
+        Some(Self::cancel_entry(entry, &mut self.queue, target))
     }
 
     pub(in crate::service::pool) fn recover<
@@ -182,15 +164,14 @@ impl<'d, I, A, R: sync::Policy> Set<'d, I, A, R> {
         F: discover::Eligibility<'d, I>,
     >(
         records: &'record mut Records<I, A>,
-        queue: &mut queues::Queue<'d>,
+        queue: &mut Queue<'d>,
         connect: dials::Connect<'_, 'd, ID>,
         feedback: &F,
         token: &region::Token<region::Identity<'d, 1>>,
     ) -> Connection<&'record I> {
         let target = connect.target();
         let member = target.member;
-        let Ok(entry) = set::Set::try_entry(unsafe { depot::raw::Proof::new((records, member.0)) })
-        else {
+        let Some(entry) = sealed::entry(records, member) else {
             return Connection::Retired;
         };
         if !feedback.is_retained(&entry.get().id, token) {
@@ -202,7 +183,7 @@ impl<'d, I, A, R: sync::Policy> Set<'d, I, A, R> {
         }
         let record = match entry.state() {
             set::State::Ready(mut entry) => {
-                if (entry.get().health.ready != Ready::Healthy
+                if (entry.get().health.phase != Phase::Dial(Ready::Healthy)
                     || entry.get().health.matches(target))
                     && let Err(self::Exhausted) = entry.get_mut().health.try_ready(Ready::Healthy)
                 {
@@ -212,7 +193,10 @@ impl<'d, I, A, R: sync::Policy> Set<'d, I, A, R> {
                 entry.into_mut()
             }
             set::State::Idle(mut entry) => {
-                if let Idle::Exhausted = queue.release(&mut entry) {
+                if !matches!(
+                    queue.release(&mut entry),
+                    Phase::Backoff | Phase::Dial(Ready::Probe)
+                ) {
                     return Connection::Exhausted;
                 }
                 match Record::try_resume(entry, Ready::Healthy) {
@@ -227,12 +211,14 @@ impl<'d, I, A, R: sync::Policy> Set<'d, I, A, R> {
 
     /// Releases only this generation's unfinished probe without asserting peer health.
     pub(in crate::service::pool) fn cancel(&mut self, target: Target) -> Update {
-        let Ok(entry) = set::Set::try_entry(unsafe {
-            depot::raw::Proof::new((&mut self.records, target.member.0))
-        }) else {
+        let Some(entry) = sealed::entry(&mut self.records, target.member) else {
             return Update::Missing;
         };
-        match Self::settle(entry, &mut self.queue) {
+        Self::cancel_entry(entry, &mut self.queue, target)
+    }
+
+    fn cancel_entry(entry: Occupied<'_, I, A>, queue: &mut Queue<'d>, target: Target) -> Update {
+        match Self::settle(entry, queue) {
             Some(entry) => Record::cancel(entry, target),
             None => Update::Ignored,
         }
@@ -241,7 +227,7 @@ impl<'d, I, A, R: sync::Policy> Set<'d, I, A, R> {
     /// Every selected epoch settles once through its dial's terminal transition.
     fn settle<'a>(
         mut entry: Occupied<'a, I, A>,
-        queue: &mut queues::Queue<'d>,
+        queue: &mut Queue<'d>,
     ) -> Option<Occupied<'a, I, A>> {
         if <R::State>::AUTHORITATIVE {
             return Some(entry);
@@ -263,9 +249,7 @@ impl<'d, I, A, R: sync::Policy> Set<'d, I, A, R> {
         backoff: &mut health::Backoff,
         now: clock::Moment<'d>,
     ) -> Update {
-        let Ok(entry) = set::Set::try_entry(unsafe {
-            depot::raw::Proof::new((&mut self.records, target.member.0))
-        }) else {
+        let Some(entry) = sealed::entry(&mut self.records, target.member) else {
             return Update::Missing;
         };
         let Some(entry) = Self::settle(entry, &mut self.queue) else {
@@ -274,31 +258,19 @@ impl<'d, I, A, R: sync::Policy> Set<'d, I, A, R> {
         self.queue.fail(entry, target, backoff, now)
     }
 
-    fn try_promote(&mut self, now: clock::Moment<'d>) -> Result<(), Exhausted> {
-        let Some(key) = self.queue.pop_ready(now) else {
-            return Ok(());
-        };
-        // SAFETY: only a live unlinked Backoff member owns this removed retry.
-        // The exclusive Set borrow preserves its generation through promotion;
-        // the heap removal neither invokes application code nor mutates records.
-        let (entry, ()) =
-            Unlinked::from_live(unsafe { depot::raw::Proof::new(((&mut self.records, ()), key)) });
-        Record::try_resume(entry, Ready::Probe)?;
-        Ok(())
-    }
-
     pub(in crate::service::pool) fn choose<F: discover::Eligibility<'d, I>>(
         &mut self,
         now: clock::Moment<'d>,
         feedback: &F,
         token: &region::Token<region::Identity<'d, 1>>,
     ) -> Selection<'_, 'd, A> {
-        if let Err(self::Exhausted) = self.try_promote(now) {
+        if let Err(self::Exhausted) = self.queue.try_promote(&mut self.records, now) {
             return Selection::Exhausted;
         }
         let mut left = self.desired;
-        while left != 0 {
+        while F::WATCHED && left != 0 {
             let Some(turn) = self.records.turn() else {
+                left = 0;
                 break;
             };
             if feedback.is_eligible(&turn.get().id, token) {
@@ -307,18 +279,15 @@ impl<'d, I, A, R: sync::Policy> Set<'d, I, A, R> {
             turn.advance();
             left -= 1;
         }
-        if left != 0
+        if (!F::WATCHED || left != 0)
             && let Some(turn) = self.records.turn()
         {
             let member = MemberKey(turn.key());
             let target = turn.get().health.target(member);
-            let record = match turn.get().health.ready {
-                Ready::Healthy => turn.advance(),
-                Ready::Probe => {
-                    let record = turn.remove().into_mut();
-                    record.health.idle = Idle::Probing;
-                    record
-                }
+            let record = if turn.get().health.phase == Phase::Dial(Ready::Probe) {
+                turn.remove().into_mut()
+            } else {
+                turn.advance()
             };
             if !<R::State>::AUTHORITATIVE {
                 record.health.owners += 1;
@@ -351,7 +320,7 @@ impl<'d, I, A, R: sync::Policy> Set<'d, I, A, R> {
     }
 }
 
-impl<'d, I: Eq, A, R: sync::Policy> Set<'d, I, A, R> {
+impl<I: Eq, A, R: sync::Policy> Set<'_, I, A, R> {
     pub(in crate::service::pool) fn try_apply<const N: usize>(
         &mut self,
         snapshot: service::Snapshot<service::Endpoint<I, A>, N>,
@@ -382,7 +351,9 @@ impl<'d, I: Eq, A, R: sync::Policy> Set<'d, I, A, R> {
             !<R::State>::AUTHORITATIVE,
             &mut self.queue,
         )?;
-        self.prune(&keys);
+        if retained != prior {
+            self.prune(&keys);
+        }
         self.revision = revision;
         self.desired = actual as u32;
         Ok(service::Change {

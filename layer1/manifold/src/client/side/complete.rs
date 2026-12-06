@@ -3,7 +3,7 @@ use crate::{
     client::{
         app,
         conn::engine::liveness::{self, Links, Schedule},
-        side::{self, registry},
+        side::{self, registry::Table},
     },
     network::{conn::oneshot, wire},
 };
@@ -143,7 +143,7 @@ where
     }
 }
 
-impl<'d, ID, P, I> Complete<'d, ID, P> for side::Enabled<&registry::Registry<'d, I, ID>>
+impl<'d, ID, P, I> Complete<'d, ID, P> for side::Enabled<&Table<'d, I, ID>>
 where
     ID: Identity + 'd,
     P: Prepared,
@@ -174,18 +174,7 @@ where
                 let before = Self::earliest(timers);
                 let done = timers.io.io.try_cancel(stop.target().key().lane(), driver);
                 timers.sync(before, target);
-                match done {
-                    Err(cause) => registry.fail_cancel(stop, cause),
-                    Ok(progress) => {
-                        let ticket = match progress {
-                            oneshot::Progress::Complete {
-                                authority: owner, ..
-                            } => Some(owner),
-                            oneshot::Progress::Idle | oneshot::Progress::Pending => None,
-                        };
-                        registry.end_cancel(stop, ticket);
-                    }
-                }
+                registry.cancel_done(stop, done);
             }
         }
         let now = driver.driver_ref().clock().now();
@@ -213,9 +202,7 @@ where
                     break;
                 }
                 let before = Self::earliest(timers);
-                // SAFETY: the installed connector retains this pool until native completion.
-                let result =
-                    unsafe { oneshot::raw::Io::new(&mut timers.io.io, driver) }.retry_one();
+                let result = Table::native(timers, driver).retry_one();
                 timers.sync(before, target);
                 let () = lease.into_parts().1;
                 match result {
@@ -246,8 +233,7 @@ where
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) -> Result<(), Sent<'event, 'd, K>> {
         let before = Self::earliest(timers);
-        // SAFETY: the installed connector retains this pool until native completion.
-        let step = unsafe { oneshot::raw::Io::new(&mut timers.io.io, driver) }.send(done);
+        let step = Table::native(timers, driver).send(done);
         timers.sync(before, target);
         settle(self.registry, step?);
         Ok(())
@@ -261,8 +247,7 @@ where
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) {
         let before = Self::earliest(timers);
-        // SAFETY: the installed connector retains this pool until native completion.
-        let step = unsafe { oneshot::raw::Io::new(&mut timers.io.io, driver) }.socket(done);
+        let step = Table::native(timers, driver).socket(done);
         timers.sync(before, target);
         settle(self.registry, step);
     }
@@ -275,18 +260,15 @@ where
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) -> Result<(), Connected<'event, 'd, K>> {
         let before = Self::earliest(timers);
-        // SAFETY: the installed connector retains this pool until native completion.
-        let step = unsafe { oneshot::raw::Io::new(&mut timers.io.io, driver) }.connect(done);
+        let step = Table::native(timers, driver).connect(done);
         timers.sync(before, target);
         settle(self.registry, step?);
         Ok(())
     }
 }
 
-fn settle<'d, ID, I>(
-    registry: &registry::Registry<'d, I, ID>,
-    step: oneshot::Progress<side::Ticket<'d, ID>>,
-) where
+fn settle<'d, ID, I>(registry: &Table<'d, I, ID>, step: oneshot::Progress<side::Ticket<'d, ID>>)
+where
     ID: Identity,
     I: data::raw::StableOwner<'d> + 'd,
 {

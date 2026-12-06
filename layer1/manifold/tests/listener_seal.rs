@@ -7,7 +7,7 @@ use {
     },
     dope_core::{
         driver::route::{FrameworkTag, KeyTag, Tag, kind, table::conn::Capacity},
-        executor::{drain, session::Session},
+        executor::{drain, session::PROPAGATE},
     },
     dope_manifold::{
         app::env::{Bundle, quota::PerIp},
@@ -92,21 +92,22 @@ fn drains_existing() {
                             assert_eq!(peer.read(&mut byte).expect("EOF"), 0);
                         },
                         |peer| {
-                            Session::run_for(
-                                core,
-                                seal::Host { listener },
-                                Duration::from_secs(2),
-                                |app| {
-                                    let report = app
-                                        .run_drain(Positive::from_secs::<5>())
-                                        .expect("cooperative drain");
-                                    assert!(
-                                        report.outcome() == drain::Outcome::Quiesced,
-                                        "existing connection drains cooperatively"
-                                    );
-                                },
-                            )
-                            .expect("finish listener");
+                            PROPAGATE
+                                .run_for(
+                                    core,
+                                    seal::Host { listener },
+                                    Duration::from_secs(2),
+                                    |app| {
+                                        let report = app
+                                            .run_drain(Positive::from_secs::<5>())
+                                            .expect("cooperative drain");
+                                        assert!(
+                                            report.outcome() == drain::Outcome::Quiesced,
+                                            "existing connection drains cooperatively"
+                                        );
+                                    },
+                                )
+                                .expect("finish listener");
                             let writes = writes.values().expect("output observations");
                             assert!(
                                 matches!(&*writes, [Ok(()), Ok(()), Ok(())]),

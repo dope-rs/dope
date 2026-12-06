@@ -28,15 +28,14 @@ impl Attempt {
         seen: time::Instant,
     ) -> Result<(client::AttemptState, time::Instant), Failure> {
         let attempt = self.id();
-        let next = self
-            .attempt
-            .try_next(restart)
-            .map_err(|cause| Failure::Exhausted { attempt, cause })?;
-        let delay =
-            backoff.retry_after(next.retry_scope(scope.reborrow(), self.domain, attempt.slot()));
+        let retry =
+            client::RetryScope::new(scope.reborrow(), attempt, self.attempt.ordinal, restart)
+                .map_err(|cause| Failure::Exhausted { attempt, cause })?;
+        let next = retry.next_state();
+        let delay = backoff.retry_after(retry);
         let at = conn::Timing::try_deadline(seen, delay)
             .map_err(|cause| Failure::Timing { attempt, cause })?;
-        Ok((next.state(), at))
+        Ok((next, at))
     }
 
     pub(in crate::client) fn scope<'scope, 'd>(
@@ -44,11 +43,11 @@ impl Attempt {
         brand: Identity<'scope>,
         started: clock::Moment<'d>,
     ) -> client::AttemptScope<'scope, 'd> {
-        self.attempt.scope(
-            brand,
-            self.domain,
-            client::SlotId::from_index(self.index.raw()),
-            started,
-        )
+        client::AttemptScope {
+            id: self.id(),
+            ordinal: self.attempt.ordinal,
+            started_at: started,
+            _brand: brand,
+        }
     }
 }

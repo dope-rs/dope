@@ -25,7 +25,7 @@ impl Target for Id {
     type Error = Error;
 
     fn terminal(self, core: &mut queue::Core, table: &Table, local: bool) -> Option<admit::Cause> {
-        terminal(core, table.find::<true>(self).map(|(_, slot)| slot), local)
+        terminal(core, table.find::<true>(self).map(|row| row.1), local)
     }
 
     fn bind<'a>(
@@ -35,7 +35,7 @@ impl Target for Id {
         credit: VarInt,
         mode: queue::Preparation,
     ) -> Result<Option<queue::Slot<'a>>, Error> {
-        Ok(queue::prepare(core, self, None, credit, mode, table)?.map(|(_, entry)| entry))
+        Ok(queue::prepare(core, self, None, credit, mode, table)?.map(|row| row.1))
     }
 }
 
@@ -56,7 +56,7 @@ impl Target for resident::Local {
         let side = sides::State::<true>::new(table)
             .try_exact(self)
             .map_err(resident::Error::Stale)?;
-        Ok(queue::bind::<true>(core, side, self.id(), credit, mode)?.map(|(_, entry)| entry))
+        Ok(queue::bind::<true>(core, side, self.id(), credit, mode)?.map(|row| row.1))
     }
 }
 

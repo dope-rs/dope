@@ -51,7 +51,6 @@ fn buffered_returns_owners() {
                     .expect("peer spawn");
             },
         )
-        .result()
         .expect("listener lifecycle");
     assert_eq!((returned.hits(), retired.hits(), cause.get()), (2, 1, None));
 }
@@ -89,7 +88,6 @@ fn returns_consumed() {
                 assert_eq!(retired.hits(), 0);
             },
         )
-        .result()
         .expect("listener lifecycle");
     assert_eq!((returned.hits(), retired.hits(), cause.get()), (2, 1, None));
 }

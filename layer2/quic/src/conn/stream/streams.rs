@@ -46,13 +46,13 @@ impl<'d, B: stream::Recv> ops::Deref for Streams<'d, B> {
     }
 }
 
-impl<'d, B: stream::Recv> ops::DerefMut for Streams<'d, B> {
+impl<B: stream::Recv> ops::DerefMut for Streams<'_, B> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.state
     }
 }
 
-impl<'d, B: stream::Recv> Streams<'d, B> {
+impl<B: stream::Recv> Streams<'_, B> {
     pub(in crate::conn) fn try_new(
         local: Initiator,
         journal: Capacity<Stream>,
@@ -154,9 +154,7 @@ impl<'d, B: stream::Recv> Streams<'d, B> {
         }
         ControlFlow::Break(())
     }
-}
 
-impl<'d, B: stream::Recv> Streams<'d, B> {
     pub(in crate::conn) fn cancel<I: Copy, E: release::Sink<I>, const TRACKED: usize>(
         &mut self,
         effects: &mut conn::Effects<TRACKED>,
@@ -179,9 +177,7 @@ impl<'d, B: stream::Recv> Streams<'d, B> {
             );
         }
     }
-}
 
-impl<'d, B: stream::Recv> Streams<'d, B> {
     pub(in crate::conn) fn validate(
         &self,
         id: Id,

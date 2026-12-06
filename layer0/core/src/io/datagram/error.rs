@@ -3,10 +3,7 @@ use std::net;
 use dope_sys::io::socket::{Create, addr, route, route::install};
 use o3::alloc;
 
-use crate::{
-    Errno,
-    io::{datagram, socket},
-};
+use crate::{Errno, io::datagram};
 
 /// Exact routed-group construction failure.
 #[derive(Debug, PartialEq, Eq)]
@@ -16,7 +13,7 @@ pub enum Error {
         address: net::SocketAddr,
         plan: route::Plan,
     },
-    Address(socket::Error),
+    Address(addr::Error),
     LocalAddress(addr::Local<dope_sys::Errno>),
     Create(Create),
     Syscall {

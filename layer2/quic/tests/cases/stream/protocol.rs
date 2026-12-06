@@ -133,8 +133,7 @@ fn classifies_packets() {
         let socket = Socket::bind(retry::BIND).expect("original wire peer socket");
         socket.nonblock(true);
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-        let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-        Executor(source, settings).try_run(&mut teardown, |core| {
+        recovery::Teardown::new([Id::fixed::<0>()]).try_run(Executor(source, settings), |core| {
             let mut peer = peer;
             let socket = socket;
             let (server, timeout) = {
@@ -151,7 +150,7 @@ fn classifies_packets() {
                 (server, timeout)
             };
             let remote = server.local_addr();
-            session::Session::run_for(core, server, TIMEOUT, |app| {
+            session::PROPAGATE.run_for(core, server, TIMEOUT, |app| {
                         let bound: Bound<Span> = TIMEOUT.into();
                         let mut initial = Some(initial);
                         let mut finished = false;
@@ -531,9 +530,8 @@ fn classifies_packets() {
                     })
                     .expect("native session retirement")
                     .expect("native application");
-        }).expect("native driver retirement");
-        teardown
-            .verify()
-            .expect("receiver completion and cancellation");
+        })
+        .expect("native driver retirement")
+        .expect("receiver completion and cancellation");
     }
 }

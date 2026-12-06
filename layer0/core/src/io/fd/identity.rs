@@ -13,7 +13,7 @@ pub(crate) struct Identity<'d, S = handles::PhysicalSlot> {
     driver: marker::PhantomData<fn(&'d ()) -> &'d ()>,
 }
 
-impl<'d> Identity<'d> {
+impl Identity<'_> {
     pub(crate) fn index(self) -> indices::SlotIndex {
         self.slot().into()
     }

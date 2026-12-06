@@ -4,9 +4,8 @@ use dope::core::{
     driver::{
         route::{Id, table::conn::Capacity},
         settings::Config,
-        storage,
     },
-    executor::{Build as _, session::Session},
+    executor::{Build as _, session::PROPAGATE},
 };
 use dope::manifold::{
     client::attempt::ConnectFault,
@@ -25,36 +24,33 @@ fn failed_dial_reuses_slot() {
     let mut reports = Reports::<_>::new(setup, [Id::fixed::<0>()]);
     ().run(
         setup,
-        storage::Value::new(client::Plan::<Tcp, Identity>::new(
-            Capacity::fixed::<1>(),
-            Identity,
-        )),
         (),
+        client::Plan::<Tcp, Identity>::new(Capacity::fixed::<1>(), Identity),
         &mut reports,
-        |(), loan, core| {
-            let plan = loan.pinned().get_ref();
+        |plan, _, core| {
             let storage = plan
                 .try_build(core.driver().storage())
                 .expect("client port storage");
             let handle = storage.handle();
             let conn = storage.machine(core.driver()).expect("client machine");
-            Session::run_for(core, conn, scenario::TIMEOUT, |app| {
-                for _ in 0..2 {
-                    let result = app
-                        .drive(handle.connect(SocketAddr::from(([127, 0, 0, 1], 0))))
-                        .expect("connect fiber stalled");
-                    assert!(
-                        matches!(
-                            result,
-                            Err(ConnectError::Transport(ConnectFault::Transport(
-                                event::ConnectError::Connect(_)
-                            )))
-                        ),
-                        "unsupported target must report the failed connect operation"
-                    );
-                }
-            })
-            .expect("client machine or teardown failed");
+            PROPAGATE
+                .run_for(core, conn, scenario::TIMEOUT, |app| {
+                    for _ in 0..2 {
+                        let result = app
+                            .drive(handle.connect(SocketAddr::from(([127, 0, 0, 1], 0))))
+                            .expect("connect fiber stalled");
+                        assert!(
+                            matches!(
+                                result,
+                                Err(ConnectError::Transport(ConnectFault::Transport(
+                                    event::ConnectError::Connect(_)
+                                )))
+                            ),
+                            "unsupported target must report the failed connect operation"
+                        );
+                    }
+                })
+                .expect("client machine or teardown failed");
         },
         |native| native.expect("native lifecycle"),
     );

@@ -51,7 +51,9 @@ pub enum Error {
 
 impl Plan {
     pub fn new(base: time::Duration, maximum: time::Duration) -> Result<Self, Error> {
-        let base = Positive::try_new(base).map_err(|_| Error::Base)?;
+        let Ok(base) = Positive::try_new(base) else {
+            return Err(Error::Base);
+        };
         if maximum < base.get() {
             return Err(Error::Order {
                 base: base.get(),

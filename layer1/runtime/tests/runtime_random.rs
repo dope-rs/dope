@@ -6,7 +6,6 @@ use std::{
 
 use dope_runtime::random::Entropy;
 use dope_test::harness::Executor;
-use dope_test::reclaim::Events;
 pub mod common;
 
 use dope_core::{driver::Seed, driver::settings};
@@ -68,9 +67,8 @@ fn preserves_hash_namespace() {
 
 #[test]
 fn separates_roots() {
-    let mut reports = Events::default();
     Executor((), QUIC.with_domains(settings::Domain::ONE))
-        .try_run(&mut reports, |core| {
+        .try_clean(|core| {
             let local = core.driver();
             let domain = HASH_DOMAIN.instance(0);
             let hash = random::HashState::new(local, domain);
@@ -96,5 +94,4 @@ fn separates_roots() {
             assert_ne!(hash, driver.hash_seed::<0x7061_7468>().hash(&HASH_INPUT));
         })
         .expect("random scope");
-    reports.assert_empty();
 }

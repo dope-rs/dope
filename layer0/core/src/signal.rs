@@ -9,11 +9,7 @@ use std::{
 
 use crate::{
     Backend, Errno,
-    driver::{
-        life::domain,
-        schedule::ready::wake::{self, store::Slot},
-        settings,
-    },
+    driver::schedule::ready::wake::{self, store::Slot},
     executor::{
         self,
         drive::{self, clock},
@@ -62,22 +58,7 @@ impl executor::Startup for &mut Signal<'_> {
     }
 }
 
-impl<'source, 'process> executor::Build for &'source mut Signal<'process> {
-    type Shutdown = Self;
-
-    fn try_build<'p>(
-        self,
-        config: settings::Config,
-        place: &'p mut domain::Place<Self::Shutdown>,
-    ) -> Result<domain::Generation<'p, Self>, executor::Error<'p>> {
-        domain::Generation::try_registered(
-            config,
-            self,
-            <Self as executor::Startup>::INTEREST,
-            place,
-        )
-    }
-}
+impl executor::Source for &mut Signal<'_> {}
 
 /// One reborrowable waiter inside its live application.
 pub struct Wait<'signal, 'd> {
@@ -103,7 +84,7 @@ pub struct App<'signal, 'app, 'env: 'd, 'd: 'app, D: executor::raw::Layout<'d>, 
     wake: &'signal Slot<'d>,
 }
 
-impl<'app, 'env: 'd, 'd: 'app, 'source, 'process, D, Report: event::Report<Event = crate::Reported>>
+impl<'app, 'env, 'd, 'source, 'process, D, Report: event::Report<Event = crate::Reported>>
     App<'_, 'app, 'env, 'd, D, Report, &'source mut Signal<'process>>
 where
     D: executor::raw::App<'d>,
@@ -128,8 +109,7 @@ where
     }
 }
 
-impl<'app, 'env: 'd, 'd: 'app, D, Report: event::Report<Event = crate::Reported>, Q>
-    App<'_, 'app, 'env, 'd, D, Report, Q>
+impl<'d, D, Report: event::Report<Event = crate::Reported>, Q> App<'_, '_, '_, 'd, D, Report, Q>
 where
     D: executor::raw::App<'d>,
     Q: executor::Startup,
@@ -145,7 +125,7 @@ where
     }
 }
 
-impl<'app, 'env: 'd, 'd: 'app, D: executor::raw::Layout<'d>, Report, Q> ops::Deref
+impl<'app, 'env, 'd, D: executor::raw::Layout<'d>, Report, Q> ops::Deref
     for App<'_, 'app, 'env, 'd, D, Report, Q>
 {
     type Target = session::App<'app, 'env, 'd, D, Report, Q>;
