@@ -45,33 +45,25 @@ impl Token {
         }
     }
 
+    pub(in crate::driver) const fn metadata(self) -> u64 {
+        self.meta
+    }
+
+    pub(in crate::driver) const fn restore(epoch: Epoch, meta: u64) -> Self {
+        let (epoch, thread) = epoch.into_parts();
+        Self {
+            epoch,
+            thread,
+            meta,
+        }
+    }
+
     pub const fn route(self) -> route::Route {
         route::Route::from_bits((self.meta >> route::SHIFT) as u8)
     }
 
     pub const fn kind(self) -> Result<kind::Kind, kind::Unknown> {
-        let raw = self.kind_raw();
-        match raw {
-            0 => Ok(kind::Kind::Unspecified),
-            1 => Ok(kind::Kind::Accept),
-            2 => Ok(kind::Kind::Recv),
-            3 => Ok(kind::Kind::Send),
-            5 => Ok(kind::Kind::Socket),
-            6 => Ok(kind::Kind::Connect),
-            7 => Ok(kind::Kind::Shutdown),
-            11 => Ok(kind::Kind::Open),
-            19 => Ok(kind::Kind::OneShot),
-            21 => Ok(kind::Kind::TaskQueue),
-            25 => Ok(kind::Kind::Tuning),
-            28 => Ok(kind::Kind::Write),
-            29 => Ok(kind::Kind::Sync),
-            30 => Ok(kind::Kind::Read),
-            unknown => Err(kind::Unknown::new(unknown)),
-        }
-    }
-
-    pub(crate) const fn kind_raw(self) -> u8 {
-        (self.meta >> route::KIND_SHIFT) as u8
+        kind::Code::new((self.meta >> route::KIND_SHIFT) as u8).kind()
     }
 
     pub const fn slot(self) -> indices::SlotIndex {

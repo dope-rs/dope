@@ -10,10 +10,7 @@ use std::{os::fd, task};
 use o3::alloc;
 use reclaim::{Kind, View};
 
-use crate::{
-    io::{reactor::event, socket},
-    table::change::Index,
-};
+use crate::{io::reactor::event, table::change::Index};
 
 pub mod raw;
 pub mod reclaim;
@@ -29,7 +26,7 @@ pub enum Error<I, M> {
 }
 
 pub trait Files<S: raw::Slots>: Sized {
-    type Handle: socket::raw::Open + socket::raw::Receive;
+    type Handle;
     type Changes: change::Changes<Slots = S>;
 
     fn try_new(layout: S::Layout) -> Result<Self, alloc::Error>;
@@ -73,15 +70,6 @@ pub trait Files<S: raw::Slots>: Sized {
 pub enum Install<S> {
     Index(S),
     Occupied(S),
-}
-
-impl<S> From<Install<S>> for crate::kernel::Diagnostic<S> {
-    fn from(error: Install<S>) -> Self {
-        match error {
-            Install::Index(index) => Self::FileIndex(index),
-            Install::Occupied(index) => Self::FileOccupied(index),
-        }
-    }
 }
 
 const _: () = assert!(std::mem::size_of::<Install<u32>>() == 2 * std::mem::size_of::<u32>());
@@ -134,8 +122,4 @@ pub trait Retire<'d, V: View> {
             pending = view.pending();
         }
     }
-}
-
-pub trait Source {
-    type Files<S: raw::Slots>: Files<S>;
 }

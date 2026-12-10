@@ -8,10 +8,7 @@ use o3::mem::slot;
 
 use crate::{
     Errno,
-    driver::{
-        retained::flight::Complete,
-        route::{self, kind::Class},
-    },
+    driver::{retained::flight::Complete, route},
     io::{
         event::{Dispatch, Output, Received, net::Owned, sealed::Payload},
         transfer,
@@ -100,14 +97,9 @@ impl<'event, 'd, S: route::Selection>
 impl<'d, ID: route::Identity> Member<'_, 'd, Owned<'d>, PhantomData<ID>> {
     pub fn operation(&self) -> route::Operation<'d, <ID as route::Materialize<kind::Send>>::With> {
         let owned = self.get();
-        let target = owned.token();
+        let target = owned.completion.sink().value();
         route::Operation::new(
-            route::Token::from_flight(
-                target.epoch(),
-                target.slot(),
-                <kind::Send as Class>::CODE,
-                ID::ROUTE,
-            ),
+            target.token::<kind::Send>(ID::ROUTE),
             route::Brand::new(owned.driver),
         )
     }

@@ -6,38 +6,50 @@ use crate::driver::retained::flight::storage::is_layout_valid;
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug)]
 pub struct Echo<T: Copy, const INDEX_BITS: u32 = 32, const GENERATION_BITS: u32 = 32> {
-    pub(super) raw: num::NonZero<u64>,
-    pub(super) value: marker::PhantomData<fn() -> T>,
+    raw: num::NonZero<u64>,
+    value: marker::PhantomData<fn() -> T>,
 }
 
 impl<T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32>
     Echo<T, INDEX_BITS, GENERATION_BITS>
 {
+    const INDEX_MASK: u64 = !u64::MAX.unbounded_shl(INDEX_BITS);
+    const GENERATION_MASK: u64 =
+        (!u64::MAX.unbounded_shl(GENERATION_BITS)).unbounded_shl(INDEX_BITS);
+
+    pub(super) fn first(index: u32) -> Self {
+        Self {
+            raw: num::NonZero::<u64>::MIN.saturating_add(Self::INDEX_MASK) | u64::from(index),
+            value: marker::PhantomData,
+        }
+    }
+
     pub const fn expose(self) -> u64 {
         self.raw.get()
     }
 
     pub fn from_exposed(raw: u64) -> Option<Self> {
-        if !is_layout_valid::<INDEX_BITS, GENERATION_BITS>() {
+        if !is_layout_valid::<INDEX_BITS, GENERATION_BITS>()
+            || raw & !(Self::INDEX_MASK | Self::GENERATION_MASK) != 0
+        {
             return None;
         }
-        let width = INDEX_BITS + GENERATION_BITS;
-        if (width < u64::BITS && raw >= 1u64 << width) || raw >> INDEX_BITS == 0 {
-            return None;
-        }
+        Self::admit(raw)
+    }
+
+    fn admit(raw: u64) -> Option<Self> {
         Some(Self {
-            raw: num::NonZero::<u64>::new(raw)?,
+            raw: num::NonZero::<u64>::new(raw & Self::GENERATION_MASK)? | raw,
             value: marker::PhantomData,
         })
     }
 
     pub(super) const fn index(self) -> u32 {
-        let mask = (1u64 << INDEX_BITS) - 1;
-        (self.raw.get() & mask) as u32
+        (self.raw.get() & Self::INDEX_MASK) as u32
     }
 
-    pub(super) const fn matches(self, epoch: num::NonZero<u32>) -> bool {
-        self.raw.get() >> INDEX_BITS == epoch.get() as u64
+    pub(super) fn next(self) -> Option<Self> {
+        Self::admit(self.raw.get().wrapping_add(1u64 << INDEX_BITS))
     }
 }
 

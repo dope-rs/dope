@@ -1,5 +1,5 @@
 use crate::{
-    output::{State, state::Vacancy},
+    output::state::{State, Vacancy},
     store::hash,
 };
 use dope_sys::io::reactor::retry;

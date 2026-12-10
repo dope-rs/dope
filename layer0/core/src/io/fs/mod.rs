@@ -1,16 +1,11 @@
-use dope_sys::io::reactor::event::kind;
 use std::{fs, mem, os::fd};
 
-use dope_sys::io::{fd::Fd as _, file, request::Request};
+use dope_sys::io::{fd::Fd as _, file};
 use file::File as _;
-use o3::{
-    base::marker::ThreadBound,
-    buffer::bytes::{self, bounded},
-};
+use o3::base::marker::ThreadBound;
 
 use crate::{
     Backend, Errno,
-    driver::route::{self, kind::Class},
     io::{fs::metadata::Metadata, transfer},
 };
 
@@ -106,175 +101,6 @@ const _: () = {
     assert!(mem::align_of::<Result<Offset, Extent>>() == mem::align_of::<u64>());
 };
 
-/// A native file operation borrowing every descriptor and output it captures.
-///
-/// Raw tokens cannot enter the safe file submission boundary:
-///
-///
-///
-/// Keeping the captured buffer until the submission is dropped is valid.
-pub struct Submission<'a, 'd, Tag, C = <Tag as route::Tag>::Class>
-where
-    Tag: route::Tag,
-    C: Class,
-{
-    raw: <Backend as file::File>::Request<'a>,
-    target: route::Operation<'d, Tag, C>,
-}
-
-impl<'a, 'd, Tag, C> Submission<'a, 'd, Tag, C>
-where
-    Tag: route::Tag,
-    C: Class,
-{
-    fn bind(
-        raw: <Backend as file::File>::Request<'a>,
-        target: route::Operation<'d, Tag, C>,
-    ) -> Self {
-        Self { raw, target }
-    }
-
-    pub(crate) fn into_parts(
-        self,
-    ) -> (
-        <Backend as file::File>::Request<'a>,
-        route::Operation<'d, Tag, C>,
-    ) {
-        (self.raw, self.target)
-    }
-}
-
-impl<'a, 'd, Tag> Submission<'a, 'd, Tag, kind::Write>
-where
-    Tag: route::Tag,
-{
-    #[doc(hidden)]
-    pub fn write_prefix(
-        fd: fd::BorrowedFd<'a>,
-        buffer: &'a [u8],
-        offset: Offset,
-        target: route::Target<'d, Tag>,
-    ) -> Self
-    where
-        Tag: route::Select<kind::Write>,
-    {
-        let input = bytes::Prefix::new(buffer);
-        Self::bind(
-            Request::write(fd, input, offset.0),
-            target.operation::<kind::Write>(),
-        )
-    }
-}
-
-impl<'a, 'd, Tag> Submission<'a, 'd, Tag, kind::Read>
-where
-    Tag: route::Tag,
-{
-    pub fn watch(
-        watch: &'a <Backend as file::raw::Directory>::Watch,
-        output: bounded::Value<&'a mut [mem::MaybeUninit<u8>]>,
-        target: route::Target<'d, Tag>,
-    ) -> Self
-    where
-        Tag: route::Select<kind::Read>,
-    {
-        use file::File;
-
-        Self::bind(
-            <Backend as File>::Request::watch(watch, output),
-            target.operation::<kind::Read>(),
-        )
-    }
-
-    /// Reads one bounded prefix without changing the descriptor's current position.
-    /// A successful completion reports the exact short count; zero is EOF for
-    /// nonempty output. The native file backend may complete during submission.
-    pub fn read_at(
-        fd: fd::BorrowedFd<'a>,
-        output: bounded::Value<&'a mut [mem::MaybeUninit<u8>]>,
-        offset: Offset,
-        target: route::Target<'d, Tag>,
-    ) -> Self
-    where
-        Tag: route::Select<kind::Read>,
-    {
-        Self::bind(
-            Request::read(fd, output, offset.0),
-            target.operation::<kind::Read>(),
-        )
-    }
-}
-
-impl<'a, 'd, Tag> Submission<'a, 'd, Tag, kind::Sync>
-where
-    Tag: route::Tag,
-{
-    pub fn metadata(
-        fd: fd::BorrowedFd<'a>,
-        output: &'a mut <Backend as file::File>::Metadata,
-        target: route::Target<'d, Tag>,
-    ) -> Self
-    where
-        Tag: route::Select<kind::Sync>,
-    {
-        Self::bind(
-            Request::metadata(fd, output),
-            target.operation::<kind::Sync>(),
-        )
-    }
-
-    /// Submit a durability barrier for all writes completed before this operation.
-    pub fn sync(fd: fd::BorrowedFd<'a>, mode: Sync, target: route::Target<'d, Tag>) -> Self
-    where
-        Tag: route::Select<kind::Sync>,
-    {
-        Self::bind(
-            Request::sync(
-                fd,
-                match mode {
-                    Sync::Data => file::Sync::Data,
-                    Sync::All => file::Sync::All,
-                },
-            ),
-            target.operation::<kind::Sync>(),
-        )
-    }
-
-    /// Atomically replaces `new` with `old` within one retained directory.
-    #[doc(hidden)]
-    pub fn rename(rename: path::Rename<'a>, target: route::Target<'d, Tag>) -> Self
-    where
-        Tag: route::Select<kind::Sync>,
-    {
-        Self::bind(
-            Request::rename(
-                fd::AsFd::as_fd(rename.directory()),
-                rename.old(),
-                rename.new_name(),
-            ),
-            target.operation::<kind::Sync>(),
-        )
-    }
-
-    /// Removes one retained directory entry.
-    #[doc(hidden)]
-    pub fn unlink(entry: path::Entry<'a>, target: route::Target<'d, Tag>) -> Self
-    where
-        Tag: route::Select<kind::Sync>,
-    {
-        Self::bind(
-            Request::unlink(fd::AsFd::as_fd(entry.directory()), entry.name()),
-            target.operation::<kind::Sync>(),
-        )
-    }
-}
-
-/// The durability boundary requested for a submitted file sync.
-pub enum Sync {
-    Data,
-    All,
-}
-
 /// One owned file descriptor, including its kernel file offset and locks.
 #[repr(transparent)]
 pub struct File {
@@ -285,15 +111,6 @@ pub struct File {
 impl File {
     pub fn try_read<'a>(&self, bytes: &'a mut [u8]) -> Result<&'a mut [u8], Errno> {
         Backend::read::<dope_sys::Errno>(fd::AsFd::as_fd(self), bytes)
-    }
-
-    /// Reads one prefix without changing this file's current position.
-    pub fn try_read_at<'a>(
-        &self,
-        bytes: &'a mut [u8],
-        offset: Offset,
-    ) -> Result<&'a mut [u8], Errno> {
-        Backend::read_at::<dope_sys::Errno>(fd::AsFd::as_fd(self), bytes, offset.0)
     }
 
     pub fn try_write<'a>(&self, bytes: &'a [u8]) -> Result<&'a [u8], Errno> {

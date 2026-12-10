@@ -1,4 +1,8 @@
 use dope_core::driver::schedule::ready::wake::fanout::storage;
+use dope_test::alloc::Tracker;
+
+#[global_allocator]
+static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
 fn publish_during_drain() {
@@ -119,24 +123,30 @@ fn recycles_broadcast_slot() {
 
 #[test]
 fn retires_after_updates() {
-    let book = (storage::Registry::try_new(1)).expect("book fixture must succeed");
-    {
-        let mut lease = storage::Lease::new();
-        book.try_keep(&mut lease, 1).expect("fanout registration");
-        book.try_keep(&mut lease, 2).expect("fanout registration");
-        book.publish();
-        assert!(matches!(book.step(), Some(storage::Step::Item(2))));
+    let (book, build) = Tracker::counts(|| storage::Registry::<usize>::try_new(1));
+    assert_eq!(build, [1, 0]);
+    let book = book.expect("one-entry fanout registry");
+    let ((), hot) = Tracker::counts(|| {
+        {
+            let mut lease = storage::Lease::new();
+            book.try_keep(&mut lease, 1).expect("fanout registration");
+            book.try_keep(&mut lease, 2).expect("fanout registration");
+            book.publish();
+            assert!(matches!(book.step(), Some(storage::Step::Item(2))));
+            assert!(book.step().is_none());
+            book.try_keep(&mut lease, 3).expect("fanout registration");
+            book.publish();
+            book.publish();
+        }
+        assert!(!book.has_pending());
+        let mut next = storage::Lease::new();
+        book.try_keep(&mut next, 4).expect("fanout registration");
+        assert!(!book.has_pending());
         assert!(book.step().is_none());
-        book.try_keep(&mut lease, 3).expect("fanout registration");
         book.publish();
-        book.publish();
-    }
-    assert!(!book.has_pending());
-    let mut next = storage::Lease::new();
-    book.try_keep(&mut next, 4).expect("fanout registration");
-    assert!(!book.has_pending());
-    assert!(book.step().is_none());
-    book.publish();
-    assert!(matches!(book.step(), Some(storage::Step::Item(4))));
-    assert!(book.step().is_none());
+        assert!(matches!(book.step(), Some(storage::Step::Item(4))));
+        assert!(book.step().is_none());
+    });
+    assert_eq!(hot, [0, 0]);
+    assert_eq!(Tracker::counts(|| drop(book)).1, [0, 1]);
 }

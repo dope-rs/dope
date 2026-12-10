@@ -1,10 +1,13 @@
 mod error;
-mod ffi;
+pub(super) mod ffi;
 
-use std::{num::NonZeroU8, os::unix, path::Path};
+use std::{mem, num::NonZeroU8, ops::ControlFlow, os::unix, path::Path};
 
 pub use error::Error;
-use o3::{alloc, mem::rc};
+use o3::{
+    alloc::{self, VecExt as _},
+    mem::{Rejected, rc},
+};
 
 use crate::io::fs::{self, metadata::Metadata, open};
 
@@ -20,10 +23,39 @@ pub struct Owned {
     pub(super) bytes: Box<std::ffi::CStr>,
 }
 
-#[derive(Clone, Copy)]
-pub struct Relative<'a> {
-    bytes: &'a [u8],
+#[derive(Debug)]
+pub struct Relative<T> {
+    bytes: T,
     leaf_len: NonZeroU8,
+}
+
+pub trait Name: AsRef<[u8]> + Sized {
+    fn try_join(&mut self, suffix: &[u8]) -> Result<Vec<u8>, alloc::Error>;
+    fn restore(self, joined: Vec<u8>, len: usize) -> Self;
+}
+
+impl Name for &[u8] {
+    fn try_join(&mut self, suffix: &[u8]) -> Result<Vec<u8>, alloc::Error> {
+        ffi::copy_bytes(self, suffix)
+    }
+
+    fn restore(self, _: Vec<u8>, _: usize) -> Self {
+        self
+    }
+}
+
+impl Name for Vec<u8> {
+    fn try_join(&mut self, suffix: &[u8]) -> Result<Vec<u8>, alloc::Error> {
+        self.try_grow(suffix.len() + 1)?;
+        self.extend_from_slice(suffix);
+        self.push(0);
+        Ok(mem::take(self))
+    }
+
+    fn restore(self, mut joined: Vec<u8>, len: usize) -> Self {
+        joined.truncate(len);
+        joined
+    }
 }
 
 pub struct Confined {
@@ -87,6 +119,10 @@ pub struct Rename<'a> {
 }
 
 impl<'a> Component<'a> {
+    pub(super) const fn as_bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
     pub fn parse_os(value: &'a std::ffi::OsStr) -> Result<Self, Error> {
         Self::parse_bytes(unix::ffi::OsStrExt::as_bytes(value))
     }
@@ -110,7 +146,7 @@ impl<'a> Component<'a> {
     }
 
     pub fn try_concat(self, suffix: Component<'_>) -> Result<Owned, ConcatError> {
-        let bytes = try_join(self.bytes, self.bytes.len(), suffix.bytes)?;
+        let bytes = ffi::concat(self, suffix)?;
         Ok(Owned { bytes })
     }
 }
@@ -142,66 +178,98 @@ const fn component_len(bytes: &[u8], offset: usize) -> Result<NonZeroU8, Error> 
     }
 }
 
-impl<'a> Relative<'a> {
+impl<'a> Relative<&'a [u8]> {
     pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
-        let mut offset = 0;
-        for part in bytes.split_inclusive(|b| matches!(b, b'/' | 0)) {
-            match part.split_last() {
-                Some((&0, prefix)) => {
-                    return Err(Error::Nul {
-                        position: offset + prefix.len(),
-                    });
-                }
-                Some((&b'/', name)) => {
-                    component_len(name, offset)?;
-                    offset += part.len();
-                }
-                _ => {
-                    let leaf_len = component_len(part, offset)?;
-                    return Ok(Self { bytes, leaf_len });
-                }
-            }
-        }
-        Err(Error::Empty)
+        Ok(Self {
+            leaf_len: validate(bytes, 0)?,
+            bytes,
+        })
     }
 
+    /// Returns the first `STOP` byte before reporting path validation errors.
+    pub fn parse_until<const STOP: u8>(bytes: &'a [u8]) -> ControlFlow<usize, Result<Self, Error>> {
+        let leaf_len = match bytes
+            .iter()
+            .position(|&byte| matches!(byte, b'/' | 0) || byte == STOP)
+        {
+            None => component_len(bytes, 0),
+            Some(end) => {
+                let sep = bytes[end];
+                if sep == STOP {
+                    return ControlFlow::Break(end);
+                }
+                let start = end + 1;
+                if let Some(next) = bytes[start..].iter().position(|&byte| byte == STOP) {
+                    return ControlFlow::Break(start + next);
+                }
+                if sep == 0 {
+                    return ControlFlow::Continue(Err(Error::Nul { position: end }));
+                }
+                if let Err(cause) = component_len(&bytes[..end], 0) {
+                    return ControlFlow::Continue(Err(cause));
+                }
+                validate(bytes, start)
+            }
+        };
+        ControlFlow::Continue(leaf_len.map(|leaf_len| Self { bytes, leaf_len }))
+    }
+
+    pub fn leaf(&self) -> &'a [u8] {
+        leaf(self.bytes, self.leaf_len)
+    }
+}
+
+impl Relative<Vec<u8>> {
+    pub fn parse_owned(bytes: Vec<u8>) -> Result<Self, Error> {
+        Ok(Self {
+            leaf_len: validate(&bytes, 0)?,
+            bytes,
+        })
+    }
+
+    pub fn leaf(&self) -> &[u8] {
+        leaf(&self.bytes, self.leaf_len)
+    }
+}
+
+fn leaf(bytes: &[u8], len: NonZeroU8) -> &[u8] {
+    &bytes[bytes.len() - usize::from(len.get())..]
+}
+
+fn validate(bytes: &[u8], mut offset: usize) -> Result<NonZeroU8, Error> {
+    for part in bytes[offset..].split_inclusive(|b| matches!(b, b'/' | 0)) {
+        match part.split_last() {
+            Some((&0, prefix)) => {
+                return Err(Error::Nul {
+                    position: offset + prefix.len(),
+                });
+            }
+            Some((&b'/', name)) => {
+                component_len(name, offset)?;
+                offset += part.len();
+            }
+            _ => return component_len(part, offset),
+        }
+    }
+    Err(Error::Empty)
+}
+
+impl<T: Name> Relative<T> {
     pub fn open(
         self,
         dir: &fs::Dir,
         suffix: Option<Component<'_>>,
         options: open::Options,
-    ) -> Result<fs::raw::OpenRequest<()>, RelativeOpenError> {
-        let suffix = suffix.map_or(&[][..], |part| part.bytes);
-        let bytes =
-            try_join(self.bytes, usize::from(self.leaf_len.get()), suffix).map_err(|error| {
-                match error {
-                    ConcatError::Length { length, limit } => {
-                        RelativeOpenError::Length { length, limit }
-                    }
-                    ConcatError::Allocation(cause) => RelativeOpenError::Allocation(cause),
-                }
-            })?;
-        let dir = dir.try_retain().map_err(RelativeOpenError::Retain)?;
-        Ok(fs::raw::OpenRequest::at::<true>(dir, bytes, options))
+    ) -> Result<fs::raw::OpenRequest, Rejected<Self, RelativeOpenError>> {
+        ffi::open(self, dir, suffix, options)
     }
-}
-
-fn try_join(
-    base: &[u8],
-    leaf_len: usize,
-    suffix: &[u8],
-) -> Result<Box<std::ffi::CStr>, ConcatError> {
-    let length = leaf_len + suffix.len();
-    if length > MAX_COMPONENT_BYTES {
-        return Err(ConcatError::Length {
-            length,
-            limit: MAX_COMPONENT_BYTES,
-        });
-    }
-    ffi::copy(base, suffix).map_err(ConcatError::Allocation)
 }
 
 impl Owned {
+    pub(super) fn into_vec(self) -> Vec<u8> {
+        std::ffi::CString::from(self.bytes).into_bytes_with_nul()
+    }
+
     pub(crate) fn as_c_str(&self) -> &std::ffi::CStr {
         &self.bytes
     }

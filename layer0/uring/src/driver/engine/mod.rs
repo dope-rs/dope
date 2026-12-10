@@ -1,34 +1,26 @@
 use crate::{
     Backend,
     driver::{Identity, Key, NativeSlot, tuning::Progress},
-    reactor::{Held, mappings, register::owned, ring::Ready, sq},
+    reactor::{Held, buffers, mappings, register::owned, ring::Ready, sq},
 };
 use dope_sys::{
     Errno,
     engine::{
         self, Drain, Mode, Pending as _,
         admit::{self, Admit, Context},
-        ring::{self, Backend as _},
-        shutdown::{Cause, Shutdown},
+        ring,
+        shutdown::{self, Cause, Shutdown},
     },
     io::{
         Cleanup, Close,
         reactor::{
             Full, complete,
             event::{self, fault},
-            submit::Queue as _,
         },
         request,
         socket::{Create, option::tuning},
     },
-    memory::{
-        self,
-        buffer::{self, provided},
-    },
-    ring::{
-        Source,
-        ready::{self, Complete as _, Ready as _},
-    },
+    memory::buffer::{self, provided},
     table::{
         self, reclaim,
         token::{self, Codec, Tuning, host},
@@ -93,9 +85,8 @@ pub struct Engine<C: ring::Context> {
 
 impl<C: ring::Context> engine::Buffer for Engine<C> {
     type Layout = C::Layout;
-    type Token =
-        <Backend as provided::Source>::Complete<<C::Layout as memory::raw::Receive>::Extent>;
-    type Context = <Backend as provided::Source>::Context<C::Layout>;
+    type Token = <Self::Context as provided::Context>::Complete;
+    type Context = buffers::raw::Context<C::Layout>;
     type Retained = ();
     type Arena<T> = native::raw::Arena<T>;
     type Root<'d, T>
@@ -110,7 +101,7 @@ where
     C: ring::Context + Context<Native = Backend>,
     O: Into<<C::Inputs as request::Context>::Target>,
 {
-    type Error = <Ready<C::Token, C::Layout> as ready::Ready>::InstallError;
+    type Error = crate::Update;
 
     fn install(&mut self, slot: O, handle: H) -> Result<(), Self::Error> {
         self.ring.install(
@@ -120,22 +111,20 @@ where
     }
 }
 
-impl<C: ring::Context> ring::Backend<C> for Engine<C> {
-    type Ring = Ready<C::Token, C::Layout>;
-
-    fn new(ring: Self::Ring, tuning: C::Tuning) -> Self {
+impl<C: ring::Context> Engine<C> {
+    pub fn new(ring: Ready<C::Token, C::Layout>, tuning: C::Tuning) -> Self {
         Self { ring, tuning }
     }
 
-    fn ring(&mut self) -> &mut Self::Ring {
+    pub fn ring(&mut self) -> &mut Ready<C::Token, C::Layout> {
         &mut self.ring
     }
 
-    fn tuning(&mut self) -> &mut C::Tuning {
+    pub fn tuning(&mut self) -> &mut C::Tuning {
         &mut self.tuning
     }
 
-    fn split(&mut self) -> (&mut Self::Ring, &mut C::Tuning) {
+    pub fn split(&mut self) -> (&mut Ready<C::Token, C::Layout>, &mut C::Tuning) {
         (&mut self.ring, &mut self.tuning)
     }
 }
@@ -255,7 +244,7 @@ where
     C::Tuning: Progress<C::Token>,
 {
     type Context = C;
-    type Error = <Backend as Source>::Poll;
+    type Error = crate::PollError;
 
     unsafe fn wait<'a, Tag>(
         &'a mut self,
@@ -299,8 +288,7 @@ where
         A: table::Slots<F, Index = NativeSlot<C>, Capacity = H> + AsRef<D::Driver<'d>>,
         A::Retirement: reclaim::Queue<Returned = NativeReturned<C>, Class = J>,
         D::Driver<'d>: buffer::Access<native::raw::Root<'d, B>, F::Exhausted, Capacity = N>,
-        M: Mode<'d, Q, O, Event = event::raw::Completion<'d, F>>
-            + engine::raw::Owner<'d, Self, D, A>,
+        M: Mode<'d, Q, O, Flight = F> + engine::raw::Owner<'d, Self, D, A>,
     {
         let mut status = ControlFlow::Continue(());
         let result = {
@@ -358,35 +346,17 @@ where
         Ok((events, status))
     }
 
-    pub fn finish<
-        'd,
-        const STOP: bool,
-        const RESUME: bool,
-        O,
-        D,
-        A,
-        B,
-        F,
-        S,
-        N,
-        H,
-        J,
-        P,
-        K,
-        M,
-        T,
-        V,
-        X,
-    >(
-        owner: &mut O,
+    pub fn finish<'d, const STOP: bool, const RESUME: bool, D, A, B, F, S, N, J, P, K, M, X>(
+        owner: &mut impl engine::raw::Owner<'d, Self, D, A>,
+        _: shutdown::Mode<STOP, RESUME>,
     ) -> Result<(), Cause<F::Fault, P>>
     where
         B: native::raw::Context + 'd,
         NativeSlot<C>: TryFrom<u32>,
         F: host::Flight<
                 Key = NativeKey<C>,
-                Fault = NativeFault<C, F, S, N, H, J>,
-                Reported = NativeReport<F, P, K, M, T, V, X>,
+                Fault = NativeFault<C, F, S, N, A::Capacity, J>,
+                Reported = NativeReport<F, P, K, M, A::Physical, A::Reclaimed, X>,
             >,
         F::Observation: for<'a> From<&'a crate::Observed<C::Token>>,
         F::Fault: Copy,
@@ -394,16 +364,14 @@ where
         F::SocketFailure: From<Create>,
         S: From<native::raw::Index>,
         X: From<Create>,
-        P: From<<Backend as Source>::Poll>,
+        P: From<crate::PollError>,
         D: host::raw::Drain<Key = NativeKey<C>, Flight<'d> = F, Reported = F::Reported> + 'd,
-        A: table::Slots<F, Index = NativeSlot<C>, Capacity = H, Physical = T, Reclaimed = V>
-            + AsRef<D::Driver<'d>>,
+        A: table::Slots<F, Index = NativeSlot<C>> + AsRef<D::Driver<'d>>,
         A::Retirement: reclaim::Queue<Returned = NativeReturned<C>, Class = J>,
         D::Driver<'d>: buffer::Access<native::raw::Root<'d, B>, F::Exhausted, Capacity = N>,
         Self: table::Retire<'d, A::Retirement>,
         F::Reported:
             From<<<Self as table::Retire<'d, A::Retirement>>::Output as IntoIterator>::Item>,
-        O: engine::raw::Owner<'d, Self, D, A>,
     {
         let mut loan = sealed::Loan::new(owner);
         if STOP {
@@ -433,7 +401,7 @@ where
         owner: &mut O,
         quota: mem::raw::Shared<'_, Tag>,
         retry: bool,
-    ) -> Result<bool, <Backend as Source>::Poll>
+    ) -> Result<bool, crate::PollError>
     where
         O: engine::raw::Owner<'d, Self, D, A>,
         D: host::raw::Drain + 'd,

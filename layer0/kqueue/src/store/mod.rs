@@ -1,9 +1,8 @@
-pub(crate) mod buffer;
+pub mod buffer;
 pub(crate) mod change;
-pub(crate) mod done;
+pub mod done;
 pub(crate) mod permit;
-pub(crate) mod registry;
-pub(crate) mod table;
+pub mod table;
 
 pub(crate) fn hash(key: usize) -> u64 {
     let folded = key ^ (key >> 24);

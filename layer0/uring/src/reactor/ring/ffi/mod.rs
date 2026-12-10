@@ -5,12 +5,28 @@
 mod fd;
 mod map;
 
-use std::{marker, mem};
+use std::{marker, mem, ptr};
+
+use dope_sys::io::reactor::complete;
 
 pub(crate) use fd::{Binding, Fd};
 pub(crate) use map::Map;
 
 use crate::reactor::register::Probe;
+
+pub(crate) fn encode_token<T: complete::raw::Token>(token: T) -> u64 {
+    const { assert!(mem::size_of::<T>() == mem::size_of::<u64>()) };
+    const { assert!(mem::align_of::<T>() <= mem::align_of::<u64>()) };
+    // SAFETY: the trait contract proves the source is eight initialized bytes.
+    unsafe { ptr::from_ref(&token).cast::<u64>().read_unaligned() }
+}
+
+pub(crate) fn decode_token<T: complete::raw::Token>(raw: u64) -> T {
+    const { assert!(mem::size_of::<T>() == mem::size_of::<u64>()) };
+    const { assert!(mem::align_of::<T>() <= mem::align_of::<u64>()) };
+    // SAFETY: the trait contract admits every 64-bit representation.
+    unsafe { ptr::from_ref(&raw).cast::<T>().read_unaligned() }
+}
 
 pub(crate) const NOP: u8 = 0;
 pub(crate) const FSYNC: u8 = 3;

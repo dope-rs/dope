@@ -19,45 +19,13 @@ use crate::{
     },
 };
 
-mod failure;
-mod mapping;
 pub mod path;
-mod removal;
+pub mod raw;
 pub mod resident;
 
-pub use failure::Failure;
-pub use mapping::Mapping;
-pub use removal::Removal;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Roots of an application arena that outlives this driver generation.
 #[repr(transparent)]
-pub struct Address(*mut core::ffi::c_void);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(transparent)]
-pub struct Bytes(usize);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(transparent)]
-pub struct Count(usize);
-
-impl Address {
-    pub(crate) const fn new(address: *mut core::ffi::c_void) -> Self {
-        Self(address)
-    }
-}
-
-impl Bytes {
-    pub(crate) const fn new(bytes: usize) -> Self {
-        Self(bytes)
-    }
-}
-
-impl Count {
-    pub(crate) const fn new(count: usize) -> Self {
-        Self(count)
-    }
-}
+pub struct Roots<'d, A: raw::Arenas + 'd>(pub A::Roots<'d>);
 
 /// Resident bytes requested for one driver-lifetime accounting domain.
 #[derive(Clone, Copy, Eq, PartialEq)]

@@ -2,7 +2,7 @@ use core::{pin, task::Poll};
 
 use crate::executor::task::{
     self,
-    context::{Context, Continue, PollCall},
+    context::{Context, PollCall},
 };
 
 /// One admitted child descent, retaining the original poll context.
@@ -74,18 +74,5 @@ impl<'call, 'turn, 'd> Admission<'call, 'turn, 'd> {
             fiber: stream,
             context: self.context,
         })
-    }
-
-    /// # Safety
-    /// Own the unfinished final Pin and drop it on Ready before output use.
-    /// Delegation may return only to the enclosing owner that performs that drop.
-    pub unsafe fn budgeted<F: task::Fiber<'d>>(
-        fiber: pin::Pin<&mut F>,
-        context: &'call mut Context<'turn, 'd>,
-    ) -> Poll<F::Output> {
-        let Continue::Permit(_permit) = context.try_continue() else {
-            return Poll::Pending;
-        };
-        F::poll(PollCall { fiber, context })
     }
 }

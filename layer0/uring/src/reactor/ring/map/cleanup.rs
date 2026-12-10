@@ -2,6 +2,7 @@ use dope_sys::{
     io::{Close as _, Retry as _},
     memory,
 };
+use o3::mem::slot::Occupied;
 
 use crate::{
     Unmap,
@@ -29,6 +30,19 @@ impl Cleanup {
     pub(crate) const fn new(fd: Option<ring::ffi::Fd>, failure: Cause, maps: map::Closing) -> Self {
         Self { fd, failure, maps }
     }
+
+    pub(in crate::reactor::ring) fn retry(
+        self,
+        mut report: impl FnMut(Unmap),
+    ) -> Result<Cause, Self> {
+        let Self { fd, failure, maps } = self;
+        let (maps, cause) = maps.recover().into_parts();
+        report(cause);
+        match maps.try_close() {
+            Ok(()) => Ok(failure),
+            Err(maps) => Err(Self { fd, failure, maps }),
+        }
+    }
 }
 impl memory::Cleanup<Cause> for Cleanup {
     type Error = Unmap;
@@ -41,13 +55,11 @@ impl memory::Cleanup<Cause> for Cleanup {
         self.maps.failure()
     }
 
-    fn try_close(self, mut report: impl FnMut(Unmap)) -> Result<Cause, Self> {
-        let Self { fd, failure, maps } = self;
-        let (maps, cause) = maps.recover().into_parts();
-        report(cause);
-        match maps.try_close() {
-            Ok(()) => Ok(failure),
-            Err(maps) => Err(Self { fd, failure, maps }),
-        }
+    fn try_close<'p>(
+        state: Occupied<'p, Self>,
+        report: impl FnMut(Unmap),
+    ) -> Result<Cause, Occupied<'p, Self>> {
+        let (state, slot) = state.take();
+        state.retry(report).map_err(|state| slot.insert(state))
     }
 }

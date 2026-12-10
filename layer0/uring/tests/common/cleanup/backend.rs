@@ -1,52 +1,38 @@
+use dope_uring::driver;
+use dope_uring::reactor::buffers;
 use std::{cell::Cell, convert::Infallible, iter, mem::MaybeUninit, num, task};
 
 use dope_sys::{
-    engine::{
-        self, admit,
-        ring::{Backend as _, Context},
-        shutdown::Shutdown,
-    },
+    engine::{self, admit, ring::Context, shutdown::Shutdown},
     io::{
-        reactor::submit::Queue as _,
         request,
         socket::option::tuning::{self, Create as _, Table as _},
     },
     memory::buffer::provided::{self, Context as _},
-    ring::{self, create, ready},
+    ring::create,
     table::{Retire as _, reclaim},
 };
 use dope_uring::Backend;
 use o3::{alloc, mem::slot};
-use ready::Ready as _;
 
 use crate::common::{
-    cleanup::{Echo, Token},
+    cleanup::{Echo, Ring, Token},
     ring::try_create,
     storage::Layout,
 };
 
-type Ready = <Backend as ring::Source>::Ready<Token, Layout>;
-type Storage = <Backend as provided::Source>::Context<Layout>;
-type Table = <Backend as tuning::Source>::Table<num::NonZero<u64>, 7>;
-type Ring = <Backend as ring::Source>::Ring<Token>;
+type Storage = buffers::raw::Context<Layout>;
+type Tuning = driver::raw::Table<num::NonZero<u64>, 7>;
 type Setup = create::Error<
     <Ring as create::Create>::Setup,
     <Ring as create::Create>::Map,
     <Ring as create::Create>::Cleanup,
 >;
-type ReadyError = ready::Error<
-    Ring,
-    <Ready as ready::Ready>::Producer,
-    <<Ready as ready::Ready>::Producer as provided::Producer>::Error,
-    <Ready as ready::Ready>::Registration,
-    <Ready as ready::Ready>::Registered,
-    <Ready as ready::Ready>::BufferError,
->;
 pub enum Error {
     Tuning(alloc::Error),
     Ring(Setup),
     Storage(<Storage as provided::Context>::Error, Ring),
-    Ready(ReadyError, Storage),
+    Ready(Storage),
     Shutdown(<Owner as Shutdown>::State),
 }
 
@@ -57,7 +43,7 @@ impl Context for Inputs {
     type Observation = ();
     type Token = Token;
     type Layout = Layout;
-    type Tuning = Table;
+    type Tuning = Tuning;
 }
 
 impl admit::Context for Inputs {
@@ -105,9 +91,8 @@ impl Inputs {
         failed: &mut MaybeUninit<Error>,
         run: impl FnOnce(&mut Owner),
     ) -> Result<(), slot::Occupied<'_, Error>> {
-        use ready::raw::Create as _;
         let failed = slot::raw::Vacant::new(failed);
-        let table = match Table::try_new(num::NonZero::<u32>::MIN.saturating_add(1)) {
+        let table = match Tuning::try_new(num::NonZero::<u32>::MIN.saturating_add(1)) {
             Ok(table) => table,
             Err(error) => return Err(failed.insert(Error::Tuning(error))),
         };
@@ -120,9 +105,11 @@ impl Inputs {
             Err(error) => return Err(failed.insert(Error::Storage(error, ring))),
         };
         // SAFETY: storage remains owned until this backend completes native shutdown.
-        let ready = match unsafe { Ready::new(ring, &storage) } {
+        let mut refused = MaybeUninit::uninit();
+        let refused = slot::raw::Vacant::new(&mut refused);
+        let ready = match unsafe { buffers::raw::Producer::ready(ring, &storage, refused) } {
             Ok(ready) => ready,
-            Err(error) => return Err(failed.insert(Error::Ready(error, storage))),
+            Err(_) => return Err(failed.insert(Error::Ready(storage))),
         };
         let mut backend = Owner::new(ready, table);
         run(&mut backend);

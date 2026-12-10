@@ -15,12 +15,21 @@ use crate::{
     topology::lending,
 };
 
-pub(crate) fn run<'app, 'env: 'd, 'd: 'app, D, Q, Report: event::Report<Event = crate::Reported>>(
+pub(crate) fn run<
+    'app,
+    'env: 'd,
+    'd: 'app,
+    D,
+    C,
+    Q,
+    Report: event::Report<Event = crate::Reported>,
+>(
     state: &mut session::App<'app, 'env, 'd, D, Report, Q>,
-    source: Bound<End>,
+    source: Bound<End, C>,
 ) -> Result<Outcome, drive::Error>
 where
     D: executor::raw::Drain<'d>,
+    C: clock::Time,
     Q: executor::Startup,
 {
     let observer = state.core.source;

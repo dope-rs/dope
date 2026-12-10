@@ -2,7 +2,7 @@ use std::{marker, pin};
 
 use o3::{
     base::{cell::region, num::Epoch},
-    depot::{arena::slab::external, capacity},
+    depot::{self, arena::slab::external, capacity, index::Initialized},
 };
 
 use crate::{
@@ -12,12 +12,15 @@ use crate::{
     },
     executor::task::{
         context::wake,
-        storage::fixed::{
-            self,
-            schedule::{
-                self, queue,
-                ready::{self, owned},
-                result::Selection,
+        storage::{
+            Scope,
+            fixed::{
+                self, Id,
+                schedule::{
+                    self, queue,
+                    ready::{self, owned},
+                    result::Selection,
+                },
             },
         },
     },
@@ -26,10 +29,9 @@ use crate::{
 #[pin_project::pin_project(!Unpin)]
 pub struct Pool<'d, F, D, T: Copy = (), Source = T> {
     #[pin]
-    pub(in crate::executor::task::storage) slots:
-        external::Pinned<schedule::raw::Node<'d, F, T>, Epoch>,
+    slots: external::Pinned<schedule::raw::Node<'d, F, T>, Epoch>,
     #[pin]
-    pub(in crate::executor::task::storage) queue: owned::Queue<'d, Source>,
+    queue: owned::Queue<'d, Source>,
     domain: fixed::Marker<'d, D>,
 }
 
@@ -83,6 +85,26 @@ impl<'d, F, D, T: Copy, Source> Pool<'d, F, D, T, Source> {
 
     pub fn owners(self: pin::Pin<&Self>) -> pin::Pin<&owned::Queue<'d, Source>> {
         self.project_ref().queue
+    }
+}
+
+// SAFETY: the proof retains this exact scope's occupied task and queue index.
+unsafe impl<'loan, 's, 'd, F, D, T: Copy, Source>
+    depot::raw::Project<&Id<'s, 'd, D, external::Key<Epoch>>>
+    for pin::Pin<&'loan mut Scope<'s, pin::Pin<&mut Pool<'d, F, D, T, Source>>>>
+{
+    type Output =
+        schedule::raw::Record<'loan, 'd, F, T, schedule::raw::Attached<'loan, 'd, Source>>;
+
+    unsafe fn project(self, id: &Id<'s, 'd, D, external::Key<Epoch>>) -> Self::Output {
+        let storage = self.get_mut().source.as_mut().project();
+        // SAFETY: the same proof retains both the occupied allocation and queue index.
+        unsafe {
+            let slot =
+                depot::raw::Proof::<_, Initialized<()>>::new((storage.slots, id.key.index()))
+                    .into();
+            schedule::raw::Record::attach(slot, storage.queue.into_ref())
+        }
     }
 }
 

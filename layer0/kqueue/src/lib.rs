@@ -1,4 +1,3 @@
-use reactor::entry::event::Event;
 use std::{
     convert, iter, num,
     os::fd::{AsFd, BorrowedFd, OwnedFd},
@@ -8,41 +7,35 @@ use dope_sys::{
     Cloexec, Errno, Nonblock, engine,
     engine::admit,
     io::{
+        self,
         fd::Fd as _,
         file::File,
         pipe,
         reactor::{
-            complete,
             complete::Observe,
             read, ready,
-            ready::{
-                delivery::entry,
-                store::{Context, Create, config},
-            },
-            retry,
+            ready::delivery::entry,
+            ready::store::{Create, Layout, config},
         },
         request, socket,
-        socket::{accept, addr, gso, option, option::fast, record, route},
+        socket::{Setup, accept, addr, gso, option, option::fast, record, route},
     },
     kernel::{self, errno},
-    memory,
-    memory::buffer,
-    table,
-    table::permit,
+    table::{self, change, permit},
     thread::{Thread, affinity},
 };
-use o3::{base::num::bounded, buffer::bytes::bounded::MAX, depot};
+use o3::{base::num::Step, depot};
 
 use crate::{
     file::Options,
-    output::{Data, Pending, Retry, State},
-    reactor::{
-        Poll, Trace, input,
-        input::{Arm, Slot},
-    },
+    reactor::{State, Trace},
     sockets::Handle,
-    store::{buffer::Pool, done, permit::Queue, registry::Registry, table::Files},
+    store::permit::Queue,
 };
+
+type Slots<C> = <<C as entry::Context>::Reader as read::Context>::Slots;
+type Key<C> = <<C as entry::Context>::Reader as read::Context>::Key;
+type Slot<C> = <Slots<C> as change::raw::Slots>::Physical;
 
 mod sockets;
 
@@ -50,9 +43,9 @@ pub mod file;
 
 pub mod reactor;
 
-mod output;
+pub mod output;
 
-mod store;
+pub mod store;
 
 #[derive(Debug)]
 pub struct Backend;
@@ -65,6 +58,9 @@ pub enum Listening {
 }
 
 impl Backend {
+    /// kqueue uses ordinary descriptors without a separate fixed-file registration limit.
+    pub const REGISTERED_FILE_LIMIT: usize = usize::MAX;
+
     pub fn try_crc32() -> Result<bool, Errno> {
         Self::crc32().map_or_else(raw::crc32, Ok)
     }
@@ -72,6 +68,17 @@ impl Backend {
     /// Fresh native descriptors need only the close-on-exec assignment.
     fn cloexec(file: BorrowedFd<'_>) -> Result<(), Cloexec> {
         Self::set_retry::<{ libc::F_SETFD }, Errno>(file, libc::FD_CLOEXEC).map_err(Cloexec::Set)
+    }
+
+    fn set_nonblock(file: BorrowedFd<'_>) -> Result<(), Setup> {
+        Self::set_retry::<{ libc::F_SETFL }, Errno>(file, libc::O_NONBLOCK)
+            .map_err(Nonblock::Set)
+            .map_err(Setup::nonblock)
+    }
+
+    fn fresh(file: BorrowedFd<'_>) -> Result<(), Setup> {
+        Self::cloexec(file).map_err(Setup::cloexec)?;
+        Self::set_nonblock(file)
     }
 
     /// Suppresses `SIGPIPE` for one live socket end, retrying the interrupted
@@ -106,12 +113,65 @@ impl accept::Source for Backend {
     }
 }
 
-impl<C: ready::Driver> engine::Source<C> for Backend {
-    type Backend = reactor::Engine<C>;
-    type Closing = convert::Infallible;
+/// No native socket request or ordinary-descriptor batch is available.
+#[derive(Clone, Copy)]
+#[non_exhaustive]
+pub enum Unsupported {}
+
+impl<C: request::Context> accept::Owned<C> for Backend {
+    fn accept_fd<const MULTI: bool>(_: &C::Target) -> Option<Unsupported> {
+        None
+    }
 }
 
-impl<C, L, P: Copy, R: Copy> engine::Storage<C, L, P, R> for Backend {
+impl accept::Batch for Backend {
+    type Select<Enabled, Disabled> = Disabled;
+    type Permit = Unsupported;
+
+    fn batch() -> Option<Unsupported> {
+        None
+    }
+
+    fn accept(
+        permit: Unsupported,
+        _: BorrowedFd<'_>,
+        _: addr::Output<'_>,
+    ) -> Result<OwnedFd, Errno> {
+        match permit {}
+    }
+
+    fn poll(permit: Unsupported, _: BorrowedFd<'_>) -> Unsupported {
+        match permit {}
+    }
+
+    fn recv(permit: Unsupported, _: BorrowedFd<'_>) -> Unsupported {
+        match permit {}
+    }
+
+    fn send_msg<'a>(
+        permit: Unsupported,
+        _: BorrowedFd<'a>,
+        _: impl io::raw::Message<'a>,
+    ) -> Unsupported {
+        match permit {}
+    }
+
+    fn shutdown(permit: Unsupported, _: BorrowedFd<'_>) -> Unsupported {
+        match permit {}
+    }
+}
+
+impl<C: Layout> ready::Source<C> for Backend {
+    const LAYOUT: () = State::<C>::LAYOUT;
+}
+
+impl<C: ready::Driver> engine::Source<C> for Backend {
+    type Backend = reactor::Engine<C>;
+}
+
+impl<C, L> engine::Storage<C, L> for Backend {
+    type Primary = Create;
+    type Removed = convert::Infallible;
     type Cleanup = convert::Infallible;
     type Release = convert::Infallible;
 }
@@ -142,25 +202,16 @@ impl route::Source for Backend {
 
 impl gso::Source for Backend {
     type Mode = convert::Infallible;
-
-    const LIMITS: Option<(
-        bounded::raw::U32<1, { MAX as u32 }>,
-        bounded::raw::U32<2, { u16::MAX as u32 }>,
-    )> = None;
 }
 
 impl<T: Copy + Eq, S: Copy + Eq, F: Copy + Eq> Observe<T, S, F> for Backend {
     type Observation = Trace<T, S, F>;
 }
 
-impl complete::Source for Backend {
-    type Queue<E: complete::Event, C: depot::raw::Count> = done::Queue<E, C>;
-}
-
 impl kernel::Source for Backend {
-    type Code = convert::Infallible;
-    type Failure<S: Copy + Eq> = kernel::Diagnostic<S>;
+    type Install<S: Copy + Eq> = table::Install<S>;
     type Returned = convert::Infallible;
+    type Unmap = convert::Infallible;
 }
 
 impl Thread for Backend {
@@ -208,19 +259,10 @@ impl pipe::Pipe for Backend {
 impl File for Backend {
     type Options = Options;
     type Metadata = raw::Metadata;
-    type Request<'a> = file::Request<'a>;
 }
 
 impl permit::Source for Backend {
-    type Queue<K: permit::raw::Key, I: depot::raw::Compact> = Queue<K, I>;
-}
-
-impl buffer::Source for Backend {
-    type Pool<L: memory::raw::Layout> = Pool<L>;
-}
-
-impl table::Source for Backend {
-    type Files<S: table::raw::Slots> = Files<S>;
+    type Queue<G: Step, I: depot::raw::Compact> = Queue<G, I>;
 }
 
 impl socket::Socket for Backend {
@@ -250,6 +292,17 @@ impl option::Source for Backend {
     type Listening = Listening;
 
     const KEEP_IDLE: libc::c_int = libc::TCP_KEEPALIVE;
+    const INHERIT_NODELAY: bool = false;
+    const CHECK_EMPTY_TUNING: bool = true;
+
+    fn dont_frag(file: BorrowedFd<'_>, ipv6: bool) -> Result<(), Errno> {
+        let (level, option) = if ipv6 {
+            (libc::IPPROTO_IPV6, libc::IPV6_DONTFRAG)
+        } else {
+            (libc::IPPROTO_IP, libc::IP_DONTFRAG)
+        };
+        Self::set_option(file, level, option, &1)
+    }
 
     fn is_listening(file: BorrowedFd<'_>) -> Result<bool, Listening> {
         raw::is_listening(file)
@@ -277,15 +330,22 @@ impl socket::Prepare for Backend {
     }
 
     fn open(domain: socket::Domain, kind: socket::Kind) -> Result<Self::Handle, socket::Create> {
-        <Handle as socket::raw::Open>::open(domain, kind)
+        let file = <Self as socket::Socket>::try_open::<Errno>(domain.raw(), kind.raw(), 0)
+            .map_err(socket::Create::socket)?;
+        Self::fresh(file.as_fd()).map_err(socket::Create::setup)?;
+        Handle::prepare(file).map_err(socket::Create::setup)
     }
 
-    fn listener(domain: socket::Domain) -> Result<Self::Handle, socket::Create> {
-        <Handle as socket::raw::Open>::open(domain, socket::Kind::Stream)
+    fn prepare(file: socket::Fresh<Self>) -> Result<Self::Handle, Setup> {
+        let fd = file.into_fd();
+        Self::set_nonblock(fd.as_fd())?;
+        Handle::prepare(fd)
     }
 
     fn adopt(file: OwnedFd) -> Result<Self::Handle, socket::Setup> {
-        <Handle as socket::raw::Open>::adopt(file)
+        Self::update::<Cloexec>(file.as_fd()).map_err(Setup::cloexec)?;
+        Self::update::<Nonblock>(file.as_fd()).map_err(Setup::nonblock)?;
+        Handle::prepare(file)
     }
 
     fn into_fd(handle: Self::Handle) -> OwnedFd {
@@ -297,71 +357,6 @@ impl socket::Prepare for Backend {
     }
 }
 
-impl ready::Source for Backend {
-    const LANES: num::NonZero<u8> = num::NonZero::<u8>::MIN.saturating_add(3);
-
-    type State<C: Context> = reactor::State<C>;
-    type Poll<S: table::raw::Slots, F: ready::Failure<Index = S::Index, Missing = S::Missing>> =
-        Poll<S, F, { Self::LANES.get() }>;
-}
-
-impl retry::Source for Backend {
-    type State<E: retry::Entry> = State<E>;
-    type Send<C: retry::Context> = Data<C>;
-    type Pending<C: retry::Context> = Pending<C>;
-    type Retry<'a, C, E, P>
-        = Retry<'a, C, E, P>
-    where
-        C: retry::Context + 'a,
-        C::Slots: 'a,
-        E: retry::Complete<C>,
-        P: ready::Poll<
-                C::Slots,
-                Files = Self::Files<C::Slots>,
-                Failure: ready::Failure<Operation = C::Operation>,
-            > + 'a,
-        Self::Files<C::Slots>: 'a,
-        Self::State<Self::Pending<C>>: 'a;
-}
-
-impl read::Source for Backend {
-    type Registry<C: read::Context> = Registry<C>;
-    type Entry<C: read::Context> = Slot<C>;
-    type Arm<'a, C, E, P>
-        = Arm<'a, C, E, P>
-    where
-        C: read::Context + 'a,
-        C::Slots: 'a,
-        E: read::Complete<Key = C::Key, Flow = C::Flow>,
-        P: ready::Poll<
-                C::Slots,
-                Files = Self::Files<C::Slots>,
-                Failure: ready::Failure<Operation = C::Operation>,
-            > + 'a,
-        Self::Files<C::Slots>: 'a,
-        Self::Registry<C>: 'a;
-    type Poll<'a, C, L, E, P>
-        = input::Poll<'a, C, L, E, P>
-    where
-        C: read::Context + 'a,
-        C::Slots: 'a,
-        L: memory::raw::Layout + 'a,
-        E: read::Complete<
-                Key = C::Key,
-                Flow = C::Flow,
-                Accepted = <C::Slots as table::raw::Slots>::Accepted,
-                Buffer = <Self::Pool<L> as buffer::Pool>::Buffer,
-            >,
-        P: ready::Poll<
-                C::Slots,
-                Files = Self::Files<C::Slots>,
-                Failure: ready::Failure<Operation = C::Operation>,
-            > + 'a,
-        Self::Files<C::Slots>: 'a,
-        Self::Registry<C>: 'a,
-        Self::Pool<L>: 'a;
-}
-
 impl<C: request::Context> request::Source<C> for Backend {
     type Target = C::Target;
 
@@ -370,11 +365,8 @@ impl<C: request::Context> request::Source<C> for Backend {
     }
 }
 
-impl entry::Source for Backend {
-    type Event<C: entry::Context, B: dope_sys::Buffer> = Event<C, B>;
-}
-
 impl admit::Native for Backend {
+    type Request<'a> = Unsupported;
     type Selection = convert::Infallible;
     type Permit = convert::Infallible;
     type Error<F> = F;

@@ -157,6 +157,10 @@ impl<'d> Slot<'d> {
         }
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.waiter.get().is_none()
+    }
+
     pub fn try_register<'target>(
         &'target self,
         waiter: Pin<&Waiter<'target, 'd>>,
@@ -193,10 +197,10 @@ impl<'d> Slot<'d> {
 
 impl<'d> Endpoint<'d> for Slot<'d> {
     fn admit(&self, wake: wake::Waker<'d>) -> Result<(), Error<'d>> {
-        if self.waiter.get().is_some() {
-            Err(Error::SlotFull(wake))
-        } else {
+        if self.is_empty() {
             Ok(())
+        } else {
+            Err(Error::SlotFull(wake))
         }
     }
 
@@ -251,10 +255,7 @@ impl<'target, 'd> Waiter<'target, 'd> {
         if let Some(old) = previous
             && old.target == next.target
         {
-            if old.wake != next.wake {
-                active.set(Some(next));
-                old.wake.wake();
-            }
+            self.replace_wake(old, next.wake);
             return Ok(());
         }
         endpoint.admit(next.wake)?;
@@ -267,6 +268,20 @@ impl<'target, 'd> Waiter<'target, 'd> {
             old.wake.wake();
         }
         Ok(())
+    }
+
+    fn replace_wake(&self, old: Active<'d>, wake: wake::Waker<'d>) {
+        if old.wake != wake {
+            self.entry.value().set(Some(Active { wake, ..old }));
+            old.wake.wake();
+        }
+    }
+
+    /// Refreshes the wake target of an existing registration in its current FIFO position.
+    pub fn rearm(self: Pin<&Self>, context: &context::Context<'_, 'd>) {
+        if let Some(old) = self.entry.value().get() {
+            self.replace_wake(old, context.completion());
+        }
     }
 
     fn unlink(self: Pin<&Self>, active: Active<'d>) {

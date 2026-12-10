@@ -1,7 +1,7 @@
 use std::{convert::Infallible, mem, os::fd};
 
 use dope_sys::{
-    engine::{register, shutdown},
+    engine::{self, register, shutdown},
     io::{Close as _, reactor::event},
     probe::Stopped,
 };
@@ -9,13 +9,7 @@ use o3::mem::slot::Occupied;
 
 use crate::{
     Engine,
-    driver::{
-        self, Seed, life,
-        result::{self, Kernel},
-        retained::flight,
-        settings, storage,
-        storage::resident::Arena,
-    },
+    driver::{self, Seed, life, retained::flight, settings, storage, storage::resident::Arena},
     executor,
 };
 
@@ -33,14 +27,13 @@ type Parts<Q> = (
 /// Uninitialized storage for one generation or its unfinished native recovery.
 pub union Place<Q = ()> {
     ready: mem::ManuallyDrop<mem::MaybeUninit<Parts<Q>>>,
-    cleanup: mem::ManuallyDrop<mem::MaybeUninit<crate::Resources>>,
-    release: mem::ManuallyDrop<mem::MaybeUninit<crate::Released>>,
+    recovery: mem::ManuallyDrop<engine::raw::Recovery<crate::Resources, crate::Released>>,
 }
 
 impl<Q> Default for Place<Q> {
     fn default() -> Self {
         Self {
-            ready: mem::ManuallyDrop::new(mem::MaybeUninit::uninit()),
+            recovery: mem::ManuallyDrop::new(engine::raw::Recovery::default()),
         }
     }
 }
@@ -69,7 +62,9 @@ impl<Q> Generation<'_, Q> {
             ) -> R,
         Report: event::Report<Event = crate::Reported>,
     {
-        raw::run(self, plan, input, body, report, infallible)
+        raw::run(self, &mut (), report, |storage::Roots(()), core| {
+            core.run_storage(plan, input, body, infallible)
+        })
     }
 
     pub fn try_run<'env, S, I, F, R, Report>(
@@ -91,7 +86,28 @@ impl<Q> Generation<'_, Q> {
             ) -> R,
         Report: event::Report<Event = crate::Reported>,
     {
-        raw::run(self, plan, input, body, report, Rejected::before_run)
+        raw::run(self, &mut (), report, |storage::Roots(()), core| {
+            core.run_storage(plan, input, body, Rejected::before_run)
+        })
+    }
+
+    /// Lends application storage until this generation ends all native access.
+    pub fn scope<'env, A, F, R, Report>(
+        self,
+        arenas: &'env mut A,
+        body: F,
+        report: &mut Report,
+    ) -> Outcome<R, Infallible, Q>
+    where
+        A: storage::raw::Arenas,
+        Q: 'env,
+        F: for<'d> FnOnce(storage::Roots<'d, A>, &mut life::Core<'env, 'd, Q, Report>) -> R,
+        Report: event::Report<Event = crate::Reported>,
+    {
+        raw::run(self, arenas, report, |roots, core| {
+            let result = body(roots, core);
+            (Ok(result), core.retire())
+        })
     }
 
     /// Finishes at the worker's report while a failed native shutdown still owns its result.
@@ -101,7 +117,7 @@ impl<Q> Generation<'_, Q> {
         input: I,
         body: F,
         report: &mut Report,
-        finish: impl FnOnce(&mut Report, Result<R, (Unmap, &R)>) -> T,
+        finish: impl FnOnce(&mut Report, Result<R, (crate::Unmap, &R)>) -> T,
     ) -> T
     where
         S: storage::Build<Error = Infallible> + 'env,
@@ -122,21 +138,6 @@ impl<Q> Generation<'_, Q> {
                 Err(never) => match *never {},
             },
             Err(Error::Storage(never)) => match never {},
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Register {
-    Full(result::SubmitError),
-    Register(crate::Errno),
-}
-
-impl Register {
-    pub(crate) fn native(error: register::Error) -> Self {
-        match error {
-            register::Error::Full(full) => Self::Full(result::SubmitError::from(full)),
-            register::Error::Register(error) => Self::Register(error),
         }
     }
 }
@@ -189,24 +190,6 @@ pub struct Closing<E, T, Q> {
     stopped: Stopped<Q, <Engine as shutdown::Shutdown>::State>,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub enum Unmap {
-    Backend(storage::Mapping),
-    Context(storage::Mapping),
-}
-
-impl Unmap {
-    fn native<E>(error: shutdown::Failure<E>) -> Self
-    where
-        Kernel: From<E>,
-    {
-        match error {
-            shutdown::Failure::Backend(error) => Self::Backend(storage::Mapping::from(error)),
-            shutdown::Failure::Context(error) => Self::Context(storage::Mapping::from(error)),
-        }
-    }
-}
-
 impl<'p> Generation<'p> {
     pub fn try_new(
         config: settings::Config,
@@ -228,7 +211,7 @@ impl<'p, Q: fd::AsFd> Generation<'p, Q> {
     /// Registers the source. Pass an existing seed or `()` to acquire OS entropy.
     pub fn try_bind(
         config: settings::Config,
-        seed: impl TryInto<Seed, Error: Into<Kernel>>,
+        seed: impl TryInto<Seed, Error: Into<crate::Errno>>,
         source: Q,
         interest: register::Interest,
         place: &'p mut Place<Q>,
@@ -288,12 +271,12 @@ impl<E, T, Q> Closing<E, T, Q> {
         &self.result
     }
 
-    pub fn failure(&self) -> Unmap {
-        Unmap::native(shutdown::Cleanup::failure(&self.stopped.cause))
+    pub fn failure(&self) -> crate::Unmap {
+        shutdown::Cleanup::failure(&self.stopped.cause)
     }
 
     /// Reports the previous failure before retrying its native owner.
-    pub fn try_close(self, report: impl FnMut(Unmap)) -> Outcome<T, E, Q> {
+    pub fn try_close(self, report: impl FnMut(crate::Unmap)) -> Outcome<T, E, Q> {
         let (source, closed) = retry(self.stopped, report);
         Self::finish(self.result, source, closed)
     }
@@ -301,13 +284,10 @@ impl<E, T, Q> Closing<E, T, Q> {
 
 fn retry<Q, C: shutdown::Cleanup>(
     stopped: Stopped<Q, C>,
-    mut report: impl FnMut(Unmap),
-) -> (Q, Result<(), C>)
-where
-    Kernel: From<C::Error>,
-{
+    mut report: impl FnMut(shutdown::Failure<C::Error>),
+) -> (Q, Result<(), C>) {
     let (owner, error) = stopped.cause.recover().into_parts();
-    report(Unmap::native(error.into()));
+    report(error.into());
     (stopped.state, owner.try_close())
 }
 
@@ -315,7 +295,10 @@ where
 #[derive(Debug)]
 pub enum Cause<E> {
     Storage(E),
-    Close { storage: Option<E>, failure: Unmap },
+    Close {
+        storage: Option<E>,
+        failure: crate::Unmap,
+    },
 }
 
 impl<E> Cause<E> {

@@ -79,17 +79,11 @@ fn receive_binds_lease() {
                             buffer: &buffer,
                             count: &count,
                         },
+                        (),
                         |app| {
                             assert_eq!(peer.send_to(b"typed", address).expect("send"), 5);
-                            app.drive_on(
-                                Duration::from_secs(1),
-                                Seen {
-                                    count: &count,
-                                    expected: 1,
-                                    first: None,
-                                },
-                            )
-                            .expect("receive");
+                            app.drive(Duration::from_secs(1), Seen::new(&count, 1))
+                                .expect("receive");
                             let buffer = buffer.take().expect("receive buffer");
                             assert_eq!(buffer.as_ref(), b"typed");
                             let range = buffer::View::new(&buffer)
@@ -156,17 +150,11 @@ fn account_recycles_owner() {
                         buffer: &buffer,
                         count: &count,
                     },
+                    (),
                     |app| {
                         assert_eq!(peer.send_to(b"shared", addr1).expect("send first"), 6);
-                        app.drive_on(
-                            Duration::from_secs(1),
-                            Seen {
-                                count: &count,
-                                expected: 1,
-                                first: None,
-                            },
-                        )
-                        .expect("first receive");
+                        app.drive(Duration::from_secs(1), Seen::new(&count, 1))
+                            .expect("first receive");
                         let first = buffer.take().expect("first payload");
                         assert_eq!(first.as_ref(), b"shared");
                         let ptr = first.as_ref().as_ptr();
@@ -190,40 +178,19 @@ fn account_recycles_owner() {
                         drop(shared);
                         assert_eq!(budget.resident(), bytes);
                         assert_eq!(peer.send_to(b"second", addr2).expect("send second"), 6);
-                        app.drive_on(
-                            Duration::from_secs(1),
-                            Seen {
-                                count: &count,
-                                expected: 2,
-                                first: None,
-                            },
-                        )
-                        .expect("second receive");
+                        app.drive(Duration::from_secs(1), Seen::new(&count, 2))
+                            .expect("second receive");
                         let second = Value::<storage::Shared<_>>::from(
                             buffer.take().expect("second payload"),
                         );
                         assert_eq!(held.as_ref(), b"are");
                         drop(held);
                         assert_eq!(budget.resident(), 0);
-                        app.drive_on(
-                            Duration::from_secs(1),
-                            Seen {
-                                count: &count,
-                                expected: 2,
-                                first: None,
-                            },
-                        )
-                        .expect("return terminal receive buffer");
+                        app.drive(Duration::from_secs(1), Seen::new(&count, 2))
+                            .expect("return terminal receive buffer");
                         assert_eq!(peer.send_to(b"third", addr3).expect("send third"), 5);
-                        app.drive_on(
-                            Duration::from_secs(1),
-                            Seen {
-                                count: &count,
-                                expected: 3,
-                                first: None,
-                            },
-                        )
-                        .expect("third receive");
+                        app.drive(Duration::from_secs(1), Seen::new(&count, 3))
+                            .expect("third receive");
                         let third = buffer.take().expect("third payload");
                         assert_eq!(third.as_ref(), b"third");
                         assert_eq!(
@@ -307,6 +274,7 @@ fn accept_with_held_receive() {
                             count: &accepts,
                         },
                     },
+                    (),
                     |app| {
                         let mut held = [None, None];
                         for (index, payload) in
@@ -316,29 +284,15 @@ fn accept_with_held_receive() {
                                 peer.send_to(payload, address).expect("send"),
                                 payload.len()
                             );
-                            app.drive_on(
-                                Duration::from_secs(1),
-                                Seen {
-                                    count: &count,
-                                    expected: index + 1,
-                                    first: None,
-                                },
-                            )
-                            .expect("receive buffer");
+                            app.drive(Duration::from_secs(1), Seen::new(&count, index + 1))
+                                .expect("receive buffer");
                             let buffer = buffer.take().expect("receive buffer");
                             assert_eq!(buffer.as_ref(), payload);
                             held[index] = Some(buffer);
                         }
                         let peer = TcpStream::connect(listen).expect("connect peer");
-                        app.drive_on(
-                            Duration::from_secs(1),
-                            Seen {
-                                count: &accepts,
-                                expected: 1,
-                                first: None,
-                            },
-                        )
-                        .expect("accept with retained receive buffers");
+                        app.drive(Duration::from_secs(1), Seen::new(&accepts, 1))
+                            .expect("accept with retained receive buffers");
                         assert!(accepted.take().is_some());
                         drop(held);
                         drop(peer);
@@ -394,16 +348,10 @@ fn dispatch_retains_blocker() {
                         buffer: &buffer,
                         count: &count,
                     },
+                    (),
                     |app| {
-                        app.drive_on(
-                            Duration::from_secs(1),
-                            Seen {
-                                count: &count,
-                                expected: 2,
-                                first: None,
-                            },
-                        )
-                        .expect("blocked completion replay");
+                        app.drive(Duration::from_secs(1), Seen::new(&count, 2))
+                            .expect("blocked completion replay");
                         assert_eq!(count.get(), 2);
                         assert!(app.inspect().spare.is_none());
                         let buffer = buffer.take().expect("replayed receive buffer");

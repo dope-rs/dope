@@ -25,9 +25,8 @@ fn layout() {
     )
     .try_clean(|core| {
         let ctx = core.driver();
-        let (budget, alloc) = Tracker::usage(|| ctx.storage().budget(storage::Resident::bytes(64)));
-        let budget = (budget).expect("the snapshot driver must reserve 64 resident bytes");
-        assert_eq!(alloc, (0, 0));
+        let budget = Tracker::no_alloc(|| ctx.storage().budget(storage::Resident::bytes(64)))
+            .expect("the snapshot driver must reserve 64 resident bytes");
         let plan = staging::Plan::new(1, 32);
         let layout = (plan.and_then(|plan| staging::Layout::new(1, plan, 0, 0)))
             .expect("the receive layout must fit");
@@ -37,38 +36,29 @@ fn layout() {
             (staging::Buf::try_from(&pool)).expect("the receive pool must retain its buffer");
         assert!(owner.write_slice(b"abcdef").is_ok());
 
-        let state = {
-            let (left, alloc) = Tracker::usage(|| {
-                assert_eq!(owner.as_ref(), b"abcdef");
-                assert_eq!(owner.consume_max(2), 2);
-                owner.remaining()
-            });
-            assert_eq!(alloc, (0, 0));
-            assert_eq!(left, 4);
-            let before = budget.resident();
-            let mut held = MaybeUninit::<Owned<resident::Budget<'_>>>::uninit();
-            let (result, alloc) = Tracker::usage(|| {
-                let view = buffer::View::new(&owner)
-                    .try_get(1..3)
-                    .expect("the snapshot range lies within the live source");
-                Owned::try_slice(&budget, view.as_slice(), &mut held)
-            });
-            result.expect("the snapshot copy must fit the resident budget");
-            // SAFETY: successful initialization wrote the complete owner once.
-            let held = unsafe { held.assume_init() };
-            assert_eq!(alloc.0, 1);
-            assert_eq!(held.as_ref(), b"de");
-            assert_eq!(budget.resident(), before + 2);
-            (held, before)
-        };
+        let left = Tracker::no_alloc(|| {
+            assert_eq!(owner.as_ref(), b"abcdef");
+            assert_eq!(owner.consume_max(2), 2);
+            owner.remaining()
+        });
+        assert_eq!(left, 4);
 
-        let (held, before) = state;
+        let before = budget.resident();
+        let mut held = MaybeUninit::<Owned<resident::Budget<'_>>>::uninit();
+        let (result, count) = Tracker::count(|| {
+            let view = buffer::View::new(&owner)
+                .try_get(1..3)
+                .expect("the snapshot range lies within the live source");
+            Owned::try_slice(&budget, view.as_slice(), &mut held)
+        });
+        result.expect("the snapshot copy must fit the resident budget");
+        // SAFETY: successful initialization wrote the complete owner once.
+        let held = unsafe { held.assume_init() };
+        assert_eq!(count, 1);
+        assert_eq!(budget.resident(), before + 2);
         assert_eq!(owner.remaining(), 4);
         assert_eq!(owner.as_ref(), b"cdef");
-        assert_eq!(
-            Tracker::during(move || assert_eq!(held.as_ref(), b"de")),
-            (0, 0)
-        );
+        Tracker::no_alloc(move || assert_eq!(held.as_ref(), b"de"));
         assert_eq!(budget.resident(), before);
 
         assert_eq!(owner.consume_max(usize::MAX), 4);

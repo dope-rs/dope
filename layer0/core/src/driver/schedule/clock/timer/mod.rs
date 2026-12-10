@@ -12,6 +12,11 @@ use crate::{
 };
 
 pub mod heap;
+mod resolve;
+pub(in crate::driver::schedule::clock::timer) use resolve::Resolve;
+
+pub trait Start<'d>: Resolve<'d> + Unpin {}
+impl<'d, T: Resolve<'d> + Unpin> Start<'d> for T {}
 
 pub(in crate::driver) struct Tag;
 
@@ -109,7 +114,14 @@ impl<'d> Alarm<'d> {
 
     pub fn arm(&self, due: clock::Deadline<'d>, target: wake::Waker<'d>) {
         heap::raw::command(self.lease.sink().0, |mut cmd| {
-            cmd.arm_alarm(self.lease.item(), due.into_raw(), &target)
+            cmd.arm_alarm::<true>(self.lease.item(), due.into_raw(), &target)
+        });
+    }
+
+    /// Keeps an armed deadline and updates its waker. Idle or fired alarms start at `due`.
+    pub fn arm_once(&self, due: clock::Deadline<'d>, target: wake::Waker<'d>) {
+        heap::raw::command(self.lease.sink().0, |mut cmd| {
+            cmd.arm_alarm::<false>(self.lease.item(), due.into_raw(), &target)
         });
     }
 
@@ -125,19 +137,10 @@ impl<'d> Alarm<'d> {
                 cmd.clear_alarm(self.lease.item());
                 task::Poll::Ready(())
             } else {
-                cmd.arm_alarm(self.lease.item(), due.into_raw(), &target);
+                cmd.arm_alarm::<true>(self.lease.item(), due.into_raw(), &target);
                 task::Poll::Pending
             }
         })
-    }
-
-    pub fn poll_after(
-        &self,
-        delay: &time::Duration,
-        now: clock::Moment<'d>,
-        target: wake::Waker<'d>,
-    ) -> task::Poll<()> {
-        self.poll_with(now, target, || Some(now.clamp_add(delay).into_raw()))
     }
 
     pub fn pending_in(
@@ -146,34 +149,25 @@ impl<'d> Alarm<'d> {
         now: clock::Moment<'d>,
         target: wake::Waker<'d>,
     ) -> Option<Alarm<'d, true>> {
-        if self.poll_after(delay, now, target).is_pending() {
+        if self.poll_start(delay, now, target).is_pending() {
             Some(Alarm { lease: self.lease })
         } else {
             None
         }
     }
 
-    pub fn poll_until(
-        &self,
-        due: &clock::Deadline<'d>,
-        now: clock::Moment<'d>,
-        target: wake::Waker<'d>,
-    ) -> task::Poll<()> {
-        self.poll_with(now, target, || Some(due.into_raw()))
-    }
-
     pub fn poll(&self, now: clock::Moment<'d>, target: wake::Waker<'d>) -> task::Poll<()> {
-        self.poll_with(now, target, || None)
+        self.poll_start(&(), now, target)
     }
 
-    fn poll_with(
+    pub fn poll_start(
         &self,
+        start: &impl Start<'d>,
         now: clock::Moment<'d>,
         target: wake::Waker<'d>,
-        start: impl FnOnce() -> Option<time::Instant>,
     ) -> task::Poll<()> {
         heap::raw::command(self.lease.sink().0, |mut cmd| {
-            cmd.poll_alarm(self.lease.item(), now.into_raw(), &target, start)
+            cmd.poll_alarm(self.lease.item(), now, &target, start)
         })
     }
 

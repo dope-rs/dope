@@ -4,16 +4,9 @@ use dope_sys::{
     Errno,
     engine::ring,
     io::{
-        reactor::{
-            complete::{
-                Flags as _, Outcome as _,
-                flags::{Flow, Meta as _},
-            },
-            event::fault,
-        },
+        reactor::{complete::flags::Flow, event::fault},
         socket::option::tuning::{Missing, Occupied as _, Table as _},
     },
-    kernel::Returned as _,
     table::{
         Slots,
         reclaim::{self, Queue as _},
@@ -104,6 +97,21 @@ where
             .bytes()
             .map_err(fault::Violation::Outcome)?
             .map(F::Length::from))
+    }
+
+    pub(super) fn poll(&self) -> Decoded<num::NonZero<u32>, C, F, S, N, H, J> {
+        self.plain()?;
+        let outcome = self
+            .raw
+            .outcome
+            .bytes()
+            .map_err(fault::Violation::Outcome)?;
+        match outcome {
+            Ok(value) => num::NonZero::new(value.get())
+                .map(Ok)
+                .ok_or_else(|| fault::Violation::Outcome(crate::error::Returned::value(value))),
+            Err(error) => Ok(Err(error)),
+        }
     }
 
     pub(super) fn unit(&self) -> Decoded<(), C, F, S, N, H, J> {

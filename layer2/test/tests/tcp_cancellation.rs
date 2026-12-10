@@ -79,11 +79,14 @@ fn native_is_not_cancelled() {
                     |(), _, core| {
                         let trace = Trace::<_, 0>::new();
                         PROPAGATE
-                            .run(core, &trace, |app| {
-                                let result = app.drive(PollFn::new(|_| {
-                                    socket.shutdown(net::Shutdown::Write).expect("EOF");
-                                    Poll::<()>::Pending
-                                }));
+                            .run(core, &trace, (), |app| {
+                                let result = app.drive(
+                                    (),
+                                    PollFn::new(|_| {
+                                        socket.shutdown(net::Shutdown::Write).expect("EOF");
+                                        Poll::<()>::Pending
+                                    }),
+                                );
                                 assert!(matches!(result, Err(drive::Error::Shutdown)));
                             })
                             .expect("application cleanup");

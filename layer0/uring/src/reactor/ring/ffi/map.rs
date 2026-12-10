@@ -51,7 +51,7 @@ impl Map {
     }
 
     /// Reserves liburing 2.6's 320-byte shared header allowance without the SQ index array.
-    pub(in crate::reactor::ring) fn open<T>(
+    pub(crate) fn open<T>(
         sq_count: NonZero<u32>,
         cq_count: NonZero<u32>,
         taskrun: bool,

@@ -116,35 +116,17 @@ struct Counts {
     free: u32,
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct Free(());
+pub(super) struct Vacant<'a, P: Ord, R>(&'a mut Core<P, R>);
 
-#[derive(Clone, Copy)]
-pub(super) struct Root(());
+pub(super) struct Root<'a, P: Ord, R>(&'a mut Core<P, R>);
 
 #[derive(Clone, Copy)]
 #[repr(transparent)]
 pub(super) struct Position(usize);
 
 impl<P: Ord, R> Core<P, R> {
-    pub(super) fn free(&self) -> Option<Free> {
-        (self.storage.state.free != FREE).then_some(Free(()))
-    }
-
-    pub(super) fn lease(&mut self, item: R, free: Free) -> NonZero<u32> {
-        let () = free.0;
-        let raw = self.storage.state.free;
-        // SAFETY: Vacancy retains the exclusive heap loan from free(), so this
-        // unchanged free-list head is in capacity and contains its next link.
-        let entry = unsafe { self.storage.extra_mut().1.get_unchecked_mut(raw as usize) };
-        // SAFETY: the free-list head has not yet been changed to a live value.
-        let next = unsafe { entry.next };
-        entry.value = mem::ManuallyDrop::new(item);
-        self.storage.state.free = next;
-        // SAFETY: the admitted free head is below capacity, which excludes u32::MAX.
-        let position = unsafe { NonZero::new_unchecked(raw + 1) };
-        self.write_state(Slot::from_one(position), IDLE);
-        position
+    pub(super) fn free(&mut self) -> Option<Vacant<'_, P, R>> {
+        (self.storage.state.free != FREE).then_some(Vacant(self))
     }
 
     pub(super) fn release(&mut self, slot: Slot) -> (R, Option<P>) {
@@ -178,15 +160,16 @@ impl<P: Ord, R> Core<P, R> {
         }
     }
 
-    pub(super) fn set(&mut self, slot: Slot, prio: P) {
+    pub(super) fn set<const REPLACE: bool>(&mut self, slot: Slot, prio: P) {
         match self.phase(slot) {
-            State::Armed(position) => {
+            State::Armed(position) if REPLACE => {
                 // SAFETY: the armed resident proves this initialized position and unchanged slot identity.
                 let _ = unsafe {
                     <Self as heap::raw::Source>::replace::<true>(self, position.0, (slot, prio))
                 };
             }
             State::Idle | State::Fired => self.insert(slot, prio),
+            State::Armed(_) => {}
         }
     }
 
@@ -201,13 +184,6 @@ impl<P: Ord, R> Core<P, R> {
             State::Armed(position) => Some(self.remove_at(position).1),
             State::Idle | State::Fired => None,
         }
-    }
-
-    pub(super) fn fire(&mut self, root: Root) -> &R {
-        let (slot, priority) = self.remove_at(root.position());
-        self.write_state(slot, FIRED);
-        drop(priority);
-        self.resident(slot)
     }
 
     pub(super) fn write_state(&mut self, slot: Slot, state: u32) {
@@ -238,8 +214,12 @@ impl<P: Ord, R> Core<P, R> {
         unsafe { self.storage.tail().get_unchecked(pos.0).assume_init_ref() }
     }
 
-    pub(super) fn root(&self) -> Option<Root> {
-        (self.storage.state.len != 0).then_some(Root(()))
+    pub(super) fn root(&mut self) -> Option<Root<'_, P, R>> {
+        (self.storage.state.len != 0).then_some(Root(self))
+    }
+
+    pub(super) fn peek(&self) -> Option<&P> {
+        (self.storage.state.len != 0).then(|| self.priority_at(Position(0)))
     }
 
     fn slot(&self, pos: Position) -> Slot {
@@ -289,9 +269,37 @@ impl<P: Ord, R> Drop for Core<P, R> {
     }
 }
 
-impl Root {
-    pub(super) const fn position(self) -> Position {
-        Position(0)
+impl<P: Ord, R> Vacant<'_, P, R> {
+    pub(super) fn lease(self, item: R) -> NonZero<u32> {
+        let core = self.0;
+        let raw = core.storage.state.free;
+        // SAFETY: Vacancy retains the exclusive heap loan from free(), so this
+        // unchanged free-list head is in capacity and contains its next link.
+        let entry = unsafe { core.storage.extra_mut().1.get_unchecked_mut(raw as usize) };
+        // SAFETY: the free-list head has not yet been changed to a live value.
+        let next = unsafe { entry.next };
+        entry.value = mem::ManuallyDrop::new(item);
+        core.storage.state.free = next;
+        let position = NonZero::<u32>::MIN.saturating_add(raw);
+        core.write_state(Slot::from_one(position), IDLE);
+        position
+    }
+}
+
+impl<'a, P: Ord, R> Root<'a, P, R> {
+    pub(super) fn priority(&self) -> &P {
+        self.0.priority_at(Position(0))
+    }
+
+    pub(super) fn fire(self) -> &'a R {
+        use heap::raw::Source;
+        let core = self.0;
+        // SAFETY: the minimum lends its initialized root exclusively until the hole is closed.
+        let (slot, priority) = unsafe { core.read::<true>(0) };
+        unsafe { core.close_hole(0) };
+        core.write_state(slot, FIRED);
+        drop(priority);
+        core.resident(slot)
     }
 }
 
@@ -357,8 +365,6 @@ unsafe impl<P: Ord, R> heap::raw::Source for Core<P, R> {
 }
 
 const _: () = {
-    assert!(mem::size_of::<Free>() == 0);
-    assert!(mem::size_of::<Root>() == 0);
     assert!(mem::size_of::<Position>() == mem::size_of::<usize>());
     assert!(mem::size_of::<Counts>() == 2 * mem::size_of::<u32>());
     assert!(mem::size_of::<Slot>() == mem::size_of::<u32>());

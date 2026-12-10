@@ -1,14 +1,10 @@
+use dope_uring::reactor::buffers::raw;
 pub mod common;
 
 use std::mem;
 
-use dope_sys::memory::{
-    self,
-    buffer::{self, Index as _, provided},
-};
-use dope_uring::Backend;
-
-type Buffer = <Backend as provided::Source>::Index;
+use dope_sys::memory::{self, buffer};
+use dope_uring::reactor::cq::flags::Buffer;
 
 #[test]
 fn completion_retains_slot() -> Result<(), &'static str> {
@@ -19,14 +15,13 @@ fn completion_retains_slot() -> Result<(), &'static str> {
     use dope_sys::{
         io::Close as _,
         memory::buffer::{
-            provided::{self, Context as _, Producer as _},
+            provided::{Context as _, Producer as _},
             raw::{Context as _, Pending as _, Token as _},
         },
     };
-    use dope_uring::Backend;
 
-    type Context = <Backend as provided::Source>::Context<Layout>;
-    type Producer = <Backend as provided::Source>::Producer<Layout>;
+    type Context = raw::Context<Layout>;
+    type Producer = raw::Producer<Layout>;
 
     let context = Context::new(Layout::fixed::<3, 16>()).expect("populated payload");
     let mut producer = Producer::new(&context).expect("ring mapping");
@@ -69,20 +64,15 @@ fn canary_returns_slot() {
     type Len = bounded::raw::U32<0, { MAX as u32 }>;
     use dope_sys::{
         io::{Close as _, Retry},
-        memory::buffer::{
-            Index as _,
-            canary::{Failure, raw::Storage},
-            provided,
-        },
+        memory::buffer::canary::{Failure, raw::Storage},
     };
-    use dope_uring::Backend;
 
-    type Canary = <Backend as provided::Source>::Canary<Layout>;
-    type Mappings = <<Canary as Storage>::State as Retry>::Owner;
-    type Index = <Backend as provided::Source>::Index;
+    use dope_uring::reactor::buffers::probe::Canary;
+    type Mappings = <<Canary<Layout> as Storage>::State as Retry>::Owner;
+    type Index = Buffer;
 
-    assert_eq!(mem::size_of::<Canary>(), 64);
-    let mut canary = Canary::new().expect("canary");
+    assert_eq!(mem::size_of::<Canary<Layout>>(), 64);
+    let mut canary = Canary::<Layout>::new().expect("canary");
 
     let mut invalid = Index::ZERO;
     invalid.advance();
@@ -126,8 +116,8 @@ fn metadata_population() {
 
     use crate::common::{cleanup::schedule::Failure, ring::seccomp::Filter, storage::Layout};
 
-    type Context = <Backend as provided::Source>::Context<Layout>;
-    type Producer = <Backend as provided::Source>::Producer<Layout>;
+    type Context = raw::Context<Layout>;
+    type Producer = raw::Producer<Layout>;
 
     Join::scope(
         || {

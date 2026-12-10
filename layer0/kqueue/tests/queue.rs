@@ -1,6 +1,10 @@
 use crate::common::slots::inputs::Layout;
 pub mod common;
 
+use crate::common::slots::Slots;
+use dope_kqueue::reactor::watch;
+use dope_kqueue::store::table;
+
 use std::{
     fs,
     num::NonZeroUsize,
@@ -12,18 +16,17 @@ use dope_kqueue::Backend;
 use dope_sys::{
     Errno,
     io::reactor::ready::{self, Poll as _, delivery::Event as _},
-    table::{self, Files as _, change::Interest as _},
+    table::{Files as _, change::Interest as _},
 };
 use o3::mem::quota;
 
 use crate::common::{
     Failure,
-    slots::Slots,
     socket::{Peer, try_pair},
 };
 
-type Poll = <Backend as ready::Source>::Poll<Slots, Failure>;
-type Files = <Backend as table::Source>::Files<Slots>;
+type Files = table::Files<Slots>;
+type Poll = watch::Poll<Slots, Failure>;
 
 #[test]
 fn owns_cloexec_fd() {

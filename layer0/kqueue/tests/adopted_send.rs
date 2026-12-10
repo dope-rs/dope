@@ -7,11 +7,12 @@ use std::{
 };
 
 use dope_kqueue::Backend;
+use dope_kqueue::output;
 use dope_sys::{
     Errno,
     io::{
         reactor::retry,
-        socket::{self, Prepare as _, Socket as _, msg, option::Source as _, raw::Open as _},
+        socket::{self, Prepare as _, Socket as _, msg, option::Source as _},
     },
 };
 use o3::buffer::bytes;
@@ -54,7 +55,7 @@ fn adopted_send_error() {
     let input = [msg::Iovec::from_slice(b"x")];
     let mut message = msg::Header::new();
     message.bind(&input);
-    type Data = <Backend as retry::Source>::Send<Context>;
+    type Data = output::Data<Context>;
     for data in [
         Data::bytes(bytes::Prefix::new(b"x")),
         Data::message(&message),

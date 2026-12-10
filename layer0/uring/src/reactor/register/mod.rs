@@ -4,11 +4,7 @@ mod attempt;
 mod cleanup;
 pub(crate) use attempt::Attempt;
 pub(crate) use cleanup::Cleanup;
-use dope_sys::{
-    io::reactor::complete,
-    kernel,
-    ring::{register, register::Occupied as _},
-};
+use dope_sys::{io::reactor::complete, kernel, ring::register};
 pub(crate) mod owned;
 mod probe;
 
@@ -109,29 +105,22 @@ const _: () = {
     assert!(mem::align_of::<Register<'static, ()>>() == mem::align_of::<usize>());
 };
 
-impl<T> register::Registry for Register<'_, T> {
-    type Token = T;
-    type Target = sq::Fixed;
-    type File = owned::Occupied;
-    type Cancel = kernel::Errno<error::Register<24>>;
-    type Files = kernel::Errno<error::Register<13>>;
-    type Range = kernel::Errno<error::Register<25>>;
-    type Update = kernel::Errno<error::Register<6>>;
-    fn cancel_all(&mut self) -> Result<(), kernel::Errno<error::Register<24>>> {
+impl<T> Register<'_, T> {
+    pub fn cancel_all(&mut self) -> Result<(), kernel::Errno<error::Register<24>>> {
         let mut payload = Self::prepare(0, 1 << 2);
         self.fd.cancel_all(&mut payload)
     }
-    fn cancel(
+    pub fn cancel(
         &mut self,
         token: T,
     ) -> Result<bounded::raw::U32<0, { i32::MAX as u32 }>, kernel::Errno<error::Register<24>>>
     where
         T: complete::raw::Token,
     {
-        let mut payload = Self::prepare(sq::raw::Word::encode(token).get(), 1);
+        let mut payload = Self::prepare(ring::ffi::encode_token(token), 1);
         self.fd.cancel(&mut payload)
     }
-    fn sparse_files<const MAX: u32>(
+    pub fn sparse_files<const MAX: u32>(
         &mut self,
         count: bounded::raw::U32<1, MAX>,
     ) -> Result<(), kernel::Errno<error::Register<13>>> {
@@ -146,7 +135,7 @@ impl<T> register::Registry for Register<'_, T> {
         };
         self.fd.register(ffi::REGISTER_FILES, &mut payload)
     }
-    fn file_range<const MAX: u32>(
+    pub fn file_range<const MAX: u32>(
         &mut self,
         len: bounded::raw::U32<0, MAX>,
     ) -> Result<(), kernel::Errno<error::Register<25>>> {
@@ -159,7 +148,7 @@ impl<T> register::Registry for Register<'_, T> {
         };
         self.fd.register(ffi::REGISTER_FILE_RANGE, &mut payload)
     }
-    fn install(
+    pub fn install(
         &mut self,
         slot: sq::Fixed,
         file: fd::BorrowedFd<'_>,
@@ -176,7 +165,7 @@ impl<T> register::Registry for Register<'_, T> {
         };
         self.fd.register(ffi::REGISTER_FILES_UPDATE, &mut payload)
     }
-    fn occupy(
+    pub fn occupy(
         &mut self,
         slot: sq::Fixed,
         file: fd::BorrowedFd<'_>,
@@ -184,7 +173,7 @@ impl<T> register::Registry for Register<'_, T> {
         self.install(slot, file)?;
         Ok(owned::Occupied::new(slot))
     }
-    fn try_remove(&mut self, file: owned::Occupied) -> Result<(), Remove> {
+    pub fn try_remove(&mut self, file: owned::Occupied) -> Result<(), Remove> {
         use crate::reactor::ring::ffi;
 
         let raw = -1;

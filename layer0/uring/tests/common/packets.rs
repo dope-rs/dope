@@ -1,14 +1,12 @@
 use std::mem;
 
-use dope_sys::{io::reactor::complete, ring::Source, table::token};
-use dope_uring::Backend;
+use dope_sys::kernel;
+use dope_uring::{Backend, reactor::cq::outcome::Outcome};
 
-use crate::common::cleanup;
+use crate::common::cleanup::Host;
+use dope_uring::driver::token::Encoded;
 
-type Entry = <Backend as Source>::Entry<()>;
-type Outcome = <Entry as complete::Entry>::Outcome;
-type Returned = <Outcome as complete::Outcome>::Returned;
-type Token = <Backend as token::Source>::Token<cleanup::Host>;
+type Returned = <Backend as kernel::Source>::Returned;
 
 pub trait Word {
     type Native;
@@ -26,9 +24,9 @@ impl Word for i32 {
 }
 
 impl Word for u64 {
-    type Native = Token;
+    type Native = Encoded<Host>;
 
-    fn native(self) -> Token {
+    fn native(self) -> Self::Native {
         // SAFETY: the native token is transparent over u64 and admits every kernel word.
         unsafe { mem::transmute(self) }
     }

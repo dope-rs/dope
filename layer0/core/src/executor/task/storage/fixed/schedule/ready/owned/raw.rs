@@ -225,8 +225,8 @@ impl<'a, 'd, S> Entry<'a, 'd, S> {
 impl Node {
     /// # Safety
     /// The caller owns this exact, detached hook until the returned capability is consumed.
-    unsafe fn vacant(&self, index: links::Index) -> links::Detached<'_> {
-        links::Detached::from_source(unsafe { depot::raw::Proof::new((&self.hook, index)) })
+    unsafe fn vacant(&self, index: links::Index) -> links::raw::Detached<'_> {
+        unsafe { links::raw::Detached::new(&self.hook, index) }
     }
 }
 

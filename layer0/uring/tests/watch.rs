@@ -12,8 +12,8 @@ use dope::{
     },
     manifold::file::read::{self, Operation},
 };
+use dope_test::fibers;
 use dope_test::harness::Executor;
-use dope_test::{fibers, reclaim::Events};
 use o3::{
     buffer::{resident, storage::Owned},
     mem::{Lease, Rejected},
@@ -75,14 +75,13 @@ fn watch_registration() -> io::Result<()> {
     fs::rename(dir.path().join("data"), dir.path().join("first")).expect("bootstrap event");
     let layout = read::Layout::<KeyTag<43>>::try_new(NonZero::<u32>::MIN.saturating_add(1))
         .expect("two request slots");
-    let mut reports = Events::default();
     Executor(
         (),
         Needs::from_tree(&layout)
             .and_then(|needs| needs.apply_to(CONFIG))
             .expect("watch layout"),
     )
-    .try_run(&mut reports, |core| {
+    .try_clean(|core| {
         let port = layout
             .try_port::<read::Release<Owned<resident::Budget<'_>>>>()
             .expect("request slots");
@@ -98,9 +97,9 @@ fn watch_registration() -> io::Result<()> {
                 .map_err(Rejected::discard)
                 .expect("nonempty read");
         PROPAGATE
-            .run_for(core, reader, LIMIT, |app| {
+            .run(core, reader, LIMIT, |app| {
                 let result = app
-                    .drive_on(LIMIT, Operation::new(&port, request))
+                    .drive(LIMIT, Operation::new(&port, request))
                     .expect("small read")
                     .map_err(Rejected::discard)
                     .expect("read admission");
@@ -118,7 +117,7 @@ fn watch_registration() -> io::Result<()> {
                     let mut op = Task::new(Operation::new(&port, request));
                     if name == c"second" {
                         assert!(
-                            app.drive_on(LIMIT, fibers::TEST.poll_once(Pin::new(&mut op)),)
+                            app.drive(LIMIT, fibers::TEST.poll_once(Pin::new(&mut op)),)
                                 .expect("empty read admitted")
                                 .is_none()
                         );
@@ -130,7 +129,7 @@ fn watch_registration() -> io::Result<()> {
                             .expect("rename");
                     }
                     let batch = app
-                        .drive_on(LIMIT, Pin::new(&mut op))
+                        .drive(LIMIT, Pin::new(&mut op))
                         .expect("watch completes")
                         .map_err(Rejected::discard)
                         .expect("read admission")
@@ -149,7 +148,7 @@ fn watch_registration() -> io::Result<()> {
                 fs::rename(dir.path(), &moved).expect("move parent");
                 fs::rename(&moved, dir.path()).expect("restore fixture");
                 let batch = app
-                    .drive_on(LIMIT, Operation::new(&port, request))
+                    .drive(LIMIT, Operation::new(&port, request))
                     .expect("parent event")
                     .map_err(Rejected::discard)
                     .expect("read admission")
@@ -170,7 +169,7 @@ fn watch_registration() -> io::Result<()> {
                     .expect("reuse buffer");
                 let mut op = Task::new(Operation::new(&port, request));
                 assert!(
-                    app.drive_on(LIMIT, fibers::TEST.poll_once(Pin::new(&mut op)),)
+                    app.drive(LIMIT, fibers::TEST.poll_once(Pin::new(&mut op)),)
                         .expect("empty read admitted")
                         .is_none()
                 );
@@ -185,11 +184,6 @@ fn watch_registration() -> io::Result<()> {
         assert_eq!(budget.resident(), 0);
     })
     .expect("native lifecycle");
-    assert!(
-        reports.0.is_empty(),
-        "unexpected reclaimed operations: {:?}",
-        reports.0
-    );
     fs::remove_file(dir.path().join("second")).expect("fixture cleanup");
     Ok(())
 }

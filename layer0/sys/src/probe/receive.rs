@@ -1,9 +1,6 @@
 use o3::base::num::bounded;
 
-use crate::{
-    io::{reactor::complete::message, socket::addr},
-    probe::{self, cleanup, session},
-};
+use crate::io::{reactor::complete::message, socket::addr};
 
 /// The two multishot receive contracts checked on one canary session.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -17,25 +14,6 @@ pub enum Mode {
 pub struct Install<E> {
     pub mode: Mode,
     pub error: E,
-}
-
-/// Host address and payload checks borrow the native frame for one observation.
-pub trait Context<V: Receive>: probe::Context {
-    type Check;
-
-    fn inspect(mode: Mode, bytes: &[u8], want: &[u8]) -> Result<(), Self::Check>;
-}
-
-/// Runs both multishot receive contracts while retaining every pending owner.
-pub trait Validate<P: Copy, R: Copy>: session::Empty {
-    type Update;
-    type Cleanup;
-    type Release;
-
-    fn receive(
-        self,
-        release: impl Fn(Mode, Self::Update) -> R,
-    ) -> Result<Self, cleanup::Rejection<Self::Cleanup, Self::Release>>;
 }
 
 /// A capability probe sent a different number of bytes than requested.
@@ -52,12 +30,6 @@ impl Partial {
         } else {
             Some(Self { actual, expected })
         }
-    }
-}
-
-impl From<Partial> for (usize, usize) {
-    fn from(partial: Partial) -> Self {
-        (partial.actual, partial.expected)
     }
 }
 

@@ -26,9 +26,9 @@ fn starts_after_call() {
                         .now()
                         .try_add(time::Duration::from_millis(1))
                         .expect("manual start deadline");
-                    PROPAGATE.run_at(sess, app, start, timeout, |_| elapse(timeout))
+                    PROPAGATE.run(sess, app, (start, timeout), |_| elapse(timeout))
                 } else {
-                    PROPAGATE.run_for(sess, app, timeout, |_| elapse(timeout))
+                    PROPAGATE.run(sess, app, timeout, |_| elapse(timeout))
                 };
                 assert!(
                     result.is_ok(),

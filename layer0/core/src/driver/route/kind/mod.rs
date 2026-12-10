@@ -1,15 +1,12 @@
 use core::mem;
 
-use dope_sys::io::reactor::event::kind::{
-    self, Accept, Connect, Native, Open, Read, Recv, Send, SendOwned, Shape, Socket, Sync, Tuning,
-    Write,
-};
+use dope_sys::io::reactor::event::kind::{Flight, Native, SendOwned};
 
 mod sealed;
 pub(super) use sealed::Sealed;
 
 /// Compile-time proof of one operation class accepted by the driver.
-pub trait Class: Sealed + Copy {
+pub trait Class: Sealed<Self> + Copy {
     /// Operation class this marker selects.
     const KIND: Kind;
 
@@ -17,14 +14,21 @@ pub trait Class: Sealed + Copy {
     const CODE: Code = Code::new(Self::KIND as u8);
 }
 
-/// An operation class which can own one native flight.
-///
-/// An unclassified target cannot enter the flight arena:
-///
-/// Framework controls do not own native flights:
-pub trait Flight: Class + kind::Flight {}
-
-impl<C: Class + kind::Flight> Flight for C {}
+impl<F: Flight> Class for F {
+    const KIND: Kind = match F::FLIGHT {
+        Native::Accept | Native::AcceptFd => Kind::Accept,
+        Native::Poll => Kind::Poll,
+        Native::Recv => Kind::Recv,
+        Native::Send | Native::SendOwned => Kind::Send,
+        Native::Socket => Kind::Socket,
+        Native::Connect => Kind::Connect,
+        Native::Open => Kind::Open,
+        Native::Tuning => Kind::Tuning,
+        Native::Write => Kind::Write,
+        Native::Sync => Kind::Sync,
+        Native::Read => Kind::Read,
+    };
+}
 
 /// Opaque operation-class code used only by the route encoder.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -42,8 +46,30 @@ impl Code {
 
     pub(crate) const fn native(kind: Native) -> Self {
         match kind {
-            Native::SendOwned => Self::new(Kind::Send as u8),
+            Native::SendOwned => SendOwned::CODE,
+            Native::AcceptFd => Self::new(Kind::Accept as u8),
             kind => Self::new(kind as u8),
+        }
+    }
+
+    pub(super) const fn kind(self) -> Result<Kind, Unknown> {
+        match self.0 {
+            0 => Ok(Kind::Unspecified),
+            1 => Ok(Kind::Accept),
+            2 => Ok(Kind::Recv),
+            3 => Ok(Kind::Send),
+            4 => Ok(Kind::Poll),
+            5 => Ok(Kind::Socket),
+            6 => Ok(Kind::Connect),
+            7 => Ok(Kind::Shutdown),
+            11 => Ok(Kind::Open),
+            19 => Ok(Kind::OneShot),
+            21 => Ok(Kind::TaskQueue),
+            25 => Ok(Kind::Tuning),
+            28 => Ok(Kind::Write),
+            29 => Ok(Kind::Sync),
+            30 => Ok(Kind::Read),
+            raw => Err(Unknown(raw)),
         }
     }
 }
@@ -54,19 +80,20 @@ const _: () = assert!(mem::size_of::<Code>() == mem::size_of::<u8>());
 #[repr(u8)]
 pub enum Kind {
     Unspecified = 0,
-    Accept = 1,
-    Recv = 2,
-    Send = 3,
-    Socket = 5,
-    Connect = 6,
+    Accept = Native::Accept as u8,
+    Poll = Native::Poll as u8,
+    Recv = Native::Recv as u8,
+    Send = Native::Send as u8,
+    Socket = Native::Socket as u8,
+    Connect = Native::Connect as u8,
     Shutdown = 7,
-    Open = 11,
+    Open = Native::Open as u8,
     OneShot = 19,
     TaskQueue = 21,
-    Tuning = 25,
-    Write = 28,
-    Sync = 29,
-    Read = 30,
+    Tuning = Native::Tuning as u8,
+    Write = Native::Write as u8,
+    Sync = Native::Sync as u8,
+    Read = Native::Read as u8,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -81,44 +108,16 @@ pub enum Shutdown {}
 pub enum OneShot {}
 #[derive(Clone, Copy)]
 pub enum TaskQueue {}
-impl Sealed for Any {}
-impl Sealed for Shutdown {}
-impl Sealed for OneShot {}
-impl Sealed for TaskQueue {}
+impl Sealed<Self> for Any {}
+impl Sealed<Self> for Shutdown {}
+impl Sealed<Self> for OneShot {}
+impl Sealed<Self> for TaskQueue {}
 impl Class for Any {
     const KIND: Kind = Kind::Unspecified;
 }
 
-impl Class for Accept {
-    const KIND: Kind = Kind::Accept;
-}
-
-impl Class for Recv {
-    const KIND: Kind = Kind::Recv;
-}
-
-impl Class for Send {
-    const KIND: Kind = Kind::Send;
-}
-
-impl Class for SendOwned {
-    const KIND: Kind = Kind::Send;
-}
-
-impl Class for Socket {
-    const KIND: Kind = Kind::Socket;
-}
-
-impl Class for Connect {
-    const KIND: Kind = Kind::Connect;
-}
-
 impl Class for Shutdown {
     const KIND: Kind = Kind::Shutdown;
-}
-
-impl Class for Open {
-    const KIND: Kind = Kind::Open;
 }
 
 impl Class for OneShot {
@@ -129,29 +128,4 @@ impl Class for TaskQueue {
     const KIND: Kind = Kind::TaskQueue;
 }
 
-impl Class for Tuning {
-    const KIND: Kind = Kind::Tuning;
-}
-
-impl Class for Write {
-    const KIND: Kind = Kind::Write;
-}
-
-impl Class for Sync {
-    const KIND: Kind = Kind::Sync;
-}
-
-impl Class for Read {
-    const KIND: Kind = Kind::Read;
-}
-
-impl Unknown {
-    pub(crate) const fn new(raw: u8) -> Self {
-        Self(raw)
-    }
-}
-
-const _: () = {
-    assert!(mem::size_of::<Shape>() == 1);
-    assert!(mem::size_of::<Native>() == mem::size_of::<Kind>());
-};
+const _: () = assert!(mem::size_of::<Native>() == mem::size_of::<Kind>());

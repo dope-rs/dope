@@ -11,8 +11,11 @@ use o3::{
 };
 
 use crate::reactor::{
-    buffers::{Cleanup, Create, Selected},
-    cq::Buffer,
+    buffers::{
+        Selected,
+        cleanup::{Cleanup, Create},
+    },
+    cq::flags::Buffer,
     mappings,
 };
 
@@ -45,7 +48,8 @@ impl<L: memory::raw::Receive> Context<L> {
 
     pub(super) fn prefix(&self, buffer: &<Self as provided::Context>::Complete) -> *mut [u8] {
         let len: bounded::raw::U32<0, { MAX as u32 }> = buffer.len.into();
-        let address = native::raw::Context::buffer_ptr(self, buffer.index.0);
+        let address =
+            native::raw::Context::buffer_ptr(self, buffer.index.0, self.layout.capacity());
         ptr::slice_from_raw_parts_mut(address, len.get() as usize)
     }
 }
@@ -64,10 +68,8 @@ unsafe impl<L: memory::raw::Receive> native::raw::Context for Context<L> {
         self.layout.capacity()
     }
 
-    fn buffer_ptr(&self, bid: u16) -> *mut u8 {
-        Buffer(bid)
-            .address(self.as_ptr(), self.layout.capacity())
-            .cast_mut()
+    fn buffer_ptr(&self, bid: u16, resident: NonZero<u32>) -> *mut u8 {
+        Buffer(bid).address(self.as_ptr(), resident)
     }
 }
 

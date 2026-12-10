@@ -1,24 +1,36 @@
 use std::{
     mem::{self, MaybeUninit, size_of_val},
     net,
-    ops::ControlFlow,
-    os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
+    os::fd::{AsRawFd, BorrowedFd, OwnedFd},
     ptr, slice,
 };
 
-use o3::{base::num::bounded, buffer};
+use o3::{base::num::bounded, depot::array};
 
 use crate::{
     Errno,
     io::{
         self, fd,
-        socket::{Create, Domain, Kind, Setup, accept, addr, msg, record},
+        socket::{Domain, addr, msg, option::Kind, record},
     },
     kernel::{self, errno},
     memory,
 };
 
 use addr::{Addr, Buffer, CAPACITY, Error, FAMILY_BYTES, Socklen};
+
+// SAFETY: Kind's implicit repr(u8) discriminants fill 0..COUNT in application order.
+unsafe impl array::raw::BitIndex<{ Kind::COUNT }> for Kind {
+    fn index(self) -> usize {
+        self as usize
+    }
+
+    unsafe fn from_index(index: usize) -> Self {
+        // SAFETY: BitIndex admits only a position in that contiguous discriminant range.
+        unsafe { mem::transmute::<u8, Self>(index as u8) }
+    }
+}
+
 pub(super) fn open<S: errno::Source + ?Sized, E: From<Errno>>(
     domain: libc::c_int,
     kind: libc::c_int,
@@ -154,24 +166,6 @@ pub(super) fn name<S: kernel::raw::Source + ?Sized, E: From<Errno>, const PEER: 
         };
         io::raw::status::<S, E>(status)
     }
-}
-
-/// Receives streams or datagrams into caller-owned native storage.
-pub trait Receive {
-    fn recv(&self, output: buffer::raw::Output<'_>) -> Result<ControlFlow<()>, Errno>;
-
-    /// # Safety
-    /// Output belongs to a datagram pool with at least sixteen metadata bytes
-    /// followed by sockaddr_storage and the admitted payload capacity.
-    unsafe fn receive(&self, output: buffer::raw::Output<'_>) -> Result<(), Errno>;
-}
-
-pub trait Open: AsFd + Sized {
-    fn open(domain: Domain, kind: Kind) -> Result<Self, Create>;
-
-    fn adopt(file: OwnedFd) -> Result<Self, Setup>;
-
-    fn accept(&self, addr: Option<&mut addr::Storage>) -> Result<Self, accept::Error>;
 }
 
 /// Native access to operations retaining caller-owned socket storage.
@@ -332,11 +326,6 @@ pub(super) fn parse(bytes: &[u8]) -> Result<net::SocketAddr, Error> {
 pub(super) fn observed(storage: &Buffer, len: usize) -> Result<net::SocketAddr, Error> {
     // SAFETY: the kernel filled native fields within storage; decode first checks the reported length.
     unsafe { decode::<false>(ptr::from_ref(storage).cast(), len) }
-}
-
-pub(super) fn check_inet<E: From<Error>>(storage: &Buffer, len: usize) -> Result<(), E> {
-    // SAFETY: the kernel filled the header when the reported extent covers it.
-    unsafe { is_ipv4::<false, E>(ptr::from_ref(storage).cast(), len) }.map(drop)
 }
 
 pub(super) fn decoded(address: Addr<'_>) -> Result<net::SocketAddr, Error> {

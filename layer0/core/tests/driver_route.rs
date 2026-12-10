@@ -261,25 +261,42 @@ fn keeps_schedule_capacity() {
 
 #[test]
 fn rejects_ready_overflow() {
-    let config = settings::Config::for_profile::<profile::Datagram<2, 8>>()
+    use std::cell::Cell;
+
+    use dope_core::{
+        driver::{life::creation, route::KeyTag, settings::claim},
+        executor::{Build as _, Kind},
+    };
+    use dope_test::reclaim::Events;
+    use slots::Slots;
+
+    let config = claim::Needs::new()
+        .include(
+            claim::Claim::new(settings::Routes::singleton::<KeyTag<0>>())
+                .streams(Slots::fixed::<3>()),
+        )
+        .expect("stream claim")
+        .resolve::<profile::Datagram<2, 8>>()
+        .expect("stream plan")
         .with_domains(settings::Domain::ONE);
-    let layout = settings::Schedule::fixed::<0, 0>().resolve(settings::Schedule::new(
-        slots::Slots::MAX,
-        config.schedule().timers(),
-    ));
+    let ready = Slots::fixed::<{ u32::MAX - 16 - 2 }>();
+    let layout = settings::Schedule::new(ready, config.schedule().timers());
     let expected = Config::ReadyCapacity {
         files: 16,
-        ready: u32::MAX,
+        streams: 3,
+        ready: (u32::MAX - 16 - 2),
         maximum: u32::MAX,
     };
+    let config = config.set_schedule(layout);
+    let called = Cell::new(false);
+    ().run(config, (), (), &mut Events::default(), |(), _, _| called.set(true), |result| {
+        assert!(matches!(result, Err(creation::Cause::Create(Kind::Refused(Refused::Plan(actual)))) if *actual == expected));
+    });
+    assert!(!called.get());
     let mut place = Place::default();
-    assert!(matches!(
-        Generation::try_new(config.set_schedule(layout), &mut place),
-        Err(dope_core::executor::Error::Refused(Refused::Plan(actual))) if actual == expected
-    ));
     let seed = Seed::acquire().expect("driver seed");
     assert!(matches!(
-        Generation::try_seed(config.set_schedule(layout), seed, &mut place),
+        Generation::try_seed(config, seed, &mut place),
         Err(dope_core::executor::Error::Refused(Refused::Plan(actual))) if actual == expected
     ));
 }

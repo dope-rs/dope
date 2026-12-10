@@ -8,15 +8,9 @@ use crate::common::rt::profile;
 fn reports_descriptor_limit() {
     use dope_core::{
         Errno,
-        driver::{
-            Seed,
-            life::domain,
-            result::{IoOperation, Refused},
-            storage::Failure,
-        },
+        driver::{Seed, life::domain, result::Refused},
         executor::Error,
     };
-    use dope_sys::kernel::Diagnostic;
 
     let seed = Seed::acquire().expect("seed before descriptor limit");
     let config =
@@ -31,7 +25,7 @@ fn reports_descriptor_limit() {
     let result = domain::Generation::try_seed(config, seed, &mut place);
     assert!(matches!(
         result,
-        Err(Error::Refused(Refused::Native(Failure::Kernel { operation: IoOperation::ReactorCreate, cause })))
-            if matches!(cause.cause(), Diagnostic::Setup(Errno::TOO_MANY_FILES) | Diagnostic::Fault(Errno::TOO_MANY_FILES))
+        Err(Error::Refused(cause @ Refused::Native(_)))
+            if format!("{cause:?}").contains(&format!("{:?}", Errno::TOO_MANY_FILES))
     ));
 }

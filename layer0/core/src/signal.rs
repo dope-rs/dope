@@ -114,13 +114,18 @@ where
     D: executor::raw::App<'d>,
     Q: executor::Startup,
 {
-    pub fn drive<R>(&mut self, root: R) -> Result<R::Output, drive::Error>
+    pub fn drive<C: clock::Input<'d>, R>(
+        &mut self,
+        source: C,
+        root: R,
+    ) -> Result<R::Output, drive::Error>
     where
         R: root::Root<'d>,
     {
-        let source = self.app.core.source;
+        let source = self.app.admit(source)?;
+        let observer = self.app.core.source;
         self.app
-            .poll_root(clock::wall(), root, &(source, self.wake))?
+            .poll_root(source, root, &(observer, self.wake))?
             .complete()
     }
 }

@@ -29,12 +29,23 @@ use dope_core::{
 use dope_test::harness::Executor;
 use dope_test::reclaim::Reports;
 use o3::mem::slot;
-use std::{mem::MaybeUninit, net::UdpSocket, os::fd::AsFd as _};
+use std::{
+    array,
+    mem::MaybeUninit,
+    net::UdpSocket,
+    os::fd::{AsFd as _, AsRawFd as _},
+};
 
 #[test]
 fn empty_preserves_flight() {
-    let setting = option::Buffer::try_from(4096_usize).expect("valid buffer size");
-    let options = option::Set::new(Some(setting), Some(setting), None, None, None, None, None);
+    let [source, direct] =
+        array::from_fn(|_| UdpSocket::bind(common::LOCALHOST).expect("local socket"));
+    let observed = source.try_clone().expect("option observer");
+    let [recv, send] = [(Kind::RecvBuffer, 4096_u16), (Kind::SendBuffer, 8192)].map(|(kind, n)| {
+        Backend::set(direct.as_fd(), kind, &Value::new(i32::from(n))).expect("native option");
+        option::Buffer::try_from(usize::from(n)).expect("valid buffer size")
+    });
+    let options = option::Set::new(Some(recv), Some(send), None, None, None, None, None).prepare();
     let config = Config::for_profile::<profile::Datagram<2, 8>>();
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
     Executor((), config)
@@ -47,20 +58,19 @@ fn empty_preserves_flight() {
                 ))
                 .expect("flight fixture")
                 .slots();
-            let (socket, _) = Install::bind_udp(driver, common::LOCALHOST, common::DATAGRAM)
-                .expect("bound datagram socket");
+            let (socket, _) = Install::adopt_udp(driver, source.into()).expect("adopt socket");
             let owner = driver
                 .driver_ref()
                 .tuned_target::<KeyTag<1>>(SlotIndex::ZERO);
             let target = owner.operation::<kind::Tuning>();
-            let empty = flights.tune(driver, owner, socket.into(), option::Set::EMPTY);
+            let empty = flights.tune(driver, owner, socket.into(), None);
             let socket = match empty {
                 Ok(Tuning::Applied(socket)) => Some(socket),
                 _ => None,
             }
             .expect("empty tuning applies synchronously");
             let tuning = flights
-                .tune(driver, owner, socket, options)
+                .tune(driver, owner, socket, options.as_ref())
                 .map_err(|rejected| rejected.into_parts().1)
                 .expect("empty tuning leaves the flight slot available");
             let (socket, outcome) =
@@ -70,13 +80,32 @@ fn empty_preserves_flight() {
             core.split().1.release(socket);
         })
         .expect("native retirement");
+    let [expected, actual] = [direct, observed].map(|socket| {
+        [libc::SO_RCVBUF, libc::SO_SNDBUF].map(|option| {
+            let mut value: libc::c_int = 0;
+            let mut length = size_of::<libc::c_int>() as libc::socklen_t;
+            // SAFETY: each buffer option writes one integer into the supplied live storage.
+            let status = unsafe {
+                libc::getsockopt(
+                    socket.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    option,
+                    (&raw mut value).cast(),
+                    &raw mut length,
+                )
+            };
+            assert_eq!(status, 0);
+            value
+        })
+    });
+    assert_eq!(actual, expected);
     reports.assert_empty();
 }
 
 #[test]
 fn settled_reuses_flight() {
     let setting = option::Buffer::try_from(4096_usize).expect("valid buffer size");
-    let options = option::Set::new(Some(setting), None, None, None, None, None, None);
+    let options = option::Set::new(Some(setting), None, None, None, None, None, None).prepare();
     let config =
         Config::for_profile::<profile::Datagram<2, 8>>().with_queues(QueueLayout::fixed::<8, 8>());
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
@@ -100,7 +129,7 @@ fn settled_reuses_flight() {
             let target = owner.operation::<kind::Tuning>();
             for round in 0..2 {
                 let tuning = flights
-                    .tune(core.driver(), owner, socket, options)
+                    .tune(core.driver(), owner, socket, options.as_ref())
                     .map_err(|rejected| rejected.into_parts().1)
                     .expect("tuning reuses the sole flight slot");
                 socket = match tuning {
@@ -161,8 +190,9 @@ fn failure_reuses_slot() {
         <Backend as Source>::set(source.as_fd(), Kind::NoDelay, &Value::from_enabled(true));
     assert!(expected.is_err(), "TCP option on a UDP socket");
     let setting = option::Buffer::try_from(4096_usize).expect("valid buffer size");
-    let options = option::Set::new(Some(setting), None, None, None, None, None, None);
-    let invalid = option::Set::new(None, None, Some(option::Switch::On), None, None, None, None);
+    let options = option::Set::new(Some(setting), None, None, None, None, None, None).prepare();
+    let invalid =
+        option::Set::new(None, None, Some(option::Switch::On), None, None, None, None).prepare();
     let config = Config::for_profile::<profile::Datagram<2, 8>>();
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
     Executor((), config)
@@ -191,7 +221,7 @@ fn failure_reuses_slot() {
                 .tuned_target::<KeyTag<1>>(SlotIndex::ZERO);
             let target = owner.operation::<kind::Tuning>();
             let mut fault = MaybeUninit::uninit();
-            let (socket, outcome) = match flights.tune(driver, owner, socket, invalid) {
+            let (socket, outcome) = match flights.tune(driver, owner, socket, invalid.as_ref()) {
                 Err(rejected) => {
                     let (socket, cause) = rejected.into_parts();
                     let error = match cause {
@@ -212,7 +242,7 @@ fn failure_reuses_slot() {
                 .tuned_target::<KeyTag<2>>(SlotIndex::ZERO);
             let target = owner.operation::<kind::Tuning>();
             let tuning = next
-                .tune(core.driver(), owner, socket, options)
+                .tune(core.driver(), owner, socket, options.as_ref())
                 .map_err(|rejected| rejected.into_parts().1)
                 .expect("failed tuning releases its transaction");
             let (socket, outcome) = Tuned::try_settle(core, target, tuning, &mut fault)

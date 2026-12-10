@@ -1,12 +1,13 @@
 mod key;
 mod kind;
+pub mod registry;
 mod slot;
 
 pub(crate) use key::Key;
 pub(in crate::reactor::input) use kind::Kind;
-pub(crate) use slot::Slot;
+pub use slot::Slot;
 
-use std::ops::ControlFlow;
+use std::{ops::ControlFlow, os::fd::AsFd as _};
 
 use dope_sys::{
     Buffer as _, Errno,
@@ -14,10 +15,10 @@ use dope_sys::{
         fd::Fd as _,
         reactor::{
             complete::Vacancy,
-            read::{self, Arm as _, Enabled, Outcome},
+            read::{self, Enabled, Outcome},
             ready::{self, Failure as _},
         },
-        socket::{self, Prepare as _, accept},
+        socket::{Prepare as _, accept},
     },
     memory::{self, buffer::Pool as _},
     table::{
@@ -30,18 +31,18 @@ use crate::{
     Backend,
     reactor::input::{Arm, arm::fail},
     store::{
-        buffer::{Buffer, Pool},
+        buffer::{Buffer, ReceivePool},
         table::Files,
     },
 };
 
 pub struct Poll<'a, C: read::Context, L: memory::raw::Layout, E, P> {
     arm: Arm<'a, C, E, P>,
-    pool: &'a Pool<L>,
+    pool: &'a ReceivePool<L>,
     slot: Slot<C>,
 }
 
-impl<'a, C, L, E, P> read::raw::Poll<'a, C, L, E, P> for Poll<'a, C, L, E, P>
+impl<'a, C, L, E, P> Poll<'a, C, L, E, P>
 where
     C: read::Context,
     L: memory::raw::Layout,
@@ -57,15 +58,16 @@ where
             Failure: ready::Failure<Operation = C::Operation>,
         >,
 {
-    type Arm = Arm<'a, C, E, P>;
-    type Pool = Pool<L>;
-
-    fn new(arm: Self::Arm, pool: &'a Self::Pool, query: Query<Slot<C>>) -> Option<Self> {
+    pub(crate) fn new(
+        arm: Arm<'a, C, E, P>,
+        pool: &'a ReceivePool<L>,
+        query: Query<Slot<C>>,
+    ) -> Option<Self> {
         let slot = *arm.reads.get(query)?;
         Some(Self { arm, pool, slot })
     }
 
-    unsafe fn dispatch(
+    pub(crate) unsafe fn dispatch(
         mut self,
         filter: i16,
         error: Option<Errno>,
@@ -85,7 +87,7 @@ where
         let _ = unsafe { self.resume(vacant) };
     }
 
-    unsafe fn resume(self, vacant: impl Vacancy<Event = E>) -> ControlFlow<()> {
+    pub(crate) unsafe fn resume(self, vacant: impl Vacancy<Event = E>) -> ControlFlow<()> {
         let Self {
             mut arm,
             pool,
@@ -98,7 +100,7 @@ where
                     Kind::Accept((addr, flow)) => {
                         // SAFETY: the registered owner retains exclusive address storage through completion.
                         let addr = addr.map(|mut addr| unsafe { addr.as_mut() });
-                        let failure = match socket::raw::Open::accept(file, addr) {
+                        let failure = match file.accept(addr) {
                             Err(accept::Error::Syscall(errno)) if errno.is_block() => {
                                 return Ok(Outcome::Rearm);
                             }
@@ -130,12 +132,13 @@ where
                 let Some(mut buffer) = pool.take() else {
                     return Ok(Outcome::Blocked);
                 };
+                let file = file.as_fd();
                 let received = if datagram {
                     // SAFETY: the registered datagram retains the admitted pool layout.
-                    unsafe { socket::raw::Receive::receive(file, buffer.output()) }
+                    unsafe { crate::raw::datagram(file, buffer.output()) }
                         .map(ControlFlow::Continue)
                 } else {
-                    socket::raw::Receive::recv(file, buffer.output())
+                    crate::raw::stream(file, buffer.output())
                 };
                 match received {
                     Ok(ControlFlow::Continue(())) => {

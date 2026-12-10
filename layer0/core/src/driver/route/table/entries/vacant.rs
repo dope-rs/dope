@@ -1,4 +1,5 @@
 use o3::depot::arena::slab::{entries, external};
+use std::mem::MaybeUninit;
 
 use crate::driver::{route, route::table, route::table::entries::occupied};
 
@@ -9,6 +10,10 @@ pub struct Entry<'a, T, Tag: route::Tag> {
 }
 
 impl<'a, T, Tag: route::Tag> Entry<'a, T, Tag> {
+    pub fn uninit(&mut self) -> &mut MaybeUninit<T> {
+        self.inner.uninit()
+    }
+
     pub fn insert(self, value: T) {
         self.inner.commit(value);
     }

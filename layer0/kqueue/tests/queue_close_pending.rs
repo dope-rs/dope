@@ -1,5 +1,10 @@
 pub mod common;
 
+use crate::common::Failure;
+use crate::common::slots::Slots;
+use dope_kqueue::reactor::watch;
+use dope_kqueue::store::table;
+
 use std::{num::NonZeroUsize, os::fd::AsFd as _, time::Duration};
 
 use dope_kqueue::Backend;
@@ -7,11 +12,11 @@ use dope_sys::{
     Errno,
     io::{
         fd::Fd as _,
-        reactor::ready::{self, Poll as _, delivery::Event as _},
+        reactor::ready::{Poll as _, delivery::Event as _},
         socket::Prepare as _,
     },
     table::{
-        self, Files as _,
+        Files as _,
         change::{Changes as _, Interest as _},
         closed,
     },
@@ -19,16 +24,12 @@ use dope_sys::{
 use o3::mem::quota;
 
 use crate::common::{
-    Failure,
-    slots::{
-        Slots,
-        inputs::{Layout, Physical},
-    },
+    slots::inputs::{Layout, Physical},
     socket::try_pair,
 };
 
-type Poll = <Backend as ready::Source>::Poll<Slots, Failure>;
-type Files = <Backend as table::Source>::Files<Slots>;
+type Files = table::Files<Slots>;
+type Poll = watch::Poll<Slots, Failure>;
 
 #[test]
 fn close_clears_edits() {

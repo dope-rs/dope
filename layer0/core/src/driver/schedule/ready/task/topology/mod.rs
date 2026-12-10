@@ -21,9 +21,7 @@ impl<'d, I: raw::Index> Wake<'d, I> {
     }
 
     pub(super) fn identify(self, task: &ready::TaskKey<'d>) -> Option<ready::Key<'d>> {
-        use dope_sys::table::permit;
-        let id = permit::raw::Key::identity(self.key.raw());
-        (id == permit::raw::Key::identity(task.key().raw())).then_some(self.key)
+        (self.key == task.key()).then_some(self.key)
     }
 }
 

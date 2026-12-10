@@ -15,8 +15,7 @@ use dope_core::{
         self, life,
         retained::flight,
         route::{self, Identity},
-        schedule::{self, state::Guard},
-        settings,
+        schedule, settings,
     },
     executor::{self, root},
     io::{
@@ -47,58 +46,12 @@ impl Inspect for Open {
     }
 }
 
-pub trait Scoped<'d> {
-    fn run_turn<R>(
-        &mut self,
-        op: impl for<'context, 'turn> FnOnce(
-            &'context mut driver::Local<'d>,
-            &mut Guard<'turn, 'd>,
-        ) -> R,
-    ) -> R;
-    fn with_flights<ID: Identity, const N: usize>(
-        &mut self,
-        f: impl for<'a, 'turn> FnOnce(
-            &'a mut driver::Local<'d>,
-            &mut Guard<'turn, 'd>,
-            flight::raw::Slots<'d, ID>,
-        ),
-    ) -> Result<(), alloc::Error>;
-}
-impl<'env: 'd, 'd, Q, Report: event::Report<Event = crate::common::Reported>> Scoped<'d>
-    for life::Core<'env, 'd, Q, Report>
-{
-    fn run_turn<R>(
-        &mut self,
-        op: impl for<'context, 'turn> FnOnce(
-            &'context mut driver::Local<'d>,
-            &mut Guard<'turn, 'd>,
-        ) -> R,
-    ) -> R {
-        let (_, context, schedule) = self.split();
-        let mut turn = schedule.begin();
-        op(context.context(), &mut turn)
-    }
-    fn with_flights<ID: Identity, const N: usize>(
-        &mut self,
-        f: impl for<'a, 'turn> FnOnce(
-            &'a mut driver::Local<'d>,
-            &mut Guard<'turn, 'd>,
-            flight::raw::Slots<'d, ID>,
-        ),
-    ) -> Result<(), alloc::Error> {
-        self.run_turn(|context, turn| {
-            let slots = (context
-                .storage()
-                .try_flights(flight::Need::<ID>::new(flight::Capacity::fixed::<N>())))?;
-            let slots = slots.slots();
-            f(context, turn, slots);
-            Ok(())
-        })
-    }
-}
-
 /// Native fixture operations preserving the borrowed driver and turn.
 pub trait Native<'d> {
+    fn try_slots<ID: route::Tag, const N: usize>(
+        &mut self,
+    ) -> Result<flight::raw::Slots<'d, ID>, alloc::Error>;
+
     fn submit_recv<ID: Identity>(
         &mut self,
         fd: &handles::Descriptor<'d>,
@@ -107,16 +60,21 @@ pub trait Native<'d> {
 }
 
 impl<'d> Native<'d> for driver::Local<'d> {
+    fn try_slots<ID: route::Tag, const N: usize>(
+        &mut self,
+    ) -> Result<flight::raw::Slots<'d, ID>, alloc::Error> {
+        let need = flight::Need::<ID>::new(flight::Capacity::fixed::<N>());
+        Ok(self.storage().try_flights(need)?.slots())
+    }
+
     fn submit_recv<ID: Identity>(
         &mut self,
         fd: &handles::Descriptor<'d>,
         target: route::Target<'d, ID>,
     ) -> Result<(), submit::Error> {
         let slots = self
-            .storage()
-            .try_flights(flight::Need::<ID>::new(flight::Capacity::fixed::<1>()))
-            .map_err(submit::Error::Allocation)?
-            .slots();
+            .try_slots::<ID, 1>()
+            .map_err(submit::Error::Allocation)?;
         let flight = slots
             .recv(&mut *self, fd, target)
             .map_err(submit::Error::Submit)?;

@@ -18,7 +18,10 @@ use crate::{
             turn::modes,
         },
     },
-    io::fd::access::Access,
+    io::{
+        event::{Dispatch, Retained},
+        fd::access::Access,
+    },
     topology::lending,
 };
 
@@ -49,14 +52,8 @@ where
         &mut Option<register::Source<'d>>,
         &mut bool,
     ) {
-        (
-            &mut *self.driver.local.backend,
-            self.driver.local.flights,
-            self.driver.local.driver.descriptors(),
-            &mut *self.driver.report,
-            &mut self.driver.source,
-            &mut self.driver.pending,
-        )
+        // SAFETY: this core holds the same exclusive lifecycle and native generation.
+        unsafe { engine::raw::Owner::parts(&mut *self.driver) }
     }
 }
 
@@ -68,13 +65,8 @@ impl<'scope, 'd, M, Report: event::Report<Event = crate::Reported>> Core<'scope,
     ) -> Result<Progress<<Self as Mode<'d, Q, O>>::Held>, drive::Error>
     where
         'd: 'p,
-        Self: Mode<
-                'd,
-                Q,
-                O,
-                Event = event::raw::Completion<'d, flight::Complete<'d>>,
-                Work = schedule::Turn<'scope, 'd>,
-            > + engine::raw::Owner<'d, crate::Engine, flight::Arena, Access<'d>, Report = Report>,
+        Self: Mode<'d, Q, O, Flight = flight::Complete<'d>, Work = schedule::Turn<'scope, 'd>>
+            + engine::raw::Owner<'d, crate::Engine, flight::Arena, Access<'d>, Report = Report>,
         O: executor::Startup<Q>,
     {
         let (reactor, work) = self.turn.split();
@@ -153,6 +145,26 @@ where
     D: executor::raw::App<'d>,
     P: lending::raw::Project<App = D>,
 {
+    pub(in crate::executor::drive::turn) fn offer(
+        &mut self,
+        event: Dispatch<'_, 'd>,
+        work: schedule::Turn<'_, 'd>,
+        pending: &mut Option<Retained<'d>>,
+    ) -> ControlFlow<()> {
+        let app = lending::raw::Project::exclusive(
+            self.mode.token.pin_mut(self.mode.stored).project().app,
+        );
+        let event = match event.scoped::<D::Scope>() {
+            Ok(event) => match D::dispatch(app, event, work, &mut *self.driver) {
+                ControlFlow::Continue(()) => return ControlFlow::Continue(()),
+                ControlFlow::Break(event) => event.dispatch(),
+            },
+            Err(event) => event,
+        };
+        mem::forget(pending.replace(event.retain().0));
+        ControlFlow::Break(())
+    }
+
     pub(crate) fn progress<const STOP: bool>(
         &self,
         mut waits: Option<&mut schedule::Waits<'d>>,

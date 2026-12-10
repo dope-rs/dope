@@ -1,11 +1,6 @@
-use o3::buffer::storage::provided::native;
 use std::{mem, num};
 
-use dope_sys::{
-    io::reactor::complete::{self, flags},
-    memory::buffer,
-};
-use flags::Flow;
+use dope_sys::io::reactor::complete::flags::Flow;
 
 const BUFFER: u32 = 1 << 0;
 const MORE: u32 = 1 << 1;
@@ -42,13 +37,8 @@ impl Flags {
     pub(crate) const fn bid(self) -> Buffer {
         Buffer((self.0 >> SHIFT) as u16)
     }
-}
 
-impl complete::Flags for Flags {
-    type Meta = Meta;
-    type Invalid = Invalid;
-
-    fn meta(self) -> Meta {
+    pub fn meta(self) -> Meta {
         let raw = self.0;
         let buffer = if raw & BUFFER == 0 {
             None
@@ -66,48 +56,33 @@ impl complete::Flags for Flags {
         }
     }
 
-    fn decode(self) -> Result<Meta, Invalid> {
+    pub fn decode(self) -> Result<Meta, Invalid> {
         if !self.is_valid() {
             return Err(Invalid { flags: self });
         }
         Ok(self.meta())
     }
 
-    fn is_valid(self) -> bool {
+    pub fn is_valid(self) -> bool {
         let raw = self.0;
         raw & !KNOWN == 0 && (raw & BUFFER != 0 || raw & INDEX == 0)
     }
 }
 
-impl buffer::Index for Buffer {
-    type Error = native::raw::Index;
+impl Buffer {
+    pub const ZERO: Self = Self(0);
 
-    const ZERO: Self = Self(0);
-
-    fn advance(&mut self) {
+    pub fn advance(&mut self) {
         self.0 = self.0.wrapping_add(1);
     }
 
-    fn is_within(self, capacity: num::NonZero<u16>) -> bool {
+    pub fn is_within(self, capacity: num::NonZero<u16>) -> bool {
         self.0 < capacity.get()
     }
 
-    fn invalid(self, capacity: num::NonZero<u16>) -> Self::Error {
-        native::raw::Index {
-            index: self.0,
-            capacity,
-        }
-    }
-}
-
-impl Buffer {
-    pub(in crate::reactor) fn address(
-        self,
-        base: *const u8,
-        stride: num::NonZero<u32>,
-    ) -> *const u8 {
-        let offset = u64::from(self.0) * u64::from(stride.get());
-        base.wrapping_add(offset as usize)
+    pub(in crate::reactor) fn address(self, base: *const u8, stride: num::NonZero<u32>) -> *mut u8 {
+        base.wrapping_add((u64::from(self.0) * u64::from(stride.get())) as usize)
+            .cast_mut()
     }
 }
 
@@ -117,14 +92,12 @@ impl From<Invalid> for Flags {
     }
 }
 
-impl flags::Meta for Meta {
-    type Buffer = Buffer;
-
-    fn buffer(self) -> Option<Buffer> {
+impl Meta {
+    pub fn buffer(self) -> Option<Buffer> {
         self.buffer
     }
 
-    fn flow(self) -> Flow {
+    pub fn flow(self) -> Flow {
         self.flow
     }
 }

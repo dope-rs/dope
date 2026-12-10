@@ -28,7 +28,7 @@ use std::{array, mem::MaybeUninit};
 #[test]
 fn tracks_fixed_slots() {
     let setting = option::Buffer::try_from(4096_usize).expect("socket buffer size");
-    let options = option::Set::new(Some(setting), None, None, None, None, None, None);
+    let options = option::Set::new(Some(setting), None, None, None, None, None, None).prepare();
     let config = Config::for_profile::<profile::Datagram<2, 8>>()
         .with_files(settings::FileSlots::fixed::<0, 2>());
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
@@ -53,7 +53,7 @@ fn tracks_fixed_slots() {
                 let owner = driver.driver_ref().tuned_target::<KeyTag<1>>(index);
                 let target = owner.operation::<kind::Tuning>();
                 let tuning = flights
-                    .tune(driver, owner, socket, options)
+                    .tune(driver, owner, socket, options.as_ref())
                     .map_err(|rejected| rejected.into_parts().1)
                     .expect("tuning submission");
                 (index, target, tuning)

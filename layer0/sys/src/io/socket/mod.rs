@@ -1,4 +1,6 @@
 use std::{
+    cell::Cell,
+    marker::PhantomData,
     mem, net, num,
     os::fd::{AsFd, BorrowedFd, OwnedFd},
 };
@@ -166,17 +168,51 @@ impl Kind {
 }
 
 /// Native socket ownership and fast-open support before driver installation.
-pub trait Prepare: Socket {
+pub trait Prepare: Socket + Sized {
     type Handle: AsFd;
     type Fast;
 
     fn fast_open(depth: Option<num::NonZero<i32>>) -> Result<Option<Self::Fast>, fast::Error>;
     fn open(domain: Domain, kind: Kind) -> Result<Self::Handle, Create>;
-    fn listener(domain: Domain) -> Result<Self::Handle, Create>;
+    fn prepare(file: Fresh<Self>) -> Result<Self::Handle, Setup>;
     fn adopt(file: OwnedFd) -> Result<Self::Handle, Setup>;
     /// Transfers the prepared socket's descriptor without changing its native configuration.
     fn into_fd(handle: Self::Handle) -> OwnedFd;
     fn set_fast(file: BorrowedFd<'_>, fast: Self::Fast) -> Result<(), Errno>;
+}
+
+/// A newly created stream whose descriptor and status flags remain exclusively configured.
+pub struct Fresh<S> {
+    fd: OwnedFd,
+    thread: PhantomData<Cell<S>>,
+}
+
+impl<S: Socket> Fresh<S> {
+    pub fn open(domain: Domain) -> Result<Self, S::Error> {
+        Ok(Self {
+            fd: S::socket(domain.raw(), Kind::Stream.raw())?,
+            thread: PhantomData,
+        })
+    }
+
+    pub fn bind(&self, address: addr::Addr<'_>) -> Result<(), Errno> {
+        address.try_bind::<S, Errno>(self.fd.as_fd())
+    }
+
+    pub fn listen(&self) -> Result<(), Errno> {
+        S::listen::<Errno>(self.fd.as_fd(), BACKLOG)
+    }
+
+    pub fn local<'a>(
+        &self,
+        out: &'a mut addr::Storage,
+    ) -> Result<addr::Addr<'a>, addr::Local<Errno>> {
+        addr::Addr::local::<S, Errno>(self.fd.as_fd(), out)
+    }
+
+    pub fn into_fd(self) -> OwnedFd {
+        self.fd
+    }
 }
 
 /// Exact socket descriptor setup failure.
@@ -285,7 +321,7 @@ pub trait Socket: errno::Source {
         Self::send::<{ libc::MSG_NOSIGNAL }, E>(file, input)
     }
 
-    /// Sends without waiting or raising the termination signal.
+    /// Sends without waiting or raising the termination signal and returns the sent prefix.
     fn send_now<'a, E: From<Errno>>(file: BorrowedFd<'_>, input: &'a [u8]) -> Result<&'a [u8], E> {
         Self::send::<{ libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL }, E>(file, input)
     }

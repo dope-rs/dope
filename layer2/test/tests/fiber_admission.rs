@@ -1,9 +1,7 @@
-use o3::base::num::Epoch;
 use std::{pin::pin, task::Poll, time::Duration};
 
 use dope_core::{
     driver::{
-        route::{KeyTag, indices::SlotIndex},
         schedule::{self, ready},
         settings::{self, demands::slots::Slots},
     },
@@ -21,7 +19,6 @@ use dope_test::{
     alloc::Tracker,
     fibers::{Harness, Run, Yield},
     harness::signals::Gate,
-    reclaim::Events,
 };
 
 #[global_allocator]
@@ -29,19 +26,11 @@ static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
 fn one_credit_progress() {
-    let mut reports = Events::default();
     Executor((), settings::Config::default())
-        .try_run(&mut reports, |scope| {
+        .try_clean(|scope| {
             let (_, context, control) = scope.split();
             let core = context.driver_ref();
-            let root = core
-                .ready()
-                .make_slot(
-                    core.targets::<KeyTag<0>>()
-                        .bind(SlotIndex::ZERO, Epoch::INITIAL)
-                        .dispatch(),
-                )
-                .expect("ready slot");
+            let root = Harness::try_root(core).expect("ready slot");
             let driver = context.context();
             {
                 let turn = control.begin();
@@ -83,11 +72,6 @@ fn one_credit_progress() {
             }
         })
         .expect("driver lifecycle");
-    assert!(
-        reports.0.is_empty(),
-        "unexpected reclaimed operations: {:?}",
-        reports.0
-    );
 }
 
 #[test]
@@ -102,14 +86,13 @@ fn reports_timer_errors() {
         ),
         (Slots::ZERO, Duration::from_secs(1), sleep::Error::Capacity),
     ] {
-        let mut reports = Events::default();
         let config = settings::Config::default();
         let schedule = settings::Schedule::fixed::<0, 0>()
             .resolve(settings::Schedule::new(config.schedule().ready(), timers));
         Executor((), config.set_schedule(schedule))
-            .try_run(&mut reports, |core| {
+            .try_clean(|core| {
                 PROPAGATE
-                    .run(core, (), |app| {
+                    .run(core, (), (), |app| {
                         let harness = Harness::new(guard);
                         assert!(matches!(
                             harness.try_run(app, PollFn::new(|_| Poll::<()>::Pending)),
@@ -124,10 +107,5 @@ fn reports_timer_errors() {
                     .expect("application drive and teardown");
             })
             .expect("driver lifecycle");
-        assert!(
-            reports.0.is_empty(),
-            "unexpected reclaimed operations: {:?}",
-            reports.0
-        );
     }
 }

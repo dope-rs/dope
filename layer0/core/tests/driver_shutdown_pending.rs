@@ -46,22 +46,15 @@ fn reports_pending() {
                 assert_eq!(seen.0.get(), 0);
             } else {
                 PROPAGATE
-                    .run(core, (), |_| {})
+                    .run(core, (), (), |_| {})
                     .expect("empty quiescence rearms shutdown");
                 assert_eq!(observed.get(), 0);
                 assert_eq!(seen.0.get(), 0);
                 notify.write_all(&[1]).expect("resumed shutdown");
                 PROPAGATE
-                    .run(core, (), |app| {
-                        app.drive_on(
-                            Duration::from_secs(1),
-                            Seen {
-                                count: &observed,
-                                expected: 1,
-                                first: None,
-                            },
-                        )
-                        .expect("resumed shutdown delivery");
+                    .run(core, (), (), |app| {
+                        app.drive(Duration::from_secs(1), Seen::new(&observed, 1))
+                            .expect("resumed shutdown delivery");
                     })
                     .expect("observer retirement");
                 assert_eq!(observed.get(), 1);

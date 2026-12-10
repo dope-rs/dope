@@ -4,176 +4,180 @@ type Invariant<T> = marker::PhantomData<(ThreadBound, fn(T) -> T)>;
 use std::{marker, mem, num};
 
 use dope_sys::{
-    io,
+    engine, io,
     io::reactor::complete,
     kernel, memory, probe,
-    probe::{accept, cleanup::Rejection},
-    ring,
-    ring::{Access as _, create, inspect, prepare, prepare::Prepare as _, register::Registry as _},
-    table::token::{Codec, host::Context},
+    probe::{Stopped, accept},
+    ring::{create, inspect, prepare},
+    table::token::Codec,
 };
-pub(crate) use enter::Enter;
+use enter::Enter;
 pub(crate) use map::{axis::Axis, cleanup::Cleanup, closing::Closing};
-use o3::base::{marker::ThreadBound, num::bounded};
-pub(crate) use outcome::Outcome;
-pub(crate) use ready::Ready;
-pub(crate) use session::Session;
-pub(crate) use states::Resources;
-pub(crate) use wait::{Accepted, Range, Recover, Released, Waiting};
+use o3::{
+    base::{marker::ThreadBound, num::bounded},
+    mem::{slot, slot::Occupied},
+};
+pub use outcome::Outcome;
+pub use ready::Ready;
+pub use session::Session;
+use teardown::Resources;
+use wait::Range;
+use wait::{Released, Waiting};
 
 use crate::{
-    Admission, Observed, Primary, Register, error,
-    reactor::{Held, cq, op, register, sq},
+    Identity, ProbeFault, Register, Removed, Update, error,
+    reactor::{cq, register, sq},
 };
 
-mod wait;
+pub mod wait;
 
 mod outcome;
 
-mod enter;
+pub mod enter;
 
 pub(crate) mod ffi;
 mod map;
 
 type Checked<T> = Outcome<T, Identity<T>>;
-type Identity<T> = <<T as Codec>::Context as Context>::Probe;
-type Update = kernel::Errno<error::Register<6>>;
+type Active<T, S, F> = Waiting<Session<T, S, F>, T>;
+type Phase<S, T> = probe::State<S, Waiting<S, T>>;
+type Stage<T, S, F> = Phase<Session<T, S, F>, T>;
+type Interrupted<S, T> = Stopped<Phase<S, T>, ProbeFault<T>>;
+type Stored<'p, T, L, P> = Result<P, Occupied<'p, Resources<T, L, P>>>;
+type SetupSlot<T, L, P> = engine::raw::Recovery<Resources<T, L, P>, Released<T, L, Removed<T>>>;
+type SetupError<'p, T, L, P, F> =
+    engine::Rejected<F, Occupied<'p, Resources<T, L, P>>, Occupied<'p, Released<T, L, Removed<T>>>>;
 
-impl<T, L, P> create::Acquire<L, P> for Ring<T>
-where
-    T: Codec,
-    L: memory::raw::Canary,
-    P: Copy + From<Primary> + From<memory::Error> + From<Admission>,
-{
-    type Range = Range;
-    type Resources = Resources<T, L, P>;
-
-    fn acquire<const FILES: u32>(
-        submit: num::NonZero<u32>,
-        complete: num::NonZero<u32>,
-        defer: bool,
-        files: bounded::raw::U32<1, FILES>,
-        range: Option<bounded::raw::U32<1, { 1 << 24 }>>,
-    ) -> Result<(Self, Option<Range>), Result<P, Self::Resources>> {
-        use create::Retain as _;
-
-        let ring: Self = ffi::Map::open(submit, complete, defer).map_err(|error| match error {
-            create::Error::Refused(cause) => Ok(P::from(Primary::Ring(cause))),
-            create::Error::Cleanup(state) => Err(Resources::from(state)),
-        })?;
-        let (ring, error) = match ring.prepare(files, range) {
-            Ok(ring) => return Ok((ring, range.map(Range::new))),
-            Err(failure) => failure,
-        };
-        Err(Recover::raw(ring, error.into()).map_err(Resources::probe))
-    }
-}
-
-impl<T, L, P, R> accept::Validate<L, P, R> for Ring<T>
-where
-    T: Codec,
-    T::Context: probe::Context,
-    L: memory::raw::Canary,
-    P: Copy
-        + From<ProbeFault<T>>
-        + From<probe::Syscall<Identity<T>, probe::Creation>>
-        + From<probe::Syscall<Identity<T>, dope_sys::Errno>>
-        + From<probe::Syscall<Identity<T>, Update>>
-        + From<accept::Check<Identity<T>>>,
-    R: Copy,
-{
-    type Range = Range;
-    type Probe = Identity<T>;
-    type Update = Update;
-    type Cleanup = Result<P, Recover<T, L, P>>;
-    type Release = Result<(R, sq::Fixed), Released<T, L, R>>;
-
-    fn accept(
+impl<T: Codec> Ring<T> {
+    pub(crate) fn accept<'p, L, P, F>(
         mut self,
         range: Range,
-        release: impl FnOnce(Identity<T>, Update) -> R,
-    ) -> Result<Self, Rejection<Self::Cleanup, Self::Release>> {
+        recovery: &'p mut SetupSlot<T, L, P>,
+    ) -> Result<Self, SetupError<'p, T, L, P, F>>
+    where
+        T::Context: probe::Context,
+        L: memory::raw::Canary,
+        P: Copy
+            + From<ProbeFault<T>>
+            + From<probe::Syscall<Identity<T>, probe::Creation>>
+            + From<probe::Syscall<Identity<T>, dope_sys::Errno>>
+            + From<probe::Syscall<Identity<T>, Update>>
+            + From<accept::Check<Identity<T>>>,
+        F: From<P> + From<(Removed<T>, sq::Fixed)>,
+    {
         use std::os::fd::AsFd as _;
 
-        use probe::{
-            Context as _,
-            accept::Range as _,
-            cleanup::{Rejection, Release as _},
-        };
+        use complete::flags::Flow;
+        use dope_sys::{Errno, engine::Rejected, io::fd::Fd};
+        use probe::Context as _;
 
-        use crate::{reactor::ring::wait::Listener, sockets::probe::Loopback};
+        use crate::{Backend, reactor::op::sockets, sockets::probe::Loopback};
+        use wait::{Accepted, Listener};
 
         let probe = T::Context::LISTENER;
         let link = match Loopback::new() {
             Ok(link) => link,
             Err(error) => {
-                return Err(Rejection::Cleanup(Recover::raw(
+                return Err(Rejected::from(Resources::close_ring(
                     self,
                     probe::Syscall { probe, error }.into(),
+                    recovery.cleanup_slot(),
                 )));
             }
         };
         let file = match self.registry().occupy(range.fixed(), link.as_fd()) {
             Ok(file) => file,
             Err(error) => {
-                return Err(Rejection::Cleanup(Recover::raw(
+                return Err(Rejected::from(Resources::close_ring(
                     self,
                     probe::Syscall { probe, error }.into(),
+                    recovery.cleanup_slot(),
                 )));
             }
         };
-        let state = Listener {
+        let mut state = Listener {
             ring: self,
             link,
             range,
             file,
         };
-        let state = state.direct::<L, P>().map_err(Rejection::Cleanup)?;
-        let mut state = state.multishot::<L, P>().map_err(Rejection::Cleanup)?;
+        if let Err(cause) = state.direct::<P>() {
+            return Err(Rejected::from(state.fail(cause, recovery.cleanup_slot())));
+        }
+        let probe = T::Context::MULTISHOT;
+        let client = match state.link.connect() {
+            Ok(client) => client,
+            Err(error) => {
+                return Err(Rejected::from(state.fail(
+                    probe::Syscall { probe, error }.into(),
+                    recovery.cleanup_slot(),
+                )));
+            }
+        };
+        let entry = sockets::accept::<true, true>(state.range.fixed()).user_data(T::probe(probe));
+        let (active, done) = match Accepted::submit(&mut state.ring, &entry, probe) {
+            Ok(done) => done,
+            Err(cause) => {
+                return Err(Rejected::from(
+                    state.fail(cause.into(), recovery.cleanup_slot()),
+                ));
+            }
+        };
+        if let Err(error) = <Backend as Fd>::close::<Errno>(client) {
+            return Err(Rejected::from(state.fail(
+                probe::Syscall { probe, error }.into(),
+                recovery.cleanup_slot(),
+            )));
+        }
+        let flow = done.meta().flow();
+        let result = match done.success() {
+            Ok(result) => result,
+            Err(error) => {
+                return Err(Rejected::from(state.fail(
+                    ProbeFault::<T>::Check(error).into(),
+                    recovery.cleanup_slot(),
+                )));
+            }
+        };
+        if flow == Flow::Last {
+            return Err(Rejected::from(
+                state.fail(accept::Check::Early(probe).into(), recovery.cleanup_slot()),
+            ));
+        }
+        let slot = match state.range.accepted(result) {
+            Ok(slot) => slot,
+            Err(cause) => {
+                return Err(Rejected::from(state.fail(
+                    accept::Check::Outside { probe, cause }.into(),
+                    recovery.cleanup_slot(),
+                )));
+            }
+        };
+        if let Err(cause) = active.cancel() {
+            return Err(Rejected::from(
+                state.fail(cause.into(), recovery.cleanup_slot()),
+            ));
+        }
+        if let Err(cause) = state.close(slot, T::Context::MULTI_CLOSE) {
+            return Err(Rejected::from(
+                state.fail(cause.into(), recovery.cleanup_slot()),
+            ));
+        }
         let removed = match state.ring.registry().try_remove(state.file) {
             Ok(()) => return Ok(state.ring),
             Err(removed) => removed,
         };
-        let primary = release(T::Context::RELEASE, removed.failure);
-        Err(Rejection::Release(Released::raw(
-            state.ring,
-            removed.file,
-            primary,
-        )))
-    }
-}
-
-type ProbeFault<T> = probe::Cause<
-    <<T as Codec>::Context as Context>::Probe,
-    Observed<T>,
-    kernel::Errno<error::Enter>,
->;
-
-impl<T, L, P> probe::Validate<L, P> for Ring<T>
-where
-    T: Codec,
-    L: memory::raw::Canary,
-    P: Copy
-        + From<inspect::Unsupported<op::Code, kernel::Errno<error::Register<8>>>>
-        + From<ProbeFault<T>>,
-{
-    type Probe = <T::Context as Context>::Probe;
-    type Cleanup = Result<P, Recover<T, L, P>>;
-
-    fn support(mut self) -> Result<Self, Self::Cleanup> {
-        let result = inspect::Inspect::inspect(&mut self);
-        let stopped = match probe::Stopped::attach(self, result) {
-            Ok((ring, ())) => return Ok(ring),
-            Err(stopped) => stopped,
-        };
-        Err(Recover::raw(stopped.state, stopped.cause.into()))
+        let primary = probe::Removed::Release(probe::Syscall {
+            probe: T::Context::RELEASE,
+            error: removed.failure,
+        });
+        Err(match Released::raw(state.ring, removed.file, primary) {
+            Ok(refused) => Rejected::Refused(refused.into()),
+            Err(retained) => recovery.release(retained),
+        })
     }
 
-    fn empty(mut self, probe: Self::Probe) -> Result<Self, Self::Cleanup> {
-        use complete::Drain as _;
-        use dope_sys::io::reactor::submit::Queue as _;
-        use ring::Complete as _;
-
+    pub(crate) fn empty(&mut self, probe: Identity<T>) -> Result<(), ProbeFault<T>> {
         let submit = {
             let mut queue = self.sq();
             queue.refresh();
@@ -185,14 +189,13 @@ where
             queue.len()
         };
         if submit.get() != 0 || complete.get() != 0 {
-            let cause = ProbeFault::<T>::Residual {
+            return Err(ProbeFault::<T>::Residual {
                 probe,
                 submit,
                 complete,
-            };
-            return Err(Recover::raw(self, cause.into()));
+            });
         }
-        Ok(self)
+        Ok(())
     }
 }
 
@@ -214,19 +217,11 @@ pub(crate) struct Release<T, A = register::Authority> {
     local: Invariant<T>,
 }
 
-impl<T> ring::Complete for Ring<T> {
-    type Entry = cq::Entry<T>;
-    type Queue<'a>
-        = cq::Queue<'a, T>
-    where
-        Self: 'a;
-
-    fn completion(&mut self) -> Self::Queue<'_> {
+impl<T> Ring<T> {
+    pub fn completion(&mut self) -> cq::Queue<'_, T> {
         cq::Queue::new(&mut self.mapped.completion)
     }
-}
 
-impl<T> Ring<T> {
     pub(in crate::reactor) fn into_release<A>(self, auth: A) -> Release<T, A> {
         Release {
             fd: self.fd,
@@ -261,55 +256,34 @@ impl<T: complete::raw::Token> create::Create for Ring<T> {
     }
 }
 
-impl<T> prepare::Prepare for Ring<T> {
-    type Cancel = kernel::Errno<error::Register<24>>;
-    type Files = kernel::Errno<error::Register<13>>;
-    type Range = kernel::Errno<error::Register<25>>;
-
-    fn prepare<const FILES: u32, const RANGE: u32>(
-        mut self,
+impl<T> Ring<T> {
+    pub fn prepare<const FILES: u32, const RANGE: u32>(
+        &mut self,
         files: bounded::raw::U32<1, FILES>,
         range: Option<bounded::raw::U32<1, RANGE>>,
-    ) -> Result<
-        Self,
-        (
-            Self,
-            prepare::Rejection<Self::Cancel, Self::Files, Self::Range>,
-        ),
-    > {
+    ) -> Result<(), crate::Admission> {
         use prepare::{Feature, Rejection};
 
-        let mut admit = || {
-            if self.features & ffi::FEATURE_EXT_ARG == 0 {
-                return Err(Rejection::Feature(Feature::ExtendedArguments));
-            }
-            if self.features & ffi::FEATURE_NODROP == 0 {
-                return Err(Rejection::Feature(Feature::NoDrop));
-            }
-            if self.features & ffi::FEATURE_CQE_SKIP == 0 {
-                return Err(Rejection::Feature(Feature::SkipCompletionOnSuccess));
-            }
-            let mut registry = self.registry();
-            registry.cancel_all().map_err(Rejection::Cancel)?;
-            registry.sparse_files(files).map_err(Rejection::Files)?;
-            if let Some(range) = range {
-                let len = range.abs_diff(bounded::raw::U32::exact::<1>());
-                registry.file_range(len).map_err(Rejection::Range)?;
-            }
-            Ok(())
-        };
-        match admit() {
-            Ok(()) => Ok(self),
-            Err(cause) => Err((self, cause)),
+        if self.features & ffi::FEATURE_EXT_ARG == 0 {
+            return Err(Rejection::Feature(Feature::ExtendedArguments));
         }
+        if self.features & ffi::FEATURE_NODROP == 0 {
+            return Err(Rejection::Feature(Feature::NoDrop));
+        }
+        if self.features & ffi::FEATURE_CQE_SKIP == 0 {
+            return Err(Rejection::Feature(Feature::SkipCompletionOnSuccess));
+        }
+        let mut registry = self.registry();
+        registry.cancel_all().map_err(Rejection::Cancel)?;
+        registry.sparse_files(files).map_err(Rejection::Files)?;
+        if let Some(range) = range {
+            let len = range.abs_diff(bounded::raw::U32::exact::<1>());
+            registry.file_range(len).map_err(Rejection::Range)?;
+        }
+        Ok(())
     }
-}
 
-impl<T> inspect::Inspect for Ring<T> {
-    type Code = op::Code;
-    type Register = kernel::Errno<error::Register<8>>;
-
-    fn inspect(&mut self) -> Result<(), inspect::Unsupported<Self::Code, Self::Register>> {
+    pub fn inspect(&mut self) -> Result<(), crate::Unsupported> {
         use inspect::Unsupported;
 
         use crate::reactor::op::{buffers, controls, files, messages, sockets};
@@ -372,59 +346,33 @@ impl<T> io::Close for Release<T> {
     }
 }
 
-impl<T> ring::Access for Ring<T> {
-    type Token = T;
-    type Target = sq::Fixed;
-    type File = owned::Occupied;
-    type Queue<'a>
-        = sq::raw::Queue<'a, T>
-    where
-        Self: 'a,
-        T: complete::raw::Token;
-    type Enter<'a>
-        = Enter<'a, T>
-    where
-        Self: 'a;
-    type Registry<'a>
-        = Register<'a, T>
-    where
-        Self: 'a;
-    fn sq(&mut self) -> sq::raw::Queue<'_, T>
+impl<T> Ring<T> {
+    pub fn sq(&mut self) -> sq::raw::Queue<'_, T>
     where
         T: complete::raw::Token,
     {
         sq::raw::Queue::new(&mut self.mapped.sq)
     }
-    fn enter(&mut self) -> Enter<'_, T> {
+    pub fn enter(&mut self) -> Enter<'_, T> {
         Enter::new(&mut self.mapped.sq, self.fd.target())
     }
-    fn registry(&mut self) -> Register<'_, T> {
+    pub fn registry(&mut self) -> Register<'_, T> {
         Register::new(&self.fd)
     }
-}
-
-impl<T> ring::Owner for Ring<T> {
-    type Registered = owned::Registered<T>;
-    type Registration = register::Attempt<T>;
-    type Closing = Held<Closing<T>, owned::Occupied>;
-    fn try_register(self) -> Result<owned::Registered<T>, register::Attempt<T>> {
+    pub fn try_register<'p>(
+        self,
+        failed: slot::raw::Vacant<'p, register::Attempt<T>>,
+    ) -> Result<owned::Registered<T>, Occupied<'p, register::Attempt<T>>> {
         let auth = match register::Authority::register(&self.fd) {
             Ok(auth) => auth,
-            Err(error) => return Err(register::Attempt::new(self, error)),
+            Err(error) => return Err(failed.insert(register::Attempt::new(self, error))),
         };
         Ok(owned::Registered::new(self, auth))
-    }
-    fn close_file(self, file: Self::File) -> Result<(), Self::Closing> {
-        use io::Close as _;
-        match self.try_close() {
-            Ok(()) => Ok(()),
-            Err(ring) => Err(crate::reactor::Held::new(ring, file)),
-        }
     }
 }
 
 mod session;
-mod states;
+pub mod teardown;
 
 mod ready;
 

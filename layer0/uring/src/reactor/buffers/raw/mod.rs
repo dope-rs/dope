@@ -1,7 +1,7 @@
 mod context;
-pub(crate) use context::Context;
+pub use context::Context;
 mod fixed;
 mod pending;
 mod producer;
-pub(crate) use producer::Producer;
+pub use producer::Producer;
 mod storage;

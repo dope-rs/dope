@@ -15,18 +15,15 @@ impl<'a, T: complete::raw::Token> submit::Poll<'a, T> for Poll<'a, T> {
     type Entry = sq::Submit<'a, T>;
 
     fn new(source: register::Source<'a>, token: T) -> Self {
-        let entry = controls::poll(source, false).user_data(token);
+        let entry = controls::poll::<false>(source).user_data(token);
         Self { entry }
     }
 
     fn multi(file: fd::BorrowedFd<'a>, token: T) -> Self {
-        let entry = controls::poll(
-            register::Source {
-                fd: file,
-                interest: register::Interest::Readable,
-            },
-            true,
-        )
+        let entry = controls::poll::<true>(register::Source {
+            fd: file,
+            interest: register::Interest::Readable,
+        })
         .user_data(token);
         Self { entry }
     }

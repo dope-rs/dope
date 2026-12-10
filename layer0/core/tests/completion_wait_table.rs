@@ -14,8 +14,8 @@ use dope_core::driver::{
     },
     settings::{self, Config},
 };
+use dope_test::alloc::Tracker;
 use dope_test::harness::Executor;
-use dope_test::{alloc::Tracker, reclaim};
 
 const CONFIG: Config = Config::new(
     settings::QueueLayout::fixed::<4096, 65_536>(),
@@ -28,9 +28,8 @@ const CONFIG: Config = Config::new(
 
 #[test]
 fn rearm_is_affine() {
-    let mut reports = reclaim::Events(Vec::new());
     Executor((), CONFIG)
-        .try_run(&mut reports, |scope| {
+        .try_clean(|scope| {
             let (_, context, schedule) = scope.split();
             let turn = schedule.begin_at(Sample::new(Instant::now()));
             let driver = context.context();
@@ -54,7 +53,7 @@ fn rearm_is_affine() {
             let wake_a = wake::Waker::from(slot_a.target());
             let wake_b = wake::Waker::from(slot_b.target());
 
-            let ((), alloc) = Tracker::usage(|| {
+            Tracker::no_alloc(|| {
                 let mut wait = None;
                 let mut occupied = None;
                 first.try_keep(&mut wait, &wake_a).expect("first owner");
@@ -90,7 +89,6 @@ fn rearm_is_affine() {
                     .try_keep(&mut occupied, &wake_a)
                     .expect("reuse after release");
             });
-            assert_eq!(alloc, (0, 0));
 
             assert!(matches!(slot_a.take(), Readiness::Ready));
             assert!(matches!(slot_b.take(), Readiness::Ready));
@@ -99,18 +97,12 @@ fn rearm_is_affine() {
             assert_eq!(release, [0, 1]);
         })
         .expect("native lifecycle");
-    assert!(
-        reports.0.is_empty(),
-        "unexpected reclaimed operations: {:?}",
-        reports.0
-    );
 }
 
 #[test]
 fn foreign_keeps_owner() {
-    let mut reports = reclaim::Events(Vec::new());
     Executor((), CONFIG)
-        .try_run(&mut reports, |scope| {
+        .try_clean(|scope| {
             let (_, context, schedule) = scope.split();
             let _turn = schedule.begin_at(Sample::new(Instant::now()));
             let driver = context.context();
@@ -147,9 +139,4 @@ fn foreign_keeps_owner() {
             assert!(!driver.ready().has_ready());
         })
         .expect("native lifecycle");
-    assert!(
-        reports.0.is_empty(),
-        "unexpected reclaimed operations: {:?}",
-        reports.0
-    );
 }

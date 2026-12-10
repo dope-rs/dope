@@ -80,9 +80,19 @@ unsafe impl<'d> executor::raw::App<'d> for Ready<'_, 'd> {
 }
 
 pub struct Seen<'a> {
-    pub count: &'a Cell<usize>,
-    pub expected: usize,
-    pub first: Option<usize>,
+    count: &'a Cell<usize>,
+    expected: usize,
+    first: Option<usize>,
+}
+
+impl<'a> Seen<'a> {
+    pub fn new(count: &'a Cell<usize>, expected: usize) -> Self {
+        Self {
+            count,
+            expected,
+            first: None,
+        }
+    }
 }
 
 impl<'d> root::Root<'d> for Seen<'_> {

@@ -46,10 +46,11 @@ pub struct GsoPacket<'packet, 'batch> {
 }
 
 impl<'batch> GsoBatch<'batch> {
-    pub fn new(limits: GsoLimits, bytes: &'batch mut Vec<u8>) -> Self {
+    pub fn new(limits: GsoLimits, bytes: &'batch mut Vec<u8>, wire: usize) -> Self {
         bytes.clear();
+        let maximum = limits.max_bytes().into_raw();
         Self {
-            end: bytes.capacity(),
+            end: wire.min(bytes.capacity()).min(maximum),
             bytes,
             shape: None,
             limits,
@@ -66,17 +67,15 @@ impl<'batch> GsoBatch<'batch> {
     }
 
     pub fn reserve(&mut self, outer: u16, overhead: usize) -> Option<GsoPacket<'_, 'batch>> {
-        if let Some(shape) = self.shape
-            && (shape.sealed || usize::from(shape.packets.get()) >= self.limits.capacity().count())
-        {
-            return None;
-        }
-        let room = self.limits.max_bytes().into_raw() - self.bytes.len();
-        let mut outer = usize::from(outer).min(room);
-        if let Some(shape) = self.shape {
-            outer = outer.min(usize::from(shape.width.get()));
-        }
-        let capacity = outer.min(self.end - self.bytes.len());
+        let outer = if let Some(shape) = self.shape {
+            if shape.sealed || usize::from(shape.packets.get()) >= self.limits.capacity().count() {
+                return None;
+            }
+            outer.min(shape.width.get())
+        } else {
+            outer
+        };
+        let capacity = usize::from(outer).min(self.end - self.bytes.len());
         if capacity <= overhead {
             return None;
         }
@@ -123,23 +122,25 @@ where
             }
         };
         let bytes = transfer::Length::len(&payload);
-        if bytes.is_greater(limits.bytes) {
+        let maximum = limits.max_bytes();
+        if bytes.is_greater(maximum) {
             return Err(Rejected::new(
                 payload.into_inner(),
                 GsoError::Shape(Shape::Batch {
                     actual: bytes,
-                    maximum: limits.bytes,
+                    maximum,
                 }),
             ));
         }
         let count = bytes.into_raw().div_ceil(usize::from(size.get()));
-        if count < 2 || count > limits.capacity().count() {
+        let maximum = limits.capacity().count();
+        if count < 2 || count > maximum {
             return Err(Rejected::new(
                 payload.into_inner(),
                 GsoError::Shape(Shape::Segments {
                     actual: count,
                     minimum: 2,
-                    maximum: limits.capacity().count(),
+                    maximum,
                 }),
             ));
         }
@@ -148,7 +149,7 @@ where
             gso: Some((
                 GsoSegment {
                     size,
-                    gso: limits.gso,
+                    gso: limits.0,
                 },
                 Segments::from_count(count as u16),
             )),
@@ -239,7 +240,7 @@ where
             Some((
                 GsoSegment {
                     size: shape.width,
-                    gso: limits.gso,
+                    gso: limits.0,
                 },
                 Segments::from_count(shape.packets.get()),
             ))
@@ -289,6 +290,6 @@ impl GsoPacket<'_, '_> {
 }
 
 const _: () = {
-    assert!(size_of::<GsoBatch>() == 5 * size_of::<usize>());
+    assert!(size_of::<GsoBatch>() <= 4 * size_of::<usize>());
     assert!(size_of::<GsoPacket<'static, 'static>>() == size_of::<usize>());
 };

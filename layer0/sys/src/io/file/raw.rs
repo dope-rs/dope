@@ -1,4 +1,5 @@
 use std::{
+    iter,
     mem::MaybeUninit,
     os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd},
     slice,
@@ -6,7 +7,10 @@ use std::{
 
 use o3::{
     base::num::bounded,
-    buffer::bytes::{self, bounded::MAX},
+    buffer::bytes::{
+        self,
+        bounded::{MAX, Value},
+    },
 };
 
 use crate::{Errno, io, kernel};
@@ -23,6 +27,19 @@ pub unsafe trait Directory: kernel::raw::Source {
     type Stream;
     type Watch;
     type Events<'a>: Iterator<Item = watch::Event<'a>>;
+    const WATCH_CHANGES: bool = false;
+
+    fn watch_dir(_dir: BorrowedFd<'_>) -> Result<Option<Self::Watch>, Errno> {
+        Ok(None)
+    }
+
+    /// Each record names a changed entry or invalidates the whole watch.
+    fn read_changes<'a>(
+        _watch: &Self::Watch,
+        _output: &'a mut [MaybeUninit<u8>; 4096],
+    ) -> Result<impl Iterator<Item = Option<&'a [u8]>>, Errno> {
+        Ok(iter::empty())
+    }
 
     /// # Safety
     /// Bytes contain complete initialized native records for this watch,
@@ -162,16 +179,33 @@ pub(super) fn read<'a, S: kernel::raw::Source + ?Sized, E: From<Errno>>(
     output: &'a mut [MaybeUninit<u8>],
     offset: file::Offset,
 ) -> Result<&'a mut [u8], E> {
-    // SAFETY: pread initializes the returned prefix only, retains the descriptor and accepts this off_t.
+    let count = pread(file, output, offset);
+    // SAFETY: pread initialized exactly the prefix reported in count.
+    unsafe { Ok(io::raw::Buffer::try_native::<S, E>(output, count)?.assume_init_mut()) }
+}
+
+fn pread(file: BorrowedFd<'_>, output: &mut [MaybeUninit<u8>], offset: file::Offset) -> isize {
+    // SAFETY: output is writable and the absolute offset fits off_t.
     unsafe {
-        let count = libc::pread(
+        libc::pread(
             file.as_raw_fd(),
             output.as_mut_ptr().cast(),
             output.len(),
             offset.get() as libc::off_t,
-        );
-        Ok(io::raw::Buffer::try_native::<S, E>(output, count)?.assume_init_mut())
+        )
     }
+}
+
+pub(super) fn read_count<S: errno::Source + ?Sized, E: From<Errno>>(
+    file: BorrowedFd<'_>,
+    output: Value<&mut [MaybeUninit<u8>]>,
+    offset: file::Offset,
+) -> Result<bounded::raw::U32<0, { MAX as u32 }>, E> {
+    use kernel::raw::Status;
+
+    let count = pread(file, output.into_inner(), offset);
+    // SAFETY: the admitted output bounds a completed read to i32::MAX.
+    Ok(unsafe { Status::from_count(count).try_count::<S, E>()? }.bounded())
 }
 
 pub(super) fn metadata<S: errno::Source + ?Sized, E: From<Errno>>(

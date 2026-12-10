@@ -1,3 +1,4 @@
+use o3::{base::num::bounded, buffer::bytes::bounded::MAX};
 use std::os::fd;
 
 use dope_sys::{
@@ -23,6 +24,8 @@ pub struct Keyed<C: entry::Context, B> {
 }
 
 impl<C: entry::Context, B> Event<C, B> {
+    pub const SHUTDOWN: Self = Self(None);
+
     fn new(ud: Key<C>, state: Native<C, B>) -> Self {
         Self(Some(Keyed { ud, state }))
     }
@@ -140,30 +143,46 @@ impl<C: entry::Context, B: dope_sys::Buffer> retry::Complete<C::Writer> for Even
 }
 
 impl<C: entry::Context, B> entry::Create<C::Outbound, C::Handle> for Event<C, B> {
-    type Key = Key<C>;
-    type Output = Self;
-
     fn created(ud: Key<C>, slot: C::Outbound, result: Result<C::Handle, socket::Create>) -> Self {
         Self::new(ud, Native::Create { slot, result })
     }
 }
 
-impl<C: entry::Context, B> entry::Event<C> for Event<C, B> {
-    fn opened(ud: Key<C>, result: Result<fd::OwnedFd, Errno>) -> Self {
+impl<C: entry::Context, B> Event<C, B> {
+    pub(crate) fn opened(ud: Key<C>, result: Result<fd::OwnedFd, Errno>) -> Self {
         Self::new(ud, Native::Open { result })
     }
 
-    fn written(ud: Key<C>, result: Bytes<C>) -> Self {
-        Self::new(ud, Native::Write { result })
+    pub(crate) fn write(
+        ud: Key<C>,
+        result: Result<bounded::raw::U32<0, { MAX as u32 }>, Errno>,
+    ) -> Self {
+        Self::new(
+            ud,
+            Native::Write {
+                result: C::Writer::sent(result.map(Into::into)),
+            },
+        )
     }
 
-    fn read(ud: Key<C>, result: Bytes<C>) -> Self {
-        Self::new(ud, Native::Read { result })
+    pub(crate) fn read(
+        ud: Key<C>,
+        result: Result<bounded::raw::U32<0, { MAX as u32 }>, Errno>,
+    ) -> Self {
+        Self::new(
+            ud,
+            Native::Read {
+                result: C::Writer::sent(result.map(Into::into)),
+            },
+        )
     }
 
-    fn synced(ud: Key<C>, result: Unit<C>) -> Self {
-        Self::new(ud, Native::Sync { result })
+    pub(crate) fn sync(ud: Key<C>, result: Result<(), Errno>) -> Self {
+        Self::new(
+            ud,
+            Native::Sync {
+                result: C::Writer::connected(result),
+            },
+        )
     }
-
-    const SHUTDOWN: Self = Self(None);
 }

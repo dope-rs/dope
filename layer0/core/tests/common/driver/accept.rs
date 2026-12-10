@@ -128,10 +128,10 @@ impl<'d> Next<'_, 'd> {
         Q: executor::Startup,
     {
         let timeout = Duration::from_secs(1);
-        app.drive_on(timeout, Ready).map_err(Failure::Drive)?;
+        app.drive(timeout, Ready).map_err(Failure::Drive)?;
         let peer = TcpStream::connect(address).map_err(Failure::Peer)?;
         peer.set_nonblocking(true).map_err(Failure::Peer)?;
-        match app.drive_on(timeout, self).map_err(Failure::Drive)? {
+        match app.drive(timeout, self).map_err(Failure::Drive)? {
             Kind::Accept(done) => Ok((peer, done)),
             _ => Err(Failure::Kind),
         }

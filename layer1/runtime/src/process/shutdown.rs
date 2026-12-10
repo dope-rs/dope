@@ -1,7 +1,10 @@
 use dope_core::{dope_sys::engine::register::Interest, executor};
 use std::{mem, os::fd};
 
-use dope_core::driver::{Seed, life::domain, result::Kernel, settings};
+use dope_core::{
+    Errno,
+    driver::{Seed, life::domain, settings},
+};
 
 use crate::process::{control, failure::bus, gate};
 
@@ -35,7 +38,7 @@ impl<'run> Shutdown<'run> {
     pub(super) fn try_bind<'p>(
         self,
         config: settings::Config,
-        seed: impl TryInto<Seed, Error: Into<Kernel>>,
+        seed: impl TryInto<Seed, Error: Into<Errno>>,
         place: &'p mut domain::Place<Self>,
     ) -> Result<domain::Generation<'p, Self>, executor::Error<'p>> {
         let terminal = self.terminal();

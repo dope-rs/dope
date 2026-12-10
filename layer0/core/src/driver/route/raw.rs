@@ -1,19 +1,6 @@
-use core::{convert, mem, num};
+use core::{mem, num};
 
-use o3::{
-    alloc,
-    base::marker::ThreadBound,
-    depot,
-    depot::{
-        arena::slab::{
-            self, entries,
-            external::{self, errors, shared},
-            lookup,
-        },
-        capacity,
-        index::Initialized,
-    },
-};
+use o3::{alloc, base::marker::ThreadBound, depot, depot::capacity};
 
 use crate::driver::{
     route,
@@ -54,56 +41,6 @@ unsafe impl alloc::raw::Extent for table::Capacity {
     }
 }
 
-/// Raw consuming access to one shared route table.
-#[repr(transparent)]
-pub struct Cell<'a, T, Tag: route::Tag> {
-    pub(in crate::driver::route) inner: &'a shared::Storage<T, route::Epoch, Tag>,
-}
-
-type Allocation<'a, T, Tag> = depot::raw::Proof<
-    (&'a shared::Storage<T, route::Epoch, Tag>, u32),
-    Initialized<entries::Allocated>,
->;
-
-/// A position admitted in the retained route storage allocation.
-pub struct Slot<'a, T, Tag: route::Tag>(Allocation<'a, T, Tag>);
-
-impl<'a, T, Tag: route::Tag> Slot<'a, T, Tag> {
-    pub fn vacancy(
-        self,
-    ) -> Result<external::Vacant<'a, T, route::Epoch, Tag, entries::Interior<true>>, slab::Vacancy>
-    {
-        external::Vacant::allocated(self.0)
-    }
-
-    pub fn try_entry(
-        self,
-    ) -> Result<table::Current<'a, T, Tag>, lookup::Error<(), convert::Infallible>> {
-        Ok(table::Current(external::Occupied::allocated(self.0)?))
-    }
-
-    pub fn try_key(
-        self,
-        epoch: route::Epoch,
-    ) -> Result<table::Current<'a, T, Tag>, errors::Lookup<route::Epoch, Tag, ()>> {
-        Ok(table::Current(external::Occupied::try_bound(
-            self.0, epoch,
-        )?))
-    }
-}
-
-// SAFETY: this projects the exact retained route table's allocated position.
-unsafe impl<'a, T, Tag: route::Tag> depot::raw::Project<indices::SlotIndex, entries::Allocated>
-    for Cell<'a, T, Tag>
-{
-    type Output = Slot<'a, T, Tag>;
-
-    unsafe fn project(self, index: indices::SlotIndex) -> Self::Output {
-        // SAFETY: the consumed proof retains this identical backing allocation.
-        Slot(unsafe { depot::raw::Proof::new((self.inner, index.raw())) })
-    }
-}
-
 impl<'d, Tag: route::Tag> Identity<'d, Tag> {
     pub const VACANT: Self = Self(None);
 
@@ -139,11 +76,6 @@ pub(crate) struct Auxiliary(u32);
 impl Auxiliary {
     pub(crate) const fn from_meta(meta: u64) -> Self {
         Self(((meta & route::AUX_MASK) >> route::AUX_SHIFT) as u32)
-    }
-
-    pub(crate) const fn with_bits(self, mask: u8, value: u8) -> Self {
-        let mask = mask as u32;
-        Self((self.0 & !mask) | (value as u32 & mask))
     }
 
     pub(crate) const fn raw(self) -> u32 {

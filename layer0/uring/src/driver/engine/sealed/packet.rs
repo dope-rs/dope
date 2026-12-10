@@ -1,31 +1,24 @@
 use crate::{
-    Backend,
     driver::{
         engine::{
             Decoded, Engine, NativeControl, NativeFault, NativeKey, NativeReturned, NativeSlot,
-            Violation, parts::Parts,
+            Violation, parts::Parts, sealed::owned,
         },
         tuning::Progress as _,
     },
-    reactor::cq,
+    reactor::cq::{flags::Flags, outcome::Outcome},
 };
 use dope_sys::{
     Errno,
     engine::{Mode, ring},
     io::{
-        file,
         reactor::{
-            complete::{
-                Decode, Entry as _, Flags as _, Outcome as _, Record as _,
-                flags::{Flow, Meta as _},
-            },
-            event::{self, Connect, Entry, Kind, fault, kind},
+            complete::{Decode, flags::Flow},
+            event::{self, Connect, Entry, Item, Kind, fault, kind},
         },
-        socket::{self, option::tuning::Occupied as _},
+        socket::{self, option::tuning::Occupied},
     },
-    kernel::Returned as _,
     memory::{self, buffer},
-    ring::ready::{Complete as _, Ready as _},
     table::{
         Slots, reclaim,
         token::{
@@ -39,15 +32,11 @@ use o3::{
     buffer::storage::provided::{self, native},
     mem::{quota, slot},
 };
-use std::{mem::MaybeUninit, ops::ControlFlow, os::fd::OwnedFd};
+use std::{mem::MaybeUninit, ops::ControlFlow};
 
 type ByteEntry<F, K> = Entry<F, K, Result<<F as host::Flight>::Length, Errno>>;
-type Delivery<'event, 'd, F> = Option<
-    Result<
-        Option<slot::Occupied<'event, event::raw::Completion<'d, F>>>,
-        <F as host::Flight>::Fault,
-    >,
->;
+type Delivery<'event, 'd, F> =
+    Option<Result<Option<event::raw::Delivery<'event, 'd, F>>, <F as host::Flight>::Fault>>;
 
 pub(in crate::driver::engine) struct Packet<'d, C: ring::Context, B, F: host::Flight> {
     pub(super) parts: Parts<C, F>,
@@ -69,12 +58,12 @@ where
         output: slot::raw::Vacant<'event, Self>,
         backend: &mut Engine<C>,
     ) -> Option<Option<slot::Occupied<'event, Self>>> {
-        let (ring, tuning) = ring::Backend::split(backend);
+        let (ring, tuning) = backend.split();
         let parts = match tuning.next(ring.submission()) {
             Some(Some(tune)) => crate::Observed::new(
                 C::Token::tuning(tune),
-                cq::Outcome::from_error(Errno::CANCELED),
-                cq::Flags::new(0),
+                Outcome::from_error(Errno::CANCELED),
+                Flags::new(0),
             ),
             Some(None) => return Some(None),
             None => ring.pop()?.into_parts(),
@@ -142,7 +131,7 @@ where
         status: &mut ControlFlow<()>,
         observer: &O,
         output: slot::raw::Vacant<'event, event::raw::Completion<'d, F>>,
-    ) -> Result<Option<slot::Occupied<'event, event::raw::Completion<'d, F>>>, F::Fault>
+    ) -> Result<Option<event::raw::Delivery<'event, 'd, F>>, F::Fault>
     where
         D: host::raw::Drain<Key = NativeKey<C>, Flight<'d> = F> + 'd,
         A: Slots<F, Index = NativeSlot<C>, Capacity = H> + AsRef<D::Driver<'d>>,
@@ -158,7 +147,10 @@ where
                 let Some(flight) = (unsafe { loan.flights.bind(key, fds.as_ref()) }) else {
                     return Err(self.parts.unbound());
                 };
-                return Ok(Some(self.resolve(flight, fds, output)?));
+                let (kind, route) = flight.routing();
+                let event = self.resolve(flight, kind, fds, output)?;
+                // SAFETY: this event consumed the same bound flight as the route.
+                return Ok(Some(unsafe { event::raw::Delivery::new(route, event) }));
             }
             token::Decoded::Framework(control) => match self.parts.frame(control) {
                 frame::Control::Shutdown => {
@@ -204,6 +196,7 @@ where
     fn resolve<'event, A, R>(
         &mut self,
         flight: F,
+        observed: kind::Native,
         fds: &A,
         output: slot::raw::Vacant<'event, event::raw::Completion<'d, F>>,
     ) -> Result<slot::Occupied<'event, event::raw::Completion<'d, F>>, F::Fault>
@@ -211,7 +204,7 @@ where
         A: Slots<F, Index = NativeSlot<C>, Capacity = H> + AsRef<R>,
         R: buffer::Access<native::raw::Root<'d, B>, F::Exhausted, Capacity = N>,
     {
-        let event = match flight.kind().into() {
+        let event = match observed.into() {
             kind::Shape::Socket(proof) => {
                 if let Err(cause) = self.parts.plain() {
                     return Err(self.parts.reject_bound(flight, cause));
@@ -240,11 +233,21 @@ where
             }
             kind::Shape::Open(proof) => {
                 // SAFETY: this flight owns the open result through delivery.
-                let value = match unsafe { self.open() } {
+                let value = match unsafe { owned::decode::<false, _, _, _, _, _, _>(&self.parts) } {
                     Ok(value) => value,
                     Err(cause) => return Err(self.parts.reject_bound(flight, cause)),
                 };
                 Kind::Open(Entry::new(flight, proof, Flow::Last).with_value(value)).into()
+            }
+            kind::Shape::AcceptFd(proof) => {
+                // SAFETY: this accept flight uniquely owns the native result.
+                let value = match unsafe { owned::decode::<true, _, _, _, _, _, _>(&self.parts) } {
+                    Ok(value) => value,
+                    Err(cause) => return Err(self.parts.reject_bound(flight, cause)),
+                };
+                let flow = self.parts.flow();
+                Kind::AcceptFd(Entry::new(flight, proof, flow).with_value(Item::new(flow, value)))
+                    .into()
             }
             kind::Shape::Accept(proof) => {
                 let value = match self.accepting(fds) {
@@ -339,6 +342,13 @@ where
                 )
                 .into()
             }
+            kind::Shape::Poll(proof) => {
+                let value = match self.parts.poll() {
+                    Ok(value) => value,
+                    Err(cause) => return Err(self.parts.reject_bound(flight, cause)),
+                };
+                Kind::Poll(Entry::new(flight, proof, Flow::Last).with_value(value)).into()
+            }
             kind::Shape::Sync(proof) => {
                 let value = match self.parts.unit() {
                     Ok(value) => value,
@@ -401,7 +411,7 @@ where
         fds: &A,
         control: NativeControl<C>,
         output: slot::raw::Vacant<'event, event::raw::Completion<'d, F>>,
-    ) -> Result<slot::Occupied<'event, event::raw::Completion<'d, F>>, F::Fault>
+    ) -> Result<event::raw::Delivery<'event, 'd, F>, F::Fault>
     where
         D: host::raw::Drain<Key = NativeKey<C>, Flight<'d> = F> + 'd,
         A: AsRef<D::Driver<'d>>,
@@ -417,15 +427,10 @@ where
                 fault::Violation::Stale(echo),
             ));
         };
-        let observed = flight.kind();
+        let (observed, route) = flight.routing();
         let event = match observed.into() {
             kind::Shape::Connect(proof) => {
-                let failed = state.is_failed();
-                state.clear();
-                let value = match outcome {
-                    Ok(_) => Ok(()),
-                    Err(error) => Err(classify(error, failed)),
-                };
+                let value = connected(state, outcome);
                 Kind::Connect(Entry::new(flight, proof, Flow::Last).with_value(value)).into()
             }
             kind::Shape::Tuning(proof) => {
@@ -441,17 +446,8 @@ where
                 ));
             }
         };
-        Ok(output.insert(event))
-    }
-
-    /// # Safety
-    /// The paired open completion transfers its descriptor exactly once.
-    pub(super) unsafe fn open(&self) -> Decoded<OwnedFd, C, F, S, N, H, J> {
-        self.parts.plain()?;
-        // SAFETY: the caller holds the original, unconsumed native open result.
-        unsafe { <Backend as file::raw::Completion>::open(self.parts.raw.outcome) }
-            .map_err(crate::error::Returned::invalid)
-            .map_err(fault::Violation::Outcome)
+        // SAFETY: both successful tuning arms settle the flight that supplied the route.
+        Ok(unsafe { event::raw::Delivery::new(route, output.insert(event)) })
     }
 
     pub(super) fn ended<V>(
@@ -477,10 +473,15 @@ where
     }
 }
 
-pub(super) fn classify(errno: Errno, failed: bool) -> Connect {
-    if failed {
-        Connect::Option(errno)
-    } else {
-        Connect::Connect(errno)
+pub(super) fn connected<E>(
+    state: impl Occupied<E>,
+    outcome: Result<u32, Errno>,
+) -> Result<(), Connect> {
+    let failed = state.is_failed();
+    state.clear();
+    match outcome {
+        Err(errno) if failed => Err(Connect::Option(errno)),
+        Err(errno) => Err(Connect::Connect(errno)),
+        Ok(_) => Ok(()),
     }
 }

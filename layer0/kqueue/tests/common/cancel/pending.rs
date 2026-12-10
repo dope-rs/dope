@@ -1,19 +1,15 @@
 use std::num::{NonZero, NonZeroUsize};
 
-use dope_kqueue::Backend;
+use dope_kqueue::{reactor::input::sealed, store::done};
 use dope_sys::{
     io::{
         reactor,
-        reactor::{
-            complete::{self, Queue as _},
-            read,
-            ready::Poll as _,
-        },
+        reactor::{complete::Queue as _, read, ready::Poll as _},
     },
     table::{
         self, Files as _, change,
         change::Interest as _,
-        registry::{self, Entry as _, State as _, Vacancy as _},
+        registry::{self, Entry as _, Vacancy as _},
     },
 };
 use o3::{alloc, depot::map::Plan};
@@ -28,9 +24,10 @@ use crate::common::{
     socket,
 };
 
-type Entry = <Backend as read::Source>::Entry<Context>;
-type Registry = <Backend as read::Source>::Registry<Context>;
-type Queue = <Backend as complete::Source>::Queue<Event, NonZero<u32>>;
+type Entry = sealed::Slot<Context>;
+use dope_kqueue::reactor::input::sealed::registry::Reads;
+
+type Queue = done::Queue<Event, NonZero<u32>>;
 type Id = <Entry as registry::Entry>::File;
 
 type Index = <Slots as change::raw::Slots>::Index;
@@ -51,14 +48,14 @@ pub enum Error {
 
 pub struct Pending {
     pub files: Files,
-    pub reads: Registry,
+    pub reads: Reads<Context>,
     pub poll: Poll,
     pub queue: Queue,
     pub peer: socket::Peer,
 }
 
 pub(crate) fn insert(
-    reads: &mut Registry,
+    reads: &mut Reads<Context>,
     entry: Entry,
 ) -> Result<NonZeroUsize, (Entry, registry::Failure)> {
     Ok(reads.try_vacant(entry)?.insert())
@@ -66,9 +63,9 @@ pub(crate) fn insert(
 
 impl Pending {
     pub fn try_new() -> Result<Self, Error> {
-        use read::raw::Entry as _;
+        use read::Entry as _;
         let mut files = Files::try_new(Layout).map_err(Error::Allocation)?;
-        let mut reads = Registry::try_new(Plan::fixed::<2>()).map_err(Error::Allocation)?;
+        let mut reads = Reads::<Context>::try_new(Plan::fixed::<2>()).map_err(Error::Allocation)?;
         let (socket, peer) = socket::try_pair().map_err(Error::Socket)?;
         files
             .install(Physical::at::<1>(), socket)

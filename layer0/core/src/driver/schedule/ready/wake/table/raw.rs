@@ -120,7 +120,7 @@ impl<'target, 'd> Slot<'target, 'd> {
     unsafe fn detach<const FRONT: bool>(
         self,
         entry: &'target Entry<'d>,
-    ) -> links::Detached<'target> {
+    ) -> links::raw::Detached<'target> {
         // SAFETY: the caller identified this linked hook in this table and its head status.
         unsafe {
             self.table.links.detach_hook::<FRONT, 0, _>(

@@ -69,19 +69,16 @@ impl<'a, T> Enter<'a, T> {
     }
 }
 
-impl<T> enter::Enter for Enter<'_, T> {
-    type Error = kernel::Errno<error::Enter>;
-    type Timeout = Timeout;
-
-    fn try_submit(self) -> Result<(), Self::Error> {
+impl<T> Enter<'_, T> {
+    pub fn try_submit(self) -> Result<(), kernel::Errno<error::Enter>> {
         self.try_enter(0)
     }
 
-    fn try_wait(self, timeout: Option<Self::Timeout>) -> Result<(), Self::Error> {
+    pub fn try_wait(self, timeout: Option<Timeout>) -> Result<(), kernel::Errno<error::Enter>> {
         wait(self.binding, self.submit, timeout)
     }
 
-    fn try_commit(self) -> Result<enter::Progress, Self::Error> {
+    pub fn try_commit(self) -> Result<enter::Progress, kernel::Errno<error::Enter>> {
         use crate::reactor::ring::ffi;
 
         let progress = self.sq_flags & (ffi::SQ_TASKRUN | ffi::SQ_CQ_OVERFLOW) != 0;

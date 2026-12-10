@@ -88,13 +88,12 @@ impl Len {
         Self::try_new(actual)
     }
 
-    /// Returns the positive remainder, or `None` when `used` exhausts it.
+    /// Returns the remaining count, or `None` if `used` exceeds it.
     #[must_use]
-    pub const fn checked_sub(self, used: Self) -> Option<NonZero> {
-        if self.0.get() <= used.0.get() {
-            None
-        } else {
-            NonZero::new(self.abs_diff(used))
+    pub const fn checked_sub(self, used: Self) -> Option<Self> {
+        match self.0.checked_sub(used.0) {
+            Some(left) => Some(Self(left)),
+            None => None,
         }
     }
 
@@ -125,10 +124,6 @@ impl Len {
 
     pub const fn is_greater(self, other: Self) -> bool {
         self.0.get() > other.0.get()
-    }
-
-    pub const fn is_at_least(self, other: Self) -> bool {
-        self.0.get() >= other.0.get()
     }
 
     #[must_use]

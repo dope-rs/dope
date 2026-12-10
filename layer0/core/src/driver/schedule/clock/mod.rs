@@ -60,6 +60,14 @@ impl<'d, E: Copy> Check<'d, E> {
         Self { deadline, error }
     }
 
+    pub fn check_at(self, now: Moment<'d>) -> Result<(), E> {
+        if self.deadline.is_due(now) {
+            Err(self.error)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Checks fresh monotonic time without changing the driver's turn sample.
     pub fn check(self) -> Result<(), E> {
         if self.deadline.into_raw() <= time::Instant::now() {

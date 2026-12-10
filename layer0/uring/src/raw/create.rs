@@ -1,101 +1,104 @@
+use std::{mem, ptr};
+
 use dope_sys::{
-    engine::ring::Backend as _,
-    io::socket::option::tuning::Create as _,
-    memory::buffer::provided::Context as _,
-    probe::{Build as _, Context as _, Validate as _, receive::Validate as _},
-    ring::create::{Acquire as _, Build as _, Retain as _},
-    table::permit::Create as _,
+    io::socket::option::tuning::Create as _, memory::buffer::provided::Context as _,
+    probe::Context as _, ring::create, table::permit::Create as _,
 };
 
-use o3::alloc;
+use o3::{alloc, mem::slot};
 
 use crate::{
-    Admission, Backend, Built, Cause, Created, Engine, Host, Primary, Range, Ready, Recovery,
-    Rejection, Removal, Removed, Retained, Ring, Session, Update, Validate, buffers, config,
-    engine, host, memory, num, permit, probe, ready, receive, session, sq,
+    Backend, Built, Cause, Created, Engine, Host, Primary, Release, Removal, Retained, Ring,
+    Session, buffers, config, engine, memory, num, permit, probe,
+    reactor::{ring, ring::wait::Range},
+    ready, sq,
 };
 
-impl<C, G, F> engine::raw::Create<C, G, Created<C, F>> for Backend
+impl<C, G, F> engine::raw::Create<C, G, F> for Backend
 where
     C: config::Config<G>,
     C::Layout: memory::raw::Canary,
-    Host<C>: probe::Build<Update>,
+    Host<C>: probe::Context,
     F: From<alloc::Error> + From<Cause<C>> + From<(Removal<C>, sq::Fixed)>,
-    Cause<C>: From<Primary> + From<memory::Error> + From<Admission>,
-    Ring<C::Token>: probe::Validate<
-            C::Layout,
-            Cause<C>,
-            Probe = <Host<C> as host::Context>::Probe,
-            Cleanup = Recovery<C>,
-        > + Validate<
-            C::Layout,
-            Cause<C>,
-            Removal<C>,
-            Range = Range,
-            Probe = <Host<C> as host::Context>::Probe,
-            Update = Update,
-            Cleanup = Recovery<C>,
-            Release = Removed<C>,
-        >,
-    Session<C::Token, C::Layout>: session::Create<Cause<C>, Ring = Ring<C::Token>, Cleanup = Retained<C>>
-        + receive::Validate<
-            Cause<C>,
-            Removal<C>,
-            Update = Update,
-            Cleanup = Recovery<C>,
-            Release = Removed<C>,
-        >,
 {
-    type Receive = <Self as permit::Source>::Queue<C::Key, C::Index>;
+    type Receive = <Self as permit::Source>::Queue<C::Generation, C::Index>;
+    type Cleanup = Retained<C>;
+    type Release = Release<C>;
 
-    unsafe fn try_new(config: &G) -> Result<Built<C, G>, Created<C, F>> {
-        use ready::raw::Create as _;
+    unsafe fn try_new<'p>(
+        config: &G,
+        recovery: &'p mut engine::raw::Recovery<Retained<C>, Release<C>>,
+    ) -> Result<Built<C, G>, Created<'p, C, F>> {
         let config = C::config(config);
-        let receive = Self::Receive::try_new(config.files.get() as usize)?;
+        let receive = Self::Receive::try_new(config.receivers as usize)?;
         let count = num::NonZero::<u32>::MIN.saturating_add(config.files.get() - 1);
         let tuning = C::Tuning::try_new(count)?;
-        let (ring, range) = Ring::<C::Token>::acquire(
-            config.submit,
-            config.complete,
-            config.defer,
-            config.files,
-            config.range,
-        )?;
-        let recover =
-            |result: Recovery<C>| Created::<C, F>::from(result.map_err(Retained::<C>::probe));
-        let reject = |error: Rejection<Recovery<C>, Removed<C>>| match error {
-            Rejection::Cleanup(result) => recover(result),
-            Rejection::Release(Ok(cause)) => Created::<C, F>::Refused(cause.into()),
-            Rejection::Release(Err(state)) => Created::<C, F>::Release(state),
+        let mut ring: Ring<C::Token> =
+            match ring::ffi::Map::open(config.submit, config.complete, config.defer) {
+                Ok(ring) => ring,
+                Err(create::Error::Refused(cause)) => {
+                    return Err(engine::Rejected::Refused(
+                        Cause::<C>::from(Primary::Ring(cause)).into(),
+                    ));
+                }
+                Err(create::Error::Cleanup(state)) => {
+                    return Err(recovery.cleanup(Retained::<C>::from(state)));
+                }
+            };
+        let admitted = ring
+            .prepare(config.files, config.range)
+            .map_err(Cause::<C>::from)
+            .and_then(|()| ring.inspect().map_err(Cause::<C>::from));
+        if let Err(primary) = admitted {
+            return Err(Retained::<C>::close_ring(ring, primary, recovery.cleanup_slot()).into());
+        }
+        let range = config.range.map(Range::new);
+        let place = ptr::from_mut(recovery);
+        // SAFETY: only a failed stage can return a loan of the recovery slot.
+        // Its error returns from construction before the next exclusive loan.
+        let mut ring = unsafe {
+            let session = Session::try_new::<Cause<C>, F>(ring, &mut *place)?;
+            let session = session.socket::<Cause<C>, F>(&mut *place)?;
+            let session = session.receive::<Cause<C>, F>(&mut *place)?;
+            let ring = session.finish::<Cause<C>, F>(&mut *place)?;
+            match range {
+                Some(range) => ring.accept::<C::Layout, Cause<C>, F>(range, &mut *place)?,
+                None => ring,
+            }
         };
-        let ring = ring.support().map_err(recover)?;
-        let session = <Session<C::Token, C::Layout> as session::Create<Cause<C>>>::try_new(ring)?;
-        let session = session::Create::socket(session)?;
-        let session = session.receive(Host::<C>::remove).map_err(reject)?;
-        let ring = session::Create::finish(session)?;
-        let ring = match range {
-            Some(range) => Validate::accept(ring, range, Host::<C>::release).map_err(reject)?,
-            None => ring,
-        };
-        let ring = ring.empty(Host::<C>::RING).map_err(recover)?;
+        // SAFETY: every stage completed and returned only owned state.
+        let recovery = unsafe { &mut *place };
+        if let Err(cause) = ring.empty(Host::<C>::RING) {
+            return Err(
+                Retained::<C>::close_ring(ring, cause.into(), recovery.cleanup_slot()).into(),
+            );
+        }
         let context = match buffers::raw::Context::new(config.receive) {
             Ok(context) => context,
-            Err(error) => return Err(Retained::<C>::open(ring, error).into_result().into()),
+            Err(error) => {
+                return Err(Retained::<C>::open(ring, error)
+                    .into_result(recovery.cleanup_slot())
+                    .into());
+            }
         };
         // SAFETY: a successful engine returns this exact context to its owner
         // through quiescence; every registration failure retains it through close.
-        let failed = match unsafe { Ready::new(ring, &context) } {
+        let mut failed = mem::MaybeUninit::uninit();
+        let failed = slot::raw::Vacant::new(&mut failed);
+        let failed = match unsafe { buffers::raw::Producer::ready(ring, &context, failed) } {
             Ok(ring) => return Ok((Engine::new(ring, tuning), context, receive)),
-            Err(ready::Error::Open { ring, error }) => Retained::<C>::open(ring, error),
-            Err(ready::Error::Registration { error, producer }) => {
-                Retained::<C>::registration(error, producer)
-            }
-            Err(ready::Error::Provided {
-                error,
-                ring,
-                producer,
-            }) => Retained::<C>::provided(error, ring, producer),
+            Err(failed) => match failed.take().0 {
+                ready::Error::Open { ring, error } => Retained::<C>::open(ring, error),
+                ready::Error::Registration { error, producer } => {
+                    Retained::<C>::registration(error, producer)
+                }
+                ready::Error::Provided {
+                    error,
+                    ring,
+                    producer,
+                } => Retained::<C>::provided(error, ring, producer),
+            },
         };
-        Err(failed.close(context).into())
+        Err(failed.close(context, recovery.cleanup_slot()).into())
     }
 }

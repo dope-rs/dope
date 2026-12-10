@@ -8,7 +8,7 @@ pub(crate) use token::Brand;
 pub use token::{Token, control::Control};
 
 use dope_sys::io::reactor::event::kind::{
-    Accept, Connect, Open, Read, Recv, Send, Socket, Sync, Tuning, Write,
+    Accept, Connect, Open, Poll, Read, Recv, Send, Socket, Sync, Tuning, Write,
 };
 
 use crate::driver::route;
@@ -172,6 +172,7 @@ pub trait Tag: Copy {
 pub trait Select<C: kind::Class>: Tag {}
 
 impl<const ROUTE: u8> Select<Accept> for KeyTag<ROUTE, Accept> {}
+impl<const ROUTE: u8> Select<Poll> for KeyTag<ROUTE, Poll> {}
 impl<const ROUTE: u8> Select<Recv> for KeyTag<ROUTE, Recv> {}
 impl<const ROUTE: u8> Select<Send> for KeyTag<ROUTE, Send> {}
 impl<const ROUTE: u8> Select<Socket> for KeyTag<ROUTE, Socket> {}
@@ -212,6 +213,7 @@ pub trait Identity:
     + Eq
     + hash::Hash
     + Materialize<Accept>
+    + Materialize<Poll>
     + Materialize<Recv>
     + Materialize<Send>
     + Materialize<Socket>

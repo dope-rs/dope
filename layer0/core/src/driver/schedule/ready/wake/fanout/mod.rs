@@ -8,7 +8,10 @@ use crate::{
     driver,
     driver::schedule::{
         app,
-        ready::{self, wake, wake::resident::drain},
+        ready::{
+            self,
+            wake::{Drain, Waker},
+        },
     },
 };
 
@@ -38,7 +41,7 @@ impl<'d> Set<'d> {
     pub fn try_register<'target>(
         &'target self,
         lease: &mut Registration<'target, 'd>,
-        wake: &wake::Waker<'d>,
+        wake: &Waker<'d>,
     ) -> Result<(), storage::Reject> {
         self.inner.try_keep(&mut lease.inner, *wake.key())
     }
@@ -51,13 +54,22 @@ impl<'d> Set<'d> {
         self.inner.has_pending()
     }
 
-    pub fn drain_one(&self, work: app::Work<'_, 'd>) -> wake::Drain {
-        drain::one(
-            self.driver,
-            work,
-            || self.inner.has_pending(),
-            || self.inner.step(),
-        )
+    pub fn drain_one(&self, work: app::Work<'_, 'd>) -> Drain {
+        while self.inner.has_pending() {
+            let Some(lease) = work.lease() else {
+                work.defer();
+                return Drain::Exhausted;
+            };
+            let Some(step) = self.inner.step() else {
+                break;
+            };
+            let _permit = lease.commit();
+            if let storage::Step::Item(target) = step {
+                target.wake(self.driver);
+                return Drain::Woke;
+            }
+        }
+        Drain::Empty
     }
 }
 

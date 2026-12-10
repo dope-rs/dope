@@ -3,7 +3,6 @@
 use o3::alloc;
 
 mod queue;
-pub mod raw;
 mod source;
 
 pub use queue::Queue;
@@ -25,9 +24,9 @@ pub struct Absent;
 
 /// The exact registration phase observed by a removal attempt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum State<Key> {
+pub enum State {
     Gone,
     Waiting,
-    Granted(Key),
+    Granted,
     Stale,
 }

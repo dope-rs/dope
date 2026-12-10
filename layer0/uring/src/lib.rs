@@ -1,4 +1,4 @@
-pub use driver::tuning::Progress;
+use driver::token::Encoded;
 mod backend;
 use std::{convert::Infallible, mem, num};
 
@@ -12,38 +12,36 @@ use dope_sys::{
     io::{
         file, pipe,
         reactor::{complete, complete::Observe, submit},
-        socket::{
-            self, accept, gso, option,
-            option::{fast, tuning},
-            record,
-        },
+        socket::{self, accept, gso, option, option::fast, record},
     },
-    kernel, memory,
-    memory::buffer::provided,
-    probe,
-    probe::{accept::Validate, cleanup::Rejection, receive, session},
-    ring,
-    ring::{create, enter, map, prepare, ready},
+    kernel, memory, probe,
+    probe::{receive, session},
+    ring::{create, enter, inspect, map, prepare, ready},
     table::{
         permit,
         token::{self, Codec, host},
     },
 };
 use driver::engine::Engine;
-use o3::{base::num::bounded, buffer::bytes::bounded::MAX, mem::Rejected};
+use o3::mem::{Rejected, slot::Occupied};
 use reactor::{
     buffers,
-    ring::{Recover, Released, Resources},
+    ring::{teardown::Resources, wait::Released},
     sq,
 };
 use reactor::{register::Register, ring::Ring};
 
 use crate::{
-    driver::{poll::Poll, token::Encoded},
+    driver::poll::Poll,
     reactor::{
-        buffers::{Canary, Cleanup, Payload, Selected},
-        cq, op,
-        ring::{Accepted, Enter, Outcome, Range, Ready, Session, Waiting},
+        buffers::cleanup::Cleanup,
+        cq::{
+            self,
+            flags::{Buffer, Flags},
+            outcome::Outcome,
+        },
+        op,
+        ring::Session,
         sq::Borrowed,
         types,
     },
@@ -53,14 +51,14 @@ use crate::{
 
 pub mod reactor;
 
-mod driver;
+pub mod driver;
 
 mod error;
 mod system;
 
 mod sockets;
 
-type Observed<T> = complete::Parts<T, cq::Outcome, cq::Flags>;
+type Observed<T> = complete::Parts<T, Outcome, Flags>;
 
 const _: () = {
     assert!(mem::size_of::<Observed<u64>>() == 2 * mem::size_of::<u64>());
@@ -74,14 +72,25 @@ type Primary = create::Primary<
     kernel::Errno<error::Register<20>>,
     kernel::Errno<error::Register<22>>,
 >;
-type Fault<T> = create::Failure<
-    map::Storage<kernel::Errno<error::Unmap>>,
-    probe::Cause<
-        <<T as Codec>::Context as host::Context>::Probe,
-        Observed<T>,
-        kernel::Errno<error::Enter>,
-    >,
+type Fault<T> = create::Failure<map::Storage<kernel::Errno<error::Unmap>>, ProbeFault<T>>;
+
+type Identity<T> = <<T as Codec>::Context as host::Context>::Probe;
+type Removed<T> = probe::Removed<Identity<T>, Update>;
+type Unsupported = inspect::Unsupported<op::Code, kernel::Errno<error::Register<8>>>;
+type ProbeFault<T> = probe::Cause<Identity<T>, Observed<T>, kernel::Errno<error::Enter>>;
+type Setup =
+    session::Primary<kernel::Errno<error::Register<22>>, kernel::Errno<error::Register<23>>>;
+type Inspected<T, L> = session::Checked<
+    Identity<T>,
+    Observed<T>,
+    kernel::Errno<error::Enter>,
+    Buffer,
+    <<L as memory::raw::Receive>::Extent as memory::raw::Extent>::Length,
+    <<L as memory::raw::Receive>::Extent as memory::raw::Extent>::Capacity,
+    receive::Failure<cq::Capacity, cq::Length>,
 >;
+
+type PollError = enter::Poll<kernel::Errno<error::Enter>, kernel::Errno<error::Register<24>>>;
 
 type Mapping = map::Map<kernel::Errno<error::Map>>;
 type Unmap = map::Failure<kernel::Errno<error::Unmap>>;
@@ -94,25 +103,22 @@ type Admission = prepare::Rejection<
 
 type Host<C> = <<C as Context>::Token as token::Codec>::Context;
 type Update = kernel::Errno<error::Register<6>>;
-type Cause<C> = <Host<C> as probe::Build<Update>>::Primary;
-type Removal<C> = <Host<C> as probe::Build<Update>>::Removed;
+type Refused<T, L> = error::Primary<
+    Identity<T>,
+    Observed<T>,
+    <<L as memory::raw::Receive>::Extent as memory::raw::Extent>::Length,
+    <<L as memory::raw::Receive>::Extent as memory::raw::Extent>::Capacity,
+>;
+type Cause<C> = Refused<<C as Context>::Token, <C as Context>::Layout>;
+type Removal<C> = Removed<<C as Context>::Token>;
 type Retained<C> = Resources<<C as Context>::Token, <C as Context>::Layout, Cause<C>>;
-type Recovery<C> =
-    Result<Cause<C>, Recover<<C as Context>::Token, <C as Context>::Layout, Cause<C>>>;
-type Removed<C> = Result<
-    (Removal<C>, sq::Fixed),
-    Released<<C as Context>::Token, <C as Context>::Layout, Removal<C>>,
->;
-type Created<C, F> = engine::Rejected<
-    F,
-    Retained<C>,
-    Released<<C as Context>::Token, <C as Context>::Layout, Removal<C>>,
->;
+type Release<C> = Released<<C as Context>::Token, <C as Context>::Layout, Removal<C>>;
+type Created<'p, C, F> = engine::Rejected<F, Occupied<'p, Retained<C>>, Occupied<'p, Release<C>>>;
 
 type Built<C, G> = (
     Engine<C>,
     buffers::raw::Context<<C as Context>::Layout>,
-    <Backend as permit::Source>::Queue<<C as Config<G>>::Key, <C as Config<G>>::Index>,
+    <Backend as permit::Source>::Queue<<C as Config<G>>::Generation, <C as Config<G>>::Index>,
 );
 
 pub mod raw;

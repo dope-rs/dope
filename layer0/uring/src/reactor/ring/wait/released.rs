@@ -1,25 +1,23 @@
 use crate::reactor::register::owned;
 use dope_sys::{
-    io::Close,
+    io::{Close, Retry as _},
     kernel, memory,
-    probe::{
-        cleanup, session,
-        session::{Closed as _, Occupied as _},
-    },
-    ring::{
-        Owner,
-        map::{Storage, Unmap as _},
-        register::Occupied as _,
-    },
+    ring::map::{Storage, Unmap},
     table::token,
 };
+use o3::mem::slot;
 
 use crate::{
     Ring, error,
-    reactor::{ring::Session, sq},
+    reactor::{
+        Held,
+        buffers::probe::Canary,
+        ring::{self, Session},
+        sq,
+    },
 };
 
-type Occupied<T, L> = <Session<T, L> as session::Empty>::Occupied;
+type Occupied<T, L> = Session<T, Canary<L>, owned::Occupied>;
 type Closed<T, L> = <Occupied<T, L> as Close>::State;
 
 pub struct Released<T: token::Codec, L: memory::raw::Canary, P> {
@@ -28,28 +26,26 @@ pub struct Released<T: token::Codec, L: memory::raw::Canary, P> {
 }
 
 enum State<T: token::Codec, L: memory::raw::Canary> {
-    Raw(<Ring<T> as Owner>::Closing),
+    Raw(Held<ring::Closing<T>, owned::Occupied>),
     Session(Closed<T, L>),
 }
 
-impl<T: token::Codec, L: memory::raw::Canary, P: Copy> cleanup::Release<P> for Released<T, L, P> {
-    type Ring = Ring<T>;
-    type File = owned::Occupied;
-    type Session = Occupied<T, L>;
-    type Target = sq::Fixed;
-
-    fn raw(ring: Ring<T>, file: Self::File, primary: P) -> Result<(P, sq::Fixed), Self> {
+impl<T: token::Codec, L: memory::raw::Canary, P: Copy> Released<T, L, P> {
+    pub fn raw(ring: Ring<T>, file: owned::Occupied, primary: P) -> Result<(P, sq::Fixed), Self> {
         let slot = file.slot();
-        match ring.close_file(file) {
+        match ring.try_close() {
             Ok(()) => Ok((primary, slot)),
-            Err(state) => Err(Self {
+            Err(ring) => Err(Self {
                 primary,
-                state: State::Raw(state),
+                state: State::Raw(Held::new(ring, file)),
             }),
         }
     }
 
-    fn session(session: Self::Session, primary: P) -> Result<(P, sq::Fixed), Self> {
+    pub(in crate::reactor::ring) fn session(
+        session: Occupied<T, L>,
+        primary: P,
+    ) -> Result<(P, sq::Fixed), Self> {
         let slot = session.slot();
         match session.try_close() {
             Ok(()) => Ok((primary, slot)),
@@ -81,19 +77,24 @@ impl<T: token::Codec, L: memory::raw::Canary, P: Copy> memory::Cleanup<(P, sq::F
         }
     }
 
-    fn try_close(self, mut report: impl FnMut(Self::Error)) -> Result<(P, sq::Fixed), Self> {
-        match self.state {
-            State::Raw(state) => Self::finish(state, self.primary, State::Raw, &mut report),
-            State::Session(state) => Self::finish(state, self.primary, State::Session, &mut report),
+    fn try_close<'p>(
+        state: slot::Occupied<'p, Self>,
+        mut report: impl FnMut(Self::Error),
+    ) -> Result<(P, sq::Fixed), slot::Occupied<'p, Self>> {
+        let (Self { primary, state }, slot) = state.take();
+        match state {
+            State::Raw(state) => Self::finish(state, primary, State::Raw, &mut report),
+            State::Session(state) => Self::finish(state, primary, State::Session, &mut report),
         }
+        .map_err(|state| slot.insert(state))
     }
 }
 
 impl<T: token::Codec, L: memory::raw::Canary, P: Copy> Released<T, L, P> {
-    fn finish<S: session::Closed<Target = sq::Fixed, Error = kernel::Errno<error::Unmap>>>(
-        state: S,
+    fn finish<S: Unmap<Error = kernel::Errno<error::Unmap>>>(
+        state: Held<S, owned::Occupied>,
         primary: P,
-        retain: impl FnOnce(S) -> State<T, L>,
+        retain: impl FnOnce(Held<S, owned::Occupied>) -> State<T, L>,
         report: &mut impl FnMut(Storage<kernel::Errno<error::Unmap>>),
     ) -> Result<(P, sq::Fixed), Self> {
         let slot = state.slot();

@@ -42,8 +42,8 @@ fn keeps_unrelated_event() {
     )
     .try_run(&mut reports, |core| {
         notify.write_all(&[1]).expect("shutdown signal");
-        let (socket, _) = match PROPAGATE.run(core, (), |app| {
-            app.drive_on(Duration::from_secs(1), Bind(&observed))
+        let (socket, _) = match PROPAGATE.run(core, (), (), |app| {
+            app.drive(Duration::from_secs(1), Bind(&observed))
                 .expect("shutdown observation")
         }) {
             Ok(result) => result,
@@ -70,7 +70,8 @@ fn dropped_tuning_reuses() {
     };
 
     let setting = option::Buffer::try_from(4096_usize).expect("socket buffer size");
-    let options = option::Set::new(Some(setting), Some(setting), None, None, None, None, None);
+    let options =
+        option::Set::new(Some(setting), Some(setting), None, None, None, None, None).prepare();
     let config =
         Config::for_profile::<profile::Datagram<2, 8>>().with_files(FileSlots::fixed::<0, 1>());
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
@@ -93,7 +94,7 @@ fn dropped_tuning_reuses() {
                 .tuned_target::<KeyTag<1>>(SlotIndex::ZERO);
             let target = owner.operation::<kind::Tuning>();
             let tuning = flights
-                .tune(driver, owner, socket, options)
+                .tune(driver, owner, socket, options.as_ref())
                 .map_err(|error| error.into_parts().1)
                 .expect("first tuning submission");
             let pending = matches!(&tuning, Tuning::Pending(_));
@@ -111,8 +112,9 @@ fn dropped_tuning_reuses() {
                     done: &mut terminal,
                     count: &retired,
                 },
+                (),
                 |app| {
-                    app.drive_on(Duration::from_secs(1), Rebind)
+                    app.drive(Duration::from_secs(1), Rebind)
                         .expect("dropped tuning retirement")
                 },
             ) {
@@ -130,7 +132,7 @@ fn dropped_tuning_reuses() {
             let socket = Descriptor::from(socket);
             assert_eq!(socket.index(), index);
             let tuning = flights
-                .tune(core.driver(), owner, socket, options)
+                .tune(core.driver(), owner, socket, options.as_ref())
                 .map_err(|error| error.into_parts().1)
                 .expect("fresh tuning submission");
             let (socket, outcome) =

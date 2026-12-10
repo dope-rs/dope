@@ -37,6 +37,7 @@ pub use group::Group;
 #[repr(u8)]
 pub enum Operation {
     ReusePort,
+    DontFragment,
     ProgramAttach,
     FilterAttach,
     Bind,
@@ -142,11 +143,8 @@ impl<'id> Projection<'id> {
 }
 
 #[derive(Clone, Copy)]
-pub struct GsoLimits {
-    bytes: transfer::Len,
-    segments: Segments,
-    gso: <<Backend as Source>::Mode as Mode>::Capability,
-}
+#[repr(transparent)]
+pub struct GsoLimits(<<Backend as Source>::Mode as Mode>::Capability);
 
 /// A nonempty GSO packet count with the minimum required for segmentation.
 #[derive(Clone, Copy)]
@@ -189,23 +187,19 @@ impl<M: Mode> GsoLimits
 where
     Backend: Source<Mode = M>,
 {
-    const NATIVE: Option<Self> = match (<Backend as Source>::LIMITS, M::CAPABILITY) {
-        (Some((bytes, segments)), Some(cap)) => Some(Self {
-            bytes: transfer::Len::prefix(bytes.into_usize(), transfer::Len::MAX),
-            segments: Segments::from_count(segments.get() as u16),
-            gso: cap,
-        }),
-        _ => None,
+    const NATIVE: Option<Self> = match M::CAPABILITY {
+        Some(cap) => Some(Self(cap)),
+        None => None,
     };
 
     /// Mechanical array capacity required by the backend's fixed GSO bound.
-    pub const fn capacity(self) -> Segments {
-        self.segments
+    pub fn capacity(self) -> Segments {
+        Segments::from_count(M::segments(self.0).get() as u16)
     }
 
     /// Maximum payload bytes admitted by the backend's fixed GSO bound.
-    pub const fn max_bytes(self) -> transfer::Len {
-        self.bytes
+    pub fn max_bytes(self) -> transfer::Len {
+        transfer::Len::prefix(M::max_bytes(self.0).into_usize(), transfer::Len::MAX)
     }
 }
 
@@ -240,8 +234,6 @@ impl GsoControl {
     }
 }
 
-const _: () = assert!(mem::size_of::<GsoLimits>() == 2 * mem::size_of::<u32>());
-
 /// One affine socket lease from an installed routed group.
 pub struct Lease<'g> {
     socket: <Backend as route::Source>::Lease<'g>,
@@ -252,6 +244,17 @@ pub struct Lease<'g> {
 impl<'g> Lease<'g> {
     pub const fn local_addr(&self) -> net::SocketAddr {
         *self.local
+    }
+
+    pub fn shorten<'a>(self) -> Lease<'a>
+    where
+        'g: 'a,
+    {
+        Lease {
+            socket: self.socket,
+            local: self.local,
+            thread: self.thread,
+        }
     }
 
     pub(crate) fn into_parts(self) -> (<Backend as route::Source>::Lease<'g>, net::SocketAddr) {

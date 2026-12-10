@@ -1,3 +1,4 @@
+use dope_uring::driver::token::Encoded;
 pub mod backend;
 pub mod schedule;
 pub mod unmap;
@@ -5,19 +6,19 @@ pub mod unmap;
 use std::num;
 
 use dope_sys::{
-    ring::{self, create},
+    ring::create,
     table::{
         reclaim,
         token::{self, host},
     },
 };
-use dope_uring::Backend;
+use dope_uring::reactor::ring;
 use o3::base::num::bounded;
 
 use crate::common::ring::try_create;
 
-type Token = <Backend as token::Source>::Token<Host>;
-type Ring = <Backend as ring::Source>::Ring<Token>;
+type Token = Encoded<Host>;
+type Ring = ring::Ring<Token>;
 type Setup = create::Error<
     <Ring as create::Create>::Setup,
     <Ring as create::Create>::Map,

@@ -1,10 +1,17 @@
-use std::time;
+use std::{fmt, time};
 
 use dope_core::{
     dope_sys::io::reactor::event::Report,
-    driver::{life::Core, settings::Config},
+    driver::{
+        life::Core,
+        route::Route,
+        settings::Config,
+        storage::{self, Loan},
+    },
     executor::Build,
 };
+
+use crate::reclaim::Reports;
 
 pub mod scenario;
 pub mod server;
@@ -47,5 +54,41 @@ impl<B: Build> Executor<B> {
             |body, _storage, core| body(core),
             |result| result.map_err(|cause| format!("{cause:?}")),
         )
+    }
+}
+
+impl Executor<()> {
+    #[track_caller]
+    pub fn audit<T: Into<Route>, const N: usize>(
+        config: Config,
+        routes: [T; N],
+        body: impl for<'env, 'd> FnOnce(&mut Core<'env, 'd, (), Reports<N>>),
+    ) {
+        let mut reports = Reports::new(config, routes);
+        let result = Self((), config).try_run(&mut reports, body);
+        assert!(result.is_ok(), "native lifecycle: {result:?}");
+        reports.assert_empty();
+    }
+
+    #[track_caller]
+    pub fn stored<S: storage::Build<Error: fmt::Debug>, T: Into<Route>, const N: usize>(
+        config: Config,
+        plan: S,
+        routes: [T; N],
+        body: impl for<'env, 'life, 'p, 'd> FnOnce(
+            Loan<'life, 'p, 'd, S>,
+            &mut Core<'env, 'd, (), Reports<N>>,
+        ),
+    ) {
+        let mut reports = Reports::new(config, routes);
+        ().run(
+            config,
+            plan,
+            (),
+            &mut reports,
+            |(), storage, core| body(storage, core),
+            |result| assert!(result.is_ok(), "native lifecycle: {result:?}"),
+        );
+        reports.assert_empty();
     }
 }

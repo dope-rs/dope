@@ -12,6 +12,7 @@ pub(super) const TILE_SLOTS: usize = 2;
 #[repr(C)]
 pub(in crate::driver::schedule::ready) struct Layout {
     pub(in crate::driver::schedule::ready) descriptors: table::Capacity,
+    pub(in crate::driver::schedule::ready) dynamic: u32,
     pub(in crate::driver::schedule::ready) capacity: settings::Ready,
 }
 
@@ -20,12 +21,13 @@ impl Layout {
         let config = plan.config();
         Self {
             descriptors: config.file_slots().capacity(),
+            dynamic: plan.receivers(),
             capacity: plan.ready(),
         }
     }
 
     pub(in crate::driver::schedule::ready) fn tile_count(self) -> usize {
-        ((self.capacity.raw() - self.descriptors.raw()) as usize).div_ceil(TILE_SLOTS)
+        ((self.capacity.raw() - self.dynamic) as usize).div_ceil(TILE_SLOTS)
     }
 
     pub(in crate::driver::schedule::ready) fn descriptor(
@@ -42,8 +44,8 @@ impl Layout {
     pub(in crate::driver::schedule::ready) fn available(
         self,
     ) -> Option<(ready::FreeIndex, num::NonZero<u32>)> {
-        let count = num::NonZero::<u32>::new(self.capacity.raw() - self.descriptors.raw())?;
-        Some((Self::free_index(self.descriptors.raw()), count))
+        let count = num::NonZero::<u32>::new(self.capacity.raw() - self.dynamic)?;
+        Some((Self::free_index(self.dynamic), count))
     }
 
     pub(in crate::driver::schedule::ready) fn next_free(self, index: u32) -> ready::FreeIndex {

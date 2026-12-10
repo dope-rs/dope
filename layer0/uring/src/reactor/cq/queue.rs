@@ -1,6 +1,5 @@
 use std::marker;
 
-use dope_sys::io::reactor::complete::{self, Drain};
 use o3::base::num::bounded;
 
 use crate::reactor::cq;
@@ -11,52 +10,41 @@ impl<'a, T> Queue<'a, T> {
     pub(crate) const fn new(state: &'a mut cq::raw::State) -> Self {
         Self(state, marker::PhantomData)
     }
-}
-
-impl<T> Drain for Queue<'_, T> {
-    type Entry = cq::Entry<T>;
 
     /// Acquires CQEs published by the kernel without touching the local head.
-    fn acquire(&mut self) {
+    pub fn acquire(&mut self) {
         self.0.acquire();
     }
 
     /// Publishes every CQE consumed through this queue.
-    fn publish(&mut self) {
+    pub fn publish(&mut self) {
         self.0.publish();
     }
 
     /// Publishes consumed CQEs and then acquires completions produced since the
     /// preceding acquisition.
-    fn refresh(&mut self) {
+    pub fn refresh(&mut self) {
         self.0.publish();
         self.0.acquire();
     }
 
-    fn len(&self) -> bounded::raw::U32<0, { u32::MAX }> {
+    pub fn len(&self) -> bounded::raw::U32<0, { u32::MAX }> {
         bounded::raw::U32::clamp(self.0.available as usize)
     }
 
-    fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
-    fn pop(&mut self) -> Option<Self::Entry> {
+    pub fn pop(&mut self) -> Option<cq::Entry<T>> {
         self.0.pop()
     }
-}
 
-impl<T> complete::Inspect for Queue<'_, T> {
-    type Head<'a>
-        = cq::raw::Head<'a, T>
-    where
-        Self: 'a;
-
-    fn front(&mut self) -> Option<Self::Head<'_>> {
+    pub fn front(&mut self) -> Option<cq::raw::Head<'_, T>> {
         self.0.front()
     }
 
-    fn available(&self) -> bounded::raw::U32<0, { u32::MAX }> {
+    pub fn available(&self) -> bounded::raw::U32<0, { u32::MAX }> {
         bounded::raw::U32::clamp(self.0.observed() as usize)
     }
 }

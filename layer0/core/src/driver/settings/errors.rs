@@ -32,6 +32,7 @@ pub enum Config {
     },
     ReadyCapacity {
         files: u32,
+        streams: u32,
         ready: u32,
         maximum: u32,
     },
@@ -41,6 +42,7 @@ pub enum Config {
 #[repr(u8)]
 pub enum Claim {
     DuplicateRoute(route::Id),
+    StreamRoute,
     AcceptedDescriptorsOverflow {
         current: u32,
         added: u32,
@@ -64,6 +66,7 @@ pub enum Claim {
     },
     SchedulerReadyOverflow(slots::Sum),
     SchedulerTimersOverflow(slots::Sum),
+    SchedulerStreamsOverflow(slots::Sum),
     Layout(Config),
 }
 

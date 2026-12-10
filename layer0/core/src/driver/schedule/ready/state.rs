@@ -35,7 +35,7 @@ pub(super) struct Queued<'a> {
 pub(in crate::driver::schedule::ready) enum Any {}
 pub(super) enum Free {}
 pub(super) enum Reserved {}
-pub(super) enum Dispatch {}
+pub(super) enum Dispatch<const STREAM: bool> {}
 pub(super) enum Task {}
 pub(super) enum Topology {}
 

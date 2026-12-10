@@ -1,7 +1,5 @@
 use std::{mem, num};
 
-use dope_sys::table::permit;
-
 use crate::{
     driver,
     driver::schedule::{ready, ready::task},
@@ -32,7 +30,7 @@ impl<'d> Root<'d> {
     }
 
     pub fn id(self) -> RootId {
-        RootId(permit::raw::Key::identity(self.0.raw()))
+        RootId(self.0.raw().packed())
     }
 }
 

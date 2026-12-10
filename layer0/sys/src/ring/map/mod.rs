@@ -24,7 +24,7 @@ pub enum Map<E> {
 }
 
 /// Current mapping failure without erasing its native region or buffer extent.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Storage<E> {
     Ring(Failure<E>),
     Buffer(memory::Error),

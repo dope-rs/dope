@@ -9,11 +9,61 @@ use dope_core::{
         fd::handles::Descriptor,
     },
 };
+use dope_test::harness::observe::Trace;
 use o3::{
     base::Either,
     buffer::{resident::Budget, storage::provided::account},
 };
 use std::{cell, marker::PhantomData, mem, ops::ControlFlow, pin::Pin};
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Event {
+    Sent,
+    Canceled,
+    Dropped,
+}
+
+pub struct Payload<'a> {
+    pub bytes: Vec<u8>,
+    pub order: &'a Trace<Event, 3>,
+}
+
+impl AsMut<[u8]> for Payload<'_> {
+    fn as_mut(&mut self) -> &mut [u8] {
+        &mut self.bytes
+    }
+}
+
+impl Drop for Payload<'_> {
+    fn drop(&mut self) {
+        self.order.record(Event::Dropped);
+    }
+}
+
+pub struct IoReport<'a>(pub &'a Trace<Event, 3>);
+
+impl Report for IoReport<'_> {
+    type Event = Reported;
+
+    fn report(&mut self, event: Reported) {
+        use dope_core::dope_sys::io::reactor::event::Reclaimed;
+        let value = match event {
+            Reclaimed::Send { result, .. } => {
+                assert!(
+                    matches!(result, Ok(sent) if sent.into_raw() == 8),
+                    "{result:?}"
+                );
+                Event::Sent
+            }
+            Reclaimed::Recv { result, .. } => {
+                assert_eq!(result, Err(dope_core::Errno::CANCELED));
+                Event::Canceled
+            }
+            _ => return,
+        };
+        self.0.record(value);
+    }
+}
 
 pub struct Forgotten<'a, 'd> {
     pub socket: Descriptor<'d>,

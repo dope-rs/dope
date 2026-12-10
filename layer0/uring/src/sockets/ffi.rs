@@ -1,21 +1,34 @@
 use std::{
     mem, net, num,
-    os::fd::{AsRawFd as _, BorrowedFd},
+    os::fd::{AsRawFd as _, BorrowedFd, OwnedFd},
     ptr, slice,
 };
 
 use dope_sys::{
     Errno,
+    engine::register,
     io::socket::{
-        gso,
+        self, accept, addr, gso,
         msg::source,
         route::install::{Error, Operation},
     },
+    io::{self, fd},
     kernel,
 };
-use o3::base::Either;
+use o3::{
+    base::{Either, num::bounded},
+    buffer::bytes::bounded::MAX,
+};
 
-use crate::Backend;
+use crate::{
+    Backend,
+    reactor::{
+        buffers::GROUP,
+        op::{controls, sockets},
+        sq,
+        sq::Borrowed,
+    },
+};
 
 const LENGTH: u32 = mem::size_of::<u16>() as u32;
 // SAFETY: CMSG_SPACE only aligns the compile-time u16 payload length.
@@ -47,6 +60,14 @@ impl gso::Mode for Control {
     type Capability = self::Permit;
 
     const CAPABILITY: Option<Self::Capability> = Some(Permit(()));
+
+    fn max_bytes(Permit(()): Self::Capability) -> bounded::raw::U32<1, { MAX as u32 }> {
+        bounded::raw::U32::exact::<65_535>()
+    }
+
+    fn segments(Permit(()): Self::Capability) -> bounded::raw::U32<2, { u16::MAX as u32 }> {
+        bounded::raw::U32::exact::<64>()
+    }
 
     fn control(cap: Self::Capability, size: num::NonZero<u16>) -> Self {
         let Permit(()) = cap;
@@ -212,3 +233,51 @@ const _: () = {
     assert!(mem::offset_of!(Segmented, source) == SPACE);
     assert!(mem::size_of::<Segmented>() == SPACE + mem::size_of::<Source>());
 };
+
+#[derive(Clone, Copy)]
+pub struct Batch;
+
+impl accept::Batch for Backend {
+    type Select<Enabled, Disabled> = Enabled;
+    type Permit = Batch;
+
+    fn batch() -> Option<Batch> {
+        Some(Batch)
+    }
+
+    fn accept(
+        _: Batch,
+        listener: BorrowedFd<'_>,
+        peer: addr::Output<'_>,
+    ) -> Result<OwnedFd, Errno> {
+        let (address, length) = peer.into_parts();
+        // SAFETY: accept4 borrows the listener and only writes the exclusive peer output.
+        unsafe {
+            let raw = libc::accept4(listener.as_raw_fd(), address, length, libc::SOCK_CLOEXEC);
+            <OwnedFd as fd::raw::Adopt>::try_adopt::<Backend, Errno>(raw)
+        }
+    }
+
+    fn poll(_: Batch, listener: BorrowedFd<'_>) -> Borrowed<'_> {
+        controls::poll::<false>(register::Source {
+            fd: listener,
+            interest: register::Interest::Readable,
+        })
+    }
+
+    fn recv(_: Batch, stream: BorrowedFd<'_>) -> Borrowed<'_> {
+        Borrowed::new(sq::Entry::recv::<GROUP>(stream.into()))
+    }
+
+    fn send_msg<'a>(
+        _: Batch,
+        stream: BorrowedFd<'a>,
+        msg: impl io::raw::Message<'a>,
+    ) -> Borrowed<'a> {
+        Borrowed::new(sockets::send_msg(stream.into(), msg))
+    }
+
+    fn shutdown(_: Batch, stream: BorrowedFd<'_>) -> Borrowed<'_> {
+        Borrowed::new(sockets::shutdown(stream.into(), socket::How::WRITE))
+    }
+}

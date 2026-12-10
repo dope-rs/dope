@@ -1,116 +1,150 @@
 use core::{mem, num::NonZero};
+use std::{io, slice};
 
-use dope_sys::io::socket::{self, msg, msg::Header};
-use o3::{
-    buffer,
-    depot::array::{self, copy},
-};
+use dope_sys::io::socket::msg::{Header, Iovec};
+use o3::{base::marker::ThreadBound, buffer, depot::array};
 
 use crate::io::transfer;
 
-pub trait Iovec {
-    /// Constructs a retained iovec.
+/// Address-stable storage for a send's header and positive native extents.
+pub struct Storage<const N: usize> {
+    extents: [mem::MaybeUninit<Iovec>; N],
+    header: mem::MaybeUninit<Header>,
+}
+
+impl<const N: usize> Default for Storage<N> {
+    fn default() -> Self {
+        Self {
+            extents: [mem::MaybeUninit::uninit(); N],
+            header: mem::MaybeUninit::uninit(),
+        }
+    }
+}
+
+impl<const N: usize> Storage<N> {
+    pub fn insert<const MAX: usize>(
+        &mut self,
+        slot: array::Vacancy<N>,
+        chunk: buffer::raw::Chunk<'_, MAX>,
+    ) -> array::Len<N> {
+        slot.get_mut(&mut self.extents)
+            .write(Iovec::from_slice(chunk.bytes()));
+        slot.commit()
+    }
+
     /// # Safety
-    /// The bytes stay fixed through terminal completion or quiescence.
-    unsafe fn retain(self) -> msg::Iovec;
-}
-
-impl Iovec for &[u8] {
-    unsafe fn retain(self) -> msg::Iovec {
-        msg::Iovec::from_slice(self)
-    }
-}
-
-pub trait Vectored<'a, const N: usize = { super::MAX_IOVECS }> {
-    /// Constructs a retained descriptor graph.
-    /// # Safety
-    /// The initialized prefix stays fixed, fits `N`/`MAX_IOVECS`, and sums to `bytes`.
-    unsafe fn retain(self) -> super::Vectored<'a, N>;
-}
-
-impl<'a, const N: usize> Vectored<'a, N>
-    for (
-        &'a mut mem::MaybeUninit<Header>,
-        &'a copy::Vec<msg::Iovec, N>,
-        transfer::Len,
-    )
-{
-    unsafe fn retain(self) -> super::Vectored<'a, N> {
+    /// The prefix is initialized, sums to `bytes`, and references immutable bytes fixed for the borrow.
+    pub unsafe fn retain(
+        &mut self,
+        count: array::Len<N>,
+        bytes: transfer::Len,
+    ) -> super::Vectored<'_, N> {
         const { assert!(N <= super::MAX_IOVECS) };
-        let (header, iovecs, bytes) = self;
-        super::Vectored::from_parts(header, iovecs, bytes)
+        // SAFETY: insert installs only positive extents with the Unix IoSlice ABI.
+        // The caller retains the initialized prefix and its bytes for this borrow.
+        let slices = unsafe { slice::from_raw_parts(self.extents.as_ptr().cast(), count.get()) };
+        super::Vectored {
+            header: &mut self.header,
+            slices,
+            bytes,
+        }
     }
 }
 
-impl<'a, const N: usize> Vectored<'a, N>
-    for (
-        &'a mut mem::MaybeUninit<Header>,
-        &'a [mem::MaybeUninit<msg::Iovec>; N],
-        array::Len<N>,
-        transfer::Len,
-    )
-{
-    unsafe fn retain(self) -> super::Vectored<'a, N> {
-        const { assert!(N <= super::MAX_IOVECS) };
-        let (header, iovecs, count, bytes) = self;
-        // SAFETY: the caller retains this exact initialized prefix through completion.
-        let iovecs = unsafe { count.prefix(iovecs).assume_init_ref() };
-        super::Vectored::from_parts(header, iovecs, bytes)
-    }
-}
-
-/// Compact exact cursor over one retained iovec graph.
 #[derive(Clone, Copy)]
-pub struct Cursor<'a> {
-    iovecs: &'a [msg::Iovec],
-    index: u32,
+pub struct Cursor<'a, const N: usize = { super::MAX_IOVECS }> {
+    slices: &'a [io::IoSlice<'a>],
     local: u32,
     remaining: transfer::Len,
+    _thread: ThreadBound,
 }
 
-impl<'a> Cursor<'a> {
-    pub const fn bytes(&self) -> transfer::Len {
-        self.remaining
-    }
-
-    fn start<const N: usize>(source: &super::Vectored<'a, N>) -> Self {
-        Self {
-            iovecs: source.iovs,
-            index: 0,
-            local: 0,
-            remaining: source.bytes(),
+impl<'a, const N: usize> Cursor<'a, N> {
+    fn consume(&mut self, bytes: transfer::Len) {
+        self.remaining = self.remaining.abs_diff(bytes);
+        if self.remaining.is_zero() {
+            self.slices = &[];
+            self.local = 0;
+            return;
         }
-    }
-
-    fn new<const N: usize>(source: &super::Vectored<'a, N>, mut offset: usize) -> Option<Self> {
-        let len = source.bytes().into_raw();
-        if offset > len {
-            return None;
-        }
-        let left = transfer::Len::prefix(len - offset, source.bytes());
-        let iovecs: &'a [msg::Iovec] = source.iovs;
-        let mut index = 0;
-        let mut local = 0_usize;
-        while let Some(iovec) = iovecs.get(index as usize) {
-            if offset < iovec.len() {
-                local = offset;
+        let mut offset = self.local as usize + bytes.into_raw();
+        while offset != 0 {
+            // SAFETY: the nonempty remainder lies after this admitted offset.
+            let (head, rest) = unsafe { self.slices.split_at_unchecked(1) };
+            let len = head[0].len();
+            if offset < len {
                 break;
             }
-            offset -= iovec.len();
-            index += 1;
+            offset -= len;
+            self.slices = rest;
         }
-        Some(Self {
-            iovecs,
-            index,
-            local: local as u32,
-            remaining: left,
-        })
+        self.local = offset as u32;
+    }
+
+    pub fn write(
+        &mut self,
+        limit: transfer::Len,
+        writer: &mut impl io::Write,
+    ) -> io::Result<transfer::Len> {
+        let offered = self.remaining.min(limit);
+        if offered.is_zero() {
+            return writer
+                .write_vectored(&[])
+                .map(|_written| transfer::Len::ZERO);
+        }
+        let mut end = *self;
+        end.consume(offered);
+        let count = self.slices.len() - end.slices.len() + usize::from(end.local != 0);
+        // SAFETY: the end cursor bounds this positive offer within the retained graph.
+        let slices = unsafe { self.slices.get_unchecked(..count) };
+        let mut scratch = [mem::MaybeUninit::uninit(); N];
+        let slices = if self.local == 0 && end.local == 0 {
+            slices
+        } else {
+            // SAFETY: the offer spans 1..=N extents. The admitted offsets clip
+            // the two endpoints; the descriptors strictly between them stay whole.
+            unsafe {
+                let last = count - 1;
+                let tail = slices.get_unchecked(last);
+                let tail_len = if end.local == 0 {
+                    tail.len()
+                } else {
+                    end.local as usize
+                };
+                let tail = tail.get_unchecked(..tail_len);
+                let out = scratch.get_unchecked_mut(..count);
+                let tail = if last == 0 {
+                    tail.get_unchecked(self.local as usize..)
+                } else {
+                    let head = slices.get_unchecked(0).get_unchecked(self.local as usize..);
+                    out.get_unchecked_mut(0).write(io::IoSlice::new(head));
+                    if last > 1 {
+                        out.get_unchecked_mut(1..last)
+                            .write_copy_of_slice(slices.get_unchecked(1..last));
+                    }
+                    tail
+                };
+                out.get_unchecked_mut(last).write(io::IoSlice::new(tail));
+                out.assume_init_ref()
+            }
+        };
+        let written = writer.write_vectored(slices)?;
+        if written >= offered.into_raw() {
+            *self = end;
+            Ok(offered)
+        } else {
+            let accepted = transfer::Len::prefix(written, offered);
+            if written != 0 {
+                self.consume(accepted);
+            }
+            Ok(accepted)
+        }
     }
 }
 
 // SAFETY: retained construction proves the iovec graph's exact byte sum and
 // stable backing for 'a; cursor transitions emit each capped prefix once.
-unsafe impl<'a: 'b, 'b> buffer::raw::Scatter<'b> for Cursor<'a> {
+unsafe impl<'a: 'b, 'b, const N: usize> buffer::raw::Scatter<'b> for Cursor<'a, N> {
     fn remaining(&self) -> usize {
         self.remaining.into_raw()
     }
@@ -119,38 +153,29 @@ unsafe impl<'a: 'b, 'b> buffer::raw::Scatter<'b> for Cursor<'a> {
         &mut self,
         cap: NonZero<usize>,
     ) -> buffer::raw::Chunk<'b, MAX> {
-        loop {
-            // SAFETY: admitted nonzero cap proves remaining bytes in this retained graph.
-            let iovec = unsafe { self.iovecs.get_unchecked(self.index as usize) };
-            if iovec.len() == self.local as usize {
-                self.index += 1;
-                self.local = 0;
-                continue;
-            }
-            // SAFETY: the graph retains these bytes for 'a; cursor construction
-            // and transitions keep `local` within this nonempty descriptor.
-            let bytes =
-                unsafe { socket::raw::Iovec::as_slice(iovec).get_unchecked(self.local as usize..) };
-            let len = bytes.len().min(cap.get());
+        // SAFETY: cap is positive, each retained slice is nonempty and local
+        // lies inside the first one. The original descriptor borrow lasts for 'a.
+        let (head, rest) = unsafe { self.slices.split_at_unchecked(1) };
+        let bytes = unsafe { head[0].get_unchecked(self.local as usize..) };
+        let len = bytes.len().min(cap.get());
+        self.remaining = self
+            .remaining
+            .abs_diff(transfer::Len::prefix(len, self.remaining));
+        if len == bytes.len() {
+            self.slices = rest;
+            self.local = 0;
+        } else {
             self.local += len as u32;
-            let consumed = transfer::Len::prefix(len, self.remaining);
-            self.remaining = self.remaining.abs_diff(consumed);
-            if self.local as usize == iovec.len() {
-                self.index += 1;
-                self.local = 0;
-            }
-            // SAFETY: retained graph construction proves exact length and
-            // stable bytes; the cursor emits one non-empty capped prefix.
-            return unsafe { buffer::raw::Chunk::new(&bytes[..len]) };
         }
+        // SAFETY: len is nonzero, at most cap <= MAX, and inside this slice.
+        unsafe { buffer::raw::Chunk::new(bytes.get_unchecked(..len)) }
     }
 }
 
-// SAFETY: Vectored retains its complete descriptor graph for 'a, and each cursor
-// derives its position and remaining length from that same proved graph.
+// SAFETY: each cursor starts at the beginning of the graph with its exact retained total.
 unsafe impl<'a, const N: usize> buffer::raw::Chunks for super::Vectored<'a, N> {
     type Cursor<'data>
-        = Cursor<'a>
+        = Cursor<'a, N>
     where
         Self: 'data;
 
@@ -159,16 +184,26 @@ unsafe impl<'a, const N: usize> buffer::raw::Chunks for super::Vectored<'a, N> {
     }
 
     fn chunks(&self) -> Self::Cursor<'_> {
-        Cursor::start(self)
+        Cursor {
+            slices: self.slices,
+            local: 0,
+            remaining: self.bytes(),
+            _thread: ThreadBound::NEW,
+        }
     }
 
     fn cursor(&self, offset: usize) -> Option<Self::Cursor<'_>> {
-        Cursor::new(self, offset)
+        if offset > self.len() {
+            return None;
+        }
+        let mut cursor = self.chunks();
+        cursor.consume(transfer::Len::prefix(offset, self.bytes()));
+        Some(cursor)
     }
 }
 
 const _: () = {
-    let state = mem::size_of::<&[msg::Iovec]>() + 3 * mem::size_of::<u32>();
+    let state = mem::size_of::<&[io::IoSlice<'_>]>() + 2 * mem::size_of::<u32>();
     let align = mem::align_of::<Cursor<'_>>();
     let exact = state.div_ceil(align) * align;
     assert!(mem::size_of::<Cursor<'_>>() == exact);

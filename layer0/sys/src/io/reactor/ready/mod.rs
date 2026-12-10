@@ -2,21 +2,25 @@ use std::time;
 
 use crate::{
     Errno,
+    io::reactor::read,
     table::change::{Filter, Index},
 };
 
-mod backend;
 pub mod delivery;
 mod driver;
 mod poll;
-pub mod raw;
 mod source;
+pub use source::Source;
+pub mod raw;
 pub mod store;
 
-pub use backend::Backend;
 pub use driver::Driver;
 pub use poll::Poll;
-pub use source::Source;
+
+use delivery::entry;
+
+type Slots<C> = <<C as entry::Context>::Reader as read::Context>::Slots;
+type Key<C> = <<C as entry::Context>::Reader as read::Context>::Key;
 
 /// Readiness failures classified at the syscall or timeout validation boundary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

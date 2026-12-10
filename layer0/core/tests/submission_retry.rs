@@ -147,16 +147,9 @@ fn full_queue_retries_once() {
                     )
                 };
                 PROPAGATE
-                    .run(core, owner, |app| {
-                        app.drive_on(
-                            Duration::from_secs(1),
-                            Seen {
-                                count: &events,
-                                expected,
-                                first: None,
-                            },
-                        )
-                        .expect("publication retry");
+                    .run(core, owner, (), |app| {
+                        app.drive(Duration::from_secs(1), Seen::new(&events, expected))
+                            .expect("publication retry");
                     })
                     .expect("native owner retirement");
                 assert_eq!(events.get(), expected, "idle receives have no CQE");
@@ -240,16 +233,9 @@ fn cancel_retries_once() {
                 )
             };
             PROPAGATE
-                .run(core, owner, |app| {
-                    app.drive_on(
-                        Duration::from_secs(1),
-                        Seen {
-                            count: &events,
-                            expected,
-                            first: None,
-                        },
-                    )
-                    .expect("cancellation retry");
+                .run(core, owner, (), |app| {
+                    app.drive(Duration::from_secs(1), Seen::new(&events, expected))
+                        .expect("cancellation retry");
                 })
                 .expect("native owner retirement");
             assert_eq!(
@@ -276,6 +262,7 @@ fn socket_retries_once() {
     let address = Inet::from(&peer.local_addr().expect("peer address"));
     let buffer = option::Buffer::try_from(4096_usize).expect("buffer size");
     let options = option::Set::new(Some(buffer), None, None, None, None, None, None);
+    let tuning = options.prepare();
     for connect in [false, true] {
         let config = Config::for_profile::<profile::Datagram<64, 2048>>()
             .with_queues(settings::QueueLayout::fixed::<8, 8>())
@@ -369,7 +356,7 @@ fn socket_retries_once() {
                             }
                         } else {
                             controls
-                                .tune(driver.context(), target, fd, options)
+                                .tune(driver.context(), target, fd, tuning.as_ref())
                                 .map(|tuning| {
                                     match tuning {
                                         option::Tuning::Applied(fd) => Some(fd),
@@ -411,16 +398,10 @@ fn socket_retries_once() {
                             socket,
                             events: &events,
                         },
+                        (),
                         |app| {
-                            app.drive_on(
-                                Duration::from_secs(1),
-                                Seen {
-                                    count: &events,
-                                    expected,
-                                    first: None,
-                                },
-                            )
-                            .expect("socket publication retry");
+                            app.drive(Duration::from_secs(1), Seen::new(&events, expected))
+                                .expect("socket publication retry");
                         },
                     )
                     .expect("native owner retirement");

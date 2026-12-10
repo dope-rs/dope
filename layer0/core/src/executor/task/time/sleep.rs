@@ -49,34 +49,16 @@ impl<'d> Sleep<'d> {
     }
 }
 
-impl<'d> Sleep<'d> {
+impl<'d, T: timer::Start<'d>> Sleep<'d, T> {
     /// Polls one admitted transition; its owner ends polling on Ready.
     pub fn poll_sleep(&mut self, context: &mut context::Context<'_, 'd>) -> task::Poll<()> {
         let now = context.driver().driver_ref().clock().now();
         self.alarm
-            .poll_after(&self.start, now, context.completion())
+            .poll_start(&self.start, now, context.completion())
     }
 }
 
-impl<'d> Sleep<'d, clock::Deadline<'d>> {
-    /// Polls one admitted transition; its owner ends polling on Ready.
-    pub fn poll_sleep(&mut self, context: &mut context::Context<'_, 'd>) -> task::Poll<()> {
-        let now = context.driver().driver_ref().clock().now();
-        self.alarm
-            .poll_until(&self.start, now, context.completion())
-    }
-}
-
-impl<'d> Fiber<'d> for Sleep<'d> {
-    type Output = ();
-
-    fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> task::Poll<()> {
-        let (this, context) = call.into_parts();
-        this.get_mut().poll_sleep(context)
-    }
-}
-
-impl<'d> Fiber<'d> for Sleep<'d, clock::Deadline<'d>> {
+impl<'d, T: timer::Start<'d>> Fiber<'d> for Sleep<'d, T> {
     type Output = ();
 
     fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> task::Poll<()> {

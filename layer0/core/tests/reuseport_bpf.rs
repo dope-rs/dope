@@ -109,6 +109,7 @@ fn routes_packets() {
                             packet: &output,
                             seen: &seen,
                         },
+                        (),
                         |app| {
                             for packet in packets {
                                 for sender in &senders {
@@ -121,7 +122,7 @@ fn routes_packets() {
                                         .send_to(&packet.bytes, address)
                                         .expect("send datagram");
                                     seen.set(0);
-                                    app.drive_on(
+                                    app.drive(
                                         Duration::from_secs(1),
                                         Window {
                                             seen: &seen,
@@ -169,7 +170,7 @@ fn routes_packets() {
             plan = plan.with_prefix(prefix);
         }
         let address = net::SocketAddr::from(([127, 0, 0, 1], 0));
-        let group = datagram::Group::bind(address, plan);
+        let group = datagram::Group::bind::<false>(address, plan);
         if consts::OS == "macos" {
             assert_eq!(
                 group.as_ref().err(),
@@ -266,7 +267,7 @@ fn routes_packets() {
                 plan = plan.with_prefix(prefix);
             }
             let address = net::SocketAddr::from(([127, 0, 0, 1], 0));
-            let group = datagram::Group::bind(address, plan);
+            let group = datagram::Group::bind::<false>(address, plan);
             let mut group = group.expect("bootstrap group");
             let mut packets = Vec::new();
             for (first, version, key, expected, missing) in [
@@ -327,7 +328,7 @@ fn routes_packets() {
         net::SocketAddr::from(([0, 0, 0, 0], 0)),
         net::SocketAddr::from((net::Ipv6Addr::UNSPECIFIED, 0)),
     ] {
-        let group = datagram::Group::bind(address, plan);
+        let group = datagram::Group::bind::<false>(address, plan);
         let mut group = group.expect("wildcard group");
         let mut packets = Vec::new();
         for fanout in [false, true]
@@ -364,7 +365,7 @@ fn preserves_dense_routes() {
         let count = count::Count::try_from(raw).expect("route count");
         let address = net::SocketAddr::from(([127, 0, 0, 1], 0));
         let plan = Plan::new(count, SELECTOR);
-        let (group, activity) = Tracker::measure(|| datagram::Group::bind(address, plan));
+        let (group, activity) = Tracker::measure(|| datagram::Group::bind::<false>(address, plan));
         if consts::OS == "macos" {
             assert_eq!(
                 group.as_ref().err(),
@@ -398,7 +399,7 @@ fn rejects_bound_address() {
     let address = occupied.local_addr().expect("bound address");
     let count = count::Count::try_from(256).expect("route count");
     let plan = Plan::new(count, SELECTOR);
-    let (failed, activity) = Tracker::measure(|| datagram::Group::bind(address, plan));
+    let (failed, activity) = Tracker::measure(|| datagram::Group::bind::<false>(address, plan));
     if consts::OS == "macos" {
         assert_eq!(
             failed.as_ref().err(),
@@ -416,8 +417,8 @@ fn rejects_bound_address() {
     assert_eq!(activity, [0; 4]);
 
     let address = net::SocketAddr::from(([0, 0, 0, 0], 0));
-    let group = datagram::Group::bind(address, plan).expect("exclusive routed group");
-    let error = datagram::Group::bind(group.local_addr(), plan)
+    let group = datagram::Group::bind::<false>(address, plan).expect("exclusive routed group");
+    let error = datagram::Group::bind::<false>(group.local_addr(), plan)
         .err()
         .expect("independent group rejected");
     assert!(

@@ -1,3 +1,4 @@
+use dope_uring::driver::token::Encoded;
 pub mod common;
 
 use std::{mem, num};
@@ -5,16 +6,12 @@ use std::{mem, num};
 use dope_sys::{
     Errno,
     io::reactor::complete::{
-        self, Flags as _, Outcome as _,
-        message::{Cut, Error, Output as _, Region},
-    },
-    probe::{
         self,
-        receive::{Corrupt, Failure, Receive as _},
+        message::{Cut, Error, Region},
     },
-    ring::Source,
+    probe::receive::{Corrupt, Failure, Receive as _},
 };
-use dope_uring::Backend;
+use dope_uring::reactor::cq::flags::Flags;
 use o3::base::num::bounded;
 
 use crate::common::{
@@ -22,20 +19,16 @@ use crate::common::{
     packets::{Rejected, Word as _},
 };
 
-type Entry = <Backend as Source>::Entry<()>;
-type Flags = <Entry as complete::Entry>::Flags;
 const PREFIX: usize = 16;
-type Output<'a, const NAME: usize, const CONTROL: usize> =
-    <Backend as Source>::Message<'a, NAME, CONTROL>;
-type Payload = <Backend as probe::Source>::Payload;
+use dope_uring::reactor::buffers::probe::Payload;
+use dope_uring::reactor::cq::message::Output;
 
 #[test]
 fn control_word() {
     use dope_sys::table::token::{self, Codec as _, Context as _, frame::Decode as _};
-    use dope_uring::Backend;
     use token::{Decoded, frame};
 
-    type Token = <Backend as token::Source>::Token<Host>;
+    type Token = Encoded<Host>;
     type Frame = <Token as token::Codec>::Frame;
 
     for raw in [0, 1, 255, 1 << 56, 248 << 56, 250 << 56, 254 << 56] {

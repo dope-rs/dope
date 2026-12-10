@@ -68,7 +68,7 @@ impl<C: read::Context> read::Call for Slot<C> {
     }
 }
 
-impl<C: read::Context> read::raw::Entry<C> for Slot<C> {
+impl<C: read::Context> read::Entry<C> for Slot<C> {
     fn accept(
         file: File<C>,
         key: C::Key,

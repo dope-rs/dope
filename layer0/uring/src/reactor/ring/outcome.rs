@@ -1,30 +1,27 @@
 use std::mem;
 
 use dope_sys::{
-    io::reactor::complete::{
-        self, Decode, Flags as _, Outcome as _, Record as _,
-        flags::{self, Meta as _},
-    },
-    probe::{self, Check, Failure},
+    io::reactor::complete::{self, Decode, flags},
+    probe::{Check, Failure},
 };
 
-use crate::{Observed, reactor::cq};
+use crate::{
+    Observed,
+    reactor::cq::{flags::Meta, outcome},
+};
+use o3::base::num::bounded;
+
+type Value = bounded::raw::U32<0, { i32::MAX as u32 }>;
 
 pub struct Outcome<T, P> {
     token: T,
-    outcome: cq::Outcome,
-    meta: cq::Meta,
+    outcome: outcome::Outcome,
+    meta: Meta,
     probe: P,
 }
 
-impl<T: complete::raw::Token, P: Copy> probe::Outcome for Outcome<T, P> {
-    type Parts = complete::Parts<T, cq::Outcome, cq::Flags>;
-    type Value = <cq::Outcome as complete::Outcome>::Value;
-    type Meta = cq::Meta;
-    type Probe = P;
-    type Observation = Observed<T>;
-
-    fn new(parts: Self::Parts, probe: P) -> Result<Self, Failure<P, Observed<T>>> {
+impl<T: complete::raw::Token, P: Copy> Outcome<T, P> {
+    pub fn new(parts: Observed<T>, probe: P) -> Result<Self, Failure<P, Observed<T>>> {
         let meta = match parts.flags.decode() {
             Ok(meta) => meta,
             Err(invalid) => {
@@ -40,7 +37,7 @@ impl<T: complete::raw::Token, P: Copy> probe::Outcome for Outcome<T, P> {
         })
     }
 
-    fn success(&self) -> Result<Self::Value, Failure<P, Observed<T>>> {
+    pub fn success(&self) -> Result<Value, Failure<P, Observed<T>>> {
         match self.outcome.decode() {
             Decode::Value(value) => Ok(value),
             Decode::Error(_) => Err(Failure::new(self.probe, Check::Rejected(self.observed()))),
@@ -48,7 +45,7 @@ impl<T: complete::raw::Token, P: Copy> probe::Outcome for Outcome<T, P> {
         }
     }
 
-    fn zero(self) -> Result<(), Failure<P, Observed<T>>> {
+    pub fn zero(self) -> Result<(), Failure<P, Observed<T>>> {
         let result = self.success()?;
         if result.get() == 0 {
             Ok(())
@@ -57,8 +54,8 @@ impl<T: complete::raw::Token, P: Copy> probe::Outcome for Outcome<T, P> {
         }
     }
 
-    fn canceled(self) -> Result<(), Failure<P, Observed<T>>> {
-        if self.outcome == cq::Outcome::from_error(dope_sys::Errno::CANCELED)
+    pub fn canceled(self) -> Result<(), Failure<P, Observed<T>>> {
+        if self.outcome == outcome::Outcome::from_error(dope_sys::Errno::CANCELED)
             && matches!(self.meta.flow(), flags::Flow::Last)
         {
             Ok(())
@@ -67,8 +64,8 @@ impl<T: complete::raw::Token, P: Copy> probe::Outcome for Outcome<T, P> {
         }
     }
 
-    fn cancel(self) -> Result<(), Failure<P, Observed<T>>> {
-        if self.outcome == cq::Outcome::from_error(dope_sys::Errno::CANCELED)
+    pub fn cancel(self) -> Result<(), Failure<P, Observed<T>>> {
+        if self.outcome == outcome::Outcome::from_error(dope_sys::Errno::CANCELED)
             && self.meta.buffer().is_none()
         {
             Ok(())
@@ -77,24 +74,22 @@ impl<T: complete::raw::Token, P: Copy> probe::Outcome for Outcome<T, P> {
         }
     }
 
-    fn probe(&self) -> P {
+    pub fn probe(&self) -> P {
         self.probe
     }
 
-    fn meta(&self) -> cq::Meta {
+    pub fn meta(&self) -> Meta {
         self.meta
     }
 
-    fn unexpected(&self) -> Failure<P, Observed<T>> {
+    pub fn unexpected(&self) -> Failure<P, Observed<T>> {
         Failure::new(self.probe, Check::Unexpected(self.observed()))
     }
 
-    fn nonterminal(&self) -> Failure<P, Observed<T>> {
+    pub fn nonterminal(&self) -> Failure<P, Observed<T>> {
         Failure::new(self.probe, Check::Nonterminal(self.observed()))
     }
-}
 
-impl<T: Copy, P: Copy> Outcome<T, P> {
     fn observed(&self) -> Observed<T> {
         Observed::new(self.token, self.outcome, self.meta.into())
     }

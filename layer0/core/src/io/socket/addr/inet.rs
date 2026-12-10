@@ -1,13 +1,8 @@
-use std::{
-    cell, marker,
-    mem::MaybeUninit,
-    net,
-    os::{fd, fd::AsFd as _},
-};
+use std::{mem::MaybeUninit, net, os::fd};
 
 use dope_sys::{
     Errno,
-    io::socket::{BACKLOG, Kind, Socket as _, addr},
+    io::socket::{Fresh, addr},
 };
 
 use crate::{
@@ -23,32 +18,25 @@ pub struct Inet {
 /// An affine TCP listener retaining its established role and local address.
 #[must_use]
 pub struct Listener {
-    fd: fd::OwnedFd,
+    fd: Fresh<Backend>,
     local_addr: net::SocketAddr,
-    thread: marker::PhantomData<cell::Cell<()>>,
 }
 
 impl Listener {
     /// Creates a listening TCP socket before it is transferred to a driver.
     pub fn bind(addr: net::SocketAddr) -> Result<Self, BindError> {
         let address = Inet::from(&addr);
-        let domain = address.stream_spec().domain().raw();
-        let fd = Backend::socket(domain, Kind::Stream.raw()).map_err(BindError::Socket)?;
-        let borrowed = fd.as_fd();
-        address
-            .view()
-            .native()
-            .try_bind::<Backend, Errno>(borrowed)
-            .map_err(BindError::Bind)?;
-        Backend::listen::<Errno>(borrowed, BACKLOG).map_err(BindError::Listen)?;
-        let local = prepared::View::local(borrowed, &mut addr::Storage::empty())
+        let fd = Fresh::open(address.native.domain()).map_err(BindError::Socket)?;
+        fd.bind(address.native.as_addr()).map_err(BindError::Bind)?;
+        fd.listen().map_err(BindError::Listen)?;
+        let local = fd
+            .local(&mut addr::Storage::empty())
             .map_err(BindError::LocalAddress)?
             .into_std()
             .map_err(BindError::Address)?;
         Ok(Self {
             fd,
             local_addr: local,
-            thread: marker::PhantomData,
         })
     }
 
@@ -56,7 +44,7 @@ impl Listener {
         self.local_addr
     }
 
-    pub(in crate::io::socket) fn into_parts(self) -> (fd::OwnedFd, net::SocketAddr) {
+    pub(in crate::io::socket) fn into_parts(self) -> (Fresh<Backend>, net::SocketAddr) {
         (self.fd, self.local_addr)
     }
 }

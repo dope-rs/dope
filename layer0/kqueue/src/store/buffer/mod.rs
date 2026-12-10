@@ -1,20 +1,21 @@
 mod sealed;
 
-pub(crate) use sealed::Buffer;
-use sealed::Context;
+use std::{marker, mem};
 
-use std::marker;
-
-use dope_sys::{memory, memory::buffer};
-use o3::buffer::pool::{self, state};
+use dope_sys::memory::{self, buffer::Pool};
+use o3::buffer::{
+    self,
+    pool::{self, owners, state},
+};
+use sealed::context::Context;
 
 #[repr(transparent)]
-pub struct Pool<L> {
+pub struct ReceivePool<L> {
     inner: pool::Pool<state::Initialized>,
     layout: marker::PhantomData<fn() -> L>,
 }
 
-impl<L: memory::raw::Layout> buffer::Pool for Pool<L> {
+impl<L: memory::raw::Layout> Pool for ReceivePool<L> {
     type Layout = L;
     type Buffer = Buffer;
     type Context = Context<L>;
@@ -36,3 +37,32 @@ impl<L: memory::raw::Layout> buffer::Pool for Pool<L> {
         self.inner.acquire().map(Buffer)
     }
 }
+
+/// Initialized storage issued only by an ABI-bounded receive pool.
+#[repr(transparent)]
+pub struct Buffer(pool::Span<owners::Plain, pool::Owned, state::Initialized>);
+
+impl dope_sys::Buffer for Buffer {
+    fn output(&mut self) -> buffer::raw::Output<'_> {
+        buffer::raw::Output::from(&mut self.0)
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+const _: () = {
+    assert!(
+        mem::size_of::<Buffer>()
+            == mem::size_of::<pool::Span<owners::Plain, pool::Owned, state::Initialized>>()
+    );
+    assert!(
+        mem::align_of::<Buffer>()
+            == mem::align_of::<pool::Span<owners::Plain, pool::Owned, state::Initialized>>()
+    );
+    assert!(
+        mem::size_of::<Option<Buffer>>()
+            == mem::size_of::<Option<pool::Span<owners::Plain, pool::Owned, state::Initialized>>>()
+    );
+};

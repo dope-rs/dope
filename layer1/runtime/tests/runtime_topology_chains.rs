@@ -39,10 +39,9 @@ fn drains_after_client_drop() {
                     let (result, ()) = PROPAGATE.lend(session, owner, |core, head| {
                         let client = head.root_client();
                         let state = pin::pin!(client);
-                        let complete = match Session::admit(core, head, None) {
-                            Ok(session) => session.with_app::<Wall, _, Infallible, _, _>(
+                        let complete = match Session::admit(core, head, ()) {
+                            Ok(session) => session.with_app::<_, Infallible, _, _>(
                                 stages::Borrowed(state.as_ref()),
-                                Wall,
                                 |app| (37_u8, app.run(())),
                             ),
                             Err(complete) => complete,
@@ -61,10 +60,9 @@ fn drains_after_client_drop() {
                 } else {
                     let (result, ()) = PROPAGATE.lend(session, owner, |core, head| {
                         let client = head.root_client();
-                        let complete = match Session::admit(core, head, None) {
-                            Ok(session) => session.with_app::<Wall, _, Infallible, _, _>(
+                        let complete = match Session::admit(core, head, ()) {
+                            Ok(session) => session.with_app::<_, Infallible, _, _>(
                                 stages::App { client },
-                                Wall,
                                 |_| {
                                     assert_eq!(events.get(), 0x12);
                                     events.set(0x123);
@@ -114,10 +112,9 @@ fn lends_two_providers() {
             let (result, ()) =
                 PROPAGATE.lend(session, client::Pair::new(first, second), |core, head| {
                     let (first, second) = head.root_client();
-                    let complete = match Session::admit(core, head, None) {
-                        Ok(session) => session.with_app::<Wall, _, Infallible, _, _>(
+                    let complete = match Session::admit(core, head, ()) {
+                        Ok(session) => session.with_app::<_, Infallible, _, _>(
                             stages::Clients { first, second },
-                            Wall,
                             |_| {
                                 for state in &events {
                                     assert_eq!(state.get(), 0x12);

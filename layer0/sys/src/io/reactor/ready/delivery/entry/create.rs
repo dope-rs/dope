@@ -1,8 +1,6 @@
-use crate::io::socket;
+use crate::io::{reactor::complete, socket};
 
-/// Constructs a native event with its exact outbound descriptor ownership.
-pub trait Create<O, H> {
-    type Key;
-    type Output;
-    fn created(key: Self::Key, slot: O, result: Result<H, socket::Create>) -> Self::Output;
+/// Constructs a completion retaining the opened socket or its exact failure.
+pub trait Create<O, H>: complete::Event {
+    fn created(key: Self::Key, slot: O, result: Result<H, socket::Create>) -> Self;
 }

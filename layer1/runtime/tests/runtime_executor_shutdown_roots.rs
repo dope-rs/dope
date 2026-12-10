@@ -35,18 +35,17 @@ fn manual_observes_drop() {
                 .expect("manual start deadline");
             assert!(
                 PROPAGATE
-                    .run_at(
+                    .run(
                         sess,
                         Count {
                             stops: Rc::clone(&stops),
                             ends: Rc::clone(&ends),
                             root: Some((Rc::clone(&root), Rc::clone(&ordered)))
                         },
-                        start,
-                        TIMEOUT,
+                        (start, TIMEOUT),
                         |app| {
                             let alive = app
-                                .drive_on((start, TIMEOUT), ReadyDrop(Rc::clone(&root)))
+                                .drive((start, TIMEOUT), ReadyDrop(Rc::clone(&root)))
                                 .expect("manual fixed point");
                             assert!(clock::Deadline::from(clock.now()) == start);
                             assert!(alive, "root is alive when polled");
@@ -87,7 +86,7 @@ fn terminal_drops_root() {
         |_, _, sess| {
             assert!(
                 PROPAGATE
-                    .run_for(
+                    .run(
                         sess,
                         Count {
                             stops: Rc::clone(&stops),
@@ -97,10 +96,13 @@ fn terminal_drops_root() {
                         TIMEOUT,
                         |app| {
                             assert!(matches!(
-                                app.drive(Dropped {
-                                    dropped: Rc::clone(&drop),
-                                    valid: Rc::clone(&valid),
-                                }),
+                                app.drive(
+                                    (),
+                                    Dropped {
+                                        dropped: Rc::clone(&drop),
+                                        valid: Rc::clone(&valid),
+                                    }
+                                ),
                                 Err(drive::Error::Shutdown)
                             ));
                             assert!(drop.get(), "root drops before application shutdown");
@@ -160,6 +162,7 @@ fn drain_orders_completion() {
                             deadline: None,
                             shutdown: None,
                         },
+                        (),
                         |app| {
                             let root = Outcome {
                                 output,
@@ -168,7 +171,7 @@ fn drain_orders_completion() {
                                 begun: &begun,
                             };
                             if !draining {
-                                return match app.drive_until(root).expect("root or shutdown") {
+                                return match app.drive_until((), root).expect("root or shutdown") {
                                     ControlFlow::Break(output) => output,
                                     ControlFlow::Continue(request) => {
                                         let _: Requested<shutdown::Source> = request;
@@ -176,7 +179,7 @@ fn drain_orders_completion() {
                                     }
                                 };
                             }
-                            match app.drive_drain(config, root).expect("root or shutdown") {
+                            match app.drive_drain((), config, root).expect("root or shutdown") {
                                 ControlFlow::Break(output) => output,
                                 ControlFlow::Continue(report) => {
                                     let expected = if left == usize::MAX {

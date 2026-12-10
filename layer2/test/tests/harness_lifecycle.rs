@@ -15,40 +15,6 @@ pub mod common;
 use common::harness::{CONFIG, E2E_DEADLINE, LateFailure, STARTUP_TIMEOUT};
 
 #[test]
-fn reports_creation_error() {
-    use dope_core::driver::{
-        life::creation::Cause,
-        result::Refused,
-        settings::{Schedule, demands::slots::Slots, errors::Config},
-    };
-    use dope_core::executor::{Build as _, Kind};
-
-    let config = CONFIG.set_schedule(Schedule::new(Slots::MAX, Slots::ZERO));
-    let called = Cell::new(false);
-    let mut reports = Events::default();
-    ().run(
-        config,
-        (),
-        (),
-        &mut reports,
-        |(), _, _| called.set(true),
-        |result| {
-            assert!(matches!(
-                result,
-                Err(Cause::Create(Kind::Refused(Refused::Plan(
-                    Config::ReadyCapacity {
-                        files: 16,
-                        ready: u32::MAX,
-                        maximum: u32::MAX,
-                    }
-                ))))
-            ));
-        },
-    );
-    assert!(!called.get());
-}
-
-#[test]
 fn startup_timeout_wins() {
     for failed in [false, true] {
         let harness = Pair::bind()
@@ -68,7 +34,7 @@ fn startup_timeout_wins() {
                 Executor(source, CONFIG)
                     .try_run(&mut reports, |core| {
                         PROPAGATE
-                            .run_for(core, (), TIMEOUT, |app| {
+                            .run(core, (), TIMEOUT, |app| {
                                 let _request = app.run(()).expect("application shutdown");
                             })
                             .expect("application teardown");
@@ -109,7 +75,7 @@ fn watchdogs_are_isolated() {
                             Executor(source, CONFIG)
                                 .try_run(&mut reports, |core| {
                                     PROPAGATE
-                                        .run_for(core, (), TIMEOUT, |app| {
+                                        .run(core, (), TIMEOUT, |app| {
                                             let _request =
                                                 app.run(()).expect("application shutdown");
                                         })

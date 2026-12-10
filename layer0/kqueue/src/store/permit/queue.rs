@@ -1,14 +1,14 @@
 use std::{convert, marker};
 
 use dope_sys::table::permit;
-use o3::depot;
+use o3::{base::num::Step, depot};
 
 /// Uninhabited receive authority with no registration storage.
-/// Key and index domains stay invariant without owning either.
-pub struct Queue<K, I>(marker::PhantomData<fn(&mut (K, I))>);
+/// Generation and index domains stay invariant without owning either.
+pub struct Queue<G, I>(marker::PhantomData<fn(&mut (G, I))>);
 
-impl<K: permit::raw::Key, I: depot::raw::Compact> permit::Queue for Queue<K, I> {
-    type Key = K;
+impl<G: Step, I: depot::raw::Compact> permit::Queue for Queue<G, I> {
+    type Generation = G;
     type Index = I;
     type Capability = convert::Infallible;
 
@@ -16,24 +16,24 @@ impl<K: permit::raw::Key, I: depot::raw::Compact> permit::Queue for Queue<K, I> 
         Err(permit::Absent)
     }
 
-    fn try_arm(&self, permit: &Self::Capability, _: I, _: K) -> Result<(), K> {
+    fn arm(&self, permit: &Self::Capability, _: I, _: G) -> Result<(), permit::State> {
         match *permit {}
     }
 
-    fn cancel(&self, permit: &Self::Capability, _: I, _: K) -> permit::State<K> {
+    fn cancel(&self, permit: &Self::Capability, _: I, _: G) -> permit::State {
         match *permit {}
     }
 
-    fn take(&self, permit: &Self::Capability, _: I, _: K) -> permit::State<K> {
+    fn take(&self, permit: &Self::Capability, _: I, _: G) -> permit::State {
         match *permit {}
     }
 
-    fn grant_one(&self, permit: &Self::Capability) -> Option<(I, K)> {
+    fn grant_one(&self, permit: &Self::Capability) -> Option<(I, G)> {
         match *permit {}
     }
 }
 
-impl<K: permit::raw::Key, I: depot::raw::Compact> permit::Empty for Queue<K, I> {
+impl<G: Step, I: depot::raw::Compact> permit::Empty for Queue<G, I> {
     fn new() -> Self {
         Self(marker::PhantomData)
     }

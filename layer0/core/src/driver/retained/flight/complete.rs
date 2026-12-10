@@ -20,11 +20,13 @@ use crate::{
 #[must_use = "a validated flight completion must be committed"]
 pub struct Complete<'d> {
     pub(super) completion: storage::Complete<'d, Target, INDEX_BITS, GENERATION_BITS>,
-    pub(super) driver: driver::Reference<'d>,
+    pub(super) driver: driver::Invariant<'d>,
+    pub(super) echo: flight::Echo,
 }
 
 impl<'d> host::Flight for Complete<'d> {
     type Key = flight::Echo;
+    type Route = route::Route;
     type Token = route::Token;
     type Target<K: kind::Flight> = route::Erased<'d, K>;
     type Length = Len;
@@ -43,38 +45,28 @@ impl<'d> host::Flight for Complete<'d> {
     }
 
     fn end(self, flow: Flow) -> Self::Key {
-        let echo = flight::Echo::from_inner(self.completion.echo());
         if flow == Flow::Last {
             self.completion.finish();
         }
-        echo
+        self.echo
     }
 
-    fn kind(&self) -> kind::Native {
-        self.completion.value().kind
+    fn routing(&self) -> (kind::Native, Self::Route) {
+        let target = self.completion.value();
+        (target.kind, target.route)
     }
 
-    fn target<K: kind::Flight>(&self, proof: kind::Witness<K>) -> Self::Target<K> {
-        self.completion.value().bind_native(
-            self.driver.brand,
-            flight::Echo::from_inner(self.completion.echo()),
-            proof,
-        )
+    fn target<K: kind::Flight>(&self, _: kind::Witness<K>) -> Self::Target<K> {
+        self.completion.value().bind(self.driver, self.echo)
     }
 
-    fn settle<K: kind::Flight>(self, proof: kind::Witness<K>, flow: Flow) -> Self::Target<K> {
-        let echo = flight::Echo::from_inner(self.completion.echo());
-        self.completion
-            .settle(flow)
-            .bind_native(self.driver.brand, echo, proof)
+    fn settle<K: kind::Flight>(self, _: kind::Witness<K>, flow: Flow) -> Self::Target<K> {
+        self.completion.settle(flow).bind(self.driver, self.echo)
     }
 
     fn reject(self, flow: Flow) -> Self::Token {
-        let echo = flight::Echo::from_inner(self.completion.echo());
-        self.completion
-            .settle(flow)
-            .bind::<Any>(self.driver.brand, echo)
-            .into_token()
+        let target = self.completion.settle(flow);
+        target.token::<Any>(target.route)
     }
 
     fn owned(
@@ -82,6 +74,6 @@ impl<'d> host::Flight for Complete<'d> {
         _: kind::Witness<kind::SendOwned>,
         result: Result<Len, crate::Errno>,
     ) -> Self::Owned {
-        Owned::new(self.completion, self.driver.brand, result)
+        Owned::new(self.completion, self.driver, result)
     }
 }

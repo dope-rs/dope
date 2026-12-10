@@ -32,7 +32,7 @@ impl<'d> Retained<'d> {
         Self(key)
     }
 
-    pub(in crate::driver::schedule) const fn raw(self) -> Stored {
+    pub(in crate::driver) const fn raw(self) -> Stored {
         self.0.raw()
     }
 }

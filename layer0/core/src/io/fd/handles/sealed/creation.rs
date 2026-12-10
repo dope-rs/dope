@@ -10,7 +10,6 @@ use dope_sys::{
 use o3::mem::{Lease, lease::Open, slot};
 
 use crate::{
-    Backend,
     driver::{self, life::native::host::Host, result, retained::flight, route, schedule::ready},
     io::{
         fd::{
@@ -66,7 +65,7 @@ impl<'d> Creation<'d> {
     ) -> Result<Self, result::SubmitError> {
         let (target, reserved) = request.into_parts();
         let (native, pending) = slots.admit(driver, target.operation::<Socket>())?;
-        Guard::<Host<Backend>>::socket(
+        Guard::<Host>::socket(
             native,
             reserved.outbound(),
             socket.domain(),

@@ -1,8 +1,10 @@
 use std::mem;
 
-use dope_sys::{Errno, io::reactor::complete, kernel};
+use dope_sys::Errno;
 
-use crate::reactor::cq::{Invalid, Outcome};
+use o3::base::num::bounded;
+
+use crate::reactor::cq::outcome::{Invalid, Outcome};
 
 /// The exact completion result rejected by its operation's contract.
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
@@ -15,19 +17,16 @@ impl From<Outcome> for Returned {
     }
 }
 
-impl kernel::Returned for Returned {
-    type Value = <Outcome as complete::Outcome>::Value;
-    type Invalid = Invalid;
-
-    fn value(value: Self::Value) -> Self {
+impl Returned {
+    pub fn value(value: bounded::raw::U32<0, { i32::MAX as u32 }>) -> Self {
         Self(Outcome::new(value.get() as i32))
     }
 
-    fn error(code: Errno) -> Self {
+    pub fn error(code: Errno) -> Self {
         Self(Outcome::from_error(code))
     }
 
-    fn invalid(invalid: Invalid) -> Self {
+    pub fn invalid(invalid: Invalid) -> Self {
         Self(invalid.into_outcome())
     }
 }

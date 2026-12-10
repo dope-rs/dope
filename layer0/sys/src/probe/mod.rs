@@ -1,15 +1,12 @@
-use crate::{io::socket::addr, memory};
+use crate::io::socket::addr;
 pub mod accept;
 mod check;
 pub mod cleanup;
 mod failure;
-mod outcome;
-pub mod raw;
 pub mod receive;
 pub mod session;
 pub use check::Check;
 pub use failure::Failure;
-pub use outcome::Outcome;
 
 /// Exact syscall or local-address failure while constructing probe sockets.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -36,15 +33,7 @@ pub struct Syscall<P, E> {
     pub probe: P,
     pub error: E,
 }
-use crate::{
-    io::{
-        Close,
-        reactor::{complete, submit},
-    },
-    ring,
-    ring::{Access, map},
-    table::{token, token::host},
-};
+use crate::table::token::host;
 
 /// Stable host identities used by native capability checks.
 pub trait Context: host::Context {
@@ -62,91 +51,12 @@ pub trait Context: host::Context {
     const RELEASE: Self::Probe;
 }
 
-/// Classifies native fixed-file removal failures without erasing their phase.
-pub trait Build<E>: Context {
-    type Primary: Copy;
-    type Removed: Copy;
-
-    fn remove(mode: receive::Mode, error: E) -> Self::Removed;
-    fn release(probe: Self::Probe, error: E) -> Self::Removed;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Removed<P, E> {
+    Receive { mode: receive::Mode, error: E },
+    Release(Syscall<P, E>),
 }
 
-/// Selects native canary checks without exposing native completion layouts.
-pub trait Source: ring::Source + submit::Control {
-    type Range: accept::Range<Target = Self::Target>;
-    type Payload: receive::Receive;
-
-    type Release<T: token::Codec, L: memory::raw::Canary, P: Copy>: cleanup::Release<
-            P,
-            Ring = Self::Ring<T>,
-            File = <Self::Ring<T> as Access>::File,
-            Session = <Self::Session<T, L> as session::Empty>::Occupied,
-            Target = <Self::Ring<T> as Access>::Target,
-            Error = map::Storage<<<Self::Ring<T> as Close>::State as map::Unmap>::Error>,
-        >
-    where
-        Self: complete::Observe<T>;
-
-    type Cleanup<T: token::Codec, L: memory::raw::Canary, P: Copy>: memory::Cleanup<
-            P,
-            Error = cleanup::Failure<
-                map::Storage<<<Self::Ring<T> as Close>::State as map::Unmap>::Error>,
-                Cause<
-                    <T::Context as host::Context>::Probe,
-                    <Self as complete::Observe<T>>::Observation,
-                    <Self::Accept<T> as accept::Accept>::Error,
-                >,
-            >,
-        >
-    where
-        Self: complete::Observe<T>;
-
-    type Accept<T: token::Codec>: accept::Accept<
-            Ring = Self::Ring<T>,
-            Owned = Self::Owned<T>,
-            Probe = <T::Context as host::Context>::Probe,
-            Outcome = Self::Outcome<T, <T::Context as host::Context>::Probe>,
-        >
-    where
-        Self: complete::Observe<T>;
-
-    type Session<T: token::Codec, L: memory::raw::Canary>: session::Empty<
-            Ring = Self::Ring<T>,
-            Layout = L,
-            Owned = Self::Owned<T>,
-            Probe = <T::Context as host::Context>::Probe,
-            Outcome = Self::Outcome<T, <T::Context as host::Context>::Probe>,
-        >
-    where
-        Self: complete::Observe<T>;
-
-    type Outcome<T: complete::raw::Token, P: Copy>: Outcome<
-            Probe = P,
-            Observation = <Self as complete::Observe<T>>::Observation,
-            Value = <Self::Range as accept::Range>::Value,
-        >
-    where
-        Self: complete::Observe<T>;
-
-    type Waiting<T: token::Codec, S>: raw::Wait<
-            S,
-            Ring = Self::Ring<T>,
-            Owned = Self::Owned<T>,
-            Probe = <T::Context as host::Context>::Probe,
-            Outcome = Self::Outcome<T, <T::Context as host::Context>::Probe>,
-        >
-    where
-        Self: complete::Observe<T>;
-}
-
-/// Validates an owned ring before its resources are exposed to a driver.
-pub trait Validate<L: memory::raw::Canary, P: Copy>: Sized {
-    type Probe: Copy;
-    type Cleanup;
-
-    fn support(self) -> Result<Self, Self::Cleanup>;
-    fn empty(self, probe: Self::Probe) -> Result<Self, Self::Cleanup>;
-}
 use o3::base::num::bounded;
 
 /// Exact kernel or completion evidence that stopped a capability canary.
@@ -213,10 +123,6 @@ impl<S, E> Stopped<S, E> {
         }
     }
 
-    pub fn idle<W>(self) -> Stopped<State<S, W>, E> {
-        self.map(State::Idle)
-    }
-
     pub fn active<I>(self) -> Stopped<State<I, S>, E> {
         self.map(State::Active)
     }
@@ -226,9 +132,5 @@ impl<S, E> Stopped<S, E> {
             state: self.state,
             cause: F::from(self.cause),
         }
-    }
-
-    pub fn into_parts(self) -> (S, E) {
-        (self.state, self.cause)
     }
 }

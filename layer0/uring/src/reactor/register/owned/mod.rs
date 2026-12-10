@@ -1,7 +1,7 @@
 use dope_sys::{
-    io::reactor::complete::{self, Drain as _},
+    io::reactor::complete,
     kernel,
-    ring::{Access, Complete as _, map, register},
+    ring::{map, register},
 };
 use o3::{
     base::{marker::ThreadBound, num::bounded},
@@ -18,7 +18,7 @@ use dope_sys::io;
 
 use crate::{
     error,
-    reactor::{cq, ring, sq},
+    reactor::{cq, ring, ring::enter::Enter, sq},
 };
 
 type Unregister = kernel::Errno<register::Unregister>;
@@ -189,58 +189,37 @@ const _: () = {
     assert!(mem::align_of::<Occupied>() == mem::align_of::<sq::Fixed>());
 };
 
-impl register::Occupied for Occupied {
-    type Target = sq::Fixed;
-    fn slot(&self) -> sq::Fixed {
+impl Occupied {
+    pub fn slot(&self) -> sq::Fixed {
         self.slot
     }
 }
 
-impl<T> Access for Registered<T> {
-    type Token = T;
-    type Target = sq::Fixed;
-    type File = Occupied;
-    type Queue<'a>
-        = sq::raw::Queue<'a, T>
-    where
-        Self: 'a,
-        T: complete::raw::Token;
-    type Enter<'a>
-        = ring::Enter<'a, T>
-    where
-        Self: 'a;
-    type Registry<'a>
-        = Register<'a, T>
-    where
-        Self: 'a;
-    fn sq(&mut self) -> sq::raw::Queue<'_, T>
+impl<T> Registered<T> {
+    pub fn sq(&mut self) -> sq::raw::Queue<'_, T>
     where
         T: complete::raw::Token,
     {
         self.ring.sq()
     }
-    fn enter(&mut self) -> ring::Enter<'_, T> {
+    pub fn enter(&mut self) -> Enter<'_, T> {
         self.ring.enter_for(&self.auth)
     }
-    fn registry(&mut self) -> Register<'_, T> {
+    pub fn registry(&mut self) -> Register<'_, T> {
         self.ring.registry()
     }
-}
-
-impl<T> register::Registered for Registered<T> {
-    type Entry = cq::Entry<T>;
-    fn acquire(&mut self) {
+    pub fn acquire(&mut self) {
         self.ring.completion().acquire();
     }
-    fn pop(&mut self) -> Option<cq::Entry<T>> {
+    pub fn pop(&mut self) -> Option<cq::Entry<T>> {
         let entry = self.ring.completion().pop()?;
         self.publication = Publication::Pending;
         Some(entry)
     }
-    fn publish(&mut self) {
+    pub fn publish(&mut self) {
         mem::replace(&mut self.publication, Publication::Clean).publish(&mut self.ring);
     }
-    fn refresh(&mut self) -> bounded::raw::U32<0, { u32::MAX }> {
+    pub fn refresh(&mut self) -> bounded::raw::U32<0, { u32::MAX }> {
         self.publish();
         let mut queue = self.ring.completion();
         queue.acquire();

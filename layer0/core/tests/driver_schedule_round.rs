@@ -77,16 +77,10 @@ fn ready_turn_contracts() {
                             seen: &mut seen,
                             count: &count,
                         },
+                        (),
                         |app| {
-                            app.drive_on(
-                                Duration::from_secs(5),
-                                Seen {
-                                    count: &count,
-                                    expected: expected.len(),
-                                    first: None,
-                                },
-                            )
-                            .expect("ready owner drive")
+                            app.drive(Duration::from_secs(5), Seen::new(&count, expected.len()))
+                                .expect("ready owner drive")
                         },
                     )
                     .expect("ready owner retirement");

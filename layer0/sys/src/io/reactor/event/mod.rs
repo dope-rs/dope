@@ -1,4 +1,4 @@
-use std::{convert::Infallible, marker::PhantomData, os::fd::OwnedFd};
+use std::{convert::Infallible, marker::PhantomData, num::NonZero, os::fd::OwnedFd};
 
 use o3::{
     buffer::{bytes::bounded::Value, storage::provided},
@@ -27,12 +27,6 @@ pub struct Item<V> {
 impl<V> Item<V> {
     pub const fn new(flow: Flow, value: V) -> Self {
         Self { flow, value }
-    }
-    pub const fn flow(&self) -> Flow {
-        self.flow
-    }
-    pub const fn value(&self) -> &V {
-        &self.value
     }
     pub fn into_parts(self) -> (Flow, V) {
         (self.flow, self.value)
@@ -129,6 +123,8 @@ pub enum Kind<'d, F: Flight> {
     Write(Entry<F, kind::Write, Result<F::Length, Errno>>),
     Read(Entry<F, kind::Read, Result<F::Length, Errno>>),
     Sync(Entry<F, kind::Sync, Result<(), Errno>>),
+    Poll(Entry<F, kind::Poll, Result<NonZero<u32>, Errno>>),
+    AcceptFd(Entry<F, kind::AcceptFd, Item<Result<OwnedFd, Errno>>>),
 }
 
 impl<F: Flight, K: kind::Flight, V> Entry<F, K, Item<V>> {
@@ -179,6 +175,10 @@ pub enum Reclaimed<F, P, C, T, S, A, E, L, M, R, X> {
         result: Result<R, A>,
         flow: Flow,
     },
+    Poll {
+        echo: E,
+        result: Result<NonZero<u32>, Errno>,
+    },
     AcceptRoute {
         target: T,
         cause: A,
@@ -212,6 +212,7 @@ pub enum Reclaimed<F, P, C, T, S, A, E, L, M, R, X> {
         echo: E,
         result: Result<(), Errno>,
         close: Option<Result<(), Errno>>,
+        flow: Flow,
     },
     Write {
         echo: E,
@@ -230,6 +231,10 @@ pub enum Reclaimed<F, P, C, T, S, A, E, L, M, R, X> {
         result: Result<(), Errno>,
     },
     Shutdown,
+    CloseRoute {
+        target: T,
+        cause: Errno,
+    },
 }
 
 impl<F, P, C: Copy, T, S, A, E, L, M, R, X> From<&C>

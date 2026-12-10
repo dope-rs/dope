@@ -8,11 +8,13 @@ use std::{mem, net, os::fd};
 
 use dope_sys::{
     Errno, engine,
-    io::socket::{Domain, Kind, Prepare, Socket as _, addr, option::Source as _},
+    io::socket::{Domain, Kind, Prepare, addr, option},
     kernel,
 };
 pub use error::Error;
 use fd::AsFd as _;
+use option::Source as _;
+use socket::option::Set;
 
 use crate::{
     driver::{self, route::indices::SlotIndex},
@@ -31,10 +33,11 @@ pub enum Operation {
     ReuseAddress,
     ReusePort,
     FastOpen,
+    DontFragment,
+    NoDelay,
     Bind,
     Listen,
     Validate,
-    FixedFile,
 }
 
 pub struct Install<'borrow, 'd> {
@@ -56,42 +59,59 @@ fn reserve_datagram<'d, 'a>(
     Ok((reserve(driver)?, capacity))
 }
 
-impl<'d> Install<'_, 'd> {
-    fn bind<F>(
-        self,
-        addr: net::SocketAddr,
-        config: &socket::Config,
-        depth: Option<socket::Backlog>,
-    ) -> Result<(Descriptor<'d>, net::SocketAddr), Error>
-    where
-        crate::Backend: Prepare<Fast = F>,
-    {
-        let fast = crate::Backend::fast_open(config.fast_open().map(Into::into))
-            .map_err(|error| Error::FastOpen(error.0))?;
-        let domain = Domain::for_addr(&addr);
-        let handle = if depth.is_some() {
-            crate::Backend::listener(domain)
-        } else {
-            crate::Backend::open(domain, Kind::Dgram)
-        }
-        .map_err(Error::create)?;
-        let handle = socket::Handle::new(handle);
-        handle.try_reuse(config).map_err(Error::reuse)?;
-        if let Some(fast) = fast {
-            crate::Backend::set_fast(handle.owned().as_fd(), fast)
-                .map_err(|errno| Error::syscall(Operation::FastOpen, errno))?;
-        }
-        handle
-            .bind(&socket::Inet::from(&addr))
-            .map_err(|errno| Error::syscall(Operation::Bind, errno))?;
-        if let Some(depth) = depth {
-            handle
-                .listen(depth.get())
-                .map_err(|errno| Error::syscall(Operation::Listen, errno))?;
-        }
-        self.finish(handle)
+pub(in crate::io::socket) fn bind<F, const UNFRAGMENTED: bool>(
+    addr: net::SocketAddr,
+    kind: Kind,
+    config: &socket::Config<UNFRAGMENTED>,
+) -> Result<socket::Handle, Error>
+where
+    crate::Backend: Prepare<Fast = F>,
+{
+    let fast = crate::Backend::fast_open(config.fast_open().map(Into::into))
+        .map_err(|error| Error::FastOpen(error.0))?;
+    let handle = crate::Backend::open(Domain::for_addr(&addr), kind).map_err(Error::create)?;
+    let handle = socket::Handle::new(handle);
+    handle.try_reuse(config).map_err(Error::reuse)?;
+    if UNFRAGMENTED {
+        crate::Backend::dont_frag(handle.owned().as_fd(), addr.is_ipv6())
+            .map_err(|errno| Error::syscall(Operation::DontFragment, errno))?;
     }
+    if let Some(fast) = fast {
+        crate::Backend::set_fast(handle.owned().as_fd(), fast)
+            .map_err(|errno| Error::syscall(Operation::FastOpen, errno))?;
+    }
+    handle
+        .bind(&socket::Inet::from(&addr))
+        .map_err(|errno| Error::syscall(Operation::Bind, errno))?;
+    Ok(handle)
+}
 
+pub(in crate::io::socket) fn listen(
+    handle: &socket::Handle,
+    depth: socket::Backlog,
+    options: &Set,
+) -> Result<bool, Error> {
+    let delay = crate::Backend::INHERIT_NODELAY
+        .then(|| options.no_delay())
+        .flatten();
+    if let Some(value) = delay {
+        crate::Backend::set(handle.owned().as_fd(), option::Kind::NoDelay, &value)
+            .map_err(|errno| Error::syscall(Operation::NoDelay, errno))?;
+    }
+    handle
+        .listen(depth.get())
+        .map_err(|errno| Error::syscall(Operation::Listen, errno))?;
+    Ok(delay.is_some())
+}
+
+pub(in crate::io::socket) fn local_addr(handle: &socket::Handle) -> Result<net::SocketAddr, Error> {
+    socket::View::local(handle.owned().as_fd(), &mut addr::Storage::empty())
+        .map_err(Error::LocalAddress)?
+        .into_std()
+        .map_err(Error::from)
+}
+
+impl<'d> Install<'_, 'd> {
     fn adopt(file: fd::OwnedFd, kind: Kind) -> Result<socket::Handle, Error> {
         let handle = socket::Handle::new(crate::Backend::adopt(file).map_err(Error::Setup)?);
         let actual =
@@ -113,21 +133,21 @@ impl<'d> Install<'_, 'd> {
     }
 
     fn finish(self, handle: socket::Handle) -> Result<(Descriptor<'d>, net::SocketAddr), Error> {
-        let local = socket::View::local(handle.owned().as_fd(), &mut addr::Storage::empty())
-            .map_err(Error::LocalAddress)?
-            .into_std()?;
+        let local = local_addr(&handle)?;
         Ok((self.install(handle.into_inner())?, local))
     }
 
-    fn install<H, E>(self, handle: H) -> Result<Descriptor<'d>, Error>
+    fn install<H>(self, handle: H) -> Result<Descriptor<'d>, Error>
     where
-        crate::Engine: engine::Install<OwnedSlot, H, Error = E>,
-        E: Into<<crate::Backend as kernel::Source>::Failure<SlotIndex>>,
+        crate::Engine: engine::Install<
+                OwnedSlot,
+                H,
+                Error = <crate::Backend as kernel::Source>::Install<SlotIndex>,
+            >,
     {
-        match self.driver.install(self.reservation, handle) {
-            Ok(fd) => Ok(fd),
-            Err(cause) => Err(Error::kernel(Operation::FixedFile, cause)),
-        }
+        self.driver
+            .install(self.reservation, handle)
+            .map_err(Error::Fixed)
     }
 }
 
@@ -140,31 +160,21 @@ const _: () = {
 };
 
 impl<'d> Install<'_, 'd> {
-    /// Binds a Unix listener without converting its address to an Internet address.
-    pub fn bind_unix(
-        driver: &mut driver::Local<'d>,
-        addr: &socket::Unix,
-        depth: socket::Backlog,
-    ) -> Result<Descriptor<'d>, Error> {
-        let entry = reserve(driver)?;
-        let handle = crate::Backend::listener(Domain::Unix).map_err(Error::create)?;
-        let handle = socket::Handle::new(handle);
-        handle
-            .bind(addr)
-            .map_err(|errno| Error::syscall(Operation::Bind, errno))?;
-        handle
-            .listen(depth.get())
-            .map_err(|errno| Error::syscall(Operation::Listen, errno))?;
-        entry.install(handle.into_inner())
-    }
-
     pub fn bind_stream(
         driver: &mut driver::Local<'d>,
         addr: net::SocketAddr,
         depth: socket::Backlog,
         config: &socket::Config,
+        options: &mut Set,
     ) -> Result<(Descriptor<'d>, net::SocketAddr), Error> {
-        reserve(driver)?.bind(addr, config, Some(depth))
+        let entry = reserve(driver)?;
+        let handle = bind(addr, Kind::Stream, config)?;
+        let inherit = listen(&handle, depth, options)?;
+        let bound = entry.finish(handle)?;
+        if inherit {
+            options.clear_delay();
+        }
+        Ok(bound)
     }
 
     pub fn adopt_stream(
@@ -179,29 +189,15 @@ impl<'d> Install<'_, 'd> {
         entry.finish(handle)
     }
 
-    /// Installs an owned connected Internet stream.
-    pub fn adopt_peer(
-        driver: &mut driver::Local<'d>,
-        fd: fd::OwnedFd,
-    ) -> Result<Descriptor<'d>, Error> {
-        let entry = reserve(driver)?;
-        let handle = Self::adopt(fd, Kind::Stream)?;
-        let mut peer = addr::Storage::empty();
-        crate::Backend::peer_addr::<Errno>(handle.owned().as_fd(), &mut peer)
-            .map_err(Error::validate)?;
-        peer.check_inet::<Error>()?;
-        entry.install(handle.into_inner())
-    }
-
     /// Installs an owned listener without rechecking its established socket role.
     pub fn adopt_bound(
         driver: &mut driver::Local<'d>,
         listener: socket::Listener,
     ) -> Result<(Descriptor<'d>, net::SocketAddr), Error> {
         let entry = reserve(driver)?;
-        let (fd, local) = listener.into_parts();
-        let handle = socket::Handle::new(crate::Backend::adopt(fd).map_err(Error::Setup)?);
-        Ok((entry.install(handle.into_inner())?, local))
+        let (file, local) = listener.into_parts();
+        let handle = crate::Backend::prepare(file).map_err(Error::Setup)?;
+        Ok((entry.install(handle)?, local))
     }
 
     pub fn adopt_udp(
@@ -225,13 +221,13 @@ impl<'d> Install<'_, 'd> {
         Ok((Datagram::new(fd, capacity), local))
     }
 
-    pub fn bind_udp(
+    pub fn bind_udp<const UNFRAGMENTED: bool>(
         driver: &mut driver::Local<'d>,
         addr: net::SocketAddr,
-        config: socket::Config,
+        config: socket::Config<UNFRAGMENTED>,
     ) -> Result<(Datagram<'d>, net::SocketAddr), Error> {
         let (entry, capacity) = reserve_datagram(driver)?;
-        let (fd, addr) = entry.bind(addr, &config, None)?;
+        let (fd, addr) = entry.finish(bind(addr, Kind::Dgram, &config)?)?;
         Ok((Datagram::new(fd, capacity), addr))
     }
 }

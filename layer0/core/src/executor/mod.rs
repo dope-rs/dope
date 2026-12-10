@@ -104,32 +104,21 @@ pub enum Error<'p> {
     Release(Occupied<'p, crate::Released>),
 }
 
-impl<E> Error<'_>
-where
-    crate::Resources: Cleanup<storage::Failure, Error = E>,
-    storage::Failure: From<E>,
-{
+impl Error<'_> {
     pub fn kind(&self) -> Kind<'_> {
         match self {
             Self::Refused(error) => Kind::Refused(error),
-            Self::Cleanup(state) => Kind::Cleanup {
-                primary: state.primary(),
-                cleanup: storage::Failure::from(Cleanup::<storage::Failure>::failure(&**state)),
-            },
-            Self::Release(state) => release_kind::<crate::ReleasePrimary, _>(&**state),
+            Self::Cleanup(state) => retained(&**state, Kind::Cleanup),
+            Self::Release(state) => retained(&**state, Kind::Release),
         }
     }
 }
 
-fn release_kind<P, R: Cleanup<P>>(state: &R) -> Kind<'_>
-where
-    storage::Removal: From<P>,
-    storage::Mapping: From<R::Error>,
-{
-    Kind::Release {
-        primary: state.primary().into(),
-        cleanup: state.failure().into(),
-    }
+fn retained<'a, P, R: Cleanup<P>>(
+    state: &R,
+    kind: impl FnOnce(P, R::Error) -> Kind<'a>,
+) -> Kind<'a> {
+    kind(state.primary(), state.failure())
 }
 
 impl From<result::Refused> for Error<'_> {
@@ -141,14 +130,14 @@ impl From<result::Refused> for Error<'_> {
 #[derive(Debug)]
 pub enum Kind<'a> {
     Refused(&'a result::Refused),
-    Cleanup {
-        primary: storage::Failure,
-        cleanup: storage::Failure,
-    },
-    Release {
-        primary: storage::Removal,
-        cleanup: storage::Mapping,
-    },
+    Cleanup(
+        crate::Primary,
+        <crate::Resources as Cleanup<crate::Primary>>::Error,
+    ),
+    Release(
+        crate::ReleasePrimary,
+        <crate::Released as Cleanup<crate::ReleasePrimary>>::Error,
+    ),
 }
 
 pub trait Build: Sized {

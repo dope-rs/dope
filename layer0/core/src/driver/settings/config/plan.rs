@@ -23,6 +23,7 @@ impl Ready {
 pub(crate) struct Plan<'a> {
     config: &'a settings::Config,
     ready: Ready,
+    receivers: Ready,
 }
 
 impl<'a> Plan<'a> {
@@ -32,21 +33,30 @@ impl<'a> Plan<'a> {
     ) -> Result<Self, errors::Config> {
         let files = config.file_slots().table.nonzero();
         let ready = config.schedule().ready().raw();
-        match files.checked_add(ready) {
-            Some(capacity) => Ok(Self {
+        let streams = config.streams().raw();
+        if let Some(prefix) = files.checked_add(streams)
+            && let Some(total) = prefix.checked_add(ready)
+        {
+            return Ok(Self {
                 config,
-                ready: Ready(capacity),
-            }),
-            None => Err(errors::Config::ReadyCapacity {
-                files: files.get(),
-                ready,
-                maximum: u32::MAX,
-            }),
+                ready: Ready(total),
+                receivers: Ready(prefix),
+            });
         }
+        Err(errors::Config::ReadyCapacity {
+            files: files.get(),
+            streams,
+            ready,
+            maximum: u32::MAX,
+        })
     }
 
     pub(crate) const fn config(&self) -> &'a settings::Config {
         self.config
+    }
+
+    pub(crate) const fn receivers(self) -> u32 {
+        self.receivers.raw()
     }
 
     pub(crate) const fn ready(self) -> Ready {

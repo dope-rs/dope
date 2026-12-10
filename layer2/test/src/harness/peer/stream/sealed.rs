@@ -2,10 +2,7 @@ use std::os::fd::AsFd as _;
 
 use dope_core::{
     Backend, Errno,
-    dope_sys::io::{
-        poll,
-        socket::{self, msg},
-    },
+    dope_sys::io::socket::{self, msg},
     io::transfer,
 };
 use o3::depot::array;
@@ -30,21 +27,17 @@ pub(super) fn send(
     }
     let mut header = msg::Header::new();
     header.bind(count.prefix(&vectors));
-    stream.io(
-        poll::Entry::writable(stream.socket.as_fd()),
-        stream.write.get(),
-        || {
-            // SAFETY: the admitted count fits the backend; the exact byte
-            // sum is at most MAX_BYTES. Header, vectors and borrowed input
-            // remain fixed and live through every synchronous attempt.
-            unsafe {
-                <Backend as socket::raw::Source>::sendmsg::<Errno>(
-                    stream.socket.as_fd(),
-                    &header,
-                    libc::MSG_NOSIGNAL,
-                )
-            }
-            .map(|count| count.get() as usize)
-        },
-    )
+    stream.0.io::<_, true>(|| {
+        // SAFETY: the admitted count fits the backend; the exact byte
+        // sum is at most MAX_BYTES. Header, vectors and borrowed input
+        // remain fixed and live through every synchronous attempt.
+        unsafe {
+            <Backend as socket::raw::Source>::sendmsg::<Errno>(
+                stream.as_fd(),
+                &header,
+                libc::MSG_NOSIGNAL,
+            )
+        }
+        .map(|count| count.get() as usize)
+    })
 }

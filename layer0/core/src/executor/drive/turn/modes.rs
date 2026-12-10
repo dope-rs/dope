@@ -20,7 +20,7 @@ use crate::{
         schedule::{self, app},
     },
     executor::{self, drive::turn::scope::Core},
-    io::event::Dispatch,
+    io::event::{Dispatch, Retained},
     topology::lending,
 };
 
@@ -48,11 +48,11 @@ where
     R: Report<Event = crate::Reported>,
     O: executor::Startup<Q>,
 {
-    type Event = event::raw::Completion<'d, flight::Complete<'d>>;
+    type Flight = flight::Complete<'d>;
     type Held = ();
     type Work = schedule::Turn<'scope, 'd>;
     type Pending<'p>
-        = &'p mut Option<Self::Event>
+        = &'p mut Option<Retained<'d>>
     where
         'd: 'p;
 
@@ -66,9 +66,8 @@ where
     {
         if let Some(event) = pending.take() {
             let mut output = MaybeUninit::uninit();
-            <Self as Mode<'d, Q, O>>::emit(
-                self,
-                slot::raw::Vacant::new(&mut output).insert(event),
+            self.offer(
+                event.dispatch(slot::raw::Vacant::new(&mut output)),
                 work,
                 pending,
             )
@@ -79,25 +78,14 @@ where
 
     fn emit<'p>(
         &mut self,
-        event: slot::Occupied<'_, Self::Event>,
+        event: event::raw::Delivery<'_, 'd, Self::Flight>,
         work: Self::Work,
         pending: &mut Self::Pending<'p>,
     ) -> ControlFlow<Self::Held>
     where
         'd: 'p,
     {
-        let app = lending::raw::Project::exclusive(
-            self.mode.token.pin_mut(self.mode.stored).project().app,
-        );
-        let event = match Dispatch::new(event).scoped::<D::Scope>() {
-            Ok(event) => match D::dispatch(app, event, work, &mut *self.driver) {
-                ControlFlow::Continue(()) => return ControlFlow::Continue(()),
-                ControlFlow::Break(event) => event.into_event(),
-            },
-            Err(event) => event.into_event(),
-        };
-        mem::forget(pending.replace(event.into_inner()));
-        ControlFlow::Break(())
+        self.offer(Dispatch::new(event), work, pending)
     }
 
     fn park(&mut self) {
@@ -116,7 +104,7 @@ where
     R: Report<Event = crate::Reported>,
     O: executor::Startup<Q>,
 {
-    type Event = event::raw::Completion<'d, flight::Complete<'d>>;
+    type Flight = flight::Complete<'d>;
     type Held = Infallible;
     type Work = schedule::Turn<'scope, 'd>;
     type Pending<'p>
@@ -137,7 +125,7 @@ where
 
     fn emit<'p>(
         &mut self,
-        event: slot::Occupied<'_, Self::Event>,
+        event: event::raw::Delivery<'_, 'd, Self::Flight>,
         _work: Self::Work,
         _pending: &mut Self::Pending<'p>,
     ) -> ControlFlow<Self::Held>

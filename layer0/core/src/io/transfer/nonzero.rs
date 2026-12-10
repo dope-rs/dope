@@ -29,6 +29,11 @@ impl NonZero {
         Self(len.nonzero())
     }
 
+    pub const fn from_bound<const MAX: u32>(bytes: bounded::raw::NonZeroU32<1, MAX>) -> Self {
+        const { assert!(MAX as usize <= transfer::MAX_BYTES) };
+        Self(bytes.nonzero())
+    }
+
     pub const fn fixed<const BYTES: u32>() -> Self {
         const { assert!(BYTES > 0 && BYTES <= transfer::MAX_BYTES as u32) };
         Self(num::NonZero::<u32>::MIN.saturating_add(BYTES - 1))

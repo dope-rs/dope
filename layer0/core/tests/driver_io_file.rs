@@ -84,18 +84,17 @@ fn stale_ready_is_inert() {
                 Install::bind_udp(core.driver(), LOCALHOST, DATAGRAM).expect("first socket");
             let physical = first.index();
             let stale = first.ready_handle();
-            let (stale_to, alloc) = Tracker::usage(|| {
+            let stale_to = Tracker::no_alloc(|| {
                 stale.set_target(old.dispatch());
                 stale.target()
             });
-            assert_eq!(alloc, (0, 0));
             core.split().1.release(Descriptor::from(first));
             core.quiesce();
             let (second, _) =
                 Install::bind_udp(core.driver(), LOCALHOST, DATAGRAM).expect("reused socket");
             assert_eq!(second.index(), physical);
             let current = second.ready_handle();
-            let ((), alloc) = Tracker::usage(|| {
+            Tracker::no_alloc(|| {
                 current.set_target(new.dispatch());
                 stale.set_target(old.dispatch());
                 stale_to.wake();
@@ -103,7 +102,6 @@ fn stale_ready_is_inert() {
                 current.target().wake();
                 assert!(site.ready().has_ready());
             });
-            assert_eq!(alloc, (0, 0));
             let seen = Cell::new(0);
 
             session::PROPAGATE
@@ -114,16 +112,10 @@ fn stale_ready_is_inert() {
                         target: new.dispatch(),
                         seen: &seen,
                     },
+                    (),
                     |app| {
-                        app.drive_on(
-                            Duration::from_secs(1),
-                            Seen {
-                                count: &seen,
-                                expected: 1,
-                                first: None,
-                            },
-                        )
-                        .expect("current descriptor activation")
+                        app.drive(Duration::from_secs(1), Seen::new(&seen, 1))
+                            .expect("current descriptor activation")
                     },
                 )
                 .expect("descriptor owner retirement");
@@ -225,16 +217,10 @@ fn close_before_fd_reuse() {
                         buffer: &buffer,
                         count: &count,
                     },
+                    (),
                     |app| {
-                        app.drive_on(
-                            Duration::from_secs(1),
-                            Seen {
-                                count: &count,
-                                expected: 1,
-                                first: None,
-                            },
-                        )
-                        .expect("receive new");
+                        app.drive(Duration::from_secs(1), Seen::new(&count, 1))
+                            .expect("receive new");
                         let buffer = buffer.take().expect("receive completion");
                         assert_eq!(buffer.as_ref(), b"new");
                     },
@@ -308,16 +294,10 @@ fn close_retires_generation() {
                         buffer: &buffer,
                         count: &count,
                     },
+                    (),
                     |app| {
-                        app.drive_on(
-                            Duration::from_secs(1),
-                            Seen {
-                                count: &count,
-                                expected: 1,
-                                first: None,
-                            },
-                        )
-                        .expect("current generation receive");
+                        app.drive(Duration::from_secs(1), Seen::new(&count, 1))
+                            .expect("current generation receive");
                         let buffer = buffer.take().expect("current generation buffer");
                         assert_eq!(buffer.as_ref(), b"current");
                     },

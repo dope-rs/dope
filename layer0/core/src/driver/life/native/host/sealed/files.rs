@@ -7,9 +7,10 @@ use dope_sys::{
     table::change,
 };
 
+use crate::driver::life::native::host::sealed::Udata;
+
 use crate::{
     driver::{
-        life::native::host::sealed::Udata,
         result::{poll, poll::Operation},
         retained::flight,
         route,

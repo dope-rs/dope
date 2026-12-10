@@ -1,6 +1,17 @@
-use std::num;
+use std::{
+    num,
+    os::fd::{BorrowedFd, OwnedFd},
+};
 
-use crate::{Errno, io::socket::Setup, table::registry};
+use crate::{
+    Errno,
+    engine::admit,
+    io::{
+        request,
+        socket::{Setup, addr},
+    },
+    table::registry,
+};
 
 /// Native accept failures retain the host's readiness-only terminal cases.
 pub trait Source {
@@ -16,6 +27,39 @@ pub trait Source {
     /// Whether actual descriptor retirement permits one later attempt after this error.
     /// This does not establish a pending retirement or identify the error's origin.
     fn can_defer(error: Errno) -> bool;
+}
+
+/// Builds an accept request that returns an owned descriptor, where supported.
+pub trait Owned<C: request::Context>: admit::Native + request::Source<C> {
+    fn accept_fd<const MULTI: bool>(listener: &Self::Target) -> Option<Self::Request<'_>>;
+}
+
+/// Native readiness and stream operations on ordinary descriptors.
+pub trait Batch: admit::Native {
+    type Select<Enabled, Disabled>;
+    type Permit: Copy;
+
+    fn is_resource(error: Errno) -> bool {
+        matches!(
+            error.code().get(),
+            libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM
+        )
+    }
+
+    fn batch() -> Option<<Self as Batch>::Permit>;
+    fn accept(
+        permit: <Self as Batch>::Permit,
+        listener: BorrowedFd<'_>,
+        peer: addr::Output<'_>,
+    ) -> Result<OwnedFd, Errno>;
+    fn poll(permit: <Self as Batch>::Permit, listener: BorrowedFd<'_>) -> Self::Request<'_>;
+    fn recv(permit: <Self as Batch>::Permit, stream: BorrowedFd<'_>) -> Self::Request<'_>;
+    fn send_msg<'a>(
+        permit: <Self as Batch>::Permit,
+        stream: BorrowedFd<'a>,
+        message: impl crate::io::raw::Message<'a>,
+    ) -> Self::Request<'a>;
+    fn shutdown(permit: <Self as Batch>::Permit, stream: BorrowedFd<'_>) -> Self::Request<'_>;
 }
 
 #[derive(Debug)]

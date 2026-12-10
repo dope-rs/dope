@@ -1,8 +1,12 @@
 use std::{ops::ControlFlow, task};
 
-use o3::{alloc, buffer, mem::slot};
+use o3::{alloc, buffer, mem::slot::Occupied};
 
-use crate::{io, io::reactor::event::fault, memory};
+use crate::{
+    io::reactor::event::{self, fault},
+    memory,
+    table::token::host,
+};
 
 pub mod admit;
 mod cancel;
@@ -29,14 +33,15 @@ pub trait Buffer {
 
 /// Selects the native backend owner for its host's typed contracts.
 pub trait Source<C> {
-    type Backend: io::Close<State = Self::Closing> + shutdown::Shutdown;
-    type Closing: io::Retry;
+    type Backend: shutdown::Shutdown;
 }
 
 /// Selects retained construction and fixed-file removal owners.
-pub trait Storage<C, L, P: Copy, R: Copy>: Removal {
-    type Cleanup: memory::Cleanup<P>;
-    type Release: memory::Cleanup<(R, Self::Slot)>;
+pub trait Storage<C, L>: Removal {
+    type Primary: Copy;
+    type Removed: Copy;
+    type Cleanup: memory::Cleanup<Self::Primary>;
+    type Release: memory::Cleanup<(Self::Removed, Self::Slot)>;
 }
 
 pub enum Rejected<F, C, R> {
@@ -45,18 +50,20 @@ pub enum Rejected<F, C, R> {
     Release(R),
 }
 
-impl<F: From<alloc::Error>, C, R> From<alloc::Error> for Rejected<F, C, R> {
-    fn from(cause: alloc::Error) -> Self {
-        Self::Refused(cause.into())
-    }
-}
-
-impl<P: Into<F>, F, C, R> From<Result<P, C>> for Rejected<F, C, R> {
-    fn from(result: Result<P, C>) -> Self {
+impl<'p, F, P: Into<F>, C, R> From<Result<P, Occupied<'p, C>>>
+    for Rejected<F, Occupied<'p, C>, Occupied<'p, R>>
+{
+    fn from(result: Result<P, Occupied<'p, C>>) -> Self {
         match result {
             Ok(cause) => Self::Refused(cause.into()),
             Err(state) => Self::Cleanup(state),
         }
+    }
+}
+
+impl<F: From<alloc::Error>, C, R> From<alloc::Error> for Rejected<F, C, R> {
+    fn from(cause: alloc::Error) -> Self {
+        Self::Refused(cause.into())
     }
 }
 
@@ -72,7 +79,7 @@ pub trait Pending {
 
 /// Runs the active application's phase after each native loan has ended.
 pub trait Mode<'d, Q = (), O = ()>: Sized {
-    type Event;
+    type Flight: host::Flight;
     type Held;
     type Work: Copy;
     type Pending<'p>
@@ -89,7 +96,7 @@ pub trait Mode<'d, Q = (), O = ()>: Sized {
 
     fn emit<'p>(
         &mut self,
-        event: slot::Occupied<'_, Self::Event>,
+        event: event::raw::Delivery<'_, 'd, Self::Flight>,
         work: Self::Work,
         pending: &mut Self::Pending<'p>,
     ) -> ControlFlow<Self::Held>

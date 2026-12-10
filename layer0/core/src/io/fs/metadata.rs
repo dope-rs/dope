@@ -14,10 +14,6 @@ impl Negative {
         let bits = value as u64;
         Self([bits as u32, (bits >> 32) as u32])
     }
-
-    pub const fn into_i64(self) -> i64 {
-        (self.0[0] as u64 | ((self.0[1] as u64) << 32)) as i64
-    }
 }
 
 const _: () = {

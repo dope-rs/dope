@@ -23,14 +23,18 @@ pub enum Error {
 }
 
 impl Error {
+    pub(crate) const fn syscall(op: datagram::Operation, errno: Errno) -> Self {
+        Self::Syscall {
+            operation: op,
+            errno,
+        }
+    }
+
     pub(crate) fn install(error: install::Error) -> Self {
         let op = match error.operation {
             install::Operation::Program => datagram::Operation::ProgramAttach,
             install::Operation::Filter => datagram::Operation::FilterAttach,
         };
-        Self::Syscall {
-            operation: op,
-            errno: error.errno,
-        }
+        Self::syscall(op, error.errno)
     }
 }

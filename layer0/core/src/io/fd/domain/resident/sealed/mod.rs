@@ -63,14 +63,11 @@ impl Rows {
         }
     }
 
-    pub(in crate::io::fd::domain) fn has_retiring(&self) -> bool {
+    pub(in crate::io::fd::domain) fn has_retiring(&self, accept: table::Capacity) -> bool {
         let solo = u64::from(states::SlotState::STANDALONE.raw()) << LIFECYCLE_SHIFT;
-        self.storage
-            .as_flattened()
-            .as_chunks::<TARGET_WORDS>()
-            .0
+        let rows = self.storage.as_flattened().as_chunks::<TARGET_WORDS>().0;
+        rows[accept.count().get()..self.storage.len()]
             .iter()
-            .take(self.storage.len())
             .any(|words| {
                 let state = words[1].get() & (STATE_MASK | LIFECYCLE_MASK | EXHAUSTED_MASK);
                 state == solo | ((Phase::Pending as u64) << route::AUX_SHIFT)

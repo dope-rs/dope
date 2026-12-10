@@ -1,8 +1,8 @@
-use o3::depot;
+use o3::{base::num::Step, depot};
 
 use crate::table::permit;
 
-/// Native selection of storage retaining the caller's key and index proofs.
+/// Native selection of storage for the caller's slot and its generation.
 pub trait Source {
-    type Queue<K: permit::raw::Key, I: depot::raw::Compact>: permit::Queue<Key = K, Index = I>;
+    type Queue<G: Step, I: depot::raw::Compact>: permit::Queue<Generation = G, Index = I>;
 }

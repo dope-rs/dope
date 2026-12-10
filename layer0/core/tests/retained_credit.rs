@@ -152,6 +152,7 @@ fn detach_keeps_ready() {
                             ready: &ready,
                             target,
                         },
+                        (),
                         |_| (),
                     )
                     .expect("credit owner retirement");

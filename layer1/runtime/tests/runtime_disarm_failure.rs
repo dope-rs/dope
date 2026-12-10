@@ -7,8 +7,7 @@ use dope_core::{
 };
 use dope_core::{
     executor::{
-        InstallError,
-        drive::{self, clock::Wall},
+        InstallError, drive,
         session::{Error, PROPAGATE, Session},
     },
     topology::lending,
@@ -25,35 +24,71 @@ use crate::common::runtime::{
 
 #[test]
 fn install_retains_disarm() {
-    let mut reports = Reports::new::<route::Route>(PROFILE_CONFIG, []);
-    ().run(
-        PROFILE_CONFIG,
-        (),
-        (),
-        &mut reports,
-        |_, _, session| {
-            let events = Cell::new(0);
-            let cause = Errno::try_from(libc::EPERM).expect("permission errno");
-            let mut called = false;
-            let app = Observer::<{ schedule::LIMIT + 1 }> {
-                events: &events,
-                stalled: false,
-                cause,
-            };
-            let result = PROPAGATE.run(session, app, |_| called = true);
-            assert!(
-                matches!(&result, Err(Error::Install {
+    use dope_core::driver::{life::domain, settings, storage::Roots};
+    use o3::buffer::storage::provided::raw::Arena;
+    use std::num::NonZeroU32;
+
+    let config = PROFILE_CONFIG.with_domains(settings::Domain::ONE);
+    let mut reports = Reports::new::<route::Route>(config, []);
+    let mut place = domain::Place::default();
+    let mut bytes = *b"upload";
+    let upload = bytes.as_mut_slice();
+    let pointer = upload.as_mut_ptr();
+    let mut arena = Arena::try_allocate(NonZeroU32::MIN)
+        .expect("application slot")
+        .initialize(());
+    let returned = domain::Generation::try_new(config, &mut place)
+        .unwrap_or_else(|error| panic!("driver: {:?}", error.kind()))
+        .scope(
+            &mut arena,
+            |Roots(root), session| {
+                let budget = session
+                    .driver()
+                    .storage()
+                    .allocator()
+                    .try_budget(6)
+                    .expect("budget");
+                let loan = root
+                    .vacant()
+                    .expect("vacant")
+                    .try_insert(upload, 6)
+                    .map_err(|error| error.discard())
+                    .expect("borrowed upload");
+                let held = loan
+                    .into_shared()
+                    .try_account(&budget)
+                    .expect("upload charge");
+                let events = Cell::new(0);
+                let cause = Errno::try_from(libc::EPERM).expect("permission errno");
+                let mut called = false;
+                let app = Observer::<{ schedule::LIMIT + 1 }> {
+                    events: &events,
+                    stalled: false,
+                    cause,
+                };
+                let result = PROPAGATE.run(session, app, (), |_| {
+                    called = true;
+                    drop(held);
+                });
+                assert!(
+                    matches!(&result, Err(Error::Install {
                             cause: InstallError::Coordinators { count, limit },
                             disarm: Some(error),
                         }) if count.get() == schedule::LIMIT + 1
                             && *limit == schedule::LIMIT && *error == cause),
-                "{result:?}"
-            );
-            assert!(!called);
-            assert_eq!(events.get(), 0x1234);
-        },
-        |result| result.expect("executor completion"),
-    );
+                    "{result:?}"
+                );
+                assert!(!called);
+                assert_eq!(events.get(), 0x1234);
+                let returned = root.pop_returned().expect("unsubmitted upload");
+                assert_eq!(budget.resident(), 0);
+                returned
+            },
+            &mut reports,
+        )
+        .unwrap_or_else(|error| panic!("retirement: {:?}", error.cause()));
+    assert_eq!(returned.as_mut_ptr(), pointer);
+    assert_eq!(returned, b"upload");
     reports.events().expect("valid reclaim observations");
 }
 
@@ -76,7 +111,7 @@ fn quiesce_disarm_output() {
             };
             {
                 let error = PROPAGATE
-                    .run_for(session, app, Duration::ZERO, |_| Err::<(), _>(Output(&out)))
+                    .run(session, app, Duration::ZERO, |_| Err::<(), _>(Output(&out)))
                     .err()
                     .expect("retained output and cleanup failures");
                 assert!(
@@ -119,12 +154,11 @@ fn lending_disarm_drop() {
             let (result, ()) = PROPAGATE.lend(session, owner, |core, head| {
                 let client = head.root_client();
                 let state = pin::pin!(client);
-                let complete = match Session::admit(core, head, None) {
-                    Ok(session) => session.with_app::<Wall, _, Infallible, _, _>(
+                let complete = match Session::admit(core, head, ()) {
+                    Ok(session) => session.with_app::<_, Infallible, _, _>(
                         Child {
                             client: state.as_ref(),
                         },
-                        Wall,
                         |app| app.run(()),
                     ),
                     Err(complete) => complete,

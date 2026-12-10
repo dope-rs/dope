@@ -6,7 +6,7 @@ use dope_test::{harness::scenario::TIMEOUT, reclaim::Events};
 use o3::base::{num::Epoch, time::Positive};
 pub mod common;
 
-use std::{cell::Cell, convert::Infallible, pin, rc::Rc, task, time};
+use std::{cell::Cell, convert::Infallible, ops::ControlFlow, pin, rc::Rc, task, time};
 
 use dope_core::driver::{route, route::indices::SlotIndex, schedule::ready::wake::Waker};
 use dope_core::executor::drain;
@@ -16,7 +16,10 @@ use dope_runtime::{
 };
 
 use crate::common::{
-    runtime::{executor::shutdown::*, topology},
+    runtime::{
+        executor::{client::Pending, shutdown::*},
+        topology,
+    },
     scenario::{app::Empty, rt::QUIC},
 };
 
@@ -68,6 +71,7 @@ fn run_stops_once() {
                     ends: Rc::clone(&ends),
                     root: None,
                 },
+                (),
                 |app| app.run(()),
             );
             request
@@ -102,7 +106,7 @@ fn quiescent_precedes_park() {
         &mut reports,
         |_, _, sess| {
             PROPAGATE
-                .run_for(
+                .run(
                     sess,
                     Storm {
                         calls: Rc::clone(&calls),
@@ -135,7 +139,7 @@ fn ready_install_shutdown() {
                     &mut reports,
                     |_, _, sess| {
                         PROPAGATE
-                            .run_for(sess, Empty {}, TIMEOUT, |app| app.run(()).map(|_| ()))
+                            .run(sess, Empty {}, TIMEOUT, |app| app.run(()).map(|_| ()))
                             .expect("application teardown")
                             .expect("application drive");
                     },
@@ -172,9 +176,9 @@ fn ready_is_not_shutdown() {
         &mut reports,
         |_, _, session| {
             PROPAGATE
-                .run(session, Empty {}, |app| {
+                .run(session, Empty {}, (), |app| {
                     assert!(matches!(
-                        app.drive_on(time::Duration::from_millis(1), Pending),
+                        app.drive(time::Duration::from_millis(1), Pending),
                         Err(drive::Error::Timeout)
                     ));
                     let outcome = worker.run(|source| {
@@ -185,7 +189,7 @@ fn ready_is_not_shutdown() {
                                     .expect("installation record");
                             }
                             assert!(matches!(
-                                app.drive_on(time::Duration::from_millis(1), Pending),
+                                app.drive(time::Duration::from_millis(1), Pending),
                                 Err(drive::Error::Timeout)
                             ));
                         }
@@ -231,7 +235,7 @@ fn cancelled_ready() {
             &mut reports,
             |_, _, sess| {
                 PROPAGATE
-                    .run_for(sess, Empty {}, TIMEOUT, |app| app.run(()).map(|_| ()))
+                    .run(sess, Empty {}, TIMEOUT, |app| app.run(()).map(|_| ()))
                     .expect("application teardown")
                     .expect("application drive");
             },
@@ -269,6 +273,7 @@ fn drop_finishes_once() {
                         ends: Rc::clone(&ends),
                         root: None,
                     },
+                    (),
                     |_| {
                         assert!(clock.now() >= before);
                         Err::<(), _>(19u8)
@@ -318,7 +323,7 @@ fn shutdown_ignores_timers() {
 
             assert!(
                 PROPAGATE
-                    .run_for(
+                    .run(
                         sess,
                         Count {
                             stops: Rc::clone(&stops),
@@ -370,8 +375,13 @@ fn drain(config: Positive, count: usize, outcome: drain::Outcome, deadline: bool
                 shutdown,
             };
             PROPAGATE
-                .run(session, probe, |app| {
-                    let report = app.run_drain(config).expect("dependent drain");
+                .run(session, probe, (), |app| {
+                    let ControlFlow::Continue(report) = app
+                        .drive_drain((), config, Pending)
+                        .expect("dependent drain")
+                    else {
+                        panic!("pending root completed");
+                    };
                     assert!(report.outcome() == outcome, "unexpected drain outcome");
                 })
                 .expect("drain finalization");

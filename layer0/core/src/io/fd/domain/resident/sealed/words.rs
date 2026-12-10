@@ -2,7 +2,10 @@ use std::{cell::Cell, num::NonZero};
 
 use o3::base::marker::ThreadBound;
 
-use crate::{driver::route, io::fd::domain::resident::TARGET_WORDS};
+use crate::{
+    driver::route,
+    io::fd::domain::resident::{LEASE_MASK, STATE_MASK, TARGET_WORDS},
+};
 
 #[derive(Clone, Copy)]
 pub(in crate::io::fd::domain) struct Words<'a> {
@@ -23,30 +26,31 @@ impl<'a> Words<'a> {
         &self.pair[1]
     }
 
-    pub(in crate::io::fd::domain::resident) fn publish(
-        self,
-        target: route::Token,
-        mask: u8,
-        dispatch: u8,
-    ) {
-        let aux = route::raw::Auxiliary::from_meta(self.pair[1].get()).with_bits(mask, dispatch);
-        let packed = route::raw::Packed::new(target, aux);
+    pub(in crate::io::fd::domain::resident) fn publish(self, target: route::Token) {
+        let meta = self.meta().get();
+        if meta & STATE_MASK != LEASE_MASK {
+            return;
+        }
+        let packed = route::raw::Packed::new(target, route::raw::Auxiliary::from_meta(meta));
         let [identity, meta] = packed.words();
         self.pair[0].set(identity);
         self.pair[1].set(meta);
     }
 
-    pub(in crate::io::fd::domain::resident) fn dispatch(
-        self,
-        mask: u8,
-        dispatch: u8,
-    ) -> Option<route::Token> {
-        let meta = self.pair[1].get();
-        let aux = route::raw::Auxiliary::from_meta(meta);
-        if aux.raw() & u32::from(mask) != u32::from(dispatch) {
+    fn published(self, meta: u64) -> Option<NonZero<u64>> {
+        if meta & STATE_MASK != LEASE_MASK {
             return None;
         }
-        let identity = NonZero::<u64>::new(self.pair[0].get())?;
+        NonZero::new(self.identity().get())
+    }
+
+    pub(in crate::io::fd::domain::resident) fn can_dispatch(self) -> bool {
+        self.published(self.meta().get()).is_some()
+    }
+
+    pub(in crate::io::fd::domain::resident) fn dispatch(self) -> Option<route::Token> {
+        let meta = self.meta().get();
+        let identity = self.published(meta)?;
         let packed = route::raw::Packed::from_words(identity, meta, self.thread);
         Some(packed.target())
     }

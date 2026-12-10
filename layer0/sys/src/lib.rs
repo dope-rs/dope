@@ -32,7 +32,6 @@ impl Errno {
     pub const SYMLINK_LOOP: Self = Self::fixed::<{ libc::ELOOP }>();
     pub const NAME_TOO_LONG: Self = Self::fixed::<{ libc::ENAMETOOLONG }>();
     pub const INVALID_ARGUMENT: Self = Self::fixed::<{ libc::EINVAL }>();
-    pub const IO: Self = Self::fixed::<{ libc::EIO }>();
     pub const MESSAGE_TOO_LONG: Self = Self::fixed::<{ libc::EMSGSIZE }>();
 
     const fn fixed<const CODE: i32>() -> Self {
@@ -176,6 +175,12 @@ pub trait Timer: Sized {
     fn try_new(deadline: Positive) -> Result<Self, timer::Error>;
     fn try_refresh(&self) -> Result<(), Errno>;
     fn try_disarm(&self) -> Result<(), Errno>;
+}
+
+impl From<convert::Infallible> for Errno {
+    fn from(never: convert::Infallible) -> Self {
+        match never {}
+    }
 }
 
 impl Timer for convert::Infallible {

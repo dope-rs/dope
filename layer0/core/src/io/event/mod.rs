@@ -1,4 +1,4 @@
-use std::{mem, ops, os::fd::OwnedFd};
+use std::{mem, num::NonZero, ops, os::fd::OwnedFd};
 
 use o3::{
     buffer::{bytes::bounded::Value, storage::provided},
@@ -31,7 +31,7 @@ pub struct Dispatch<'event, 'd, S: route::Selection = route::Route> {
 
 #[must_use]
 #[repr(C)]
-pub struct Retained<'d, S: route::Selection> {
+pub struct Retained<'d, S: route::Selection = route::Route> {
     event: Output<'d>,
     route: S,
 }
@@ -56,34 +56,14 @@ pub enum Selected<'event, 'd, S: route::Selection = route::Route> {
     Write(Arm<'event, 'd, kind::Write, Result<transfer::Len, Errno>, S>),
     Read(Arm<'event, 'd, kind::Read, Result<transfer::Len, Errno>, S>),
     Sync(Arm<'event, 'd, kind::Sync, Result<(), Errno>, S>),
-}
-
-fn route(event: &Output<'_>) -> route::Route {
-    match event.as_ref() {
-        Kind::Accept(done) => done.token().route(),
-        Kind::RecvData(done) => done.token().route(),
-        Kind::RecvEof(done) | Kind::RecvCancelled(done) => done.token().route(),
-        Kind::RecvExhausted(done) => done.token().route(),
-        Kind::RecvStarved(done) => done.token().route(),
-        Kind::RecvFailed(done) => done.token().route(),
-        Kind::Send(done) => done.token().route(),
-        Kind::SendOwned(done) => done.token().route(),
-        Kind::Socket(done) => done.token().route(),
-        Kind::Tuning(done) => done.token().route(),
-        Kind::Connect(done) => done.token().route(),
-        Kind::Open(done) => done.token().route(),
-        Kind::Write(done) => done.token().route(),
-        Kind::Read(done) => done.token().route(),
-        Kind::Sync(done) => done.token().route(),
-    }
+    Poll(Arm<'event, 'd, kind::Poll, Result<NonZero<u32>, Errno>, S>),
+    AcceptFd(Arm<'event, 'd, kind::AcceptFd, Item<Result<OwnedFd, Errno>>, S>),
 }
 
 impl<'event, 'd> Dispatch<'event, 'd> {
-    pub fn new(event: slot::Occupied<'event, Output<'d>>) -> Self {
-        Self {
-            route: route(&event),
-            event,
-        }
+    pub(crate) fn new(delivery: event::raw::Delivery<'event, 'd, Complete<'d>>) -> Self {
+        let (route, event) = delivery.into_parts();
+        Self { route, event }
     }
 
     pub const fn route(&self) -> route::Route {
@@ -113,6 +93,8 @@ impl<'event, 'd, S: route::Selection> Dispatch<'event, 'd, S> {
     pub fn select(self) -> Selected<'event, 'd, S> {
         match self.event.as_ref() {
             Kind::Accept(_) => Selected::Accept(Member::new(self)),
+            Kind::AcceptFd(_) => Selected::AcceptFd(Member::new(self)),
+            Kind::Poll(_) => Selected::Poll(Member::new(self)),
             Kind::RecvData(_) => Selected::RecvData(Member::new(self)),
             Kind::RecvEof(_) => Selected::RecvEof(Member::new(self)),
             Kind::RecvCancelled(_) => Selected::RecvCancelled(Member::new(self)),
@@ -175,6 +157,8 @@ impl<'event, 'd, S: route::Selection> Selected<'event, 'd, S> {
     pub fn dispatch(self) -> Dispatch<'event, 'd, S> {
         match self {
             Self::Accept(member) => member.dispatch(),
+            Self::AcceptFd(member) => member.dispatch(),
+            Self::Poll(member) => member.dispatch(),
             Self::RecvData(member) => member.dispatch(),
             Self::RecvEof(member) | Self::RecvCancelled(member) => member.dispatch(),
             Self::RecvExhausted(member) => member.dispatch(),

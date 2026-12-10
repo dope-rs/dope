@@ -1,16 +1,15 @@
 use std::mem;
 
 mod entry;
-mod flags;
-pub(crate) use flags::{Buffer, Flags, Meta};
-mod message;
-pub(crate) use message::{Capacity, Length, Output};
-mod outcome;
-pub(crate) use outcome::{Invalid, Outcome};
+pub mod flags;
+pub mod message;
+pub(crate) use message::Output;
+pub(crate) use message::{Capacity, Length};
+pub mod outcome;
 mod queue;
-pub(crate) mod raw;
+pub mod raw;
 
-pub(crate) use entry::Entry;
+pub use entry::Entry;
 use o3::base::num::bounded;
 pub(crate) use queue::Queue;
 

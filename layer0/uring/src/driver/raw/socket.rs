@@ -8,11 +8,9 @@ use dope_sys::{
         ring,
     },
     io::{
-        reactor::submit::Queue as _,
         request,
-        socket::{addr, option, option::tuning},
+        socket::{addr, option},
     },
-    ring::ready::Ready as _,
     table::token::{Codec, Tuning as _},
 };
 use o3::depot::capacity::Limit;
@@ -35,19 +33,17 @@ where
     <C as Context>::Key: for<'a> From<&'a C::Reserved>,
     O: option::Cursor,
 {
+    let ready = backend
+        .ring
+        .submission()
+        .try_reserve(count)
+        .map_err(|full| full.retry(retry))?;
+    // SAFETY: native capacity is held and no host free-list access intervenes.
+    let reserved: C::Reserved = unsafe { C::front(input) }?.into();
     let token = C::Token::tuning(<C::Token as Codec>::Tuning::new(NativeSlot::<C>::from(
         slot,
     )));
     let slot = <Backend as request::Source<C::Inputs>>::target(slot);
-    let ready = match backend.ring.submission().try_reserve(count) {
-        Ok(ready) => ready,
-        Err(full) => {
-            *retry = true;
-            return Err(full.into());
-        }
-    };
-    // SAFETY: native capacity is held and no host free-list access intervenes.
-    let reserved: C::Reserved = unsafe { C::front(input) }?.into();
     // SAFETY: the caller retains the address through the entire two-stage flight.
     let terminal = terminal.map(|address| unsafe { crate::raw::Deferred::new(slot, address) });
     // SAFETY: the descriptor proves this native table slot remains admitted.
@@ -55,42 +51,33 @@ where
     // SAFETY: every scalar and deferred address remains pinned through terminal CQ.
     let values = unsafe { state.begin((&reserved).into(), count.count(), terminal) };
     // SAFETY: count and cursor are the same admitted nonempty option set.
-    unsafe { tuning::raw::Chain::submit(ready, values, options, slot, token) };
+    unsafe { ready.submit(values, options, slot, token) };
     Ok(reserved.into())
 }
 
-impl<C, const N: usize> admit::raw::Socket<C, N> for Engine<C>
+impl<C, I, const N: usize> admit::raw::Socket<C, I, N> for Engine<C>
 where
     C: ring::Context<Tuning = crate::driver::raw::Table<Key<<C as ring::Context>::Token>, N>>
-        + Context<Native = Backend, Key = Key<<C as ring::Context>::Token>>,
+        + Context<Native = Backend, Key = Key<<C as ring::Context>::Token>>
+        + admit::raw::Flight<I>,
     NativeSlot<C>: From<Target<C>>,
+    <C as Context>::Key: for<'a> From<&'a C::Reserved>,
 {
-    unsafe fn connect<I, O>(
+    unsafe fn connect<O: option::Cursor>(
         &mut self,
         input: I,
         slot: Target<C>,
         options: Option<(Limit<N>, O)>,
         address: addr::Addr<'_>,
         retry: &mut bool,
-    ) -> Result<C::Output, C::Error>
-    where
-        C: admit::raw::Flight<I>,
-        <C as Context>::Key: for<'a> From<&'a C::Reserved>,
-        O: option::Cursor,
-    {
+    ) -> Result<C::Output, C::Error> {
         if let Some(options) = options {
             // SAFETY: the caller retains this descriptor, address and exact host flight.
             return unsafe { submit(self, input, slot, options, Some(address), retry) };
         }
         // SAFETY: native admission does not touch the host's exclusively lent free list.
         let front = unsafe { C::front(input) }?;
-        let permit = match self.try_admit() {
-            Ok(permit) => permit,
-            Err(full) => {
-                *retry = true;
-                return Err(full.into());
-            }
-        };
+        let permit = self.try_admit().map_err(|full| full.retry(retry))?;
         let reserved: C::Reserved = front.into();
         let slot = <Backend as request::Source<C::Inputs>>::target(slot);
         // SAFETY: the caller keeps the descriptor and address live through terminal CQ.
@@ -98,7 +85,7 @@ where
         Ok(reserved.into())
     }
 
-    unsafe fn tune<I, O, D, R, E>(
+    unsafe fn tune<O, D, R, E>(
         &mut self,
         input: I,
         fd: D,
@@ -107,8 +94,6 @@ where
         retry: &mut bool,
     ) -> Result<R, E>
     where
-        C: admit::raw::Flight<I>,
-        <C as Context>::Key: for<'a> From<&'a C::Reserved>,
         O: option::Cursor,
         R: From<D> + From<(D, C::Output, <C::Native as admit::Native>::Permit)>,
         E: From<(D, C::Error)>,
@@ -123,7 +108,7 @@ where
         }
     }
 
-    unsafe fn peer<I, D, R, E>(
+    unsafe fn peer<D, R, E>(
         &mut self,
         input: I,
         fd: D,
@@ -131,21 +116,12 @@ where
         retry: &mut bool,
     ) -> Result<R, E>
     where
-        C: admit::raw::Flight<I>,
-        <C as Context>::Key: for<'a> From<&'a C::Reserved>,
         R: From<(D, u32)> + From<(D, C::Output, <C::Native as admit::Native>::Permit)>,
         E: From<(D, C::Error)>,
     {
-        let token = C::Token::tuning(<C::Token as Codec>::Tuning::new(NativeSlot::<C>::from(
-            slot,
-        )));
-        let slot = <Backend as request::Source<C::Inputs>>::target(slot);
         let ready = match self.ring.submission().try_one() {
             Ok(ready) => ready,
-            Err(full) => {
-                *retry = true;
-                return Err((fd, C::Error::from(full)).into());
-            }
+            Err(full) => return Err((fd, C::Error::from(full.retry(retry))).into()),
         };
         // SAFETY: no host operation runs between this loan and its reservation.
         let front = match unsafe { C::front(input) } {
@@ -153,6 +129,10 @@ where
             Err(cause) => return Err((fd, cause).into()),
         };
         let reserved: C::Reserved = front.into();
+        let token = C::Token::tuning(<C::Token as Codec>::Tuning::new(NativeSlot::<C>::from(
+            slot,
+        )));
+        let slot = <Backend as request::Source<C::Inputs>>::target(slot);
         // SAFETY: the descriptor admits this pinned slot for the full native flight.
         let state = unsafe { self.tuning.admitted(slot) };
         // SAFETY: the same pinned state and host owner survive the terminal CQ.

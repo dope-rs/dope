@@ -8,6 +8,7 @@ type Count = bounded::raw::U32<0, { MAX as u32 }>;
 
 pub trait Flight: Sized {
     type Key;
+    type Route: Copy;
     type Observation;
     type Fault;
     type Reported;
@@ -23,7 +24,7 @@ pub trait Flight: Sized {
 
     fn finish(self);
     fn end(self, flow: Flow) -> Self::Key;
-    fn kind(&self) -> kind::Native;
+    fn routing(&self) -> (kind::Native, Self::Route);
     fn target<K: kind::Flight>(&self, proof: kind::Witness<K>) -> Self::Target<K>;
     fn settle<K: kind::Flight>(self, proof: kind::Witness<K>, flow: Flow) -> Self::Target<K>;
     fn reject(self, flow: Flow) -> Self::Token;

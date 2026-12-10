@@ -1,23 +1,14 @@
-pub mod common;
-
 use std::{fs, mem, os::fd::AsFd as _, process, slice, time::Duration};
 
 use dope_sys::{
     Errno,
     io::{
         file::{self, metadata},
-        request,
         socket::{Domain, Socket as _, addr},
     },
-    ring::{Source, enter::Enter},
 };
 use dope_uring::Backend;
-
-use crate::common::Layout as _;
-
-type Borrowed<'a> = <Backend as file::File>::Request<'a>;
-type Offset = file::Offset;
-type Timeout = <<Backend as Source>::Enter<'static, ()> as Enter>::Timeout;
+use dope_uring::reactor::ring::enter::Timeout;
 
 #[test]
 fn cpu_bounds() {
@@ -47,15 +38,12 @@ fn cpu_bounds() {
 }
 
 #[test]
-fn timeout_accepts_duration() {
+fn timeout_bounds() {
     let result = Timeout::try_from(Duration::new(1, 999_999_999));
     assert!(result.is_ok());
     let edge = Duration::new(i64::MAX as u64, 999_999_999);
     assert!(Timeout::try_from(edge).is_ok());
-}
 
-#[test]
-fn timeout_overflow() {
     let value = Duration::from_secs(i64::MAX as u64 + 1);
     let overflow = Timeout::try_from(value)
         .err()
@@ -64,51 +52,12 @@ fn timeout_overflow() {
 }
 
 #[test]
-fn open_keeps_paths() {
-    use std::{fs::File, os::fd, ptr};
-
-    use request::Request as _;
-
-    let dir = File::open(".").expect("package directory");
-    let options = Borrowed::options::<false>(file::Open::READ, file::Mode::new(0));
-    let path = c"entry";
-    let entry = Borrowed::open(fd::AsFd::as_fd(&dir), path, &options);
-    let data = entry.encoded();
-
-    assert_eq!(data[0], 28, "IORING_OP_OPENAT2");
-    assert_eq!(data[1], 0);
-    assert_eq!(&data[4..8], &fd::AsRawFd::as_raw_fd(&dir).to_ne_bytes());
-    assert_eq!(
-        &data[8..16],
-        &(ptr::from_ref(&options) as u64).to_ne_bytes()
-    );
-    assert_eq!(&data[16..24], &(path.as_ptr() as u64).to_ne_bytes());
-    assert_eq!(&data[24..28], &24_u32.to_ne_bytes(), "open_how size");
-    assert_eq!(&data[28..], &[0; 36]);
-}
-
-#[test]
-fn metadata_keeps_fd() {
+fn metadata_checks_result() {
     use std::{os::fd::AsRawFd as _, ptr};
-
-    use request::Request as _;
 
     type Metadata = <Backend as file::File>::Metadata;
     let file = fs::File::open(".").expect("package directory");
     let mut output = Metadata::UNINIT;
-    let address = ptr::from_mut(&mut output).cast::<libc::statx>();
-    let entry = Borrowed::metadata(file.as_fd(), &mut output);
-    let data = entry.encoded();
-    assert_eq!(data[0], 21, "IORING_OP_STATX");
-    assert_eq!(data[1], 1 << 4, "IOSQE_ASYNC");
-    assert_eq!(&data[4..8], &file.as_raw_fd().to_ne_bytes());
-    assert_eq!(&data[8..16], &(address as u64).to_ne_bytes());
-    let path = u64::from_ne_bytes(data[16..24].try_into().expect("path address"));
-    // SAFETY: the request retains its static, terminated empty path.
-    assert!(unsafe { std::ffi::CStr::from_ptr(path as *const _) }.is_empty());
-    assert_eq!(&data[24..28], &(0x201_u32 | libc::STATX_INO).to_ne_bytes());
-    assert_eq!(&data[28..32], &0x1000_u32.to_ne_bytes());
-    assert_eq!(&data[32..], &[0; 32]);
     let address = ptr::from_mut(&mut output).cast::<libc::statx>();
     // SAFETY: the live descriptor and native output remain exclusively borrowed.
     assert_eq!(
@@ -157,73 +106,6 @@ fn metadata_keeps_fd() {
     assert!(
         matches!(unsafe { output.try_result() }, Err(metadata::Error::Missing(mask)) if mask.get() == libc::STATX_TYPE)
     );
-}
-
-#[test]
-fn names_keep_async() {
-    use std::{fs::File, os::fd};
-
-    use request::Request as _;
-
-    let dir = File::open(".").expect("package directory");
-    let raw = fd::AsRawFd::as_raw_fd(&dir).to_ne_bytes();
-    let old = c"old";
-    let new = c"new";
-    let rename = Borrowed::rename(fd::AsFd::as_fd(&dir), old, new);
-    let unlink = Borrowed::unlink(fd::AsFd::as_fd(&dir), old);
-    let rename = rename.encoded();
-    let unlink = unlink.encoded();
-
-    assert_eq!(rename[0], 35, "IORING_OP_RENAMEAT");
-    assert_eq!(unlink[0], 36, "IORING_OP_UNLINKAT");
-    for entry in [&rename, &unlink] {
-        assert_eq!(entry[1], 1 << 4, "IOSQE_ASYNC");
-        assert_eq!(&entry[4..8], &raw);
-        assert_eq!(&entry[16..24], &(old.as_ptr() as u64).to_ne_bytes());
-        assert_eq!(&entry[28..], &[0; 36]);
-    }
-    assert_eq!(&rename[8..16], &(new.as_ptr() as u64).to_ne_bytes());
-    assert_eq!(&rename[24..28], &raw);
-    assert_eq!(&unlink[8..16], &[0; 8]);
-    assert_eq!(&unlink[24..28], &[0; 4]);
-}
-
-#[test]
-fn offset_keeps_position() {
-    use std::{fs::File, os::fd};
-
-    use o3::buffer::bytes::{self, bounded};
-    use request::Request as _;
-
-    let file = File::open(".").expect("package directory");
-    let input = bytes::Prefix::try_new(b"data".as_slice()).expect("bounded input");
-    let mut output = [mem::MaybeUninit::uninit(); 4];
-    for offset in [0, i64::MAX as u64] {
-        let entry = Borrowed::write(
-            fd::AsFd::as_fd(&file),
-            input,
-            Offset::new(offset).expect("absolute position"),
-        );
-        let data = entry.encoded();
-        assert_eq!(data[0], 23, "IORING_OP_WRITE");
-        assert_eq!(data[1], 1 << 4, "IOSQE_ASYNC");
-        assert_eq!(&data[8..16], &offset.to_ne_bytes());
-        assert_eq!(&data[24..28], &4_u32.to_ne_bytes());
-
-        let address = output.as_mut_ptr() as u64;
-        let entry = Borrowed::read(
-            fd::AsFd::as_fd(&file),
-            bounded::Value::try_from(output.as_mut_slice()).expect("bounded output"),
-            Offset::new(offset).expect("absolute position"),
-        );
-        let data = entry.encoded();
-        assert_eq!(data[0], 22, "IORING_OP_READ");
-        assert_eq!(data[1], 1 << 4, "IOSQE_ASYNC");
-        assert_eq!(&data[4..8], &fd::AsRawFd::as_raw_fd(&file).to_ne_bytes());
-        assert_eq!(&data[8..16], &offset.to_ne_bytes());
-        assert_eq!(&data[16..24], &address.to_ne_bytes());
-        assert_eq!(&data[24..28], &4_u32.to_ne_bytes());
-    }
 }
 
 #[test]

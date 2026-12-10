@@ -94,7 +94,6 @@ enum TaskParent<'d> {
     Stale,
 }
 
-#[doc(hidden)]
 pub mod task;
 pub mod wake;
 
@@ -197,10 +196,6 @@ impl<'d> Target<'d> {
         self.address.key
     }
 
-    pub(in crate::driver) fn receive(self) -> (driver::Reference<'d>, Stored) {
-        (self.address.driver, self.address.key.raw())
-    }
-
     fn address(self) -> Address<'d> {
         self.address
     }
@@ -227,9 +222,7 @@ impl<'d> Handle<'d> {
     }
 
     pub fn activate(self) {
-        if self.driver.descriptors().target(self.id).is_some() {
-            self.driver.ready().arena().activate_fd(self.id);
-        }
+        self.driver.ready().arena().activate_fd(self.id);
     }
 
     pub fn key(self) -> Key<'d> {
@@ -239,6 +232,10 @@ impl<'d> Handle<'d> {
 
     pub fn target(self) -> Target<'d> {
         Target::new(self.driver, self.key())
+    }
+
+    pub(in crate::driver) fn receiver(self) -> (driver::Reference<'d>, identity::Identity<'d>) {
+        (self.driver, self.id)
     }
 }
 

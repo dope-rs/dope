@@ -44,7 +44,7 @@ fn bounds_ready_cascade() {
         let ready = (driver.ready().make_slot(target)).expect("ready slot");
         ready.activate();
         PROPAGATE
-            .run_for(
+            .run(
                 session,
                 Cascade {
                     ready,
@@ -77,7 +77,7 @@ fn admits_root_and_park() {
         let ready = driver.ready().make_slot(target).expect("ready slot");
         ready.activate();
         let result = PROPAGATE
-            .run_for(
+            .run(
                 session,
                 Saturate {
                     ready,
@@ -85,7 +85,7 @@ fn admits_root_and_park() {
                     parked: &parked,
                 },
                 TIMEOUT,
-                |app| matches!(app.drive_until(Admitted), Ok(ControlFlow::Break(true))),
+                |app| matches!(app.drive_until((), Admitted), Ok(ControlFlow::Break(true))),
             )
             .expect("application teardown");
         assert!(result);
@@ -118,7 +118,7 @@ fn preserves_ready_storm() {
             slot.activate();
         }
         PROPAGATE
-            .run_for(
+            .run(
                 session,
                 Storm {
                     ready: slots,
@@ -149,7 +149,7 @@ fn keeps_turn_clock_stable() {
         let ready = (driver.ready().make_slot(target)).expect("ready slot");
         ready.activate();
         PROPAGATE
-            .run_for(
+            .run(
                 session,
                 Clock {
                     ready,
@@ -189,7 +189,7 @@ fn retains_deferred_event() {
                     let (socket, address) = (Install::bind_udp(
                         driver,
                         ([127, 0, 0, 1], 0).into(),
-                        socket::Config::for_datagram(None),
+                        socket::Config::<false>::for_datagram(None),
                     ))
                     .expect("bind datagram socket");
                     let target = driver
@@ -211,7 +211,7 @@ fn retains_deferred_event() {
                     peer.send_to(b"defer", address).is_ok(),
                     "send deferred completion datagram"
                 );
-                let driven = PROPAGATE.run_for(
+                let driven = PROPAGATE.run(
                     session,
                     Fallback {
                         first: Missing {

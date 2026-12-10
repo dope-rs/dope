@@ -27,18 +27,18 @@ fn deadline_preserves_reuse() {
                 .try_alarm()
                 .expect("timer alarm");
             PROPAGATE
-                .run(session, App { value: 0 }, |app| {
+                .run(session, App { value: 0 }, (), |app| {
                     let (due, now) = app
-                        .drive_on(TIMEOUT, Alarm { alarm, due: None })
+                        .drive(TIMEOUT, Alarm { alarm, due: None })
                         .expect("future alarm drive")
                         .expect("future alarm deadline");
                     assert!(now >= due);
                     assert!(matches!(
-                        app.drive_on(Duration::from_millis(1), Pending),
+                        app.drive(Duration::from_millis(1), Pending),
                         Err(drive::Error::Timeout)
                     ));
                     assert_eq!(
-                        app.drive(Immediate(7, &mut polls))
+                        app.drive((), Immediate(7, &mut polls))
                             .expect("drive after timeout"),
                         7
                     );

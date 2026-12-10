@@ -23,7 +23,7 @@ fn reuses_ready_pool() {
                 .bind(SlotIndex::ZERO, Epoch::INITIAL)
                 .dispatch();
 
-            let ((), usage) = Tracker::usage(|| {
+            Tracker::no_alloc(|| {
                 for cycle in 0..4 {
                     for step in 0..schedule::LIMIT {
                         let slot = (driver.ready().make_slot(target))
@@ -37,7 +37,6 @@ fn reuses_ready_pool() {
                     }
                 }
             });
-            assert_eq!(usage, (0, 0));
         })
         .expect("native retirement");
 }
@@ -53,14 +52,13 @@ fn wakes_after_vacancy() {
                 .dispatch();
             let ready = (driver.ready().make_slot(target))
                 .expect("dynamic ready slot must remain available");
-            let ((), usage) = Tracker::usage(|| {
+            Tracker::no_alloc(|| {
                 let wakes = store::Store::new(driver);
                 let entry = store::Entry::empty();
                 wakes.set(&entry, wake::Waker::from(ready.target()));
                 wakes.wake_once(&entry);
                 wakes.wake_once(&entry);
             });
-            assert_eq!(usage, (0, 0));
             assert!(matches!(ready.take(), Readiness::Ready));
         })
         .expect("native retirement");
@@ -82,13 +80,12 @@ fn ignores_retired_wake() {
             };
             let next =
                 (driver.ready().make_slot(target)).expect("released ready slot must be reusable");
-            let ((), usage) = Tracker::usage(|| {
+            Tracker::no_alloc(|| {
                 stale.wake(driver);
                 assert!(matches!(next.take(), Readiness::Idle));
                 next.target().key().wake(driver);
                 assert!(matches!(next.take(), Readiness::Ready));
             });
-            assert_eq!(usage, (0, 0));
         })
         .expect("native retirement");
 }

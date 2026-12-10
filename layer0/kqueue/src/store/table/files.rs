@@ -56,7 +56,10 @@ impl<S: table::raw::Slots> table::Files<S> for Files<S> {
     }
 
     fn establish(&mut self, handle: Handle) -> Result<S::Accepted, Handle> {
-        let Some(vacant) = self.available.get::<0>().pop_from(index::Ordinal::new(0)) else {
+        let Some(vacant) = self
+            .available
+            .take_from(set::Id::at::<0>(), index::Ordinal::new(0))
+        else {
             return Err(handle);
         };
         if let Some(index) = self.accepted.into_iter().nth(vacant.index().raw())

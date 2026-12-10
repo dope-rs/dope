@@ -19,24 +19,24 @@ use dope_sys::{
 };
 
 use crate::{
-    reactor::CAPACITY,
+    reactor::{CAPACITY, LANES},
     store::{change::Batch, table::Files},
 };
 
-pub struct Poll<S, F, const LANES: u8> {
+pub struct Poll<S, F> {
     kq: crate::raw::Queue,
     failure: Option<F>,
     cursor: u8,
     slots: marker::PhantomData<fn() -> S>,
 }
 
-impl<S, F, const LANES: u8> fd::AsFd for Poll<S, F, LANES> {
+impl<S, F> fd::AsFd for Poll<S, F> {
     fn as_fd(&self) -> fd::BorrowedFd<'_> {
         self.kq.as_fd()
     }
 }
 
-impl<S, F, const LANES: u8> ready::Poll<S> for Poll<S, F, LANES>
+impl<S, F> ready::Poll<S> for Poll<S, F>
 where
     S: table::raw::Slots,
     F: ready::Failure<Index = S::Index, Missing = S::Missing>,
@@ -47,7 +47,6 @@ where
     type Event<'a> = &'a crate::raw::Event;
     type Events<'a> = slice::Iter<'a, crate::raw::Event>;
     fn try_new() -> Result<Self, reactor::Create> {
-        const { assert!(LANES > 0) };
         Ok(Self {
             kq: crate::raw::Queue::new()?,
             failure: None,
@@ -177,7 +176,7 @@ where
     }
 }
 
-impl<S, F, const LANES: u8> Poll<S, F, LANES>
+impl<S, F> Poll<S, F>
 where
     S: table::raw::Slots,
     F: ready::Failure<Index = S::Index, Missing = S::Missing>,
@@ -240,7 +239,7 @@ where
     }
 }
 
-impl<S, F: Copy, const LANES: u8> Poll<S, F, LANES> {
+impl<S, F: Copy> Poll<S, F> {
     fn fail(&mut self, error: F) -> F {
         self.failure = Some(error);
         error

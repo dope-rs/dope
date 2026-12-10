@@ -6,14 +6,12 @@ mod attempt;
 mod complete;
 mod context;
 pub mod raw;
-mod source;
 mod state;
 mod vacancy;
 
 pub use attempt::Attempt;
 pub use complete::Complete;
 pub use context::Context;
-pub use source::Source;
 pub use state::State;
 pub use vacancy::Vacancy;
 

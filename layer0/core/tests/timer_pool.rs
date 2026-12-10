@@ -36,7 +36,7 @@ fn reuses_slot_no_alloc() {
             let now = turn.turn().clock().now();
             let deadline = now.into();
 
-            let ((), alloc) = Tracker::usage(|| {
+            Tracker::no_alloc(|| {
                 for step in 0..1_024 {
                     {
                         let alarm = (timer.try_alarm()).expect("timer slot");
@@ -48,7 +48,6 @@ fn reuses_slot_no_alloc() {
                     turn.expire();
                 }
             });
-            assert_eq!(alloc, (0, 0));
         })
         .expect("native retirement");
 }

@@ -70,20 +70,12 @@ impl Domain {
             .set_target(id.index(), id.generation(), target);
     }
 
-    pub(crate) fn target(&self, id: identity::Identity<'_>) -> Option<route::Token> {
-        self.resident.target(id.index(), id.generation())
-    }
-
     pub(crate) fn target_at(&self, index: indices::SlotIndex) -> Option<route::Token> {
         self.resident.target_at(index)
     }
 
-    pub(crate) fn target_for(
-        &self,
-        index: indices::SlotIndex,
-        version: num::Generation,
-    ) -> Option<route::Token> {
-        self.resident.target(index, version)
+    pub(crate) fn can_activate(&self, index: indices::SlotIndex, version: num::Generation) -> bool {
+        self.resident.can_activate(index, version)
     }
 
     pub(crate) const fn outbound_cap(&self) -> table::Capacity {

@@ -59,10 +59,6 @@ impl<'d> Access<'d> {
         self.0.ready().arena().descriptors().set_target(id, target);
     }
 
-    pub(crate) fn target(self, id: identity::Identity<'d>) -> Option<route::Token> {
-        self.domain().target(id)
-    }
-
     pub(crate) fn discard(self, slot: handles::OutboundSlot) {
         self.0.ready().arena().unqueue_fd(&slot);
         self.domain().retire().discard(slot);

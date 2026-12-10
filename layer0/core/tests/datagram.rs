@@ -79,10 +79,10 @@ fn keeps_next_datagram() {
                 cancel: &cancel,
                 events: &events,
             },
-            |app| {
+            (), |app| {
                 let mut keep = retained.iter_mut();
                 let timeout = Duration::from_secs(1);
-                let usage = Tracker::during(|| {
+                Tracker::no_alloc(|| {
                     for (index, input) in (0..=receives).zip(inputs.into_iter().cycle()) {
                         sequence.set(index);
                         let expected = events.get() + 1;
@@ -91,7 +91,7 @@ fn keeps_next_datagram() {
                         } else {
                             assert_eq!(peer.send_to(input, address).expect("send datagram"), input.len());
                         }
-                        app.drive_on(timeout, Seen { count: &events, expected, first: None })
+                        app.drive(timeout, Seen::new(&events, expected))
                             .expect("datagram completion");
                         let value = decoded.take();
                         if index == receives {
@@ -114,7 +114,6 @@ fn keeps_next_datagram() {
                         }
                     }
                 });
-                assert_eq!(usage, (0, 0));
                 assert!(finished.get());
                 assert!(matches!(&retained[0], Some(datagram::Decoded::Packet { payload, .. }) if payload.as_ref() == b"12345678"));
             },
@@ -168,16 +167,10 @@ fn retires_routed() {
                         flight,
                         observed: &observed,
                     },
+                    (),
                     |app| {
-                        app.drive_on(
-                            Duration::from_secs(1),
-                            Seen {
-                                count: &observed,
-                                expected: 1,
-                                first: None,
-                            },
-                        )
-                        .expect("routed cancellation");
+                        app.drive(Duration::from_secs(1), Seen::new(&observed, 1))
+                            .expect("routed cancellation");
                     },
                 )
                 .expect("routed owner retirement");

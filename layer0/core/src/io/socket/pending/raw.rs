@@ -13,13 +13,13 @@ use std::{
 
 use crate::{
     Backend,
-    driver::{self, retained::flight, route::kind::Flight},
+    driver::{self, retained::flight},
     io::fd::handles::Descriptor,
 };
 
 #[must_use = "a pending establishment owns its descriptor and completion authority"]
 #[repr(C)]
-pub struct Owner<'d, K: Flight, P = <Backend as admit::Native>::Permit> {
+pub struct Owner<'d, K: kind::Flight, P = <Backend as admit::Native>::Permit> {
     fd: Descriptor<'d>,
     flight: flight::Flight<'d, K>,
     permit: P,
@@ -27,7 +27,7 @@ pub struct Owner<'d, K: Flight, P = <Backend as admit::Native>::Permit> {
 
 use crate::io::socket::Completion;
 
-impl<'d, K: Flight, P> Owner<'d, K, P> {
+impl<'d, K: kind::Flight, P> Owner<'d, K, P> {
     pub const fn fd(&self) -> &Descriptor<'d> {
         &self.fd
     }

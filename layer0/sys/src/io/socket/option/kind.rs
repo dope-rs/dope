@@ -12,7 +12,5 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const fn bit(self) -> u8 {
-        1 << self as u8
-    }
+    pub const COUNT: usize = Self::KeepAliveRetries as usize + 1;
 }

@@ -3,8 +3,6 @@ pub mod common;
 use std::{cell, convert::Infallible, iter, rc::Rc, time};
 
 use dope_core::{
-    Backend,
-    dope_sys::io::fd::Fd,
     driver::{
         life::{creation, domain},
         result::Refused,
@@ -34,7 +32,6 @@ fn main() {
     rejects_huge_reservation();
     reports_alloc_failure();
     reports_startup_failure();
-    preserves_nofile_limit();
     rejects_invalid_iterator();
     moves_one_worker();
     orders_replicas();
@@ -160,13 +157,6 @@ fn reports_startup_failure() {
             }
         ));
     }
-}
-
-fn preserves_nofile_limit() {
-    let [cpu] = <[Cpu; 1]>::try_current().expect("required available CPU");
-    let before = Backend::try_limit().expect("query open-file limit");
-    assert!(process::Runtime::pinned([cpu]).is_ok());
-    assert_eq!(Backend::try_limit().expect("query open-file limit"), before);
 }
 
 fn rejects_invalid_iterator() {
@@ -343,10 +333,10 @@ fn workers_shutdown() {
                     .try_run(&mut reported, |core| {
                         for _ in 0..installs {
                             PROPAGATE
-                                .run(core, Empty {}, |_| ())
+                                .run(core, Empty {}, (), |_| ())
                                 .expect("repeated installation");
                         }
-                        let result = PROPAGATE.run(core, Empty {}, |app| {
+                        let result = PROPAGATE.run(core, Empty {}, (), |app| {
                             let drain = gate.open().expect("worker gate");
                             let request = app.run(()).expect("worker shutdown");
                             drain.finish().expect("worker drain");
@@ -386,7 +376,7 @@ fn terminal_failure() {
                 let mut reported = Report(None);
                 let request = Executor(context, QUIC)
                     .try_run(&mut reported, |core| {
-                        let result = PROPAGATE.run(core, Empty {}, |app| {
+                        let result = PROPAGATE.run(core, Empty {}, (), |app| {
                             if cpu == failed {
                                 let error = terminal.fail();
                                 let request = app.run(()).expect("worker shutdown");
@@ -456,7 +446,7 @@ fn cancel_gated_startup() {
                     let mut reported = Report(None);
                     let request = Executor(context, topology::PROFILE_CONFIG)
                         .try_run(&mut reported, |core| {
-                            let result = PROPAGATE.run(core, Empty {}, |app| {
+                            let result = PROPAGATE.run(core, Empty {}, (), |app| {
                                 if matches!(mode, Cancellation::AfterInstall) {
                                     Watch::try_term().expect("installed termination");
                                 }

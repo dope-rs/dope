@@ -72,6 +72,13 @@ impl Tracker {
         (output, (counts[0], counts[1]))
     }
 
+    #[track_caller]
+    pub fn no_alloc<T>(run: impl FnOnce() -> T) -> T {
+        let (output, usage) = Self::usage(run);
+        assert_eq!(usage, (0, 0));
+        output
+    }
+
     pub fn count<T>(run: impl FnOnce() -> T) -> (T, usize) {
         let (output, counts) = Self::measure(run);
         (output, counts[0])

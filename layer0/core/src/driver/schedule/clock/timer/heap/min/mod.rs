@@ -31,10 +31,9 @@ impl<'a, 'id, P: Ord, R, Tag> Min<'a, 'id, P, R, Tag> {
 
     /// Returns exclusive proof that one resident slot is available.
     pub fn vacancy(&mut self) -> Option<Vacancy<'_, 'id, P, R, Tag>> {
-        let free = self.core.free()?;
         Some(Vacancy {
-            heap: Min::new(self.core),
-            free,
+            vacant: self.core.free()?,
+            brand: marker::PhantomData,
         })
     }
 
@@ -71,7 +70,7 @@ impl<'a, 'id, P: Ord, R, Tag> Min<'a, 'id, P, R, Tag> {
 
     /// Arms or reprioritizes while destroying the replaced priority.
     pub fn set(&mut self, lease: &Lease<'id, Tag>, prio: P) {
-        self.core.set(lease.slot(), prio);
+        self.core.set::<true>(lease.slot(), prio);
     }
 
     /// Disarms while destroying the removed priority.
@@ -80,16 +79,13 @@ impl<'a, 'id, P: Ord, R, Tag> Min<'a, 'id, P, R, Tag> {
     }
 
     pub fn minimum(&mut self) -> Option<Minimum<'_, P, R>> {
-        let root = self.core.root()?;
         Some(Minimum {
-            core: self.core,
-            root,
+            root: self.core.root()?,
         })
     }
 
     pub fn peek(&self) -> Option<&P> {
-        let root = self.core.root()?;
-        Some(self.core.priority_at(root.position()))
+        self.core.peek()
     }
 }
 
@@ -102,14 +98,14 @@ impl<'d> Min<'_, 'd, time::Instant, slot::Slot, timer::Tag> {
         (*minimum.priority() <= now).then_some(minimum)
     }
 
-    pub(in crate::driver::schedule::clock::timer) fn arm_alarm(
+    pub(in crate::driver::schedule::clock::timer) fn arm_alarm<const REPLACE: bool>(
         &mut self,
         slot: &Lease<'d, timer::Tag>,
         due: time::Instant,
         wake: &wake::Waker<'d>,
     ) {
         self.resident(slot).set(*wake.key());
-        self.set(slot, due);
+        self.core.set::<REPLACE>(slot.slot(), due);
     }
 
     pub(in crate::driver::schedule::clock::timer) fn clear_alarm(
@@ -142,25 +138,30 @@ impl<'d> Min<'_, 'd, time::Instant, slot::Slot, timer::Tag> {
         }
     }
 
-    pub(in crate::driver::schedule::clock::timer) fn poll_alarm(
+    pub(in crate::driver::schedule::clock::timer) fn poll_alarm<S: timer::Start<'d>>(
         &mut self,
         lease: &Lease<'d, timer::Tag>,
-        now: time::Instant,
+        now: clock::Moment<'d>,
         target: &wake::Waker<'d>,
-        start: impl FnOnce() -> Option<time::Instant>,
+        start: &S,
     ) -> task::Poll<()> {
         let slot = lease.slot();
         match self.core.phase(slot) {
             State::Idle => {
-                let Some(due) = start() else {
-                    return task::Poll::Pending;
+                let due = if S::RELATIVE {
+                    now.clamp_add(start.delay())
+                } else {
+                    let Some(due) = start.deadline() else {
+                        return task::Poll::Pending;
+                    };
+                    due
                 };
                 if due <= now {
                     return task::Poll::Ready(());
                 }
-                self.core.insert(slot, due);
+                self.core.insert(slot, due.into_raw());
             }
-            State::Armed(position) if *self.core.priority_at(position) > now => {}
+            State::Armed(position) if *self.core.priority_at(position) > now.into_raw() => {}
             phase @ (State::Armed(_) | State::Fired) => {
                 if let State::Armed(position) = phase {
                     self.core.remove_at(position);

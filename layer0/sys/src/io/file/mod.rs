@@ -6,12 +6,14 @@ use std::{
 use o3::{
     alloc,
     base::num::bounded::{self, U64},
-    buffer::bytes::{self, bounded::MAX},
+    buffer::bytes::{
+        self,
+        bounded::{MAX, Value},
+    },
 };
 
 use crate::{
     Errno,
-    io::request::Request,
     kernel::{self, errno},
 };
 
@@ -59,6 +61,14 @@ impl Offset {
             Some(value) => Some(Self(value)),
             None => None,
         }
+    }
+
+    pub fn read_count<S: errno::Source + ?Sized, E: From<Errno>>(
+        self,
+        file: BorrowedFd<'_>,
+        output: Value<&mut [MaybeUninit<u8>]>,
+    ) -> Result<bounded::raw::U32<0, { MAX as u32 }>, E> {
+        raw::read_count::<S, E>(file, output, self)
     }
 
     pub fn read<'a, S: kernel::raw::Source + ?Sized, E: From<Errno>>(
@@ -111,19 +121,10 @@ impl<S: raw::Directory> Entries<'_, S> {
     }
 }
 
-/// Selects native file requests while preserving every caller-owned borrow.
+/// Native file operations and retained storage.
 pub trait File: errno::Source + raw::Directory {
     type Options;
     type Metadata;
-    type Request<'a>: Request<
-            'a,
-            Options = Self::Options,
-            Metadata = Self::Metadata,
-            Buffer = bytes::Prefix<'a, MAX>,
-        >
-    where
-        Self: 'a;
-
     fn open<E: From<Errno>>(path: &std::ffi::CStr, flags: Open, mode: Mode) -> Result<OwnedFd, E> {
         raw::open::<Self, E>(None, path, flags, mode)
     }

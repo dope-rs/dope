@@ -1,14 +1,17 @@
-use o3::alloc;
+use std::num::NonZero;
+
+use o3::{alloc, base::num::Epoch};
 
 use crate::{
     driver::{
-        receive::{self, credit},
+        receive::credit,
         route,
         schedule::ready::{
             self, Access, DynamicIndex, Key, QueueIndex, Retained, Stale, TaskParent,
             key::{self, Detached, DispatchKey, TaskKey},
             sealed::Set,
             task,
+            wake::stream,
         },
         settings,
     },
@@ -24,15 +27,21 @@ pub(crate) struct Arena {
     descriptors: domain::Domain,
     pub(super) ready: Set,
     pub(super) entries: Table,
+    pub(super) streams: stream::Table,
 }
 
 impl Arena {
+    pub(in crate::driver) fn queue(&self, index: NonZero<u32>) {
+        self.ready.insert(DynamicIndex::from_code(index));
+    }
+
     pub(in crate::driver) fn new(plan: settings::Plan<'_>) -> Result<Self, alloc::Error> {
         let layout = Layout::new(plan);
         Ok(Self {
             descriptors: domain::Domain::try_from(plan.config().file_slots())?,
             ready: Set::try_new(plan.ready())?,
             entries: Table::try_new(layout)?,
+            streams: stream::Table::try_new(plan)?,
         })
     }
 
@@ -44,18 +53,25 @@ impl Arena {
         self.ready.remove(slot.queue_index());
     }
 
-    pub(crate) fn activate_fd(&self, id: identity::Identity<'_>) {
-        self.ready.insert(QueueIndex::queue_index(&id));
+    pub(super) fn activate_fd(&self, id: identity::Identity<'_>) {
+        if self.descriptors.can_activate(id.index(), id.generation()) {
+            self.ready.insert(id.queue_index());
+        }
     }
 
     fn resolve(&self, key: ready::Stored) -> Option<Entry<'_>> {
         let index = key.dense();
         let header = self.entries.slots.header();
         if let Some(slot) = header.descriptor(index) {
-            self.descriptors.target_for(slot, key.epoch())?;
-            return Some(Entry::dispatch(index));
+            return self
+                .descriptors
+                .can_activate(slot, key.epoch())
+                .then_some(Entry::dispatch(index));
         }
-        if index.get() >= header.capacity.raw() as usize {
+        if index.raw() < header.dynamic {
+            return self.streams.is_root(key).then_some(Entry::dispatch(index));
+        }
+        if index.raw() >= header.capacity.raw() {
             return None;
         }
         self.entries
@@ -64,10 +80,12 @@ impl Arena {
             .resolve(key)
     }
 
-    pub(super) fn free_route<'d>(&'d self, key: DispatchKey<'d>) {
+    pub(super) fn free_route<'d, const STREAM: bool>(&'d self, key: DispatchKey<'d, STREAM>) {
         let index = key.key().raw().dense();
         let held = self.entries.slots.unroute(key);
-        self.ready.remove(index);
+        if !STREAM {
+            self.ready.remove(index);
+        }
         self.entries.pool.recycle(&self.entries.slots, held);
     }
 
@@ -96,24 +114,36 @@ impl Arena {
         }
     }
 
-    pub(in crate::driver) fn is_dispatch(&self, proof: receive::Proof) -> bool {
-        self.try_index(proof.key()).is_some()
-    }
-
     pub(in crate::driver) fn credit_ready(&self, proof: credit::Proof<'_>) {
         let _ = self.try_wake(proof.key());
     }
 
-    pub(in crate::driver) fn try_receive(
-        &self,
-        proof: receive::Proof,
-    ) -> Result<(), receive::Proof> {
-        self.try_wake(proof.key()).map_err(|Stale| proof)
-    }
-
-    pub(super) fn try_wake(&self, key: ready::Stored) -> Result<(), Stale> {
+    pub(in crate::driver) fn try_wake(&self, key: ready::Stored) -> Result<(), Stale> {
         self.ready.insert(self.try_index(key).ok_or(Stale)?);
         Ok(())
+    }
+
+    pub(in crate::driver) fn wake_recv(
+        &self,
+        code: NonZero<u32>,
+        epoch: Epoch,
+    ) -> Result<(), Stale> {
+        let index = DynamicIndex::from_code(code);
+        if let Some(slot) = self.entries.slots.header().descriptor(index) {
+            let raw = u32::try_from(epoch.get().get() - 1).map_err(|_error| Stale)?;
+            if self
+                .descriptors
+                .can_activate(slot, ready::Generation::from_raw(raw))
+            {
+                self.ready.insert(index);
+                return Ok(());
+            }
+            return Err(Stale);
+        }
+        self.streams
+            .at(index)
+            .ok_or(Stale)?
+            .wake(self, index, epoch)
     }
 
     /// Activates a completion key that may name a dispatch or nested task.
@@ -136,8 +166,11 @@ impl Arena {
 
     pub(super) fn target(&self, index: DynamicIndex) -> Option<route::Token> {
         let slots = &self.entries.slots;
-        if let Some(slot) = slots.header().descriptor(index) {
+        let header = slots.header();
+        if let Some(slot) = header.descriptor(index) {
             self.descriptors.target_at(slot)
+        } else if index.raw() < header.dynamic {
+            self.streams.at(index)?.target()
         } else {
             Some(slots.target(index))
         }

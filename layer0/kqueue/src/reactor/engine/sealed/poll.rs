@@ -1,17 +1,14 @@
-use crate::reactor::{CAPACITY, Engine, Slots, engine::sealed};
+use crate::reactor::{CAPACITY, Engine, LANES, Slots, State, engine::sealed, watch};
 use dope_sys::{
     engine::{self, register::Interest},
     io::reactor::{
         complete::{Queue as _, Vacancy as _},
-        read,
         ready::{
-            self, Backend as _, Poll as _,
+            self, Poll as _,
             delivery::{Decoded, Event as _},
-            store::{self, State as _},
         },
-        retry,
     },
-    table::registry::{Query, State as _},
+    table::{Files as _, change::Changes as _, registry::Query},
 };
 use o3::mem;
 use std::time::{self, Duration};
@@ -37,39 +34,37 @@ impl Poll {
         quota: &mem::raw::Shared<'_, Tag>,
         step: &mut usize,
         before: &mut usize,
-    ) -> Result<bool, <Engine<C> as ready::Backend<C>>::Failure>
+    ) -> Result<bool, C::PollFailure>
     where
-        C: ready::Driver<Context: ready::raw::Decode>,
+        C: ready::raw::Decode,
     {
         let engine = &mut *loan.engine;
-        while *step < 4 && quota.remaining() != 0 {
-            let lane = self.cursor.wrapping_add(*step) % 4;
+        while *step < usize::from(LANES) && quota.remaining() != 0 {
+            let lane = self.cursor.wrapping_add(*step) % usize::from(LANES);
             *step += 1;
             let (edits, done) = match lane {
                 0 => {
                     if self.resume {
                         let mut budget = quota.lease_up_to::<Tag>(quota.remaining());
                         loop {
-                            engine.check()?;
+                            engine.state.poll.check()?;
                             let blocked = {
                                 let Some(vacant) = engine.pending.vacant() else {
                                     break;
                                 };
                                 let Some(take) = budget.take() else { break };
-                                let Some(item) = engine.state.edit().reads.pop_resume() else {
+                                let Some(item) = engine.state.reads.pop_resume() else {
                                     break;
                                 };
                                 take.commit();
                                 match engine.state.poll(Query::Exact(item)) {
                                     // SAFETY: this loan retains the registered operation and its pool.
-                                    Some(poll) => {
-                                        unsafe { read::raw::Poll::resume(poll, vacant) }.is_break()
-                                    }
+                                    Some(poll) => unsafe { poll.resume(vacant) }.is_break(),
                                     None => false,
                                 }
                             };
                             if blocked {
-                                engine.check()?;
+                                engine.state.poll.check()?;
                                 self.resume = false;
                                 *before = before.saturating_sub(1);
                                 break;
@@ -80,13 +75,13 @@ impl Poll {
                 }
                 1 => {
                     let left = quota.remaining();
-                    let done = if *step < 4 {
+                    let done = if *step < usize::from(LANES) {
                         *step += 1;
                         left
                     } else {
                         0
                     };
-                    if !self.kernel && !engine.has_changes() {
+                    if !self.kernel && !engine.state.has_changes() {
                         continue;
                     }
                     (left, done)
@@ -103,36 +98,36 @@ impl Poll {
     pub(in crate::reactor::engine) fn flush<C, D, A, R, Tag>(
         loan: &mut sealed::Delivery<'_, '_, C, D, A, R>,
         quota: &mem::raw::Shared<'_, Tag>,
-    ) -> Result<bool, <Engine<C> as ready::Backend<C>>::Failure>
+    ) -> Result<bool, C::PollFailure>
     where
-        C: ready::Driver<Context: ready::raw::Decode>,
+        C: ready::raw::Decode,
     {
         let engine = &mut *loan.engine;
         let left = quota.remaining();
-        if engine.has_changes() && left != 0 {
+        if engine.state.has_changes() && left != 0 {
             // SAFETY: this loan retains all registered inputs through native completion.
             unsafe { service(engine, quota, Some(Duration::ZERO), left, 0) }?;
         }
-        engine.check()?;
-        Ok(engine.has_changes())
+        engine.state.poll.check()?;
+        Ok(engine.state.has_changes())
     }
 }
 
 /// # Safety
 /// Registered storage and kernel identities remain live for this driver's flights.
-unsafe fn service<C: ready::Driver<Context: ready::raw::Decode>, Tag>(
+unsafe fn service<C: ready::raw::Decode, Tag>(
     engine: &mut Engine<C>,
     quota: &mem::raw::Shared<'_, Tag>,
     timeout: Option<Duration>,
     changes: usize,
     done: usize,
-) -> Result<bool, <Engine<C> as ready::Backend<C>>::Failure> {
-    engine.check()?;
-    let queued = engine.change_len();
+) -> Result<bool, C::PollFailure> {
+    engine.state.poll.check()?;
+    let queued = engine.state.files.changes().len();
     let mut edits = quota.lease_up_to::<Tag>(changes.min(queued));
     let cap = done
         .min(quota.remaining())
-        .min(engine.available())
+        .min(engine.pending.available())
         .min(CAPACITY);
     let mut done = quota.lease_up_to::<Tag>(cap);
     if cap == 0 && edits.remaining() == 0 {
@@ -143,11 +138,11 @@ unsafe fn service<C: ready::Driver<Context: ready::raw::Decode>, Tag>(
     } else {
         timeout
     };
-    let mut storage = <<C::Context as store::Context>::Poll as ready::Poll<Slots<C>>>::storage();
-    let parts = engine.state.edit();
+    let mut storage = watch::Poll::<Slots<C>, C::PollFailure>::storage();
+    let parts = &mut engine.state;
     let events = parts
         .poll
-        .wait(parts.files, &mut storage, cap, timeout, &mut edits)?;
+        .wait(&mut parts.files, &mut storage, cap, timeout, &mut edits)?;
     for event in events {
         {
             let Some(vacant) = engine.pending.vacant() else {
@@ -159,40 +154,38 @@ unsafe fn service<C: ready::Driver<Context: ready::raw::Decode>, Tag>(
             let error = event.error();
             let eof = event.is_eof();
             // SAFETY: this record is from the kernel queue paired with the registered owner.
-            let data = unsafe { <C::Context as ready::raw::Decode>::decode(event.data()) };
+            let data = unsafe { C::decode(event.data()) };
             match data {
                 Decoded::Public(key) if filter == libc::EVFILT_WRITE => {
                     // SAFETY: this owner retains the submitted write through completion.
-                    unsafe {
-                        retry::raw::Write::dispatch(&mut engine.state.write(), key, error, vacant)
-                    };
+                    unsafe { engine.state.write().dispatch(key, error, vacant) };
                 }
                 Decoded::Public(key) => {
                     if let Some(poll) = engine.state.poll(Query::Echo(key)) {
                         // SAFETY: the resolved read retains its original storage and layout.
-                        unsafe { read::raw::Poll::dispatch(poll, filter, error, vacant) };
+                        unsafe { poll.dispatch(filter, error, vacant) };
                     }
                 }
                 Decoded::Shutdown(interest)
                     if filter != libc::EVFILT_WRITE
                         && (matches!(interest, Interest::Readable) || eof || error.is_some()) =>
                 {
-                    vacant.push(<C::Context as ready::raw::Decode>::SHUTDOWN);
+                    vacant.push(super::Event::SHUTDOWN);
                 }
                 Decoded::Shutdown(_) | Decoded::Empty => {}
             }
         }
-        engine.check()?;
+        engine.state.poll.check()?;
     }
     Ok(cap == 0 || done.remaining() == 0)
 }
 
-impl<C: ready::Driver<Context: ready::raw::Decode>> engine::raw::Poll for Engine<C>
+impl<C: ready::raw::Decode> engine::raw::Poll for Engine<C>
 where
-    <Self as ready::Backend<C>>::Failure: Copy + Eq,
+    C::PollFailure: Eq,
 {
-    type Context = C::Context;
-    type Error = <Self as ready::Backend<C>>::Failure;
+    type Context = State<C>;
+    type Error = C::PollFailure;
 
     unsafe fn wait<'a, Tag>(
         &'a mut self,
@@ -201,20 +194,20 @@ where
         busy: bool,
     ) -> Result<(), Self::Error>
     where
-        C::Context: 'a,
+        State<C>: 'a,
     {
         let left = quota.remaining();
         if left == 0 {
-            return self.check();
+            return self.state.poll.check();
         }
-        let cursor = self.cursor();
-        let span = if self.has_pending() || busy || self.can_resume() {
+        let cursor = self.state.poll.next_lane();
+        let span = if !self.pending.is_empty() || busy || self.state.reads.can_resume() {
             Some(Duration::ZERO)
         } else {
             timeout
         };
         if cursor == 2 {
-            let span = if self.has_changes() {
+            let span = if self.state.has_changes() {
                 Some(Duration::ZERO)
             } else {
                 span

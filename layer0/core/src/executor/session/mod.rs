@@ -1,15 +1,10 @@
-use std::{convert::Infallible, marker, mem, ops::ControlFlow, pin, time};
+use std::{convert::Infallible, marker, mem, ops::ControlFlow, pin};
 
 use dope_sys::io::reactor::event;
 
 use crate::{
     Errno,
-    driver::{
-        self, life,
-        life::domain,
-        schedule::clock::{Deadline, Sample},
-        settings::claim::Needs,
-    },
+    driver::{self, life, life::domain, schedule::clock::Sample, settings::claim::Needs},
     executor::{
         self, InstallError,
         drive::{self, clock},
@@ -99,23 +94,25 @@ pub enum Cause<'a, X = Infallible> {
     },
 }
 
-pub struct Session<'i, 'env: 'd, 'd: 'i, Q: 'd, Report, H = ()> {
+pub struct Session<'i, 'env: 'd, 'd: 'i, Q: 'd, Report, H = (), S = ()> {
     core: &'i mut life::Core<'env, 'd, Q, Report>,
     head: H,
     start: Sample,
+    source: S,
 }
 
-impl<'i, 'env, 'd, Q: executor::Startup, H, Report: event::Report<Event = crate::Reported>>
-    Session<'i, 'env, 'd, Q, Report, H>
+impl<'i, 'env, 'd, Q: executor::Startup, H, S, Report: event::Report<Event = crate::Reported>>
+    Session<'i, 'env, 'd, Q, Report, H, S>
 where
     H: lending::raw::Head<'d>,
+    S: clock::Origin<'d>,
 {
     pub fn admit<E, R, C>(
         core: &'i mut life::Core<'env, 'd, Q, Report>,
         head: H,
-        start: Option<Deadline<'d>>,
+        source: S,
     ) -> Result<Self, Retired<'i, 'd, H, E, R, C, Q>> {
-        Self::start(core, head, start).map_err(|error| Completed {
+        Self::start(core, head, source).map_err(|error| Completed {
             state: State::Clock(error),
             source: marker::PhantomData,
         })
@@ -124,10 +121,15 @@ where
     fn start(
         core: &'i mut life::Core<'env, 'd, Q, Report>,
         head: H,
-        start: Option<Deadline<'d>>,
+        source: S,
     ) -> Result<Self, drive::Error> {
-        let start = clock::sample(core.driver_ref().clock(), start)?;
-        Ok(Self { core, head, start })
+        let start = clock::sample(core.driver_ref().clock(), source.start())?;
+        Ok(Self {
+            core,
+            head,
+            start,
+            source,
+        })
     }
 
     pub fn driver(&mut self) -> &mut driver::Local<'d> {
@@ -141,47 +143,38 @@ where
         }
     }
 
-    pub fn drive_until<A, W, E, T>(
+    pub fn drive_until<A, W, E, T, C>(
         self,
         app: A,
+        source: C,
         wait: W,
-    ) -> Retired<'i, 'd, H, E, Driven<T, Q>, H::Time<clock::Wall>, Q>
+    ) -> Finished<'i, 'd, H, E, Driven<T, Q>, S, Q>
     where
         A: executor::raw::App<'d>,
         W: root::Root<'d>,
         W::Output: Into<T>,
+        C: clock::Input<'d>,
     {
-        self.with_app::<clock::Wall, _, _, _, _>(app, clock::wall(), |app| {
-            app.drive_until(wait).map(|exit| exit.map_break(Into::into))
+        self.with_app(app, |app| {
+            app.drive_until(source, wait)
+                .map(|exit| exit.map_break(Into::into))
         })
     }
 
-    pub fn with_at_for<A, E, R>(
-        self,
-        app: A,
-        timeout: time::Duration,
-        run: impl for<'run> FnOnce(&mut App<'run, 'env, 'd, H::Joined<A>, Report, Q>) -> R,
-    ) -> Retired<'i, 'd, H, E, R, H::Time<Bound<'d>>, Q>
-    where
-        A: executor::raw::App<'d>,
-    {
-        let clock = self.core.driver_ref().clock();
-        self.with_app::<Bound<'d>, _, _, _, _>(app, (clock, timeout), run)
-    }
-
-    pub fn with_app<C, T, E, R, B>(
+    pub fn with_app<T, E, R, B>(
         self,
         app: T,
-        timeout: impl Into<C>,
         run: impl for<'app> FnOnce(&mut App<'app, 'env, 'd, H::Joined<T>, Report, Q>) -> R,
-    ) -> Retired<'i, 'd, H, E, R, H::Time<C>, Q, B>
+    ) -> Finished<'i, 'd, H, E, R, S, Q, B>
     where
         T: executor::raw::App<'d>,
-        C: clock::Time,
         Q: executor::Startup,
     {
         let Self {
-            core, head, start, ..
+            core,
+            head,
+            start,
+            source,
         } = self;
         let backing = pin::pin!(executor::raw::Backing::new(&core.token, head.join(app),));
         let mut app = core.install(start, backing.as_ref());
@@ -229,8 +222,8 @@ where
             }
             Ok(()) => {
                 let output = run(&mut app);
-                let source = timeout.into();
-                domain::raw::shutdown(&mut app, source.start());
+                let source = source.close(app.core.driver_ref().clock());
+                domain::raw::shutdown(&mut app, clock::Time::start(source));
                 let (head, quiesce, disarm) = match run::quiesce(&mut app, source) {
                     Ok(()) => {
                         let (head, source, disarm) =
@@ -260,58 +253,21 @@ impl<const OBSERVE: bool> Mode<OBSERVE>
 where
     Self: Returned,
 {
-    pub fn run<'env: 'd, 'd, Q, Report, D, R>(
+    pub fn run<'env: 'd, 'd, Q, Report, D, S, R>(
         self,
         core: &mut life::Core<'env, 'd, Q, Report>,
         app: D,
+        source: S,
         run: impl for<'app> FnOnce(&mut App<'app, 'env, 'd, D, Report, Q>) -> R,
     ) -> Outcome<R, Q::Error, Self>
     where
         D: executor::raw::App<'d>,
+        S: clock::Origin<'d>,
         Q: executor::Startup,
         Report: event::Report<Event = crate::Reported>,
     {
-        Session::start(core, (), None)?
-            .with_app::<clock::Wall, _, Infallible, _, Infallible>(app, clock::wall(), run)
-            .finish(self)
-            .map_err(Error::from)
-    }
-
-    pub fn run_for<'env: 'd, 'd, Q, Report, D, R>(
-        self,
-        core: &mut life::Core<'env, 'd, Q, Report>,
-        app: D,
-        timeout: time::Duration,
-        run: impl for<'app> FnOnce(&mut App<'app, 'env, 'd, D, Report, Q>) -> R,
-    ) -> Outcome<R, Q::Error, Self>
-    where
-        D: executor::raw::App<'d>,
-        Q: executor::Startup,
-        Report: event::Report<Event = crate::Reported>,
-    {
-        Session::start(core, (), None)?
-            .with_app::<clock::Bound<clock::Span>, _, Infallible, _, Infallible>(app, timeout, run)
-            .finish(self)
-            .map_err(Error::from)
-    }
-
-    pub fn run_at<'env: 'd, 'd, Q, Report, D, R>(
-        self,
-        core: &mut life::Core<'env, 'd, Q, Report>,
-        app: D,
-        start: Deadline<'d>,
-        timeout: time::Duration,
-        run: impl for<'app> FnOnce(&mut App<'app, 'env, 'd, D, Report, Q>) -> R,
-    ) -> Outcome<R, Q::Error, Self>
-    where
-        D: executor::raw::App<'d>,
-        Q: executor::Startup,
-        Report: event::Report<Event = crate::Reported>,
-    {
-        let session = Session::start(core, (), Some(start))?;
-        let clock = session.core.driver_ref().clock();
-        session
-            .with_app::<Bound<'d>, _, Infallible, _, Infallible>(app, (clock, timeout), run)
+        Session::start(core, (), source)?
+            .with_app::<_, Infallible, _, Infallible>(app, run)
             .finish(self)
             .map_err(Error::from)
     }
@@ -372,11 +328,20 @@ type Retired<'i, 'd, H, E, R, C, Q, B = drive::Error> = Completed<
     <Q as executor::Startup>::Error,
     B,
 >;
+type Finished<'i, 'd, H, E, R, S, Q, B = drive::Error> = Retired<
+    'i,
+    'd,
+    H,
+    E,
+    R,
+    <H as lending::raw::Head<'d>>::Time<<S as clock::Origin<'d>>::Time>,
+    Q,
+    B,
+>;
 type Driven<T, Q> = Result<ControlFlow<T, executor::Requested<Q>>, drive::Error>;
 type Outcome<R, X, M> = Result<<M as Returned>::Value<R>, Error<<M as Returned>::Retained<R>, X>>;
 type LoanResult<E, R, X, M> =
     Result<<M as Returned>::Value<R>, lending::Error<E, <M as Returned>::Retained<R>, X>>;
-type Bound<'d> = clock::Bound<clock::Span, Deadline<'d>>;
 
 impl<E, R, C, X, B: Into<drive::Error>> Completed<'_, (), E, R, C, X, B> {
     pub fn finish<M: Returned>(self, _mode: M) -> LoanResult<E, R, X, M> {

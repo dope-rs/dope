@@ -1,4 +1,7 @@
-use crate::driver::settings;
+use crate::driver::{
+    route,
+    settings::{self, demands::slots::Slots, errors},
+};
 
 mod layout;
 pub(super) mod plan;
@@ -8,6 +11,8 @@ pub struct Config {
     queues: settings::QueueLayout,
     schedule: settings::Schedule,
     files: settings::FileSlots,
+    streams: Slots,
+    stream_routes: [u32; route::CAPACITY],
     recv: settings::Receive,
     domains: settings::Domain,
     progress: settings::Progress,
@@ -41,6 +46,8 @@ impl Config {
             queues,
             schedule,
             files,
+            streams: Slots::ZERO,
+            stream_routes: [0; route::CAPACITY],
             recv,
             domains,
             progress,
@@ -50,6 +57,46 @@ impl Config {
     #[must_use]
     pub const fn file_slots(&self) -> settings::FileSlots {
         self.files
+    }
+
+    #[must_use]
+    pub const fn streams(&self) -> Slots {
+        self.streams
+    }
+
+    pub(in crate::driver::settings) fn add_streams(
+        mut self,
+        added: &[u32; route::CAPACITY],
+        total: Slots,
+    ) -> Result<Self, errors::Claim> {
+        if total == Slots::ZERO {
+            return Ok(self);
+        }
+        if self.streams == Slots::ZERO {
+            self.stream_routes = *added;
+            self.streams = total;
+            return Ok(self);
+        }
+        for (id, (current, &count)) in self.stream_routes.iter_mut().zip(added).enumerate() {
+            if count != 0 {
+                if *current != 0 {
+                    let Some(route) = route::Route::from_bits(id as u8).app() else {
+                        unreachable!("streamroute");
+                    };
+                    return Err(errors::Claim::DuplicateRoute(route));
+                }
+                *current = count;
+            }
+        }
+        self.streams = self
+            .streams
+            .checked_add(total)
+            .map_err(errors::Claim::SchedulerStreamsOverflow)?;
+        Ok(self)
+    }
+
+    pub(in crate::driver) const fn by_route(&self) -> &[u32; route::CAPACITY] {
+        &self.stream_routes
     }
 
     #[must_use]

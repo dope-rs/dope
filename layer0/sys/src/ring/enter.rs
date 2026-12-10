@@ -24,16 +24,6 @@ impl Overflow {
     }
 }
 
-/// One affine snapshot of pending submissions and kernel progress flags.
-pub trait Enter: Sized {
-    type Error;
-    type Timeout: TryFrom<time::Duration, Error = Overflow>;
-
-    fn try_submit(self) -> Result<(), Self::Error>;
-    fn try_wait(self, timeout: Option<Self::Timeout>) -> Result<(), Self::Error>;
-    fn try_commit(self) -> Result<Progress, Self::Error>;
-}
-
 /// Exact wait, submit, and cancellation failures retained by a live ring.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Poll<E, C> {

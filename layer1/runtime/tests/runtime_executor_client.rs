@@ -37,31 +37,29 @@ fn manual_clock_alloc() {
                 .expect("manual start deadline");
             assert!(
                 PROPAGATE
-                    .run_at(session, App { value: 0 }, start, TIMEOUT, |app| {
+                    .run(session, App { value: 0 }, (start, TIMEOUT), |app| {
                         let warm = app
-                            .drive_on((start, TIMEOUT), Immediate(0, &mut polls))
+                            .drive((start, TIMEOUT), Immediate(0, &mut polls))
                             .expect("warm manual drive");
                         assert!(clock::Deadline::from(clock.now()) == start);
                         assert_eq!(warm, 0);
-                        let usage = Tracker::during(|| {
+                        Tracker::no_alloc(|| {
                             for output in 0..ITERATIONS {
                                 let fixed = app
-                                    .drive_on((start, TIMEOUT), Immediate(output, &mut polls))
+                                    .drive((start, TIMEOUT), Immediate(output, &mut polls))
                                     .expect("manual drive");
                                 assert_eq!(hint::black_box(fixed), output);
                             }
                         });
-                        assert_eq!(usage, (0, 0));
                         let later =
                             (start.try_add(Duration::from_secs(7))).expect("later deadline");
                         let fixed = app
-                            .drive_on((later, TIMEOUT), Immediate(13, &mut polls))
+                            .drive((later, TIMEOUT), Immediate(13, &mut polls))
                             .expect("later logical turn");
                         assert!(clock::Deadline::from(clock.now()) == later);
                         assert_eq!(fixed, 13);
 
-                        let error = match app.drive_on((start, TIMEOUT), Immediate(21, &mut polls))
-                        {
+                        let error = match app.drive((start, TIMEOUT), Immediate(21, &mut polls)) {
                             Err(drive::Error::ClockMovedBackwards(error)) => Some(error),
                             _ => None,
                         }
@@ -99,19 +97,19 @@ fn rejects_wall_regression() {
                 .expect("manual future");
             assert!(
                 PROPAGATE
-                    .run_at(session, App { value: 0 }, future, TIMEOUT, |_| {})
+                    .run(session, App { value: 0 }, (future, TIMEOUT), |_| {})
                     .is_ok()
             );
 
             let mut called = false;
             assert!(matches!(
-                PROPAGATE.run(session, App { value: 0 }, |_| called = true),
+                PROPAGATE.run(session, App { value: 0 }, (), |_| called = true),
                 Err(session::Error::Drive(drive::Error::ClockMovedBackwards(_)))
             ));
             assert!(!called);
             assert!(
                 PROPAGATE
-                    .run_at(session, App { value: 0 }, future, TIMEOUT, |_| {})
+                    .run(session, App { value: 0 }, (future, TIMEOUT), |_| {})
                     .is_ok()
             );
         },
@@ -142,10 +140,10 @@ fn reject_keeps_clock() {
                 let events = RefCell::new(Vec::new());
                 let mut called = false;
                 assert!(matches!(
-                    PROPAGATE.run_at(session,
+                    PROPAGATE.run(session,
                         Rejected::<true>(&events, Some(&main)),
-                        future,
-                        TIMEOUT,
+                        (future,
+                        TIMEOUT),
                         |_| called = true,
                     ),
                     Err(session::Error::Install {
@@ -169,10 +167,10 @@ fn reject_keeps_clock() {
                 );
                 events.borrow_mut().clear();
                 assert!(matches!(
-                    PROPAGATE.run_at(session,
+                    PROPAGATE.run(session,
                         Rejected::<false>(&events, None),
-                        future,
-                        TIMEOUT,
+                        (future,
+                        TIMEOUT),
                         |_| called = true,
                     ),
                     Err(session::Error::Install {
@@ -196,7 +194,7 @@ fn reject_keeps_clock() {
                     events.borrow()
                 );
                 assert!(matches!(
-                    PROPAGATE.run(session, App { value: 0 }, |_| called = true),
+                    PROPAGATE.run(session, App { value: 0 }, (), |_| called = true),
                     Err(session::Error::Drive(drive::Error::ClockMovedBackwards(error)))
                         if error.current() == future.into_raw()
                 ));
@@ -229,10 +227,10 @@ fn issued_is_owned() {
         |_, _, session| {
             assert!(
                 PROPAGATE
-                    .run_for(session, App { value: 7 }, TIMEOUT, |app| {
+                    .run(session, App { value: 7 }, TIMEOUT, |app| {
                         let client = app.root_client();
-                        assert!(matches!(app.drive(Immediate(7, &mut polls)), Ok(7)));
-                        assert!(matches!(app.drive(Immediate(11, &mut polls)), Ok(11)));
+                        assert!(matches!(app.drive((), Immediate(7, &mut polls)), Ok(7)));
+                        assert!(matches!(app.drive((), Immediate(11, &mut polls)), Ok(11)));
                         let (lease, value) = client.parts();
                         assert_eq!(mem::size_of_val(lease), 0);
                         assert_eq!(value, 7);
@@ -259,20 +257,19 @@ fn issues_client() {
         |_, _, session| {
             assert!(
                 PROPAGATE
-                    .run_for(
+                    .run(
                         session,
                         Owner {
                             source: App { value: 29 }
                         },
                         TIMEOUT,
                         |app| {
-                            assert!(matches!(app.drive(Immediate(0, &mut polls)), Ok(0)));
-                            let usage = Tracker::during(|| {
+                            assert!(matches!(app.drive((), Immediate(0, &mut polls)), Ok(0)));
+                            Tracker::no_alloc(|| {
                                 let client = app.root_client();
-                                assert!(matches!(app.drive(Immediate(31, &mut polls)), Ok(31)));
+                                assert!(matches!(app.drive((), Immediate(31, &mut polls)), Ok(31)));
                                 assert_eq!(client.parts().1, 29);
                             });
-                            assert_eq!(usage, (0, 0));
                         }
                     )
                     .is_ok()
@@ -297,17 +294,16 @@ fn immediate_no_alloc() {
         |_, _, session| {
             assert!(
                 PROPAGATE
-                    .run_for(session, App { value: 0 }, TIMEOUT, |app| {
-                        assert!(matches!(app.drive(Immediate(0, &mut polls)), Ok(0)));
-                        let usage = Tracker::during(|| {
+                    .run(session, App { value: 0 }, TIMEOUT, |app| {
+                        assert!(matches!(app.drive((), Immediate(0, &mut polls)), Ok(0)));
+                        Tracker::no_alloc(|| {
                             for output in 0..ITERATIONS {
                                 let actual = app
-                                    .drive(Immediate(output, &mut polls))
+                                    .drive((), Immediate(output, &mut polls))
                                     .expect("immediate drive");
                                 assert_eq!(hint::black_box(actual), output);
                             }
                         });
-                        assert_eq!(usage, (0, 0));
                     })
                     .is_ok()
             );

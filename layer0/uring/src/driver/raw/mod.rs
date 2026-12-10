@@ -5,15 +5,12 @@ use crate::{
         Key, poll,
         tuning::{Progress, token},
     },
-    reactor::{cq, op::sockets, sq},
+    reactor::{cq::outcome::Outcome, op::sockets, sq},
 };
 use dope_sys::{
     engine::register::Source,
     io::{
-        reactor::{
-            Full,
-            submit::{self, Poll as _, Queue as _, Ready as _},
-        },
+        reactor::{Full, submit::Poll as _},
         socket::option::tuning,
     },
     table::token::Codec,
@@ -31,7 +28,7 @@ pub(in crate::driver) unsafe fn arm<T: Codec>(
 ) {
     let entry = poll::Poll::new(source, T::shutdown());
     // SAFETY: the retained source outlives this submission and its completion.
-    unsafe { submit::raw::Vacancy::borrow(vacancy, entry.entry()) }.push();
+    unsafe { vacancy.borrow(entry.entry()) }.push();
 }
 
 #[derive(Debug)]
@@ -54,7 +51,7 @@ struct Status {
     /// Remaining scalar option completions, live while the option stage runs.
     count: num::NonZero<u32>,
     /// Aggregated option-stage failure, if any.
-    error: Option<cq::Outcome>,
+    error: Option<Outcome>,
 }
 
 impl<E, const N: usize> Default for State<E, N> {
@@ -284,10 +281,8 @@ impl<E: Copy, const N: usize> Table<E, N> {
     pub fn complete(
         &mut self,
         index: u32,
-        outcome: &mut cq::Outcome,
+        outcome: &mut Outcome,
     ) -> Result<Option<Occupied<'_, E, N>>, tuning::Missing> {
-        use dope_sys::io::reactor::complete::Outcome as _;
-
         let index = index as usize;
         if index >= self.states.len() {
             return Err(tuning::Missing::Slot);
@@ -300,8 +295,7 @@ impl<E: Copy, const N: usize> Table<E, N> {
         {
             if !outcome.is_zero()
                 && (state.status.error.is_none()
-                    || state.status.error
-                        == Some(cq::Outcome::from_error(dope_sys::Errno::CANCELED)))
+                    || state.status.error == Some(Outcome::from_error(dope_sys::Errno::CANCELED)))
             {
                 state.status.error = Some(*outcome);
             }
@@ -312,7 +306,7 @@ impl<E: Copy, const N: usize> Table<E, N> {
             if let Some(failure) = state.status.error {
                 *outcome = failure;
             } else if state.status.stopped {
-                *outcome = cq::Outcome::from_error(dope_sys::Errno::CANCELED);
+                *outcome = Outcome::from_error(dope_sys::Errno::CANCELED);
             } else if matches!(state.status.phase, Phase::OptionsConnect) {
                 state.status.phase = Phase::Idle;
                 let bytes = (index as u32).to_le_bytes();
@@ -350,7 +344,6 @@ impl<E: Copy, const N: usize> State<E, N> {
         target: E,
         token: T,
     ) {
-        use dope_sys::io::reactor::submit::{Ready as _, raw::Vacancy as _};
         // SAFETY: the caller retains the pinned, vacant scalar output until completion.
         let state = unsafe { self.get_unchecked_mut() };
         state.start(target, num::NonZero::<u32>::MIN, Phase::Peer);

@@ -12,7 +12,7 @@ use dope_core::driver::{
         self,
         ready::{
             Readiness, wake,
-            wake::{Drain, fanout, handoff, queue, table},
+            wake::{Drain, fanout, queue, table},
         },
     },
 };
@@ -36,7 +36,8 @@ fn exhaustion_keeps_owner() {
                     .dispatch();
                 driver.ready().make_slot(target).expect("ready slot")
             });
-            let queued = (queue::Queue::try_new(driver, 2, FOUR_LANES)).expect("queue registry");
+            let queued =
+                (queue::Queue::<_>::try_new(driver, 2, FOUR_LANES)).expect("queue registry");
             let exact = (table::Table::try_new(driver, 1)).expect("exact registry");
             let fanout = (fanout::Set::try_new(driver, COUNT)).expect("fanout registry");
             let mut q_wait = queue::Registration::<NonZero<usize>>::new();
@@ -133,10 +134,12 @@ fn empty_costs_no_budget() {
             let driver = life.context();
 
             let driver = driver.driver_ref();
-            let registry = (queue::Queue::try_new(driver, 0, MANY_LANES)).expect("queue registry");
+            let registry =
+                (queue::Queue::<_>::try_new(driver, 0, MANY_LANES)).expect("queue registry");
             let exact = (table::Table::try_new(driver, 4_096)).expect("exact table registry");
-            let handoff = (handoff::Queue::<(), _>::try_new(driver, 0, resident::Fixed::<4_096>))
-                .expect("handoff registry");
+            let handoff =
+                (queue::Queue::<_, (), usize>::try_new(driver, 0, resident::Fixed::<4_096>))
+                    .expect("handoff registry");
             let fanout = (fanout::Set::try_new(driver, 0)).expect("fanout set");
             let work = turn.turn().app();
             {

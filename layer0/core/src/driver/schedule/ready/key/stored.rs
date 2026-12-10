@@ -1,6 +1,5 @@
 use std::num;
 
-use dope_sys::table::permit;
 use o3::base::marker::ThreadBound;
 
 use crate::driver::schedule::{ready, ready::key::DynamicIndex};
@@ -25,7 +24,7 @@ impl Stored {
         Self(Value { index, epoch }, ThreadBound::NEW)
     }
 
-    pub(in crate::driver::schedule::ready) const fn index_code(self) -> num::NonZero<u32> {
+    pub(in crate::driver) const fn index_code(self) -> num::NonZero<u32> {
         self.0.index
     }
 
@@ -36,13 +35,7 @@ impl Stored {
     pub(in crate::driver) fn epoch(self) -> ready::Generation {
         self.0.epoch
     }
-}
-
-// SAFETY: the nonzero scalar is the complete generation and index; extraction
-// is total and invokes no user code.
-unsafe impl permit::raw::Key for Stored {
-    fn identity(self) -> u64 {
-        let value = self.0;
-        ((value.epoch.get() as u64) << 32) | value.index.get() as u64
+    pub(in crate::driver::schedule::ready) const fn packed(self) -> u64 {
+        ((self.0.epoch.get() as u64) << 32) | self.0.index.get() as u64
     }
 }

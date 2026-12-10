@@ -1,12 +1,13 @@
 mod sealed;
 
-use std::{mem, num};
+use std::{convert::Infallible, mem, num};
 
 use o3::depot::{
     self, capacity,
     queue::resident::{
         self,
         fifo::{Index, Scope},
+        handoff::{self, Cancel},
     },
 };
 
@@ -16,25 +17,29 @@ use crate::{
         app,
         ready::{
             self, wake,
-            wake::{
-                Drain, Once, Waker,
-                fanout::storage::Step,
-                resident::{drain, one},
-            },
+            wake::{Drain, Once, Waker, resident::one},
         },
     },
 };
 
 /// Bounded FIFO wakes with a constructor-proved lane extent.
-pub struct Queue<'d, L = num::NonZero<usize>> {
+pub struct Queue<'d, L = num::NonZero<usize>, G = Infallible, P = Infallible> {
     driver: driver::Reference<'d>,
-    inner: resident::Lanes<ready::Retained<'d>, L>,
+    inner: resident::Lanes<ready::Retained<'d>, L, G, P>,
 }
 
 /// Linear ownership of one resident queue slot.
 #[repr(transparent)]
 pub struct Registration<'target, 'd: 'target, L = num::NonZero<usize>> {
     pub(super) inner: resident::Lease<'target, ready::Retained<'d>, L>,
+}
+
+#[derive(Eq, PartialEq)]
+#[must_use = "a rejected affine grant remains caller-owned"]
+pub enum Offer<G> {
+    Woke,
+    Draining(G),
+    Empty(G),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -62,7 +67,7 @@ impl From<resident::Reject> for Error {
     }
 }
 
-impl<'d, L> Queue<'d, L> {
+impl<'d, L, G, P> Queue<'d, L, G, P> {
     pub fn try_new(
         driver: driver::Reference<'d>,
         capacity: usize,
@@ -120,7 +125,7 @@ impl<'scope> Queue<'_, Scope<'scope>> {
     }
 }
 
-impl<const N: usize> Queue<'_, resident::Fixed<N>> {
+impl<const N: usize, G, P> Queue<'_, resident::Fixed<N>, G, P> {
     pub fn wake_one<const I: usize>(&self) -> Once {
         one(self.driver, self.inner.lane::<I>().take_one())
     }
@@ -141,7 +146,9 @@ impl<'d, L> Queue<'d, L> {
     pub fn wake_next(&self) -> Once {
         one(self.driver, self.inner.take_next())
     }
+}
 
+impl<'d, L, G, P> Queue<'d, L, G, P> {
     pub fn has_waiters(&self) -> bool {
         self.inner.has_waiters()
     }
@@ -155,12 +162,19 @@ impl<'d, L> Queue<'d, L> {
     }
 
     pub fn drain_one(&self, work: app::Work<'_, 'd>) -> Drain {
-        drain::one(
-            self.driver,
-            work,
-            || self.inner.is_draining() && self.inner.has_waiters(),
-            || self.inner.drain_next().map(Step::Item),
-        )
+        if self.inner.drain_ready().is_break() {
+            return Drain::Empty;
+        }
+        let Some(lease) = work.lease() else {
+            work.defer();
+            return Drain::Exhausted;
+        };
+        let Some(target) = self.inner.drain_next() else {
+            return Drain::Empty;
+        };
+        let _permit = lease.commit();
+        target.wake(self.driver);
+        Drain::Woke
     }
 }
 
@@ -247,6 +261,58 @@ impl<L> Registration<'_, '_, L> {
     }
 }
 
+impl<'d, G, const N: usize> Queue<'d, resident::Fixed<N>, G, usize> {
+    pub fn offer<const I: usize>(&self, grant: G) -> Offer<G> {
+        match self.inner.lane::<I>().offer_one(grant) {
+            handoff::Offer::Value(target) => {
+                target.wake(self.driver);
+                Offer::Woke
+            }
+            handoff::Offer::Draining(grant) => Offer::Draining(grant),
+            handoff::Offer::Empty(grant) => Offer::Empty(grant),
+        }
+    }
+
+    pub fn is_empty<const I: usize>(&self) -> bool {
+        self.inner.lane::<I>().is_empty()
+    }
+}
+
+#[repr(transparent)]
+pub struct Grant<'target, 'd: 'target, G, L>(
+    resident::Lease<'target, ready::Retained<'d>, L, G, usize>,
+);
+
+impl<'target, 'd, G, const N: usize> Grant<'target, 'd, G, resident::Fixed<N>> {
+    pub fn try_register<const I: usize>(
+        &mut self,
+        queue: &'target Queue<'d, resident::Fixed<N>, G, usize>,
+        wake: &Waker<'d>,
+    ) -> Result<(), resident::Reject<usize>> {
+        queue.inner.lane::<I>().try_keep(&mut self.0, *wake.key())
+    }
+}
+
+impl<G, L> Default for Grant<'_, '_, G, L> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<G, L> Grant<'_, '_, G, L> {
+    pub const fn new() -> Self {
+        Self(resident::Lease::new())
+    }
+
+    pub fn take_grant(&mut self) -> handoff::Grant<G> {
+        self.0.take_grant()
+    }
+
+    pub fn cancel(&mut self) -> Cancel<G> {
+        self.0.cancel()
+    }
+}
+
 const _: () = {
     assert!(mem::size_of::<Registration<'static, 'static>>() == 2 * mem::size_of::<usize>());
     assert!(mem::align_of::<Registration<'static, 'static>>() == mem::align_of::<usize>());
@@ -257,4 +323,19 @@ const _: () = {
     assert!(size_of::<Queue<'static, Scope<'static>>>() == size_of::<Queue<'static>>());
     assert!(size_of::<Index<'static>>() == size_of::<u32>());
     assert!(size_of::<Registration<'static, 'static, Scope<'static>>>() == 2 * size_of::<usize>());
+    assert!(
+        mem::size_of::<Grant<'static, 'static, u64, resident::Fixed<2>>>()
+            == 2 * mem::size_of::<usize>()
+    );
+    assert!(
+        mem::align_of::<Grant<'static, 'static, u64, resident::Fixed<2>>>()
+            == mem::align_of::<usize>()
+    );
+    assert!(
+        mem::size_of::<Queue<'static, resident::Fixed<2>, u64, usize>>()
+            == mem::size_of::<(
+                driver::Reference<'static>,
+                resident::Lanes<ready::Retained<'static>, resident::Fixed<2>, u64, usize>
+            )>()
+    );
 };

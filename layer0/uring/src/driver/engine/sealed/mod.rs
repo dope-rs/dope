@@ -1,7 +1,10 @@
+use crate::driver::engine::parts::Parts;
 use crate::{
     Backend,
     driver::engine::{Engine, NativeFault, NativeKey, NativeReport, NativeReturned, NativeSlot},
 };
+
+mod owned;
 mod packet;
 pub(super) use packet::Packet;
 
@@ -11,7 +14,7 @@ use dope_sys::{
     io::{
         fd::Fd,
         reactor::{
-            complete::{Decode, Outcome as _, flags::Flow},
+            complete::{Decode, flags::Flow},
             event::{self, Connect, fault, kind},
         },
         socket::{
@@ -19,12 +22,8 @@ use dope_sys::{
             option::tuning::{self, Occupied as _},
         },
     },
-    kernel::Returned as _,
     memory::buffer,
-    ring::{
-        Source, enter,
-        ready::{Complete as _, Ready as _},
-    },
+    ring::enter,
     table::{
         self,
         reclaim::{self, Queue as _},
@@ -64,14 +63,14 @@ impl<'a, 'd, C: ring::Context, D: host::raw::Drain + 'd, A, R> Loan<'a, 'd, C, D
     }
 }
 
-impl<'d, C, D, A, R, F, S, N, H, J, P, K, M, T, V, X, const OPTIONS: usize> Loan<'_, 'd, C, D, A, R>
+impl<'d, C, D, A, R, F, S, N, J, P, K, M, X, const OPTIONS: usize> Loan<'_, 'd, C, D, A, R>
 where
     C: ring::Context<Tuning = crate::driver::raw::Table<NativeKey<C>, OPTIONS>>,
     NativeSlot<C>: TryFrom<u32>,
     F: host::Flight<
             Key = NativeKey<C>,
-            Fault = NativeFault<C, F, S, N, H, J>,
-            Reported = NativeReport<F, P, K, M, T, V, X>,
+            Fault = NativeFault<C, F, S, N, A::Capacity, J>,
+            Reported = NativeReport<F, P, K, M, A::Physical, A::Reclaimed, X>,
         >,
     F::Observation: for<'a> From<&'a crate::Observed<C::Token>>,
     F::Fault: Copy,
@@ -79,13 +78,43 @@ where
     F::SocketFailure: From<socket::Create>,
     S: From<native::raw::Index>,
     X: From<socket::Create>,
-    P: From<<Backend as Source>::Poll>,
+    P: From<crate::PollError>,
     D: host::raw::Drain<Key = NativeKey<C>, Flight<'d> = F, Reported = F::Reported> + 'd,
-    A: table::Slots<F, Index = NativeSlot<C>, Capacity = H, Physical = T, Reclaimed = V>
-        + AsRef<D::Driver<'d>>,
+    A: table::Slots<F, Index = NativeSlot<C>> + AsRef<D::Driver<'d>>,
     A::Retirement: reclaim::Queue<Returned = NativeReturned<C>, Class = J>,
     R: event::Report<Event = F::Reported>,
 {
+    fn reclaim_fd<const ACCEPT: bool, Op: kind::Flight>(
+        &mut self,
+        parts: &Parts<C, F>,
+        flight: F,
+        proof: kind::Witness<Op>,
+    ) -> Result<F::Reported, F::Fault> {
+        // SAFETY: the retiring flight uniquely owns the native result.
+        let opened = match unsafe { owned::decode::<ACCEPT, _, _, _, _, _, _>(parts) } {
+            Ok(value) => value,
+            Err(cause) => return Err(parts.reject_bound(flight, cause)),
+        };
+        let subject = fault::Subject::Target(flight.target(proof).into());
+        let flow = if ACCEPT { parts.flow() } else { Flow::Last };
+        let echo = fault::Echo::new(flight.end(flow));
+        let (result, close) = match opened {
+            Ok(file) => (Ok(()), Some(<Backend as Fd>::close::<Errno>(file))),
+            Err(errno) => (Err(errno), None),
+        };
+        let event = event::Reclaimed::Open {
+            echo,
+            result,
+            close,
+            flow,
+        };
+        if let Some(Err(errno)) = close {
+            self.report.report(event);
+            return Err(parts.reject(subject, fault::Violation::Cleanup(errno)));
+        }
+        Ok(event)
+    }
+
     pub(super) fn finish<const STOP: bool, const RESUME: bool, B>(
         &mut self,
     ) -> Result<(), Cause<F::Fault, P>>
@@ -159,7 +188,7 @@ where
             }
         }
         self.backend.ring.flush();
-        if tuning::raw::Quiesce::is_quiescent(&self.backend.tuning) {
+        if STOP || tuning::raw::Quiesce::is_quiescent(&self.backend.tuning) {
             Ok(())
         } else {
             Err(Cause::Tuning)
@@ -266,27 +295,20 @@ where
                                 fault::Violation::Stale(echo),
                             ));
                         };
-                        let observed = flight.kind();
+                        let observed = flight.routing().0;
                         let event = match observed.into() {
                             kind::Shape::Connect(_) => {
-                                let failed = state.is_failed();
-                                state.clear();
+                                let result = packet::connected(state, result);
                                 event::Reclaimed::Connect {
                                     echo: fault::Echo::new(flight.end(Flow::Last)),
-                                    result: match result {
-                                        Ok(_) => Ok(()),
-                                        Err(error) => Err(packet::classify(error, failed)),
-                                    },
+                                    result,
                                 }
                             }
                             kind::Shape::Tuning(_) => {
                                 state.clear();
                                 event::Reclaimed::Tuning {
                                     echo: fault::Echo::new(flight.end(Flow::Last)),
-                                    result: match result {
-                                        Ok(_) => Ok(()),
-                                        Err(error) => Err(error),
-                                    },
+                                    result: result.and(Ok(())),
                                 }
                             }
                             _ => {
@@ -345,7 +367,7 @@ where
             }
             token::Decoded::Invalid => return Err(packet.parts.unbound()),
         };
-        let event = match flight.kind().into() {
+        let event = match flight.routing().0.into() {
             kind::Shape::Socket(proof) => {
                 let outcome = match packet.parts.unit() {
                     Ok(outcome) => outcome,
@@ -375,30 +397,10 @@ where
                 }
             }
             kind::Shape::Open(proof) => {
-                // SAFETY: this retiring flight owns the open result through close.
-                let opened = match unsafe { packet.open() } {
-                    Ok(value) => value,
-                    Err(cause) => return Err(packet.parts.reject_bound(flight, cause)),
-                };
-                let subject = fault::Subject::Target(flight.target(proof).into());
-                let echo = fault::Echo::new(flight.end(Flow::Last));
-                let (result, close) = match opened {
-                    Ok(file) => (Ok(()), Some(<Backend as Fd>::close::<Errno>(file))),
-                    Err(errno) => (Err(errno), None),
-                };
-                let event = event::Reclaimed::Open {
-                    echo,
-                    result,
-                    close,
-                };
-                if let Some(Err(errno)) = close {
-                    let cause = packet
-                        .parts
-                        .reject(subject, fault::Violation::Cleanup(errno));
-                    self.report.report(event);
-                    return Err(cause);
-                }
-                event
+                self.reclaim_fd::<false, _>(&packet.parts, flight, proof)?
+            }
+            kind::Shape::AcceptFd(proof) => {
+                self.reclaim_fd::<true, _>(&packet.parts, flight, proof)?
             }
             kind::Shape::Accept(_) => {
                 let outcome = match packet.accepting(&self.fds) {
@@ -448,6 +450,10 @@ where
             kind::Shape::Send(_) | kind::Shape::SendOwned(_) => {
                 let (echo, result) = packet.ended(flight, packet.parts.bytes())?;
                 event::Reclaimed::Send { echo, result }
+            }
+            kind::Shape::Poll(_) => {
+                let (echo, result) = packet.ended(flight, packet.parts.poll())?;
+                event::Reclaimed::Poll { echo, result }
             }
             kind::Shape::Write(_) => {
                 let (echo, result) = packet.ended(flight, packet.parts.bytes())?;

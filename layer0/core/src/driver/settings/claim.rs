@@ -1,6 +1,6 @@
 use crate::driver::{
-    settings,
-    settings::{demands, errors},
+    route, settings,
+    settings::{demands, demands::slots::Slots, errors},
 };
 
 /// Hard resource demand of one statically installed component.
@@ -8,6 +8,7 @@ use crate::driver::{
 pub struct Claim {
     routes: settings::Routes,
     files: demands::Files,
+    streams: Slots,
     receive: demands::Receive,
     resident_domains: settings::Domain,
     schedule: settings::Schedule,
@@ -18,6 +19,7 @@ impl Claim {
         Self {
             routes,
             files: demands::Files::ZERO,
+            streams: Slots::ZERO,
             receive: demands::Receive::ZERO,
             resident_domains: settings::Domain::ZERO,
             schedule: settings::Schedule::ZERO,
@@ -28,6 +30,12 @@ impl Claim {
     #[must_use]
     pub const fn files(mut self, files: demands::Files) -> Self {
         self.files = files;
+        self
+    }
+
+    #[must_use]
+    pub const fn streams(mut self, count: Slots) -> Self {
+        self.streams = count;
         self
     }
 
@@ -53,22 +61,23 @@ impl Claim {
 }
 
 /// Accumulated hard requirements for one exact driver domain.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Needs {
     claim: Claim,
+    streams: [u32; route::CAPACITY],
 }
 
-const _: () = {
-    assert!(std::mem::size_of::<Needs>() == std::mem::size_of::<Claim>());
-    assert!(std::mem::align_of::<Needs>() == std::mem::align_of::<Claim>());
-    assert!(!std::mem::needs_drop::<Needs>());
-};
+impl Default for Needs {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl Needs {
     pub const fn new() -> Self {
         Self {
             claim: Claim::new(settings::Routes::EMPTY),
+            streams: [0; route::CAPACITY],
         }
     }
 
@@ -76,8 +85,22 @@ impl Needs {
         if let Some(route) = self.claim.routes.overlap(next.routes) {
             return Err(errors::Claim::DuplicateRoute(route));
         }
+        if next.streams != Slots::ZERO {
+            let Some(span) = next.routes.span() else {
+                return Err(errors::Claim::StreamRoute);
+            };
+            if span.first != span.last {
+                return Err(errors::Claim::StreamRoute);
+            }
+            self.streams[span.first as usize] = next.streams.raw();
+        }
         self.claim.routes = self.claim.routes.join(next.routes);
         self.claim.files = self.claim.files.merge(next.files)?;
+        self.claim.streams = self
+            .claim
+            .streams
+            .checked_add(next.streams)
+            .map_err(errors::Claim::SchedulerStreamsOverflow)?;
         self.claim.receive = self.claim.receive.merge(next.receive)?;
         self.claim.resident_domains = self.claim.resident_domains.combine(next.resident_domains)?;
         self.claim.schedule = self.claim.schedule.merge(next.schedule)?;
@@ -133,6 +156,7 @@ impl Needs {
 
         Ok(baseline
             .with_files(files)
+            .add_streams(&self.streams, self.claim.streams)?
             .set_schedule(schedule)
             .with_receive(receive)
             .with_domains(domains))

@@ -8,13 +8,9 @@ use crate::{
 use dope_sys::{
     engine::{admit::Context, ring},
     io::{
-        reactor::{
-            Full,
-            submit::{self, Control, Queue as _, Ready as _},
-        },
+        reactor::{Full, submit::Control},
         request,
     },
-    ring::ready::Ready as _,
     table::{
         self,
         reclaim::{Item, Kind, View},
@@ -83,7 +79,7 @@ where
                     Ok(ready) => ready,
                     Err(Full) => return task::Poll::Pending,
                 };
-                submit::raw::Vacancy::prepare(ready, &entry).push();
+                ready.prepare(&entry).push();
                 view.submitted(item.submit());
             }
         }

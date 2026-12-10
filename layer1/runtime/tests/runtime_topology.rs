@@ -4,7 +4,6 @@ use dope_core::{
     driver::storage,
     executor::{
         Build as _,
-        drive::clock::Wall,
         session::{PROPAGATE, Session},
     },
 };
@@ -26,12 +25,12 @@ fn installs_earlier_clock() {
         .try_run(&mut Events::default(), |core| {
             let clock = core.driver_ref().clock();
             let before = Instant::now();
-            let start = Session::admit(core, (), None);
+            let start = Session::admit(core, (), ());
             let building = Instant::now();
             let bound = match start {
-                Ok(start) => start.with_app::<Wall, _, Infallible, _, _>(Empty {}, Wall, |_| {
-                    clock.now().into_raw()
-                }),
+                Ok(start) => {
+                    start.with_app::<_, Infallible, _, _>(Empty {}, |_| clock.now().into_raw())
+                }
                 Err(error) => error,
             }
             .finish(PROPAGATE)
@@ -63,7 +62,7 @@ fn yields_before_publish() {
                 .expect("second boot")
                 .expect("second");
             PROPAGATE
-                .run_for(core, Empty {}, TIMEOUT, |_| {})
+                .run(core, Empty {}, TIMEOUT, |_| {})
                 .expect("finalize");
             assert_eq!((left.get(), right.get()), (2, 2));
         },

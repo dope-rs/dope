@@ -1,7 +1,7 @@
 use std::{mem, ptr};
 
 use dope_sys::io::{reactor::complete, socket};
-use o3::base::marker::ThreadBound;
+use o3::{base::marker::ThreadBound, buffer::bytes::Prefix};
 
 use crate::reactor::{
     op::{self, buffers, controls, messages, sockets},
@@ -16,10 +16,10 @@ pub struct Entry(Fields, ThreadBound);
 #[derive(Clone, Debug, Default)]
 #[repr(C)]
 pub(crate) struct Command {
-    opcode: u8,
-    flags: u8,
+    pub(super) opcode: u8,
+    pub(super) flags: u8,
     pub(crate) priority: u16,
-    fd: i32,
+    pub(super) fd: i32,
     pub(crate) offset: [u8; 8],
     pub(crate) address: u64,
     pub(crate) length: u32,
@@ -42,12 +42,12 @@ impl Entry {
     pub(crate) const NOP: op::Code = op::Code::new(ring::ffi::NOP);
 
     pub(crate) fn new(opcode: op::Code, fd: sq::Descriptor) -> Self {
-        let (fd, fixed) = fd.encode();
+        let (fd, flags) = fd.encode();
         Self(
             Fields {
                 command: Command {
                     opcode: opcode.raw(),
-                    flags: if fixed { Flags::FIXED_FILE.raw() } else { 0 },
+                    flags,
                     fd,
                     ..Command::default()
                 },
@@ -55,6 +55,47 @@ impl Entry {
             },
             ThreadBound::NEW,
         )
+    }
+
+    pub(super) fn file<T: complete::raw::Token>(
+        &mut self,
+        opcode: op::Code,
+        fd: i32,
+        flags: Flags,
+        token: T,
+        mut command: Command,
+    ) {
+        command.opcode = opcode.raw();
+        command.flags = flags.raw();
+        command.fd = fd;
+        self.0 = Fields {
+            command,
+            user_data: ring::ffi::encode_token(token),
+            ..Fields::default()
+        };
+    }
+
+    pub(super) fn send<T: complete::raw::Token>(
+        &mut self,
+        fd: sq::Descriptor,
+        input: Prefix<'_, { i32::MAX as usize }>,
+        token: T,
+    ) {
+        let bytes = input.as_slice();
+        let (fd, flags) = fd.encode();
+        self.0 = Fields {
+            command: Command {
+                address: bytes.as_ptr() as u64,
+                length: bytes.len() as u32,
+                options: libc::MSG_NOSIGNAL.unsigned_abs(),
+                opcode: buffers::SEND.raw(),
+                flags,
+                fd,
+                ..Command::default()
+            },
+            user_data: ring::ffi::encode_token(token),
+            ..Fields::default()
+        };
     }
 
     pub(super) fn cancel<const ALL: bool, T: complete::raw::Token>(
@@ -67,11 +108,11 @@ impl Entry {
                 opcode: controls::CANCEL.raw(),
                 flags: Flags::SKIP_SUCCESS.raw(),
                 fd: -1,
-                address: sq::raw::Word::encode(target).get(),
+                address: ring::ffi::encode_token(target),
                 options: u32::from(ALL),
                 ..Command::default()
             },
-            user_data: sq::raw::Word::encode(complete).get(),
+            user_data: ring::ffi::encode_token(complete),
             ..Fields::default()
         };
     }
@@ -94,7 +135,7 @@ impl Entry {
     }
 
     pub(super) fn with_token<T: complete::raw::Token>(mut self, token: T) -> Self {
-        self.0.user_data = sq::raw::Word::encode(token).get();
+        self.0.user_data = ring::ffi::encode_token(token);
         self
     }
 
@@ -106,19 +147,10 @@ impl Entry {
         entry
     }
 
-    pub(crate) fn accept_multi(listener: sq::Fixed) -> Self {
+    pub(crate) fn recv<const GROUP: u16>(file: sq::Descriptor) -> Self {
         use crate::reactor::ring::ffi;
 
-        let mut entry = sockets::accept(listener);
-        entry.fields().command.priority = ffi::ACCEPT_MULTISHOT;
-        entry
-    }
-
-    pub(crate) fn recv<const GROUP: u16>(slot: sq::Fixed) -> Self {
-        use crate::reactor::ring::ffi;
-
-        let mut entry = Self::new(buffers::RECEIVE, sq::Descriptor::Fixed(slot))
-            .flags(sq::Flags::BUFFER_SELECT);
+        let mut entry = Self::new(buffers::RECEIVE, file).flags(sq::Flags::BUFFER_SELECT);
         let fields = entry.fields();
         fields.command.priority = ffi::RECEIVE_MULTISHOT;
         fields.group = GROUP;

@@ -77,39 +77,32 @@ fn encoding_bounds() {
     let seen = (Oracle::new(scenario).observe(&payload))
         .expect("an encoded payload must satisfy its scenario");
     assert_eq!(seen.flow, 0);
-    std::assert_matches!(
-        scenario.encode(1, 0, &mut payload),
-        Err(EncodeError::Flow {
-            actual: 1,
-            count: 1,
-        })
-    );
-    std::assert_matches!(
-        scenario.encode(0, 1, &mut payload),
-        Err(EncodeError::Sequence {
-            actual: 1,
-            count: 1,
-        })
-    );
+    for (flow, sequence, cause) in [
+        (
+            1,
+            0,
+            EncodeError::Flow {
+                actual: 1,
+                count: 1,
+            },
+        ),
+        (
+            0,
+            1,
+            EncodeError::Sequence {
+                actual: 1,
+                count: 1,
+            },
+        ),
+    ] {
+        assert_eq!(scenario.encode(flow, sequence, &mut payload), Err(cause));
+        assert_eq!(scenario.try_payload(flow, sequence).err(), Some(cause));
+    }
     std::assert_matches!(
         scenario.encode(0, 0, &mut payload[..16]),
         Err(EncodeError::Length {
             actual: 16,
             expected: 17,
-        })
-    );
-    std::assert_matches!(
-        scenario.try_payload(1, 0),
-        Err(EncodeError::Flow {
-            actual: 1,
-            count: 1,
-        })
-    );
-    std::assert_matches!(
-        scenario.try_payload(0, 1),
-        Err(EncodeError::Sequence {
-            actual: 1,
-            count: 1,
         })
     );
 }
@@ -237,14 +230,22 @@ fn bitset_word_boundary() {
 #[test]
 fn flow_state_is_disjoint() {
     let scenario = (Datagram::try_new(2, 3, 24)).expect("the scenario dimensions are valid");
-    for flow in 0..scenario.flows() {
-        let mut oracle = (FlowOracle::try_new(scenario, flow))
-            .expect("each enumerated flow belongs to the scenario");
-        for sequence in 0..scenario.per_flow() {
-            let payload = (scenario.try_payload(flow, sequence))
-                .expect("each enumerated identity must encode");
-            let seen = (oracle.observe(&payload))
-                .expect("a generated payload must satisfy its bound flow");
+    let explicit = FlowOracle::try_new(scenario, 0).expect("first flow");
+    let first = scenario.try_payload(1, 0).expect("encode first payload");
+    let (mut bound, seen) =
+        FlowOracle::bind(scenario, &first).expect("bind and record the first payload");
+    assert_eq!((seen.flow, seen.sequence, bound.delivered()), (1, 0, 1));
+    assert!(matches!(
+        bound.observe(&first),
+        Err(Violation::Duplicate { flow, sequence }) if (flow, sequence) == (1, 0)
+    ));
+
+    for (flow, mut oracle, start) in [(0, explicit, 0), (1, bound, 1)] {
+        for sequence in start..scenario.per_flow() {
+            let payload = scenario
+                .try_payload(flow, sequence)
+                .expect("encode payload");
+            let seen = oracle.observe(&payload).expect("observe payload");
             assert_eq!((seen.flow, seen.sequence), (flow, sequence));
         }
         assert_eq!(oracle.delivered(), scenario.per_flow());
@@ -252,31 +253,6 @@ fn flow_state_is_disjoint() {
         assert_eq!(done.delivered(), scenario.per_flow());
         assert_eq!(done.bytes(), scenario.per_flow() * 24);
     }
-}
-
-#[test]
-fn bind_records_first() {
-    let scenario = (Datagram::try_new(3, 2, 32)).expect("the scenario dimensions are valid");
-    let first = (scenario.try_payload(2, 0)).expect("the first identity of flow two must encode");
-    let (mut oracle, seen) = (FlowOracle::bind(scenario, &first))
-        .expect("a generated first payload must bind its encoded flow");
-    assert_eq!(seen.flow, 2);
-    assert_eq!(seen.sequence, 0);
-    assert_eq!(oracle.delivered(), 1);
-    std::assert_matches!(
-        oracle.observe(&first),
-        Err(Violation::Duplicate {
-            flow: 2,
-            sequence: 0,
-        })
-    );
-    let second = (scenario.try_payload(2, 1)).expect("the second identity of flow two must encode");
-    let seen =
-        (oracle.observe(&second)).expect("the generated second payload must extend its bound flow");
-    assert_eq!((seen.flow, seen.sequence), (2, 1));
-    assert_eq!(oracle.delivered(), scenario.per_flow());
-    let done = (oracle.finish()).expect("every identity of the bound flow was delivered");
-    assert_eq!(done.delivered(), 2);
 }
 
 #[test]

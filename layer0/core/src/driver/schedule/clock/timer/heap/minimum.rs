@@ -4,18 +4,17 @@ use crate::driver::schedule::clock::timer::heap;
 
 /// Exact capability proving that an armed minimum exists.
 pub struct Minimum<'a, P: Ord, R> {
-    pub(super) core: &'a mut heap::raw::Core<P, R>,
-    pub(super) root: heap::raw::Root,
+    pub(super) root: heap::raw::Root<'a, P, R>,
 }
 
 impl<'a, P: Ord, R> Minimum<'a, P, R> {
     pub fn priority(&self) -> &P {
-        self.core.priority_at(self.root.position())
+        self.root.priority()
     }
 
     /// Removes the minimum, marks its slot fired, and borrows its live resident.
     pub fn fire(self) -> &'a R {
-        self.core.fire(self.root)
+        self.root.fire()
     }
 }
 

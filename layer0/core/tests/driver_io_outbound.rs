@@ -47,64 +47,6 @@ fn assert_capacity<'d, ID: Identity>(
 }
 
 #[test]
-fn rejects_empty_slots() {
-    Executor(
-        (),
-        settings::Config::for_profile::<profile::Datagram<2, 8>>(),
-    )
-    .try_clean(|core| {
-        let access = core.driver();
-        assert!(matches!(
-            Reserved::<KeyTag<ROUTE>>::try_new(access, EMPTY),
-            Err(Error::Empty)
-        ));
-    })
-    .expect("native retirement");
-}
-
-#[test]
-fn reports_capacity() {
-    Executor(
-        (),
-        settings::Config::for_profile::<profile::Datagram<2, 8>>()
-            .with_files(settings::FileSlots::fixed::<2, 1>()),
-    )
-    .try_clean(|core| {
-        let access = core.driver();
-        assert!(matches!(
-            Reserved::<KeyTag<ROUTE>>::try_new(access, TWO),
-            Err(Error::Capacity {
-                requested: 2,
-                available: 1,
-            })
-        ));
-    })
-    .expect("native retirement");
-}
-
-#[test]
-fn issues_owned_slots() {
-    Executor(
-        (),
-        settings::Config::for_profile::<profile::Datagram<2, 8>>(),
-    )
-    .try_clean(|core| {
-        let access = core.driver();
-        let held = Reserved::<KeyTag<ROUTE>>::try_new(access, ONE).expect("outbound reservation");
-        let driver = access.driver_ref();
-        assert!(
-            held.bind(driver.tuned_target::<KeyTag<ROUTE>>(SlotIndex::ZERO))
-                .is_ok()
-        );
-        assert!(matches!(
-            held.bind(driver.tuned_target::<KeyTag<ROUTE>>(SlotIndex::from(1_u16))),
-            Err(Vacancy::Full)
-        ));
-    })
-    .expect("native retirement");
-}
-
-#[test]
 fn reclaims_unused() {
     Executor(
         (),
@@ -116,6 +58,17 @@ fn reclaims_unused() {
         let mut turn = control.begin();
         {
             let access = driver.context();
+            assert!(matches!(
+                Reserved::<KeyTag<ROUTE>>::try_new(access, EMPTY),
+                Err(Error::Empty)
+            ));
+            assert!(matches!(
+                Reserved::<KeyTag<ROUTE>>::try_new(access, TWO),
+                Err(Error::Capacity {
+                    requested: 2,
+                    available: 1,
+                })
+            ));
             let first = Reserved::<KeyTag<ROUTE>>::try_new(access, ONE).expect("first reservation");
             assert_capacity(&first, access.driver_ref(), ONE);
         }
@@ -232,9 +185,12 @@ fn enforces_slot_authority() {
     .try_clean(|core| {
         let access = core.driver();
         let held = Reserved::<KeyTag<ROUTE>>::try_new(access, ONE).expect("outbound reservation");
-        let owner = access
-            .driver_ref()
-            .tuned_target::<KeyTag<ROUTE>>(SlotIndex::ZERO);
+        let driver = access.driver_ref();
+        assert!(matches!(
+            held.bind(driver.tuned_target::<KeyTag<ROUTE>>(SlotIndex::from(1_u16))),
+            Err(Vacancy::Full)
+        ));
+        let owner = driver.tuned_target::<KeyTag<ROUTE>>(SlotIndex::ZERO);
         {
             let first = held.bind(owner);
             assert!(first.is_ok(), "first slot authority");

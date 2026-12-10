@@ -1,19 +1,17 @@
-use std::{marker, ops, pin};
+use std::{ops, pin};
 
 use o3::{
     base::{cell::region, num::Epoch},
-    depot::arena::slab::{self, external, key},
+    depot::arena::slab::external,
 };
 
 use crate::{
     driver::schedule::{app, ready::task::owner},
-    executor::task::{
-        context::wake,
-        storage::fixed::{
-            Id, Slab, direct, local,
-            schedule::{self, Pool, queue, ready::owned, result::Selection},
-        },
-    },
+    executor::task::context::wake,
+};
+use fixed::{
+    Id, local,
+    schedule::{self, Pool, queue, ready::owned, result::Selection},
 };
 
 /// Exclusive access carrying the original storage's invariant identity proof.
@@ -60,35 +58,6 @@ impl<S> ops::Deref for Scope<'_, S> {
 
     fn deref(&self) -> &S {
         &self.source
-    }
-}
-
-impl<'s, 'd, F, const N: usize, D, S: slab::Storage>
-    Scope<'s, pin::Pin<&mut Slab<'d, F, N, D, S>>>
-{
-    pub fn admit(&mut self) -> Option<direct::raw::Admit<'_, 's, 'd, F, D, S>> {
-        Some(direct::raw::Admit {
-            slot: slab::raw::Anchored::vacant(self.source.as_mut().project().inner)?,
-            proof: self.proof,
-            driver: marker::PhantomData,
-        })
-    }
-
-    pub fn entry<'a, K: Copy + Into<key::Parts>>(
-        &'a mut self,
-        id: &Id<'s, 'd, D, K>,
-    ) -> Option<slab::raw::Anchored<'a, F, D, { u32::MAX }, false, 1, S>> {
-        slab::raw::Anchored::at(self.source.as_mut().project().inner, id.key.into())
-    }
-
-    pub fn remove<K: Copy + Into<key::Parts>>(&mut self, id: Id<'s, 'd, D, K>) -> local::Removal {
-        match self.entry(&id) {
-            Some(entry) => {
-                entry.discard();
-                local::Removal::Removed
-            }
-            None => local::Removal::Absent,
-        }
     }
 }
 

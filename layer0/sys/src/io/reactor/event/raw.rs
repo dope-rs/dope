@@ -80,6 +80,23 @@ struct Payload<V> {
 #[repr(transparent)]
 pub struct Completion<'d, F: Flight>(Kind<'d, F>);
 
+pub struct Delivery<'event, 'd, F: Flight> {
+    event: slot::Occupied<'event, Completion<'d, F>>,
+    route: F::Route,
+}
+
+impl<'event, 'd, F: Flight> Delivery<'event, 'd, F> {
+    /// # Safety
+    /// The route must belong to the bound flight that produced this completion.
+    pub unsafe fn new(route: F::Route, event: slot::Occupied<'event, Completion<'d, F>>) -> Self {
+        Self { event, route }
+    }
+
+    pub fn into_parts(self) -> (F::Route, slot::Occupied<'event, Completion<'d, F>>) {
+        (self.route, self.event)
+    }
+}
+
 impl<'d, F: Flight> AsRef<Kind<'d, F>> for Completion<'d, F> {
     fn as_ref(&self) -> &Kind<'d, F> {
         &self.0

@@ -1,8 +1,11 @@
 use std::{marker, num, ptr, sync::atomic};
 
-use dope_sys::io::reactor::complete::{self, Entry as _};
+use dope_sys::io::reactor::complete;
 
-use crate::reactor::{cq, ring};
+use crate::{
+    Observed,
+    reactor::{cq, ring},
+};
 
 #[derive(Debug)]
 pub(crate) struct State {
@@ -20,10 +23,8 @@ pub struct Head<'a, T> {
     token: marker::PhantomData<fn(T) -> T>,
 }
 
-impl<T> complete::Head for Head<'_, T> {
-    type Entry = cq::Entry<T>;
-
-    fn parts(&self) -> complete::Parts<T, cq::Outcome, cq::Flags>
+impl<T> Head<'_, T> {
+    pub fn parts(&self) -> Observed<T>
     where
         T: complete::raw::Token,
     {
@@ -32,7 +33,7 @@ impl<T> complete::Head for Head<'_, T> {
         unsafe { self.state.read::<T>() }.into_parts()
     }
 
-    fn commit(self) {
+    pub fn commit(self) {
         self.state.local_head = self.state.local_head.wrapping_add(1);
         self.state.available = self.ready.get() - 1;
         self.state.publish();

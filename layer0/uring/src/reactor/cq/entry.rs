@@ -1,9 +1,11 @@
 use std::{marker, mem};
 
-use cq::{Flags, Outcome};
 use dope_sys::io::reactor::complete::{self, Parts};
 
-use crate::reactor::{cq, sq};
+use crate::reactor::{
+    cq::{flags::Flags, outcome::Outcome},
+    ring,
+};
 
 #[derive(Clone, Copy)]
 #[repr(C, align(8))]
@@ -14,19 +16,13 @@ pub struct Entry<T> {
     marker: marker::PhantomData<fn(T) -> T>,
 }
 
-impl<T> complete::Entry for Entry<T> {
-    type Token = T;
-    type Outcome = Outcome;
-    type Flags = Flags;
-
-    fn into_parts(self) -> Parts<T, Outcome, Flags>
+impl<T> Entry<T> {
+    pub fn into_parts(self) -> Parts<T, Outcome, Flags>
     where
         T: complete::raw::Token,
     {
-        use sq::raw::Word;
-
         Parts {
-            token: Word::new(self.user_data).decode(),
+            token: ring::ffi::decode_token(self.user_data),
             outcome: Outcome::new(self.result),
             flags: Flags::new(self.flags),
         }

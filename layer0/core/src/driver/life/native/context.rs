@@ -1,7 +1,6 @@
 use dope_sys::{
     io::request,
     probe,
-    probe::receive,
     table::{token, token::host},
 };
 
@@ -11,7 +10,6 @@ use crate::{
         retained::flight::{self, storage},
         route,
         route::{indices, kind},
-        storage::Failure,
     },
     io::fd::{Returned, domain::retire, handles},
 };
@@ -62,92 +60,6 @@ impl probe::Context for Context {
     const ACCEPT_CLOSE: Self::Probe = result::Probe::CloseDirectAccept;
     const MULTI_CLOSE: Self::Probe = result::Probe::CloseDirectAcceptMultishot;
     const RELEASE: Self::Probe = result::Probe::ReleaseAcceptListener;
-}
-
-impl<V: receive::Receive> receive::Context<V> for Context {
-    type Check = result::ProbeError;
-
-    fn inspect(mode: receive::Mode, bytes: &[u8], want: &[u8]) -> Result<(), Self::Check> {
-        use dope_sys::io::reactor::complete::message;
-        use o3::base::num::bounded;
-
-        use crate::driver::receive::{Capacity, Length};
-
-        if mode == receive::Mode::Data {
-            return V::bytes(bytes, want).map_err(|receive::Corrupt| {
-                result::ProbeError::new(result::Probe::Receive, result::Violation::CorruptPayload)
-            });
-        }
-        V::message(bytes, want).map_err(|error| {
-            let fault = match error {
-                receive::Failure::Payload(receive::Corrupt) => result::Violation::CorruptPayload,
-                receive::Failure::Truncated => result::Violation::TruncatedFrame,
-                receive::Failure::Address(error) => result::Violation::InvalidAddress(error),
-                receive::Failure::Frame(message::Error::Overflow {
-                    name,
-                    control: ctrl,
-                }) => {
-                    let name: bounded::U64<0, { u64::MAX }> = name.into();
-                    let ctrl: bounded::U64<0, { u64::MAX }> = ctrl.into();
-                    result::Violation::FrameOverflow {
-                        name: Capacity::from(name),
-                        control: Capacity::from(ctrl),
-                    }
-                }
-                receive::Failure::Frame(message::Error::Short {
-                    actual,
-                    required: need,
-                }) => {
-                    let actual: bounded::U64<0, { u64::MAX }> = actual.into();
-                    let need: bounded::U64<0, { u64::MAX }> = need.into();
-                    result::Violation::FrameShort {
-                        actual: Length::from(actual),
-                        required: Length::from(need),
-                    }
-                }
-                receive::Failure::Frame(message::Error::MissingTruncation {
-                    region,
-                    reported,
-                    available: cap,
-                }) => {
-                    let reported: bounded::U64<0, { u64::MAX }> = reported.into();
-                    let cap: bounded::U64<0, { u64::MAX }> = cap.into();
-                    result::Violation::MissingFrameTruncation {
-                        region: match region {
-                            message::Region::Control => result::FrameRegion::Control,
-                            message::Region::Payload => result::FrameRegion::Payload,
-                        },
-                        reported: Length::from(reported),
-                        available: Length::from(cap),
-                    }
-                }
-            };
-            result::ProbeError::new(result::Probe::ReceiveMessage, fault)
-        })
-    }
-}
-
-impl<E> probe::Build<E> for Context
-where
-    result::Kernel: From<E>,
-{
-    type Primary = Failure;
-    type Removed = (result::IoOperation, result::Kernel);
-
-    fn remove(mode: receive::Mode, error: E) -> Self::Removed {
-        let op = match mode {
-            receive::Mode::Data => result::IoOperation::RemoveReceiveFile,
-            receive::Mode::Message => result::IoOperation::RemoveReceiveMessageFile,
-        };
-        (op, result::Kernel::from(error))
-    }
-
-    fn release(probe: Self::Probe, error: E) -> Self::Removed {
-        (
-            result::IoOperation::Probe(probe),
-            result::Kernel::from(error),
-        )
-    }
 }
 
 const _: () = {

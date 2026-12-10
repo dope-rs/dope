@@ -1,10 +1,10 @@
-use std::{cell, marker, mem, num, ptr};
+use std::{cell, marker, mem, ptr};
 
 use o3::mem::{Lease, Return};
 
 use crate::driver::retained::flight::{
     GENERATION_BITS, INDEX_BITS, Target,
-    storage::{self, Echo, generation_max},
+    storage::{self, Echo},
 };
 
 #[repr(C, align(8))]
@@ -16,8 +16,7 @@ pub(in crate::driver::retained::flight) struct Entry<
 > {
     pub(super) value: cell::Cell<V>,
     word: cell::Cell<*mut super::Group<T, I, G>>,
-    index: u32,
-    generation: cell::Cell<num::NonZero<u32>>,
+    pub(super) echo: cell::Cell<Echo<T, I, G>>,
 }
 
 #[repr(C)]
@@ -49,24 +48,12 @@ pub(in crate::driver::retained::flight) struct Front<
     pub(super) vacancy: Vacant<'slot, 'owner, T, I, G>,
 }
 
-impl<T: Copy, const I: u32, const G: u32, V> Entry<T, I, G, V> {
-    pub(super) fn echo(&self) -> Echo<T, I, G> {
-        let bits = (u64::from(self.generation.get().get()) << I) | u64::from(self.index);
-        // SAFETY: admission proves the generation fits above the index and is nonzero.
-        Echo {
-            raw: unsafe { num::NonZero::new_unchecked(bits) },
-            value: marker::PhantomData,
-        }
-    }
-}
-
 impl<T: Copy, const I: u32, const G: u32> Entry<T, I, G> {
-    pub(super) const fn new(index: u32, next: *mut Self) -> Self {
+    pub(super) fn new(index: u32, next: *mut Self) -> Self {
         Self {
             value: cell::Cell::new(mem::MaybeUninit::uninit()),
             word: cell::Cell::new(next.cast()),
-            index,
-            generation: cell::Cell::new(num::NonZero::<u32>::MIN),
+            echo: cell::Cell::new(Echo::first(index)),
         }
     }
 
@@ -115,9 +102,7 @@ impl<T: Copy, const I: u32, const G: u32> Entry<T, I, G> {
         let value = unsafe { entry.as_ref() };
         let pointer = value.word.get();
         let address = pointer.addr();
-        if address & (super::PENDING | super::BOUND) != super::PENDING
-            || !echo.matches(value.generation.get())
-        {
+        if address & (super::PENDING | super::BOUND) != super::PENDING || echo != value.echo.get() {
             return None;
         }
         value
@@ -163,7 +148,7 @@ impl<'slot, 'a, T: Copy, const I: u32, const G: u32> Front<'slot, 'a, T, I, G> {
 
     pub(in crate::driver::retained::flight) fn index(&self) -> u32 {
         // SAFETY: the group retains the claimed entry.
-        unsafe { self.vacancy.entry.as_ref() }.index
+        unsafe { self.vacancy.entry.as_ref() }.echo.get().index()
     }
 
     pub(in crate::driver::retained::flight) unsafe fn backing<B>(&mut self) -> *mut B {
@@ -250,7 +235,7 @@ impl<T: Copy, const I: u32, const G: u32, const RELEASE: usize> Live<'_, T, I, G
     }
 
     pub(in super::super) fn echo(&self) -> Echo<T, I, G> {
-        self.get().echo()
+        self.get().echo.get()
     }
 
     fn clear<const BITS: usize>(self, tagged: *mut super::Group<T, I, G>, recycle: bool) {
@@ -266,15 +251,14 @@ impl<T: Copy, const I: u32, const G: u32, const RELEASE: usize> Live<'_, T, I, G
     fn recycle(self, tagged: *mut super::Group<T, I, G>) {
         // SAFETY: this consuming capability retains its aligned group until release.
         let owner = unsafe { &*tagged.map_addr(|address| address & !super::FLAGS) };
-        let next = self.get().generation.get().checked_add(1);
-        let Some(next) = next.filter(|next| next.get() <= generation_max::<G>()) else {
+        let Some(next) = self.get().echo.get().next() else {
             self.get()
                 .word
                 .set(ptr::without_provenance_mut(super::RETIRED));
             owner.admission.set(owner.admission.get() - 1);
             return;
         };
-        self.get().generation.set(next);
+        self.get().echo.set(next);
         // SAFETY: no pending, bound or attached capability survives recycling.
         unsafe { Entry::return_free(self.entry, owner) };
     }
@@ -282,10 +266,8 @@ impl<T: Copy, const I: u32, const G: u32, const RELEASE: usize> Live<'_, T, I, G
 
 impl<T: Copy, const I: u32, const G: u32> Live<'_, T, I, G, { super::BOUND }> {
     pub(in super::super) fn terminal(&self) {
-        let pointer = self.get().word.get();
-        self.get()
-            .word
-            .set(pointer.map_addr(|address| address & !super::PENDING));
+        let word = &self.get().word;
+        word.set(word.get().map_addr(|address| address & !super::PENDING));
     }
 
     pub(in super::super) fn attachment(&self, slots: &super::Slots<'_, T, I, G>) -> Option<bool> {

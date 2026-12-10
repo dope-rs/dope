@@ -1,9 +1,9 @@
-mod cleanup;
-mod probe;
+pub mod cleanup;
+pub mod probe;
 mod selected;
 
-pub(crate) use cleanup::{Cleanup, Create, Open, Pending};
-pub(crate) use probe::{Canary, Payload};
-pub(crate) use selected::Selected;
+pub(crate) const GROUP: u16 = 1;
+pub(crate) const CANARY: u16 = 2;
+pub use selected::Selected;
 
-pub(crate) mod raw;
+pub mod raw;

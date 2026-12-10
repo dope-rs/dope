@@ -156,6 +156,36 @@ impl Storage<Length> {
     }
 }
 
+/// Exclusive native peer address output for a synchronous accept.
+pub struct Output<'a> {
+    address: *mut libc::sockaddr,
+    length: *mut libc::socklen_t,
+    borrow: marker::PhantomData<&'a mut Storage>,
+}
+
+impl Output<'_> {
+    pub const NONE: Self = Self {
+        address: ptr::null_mut(),
+        length: ptr::null_mut(),
+        borrow: marker::PhantomData,
+    };
+
+    pub const fn into_parts(self) -> (*mut libc::sockaddr, *mut libc::socklen_t) {
+        (self.address, self.length)
+    }
+}
+
+impl<'a> From<&'a mut Storage> for Output<'a> {
+    fn from(storage: &'a mut Storage) -> Self {
+        let (address, length) = storage.prepare();
+        Self {
+            address: ptr::from_mut(address).cast(),
+            length,
+            borrow: marker::PhantomData,
+        }
+    }
+}
+
 impl Storage<Socklen> {
     #[must_use]
     pub fn as_addr(&self) -> Addr<'_> {
@@ -208,10 +238,6 @@ impl Storage<Socklen> {
 }
 
 impl Storage<Length> {
-    pub fn check_inet<E: From<Error>>(&self) -> Result<(), E> {
-        socket::raw::check_inet(&self.storage, self.len.0 as usize)
-    }
-
     pub fn to_std(&self) -> Result<net::SocketAddr, Error> {
         socket::raw::observed(&self.storage, self.len.0 as usize)
     }

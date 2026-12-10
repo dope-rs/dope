@@ -1,4 +1,6 @@
 use dope::{core::platform::thread::Join, runtime::process};
+use dope_uring::driver::raw;
+use dope_uring::driver::token::Encoded;
 pub mod common;
 
 use std::{
@@ -10,26 +12,16 @@ use std::{
 
 use dope_sys::{
     Errno,
-    engine::ring::Backend as _,
     io::{
         Close as _,
-        reactor::{
-            Full,
-            complete::{Drain as _, Entry as _, Outcome as _},
-            submit::{self, Queue as _},
-        },
+        reactor::{Full, submit},
         socket::option::tuning::{Occupied as _, Table as _},
-    },
-    ring::{
-        Access as _, Complete as _, Owner as _, Source,
-        enter::Enter,
-        ready::Ready as _,
-        register::{Registered as _, Registry as _},
     },
     table::token,
 };
 use dope_uring::Backend;
-use o3::base::num::bounded;
+use dope_uring::reactor::ring::enter::Timeout;
+use o3::{base::num::bounded, mem::slot};
 
 use crate::common::{
     cleanup::{
@@ -40,8 +32,7 @@ use crate::common::{
     ring::{Prefix as _, Ring as _, Token},
 };
 
-type HostToken = <Backend as token::Source>::Token<Host>;
-type Timeout<'a> = <<Backend as Source>::Enter<'a, Token> as Enter>::Timeout;
+type HostToken = Encoded<Host>;
 
 #[test]
 fn retire_waits_terminal() {
@@ -189,7 +180,7 @@ fn cancellation_keeps_owner() {
 
 #[test]
 fn full_cancel_can_retry() {
-    use dope_sys::io::reactor::submit::{Control as _, Ready as _, raw::Vacancy as _};
+    use dope_sys::io::reactor::submit::Control as _;
     use token::Codec as _;
 
     assert!(matches!(
@@ -247,11 +238,11 @@ fn tuning_pins() {
     use std::{mem, num::NonZero};
 
     use dope_sys::io::socket::option::tuning::{
-        self, Create as _, Occupied as _, Table as _,
+        Create as _, Occupied as _, Table as _,
         raw::{Quiesce as _, State as _},
     };
 
-    type Table = <Backend as tuning::Source>::Table<NonZero<u64>, 7>;
+    type Table = raw::Table<NonZero<u64>, 7>;
 
     let mut table = Table::try_new(NonZero::<u32>::MIN).expect("tuning table");
     assert!(table.is_quiescent());
@@ -300,7 +291,6 @@ fn reserves_exact_cells() {
         time,
     };
 
-    use dope_sys::io::socket::option::tuning::raw::Chain as _;
     use o3::depot::capacity;
 
     type Target = <Backend as submit::Control>::Target;
@@ -376,7 +366,6 @@ fn reserves_exact_cells() {
 
 #[test]
 fn split_options_complete() {
-    use dope_sys::io::socket::option::tuning::raw::Chain as _;
     use o3::depot::capacity;
 
     Join::scope(
@@ -390,7 +379,10 @@ fn split_options_complete() {
                     .sparse_files(bounded::raw::U32::<1, { u32::MAX }>::exact::<1>())
                     .is_ok()
             );
-            let mut ring = ring.try_register().expect("registered ring");
+            let mut place = MaybeUninit::uninit();
+            let mut ring = ring
+                .try_register(slot::raw::Vacant::new(&mut place))
+                .expect("registered ring");
             let calls = Cell::new(0);
             let mut values = [-1; 3];
             let ready = ring

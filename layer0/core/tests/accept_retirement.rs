@@ -271,6 +271,7 @@ fn terminal_accept_identity() {
                         flights: &flights,
                         done: &observed,
                     },
+                    (),
                     |app| Next(&observed).connect(app, address).expect("accept peer"),
                 )
                 .ok()
@@ -285,7 +286,7 @@ fn terminal_accept_identity() {
             let (spare, _) = Install::adopt_bound(core.driver(), spare).expect("outbound install");
             drop(spare);
             assert!(!capacity.can_defer(core.split().1));
-            assert!(PROPAGATE.run(core, (), |_| ()).is_ok());
+            assert!(PROPAGATE.run(core, (), (), |_| ()).is_ok());
             assert!(matches!(
                 lanes.get_mut(0).expect("lane").retire(retired),
                 accept::Retire::Done(accept::Retired::Terminal(_))
@@ -333,6 +334,7 @@ fn terminal_accept_identity() {
                             flights: &flights,
                             done: &observed,
                         },
+                        (),
                         |app| Next(&observed).connect(app, address).expect("accept peer"),
                     )
                     .ok()
@@ -354,7 +356,7 @@ fn terminal_accept_identity() {
                 assert_eq!(done.can_defer(&capacity, core.split().1), OS == "macos");
                 retired = token;
                 drop(next);
-                assert!(PROPAGATE.run(core, (), |_| ()).is_ok());
+                assert!(PROPAGATE.run(core, (), (), |_| ()).is_ok());
             }
             drop(peer);
 
@@ -374,6 +376,7 @@ fn terminal_accept_identity() {
                         flights: &flights,
                         done: &observed,
                     },
+                    (),
                     |app| Next(&observed).connect(app, address).expect("accept peer"),
                 )
                 .ok()
@@ -389,7 +392,7 @@ fn terminal_accept_identity() {
             assert_eq!(lanes.active(), 0);
             drop(outcome);
             drop(peer);
-            assert!(PROPAGATE.run(core, (), |_| ()).is_ok());
+            assert!(PROPAGATE.run(core, (), (), |_| ()).is_ok());
 
             core.split().1.release(listener);
         })
@@ -444,7 +447,7 @@ fn installed_owner_retires() {
             assert_eq!(lanes.active(), 1);
             assert!(matches!(
                 PROPAGATE
-                    .run_for(
+                    .run(
                         core,
                         common::driver::accept::Owner {
                             lanes: &mut lanes,

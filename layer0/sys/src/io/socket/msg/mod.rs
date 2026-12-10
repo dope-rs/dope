@@ -10,8 +10,6 @@ pub mod source;
 pub struct Flags(u32);
 
 impl Flags {
-    pub const NONE: Self = Self(0);
-
     pub const fn new(bits: u32) -> Self {
         Self(bits)
     }
@@ -27,7 +25,7 @@ impl Flags {
     }
 }
 
-/// One native scatter/gather extent.
+/// One native scatter/gather extent with the platform's Unix `iovec` layout.
 ///
 /// Values carry no borrow by themselves; installing them in a [`Header`] and
 /// freezing that header retains the bytes they point at.

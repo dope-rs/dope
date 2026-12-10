@@ -6,11 +6,34 @@ pub mod storage;
 use std::{marker, mem};
 
 pub use complete::Complete;
+
+/// A native socket submission borrowing the inputs it captures.
+pub struct Submission<'a, 'd, Tag, C = <Tag as route::Tag>::Class>
+where
+    Tag: route::Tag,
+    C: Class,
+{
+    raw: <Backend as admit::Native>::Request<'a>,
+    target: route::Operation<'d, Tag, C>,
+}
+
+impl<'a, 'd, Tag, C> Submission<'a, 'd, Tag, C>
+where
+    Tag: route::Tag,
+    C: Class,
+{
+    pub(crate) fn bind(
+        raw: <Backend as admit::Native>::Request<'a>,
+        target: route::Operation<'d, Tag, C>,
+    ) -> Self {
+        Self { raw, target }
+    }
+}
 use dope_sys::{
     engine::admit,
     io::reactor::event::{
         self, Report, fault,
-        kind::{self, Native, Witness},
+        kind::{self, Native},
     },
     io::socket::Create,
     kernel,
@@ -56,7 +79,7 @@ pub(crate) struct Target {
 }
 
 impl Target {
-    fn new<Tag: route::Tag, C: Class + kind::Flight>(target: route::Operation<'_, Tag, C>) -> Self {
+    fn new<Tag: route::Tag, C: kind::Flight>(target: route::Operation<'_, Tag, C>) -> Self {
         let parts = target.parts();
         Self {
             epoch: parts.epoch(),
@@ -66,37 +89,21 @@ impl Target {
         }
     }
 
+    pub(crate) fn token<C: Class>(self, route: route::Route) -> route::Token {
+        let code = match C::KIND {
+            Kind::Unspecified => Code::native(self.kind),
+            _ => C::CODE,
+        };
+        route::Token::from_flight(self.epoch, self.slot, code, route)
+    }
+
     pub(crate) fn bind<'d, C: Class>(
         self,
         driver: driver::Invariant<'d>,
         flight: Echo,
     ) -> route::Erased<'d, C> {
-        let code = if matches!(C::KIND, Kind::Unspecified) {
-            Code::native(self.kind)
-        } else {
-            C::CODE
-        };
         route::Erased {
-            token: route::Token::from_flight(self.epoch, self.slot, code, self.route),
-            flight: Some(flight),
-            driver,
-            class: marker::PhantomData,
-        }
-    }
-
-    pub(crate) fn bind_native<'d, K: kind::Flight>(
-        self,
-        driver: driver::Invariant<'d>,
-        flight: Echo,
-        _: Witness<K>,
-    ) -> route::Erased<'d, K> {
-        route::Erased {
-            token: route::Token::from_flight(
-                self.epoch,
-                self.slot,
-                Code::native(K::FLIGHT),
-                self.route,
-            ),
+            token: self.token::<C>(self.route),
             flight: Some(flight),
             driver,
             class: marker::PhantomData,
@@ -366,8 +373,9 @@ impl host::raw::Drain for Arena {
     unsafe fn bind<'d>(&'d self, key: Echo, driver: &Self::Driver<'d>) -> Option<Self::Flight<'d>> {
         let bound = self.0.drain().bind(key.into_inner())?;
         Some(Complete {
+            echo: key,
             completion: bound,
-            driver: *driver,
+            driver: driver.brand,
         })
     }
 
@@ -386,7 +394,8 @@ impl<'d, C: Class> Flight<'d, C> {
     }
 
     pub fn target(&self) -> route::Erased<'d, C> {
-        self.flight.value().bind(self.driver, self.key())
+        let target = self.flight.value();
+        target.bind(self.driver, self.key())
     }
 
     pub fn matches(&self, target: route::Erased<'d, C, impl route::Selection>) -> bool {
@@ -430,6 +439,7 @@ impl<'d, C: Class> Flight<'d, C> {
             | Kind::Socket
             | Kind::Shutdown
             | Kind::Open
+            | Kind::Poll
             | Kind::OneShot
             | Kind::TaskQueue
             | Kind::Tuning

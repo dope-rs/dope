@@ -207,10 +207,13 @@ fn rejects_invalid_widths() {
 
 #[test]
 fn native_route_encoding() {
-    use dope_core::driver::route::{self, kind::Flight};
+    use dope_core::driver::route::{
+        self,
+        kind::{Class, Kind},
+    };
     use dope_sys::io::reactor::event::kind;
 
-    fn round_trip<C: Flight>() {
+    fn round_trip<C: kind::Flight>() {
         let epoch = Epoch::INITIAL.next().expect("second epoch");
         let parts = Parts::<route::KeyTag<17, C>>::new(indices::SlotIndex::MAX, epoch);
         let token = route::Token::from_parts(parts);
@@ -228,5 +231,7 @@ fn native_route_encoding() {
     round_trip::<kind::Open>();
     round_trip::<kind::Tuning>();
     round_trip::<kind::Write>();
+    round_trip::<kind::Read>();
     round_trip::<kind::Sync>();
+    assert_eq!(kind::SendOwned::KIND, Kind::Send);
 }

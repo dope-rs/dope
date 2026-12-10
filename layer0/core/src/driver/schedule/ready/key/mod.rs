@@ -21,7 +21,9 @@ pub(crate) use stored::Stored;
 pub(in crate::driver::schedule::ready) struct ReservedKey<'d>(ready::Key<'d>);
 
 #[repr(transparent)]
-pub(in crate::driver::schedule::ready) struct DispatchKey<'d>(ready::Key<'d>);
+pub(in crate::driver::schedule::ready) struct DispatchKey<'d, const STREAM: bool = false>(
+    ready::Key<'d>,
+);
 
 #[repr(transparent)]
 pub(super) struct Staged<'d>(ready::Key<'d>);
@@ -100,8 +102,8 @@ impl Index for Local {
     }
 }
 
-impl Index for &DispatchKey<'_> {
-    type State = state::Dispatch;
+impl<const STREAM: bool> Index for &DispatchKey<'_, STREAM> {
+    type State = state::Dispatch<STREAM>;
 
     fn code(self) -> num::NonZero<u32> {
         self.0.raw().index_code()
@@ -183,7 +185,7 @@ impl<'d> ReservedKey<'d> {
         self.0
     }
 
-    pub(super) fn dispatch(self) -> DispatchKey<'d> {
+    pub(super) fn dispatch<const STREAM: bool>(self) -> DispatchKey<'d, STREAM> {
         DispatchKey(self.0)
     }
 
@@ -196,7 +198,7 @@ impl<'d> ReservedKey<'d> {
     }
 }
 
-impl<'d> DispatchKey<'d> {
+impl<'d, const STREAM: bool> DispatchKey<'d, STREAM> {
     pub(in crate::driver::schedule::ready) fn key(&self) -> ready::Key<'d> {
         self.0
     }
@@ -206,7 +208,7 @@ impl<'d> DispatchKey<'d> {
     }
 }
 
-impl<'d> Return for DispatchKey<'d> {
+impl<'d, const STREAM: bool> Return for DispatchKey<'d, STREAM> {
     type Item = driver::Reference<'d>;
 
     fn return_item(self, driver: Self::Item) {

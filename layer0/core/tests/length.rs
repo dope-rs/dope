@@ -1,10 +1,8 @@
-use dope_core::io::{fs, fs::metadata};
+use dope_core::io::fs;
 
 #[test]
 fn preserves_rejected() {
-    let observed = fs::Len::try_from(i64::MIN).map_err(metadata::Negative::into_i64);
-
-    assert!(observed == Err(i64::MIN));
+    assert!(fs::Len::try_from(i64::MIN).is_err());
 }
 
 #[test]

@@ -1,5 +1,5 @@
 use dope_core::dope_sys::io::socket::record;
-use std::{mem, net, ops, os::fd, time};
+use std::{cell::Cell, mem, net, ops, os::fd, time};
 
 use dope_core::{
     Backend, Errno,
@@ -75,6 +75,73 @@ impl From<Errno> for Error {
 
 const IO_TIMEOUT: time::Duration = time::Duration::from_secs(5);
 const FINISH_TIMEOUT: time::Duration = time::Duration::from_secs(10);
+
+/// An owned socket whose blocking operations also observe its worker's cancellation.
+#[derive(Debug)]
+pub struct Socket<'a> {
+    socket: fd::OwnedFd,
+    control: Option<Control<'a>>,
+    read: Cell<Option<time::Duration>>,
+    write: Cell<Option<time::Duration>>,
+    nonblocking: Cell<bool>,
+    _thread: ThreadBound,
+}
+
+impl<'a> Socket<'a> {
+    fn new(
+        socket: fd::OwnedFd,
+        control: Option<Control<'a>>,
+        read: Option<time::Duration>,
+        write: Option<time::Duration>,
+    ) -> Self {
+        Self {
+            socket,
+            control,
+            read: Cell::new(read),
+            write: Cell::new(write),
+            nonblocking: Cell::new(false),
+            _thread: ThreadBound::NEW,
+        }
+    }
+
+    pub fn local_addr(&self) -> Result<net::SocketAddr, Error> {
+        local(self.socket.as_fd())
+    }
+
+    pub fn nonblock(&self, value: bool) {
+        self.nonblocking.set(value);
+    }
+
+    pub fn read_wait(&self, timeout: Option<time::Duration>) -> Result<(), Error> {
+        scripts::timeout(&self.read, timeout)
+    }
+
+    pub fn write_wait(&self, timeout: Option<time::Duration>) -> Result<(), Error> {
+        scripts::timeout(&self.write, timeout)
+    }
+
+    fn io<T, const WRITE: bool>(&self, run: impl FnMut() -> Result<T, Errno>) -> Result<T, Error> {
+        let fd = self.as_fd();
+        let (entry, timeout) = if WRITE {
+            (poll::Entry::writable(fd), self.write.get())
+        } else {
+            (poll::Entry::readable(fd), self.read.get())
+        };
+        scripts::io(self.control, entry, timeout, self.nonblocking.get(), run)
+    }
+
+    fn receive<const FLAGS: libc::c_int>(&self, output: &mut [u8]) -> Result<usize, Error> {
+        self.io::<_, false>(|| {
+            Backend::recv::<FLAGS, Errno>(self.as_fd(), output).map(|bytes| bytes.len())
+        })
+    }
+}
+
+impl fd::AsFd for Socket<'_> {
+    fn as_fd(&self) -> fd::BorrowedFd<'_> {
+        self.socket.as_fd()
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct Peer {
@@ -395,7 +462,7 @@ fn fixed<'a, T, const N: usize>(
     script: impl FnOnce(&mut [&Stream<'a>; N]) -> T,
 ) -> Result<T, Error> {
     let mut backing = mem::MaybeUninit::uninit();
-    let mut guard = init::Guard::<_, N, true>::new(&mut backing);
+    let mut guard = init::Guard::<_, N>::new(&mut backing);
     let streams = loop {
         let vacant = match guard.next() {
             ops::ControlFlow::Break(full) => break full.into_array(),

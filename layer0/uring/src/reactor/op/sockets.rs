@@ -1,5 +1,7 @@
 use std::{mem, ptr};
 
+use dope_sys::io;
+
 use dope_sys::io::socket::{
     How,
     option::{Kind, Source as _},
@@ -7,7 +9,10 @@ use dope_sys::io::socket::{
 
 use crate::{
     Backend,
-    reactor::{op, ring, sq},
+    reactor::{
+        op::{self, messages},
+        ring, sq,
+    },
 };
 
 pub(crate) const CREATE: op::Code = op::Code::new(ring::ffi::SOCKET);
@@ -20,18 +25,42 @@ pub(crate) const SHUTDOWN: op::Code = op::Code::new(ring::ffi::SHUTDOWN);
 
 pub(crate) const OPTION: op::Code = op::Code::new(ring::ffi::URING_CMD);
 
-/// Direct descriptors use the ring's nonblocking issue and asynchronous retry path.
-pub(crate) fn accept(file: sq::Fixed) -> sq::Entry {
+pub(crate) fn accept<const DIRECT: bool, const MULTI: bool>(file: sq::Fixed) -> sq::Entry {
     use crate::reactor::ring::ffi;
 
     let mut entry = sq::Entry::new(ACCEPT, sq::Descriptor::Fixed(file));
-    entry.fields().index = ffi::FILE_INDEX_ALLOC;
+    if MULTI {
+        entry.fields().command.priority = ffi::ACCEPT_MULTISHOT;
+    }
+    if DIRECT {
+        entry.fields().index = ffi::FILE_INDEX_ALLOC;
+    } else {
+        entry.fields().command.options = libc::SOCK_CLOEXEC as u32;
+    }
     entry
 }
 
-pub(crate) fn shutdown(file: sq::Fixed, how: How) -> sq::Entry {
-    let mut entry = sq::Entry::new(SHUTDOWN, sq::Descriptor::Fixed(file));
+pub(crate) fn shutdown(file: sq::Descriptor, how: How) -> sq::Entry {
+    let mut entry = sq::Entry::new(SHUTDOWN, file);
     entry.fields().command.length = how.raw() as u32;
+    entry
+}
+
+pub(crate) fn send_msg<'a>(file: sq::Descriptor, message: impl io::raw::Message<'a>) -> sq::Entry {
+    output(
+        messages::SEND,
+        file,
+        ptr::from_ref(message.header()) as u64,
+        1,
+    )
+}
+
+fn output(op: op::Code, file: sq::Descriptor, address: u64, length: u32) -> sq::Entry {
+    let mut entry = sq::Entry::new(op, file);
+    let fields = entry.fields();
+    fields.command.address = address;
+    fields.command.length = length;
+    fields.command.options = libc::MSG_NOSIGNAL.unsigned_abs();
     entry
 }
 

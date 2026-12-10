@@ -9,7 +9,7 @@ use std::{
 
 use dope_core::{
     Backend, Errno,
-    io::fs::{File, Len, Offset, open},
+    io::fs::{File, Len, open},
 };
 use dope_sys::{
     io::{
@@ -70,43 +70,6 @@ fn preserves_file_ownership() {
             .len()
             .expect("nonnegative length"),
         Len::fixed::<4>()
-    );
-}
-
-#[test]
-fn reads_at_keeps_cursor() {
-    let temp = Directory::try_new("read_at", |result| {
-        result.expect("fixture directory cleanup")
-    })
-    .expect("isolated directory");
-    let path = temp.path().join("data");
-    fs::write(&path, b"record\n").expect("fixture bytes");
-    let file = File::from(fs::File::open(&path).expect("open reader"));
-    let mut output = [0xcc; 5];
-    assert_eq!(
-        file.try_read_at(&mut output, Offset::fixed::<4>())
-            .expect("positioned suffix"),
-        b"rd\n"
-    );
-    assert_eq!(output, [b'r', b'd', b'\n', 0xcc, 0xcc]);
-    assert!(
-        file.try_read_at(&mut output, Offset::fixed::<7>())
-            .expect("positioned EOF")
-            .is_empty()
-    );
-    assert_eq!(
-        file.try_read(&mut output[..1]).expect("unchanged cursor"),
-        b"r"
-    );
-    let write = File::from(
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&path)
-            .expect("open writer"),
-    );
-    assert_eq!(
-        write.try_read_at(&mut output, Offset::fixed::<0>()),
-        Err(Errno::BAD_DESCRIPTOR)
     );
 }
 

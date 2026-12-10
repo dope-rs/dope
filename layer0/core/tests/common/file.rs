@@ -1,10 +1,11 @@
 use dope_core::io::event::Dispatch;
 use dope_core::{
     dope_sys::io::reactor::event::{Report, kind},
-    driver::route::kind::{Any, Flight},
+    driver::route::kind::Any,
 };
 use std::{
     cell::Cell,
+    io,
     marker::PhantomData,
     mem,
     os::fd::{BorrowedFd, OwnedFd},
@@ -14,7 +15,7 @@ use std::{
 
 use dope_core::{
     Backend,
-    driver::{self, life::Lifecycle, retained::flight, route, schedule, settings},
+    driver::{life::Lifecycle, route, schedule, settings},
     executor,
     io::{
         event::Selected,
@@ -24,13 +25,8 @@ use dope_core::{
         transfer,
     },
 };
-use dope_sys::{
-    io::socket::msg::{Header, Iovec},
-    kernel,
-};
+use dope_sys::kernel;
 use o3::depot::array;
-
-use crate::common::contract::submit::Error;
 
 pub struct Identity {
     device: u128,
@@ -44,6 +40,10 @@ pub enum IdentityError {
 }
 
 impl Identity {
+    pub fn has_fd(&self) -> bool {
+        (0..4096).any(|fd| self.contains(fd))
+    }
+
     pub fn try_new(path: &Path) -> Result<Self, IdentityError> {
         use fs::path::CStrExt as _;
 
@@ -78,38 +78,6 @@ impl Inspect for Identity {
 
 use dope_core::Errno;
 
-pub trait Submit<'d> {
-    /// # Safety
-    /// The exact owner must retain every submitted resource through quiescence.
-    unsafe fn submit<'borrow, Tag: route::Tag, C: Flight>(
-        &'borrow mut self,
-        op: fs::Submission<'borrow, 'd, Tag, C>,
-    ) -> Result<(), Error>
-    where
-        'd: 'borrow;
-}
-
-impl<'d> Submit<'d> for driver::Local<'d> {
-    unsafe fn submit<'borrow, Tag: route::Tag, C: Flight>(
-        &'borrow mut self,
-        op: fs::Submission<'borrow, 'd, Tag, C>,
-    ) -> Result<(), Error>
-    where
-        'd: 'borrow,
-    {
-        let flights = self
-            .storage()
-            .try_flights(flight::Need::<Tag>::new(flight::Capacity::fixed::<1>()))
-            .map_err(Error::Allocation)?;
-        let slots = flights.slots();
-        // SAFETY: the caller retains every submitted resource under this exact
-        // owner through quiescence, including returned failures.
-        let flight = unsafe { slots.try_file(&mut *self, op) }.map_err(Error::Submit)?;
-        drop(flight);
-        Ok(())
-    }
-}
-
 use std::ops::{ControlFlow, Range};
 
 /// A consuming fixture supplies its exact descriptor identity predicate.
@@ -121,42 +89,56 @@ pub trait Inspect {
     }
 }
 
-pub struct Message {
-    header: mem::MaybeUninit<Header>,
-    iovecs: [mem::MaybeUninit<Iovec>; 5],
+pub struct Offer<'a> {
+    pub chunks: Option<&'a [&'a [u8]]>,
+    pub result: Result<usize, io::ErrorKind>,
 }
 
-impl Default for Message {
-    fn default() -> Self {
-        Self {
-            header: mem::MaybeUninit::uninit(),
-            iovecs: [
-                Iovec::empty(),
-                Iovec::from_slice(b"ab"),
-                Iovec::empty(),
-                Iovec::from_slice(b"cdef"),
-                Iovec::empty(),
-            ]
-            .map(mem::MaybeUninit::new),
-        }
+impl io::Write for Offer<'_> {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        unreachable!("scalar")
+    }
+
+    fn write_vectored(&mut self, slices: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        let Some(chunks) = self.chunks.take() else {
+            unreachable!("repeated")
+        };
+        assert!(
+            slices
+                .iter()
+                .map(|slice| &slice[..])
+                .eq(chunks.iter().copied())
+        );
+        self.result.map_err(io::Error::from)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        unreachable!("flush")
     }
 }
 
-impl Message {
-    pub fn view(&mut self) -> msg::Vectored<'_, 5> {
-        use dope_core::io::{socket::msg::raw::Vectored as _, transfer};
-
-        // SAFETY: the five owned descriptors point to static bytes whose sum
-        // is exactly six; this borrow fixes their header and storage in place.
-        unsafe {
-            (
-                &mut self.header,
-                &self.iovecs,
-                array::Len::MAX,
-                transfer::Len::fixed::<6>(),
-            )
-                .retain()
+impl Offer<'_> {
+    pub fn message<'a, const N: usize>(
+        storage: &'a mut msg::raw::Storage<N>,
+        parts: [&'a [u8]; N],
+    ) -> msg::Vectored<'a, N> {
+        use o3::buffer::raw::Scatter as _;
+        let mut count = array::Len::ZERO;
+        let mut bytes = 0;
+        for mut part in parts {
+            if let Some(chunk) = part.take_bytes(usize::MAX).next() {
+                let Some(slot) = count.vacancy() else {
+                    unreachable!("capacity")
+                };
+                bytes += chunk.bytes().len();
+                count = storage.insert(slot, chunk);
+            }
         }
+        let Ok(bytes) = transfer::Len::try_new(bytes) else {
+            unreachable!("length")
+        };
+        // SAFETY: insert wrote this prefix; every chunk borrows one of the retained parts.
+        unsafe { storage.retain(count, bytes) }
     }
 }
 

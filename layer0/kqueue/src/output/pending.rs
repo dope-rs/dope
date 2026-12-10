@@ -5,8 +5,8 @@ use dope_sys::{Errno, io::reactor::retry, table::change::Id as _};
 use crate::output::{Data, File};
 
 pub struct Pending<C: retry::Context> {
-    pub(crate) target: C::Key,
-    pub(crate) record: Record<C>,
+    pub(super) target: C::Key,
+    pub(super) record: Record<C>,
 }
 
 impl<C: retry::Context> retry::Entry for Pending<C> {
@@ -36,7 +36,7 @@ impl<C: retry::Context> retry::Entry for Pending<C> {
 }
 
 impl<C: retry::Context> Pending<C> {
-    pub(crate) fn rejected<E: retry::Complete<C>>(self, errno: Errno) -> E {
+    pub(super) fn rejected<E: retry::Complete<C>>(self, errno: Errno) -> E {
         match &self.record.kind {
             Kind::Data(_) => E::sent(self.target, C::sent(Err(errno))),
             Kind::Connect => E::connected(self.target, C::connected(Err(errno))),
@@ -45,11 +45,11 @@ impl<C: retry::Context> Pending<C> {
 }
 
 pub struct Record<C: retry::Context> {
-    pub(crate) file: File<C>,
-    pub(crate) kind: Kind<C>,
+    pub(super) file: File<C>,
+    pub(super) kind: Kind<C>,
 }
 
-pub(crate) enum Kind<C: retry::Context> {
+pub(super) enum Kind<C: retry::Context> {
     Data(Data<C>),
     Connect,
 }

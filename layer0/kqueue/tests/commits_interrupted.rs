@@ -1,5 +1,10 @@
 pub mod common;
 
+use crate::common::Failure;
+use crate::common::slots::Slots;
+use dope_kqueue::reactor::watch;
+use dope_kqueue::store::table;
+
 use std::{
     io::{self, Read as _},
     mem,
@@ -9,25 +14,20 @@ use std::{
 };
 
 use dope_sys::{
-    io::reactor::ready::{self, Poll as _, delivery::Event as _},
+    io::reactor::ready::{Poll as _, delivery::Event as _},
     table::{
-        self, Files as _,
+        Files as _,
         change::{Changes as _, Interest as _},
     },
 };
 use o3::mem::quota;
 
-use common::{
-    Failure,
-    slots::{Slots, inputs::Layout},
-    socket::try_pair,
-};
-use dope_kqueue::Backend;
-
-type Poll = <Backend as ready::Source>::Poll<Slots, Failure>;
-type Files = <Backend as table::Source>::Files<Slots>;
+use common::{slots::inputs::Layout, socket::try_pair};
 
 extern "C" fn caught(_: libc::c_int) {}
+
+type Files = table::Files<Slots>;
+type Poll = watch::Poll<Slots, Failure>;
 
 #[test]
 fn commits_interrupted() {

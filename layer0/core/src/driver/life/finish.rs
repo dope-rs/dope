@@ -63,17 +63,16 @@ impl<'a, 'd, Report: event::Report<Event = Reported>> Finish<'a, 'd, Report> {
         self.lifecycle.received(target, flow, result);
     }
 
+    pub fn close_error(&mut self, target: route::Target<'d, impl route::Tag>, cause: Errno) {
+        self.lifecycle.close_error(target, cause);
+    }
+
     /// Region authority paired with this exact post-quiescence proof.
     pub fn region_token<'f>(&'f mut self) -> &'f mut region::Token<region::Identity<'d>> {
         &mut self.lifecycle.local.region.0
     }
 
-    pub fn regions(
-        &mut self,
-    ) -> &mut (
-        region::Token<region::Identity<'d>>,
-        region::Token<region::Identity<'d, 1>>,
-    ) {
+    pub fn regions(&mut self) -> &mut crate::Regions<'d> {
         &mut self.lifecycle.local.region
     }
 

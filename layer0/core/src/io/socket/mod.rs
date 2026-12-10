@@ -1,12 +1,13 @@
-use std::os::fd::{self, AsFd as _};
+use std::{
+    mem, num,
+    os::fd::{self, AsFd as _},
+};
 
 pub use addr::{
     Addr,
     inet::{Inet, Listener},
     prepared::{Prepared, View},
-    unix::Unix,
 };
-pub use backlog::Backlog;
 use dope_sys::io::socket::addr::{Error, Local};
 use dope_sys::{
     Errno,
@@ -20,13 +21,12 @@ type Completion<'slot, 'd, P, V> =
     Result<(slot::Occupied<'slot, Descriptor<'d>>, V), slot::Occupied<'slot, P>>;
 
 mod addr;
-mod backlog;
 
 pub mod install;
 pub mod msg;
 pub mod option;
-pub mod peer;
 pub mod pending;
+pub mod raw;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
@@ -46,7 +46,7 @@ pub enum Reuse {
 }
 
 #[derive(Clone, Copy)]
-pub struct Config {
+pub struct Config<const UNFRAGMENTED: bool = false> {
     pub reuse: Option<Reuse>,
     pub(crate) fast_open: Option<Backlog>,
 }
@@ -60,7 +60,7 @@ impl Default for Config {
     }
 }
 
-impl Config {
+impl<const UNFRAGMENTED: bool> Config<UNFRAGMENTED> {
     pub const fn for_datagram(reuse: Option<Reuse>) -> Self {
         Self {
             reuse,
@@ -121,7 +121,10 @@ impl Handle {
         Backend::listen(self.fd.as_fd(), backlog)
     }
 
-    pub(crate) fn try_reuse(&self, config: &Config) -> Result<(), (Reuse, Errno)> {
+    pub(crate) fn try_reuse<const UNFRAGMENTED: bool>(
+        &self,
+        config: &Config<UNFRAGMENTED>,
+    ) -> Result<(), (Reuse, Errno)> {
         if config.has_addr() {
             Backend::set_reuse::<Errno>(self.fd.as_fd(), socket::Reuse::Address)
                 .map_err(|error| (Reuse::Address, error))?;
@@ -149,3 +152,36 @@ pub enum BindError {
     LocalAddress(Local<Errno>),
     Address(Error),
 }
+
+/// A positive kernel listen depth.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct Backlog(num::NonZero<i32>);
+
+impl Backlog {
+    /// Creates a listen depth validated during compilation.
+    pub const fn fixed<const VALUE: i32>() -> Self {
+        const { assert!(VALUE > 0) };
+        let value = match num::NonZero::<i32>::new(VALUE) {
+            Some(value) => value,
+            None => num::NonZero::<i32>::MIN,
+        };
+        Self(value)
+    }
+
+    #[must_use]
+    pub(crate) const fn get(self) -> i32 {
+        self.0.get()
+    }
+}
+
+impl From<Backlog> for num::NonZero<i32> {
+    fn from(depth: Backlog) -> Self {
+        depth.0
+    }
+}
+
+const _: () = {
+    assert!(mem::size_of::<Backlog>() == mem::size_of::<i32>());
+    assert!(mem::size_of::<Option<Backlog>>() == mem::size_of::<i32>());
+};

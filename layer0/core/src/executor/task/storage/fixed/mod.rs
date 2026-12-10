@@ -1,15 +1,18 @@
-use std::marker;
+use std::{marker, pin};
 
 use o3::{
     alloc,
     base::marker::ThreadBound,
     depot::{
-        arena::slab::{self, entries},
+        arena::slab::{self, entries, key},
         capacity,
     },
 };
 
-use crate::{driver::schedule::Domain, executor::task::storage::caps};
+use crate::{
+    driver::schedule::Domain,
+    executor::task::storage::{Scope, caps},
+};
 
 pub mod direct;
 mod id;
@@ -31,7 +34,7 @@ pub enum Capacity {
 #[pin_project::pin_project(!Unpin)]
 pub struct Slab<'d, F, const N: usize, D, S: slab::Storage = slab::Inline<N>> {
     #[pin]
-    pub(in crate::executor::task::storage) inner: slab::Pinned<F, D, { u32::MAX }, false, 1, S>,
+    inner: slab::Pinned<F, D, { u32::MAX }, false, 1, S>,
     driver: Marker<'d>,
 }
 
@@ -77,6 +80,35 @@ impl<F, const N: usize, D, S: slab::Storage> Slab<'_, F, N, D, S> {
             Capacity::Full
         } else {
             Capacity::Available
+        }
+    }
+}
+
+impl<'s, 'd, F, const N: usize, D, S: slab::Storage>
+    Scope<'s, pin::Pin<&mut Slab<'d, F, N, D, S>>>
+{
+    pub fn admit(&mut self) -> Option<direct::raw::Admit<'_, 's, 'd, F, D, S>> {
+        Some(direct::raw::Admit {
+            slot: slab::raw::Anchored::vacant(self.source.as_mut().project().inner)?,
+            proof: self.proof,
+            driver: marker::PhantomData,
+        })
+    }
+
+    pub fn entry<'a, K: Copy + Into<key::Parts>>(
+        &'a mut self,
+        id: &Id<'s, 'd, D, K>,
+    ) -> Option<slab::raw::Anchored<'a, F, D, { u32::MAX }, false, 1, S>> {
+        slab::raw::Anchored::at(self.source.as_mut().project().inner, id.key.into())
+    }
+
+    pub fn remove<K: Copy + Into<key::Parts>>(&mut self, id: Id<'s, 'd, D, K>) -> local::Removal {
+        match self.entry(&id) {
+            Some(entry) => {
+                entry.discard();
+                local::Removal::Removed
+            }
+            None => local::Removal::Absent,
         }
     }
 }

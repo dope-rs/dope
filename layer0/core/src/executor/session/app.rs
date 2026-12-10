@@ -10,7 +10,6 @@ use crate::{
     client,
     driver::{
         life,
-        retained::flight,
         schedule::{clock::Sample, ready},
     },
     executor::{
@@ -21,6 +20,7 @@ use crate::{
         },
         root,
     },
+    io::event::Retained,
     topology::lending,
 };
 
@@ -118,13 +118,17 @@ where
     D: executor::raw::App<'d>,
     Q: executor::Startup,
 {
+    pub(crate) fn admit<C: clock::Input<'d>>(&self, source: C) -> Result<C::Source, drive::Error> {
+        source
+            .admit(self.core.driver_ref().clock())
+            .map_err(Into::into)
+    }
+
     pub fn turn<C: clock::Input<'d>>(
         &mut self,
         source: C,
     ) -> Result<Dispatched<'_, 'app, 'd, D, Report>, drive::Error> {
-        let source = source
-            .admit(self.core.driver_ref().clock())
-            .map_err(Into::into)?;
+        let source = self.admit(source)?;
         let observer = self.core.source;
         let tick = source.tick()?;
         let (mut core, pending) = self.begin(tick);
@@ -151,15 +155,7 @@ where
         }
     }
 
-    pub fn drive<R>(&mut self, root: R) -> Result<R::Output, drive::Error>
-    where
-        R: root::Root<'d>,
-    {
-        let observer = self.core.source;
-        self.poll_root(clock::wall(), root, observer)?.complete()
-    }
-
-    pub fn drive_on<C: clock::Input<'d>, R>(
+    pub fn drive<C: clock::Input<'d>, R>(
         &mut self,
         source: C,
         root: R,
@@ -167,9 +163,7 @@ where
     where
         R: root::Root<'d>,
     {
-        let source = source
-            .admit(self.core.driver_ref().clock())
-            .map_err(Into::into)?;
+        let source = self.admit(source)?;
         let observer = self.core.source;
         self.poll_root(source, root, observer)?.complete()
     }
@@ -178,25 +172,14 @@ where
         &mut self,
         source: C,
     ) -> Result<executor::Requested<Q>, drive::Error> {
-        let source = source
-            .admit(self.core.driver_ref().clock())
-            .map_err(Into::into)?;
+        let source = self.admit(source)?;
         serve::run(self, source)?;
         Ok(executor::Requested::new())
     }
 
-    pub fn run_drain(&mut self, timeout: Positive) -> Result<drain::Report<Q>, drive::Error>
-    where
-        D: executor::raw::Drain<'d>,
-    {
-        serve::run(self, clock::wall())?;
-        let source = clock::Bound::until(clock::wall(), timeout.get())?;
-        let outcome = drain::run(self, source)?;
-        Ok(drain::Report::new(executor::Requested::new(), outcome))
-    }
-
-    pub fn drive_drain<R>(
+    pub fn drive_drain<C: clock::Input<'d>, R>(
         &mut self,
+        source: C,
         timeout: Positive,
         root: R,
     ) -> Result<ControlFlow<R::Output, drain::Report<Q>>, drive::Error>
@@ -204,22 +187,35 @@ where
         D: executor::raw::Drain<'d>,
         R: root::Root<'d>,
     {
-        match self.drive_until(root)? {
+        let source = self.admit(source)?;
+        match self.until(source, root)? {
             ControlFlow::Break(output) => Ok(ControlFlow::Break(output)),
             ControlFlow::Continue(request) => {
-                let source = clock::Bound::until(clock::wall(), timeout.get())?;
+                let source = clock::Bound::until(source, timeout.get())?;
                 let outcome = drain::run(self, source)?;
                 Ok(ControlFlow::Continue(drain::Report::new(request, outcome)))
             }
         }
     }
 
-    pub fn drive_until<R>(&mut self, root: R) -> super::Driven<R::Output, Q>
+    pub fn drive_until<C: clock::Input<'d>, R>(
+        &mut self,
+        source: C,
+        root: R,
+    ) -> super::Driven<R::Output, Q>
+    where
+        R: root::Root<'d>,
+    {
+        let source = self.admit(source)?;
+        self.until(source, root)
+    }
+
+    fn until<C: clock::Time, R>(&mut self, source: C, root: R) -> super::Driven<R::Output, Q>
     where
         R: root::Root<'d>,
     {
         let observer = self.core.source;
-        Ok(match self.poll_root(clock::wall(), root, observer)? {
+        Ok(match self.poll_root(source, root, observer)? {
             Outcome::Complete(output) | Outcome::Shutdown(Some(output)) => {
                 ControlFlow::Break(output)
             }
@@ -323,7 +319,7 @@ use crate::executor::drive::clock::Time as _;
 
 type Beginning<'turn, 'app, 'd, D, S, Report> = (
     scope::Core<'turn, 'd, modes::App<'turn, 'app, 'd, D, S>, Report>,
-    &'turn mut Option<event::raw::Completion<'d, flight::Complete<'d>>>,
+    &'turn mut Option<Retained<'d>>,
 );
 
 impl<'app, 'd, D, Q, Report: event::Report<Event = crate::Reported>, S>

@@ -2,12 +2,12 @@ pub mod common;
 
 use std::{cell::Cell, num::NonZero};
 
-use dope_kqueue::Backend;
-use dope_sys::io::reactor::complete::{self, Dequeued, Queue as _, Vacancy as _};
+use dope_kqueue::store::done;
+use dope_sys::io::reactor::complete::{Dequeued, Queue as _, Vacancy as _};
 
 use crate::common::Record;
 
-type Queue<'a> = <Backend as complete::Source>::Queue<Record<'a>, NonZero<u32>>;
+type Queue<'a> = done::Queue<Record<'a>, NonZero<u32>>;
 
 #[test]
 fn suppression_keeps_owners() {

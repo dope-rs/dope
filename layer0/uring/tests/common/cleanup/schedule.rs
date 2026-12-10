@@ -1,6 +1,7 @@
 use std::{cell::Cell, num::NonZero};
 
 use dope_sys::{kernel, memory, ring::map};
+use o3::mem::slot::Occupied;
 
 const ERRORS: [NonZero<libc::c_int>; 2] = {
     assert!(libc::ENOMEM > 0 && libc::EAGAIN > 0);
@@ -78,29 +79,32 @@ impl Failure {
     }
 
     pub fn retry<P: PartialEq, C: memory::Cleanup<P>>(
-        state: C,
+        state: Occupied<'_, C>,
         primary: P,
     ) -> Result<[C::Error; 2], P>
     where
         C::Error: PartialEq,
     {
-        let attempt = |state: C| {
-            assert!(state.primary() == primary);
+        fn attempt<'p, P: PartialEq, C: memory::Cleanup<P, Error: PartialEq>>(
+            state: Occupied<'p, C>,
+            primary: &P,
+        ) -> (Result<P, Occupied<'p, C>>, C::Error) {
+            assert!(state.primary() == *primary);
             let failure = state.failure();
             let mut reports = 0;
-            let result = state.try_close(|reported| {
+            let result = C::try_close(state, |reported| {
                 assert!(reported == failure);
                 reports += 1;
             });
             assert_eq!(reports, 1);
             (result, failure)
-        };
-        let (next, first) = attempt(state);
+        }
+        let (next, first) = attempt(state, &primary);
         let next = match next {
             Err(state) => state,
             Ok(early) => return Err(early),
         };
-        let (done, second) = attempt(next);
+        let (done, second) = attempt(next, &primary);
         assert!(done.is_ok_and(|value| value == primary));
         Ok([first, second])
     }

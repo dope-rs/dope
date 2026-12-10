@@ -10,8 +10,12 @@ use dope_sys::{
 };
 
 use crate::reactor::{
-    buffers::{self, Canary, Cleanup, Create},
-    cq::Buffer,
+    buffers::{
+        self,
+        cleanup::{Cleanup, Create},
+        probe::Canary,
+    },
+    cq::flags::Buffer,
 };
 
 impl<L: memory::raw::Canary> canary::raw::Storage for Canary<L> {

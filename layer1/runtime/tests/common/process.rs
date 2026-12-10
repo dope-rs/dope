@@ -1,5 +1,5 @@
 use dope_core::dope_sys::io::reactor::event;
-use std::{cell, mem, ops};
+use std::{cell, mem, ops, time};
 
 use dope_core::{
     Backend, Errno,
@@ -54,10 +54,10 @@ impl watch::Notify for Watch {
 
 impl watch::Heartbeat<Error> for Watch {
     fn period(&self) -> Positive {
-        if self.heartbeat {
-            Positive::from_nanos::<1>()
-        } else {
-            Positive::from_secs::<1>()
+        let fast = Positive::try_new(time::Duration::from_nanos(1));
+        match (self.heartbeat, fast) {
+            (true, Ok(period)) => period,
+            _ => Positive::from_secs::<1>(),
         }
     }
 

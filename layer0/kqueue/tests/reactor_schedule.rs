@@ -59,10 +59,10 @@ fn blocked_receive_progress() {
             (),
             |_, _, core| {
                 let driver = core.driver();
+                let config: socket::Config = socket::Config::for_datagram(None);
                 let sockets: [_; 2] = array::from_fn(|index| {
                     let (socket, address) =
-                        Install::bind_udp(driver, local, socket::Config::for_datagram(None))
-                            .expect("receive socket");
+                        Install::bind_udp(driver, local, config).expect("receive socket");
                     let target = driver
                         .driver_ref()
                         .targets::<KeyTag<1>>()
@@ -95,6 +95,7 @@ fn blocked_receive_progress() {
                             received: &received,
                             tail: &tail,
                         },
+                        (),
                         |app| {
                             let peer = UdpSocket::bind(local).expect("datagram peer");
                             let limit = clock::Bound::from(Duration::from_secs(5));

@@ -1,18 +1,17 @@
-use std::mem;
+use std::{marker, mem};
 
-use crate::driver::schedule::clock::timer::heap::{self, Lease, Min};
+use crate::driver::schedule::clock::timer::heap::{self, Lease};
 
 /// Exclusive proof that one resident slot is currently available.
 pub struct Vacancy<'a, 'id, P: Ord, R, Tag = ()> {
-    pub(super) heap: Min<'a, 'id, P, R, Tag>,
-    pub(super) free: heap::raw::Free,
+    pub(super) vacant: heap::raw::Vacant<'a, P, R>,
+    pub(super) brand: marker::PhantomData<fn(&'id Tag) -> &'id Tag>,
 }
 
 impl<'id, P: Ord, R, Tag> Vacancy<'_, 'id, P, R, Tag> {
     /// Leases the proved vacant resident slot in constant time.
     pub fn lease(self, item: R) -> Lease<'id, Tag> {
-        let slot = self.heap.core.lease(item, self.free);
-        Lease::new(slot)
+        Lease::new(self.vacant.lease(item))
     }
 }
 

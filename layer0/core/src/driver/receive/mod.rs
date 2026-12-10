@@ -1,6 +1,6 @@
 //! Provided-buffer exhaustion contracts.
 
-use std::{marker, task::Poll};
+use std::{marker, num::NonZero, task::Poll};
 
 pub use attempt::Attempt;
 use dope_sys::{
@@ -8,11 +8,21 @@ use dope_sys::{
     io::reactor::event::{Entry, Item, kind::Recv},
     table::{permit, permit::Queue},
 };
-use o3::{base::num::bounded, depot};
+use o3::{
+    base::{
+        marker::ThreadBound,
+        num::{Epoch, bounded},
+    },
+    depot,
+};
 
 use crate::{
     Backend, driver,
-    driver::{retained::flight::Complete, route, schedule::ready},
+    driver::{
+        retained::flight::Complete,
+        route,
+        schedule::ready::{self, wake::stream},
+    },
     io::event::Member,
 };
 
@@ -54,30 +64,15 @@ impl<E> From<E> for Selection<E> {
     }
 }
 
-/// Exact ready key owned by provided-buffer receive authority.
-#[repr(transparent)]
-pub(crate) struct Proof(ready::Stored);
-
-impl Proof {
-    pub(in crate::driver) const fn new(key: ready::Stored) -> Self {
-        Self(key)
-    }
-
-    pub(in crate::driver) const fn key(&self) -> ready::Stored {
-        self.0
-    }
-
-    pub(crate) fn release(
-        permit: &<crate::Permits as Queue>::Capability,
-        store: &crate::Permits,
-        driver: driver::Reference<'_>,
-    ) {
-        while let Some((index, key)) = store.grant_one(permit) {
-            let stale = match driver.ready().arena().try_receive(Self::new(key)) {
-                Ok(()) => continue,
-                Err(stale) => stale.key(),
-            };
-            let _ = store.take(permit, index, stale);
+pub(in crate::driver) fn release(
+    permit: &<crate::Permits as Queue>::Capability,
+    store: &crate::Permits,
+    driver: driver::Reference<'_>,
+) {
+    let arena = driver.ready().arena();
+    while let Some((index, epoch)) = store.grant_one(permit) {
+        if arena.wake_recv(index.0, epoch).is_err() {
+            let _ = store.take(permit, index, epoch);
         }
     }
 }
@@ -92,9 +87,70 @@ pub struct Exhausted<'d> {
 /// Exact ready-target registration for provided-buffer exhaustion.
 #[must_use = "a receive registration must be polled, cancelled, or retired"]
 #[repr(transparent)]
-pub struct Registration<'d> {
-    target: ready::Target<'d>,
+pub struct Registration<K> {
+    target: K,
     permit: <crate::Permits as Queue>::Capability,
+}
+
+mod sealed;
+pub(crate) use sealed::Sealed;
+
+pub trait Target<'d>: Copy + Sealed {
+    fn activate(self) {
+        let Stamp {
+            driver,
+            index,
+            live,
+            ..
+        } = self.stamp::<true>();
+        if live {
+            driver.ready().arena().queue(index.0);
+        }
+    }
+
+    #[doc(hidden)]
+    fn stamp<const CHECK: bool>(self) -> Stamp<'d>;
+}
+
+pub struct Stamp<'d> {
+    driver: driver::Reference<'d>,
+    index: Index,
+    epoch: Epoch,
+    live: bool,
+}
+
+impl<'d> Target<'d> for ready::Handle<'d> {
+    fn stamp<const CHECK: bool>(self) -> Stamp<'d> {
+        let (driver, id) = self.receiver();
+        let index = id.index();
+        let version = id.generation();
+        Stamp {
+            driver,
+            index: Index(index.stored()),
+            epoch: Epoch::new(
+                NonZero::<u64>::MIN.saturating_add(u64::from(version.get())),
+                ThreadBound::NEW,
+            ),
+            live: !CHECK
+                || driver
+                    .ready()
+                    .arena()
+                    .descriptors()
+                    .can_activate(index, version),
+        }
+    }
+}
+
+impl<'d> Target<'d> for stream::Target<'d> {
+    fn stamp<const CHECK: bool>(self) -> Stamp<'d> {
+        let (driver, index, epoch) = self.parts();
+        Stamp {
+            driver,
+            index: Index(index),
+            epoch,
+            live: !CHECK || self.is_live(),
+        }
+    }
 }
 
 /// A registration no longer names the live receive target that created it.
@@ -114,7 +170,10 @@ impl<'d> Exhausted<'d> {
 }
 
 impl<'d, S: route::Selection> Member<'_, 'd, Entry<Complete<'d>, Recv, Item<Exhausted<'d>>>, S> {
-    pub fn register(self, reg: Registration<'d>) -> Result<Poll<Attempt<'d>>, (Self, Stale)> {
+    pub fn register(
+        self,
+        reg: Registration<impl Target<'d>>,
+    ) -> Result<Poll<Attempt<'d>>, (Self, Stale)> {
         match reg.arm() {
             Ok(attempt) => {
                 drop(self.into_slot());
@@ -125,18 +184,18 @@ impl<'d, S: route::Selection> Member<'_, 'd, Entry<Complete<'d>, Recv, Item<Exha
     }
 }
 
-impl<'d, P> Registration<'d>
+impl<'d, K: Target<'d>, P> Registration<K>
 where
     crate::Permits: Queue<Capability = P>,
 {
     /// Acquires provided-buffer receive authority for this target.
-    pub fn try_acquire(target: ready::Target<'d>) -> Result<Self, Absent> {
+    pub fn try_acquire(target: K) -> Result<Self, Absent> {
         let permit = crate::Permits::try_acquire().map_err(|permit::Absent| Absent)?;
         Ok(Self { target, permit })
     }
 
     /// Retires a registration when the selected backend provides one.
-    pub fn clear(target: ready::Target<'d>) {
+    pub fn clear(target: K) {
         let reg = match Self::try_acquire(target) {
             Ok(reg) => reg,
             Err(Absent) => return,
@@ -154,14 +213,19 @@ where
 
     fn arm(self) -> Result<Poll<Attempt<'d>>, Stale> {
         let Self { target, permit } = self;
-        let (driver, key) = target.receive();
-        if !Self::is_live(driver, key) {
+        let Stamp {
+            driver,
+            index,
+            epoch,
+            live,
+        } = target.stamp::<true>();
+        if !live {
             return Err(Stale);
         }
         let store = driver.exhausted();
-        match store.try_arm(&permit, Index::from_key(key), key) {
+        match store.arm(&permit, index, epoch) {
             Ok(()) => Ok(Poll::Ready(Attempt::new(permit, driver))),
-            Err(key) => Self::take(permit, store, driver, key),
+            Err(state) => Self::admit(permit, driver, state),
         }
     }
 
@@ -169,21 +233,34 @@ where
     /// Stale targets discard any leftover grant before reporting staleness.
     pub fn resume(self) -> Result<Poll<Attempt<'d>>, Stale> {
         let Self { target, permit } = self;
-        let (driver, key) = target.receive();
+        let Stamp {
+            driver,
+            index,
+            epoch,
+            live,
+        } = target.stamp::<true>();
         let store = driver.exhausted();
-        if !Self::is_live(driver, key) {
-            return match Self::cancel_inner(&permit, store, key) {
-                Ok(()) | Err(Stale) => Err(Stale),
-            };
+        if !live {
+            let _ = store.cancel(&permit, index, epoch);
+            return Err(Stale);
         }
-        Self::take(permit, store, driver, key)
+        let state = store.take(&permit, index, epoch);
+        Self::admit(permit, driver, state)
     }
 
     /// Cancels this exact registration and discards an unconsumed grant.
     pub fn cancel(self) -> Result<(), Stale> {
         let Self { target, permit } = self;
-        let (driver, key) = target.receive();
-        Self::cancel_inner(&permit, driver.exhausted(), key)
+        let Stamp {
+            driver,
+            index,
+            epoch,
+            ..
+        } = target.stamp::<false>();
+        match driver.exhausted().cancel(&permit, index, epoch) {
+            permit::State::Gone | permit::State::Waiting | permit::State::Granted => Ok(()),
+            permit::State::Stale => Err(Stale),
+        }
     }
 
     /// Retires this registration, discarding a matching unconsumed grant.
@@ -194,27 +271,15 @@ where
         }
     }
 
-    fn is_live(driver: driver::Reference<'_>, key: ready::Stored) -> bool {
-        driver.ready().arena().is_dispatch(Proof::new(key))
-    }
-
-    fn take(
+    fn admit(
         permit: P,
-        store: &'d crate::Permits,
         driver: driver::Reference<'d>,
-        key: ready::Stored,
+        state: permit::State,
     ) -> Result<Poll<Attempt<'d>>, Stale> {
-        match store.take(&permit, Index::from_key(key), key) {
+        match state {
             permit::State::Waiting => Ok(Poll::Pending),
-            permit::State::Granted(_) => Ok(Poll::Ready(Attempt::new(permit, driver))),
+            permit::State::Granted => Ok(Poll::Ready(Attempt::new(permit, driver))),
             permit::State::Gone | permit::State::Stale => Err(Stale),
-        }
-    }
-
-    fn cancel_inner(permit: &P, store: &crate::Permits, key: ready::Stored) -> Result<(), Stale> {
-        match store.cancel(permit, Index::from_key(key), key) {
-            permit::State::Gone | permit::State::Waiting | permit::State::Granted(_) => Ok(()),
-            permit::State::Stale => Err(Stale),
         }
     }
 }
@@ -222,20 +287,21 @@ where
 const _: () = {
     assert!(std::mem::size_of::<Selection>() == std::mem::size_of::<SelectionError>());
     assert!(std::mem::align_of::<Selection>() == std::mem::align_of::<SelectionError>());
-    assert!(std::mem::size_of::<Proof>() == std::mem::size_of::<ready::Stored>());
-    assert!(std::mem::align_of::<Proof>() == std::mem::align_of::<ready::Stored>());
     assert!(std::mem::size_of::<Exhausted<'static>>() == 0);
     assert!(std::mem::align_of::<Exhausted<'static>>() == 1);
     assert!(std::mem::size_of::<<crate::Permits as Queue>::Capability>() == 0);
     assert!(std::mem::size_of::<permit::Absent>() == 0);
     assert!(std::mem::size_of::<Absent>() == 0);
-    assert!(std::mem::size_of::<Registration<'static>>() == 2 * std::mem::size_of::<usize>());
     assert!(
-        std::mem::size_of::<Registration<'static>>()
+        std::mem::size_of::<Registration<ready::Target<'static>>>()
+            == 2 * std::mem::size_of::<usize>()
+    );
+    assert!(
+        std::mem::size_of::<Registration<ready::Target<'static>>>()
             == std::mem::size_of::<ready::Target<'static>>()
     );
     assert!(
-        std::mem::align_of::<Registration<'static>>()
+        std::mem::align_of::<Registration<ready::Target<'static>>>()
             == std::mem::align_of::<ready::Target<'static>>()
     );
 };
@@ -243,13 +309,7 @@ const _: () = {
 /// Compact receive-permit position retaining its ready-arena domain.
 #[derive(Clone, Copy)]
 #[repr(transparent)]
-pub struct Index(u32);
-
-impl Index {
-    fn from_key(key: ready::Stored) -> Self {
-        Self(key.dense().raw())
-    }
-}
+pub struct Index(NonZero<u32>);
 
 // SAFETY: receive indices are the complete zero-based u32 ready domain;
 // scalar conversions are deterministic and cannot panic or reenter storage.
@@ -257,10 +317,10 @@ unsafe impl depot::raw::Compact for Index {
     const MAX: u32 = u32::MAX - 1;
 
     fn into_raw(self) -> u32 {
-        self.0
+        self.0.get() - 1
     }
 
     unsafe fn from_raw(raw: u32) -> Self {
-        Self(raw)
+        Self(NonZero::<u32>::MIN.saturating_add(raw))
     }
 }

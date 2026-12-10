@@ -1,4 +1,5 @@
 use dope::{core::platform::thread::Join, runtime::process};
+use dope_uring::driver::token::Encoded;
 pub mod common;
 
 use std::{
@@ -9,15 +10,15 @@ use std::{
 use dope_sys::{
     Errno,
     io::{Close as _, Retry as _, reactor::submit},
-    probe,
     ring::{
-        self, Access as _, Owner as _, create,
-        enter::Enter as _,
+        create,
         map::{self, Unmap as _},
     },
-    table::token,
 };
 use dope_uring::Backend;
+use dope_uring::reactor::ring;
+use dope_uring::reactor::ring::{teardown, wait};
+use o3::mem::slot::raw::Vacant;
 
 use crate::common::{
     cleanup::{
@@ -28,14 +29,13 @@ use crate::common::{
     storage::Layout,
 };
 
-type Token = <Backend as token::Source>::Token<Host>;
-type Ring = <Backend as ring::Source>::Ring<Token>;
-type Waiting = <Backend as probe::Source>::Waiting<Token, Ring>;
-type Primary = <Backend as create::Source>::Primary;
-type Cleanup = <Backend as probe::Source>::Cleanup<Token, Layout, Primary>;
-type Resources = <Backend as create::Source>::Resources<Token, Layout, Primary>;
+type Token = Encoded<Host>;
+type Ring = ring::Ring<Token>;
+type Waiting = wait::Waiting<Ring, Token>;
+use dope_sys::ring::create::Primary;
+type Resources<P> = teardown::Resources<Token, Layout, P>;
 type Target = <Backend as submit::Control>::Target;
-type Released = <Backend as probe::Source>::Release<Token, Layout, u64>;
+type Released = wait::Released<Token, Layout, u64>;
 
 #[test]
 fn retains_setup_primary() {
@@ -51,6 +51,8 @@ fn retains_setup_primary() {
         assert!(
             matches!(primary, create::Cause::Setup(error) if error.code().get() == libc::EINVAL)
         );
+        let mut place = MaybeUninit::uninit();
+        let state = Vacant::new(&mut place).insert(state);
         Failure::retry(state, primary).expect("setup retains its primary error")
     })
     .expect("two injected backing unmaps");
@@ -59,10 +61,7 @@ fn retains_setup_primary() {
 
 #[test]
 fn retains_resource_primary() {
-    use dope_sys::{
-        memory::{self, Cleanup as _},
-        ring::create::{self, Retain as _},
-    };
+    use dope_sys::memory;
 
     let ring = Host::try_ring().expect("cleanup ring setup");
     let primary = Primary::Memory(memory::Error::Length {
@@ -70,19 +69,13 @@ fn retains_resource_primary() {
         count: 43,
     });
     let (reported, faults) = Failure::try_inject(|| {
-        let state = Cleanup::raw(ring, primary).err()?;
-        assert!(matches!(
-            state.failure(),
-            probe::cleanup::Failure::Storage(_)
-        ));
-        Some(
-            Failure::retry(Resources::probe(state), primary)
-                .expect("resource retains its primary error"),
-        )
+        let mut place = MaybeUninit::uninit();
+        let state = Resources::close_ring(ring, primary, Vacant::new(&mut place)).err()?;
+        Some(Failure::retry(state, primary).expect("resource retains its primary error"))
     })
     .expect("two injected unmaps");
     let actual = reported
-        .expect("probe unmap failure")
+        .expect("ring unmap failure")
         .map(|cause| match cause {
             create::Failure::Storage(map::Storage::Ring(fault)) => Ok(Failure::from(fault)),
             other => Err(other),
@@ -92,23 +85,18 @@ fn retains_resource_primary() {
 
 #[test]
 fn retries_buffer_first() {
-    use dope_sys::{
-        memory::{
-            self,
-            buffer::{canary::raw::Storage as _, provided},
-        },
-        ring::create::Retain as _,
-    };
+    use dope_sys::memory::{self, buffer::canary::raw::Storage as _};
 
-    type Canary = <Backend as provided::Source>::Canary<Layout>;
+    use dope_uring::reactor::buffers::probe::Canary;
     let ring = Host::try_ring().expect("cleanup ring setup");
-    let canary = Canary::new().expect("mapped canary");
+    let canary = Canary::<Layout>::new().expect("mapped canary");
     let primary = Primary::Memory(memory::Error::Length {
         element: 41,
         count: 43,
     });
     let (reported, attempts) = Failure::try_inject(|| {
-        let state = Resources::canary(ring, primary, canary).err()?;
+        let mut place = MaybeUninit::uninit();
+        let state = Resources::canary(ring, primary, canary, Vacant::new(&mut place)).err()?;
         Some(Failure::retry(state, primary).expect("buffer retains its primary error"))
     })
     .expect("two failed buffer unmaps");
@@ -125,11 +113,7 @@ fn retries_buffer_first() {
 
 #[test]
 fn retains_removed_slot() {
-    use dope_sys::{
-        io::reactor::submit::Target as _,
-        probe::cleanup::Release as _,
-        ring::{Access as _, register::Registry as _},
-    };
+    use dope_sys::io::reactor::submit::Target as _;
     use o3::base::num::bounded;
 
     let mut ring = Host::try_ring().expect("cleanup ring setup");
@@ -144,6 +128,8 @@ fn retains_removed_slot() {
         .expect("occupied removal slot");
     let (reported, faults) = Failure::try_inject(|| {
         let state = Released::raw(ring, file, 41).err()?;
+        let mut place = MaybeUninit::uninit();
+        let state = Vacant::new(&mut place).insert(state);
         Some(Failure::retry(state, (41, slot)).expect("removal retains its primary error and slot"))
     })
     .expect("two injected unmaps");
@@ -160,23 +146,16 @@ fn reject_keeps() {
     use dope_sys::{
         io::{
             Close as _,
-            reactor::{
-                complete::{Head as _, Inspect as _, Observe, Record},
-                submit::Control as _,
-            },
+            reactor::{complete::Observe, submit::Control as _},
         },
-        probe::{self, raw::Wait as _},
-        ring::Complete as _,
+        probe,
         table::token::Codec as _,
     };
 
     let ring = Host::try_ring().expect("cleanup ring setup");
     let entry = Backend::nop(Token::probe(8));
-    let waiting = Waiting::submit(ring, |ring| ring, &entry, 7).expect("probe submission");
-    let stopped = waiting
-        .finish(|ring| ring)
-        .err()
-        .expect("unexpected probe identity");
+    let waiting = Waiting::submit(ring, &entry, 7).expect("probe submission");
+    let stopped = waiting.finish().err().expect("unexpected probe identity");
     let mut ring = stopped.state;
     let mut queue = ring.completion();
     assert_eq!(queue.available().get(), 1);
@@ -198,12 +177,8 @@ fn reject_keeps() {
 #[test]
 fn resume_probe() {
     use dope_sys::{
-        io::{
-            Close as _,
-            reactor::submit::{Control as _, Queue as _, Ready as _, raw::Vacancy as _},
-        },
-        probe::{self, Outcome as _, raw::Wait as _},
-        ring::Access as _,
+        io::{Close as _, reactor::submit::Control as _},
+        probe,
         table::token::Codec as _,
     };
 
@@ -213,12 +188,9 @@ fn resume_probe() {
         .expect("foreign probe vacancy")
         .prepare(&Backend::nop(Token::probe(8)))
         .push();
-    let waiting = Waiting::submit(ring, |ring| ring, &Backend::nop(Token::probe(7)), 7)
+    let waiting = Waiting::submit(ring, &Backend::nop(Token::probe(7)), 7)
         .expect("expected probe submission");
-    let stopped = waiting
-        .next(|ring| ring)
-        .err()
-        .expect("foreign head is retained");
+    let stopped = waiting.next().err().expect("foreign head is retained");
     let waiting = match stopped.state {
         probe::State::Active(waiting) => Some(waiting),
         probe::State::Idle(_) => None,
@@ -232,13 +204,12 @@ fn resume_probe() {
             state: waiting,
             cause,
         },
-        |ring| ring,
         |cause| reported.push(cause),
     )
     .map_err(|stopped| stopped.cause)
     .expect("reported head can be acknowledged");
     assert!(reported == [cause]);
-    let (ring, done) = waiting.finish(|ring| ring).expect("next probe completes");
+    let (ring, done) = waiting.finish().expect("next probe completes");
     assert!(done.zero().is_ok());
     assert!(ring.try_close().is_ok());
 }
@@ -247,41 +218,41 @@ fn resume_probe() {
 fn keeps_next() {
     use dope_sys::{
         io::{Close as _, reactor::submit::Control as _},
-        probe::{self, Outcome as _, raw::Wait as _},
-        ring::{Access as _, enter::Enter as _},
+        probe,
         table::token::Codec as _,
     };
 
     let ring = Host::try_ring().expect("cleanup ring setup");
     let entry = Backend::nop(Token::probe(7));
-    let first = Waiting::submit(ring, |ring| ring, &entry, 7).expect("first probe submission");
-    let (ring, done) = first
-        .finish(|ring| ring)
-        .expect("first completion consumed");
+    let first = Waiting::submit(ring, &entry, 7).expect("first probe submission");
+    let (mut ring, done) = first.finish().expect("first completion consumed");
     let cause = done
         .canceled()
         .err()
         .map(probe::Cause::Check)
         .expect("the consumed NOP completion is not a cancellation");
-    let waiting = Waiting::submit(ring, |ring| ring, &entry, 7).expect("second probe submission");
-    let waiting = unsafe { waiting.inspect(|ring| ring.enter().try_wait(None)) }
-        .map_err(|stopped| stopped.cause)
-        .expect("second completion is published without consuming its head");
+    ring.sq()
+        .try_acquire()
+        .expect("identical head vacancy")
+        .prepare(&entry)
+        .push();
+    ring.enter()
+        .try_wait(None)
+        .expect("identical head is published");
+    let distinct = Backend::nop(Token::probe(8));
+    let waiting = Waiting::submit(ring, &distinct, 7).expect("distinguishable trailing entry");
     let mut reported = Vec::new();
     let waiting = Waiting::resume(
         probe::Stopped {
             state: waiting,
             cause,
         },
-        |ring| ring,
         |cause| reported.push(cause),
     )
     .map_err(|stopped| stopped.cause)
     .expect("a consumed check needs no acknowledgement");
     assert!(reported == [cause]);
-    let (ring, done) = waiting
-        .finish(|ring| ring)
-        .expect("identical next head is retained");
+    let (ring, done) = waiting.finish().expect("identical next head is retained");
     assert!(done.zero().is_ok());
     assert!(ring.try_close().is_ok());
 }
@@ -290,7 +261,10 @@ fn keeps_next() {
 fn close_frees_registration() {
     for attempt in 0..128 {
         let ring = Backend::try_ring::<8, 16>(false).expect("ring fixture");
-        let mut ring = ring.try_register().expect("ring registration");
+        let mut place = MaybeUninit::uninit();
+        let mut ring = ring
+            .try_register(Vacant::new(&mut place))
+            .expect("ring registration");
         assert!(ring.enter().try_submit().is_ok());
         assert!(
             ring.try_close().is_ok(),
@@ -303,7 +277,10 @@ fn close_frees_registration() {
 fn release_keeps_mappings() {
     Join::scope(|| {
         let ring = Backend::try_ring::<2, 4>(false).expect("ring fixture");
-        let ring = ring.try_register().expect("ring registration");
+        let mut place = MaybeUninit::uninit();
+        let ring = ring
+            .try_register(Vacant::new(&mut place))
+            .expect("ring registration");
         Filter::Unregister.install().expect("thread-local unregister filter");
         let unmaps = Failure::try_inject(|| {
             let (first, recovery) = ring.try_close().err()
@@ -326,7 +303,10 @@ fn mapping_retry_stays_free() {
     Join::scope(
         || {
             let ring = Backend::try_ring::<2, 4>(false).expect("ring fixture");
-            let ring = ring.try_register().expect("ring registration");
+            let mut place = MaybeUninit::uninit();
+            let ring = ring
+                .try_register(Vacant::new(&mut place))
+                .expect("ring registration");
             let (reported, unmaps) = Failure::try_inject(|| {
                 let state = ring.try_close().err()?;
                 let first = state.failure();
@@ -358,10 +338,7 @@ fn mapping_retry_stays_free() {
 
 #[test]
 fn native_wait_errors() {
-    use dope_sys::{
-        engine::ring::Backend as _,
-        ring::{enter::Poll, ready::Ready as _},
-    };
+    use dope_sys::ring::enter::Poll;
 
     use crate::common::cleanup::backend::Inputs;
 

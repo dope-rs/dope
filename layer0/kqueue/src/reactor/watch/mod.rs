@@ -1,3 +1,3 @@
 mod poll;
 
-pub(crate) use poll::Poll;
+pub use poll::Poll;

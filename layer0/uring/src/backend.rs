@@ -1,28 +1,32 @@
+use crate::driver;
+use crate::reactor::op::sockets;
+use dope_sys::engine::ring;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
 use dope_sys::{
     Cloexec, Nonblock,
     io::{
-        Close,
         fd::Fd,
+        request,
         socket::{Setup, Socket as _, addr, option::Source as _},
     },
     thread::Thread,
 };
-use o3::{buffer::storage::provided::native, depot};
+use o3::{base::num::Step, buffer::storage::provided::native, depot};
 
 use crate::{
-    Accepted, Borrowed, Canary, Context, Control, Encoded, Engine, Enter, Errno, Fault, Fifo,
-    Infallible, MAX, Observe, Outcome, Payload, Poll, Primary, Range, Ready, Recover, Released,
-    Resources, Ring, Selected, Session, Waiting, accept, admit, bounded, buffers, complete, cq,
-    create, engine, enter, error, fast, file, gso, host, kernel, memory, num, op, option, permit,
-    pipe, probe, provided, record, ring, socket, sq, submit, token, tuning, types,
+    Borrowed, Context, Control, Encoded, Engine, Errno, Fifo, Infallible, Observe, Poll, Refused,
+    Released, Removed, Resources, accept, admit, complete, engine, error, fast, file, gso, host,
+    kernel, memory, num, option, permit, pipe, record, socket, sq, submit, types,
 };
 
 #[derive(Debug)]
 pub struct Backend;
 
 impl Backend {
+    /// Linux io_uring's IORING_MAX_FIXED_FILES registration limit.
+    pub const REGISTERED_FILE_LIMIT: usize = 1 << 20;
+
     pub fn try_crc32() -> Result<bool, Errno> {
         Ok(match Self::crc32() {
             Some(enabled) => enabled,
@@ -58,20 +62,51 @@ impl accept::Source for Backend {
     }
 }
 
-impl<C: Context> engine::Source<C> for Backend {
-    type Backend = Engine<C>;
-    type Closing = <Engine<C> as Close>::State;
+impl<C> accept::Owned<C> for Backend
+where
+    C: request::Context,
+    Self: request::Source<C, Target = sq::Fixed>,
+{
+    fn accept_fd<const MULTI: bool>(listener: &sq::Fixed) -> Option<Borrowed<'_>> {
+        Some(Borrowed::new(sockets::accept::<false, MULTI>(*listener)))
+    }
 }
 
-impl<C, L, P, R> engine::Storage<C, L, P, R> for Backend
+impl<C: host::Context, L: memory::raw::Canary, const OPTIONS: usize> ring::Source<C, L, OPTIONS>
+    for Backend
+{
+    type Token = Encoded<C>;
+    type Tuning = driver::raw::Table<C::Key, OPTIONS>;
+    const LAYOUT: () = {
+        use crate::buffers::{
+            probe::Canary,
+            raw::{Context, Producer},
+        };
+        use std::mem;
+
+        let word = mem::size_of::<usize>();
+        assert!(mem::size_of::<Context<L>>() == 2 * word + mem::size_of::<L>());
+        assert!(mem::size_of::<Producer<L>>() == 5 * word);
+        assert!(
+            mem::size_of::<Canary<L>>()
+                == mem::size_of::<Context<L>>() + mem::size_of::<Producer<L>>()
+        );
+    };
+}
+
+impl<C: Context> engine::Source<C> for Backend {
+    type Backend = Engine<C>;
+}
+
+impl<C, L> engine::Storage<C, L> for Backend
 where
     C: host::Context,
     L: memory::raw::Canary,
-    P: Copy + From<Primary> + From<memory::Error>,
-    R: Copy,
 {
-    type Cleanup = <Self as create::Source>::Resources<Encoded<C>, L, P>;
-    type Release = <Self as probe::Source>::Release<Encoded<C>, L, R>;
+    type Primary = Refused<Encoded<C>, L>;
+    type Removed = Removed<Encoded<C>>;
+    type Cleanup = Resources<Encoded<C>, L, Self::Primary>;
+    type Release = Released<Encoded<C>, L, Self::Removed>;
 }
 
 impl engine::Removal for Backend {
@@ -80,20 +115,12 @@ impl engine::Removal for Backend {
 
 impl gso::Source for Backend {
     type Mode = Control;
-
-    const LIMITS: Option<(
-        bounded::raw::U32<1, { MAX as u32 }>,
-        bounded::raw::U32<2, { u16::MAX as u32 }>,
-    )> = Some((
-        bounded::raw::U32::exact::<65_535>(),
-        bounded::raw::U32::exact::<64>(),
-    ));
 }
 
 impl kernel::Source for Backend {
-    type Code = op::Code;
-    type Failure<S: Copy + Eq> = error::Failure<S>;
+    type Install<S: Copy + Eq> = crate::Update;
     type Returned = error::Returned;
+    type Unmap = kernel::Errno<error::Unmap>;
 }
 
 impl pipe::Pipe for Backend {
@@ -107,24 +134,12 @@ impl pipe::Pipe for Backend {
 }
 
 impl permit::Source for Backend {
-    type Queue<K: permit::raw::Key, I: depot::raw::Compact> = Fifo<K, I>;
-}
-
-impl provided::Source for Backend {
-    const PROVIDED: u16 = 1;
-    const CANARY: u16 = 2;
-    type Index = cq::Buffer;
-    type Context<L: memory::raw::Receive> = buffers::raw::Context<L>;
-    type Canary<L: memory::raw::Canary> = Canary<L>;
-    type Producer<L: memory::raw::Receive> = buffers::raw::Producer<L>;
-    type Pending<E: memory::raw::Extent> = Selected<E, E::Capacity>;
-    type Complete<E: memory::raw::Extent> = Selected<E, E::Length>;
+    type Queue<G: Step, I: depot::raw::Compact> = Fifo<G, I>;
 }
 
 impl file::File for Backend {
     type Options = types::OpenHow;
     type Metadata = crate::raw::Metadata;
-    type Request<'a> = Borrowed<'a>;
 }
 
 impl socket::Socket for Backend {
@@ -153,6 +168,17 @@ impl option::Source for Backend {
     type Listening = Errno;
 
     const KEEP_IDLE: libc::c_int = libc::TCP_KEEPIDLE;
+    const INHERIT_NODELAY: bool = true;
+    const CHECK_EMPTY_TUNING: bool = false;
+
+    fn dont_frag(file: BorrowedFd<'_>, ipv6: bool) -> Result<(), Errno> {
+        let mode = libc::IP_PMTUDISC_DO;
+        Self::set_option::<Errno>(file, libc::IPPROTO_IP, libc::IP_MTU_DISCOVER, &mode)?;
+        if ipv6 {
+            Self::set_option::<Errno>(file, libc::IPPROTO_IPV6, libc::IPV6_MTU_DISCOVER, &mode)?;
+        }
+        Ok(())
+    }
 
     fn is_listening(file: BorrowedFd<'_>) -> Result<bool, Self::Listening> {
         let value = Self::get_option::<{ libc::SO_ACCEPTCONN }, Errno>(file)?;
@@ -172,8 +198,8 @@ impl socket::Prepare for Backend {
         Self::socket(domain.raw(), kind.raw()).map_err(socket::Create::socket)
     }
 
-    fn listener(domain: socket::Domain) -> Result<Self::Handle, socket::Create> {
-        Self::open(domain, socket::Kind::Stream)
+    fn prepare(file: socket::Fresh<Self>) -> Result<Self::Handle, Setup> {
+        Ok(file.into_fd())
     }
 
     fn adopt(file: OwnedFd) -> Result<Self::Handle, socket::Setup> {
@@ -192,19 +218,6 @@ impl socket::Prepare for Backend {
 }
 impl<T: Copy + Eq, S: Copy + Eq, F: Copy + Eq> Observe<T, S, F> for Backend {
     type Observation = crate::Observed<T>;
-}
-impl tuning::Source for Backend {
-    type State<E: Copy, const N: usize> = crate::driver::raw::State<E, N>;
-    type Table<E: Copy, const N: usize> = crate::driver::raw::Table<E, N>;
-}
-
-impl ring::Source for Backend {
-    type Ready<T: complete::raw::Token, L: memory::raw::Receive> = Ready<T, L>;
-    type Poll = enter::Poll<kernel::Errno<error::Enter>, kernel::Errno<error::Register<24>>>;
-    type Enter<'a, T: 'a> = Enter<'a, T>;
-    type Entry<T> = cq::Entry<T>;
-    type Message<'a, const NAME: usize, const CONTROL: usize> = cq::Output<'a, NAME, CONTROL>;
-    type Ring<T: complete::raw::Token> = Ring<T>;
 }
 
 impl submit::Control for Backend {
@@ -227,40 +240,14 @@ impl submit::Control for Backend {
     fn shutdown<T: complete::raw::Token>(slot: Self::Target, complete: T) -> Self::Owned<T> {
         use crate::reactor::op::sockets;
 
-        sockets::shutdown(slot, socket::How::BOTH)
+        sockets::shutdown(sq::Descriptor::Fixed(slot), socket::How::BOTH)
             .flags(sq::Flags::HARD_LINK | sq::Flags::SKIP_SUCCESS)
             .user_data(complete)
     }
 }
 
-impl probe::Source for Backend {
-    type Range = Range;
-    type Release<T: token::Codec, L: memory::raw::Canary, P: Copy> = Released<T, L, P>;
-    type Cleanup<T: token::Codec, L: memory::raw::Canary, P: Copy> = Recover<T, L, P>;
-    type Payload = Payload;
-    type Accept<T: token::Codec> = Accepted<T>;
-
-    type Session<T: token::Codec, L: memory::raw::Canary> = Session<T, L>;
-
-    type Outcome<T: complete::raw::Token, P: Copy> = Outcome<T, P>;
-    type Waiting<T: token::Codec, S> = Waiting<S, T>;
-}
-
-impl create::Source for Backend {
-    type Primary = Primary;
-    type Failure<T: token::Codec> = Fault<T>;
-    type Resources<
-        T: token::Codec,
-        L: memory::raw::Canary,
-        P: Copy + From<Self::Primary> + From<memory::Error>,
-    > = Resources<T, L, P>;
-}
-
-impl token::Source for Backend {
-    type Token<C: host::Context> = Encoded<C>;
-}
-
 impl admit::Native for Backend {
+    type Request<'a> = Borrowed<'a>;
     type Selection = native::raw::Index;
     type Permit = ();
     type Error<F> = Infallible;

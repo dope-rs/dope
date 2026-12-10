@@ -7,10 +7,7 @@ use dope_sys::{
 };
 
 use crate::driver::{
-    result::{
-        self, Kernel,
-        poll::{Missing, Operation},
-    },
+    result::poll::{Missing, Operation},
     route::indices,
 };
 
@@ -20,15 +17,9 @@ pub enum Cause {
     Timeout {
         requested: time::Duration,
     },
-    Submit {
-        cause: result::Kernel,
-    },
-    Wait {
-        cause: result::Kernel,
-    },
-    Cancel {
-        cause: result::Kernel,
-    },
+    Submit(crate::Errno),
+    Wait(crate::Errno),
+    Cancel(crate::Errno),
     System {
         operation: Operation,
         fault: crate::Errno,
@@ -51,20 +42,14 @@ pub enum Cause {
 
 impl<E, C> From<enter::Poll<E, C>> for Cause
 where
-    Kernel: From<E> + From<C>,
+    crate::Errno: From<E> + From<C>,
 {
     fn from(error: enter::Poll<E, C>) -> Self {
         match error {
             enter::Poll::Timeout { requested: span } => Self::Timeout { requested: span },
-            enter::Poll::Submit(cause) => Self::Submit {
-                cause: Kernel::from(cause),
-            },
-            enter::Poll::Wait(cause) => Self::Wait {
-                cause: Kernel::from(cause),
-            },
-            enter::Poll::Cancel(cause) => Self::Cancel {
-                cause: Kernel::from(cause),
-            },
+            enter::Poll::Submit(cause) => Self::Submit(cause.into()),
+            enter::Poll::Wait(cause) => Self::Wait(cause.into()),
+            enter::Poll::Cancel(cause) => Self::Cancel(cause.into()),
         }
     }
 }

@@ -139,8 +139,7 @@ impl<'d> Control<'d> {
         target: route::Operation<'d, ID>,
         ready: ready::Target<'d>,
     ) -> Result<Pending<'d, ID>, error::Arm> {
-        let (_, ready) = ready.receive();
-        let lease = self.key.arm(ready)?;
+        let lease = self.key.arm(ready.key().raw())?;
         Ok(Pending {
             lease,
             driver: self.driver,
@@ -170,8 +169,7 @@ impl<'d> Slot<'_, 'd> {
         target: route::Operation<'d, ID>,
         ready: ready::Target<'d>,
     ) -> Result<Pending<'d, ID>, error::Arm> {
-        let (_, ready) = ready.receive();
-        let lease = self.entry.arm(ready)?;
+        let lease = self.entry.arm(ready.key().raw())?;
         Ok(Pending {
             lease,
             driver: self.driver,

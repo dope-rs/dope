@@ -45,7 +45,7 @@ impl<'a, 'd> Admission<'a, 'd> {
     {
         // SAFETY: the caller retains the admitted slot and immutable graph.
         unsafe {
-            admit::raw::Retain::<Host<Backend>>::send_msg(
+            admit::raw::Retain::<Host>::send_msg(
                 self.native,
                 <Backend as Source<native::Context>>::target(fd.slot()),
                 message,

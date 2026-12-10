@@ -2,13 +2,11 @@ use std::{fmt, io::stderr, marker, mem, num, os::fd::AsFd as _, process};
 
 use crate::io::fd;
 
-pub use returned::Returned;
 pub use source::Source;
 
 pub mod errno;
 pub mod raw;
 
-mod returned;
 mod source;
 
 /// Exact value observed in the thread-local errno slot after a rejected syscall.
@@ -62,33 +60,6 @@ impl Value {
     }
 }
 
-/// Canonical kernel-operation and descriptor-table failures for every backend.
-/// Diagnostics retain the backend's exact failure without a second error domain.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Diagnostic<S> {
-    Setup(crate::Errno),
-    Enter(crate::Errno),
-    FileUpdate(crate::Errno),
-    Probe(crate::Errno),
-    FileTable(crate::Errno),
-    RingRegister(crate::Errno),
-    BufferRegister(crate::Errno),
-    BufferUnregister(crate::Errno),
-    Cancel(crate::Errno),
-    FileRange(crate::Errno),
-    Map(crate::Errno),
-    Unmap(crate::Errno),
-    Fault(crate::Errno),
-    FileIndex(S),
-    FileOccupied(S),
-}
-
-impl<S> From<crate::Errno> for Diagnostic<S> {
-    fn from(cause: crate::Errno) -> Self {
-        Self::Fault(cause)
-    }
-}
-
 /// Native failures that prevent releasing worker or driver storage, or an armed watchdog.
 #[derive(Debug)]
 pub enum Fatal<'a> {
@@ -96,7 +67,7 @@ pub enum Fatal<'a> {
     TimerDelete(crate::Errno),
     TimerRefresh(crate::Errno),
     /// Native retirement failed while borrowed driver storage remains live.
-    Retirement(&'a dyn fmt::Debug),
+    Retirement(fmt::Arguments<'a>),
 }
 
 impl Fatal<'_> {

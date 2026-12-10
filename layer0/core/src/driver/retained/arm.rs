@@ -43,7 +43,7 @@ pub enum Resume {
 
 #[must_use]
 pub struct Arming<'a, 'd, Tag: route::Tag> {
-    state: &'a mut State<'d, Tag>,
+    pub(crate) state: &'a mut State<'d, Tag>,
 }
 
 impl<'d, Tag: route::Tag> Arming<'_, 'd, Tag> {
@@ -152,7 +152,7 @@ impl<'d, Tag: route::Tag> State<'d, Tag> {
         }
     }
 
-    pub(in crate::driver::retained) fn operation(&self) -> route::Operation<'d, Tag> {
+    pub(crate) fn operation(&self) -> route::Operation<'d, Tag> {
         route::Space {
             driver: self.driver,
         }
@@ -160,7 +160,7 @@ impl<'d, Tag: route::Tag> State<'d, Tag> {
         .dispatch()
     }
 
-    pub(in crate::driver::retained) fn apply(
+    pub(crate) fn apply(
         &mut self,
         flight: Result<flight::Flight<'d, Tag::Class>, result::SubmitError>,
     ) -> Submission {

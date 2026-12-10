@@ -4,48 +4,55 @@ use dope_sys::table::permit;
 use o3::{
     alloc,
     alloc::array,
+    base::num::Step,
     depot::{self, capacity, queue::links},
 };
 
 mod support;
 pub(crate) use support::Support;
 
-/// Central generation-exact FIFO permit state.
-///
-/// The key lifetime is invariant and cannot be widened independently of the
-/// storage that owns it.
+type Node<G> = depot::raw::Node<Cell<MaybeUninit<G>>>;
+
+/// Central FIFO with one generation per registered slot.
 #[repr(transparent)]
-pub struct Fifo<Key: permit::raw::Key, I: depot::raw::Compact> {
-    slots: array::raw::Block<
-        depot::raw::Node<Cell<MaybeUninit<Key>>>,
-        capacity::Count,
-        links::raw::Chain,
-    >,
+pub struct Fifo<G: Step, I: depot::raw::Compact> {
+    slots: array::raw::Block<Node<G>, capacity::Count, links::raw::Chain>,
     index: marker::PhantomData<fn(I) -> I>,
 }
 
-impl<Key: permit::raw::Key, I: depot::raw::Compact> Fifo<Key, I> {
-    fn take_inner<const CANCEL: bool>(&self, index: I, key: Key) -> permit::State<Key> {
-        use permit::State;
-
-        let identity = key.identity();
+impl<G: Step, I: depot::raw::Compact> Fifo<G, I> {
+    fn take_inner<const CANCEL: bool>(&self, index: I, epoch: G) -> permit::State {
         let raw = index.into_raw() as usize;
         let Some(node) = self.slots.get(raw) else {
-            return State::Stale;
+            return permit::State::Stale;
         };
-        let hook = node.hook();
-        if hook.is_vacant(raw) {
-            return State::Gone;
+        if node.hook().is_vacant(raw) {
+            return permit::State::Gone;
         }
-        // SAFETY: both the linked and parked hook retain the key written at admission.
+        // SAFETY: the admitted node has a linked or parked registration.
+        unsafe { self.take_live::<CANCEL>(node, raw, epoch) }
+    }
+
+    /// # Safety
+    /// The node is at this offset and has a linked or parked registration.
+    unsafe fn take_live<const CANCEL: bool>(
+        &self,
+        node: &Node<G>,
+        raw: usize,
+        epoch: G,
+    ) -> permit::State {
+        use permit::State;
+
+        // SAFETY: both the linked and parked hook retain the generation written at admission.
         let resident = unsafe { node.get().assume_init() };
-        if resident.identity() != identity {
+        if resident != epoch {
             return State::Stale;
         }
         // SAFETY: this slot is within the admitted compact capacity.
         let index = unsafe { <links::Index as depot::raw::Word>::from_offset(raw) };
+        let hook = node.hook();
         if hook.try_unpark(index).is_some() {
-            return State::Granted(resident);
+            return State::Granted;
         }
         if CANCEL {
             // SAFETY: this non-vacant, non-parked hook belongs to the sole FIFO.
@@ -61,8 +68,8 @@ impl<Key: permit::raw::Key, I: depot::raw::Compact> Fifo<Key, I> {
     }
 }
 
-impl<Key: permit::raw::Key, I: depot::raw::Compact> permit::Queue for Fifo<Key, I> {
-    type Key = Key;
+impl<G: Step, I: depot::raw::Compact> permit::Queue for Fifo<G, I> {
+    type Generation = G;
     type Index = I;
     type Capability = Support;
 
@@ -70,19 +77,20 @@ impl<Key: permit::raw::Key, I: depot::raw::Compact> permit::Queue for Fifo<Key, 
         Ok(Support::Available)
     }
 
-    fn try_arm(
+    fn arm(
         &self,
         &Support::Available: &Self::Capability,
         index: I,
-        key: Key,
-    ) -> Result<(), Key> {
+        epoch: G,
+    ) -> Result<(), permit::State> {
         let raw = index.into_raw() as usize;
-        let node = self.slots.get(raw).ok_or(key)?;
+        let node = self.slots.get(raw).ok_or(permit::State::Stale)?;
         let hook = node.hook();
         if !hook.is_vacant(raw) {
-            return Err(key);
+            // SAFETY: the admitted node has a linked or parked registration.
+            return Err(unsafe { self.take_live::<false>(node, raw, epoch) });
         }
-        node.set(MaybeUninit::new(key));
+        node.set(MaybeUninit::new(epoch));
         // SAFETY: this represented vacancy owns its key and detached hook.
         unsafe {
             let index = <links::Index as depot::raw::Word>::from_offset(raw);
@@ -93,25 +101,15 @@ impl<Key: permit::raw::Key, I: depot::raw::Compact> permit::Queue for Fifo<Key, 
         Ok(())
     }
 
-    fn cancel(
-        &self,
-        &Support::Available: &Self::Capability,
-        index: I,
-        key: Key,
-    ) -> permit::State<Key> {
-        self.take_inner::<true>(index, key)
+    fn cancel(&self, &Support::Available: &Self::Capability, index: I, epoch: G) -> permit::State {
+        self.take_inner::<true>(index, epoch)
     }
 
-    fn take(
-        &self,
-        &Support::Available: &Self::Capability,
-        index: I,
-        key: Key,
-    ) -> permit::State<Key> {
-        self.take_inner::<false>(index, key)
+    fn take(&self, &Support::Available: &Self::Capability, index: I, epoch: G) -> permit::State {
+        self.take_inner::<false>(index, epoch)
     }
 
-    fn grant_one(&self, &Support::Available: &Self::Capability) -> Option<(I, Key)> {
+    fn grant_one(&self, &Support::Available: &Self::Capability) -> Option<(I, G)> {
         let index = self.slots.state().first()?;
         // SAFETY: the front is in the admitted index domain and owns its initialized key.
         unsafe {
@@ -126,7 +124,7 @@ impl<Key: permit::raw::Key, I: depot::raw::Compact> permit::Queue for Fifo<Key, 
     }
 }
 
-impl<Key: permit::raw::Key, I: depot::raw::Compact> permit::Create for Fifo<Key, I> {
+impl<G: Step, I: depot::raw::Compact> permit::Create for Fifo<G, I> {
     fn try_new(capacity: usize) -> Result<Self, alloc::Error> {
         if capacity > u32::MAX as usize || (capacity != 0 && capacity - 1 > I::MAX as usize) {
             return Err(alloc::Error::Overflow);

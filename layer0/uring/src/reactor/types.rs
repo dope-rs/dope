@@ -1,5 +1,7 @@
 use std::mem;
 
+use dope_sys::io::file;
+
 #[repr(C)]
 pub struct OpenHow {
     flags: u64,
@@ -8,11 +10,16 @@ pub struct OpenHow {
 }
 
 impl OpenHow {
-    pub(crate) const fn new(flags: u64, mode: u64, resolve: u64) -> Self {
+    pub const fn beneath<const NO_SYMLINKS: bool>(flags: file::Open, mode: file::Mode) -> Self {
+        let links = if NO_SYMLINKS {
+            libc::RESOLVE_NO_SYMLINKS
+        } else {
+            libc::RESOLVE_NO_MAGICLINKS
+        };
         Self {
-            flags,
-            mode,
-            resolve,
+            flags: flags.raw() as u32 as u64,
+            mode: mode.raw() as u64,
+            resolve: libc::RESOLVE_BENEATH | links,
         }
     }
 }

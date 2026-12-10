@@ -14,18 +14,16 @@ impl Range {
     pub(crate) const fn new(position: bounded::raw::U32<1, { 1 << 24 }>) -> Self {
         Self(num::NonZero::<u32>::MIN.saturating_add(position.get() - 1))
     }
-}
 
-impl accept::Range for Range {
-    type Target = sq::Fixed;
-    type Value = bounded::raw::U32<0, { i32::MAX as u32 }>;
-
-    fn fixed(&self) -> Self::Target {
+    pub(in crate::reactor::ring) fn fixed(&self) -> sq::Fixed {
         let bytes = (self.0.get() - 1).to_le_bytes();
         sq::Fixed::from_le([bytes[0], bytes[1], bytes[2]])
     }
 
-    fn accepted(&self, value: Self::Value) -> Result<Self::Target, accept::Outside> {
+    pub(in crate::reactor::ring) fn accepted(
+        &self,
+        value: bounded::raw::U32<0, { i32::MAX as u32 }>,
+    ) -> Result<sq::Fixed, accept::Outside> {
         if value.get() >= 1 << 24 {
             return Err(accept::Outside::Abi(value));
         }

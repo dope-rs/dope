@@ -1,8 +1,5 @@
 use dope_sys::{
-    io::{
-        reactor::complete::message::{Cut, Output as _},
-        socket::addr,
-    },
+    io::{reactor::complete::message::Cut, socket::addr},
     probe::receive::{self, Corrupt, Failure},
 };
 

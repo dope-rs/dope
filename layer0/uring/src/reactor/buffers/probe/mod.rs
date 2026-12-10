@@ -1,7 +1,7 @@
 use dope_sys::memory;
-pub(crate) use payload::Payload;
+pub use payload::Payload;
 
-use crate::reactor::buffers::{self, Pending};
+use crate::reactor::buffers::{self, cleanup::Pending};
 
 mod payload;
 

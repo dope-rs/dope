@@ -1,24 +1,27 @@
 pub mod common;
 
+use crate::common::slots::Slots;
+use dope_kqueue::reactor::watch;
+use dope_kqueue::store::table;
+
 use std::{num::NonZeroUsize, ops::ControlFlow, time::Duration};
 
-use dope_kqueue::Backend;
+use dope_kqueue::reactor::input;
 use dope_sys::{
     Errno,
     engine::admit,
     io::{
         reactor::{
             complete::{Queue as _, Vacancy as _},
-            read::{self, Arm as _},
-            ready::{self, Poll as _, delivery},
+            read,
+            ready::{Poll as _, delivery},
         },
         socket::accept,
     },
     table::{
-        self, Files as _,
+        Files as _,
         change::{Changes as _, Interest as _},
         closed,
-        registry::State as _,
     },
 };
 use o3::mem::quota;
@@ -26,16 +29,14 @@ use o3::mem::quota;
 use crate::common::{
     Failure,
     cancel::{Context, Event, pending::Pending},
-    slots::{
-        Slots,
-        inputs::{Layout, Physical},
-    },
+    slots::inputs::{Layout, Physical},
     socket::try_pair,
 };
 
-type Poll = <Backend as ready::Source>::Poll<Slots, Failure>;
-type Files = <Backend as table::Source>::Files<Slots>;
-type Arm<'a> = <Backend as read::Source>::Arm<'a, Context, Event, Poll>;
+type Files = table::Files<Slots>;
+type Poll = watch::Poll<Slots, Failure>;
+
+type Arm<'a> = input::Arm<'a, Context, Event, Poll>;
 
 #[test]
 fn full_keeps_owner() {

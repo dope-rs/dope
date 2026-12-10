@@ -3,12 +3,7 @@ use dope_sys::{
     io::{
         reactor::{
             complete::Vacancy,
-            read::Arm as _,
-            ready::{
-                delivery::entry::Create as _,
-                store::{Exec, State as _, submit},
-            },
-            retry,
+            ready::{self, delivery::entry::Create as _},
         },
         request,
         socket::{Domain, Kind, Prepare as _},
@@ -17,8 +12,9 @@ use dope_sys::{
 
 use crate::{
     Backend,
-    reactor::{Key, Slot},
+    reactor::{Key, Slot, State, entry::event::Event},
     sockets::Handle,
+    store::buffer::Buffer,
 };
 
 /// Native state and its reserved completion cell, before host flight commitment.
@@ -39,15 +35,14 @@ impl<'a, S, V> Guard<'a, S, V> {
     }
 }
 
-impl<'a, C, V> admit::Guard<C> for Guard<'a, C::State, V>
+impl<'a, C, V> admit::Guard<C> for Guard<'a, State<C>, V>
 where
-    C: submit::Context<Handle = Handle> + admit::Context<Native = Backend, Key = Key<C>>,
-    C::Context: 'a,
-    V: Vacancy<Event = <C::Context as Exec>::Event>,
+    C: ready::Driver<Handle = Handle> + admit::Context<Native = Backend, Key = Key<C>>,
+    V: Vacancy<Event = Event<C, Buffer>>,
     C::Inputs: request::Context<Target = Slot<C>, Outbound = C::Outbound>,
 {
     fn socket(self, slot: C::Outbound, domain: Domain, key: Key<C>) {
-        self.vacant.push(C::Created::created(
+        self.vacant.push(V::Event::created(
             key,
             slot,
             Backend::open(domain, Kind::Stream),
@@ -67,6 +62,6 @@ where
     }
 
     fn shutdown(self, slot: Slot<C>, key: Key<C>) {
-        retry::raw::Write::shutdown(&mut self.state.write(), key, slot, self.vacant);
+        self.state.write().shutdown(key, slot, self.vacant);
     }
 }

@@ -1,8 +1,5 @@
 use crate::{error::Returned, reactor::cq::Value};
-use dope_sys::{
-    io::reactor::complete::{self, Decode},
-    kernel::Returned as _,
-};
+use dope_sys::io::reactor::complete::Decode;
 
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
 #[repr(transparent)]
@@ -20,14 +17,8 @@ impl Outcome {
     pub const fn from_error(code: dope_sys::Errno) -> Self {
         Self(-code.code().get())
     }
-}
 
-impl complete::Outcome for Outcome {
-    type Value = Value;
-    type Invalid = Invalid;
-    type Returned = Returned;
-
-    fn decode(self) -> Decode<Value, Invalid> {
+    pub fn decode(self) -> Decode<Value, Invalid> {
         let raw = self.0;
         if let Some(value) = Value::new(raw as u32) {
             return Decode::Value(value);
@@ -38,15 +29,15 @@ impl complete::Outcome for Outcome {
         }
     }
 
-    fn is_zero(self) -> bool {
+    pub fn is_zero(self) -> bool {
         self.0 == 0
     }
 
-    fn is_error(self) -> bool {
+    pub fn is_error(self) -> bool {
         self.0 < 0 && self.0 != i32::MIN
     }
 
-    fn canceled(self) -> Result<(), Returned> {
+    pub fn canceled(self) -> Result<(), Returned> {
         if self.0 == -libc::ENOENT || self.0 == -libc::ECANCELED || self.0 == -libc::EALREADY {
             Ok(())
         } else {
@@ -54,7 +45,7 @@ impl complete::Outcome for Outcome {
         }
     }
 
-    fn bytes(self) -> Result<Result<Value, dope_sys::Errno>, Returned> {
+    pub fn bytes(self) -> Result<Result<Value, dope_sys::Errno>, Returned> {
         match self.decode() {
             Decode::Value(value) => Ok(Ok(value)),
             Decode::Error(code) => Ok(Err(code)),
@@ -62,7 +53,7 @@ impl complete::Outcome for Outcome {
         }
     }
 
-    fn unit(self) -> Result<Result<(), dope_sys::Errno>, Returned> {
+    pub fn unit(self) -> Result<Result<(), dope_sys::Errno>, Returned> {
         match self.decode() {
             Decode::Value(value) if value.get() == 0 => Ok(Ok(())),
             Decode::Value(value) => Err(Returned::value(value)),
@@ -71,7 +62,7 @@ impl complete::Outcome for Outcome {
         }
     }
 
-    fn shutdown(self) -> Result<(), Returned> {
+    pub fn shutdown(self) -> Result<(), Returned> {
         if self.0 != 0 && self.0 & !i32::from(libc::POLLIN | libc::POLLHUP | libc::POLLRDHUP) == 0 {
             Ok(())
         } else {
@@ -79,14 +70,14 @@ impl complete::Outcome for Outcome {
         }
     }
 
-    fn stopped(self) -> Result<(), Returned> {
+    pub fn stopped(self) -> Result<(), Returned> {
         if self.0 == -libc::ECANCELED {
             return Ok(());
         }
         self.shutdown()
     }
 
-    fn aborted(self) -> Result<(), Returned> {
+    pub fn aborted(self) -> Result<(), Returned> {
         if self.0 == -libc::ECANCELED {
             Ok(())
         } else {

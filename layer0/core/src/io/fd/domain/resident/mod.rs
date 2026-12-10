@@ -20,10 +20,8 @@ const STATE_BITS: u32 = 3;
 const PHASE_BITS: u32 = 2;
 const PHASE_VALUE_MASK: u64 = (1_u64 << PHASE_BITS) - 1;
 const PHASE_MASK: u64 = PHASE_VALUE_MASK << route::AUX_SHIFT;
-const LEASE_VALUE: u8 = 1 << PHASE_BITS;
-const LEASE_MASK: u64 = (LEASE_VALUE as u64) << route::AUX_SHIFT;
-const STATE_VALUE_MASK: u64 = (1_u64 << STATE_BITS) - 1;
-const STATE_MASK: u64 = STATE_VALUE_MASK << route::AUX_SHIFT;
+const LEASE_MASK: u64 = 1_u64 << (route::AUX_SHIFT + PHASE_BITS);
+const STATE_MASK: u64 = ((1_u64 << STATE_BITS) - 1) << route::AUX_SHIFT;
 const LIFECYCLE_SHIFT: u32 = route::AUX_SHIFT + STATE_BITS;
 const LIFECYCLE_MASK: u64 = (u16::MAX as u64) << LIFECYCLE_SHIFT;
 const EXHAUSTED_SHIFT: u32 = LIFECYCLE_SHIFT + u16::BITS;
@@ -141,26 +139,18 @@ impl Store {
         version: num::Generation,
         target: route::Token,
     ) {
-        if let Some(entry) = self.resolve(index, version) {
-            entry.set_target(target);
+        if let Some(entry) = self.current(index, version) {
+            entry.words.publish(target);
         }
     }
 
-    pub(super) fn target(
-        &self,
-        index: indices::SlotIndex,
-        version: num::Generation,
-    ) -> Option<route::Token> {
-        let entry = self.rows.get(index)?;
-        if entry.generation.get() != version {
-            return None;
-        }
-        entry.dispatch()
+    pub(super) fn can_activate(&self, index: indices::SlotIndex, version: num::Generation) -> bool {
+        self.current(index, version)
+            .is_some_and(|entry| entry.words.can_dispatch())
     }
 
     pub(super) fn target_at(&self, index: indices::SlotIndex) -> Option<route::Token> {
-        let entry = self.rows.get(index)?;
-        entry.dispatch()
+        self.rows.get(index)?.words.dispatch()
     }
 
     pub(in crate::io::fd) fn lifecycle(&self, slot: handles::PhysicalSlot) -> Lifecycle<'_> {
@@ -177,10 +167,10 @@ impl Store {
         }
     }
 
-    fn resolve(&self, index: indices::SlotIndex, version: num::Generation) -> Option<Entry<'_>> {
-        let entry = self.rows.get(index)?;
-        (entry.generation.get() == version && entry.phase() == Phase::Ready && entry.has_lease())
-            .then_some(entry)
+    fn current(&self, index: indices::SlotIndex, version: num::Generation) -> Option<Entry<'_>> {
+        self.rows
+            .get(index)
+            .filter(|entry| entry.generation.get() == version)
     }
 }
 
@@ -238,15 +228,6 @@ impl Entry<'_> {
     fn claim(&self) {
         self.words.identity().set(0);
         self.set_status(Phase::Ready, true);
-    }
-
-    fn set_target(&self, target: route::Token) {
-        self.words
-            .publish(target, STATE_VALUE_MASK as u8, LEASE_VALUE);
-    }
-
-    fn dispatch(&self) -> Option<route::Token> {
-        self.words.dispatch(STATE_VALUE_MASK as u8, LEASE_VALUE)
     }
 }
 

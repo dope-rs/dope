@@ -43,6 +43,7 @@ struct Cell {
 union Value {
     free: FreeIndex,
     target: route::Token,
+    stream: ready::DynamicIndex,
     task: (ready::Record, Link),
     root: ([Link; 2], u64),
     _retired: (),
@@ -66,7 +67,7 @@ impl Tile {
         Self {
             cells: array::from_fn(|lane| {
                 let offset = (tile * TILE_SLOTS + lane) as u32;
-                let index = layout.descriptors.raw() + offset;
+                let index = layout.dynamic + offset;
                 let (value, kind) = if index >= layout.capacity.raw() {
                     (Value { _retired: () }, Kind::Retired)
                 } else {
@@ -123,15 +124,20 @@ impl<'a> Resident<'a> {
         if self.generation() != key.epoch() {
             return None;
         }
-        let task = match self.kind() {
-            Kind::Dispatch => None,
-            Kind::Task => Some(self.cell),
-            Kind::Free | Kind::Reserved | Kind::Topology | Kind::Retired => return None,
-        };
-        Some(Entry {
-            index: key.dense(),
-            task,
-        })
+        match self.kind() {
+            Kind::Dispatch => Some(Entry::dispatch(key.dense())),
+            Kind::Stream => {
+                // SAFETY: the live stream projection selected this union arm.
+                Some(Entry::dispatch(unsafe {
+                    (*self.cell.value.as_ptr()).stream
+                }))
+            }
+            Kind::Task => Some(Entry {
+                index: key.dense(),
+                task: Some(self.cell),
+            }),
+            Kind::Free | Kind::Reserved | Kind::Topology | Kind::Retired => None,
+        }
     }
 }
 
@@ -235,7 +241,7 @@ impl Slots {
     ) -> Resident<'_, I::State> {
         let index = index.code();
         let raw = index.get() - 1;
-        let dynamic = (raw - self.header().descriptors.raw()) as usize;
+        let dynamic = (raw - self.header().dynamic) as usize;
         let tile = dynamic / TILE_SLOTS;
         let lane = dynamic % TILE_SLOTS;
         // SAFETY: exact index capabilities name live ready slots. `Local` is
@@ -289,6 +295,17 @@ impl Slots {
         key.dispatch()
     }
 
+    pub(in crate::driver::schedule::ready) fn stream<'a>(
+        &'a self,
+        key: ReservedKey<'a>,
+        stream: ready::DynamicIndex,
+    ) -> DispatchKey<'a, true> {
+        let resident = self.resident(&key);
+        resident.cell.value.set(Value { stream });
+        resident.set_kind(Kind::Stream);
+        key.dispatch()
+    }
+
     pub(in crate::driver::schedule::ready) fn task<'a>(
         &'a self,
         key: ReservedKey<'a>,
@@ -317,9 +334,9 @@ impl Slots {
         key.topology()
     }
 
-    pub(in crate::driver::schedule::ready) fn unroute<'a>(
+    pub(in crate::driver::schedule::ready) fn unroute<'a, const STREAM: bool>(
         &'a self,
-        key: DispatchKey<'a>,
+        key: DispatchKey<'a, STREAM>,
     ) -> ReservedKey<'a> {
         let resident = self.resident(&key);
         resident.set_kind(Kind::Reserved);

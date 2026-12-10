@@ -1,6 +1,6 @@
 use crate::{memory::buffer::canary, probe};
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Checked<P, O, E, I, L, C, F> {
     Wait(probe::Cause<P, O, E>),
     MissingBuffer(P),

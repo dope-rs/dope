@@ -7,7 +7,7 @@ mod span;
 
 pub(crate) use capacity::Capacity;
 pub(crate) use length::Length;
-pub(crate) use output::Output;
+pub use output::Output;
 use span::Span;
 
 type Error = message::Error<Capacity, Length>;

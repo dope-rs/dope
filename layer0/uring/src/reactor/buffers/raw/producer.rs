@@ -1,18 +1,25 @@
 use std::{marker, mem, num, slice, sync::atomic};
 
 use dope_sys::{
-    io::Close,
-    memory,
+    io::{Close, reactor::complete},
+    kernel, memory,
     memory::{
         Context as _,
-        buffer::{self, Index as _, provided},
+        buffer::{self, provided},
     },
+    ring::ready,
 };
+use o3::mem::slot;
 
-use crate::reactor::{
-    buffers::{self, Open, Selected},
-    cq::Buffer,
-    mappings, ring,
+use crate::{
+    error,
+    reactor::{
+        buffers::{self, Selected, cleanup::Open},
+        cq::flags::Buffer,
+        mappings, register,
+        register::owned,
+        ring,
+    },
 };
 
 #[repr(C)]
@@ -160,6 +167,57 @@ impl<L: memory::raw::Receive> Close for Producer<L> {
 
     fn try_close(self) -> Result<(), Self::State> {
         self.entries.try_close()
+    }
+}
+
+type Failure<T, L> = ready::Error<
+    ring::Ring<T>,
+    Producer<L>,
+    Open<L>,
+    register::Attempt<T>,
+    owned::Registered<T>,
+    kernel::Errno<error::Register<22>>,
+>;
+
+impl<L: memory::raw::Receive> Producer<L> {
+    /// # Safety
+    /// Keep this exact Context live until the reactor and every returned owner close.
+    pub unsafe fn ready<'p, T: complete::raw::Token>(
+        ring: ring::Ring<T>,
+        context: &buffers::raw::Context<L>,
+        failed: slot::raw::Vacant<'p, Failure<T, L>>,
+    ) -> Result<ring::Ready<T, L>, slot::Occupied<'p, Failure<T, L>>> {
+        let producer = match <Self as provided::Producer>::new(context) {
+            Ok(producer) => producer,
+            Err(error) => return Err(failed.insert(ready::Error::Open { ring, error })),
+        };
+        let mut attempt = mem::MaybeUninit::uninit();
+        let mut ring = match ring.try_register(slot::raw::Vacant::new(&mut attempt)) {
+            Ok(ring) => ring,
+            Err(attempt) => {
+                let error = attempt.take().0;
+                return Err(failed.insert(ready::Error::Registration { error, producer }));
+            }
+        };
+        let error = match ring
+            .registry()
+            .buffer(&mut producer.registration(buffers::GROUP))
+        {
+            Ok(()) => {
+                return Ok(ring::Ready {
+                    owner: owned::Buffered {
+                        owner: ring,
+                        storage: producer,
+                    },
+                });
+            }
+            Err(error) => error,
+        };
+        Err(failed.insert(ready::Error::Provided {
+            error,
+            ring,
+            producer,
+        }))
     }
 }
 

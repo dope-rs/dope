@@ -3,9 +3,10 @@ mod open;
 mod source;
 
 use std::{
-    mem,
+    iter, mem,
     num::NonZero,
     os::fd::{AsFd, AsRawFd as _, BorrowedFd, OwnedFd},
+    slice,
 };
 
 use dope_sys::{
@@ -14,7 +15,7 @@ use dope_sys::{
         fd,
         file::{self, metadata, watch::Event},
         pipe,
-        reactor::{complete, submit},
+        reactor::complete,
         socket::addr,
     },
     kernel,
@@ -35,21 +36,33 @@ impl Metadata {
 
     /// # Safety
     /// A successful native operation initialized this output and ended access.
+    pub unsafe fn try_kind_len(&self) -> Result<(file::Kind, file::Offset), metadata::Error> {
+        // SAFETY: the successful native writer initialized the complete statx.
+        Self::kind_len(unsafe { self.0.assume_init_ref() })
+    }
+
+    /// # Safety
+    /// A successful native operation initialized this output and ended access.
     pub unsafe fn try_result(
         &self,
     ) -> Result<(file::Kind, file::Offset, Option<metadata::Identity>), metadata::Error> {
         // SAFETY: the successful native writer initialized the complete statx.
         let raw = unsafe { self.0.assume_init_ref() };
+        let (kind, len) = Self::kind_len(raw)?;
+        let identity = (raw.stx_mask & libc::STATX_INO != 0).then(|| metadata::Identity {
+            device: libc::makedev(raw.stx_dev_major, raw.stx_dev_minor),
+            inode: raw.stx_ino,
+        });
+        Ok((kind, len, identity))
+    }
+
+    fn kind_len(raw: &libc::statx) -> Result<(file::Kind, file::Offset), metadata::Error> {
         if let Some(missing) = NonZero::new(Self::MASK & !raw.stx_mask) {
             return Err(metadata::Error::Missing(missing));
         }
         let size =
             file::Offset::new(raw.stx_size).ok_or(metadata::Error::Overflow(raw.stx_size))?;
-        let identity = (raw.stx_mask & libc::STATX_INO != 0).then_some(metadata::Identity {
-            device: libc::makedev(raw.stx_dev_major, raw.stx_dev_minor),
-            inode: raw.stx_ino,
-        });
-        Ok((file::Kind::from_mode(raw.stx_mode.into()), size, identity))
+        Ok((file::Kind::from_mode(raw.stx_mode.into()), size))
     }
 }
 
@@ -102,7 +115,7 @@ impl Deferred {
         fields.command.address = self.address as u64;
         fields.command.offset = (self.length.get() as u64).to_ne_bytes();
         // SAFETY: construction retained this address through completion.
-        unsafe { submit::raw::Vacancy::push(vacancy, sq::Borrowed::new(entry), token) };
+        unsafe { vacancy.push(sq::Borrowed::new(entry), token) };
     }
 }
 
@@ -125,6 +138,17 @@ pub struct Watch {
 impl Watch {
     /// Observes moved-in entries and invalidation of one fixed directory.
     pub fn try_new(path: &std::ffi::CStr) -> Result<Self, Errno> {
+        Self::register(path, libc::IN_MOVED_TO | libc::IN_DONT_FOLLOW)
+    }
+
+    const CHANGES: u32 = libc::IN_CREATE
+        | libc::IN_DELETE
+        | libc::IN_MOVED_FROM
+        | libc::IN_MODIFY
+        | libc::IN_CLOSE_WRITE
+        | libc::IN_ATTRIB;
+
+    fn register(path: &std::ffi::CStr, mask: u32) -> Result<Self, Errno> {
         // SAFETY: init transfers one descriptor or leaves this thread's errno.
         let file = unsafe {
             <OwnedFd as fd::raw::Adopt>::try_adopt::<Backend, Errno>(libc::inotify_init1(
@@ -136,11 +160,7 @@ impl Watch {
             libc::inotify_add_watch(
                 file.as_raw_fd(),
                 path.as_ptr(),
-                libc::IN_MOVED_TO
-                    | libc::IN_MOVE_SELF
-                    | libc::IN_DELETE_SELF
-                    | libc::IN_ONLYDIR
-                    | libc::IN_DONT_FOLLOW,
+                mask | libc::IN_MOVE_SELF | libc::IN_DELETE_SELF | libc::IN_ONLYDIR,
             )
         };
         // SAFETY: add_watch returns a nonnegative watch id or -1 with unchanged errno.
@@ -160,10 +180,8 @@ impl AsFd for Watch {
 
 pub struct Events<'a>(&'a [u8]);
 
-impl<'a> Iterator for Events<'a> {
-    type Item = Event<'a>;
-
-    fn next(&mut self) -> Option<Self::Item> {
+impl<'a> Events<'a> {
+    fn next_record(&mut self) -> Option<(u32, &'a [u8])> {
         if self.0.is_empty() {
             return None;
         }
@@ -178,11 +196,20 @@ impl<'a> Iterator for Events<'a> {
         // SAFETY: the native length bounds this complete record within the admitted read.
         let (record, rest) = unsafe { self.0.split_at_unchecked(HEADER + event.len as usize) };
         self.0 = rest;
-        Some(match event.mask & !libc::IN_ISDIR {
-            libc::IN_MOVED_TO => Event::MovedIn(&record[HEADER..]),
+        Some((event.mask, &record[HEADER..]))
+    }
+}
+
+impl<'a> Iterator for Events<'a> {
+    type Item = Event<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (mask, name) = self.next_record()?;
+        Some(match mask & !libc::IN_ISDIR {
+            libc::IN_MOVED_TO => Event::MovedIn(name),
             libc::IN_Q_OVERFLOW => Event::Overflow,
             // SAFETY: every admitted native record carries a nonzero event mask.
-            _ => Event::Invalidated(unsafe { NonZero::new_unchecked(event.mask) }),
+            _ => Event::Invalidated(unsafe { NonZero::new_unchecked(mask) }),
         })
     }
 }
@@ -194,6 +221,45 @@ unsafe impl file::raw::Directory for Backend {
     type Stream = Stream;
     type Watch = Watch;
     type Events<'a> = Events<'a>;
+    const WATCH_CHANGES: bool = true;
+
+    fn watch_dir(dir: BorrowedFd<'_>) -> Result<Option<Watch>, Errno> {
+        use std::{ffi::CStr, io::Write as _};
+
+        let mut path = [0; 32];
+        if write!(&mut path[..], "/proc/self/fd/{}", dir.as_raw_fd()).is_err() {
+            unreachable!("fdpath");
+        }
+        let Ok(path) = CStr::from_bytes_until_nul(&path) else {
+            unreachable!("fdpath");
+        };
+        Watch::register(path, libc::IN_MOVED_TO | Watch::CHANGES).map(Some)
+    }
+
+    fn read_changes<'a>(
+        watch: &Watch,
+        output: &'a mut [mem::MaybeUninit<u8>; 4096],
+    ) -> Result<impl Iterator<Item = Option<&'a [u8]>>, Errno> {
+        // SAFETY: read may initialize only this exclusive, fixed-size destination.
+        let count = unsafe {
+            let raw = libc::read(
+                watch.file.as_raw_fd(),
+                output.as_mut_ptr().cast(),
+                output.len(),
+            );
+            kernel::raw::Status::from_count(raw).try_count::<Backend, Errno>()?
+        };
+        // SAFETY: a successful inotify read initialized exactly this many complete records.
+        let mut events =
+            Events(unsafe { slice::from_raw_parts(output.as_ptr().cast(), count.get()) });
+        Ok(iter::from_fn(move || {
+            let (mask, name) = events.next_record()?;
+            Some(
+                (mask & (Watch::CHANGES | libc::IN_MOVED_TO) != 0 && !name.is_empty())
+                    .then_some(name),
+            )
+        }))
+    }
 
     unsafe fn watch_events<'a>(_: &Self::Watch, bytes: &'a [u8]) -> Self::Events<'a> {
         Events(bytes)

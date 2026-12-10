@@ -36,7 +36,7 @@ use dope_core::{
         socket::{
             install::{self, Install},
             option::Tuning,
-            peer, pending,
+            pending,
         },
     },
 };
@@ -116,11 +116,7 @@ pub(crate) fn try_wait<'e, 'd, ID: route::Identity, const N: usize, P>(
 ) -> Result<(P, [Option<Completion<'d>>; N]), Failure<'e>> {
     let count = Cell::new(0);
     let mut done = Ok([const { None }; N]);
-    let seen = Seen {
-        count: &count,
-        expected: targets.iter().flatten().count(),
-        first: None,
-    };
+    let seen = Seen::new(&count, targets.iter().flatten().count());
     PROPAGATE
         .run(
             core,
@@ -129,7 +125,8 @@ pub(crate) fn try_wait<'e, 'd, ID: route::Identity, const N: usize, P>(
                 done: &mut done,
                 count: &count,
             },
-            |app| app.drive_on(Duration::from_secs(1), seen),
+            (),
+            |app| app.drive(Duration::from_secs(1), seen),
         )
         .map_err(|cause| Failure::Session(slot::raw::Vacant::new(error).insert(cause)))?
         .map_err(Failure::Drive)?;
@@ -250,45 +247,6 @@ impl<'d> root::Root<'d> for Bind<'_> {
                 common::DATAGRAM,
             ))
         }
-    }
-}
-
-pub struct Query<'a, 'd> {
-    pub flights: &'a flight::raw::Slots<'d, KeyTag<0>>,
-    pub target: route::Target<'d, KeyTag<0>>,
-    pub fd: Option<Descriptor<'d>>,
-    pub probe: Option<&'a mut Option<Descriptor<'d>>>,
-    pub abandon: bool,
-}
-
-impl<'d> root::Root<'d> for Query<'_, 'd> {
-    type Output = (
-        Option<Result<peer::Query<'d>, pending::Rejection<'d>>>,
-        Option<Result<peer::Query<'d>, pending::Rejection<'d>>>,
-    );
-    fn poll(context: root::Context<'_, 'd, Self>) -> Poll<Self::Output> {
-        let (this, _, _, driver) = context.into_parts();
-        let this = this.get_mut();
-        let result = match this.fd.take() {
-            Some(fd) => Some(this.flights.peer(driver, this.target, fd)),
-            None => None,
-        };
-        let probe = if matches!(&result, Some(Ok(peer::Query::Pending(_)))) {
-            match this.probe.as_deref_mut().and_then(Option::take) {
-                Some(listener) => Some(this.flights.peer(driver, this.target, listener)),
-                None => None,
-            }
-        } else {
-            None
-        };
-        let result = match result {
-            Some(Ok(peer::Query::Pending(pending))) if this.abandon => {
-                drop(pending);
-                None
-            }
-            result => result,
-        };
-        Poll::Ready((result, probe))
     }
 }
 

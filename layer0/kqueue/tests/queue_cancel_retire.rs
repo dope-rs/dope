@@ -1,23 +1,27 @@
 use crate::common::slots::inputs::Layout;
 pub mod common;
 
+use crate::common::slots::Slots;
+use dope_kqueue::reactor::watch;
+use dope_kqueue::store::table;
+
 use std::{array, iter, num::NonZeroUsize, os::fd::AsRawFd as _, time::Duration};
 
-use dope_kqueue::Backend;
+use dope_kqueue::reactor::input::{self, sealed};
 use dope_sys::{
     Errno,
     io::{
         reactor::{
             complete::Queue as _,
-            read::{self, Arm as _, raw::Entry as _},
+            read::{self, Entry as _},
             ready::{self, Failures, Poll as _},
         },
         socket::accept,
     },
     table::{
-        self, Files as _,
+        Files as _,
         change::{self, Changes as _, Delete as _, Id as _, Interest as _, raw::Batch as _},
-        registry::{self, Entry as _, Occupied as _, State as _},
+        registry::{self, Entry as _, Occupied as _},
     },
 };
 use o3::{depot::map::Plan, mem::quota};
@@ -28,15 +32,17 @@ use crate::common::{
         Context, Event,
         pending::{Pending, insert},
     },
-    slots::{Slots, inputs::Physical},
+    slots::inputs::Physical,
 };
 
-type Poll = <Backend as ready::Source>::Poll<Slots, Failure>;
-type Files = <Backend as table::Source>::Files<Slots>;
-type Entry = <Backend as read::Source>::Entry<Context>;
-type Registry = <Backend as read::Source>::Registry<Context>;
+type Files = table::Files<Slots>;
+type Poll = watch::Poll<Slots, Failure>;
+
+type Entry = sealed::Slot<Context>;
+use dope_kqueue::reactor::input::sealed::registry::Reads;
+
 type Id = <Entry as registry::Entry>::File;
-type Arm<'a> = <Backend as read::Source>::Arm<'a, Context, Event, Poll>;
+type Arm<'a> = input::Arm<'a, Context, Event, Poll>;
 
 #[test]
 fn accept_keeps_cause() {
@@ -53,7 +59,7 @@ fn accept_keeps_cause() {
             NonZeroUsize::MIN.saturating_add(2)
         };
         if cause == registry::Failure::Slot {
-            pending.reads = Registry::try_new(Plan::fixed::<1>()).expect("short registry");
+            pending.reads = Reads::<Context>::try_new(Plan::fixed::<1>()).expect("short registry");
         } else if cause == registry::Failure::TargetFull {
             let id = Id::new(Physical::at::<0>(), pending.peer.as_raw_fd());
             assert!(
@@ -85,7 +91,7 @@ fn accept_keeps_cause() {
 #[test]
 fn prepare_rolls() {
     let mut pending = Pending::try_new().expect("pending fixture");
-    let mut reads = Registry::try_new(Plan::fixed::<4>()).expect("registry storage");
+    let mut reads = Reads::<Context>::try_new(Plan::fixed::<4>()).expect("registry storage");
     let file = pending
         .files
         .raw(Physical::at::<1>())
@@ -158,7 +164,7 @@ fn plan_commits() {
 #[test]
 fn remove_holds() {
     let mut pending = Pending::try_new().expect("pending fixture");
-    let mut reads = Registry::try_new(Plan::fixed::<4>()).expect("registry storage");
+    let mut reads = Reads::<Context>::try_new(Plan::fixed::<4>()).expect("registry storage");
     let raw = pending.peer.as_raw_fd();
     let id = Id::new(Physical::at::<3>(), raw);
     let key = NonZeroUsize::MIN;
@@ -181,7 +187,7 @@ fn remove_holds() {
 
 #[test]
 fn keeps_registry_identity() {
-    let mut reads = Registry::try_new(Plan::fixed::<4>()).expect("registry");
+    let mut reads = Reads::<Context>::try_new(Plan::fixed::<4>()).expect("registry");
     let physical = [
         Physical::at::<0>(),
         Physical::at::<1>(),

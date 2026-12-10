@@ -5,17 +5,13 @@ pub mod borrows;
 pub mod bounds;
 mod capacity;
 pub mod conn;
-mod current;
 pub mod entries;
 mod key;
 mod sealed;
 
 use std::{hash, marker};
 
-use o3::{
-    alloc,
-    depot::arena::slab::{external, external::shared},
-};
+use o3::depot::arena::slab::external;
 
 use crate::driver::route;
 
@@ -86,34 +82,12 @@ impl<Tag: route::Tag> hash::Hash for Parts<Tag> {
 }
 
 pub use capacity::Capacity;
-pub use current::Current;
 pub use key::Key;
 pub use sealed::slab::Slab;
 
 const _: () = {
     assert!(std::mem::size_of::<Parts<route::KeyTag<1>>>() == 2 * std::mem::size_of::<u64>());
 };
-
-pub struct CellSlab<T, Tag: route::Tag> {
-    inner: shared::Storage<T, route::Epoch, Tag>,
-}
-
-impl<T, Tag: route::Tag> CellSlab<T, Tag> {
-    /// Reserves the complete interior-mutable target table transactionally.
-    pub fn try_new(cap: Capacity) -> Result<Self, alloc::Error> {
-        Ok(Self {
-            inner: shared::Storage::try_new(cap.0)?,
-        })
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.inner.is_empty()
-    }
-
-    pub fn raw(&self) -> route::raw::Cell<'_, T, Tag> {
-        route::raw::Cell { inner: &self.inner }
-    }
-}
 
 #[derive(Clone, Debug)]
 pub struct Iter(Range<u32>);

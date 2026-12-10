@@ -16,23 +16,26 @@ use dope_sys::{
     table::{
         Error, Files as _,
         change::{self, Interest as _},
-        registry::{self, Entry as _, Occupied as _, State as _, Vacancy as _},
+        registry::{self, Entry as _, Occupied as _, Vacancy as _},
     },
 };
 
 use crate::{
-    reactor::input::{File, Key, Kind, Slot},
-    store::{registry::Registry, table::Files},
+    reactor::input::{
+        File, Key, Kind,
+        sealed::{Slot, registry::Reads},
+    },
+    store::table::Files,
 };
 
 pub struct Arm<'a, C: read::Context, E, P> {
     pub(super) files: &'a mut Files<C::Slots>,
-    pub(super) reads: &'a mut Registry<C>,
+    pub(super) reads: &'a mut Reads<C>,
     pub(super) poll: &'a mut P,
     event: PhantomData<fn() -> E>,
 }
 
-impl<'a, C, E, P> read::Arm<'a, C, E, P> for Arm<'a, C, E, P>
+impl<'a, C, E, P> Arm<'a, C, E, P>
 where
     C: read::Context,
     E: read::Complete<Key = C::Key, Flow = C::Flow>,
@@ -42,12 +45,7 @@ where
             Failure: ready::Failure<Operation = C::Operation>,
         >,
 {
-    type Files = Files<C::Slots>;
-    type Entry = Slot<C>;
-    type Registry = Registry<C>;
-    type Failure = P::Failure;
-
-    fn new(files: &'a mut Self::Files, reads: &'a mut Self::Registry, poll: &'a mut P) -> Self {
+    pub fn new(files: &'a mut Files<C::Slots>, reads: &'a mut Reads<C>, poll: &'a mut P) -> Self {
         Self {
             files,
             reads,
@@ -56,7 +54,7 @@ where
         }
     }
 
-    fn accept_one(
+    pub fn accept_one(
         &mut self,
         key: C::Key,
         slot: <C::Slots as change::raw::Slots>::Physical,
@@ -71,7 +69,7 @@ where
         );
     }
 
-    fn accept_many(
+    pub fn accept_many(
         &mut self,
         key: C::Key,
         slot: <C::Slots as change::raw::Slots>::Physical,
@@ -80,7 +78,7 @@ where
         self.start(slot, key, Kind::Accept((None, E::MORE)), vacant);
     }
 
-    fn recv(
+    pub fn recv(
         &mut self,
         key: C::Key,
         slot: <C::Slots as change::raw::Slots>::Physical,
@@ -89,7 +87,7 @@ where
         self.start(slot, key, Kind::Recv, vacant);
     }
 
-    fn message<I: request::Context>(
+    pub fn message<I: request::Context>(
         &mut self,
         key: C::Key,
         fd: &I::Datagram<'_>,
@@ -105,7 +103,7 @@ where
         );
     }
 
-    fn try_cancel<F: From<Self::Failure>>(
+    pub fn try_cancel<F: From<P::Failure>>(
         self,
         key: C::Key,
         family: Family,
@@ -132,7 +130,7 @@ where
         Ok(())
     }
 
-    fn enable(&mut self, file: File<C>, key: C::Key) -> Enabled {
+    pub fn enable(&mut self, file: File<C>, key: C::Key) -> Enabled {
         match self
             .poll
             .execute(|| self.files.read(file), P::Failure::from)
@@ -146,7 +144,7 @@ where
         }
     }
 
-    fn finish(&mut self, id: Key) {
+    pub fn finish(&mut self, id: Key) {
         if let Some(call) = self.reads.take(id) {
             self.delete(call.file());
         }

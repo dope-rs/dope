@@ -32,7 +32,7 @@ const OVER: num::NonZero<usize> = num::NonZero::<usize>::MIN.saturating_add(sche
 #[test]
 fn resume_refunds_delivery() {
     use common::{driver::Shutdown, wake::Seen};
-    use dope_core::{driver::retained::flight, executor::session};
+    use dope_core::{driver::retained::flight, executor::session, io::socket::raw::Endpoint};
     use std::cell::Cell;
 
     const COUNT: usize = 200;
@@ -48,6 +48,7 @@ fn resume_refunds_delivery() {
             let driver = core.driver();
             let (socket, _) =
                 Install::adopt_udp(&mut *driver, socket.into()).expect("adopt shutdown socket");
+            let socket = Descriptor::from(socket);
             let flights = driver
                 .storage()
                 .try_flights(flight::Need::<KeyTag<7>>::new(flight::Capacity::fixed::<
@@ -63,8 +64,7 @@ fn resume_refunds_delivery() {
             });
             for target in &targets {
                 drop(
-                    flights
-                        .shutdown(&mut *driver, &socket, *target)
+                    unsafe { Endpoint::shutdown(&socket, &mut *driver, &flights, *target) }
                         .expect("queue terminal shutdown"),
                 );
             }
@@ -75,21 +75,15 @@ fn resume_refunds_delivery() {
                 .run(
                     core,
                     Shutdown {
-                        socket: Descriptor::from(socket),
+                        socket,
                         targets,
                         seen: &mut seen,
                         total: &total,
                     },
+                    (),
                     |app| {
                         let first = app
-                            .drive_on(
-                                Duration::from_secs(1),
-                                Seen {
-                                    count: &total,
-                                    expected: COUNT,
-                                    first: None,
-                                },
-                            )
+                            .drive(Duration::from_secs(1), Seen::new(&total, COUNT))
                             .expect("terminal shutdown completions");
                         if consts::OS == "macos" {
                             assert_eq!(first, COUNT);

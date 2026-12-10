@@ -14,6 +14,7 @@ pub enum Failure {
     Syscall(crate::Errno),
     Registration(registry::Failure),
     Setup(Setup),
+    Option(crate::Errno),
     Capacity { close: Result<(), crate::Errno> },
     Retired(handles::PhysicalSlot),
     Quarantined(handles::PhysicalSlot),

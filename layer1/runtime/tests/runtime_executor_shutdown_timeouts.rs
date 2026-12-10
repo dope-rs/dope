@@ -28,7 +28,7 @@ fn timeout_reuses_session() {
             let start = clock.now();
             {
                 let error = PROPAGATE
-                    .run_for(
+                    .run(
                         sess,
                         Stall {
                             done: Rc::clone(&done),
@@ -63,7 +63,7 @@ fn timeout_reuses_session() {
             let reuse = clock.now();
             assert!(
                 PROPAGATE
-                    .run_for(sess, Empty {}, TIMEOUT, |_| {
+                    .run(sess, Empty {}, TIMEOUT, |_| {
                         assert!(clock.now() >= reuse);
                     })
                     .is_ok(),

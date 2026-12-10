@@ -1,15 +1,18 @@
 pub mod common;
 
+use crate::common::slots::Slots;
+use dope_kqueue::reactor::watch;
+
 use std::{iter, num::NonZeroUsize, os::fd::AsRawFd as _};
 
-use dope_kqueue::Backend;
+use dope_kqueue::output::{self, pending};
 use dope_sys::{
     Errno,
     engine::admit,
     io::reactor::{
         complete::{self, Queue as _, Vacancy as _},
-        ready::{self, Poll as _},
-        retry::{self, Entry as _, Occupied as _, State as _, raw::Write as _},
+        ready::Poll as _,
+        retry::{self, Entry as _, Occupied as _, State as _},
     },
     table::{
         Files as _,
@@ -23,13 +26,14 @@ use crate::common::{
         Context,
         write::{Blocked, Outcome, Write},
     },
-    slots::{Slots, inputs::Physical},
+    slots::inputs::Physical,
 };
 
-type Poll = <Backend as ready::Source>::Poll<Slots, Failure>;
-type Pending = <Backend as retry::Source>::Pending<Context>;
+type Poll = watch::Poll<Slots, Failure>;
+
+type Pending = pending::Pending<Context>;
 type File = <Pending as retry::Entry>::File;
-type Retry<'a> = <Backend as retry::Source>::Retry<'a, Context, Write, Poll>;
+type Retry<'a> = output::raw::Retry<'a, Context, Write, Poll>;
 
 #[test]
 fn cancel_keeps_indices() {

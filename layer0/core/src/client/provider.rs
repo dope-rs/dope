@@ -1,5 +1,4 @@
 use crate::driver::{
-    life::domain,
     settings,
     settings::{claim, errors},
 };
@@ -57,7 +56,7 @@ pub enum Build<E, N> {
     Native(N),
 }
 
-type Observation<'a, R> = Result<R, (domain::Unmap, &'a R)>;
+type Observation<'a, R> = Result<R, (crate::Unmap, &'a R)>;
 
 type Run<B, T, E, X> =
     Result<(Result<T, E>, Option<session::Shutdown>), lending::Error<B, Infallible, X>>;
@@ -69,7 +68,7 @@ pub enum Cause<'a, B, E, X> {
     Output(&'a E),
     Session(session::Cause<'a, X>),
     Close {
-        failure: domain::Unmap,
+        failure: crate::Unmap,
         retained: Result<Result<(), &'a E>, crate::BranchError<&'a B, session::Cause<'a, X>>>,
     },
 }

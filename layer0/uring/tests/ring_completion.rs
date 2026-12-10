@@ -1,6 +1,6 @@
 pub mod common;
 
-use std::{array, time::Duration};
+use std::{array, mem, time::Duration};
 
 use dope_sys::{
     Errno,
@@ -9,30 +9,21 @@ use dope_sys::{
         Close as _,
         reactor::{
             Full,
-            complete::{
-                Decode, Drain as _, Entry, Flags as _, Head as _, Inspect as _, Outcome as _,
-                Parts, flags, flags::Meta as _,
-            },
-            submit::{self, Control as _, Poll as _, Queue as _, Ready as _},
+            complete::{Decode, Parts, flags},
+            submit::{self, Control as _, Poll as _},
         },
     },
-    probe::{self, Outcome as _},
-    ring::{
-        Access as _, Complete as _, Owner as _, Source,
-        enter::{self, Enter},
-        inspect::Inspect as _,
-        prepare::Prepare as _,
-        register::{Registered as _, Registry as _},
-    },
+    probe,
+    ring::enter,
 };
 use dope_uring::Backend;
-use o3::base::num::bounded;
+use dope_uring::reactor::{cq::outcome::Outcome, ring, ring::enter::Timeout};
+use o3::{base::num::bounded, mem::slot};
 
 use crate::common::ring::{BATCH_WIDTH, BATCHES, CAPACITY, Ring as _, Token};
 
-type Checked = <Backend as probe::Source>::Outcome<Token, u8>;
+type Checked = ring::Outcome<Token, u8>;
 type Poll<'a> = <Backend as submit::Control>::Poll<'a, Token>;
-type Timeout<'a> = <<Backend as Source>::Enter<'a, Token> as Enter>::Timeout;
 
 #[test]
 fn cancel_all_accepts_count() {
@@ -54,7 +45,7 @@ fn cancel_all_accepts_count() {
         // SAFETY: `reader` remains live until the cancelled poll CQE is consumed
         // and the ring is closed below.
         let vacancy = queue.try_one().expect("poll submission capacity");
-        let prepared = unsafe { submit::raw::Vacancy::borrow(vacancy, poll.entry()) };
+        let prepared = unsafe { vacancy.borrow(poll.entry()) };
         prepared.push();
     }
     assert!(ring.enter().try_submit().is_ok(), "poll submission");
@@ -74,7 +65,7 @@ fn cancel_all_accepts_count() {
     let parts = entry.into_parts();
     let expected = Parts {
         token: TOKEN,
-        outcome: <<Backend as Source>::Entry<Token> as Entry>::Outcome::from_error(Errno::CANCELED),
+        outcome: Outcome::from_error(Errno::CANCELED),
         flags: parts.flags,
     };
     let done = Checked::new(parts, 7).expect("valid cancellation flags");
@@ -105,7 +96,7 @@ fn multishot_keeps_tail() {
         // SAFETY: `reader` remains live through every multishot CQE and ring
         // teardown in this test.
         let vacancy = queue.try_one().expect("multishot poll capacity");
-        let prepared = unsafe { submit::raw::Vacancy::borrow(vacancy, poll.entry()) };
+        let prepared = unsafe { vacancy.borrow(poll.entry()) };
         prepared.push();
     }
 
@@ -166,10 +157,10 @@ fn multishot_keeps_tail() {
 
 #[test]
 fn batches_wrap() {
-    let ring = Backend::try_ring::<{ CAPACITY }, { CAPACITY * 2 }>(true).expect("ring fixture");
+    let mut ring = Backend::try_ring::<{ CAPACITY }, { CAPACITY * 2 }>(true).expect("ring fixture");
     let files = bounded::raw::U32::<1, { u32::MAX }>::exact::<16>();
     let range = bounded::raw::U32::<1, { u32::MAX }>::exact::<8>();
-    let mut ring = ring.prepare(files, Some(range)).expect("ring admission");
+    ring.prepare(files, Some(range)).expect("ring admission");
 
     assert!(ring.inspect().is_ok());
 
@@ -179,7 +170,10 @@ fn batches_wrap() {
         matches!(canceled, Ok(count) if count.get() == 0)
             || matches!(canceled, Err(errno) if errno.is_code(Errno::NOT_FOUND))
     );
-    let mut ring = ring.try_register().expect("ring registration failed");
+    let mut place = mem::MaybeUninit::uninit();
+    let mut ring = ring
+        .try_register(slot::raw::Vacant::new(&mut place))
+        .expect("ring registration failed");
     assert_eq!(ring.refresh().get(), 0);
 
     for batch in 0..BATCHES {
@@ -240,7 +234,7 @@ fn commit_tracks_tail() {
     {
         let queue = ring.sq();
         let vacancy = queue.try_one().expect("nop submission capacity");
-        let prepared = submit::raw::Vacancy::prepare(vacancy, &nop);
+        let prepared = vacancy.prepare(&nop);
         prepared.push();
     }
     assert!(matches!(
@@ -277,7 +271,7 @@ fn large_backing_reopens() {
         let mut ring = Backend::try_ring::<8192, 65536>(false).expect("large ring backing");
         let entry = Backend::nop(Token(sequence));
         let vacancy = ring.sq().try_one().expect("large ring submission");
-        submit::raw::Vacancy::prepare(vacancy, &entry).push();
+        vacancy.prepare(&entry).push();
         let timeout = Timeout::try_from(Duration::from_secs(1)).expect("completion duration");
         ring.enter()
             .try_wait(Some(timeout))
@@ -306,7 +300,7 @@ fn inspection_retains_head() {
             .sq()
             .try_acquire()
             .expect("acquired submission capacity");
-        submit::raw::Vacancy::prepare(vacancy, &entry).push();
+        vacancy.prepare(&entry).push();
         assert!(matches!(ring.sq().try_acquire(), Err(Full)));
         let timeout = Timeout::try_from(Duration::from_secs(1)).expect("completion duration");
         ring.enter()

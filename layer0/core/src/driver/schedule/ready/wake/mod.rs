@@ -1,8 +1,8 @@
 pub mod fanout;
-pub mod handoff;
 pub mod queue;
 pub(in crate::driver) mod resident;
 pub mod store;
+pub mod stream;
 pub mod table;
 mod waker;
 

@@ -1,8 +1,7 @@
-use crate::io::reactor::ready::{delivery::Decoded, store::Exec};
+use crate::io::reactor::ready::{Driver, Key, delivery::Decoded};
 
-pub trait Decode: Exec {
+pub trait Decode: Driver {
     /// # Safety
     /// The value was returned by this driver's registered kernel queue.
-    unsafe fn decode(raw: usize) -> Decoded<Self::Key>;
-    const SHUTDOWN: Self::Event;
+    unsafe fn decode(raw: usize) -> Decoded<Key<Self>>;
 }

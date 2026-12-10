@@ -1,6 +1,6 @@
 //! Ownership and lifetime contracts.
 
-use o3::base::marker::ThreadBound;
+use o3::base::{cell::region, marker::ThreadBound, num::Epoch};
 use std::{convert::Infallible, marker};
 
 pub mod client;
@@ -14,25 +14,31 @@ pub mod topology;
 
 pub use dope_sys::{self, Errno};
 use dope_sys::{
-    engine::{Removal, Source, Storage, admit},
+    engine::{Removal, Source, Storage, admit, shutdown},
+    kernel,
     table::permit,
 };
 use driver::{
     life::native::{Context, Receive, host::Host},
     receive,
-    result::{IoOperation, Kernel, poll},
-    schedule::ready::Stored,
-    storage::Failure,
+    result::poll,
 };
 pub use o3;
 
 type LocalMarker<T> = marker::PhantomData<(fn(T) -> T, ThreadBound)>;
-type Engine = <Backend as Source<Host<Backend>>>::Backend;
-type Resources = <Backend as Storage<Context, Receive, Failure, (IoOperation, Kernel)>>::Cleanup;
-type Released = <Backend as Storage<Context, Receive, Failure, (IoOperation, Kernel)>>::Release;
+type Regions<'d> = (
+    region::Token<region::Identity<'d>>,
+    region::Token<region::Identity<'d, 1>>,
+);
+type Engine = <Backend as Source<Host>>::Backend;
+type Primary = <Backend as Storage<Context, Receive>>::Primary;
+type Removed = <Backend as Storage<Context, Receive>>::Removed;
+type Resources = <Backend as Storage<Context, Receive>>::Cleanup;
+type Released = <Backend as Storage<Context, Receive>>::Release;
 type RemoveSlot = <Backend as Removal>::Slot;
-type ReleasePrimary = ((IoOperation, Kernel), RemoveSlot);
-type Permits = <Backend as permit::Source>::Queue<Stored, receive::Index>;
+type ReleasePrimary = (Removed, RemoveSlot);
+type Unmap = shutdown::Failure<<Backend as kernel::Source>::Unmap>;
+type Permits = <Backend as permit::Source>::Queue<Epoch, receive::Index>;
 use dope_sys::table::token::host;
 use driver::retained::flight::{Arena, Echo};
 

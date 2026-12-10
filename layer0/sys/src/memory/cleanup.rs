@@ -1,12 +1,17 @@
 use std::convert::Infallible;
 
+use o3::mem::slot::Occupied;
+
 /// Retained storage cleanup preserves its primary error across every retry.
 pub trait Cleanup<P>: Sized {
     type Error;
 
     fn primary(&self) -> P;
     fn failure(&self) -> Self::Error;
-    fn try_close(self, report: impl FnMut(Self::Error)) -> Result<P, Self>;
+    fn try_close<'p>(
+        state: Occupied<'p, Self>,
+        report: impl FnMut(Self::Error),
+    ) -> Result<P, Occupied<'p, Self>>;
 }
 
 impl<P> Cleanup<P> for Infallible {
@@ -20,7 +25,10 @@ impl<P> Cleanup<P> for Infallible {
         match *self {}
     }
 
-    fn try_close(self, _: impl FnMut(Self::Error)) -> Result<P, Self> {
-        match self {}
+    fn try_close<'p>(
+        state: Occupied<'p, Self>,
+        _: impl FnMut(Self::Error),
+    ) -> Result<P, Occupied<'p, Self>> {
+        match *state {}
     }
 }

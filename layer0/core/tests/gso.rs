@@ -38,13 +38,14 @@ fn unpublished_segments() -> Result<(), &'static str> {
     let mut bytes = Vec::with_capacity(32);
     let pointer = bytes.as_ptr();
     let capacity = bytes.capacity();
-    let mut batch = GsoBatch::new(limits, &mut bytes);
+    let mut batch = GsoBatch::new(limits, &mut bytes, 12);
     let mut packet = batch.reserve(8, 0).ok_or("reservation")?;
     let mut out = packet.out();
     assert!(out.write_slice(b"stale").is_ok());
     write::Commit::commit(out);
     for body in [b"123456!!".as_slice(), b"ab!!"] {
         let mut packet = batch.reserve(8, 0).ok_or("reservation")?;
+        assert_eq!(packet.capacity(), body.len());
         let mut out = packet.out();
         assert!(out.write_slice(body).is_ok());
         write::Commit::commit(out);

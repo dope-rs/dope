@@ -1,13 +1,12 @@
 use dope_core::io::{
+    socket::msg,
     transfer,
     transfer::{Len, progress},
 };
-use o3::buffer::{
-    self,
-    raw::{Chunks as _, Scatter as _},
-};
+use o3::buffer::raw::{Chunks as _, Scatter as _};
 
-use crate::common::file::Message;
+use crate::common::file::Offer;
+use std::array;
 
 pub mod common;
 
@@ -31,12 +30,6 @@ fn positive_sum_bounds() {
         one.checked_add(Len::fixed::<{ transfer::MAX_BYTES - 1 }>()),
         Ok(max)
     );
-}
-
-#[test]
-fn positive_sum_overflow() {
-    let max = transfer::NonZero::fixed_size::<{ transfer::MAX_BYTES }>();
-
     assert!(matches!(
         max.checked_add(Len::fixed::<1>()),
         Err(cause) if cause.actual() == transfer::MAX_BYTES + 1
@@ -48,11 +41,14 @@ fn positive_sum_overflow() {
 }
 
 #[test]
-fn keeps_positive_remainder() {
+fn distinguishes_exhaustion() {
     let partial = Len::fixed::<2>().checked_sub(Len::fixed::<1>());
 
-    assert!(matches!(partial, Some(rest) if rest.into_nonzero().get() == 1));
-    assert!(Len::fixed::<1>().checked_sub(Len::fixed::<1>()).is_none());
+    assert_eq!(partial, Some(Len::fixed::<1>()));
+    assert_eq!(
+        Len::fixed::<1>().checked_sub(Len::fixed::<1>()),
+        Some(Len::ZERO)
+    );
     assert!(Len::fixed::<1>().checked_sub(Len::fixed::<2>()).is_none());
 }
 
@@ -63,17 +59,32 @@ fn progress_keeps_bounds() {
     assert!(state.left() == Len::fixed::<7>());
     assert!(next.left() == Len::fixed::<4>());
     assert!(next.len() == Len::fixed::<3>());
+
+    let Err(cause) = state.try_extend(Len::fixed::<8>()) else {
+        unreachable!("capacity");
+    };
+    assert!(cause.requested() == Len::fixed::<8>());
+    assert!(cause.available() == Len::fixed::<7>());
 }
 
 #[test]
-fn reports_excess() {
-    let state = progress::State::new(Len::fixed::<7>());
-    let cause = (state.try_extend(Len::fixed::<8>()))
-        .err()
-        .expect("extension beyond remaining capacity succeeded");
+fn completes_prefix() {
+    use progress::raw::Confirmed;
 
-    assert!(cause.requested() == Len::fixed::<8>());
-    assert!(cause.available() == Len::fixed::<7>());
+    let mut state = progress::State::new(Len::fixed::<7>());
+    let prefix = Len::fixed::<3>();
+    assert!(Confirmed::within(Len::fixed::<4>(), prefix).is_none());
+    let (credit, _) = Confirmed::within(Len::ZERO, prefix).expect("zero completion");
+    assert!(unsafe { credit.advance(&mut state) }.is_continue());
+    assert_eq!(state.left(), Len::fixed::<7>());
+
+    let (credit, _) = Confirmed::within(prefix, prefix).expect("submitted prefix");
+    assert!(unsafe { credit.advance(&mut state) }.is_continue());
+    assert_eq!(state.left(), Len::fixed::<4>());
+
+    let tail = state.left();
+    let (credit, _) = Confirmed::within(tail, tail).expect("remaining extent");
+    assert!(unsafe { credit.advance(&mut state) }.is_break());
 }
 
 #[test]
@@ -101,66 +112,76 @@ fn scatter_commits_prefix() {
 }
 
 #[test]
-fn cursor_keeps_owner() {
-    let mut input = Message::default();
-    let mut chunks = {
-        let graph = input.view();
-        graph.chunks()
+fn offset_keeps_owner() {
+    let mut input = msg::raw::Storage::default();
+    let cursors: [_; 7] = {
+        let graph = Offer::message(&mut input, [b"", b"ab", b"", b"cdef", b""]);
+        assert!(graph.contiguous().is_none());
+        assert!(graph.cursor(7).is_none());
+        array::from_fn(|offset| graph.cursor(offset).expect("bounded offset"))
     };
-    let first = chunks
-        .take_bytes(3)
-        .map(|part| part.bytes())
-        .collect::<Vec<_>>();
-    assert_eq!(first, [b"ab".as_slice(), b"c".as_slice()]);
+    let mut chunks = cursors[0];
+    let prefix: Vec<_> = chunks.take_bytes(3).map(|part| part.bytes()).collect();
+    assert_eq!(prefix, [b"ab".as_slice(), b"c"]);
     assert_eq!(chunks.remaining(), 3);
-    let last = chunks
+    let suffix = chunks
         .take_bytes(usize::MAX)
         .next()
         .expect("remaining chunk");
-    assert_eq!(last.bytes(), b"def");
+    assert_eq!(suffix.bytes(), b"def");
     assert_eq!(chunks.remaining(), 0);
+    for (offset, mut cursor) in cursors.into_iter().enumerate() {
+        let bytes: Vec<_> = cursor
+            .take_bytes(usize::MAX)
+            .flat_map(|part| part.bytes())
+            .copied()
+            .collect();
+        assert_eq!(bytes, b"abcdef"[offset..]);
+        assert_eq!(cursor.remaining(), 0);
+    }
 }
 
 #[test]
 fn contiguous_keeps_owner() {
-    use std::mem::MaybeUninit;
-
-    use dope_core::io::socket::msg::raw::Vectored as _;
-    use dope_sys::io::socket::msg::Iovec;
-    use o3::depot::array;
-
+    let mut input = msg::raw::Storage::default();
     let bytes = b"ab";
-    let mut header = MaybeUninit::uninit();
-    let iovecs = [
-        MaybeUninit::new(Iovec::from_slice(bytes)),
-        MaybeUninit::uninit(),
-    ];
-    let view = {
-        // SAFETY: the borrowed descriptor retains two static bytes.
-        let graph = unsafe { (&mut header, &iovecs, array::Len::ONE, Len::fixed::<2>()).retain() };
-        graph.contiguous().expect("sole descriptor")
-    };
+    let view = Offer::message(&mut input, [bytes, b""])
+        .contiguous()
+        .expect("sole descriptor");
     assert_eq!(view.as_slice().as_ptr(), bytes.as_ptr());
     assert_eq!(view.as_slice(), bytes);
     assert_eq!(view.len(), Len::fixed::<2>());
-    assert!(Message::default().view().contiguous().is_none());
 }
 
 #[test]
-fn offset_keeps_owner() {
-    let mut input = Message::default();
-    assert!(buffer::raw::Chunks::cursor(&input.view(), 7).is_none());
-    for offset in 0..=6 {
-        let cursor = {
-            let graph = input.view();
-            buffer::raw::Chunks::cursor(&graph, offset).expect("bounded offset")
+fn vectored_offers() {
+    use std::io::ErrorKind::WouldBlock;
+
+    let mut input = msg::raw::Storage::default();
+    let mut cursor = Offer::message(&mut input, [b"", b"ab", b"c", b"", b"def", b""]).chunks();
+    let empty: &[&[u8]] = &[];
+    let cases = [
+        (0, empty, Err(WouldBlock)),
+        (6, &[b"ab", b"c", b"def"], Ok(1)),
+        (4, &[b"b", b"c", b"de"], Ok(0)),
+        (4, &[b"b", b"c", b"de"], Err(WouldBlock)),
+        (1, &[b"b"], Ok(1)),
+        (1, &[b"c"], Ok(1)),
+        (2, &[b"de"], Ok(1)),
+        (6, &[b"ef"], Ok(9)),
+    ];
+    for (cap, chunks, result) in cases {
+        let offered = cap.min(cursor.remaining());
+        let mut writer = Offer {
+            chunks: Some(chunks),
+            result,
         };
-        let mut chunks = cursor;
-        let bytes = chunks
-            .take_bytes(usize::MAX)
-            .flat_map(|part| part.bytes())
-            .copied()
-            .collect::<Vec<_>>();
-        assert_eq!(bytes, b"abcdef"[offset..]);
+        let written = cursor.write(Len::try_new(cap).expect("limit"), &mut writer);
+        assert_eq!(
+            written.map(Len::into_raw).map_err(|error| error.kind()),
+            result.map(|n| n.min(offered))
+        );
+        assert!(writer.chunks.is_none());
     }
+    assert_eq!(cursor.remaining(), 0);
 }

@@ -5,7 +5,11 @@ use o3::base::num::Epoch;
 use crate::common::driver::support::Targets as _;
 pub mod common;
 
-use std::time::{Duration, Instant};
+use std::{
+    pin::pin,
+    task::Poll,
+    time::{Duration, Instant},
+};
 
 use dope_core::driver::{
     route::indices::SlotIndex,
@@ -16,16 +20,17 @@ use dope_core::driver::{
         ready::{Readiness, wake::Waker},
     },
     settings,
-    settings::Schedule,
 };
 use dope_core::{
     Backend,
     dope_sys::io::fd::Fd,
-    executor::session::{self, Session},
+    executor::{
+        session::{self, Session},
+        task::{PollFn, Task, context::Context, time::sleep::Sleep},
+    },
 };
-use dope_test::harness::Executor;
 use dope_test::reclaim::Events;
-use settings::demands::slots::Slots;
+use dope_test::{fibers::Harness, harness::Executor};
 
 use crate::common::{driver::support::ROUTE, rt::profile};
 
@@ -46,17 +51,11 @@ fn preserves_nofile_limit() {
 
 #[test]
 fn outlives_scope_drop() {
-    let config =
-        Config::for_profile::<profile::Datagram<2, 8>>().with_domains(settings::Domain::ONE);
-    let config = config.set_schedule(settings::Schedule::fixed::<0, 0>().resolve(Schedule::new(
-        config.schedule().ready(),
-        Slots::fixed::<3>(),
-    )));
-    let mut reports = Events::default();
+    let config = profile::Datagram::timers::<3>();
     Executor((), config)
-        .try_run(&mut reports, |core| {
+        .try_clean(|core| {
             let timer = {
-                let mut scope = Session::admit::<(), (), ()>(core, (), None)
+                let mut scope = Session::admit::<(), (), ()>(core, (), ())
                     .map_err(|stopped| stopped.finish(session::PROPAGATE))
                     .expect("scope admission");
                 scope.driver().driver_ref().timer()
@@ -66,21 +65,11 @@ fn outlives_scope_drop() {
             assert!(matches!(timer.try_alarm(), Err(timer::Exhausted::Slots)));
         })
         .expect("native retirement");
-    let reports = reports.0;
-    assert!(
-        reports.is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
-    );
 }
 
 #[test]
 fn due_work_spends_budget() {
-    let config =
-        Config::for_profile::<profile::Datagram<2, 8>>().with_domains(settings::Domain::ONE);
-    let config = config.set_schedule(settings::Schedule::fixed::<0, 0>().resolve(Schedule::new(
-        config.schedule().ready(),
-        Slots::fixed::<{ 2 * schedule::LIMIT as u32 }>(),
-    )));
+    let config = profile::Datagram::timers::<{ 2 * schedule::LIMIT as u32 }>();
 
     let mut reports = Events::default();
     Executor((), config)
@@ -138,12 +127,7 @@ fn due_work_spends_budget() {
 
 #[test]
 fn zero_capacity_rejects() {
-    let config =
-        Config::for_profile::<profile::Datagram<2, 8>>().with_domains(settings::Domain::ONE);
-    let config = config.set_schedule(settings::Schedule::fixed::<0, 0>().resolve(Schedule::new(
-        config.schedule().ready(),
-        Slots::fixed::<0>(),
-    )));
+    let config = profile::Datagram::timers::<0>();
 
     let mut reports = Events::default();
     Executor((), config)
@@ -156,12 +140,7 @@ fn zero_capacity_rejects() {
 
 #[test]
 fn lease_gates_slot_reuse() {
-    let config =
-        Config::for_profile::<profile::Datagram<2, 8>>().with_domains(settings::Domain::ONE);
-    let config = config.set_schedule(settings::Schedule::fixed::<0, 0>().resolve(Schedule::new(
-        config.schedule().ready(),
-        Slots::fixed::<1>(),
-    )));
+    let config = profile::Datagram::timers::<1>();
 
     let mut reports = Events::default();
     Executor((), config)
@@ -190,7 +169,7 @@ fn lease_gates_slot_reuse() {
                 let due = moment.try_add(Duration::from_secs(1));
                 assert!(due.is_ok(), "armed deadline range");
                 let due = due.expect("armed deadline");
-                armed.arm(due, Waker::from(ready.target()));
+                armed.arm_once(due, Waker::from(ready.target()));
                 assert!(armed.is_armed());
                 assert!(matches!(timer.try_alarm(), Err(timer::Exhausted::Slots)));
                 assert!(
@@ -226,18 +205,24 @@ fn lease_gates_slot_reuse() {
             let reused = (timer.try_alarm()).expect("released timer slot");
             assert!(!reused.is_armed());
             assert!(matches!(timer.try_alarm(), Err(timer::Exhausted::Slots)));
+            let last = moment.clamp_add(Duration::MAX).into_raw();
+            let sampled = turn.begin_at(clock::Sample::new(last));
+            assert!(
+                reused
+                    .poll_start(
+                        &Duration::from_nanos(1),
+                        sampled.turn().clock().now(),
+                        Waker::from(ready.target()),
+                    )
+                    .is_ready()
+            );
         })
         .expect("native retirement");
 }
 
 #[test]
 fn rearm_replaces_delivery() {
-    let config =
-        Config::for_profile::<profile::Datagram<2, 8>>().with_domains(settings::Domain::ONE);
-    let config = config.set_schedule(settings::Schedule::fixed::<0, 0>().resolve(Schedule::new(
-        config.schedule().ready(),
-        Slots::fixed::<1>(),
-    )));
+    let config = profile::Datagram::timers::<1>();
 
     let mut reports = Events::default();
     Executor((), config)
@@ -267,13 +252,13 @@ fn rearm_replaces_delivery() {
             let late = late.expect("second deadline");
             assert!(
                 alarm
-                    .poll_until(&early, moment, Waker::from(first.target()))
+                    .poll_start(&early, moment, Waker::from(first.target()))
                     .is_pending()
             );
             alarm.arm(late, Waker::from(first.target()));
             assert!(
                 alarm
-                    .poll_after(&Duration::ZERO, moment, Waker::from(second.target()))
+                    .poll_start(&Duration::ZERO, moment, Waker::from(second.target()))
                     .is_pending()
             );
 
@@ -299,6 +284,7 @@ fn rearm_replaces_delivery() {
                     .is_pending()
             );
             assert_eq!(timer.earliest(), Some(next));
+            alarm.arm_once(early, Waker::from(second.target()));
             drop(active);
 
             {
@@ -310,20 +296,85 @@ fn rearm_replaces_delivery() {
 
             let mut active = turn.begin_at(clock::Sample::new(now + Duration::from_secs(4)));
             active.expire();
-            assert!(matches!(first.take(), Readiness::Ready));
-            assert!(matches!(second.take(), Readiness::Idle));
+            assert!(matches!(first.take(), Readiness::Idle));
+            assert!(matches!(second.take(), Readiness::Ready));
             assert!(!driver.ready().has_ready());
             assert!(
                 alarm
-                    .poll_until(&next, moment, Waker::from(first.target()))
+                    .poll_start(&next, moment, Waker::from(first.target()))
                     .is_ready()
             );
             assert!(
                 alarm
-                    .poll_until(&early, moment, Waker::from(first.target()))
+                    .poll_start(&early, moment, Waker::from(first.target()))
                     .is_ready()
             );
             assert_eq!(timer.earliest(), None);
         })
         .expect("native retirement");
+}
+
+#[test]
+fn sleep_admission() {
+    Executor((), profile::Datagram::timers::<1>())
+        .try_clean(|scope| {
+            let (_, context, control) = scope.split();
+            let turn = control.begin();
+            let driver = context.context();
+            let core = driver.driver_ref();
+            let root = Harness::try_root(core).expect("ready slot");
+            let sleep = Sleep::new(core.timer(), Duration::ZERO).expect("timer slot");
+            let mut fiber = pin!(Task::new(sleep));
+            {
+                let work = turn.turn().app();
+                let _share = work.share::<{ schedule::LIMIT }>();
+                let mut context = Context::new(root.target(), work, driver);
+                assert_eq!(context.poll(fiber.as_mut()), Poll::Ready(()));
+                assert_eq!(context.poll(fiber.as_mut()), Poll::Pending);
+            }
+        })
+        .expect("native lifecycle");
+}
+
+#[test]
+fn until_preserves_origin() {
+    Executor((), profile::Datagram::timers::<2>())
+        .try_clean(|scope| {
+            let (_, driver, schedule) = scope.split();
+            let driver = driver.context();
+            let core = driver.driver_ref();
+            let start = core
+                .clock()
+                .now()
+                .try_add(Duration::from_secs(86_400))
+                .expect("manual origin");
+            let deadline = start.try_add(Duration::from_millis(19)).expect("deadline");
+            let root = Harness::try_root(core).expect("ready slot");
+            let mut until = Sleep::until(core.timer(), deadline).expect("absolute timer");
+            let mut relative =
+                Sleep::new(core.timer(), Duration::from_millis(10)).expect("relative timer");
+            for (millis, expected) in [
+                (0, (Poll::Pending, Poll::Pending)),
+                (10, (Poll::Pending, Poll::Ready(()))),
+                (19, (Poll::Ready(()), Poll::Pending)),
+            ] {
+                let now = start
+                    .try_add(Duration::from_millis(millis))
+                    .expect("turn time");
+                let turn = schedule.begin_at(clock::Sample::new(now.into_raw()));
+                let mut fiber = pin!(Task::new(PollFn::new(|context| {
+                    Poll::Ready((
+                        until.poll_sleep(&mut *context),
+                        relative.poll_sleep(context),
+                    ))
+                })));
+                {
+                    let work = turn.turn().app();
+                    let _share = work.share::<{ schedule::LIMIT }>();
+                    let mut context = Context::new(root.target(), work, &mut *driver);
+                    assert_eq!(context.poll(fiber.as_mut()), Poll::Ready(expected));
+                }
+            }
+        })
+        .expect("native lifecycle");
 }

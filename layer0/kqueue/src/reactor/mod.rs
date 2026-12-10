@@ -1,32 +1,46 @@
 use dope_sys::{
     io::reactor::{
         event::{self, fault},
-        ready::{self, store},
+        ready::store::Layout,
     },
-    table::{self, change, token::host},
+    kernel,
+    table::{self, closed, reclaim, token::host},
 };
 pub(crate) use engine::Engine;
 pub(crate) use guard::Guard;
 pub(crate) use state::State;
 pub(crate) use trace::Trace;
-pub(crate) use watch::Poll;
 
 mod engine;
 pub mod entry;
 mod guard;
-pub(crate) mod input;
+pub mod input;
 mod state;
 mod trace;
-mod watch;
+pub mod watch;
 
 const CAPACITY: usize = 64;
+const LANES: u8 = 4;
 
-type Key<C> = <<C as ready::Driver>::Context as store::Exec>::Key;
-type Slot<C> =
-    <<<C as ready::Driver>::Context as store::Context>::Slots as change::raw::Slots>::Physical;
-type Slots<C> = <<C as ready::Driver>::Context as store::Context>::Slots;
+use crate::{
+    Backend, Key, Slot, Slots,
+    store::{
+        buffer::{Buffer, ReceivePool},
+        done,
+    },
+};
+use dope_sys::memory::buffer;
+use entry::event::Event;
+
+type Context<L> = <ReceivePool<L> as buffer::Pool>::Context;
+type Closed<C> = closed::Completed<
+    Slot<C>,
+    <Slots<C> as table::raw::Slots>::Missing,
+    <C as Layout>::PollFailure,
+>;
+type Queue<C> = done::Queue<Event<C, Buffer>, <C as Layout>::Capacity>;
 type Owned<C> = <Slots<C> as table::raw::Slots>::Owned;
-type NativeFault<C, F, A, Control, Selection, Limit, Returned, Overflow, Class> = fault::Fault<
+type NativeFault<C, F, A, Control, Selection, Limit, Overflow> = fault::Fault<
     <F as host::Flight>::Observation,
     fault::Subject<
         <F as host::Flight>::Token,
@@ -39,11 +53,11 @@ type NativeFault<C, F, A, Control, Selection, Limit, Returned, Overflow, Class> 
         fault::Echo<Key<C>>,
         <F as host::Flight>::Length,
         Limit,
-        Returned,
+        <Backend as kernel::Source>::Returned,
         <A as table::Slots<F>>::Index,
         Overflow,
         <A as table::Slots<F>>::Capacity,
-        Class,
+        <<A as table::Slots<F>>::Retirement as reclaim::Queue>::Class,
     >,
 >;
 type NativeReport<C, F, A, PollCause, CancelFailure, Missing, Create> = event::Reclaimed<

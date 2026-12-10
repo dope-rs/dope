@@ -45,6 +45,7 @@ pub struct Absent;
 
 /// Host-independent native admission and cancellation domains.
 pub trait Native {
+    type Request<'a>;
     type Selection: Copy + Eq + Debug;
     type Permit;
     type Error<F>;

@@ -4,7 +4,6 @@ use dope_sys::table::permit::Queue as _;
 use dope_sys::{
     engine::{self, admit},
     io::reactor::{Full, event::kind::Connect},
-    kernel,
     memory::Context as _,
     memory::buffer::Access,
     table::Slots as _,
@@ -14,11 +13,11 @@ use o3::base::cell::region;
 use route::table;
 
 use crate::{
-    Backend, Engine,
+    Engine,
     driver::{
         life::native::{host, sealed::shared::Shared},
         retained::flight,
-        route::{indices, lease::Registry},
+        route::lease::Registry,
         schedule::{clock, clock::timer, ready, ready::task::owner, sequence},
     },
     io::{
@@ -72,14 +71,14 @@ pub mod schedule;
 pub mod settings;
 pub mod storage;
 
-use result::{IoOperation, Opcode, SubmitError};
+use result::SubmitError;
 use storage::resident::Alloc;
 
 type ReceiveArena = <Engine as engine::Buffer>::Arena<Shared>;
 type ReceiveRoot<'d> = <Engine as engine::Buffer>::Root<'d, Shared>;
 type Native<'d> = &'d mut Engine;
 
-type Admission<'a> = <Engine as admit::Admit<host::Host<Backend>>>::Admission<'a>;
+type Admission<'a> = <Engine as admit::Admit<host::Host>>::Admission<'a>;
 
 /// Keeps every derived capability in the exact driver lifetime that issued it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -208,7 +207,7 @@ where
 
     fn release(&self) {
         if let Ok(permit) = crate::Permits::try_acquire() {
-            receive::Proof::release(&permit, self.exhausted(), *self);
+            receive::release(&permit, self.exhausted(), *self);
         }
     }
 
@@ -230,12 +229,6 @@ impl engine::Pending for Reference<'_> {
 }
 
 const _: () = {
-    assert!(mem::size_of::<IoOperation>() == 1);
-    assert!(mem::align_of::<IoOperation>() == 1);
-    assert!(mem::size_of::<Opcode>() == mem::size_of::<<crate::Backend as kernel::Source>::Code>());
-    assert!(
-        mem::align_of::<Opcode>() == mem::align_of::<<crate::Backend as kernel::Source>::Code>()
-    );
     assert!(mem::size_of::<Reference<'_>>() == mem::size_of::<usize>());
     assert!(mem::align_of::<Reference<'_>>() == mem::align_of::<usize>());
     assert!(mem::size_of::<Invariant<'_>>() == 0);
@@ -259,10 +252,7 @@ pub struct Local<'d> {
     pub(crate) flights: &'d flight::Arena,
     pub(in crate::driver) resident: Alloc<'d>,
     pub(in crate::driver) routes: Registry,
-    pub(crate) region: (
-        region::Token<region::Identity<'d>>,
-        region::Token<region::Identity<'d, 1>>,
-    ),
+    pub(crate) region: crate::Regions<'d>,
 }
 
 impl<'d> Local<'d> {
@@ -278,21 +268,11 @@ impl<'d> Local<'d> {
         &mut self.region.1
     }
 
-    pub fn regions_mut(
-        &mut self,
-    ) -> &mut (
-        region::Token<region::Identity<'d>>,
-        region::Token<region::Identity<'d, 1>>,
-    ) {
+    pub fn regions_mut(&mut self) -> &mut crate::Regions<'d> {
         &mut self.region
     }
 
-    pub fn regions(
-        &self,
-    ) -> &(
-        region::Token<region::Identity<'d>>,
-        region::Token<region::Identity<'d, 1>>,
-    ) {
+    pub fn regions(&self) -> &crate::Regions<'d> {
         &self.region
     }
 
@@ -305,13 +285,8 @@ impl<'d> Local<'d> {
     }
 
     pub(crate) fn try_admit(&mut self) -> Result<Admission<'_>, Full> {
-        match admit::Admit::<host::Host<Backend>>::try_admit(&mut *self.backend) {
-            Ok(native) => Ok(native),
-            Err(full) => {
-                self.retry = true;
-                Err(full)
-            }
-        }
+        admit::Admit::<host::Host>::try_admit(&mut *self.backend)
+            .map_err(|full| full.retry(&mut self.retry))
     }
 
     pub(crate) fn try_stop_at(
@@ -340,18 +315,15 @@ impl<'d> Local<'d> {
         &mut self,
         hold: slot::Reserved<'d>,
         handle: H,
-    ) -> Result<handles::Descriptor<'d>, result::Kernel>
+    ) -> Result<handles::Descriptor<'d>, E>
     where
         Engine: engine::Install<handles::OwnedSlot, H, Error = E>,
-        E: Into<<crate::Backend as kernel::Source>::Failure<indices::SlotIndex>>,
     {
         let state = &mut *self.backend;
         let slot = handles::OwnedSlot::from(hold.slot());
         if let Err(error) = engine::Install::install(state, slot, handle) {
             drop(hold);
-            let cause: <crate::Backend as kernel::Source>::Failure<indices::SlotIndex> =
-                error.into();
-            return Err(result::Kernel::native(cause));
+            return Err(error);
         }
         let (driver, slot) = hold.commit();
         Ok(handles::Descriptor::from_slot(slot, driver))

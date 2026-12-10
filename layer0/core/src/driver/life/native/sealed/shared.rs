@@ -70,7 +70,7 @@ unsafe impl<B: native::raw::Context> native::raw::Context for Shared<B> {
         self.buffer.resident()
     }
 
-    fn buffer_ptr(&self, bid: u16) -> *mut u8 {
-        self.buffer.buffer_ptr(bid)
+    fn buffer_ptr(&self, bid: u16, resident: num::NonZero<u32>) -> *mut u8 {
+        self.buffer.buffer_ptr(bid, resident)
     }
 }

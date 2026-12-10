@@ -1,12 +1,13 @@
 pub mod common;
 
+use dope_kqueue::store::table::Files;
+
 use std::{
     iter,
     num::NonZeroUsize,
     os::fd::{AsFd as _, AsRawFd as _},
 };
 
-use dope_kqueue::Backend;
 use dope_sys::table::{
     self, Files as _,
     change::{self, Changes as _, Interest as _, Tail as _, raw::Batch as _},
@@ -21,12 +22,13 @@ use crate::common::{
     socket::try_pair,
 };
 
-type Files = <Backend as table::Source>::Files<Slots>;
-type ChangeId = <<Files as table::Files<Slots>>::Changes as change::Changes>::Id;
+type Table = Files<Slots>;
+
+type ChangeId = <<Table as table::Files<Slots>>::Changes as change::Changes>::Id;
 
 #[test]
 fn owns_successful_install() {
-    let mut files = Files::try_new(Layout).expect("file table must allocate");
+    let mut files = Table::try_new(Layout).expect("file table must allocate");
     let slot = Physical::at::<1>();
     let (handle, mut peer) = try_pair().expect("socket pair");
     let raw = handle.as_fd().as_raw_fd();
@@ -55,7 +57,7 @@ fn rejects_replacement() {
     let slot = Physical::at::<1>();
     let (first, mut peer) = try_pair().expect("socket pair");
     {
-        let mut files = Files::try_new(Layout).expect("file table must allocate");
+        let mut files = Table::try_new(Layout).expect("file table must allocate");
         let raw = first.as_fd().as_raw_fd();
         assert!(files.install(slot, first).is_ok());
 
@@ -89,7 +91,7 @@ fn rejects_replacement() {
 #[test]
 fn keeps_accepted_prefix() -> Result<(), &'static str> {
     for install in [false, true] {
-        let mut files = Files::try_new(Layout).expect("file table must allocate");
+        let mut files = Table::try_new(Layout).expect("file table must allocate");
         let slot = Physical::at::<0>();
         let (first, mut peer) = try_pair().expect("socket pair");
         if install {
@@ -137,7 +139,7 @@ fn keeps_accepted_prefix() -> Result<(), &'static str> {
 
 #[test]
 fn rejects_stale_identity() {
-    let mut files = Files::try_new(Layout).expect("file table must allocate");
+    let mut files = Table::try_new(Layout).expect("file table must allocate");
     let slot = Physical::at::<1>();
     let (first, mut peer) = try_pair().expect("socket pair");
     let expected = first.as_fd().as_raw_fd();
@@ -188,7 +190,7 @@ fn rejects_stale_identity() {
 
 #[test]
 fn commits_staged_changes() {
-    let mut files = Files::try_new(Layout).expect("file table");
+    let mut files = Table::try_new(Layout).expect("file table");
     let first = Physical::at::<0>();
     let second = Physical::at::<1>();
     let (handle, mut peer) = try_pair().expect("socket pair");
@@ -246,7 +248,7 @@ fn commits_staged_changes() {
 fn counts_pending_changes() {
     use change::{Delete as _, Filter, Write as _};
 
-    let mut files = Files::try_new(Layout).expect("file table");
+    let mut files = Table::try_new(Layout).expect("file table");
     let slot = Physical::at::<1>();
     let (handle, mut peer) = try_pair().expect("socket pair");
     files.install(slot, handle).expect("owner");
@@ -307,7 +309,7 @@ fn counts_pending_changes() {
 fn rejects_plan_reuse() {
     use change::{Delete as _, Filter, Id as _};
 
-    let mut files = Files::try_new(Layout).expect("file table");
+    let mut files = Table::try_new(Layout).expect("file table");
     let id = ChangeId::new(Physical::at::<1>(), 41);
     files
         .edit()
@@ -334,7 +336,7 @@ fn rejects_plan_reuse() {
 fn abandons_plan_reuse() {
     use change::{Delete as _, Filter, Id as _};
 
-    let mut files = Files::try_new(Layout).expect("file table");
+    let mut files = Table::try_new(Layout).expect("file table");
     let id = ChangeId::new(Physical::at::<1>(), 41);
     let _ = files
         .edit()

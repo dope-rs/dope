@@ -28,16 +28,6 @@ const fn is_layout_valid<const INDEX_BITS: u32, const GENERATION_BITS: u32>() ->
         && INDEX_BITS + GENERATION_BITS <= u64::BITS
 }
 
-const fn generation_max<const GENERATION_BITS: u32>() -> u32 {
-    if GENERATION_BITS == 0 {
-        0
-    } else if GENERATION_BITS >= u32::BITS {
-        u32::MAX
-    } else {
-        (1u32 << GENERATION_BITS) - 1
-    }
-}
-
 const fn index_limit<const INDEX_BITS: u32>() -> usize {
     if INDEX_BITS == 0 {
         0
@@ -282,7 +272,7 @@ impl<T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32>
             .iter()
             .try_fold(0usize, |total, capacity| total.checked_add(*capacity));
         let mut entries = MaybeUninit::uninit();
-        let mut guard = init::Guard::<_, GROUPS, false>::new(&mut entries);
+        let mut guard = init::Guard::<_, GROUPS>::new(&mut entries);
         let states = loop {
             let vacant = match guard.next() {
                 ops::ControlFlow::Break(states) => break states.into_array(),

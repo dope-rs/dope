@@ -18,6 +18,8 @@ pub trait Source: errno::Source {
     type Listening;
 
     const KEEP_IDLE: libc::c_int;
+    const INHERIT_NODELAY: bool;
+    const CHECK_EMPTY_TUNING: bool;
 
     /// Makes closing this exclusively owned connection send a reset.
     fn reset<E: From<Errno>>(file: impl AsFd) -> Result<(), E> {
@@ -57,6 +59,8 @@ pub trait Source: errno::Source {
         };
         Self::set_option(file, libc::SOL_SOCKET, option, &1)
     }
+
+    fn dont_frag(file: BorrowedFd<'_>, ipv6: bool) -> Result<(), Errno>;
 
     fn get_option<const OPTION: libc::c_int, E: From<Errno>>(
         file: BorrowedFd<'_>,

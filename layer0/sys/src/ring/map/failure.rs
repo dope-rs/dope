@@ -1,7 +1,7 @@
 use std::num::NonZero;
 
 /// Exact unmap failure; the native cleanup state retains mapping ownership.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Failure<E> {
     address: *mut libc::c_void,
     len: NonZero<usize>,

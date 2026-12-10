@@ -8,7 +8,7 @@ use std::{
 };
 
 use dope_sys::{
-    engine::{self, Buffer, Rejected, Storage, register, shutdown::Shutdown},
+    engine::{self, Buffer, Rejected, register, shutdown::Shutdown},
     io::reactor::event,
 };
 use o3::{
@@ -21,12 +21,12 @@ use crate::{
     driver::{
         self, Seed, life,
         life::{
-            domain::{Closing, Generation, Outcome, Place, Register, Registration},
+            domain::{Closing, Generation, Outcome, Place, Registration},
             epochs::Closed,
             finish::Finish,
-            native::{self, host::Host},
+            native::host::Host,
         },
-        result::{IoOperation, Kernel, Refused},
+        result::Refused,
         retained::flight,
         route,
         route::queues::Pending,
@@ -36,7 +36,7 @@ use crate::{
             sequence::Owner,
         },
         settings,
-        storage::{self, Failure, resident::Arena},
+        storage::{self, resident::Arena},
     },
     executor::{self, session},
     topology::lending,
@@ -62,37 +62,9 @@ impl<Q: ?Sized> Source<Q> {
     }
 }
 
-fn refuse<Q, C, R>(place: &mut Place<Q>, error: Rejected<Refused, C, R>) -> executor::Error<'_>
-where
-    Backend: Storage<
-            native::Context,
-            native::Receive,
-            Failure,
-            (IoOperation, Kernel),
-            Cleanup = C,
-            Release = R,
-        >,
-{
-    match error {
-        Rejected::Refused(cause) => executor::Error::Refused(cause),
-        Rejected::Cleanup(state) => {
-            // SAFETY: this exclusive loan initializes only the named recovery arm.
-            executor::Error::Cleanup(
-                slot::raw::Vacant::new(unsafe { &mut *place.cleanup }).insert(state),
-            )
-        }
-        Rejected::Release(state) => {
-            // SAFETY: this exclusive loan initializes only the named release arm.
-            executor::Error::Release(
-                slot::raw::Vacant::new(unsafe { &mut *place.release }).insert(state),
-            )
-        }
-    }
-}
-
 pub(super) fn open<'p, Q>(
     config: &settings::Config,
-    seed: impl TryInto<Seed, Error: Into<Kernel>>,
+    seed: impl TryInto<Seed, Error: Into<crate::Errno>>,
     value: Q,
     interest: impl Registration<Q>,
     place: &'p mut Place<Q>,
@@ -100,7 +72,7 @@ pub(super) fn open<'p, Q>(
     let plan = settings::Plan::try_new(config).map_err(Refused::Plan)?;
     let seed = seed
         .try_into()
-        .map_err(|error| Refused::kernel(IoOperation::Entropy, error.into()))?;
+        .map_err(|error| Refused::Entropy(error.into()))?;
     build(plan, seed, value, interest, place)
 }
 
@@ -118,13 +90,19 @@ fn build<'p, Q>(
     let schedule = schedule::State::try_new(plan).map_err(Refused::from)?;
     let timer = heap::raw::Store::try_new(config.schedule().timers().count().get())
         .map_err(Refused::from)?;
-    // SAFETY: all fallible host allocation precedes native creation.
-    // The returned context stays beside its backend until native shutdown.
-    let (backend, buffer, receive) =
-        match unsafe { <Backend as engine::raw::Create<Host<Backend>, _, _>>::try_new(config) } {
-            Ok(parts) => parts,
-            Err(error) => return Err(refuse(place, error)),
-        };
+    let place = ptr::from_mut(place);
+    // SAFETY: recovery is uninitialized backing under the sole place loan.
+    let recovery = unsafe { &mut *(*place).recovery };
+    // SAFETY: all fallible host allocation precedes native creation. Success has no
+    // recovery loan and the context stays beside its backend until native shutdown.
+    let (backend, buffer, receive) = match unsafe {
+        <Backend as engine::raw::Create<Host, _, Refused>>::try_new(&plan, recovery)
+    } {
+        Ok(parts) => parts,
+        Err(Rejected::Refused(cause)) => return Err(cause.into()),
+        Err(Rejected::Cleanup(state)) => return Err(executor::Error::Cleanup(state)),
+        Err(Rejected::Release(state)) => return Err(executor::Error::Release(state)),
+    };
     let shared = init.initialize(driver::Shared {
         random_seed: seed,
         schedule,
@@ -138,8 +116,8 @@ fn build<'p, Q>(
     let fd = interest
         .source(&value)
         .map(|source| (source.fd.as_raw_fd(), source.interest));
-    // SAFETY: the exclusive place loan initializes only its ready arm.
-    let mut ready = slot::raw::Vacant::new(unsafe { &mut *place.ready }).insert((
+    // SAFETY: successful creation ended the recovery loan before taking the ready arm.
+    let mut ready = slot::raw::Vacant::new(unsafe { &mut *(*place).ready }).insert((
         backend,
         (
             (resident, flight::Arena::new()),
@@ -150,32 +128,25 @@ fn build<'p, Q>(
     if let Some(source) = source.descriptor() {
         // SAFETY: the owner remains in this place through quiescence. A failed registration
         // drops the backend first, including a registration published before failure.
-        unsafe { engine::raw::Register::register(backend, source) }
-            .map_err(|cause| Refused::Register(Register::native(cause)))?;
+        unsafe { engine::raw::Register::register(backend, source) }.map_err(Refused::Register)?;
     }
     Ok(Generation(ready))
 }
 
-pub(super) fn run<'env, Q, S, I, F, R, E, Report, Reject>(
+pub(super) fn run<'env, Q, A, F, R, E, Report>(
     domain: Generation<'_, Q>,
-    plan: S,
-    input: I,
-    body: F,
+    external: &mut A,
     report: &mut Report,
-    rejected: Reject,
+    body: F,
 ) -> Outcome<R, E, Q>
 where
-    S: storage::Build + 'env,
+    A: storage::raw::Arenas + 'env,
     Q: 'env,
-    I: 'env,
-    F: 'env
-        + for<'life, 'p, 'd> FnOnce(
-            I,
-            storage::Loan<'life, 'p, 'd, S>,
-            &mut life::Core<'env, 'd, Q, Report>,
-        ) -> R,
+    F: for<'d> FnOnce(
+        storage::Roots<'d, A>,
+        &mut life::Core<'env, 'd, Q, Report>,
+    ) -> (Result<R, E>, Closed),
     Report: event::Report<Event = crate::Reported>,
-    Reject: 'env + FnOnce(&Q, S::Error, I, F) -> E,
 {
     use dope_sys::memory::Context as _;
     let (mut backend, rest) = domain.0.split();
@@ -190,14 +161,21 @@ where
         report,
         environment: PhantomData::<&'env mut &'env ()>,
     };
-    let mut parts = (root, shared.get_mut(), backend.get_mut());
+    let mut parts = (root, shared.get_mut(), backend.get_mut(), external);
     let (result, Closed { .. }) =
         brand::Identity::scope_pinned(Pin::new(&mut parts), |token, regions, parts| {
-            let (root, shared, backend) = parts.get_mut();
+            let (root, shared, backend, external) = parts.get_mut();
             // SAFETY: this generation exclusively owns the inactive mapping and backend.
             let shared = unsafe { shared.enter(accounts) };
-            let mut core = root.enter(shared, token, regions, backend);
-            core.run_storage(plan, input, body, rejected)
+            // SAFETY: the private body retires this core and returns its native
+            // retirement proof. No generation loan can escape in its result.
+            let (roots, terminal) = unsafe { external.enter() };
+            let (result, closed) = {
+                let mut core = root.enter(shared, token, regions, backend);
+                body(storage::Roots(roots), &mut core)
+            };
+            terminal.for_each(drop);
+            (result, closed)
         });
     // SAFETY: retirement returned Closed from this generation, and its last loan
     // ended with the branded scope. The arena and its paying budgets are still live.

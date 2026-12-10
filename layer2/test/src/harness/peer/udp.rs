@@ -1,15 +1,11 @@
-use std::{cell::Cell, net, os::fd, time};
+use std::{net, ops, os::fd};
 
 use dope_core::{
     Backend, Errno,
-    dope_sys::io::{
-        poll,
-        socket::{self, Socket as _, addr},
-    },
+    dope_sys::io::socket::{self, Socket as _, addr},
 };
 use dope_runtime::process::control::Control;
 use fd::AsFd as _;
-use o3::base::marker::ThreadBound;
 
 use crate::harness::{GUARD, peer, peer::scripts};
 
@@ -52,15 +48,7 @@ impl<T> Script<'_, T> {
     }
 }
 
-/// Worker-owned UDP operations with a retained cancellation endpoint.
-pub struct Socket<'a> {
-    socket: fd::OwnedFd,
-    control: Option<Control<'a>>,
-    read: Cell<Option<time::Duration>>,
-    write: Cell<Option<time::Duration>>,
-    nonblocking: Cell<bool>,
-    _thread: ThreadBound,
-}
+pub struct Socket<'a>(peer::Socket<'a>);
 
 impl<'a> Socket<'a> {
     pub fn bind(address: net::SocketAddr) -> Result<Self, peer::Error> {
@@ -73,74 +61,47 @@ impl<'a> Socket<'a> {
     }
 
     fn new(socket: fd::OwnedFd, control: Option<Control<'a>>) -> Self {
-        Self {
+        Self(peer::Socket::new(
             socket,
             control,
-            read: Cell::new(None),
-            write: Cell::new(control.and(Some(GUARD))),
-            nonblocking: Cell::new(false),
-            _thread: ThreadBound::NEW,
-        }
-    }
-
-    pub fn local_addr(&self) -> Result<net::SocketAddr, peer::Error> {
-        peer::local(self.socket.as_fd())
-    }
-
-    pub fn read_wait(&self, timeout: Option<time::Duration>) -> Result<(), peer::Error> {
-        scripts::timeout(&self.read, timeout)
-    }
-
-    pub fn write_wait(&self, timeout: Option<time::Duration>) -> Result<(), peer::Error> {
-        scripts::timeout(&self.write, timeout)
-    }
-
-    pub fn nonblock(&self, value: bool) {
-        self.nonblocking.set(value);
+            None,
+            control.and(Some(GUARD)),
+        ))
     }
 
     pub fn recv(&self, output: &mut [u8]) -> Result<usize, peer::Error> {
-        scripts::io(
-            self.control,
-            poll::Entry::readable(self.socket.as_fd()),
-            self.read.get(),
-            self.nonblocking.get(),
-            || Backend::recv::<0, Errno>(self.socket.as_fd(), output).map(|bytes| bytes.len()),
-        )
+        self.0.io::<_, false>(|| {
+            Backend::recv::<0, Errno>(self.as_fd(), output).map(|bytes| bytes.len())
+        })
     }
 
     pub fn recv_from(&self, output: &mut [u8]) -> Result<(usize, net::SocketAddr), peer::Error> {
         let mut address = addr::Storage::empty();
-        let count = scripts::io(
-            self.control,
-            poll::Entry::readable(self.socket.as_fd()),
-            self.read.get(),
-            self.nonblocking.get(),
-            || {
-                Backend::recv_from::<Errno>(self.socket.as_fd(), output, &mut address)
-                    .map(|bytes| bytes.len())
-            },
-        )?;
+        let count = self.0.io::<_, false>(|| {
+            Backend::recv_from::<Errno>(self.as_fd(), output, &mut address).map(|bytes| bytes.len())
+        })?;
         Ok((count, address.to_std().map_err(peer::Error::Address)?))
     }
 
     pub fn send_to(&self, input: &[u8], target: net::SocketAddr) -> Result<usize, peer::Error> {
         let address = addr::Internet::from_std::<Backend>(&target);
-        scripts::io(
-            self.control,
-            poll::Entry::writable(self.socket.as_fd()),
-            self.write.get(),
-            self.nonblocking.get(),
-            || {
-                Backend::send_to::<Errno>(self.socket.as_fd(), input, address.as_addr())
-                    .map(|bytes| bytes.len())
-            },
-        )
+        self.0.io::<_, true>(|| {
+            Backend::send_to::<Errno>(self.as_fd(), input, address.as_addr())
+                .map(|bytes| bytes.len())
+        })
+    }
+}
+
+impl<'a> ops::Deref for Socket<'a> {
+    type Target = peer::Socket<'a>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
 }
 
 impl fd::AsFd for Socket<'_> {
     fn as_fd(&self) -> fd::BorrowedFd<'_> {
-        self.socket.as_fd()
+        self.0.as_fd()
     }
 }

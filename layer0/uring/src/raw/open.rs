@@ -2,15 +2,12 @@ use std::os::fd;
 
 use dope_sys::{
     Errno,
-    io::{
-        file,
-        reactor::complete::{Decode, Outcome as _},
-    },
+    io::{file, reactor::complete::Decode},
 };
 
 use crate::{
     Backend,
-    reactor::cq::{Invalid, Outcome},
+    reactor::cq::outcome::{Invalid, Outcome},
 };
 
 // SAFETY: nonnegative native open results uniquely transfer their descriptor;

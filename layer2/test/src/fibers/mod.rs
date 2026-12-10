@@ -1,6 +1,13 @@
 use dope_core::dope_sys::io::reactor::event::Report;
 use std::time::Duration;
 
+use dope_core::driver::{
+    Reference,
+    route::{KeyTag, indices::SlotIndex},
+    schedule::ready,
+};
+use o3::base::num::Epoch;
+
 use dope_core::executor::{
     self, drive, session,
     task::{Fiber, time::sleep},
@@ -11,6 +18,7 @@ use crate::harness::{GUARD, signals::Progress};
 mod counted;
 mod delay;
 mod once;
+mod reach;
 mod sealed;
 mod until;
 mod within;
@@ -18,6 +26,7 @@ mod r#yield;
 pub use counted::Counted;
 use delay::Delay;
 use once::Once;
+pub use reach::Reach;
 use until::Until;
 pub use within::Within;
 pub use r#yield::Yield;
@@ -44,6 +53,11 @@ impl Harness {
         Self { guard }
     }
 
+    pub fn try_root(driver: Reference<'_>) -> Result<ready::Slot<'_, KeyTag<0>>, ready::Capacity> {
+        let root = driver.targets().bind(SlotIndex::ZERO, Epoch::INITIAL);
+        driver.ready().make_slot(root.dispatch())
+    }
+
     pub fn within<'d, F: Fiber<'d>>(&self, fiber: F) -> Within<'d, F> {
         Within::new(fiber, self.guard)
     }
@@ -67,7 +81,7 @@ impl Harness {
         >,
         fiber: F,
     ) -> Result<F::Output, Run> {
-        app.drive(self.within(fiber))
+        app.drive((), self.within(fiber))
             .map_err(Run::Drive)?
             .map_err(Run::Timer)?
             .ok_or(Run::Deadline)
@@ -86,7 +100,7 @@ impl Harness {
         gate: &G,
         want: u32,
     ) -> Result<(), Run> {
-        match app.drive(Until::new(gate, want, self.guard)) {
+        match app.drive((), Until::new(gate, want, self.guard)) {
             Err(error) => Err(Run::Drive(error)),
             Ok(Err(error)) => Err(Run::Timer(error)),
             Ok(Ok(Wait::Deadline)) => Err(Run::Deadline),
@@ -106,7 +120,7 @@ impl Harness {
         >,
         duration: Duration,
     ) -> Result<(), Run> {
-        app.drive(Delay::new(duration))
+        app.drive((), Delay::new(duration))
             .map_err(Run::Drive)?
             .map_err(Run::Timer)
     }

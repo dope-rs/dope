@@ -102,8 +102,7 @@ impl Rows {
         iter::from_fn(move || {
             let row = self
                 .members
-                .get::<PLANE>()
-                .pop_from(index::Ordinal::new(next))?;
+                .take_from(set::Id::at::<PLANE>(), index::Ordinal::new(next))?;
             next = row.index().raw() + 1;
             Some(self.project(row.into_entry()))
         })

@@ -30,7 +30,7 @@ use o3::{depot::arena::slab::Vacancy, mem::slot};
 use socket::Prepared as _;
 
 use crate::common::{
-    driver::{Rebind, Socket},
+    driver::{Native as _, Rebind, Socket},
     rt::profile,
     wake::Seen,
 };
@@ -57,16 +57,10 @@ fn wait_socket<'d, R: Report<Event = <Events as Report>::Event>>(
                 done: &done,
                 count: &count,
             },
+            (),
             |app| {
-                app.drive_on(
-                    Duration::from_secs(1),
-                    Seen {
-                        count: &count,
-                        expected: 1,
-                        first: None,
-                    },
-                )
-                .expect("socket creation wait");
+                app.drive(Duration::from_secs(1), Seen::new(&count, 1))
+                    .expect("socket creation wait");
             },
         )
         .expect("socket completion owner retirement");
@@ -83,9 +77,9 @@ fn reclaim(core: &mut life::Core<'_, '_, (), impl Report<Event = <Events as Repo
     ));
 
     session::PROPAGATE
-        .run(core, (), |app| {
+        .run(core, (), (), |app| {
             let (_socket, _) = app
-                .drive_on(Duration::from_secs(1), Rebind)
+                .drive(Duration::from_secs(1), Rebind)
                 .expect("drive descriptor retirement")
                 .expect("close completion releases the retired slots");
         })
@@ -108,12 +102,18 @@ fn rejects_capacity_early() {
                 address,
                 socket::Backlog::fixed::<1>(),
                 &config,
+                &mut Default::default(),
             );
             let (listener, bound) = result.expect("bound listener");
-            let error =
-                (Install::bind_stream(&mut *driver, bound, socket::Backlog::fixed::<1>(), &config))
-                    .err()
-                    .expect("descriptor admission must precede socket creation");
+            let error = Install::bind_stream(
+                &mut *driver,
+                bound,
+                socket::Backlog::fixed::<1>(),
+                &config,
+                &mut Default::default(),
+            )
+            .err()
+            .expect("descriptor admission must precede socket creation");
             assert!(matches!(
                 error,
                 install::Error::Slot(Error::Capacity { available: 0 })
@@ -141,6 +141,7 @@ fn failed_bind_reuses_slots() {
                         address,
                         socket::Backlog::fixed::<1>(),
                         &socket::Config::default(),
+                        &mut Default::default(),
                     ),
                     Err(install::Error::System {
                         operation: install::Operation::Bind,
@@ -162,11 +163,7 @@ fn rejects_foreign_creator() {
     Executor((), config)
         .try_run(&mut reports, |core| {
             let driver = core.driver();
-            let flights = driver
-                .storage()
-                .try_flights(flight::Need::<Route>::new(flight::Capacity::fixed::<2>()))
-                .expect("flight fixture")
-                .slots();
+            let flights = driver.try_slots::<Route, 2>().expect("flight fixture");
             let stream = socket::Inet::from(&([127, 0, 0, 1], 9).into()).stream_spec();
             let slots =
                 Reserved::<Route>::try_new(driver, TWO).expect("reserve two outbound slots");
@@ -223,11 +220,7 @@ fn drop_waits_for_result() {
     Executor((), config)
         .try_run(&mut reports, |core| {
             let driver = core.driver();
-            let flights = driver
-                .storage()
-                .try_flights(flight::Need::<Route>::new(flight::Capacity::fixed::<1>()))
-                .expect("flight fixture")
-                .slots();
+            let flights = driver.try_slots::<Route, 1>().expect("flight fixture");
             let stream = socket::Inet::from(&([127, 0, 0, 1], 9).into()).stream_spec();
             {
                 let slots =
@@ -265,11 +258,7 @@ fn late_owner_joins_close() {
     Executor((), config)
         .try_run(&mut reports, |core| {
             let driver = core.driver();
-            let flights = driver
-                .storage()
-                .try_flights(flight::Need::<Route>::new(flight::Capacity::fixed::<1>()))
-                .expect("flight fixture")
-                .slots();
+            let flights = driver.try_slots::<Route, 1>().expect("flight fixture");
             let stream = socket::Inet::from(&([127, 0, 0, 1], 9).into()).stream_spec();
             {
                 let slots =
@@ -302,11 +291,7 @@ fn stale_creator_pins_slot() {
     Executor((), config)
         .try_run(&mut reports, |core| {
             let driver = core.driver();
-            let flights = driver
-                .storage()
-                .try_flights(flight::Need::<Route>::new(flight::Capacity::fixed::<1>()))
-                .expect("flight fixture")
-                .slots();
+            let flights = driver.try_slots::<Route, 1>().expect("flight fixture");
             let stream = socket::Inet::from(&([127, 0, 0, 1], 9).into()).stream_spec();
             let slots = Reserved::<Route>::try_new(driver, ONE).expect("reserve one fixed slot");
             let owner = driver
@@ -350,11 +335,7 @@ fn retiring_waits_close() {
     Executor((), config)
         .try_run(&mut reports, |core| {
             let driver = core.driver();
-            let flights = driver
-                .storage()
-                .try_flights(flight::Need::<Route>::new(flight::Capacity::fixed::<1>()))
-                .expect("flight fixture")
-                .slots();
+            let flights = driver.try_slots::<Route, 1>().expect("flight fixture");
             let stream = socket::Inet::from(&([127, 0, 0, 1], 9).into()).stream_spec();
             let mut creating = MaybeUninit::uninit();
             let mut done = MaybeUninit::uninit();

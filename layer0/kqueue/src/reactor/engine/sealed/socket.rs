@@ -7,7 +7,7 @@ use dope_sys::{
     Errno,
     engine::admit::{self, Admit as _},
     io::{
-        reactor::ready::store::{State as _, submit},
+        reactor::ready,
         request,
         socket::{addr, option},
     },
@@ -15,50 +15,35 @@ use dope_sys::{
 };
 use o3::depot::capacity::Limit;
 
-impl<C, const N: usize> admit::raw::Socket<C, N> for Engine<C>
+impl<C, I, const N: usize> admit::raw::Socket<C, I, N> for Engine<C>
 where
-    C: submit::Context<Handle = Handle> + admit::Context<Native = Backend, Key = Key<C>>,
+    C: ready::Driver<Handle = Handle>
+        + admit::Context<Native = Backend, Key = Key<C>>
+        + admit::raw::Flight<I>,
     C::Inputs: request::Context<Target = Slot<C>, Outbound = C::Outbound>,
+    <C as admit::Context>::Key: for<'a> From<&'a C::Reserved>,
 {
-    unsafe fn connect<I, O>(
+    unsafe fn connect<O: option::Cursor>(
         &mut self,
         input: I,
         slot: Slot<C>,
         options: Option<(Limit<N>, O)>,
         address: addr::Addr<'_>,
         retry: &mut bool,
-    ) -> Result<C::Output, C::Error>
-    where
-        C: admit::raw::Flight<I>,
-        <C as admit::Context>::Key: for<'a> From<&'a C::Reserved>,
-        O: option::Cursor,
-    {
+    ) -> Result<C::Output, C::Error> {
         // SAFETY: native admission does not touch the host's exclusively lent free list.
         let front = unsafe { C::front(input) }?;
-        let permit = match self.try_admit() {
-            Ok(permit) => permit,
-            Err(full) => {
-                *retry = true;
-                return Err(full.into());
-            }
-        };
+        let permit = self.try_admit().map_err(|full| full.retry(retry))?;
         if let Some((_, options)) = options {
             permit.state.set(slot, Some(options))?;
         }
         let reserved: C::Reserved = front.into();
         // SAFETY: the caller retains the exact address and descriptor until completion.
-        unsafe {
-            admit::raw::Retain::<C>::connect(
-                permit,
-                slot,
-                address,
-                <<C as admit::Context>::Key as From<&C::Reserved>>::from(&reserved),
-            )
-        };
+        unsafe { admit::raw::Retain::<C>::connect(permit, slot, address, (&reserved).into()) };
         Ok(reserved.into())
     }
 
-    unsafe fn tune<I, O, D, R, E>(
+    unsafe fn tune<O, D, R, E>(
         &mut self,
         _input: I,
         fd: D,
@@ -67,8 +52,6 @@ where
         _retry: &mut bool,
     ) -> Result<R, E>
     where
-        C: admit::raw::Flight<I>,
-        <C as admit::Context>::Key: for<'a> From<&'a C::Reserved>,
         O: option::Cursor,
         R: From<D> + From<(D, C::Output, <C::Native as admit::Native>::Permit)>,
         E: From<(D, C::Error)>,
@@ -79,7 +62,7 @@ where
         }
     }
 
-    unsafe fn peer<I, D, R, E>(
+    unsafe fn peer<D, R, E>(
         &mut self,
         _input: I,
         fd: D,
@@ -87,12 +70,10 @@ where
         _retry: &mut bool,
     ) -> Result<R, E>
     where
-        C: admit::raw::Flight<I>,
-        <C as admit::Context>::Key: for<'a> From<&'a C::Reserved>,
         R: From<(D, u32)> + From<(D, C::Output, <C::Native as admit::Native>::Permit)>,
         E: From<(D, C::Error)>,
     {
-        let Some(native) = self.state.view().files.borrow(slot) else {
+        let Some(native) = self.state.files.borrow(slot) else {
             return Err((fd, C::Error::from(Errno::BAD_DESCRIPTOR)).into());
         };
         match crate::raw::peer_uid(native) {

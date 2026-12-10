@@ -11,6 +11,8 @@ use crate::driver::schedule::ready;
 pub unsafe trait Index: Copy + Eq {
     fn raw(self) -> u32;
 
+    /// # Safety
+    /// `raw` must be a code emitted by `Self::raw` for this topology.
     unsafe fn from_raw(raw: u32) -> Self;
 }
 

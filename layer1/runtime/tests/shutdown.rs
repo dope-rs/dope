@@ -19,7 +19,7 @@ fn delivers_readiness() {
         &mut observed,
         |_, _, scope| {
             trigger.fire().expect("readiness shutdown");
-            let result = PROPAGATE.run_for(scope, Empty {}, TIMEOUT, |app| app.run(()).map(|_| ()));
+            let result = PROPAGATE.run(scope, Empty {}, TIMEOUT, |app| app.run(()).map(|_| ()));
             assert!(
                 matches!(result, Ok(Ok(()))),
                 "readiness drive and teardown: {result:?}"

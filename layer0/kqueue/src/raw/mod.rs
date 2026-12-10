@@ -1,9 +1,7 @@
 mod create;
 mod dir;
-mod open;
 mod output;
 mod queue;
-mod receive;
 mod receiver;
 mod retain;
 
@@ -12,6 +10,8 @@ pub(crate) use receiver::Receiver;
 
 use std::{
     mem::{self, MaybeUninit},
+    num,
+    ops::ControlFlow,
     os::fd::{AsRawFd as _, BorrowedFd, OwnedFd},
     ptr,
 };
@@ -21,9 +21,11 @@ use dope_sys::{
     io::{
         file::{self, metadata},
         pipe,
+        socket::Socket as _,
     },
     kernel,
 };
+use o3::buffer;
 
 use crate::{Backend, Listening};
 
@@ -100,6 +102,62 @@ pub(super) fn is_listening(file: BorrowedFd<'_>) -> Result<bool, Listening> {
     Ok(unsafe { (&raw const (*info.as_ptr()).tcpi_state).read() } == LISTEN)
 }
 
+pub(crate) fn stream(
+    file: BorrowedFd<'_>,
+    mut output: buffer::raw::Output<'_>,
+) -> Result<ControlFlow<()>, Errno> {
+    let bytes = Backend::recv::<0, Errno>(file, output.as_mut_slice())?;
+    let Some(actual) = num::NonZero::new(bytes.len()) else {
+        return Ok(ControlFlow::Break(()));
+    };
+    // SAFETY: recv returned this positive prefix of the exact borrowed output.
+    unsafe { output.complete(actual) };
+    Ok(ControlFlow::Continue(()))
+}
+
+/// # Safety
+/// Output belongs to a datagram pool with at least sixteen metadata bytes
+/// followed by sockaddr_storage and the admitted payload capacity.
+pub(crate) unsafe fn datagram(
+    file: BorrowedFd<'_>,
+    mut output: buffer::raw::Output<'_>,
+) -> Result<(), Errno> {
+    const NAME: usize = mem::size_of::<libc::sockaddr_storage>();
+    const MIN: usize = 16 + NAME;
+    // SAFETY: the caller's contract reserves at least sixteen metadata bytes
+    // followed by sockaddr_storage, so this split point stays in bounds.
+    let (prefix, body) = unsafe { output.as_mut_slice().split_at_mut_unchecked(16) };
+    // SAFETY: the same contract places a full sockaddr_storage after those
+    // metadata bytes, so the name/payload split also stays in bounds.
+    let (name, payload) = unsafe { body.split_at_mut_unchecked(NAME) };
+    let mut iov = libc::iovec {
+        iov_base: payload.as_mut_ptr().cast(),
+        iov_len: payload.len(),
+    };
+    let mut header = libc::msghdr {
+        msg_name: name.as_mut_ptr().cast(),
+        msg_namelen: NAME as libc::socklen_t,
+        msg_iov: ptr::from_mut(&mut iov),
+        msg_iovlen: 1,
+        msg_control: ptr::null_mut(),
+        msg_controllen: 0,
+        msg_flags: 0,
+    };
+    let raw = unsafe { libc::recvmsg(file.as_raw_fd(), &mut header, 0) };
+    // SAFETY: the originating memory::raw::Layout bounds this output by
+    // i32::MAX. recvmsg completes at most its exact payload.len(), or returns
+    // -1 with unchanged errno.
+    let received =
+        unsafe { kernel::raw::Status::from_count(raw).try_count::<Backend, Errno>() }?.get();
+    let total = num::NonZero::<usize>::MIN.saturating_add(MIN - 1 + received);
+    prefix[0..4].copy_from_slice(&(header.msg_namelen as u32).to_ne_bytes());
+    prefix[4..8].copy_from_slice(&0u32.to_ne_bytes());
+    prefix[8..12].copy_from_slice(&(received as u32).to_ne_bytes());
+    prefix[12..16].copy_from_slice(&(header.msg_flags as u32).to_ne_bytes());
+    unsafe { output.complete(total) };
+    Ok(())
+}
+
 pub(crate) fn pipe() -> Result<(OwnedFd, OwnedFd), pipe::Error> {
     let mut fds = MaybeUninit::<[OwnedFd; 2]>::uninit();
     // SAFETY: OwnedFd has RawFd's representation. Zero transfers both new descriptors.
@@ -124,14 +182,26 @@ impl Metadata {
 
     /// # Safety
     /// The matching metadata operation succeeded and all native access to this output ended.
+    pub unsafe fn try_kind_len(&self) -> Result<(file::Kind, file::Offset), metadata::Error> {
+        // SAFETY: the caller retains this output's successful completion proof.
+        Self::kind_len(unsafe { self.0.assume_init_ref() })
+    }
+
+    /// # Safety
+    /// The matching metadata operation succeeded and all native access to this output ended.
     pub unsafe fn try_result(
         &self,
     ) -> Result<(file::Kind, file::Offset, Option<metadata::Identity>), metadata::Error> {
         // SAFETY: the caller retains this output's successful completion proof.
         let value = unsafe { self.0.assume_init_ref() };
+        let (kind, len) = Self::kind_len(value)?;
+        Ok((kind, len, Some(value.identity())))
+    }
+
+    fn kind_len(value: &metadata::Metadata) -> Result<(file::Kind, file::Offset), metadata::Error> {
         let size = value.size();
-        let length = file::Offset::new(size as u64).ok_or(metadata::Error::Negative(size))?;
-        Ok((value.kind(), length, Some(value.identity())))
+        let len = file::Offset::new(size as u64).ok_or(metadata::Error::Negative(size))?;
+        Ok((value.kind(), len))
     }
 }
 

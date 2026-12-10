@@ -130,7 +130,7 @@ impl<B, const COMPLETE: bool> Retiring<B, COMPLETE> {
     }
 
     pub fn echo(&self) -> flight::Echo {
-        flight::Echo::from_inner(self.native.echo())
+        flight::Echo::from_inner(self.native.echo.get())
     }
 
     pub fn slot(&self) -> SlotIndex {

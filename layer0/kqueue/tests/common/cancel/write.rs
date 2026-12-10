@@ -3,7 +3,10 @@ use std::{
     os::fd::{AsFd as _, AsRawFd as _, RawFd},
 };
 
-use dope_kqueue::Backend;
+use dope_kqueue::{
+    output::{self, pending, state},
+    store::done,
+};
 use dope_sys::{
     Errno,
     io::reactor::{
@@ -30,11 +33,10 @@ use crate::common::{
 type Length = <Context as memory::raw::Extent>::Length;
 type Index = <Slots as change::raw::Slots>::Index;
 
-type Pending = <Backend as retry::Source>::Pending<Context>;
-type State = <Backend as retry::Source>::State<Pending>;
-type Retry<'a> = <Backend as retry::Source>::Retry<'a, Context, Write, Poll>;
-type Data = <Backend as retry::Source>::Send<Context>;
-type Queue = <Backend as complete::Source>::Queue<Write, NonZero<u32>>;
+type State = state::State<pending::Pending<Context>>;
+type Retry<'a> = output::raw::Retry<'a, Context, Write, Poll>;
+type Data = output::Data<Context>;
+type Queue = done::Queue<Write, NonZero<u32>>;
 
 static PAYLOAD: [u8; 4096] = [43; 4096];
 
@@ -59,7 +61,7 @@ pub struct Blocked {
 
 impl Blocked {
     pub fn try_new() -> Result<Self, Error> {
-        use retry::raw::{Send as _, Write as _};
+        use retry::raw::Send as _;
 
         let mut files = Files::try_new(Layout).map_err(Error::Allocation)?;
         let mut state = State::try_new(Plan::fixed::<2>()).map_err(Error::Allocation)?;

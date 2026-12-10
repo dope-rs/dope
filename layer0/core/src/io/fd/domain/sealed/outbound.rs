@@ -96,7 +96,7 @@ impl<'a> Outbound<'a> {
         let table = &self.0.outbound;
         let mut prefix = table.mapping.state().get();
         let Some(entry) = table.mapping.get(prefix.allocated as usize) else {
-            return Err(if self.has_retiring() {
+            return Err(if self.has_retiring(prefix) {
                 slot::Error::Retiring { available: 0 }
             } else {
                 slot::Error::Capacity { available: 0 }
@@ -143,7 +143,7 @@ impl<'a> Outbound<'a> {
         let prefix = table.mapping.state().get();
         let avail = table.capacity().raw() - prefix.allocated;
         if len.get() > avail {
-            return Err(if self.has_retiring() {
+            return Err(if self.has_retiring(prefix) {
                 Error::Retiring {
                     requested: len.get() as usize,
                     available: avail as usize,
@@ -234,12 +234,15 @@ impl<'a> Outbound<'a> {
         }
     }
 
-    fn has_retiring(&self) -> bool {
-        self.0.outbound.routes.iter().any(|route| {
-            route
-                .get()
-                .is_some_and(|route| matches!(route.state, State::Retired(_)))
-        }) || self.0.resident.rows.has_retiring()
+    #[cold]
+    fn has_retiring(&self, prefix: Prefix) -> bool {
+        prefix.mapped != 0
+            && self.0.outbound.routes.iter().any(|route| {
+                route
+                    .get()
+                    .is_some_and(|lease| matches!(lease.state, State::Retired(_)))
+            })
+            || prefix.mapped < prefix.allocated && self.0.resident.rows.has_retiring(self.0.accept)
     }
 
     /// Removes a retired interval; backward compaction preserves unread entries.

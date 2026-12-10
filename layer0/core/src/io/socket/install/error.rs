@@ -3,10 +3,11 @@ use std::num;
 use dope_sys::{
     Errno,
     io::socket::{Create, Origin, Setup, addr, option},
+    kernel,
 };
 
 use crate::{
-    driver::result,
+    driver::route::indices::SlotIndex,
     io::{
         socket,
         socket::install::{Operation, adopt, receive, slot},
@@ -28,10 +29,7 @@ pub enum Error {
         operation: Operation,
         fault: crate::Errno,
     },
-    Kernel {
-        operation: Operation,
-        cause: result::Kernel,
-    },
+    Fixed(<crate::Backend as kernel::Source>::Install<SlotIndex>),
 }
 
 impl From<addr::Error> for Error {
@@ -64,13 +62,6 @@ impl Error {
         Self::System {
             operation: op,
             fault,
-        }
-    }
-
-    pub(crate) const fn kernel(op: Operation, cause: result::Kernel) -> Self {
-        Self::Kernel {
-            operation: op,
-            cause,
         }
     }
 }

@@ -40,13 +40,12 @@ fn drains_empty() {
                 .bind(SlotIndex::ZERO, Epoch::INITIAL)
                 .dispatch();
             assert!(matches!(site.ready().make_slot(key), Err(error) if error.available() == 0));
-            let ((), usage) = Tracker::usage(|| {
+            Tracker::no_alloc(|| {
                 for _ in 0..4 {
                     let _turn = control.begin();
                     assert!(!site.ready().has_ready());
                 }
             });
-            assert_eq!(usage, (0, 0));
         })
         .expect("native retirement");
 }
@@ -107,6 +106,7 @@ fn preserves_sparse_rounds() {
                             seen: &mut seen,
                             count: &count,
                         },
+                        (),
                         |app| {
                             for &index in &indices {
                                 let owner = app.inspect();
@@ -115,15 +115,8 @@ fn preserves_sparse_rounds() {
                                 slot.activate();
                             }
                             let (_, usage) = Tracker::usage(|| {
-                                app.drive_on(
-                                    Duration::from_secs(5),
-                                    Seen {
-                                        count: &count,
-                                        expected,
-                                        first: None,
-                                    },
-                                )
-                                .expect("sparse ready traversal")
+                                app.drive(Duration::from_secs(5), Seen::new(&count, expected))
+                                    .expect("sparse ready traversal")
                             });
                             assert_eq!(usage, (0, 0));
                         },

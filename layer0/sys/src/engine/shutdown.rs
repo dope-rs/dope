@@ -7,6 +7,8 @@ use crate::{
     ring::map,
 };
 
+pub struct Mode<const STOP: bool, const RESUME: bool>;
+
 /// Ends the native reactor and its receive projection as one lifetime.
 pub trait Shutdown: Buffer + Sized {
     type State: Cleanup;
@@ -22,7 +24,7 @@ pub trait Cleanup: Retry<Failure: Into<Failure<Self::Error>>> {
 }
 
 /// Exact failure from the reactor or its retained receive storage.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Failure<E> {
     Backend(map::Storage<E>),
     Context(memory::Error),

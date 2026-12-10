@@ -6,7 +6,7 @@ use std::{marker, mem, pin, time};
 
 use dope_sys::table::{self, Slots as _, reclaim::Queue as _};
 use dope_sys::{
-    engine::{self, register},
+    engine::{self, register, shutdown},
     kernel::Fatal,
 };
 use native::{drain, sealed};
@@ -27,7 +27,11 @@ use crate::{
         drive::{self, block, turn::scope::Boot},
         session,
     },
-    io::{event::net::accept, fd::access::Access, transfer},
+    io::{
+        event::{Retained, net::accept},
+        fd::access::Access,
+        transfer,
+    },
     topology::lending,
 };
 
@@ -60,6 +64,13 @@ impl<'d, Report: event::Report<Event = Reported>> Lifecycle<'d, Report> {
     /// Reports one exact cancellation rejection to this scope's mandatory observer.
     pub fn rejected(&mut self, failure: &crate::CancelRejection) {
         self.report.report(failure.into());
+    }
+
+    pub fn close_error(&mut self, target: route::Target<'d, impl route::Tag>, cause: crate::Errno) {
+        self.report.report(Reclaimed::CloseRoute {
+            target: target.dispatch().into_token(),
+            cause,
+        });
     }
 
     /// Reports a consumed accept failure with its original driver-bound target.
@@ -130,10 +141,8 @@ impl<'d, Report: event::Report<Event = Reported>> Lifecycle<'d, Report> {
     fn finish<const STOP: bool, const RESUME: bool>(&mut self) {
         sealed::reclaim(&mut self.local, usize::MAX);
         drain::routes(&mut self.local);
-        if let Err(cause) =
-            crate::Engine::finish::<STOP, RESUME, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _>(self)
-        {
-            Fatal::Retirement(&cause).terminate();
+        if let Err(cause) = Engine::finish(self, shutdown::Mode::<STOP, RESUME>) {
+            Fatal::Retirement(format_args!("{cause:?}")).terminate();
         }
         if STOP || !RESUME {
             self.local.flights.finish();
@@ -174,7 +183,7 @@ pub struct Core<'env: 'd, 'd, Q, Report> {
     pub(crate) lifecycle: Lifecycle<'d, Report>,
     pub(crate) work: state::Core<'d>,
     pub(crate) token: region::Token<brand::Identity<'d>>,
-    pub(crate) pending: Option<event::raw::Completion<'d, flight::Complete<'d>>>,
+    pub(crate) pending: Option<Retained<'d>>,
     pub(crate) source: &'d Q,
     environment: marker::PhantomData<&'env mut &'env ()>,
 }
@@ -316,10 +325,7 @@ impl<'env, Q, Report: event::Report<Event = Reported>> Root<'_, 'env, Q, Report>
         &'d mut self,
         shared: driver::ReceiveRoot<'d>,
         token: region::Token<brand::Identity<'d>>,
-        regions: (
-            region::Token<region::Identity<'d>>,
-            region::Token<region::Identity<'d, 1>>,
-        ),
+        regions: crate::Regions<'d>,
         backend: Native<'d>,
     ) -> Core<'env, 'd, Q, Report>
     where

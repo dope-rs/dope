@@ -135,7 +135,10 @@ impl Pool {
         }
     }
 
-    fn claim<'d>(&self, slots: &'d ready::Slots) -> Option<ready::ReservedKey<'d>> {
+    pub(in crate::driver::schedule::ready) fn claim<'d>(
+        &self,
+        slots: &'d ready::Slots,
+    ) -> Option<ready::ReservedKey<'d>> {
         let state = self.state.get().0?;
         let rest = match num::NonZero::<u32>::new(state.count.get() - 1) {
             None => State::empty(),

@@ -73,16 +73,10 @@ fn completed_connect_cancel() {
                         done: &mut done,
                         count: &count,
                     },
+                    (),
                     |app| {
-                        app.drive_on(
-                            Duration::from_secs(1),
-                            Seen {
-                                count: &count,
-                                expected: 1,
-                                first: None,
-                            },
-                        )
-                        .expect("connect completion");
+                        app.drive(Duration::from_secs(1), Seen::new(&count, 1))
+                            .expect("connect completion");
                     },
                 )
                 .expect("connect owner retirement");
@@ -164,16 +158,10 @@ fn matches_native_flight() {
                             done: &mut done,
                             count: &count,
                         },
+                        (),
                         |app| {
-                            app.drive_on(
-                                Duration::from_secs(1),
-                                Seen {
-                                    count: &count,
-                                    expected: index + 1,
-                                    first: None,
-                                },
-                            )
-                            .expect("connect completion");
+                            app.drive(Duration::from_secs(1), Seen::new(&count, index + 1))
+                                .expect("connect completion");
                         },
                     )
                     .expect("connect owner retirement");

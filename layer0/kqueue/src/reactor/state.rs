@@ -1,106 +1,161 @@
-use std::ops;
+use crate::{
+    output::{self, pending::Pending, state},
+    reactor::{
+        Closed, Queue, Slot, Slots,
+        entry::event::Event,
+        input::{self, sealed, sealed::registry::Reads},
+        watch::Poll,
+    },
+    store::{
+        buffer::{Buffer, ReceivePool},
+        table::Files,
+    },
+};
+use o3::depot::index::set;
+use std::{mem, ops};
 
 use dope_sys::{
     Errno,
     io::{
         reactor::{
-            read,
-            ready::store::{self, Parts},
-            retry,
+            complete::{self, Queue as _},
+            ready::{self, Poll as _, delivery::entry, store::Layout},
+            retry::State as _,
         },
-        socket::option::{self, Source as _, Step as _},
+        socket::option,
     },
-    table::{Files as _, change, registry},
+    table::{
+        Files as _,
+        change::{self, Changes as _, Delete as _},
+        closed, registry,
+    },
 };
 
-use crate::Backend;
+use crate::{Backend, sockets::Handle, store::change::Changes};
 
-pub struct State<C: store::Context> {
-    retries: C::Writes,
-    files: C::Files,
-    poll: C::Poll,
-    reads: C::Reads,
-    recv: C::Pool,
+type Watch<C> = Poll<Slots<C>, <C as Layout>::PollFailure>;
+type Read<'a, C> = sealed::Poll<
+    'a,
+    <C as entry::Context>::Reader,
+    <C as Layout>::Receive,
+    Event<C, Buffer>,
+    Watch<C>,
+>;
+
+pub struct State<C: Layout> {
+    pub(super) retries: state::State<Pending<C::Writer>>,
+    pub(super) files: Files<Slots<C>>,
+    pub(super) poll: Watch<C>,
+    pub(super) reads: Reads<C::Reader>,
+    pub(super) recv: ReceivePool<C::Receive>,
 }
 
-impl<C: store::Context> store::State<C> for State<C> {
-    fn new(
-        retries: C::Writes,
-        files: C::Files,
-        poll: C::Poll,
-        reads: C::Reads,
-        recv: C::Pool,
-    ) -> Self {
-        Self {
-            retries,
-            files,
-            poll,
-            reads,
-            recv,
+impl<C: Layout> State<C> {
+    pub(crate) const LAYOUT: () = {
+        let word = mem::size_of::<usize>();
+        assert!(mem::size_of::<Queue<C>>() == 3 * word);
+        assert!(mem::size_of::<<Queue<C> as complete::Queue>::Vacancy<'_>>() == word);
+        assert!(mem::size_of::<Event<C, Buffer>>() == 4 * word);
+        assert!(mem::size_of::<complete::Dequeued<Event<C, Buffer>>>() == 5 * word);
+        assert!(mem::size_of::<Option<complete::Dequeued<Event<C, Buffer>>>>() == 5 * word);
+        assert!(
+            mem::size_of::<State<C>>()
+                == mem::size_of::<(
+                    state::State<Pending<C::Writer>>,
+                    Files<Slots<C>>,
+                    Watch<C>,
+                    Reads<C::Reader>,
+                    ReceivePool<C::Receive>,
+                )>()
+        );
+        assert!(mem::size_of::<output::Data<C::Writer>>() == 2 * word);
+        assert!(
+            mem::size_of::<<Changes<Slots<C>> as change::Changes>::Id>() == mem::size_of::<u64>()
+        );
+        assert!(mem::size_of::<<Changes<Slots<C>> as change::Changes>::Tail<'_>>() == word);
+        assert!(
+            mem::size_of::<Files<Slots<C>>>()
+                == mem::size_of::<(
+                    Box<[Option<Handle>]>,
+                    <Slots<C> as change::raw::Slots>::Capacity,
+                    set::State,
+                    <Slots<C> as change::raw::Slots>::Capacity,
+                    Changes<Slots<C>>,
+                )>()
+        );
+    };
+
+    pub(super) fn has_changes(&self) -> bool {
+        !self.files.changes().is_empty()
+    }
+
+    pub(super) fn quiesce(&mut self) -> Result<(), ready::Failures<C::PollFailure>> {
+        self.poll.check()?;
+        if let ops::ControlFlow::Break(()) = self.poll.execute(
+            || {
+                let reads = self.reads.files().map(|id| (id, change::Filter::Read));
+                let writes = self.retries.files().map(|id| (id, change::Filter::Write));
+                self.files.try_delete(reads.chain(writes))?.commit();
+                Ok::<(), change::Index<_>>(())
+            },
+            C::PollFailure::from,
+        ) {
+            return self.poll.check().map_err(ready::Failures::from);
+        }
+        self.poll.revoke(&mut self.files)?;
+        self.reads.clear();
+        self.retries.clear();
+        Ok(())
+    }
+
+    pub(super) fn close(&mut self, slot: Slot<C>, pending: &mut Queue<C>) -> Closed<C> {
+        if let Some(raw) = self.files.raw(slot) {
+            if let ops::ControlFlow::Continue(Some(target)) = self.poll.execute(
+                || self.reads.remove_fd(raw, &mut self.files),
+                C::PollFailure::from,
+            ) {
+                pending.suppress(target);
+            }
+            if !self.poll.is_failed()
+                && let ops::ControlFlow::Continue(Some(target)) = self.write().take_fd(raw)
+            {
+                pending.suppress(target);
+            }
+        }
+        let file = self.files.close(slot);
+        closed::Completed {
+            slot,
+            file,
+            reactor: self.poll.check(),
         }
     }
 
-    fn view(&self) -> Parts<&C::Writes, &C::Files, &C::Poll, &C::Reads, &C::Pool> {
-        Parts {
-            retries: &self.retries,
-            files: &self.files,
-            poll: &self.poll,
-            reads: &self.reads,
-            recv: &self.recv,
-        }
-    }
-
-    fn edit(
-        &mut self,
-    ) -> Parts<&mut C::Writes, &mut C::Files, &mut C::Poll, &mut C::Reads, &C::Pool> {
-        Parts {
-            retries: &mut self.retries,
-            files: &mut self.files,
-            poll: &mut self.poll,
-            reads: &mut self.reads,
-            recv: &self.recv,
-        }
-    }
-
-    fn set<O: option::Cursor>(
+    pub(crate) fn set<O: option::Cursor>(
         &self,
-        slot: <C::Slots as change::raw::Slots>::Physical,
+        slot: super::Slot<C>,
         options: Option<O>,
     ) -> Result<(), Errno> {
         let Some(fd) = self.files.borrow(slot) else {
             return Err(Errno::BAD_DESCRIPTOR);
         };
-        let Some(mut options) = options else {
-            return Ok(());
-        };
-        loop {
-            let option = options.pop();
-            match option.kind() {
-                ops::ControlFlow::Continue(kind) => Backend::set(fd, kind, option.value())?,
-                ops::ControlFlow::Break(kind) => return Backend::set(fd, kind, option.value()),
-            }
-        }
+        options.map_or(Ok(()), |opts| opts.apply::<Backend>(fd))
     }
 
-    fn read<'a>(&'a mut self) -> C::Arm<'a>
-    where
-        C: store::Exec + 'a,
-    {
-        read::Arm::new(&mut self.files, &mut self.reads, &mut self.poll)
+    pub(crate) fn read(&mut self) -> input::Arm<'_, C::Reader, Event<C, Buffer>, Watch<C>> {
+        input::Arm::new(&mut self.files, &mut self.reads, &mut self.poll)
     }
 
-    fn write<'a>(&'a mut self) -> C::Retry<'a>
-    where
-        C: store::Exec + 'a,
-    {
-        retry::raw::Write::new(&mut self.files, &mut self.retries, &mut self.poll)
+    pub(crate) fn write(
+        &mut self,
+    ) -> output::raw::Retry<'_, C::Writer, Event<C, Buffer>, Watch<C>> {
+        output::raw::Retry::new(&mut self.files, &mut self.retries, &mut self.poll)
     }
 
-    fn poll<'a>(&'a mut self, query: registry::Query<C::Read>) -> Option<C::ReadPoll<'a>>
-    where
-        C: store::Exec + 'a,
-    {
-        let arm = read::Arm::new(&mut self.files, &mut self.reads, &mut self.poll);
-        read::raw::Poll::new(arm, &self.recv, query)
+    pub(super) fn poll(
+        &mut self,
+        query: registry::Query<sealed::Slot<C::Reader>>,
+    ) -> Option<Read<'_, C>> {
+        let arm = input::Arm::new(&mut self.files, &mut self.reads, &mut self.poll);
+        sealed::Poll::new(arm, &self.recv, query)
     }
 }

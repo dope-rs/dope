@@ -1,11 +1,10 @@
-use std::os::fd;
-
 pub(crate) use borrowed::Borrowed;
 pub(crate) use entry::Entry;
 pub(crate) use fixed::Fixed;
 pub(crate) use flags::Flags;
 use o3::base::num::bounded;
 pub(crate) use owned::Owned;
+use std::os::fd;
 pub(crate) use submit::Submit;
 
 mod borrowed;
@@ -43,11 +42,17 @@ pub(crate) enum Descriptor {
     Fixed(Fixed),
 }
 
+impl From<fd::BorrowedFd<'_>> for Descriptor {
+    fn from(fd: fd::BorrowedFd<'_>) -> Self {
+        Self::File(fd::AsRawFd::as_raw_fd(&fd))
+    }
+}
+
 impl Descriptor {
-    const fn encode(self) -> (i32, bool) {
+    const fn encode(self) -> (i32, u8) {
         match self {
-            Self::File(raw) => (raw, false),
-            Self::Fixed(slot) => (slot.index() as i32, true),
+            Self::File(raw) => (raw, 0),
+            Self::Fixed(slot) => (slot.index() as i32, Flags::FIXED_FILE.raw()),
         }
     }
 }

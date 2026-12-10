@@ -1,18 +1,60 @@
-use std::time;
+use std::{
+    mem::{ManuallyDrop, MaybeUninit},
+    time,
+};
 
-use o3::mem;
+use o3::mem::{self, slot};
 
 use crate::{
-    engine::{Buffer, Source, register},
+    engine::{Buffer, Rejected, Source, register},
     io::reactor::event,
     table::token::host,
 };
 
-type Created<S, C, G, E> = (
-    <S as Source<C>>::Backend,
-    <<S as Source<C>>::Backend as Buffer>::Context,
-    <S as Create<C, G, E>>::Receive,
-);
+type Rejection<'p, F, C, R> = Rejected<F, slot::Occupied<'p, C>, slot::Occupied<'p, R>>;
+
+type Opened<'p, S, C, G, F> = Result<
+    (
+        <S as Source<C>>::Backend,
+        <<S as Source<C>>::Backend as Buffer>::Context,
+        <S as Create<C, G, F>>::Receive,
+    ),
+    Rejection<'p, F, <S as Create<C, G, F>>::Cleanup, <S as Create<C, G, F>>::Release>,
+>;
+
+/// Backing for the one recovery owner a native construction can return.
+pub union Recovery<C, R> {
+    cleanup: ManuallyDrop<MaybeUninit<C>>,
+    release: ManuallyDrop<MaybeUninit<R>>,
+}
+
+impl<C, R> Default for Recovery<C, R> {
+    fn default() -> Self {
+        Self {
+            cleanup: ManuallyDrop::new(MaybeUninit::uninit()),
+        }
+    }
+}
+
+impl<C, R> Recovery<C, R> {
+    pub fn cleanup_slot(&mut self) -> slot::raw::Vacant<'_, C> {
+        // SAFETY: this arm is uninitialized backing and the slot keeps the exclusive loan.
+        slot::raw::Vacant::new(unsafe { &mut *self.cleanup })
+    }
+
+    pub fn release_slot(&mut self) -> slot::raw::Vacant<'_, R> {
+        // SAFETY: this arm is uninitialized backing and the slot keeps the exclusive loan.
+        slot::raw::Vacant::new(unsafe { &mut *self.release })
+    }
+
+    pub fn cleanup<F>(&mut self, state: C) -> Rejection<'_, F, C, R> {
+        Rejected::Cleanup(self.cleanup_slot().insert(state))
+    }
+
+    pub fn release<F>(&mut self, state: R) -> Rejection<'_, F, C, R> {
+        Rejected::Release(self.release_slot().insert(state))
+    }
+}
 
 /// Arms a shutdown source owned outside the native engine.
 pub trait Register {
@@ -40,16 +82,18 @@ pub trait Poll {
 }
 
 /// Creates the native runtime and its external receive owners in backend order.
-pub trait Create<C, G, E>: Source<C>
-where
-    Self::Backend: Buffer,
-{
+pub trait Create<C, G, F>: Source<C> {
     type Receive;
+    type Cleanup;
+    type Release;
 
     /// # Safety
     /// Retain the returned buffer context alongside the backend until native
     /// quiescence and destruction, including every returned partial cleanup owner.
-    unsafe fn try_new(config: &G) -> Result<Created<Self, C, G, E>, E>;
+    unsafe fn try_new<'p>(
+        config: &G,
+        recovery: &'p mut Recovery<Self::Cleanup, Self::Release>,
+    ) -> Opened<'p, Self, C, G, F>;
 }
 
 /// # Safety

@@ -1,4 +1,4 @@
-use std::{mem, os::fd, path::Path};
+use std::{mem, ops::ControlFlow, os::fd, path::Path};
 
 use dope_core::io::fs::{self, open};
 use dope_test::alloc::Tracker;
@@ -95,6 +95,24 @@ fn concat_admission() {
 }
 
 #[test]
+fn relative_stop_priority() {
+    use fs::path::{Error, Relative};
+
+    let parse = Relative::parse_until::<b'%'>;
+    assert!(matches!(parse(b"../x\0%a"), ControlFlow::Break(5)));
+    assert!(matches!(parse(b"x\0/%a"), ControlFlow::Break(3)));
+    assert!(matches!(
+        parse(b"x/y/.."),
+        ControlFlow::Continue(Err(Error::Parent { offset: 4 }))
+    ));
+    for path in [b"file.txt".as_slice(), b"root/file.txt"] {
+        assert!(
+            matches!(parse(path), ControlFlow::Continue(Ok(path)) if path.leaf() == b"file.txt")
+        );
+    }
+}
+
+#[test]
 fn relative_admission() {
     use fs::path::{Component, Error, Relative, RelativeOpenError};
 
@@ -124,20 +142,35 @@ fn relative_admission() {
     let options = open::Options::new(open::Access::Read);
     let path = Relative::parse(&bytes[..255]).expect("253 byte leaf");
     assert!(matches!(
-        Tracker::fail_after(0, || path.open(&dir, Some(suffix), options)),
+        Tracker::fail_after(0, || path.open(&dir, Some(suffix), options))
+            .map_err(o3::mem::Rejected::discard),
         Err(RelativeOpenError::Length {
             length: 256,
             limit: 255
         })
     ));
     let path = Relative::parse(&bytes[..254]).expect("252 byte leaf");
-    assert!(matches!(
-        Tracker::fail_after(0, || path.open(&dir, None, options)),
-        Err(RelativeOpenError::Allocation(o3::alloc::Error::Exhausted))
-    ));
+    let rejected = Tracker::fail_after(0, || path.open(&dir, None, options))
+        .err()
+        .expect("allocation rejection");
+    let (path, cause) = rejected.into_parts();
+    assert_eq!(
+        cause,
+        RelativeOpenError::Allocation(o3::alloc::Error::Exhausted)
+    );
     let (_, activity) =
         Tracker::measure(|| drop(path.open(&dir, Some(suffix), options).expect("name")));
     assert_eq!(activity, [1, 258, 1, 258]);
+
+    let mut owned = Vec::with_capacity(259);
+    owned.extend_from_slice(&bytes[..255]);
+    let path = Relative::parse_owned(owned).expect("owned relative path");
+    let rejected = path
+        .open(&dir, Some(suffix), options)
+        .err()
+        .expect("overlong sidecar");
+    Tracker::fail_after(0, || rejected.into_parts().0.open(&dir, None, options))
+        .expect("owned name reuses its storage");
 }
 
 #[test]

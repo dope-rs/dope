@@ -1,6 +1,6 @@
 use std::{mem, num::NonZero};
 
-use dope_sys::{Errno, kernel, ring};
+use dope_sys::{Errno, kernel};
 use dope_uring::Backend;
 
 pub trait Prefix {
@@ -10,7 +10,7 @@ pub trait Prefix {
     unsafe fn submit_part(&mut self, count: NonZero<u32>) -> Result<u32, Errno>;
 }
 
-impl Prefix for <super::Owner as ring::Owner>::Registered {
+impl<R> Prefix for R {
     unsafe fn submit_part(&mut self, count: NonZero<u32>) -> Result<u32, Errno> {
         const REGISTERED: u32 = 1 << 4;
         // SAFETY: the caller retains the registered ring and published requests;

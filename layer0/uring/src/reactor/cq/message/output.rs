@@ -11,13 +11,8 @@ pub struct Output<'a, const NAME: usize, const CONTROL: usize> {
     payload: Span<'a>,
 }
 
-impl<'a, const NAME: usize, const CONTROL: usize> message::Output<'a>
-    for Output<'a, NAME, CONTROL>
-{
-    type Capacity = Capacity;
-    type Length = Length;
-
-    fn parse(buffer: &'a [u8]) -> Result<Self, Error> {
+impl<'a, const NAME: usize, const CONTROL: usize> Output<'a, NAME, CONTROL> {
+    pub fn parse(buffer: &'a [u8]) -> Result<Self, Error> {
         let Some(required) = PREFIX
             .checked_add(NAME)
             .and_then(|len| len.checked_add(CONTROL))
@@ -53,19 +48,19 @@ impl<'a, const NAME: usize, const CONTROL: usize> message::Output<'a>
         Ok(Output { name, payload })
     }
 
-    fn name_cut(&self) -> Cut {
+    pub fn name_cut(&self) -> Cut {
         self.name.cut
     }
 
-    fn payload_cut(&self) -> Cut {
+    pub fn payload_cut(&self) -> Cut {
         self.payload.cut
     }
 
-    fn name(&self) -> &'a [u8] {
+    pub fn name(&self) -> &'a [u8] {
         self.name.bytes
     }
 
-    fn payload(&self) -> &'a [u8] {
+    pub fn payload(&self) -> &'a [u8] {
         self.payload.bytes
     }
 }

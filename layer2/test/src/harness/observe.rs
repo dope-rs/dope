@@ -106,7 +106,7 @@ impl<'d, const N: usize> Trace<route::Erased<'d, kind::Any>, N> {
         core: &mut life::Core<'env, 'd, (), impl Report<Event = crate::Reported>>,
     ) -> Result<Self, session::Error<()>> {
         let values = Self::new();
-        PROPAGATE.run_for(core, &values, TIMEOUT, |_app| ())?;
+        PROPAGATE.run(core, &values, TIMEOUT, |_app| ())?;
         Ok(values)
     }
 

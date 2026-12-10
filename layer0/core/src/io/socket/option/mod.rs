@@ -1,5 +1,6 @@
 use dope_sys::io::reactor::event::{Entry, kind};
-use o3::mem::slot;
+use o3::depot::capacity::Limit;
+use o3::{depot::array::bits, mem::slot};
 use std::{mem, num::NonZero, time};
 
 use dope_sys::io::socket::option::{Kind, Value};
@@ -15,11 +16,12 @@ use crate::{
 
 mod kinds;
 
-pub(super) use kinds::Mask;
-pub(crate) use kinds::NonEmpty;
-
 /// Maximum number of distinct options represented by a stream-option set.
-pub(crate) const MAX_STREAM_OPTIONS: usize = 7;
+pub(crate) const MAX_STREAM_OPTIONS: usize = Kind::COUNT;
+
+type Mask = bits::Set<Kind, MAX_STREAM_OPTIONS>;
+const FIRST_SCALAR: usize = Kind::RecvBuffer as usize;
+const SCALARS: usize = MAX_STREAM_OPTIONS - FIRST_SCALAR;
 
 /// An explicit binary socket-option command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,13 +77,28 @@ impl Retries {
 /// an asynchronous kernel submission.
 #[derive(Clone, Copy)]
 pub struct Set {
-    recv_buffer: Value,
-    send_buffer: Value,
-    keep_alive_idle: Value,
-    keep_alive_interval: Value,
-    keep_alive_retries: Value,
+    values: [Value; SCALARS],
     present: Mask,
     enabled: Mask,
+}
+
+pub struct Plan {
+    options: Set,
+    count: Limit<MAX_STREAM_OPTIONS>,
+    first: Kind,
+}
+
+impl Plan {
+    pub(crate) fn cursor(&self) -> (Limit<MAX_STREAM_OPTIONS>, kinds::Cursor<'_>) {
+        (
+            self.count,
+            kinds::Cursor {
+                options: &self.options,
+                rest: self.options.present,
+                next: self.first,
+            },
+        )
+    }
 }
 
 /// Invalid allocation-free socket-option configuration.
@@ -154,40 +171,64 @@ impl Set {
     }
 
     pub const EMPTY: Self = Self {
-        recv_buffer: Value::ZERO,
-        send_buffer: Value::ZERO,
-        keep_alive_idle: Value::ZERO,
-        keep_alive_interval: Value::ZERO,
-        keep_alive_retries: Value::ZERO,
+        values: [Value::ZERO; SCALARS],
         present: Mask::EMPTY,
         enabled: Mask::EMPTY,
     };
 
-    pub(crate) fn non_empty(&self) -> Option<NonEmpty<'_>> {
-        NonEmpty::new(self, self.present)
+    pub(super) fn no_delay(&self) -> Option<Value> {
+        self.present
+            .contains(Kind::NoDelay)
+            .then(|| self.value(Kind::NoDelay))
+    }
+
+    pub(super) fn clear_delay(&mut self) {
+        self.present.remove(Kind::NoDelay);
+    }
+
+    pub fn prepare(self) -> Option<Plan> {
+        let (count, cursor) = self.non_empty()?;
+        Some(Plan {
+            count,
+            first: cursor.next,
+            options: Self {
+                present: cursor.rest,
+                ..self
+            },
+        })
+    }
+
+    pub(crate) fn non_empty(&self) -> Option<(Limit<MAX_STREAM_OPTIONS>, kinds::Cursor<'_>)> {
+        let mut rest = self.present;
+        let next = rest.pop_first()?;
+        let count = Limit::from_len(self.present.len())?;
+        Some((
+            count,
+            kinds::Cursor {
+                options: self,
+                rest,
+                next,
+            },
+        ))
+    }
+
+    fn scalar(kind: Kind) -> Option<usize> {
+        (kind as usize).checked_sub(FIRST_SCALAR)
     }
 
     fn value(&self, kind: Kind) -> Value {
-        match kind {
-            Kind::NoDelay | Kind::KeepAlive => Value::from_enabled(self.enabled.contains(kind)),
-            Kind::RecvBuffer => self.recv_buffer,
-            Kind::SendBuffer => self.send_buffer,
-            Kind::KeepAliveIdle => self.keep_alive_idle,
-            Kind::KeepAliveInterval => self.keep_alive_interval,
-            Kind::KeepAliveRetries => self.keep_alive_retries,
+        match Self::scalar(kind) {
+            Some(index) => self.values[index],
+            None => Value::from_enabled(self.enabled.contains(kind)),
         }
     }
 
     fn set(&mut self, kind: Kind, value: Value) {
         self.present.insert(kind);
-        match kind {
-            Kind::NoDelay | Kind::KeepAlive if !value.is_zero() => self.enabled.insert(kind),
-            Kind::NoDelay | Kind::KeepAlive => {}
-            Kind::RecvBuffer => self.recv_buffer = value,
-            Kind::SendBuffer => self.send_buffer = value,
-            Kind::KeepAliveIdle => self.keep_alive_idle = value,
-            Kind::KeepAliveInterval => self.keep_alive_interval = value,
-            Kind::KeepAliveRetries => self.keep_alive_retries = value,
+        if let Some(index) = Self::scalar(kind) {
+            self.values[index] = value;
+        } else if !value.is_zero() {
+            self.enabled.insert(kind);
         }
     }
 }

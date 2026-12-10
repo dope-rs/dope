@@ -1,6 +1,9 @@
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
-use dope_sys::io::socket::Setup;
+use dope_sys::{
+    Errno,
+    io::socket::{self, Setup, accept, addr},
+};
 
 use crate::Backend;
 
@@ -22,6 +25,13 @@ const _: () = {
 };
 
 impl Handle {
+    pub fn accept(&self, addr: Option<&mut addr::Storage>) -> Result<Self, accept::Error> {
+        let file = <Backend as socket::raw::Source>::accept::<Errno>(self.as_fd(), addr)
+            .map_err(accept::Error::Syscall)?;
+        Backend::fresh(file.as_fd()).map_err(accept::Error::Setup)?;
+        Ok(Self(file))
+    }
+
     pub(crate) fn prepare(file: OwnedFd) -> Result<Self, Setup> {
         Backend::nosigpipe(file.as_fd()).map_err(Setup::sigpipe)?;
         Ok(Self(file))

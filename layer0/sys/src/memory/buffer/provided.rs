@@ -1,31 +1,8 @@
 use crate::{
     io::{Close, Retry},
     memory,
-    memory::{buffer, buffer::canary},
+    memory::buffer,
 };
-
-/// Selects native pending and completed provided-buffer ownership.
-pub trait Source {
-    const PROVIDED: u16;
-    const CANARY: u16;
-    type Index: buffer::Index;
-    type Context<L: memory::raw::Receive>: Context<Layout = L, Complete = Self::Complete<L::Extent>>;
-    type Canary<L: memory::raw::Canary>: canary::raw::Storage<
-            Layout = L,
-            Index = Self::Index,
-            State = <Self::Context<L> as Context>::Cleanup,
-            Error = <Self::Context<L> as Context>::Error,
-        >;
-    type Producer<L: memory::raw::Receive>: Producer<
-            Layout = L,
-            Context = Self::Context<L>,
-            Pending = Self::Pending<L::Extent>,
-            Index = Self::Index,
-        >;
-    type Pending<E: memory::raw::Extent>: buffer::raw::Token<Index = Self::Index, Length = E::Capacity>
-        + buffer::raw::Pending<Extent = E, Complete = Self::Complete<E>>;
-    type Complete<E: memory::raw::Extent>: buffer::raw::Token<Index = Self::Index, Length = E::Length>;
-}
 
 /// Payload ownership and exact completed-prefix projection for one receive ring.
 pub trait Context: Close + memory::Context + buffer::raw::Context<Self::Complete> {

@@ -84,6 +84,44 @@ impl Input<'_> for Bound<Span> {
     }
 }
 
+pub trait Origin<'d>: Copy {
+    type Time: Time;
+
+    fn start(self) -> Option<clock::Deadline<'d>> {
+        None
+    }
+
+    fn close(self, current: clock::Clock<'_, 'd>) -> Self::Time;
+}
+
+impl Origin<'_> for () {
+    type Time = Wall;
+
+    fn close(self, _current: clock::Clock<'_, '_>) -> Wall {
+        Wall
+    }
+}
+
+impl Origin<'_> for time::Duration {
+    type Time = Bound<Span>;
+
+    fn close(self, _current: clock::Clock<'_, '_>) -> Self::Time {
+        self.into()
+    }
+}
+
+impl<'d> Origin<'d> for (clock::Deadline<'d>, time::Duration) {
+    type Time = Bound<Span, clock::Deadline<'d>>;
+
+    fn start(self) -> Option<clock::Deadline<'d>> {
+        Some(self.0)
+    }
+
+    fn close(self, current: clock::Clock<'_, 'd>) -> Self::Time {
+        (current, self.1).into()
+    }
+}
+
 pub(crate) fn sample<'d>(
     current: clock::Clock<'_, 'd>,
     start: Option<clock::Deadline<'d>>,
