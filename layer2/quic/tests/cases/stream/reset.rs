@@ -1,5 +1,5 @@
 use crate::assert_live;
-use crate::common::peer::udp::recv;
+use crate::common::peer::udp::{self, recv};
 use crate::common::suite::drive::{Step, WAIT, once, until, wait_for};
 use crate::common::suite::peers::packet::recv_open;
 use dope::core::executor::session;
@@ -65,13 +65,10 @@ fn retains_local_reset() {
                 .expect("server endpoint");
             let remote = endpoint.local_addr();
             session::PROPAGATE
-                .run_for(core, endpoint, TIMEOUT, |app| {
+                .run(core, endpoint, TIMEOUT, |app| {
                     let bound: Bound<Span> = Duration::from_secs(5).into();
                     let initial = peer.initial().expect("client Initial");
-                    assert_eq!(
-                        socket.send_to(&initial, remote).expect("Initial send"),
-                        initial.len()
-                    );
+                    udp::send(&socket, remote, &initial).expect("Initial send");
                     let mut buffer = [0; 2048];
                     let finished = loop {
                         if let Some(wire) =
@@ -93,10 +90,7 @@ fn retains_local_reset() {
                         turn.wait(bound, Duration::from_millis(10))
                             .expect("handshake wait");
                     };
-                    assert_eq!(
-                        socket.send_to(&finished, remote).expect("Finished send"),
-                        finished.len()
-                    );
+                    udp::send(&socket, remote, &finished).expect("Finished send");
                     let server = until(app, bound, WAIT, |Step(endpoint, _)| {
                         assert!(
                             endpoint.handler().transmitted.is_empty(),
@@ -116,12 +110,7 @@ fn retains_local_reset() {
                     let announce = peer
                         .packet(&[frame::TYPE_STREAM_BASE | 3, 0, 0])
                         .expect("empty FIN ciphertext");
-                    assert_eq!(
-                        socket
-                            .send_to(&announce, remote)
-                            .expect("stream announcement"),
-                        announce.len()
-                    );
+                    udp::send(&socket, remote, &announce).expect("stream announcement");
                     wait_for(app, bound, WAIT, |Step(mut endpoint, step)| {
                         assert_live(endpoint.connections(step.now()), server, |conn| {
                             let recv = conn
@@ -154,10 +143,7 @@ fn retains_local_reset() {
                     let mut frames = vec![frame::TYPE_STOP_SENDING, 0];
                     frames.extend_from_slice(&[0xff; 8]);
                     let stop_buf = peer.packet(&frames).expect("STOP ciphertext");
-                    assert_eq!(
-                        socket.send_to(&stop_buf, remote).expect("STOP send"),
-                        stop_buf.len()
-                    );
+                    udp::send(&socket, remote, &stop_buf).expect("STOP send");
                     wait_for(app, bound, WAIT, |Step(endpoint, _)| {
                         assert!(
                             endpoint.handler().transmitted.is_empty(),
@@ -219,7 +205,7 @@ fn retains_local_reset() {
                             }
                             let ack = bytes::ack(number).expect("observed packet number");
                             let ack = peer.packet(&ack).expect("explicit RESET/live ACK");
-                            assert_eq!(socket.send_to(&ack, remote).expect("ACK send"), ack.len());
+                            udp::send(&socket, remote, &ack).expect("ACK send");
                         }
                         let mut turn = app.turn(bound).expect("RESET/live turn");
                         if let Some((endpoint, _)) = turn.step() {

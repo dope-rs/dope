@@ -1,6 +1,6 @@
-use crate::conn::output::transmit;
-use crate::conn::output::transmit::packet::sealed;
+use crate::conn::output::transmit::packet::emit::sealed;
 use crate::conn::output::transmit::permit::fit;
+use crate::conn::output::transmit::{self, Limits};
 use crate::conn::output::transmit::{permit, stage};
 use crate::conn::stream::state::receive::control;
 use crate::conn::wire::packet;
@@ -10,14 +10,13 @@ use crate::wire::{
     stream::Initiator,
 };
 use crate::{conn, stream};
-use std::{net::SocketAddr, time};
+use std::time;
 
 pub(crate) fn fill<
     const DOMAIN: u8,
     B: stream::Recv,
     const TRACKED: usize,
     S: packet::raw::Sink<RANGE>,
-    const TARGETS: usize,
     const RANGE: usize,
 >(
     conn: &mut conn::Machine<'_, DOMAIN, B, TRACKED>,
@@ -25,8 +24,7 @@ pub(crate) fn fill<
     active: &S::Destination,
     now: time::Instant,
     packets: usize,
-    max_len: usize,
-    targets: &mut [Option<SocketAddr>; TARGETS],
+    Limits { mtu, maximum }: Limits,
 ) -> Result<(), transmit::Error> {
     let pto = match stage::prepare(conn, now) {
         Ok(pto) => pto,
@@ -42,30 +40,16 @@ pub(crate) fn fill<
                 conn.try_terminal(now).map_err(transmit::Error::Timing)?;
             }
             if packets != 0 && conn.protocol.egress.lifecycle.close().is_some() {
-                let mtu = max_len.min(conn.protocol.egress.cc.metrics().current_mtu() as usize);
-                if let Some(max) = permit::limit(
-                    &conn.protocol.egress.activity,
-                    conn.protocol.path.address.overhead(),
-                    mtu,
-                ) {
-                    sealed::emit::<
-                        false,
-                        0,
-                        true,
-                        false,
-                        false,
-                        false,
-                        0,
-                        0,
-                        _,
-                        _,
-                        _,
-                        _,
-                        _,
-                        _,
-                        0,
-                        0,
-                    >(conn, sink, active, targets, now, max, ([], []))?;
+                let protocol = &conn.protocol;
+                if let Some(max) = protocol.egress.activity.limit(&protocol.path.address, mtu) {
+                    sealed::emit::<false, 0, true, false, false, false, 0, 0, _, _, _, _, _, _, 0>(
+                        conn,
+                        sink,
+                        active,
+                        now,
+                        max,
+                        ([], []),
+                    )?;
                 }
             }
             return Ok(());
@@ -93,17 +77,15 @@ pub(crate) fn fill<
     control::drain(&mut conn.streams.state, &mut conn.protocol.control, work)
         .map_err(transmit::Admission::from)?;
     let last = conn.protocol.egress.activity.last_activity;
-    let mtu = max_len.min(conn.protocol.egress.cc.metrics().current_mtu() as usize);
-    let mut batch = Batch::<DOMAIN, B, TRACKED, S, RANGE, TARGETS> {
+    let mut batch = Batch::<DOMAIN, B, TRACKED, S, RANGE> {
         conn,
         active,
-        targets,
         now,
         remaining: packets,
         sent: false,
         handshake_done: false,
     };
-    let result = batch.transmit(sink, control, work, mtu, max_len);
+    let result = batch.transmit(sink, control, work, mtu, maximum);
     let conn = batch.conn;
     if batch.handshake_done && matches!(conn.peer.local, Initiator::Server) {
         conn.discard(conn::Epoch::Handshake);
@@ -147,11 +129,9 @@ struct Batch<
     const TRACKED: usize,
     S: packet::raw::Sink<RANGE>,
     const RANGE: usize,
-    const TARGETS: usize,
 > {
     conn: &'batch mut conn::Machine<'d, DOMAIN, B, TRACKED>,
     active: &'batch S::Destination,
-    targets: &'batch mut [Option<SocketAddr>; TARGETS],
     now: time::Instant,
     remaining: usize,
     sent: bool,
@@ -164,15 +144,12 @@ impl<
     const TRACKED: usize,
     S: packet::raw::Sink<RANGE>,
     const RANGE: usize,
-    const TARGETS: usize,
-> Batch<'_, '_, DOMAIN, B, TRACKED, S, RANGE, TARGETS>
+> Batch<'_, '_, DOMAIN, B, TRACKED, S, RANGE>
 {
     fn limit(&self, ceiling: usize) -> Option<usize> {
-        permit::limit(
-            &self.conn.protocol.egress.activity,
-            self.conn.protocol.path.address.overhead(),
-            ceiling,
-        )
+        let protocol = &self.conn.protocol;
+        let activity = &protocol.egress.activity;
+        activity.limit(&protocol.path.address, ceiling)
     }
 
     fn publish<
@@ -190,60 +167,56 @@ impl<
         probes: [pmtud::Probe; P],
         chosen: [numbers::Packet; N],
     ) -> Result<Option<(bool, bool)>, transmit::Admission> {
-        let emitted = sealed::emit::<
-            LONG,
-            TYPE,
-            false,
-            PTO,
-            ACK,
-            DATAGRAM,
-            { conn::PACKET_CONTROL_CAPACITY },
-            { conn::RECOVERY_STREAM_LIMIT },
-            DOMAIN,
-            B,
-            TRACKED,
-            S,
-            RANGE,
-            TARGETS,
-            P,
-            N,
-        >(
+        let emit = if DATAGRAM {
+            sealed::emit::<LONG, TYPE, false, PTO, ACK, true, 0, 0, _, _, _, S, RANGE, P, N>
+        } else {
+            sealed::emit::<
+                LONG,
+                TYPE,
+                false,
+                PTO,
+                ACK,
+                false,
+                { conn::PACKET_CONTROL_CAPACITY },
+                { conn::RECOVERY_STREAM_LIMIT },
+                _,
+                _,
+                _,
+                S,
+                RANGE,
+                P,
+                N,
+            >
+        };
+        let emitted = emit(
             self.conn,
             sink,
             self.active,
-            self.targets,
             self.now,
             max,
             (probes, chosen),
         )?;
         if emitted.is_some() {
             self.sent = true;
-            if P == 0 {
-                self.remaining -= 1;
-            }
+            self.remaining -= usize::from(P == 0);
         }
         Ok(emitted)
     }
 
     fn probes(&mut self, sink: &mut S, mtu: usize) -> Result<bool, transmit::Admission> {
         let left = self.remaining;
-        if left == 0
-            || !self
-                .conn
-                .protocol
-                .egress
-                .recovery
-                .probe
-                .allowance
-                .is_armed()
-        {
+        let probe = &self.conn.protocol.egress.recovery.probe;
+        if left == 0 || !probe.allowance.is_armed() {
             return Ok(false);
         }
+        let Some(epoch) = probe.epoch else {
+            return Ok(false);
+        };
         let keys = &self.conn.protocol.handshake.keys;
-        let admitted = match self.conn.protocol.egress.recovery.probe.epoch {
-            Some(conn::Epoch::Initial) => keys.long.initial().map(|key| key.limit(left)),
-            Some(conn::Epoch::Handshake) => keys.long.handshake().map(|key| key.limit(left)),
-            Some(conn::Epoch::Application) if !keys.has_write() => {
+        let admitted = match epoch {
+            conn::Epoch::Initial => keys.long.initial().map(|key| key.limit(left)),
+            conn::Epoch::Handshake => keys.long.handshake().map(|key| key.limit(left)),
+            conn::Epoch::Application if !keys.has_write() => {
                 keys.long.early().map(|key| key.limit(left))
             }
             _ => None,
@@ -259,9 +232,6 @@ impl<
                 .allowance
                 .is_armed()
         {
-            let Some(epoch) = self.conn.protocol.egress.recovery.probe.epoch else {
-                break;
-            };
             if !fit::can_probe(self.conn, epoch) {
                 break;
             }
@@ -382,43 +352,86 @@ impl<
         if !self.conn.protocol.handshake.keys.has_write() {
             return Ok(false);
         }
-        for _ in 0..4096u32 {
-            if self.remaining == 0 {
-                break;
-            }
-            let Some(intent) = permit::plan_app(self.conn, self.now) else {
-                break;
-            };
-            if intent == permit::AppIntent::CongestionControlledDatagram {
-                break;
-            }
-            let Some(max) = self.limit(mtu) else {
-                break;
-            };
-            let emitted = match intent {
-                permit::AppIntent::AckOnly => {
-                    self.publish::<false, 0, false, true, false, 0, 0>(sink, max, [], [])
-                }
-                permit::AppIntent::CongestionControlledPacket => {
-                    let Some(pn) = conn::Epoch::Application
-                        .bind(&self.conn.protocol.egress.recovery.spaces)
-                        .next()
-                    else {
-                        break;
-                    };
-                    self.publish::<false, 0, false, false, false, 0, 1>(sink, max, [], [pn])
-                }
-                permit::AppIntent::CongestionControlledDatagram => break,
-            }?;
-            let Some((done, flight)) = emitted else {
-                break;
-            };
-            self.handshake_done |= done;
-            if intent == permit::AppIntent::CongestionControlledPacket && !flight {
-                break;
-            }
+        if S::GSO && !self.sent && self.mtu_probe(sink, max_len)? {
+            return Ok(false);
         }
-        let payload = self.conn.view().payload_max();
+        'datagrams: {
+            for _ in 0..self.remaining.min(4096) {
+                let intent = if S::GSO {
+                    permit::plan_app::<true, _, _, _>(self.conn, self.now)
+                } else {
+                    permit::plan_app::<false, _, _, _>(self.conn, self.now)
+                };
+                let Some(intent) = intent else {
+                    break;
+                };
+                if let permit::AppIntent::CongestionControlledDatagram(payload) = intent {
+                    break 'datagrams self.datagrams::<true>(sink, mtu, payload)?;
+                }
+                let Some(max) = self.limit(mtu) else {
+                    break;
+                };
+                let emitted = match intent {
+                    permit::AppIntent::AckOnly => {
+                        self.publish::<false, 0, false, true, false, 0, 0>(sink, max, [], [])
+                    }
+                    permit::AppIntent::CongestionControlledPacket => {
+                        let Some(pn) = conn::Epoch::Application
+                            .bind(&self.conn.protocol.egress.recovery.spaces)
+                            .next()
+                        else {
+                            break;
+                        };
+                        self.publish::<false, 0, false, false, false, 0, 1>(sink, max, [], [pn])
+                    }
+                    permit::AppIntent::CongestionControlledDatagram(_) => break,
+                }?;
+                let Some((done, flight)) = emitted else {
+                    break;
+                };
+                self.handshake_done |= done;
+                if intent == permit::AppIntent::CongestionControlledPacket && !flight {
+                    break;
+                }
+            }
+            let payload = self.conn.view().payload_max();
+            self.datagrams::<false>(sink, mtu, payload)?;
+        }
+        if self.remaining != 0
+            && self
+                .conn
+                .receive
+                .packet_numbers
+                .is_ack_ready::<kind::OneRtt>(self.now)
+            && let Some(max) = self.limit(mtu)
+        {
+            self.publish::<false, 0, false, true, false, 0, 0>(sink, max, [], [])?;
+        }
+        if !S::GSO {
+            self.mtu_probe(sink, max_len)?;
+        }
+        Ok(false)
+    }
+
+    fn mtu_probe(&mut self, sink: &mut S, mtu: usize) -> Result<bool, transmit::Admission> {
+        if self.remaining != 0
+            && let Some(probe) = permit::next_probe(self.conn)
+            && permit::can_send(self.conn, self.now)
+            && let Some(max) = self.limit(mtu)
+        {
+            return self
+                .publish::<false, 0, false, false, false, 1, 0>(sink, max, [probe], [])
+                .map(|sent| sent.is_some());
+        }
+        Ok(false)
+    }
+
+    fn datagrams<const ADMITTED: bool>(
+        &mut self,
+        sink: &mut S,
+        mtu: usize,
+        payload: Option<usize>,
+    ) -> Result<(), transmit::Admission> {
         while self.remaining != 0 {
             let Some(data) = self
                 .conn
@@ -435,9 +448,7 @@ impl<
                 self.remaining -= 1;
                 continue;
             }
-            if !permit::can_send(self.conn, self.now)
-                || !permit::can_track(&self.conn.protocol.egress)
-            {
+            if !ADMITTED && !permit::can_send(self.conn, self.now) {
                 break;
             }
             let Some(max) = self.limit(mtu) else {
@@ -449,24 +460,10 @@ impl<
             {
                 break;
             }
+            if ADMITTED {
+                return self.datagrams::<false>(sink, mtu, payload);
+            }
         }
-        if self.remaining != 0
-            && self
-                .conn
-                .receive
-                .packet_numbers
-                .is_ack_ready::<kind::OneRtt>(self.now)
-            && let Some(max) = self.limit(mtu)
-        {
-            self.publish::<false, 0, false, true, false, 0, 0>(sink, max, [], [])?;
-        }
-        if self.remaining != 0
-            && let Some(probe) = permit::next_probe(self.conn)
-            && permit::can_send(self.conn, self.now)
-            && let Some(max) = self.limit(max_len)
-        {
-            self.publish::<false, 0, false, false, false, 1, 0>(sink, max, [probe], [])?;
-        }
-        Ok(false)
+        Ok(())
     }
 }

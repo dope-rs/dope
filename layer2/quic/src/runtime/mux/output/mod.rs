@@ -8,5 +8,4 @@ pub(in crate::runtime) enum Flush {
     Idle,
     More,
     Backpressure,
-    Waiting,
 }

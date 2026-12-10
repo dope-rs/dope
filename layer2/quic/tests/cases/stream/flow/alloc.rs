@@ -47,7 +47,7 @@ fn credit_has_no_alloc() {
                     wait_for(app, bound, WAIT, |Step(mut peers, step)| {
                         let (_, _, sender) = peers.server.inspect(server).expect("server");
                         if sender.send().charge().wire_bytes == 0 {
-                            let (buffer, activity) = assert_live(
+                            let buffer = assert_live(
                                 peers.client.connections(step.now()),
                                 client,
                                 |mut conn| {
@@ -55,24 +55,19 @@ fn credit_has_no_alloc() {
                                         .registry()
                                         .resolve_recv(id)
                                         .expect("held receive identity");
-                                    let sample = Tracker::begin();
-                                    let held = conn
-                                        .receiver()
-                                        .hold(stream)
-                                        .expect("delivered 12-byte owner");
-                                    let (buffer, credit) = held.into_parts();
-                                    let credit = credit.release_conn(&mut conn);
-                                    credit.release(&mut conn);
-                                    let activity = sample.finish();
-                                    (buffer, activity)
+                                    Tracker::no_alloc(|| {
+                                        let held = conn
+                                            .receiver()
+                                            .hold(stream)
+                                            .expect("delivered 12-byte owner");
+                                        let (buffer, credit) = held.into_parts();
+                                        let credit = credit.release_conn(&mut conn);
+                                        credit.release(&mut conn);
+                                        buffer
+                                    })
                                 },
                             );
                             assert_eq!(buffer, b"held receive");
-                            assert_eq!(
-                                activity.allocations, 0,
-                                "held receive allocation size {}",
-                                activity.allocated_bytes,
-                            );
                             return true;
                         }
                         false
@@ -95,21 +90,19 @@ fn credit_has_no_alloc() {
                             else {
                                 panic!("one-byte budget must retain the retry owner");
                             };
-                            let sample = Tracker::begin();
-                            conn.sender()
-                                .reset(active.send(), Code::from_u8(0x73), &mut ())
-                                .expect("reset releases the active send budget");
-                            assert!(matches!(conn.receiver().poll_event(), Some(Item::Writable)));
-                            assert!(matches!(
-                                conn.sender().try_send(retry.send(), owner),
-                                SendOutcome::Accepted
-                            ));
-                            let activity = sample.finish();
-                            assert_eq!(
-                                activity.allocations, 0,
-                                "send retry allocation size {}",
-                                activity.allocated_bytes,
-                            );
+                            Tracker::no_alloc(|| {
+                                conn.sender()
+                                    .reset(active.send(), Code::from_u8(0x73), &mut ())
+                                    .expect("reset releases the active send budget");
+                                assert!(matches!(
+                                    conn.receiver().poll_event(),
+                                    Some(Item::Writable)
+                                ));
+                                assert!(matches!(
+                                    conn.sender().try_send(retry.send(), owner),
+                                    SendOutcome::Accepted
+                                ));
+                            });
                         });
                     })
                     .expect("send budget");

@@ -31,18 +31,15 @@ fn projection_domain() {
     assert!(<Plain as PeerRoute>::from_shard(Shard::from_index(1)).is_none());
 
     let shards = Count::try_from(4).expect("four shards are inside the routing domain");
-    assert_eq!(shards.dense_len(3), Some(12));
     for index in 0..12 {
         let (shard, path) = shards
             .resolve(3, index)
             .expect("the index is inside the declared dense topology");
-        assert_eq!(shards.index(3, shard, path), Some(index));
+        assert_eq!(usize::from(shard.index()) * 3 + path, index);
+        assert!(path < 3);
     }
     assert!(shards.resolve(3, 12).is_none());
-    assert_eq!(shards.index(3, Shard::from_index(4), 0), None);
-    assert_eq!(shards.dense_len(0), None);
     assert!(shards.resolve(0, 0).is_none());
-    assert_eq!(shards.dense_len(usize::MAX), None);
     assert!(shards.resolve(usize::MAX, 0).is_none());
 
     let shards = Count::try_from(256).expect("all byte-valued shards are inside the domain");

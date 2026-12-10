@@ -16,7 +16,10 @@ use crate::conn::{
 use crate::{
     errors::detail,
     stream::{Recv, RecvBuffer},
-    wire::ranges::inserts,
+    wire::ranges::{
+        Mask,
+        plan::{self, sealed},
+    },
 };
 use o3::depot::map::Entry;
 use o3::{
@@ -25,7 +28,7 @@ use o3::{
     depot::{self, array::init::Guard, capacity},
     mem::slice::Ext as _,
 };
-use std::{iter::once, mem, ops};
+use std::{iter::once, mem};
 
 pub(super) struct Bound<'table, 'body, B: Recv> {
     pub(super) index: slot::Index,
@@ -64,13 +67,16 @@ impl Storage {
         })
     }
 
+    pub(in crate::conn) fn shadow(&mut self) -> &mut plan::Shadow {
+        sealed::shadow(&mut self.block)
+    }
+
     pub(in crate::conn) fn receive<'wire, B: Recv, S: sources::Backing<B>>(
         &mut self,
         state: &mut State<'_, B>,
         records: &record::Records<'_, '_, '_, 'wire, '_, '_, '_, '_>,
         backing: &S,
-        segs: &mut Vec<ops::Range<u64>>,
-        parts: &mut Vec<inserts::Part>,
+        ranges: &Mask,
         events: &mut queue::Permit<'_>,
     ) -> Result<(), detail::Streams> {
         let map = &mut state.receive.map;
@@ -99,13 +105,9 @@ impl Storage {
                         let stream = records.get(index).stream()?;
                         let frame = *index.as_inner() as usize;
                         Some(
-                            sources::Payload::try_new(
-                                body,
-                                stream.data.clone(),
-                                stream.payload.range(),
-                            )
-                            .map(|payload| (frame, stream, payload))
-                            .map_err(|error| detail::Stream::Backing { frame, error }),
+                            sources::Payload::try_new(body, stream.data(), stream.payload.range())
+                                .map(|payload| (frame, stream, payload))
+                                .map_err(|error| detail::Stream::Backing { frame, error }),
                         )
                     });
                     let first = match frames.next() {
@@ -144,6 +146,7 @@ impl Storage {
                             break 'prepare Err(detail::Scope::Slot { id });
                         }
                     };
+                    let reserve = first.1.reserve;
                     let data = match prepare(
                         views::Write {
                             entry: entry.get_mut(),
@@ -151,8 +154,8 @@ impl Storage {
                         },
                         once(Ok(first)).chain(frames),
                         backing,
-                        segs,
-                        parts,
+                        ranges,
+                        reserve,
                     ) {
                         Ok(data) => data,
                         Err(error) => {
@@ -213,10 +216,10 @@ fn prepare<'wire, 'frame, B: Recv, S: sources::Backing<B>>(
         >,
     >,
     backing: &S,
-    segs: &mut Vec<ops::Range<u64>>,
-    parts: &mut Vec<inserts::Part>,
+    ranges: &Mask,
+    reserve: record::Reserve,
 ) -> Result<recv::Prepared<'wire, B>, detail::Stream> {
-    let mut input = views::Input::try_new(target, segs, parts)?;
+    let mut input = views::Input::new();
     for frame in frames {
         let (index, record, payload) = frame?;
         let data = backing
@@ -225,14 +228,9 @@ fn prepare<'wire, 'frame, B: Recv, S: sources::Backing<B>>(
                 frame: index,
                 error,
             })?;
-        input.try_push(
-            record.offset,
-            record.payload.record(),
-            data,
-            record.boundary,
-        )?;
+        input.try_push(ranges, record, data)?;
     }
-    Ok(input.try_finish()?)
+    Ok(input.try_finish(target, reserve)?)
 }
 
 fn cancel<'table, B: Recv>(

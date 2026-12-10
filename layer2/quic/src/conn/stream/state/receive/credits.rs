@@ -1,4 +1,5 @@
 use crate::errors::detail;
+use o3::base::num::bounded;
 use std::num;
 
 use crate::conn::id;
@@ -119,14 +120,14 @@ impl Flow {
 
 #[repr(C)]
 pub(in crate::conn) struct Window {
-    released: varint::VarInt,
+    released: bounded::U64<0, { varint::VarInt::MAX }>,
     published: Option<varint::Stored>,
 }
 
 impl Window {
     pub(in crate::conn) fn new() -> Self {
         Self {
-            released: varint::VarInt::ZERO,
+            released: bounded::U64::clamp(0),
             published: None,
         }
     }
@@ -143,7 +144,7 @@ impl Window {
     }
 
     pub(in crate::conn) fn desired(&self, base: varint::VarInt) -> varint::VarInt {
-        varint::VarInt::saturate(u128::from(base.get()) + u128::from(self.released.get()))
+        varint::VarInt::saturate(u128::from(base.get() + self.released.get()))
     }
 
     pub(in crate::conn) fn publish(&mut self, limit: varint::VarInt) {
@@ -153,13 +154,11 @@ impl Window {
     pub(in crate::conn) fn release(
         &mut self,
         base: varint::VarInt,
-        count: u64,
+        count: num::NonZero<u64>,
     ) -> Option<varint::VarInt> {
-        let prev = self.desired(base);
-        self.released =
-            varint::VarInt::saturate(u128::from(self.released.get()) + u128::from(count));
-        let next = self.desired(base);
-        (next != prev).then_some(next)
+        let released = self.released.get();
+        self.released = bounded::U64::clamp(released.saturating_add(count.get()));
+        (base.get() + released < varint::VarInt::MAX).then(|| self.desired(base))
     }
 
     pub(in crate::conn) fn has_held(&self, seen: u64) -> bool {

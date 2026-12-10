@@ -1,7 +1,10 @@
 use std::net;
 
 use crate::{
-    client::{EndpointSpec, build::Error},
+    client::{
+        EndpointSpec,
+        build::{Dense, Error},
+    },
     runtime::routing,
 };
 
@@ -10,8 +13,7 @@ pub(in crate::client) enum Topology<A, R: routing::PeerRoute> {
     Dense {
         paths: Box<[net::SocketAddr]>,
         auth: A,
-        shards: routing::Count,
-        capacity: usize,
+        layout: routing::Layout,
     },
 }
 
@@ -19,23 +21,23 @@ impl<A, R: routing::PeerRoute> Topology<A, R> {
     pub(in crate::client) fn dense(
         paths: Vec<net::SocketAddr>,
         auth: A,
-        shards: routing::Count,
+        shards: impl Dense<A, Route = R>,
     ) -> Result<Self, Error> {
-        let capacity = shards.dense_len(paths.len()).ok_or(Error::EmptyTopology)?;
-        let last = routing::Shard::from_index((shards.get() - 1) as u8);
-        R::from_shard(last).ok_or(Error::EmptyTopology)?;
+        let layout = shards
+            .count()
+            .layout(paths.len())
+            .ok_or(Error::EmptyTopology)?;
         Ok(Self::Dense {
             paths: paths.into_boxed_slice(),
             auth,
-            shards,
-            capacity,
+            layout,
         })
     }
 
     pub(in crate::client) fn len(&self) -> usize {
         match self {
             Self::Flat(peers, _) => peers.len(),
-            Self::Dense { capacity, .. } => *capacity,
+            Self::Dense { layout, .. } => layout.capacity(),
         }
     }
 
@@ -47,14 +49,13 @@ impl<A, R: routing::PeerRoute> Topology<A, R> {
             Self::Dense {
                 paths,
                 auth,
-                shards,
-                capacity: _,
+                layout,
             } => {
                 let first = R::from_shard(routing::Shard::from_index(0))?;
                 if first.shard().is_none() {
                     return Some((paths.get(index)?, auth, first));
                 }
-                let (shard, path) = shards.resolve(paths.len(), index)?;
+                let (shard, path) = layout.resolve(index)?;
                 Some((paths.get(path)?, auth, R::from_shard(shard)?))
             }
         }

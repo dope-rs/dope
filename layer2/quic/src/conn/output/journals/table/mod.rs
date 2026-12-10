@@ -1,7 +1,7 @@
 use crate::conn::output::control;
 use crate::conn::output::control::journal::storage;
-use crate::conn::output::journals::pools;
-use std::{num::NonZero, time};
+use crate::conn::output::journals::{pools, window};
+use std::{marker::PhantomData, num::NonZero, time};
 
 use o3::depot::capacity::Reason;
 
@@ -9,8 +9,9 @@ use crate::conn::life::options::capacity;
 use crate::conn::output::{self, cc, journals, recovery};
 use crate::conn::stream::state::State;
 use crate::conn::wire::tls;
+use crate::proto::recovery::numbers::{Packet, PnSpace, Space};
 use crate::proto::recovery::{INITIAL_RTT, PACKET_THRESHOLD};
-use crate::wire::packet::header;
+use crate::wire::packet::{header, kind};
 use crate::{conn, stream};
 
 pub struct Table {
@@ -19,6 +20,41 @@ pub struct Table {
     len: usize,
     /// At most u16::MAX live packets each own at most u16::MAX bytes.
     flight: u32,
+}
+
+pub(in crate::conn::output) struct Vacant<'a, K> {
+    table: &'a mut Table,
+    next: NonZero<usize>,
+    kind: PhantomData<K>,
+}
+
+impl<K: Space> Vacant<'_, K> {
+    pub(in crate::conn::output) fn budget(&self) -> journals::Demand {
+        self.table.pools.budget()
+    }
+
+    pub(in crate::conn::output) fn try_packet(self) -> Result<NonZero<usize>, Reason> {
+        K::EPOCH
+            .bind_mut(&mut self.table.rings)
+            .try_grow()?
+            .commit();
+        Ok(self.next)
+    }
+
+    pub(in crate::conn::output) fn try_reserve(
+        self,
+        demand: journals::Demand,
+    ) -> Result<NonZero<usize>, Reason> {
+        let controls = self.table.pools.controls.plan(demand.controls.get())?;
+        let streams = self.table.pools.streams.plan(demand.streams.get())?;
+        let ring = K::EPOCH.bind_mut(&mut self.table.rings).try_grow()?;
+        let controls = controls.try_alloc()?;
+        let streams = streams.try_alloc()?;
+        ring.commit();
+        controls.commit();
+        streams.commit();
+        Ok(self.next)
+    }
 }
 
 impl Table {
@@ -51,27 +87,28 @@ impl Table {
         self.flight as u64
     }
 
-    pub(in crate::conn::output) fn try_reserve(
+    pub(in crate::conn::output) fn datagram(
         &mut self,
-        epoch: conn::Epoch,
+        space: &PnSpace,
+    ) -> Option<(Packet, Vacant<'_, kind::OneRtt>)> {
+        let number = space.next()?;
+        let entry = self.vacant::<kind::OneRtt>(number.protected(), 1).ok()?;
+        Some((number, entry))
+    }
+
+    pub(in crate::conn::output) fn vacant<K: Space>(
+        &mut self,
         pn: header::Number,
-        demand: journals::Demand,
-    ) -> Result<NonZero<usize>, Reason> {
-        let next = NonZero::<usize>::MIN
-            .checked_add(self.len)
-            .ok_or(Reason::Full)?;
-        if next.get() > self.limit() {
+        spare: u8,
+    ) -> Result<Vacant<'_, K>, Reason> {
+        if !self.can_append(K::EPOCH, pn.get(), spare) {
             return Err(Reason::Full);
         }
-        let controls = self.pools.controls.plan(demand.controls.get())?;
-        let streams = self.pools.streams.plan(demand.streams.get())?;
-        let ring = epoch.bind_mut(&mut self.rings).try_grow(pn)?;
-        let controls = controls.try_alloc()?;
-        let streams = streams.try_alloc()?;
-        ring.commit();
-        controls.commit();
-        streams.commit();
-        Ok(next)
+        Ok(Vacant {
+            next: NonZero::<usize>::MIN.saturating_add(self.len),
+            table: self,
+            kind: PhantomData,
+        })
     }
 
     fn limit(&self) -> usize {
@@ -91,14 +128,18 @@ impl Table {
             .min()
     }
 
-    pub(in crate::conn::output) fn has_room_for(
+    /// Requires room for this packet and `spare` further records.
+    pub(in crate::conn::output) fn can_append(
         &self,
         epoch: conn::Epoch,
         pn: u64,
-        needed: usize,
+        spare: u8,
     ) -> bool {
-        self.len.saturating_add(needed) <= self.limit()
-            && epoch.bind(&self.rings).has_room_for(pn, needed)
+        let ring = epoch.bind(&self.rings);
+        usize::from(spare) < self.limit() - self.len
+            && (epoch == conn::Epoch::Application || usize::from(spare) < ring.limit() - ring.len())
+            && pn.checked_add(u64::from(spare)).is_some()
+            && window::raw::edge::<true>(ring).is_none_or(|last| last.pn.get() < pn)
     }
 
     pub fn count(&self, epoch: conn::Epoch) -> usize {

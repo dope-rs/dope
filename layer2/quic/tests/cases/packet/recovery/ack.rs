@@ -5,6 +5,78 @@ use dope_test::alloc::Tracker;
 use std::time::{Duration, Instant};
 
 #[test]
+fn sparse_ack_budget() {
+    use crate::common::peer::sealer::Raw;
+    use crate::common::suite::peers::packet::frames::{Frames, Item};
+    use dope_quic::conn::{Workspace, life::accept};
+    use dope_quic::{
+        security::qkdf,
+        wire::{frame, packet::long},
+    };
+
+    let id = cid::Id::try_from([0x75; 8]).expect("CID");
+    let options = Config::default().try_build().expect("options");
+    let (identity, _) = peer::raw(0x64).expect("identity");
+    let mut server = accept::Authority::<0>::new(identity.server().expect("TLS"), options)
+        .expect("authority")
+        .accept::<Vec<u8>>(accept::Ids::initial(id, id, id))
+        .expect("server");
+    let mut work = Workspace::try_new().expect("workspace");
+    let mut write =
+        Raw::initial(id.as_slice(), rustls::Side::Client, 510).expect("client Initial key");
+    let read = qkdf::Initial::try_new(id.as_slice())
+        .expect("Initial keys")
+        .try_server()
+        .expect("server Initial key");
+    let now = Instant::now();
+    let (mut bytes, mut ranges) = (Vec::new(), Vec::new());
+    let mut baseline = 0;
+    for pn in (510..=642).chain([1150, 1300, 1810]) {
+        let initial = peer::Initial::new(id.as_slice(), id.as_slice(), pn);
+        let ping = &[frame::TYPE_PING];
+        let mut packet = if pn <= 642 {
+            initial.seal_with(ping, &mut write)
+        } else {
+            initial.seal(ping)
+        }
+        .expect("Initial");
+        if pn % 2 != 0 {
+            continue;
+        }
+        let mut output = Packets::new(&mut server);
+        output.recv(&mut work, &mut packet, now).expect("PING");
+        let (limit, expected) = match pn {
+            510 => (1200, 0),
+            638 => (baseline + 128, 63),
+            640 => (baseline + 129, 64),
+            642 => (1200, 66),
+            1150 => (1200, 3),
+            1300 | 1810 => (1200, 1),
+            _ => continue,
+        };
+        let (mut packets, result) = output.send_into(&mut bytes, &mut ranges, now, 1, limit);
+        result.expect("ACK output");
+        let wire = packets.next().expect("ACK packet");
+        if pn == 510 {
+            baseline = wire.len();
+        }
+        let long::Parsed::Initial(ack) = long::Parsed::parse(wire).expect("header") else {
+            panic!("initial");
+        };
+        let ack = ack.decrypt(&read, 0).expect("ACK protection");
+        assert_eq!(
+            Frames::new(ack.body()).read().expect("ACK ranges"),
+            Some(Item::Ack {
+                largest: pn,
+                count: expected,
+                first: 0,
+                ecn: false
+            })
+        );
+    }
+}
+
+#[test]
 fn ack_survives_pressure() -> Result<(), peer::Setup> {
     let config = Config::default();
     let Connections(mut server, mut client, mut work) = Connections::try_new(

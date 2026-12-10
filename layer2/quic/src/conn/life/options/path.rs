@@ -1,8 +1,10 @@
 use crate::conn;
-use crate::conn::life::options::Invalid;
+use crate::conn::life::options::{Field, Invalid};
 use crate::proto::{datagram, param, recovery::pmtud};
 use crate::wire::varint;
 use conn::stream;
+
+type Maximum = datagram::Size<{ pmtud::MAX_PMTU }>;
 
 pub struct Path {
     pub params: param::Set,
@@ -12,7 +14,7 @@ pub struct Path {
 #[derive(Clone)]
 pub(in crate::conn) struct Transport {
     params: param::Set,
-    max_pmtu: pmtud::Maximum,
+    max_pmtu: Maximum,
 }
 
 #[derive(Clone, Copy)]
@@ -28,12 +30,13 @@ impl Path {
     };
 
     pub(super) const fn try_prove(self) -> Result<(Transport, [stream::Count; 2]), Invalid> {
-        let Some(max_pmtu) = pmtud::Maximum::new(self.max_pmtu) else {
-            return Err(Invalid::Pmtu {
-                actual: self.max_pmtu,
-                minimum: pmtud::BASE_PMTU,
-                maximum: pmtud::MAX_PMTU,
-            });
+        let Some(max_pmtu) = Maximum::new(self.max_pmtu) else {
+            return Err(Invalid::new(
+                Field::Pmtu,
+                self.max_pmtu,
+                pmtud::BASE_PMTU,
+                pmtud::MAX_PMTU,
+            ));
         };
         let peer = match self.try_flow() {
             Ok(peer) => peer,
@@ -41,11 +44,12 @@ impl Path {
         };
         let actual = self.params.identity().cid_limit();
         if actual > conn::MAX_ACTIVE_CONNECTION_IDS as u64 {
-            return Err(Invalid::ConnectionIds {
+            return Err(Invalid::new(
+                Field::ConnectionIds,
                 actual,
-                minimum: 2,
-                maximum: conn::MAX_ACTIVE_CONNECTION_IDS as u64,
-            });
+                2,
+                conn::MAX_ACTIVE_CONNECTION_IDS as u64,
+            ));
         }
         Ok((
             Transport {
@@ -58,53 +62,30 @@ impl Path {
 
     const fn try_flow(&self) -> Result<[stream::Count; 2], Invalid> {
         let flow = self.params.flow();
+        let credit = conn::MAX_FLOW_CONTROL_CREDIT;
         let actual = flow.initial_data().get();
-        if actual > conn::MAX_FLOW_CONTROL_CREDIT {
-            return Err(Invalid::InitialData {
-                actual,
-                minimum: 0,
-                maximum: conn::MAX_FLOW_CONTROL_CREDIT,
-            });
+        if actual > credit {
+            return Err(Invalid::new(Field::InitialData, actual, 0, credit));
         }
         let actual = flow.local_bidi().get();
-        if actual > conn::MAX_FLOW_CONTROL_CREDIT {
-            return Err(Invalid::LocalBidiData {
-                actual,
-                minimum: 0,
-                maximum: conn::MAX_FLOW_CONTROL_CREDIT,
-            });
+        if actual > credit {
+            return Err(Invalid::new(Field::LocalBidiData, actual, 0, credit));
         }
         let actual = flow.remote_bidi().get();
-        if actual > conn::MAX_FLOW_CONTROL_CREDIT {
-            return Err(Invalid::RemoteBidiData {
-                actual,
-                minimum: 0,
-                maximum: conn::MAX_FLOW_CONTROL_CREDIT,
-            });
+        if actual > credit {
+            return Err(Invalid::new(Field::RemoteBidiData, actual, 0, credit));
         }
         let actual = flow.stream_uni().get();
-        if actual > conn::MAX_FLOW_CONTROL_CREDIT {
-            return Err(Invalid::StreamUniData {
-                actual,
-                minimum: 0,
-                maximum: conn::MAX_FLOW_CONTROL_CREDIT,
-            });
+        if actual > credit {
+            return Err(Invalid::new(Field::StreamUniData, actual, 0, credit));
         }
         let actual = flow.bidi_count();
         let Some(bidi) = stream::Count::from_u64(actual) else {
-            return Err(Invalid::PeerBidi {
-                actual,
-                minimum: 0,
-                maximum: conn::MAX_STREAMS,
-            });
+            return Err(Invalid::new(Field::PeerBidi, actual, 0, conn::MAX_STREAMS));
         };
         let actual = flow.uni_count();
         let Some(uni) = stream::Count::from_u64(actual) else {
-            return Err(Invalid::PeerUni {
-                actual,
-                minimum: 0,
-                maximum: conn::MAX_STREAMS,
-            });
+            return Err(Invalid::new(Field::PeerUni, actual, 0, conn::MAX_STREAMS));
         };
         Ok([bidi, uni])
     }
@@ -123,7 +104,7 @@ impl Transport {
         Identity(self)
     }
 
-    pub(in crate::conn) const fn max_pmtu(&self) -> pmtud::Maximum {
+    pub(in crate::conn) const fn max_pmtu(&self) -> Maximum {
         self.max_pmtu
     }
 
@@ -135,7 +116,7 @@ impl Transport {
     pub(super) fn into_draft(self) -> Path {
         Path {
             params: self.params,
-            max_pmtu: self.max_pmtu.get(),
+            max_pmtu: self.max_pmtu.get().into(),
         }
     }
 }

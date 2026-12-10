@@ -1,16 +1,20 @@
+use crate::conn::wire::ingress::frames::record;
 use crate::{
     conn::stream::resident::slot::store::recv::{self, map},
     errors::detail,
     stream,
     wire::{
         frame,
-        ranges::{self, inserts, plan},
-        varint::VarInt,
+        ranges::{
+            self, Mask,
+            plan::{self, Plan},
+        },
     },
 };
+use o3::buffer::bytes::Source;
 use o3::depot;
 use o3::depot::capacity;
-use std::{mem, ops};
+use std::mem;
 
 pub trait Destination<B: stream::Recv> {
     type Output;
@@ -65,71 +69,54 @@ impl<B: stream::Recv> Write<'_, '_, B> {
 const _: () =
     assert!(mem::size_of::<Write<'static, 'static, Vec<u8>>>() == 2 * mem::size_of::<usize>());
 
-pub(in crate::conn) struct Input<'a, 'b, 'c, 'body, B: stream::Recv> {
-    target: Write<'a, 'b, B>,
-    plan: plan::Plan<'c>,
+pub(in crate::conn) struct Input<'body, B: stream::Recv> {
     ranges: plan::Prepared<'body, B>,
-    old: usize,
-    peak: usize,
     end: u64,
     final_size: Option<u64>,
     readable: bool,
 }
 
-impl<'a, 'b, 'c, 'body, B: stream::Recv> Input<'a, 'b, 'c, 'body, B> {
-    pub(in crate::conn) fn try_new(
-        target: Write<'a, 'b, B>,
-        segs: &'c mut Vec<ops::Range<u64>>,
-        parts: &'c mut Vec<inserts::Part>,
-    ) -> Result<Self, ranges::Error> {
-        let old = target.entry.buffer.ranges;
-        let plan = Read::new(&target.entry.buffer, target.arena)
-            .try_plan(segs, parts)
-            .map_err(stream::Capacity::from)
-            .map_err(ranges::Error::from)?;
-        Ok(Self {
-            target,
-            plan,
+impl<'body, B: stream::Recv> Input<'body, B> {
+    pub(in crate::conn) fn new() -> Self {
+        Self {
             ranges: plan::Prepared::Empty,
-            old,
-            peak: old,
             end: 0,
             final_size: None,
             readable: false,
-        })
+        }
     }
 
     pub(in crate::conn) fn try_push(
         &mut self,
-        offset: VarInt,
-        record: plan::Record,
-        data: stream::Payload<'body, B>,
-        boundary: frame::Boundary,
+        mask: &Mask,
+        row: &record::StreamRecord,
+        data: Source<'body, B>,
     ) -> Result<(), ranges::Error> {
-        let end = record.end(offset);
-        self.readable |= record.len() != 0 || matches!(boundary, frame::Boundary::End);
-        record.prepare(&mut self.plan, offset, data, &mut self.ranges)?;
-        if !<B::Ready as map::raw::Queue<B>>::SEGMENTED {
-            self.peak = self.peak.max(self.plan.len());
-        }
+        let record = row.payload.record;
+        let end = record.end(row.offset);
+        self.readable |= record.len() != 0 || matches!(row.boundary, frame::Boundary::End);
+        record.prepare(mask, row.offset, row.data().start, data, &mut self.ranges)?;
         self.end = self.end.max(end);
-        if matches!(boundary, frame::Boundary::End) {
+        if matches!(row.boundary, frame::Boundary::End) {
             self.final_size = Some(end);
         }
         Ok(())
     }
 
-    pub(in crate::conn) fn try_finish(self) -> Result<recv::Prepared<'body, B>, ranges::Error> {
+    pub(in crate::conn) fn try_finish(
+        self,
+        target: Write<'_, '_, B>,
+        reserve: record::Reserve,
+    ) -> Result<recv::Prepared<'body, B>, ranges::Error> {
         let slots = capacity::Count::try_from(if <B::Ready as map::raw::Queue<B>>::SEGMENTED {
             self.ranges.slots()
         } else {
-            self.peak - self.old
+            usize::from(reserve.gaps)
         })
         .map_err(stream::Capacity::Count)?;
-        let bytes = (self.plan.next() - self.target.entry.buffer.next) as usize;
         <B::Ready as map::raw::Queue<B>>::try_reserve(
-            &mut self.target.entry.buffer.assembled,
-            bytes,
+            &mut target.entry.buffer.assembled,
+            reserve.bytes as usize,
         )?;
         Ok(recv::Prepared {
             ranges: self.ranges,
@@ -156,21 +143,14 @@ impl<'a, B: stream::Recv> Read<'a, B> {
 
     pub(in crate::conn::stream::resident::slot::store::recv::map) fn try_plan<'b>(
         &self,
-        segs: &'b mut Vec<ops::Range<u64>>,
-        parts: &'b mut Vec<inserts::Part>,
-    ) -> Result<plan::Plan<'b>, detail::Ranges> {
-        let capacity = segs.capacity();
-        segs.clear();
-        segs.extend(map::raw::ranges(self).take(capacity));
-        if self.buffer.ranges > capacity {
-            return Err(detail::Ranges::Ranges {
-                current: segs.len(),
-                additional: 1,
-                capacity,
-            });
-        }
-        parts.clear();
-        Ok(plan::Plan::new(self.buffer.next, segs, parts))
+        shadow: &'b mut plan::Shadow,
+    ) -> Result<Plan<'b>, detail::Ranges> {
+        Plan::try_new(
+            shadow,
+            self.buffer.next,
+            self.buffer.ranges,
+            map::raw::ranges(self),
+        )
     }
 }
 

@@ -62,12 +62,6 @@ where
         self.len() == 0
     }
 
-    pub fn smoothed_rtt(&self, slot: client::SlotId) -> Option<time::Duration> {
-        let handle = self.endpoint.handler().table.handle(slot)?;
-        let (_, conn) = self.endpoint.mux.state.inspect(handle)?;
-        conn.output().recovery.rtt.smoothed_rtt
-    }
-
     pub fn path_stats(&self, slot: client::SlotId) -> Option<client::PathStats> {
         let handle = self.endpoint.handler().table.handle(slot)?;
         let (_, conn) = self.endpoint.mux.state.inspect(handle)?;
@@ -142,9 +136,11 @@ where
             return None;
         }
         let this = self.project();
-        let Some(mut config) = this.config.config(due.scope(scope.reborrow(), now)) else {
+        let Some(mut config) = Identity::scope_mut(this.config, |scope, config| {
+            config.config(due.scope(scope, now))
+        }) else {
             let bridge = this.endpoint.project().mux.handler_mut();
-            bridge.defer(scope.reborrow(), due, raw);
+            bridge.defer(due, raw);
             return Some(false);
         };
         let (addr, auth, route) = this.topology.peer(due.index.get())?;
@@ -161,7 +157,7 @@ where
         let result = match again {
             Some(again) => mux
                 .as_mut()
-                .reconnect_in(scope.reborrow(), source, &mut config, again, route, raw)
+                .reconnect_in(source, &mut config, again, route, raw)
                 .map_err(|failure| {
                     let (error, again) = failure.into_parts();
                     if let Some(again) = again
@@ -173,7 +169,7 @@ where
                 }),
             None => mux
                 .as_mut()
-                .route_in(scope.reborrow(), *addr, source, &mut config, route, raw),
+                .route_in(*addr, source, &mut config, route, raw),
         };
         let mut bridge = mux.handler_mut();
         match result {
@@ -186,8 +182,8 @@ where
                     .as_mut()
                     .split()
                     .0
-                    .failed(due.scope(scope.reborrow(), now), error);
-                bridge.defer(scope, due, raw);
+                    .failed(due.scope(scope, now), error);
+                bridge.defer(due, raw);
                 Some(false)
             }
         }

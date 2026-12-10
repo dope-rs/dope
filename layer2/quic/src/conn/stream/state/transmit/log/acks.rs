@@ -42,16 +42,11 @@ pub(in crate::conn) fn acknowledge<
         return;
     };
     let id = sender.id();
-    let Some((key, _)) = registry.find::<true>(id) else {
+    let slot = sender.entry.handle().index();
+    let Some(side) = sides::State::<true>::new(registry).find(id, slot) else {
         return;
     };
-    let slot = sender.entry.handle().index();
-    if sides::State::<true>::new(registry)
-        .remove(key, id, slot)
-        .is_none()
-    {
-        return;
-    }
+    side.release();
     sender
         .entry
         .retire(Recycle::new(ctrl, &mut transmit.deliveries));
@@ -71,19 +66,16 @@ pub(in crate::conn) fn retire_reset<'d, B: Recv, J: Copy, E: release::Sink<J>>(
         transmit,
         ..
     } = state;
-    let Some((key, sender)) = transmit.map.bind(id, registry) else {
+    let Some((side, slot)) = sides::State::<true>::new(registry).bound(id) else {
+        return Ok(());
+    };
+    let Some(sender) = transmit.map.bind(slot, id) else {
         return Ok(());
     };
     if !sender.state().is_reset() {
         return Err(crate::conn::Error::Internal);
     }
-    let slot = sender.entry.handle().index();
-    if sides::State::<true>::new(registry)
-        .remove(key, id, slot)
-        .is_none()
-    {
-        return Ok(());
-    }
+    side.release();
     sender
         .entry
         .retire(Recycle::new(ctrl, &mut transmit.deliveries));

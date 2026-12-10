@@ -3,7 +3,7 @@ use control::{
     journal::storage::{Slot, sealed::Table},
     owner,
 };
-use o3::depot::{self, arena::slab::key::Parts, capacity::Count, queue::links};
+use o3::depot::{arena::slab::key::Parts, capacity::Count, queue::links};
 
 pub(in crate::conn::output::control::journal::storage) struct Rows {
     pub(in crate::conn::output::control::journal::storage) slots: Table,
@@ -29,9 +29,7 @@ impl Rows {
         &self,
         parts: Parts<{ owner::MAX }>,
     ) -> Option<(links::Index, &Slot)> {
-        let slot = self.slots.get(parts.index(), parts.generation())?;
-        let index = unsafe { depot::raw::Word::from_offset(parts.index() as usize) };
-        Some((index, slot))
+        self.slots.get(parts.index(), parts.generation())
     }
 
     pub(super) fn try_reserve(&mut self, records: Count) -> Result<(), control::Admission> {

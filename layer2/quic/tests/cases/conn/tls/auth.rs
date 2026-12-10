@@ -28,7 +28,6 @@ use dope_quic::{
         receive,
     },
 };
-use dope_test::harness::Executor;
 use dope_test::harness::scenario::TIMEOUT;
 use dope_tls::config::keys::Identity;
 use rustls::{AlertDescription, CertificateError, Error, PeerIncompatible, Side};
@@ -247,8 +246,7 @@ fn authenticates_peer_keys() {
             clients::Authority::try_new((cli_tls, Ipv4Addr::LOCALHOST)).expect("client authority");
         let settings = retry::Events::settings(64, (server.as_ref(), client.as_ref()))
             .expect("both endpoint claims");
-        let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-        recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]).try_run(Executor(source, settings), |core| {
+        recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]).try_drive(settings, |core, stop| {
             let (server, client, timeout) = {
                 let timeout = core
                     .driver_ref()
@@ -266,7 +264,7 @@ fn authenticates_peer_keys() {
                 (server, client, timeout)
             };
             let remote = server.local_addr();
-            PROPAGATE.run_for(core,
+            PROPAGATE.run(core,
                     Mutual {
                         server, client, timeout,
                         connect: Some((remote, auth, cli_opts, dcid)),
@@ -327,7 +325,6 @@ fn authenticates_peer_keys() {
                     },
                 ).expect("native session retirement").expect("authentication application");
         })
-        .expect("native driver retirement")
-        .expect("both endpoint receives retire once");
+        .expect("QUIC driver and receive retirement");
     }
 }

@@ -10,7 +10,7 @@ use crate::{
     errors,
     proto::{epoch, path::Peer, recovery::pmtud},
     runtime::mux::{
-        self, auth, handler,
+        auth, handler,
         router::{Opening, Projection, State, routing::packets, sealed::reply::Reply},
     },
     runtime::routing::LocalRoute as _,
@@ -127,7 +127,7 @@ where
     let mut handler = this.handler;
     let retry = this.retry.as_ref();
     Identity::scope(|scope| {
-        let Some(index) = root.table.registry.entries.state()[mux::FREE_QUEUE].first() else {
+        let Some(front) = root.table.registry.entries.front() else {
             return Ok(());
         };
         let cfg = A::config(server).0;
@@ -137,7 +137,7 @@ where
         let alias = (init.dcid().into_owned(), hash);
         let dcid = alias.0;
         let gate = if init.is_single() {
-            let Some(admitted) = admit(root, scope.reborrow(), cfg, from, retry, &init)? else {
+            let Some(admitted) = admit(root, scope, cfg, from, retry, &init)? else {
                 return Ok(());
             };
             Some(admitted)
@@ -151,7 +151,7 @@ where
         let (proof, seen) = match gate {
             Some(admitted) => admitted,
             None => {
-                let Some(admitted) = admit(root, scope.reborrow(), cfg, from, retry, &init)? else {
+                let Some(admitted) = admit(root, scope, cfg, from, retry, &init)? else {
                     return Ok(());
                 };
                 admitted
@@ -185,17 +185,9 @@ where
         };
         let (conn, tls) = A::accept(server, ids.with_token(token), auth::ServerConfig(cfg, keys))
             .map_err(errors::Receive::Accept)?;
-        let open = Opening::new(root, index, limit, local, now);
-        let handle = routes::Table::install(
-            open,
-            handler.as_mut(),
-            scope.reborrow(),
-            conn,
-            tls,
-            from,
-            Some(alias),
-        )
-        .map_err(|error| match error {
+        let open = Opening::new(root, front, limit, local, now);
+        let handle = routes::Table::install(open, handler.as_mut(), conn, tls, from, Some(alias))
+            .map_err(|error| match error {
             errors::Connect::ApplicationRejected => errors::Receive::ApplicationRejected,
             error => errors::Receive::Accept(error),
         })?;

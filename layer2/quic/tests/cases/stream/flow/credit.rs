@@ -340,7 +340,10 @@ fn stopped_limit() {
                         .stop(recv, Code::ZERO)
                         .expect("stop receiving");
                     let bytes = held.release(&mut conn);
-                    conn.sender().stop(recv, Code::ZERO).expect("repeat stop");
+                    let resident = conn.registry().handle(stopped).expect("live receive slot");
+                    conn.sender()
+                        .try_stop(resident, Code::ZERO)
+                        .expect("repeat stop");
                     Some(bytes)
                 });
                 let bytes = bytes?;

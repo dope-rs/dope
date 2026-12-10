@@ -1,4 +1,5 @@
 use crate::assert_live;
+use crate::common::peer::udp;
 use crate::common::suite::mux::dispatch::Protocol;
 use crate::common::suite::peers::packet::receive_open;
 use crate::common::{
@@ -8,15 +9,12 @@ use crate::common::{
         frames::{Frames, Item},
     },
 };
-use dope::{
-    core::{
-        driver::route::Id,
-        executor::{
-            drive::clock::{Bound, Span},
-            session,
-        },
+use dope::core::{
+    driver::route::Id,
+    executor::{
+        drive::clock::{Bound, Span},
+        session,
     },
-    runtime::shutdown,
 };
 use dope_quic::{
     conn::{
@@ -34,7 +32,6 @@ use dope_quic::{
         stream,
     },
 };
-use dope_test::harness::Executor;
 use dope_test::harness::{
     peer::{Error, udp::Socket},
     scenario::TIMEOUT,
@@ -132,8 +129,7 @@ fn classifies_packets() {
         let settings = retry::Events::settings(32, plan.as_ref()).expect("actual receiver claims");
         let socket = Socket::bind(retry::BIND).expect("original wire peer socket");
         socket.nonblock(true);
-        let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-        recovery::Teardown::new([Id::fixed::<0>()]).try_run(Executor(source, settings), |core| {
+        recovery::Teardown::new([Id::fixed::<0>()]).try_drive(settings, |core, stop| {
             let mut peer = peer;
             let socket = socket;
             let (server, timeout) = {
@@ -150,7 +146,7 @@ fn classifies_packets() {
                 (server, timeout)
             };
             let remote = server.local_addr();
-            session::PROPAGATE.run_for(core, server, TIMEOUT, |app| {
+            session::PROPAGATE.run(core, server, TIMEOUT, |app| {
                         let bound: Bound<Span> = TIMEOUT.into();
                         let mut initial = Some(initial);
                         let mut finished = false;
@@ -209,12 +205,7 @@ fn classifies_packets() {
                                     break 'step;
                                 }
                                 if let Some(initial) = initial.take() {
-                                    assert_eq!(
-                                        socket
-                                            .send_to(&initial, remote)
-                                            .expect("Initial send"),
-                                        initial.len(),
-                                    );
+                                    udp::send(&socket, remote, &initial).expect("Initial send");
                                 }
                                 let mut acked = None;
                                 let mut buffer = [0; 2048];
@@ -300,12 +291,7 @@ fn classifies_packets() {
                                                 Err(packet::Error::NotDone) => {}
                                                 result => {
                                                     let finish = result.expect("client Finished");
-                                                    assert_eq!(
-                                                        socket
-                                                            .send_to(&finish, remote)
-                                                            .expect("Finished send"),
-                                                        finish.len(),
-                                                    );
+                                                    udp::send(&socket, remote, &finish).expect("Finished send");
                                                     finished = true;
                                                 }
                                             }
@@ -317,12 +303,7 @@ fn classifies_packets() {
                                 };
                                 if let Some(input) = long.as_mut() {
                                     if let Some(wire) = input.next() {
-                                        assert_eq!(
-                                            socket
-                                                .send_to(&wire, remote)
-                                                .expect("malformed Long send"),
-                                            wire.len(),
-                                        );
+                                        udp::send(&socket, remote, &wire).expect("malformed Long send");
                                         break 'step;
                                     }
                                     let errors = server.handler().received.len();
@@ -338,12 +319,7 @@ fn classifies_packets() {
                                             let wire = peer
                                                 .packet(b"\x0e\x02\x02\x03ld!")
                                                 .expect("suffix packet zero");
-                                            assert_eq!(
-                                                socket
-                                                    .send_to(&wire, remote)
-                                                    .expect("suffix send"),
-                                                wire.len(),
-                                            );
+                                            udp::send(&socket, remote, &wire).expect("suffix send");
                                             Some(Pending::Prefix)
                                         }
                                         Pending::Prefix if acked == Some((0, 0)) => {
@@ -365,12 +341,7 @@ fn classifies_packets() {
                                             let wire = peer
                                                 .packet(b"\x0a\x02\x02he")
                                                 .expect("prefix packet one");
-                                            assert_eq!(
-                                                socket
-                                                    .send_to(&wire, remote)
-                                                    .expect("prefix send"),
-                                                wire.len(),
-                                            );
+                                            udp::send(&socket, remote, &wire).expect("prefix send");
                                             Some(Pending::Owners)
                                         }
                                         Pending::Owners if acked == Some((1, 1)) => {
@@ -412,12 +383,7 @@ fn classifies_packets() {
                                                 frames.extend([value; 16]);
                                             }
                                             let wire = peer.packet(&frames).expect("mixed source packet");
-                                            assert_eq!(
-                                                socket
-                                                    .send_to(&wire, remote)
-                                                    .expect("mixed input send"),
-                                                wire.len(),
-                                            );
+                                            udp::send(&socket, remote, &wire).expect("mixed input send");
                                             Some(Pending::Events)
                                         }
                                         Pending::Events if acked == Some((0, 0)) => {
@@ -474,12 +440,7 @@ fn classifies_packets() {
                                     let wire = peer
                                         .packet(frames)
                                         .expect("last permitted peer stream");
-                                    assert_eq!(
-                                        socket
-                                            .send_to(&wire, remote)
-                                            .expect("permitted stream send"),
-                                        wire.len(),
-                                    );
+                                    udp::send(&socket, remote, &wire).expect("permitted stream send");
                                     break 'step;
                                 }
                                 if let Some(id) = limit {
@@ -513,12 +474,7 @@ fn classifies_packets() {
                                     let wire = peer
                                         .packet(&frames)
                                         .expect("authenticated original stream input");
-                                    assert_eq!(
-                                        socket
-                                            .send_to(&wire, remote)
-                                            .expect("stream input send"),
-                                        wire.len(),
-                                    );
+                                    udp::send(&socket, remote, &wire).expect("stream input send");
                                 }
                             }
                             let _ = turn.finish()?;
@@ -531,7 +487,6 @@ fn classifies_packets() {
                     .expect("native session retirement")
                     .expect("native application");
         })
-        .expect("native driver retirement")
-        .expect("receiver completion and cancellation");
+        .expect("QUIC driver and receive retirement");
     }
 }

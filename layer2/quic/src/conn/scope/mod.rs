@@ -10,7 +10,12 @@ use dope::core::driver::schedule::clock;
 use o3::{base::cell::region::Identity, mem::rc};
 use std::{mem, time};
 
-use crate::{conn, errors, security::crypto, stream::Recv, wire::packet::cid};
+use crate::{
+    conn, errors,
+    security::crypto,
+    stream::{Recv, send::Limit},
+    wire::packet::cid,
+};
 use conn::life::{self, status, status::phase::Close};
 
 #[repr(C)]
@@ -35,6 +40,10 @@ impl<'conn, 'd, const DOMAIN: u8, B: Recv, const TRACKED: usize>
 
     pub fn view(&self) -> status::View<'_, 'd, DOMAIN, B, TRACKED> {
         status::View { conn: self.machine }
+    }
+
+    pub fn send_limit(&self) -> &Limit {
+        self.machine.streams.send_limit()
     }
 
     pub fn sender(&mut self) -> Sender<'_, 'conn, 'd, B, TRACKED> {

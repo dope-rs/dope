@@ -16,12 +16,6 @@ pub(in crate::runtime) fn gso_limits() -> Result<GsoLimits, GsoError> {
         .ok_or(GsoError::Unavailable)
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub enum Status {
-    Complete,
-    Pending,
-}
-
 #[derive(Default)]
 pub(in crate::runtime) struct State {
     pub(in crate::runtime) shutting_down: bool,

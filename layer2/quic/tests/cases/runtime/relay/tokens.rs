@@ -1,3 +1,4 @@
+use crate::common::peer::udp;
 use crate::common::suite::drive::run;
 use crate::common::suite::drive::{Step, once};
 use crate::common::{
@@ -12,31 +13,24 @@ use crate::common::{
     runtime::relay::{self, Client},
     suite::peers::tls,
 };
-use dope::{
-    core::{
-        driver::route::Id,
-        executor::{
-            drive::clock::{Bound, Span},
-            session::PROPAGATE,
-        },
+use dope::core::{
+    driver::route::Id,
+    executor::{
+        drive::clock::{Bound, Span},
+        session::PROPAGATE,
     },
-    runtime::shutdown,
 };
 use dope_quic::{
     conn::life::{accept, options::Options, tls::servers},
     proto::{datagram::Sealed, param, path::Peer},
     runtime::{
-        endpoint::{
-            self, client,
-            owner::{self, pool},
-        },
+        endpoint::{self, client, owner},
         receive, routing,
     },
     security::relay::{Key, Ticket},
     stream,
     wire::packet::version,
 };
-use dope_test::harness::Executor;
 use dope_test::harness::peer::{self, udp::Socket};
 use dope_test::harness::scenario::TIMEOUT;
 use std::{num::NonZero, time::Duration};
@@ -91,7 +85,7 @@ fn binds_token_routes() {
             packet_buffer_bytes: 1200,
             ..ENDPOINT
         };
-        let plan = endpoint::Plan::<0, receive::Adaptive>::single(config, &bind)
+        let plan = endpoint::Plan::<0, receive::Adaptive>::for_socket(config, &bind)
             .expect("relay endpoint plan");
         let client = client::Plan::<1>::new(BIND, config).expect("first client endpoint");
         let renew = client::Plan::<2>::new(BIND, config).expect("reconnect endpoint");
@@ -103,10 +97,9 @@ fn binds_token_routes() {
         second.nonblock(true);
         let physical = socket.local_addr().expect("relay address");
         let auth = tls::client(public).expect("client authority");
-        let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
 
         recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>(), Id::fixed::<2>()])
-            .try_run(Executor(source, settings), |core| {
+            .try_drive(settings, |core, stop| {
                 let mut events = relay::Events::default();
                 let mut first = Client::default();
                 let mut renewed = Client::default();
@@ -118,8 +111,8 @@ fn binds_token_routes() {
                         .try_add(Duration::from_secs(3))
                         .expect("deadline");
                     let driver = core.driver();
-                    let server = pool::Binding::new(&pool)
-                        .bind_single(bind, &mut events, plan, driver)
+                    let server = plan
+                        .bind(bind, &pool, &mut events, driver)
                         .expect("single relay endpoint");
                     let client = client
                         .bind(&mut first, driver)
@@ -133,7 +126,7 @@ fn binds_token_routes() {
                 let local = client.local_addr();
                 let resumed = renew.local_addr();
                 let bound: Bound<Span> = TIMEOUT.into();
-                PROPAGATE.run_for(
+                PROPAGATE.run(
                     core,
                     TokenRoute {
                         server,
@@ -242,12 +235,7 @@ fn binds_token_routes() {
                                                     !inner.is_empty(),
                                                     "authenticated handshake response"
                                                 );
-                                                assert_eq!(
-                                                    socket
-                                                        .send_to(inner, local)
-                                                        .expect("client relay input"),
-                                                    inner.len(),
-                                                );
+                                                udp::send(&socket, local, inner).expect("client relay input");
                                             } else if phase == 2 {
                                                 let wire = if matches!(
                                                     packet.first(),
@@ -281,12 +269,7 @@ fn binds_token_routes() {
                                                     }
                                                     None => &buffer[Ticket::LEN..Ticket::LEN + len],
                                                 };
-                                                assert_eq!(
-                                                    socket
-                                                        .send_to(wire, remote)
-                                                        .expect("client relay send"),
-                                                    wire.len(),
-                                                );
+                                                udp::send(&socket, remote, wire).expect("client relay send");
                                             }
                                         }
                                     }
@@ -356,7 +339,6 @@ fn binds_token_routes() {
                 assert!(first.received.is_none(), "{:?}", first.received);
                 assert!(renewed.received.is_none(), "{:?}", renewed.received);
             })
-            .expect("driver retirement")
-            .expect("native retirement");
+            .expect("QUIC driver and receive retirement");
     }
 }

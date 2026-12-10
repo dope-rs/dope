@@ -3,12 +3,14 @@ use o3::{
     alloc,
     depot::{self, index::Initialized},
 };
-use std::{borrow::BorrowMut, collections, mem, time};
+use rustls::quic::Space;
+use std::{collections, mem, time};
 
-use crate::proto::{datagram::Size, param, recovery::numbers};
+use crate::proto::recovery::pmtud;
+use crate::proto::{param, recovery::numbers};
 use crate::stream::Recv;
 use crate::wire::varint;
-use crate::wire::{frame, packet, stream::Initiator};
+use crate::wire::{packet, stream::Initiator};
 use packet::header::widths;
 
 mod error;
@@ -69,7 +71,7 @@ pub enum Mutation {
 }
 
 #[repr(transparent)]
-pub(crate) struct Effects<const TRACKED: usize = 1, T = u8>([T; TRACKED]);
+pub(crate) struct Effects<const TRACKED: usize = 1>([u8; TRACKED]);
 
 impl<const TRACKED: usize> Default for Effects<TRACKED> {
     fn default() -> Self {
@@ -135,17 +137,11 @@ impl Effects {
     }
 }
 
-impl<const TRACKED: usize, T: BorrowMut<u8>> Effects<TRACKED, T> {
+impl<const TRACKED: usize> Effects<TRACKED> {
     pub(in crate::conn) fn insert(&mut self, bits: u8) {
         for current in &mut self.0 {
-            *BorrowMut::<u8>::borrow_mut(current) |= bits;
+            *current |= bits;
         }
-    }
-}
-
-impl<const TRACKED: usize> Effects<TRACKED> {
-    pub(in crate::conn) fn as_mut(&mut self) -> Effects<TRACKED, &mut u8> {
-        Effects(self.0.each_mut())
     }
 
     pub(crate) const fn none() -> Self {
@@ -206,7 +202,7 @@ impl Workspace {
     }
 }
 
-pub(crate) const MIN_INITIAL_LEN: usize = Size::MIN.get() as usize;
+pub(crate) const MIN_INITIAL_LEN: usize = pmtud::BASE_PMTU as usize;
 pub(crate) const TAG_LEN: usize = packet::TAG_LEN;
 pub(crate) const MAX_PACKET_NUMBER_LEN: u8 = widths::MAX_LEN;
 const STREAM_FRAME_OVERHEAD: usize = 25;
@@ -220,9 +216,6 @@ const STREAM_SCHEDULE_CAPACITY: usize = 256;
 const STREAM_SCHEDULE_WORK_LIMIT: usize = 256;
 const MAX_PATH_TOKENS: usize = 64;
 pub(crate) const MAX_FRAMES_PER_PACKET: usize = 256;
-/// Bound for generated ACK gaps and ranges that each occupy at most two bytes.
-const MAX_GENERATED_ACK_FRAME_BYTES: usize =
-    1 + 8 + 1 + 2 + 2 + frame::MAX_ADDITIONAL_ACK_RANGES * 4;
 pub(crate) const MAX_BATCH_PACKETS: usize = 64;
 const MAX_QUEUE_CAPACITY: usize = 65_536;
 const MAX_STREAMS: u64 = 65_536;
@@ -296,6 +289,16 @@ impl Epoch {
     }
 }
 
+impl From<Epoch> for Space {
+    fn from(epoch: Epoch) -> Self {
+        match epoch {
+            Epoch::Initial => Self::Initial,
+            Epoch::Handshake => Self::Handshake,
+            Epoch::Application => Self::ApplicationData,
+        }
+    }
+}
+
 const _: () = assert!(MAX_FRAMES_PER_PACKET == 1usize << u8::BITS);
 const _: () = {
     type Baseline = (bool, bool, Option<param::Set>, u64, Option<time::Instant>);
@@ -306,8 +309,6 @@ const _: () = {
     assert!(mem::size_of::<Epoch>() == 1);
     assert!(mem::size_of::<Effects>() == 1);
     assert!(mem::size_of::<Effects<0>>() == 0);
-    assert!(mem::size_of::<Effects<0, &mut u8>>() == 0);
-    assert!(mem::size_of::<Effects<1, &mut u8>>() == mem::size_of::<&mut u8>());
     assert!(mem::size_of::<DeadlineMode>() == 1);
     assert!(!mem::needs_drop::<DeadlineMode>());
     assert!(!mem::needs_drop::<Effects>());

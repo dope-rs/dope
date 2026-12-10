@@ -14,8 +14,6 @@ use std::{marker::PhantomData, num::NonZero};
 
 pub(in crate::conn::output) struct Record<K> {
     pub(in crate::conn::output) kind: PhantomData<K>,
-    pub(in crate::conn::output) pending: usize,
-    pub(in crate::conn::output) sent: u64,
     pub(in crate::conn::output) next: NonZero<usize>,
 }
 
@@ -33,6 +31,7 @@ impl<K: Space> Record<K> {
         protocol: &mut conn::Protocol<DOMAIN>,
         state: &mut State<'_, B>,
         frames: &mut Frames<'_, CONTROLS, STREAMS>,
+        totals: (usize, u64),
         sent: &journals::Packet<(), ()>,
         crypto: Option<stores::Key>,
     ) {
@@ -53,8 +52,8 @@ impl<K: Space> Record<K> {
                     &mut state.transmit,
                     &mut frames.streams,
                     frames.selected.as_chunks::<4>().0,
-                    self.pending,
-                    self.sent,
+                    totals.0,
+                    totals.1,
                     pools,
                     packet,
                 )

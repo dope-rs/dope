@@ -31,7 +31,6 @@ use dope_quic::{
     security::crypto::error,
     wire::{frame, packet::cid},
 };
-use dope_test::harness::Executor;
 use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
 use std::time::Duration;
 
@@ -78,9 +77,8 @@ fn retain_cid_path_owners() {
         probe.nonblock(true);
         let address = active.local_addr().expect("active address");
         let target = probe.local_addr().expect("candidate address");
-        let (source, stop) = shutdown::Pair::new().expect("shutdown").split();
         Teardown::new([Id::fixed::<0>()])
-            .try_run(Executor(source, settings), |core| {
+            .try_drive(settings, |core, stop| {
                 let deadline = core
                     .driver_ref()
                     .clock()
@@ -92,7 +90,7 @@ fn retain_cid_path_owners() {
                     .expect("bind");
                 let remote = endpoint.local_addr();
                 session::PROPAGATE
-                    .run_for(core, endpoint, TIMEOUT, |app| {
+                    .run(core, endpoint, TIMEOUT, |app| {
                         let mut numbers =
                             handshake(app, &mut peer, &active, remote, &initial, deadline)
                                 .expect("peer handshake");
@@ -523,13 +521,11 @@ fn retain_cid_path_owners() {
                             }
                         }
                         assert!(app.inspect().handler().errors.is_empty());
-                        stop.fire().expect("shutdown");
-                        app.run(TIMEOUT).map(|_| ())
+                        Teardown::try_finish(app, stop)
                     })
                     .expect("session")
                     .expect("path scenario");
             })
-            .expect("retirement")
-            .expect("native completion");
+            .expect("QUIC driver and receive retirement");
     }
 }

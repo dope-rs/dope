@@ -1,5 +1,5 @@
 use crate::assert_live;
-use crate::common::peer::udp::recv;
+use crate::common::peer::udp::{self, recv};
 use crate::common::suite::drive::{Step, WAIT, until};
 use dope_quic::conn::life::options::{self, Options};
 
@@ -13,17 +13,7 @@ use crate::common::{
         peers::packet::{self, Session},
     },
 };
-use dope::{
-    core::{
-        driver::{
-            route::Id,
-            settings::{self, claim::Needs},
-        },
-        executor::session,
-        io::datagram::payload::Len,
-    },
-    runtime::shutdown,
-};
+use dope::core::{driver::route::Id, executor::session, io::datagram::payload::Len};
 use dope_quic::{
     conn::stream::SendOutcome,
     errors::Code,
@@ -31,13 +21,9 @@ use dope_quic::{
         endpoint::{config::Config, server},
         receive,
     },
-    stream::{
-        release,
-        send::{self, admit},
-    },
+    stream::{release, send},
     wire::stream::Direction,
 };
-use dope_test::harness::Executor;
 use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
 use dope_tls::config::keys;
 use std::time::Duration;
@@ -70,18 +56,16 @@ fn empty_owners() {
     )
     .expect("native endpoint plan");
     let input = u32::try_from(initial.len()).expect("protected Initial extent");
-    let settings = Needs::from_tree(plan.as_ref())
-        .expect("endpoint claim")
-        .apply_to(Config::driver(settings::Datagram::new(
-            settings::Buffers::try_from(32u32).expect("receive entries"),
-            Len::try_from(input).expect("protected input admission"),
-        )))
-        .expect("driver resources");
+    let settings = retry::Events::layout::<false>(
+        32,
+        Len::try_from(input).expect("protected input admission"),
+        plan.as_ref(),
+    )
+    .expect("driver resources");
     let socket = Socket::bind(retry::BIND).expect("peer socket");
     socket.nonblock(true);
-    let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     recovery::Teardown::new([Id::fixed::<0>()])
-        .try_run(Executor(source, settings), |core| {
+        .try_drive(settings, |core, stop| {
             let (endpoint, timeout) = {
                 let driver = core.driver();
                 let timeout = driver
@@ -98,11 +82,8 @@ fn empty_owners() {
             };
             let remote = endpoint.local_addr();
             session::PROPAGATE
-                .run_for(core, endpoint, TIMEOUT, |app| {
-                    assert_eq!(
-                        socket.send_to(&initial, remote).expect("Initial send"),
-                        initial.len()
-                    );
+                .run(core, endpoint, TIMEOUT, |app| {
+                    udp::send(&socket, remote, &initial).expect("Initial send");
                     let finish = loop {
                         let mut buffer = [0; 2048];
                         let finished = if let Some(wire) =
@@ -131,10 +112,7 @@ fn empty_owners() {
                             .expect("native handshake wait");
                     };
                     assert!(finish.len() <= initial.len(), "admitted handshake input");
-                    assert_eq!(
-                        socket.send_to(&finish, remote).expect("Finished send"),
-                        finish.len()
-                    );
+                    udp::send(&socket, remote, &finish).expect("Finished send");
                     until(app, (), WAIT, |Step(mut endpoint, step)| {
                         let now = step.now();
                         assert!(!timeout.is_due(now), "admission deadline");
@@ -164,39 +142,14 @@ fn empty_owners() {
                             assert!(source.id() == stream.id());
                             assert!(matches!(cause, release::Cause::Reset));
                             assert!(charge.is_empty());
-
-                            let next = conn.sender().open_bidi().expect("next local stream").send();
-                            let parts = (
-                                send::Buffer::Owned(vec![1; 32]),
-                                Some(send::Buffer::Owned(vec![2; 32])),
-                                send::Boundary::More,
-                            );
-                            match conn.sender().try_admit(next, parts) {
-                                admit::Outcome::Admitted(admitted) => drop(admitted),
-                                _ => panic!("two-node unpublished admission"),
-                            }
-                            assert_eq!(conn.view().send().charge().wire_bytes, 0);
-                            assert_eq!(conn.view().send().charge().segments, 0);
-                            let parts = (
-                                send::Buffer::Owned(vec![1; 32]),
-                                Some(send::Buffer::Owned(vec![2; 32])),
-                                send::Boundary::More,
-                            );
-                            assert!(matches!(
-                                conn.sender().try_send(next, parts),
-                                SendOutcome::Accepted,
-                            ));
-                            assert_eq!(conn.view().send().charge().resident_bytes, 64);
                         });
                         Some(())
                     })
                     .expect("native admission");
-                    stop.fire().expect("shutdown");
-                    app.run(TIMEOUT).map(|_| ())
+                    recovery::Teardown::try_finish(app, stop)
                 })
                 .expect("native retirement")
                 .expect("admission application");
         })
-        .expect("driver retirement")
-        .expect("native completion and cancellation");
+        .expect("QUIC driver and receive retirement");
 }

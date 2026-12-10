@@ -159,10 +159,10 @@ pub(super) fn released<'case: 'd, 'd>(
                     None,
                     send::Boundary::More,
                 );
-                match sender.sender().try_write(handle, inline) {
-                    admit::Outcome::Admitted(admitted) => admitted.commit(),
-                    _ => panic!("inline admission"),
-                }
+                assert!(matches!(
+                    sender.sender().try_write(handle, inline),
+                    admit::Outcome::Published
+                ));
                 let owned = sender
                     .sender()
                     .open_handle(Direction::Uni)
@@ -170,10 +170,10 @@ pub(super) fn released<'case: 'd, 'd>(
                 let bytes = vec![0xa5; 257];
                 let capacity = bytes.capacity();
                 let parts = (send::Buffer::Owned(bytes), None, send::Boundary::More);
-                match sender.sender().try_write(owned, parts) {
-                    admit::Outcome::Admitted(admitted) => admitted.commit(),
-                    _ => panic!("owned admission"),
-                }
+                assert!(matches!(
+                    sender.sender().try_write(owned, parts),
+                    admit::Outcome::Published
+                ));
                 assert_eq!(sender.view().try_buffered(local.id()), Ok(11));
                 assert_eq!(sender.view().try_buffered(owned.local().id()), Ok(257));
                 let mut releases = Vec::new();

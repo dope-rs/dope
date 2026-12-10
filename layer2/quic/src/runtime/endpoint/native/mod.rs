@@ -120,7 +120,7 @@ where
         mut mux: pin::Pin<&mut router::Router<'d, H, ID, B, M>>,
         received: Result<(net::SocketAddr, packet::Packet<'turn, 'd>), ReceiveError>,
         socket: pin::Pin<&mut endpoint::SocketState<'d, ID, Q, U>>,
-        now: clock::Moment<'d>,
+        clock: clock::Clock<'_, 'd>,
     ) where
         M: auth::Mode<'d, ID, Identity = id::Driver<'d>>,
         for<'h, 'peer> pin::Pin<&'h mut H>:
@@ -147,14 +147,12 @@ where
         }
         let keep = socket.as_ref().retainer();
         let len = packet.len();
-        if let Err(error) = B::receive(mux.as_mut(), addr, packet, keep, now.into_raw())
-            && let Some(observer) = H::observer(mux.handler_mut(), handler::Interest::Transport)
-        {
-            observer.observe(SocketEvent::Packet(addr, error, len));
+        if let Err(error) = B::receive(mux.as_mut(), addr, packet, keep, clock.now().into_raw()) {
+            H::packet_error(mux.handler_mut(), addr, error, len);
         }
     }
 
-    pub(super) fn settle<M>(
+    pub(super) fn settle<const FINAL: bool, M>(
         &mut self,
         mut mux: pin::Pin<&mut router::Router<'d, H, ID, B, M>>,
         owner: send::Owner<'d, route::KeyTag<ID>>,
@@ -210,7 +208,9 @@ where
                     slot.reject_gso(path);
                 }
             }
-            state.outgoing.cache.recycle(packet);
+            if !FINAL {
+                state.outgoing.cache.recycle(packet);
+            }
         }
         if failed && !mux.state.lifecycle.shutting_down {
             self.stop(mux);
@@ -393,7 +393,7 @@ where
     ) {
         let mut this = self.project();
         while let Some((owner, outcome, done)) = this.input.as_mut().sender_mut().retire(work) {
-            this.transport.settle(
+            this.transport.settle::<false, _>(
                 this.mux.as_mut(),
                 send::Owner::Queued(owner),
                 outcome,

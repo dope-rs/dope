@@ -6,7 +6,6 @@ use o3::depot::capacity::{Count, Reason};
 
 use crate::conn::life::options::capacity;
 use crate::conn::{machine::storage, output::journals};
-use crate::wire::packet::header;
 
 pub(super) mod raw;
 mod state;
@@ -50,11 +49,7 @@ impl Window {
 
     pub(in crate::conn::output::journals) fn try_grow(
         &mut self,
-        pn: header::Number,
     ) -> Result<raw::Growth<'_>, Reason> {
-        if !self.has_room_for(pn.get(), 1) {
-            return Err(Reason::Full);
-        }
         let required = self.len() + 1;
         let resident = self.block.extent().get();
         let spare = if required <= resident {
@@ -83,19 +78,7 @@ impl Window {
         run.iter().skip(offset).chain(tail)
     }
 
-    pub(super) fn has_room_for(&self, pn: u64, needed: usize) -> bool {
-        if needed == 0 {
-            return true;
-        }
-        if needed > self.limit() - self.len() || pn.checked_add((needed - 1) as u64).is_none() {
-            return false;
-        }
-        self.values()
-            .next_back()
-            .is_none_or(|last| last.pn.get() < pn)
-    }
-
-    pub(super) fn values(&self) -> impl DoubleEndedIterator<Item = &journals::Packet> {
+    pub(super) fn values(&self) -> impl Iterator<Item = &journals::Packet> {
         let (front, back) = raw::slices(self);
         front.iter().chain(back)
     }

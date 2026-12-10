@@ -6,7 +6,6 @@ use std::{
 };
 
 use clap::{arg, value_parser};
-use dope_test::harness::Executor;
 use dope_test::harness::support::file;
 
 use crate::common::{
@@ -14,18 +13,15 @@ use crate::common::{
     retry::{BIND, ENDPOINT},
     suite::openssl::{CERT, Events, KEY},
 };
-use dope::{
-    core::{
-        driver::{
-            route::Id,
-            settings::{self, claim::Needs},
-        },
-        executor::{
-            drive::clock::{Bound, Span},
-            session,
-        },
+use dope::core::{
+    driver::{
+        route::Id,
+        settings::{self, claim::Needs},
     },
-    runtime::shutdown,
+    executor::{
+        drive::clock::{Bound, Span},
+        session,
+    },
 };
 use dope_quic::{
     conn::life::options::Options,
@@ -70,9 +66,8 @@ fn verified_handshake() {
         .expect("server claim")
         .apply_to(Config::driver(settings::Datagram::fixed::<2, 65_535>()))
         .expect("original receive extent");
-    let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     recovery::Teardown::new([Id::fixed::<0>()])
-        .try_run(Executor(source, settings), |core| {
+        .try_drive(settings, |core, stop| {
             let mut events = Events::default();
             let endpoint = plan
                 .bind(&mut events, core.driver())
@@ -101,7 +96,7 @@ fn verified_handshake() {
                 .expect("OpenSSL peer");
             let bound: Bound<Span> = Duration::from_secs(10).into();
             session::PROPAGATE
-                .run_for(core, endpoint, TIMEOUT, |app| {
+                .run(core, endpoint, TIMEOUT, |app| {
                     loop {
                         let detail = fs::read_to_string(root.path().join("stderr"))
                             .expect("peer diagnostic");
@@ -148,8 +143,7 @@ fn verified_handshake() {
                         peer.kill().expect("stop OpenSSL");
                     }
                     peer.wait().expect("reap OpenSSL");
-                    stop.fire().expect("shutdown");
-                    app.run(TIMEOUT).map(|_| ())
+                    recovery::Teardown::try_finish(app, stop)
                 })
                 .expect("session retirement")
                 .expect("native application");
@@ -163,8 +157,7 @@ fn verified_handshake() {
             assert!(events.rejected.is_none(), "{:?}", events.rejected);
             assert!(events.failed.is_none());
         })
-        .expect("driver retirement")
-        .expect("native retirement");
+        .expect("QUIC driver and receive retirement");
     drop(root);
     cleanup
         .take()

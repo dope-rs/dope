@@ -1,5 +1,5 @@
 use crate::assert_live;
-use crate::common::suite::drive::{Step, WAIT, once, until};
+use crate::common::suite::drive::{Step, WAIT, once, until, wait_for};
 use crate::common::suite::peers::packet::recv_open;
 use crate::common::{
     peer::Connections,
@@ -167,44 +167,35 @@ fn queue_alloc_retry() {
                 })
                 .expect("rejected queue");
                 relay::send(socket, remote, None, &wire).expect("same ciphertext retry");
-                loop {
-                    let mut turn = app.turn(bound).expect("queue retry turn");
-                    if let Some((mut endpoint, step)) = turn.step() {
-                        assert!(endpoint.handler().received.is_empty());
-                        assert!(endpoint.handler().diagnostics.is_none());
-                        let read =
-                            assert_live(endpoint.connections(step.now()), handle, |mut conn| {
-                                if conn.registry().handle(id).is_none() {
-                                    return false;
-                                }
-                                for byte in 0..32 {
-                                    assert_eq!(
-                                        conn.packets().pop_datagram().as_deref(),
-                                        Some([byte].as_slice())
-                                    );
-                                }
-                                assert!(conn.packets().pop_datagram().is_none());
-                                let stream = conn
-                                    .registry()
-                                    .resolve_recv(id)
-                                    .expect("retried peer stream");
-                                assert_eq!(
-                                    conn.receiver().recv(stream, ()).as_deref(),
-                                    Some(b"stream".as_slice())
-                                );
-                                assert!(conn.registry().is_recv_eof(stream));
-                                assert!(conn.receiver().recv(stream, ()).is_none());
-                                true
-                            });
-                        if read {
-                            let _ = turn.finish().expect("finish queue retry");
-                            found = true;
-                            break;
+                wait_for(app, bound, WAIT, |Step(mut endpoint, step)| {
+                    assert!(endpoint.handler().received.is_empty());
+                    assert!(endpoint.handler().diagnostics.is_none());
+                    assert_live(endpoint.connections(step.now()), handle, |mut conn| {
+                        if conn.registry().handle(id).is_none() {
+                            return false;
                         }
-                    }
-                    turn.wait(bound, Duration::from_millis(10))
-                        .expect("queue retry wait");
-                }
+                        for byte in 0..32 {
+                            assert_eq!(
+                                conn.packets().pop_datagram().as_deref(),
+                                Some([byte].as_slice())
+                            );
+                        }
+                        assert!(conn.packets().pop_datagram().is_none());
+                        let stream = conn
+                            .registry()
+                            .resolve_recv(id)
+                            .expect("retried peer stream");
+                        assert_eq!(
+                            conn.receiver().recv(stream, ()).as_deref(),
+                            Some(b"stream".as_slice())
+                        );
+                        assert!(conn.registry().is_recv_eof(stream));
+                        assert!(conn.receiver().recv(stream, ()).is_none());
+                        true
+                    })
+                })
+                .expect("queue retry");
+                found = true;
             },
         )
         .expect("receive queue rejection");

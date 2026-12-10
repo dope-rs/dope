@@ -55,6 +55,20 @@ pub(in crate::conn) struct Peer {
     pub(super) reset_tokens_dirty: bool,
 }
 
+pub(in crate::conn) struct Replacement<'a>(&'a mut Cid, &'a cid::Id);
+
+impl Replacement<'_> {
+    pub(in crate::conn) fn commit(self) -> Result<(), conn::Error> {
+        let Self(active, id) = self;
+        if active.sequence != varint::VarInt::ZERO {
+            return Err(conn::Error::ProtocolViolation);
+        }
+        active.used = active.used && active.id == *id;
+        active.id = *id;
+        Ok(())
+    }
+}
+
 impl Peer {
     pub(super) fn new(initial: cid::Id, shard: Option<routing::Shard>) -> Self {
         Self {
@@ -71,21 +85,19 @@ impl Peer {
         }
     }
 
-    pub(in crate::conn) fn validate_id(&self, id: cid::Ref<'_>) -> Result<(), conn::Error> {
+    fn validate_id(&self, id: cid::Ref<'_>) -> Result<(), conn::Error> {
         if !routing::matches_peer(self.shard, id) {
             return Err(conn::Error::ProtocolViolation);
         }
         Ok(())
     }
 
-    pub(in crate::conn) fn set_id(&mut self, id: cid::Id) -> Result<(), conn::Error> {
+    pub(in crate::conn) fn replacement<'a>(
+        &'a mut self,
+        id: &'a cid::Id,
+    ) -> Result<Replacement<'a>, conn::Error> {
         self.validate_id(id.as_ref_id())?;
-        if self.active.sequence != varint::VarInt::ZERO {
-            return Err(conn::Error::ProtocolViolation);
-        }
-        self.active.used = self.active.used && self.active.id == id;
-        self.active.id = id;
-        Ok(())
+        Ok(Replacement(&mut self.active, id))
     }
 
     pub(in crate::conn) const fn is_dirty(&self) -> bool {

@@ -7,12 +7,32 @@ use crate::common::{
 use dope_quic::{
     conn::{
         life::options::Options,
-        stream::{Error, Event},
+        scope::Access,
+        stream::{Error, Event, id::Identity},
     },
     errors::Code,
 };
 use dope_test::alloc::Tracker;
 use std::time::Duration;
+
+#[track_caller]
+fn read_into<'conn>(
+    conn: &mut Access<'conn, '_, 0, Vec<u8>>,
+    stream: Identity<'conn, 1>,
+    output: &mut Vec<u8>,
+    measured: bool,
+) -> usize {
+    let mut read = || {
+        conn.receiver()
+            .recv(stream, &mut *output)
+            .expect("stream read")
+    };
+    if measured {
+        Tracker::no_alloc(read)
+    } else {
+        read()
+    }
+}
 
 /// Complete the STOP/RESET ACK edge even when compact headers coalesce controls.
 #[test]
@@ -53,19 +73,7 @@ fn reuses_receive_slots() -> Result<(), runtime::Error> {
                             .registry()
                             .resolve_recv(victim)
                             .expect("receive direction");
-                        let sample = (round == 2).then(Tracker::begin);
-                        let count = conn
-                            .receiver()
-                            .recv(recv, &mut received)
-                            .expect("victim read");
-                        if let Some(sample) = sample {
-                            let activity = sample.finish();
-                            assert_eq!(
-                                activity.allocations, 0,
-                                "read_into allocated {} bytes",
-                                activity.allocated_bytes
-                            );
-                        }
+                        let count = read_into(&mut conn, recv, &mut received, round == 2);
                         assert!(count <= 64);
                     });
                     if received.len() == 65 {
@@ -135,19 +143,7 @@ fn reuses_receive_slots() -> Result<(), runtime::Error> {
                             .registry()
                             .resolve_recv(next)
                             .expect("receive direction");
-                        let sample = (round == 2).then(Tracker::begin);
-                        let count = conn
-                            .receiver()
-                            .recv(recv, &mut received)
-                            .expect("replacement prefix read");
-                        if let Some(sample) = sample {
-                            let activity = sample.finish();
-                            assert_eq!(
-                                activity.allocations, 0,
-                                "read_into allocated {} bytes",
-                                activity.allocated_bytes
-                            );
-                        }
+                        let count = read_into(&mut conn, recv, &mut received, round == 2);
                         assert!(count <= 64);
                     });
                     if received.len() == 65 {
@@ -184,19 +180,7 @@ fn reuses_receive_slots() -> Result<(), runtime::Error> {
                                 .registry()
                                 .resolve_recv(next)
                                 .expect("replacement direction");
-                            let sample = (round == 2).then(Tracker::begin);
-                            let count = conn
-                                .receiver()
-                                .recv(recv, &mut received)
-                                .expect("replacement suffix read");
-                            if let Some(sample) = sample {
-                                let activity = sample.finish();
-                                assert_eq!(
-                                    activity.allocations, 0,
-                                    "read_into allocated {} bytes",
-                                    activity.allocated_bytes
-                                );
-                            }
+                            let count = read_into(&mut conn, recv, &mut received, round == 2);
                             assert_eq!(count, 64);
                             assert_eq!(received.len(), 129);
                             assert_eq!(received[0], 0);
@@ -208,19 +192,7 @@ fn reuses_receive_slots() -> Result<(), runtime::Error> {
                                 .registry()
                                 .resolve_recv(anchor)
                                 .expect("anchor direction");
-                            let sample = (round == 2).then(Tracker::begin);
-                            let count = conn
-                                .receiver()
-                                .recv(recv, &mut received)
-                                .expect("anchor read");
-                            if let Some(sample) = sample {
-                                let activity = sample.finish();
-                                assert_eq!(
-                                    activity.allocations, 0,
-                                    "read_into allocated {} bytes",
-                                    activity.allocated_bytes
-                                );
-                            }
+                            let count = read_into(&mut conn, recv, &mut received, round == 2);
                             assert_eq!(count, 64);
                             assert_eq!(received[0], 0);
                             assert_eq!(received[1..], [0x72; 64]);

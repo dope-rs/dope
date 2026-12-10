@@ -1,22 +1,17 @@
+use crate::common::peer::udp;
 use crate::common::{
     peer::{self, Initial},
     recovery,
-    retry::BIND,
+    retry::{BIND, Events},
     suite::mux::Reject,
 };
-use dope::{
-    core::{
-        driver::{
-            route::Id,
-            settings::{self, claim::Needs},
-        },
-        executor::{
-            drive::clock::{Bound, Span},
-            session,
-        },
-        io::datagram::payload::Len,
+use dope::core::{
+    driver::route::Id,
+    executor::{
+        drive::clock::{Bound, Span},
+        session,
     },
-    runtime::shutdown,
+    io::datagram::payload::Len,
 };
 use dope_quic::{
     conn::life::options::Options,
@@ -27,7 +22,6 @@ use dope_quic::{
         receive,
     },
 };
-use dope_test::harness::Executor;
 use dope_test::{
     alloc::Tracker,
     harness::{peer::udp::Socket, scenario::TIMEOUT},
@@ -35,7 +29,7 @@ use dope_test::{
 use std::time::Duration;
 
 const ENDPOINT: Config = Config {
-    max_conns: 1,
+    max_conns: 2,
     outgoing_capacity: 8,
     outgoing_bytes_capacity: 16 << 10,
     packet_buffer_slots: 8,
@@ -58,25 +52,23 @@ fn reject_reuses_slot() {
             Options::default(),
             ENDPOINT,
         )
-        .expect("one connection slot");
-        let settings = Needs::from_tree(plan.as_ref())
-            .expect("endpoint claim")
-            .apply_exact(Config::driver(settings::Datagram::new(
-                settings::Buffers::try_from(32_u32).expect("receive slots"),
-                Len::try_from(ENDPOINT.packet_buffer_bytes).expect("receive capacity"),
-            )))
-            .expect("native resources");
+        .expect("two connection slots");
+        let settings = Events::layout::<true>(
+            32,
+            Len::fixed::<{ ENDPOINT.packet_buffer_bytes }>(),
+            plan.as_ref(),
+        )
+        .expect("native resources");
         let socket = Socket::bind(BIND).expect("peer socket");
         let initial = Initial::new(&[0x31; 8], &[0x42; 8], 0)
             .seal(&[0_u8; 1200])
             .expect("Initial");
-        let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         recovery::Teardown::new([Id::fixed::<0>()])
-            .try_run(Executor(source, settings), |core| {
+            .try_drive(settings, |core, stop| {
                 let endpoint = plan
                     .bind(
                         Reject {
-                            attempts: Vec::with_capacity(2),
+                            attempts: Vec::with_capacity(3),
                             closed: Vec::with_capacity(1),
                             certificates: 0,
                         },
@@ -85,93 +77,82 @@ fn reject_reuses_slot() {
                     .expect("rejecting endpoint");
                 let remote = endpoint.local_addr();
                 session::PROPAGATE
-                    .run_for(core, endpoint, TIMEOUT, |app| {
+                    .run(core, endpoint, TIMEOUT, |app| {
                         let bound: Bound<Span> = TIMEOUT.into();
-                        let (first, rejected) = Tracker::activity(|| {
-                            assert_eq!(
-                                socket.send_to(&initial, remote).expect("first Initial"),
-                                initial.len()
-                            );
-                            loop {
-                                let mut turn = app.turn(bound).expect("rejected input turn");
-                                let first = turn.step().and_then(|(endpoint, _)| {
-                                    if endpoint.handler().attempts.len() != 1 {
-                                        return None;
+                        let ((), rejected) = Tracker::activity(|| {
+                            for row in 0..ENDPOINT.max_conns {
+                                udp::send(&socket, remote, &initial).expect("rejected Initial");
+                                loop {
+                                    let mut turn = app.turn(bound).expect("rejected input turn");
+                                    if let Some((endpoint, _)) = turn.step()
+                                        && let Some(&handle) = endpoint.handler().attempts.get(row)
+                                    {
+                                        assert_eq!(
+                                            (handle.index(), handle.generation()),
+                                            (row as u32, 0)
+                                        );
+                                        assert_eq!(endpoint.len(), 0);
+                                        assert!(endpoint.handler().closed.is_empty());
+                                        assert!(endpoint.inspect(handle).is_none());
+                                        let _ = turn.finish().expect("rejection settlement");
+                                        break;
                                     }
-                                    assert_eq!(endpoint.len(), 0);
-                                    assert!(endpoint.handler().closed.is_empty());
-                                    let first = endpoint.handler().attempts[0];
-                                    assert!(endpoint.inspect(first).is_none());
-                                    Some(first)
-                                });
-                                if let Some(first) = first {
-                                    let _ = turn.finish().expect("rejection settlement");
-                                    break first;
+                                    turn.wait(bound, Duration::from_millis(10))
+                                        .expect("rejection wait");
                                 }
-                                turn.wait(bound, Duration::from_millis(10))
-                                    .expect("rejection wait");
                             }
                         });
                         assert_eq!(rejected.allocations, rejected.deallocations);
                         assert_eq!(rejected.allocated_bytes, rejected.deallocated_bytes);
-                        assert_eq!(
-                            socket.send_to(&initial, remote).expect("same Initial"),
-                            initial.len()
-                        );
-                        let second = loop {
+                        udp::send(&socket, remote, &initial).expect("same Initial");
+                        let accepted = loop {
                             let mut turn = app.turn(bound).expect("replacement turn");
-                            let second = turn.step().and_then(|(mut endpoint, step)| {
-                                let second = endpoint.sole()?;
-                                assert_eq!(second.index(), first.index());
-                                assert_eq!(second.generation(), first.generation() + 1);
-                                assert_eq!(endpoint.handler().attempts, [first, second]);
+                            if let Some((mut endpoint, step)) = turn.step()
+                                && let Some(handle) = endpoint.sole()
+                            {
+                                let attempts = &endpoint.handler().attempts;
+                                let first = attempts[0];
+                                assert_eq!(handle.index(), first.index());
+                                assert_eq!(handle.generation(), first.generation() + 1);
+                                assert_eq!(attempts[2..], [handle]);
                                 assert!(endpoint.inspect(first).is_none());
                                 assert_eq!(
-                                    endpoint.connections(step.now()).try_close(second),
+                                    endpoint.connections(step.now()).try_close(handle),
                                     Ok(())
                                 );
                                 assert_eq!(
-                                    endpoint.connections(step.now()).try_close(second),
+                                    endpoint.connections(step.now()).try_close(handle),
                                     Err(errors::Access::Closed)
                                 );
-                                Some(second)
-                            });
-                            if let Some(second) = second {
                                 turn.wait(bound, Duration::from_millis(10))
                                     .expect("close progress");
-                                break second;
+                                break handle;
                             }
                             turn.wait(bound, Duration::from_millis(10))
                                 .expect("replacement wait");
                         };
                         loop {
                             let mut turn = app.turn(bound).expect("retirement turn");
-                            let retired = turn.step().is_some_and(|(endpoint, _)| {
-                                if endpoint.handler().closed.is_empty() {
-                                    return false;
-                                }
+                            if let Some((endpoint, _)) = turn.step()
+                                && !endpoint.handler().closed.is_empty()
+                            {
                                 assert!(matches!(
                                     endpoint.handler().closed.as_slice(),
-                                    [(closed, app)] if *closed == second && app == b"connection"
+                                    [(closed, app)] if *closed == accepted && app == b"connection"
                                 ));
                                 assert_eq!(endpoint.handler().certificates, 0);
-                                true
-                            });
-                            if retired {
                                 let _ = turn.finish().expect("retirement settlement");
                                 break;
                             }
                             turn.wait(bound, Duration::from_millis(10))
                                 .expect("retirement wait");
                         }
-                        stop.fire().expect("shutdown");
-                        app.run(TIMEOUT).map(|_| ())
+                        recovery::Teardown::try_finish(app, stop)
                     })
                     .expect("native retirement")
                     .expect("application");
             })
-            .expect("driver retirement")
-            .expect("native receive retires once");
+            .expect("QUIC driver and receive retirement");
     });
     assert_eq!(total.allocations, total.deallocations);
     assert_eq!(total.allocated_bytes, total.deallocated_bytes);

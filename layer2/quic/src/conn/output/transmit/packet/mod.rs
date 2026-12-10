@@ -1,7 +1,7 @@
 use crate::conn::output::{Activity, AmpError, AmpSent, transmit::Admission};
 use std::num::NonZero;
 
-mod raw;
+pub(super) mod emit;
 pub(in crate::conn) mod records;
 pub(crate) mod sealed;
 pub(in crate::conn::output::transmit) mod seals;

@@ -1,5 +1,5 @@
 use std::{
-    net::{Ipv4Addr, UdpSocket},
+    net::{Ipv4Addr, SocketAddr, UdpSocket},
     rc::Rc,
     time::Duration,
 };
@@ -64,13 +64,13 @@ fn returns_allocation() {
                     settled: settled.clone(),
                 };
                 let socket = prepared
-                    .bind((Ipv4Addr::LOCALHOST, 0).into(), driver)
+                    .bind::<false>(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), driver)
                     .expect("bind");
                 App { socket, sender }
             };
             assert!(
                 PROPAGATE
-                    .run_for(core, app, Duration::from_secs(2), |app| {
+                    .run(core, app, Duration::from_secs(2), |app| {
                         fibers::TEST
                             .try_wait(app, &settled, 1)
                             .expect("settlement progress");

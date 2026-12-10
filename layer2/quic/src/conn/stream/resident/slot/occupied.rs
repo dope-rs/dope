@@ -15,39 +15,31 @@ pub(in crate::conn) struct Occupied<'a, Side, Value, Auxiliary> {
 
 pub(in crate::conn) struct Activity<'b, 'a, S, V, A> {
     pub(super) entry: &'b mut Occupied<'a, S, V, A>,
-    fifo: &'b mut keyed::Fifo<slot::Handle<S>>,
+    fifo: &'b mut keyed::Fifo<Index>,
 }
 
 impl<'b, 'a, S, V, A> Activity<'b, 'a, S, V, A> {
     pub(in crate::conn::stream::resident::slot) fn new(
         entry: &'b mut Occupied<'a, S, V, A>,
-        fifo: &'b mut keyed::Fifo<slot::Handle<S>>,
+        fifo: &'b mut keyed::Fifo<Index>,
     ) -> Self {
         Self { entry, fifo }
     }
 
-    pub(in crate::conn::stream::resident::slot) fn front(self) -> Option<slot::Handle<S>> {
-        keyed::Fifo::first(&self).map(Self::handle)
-    }
-
-    pub(in crate::conn::stream::resident::slot) fn handle(
-        live: Selected<&Self, links::Index, ()>,
-    ) -> slot::Handle<S> {
-        let index = *live.key();
-        slot::Handle::new(index, slot::raw::selected(live).generation)
+    pub(in crate::conn::stream::resident::slot) fn front(self) -> Option<Index> {
+        keyed::Fifo::first(&self).map(|live| *live.key())
     }
 }
 
 // SAFETY: the original occupied guard and its root's sole active FIFO remain
 // exclusively borrowed together; shared projections cannot change either.
 unsafe impl<S, V, A> depot::raw::KeyOwner for Activity<'_, '_, S, V, A> {
-    type Key = slot::Handle<S>;
+    type Key = Index;
     type Fifo = keyed::Fifo<Self::Key>;
 
     fn parts(&self) -> (Self::Key, &keyed::Link<Self::Key>) {
         let entry = &*self.entry;
-        let node = slot::raw::node(entry);
-        (slot::Handle::new(entry.node, node.generation), &node.link)
+        (entry.node, &slot::raw::node(entry).link)
     }
 
     fn fifo(&self) -> &keyed::Fifo<Self::Key> {
@@ -61,7 +53,7 @@ unsafe impl<S, V, A> depot::raw::KeyOwner for Activity<'_, '_, S, V, A> {
 
 // SAFETY: the original occupied guard retains this FIFO's storage and excludes mutation.
 unsafe impl<S, V, A> depot::raw::KeySource for &Activity<'_, '_, S, V, A> {
-    type Key = slot::Handle<S>;
+    type Key = Index;
 
     fn fifo(&self) -> &keyed::Fifo<Self::Key> {
         self.fifo
@@ -93,27 +85,19 @@ impl<'a, Side, Value, Auxiliary> Occupied<'a, Side, Value, Auxiliary> {
         &mut slot::raw::node_mut(self).value
     }
 
-    pub(in crate::conn) fn get(&self) -> &Value {
-        &slot::raw::node(self).value
-    }
-
     pub(in crate::conn::stream::resident::slot) fn handle(&self) -> slot::Handle<Side> {
         slot::Handle::new(self.node, slot::raw::node(self).generation)
     }
 
-    pub(in crate::conn::stream::resident::slot) fn aux_mut(&mut self) -> &mut Auxiliary {
-        &mut slot::raw::node_mut(self).auxiliary
-    }
-
     pub(in crate::conn::stream::resident::slot) fn retire<R, P>(
         mut self,
-        plane: &mut plane::Plane<Side, P>,
+        plane: &mut plane::Plane<P>,
         recycle: R,
     ) where
         Value: slot::Reusable,
         Auxiliary: Default,
         R: slot::Recycle<Value = Value>,
-        P: plane::Policy<Side>,
+        P: plane::Policy,
     {
         plane.set_active(&mut self, false);
         let free = self.table.free;

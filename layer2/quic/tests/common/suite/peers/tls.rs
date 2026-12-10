@@ -1,6 +1,5 @@
 use dope::core::driver::schedule::clock;
 use dope_quic::runtime::mux::handler::Delivery;
-use dope_quic::runtime::mux::handler::{Observe, SocketEvent};
 use dope_quic::runtime::mux::{Disposition, handler::Change};
 use dope_quic::{
     conn::{
@@ -20,8 +19,8 @@ use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::{CertifiedKey, Signer, SigningKey};
 use rustls::{ServerConfig, SignatureAlgorithm, SignatureScheme};
 use std::net::Ipv4Addr;
-use std::pin::Pin;
 use std::sync::Arc;
+use std::{net::SocketAddr, pin::Pin};
 
 pub(crate) fn client(pin: [u8; 32]) -> Result<clients::Authority, dope_tls::Error> {
     let config = keys::Identity::client(pin)?;
@@ -167,21 +166,8 @@ impl<'d, const ID: u8, B: stream::Recv> handler::Handler<'d, ID, B, id::Driver<'
         Disposition::Accept
     }
 
-    fn observer(
-        self: Pin<&mut Self>,
-        interest: handler::Interest,
-    ) -> Option<impl for<'event> Observe<SocketEvent<'event, id::Driver<'d>, ID>>> {
-        matches!(interest, handler::Interest::Transport).then_some(self)
-    }
-}
-
-impl<'event, 'd, const ID: u8> Observe<SocketEvent<'event, id::Driver<'d>, ID>>
-    for Pin<&mut Auth<'d, ID>>
-{
-    fn observe(self, event: SocketEvent<'event, id::Driver<'d>, ID>) {
-        if let SocketEvent::Packet(_, error, _) = event {
-            self.get_mut().errors.push(error);
-        }
+    fn packet_error(self: Pin<&mut Self>, _: SocketAddr, error: errors::Receive, _: usize) {
+        self.get_mut().errors.push(error);
     }
 }
 

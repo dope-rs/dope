@@ -1,4 +1,5 @@
 use crate::assert_live;
+use crate::common::suite::drive::{Step, WAIT, wait_for};
 use crate::common::suite::peers::packet::recv_open;
 use crate::common::{
     runtime::relay,
@@ -81,6 +82,7 @@ fn prefix_reuses_full_gaps() {
             }
             let payload = [b'x'; 513];
             for len in [513, 512] {
+                let rejects = len == 513;
                 frames.clear();
                 frames.extend_from_slice(&[0x0a, 2]);
                 frames
@@ -94,50 +96,98 @@ fn prefix_reuses_full_gaps() {
                 frames.extend_from_slice(&payload[..len]);
                 let packet = peer.packet(&frames).expect("prefix packet");
                 relay::send(socket, remote, None, &packet).expect("prefix send");
-                loop {
-                    let mut turn = app.turn(bound).expect("prefix receive turn");
-                    if let Some((mut endpoint, step)) = turn.step() {
-                        assert!(endpoint.handler().received.is_empty());
-                        let dropped = endpoint.view().get_mut().diagnostics.take().is_some();
-                        if len == 513 && dropped {
-                            assert_live(endpoint.connections(step.now()), handle, |mut conn| {
-                                let stream = conn
-                                    .registry()
-                                    .resolve_recv(id)
-                                    .expect("same receive stream");
-                                assert!(conn.receiver().recv(stream, ()).is_none());
-                            });
-                            let _ = turn.finish().expect("finish rejected prefix");
-                            break;
+                wait_for(app, bound, WAIT, |Step(mut endpoint, step)| {
+                    assert!(endpoint.handler().received.is_empty());
+                    let dropped = endpoint.view().get_mut().diagnostics.take().is_some();
+                    if rejects {
+                        if !dropped {
+                            return false;
                         }
-                        if len == 512 {
-                            assert!(!dropped);
-                            let read = assert_live(
-                                endpoint.connections(step.now()),
-                                handle,
-                                |mut conn| {
-                                    let stream = conn
-                                        .registry()
-                                        .resolve_recv(id)
-                                        .expect("same receive stream");
-                                    let Some(bytes) = conn.receiver().recv(stream, ()) else {
-                                        return false;
-                                    };
-                                    assert_eq!(bytes, payload[..512]);
-                                    true
-                                },
-                            );
-                            if read {
-                                let _ = turn.finish().expect("finish admitted prefix");
-                                break;
-                            }
-                        }
+                    } else {
+                        assert!(!dropped);
                     }
-                    turn.wait(bound, Duration::from_millis(10))
-                        .expect("prefix receive wait");
-                }
+                    assert_live(endpoint.connections(step.now()), handle, |mut conn| {
+                        let stream = conn
+                            .registry()
+                            .resolve_recv(id)
+                            .expect("same receive stream");
+                        let bytes = conn.receiver().recv(stream, ());
+                        if rejects {
+                            assert!(bytes.is_none());
+                            return true;
+                        }
+                        let Some(bytes) = bytes else { return false };
+                        assert_eq!(bytes, payload[..512]);
+                        true
+                    })
+                })
+                .expect("prefix receive");
             }
         },
     )
     .expect("full gap prefix admission");
+}
+
+#[test]
+fn compacts_interleaved() {
+    use o3::buffer::Residency;
+
+    let params = param::Set::builder()
+        .initial_data(256)
+        .stream_uni(192)
+        .uni_count(3)
+        .try_build()
+        .expect("receive limits");
+    let mut draft: options::Config = Default::default();
+    draft.path.params = params;
+    draft.streams.local_uni = 3;
+    draft.streams.receive_segments = 9;
+    relay::Events::try_run::<receive::Adaptive>(
+        Options::try_from(draft).expect("receive configuration"),
+        Duration::from_secs(5),
+        |app, peer, socket, remote, handle, _, bound| {
+            let mut frames = Vec::from([
+                0x0e, 6, 2, 1, b'X', 0x0e, 2, 1, 1, b'Y', 0x0b, 6, 5, b'a', b'b', b'!', b'd', b'e',
+                0x0b, 2, 5, b'p', b'!', b'r', b's', b't', 0x0e, 10, 1, 0x40, 128,
+            ]);
+            frames.extend_from_slice(&[b'Z'; 128]);
+            frames.extend_from_slice(&[0x0b, 10, 0x40, 130]);
+            frames.extend_from_slice(&[b'c'; 130]);
+            let mut long = [b'Z'; 130];
+            long[0] = b'c';
+            long[129] = b'c';
+            let packet = peer.packet(&frames).expect("interleaved streams");
+            relay::send(socket, remote, None, &packet).expect("send streams");
+            wait_for(app, bound, WAIT, |Step(mut endpoint, step)| {
+                assert!(endpoint.handler().diagnostics.is_none());
+                assert_live(endpoint.connections(step.now()), handle, |mut conn| {
+                    if conn
+                        .registry()
+                        .handle(Id::new(2).expect("stream"))
+                        .is_none()
+                    {
+                        return false;
+                    }
+                    for (id, bytes) in [(6, b"abXde".as_slice()), (2, b"pYrst"), (10, &long)] {
+                        let recv = conn
+                            .registry()
+                            .resolve_recv(Id::new(id).expect("stream"))
+                            .expect("receive direction");
+                        let mut expected = bytes;
+                        while let Some(piece) = conn.receiver().recv(recv, ()) {
+                            assert_eq!(piece.resident(), 140);
+                            expected = expected
+                                .strip_prefix(piece.as_ref())
+                                .expect("accepted byte range");
+                        }
+                        assert!(expected.is_empty());
+                        assert!(conn.registry().is_recv_eof(recv));
+                    }
+                    true
+                })
+            })
+            .expect("all streams finished");
+        },
+    )
+    .expect("compact receive");
 }

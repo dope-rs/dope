@@ -13,7 +13,7 @@ use o3::base::Either;
 use o3::depot::{array::init, capacity};
 use o3::mem::slice::Ext as _;
 use record::{FrameRecord, Kind, Spaces, Status, spaces};
-use std::{collections::VecDeque, vec::IntoIter};
+use std::{collections::VecDeque, ops::Range, vec::IntoIter};
 
 pub(super) mod sealed;
 
@@ -38,6 +38,7 @@ pub(in crate::conn) struct Records<'a, 'f, 'slots, 'wire, 'r, 'recv, 's, 'send> 
 pub(super) struct Payloads {
     pub(super) bytes: usize,
     pub(super) datagrams: usize,
+    crypto: Range<usize>,
 }
 
 impl Payloads {
@@ -79,7 +80,10 @@ impl Payloads {
         let plan = plan::Record::full(len).ok_or_else(|| detail::Payload::new(len))?;
         self.add_bytes(len)?;
         self.datagrams += 1;
-        Ok(Some(record::PayloadPlan(u64::from(plan.bits()))))
+        Ok(Some(record::PayloadPlan {
+            record: plan,
+            start: 0,
+        }))
     }
 }
 
@@ -119,8 +123,7 @@ impl<'slots, 'wire, 'r, 'recv> Records<'_, '_, 'slots, 'wire, 'r, 'recv, '_, '_>
     ) -> Result<spaces::Cursor<'crypto>, spaces::Failure> {
         spaces.prepare(
             epoch,
-            self.frames
-                .as_mut_slice()
+            self.frames.as_mut_slice()[self.payloads.crypto.clone()]
                 .iter_mut()
                 .filter_map(|record| match &mut record.kind {
                     Kind::Crypto(record) => Some(record),
@@ -252,7 +255,11 @@ impl<'slots, 'wire, 'r, 'recv> Records<'_, '_, 'slots, 'wire, 'r, 'recv, '_, '_>
                         Fault::check_span(offset, len)?;
                         Kind::Stream(record::StreamRecord {
                             offset,
-                            data: body::locate(body, bytes),
+                            wire: {
+                                let extent = body::locate(body, bytes);
+                                extent.start as u16..extent.end as u16
+                            },
+                            reserve: record::Reserve::default(),
                             boundary: if t & frame::STREAM_FLAG_FIN != 0 {
                                 frame::Boundary::End
                             } else {
@@ -281,6 +288,10 @@ impl<'slots, 'wire, 'r, 'recv> Records<'_, '_, 'slots, 'wire, 'r, 'recv, '_, '_>
                         let len = cursor.varint()?;
                         let bytes = cursor.data(len)?;
                         Fault::check_span(offset, len)?;
+                        if self.payloads.crypto.end == 0 {
+                            self.payloads.crypto.start = count;
+                        }
+                        self.payloads.crypto.end = count + 1;
                         Kind::Crypto(spaces::CryptoRecord::new(offset, bytes))
                     }
                     frame::TYPE_NEW_TOKEN => {

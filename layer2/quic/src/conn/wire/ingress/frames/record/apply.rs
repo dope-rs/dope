@@ -69,21 +69,20 @@ pub(super) fn packet<
             ..
         } = &mut *protocol;
         let frames = records.as_slice();
-        if let Err(error) = check::validate(
+        let plan = match check::validate(
             state,
             frames,
             epoch.bind(&egress.recovery.spaces).next_pn,
             cid.as_ref(),
         ) {
-            break 'apply Err(error);
-        }
+            Ok(plan) => plan,
+            Err(error) => break 'apply Err(error),
+        };
         let mut matched = false;
-        let mut ordinary = false;
-        let mut reply = false;
-        for record in frames.iter() {
-            match &record.kind {
-                Kind::PathChallenge { .. } => reply = true,
-                Kind::PathResponse { data } => {
+        let reply = plan.reply;
+        if let Some(first) = plan.response {
+            for record in &frames[first..] {
+                if let Kind::PathResponse { data } = &record.kind {
                     peer.reconcile.insert(conn::Effects::TRANSMIT);
                     peer.reconcile.project(conn::DeadlineMode::Exact);
                     match path.try_respond(*data, now, ctrl) {
@@ -97,11 +96,9 @@ pub(super) fn packet<
                         ) => break 'apply Ok(frames::Disposition::Drop),
                     }
                 }
-                Kind::NewConnectionId { .. } => {}
-                _ => ordinary = true,
             }
         }
-        let ordinary = meta.kind() == frames::PacketKind::ONE_RTT && ordinary;
+        let ordinary = meta.kind() == frames::PacketKind::ONE_RTT && plan.ordinary;
         let intent = ordinary
             .then(|| path.address.intent(meta.number()))
             .flatten();
@@ -129,7 +126,7 @@ pub(super) fn packet<
         let Ok(mut events) = queue.try_reserve(evcap) else {
             break 'apply Ok(frames::Disposition::Drop);
         };
-        let backing = match source.prepare(records, buffers, state) {
+        let backing = match source.prepare(records, &buffers.ranges) {
             Ok(store) => store,
             Err(error) => {
                 observer.diagnostic(&Diagnostic::Preparation(error));
@@ -144,14 +141,11 @@ pub(super) fn packet<
                 break 'apply Ok(frames::Disposition::Drop);
             }
         };
-        if let Err(error) = buffers.streams.receive(
-            state,
-            records,
-            &backing,
-            &mut buffers.segments,
-            &mut buffers.parts,
-            &mut events,
-        ) {
+        if let Err(error) =
+            buffers
+                .streams
+                .receive(state, records, &backing, &buffers.ranges, &mut events)
+        {
             observer.diagnostic(&Diagnostic::Streams(error));
             break 'apply Ok(frames::Disposition::Drop);
         }
@@ -295,6 +289,12 @@ pub(super) fn packet<
                 | Kind::Stop(_) => {}
             }
         }
+        if records.receives.as_slice().is_empty()
+            && records.sends.as_slice().is_empty()
+            && records.payloads.datagrams == 0
+        {
+            break 'apply Ok(frames::Disposition::Commit);
+        }
         Ok(streams::deliver(
             records.as_slice(),
             state,
@@ -339,7 +339,7 @@ pub(super) fn packet<
             egress.recovery.probe.epoch = None;
             *epoch.bind_mut(&mut egress.recovery.streaks) = Default::default();
             egress.recovery.rtt = RttTracker::default();
-            egress.cc.restart_path();
+            egress.cc.restart_path(path.ingress().peer());
             egress.activity.peer_address_validated = true;
             if let Err(error) = egress.try_update(&hs.keys, local, now) {
                 break 'settle Err(error.into());

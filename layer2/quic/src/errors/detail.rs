@@ -223,7 +223,6 @@ pub enum Preparation {
 pub enum Copying {
     Projection(frame::Projection),
     Capacity(consume::Error),
-    Range(stream::Capacity),
 }
 
 impl From<frame::Projection> for Copying {

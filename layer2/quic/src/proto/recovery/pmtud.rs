@@ -1,64 +1,18 @@
-use std::{mem, num};
+use std::{mem, num::NonZero};
 
 use crate::proto::datagram;
 
 pub(crate) const BASE_PMTU: u64 = 1200;
 pub(crate) const DEFAULT_MAX_PMTU: u64 = 1500;
 pub(crate) const MAX_PMTU: u64 = 65_527;
-const MAX_PROBES_PER_SIZE: u8 = 3;
+const MAX_PROBES_PER_SIZE: NonZero<u8> = NonZero::<u8>::MIN.saturating_add(2);
 const SEARCH_DONE_INTERVAL: u64 = 4;
 
 #[derive(Clone, Copy)]
-#[repr(u8)]
-enum Failures {
-    None,
-    One,
-    Two,
-}
-
-impl Failures {
-    const fn next(self) -> (Self, bool) {
-        match self {
-            Self::None => (Self::One, false),
-            Self::One => (Self::Two, false),
-            Self::Two => (Self::None, true),
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
 #[repr(transparent)]
-pub(crate) struct Probe(num::NonZero<u16>);
+pub(crate) struct Probe(NonZero<u16>);
 
-#[derive(Clone, Copy)]
-#[repr(transparent)]
-pub(crate) struct Maximum(datagram::Size);
-
-impl Maximum {
-    pub(crate) const MIN: Self = Self(datagram::Size::MIN);
-
-    pub(crate) const fn new(value: u64) -> Option<Self> {
-        if value > MAX_PMTU {
-            return None;
-        }
-        match datagram::Size::new(value as u32) {
-            Some(value) => Some(Self(value)),
-            None => None,
-        }
-    }
-
-    pub(crate) const fn cap(self, value: datagram::Size) -> Self {
-        if value.get() < self.0.get() {
-            Self(value)
-        } else {
-            self
-        }
-    }
-
-    pub(crate) const fn get(self) -> u64 {
-        self.0.get() as u64
-    }
-}
+type Maximum = datagram::Size<MAX_PMTU>;
 
 impl Probe {
     pub(crate) const fn get(self) -> usize {
@@ -68,39 +22,39 @@ impl Probe {
 
 pub(crate) struct Pmtud {
     upper_bound: u64,
-    failures: Failures,
+    attempts: NonZero<u8>,
 }
 
 impl Pmtud {
     pub(crate) fn new(max_pmtu: Maximum) -> Self {
         Self {
-            upper_bound: max_pmtu.get(),
-            failures: Failures::None,
+            upper_bound: max_pmtu.get().into(),
+            attempts: MAX_PROBES_PER_SIZE,
         }
     }
 
     pub(crate) fn start(&mut self, max: Maximum) {
-        self.upper_bound = max.get();
+        self.upper_bound = max.get().into();
     }
 
-    pub(crate) fn next_probe(&self, current: u64, ceiling: num::NonZero<u16>) -> Option<Probe> {
+    pub(crate) fn next_probe(&self, current: u64, ceiling: NonZero<u16>) -> Option<Probe> {
         let upper = self.upper_bound.min(u64::from(ceiling.get()));
         if upper <= current + SEARCH_DONE_INTERVAL {
             return None;
         }
         let size = (current + upper) / 2;
-        let size = num::NonZero::<u16>::new(u16::try_from(size).ok()?)?;
-        Some(Probe(size))
+        Some(Probe(NonZero::<u16>::MIN.saturating_add(size as u16 - 1)))
     }
 
     pub(crate) fn probe_acked(&mut self) {
-        self.failures = Failures::None;
+        self.attempts = MAX_PROBES_PER_SIZE;
     }
 
     pub(crate) fn probe_lost(&mut self, probe: Probe) {
-        let (failures, done) = self.failures.next();
-        self.failures = failures;
-        if done {
+        if let Some(left) = NonZero::new(self.attempts.get() - 1) {
+            self.attempts = left;
+        } else {
+            self.attempts = MAX_PROBES_PER_SIZE;
             self.upper_bound = probe.get() as u64 - 1;
         }
     }
@@ -111,4 +65,3 @@ const _: () = assert!(mem::size_of::<Option<Probe>>() == mem::size_of::<u16>());
 const _: () = assert!(mem::size_of::<Maximum>() == mem::size_of::<u16>());
 const _: () = assert!(mem::size_of::<Option<Maximum>>() == mem::size_of::<u16>());
 const _: () = assert!(mem::size_of::<Pmtud>() <= 16);
-const _: () = assert!(MAX_PROBES_PER_SIZE == 3);

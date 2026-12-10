@@ -122,13 +122,10 @@ pub(super) fn directions<'case: 'd, 'd>(
             None,
             send::Boundary::More,
         );
-        match conn.sender().try_admit(send, late) {
-            admit::Outcome::Discarded(discard) => {
-                assert_eq!(discard.cause(), admit::Cause::PeerRetired);
-                discard.commit();
-            }
-            _ => panic!("retired admission"),
-        }
+        assert!(matches!(
+            conn.sender().try_submit(send, late),
+            admit::Outcome::Discarded(admit::Cause::PeerRetired)
+        ));
         assert_eq!(conn.view().send().charge().wire_bytes, 0);
         assert_eq!(conn.view().send().resident(), 0);
         while conn.receiver().poll_event().is_some() {}

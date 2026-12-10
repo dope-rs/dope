@@ -1,7 +1,5 @@
 use crate::conn::stream::resident::slot::store::recv::map;
-use crate::stream::{
-    Capacity, Extent, Layout, Projection, Recv, Retain, try_copied_range, try_owned_range,
-};
+use crate::stream::{Capacity, Extent, Layout, Projection, Recv, Retain};
 use dope::net::link::egress::data;
 use o3::{
     alloc,
@@ -108,26 +106,24 @@ impl<const ADAPTIVE: bool> Recv for RecvBuffer<'_, ADAPTIVE> {
     }
 
     fn try_slice(&self, extent: Extent) -> Result<Projection<Self>, Capacity> {
-        let range = extent.range();
-        Ok(Projection::new(match &self.storage {
-            RecvStorage::Owned(bytes) => Self::from_vec(try_copied_range(bytes, range)?),
+        Ok(Projection(match &self.storage {
+            RecvStorage::Owned(bytes) => Self::from_vec(Vec::try_copy(extent.try_bytes(bytes)?)?),
             RecvStorage::Compact(bytes) => {
                 let bytes = bytes.try_clone().map_err(Capacity::Retain)?;
-                Self::compact(try_owned_range(bytes, range)?)
+                Self::compact(extent.try_restrict(bytes)?)
             }
             RecvStorage::Retained(bytes) => {
                 let bytes = bytes.try_clone().map_err(Capacity::Retain)?;
-                Self::retained(try_owned_range(bytes, range)?)
+                Self::retained(extent.try_restrict(bytes)?)
             }
         }))
     }
 
     fn try_project(self, extent: Extent) -> Result<Projection<Self>, Capacity> {
-        let range = extent.range();
-        Ok(Projection::new(match self.storage {
-            RecvStorage::Owned(bytes) => Self::from_vec(try_owned_range(bytes, range)?),
-            RecvStorage::Compact(bytes) => Self::compact(try_owned_range(bytes, range)?),
-            RecvStorage::Retained(bytes) => Self::retained(try_owned_range(bytes, range)?),
+        Ok(Projection(match self.storage {
+            RecvStorage::Owned(bytes) => Self::from_vec(extent.try_restrict(bytes)?),
+            RecvStorage::Compact(bytes) => Self::compact(extent.try_restrict(bytes)?),
+            RecvStorage::Retained(bytes) => Self::retained(extent.try_restrict(bytes)?),
         }))
     }
 

@@ -6,15 +6,12 @@ use crate::common::{
     runtime::gso::{Events, Pair},
     suite::peers::tls,
 };
-use dope::{
-    core::{
-        driver::route::Id,
-        executor::{
-            drive::clock::{Bound, Span},
-            session::PROPAGATE,
-        },
+use dope::core::{
+    driver::route::Id,
+    executor::{
+        drive::clock::{Bound, Span},
+        session::PROPAGATE,
     },
-    runtime::shutdown,
 };
 use dope_quic::conn::life::options::capacity::Capacity;
 use dope_quic::{
@@ -30,7 +27,6 @@ use dope_quic::{
         receive,
     },
 };
-use dope_test::harness::Executor;
 use dope_test::{alloc::Tracker, harness::scenario::TIMEOUT};
 use o3::depot::capacity::Reason;
 use std::time::Duration;
@@ -84,11 +80,10 @@ fn journal_keeps_prefix() {
         )
         .expect("client plan");
         let auth = tls::client(public).expect("client authority");
-        let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         let settings = retry::Events::settings(32, (serve.as_ref(), dial.as_ref()))
             .expect("native endpoint claims");
         recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()])
-            .try_run(Executor(source, settings), |core| {
+            .try_drive(settings, |core, stop| {
                 let mut srv_log = Events {
                     accepted: Vec::with_capacity(64),
                     settled: Vec::with_capacity(64),
@@ -111,7 +106,7 @@ fn journal_keeps_prefix() {
                 let remote = server.local_addr();
                 let local = client.local_addr();
                 PROPAGATE
-                    .run_for(core, Pair { server, client }, TIMEOUT, |app| {
+                    .run(core, Pair { server, client }, TIMEOUT, |app| {
                         let cli_id = once(
                             app,
                             bound,
@@ -426,8 +421,7 @@ fn journal_keeps_prefix() {
                         complete =
                             srv_err.is_none() && cli_err.is_none() && activity.allocations < budget;
                         attempts.push((budget, srv_err, cli_err, packets));
-                        stop.fire().expect("shutdown");
-                        app.run(TIMEOUT).map(|_| ())
+                        recovery::Teardown::try_finish(app, stop)
                     })
                     .expect("session retirement")
                     .expect("native application");
@@ -436,8 +430,7 @@ fn journal_keeps_prefix() {
                 assert!(cli_log.error.is_none(), "{:?}", cli_log.error);
                 assert!(cli_log.transmitted.is_empty(), "{:?}", cli_log.transmitted);
             })
-            .expect("driver retirement")
-            .expect("native retirement");
+            .expect("QUIC driver and receive retirement");
         if complete {
             break;
         }

@@ -6,15 +6,12 @@ use crate::common::{
     retry::{BIND, ENDPOINT, Events, failure, timing},
     suite::peers::tls,
 };
-use dope::{
-    core::{
-        driver::route::Id,
-        executor::{
-            drive::clock::{Bound, Span},
-            session,
-        },
+use dope::core::{
+    driver::route::Id,
+    executor::{
+        drive::clock::{Bound, Span},
+        session,
     },
-    runtime::shutdown,
 };
 use dope_quic::{
     client::{self, build, protocol},
@@ -22,7 +19,6 @@ use dope_quic::{
     errors,
     runtime::{endpoint::client::Plan, mux::handler::writable},
 };
-use dope_test::harness::Executor;
 use dope_test::harness::scenario::TIMEOUT;
 
 #[test]
@@ -37,11 +33,9 @@ fn retains_retry_failure() {
         let mut closed = None;
         let mut failure = None;
         let plan = Plan::<1>::new(BIND, ENDPOINT).expect("client endpoint");
-        let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         let settings = Events::settings(8, plan.as_ref()).expect("driver claims");
-        let mut teardown = recovery::Teardown::new([Id::fixed::<1>()]);
-        Executor(source, settings)
-            .try_run(&mut teardown, |core| {
+        recovery::Teardown::new([Id::fixed::<1>()])
+            .try_drive(settings, |core, stop| {
                 let (client, timeout, bound) = {
                     let timeout = core
                         .driver_ref()
@@ -71,7 +65,7 @@ fn retains_retry_failure() {
                     .expect("bound client");
                     (client, timeout, bound)
                 };
-                let outcome = session::PROPAGATE.run_for(core, client, TIMEOUT, |app| {
+                let outcome = session::PROPAGATE.run(core, client, TIMEOUT, |app| {
                     loop {
                         let mut turn = app.turn(bound)?;
                         let observed = if let Some((mut client, step)) = turn.step() {
@@ -135,7 +129,7 @@ fn retains_retry_failure() {
                     .expect("session completion")
                     .expect("application completion");
             })
-            .expect("native driver retirement");
+            .expect("driver and receive retirement");
         let (expected, began) = started.get().expect("first attempt");
         let Some(protocol::Failure::Timing {
             attempt,
@@ -160,6 +154,5 @@ fn retains_retry_failure() {
         assert_eq!(nanos.get(), Duration::MAX.subsec_nanos());
         assert_eq!(retries.get(), 1);
         assert_eq!(events.closes, usize::from(!defer));
-        teardown.verify().expect("exact receive retirement");
     }
 }

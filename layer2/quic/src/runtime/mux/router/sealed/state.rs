@@ -183,13 +183,13 @@ where
         if now < deadline {
             return 0;
         }
-        let capacity = self.table.registry.entries.len();
+        let issued = self.table.registry.entries.len();
         let start = usize::from(schedule.cursor);
         let mut started = 0;
-        if self.table.registry.active != 0 && start < capacity {
+        if self.table.registry.active != 0 && start < issued {
             let end = start
                 .saturating_add(usize::from(schedule.scan_budget.get()))
-                .min(capacity);
+                .min(issued);
             for raw in start..end {
                 let queued = {
                     let storage =
@@ -203,7 +203,7 @@ where
                 self.table.settle(&mut self.binding, index, now, None);
                 started += usize::from(matches!(queued, local::Rotation::Queued));
             }
-            if end < capacity {
+            if end < issued {
                 schedule.cursor = schedule.cursor.wrapping_add(schedule.scan_budget.get());
                 schedule.deadline = Some(now);
                 return started;
@@ -268,19 +268,6 @@ where
             receive_workspace: conn::Workspace::try_new().map_err(Failure::Workspace)?,
             lifecycle: manage::State::default(),
         };
-        for index in 0..slots.get() {
-            // SAFETY: every fresh row is vacant and the admitted Limit excludes END.
-            let index = unsafe { <links::Index as depot::raw::Compact>::from_raw(index as u32) };
-            unsafe {
-                <routes::raw::Registry<'d, A, C, DOMAIN, B> as depot::raw::Hooks<
-                    { mux::FREE_QUEUE },
-                >>::chain_push(
-                    &state.table.registry,
-                    &state.table.registry.entries.state()[mux::FREE_QUEUE],
-                    index,
-                )
-            };
-        }
         state.outgoing.cache.gso = limits.gso;
         Ok((state, retry))
     }

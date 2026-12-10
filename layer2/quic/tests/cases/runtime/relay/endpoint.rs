@@ -1,3 +1,4 @@
+use crate::common::peer::udp;
 use crate::common::suite::drive::{Step, WAIT, until};
 use dope::core::dope_sys::io::reactor::event::{Reclaimed, Report as _};
 use std::num::NonZero;
@@ -19,7 +20,7 @@ use dope::{
 use dope_quic::{
     conn::life::{accept, options::Options, tls::servers},
     runtime::{
-        endpoint::{self, config, owner::pool, server},
+        endpoint::{self, config, server},
         mux::builder,
         receive, routing,
     },
@@ -34,6 +35,7 @@ use dope_test::{
 use crate::common::{
     peer::Initial,
     recovery,
+    retry::Events,
     routing::{CONFIG, Capture},
     runtime::relay,
 };
@@ -62,11 +64,7 @@ fn bind_precedes_app() {
             CONFIG,
         )
         .expect("server plan");
-        let settings = Needs::from_tree(plan.as_ref())
-            .expect("claims")
-            .apply_exact(config::Config::driver(
-                settings::Datagram::fixed::<2, 1200>(),
-            ))
+        let settings = Events::layout::<true>(2, payload::Len::fixed::<1200>(), plan.as_ref())
             .expect("driver configuration");
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         let mut report = Reports::new(settings, [Id::fixed::<0>()]);
@@ -114,7 +112,8 @@ fn bind_precedes_app() {
 fn extent_keeps_capacity() {
     let bind = routing::Single::new(([127, 0, 0, 1], 0).into());
     let direct = endpoint::Plan::<0, receive::Copied>::new(CONFIG).expect("direct plan");
-    let relay = endpoint::Plan::<0, receive::Copied>::single(CONFIG, &bind).expect("relay plan");
+    let relay =
+        endpoint::Plan::<0, receive::Copied>::for_socket(CONFIG, &bind).expect("relay plan");
     let baseline = config::Config::driver(settings::Datagram::fixed::<2, 1200>());
     let direct = Needs::from_tree(&direct)
         .expect("direct claims")
@@ -136,7 +135,7 @@ fn extent_precedes_bind() {
     let mut config = CONFIG;
     config.packet_buffer_bytes = 1199;
     assert!(matches!(
-        endpoint::Plan::<0, receive::Copied>::single(config, &bind),
+        endpoint::Plan::<0, receive::Copied>::for_socket(config, &bind),
         Err(config::Error::PacketBytes { got: 1199 }),
     ));
     for (address, maximum) in [
@@ -145,12 +144,12 @@ fn extent_precedes_bind() {
     ] {
         let bind = routing::Single::new(address);
         config.packet_buffer_bytes = maximum - Ticket::LEN as u32;
-        assert!(endpoint::Plan::<0, receive::Copied>::single(config, &bind).is_ok());
+        assert!(endpoint::Plan::<0, receive::Copied>::for_socket(config, &bind).is_ok());
         for inner in [config.packet_buffer_bytes + 1, u16::MAX as u32] {
             config.packet_buffer_bytes = inner;
             assert!(endpoint::Plan::<0, receive::Copied>::new(config).is_ok());
             assert!(matches!(
-                endpoint::Plan::<0, receive::Copied>::single(config, &bind),
+                endpoint::Plan::<0, receive::Copied>::for_socket(config, &bind),
                 Err(config::Error::Extent(payload::ExtentError::TooLarge {
                     actual, maximum: limit,
                 })) if actual.get() == inner as usize + Ticket::LEN
@@ -167,13 +166,13 @@ fn budget_charges_prefixes() {
     config.outgoing_bytes_capacity = 1 << 30;
     assert!(endpoint::Plan::<0, receive::Copied>::new(config).is_ok());
     assert!(matches!(
-        endpoint::Plan::<0, receive::Copied>::single(config, &bind),
+        endpoint::Plan::<0, receive::Copied>::for_socket(config, &bind),
         Err(config::Error::Capacity(builder::Error::Bytes { got, max }))
             if max == 1 << 30 && got == max + config.outgoing_capacity * Ticket::LEN,
     ));
     config.outgoing_bytes_capacity = usize::MAX;
     assert!(matches!(
-        endpoint::Plan::<0, receive::Copied>::single(config, &bind),
+        endpoint::Plan::<0, receive::Copied>::for_socket(config, &bind),
         Err(config::Error::OutgoingPrefix { packets, bytes, prefix })
             if packets == config.outgoing_capacity
                 && bytes == usize::MAX
@@ -190,19 +189,16 @@ fn bind_rejects_framing() {
     let address = ([127, 0, 0, 1], 0).into();
     let bind = routing::Single::new(address);
     let direct = endpoint::Plan::<0, receive::Copied>::new(CONFIG).expect("direct plan");
-    let relay = endpoint::Plan::<0, receive::Copied>::single(CONFIG, &bind).expect("relay plan");
-    let owned = server::Plan::<0, receive::Copied>::single(
+    let relay =
+        endpoint::Plan::<0, receive::Copied>::for_socket(CONFIG, &bind).expect("relay plan");
+    let owned = server::Plan::<0, receive::Copied>::new(
         routing::Single::new(address),
         source,
         Options::default(),
         CONFIG,
     )
     .expect("owned relay plan");
-    let settings = Needs::from_tree(owned.as_ref())
-        .expect("claims")
-        .apply_exact(config::Config::driver(
-            settings::Datagram::fixed::<2, 1200>(),
-        ))
+    let settings = Events::layout::<true>(2, payload::Len::fixed::<1200>(), owned.as_ref())
         .expect("driver configuration");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let mut report = Reports::new(settings, [Id::fixed::<0>()]);
@@ -210,22 +206,20 @@ fn bind_rejects_framing() {
         .try_run(&mut report, |core| {
             let driver = core.driver();
             assert!(matches!(
-                pool::Binding::new(&pool).bind_single(bind, Capture, direct, driver),
+                direct.bind(bind, &pool, Capture, driver),
                 Err(endpoint::BindError::Framing { plan: None, socket: Some((prefix, _)) })
                     if usize::from(prefix.extent().get()) == Ticket::LEN,
             ));
             assert!(matches!(
-                pool::Binding::new(&pool).bind(address, Capture, relay, driver),
+                relay.bind(address, &pool, Capture, driver),
                 Err(endpoint::BindError::Framing { plan: Some((prefix, _)), socket: None })
                     if usize::from(prefix.extent().get()) == Ticket::LEN,
             ));
             let ipv6 = routing::Single::new("[::1]:0".parse().expect("IPv6 address"));
             let plan_v6 =
-                endpoint::Plan::<0, receive::Copied>::single(CONFIG, &ipv6).expect("IPv6 plan");
+                endpoint::Plan::<0, receive::Copied>::for_socket(CONFIG, &ipv6).expect("IPv6 plan");
             assert!(matches!(
-                pool::Binding::new(&pool).bind_single(
-                    routing::Single::new(address), Capture, plan_v6, driver,
-                ),
+                plan_v6.bind(routing::Single::new(address), &pool, Capture, driver),
                 Err(endpoint::BindError::Framing {
                     plan: Some((_, expected)), socket: Some((_, actual)),
                 }) if expected.get() == 65_527 && actual.get() == 65_507,
@@ -245,56 +239,9 @@ fn bind_rejects_framing() {
 
 #[test]
 #[ignore = "requires native reuse-port routing"]
-fn routed_rejects_framing() {
-    let (identity, _) = crate::common::peer::raw(0x37).expect("identity");
-    let issuer = accept::Authority::new(identity.server().expect("server"), Options::default())
-        .expect("authority");
-    let pool = servers::Pool::<0>::new(issuer, NonZero::<usize>::MIN);
-    let address = ([127, 0, 0, 1], 0).into();
-    let count = routing::Count::try_from(2).expect("two shards");
-    let mut relays = routing::Group::bind_relay(address, count).expect("relay routing group");
-    let relayed = relays.split().next().expect("relay shard binding");
-    let mut directs = routing::Group::bind(address, count).expect("direct routing group");
-    let direct = directs.split().next().expect("direct shard binding");
-    let plain = endpoint::Plan::<0, receive::Copied>::new(CONFIG).expect("direct plan");
-    let routed =
-        endpoint::Plan::<0, receive::Copied>::routed(CONFIG, &relayed).expect("routed relay plan");
-    let settings = Needs::from_tree(&routed)
-        .expect("claims")
-        .apply_exact(config::Config::driver(
-            settings::Datagram::fixed::<2, 1200>(),
-        ))
-        .expect("driver configuration");
-    let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-    let mut report = Reports::new(settings, [Id::fixed::<0>()]);
-    Executor(source, settings)
-        .try_run(&mut report, |core| {
-            let driver = core.driver();
-            assert!(matches!(
-                pool::Binding::new(&pool).bind_routed(
-                    relayed, Capture, plain, driver,
-                ),
-                Err(endpoint::BindError::Framing { plan: None, socket: Some((prefix, _)) })
-                    if usize::from(prefix.extent().get()) == Ticket::LEN,
-            ));
-            assert!(matches!(
-                pool::Binding::new(&pool).bind_routed(
-                    direct, Capture, routed, driver,
-                ),
-                Err(endpoint::BindError::Framing { plan: Some((prefix, _)), socket: None })
-                    if usize::from(prefix.extent().get()) == Ticket::LEN,
-            ));
-            stop.fire().expect("shutdown");
-        })
-        .expect("driver retirement");
-    for event in report.events().expect("native ownership reports") {
-        assert!(matches!(event, Reclaimed::Shutdown), "{event:?}");
-    }
-}
-
-#[test]
-#[ignore = "requires native reuse-port routing"]
 fn owned_routes_start_app() {
+    use routing::{LocalRoute as _, Socket as _};
+
     let address = ([127, 0, 0, 1], 0).into();
     let count = routing::Count::try_from(2).expect("two shards");
     let mut opened = [false; 2];
@@ -305,8 +252,16 @@ fn owned_routes_start_app() {
             routing::Group::bind(address, count)
         }
         .expect("routing group");
-        let mut bindings = group.split();
-        let first = server::Plan::<0, receive::Copied>::routed(
+        let mut bindings = group.split().inspect(|binding| {
+            assert_eq!(
+                binding
+                    .route()
+                    .prefix()
+                    .map(|prefix| usize::from(prefix.extent().get())),
+                relay.then_some(Ticket::LEN),
+            );
+        });
+        let first = server::Plan::<0, receive::Copied>::new(
             bindings.next().expect("first binding"),
             crate::common::peer::raw(0x38)
                 .expect("identity")
@@ -317,7 +272,7 @@ fn owned_routes_start_app() {
             CONFIG,
         )
         .expect("first plan");
-        let second = server::Plan::<1, receive::Copied>::routed(
+        let second = server::Plan::<1, receive::Copied>::new(
             bindings.next().expect("second binding"),
             crate::common::peer::raw(0x39)
                 .expect("identity")
@@ -328,12 +283,12 @@ fn owned_routes_start_app() {
             CONFIG,
         )
         .expect("second plan");
-        let settings = Needs::from_tree(&(first.as_ref(), second.as_ref()))
-            .expect("claims")
-            .apply_exact(config::Config::driver(
-                settings::Datagram::fixed::<2, 1200>(),
-            ))
-            .expect("driver configuration");
+        let settings = Events::layout::<true>(
+            2,
+            payload::Len::fixed::<1200>(),
+            &(first.as_ref(), second.as_ref()),
+        )
+        .expect("driver configuration");
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         let mut report = Reports::new(settings, [Id::fixed::<0>(), Id::fixed::<1>()]);
         let received = Executor(source, settings)
@@ -361,14 +316,9 @@ fn owned_routes_start_app() {
                 .seal(&[0])
                 .expect("external Initial");
                 let wire = relay::frame(ticket, &initial).expect("Initial framing");
-                assert_eq!(
-                    sender
-                        .send_to(&wire, first.local_addr())
-                        .expect("send external Initial"),
-                    wire.len(),
-                );
+                udp::send(&sender, first.local_addr(), &wire).expect("send external Initial");
                 let received = session::PROPAGATE
-                    .run_for(core, first, TIMEOUT, |app| {
+                    .run(core, first, TIMEOUT, |app| {
                         let bound: Bound<Span> = TIMEOUT.into();
                         until(app, bound, WAIT, |Step(endpoint, _)| {
                             let handle = endpoint.sole()?;

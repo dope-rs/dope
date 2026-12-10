@@ -25,14 +25,9 @@ fn first_state() {
         |app, _, client, bound| {
             once(app, bound, WAIT, |mut turn| {
                 assert_live(turn.client(), client, |mut conn| {
-                    let sample = Tracker::begin();
-                    let stream = conn.sender().open_uni().expect("first send-stream slot");
-                    let activity = sample.finish();
-                    assert_eq!(
-                        activity.allocations, 0,
-                        "first state allocation size {}",
-                        activity.allocated_bytes
-                    );
+                    let stream = Tracker::no_alloc(|| {
+                        conn.sender().open_uni().expect("first send-stream slot")
+                    });
                     conn.sender().finish(stream).expect("first stream FIN");
                 });
             })

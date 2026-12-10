@@ -1,4 +1,5 @@
 use crate::assert_live;
+use crate::common::suite::drive::{Step, WAIT, wait_for};
 use crate::common::{runtime::relay, suite::peers::packet::bytes};
 use dope_quic::{
     conn::{
@@ -28,48 +29,41 @@ fn uses_consumed_extent() {
             |app, peer, socket, remote, handle, _, bound| {
                 let packet = peer.packet(bytes::DATAGRAM_WIDE).expect("datagram packet");
                 relay::send(socket, remote, None, &packet).expect("wide length datagram send");
-                loop {
-                    let mut turn = app.turn(bound).expect("extent receive turn");
-                    if let Some((mut endpoint, step)) = turn.step() {
-                        if maximum == 4 {
-                            assert!(endpoint.handler().received.is_empty());
-                            assert!(endpoint.handler().diagnostics.is_none());
-                            let read = assert_live(
-                                endpoint.connections(step.now()),
-                                handle,
-                                |mut conn| {
-                                    let Some(bytes) = conn.packets().pop_datagram() else {
-                                        return false;
-                                    };
-                                    assert_eq!(bytes, bytes::DATAGRAM_PAYLOAD);
-                                    assert!(conn.packets().pop_datagram().is_none());
-                                    true
-                                },
-                            );
-                            if read {
-                                let _ = turn.finish().expect("finish admitted extent");
-                                break;
-                            }
-                        } else if let Some(error) = endpoint.view().get_mut().received.pop() {
-                            assert!(matches!(
-                                error,
-                                errors::Receive::Packet(Error::ProtocolViolation)
-                            ));
-                            assert!(endpoint.handler().received.is_empty());
-                            let received = endpoint.connections(step.now()).run(handle, |conn| {
-                                conn.map(|(_, mut conn)| conn.packets().pop_datagram())
-                            });
-                            assert!(matches!(
-                                received,
-                                Err(errors::Access::Closed | errors::Access::InvalidHandle)
-                            ));
-                            let _ = turn.finish().expect("finish rejected extent");
-                            break;
-                        }
+                wait_for(app, bound, WAIT, |Step(mut endpoint, step)| {
+                    if maximum == 4 {
+                        assert!(endpoint.handler().received.is_empty());
+                        assert!(endpoint.handler().diagnostics.is_none());
+                        return assert_live(
+                            endpoint.connections(step.now()),
+                            handle,
+                            |mut conn| {
+                                let Some(bytes) = conn.packets().pop_datagram() else {
+                                    return false;
+                                };
+                                assert_eq!(bytes, bytes::DATAGRAM_PAYLOAD);
+                                assert!(conn.packets().pop_datagram().is_none());
+                                true
+                            },
+                        );
                     }
-                    turn.wait(bound, Duration::from_millis(10))
-                        .expect("extent receive wait");
-                }
+                    let Some(error) = endpoint.view().get_mut().received.pop() else {
+                        return false;
+                    };
+                    assert!(matches!(
+                        error,
+                        errors::Receive::Packet(Error::ProtocolViolation)
+                    ));
+                    assert!(endpoint.handler().received.is_empty());
+                    let received = endpoint.connections(step.now()).run(handle, |conn| {
+                        conn.map(|(_, mut conn)| conn.packets().pop_datagram())
+                    });
+                    assert!(matches!(
+                        received,
+                        Err(errors::Access::Closed | errors::Access::InvalidHandle)
+                    ));
+                    true
+                })
+                .expect("extent receive");
             },
         )
         .expect("consumed datagram extent");

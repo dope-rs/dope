@@ -105,6 +105,10 @@ impl Packet<'_> {
         self.lease.as_mut_slice()
     }
 
+    pub fn truncate(&mut self, len: usize) {
+        self.lease.truncate(len);
+    }
+
     pub fn len(&self) -> usize {
         self.lease.len()
     }

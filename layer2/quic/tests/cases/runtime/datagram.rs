@@ -14,12 +14,11 @@ use crate::common::{
 };
 use dope::{
     core::{
-        driver::{route::Id, settings, storage},
+        driver::{route::Id, storage},
         executor::{
             drive::clock::{Bound, Span},
             session,
         },
-        io::datagram::payload::Len,
     },
     runtime::shutdown,
 };
@@ -37,12 +36,11 @@ use dope_quic::{
     },
     runtime::{
         endpoint::{client, config::Config, server},
-        receive,
+        receive, routing,
     },
 };
 use dope_test::harness::scenario::TIMEOUT;
-use settings::claim::Needs;
-use std::{num::NonZero, time::Duration};
+use std::{io::Read, num::NonZero, time::Duration};
 
 const PAYLOAD: &[u8] = b"one arena slot from FEC to kernel completion";
 
@@ -98,12 +96,7 @@ fn slot_returns() {
         },
     )
     .expect("client plan");
-    let settings = Needs::from_tree(&(srv_plan.as_ref(), cli_plan.as_ref()))
-        .expect("endpoint claims")
-        .apply_to(Config::driver(settings::Datagram::new(
-            settings::Buffers::try_from(32_u32).expect("receive buffers"),
-            Len::fixed::<2048>(),
-        )))
+    let settings = retry::Events::settings(32, (srv_plan.as_ref(), cli_plan.as_ref()))
         .expect("driver configuration");
     let mut teardown = recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]);
     let output = source.run(
@@ -127,7 +120,7 @@ fn slot_returns() {
                 (server, client, bound)
             };
             let remote = server.local_addr();
-            let driven = session::PROPAGATE.run_for(core, App { server, client }, TIMEOUT, |app| {
+            let driven = session::PROPAGATE.run(core, App { server, client }, TIMEOUT, |app| {
                 let auth = tls::client(key).expect("client TLS");
                 let handle = loop {
                     let mut turn = app.turn(bound)?;
@@ -211,10 +204,14 @@ fn slot_returns() {
                         });
                         if let Some(data) = data {
                             assert_eq!(data.as_slice(), b"x");
-                            let mut packet =
-                                arena.try_acquire(PAYLOAD.len()).expect("packet arena slot");
-                            packet.payload_mut().copy_from_slice(PAYLOAD);
-                            let pointer = packet.payload().as_ptr();
+                            let max = Arena::payload_max(1200, routing::CONNECTION_ID_LEN)
+                                .expect("payload capacity");
+                            let mut packet = arena.try_acquire(max).expect("packet arena slot");
+                            let out = packet.payload_mut();
+                            let pointer = out.as_ptr();
+                            let mut input = PAYLOAD;
+                            let len = input.read(out).expect("packet read");
+                            packet.truncate(len);
                             let Err(SendFailure::Full(packet)) =
                                 ends.client.try_pooled(now, handle, packet)
                             else {
@@ -271,14 +268,15 @@ fn slot_returns() {
                         };
                         let now = step.now();
                         let handle = (*srv).expect("stream sender");
-                        let data = ends.server.connections(now).run(handle, |access| {
-                            access
-                                .expect("datagram receiver")
-                                .1
-                                .packets()
-                                .pop_datagram()
-                        });
-                        if let Some(data) = data {
+                        if arena.available() == 1
+                            && let Some(data) = ends.server.connections(now).run(handle, |access| {
+                                access
+                                    .expect("datagram receiver")
+                                    .1
+                                    .packets()
+                                    .pop_datagram()
+                            })
+                        {
                             assert_eq!(data, PAYLOAD);
                             turn.finish()?;
                             break;
@@ -286,8 +284,7 @@ fn slot_returns() {
                     }
                     turn.wait(bound, WAIT)?;
                 }
-                stop.fire().expect("shutdown");
-                app.run(TIMEOUT).map(|_| ())
+                recovery::Teardown::try_finish(app, stop)
             });
             let _ = srv_peer.handle?;
             let _ = cli_peer.handle?;

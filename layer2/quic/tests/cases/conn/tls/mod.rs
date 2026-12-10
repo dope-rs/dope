@@ -1,5 +1,5 @@
 use crate::assert_live;
-use crate::common::peer::udp::recv;
+use crate::common::peer::udp::{self, recv};
 use crate::common::suite::drive::{Step, WAIT, once, until, wait_for};
 mod auth;
 
@@ -22,11 +22,7 @@ use dope_quic::{
     errors::{Code, Connect},
     proto::param,
     runtime::{
-        endpoint::{
-            self, client,
-            config::Config,
-            owner::{self, pool},
-        },
+        endpoint::{self, client, config::Config, owner},
         receive,
     },
     wire::{
@@ -139,7 +135,7 @@ fn recycles_client_leases() {
             };
             let remote = endpoint.local_addr();
             session::PROPAGATE
-                .run_for(core, endpoint, TIMEOUT, |app| {
+                .run(core, endpoint, TIMEOUT, |app| {
                     let first = once(app, (), WAIT, |Step(mut endpoint, step)| {
                         assert!(!timeout.is_due(step.now()), "first admission deadline");
                         let first = endpoint
@@ -197,12 +193,8 @@ fn recycles_client_leases() {
                                 if buffer[..len].first().is_some_and(|byte| byte & 0x80 == 0) {
                                     delayed.push(buffer[..len].to_vec());
                                 } else {
-                                    assert_eq!(
-                                        socket
-                                            .send_to(&buffer[..len], remote)
-                                            .expect("first Long flight"),
-                                        len,
-                                    );
+                                    udp::send(&socket, remote, &buffer[..len])
+                                        .expect("first Long flight");
                                 }
                             }
                         }
@@ -255,12 +247,7 @@ fn recycles_client_leases() {
                     })
                     .expect("second admission");
                     for packet in delayed {
-                        assert_eq!(
-                            socket
-                                .send_to(&packet, remote)
-                                .expect("delayed first ticket"),
-                            packet.len(),
-                        );
+                        udp::send(&socket, remote, &packet).expect("delayed first ticket");
                     }
                     wait_for(app, (), WAIT, |Step(mut endpoint, step)| {
                         assert!(!timeout.is_due(step.now()), "ticket application deadline");
@@ -463,18 +450,15 @@ fn recycles_server_leases() {
                     .now()
                     .try_add(Duration::from_secs(5))
                     .expect("pool deadline");
-                let endpoint = pool::Binding::<0>::new(&servers)
-                    .bind(BIND, &mut relaylog, plan, driver)
+                let endpoint = plan
+                    .bind(BIND, &servers, &mut relaylog, driver)
                     .expect("pooled server endpoint");
                 (endpoint, timeout)
             };
             let remote = endpoint.local_addr();
             session::PROPAGATE
-                .run_for(core, endpoint, TIMEOUT, |app| {
-                    assert_eq!(
-                        socket.send_to(&initial, remote).expect("first Initial"),
-                        initial.len()
-                    );
+                .run(core, endpoint, TIMEOUT, |app| {
+                    udp::send(&socket, remote, &initial).expect("first Initial");
                     let handle = until(app, (), WAIT, |Step(endpoint, step)| {
                         assert!(!timeout.is_due(step.now()), "server admission deadline");
                         assert!(endpoint.handler().received.is_empty());
@@ -493,10 +477,7 @@ fn recycles_server_leases() {
                         Some(handle)
                     })
                     .expect("server admission");
-                    assert_eq!(
-                        socket.send_to(&probe, remote).expect("second Initial"),
-                        probe.len()
-                    );
+                    udp::send(&socket, remote, &probe).expect("second Initial");
                     wait_for(app, (), WAIT, |Step(endpoint, step)| {
                         assert!(!timeout.is_due(step.now()), "server capacity deadline");
                         if let Some(error) = endpoint.handler().received.first() {
@@ -540,10 +521,7 @@ fn recycles_server_leases() {
                         turn.wait((), Duration::from_millis(10))
                             .expect("server handshake wait");
                     };
-                    assert_eq!(
-                        socket.send_to(&finish, remote).expect("Finished send"),
-                        finish.len()
-                    );
+                    udp::send(&socket, remote, &finish).expect("Finished send");
                     wait_for(app, (), WAIT, |Step(endpoint, step)| {
                         assert!(!timeout.is_due(step.now()), "server establishment deadline");
                         assert_eq!(endpoint.handler().received.len(), 1);
@@ -564,10 +542,7 @@ fn recycles_server_leases() {
                         }
                     })
                     .expect("server establishment turn");
-                    assert_eq!(
-                        socket.send_to(&probe, remote).expect("repeated Initial"),
-                        probe.len()
-                    );
+                    udp::send(&socket, remote, &probe).expect("repeated Initial");
                     wait_for(app, (), WAIT, |Step(endpoint, step)| {
                         assert!(!timeout.is_due(step.now()), "server lease reuse deadline");
                         assert_eq!(endpoint.handler().received.len(), 1);

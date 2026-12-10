@@ -14,15 +14,12 @@ use crate::common::{
         tls,
     },
 };
-use dope::{
-    core::{
-        driver::route::Id,
-        executor::{
-            drive::clock::{Bound, Span},
-            session,
-        },
+use dope::core::{
+    driver::route::Id,
+    executor::{
+        drive::clock::{Bound, Span},
+        session,
     },
-    runtime::shutdown,
 };
 use dope_quic::runtime::mux::router::Set;
 use dope_quic::{
@@ -37,7 +34,6 @@ use dope_quic::{
         varint::VarInt,
     },
 };
-use dope_test::harness::Executor;
 use dope_test::harness::{
     peer::{self, udp::Socket},
     scenario::TIMEOUT,
@@ -61,13 +57,11 @@ fn resumes_buffered_owners() {
     socket.nonblock(true);
     let address = socket.local_addr().expect("peer address");
     let dial = Plan::<1, receive::Adaptive>::new(BIND, ENDPOINT).expect("client plan");
-    let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let settings = Events::settings(8, dial.as_ref()).expect("driver claims");
     let retry = Immediate::default();
     let mut received = StreamPush::default();
-    let mut teardown = recovery::Teardown::new([Id::fixed::<1>()]);
-    Executor(source, settings)
-        .try_run(&mut teardown, |core| {
+    recovery::Teardown::new([Id::fixed::<1>()])
+        .try_drive(settings, |core, stop| {
             let (client, bound) = {
                 let driver = core.driver();
                 let bound: Bound<Span> = Duration::from_secs(5).into();
@@ -88,7 +82,7 @@ fn resumes_buffered_owners() {
                 .expect("client endpoint");
                 (client, bound)
             };
-            let outcome = session::PROPAGATE.run_for(core, client, TIMEOUT, |app| {
+            let outcome = session::PROPAGATE.run(core, client, TIMEOUT, |app| {
                 let mut stale: Option<Vec<u8>> = None;
                 for (index, (reset, stopped)) in
                     [(0x91, 0x92), (0xa1, 0xa2)].into_iter().enumerate()
@@ -169,10 +163,7 @@ fn resumes_buffered_owners() {
                     frame.extend_from_slice(SUFFIX);
                     let tail_pn = peer.numbers[2];
                     let suffix = peer.packet(&frame).expect("suffix ciphertext");
-                    assert_eq!(
-                        socket.send_to(&suffix, remote).expect("suffix send"),
-                        suffix.len()
-                    );
+                    udp::send(&socket, remote, &suffix).expect("suffix send");
                     loop {
                         let acked = if let Some(wire) = recv(&socket, remote, &mut buffer)
                             .expect("native suffix acknowledgment")
@@ -219,19 +210,13 @@ fn resumes_buffered_owners() {
                         }
                         turn.wait(bound, Duration::from_millis(10))?;
                     }
-                    assert_eq!(
-                        socket.send_to(&prefix, remote).expect("prefix send"),
-                        prefix.len()
-                    );
+                    udp::send(&socket, remote, &prefix).expect("prefix send");
                     wait_for(app, bound, WAIT, |Step(client, _)| {
                         let state = client.protocol();
                         state.bytes.len() == (index + 1) * 2 && state.ends.len() == index * 2 + 1
                     })?;
                     if let Some(packet) = stale.as_ref() {
-                        assert_eq!(
-                            socket.send_to(packet, remote).expect("stale terminal send"),
-                            packet.len()
-                        );
+                        udp::send(&socket, remote, packet).expect("stale terminal send");
                     }
                     let mut frame = vec![
                         frame::TYPE_STREAM_BASE | 3,
@@ -248,10 +233,7 @@ fn resumes_buffered_owners() {
                         .write_slice(VarInt::from_u8(stopped).pack().as_ref())
                         .expect("stop code");
                     let packet = peer.packet(&frame).expect("terminal ciphertext");
-                    assert_eq!(
-                        socket.send_to(&packet, remote).expect("terminal send"),
-                        packet.len()
-                    );
+                    udp::send(&socket, remote, &packet).expect("terminal send");
                     stale = Some(packet);
                     wait_for(app, bound, WAIT, |Step(mut client, step)| {
                         if client.protocol().terminals.len() == (index + 1) * 2
@@ -281,17 +263,15 @@ fn resumes_buffered_owners() {
                         }
                     })?
                 }
-                stop.fire().expect("shutdown signal");
-                app.run(TIMEOUT).map(|_| ())
+                recovery::Teardown::try_finish(app, stop)
             });
             assert!(received.error.is_none(), "{:?}", received.error);
             outcome
                 .expect("session completion")
                 .expect("application completion");
         })
-        .expect("driver retirement");
+        .expect("driver and receive retirement");
     assert!(retry.0.get().is_none());
-    teardown.verify().expect("receive retirement");
     assert!(received.connects.iter().all(Option::is_none));
     assert!(
         received

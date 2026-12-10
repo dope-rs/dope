@@ -60,26 +60,20 @@ impl<'owner, L> Entry<'owner, L> {
             return closed::Insertion::Present;
         }
         let next = number.next();
-        if value == *edit.prefix {
-            let Ok(mut entry) = Self::find(edit, next) else {
-                return closed::Insertion::Unavailable;
-            };
-            *entry.edit.prefix = next;
-            if let Some(first) = entry.left
-                && first.interval.start == next
-            {
-                if Remove::new(&mut entry.edit, entry.path, first.location)
-                    .commit()
-                    .is_none()
-                {
-                    *entry.edit.prefix = value;
-                    return closed::Insertion::Unavailable;
-                }
-                *entry.edit.prefix = first.interval.end;
-            }
+        let head = value == *edit.prefix;
+        if head && edit.root.is_none() {
+            *edit.prefix = next;
             return closed::Insertion::Inserted;
         }
-
+        if !head
+            && let Some(root) = edit.storage.get_mut(*edit.root)
+            && root.is_leaf()
+            && root.len() != 0
+            && root.keys[0].start == next
+        {
+            root.keys[0].start = value;
+            return closed::Insertion::Inserted;
+        }
         let Ok(mut entry) = Self::find(edit, value) else {
             return closed::Insertion::Unavailable;
         };
@@ -96,6 +90,22 @@ impl<'owner, L> Entry<'owner, L> {
         let join_r = right
             .as_ref()
             .is_some_and(|right| right.interval.start == next);
+        if head {
+            let end = match right {
+                Some(first) if join_r => {
+                    if Remove::new(&mut entry.edit, entry.path, first.location)
+                        .commit()
+                        .is_none()
+                    {
+                        return closed::Insertion::Unavailable;
+                    }
+                    first.interval.end
+                }
+                _ => next,
+            };
+            *entry.edit.prefix = end;
+            return closed::Insertion::Inserted;
+        }
         match (left, right, join_l, join_r) {
             (Some(left), Some(right), true, true) => {
                 if left.set_end(&mut entry.edit, right.interval.end).is_none() {
@@ -105,9 +115,7 @@ impl<'owner, L> Entry<'owner, L> {
                     .commit()
                     .is_none()
                 {
-                    if left.set_end(&mut entry.edit, value).is_none() {
-                        return closed::Insertion::Unavailable;
-                    }
+                    left.set_end(&mut entry.edit, value);
                     return closed::Insertion::Unavailable;
                 }
             }

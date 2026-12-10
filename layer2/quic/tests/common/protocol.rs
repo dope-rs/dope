@@ -12,6 +12,7 @@ use o3::buffer::write::Sink as _;
 use rustls::{
     ClientConfig, ServerConfig, SupportedCipherSuite,
     client::{ClientSessionMemoryCache, Resumption},
+    crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
     server::ServerSessionMemoryCache,
     version::TLS13,
 };
@@ -83,10 +84,14 @@ pub(crate) fn suite(
 ) -> Result<(), rustls::Error> {
     let mut provider = config.crypto_provider().as_ref().clone();
     provider.cipher_suites = vec![suite];
+    if suite.suite() != TLS13_AES_128_GCM_SHA256.suite() {
+        provider.cipher_suites.push(TLS13_AES_128_GCM_SHA256);
+    }
     let mut next = ServerConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&TLS13])?
         .with_no_client_auth()
         .with_cert_resolver(Arc::clone(&config.cert_resolver));
+    next.ignore_client_order = true;
     next.send_tls13_tickets = 0;
     *config = next;
     Ok(())

@@ -1,9 +1,9 @@
 use crate::assert_live;
-use crate::common::peer::udp::recv;
+use crate::common::peer::udp::{self, recv};
 use crate::common::suite::peers::packet::recv_open;
 use crate::common::{
     recovery,
-    retry::BIND,
+    retry::{BIND, Events},
     suite::{
         mux::dispatch::Defer,
         peers::{
@@ -15,30 +15,23 @@ use crate::common::{
         },
     },
 };
-use dope::{
-    core::{
-        driver::{
-            route::Id,
-            settings::{self, claim::Needs},
-        },
-        executor::{
-            drive::clock::{Bound, Span},
-            session,
-        },
-        io::datagram::payload::Len,
+use dope::core::{
+    driver::route::Id,
+    executor::{
+        drive::clock::{Bound, Span},
+        session,
     },
-    runtime::shutdown,
+    io::datagram::payload::Len,
 };
 use dope_quic::{
     conn::{Epoch, life::tls::servers, stream::Event},
     proto::cid::Rotation,
     runtime::{
-        endpoint::{self, config::Config, owner::pool},
+        endpoint::{self, config::Config},
         receive,
     },
     wire::{packet::cid, stream},
 };
-use dope_test::harness::Executor;
 use dope_test::harness::{observe::VecCellExt as _, peer::udp::Socket, scenario::TIMEOUT};
 use std::{num::NonZero, rc::Rc, sync::Arc, time::Duration};
 
@@ -78,36 +71,25 @@ fn parks_until_established() {
             None
         };
         let plan = endpoint::Plan::<0, receive::Copied>::new(ENDPOINT).expect("pooled server plan");
-        let settings = Needs::from_tree(&plan)
-            .expect("endpoint claim")
-            .apply_exact(Config::driver(settings::Datagram::new(
-                settings::Buffers::try_from(32_u32).expect("receive slots"),
-                Len::try_from(ENDPOINT.packet_buffer_bytes).expect("receive capacity"),
-            )))
-            .expect("native resources");
+        let settings =
+            Events::layout::<true>(32, Len::fixed::<{ ENDPOINT.packet_buffer_bytes }>(), &plan)
+                .expect("native resources");
         let socket = Socket::bind(BIND).expect("client socket");
         socket.nonblock(true);
-        let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         recovery::Teardown::new([Id::fixed::<0>()])
-            .try_run(Executor(source, settings), |core| {
+            .try_drive(settings, |core, stop| {
                 let defer = Defer::default();
                 let events = Rc::clone(&defer.state);
-                let endpoint = pool::Binding::<0>::new(&pool)
-                    .bind(BIND, defer, plan, core.driver())
+                let endpoint = plan
+                    .bind(BIND, &pool, defer, core.driver())
                     .expect("same pooled authority");
                 let remote = endpoint.local_addr();
-                let result = session::PROPAGATE.run_for(core, endpoint, TIMEOUT, |app| {
+                let result = session::PROPAGATE.run(core, endpoint, TIMEOUT, |app| {
                     let bound: Bound<Span> = TIMEOUT.into();
                     let mut buffer = [0; 2048];
-                    assert_eq!(
-                        socket.send_to(&initial, remote).expect("Initial send"),
-                        initial.len()
-                    );
+                    udp::send(&socket, remote, &initial).expect("Initial send");
                     if let Some(early) = early.as_ref() {
-                        assert_eq!(
-                            socket.send_to(early, remote).expect("early STREAM send"),
-                            early.len()
-                        );
+                        udp::send(&socket, remote, early).expect("early STREAM send");
                     }
                     loop {
                         let turn = app.turn(bound).expect("server handshake turn");
@@ -149,10 +131,7 @@ fn parks_until_established() {
                         None
                     };
                     let finish = client.finish(None).expect("client Finished once");
-                    assert_eq!(
-                        socket.send_to(&finish, remote).expect("Finished send"),
-                        finish.len()
-                    );
+                    udp::send(&socket, remote, &finish).expect("Finished send");
                     if let Some(first) = first {
                         loop {
                             let mut turn = app.turn(bound).expect("established notification turn");
@@ -226,10 +205,7 @@ fn parks_until_established() {
                                 }
                                 let ack = bytes::ack(number.get()).expect("ticket packet number");
                                 let ack = client.packet(&ack).expect("ticket ACK");
-                                assert_eq!(
-                                    socket.send_to(&ack, remote).expect("ticket ACK send"),
-                                    ack.len()
-                                );
+                                udp::send(&socket, remote, &ack).expect("ticket ACK send");
                             }
                             if matches!(&client.tls, rustls::quic::Connection::Client(client)
                             if client.tls13_tickets_received() > 0)
@@ -243,8 +219,7 @@ fn parks_until_established() {
                                 .expect("ticket wait");
                         }
                     }
-                    stop.fire().expect("shutdown");
-                    app.run(TIMEOUT).map(|_| ())
+                    recovery::Teardown::try_finish(app, stop)
                 });
                 assert!(
                     events.error.borrow().is_none(),
@@ -253,7 +228,6 @@ fn parks_until_established() {
                 );
                 result.expect("native retirement").expect("application");
             })
-            .expect("driver retirement")
-            .expect("native receive retirement");
+            .expect("QUIC driver and receive retirement");
     }
 }

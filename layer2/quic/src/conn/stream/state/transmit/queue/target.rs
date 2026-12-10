@@ -1,68 +1,58 @@
 use crate::conn::stream::{
-    Error, resident,
+    Error, Row, resident,
     state::{
-        resident::{sides, table::Table},
+        resident::{sides::Claim, table::Table},
         transmit::queue,
     },
 };
 use crate::stream::send::admit;
-use crate::wire::{stream::Id, varint::VarInt};
+use crate::wire::stream::Id;
 
 pub(in crate::conn) trait Target: Copy + Into<Id> {
+    const EXACT: bool;
     type Error: From<Error>;
+    type Registry<'a>: Claim<'a>;
 
-    fn terminal(self, core: &mut queue::Core, table: &Table, local: bool) -> Option<admit::Cause>;
-    fn bind<'a>(
+    fn select(self, table: &mut Table) -> Result<Self::Registry<'_>, Self::Error>;
+    fn terminal(
         self,
-        core: &'a mut queue::Core,
-        table: &mut Table,
-        credit: VarInt,
-        mode: queue::Preparation,
-    ) -> Result<Option<queue::Slot<'a>>, Self::Error>;
+        core: &queue::Core,
+        registry: Self::Registry<'_>,
+        local: bool,
+    ) -> Option<admit::Cause>;
 }
 
 impl Target for Id {
+    const EXACT: bool = false;
     type Error = Error;
+    type Registry<'a> = &'a mut Table;
 
-    fn terminal(self, core: &mut queue::Core, table: &Table, local: bool) -> Option<admit::Cause> {
-        terminal(core, table.find::<true>(self).map(|row| row.1), local)
+    fn select(self, table: &mut Table) -> Result<Self::Registry<'_>, Error> {
+        Ok(table)
     }
 
-    fn bind<'a>(
-        self,
-        core: &'a mut queue::Core,
-        table: &mut Table,
-        credit: VarInt,
-        mode: queue::Preparation,
-    ) -> Result<Option<queue::Slot<'a>>, Error> {
-        Ok(queue::prepare(core, self, None, credit, mode, table)?.map(|row| row.1))
+    fn terminal(self, core: &queue::Core, table: &mut Table, local: bool) -> Option<admit::Cause> {
+        terminal(core, table.find::<true>(self).map(|row| row.1), local)
     }
 }
 
 impl Target for resident::Local {
+    const EXACT: bool = true;
     type Error = resident::Error;
+    type Registry<'a> = Row<'a>;
 
-    fn terminal(self, core: &mut queue::Core, table: &Table, local: bool) -> Option<admit::Cause> {
-        terminal(core, table.try_slot::<true>(self).ok()?, local)
+    fn select(self, table: &mut Table) -> Result<Row<'_>, resident::Error> {
+        table.exact(self).map_err(resident::Error::Stale)
     }
 
-    fn bind<'a>(
-        self,
-        core: &'a mut queue::Core,
-        table: &mut Table,
-        credit: VarInt,
-        mode: queue::Preparation,
-    ) -> Result<Option<queue::Slot<'a>>, resident::Error> {
-        let side = sides::State::<true>::new(table)
-            .try_exact(self)
-            .map_err(resident::Error::Stale)?;
-        Ok(queue::bind::<true>(core, side, self.id(), credit, mode)?.map(|row| row.1))
+    fn terminal(self, core: &queue::Core, row: Row<'_>, local: bool) -> Option<admit::Cause> {
+        terminal(core, row.get().slot::<true>(), local)
     }
 }
 
-fn terminal(core: &mut queue::Core, slot: Option<u32>, local: bool) -> Option<admit::Cause> {
+fn terminal(core: &queue::Core, slot: Option<u32>, local: bool) -> Option<admit::Cause> {
     match slot {
-        Some(slot) => core.bind_at(slot)?.get_mut().open().err(),
+        Some(slot) => core.current(slot)?.value().open().err(),
         None => local.then_some(admit::Cause::Retired),
     }
 }

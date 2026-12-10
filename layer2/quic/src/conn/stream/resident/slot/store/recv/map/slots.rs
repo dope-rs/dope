@@ -1,12 +1,13 @@
 use crate::conn::stream::resident::slot::store::recv::{
     self,
-    map::{self, Occupied, Side, Slot, Vacant},
+    map::{self, Occupied, Side, Slot},
 };
 use crate::conn::stream::resident::slot::{self, plane, store};
-use crate::conn::stream::state::resident::table::Table;
+use crate::conn::stream::state::resident::{sides, table::Table};
 use crate::conn::stream::{event::queue::readable, resident};
 use crate::{stream::Recv, wire::stream::Id};
 use o3::depot;
+use sides::Claim;
 
 pub(in crate::conn) struct Slots<'map, B: Recv> {
     pub(super) core:
@@ -19,22 +20,18 @@ impl<B: Recv> Slots<'_, B> {
         self.core.available()
     }
 
-    pub(in crate::conn) fn entry(&mut self, id: Id, registry: &Table) -> Slot<'_, B> {
-        if let Some((_, slot)) = registry.find::<false>(id) {
-            return self.at(slot);
-        }
-        self.raw_entry(id)
+    pub(in crate::conn) fn get(&mut self, id: Id, registry: &Table) -> Option<Occupied<'_, B>> {
+        self.at(registry.find::<false>(id)?.1)
     }
 
-    pub(in crate::conn) fn try_prepared(
+    pub(in crate::conn) fn try_get(
         &mut self,
         local: resident::Local,
         table: &Table,
-    ) -> Result<Slot<'_, B>, resident::Stale> {
-        let Some(slot) = table.try_slot::<false>(local)? else {
-            return Ok(self.raw_entry(local.id()));
-        };
-        Ok(self.at(slot))
+    ) -> Result<Option<Occupied<'_, B>>, resident::Stale> {
+        Ok(table
+            .try_slot::<false>(local)?
+            .and_then(|slot| self.at(slot)))
     }
 
     pub(in crate::conn) fn prepared(
@@ -43,28 +40,54 @@ impl<B: Recv> Slots<'_, B> {
         key: Option<resident::Key>,
         registry: &Table,
     ) -> Slot<'_, B> {
-        let Some(key) = key else {
-            return self.raw_entry(id);
+        let Some(slot) = registry.recv_exact(id, key) else {
+            return Slot::Vacant;
         };
-        let local = resident::Local::new(id, key);
-        let Some(slot) = registry.recv_exact(local) else {
-            return self.raw_entry(id);
-        };
-        self.at(slot)
+        self.at(slot).map_or(Slot::Unavailable, Slot::Occupied)
     }
 
-    fn at(&mut self, slot: u32) -> Slot<'_, B> {
-        self.core.bind_at(slot).map_or(Slot::Unavailable, |entry| {
-            Slot::Occupied(Occupied {
-                entry,
-                arena: self.arena,
-            })
+    pub(in crate::conn) fn install(
+        &mut self,
+        id: Id,
+        key: Option<resident::Key>,
+        table: &mut Table,
+    ) -> Option<Occupied<'_, B>> {
+        if let Some(slot) = table.recv_exact(id, key) {
+            return self.at(slot);
+        }
+        let sides::Entry::Vacant(side) = table.claim(id) else {
+            return None;
+        };
+        self.occupy(id, side)
+    }
+
+    pub(in crate::conn) fn bind(
+        &mut self,
+        id: Id,
+        side: sides::Entry<'_, false>,
+    ) -> Option<Occupied<'_, B>> {
+        match side {
+            sides::Entry::Occupied(side) => self.at(side.slot()),
+            sides::Entry::Vacant(side) => self.occupy(id, side),
+            sides::Entry::Unavailable => None,
+        }
+    }
+
+    fn at(&mut self, slot: u32) -> Option<Occupied<'_, B>> {
+        Some(Occupied {
+            entry: self.core.bind_at(slot)?,
+            arena: self.arena,
         })
     }
 
-    fn raw_entry(&mut self, id: Id) -> Slot<'_, B> {
-        Slot::Vacant(Vacant {
-            entry: self.core.vacant(slot::Id::new(id)),
+    fn occupy(&mut self, id: Id, side: sides::Side<'_, false, true>) -> Option<Occupied<'_, B>> {
+        let Some(entry) = self.core.vacant(slot::Id::new(id)).insert(()) else {
+            side.release();
+            return None;
+        };
+        side.bind(entry.handle());
+        Some(Occupied {
+            entry,
             arena: self.arena,
         })
     }

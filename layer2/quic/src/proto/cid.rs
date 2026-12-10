@@ -43,19 +43,6 @@ impl Rotation {
         }
     }
 
-    pub const fn is_enabled(self) -> bool {
-        self.interval_ns.is_some()
-    }
-
-    pub const fn scan_budget(self) -> num::NonZero<u16> {
-        self.scan_budget
-    }
-
-    pub fn interval(self) -> Option<time::Duration> {
-        self.interval_ns
-            .map(|interval| time::Duration::from_nanos(interval.get()))
-    }
-
     pub(crate) fn schedule_at(self, now: time::Instant) -> Schedule {
         let (period, deadline) = match self.interval_ns {
             Some(period) => {

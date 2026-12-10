@@ -1,9 +1,18 @@
-use crate::wire::varint::{Decoded, Stored, VarInt};
+use crate::wire::varint::{Decoded, Span, Stored, VarInt};
 use std::num::NonZero;
 
 pub(super) fn niche(value: VarInt) -> NonZero<u64> {
     // SAFETY: minimal-width tagging never encodes zero with the two-byte tag.
     unsafe { NonZero::new_unchecked(value.0 ^ Stored::NICHE) }
+}
+
+/// # Safety
+/// The admitted prefix length must fit this exact unchanged span.
+pub(crate) unsafe fn split(span: Span, bytes: u64) -> (Span, Span) {
+    let Span { start, end } = span;
+    let middle = start.get() + bytes;
+    let middle = VarInt(middle | VarInt::tag(middle));
+    (Span { start, end: middle }, Span { start: middle, end })
 }
 
 /// Replays one previously admitted integer.

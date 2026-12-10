@@ -65,29 +65,27 @@ pub(super) fn drain<'d, const ID: u8, P, B, A>(
     B: client::Backoff,
     A: auth::Mode<'d, ID, Identity = id::Driver<'d>>,
 {
-    Identity::scope(|scope| {
-        let mut left = bridge.as_mut().drain_close(scope.reborrow(), budget);
-        while left != 0 {
-            let Some(handle) = bridge.as_mut().connect(scope.reborrow()) else {
+    let mut left = bridge.as_mut().drain_close(budget);
+    while left != 0 {
+        let Some(handle) = bridge.as_mut().connect() else {
+            break;
+        };
+        left -= 1;
+        let (index, slot) = match state.select(handle) {
+            Ok(row) => row,
+            Err(errors::Access::Closed) => continue,
+            Err(cause @ errors::Access::InvalidHandle) => {
+                bridge
+                    .as_mut()
+                    .table_mut()
+                    .fail(protocol::Failure::Access(cause));
                 break;
-            };
-            left -= 1;
-            let (index, slot) = match state.select(handle) {
-                Ok(row) => row,
-                Err(errors::Access::Closed) => continue,
-                Err(cause @ errors::Access::InvalidHandle) => {
-                    bridge
-                        .as_mut()
-                        .table_mut()
-                        .fail(protocol::Failure::Access(cause));
-                    break;
-                }
-            };
-            slot.flags.notification = routes::Notification::Ready;
-            slot.conn.mark(conn::Effects::NOTIFY);
-            state.table.settle(&mut state.binding, index, now, None);
-        }
-    })
+            }
+        };
+        slot.flags.notification = routes::Notification::Ready;
+        slot.conn.mark(conn::Effects::NOTIFY);
+        state.table.settle(&mut state.binding, index, now, None);
+    }
 }
 
 // SAFETY: all retained addresses and routes belong to the same pinned endpoint.

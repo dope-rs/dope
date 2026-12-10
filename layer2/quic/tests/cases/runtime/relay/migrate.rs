@@ -8,27 +8,23 @@ use crate::common::{
         frames::{Frames, Item},
     },
 };
-use dope::{
-    core::{
-        driver::route::Id,
-        executor::{
-            drive::clock::{Bound, Span},
-            session::PROPAGATE,
-        },
+use dope::core::{
+    driver::route::Id,
+    executor::{
+        drive::clock::{Bound, Span},
+        session::PROPAGATE,
     },
-    runtime::shutdown,
 };
 use dope_quic::{
     conn::life::{accept, options::Options, tls::servers},
     proto::{param, path::Peer},
     runtime::{
-        endpoint::{self, config::Config, owner::pool},
+        endpoint::{self, config::Config},
         receive, routing,
     },
     security::relay::{Key, Ticket},
     wire::{frame, packet::cid},
 };
-use dope_test::harness::Executor;
 use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
 use dope_tls::config::keys::Identity;
 use std::{num::NonZero, time::Duration};
@@ -49,7 +45,7 @@ fn validates_ticket_change() {
         .expect("server authority");
     let pool = servers::Pool::new(auth, NonZero::<usize>::MIN);
     let bind = routing::Single::new(BIND);
-    let plan = endpoint::Plan::<0, receive::Adaptive>::single(
+    let plan = endpoint::Plan::<0, receive::Adaptive>::for_socket(
         Config {
             outgoing_capacity: 1,
             outgoing_bytes_capacity: 1200,
@@ -67,10 +63,9 @@ fn validates_ticket_change() {
     let original = key.issue(0, "10.0.0.1:5000".parse().expect("original peer"));
     let changed = key.issue(0, "10.0.0.1:5001".parse().expect("changed peer"));
     let spare = [0x65; 8];
-    let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
 
     recovery::Teardown::new([Id::fixed::<0>()])
-        .try_run(Executor(source, settings), |core| {
+        .try_drive(settings, |core, stop| {
             let mut events = relay::Events::default();
             let timeout = core
                 .driver_ref()
@@ -78,8 +73,8 @@ fn validates_ticket_change() {
                 .now()
                 .try_add(Duration::from_secs(2))
                 .expect("deadline");
-            let server = pool::Binding::new(&pool)
-                .bind_single(bind, &mut events, plan, core.driver())
+            let server = plan
+                .bind(bind, &pool, &mut events, core.driver())
                 .expect("relay endpoint");
             let remote = server.local_addr();
             relay::send(
@@ -91,7 +86,7 @@ fn validates_ticket_change() {
             .expect("initial relay input");
             let bound: Bound<Span> = TIMEOUT.into();
             PROPAGATE
-                .run_for(core, server, TIMEOUT, |app| {
+                .run(core, server, TIMEOUT, |app| {
                     let mut phase = 0;
                     let mut nonces = [None; 2];
                     let mut seen = false;
@@ -250,6 +245,5 @@ fn validates_ticket_change() {
             );
             assert!(events.received.is_empty(), "{:?}", events.received);
         })
-        .expect("driver retirement")
-        .expect("native retirement");
+        .expect("QUIC driver and receive retirement");
 }

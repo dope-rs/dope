@@ -1,7 +1,6 @@
 use crate::common::runtime::Error;
 use dope::core::driver::schedule::clock;
 use dope_quic::runtime::mux::handler::Delivery;
-use dope_quic::runtime::mux::handler::{Observe, SocketEvent};
 use dope_quic::runtime::mux::{Disposition, handler::Change};
 use dope_quic::{
     conn::{
@@ -133,24 +132,11 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for Cap
         events.closed.push(handle);
     }
 
-    fn observer(
-        self: Pin<&mut Self>,
-        interest: handler::Interest,
-    ) -> Option<impl for<'event> Observe<SocketEvent<'event, id::Driver<'d>, ID>>> {
-        matches!(interest, handler::Interest::Transport).then_some(self)
-    }
-}
-
-impl<'event, 'd, const ID: u8> Observe<SocketEvent<'event, id::Driver<'d>, ID>>
-    for Pin<&mut Capture<'d, ID>>
-{
-    fn observe(self, event: SocketEvent<'event, id::Driver<'d>, ID>) {
-        if let SocketEvent::Packet(from, error, len) = event {
-            self.events
-                .borrow_mut()
-                .error
-                .get_or_insert(Failure::Packet { from, error, len });
-        }
+    fn packet_error(self: Pin<&mut Self>, from: SocketAddr, error: errors::Receive, len: usize) {
+        self.events
+            .borrow_mut()
+            .error
+            .get_or_insert(Failure::Packet { from, error, len });
     }
 }
 
@@ -172,6 +158,8 @@ pub struct Deferrals<'d> {
     pub certificates: Cell<bool>,
     pub attempts: Cell<Vec<Attempt<'d>>>,
     pub reset_deferred: Cell<bool>,
+    pub datagrams: Cell<Vec<usize>>,
+    pub close_at: Cell<Option<Id>>,
     pub error: RefCell<Option<Failure>>,
 }
 
@@ -217,6 +205,17 @@ impl<'d> handler::Handler<'d, 0, Vec<u8>, id::Driver<'d>> for Defer<'d> {
         Disposition::Accept
     }
 
+    fn datagram<'scope>(
+        self: Pin<&'scope mut Self>,
+        _: &'scope mut (),
+        _: Access<'scope, 'd, 0, Vec<u8>>,
+        _: id::Handle<id::Driver<'d>, 0>,
+        _: Vec<u8>,
+        _: clock::Moment<'d>,
+    ) {
+        self.state.datagrams.push(self.state.attempts.len());
+    }
+
     fn stream<'scope, const READY: bool>(
         self: Pin<&'scope mut Self>,
         _: &'scope mut (),
@@ -230,6 +229,12 @@ impl<'d> handler::Handler<'d, 0, Vec<u8>, id::Driver<'d>> for Defer<'d> {
         self.state.attempts.push((handle, event, key));
         if !READY {
             return mux::Disposition::Defer;
+        }
+        if let Event::Readable { id } = event
+            && self.state.close_at.get() == Some(id)
+        {
+            conn.close(errors::Code::from_u8(0x5b), Vec::new());
+            return mux::Disposition::Accept;
         }
         if let Event::Readable { id } = event
             && id != Id::ZERO
@@ -248,22 +253,11 @@ impl<'d> handler::Handler<'d, 0, Vec<u8>, id::Driver<'d>> for Defer<'d> {
         }
     }
 
-    fn observer(
-        self: Pin<&mut Self>,
-        interest: handler::Interest,
-    ) -> Option<impl for<'event> Observe<SocketEvent<'event, id::Driver<'d>, 0>>> {
-        matches!(interest, handler::Interest::Transport).then_some(self)
-    }
-}
-
-impl<'event, 'd> Observe<SocketEvent<'event, id::Driver<'d>, 0>> for Pin<&mut Defer<'d>> {
-    fn observe(self, event: SocketEvent<'event, id::Driver<'d>, 0>) {
-        if let SocketEvent::Packet(from, error, len) = event {
-            self.state
-                .error
-                .borrow_mut()
-                .get_or_insert(Failure::Packet { from, error, len });
-        }
+    fn packet_error(self: Pin<&mut Self>, from: SocketAddr, error: errors::Receive, len: usize) {
+        self.state
+            .error
+            .borrow_mut()
+            .get_or_insert(Failure::Packet { from, error, len });
     }
 }
 
@@ -309,19 +303,8 @@ impl<'d> handler::Handler<'d, 0, Vec<u8>, id::Driver<'d>> for ReplyEvents<'d> {
         Disposition::Accept
     }
 
-    fn observer(
-        self: Pin<&mut Self>,
-        interest: handler::Interest,
-    ) -> Option<impl for<'event> Observe<SocketEvent<'event, id::Driver<'d>, 0>>> {
-        matches!(interest, handler::Interest::Transport).then_some(self)
-    }
-}
-
-impl<'event, 'd> Observe<SocketEvent<'event, id::Driver<'d>, 0>> for Pin<&mut ReplyEvents<'d>> {
-    fn observe(self, event: SocketEvent<'event, id::Driver<'d>, 0>) {
-        if let SocketEvent::Packet(_, error, _) = event {
-            self.get_mut().errors.push(error);
-        }
+    fn packet_error(self: Pin<&mut Self>, _: SocketAddr, error: errors::Receive, _: usize) {
+        self.get_mut().errors.push(error);
     }
 }
 
@@ -365,19 +348,8 @@ impl<'d> handler::Handler<'d, 0, RecvBuffer<'d>, id::Driver<'d>> for Protocol<'d
         Disposition::Accept
     }
 
-    fn observer(
-        self: Pin<&mut Self>,
-        interest: handler::Interest,
-    ) -> Option<impl for<'event> Observe<SocketEvent<'event, id::Driver<'d>, 0>>> {
-        matches!(interest, handler::Interest::Transport).then_some(self)
-    }
-}
-
-impl<'event, 'd> Observe<SocketEvent<'event, id::Driver<'d>, 0>> for Pin<&mut Protocol<'d>> {
-    fn observe(self, event: SocketEvent<'event, id::Driver<'d>, 0>) {
-        if let SocketEvent::Packet(_, error, _) = event {
-            self.get_mut().received.push(error);
-        }
+    fn packet_error(self: Pin<&mut Self>, _: SocketAddr, error: errors::Receive, _: usize) {
+        self.get_mut().received.push(error);
     }
 }
 

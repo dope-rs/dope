@@ -48,7 +48,7 @@ fn admission_keeps_owners() {
                             );
                             for _ in 0..2 {
                                 let admit::Outcome::Blocked { owner } =
-                                    conn.sender().try_admit(stream.send(), parts)
+                                    conn.sender().try_submit(stream.send(), parts)
                                 else {
                                     panic!("five-byte batch must remain blocked");
                                 };
@@ -89,12 +89,10 @@ fn admission_keeps_owners() {
                                 .registry()
                                 .resolve_send(id)
                                 .expect("same send direction");
-                            let admit::Outcome::Admitted(admitted) =
-                                conn.sender().try_admit(send, parts)
-                            else {
-                                panic!("unchanged batch must be admitted after ACK");
-                            };
-                            admitted.commit();
+                            assert!(matches!(
+                                conn.sender().try_submit(send, parts),
+                                admit::Outcome::Published
+                            ));
                             assert!(conn.view().output().lifecycle.state.is_ready());
                         });
                         assert!(

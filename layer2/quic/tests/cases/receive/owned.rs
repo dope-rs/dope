@@ -8,15 +8,12 @@ use crate::common::{
     runtime::gso,
     suite::peers::tls,
 };
-use dope::{
-    core::{
-        driver::route::Id,
-        executor::{
-            drive::clock::{Bound, Span},
-            session::PROPAGATE,
-        },
+use dope::core::{
+    driver::route::Id,
+    executor::{
+        drive::clock::{Bound, Span},
+        session::PROPAGATE,
     },
-    runtime::shutdown,
 };
 use dope_quic::{
     conn::{
@@ -31,7 +28,6 @@ use dope_quic::{
     },
     stream::Recv as _,
 };
-use dope_test::harness::Executor;
 use dope_test::{alloc::Tracker, harness::scenario::TIMEOUT};
 use o3::buffer::Residency as _;
 use std::{num::NonZero, time::Duration};
@@ -61,10 +57,9 @@ fn moves_received_owner() {
     .expect("receiver plan");
     let dial = client::Plan::<1>::new(BIND, ENDPOINT).expect("sender plan");
     let auth = tls::client(key).expect("client authority");
-    let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let settings = Events::settings(32, (serve.as_ref(), dial.as_ref())).expect("native claims");
     recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()])
-        .try_run(Executor(source, settings), |core| {
+        .try_drive(settings, |core, stop| {
             let mut srv_log = Capture::default();
             let mut cli_log = gso::Events::default();
             let bound: Bound<Span> = Duration::from_secs(5).into();
@@ -77,7 +72,7 @@ fn moves_received_owner() {
             };
             let remote = server.local_addr();
             PROPAGATE
-                .run_for(core, App { server, client }, TIMEOUT, |app| {
+                .run(core, App { server, client }, TIMEOUT, |app| {
                     let client = once(app, bound, WAIT, |Step(mut peers, step)| {
                         peers
                             .client
@@ -276,8 +271,7 @@ fn moves_received_owner() {
                         );
                     })
                     .expect("final observation");
-                    stop.fire().expect("shutdown");
-                    app.run(TIMEOUT).map(|_| ())
+                    recovery::Teardown::try_finish(app, stop)
                 })
                 .expect("session retirement")
                 .expect("native application");
@@ -293,6 +287,5 @@ fn moves_received_owner() {
             assert!(cli_log.error.is_none(), "{:?}", cli_log.error);
             assert!(cli_log.transmitted.is_empty(), "{:?}", cli_log.transmitted);
         })
-        .expect("driver retirement")
-        .expect("native retirement");
+        .expect("QUIC driver and receive retirement");
 }

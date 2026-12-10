@@ -37,23 +37,22 @@ where
     }
 
     pub fn run<R>(
-        mut self,
+        self,
         handle: id::Handle<A::Identity, DOMAIN>,
         op: impl for<'view> FnOnce(
             Result<(&'view mut C, scope::Access<'view, 'd, DOMAIN, B>), errors::Access>,
         ) -> R,
     ) -> R {
-        Identity::scope_mut(&mut self, |brand, set| {
-            let (index, slot) = match set.root.select(handle) {
-                Ok(row) => row,
-                Err(error) => return op(Err(error)),
-            };
-            let result = op(Ok(Self::application(slot, brand.reborrow())));
-            set.root
-                .table
-                .settle(&mut set.root.binding, index, set.now, None);
-            result
-        })
+        let (index, slot) = match self.root.select(handle) {
+            Ok(row) => row,
+            Err(error) => return op(Err(error)),
+        };
+        let result =
+            Identity::scope_mut(slot, |brand, slot| op(Ok(Self::application(slot, brand))));
+        self.root
+            .table
+            .settle(&mut self.root.binding, index, self.now, None);
+        result
     }
 
     pub fn try_datagram(
@@ -96,7 +95,7 @@ where
     }
 
     pub fn next<R>(
-        mut self,
+        self,
         op: impl for<'view> FnOnce(
             id::Handle<A::Identity, DOMAIN>,
             &'view mut C,
@@ -116,40 +115,40 @@ where
                 .domain
                 .handle(index.position(), storage.metadata().get())
         };
-        Some(Identity::scope_mut(&mut self, |brand, set| {
-            // SAFETY: Brand admission preserves the exclusive application-head selection.
-            unsafe {
-                depot::raw::Hooks::<{ mux::APPLICATION_QUEUE }>::chain_pop(
-                    &set.root.table.registry,
-                    &set.root.table.registry.entries.state()[mux::APPLICATION_QUEUE],
-                    index,
-                )
-                .idle();
-            }
-            set.root
+        // SAFETY: Brand admission preserves the exclusive application-head selection.
+        unsafe {
+            depot::raw::Hooks::<{ mux::APPLICATION_QUEUE }>::chain_pop(
+                &self.root.table.registry,
+                &self.root.table.registry.entries.state()[mux::APPLICATION_QUEUE],
+                index,
+            )
+            .idle();
+        }
+        self.root
+            .table
+            .registry
+            .sync_queue::<{ mux::STREAM_QUEUE }>(index, Some(false));
+        self.root
+            .table
+            .registry
+            .sync_queue::<{ mux::DATAGRAM_QUEUE }>(index, Some(false));
+        // SAFETY: detaching input hooks retains the same live application row.
+        let slot = unsafe {
+            self.root
                 .table
                 .registry
-                .sync_queue::<{ mux::STREAM_QUEUE }>(index, Some(false));
-            set.root
-                .table
-                .registry
-                .sync_queue::<{ mux::DATAGRAM_QUEUE }>(index, Some(false));
-            // SAFETY: detaching input hooks retains the same live application row.
-            let slot = unsafe {
-                set.root
-                    .table
-                    .registry
-                    .entries
-                    .get_unchecked_mut(index.get())
-                    .value
-                    .project_mut()
-            };
-            let (app, conn) = Self::application(slot, brand.reborrow());
-            let result = op(handle, app, conn);
-            set.root
-                .table
-                .settle(&mut set.root.binding, index, set.now, None);
-            result
-        }))
+                .entries
+                .get_unchecked_mut(index.get())
+                .value
+                .project_mut()
+        };
+        let result = Identity::scope_mut(slot, |brand, slot| {
+            let (app, conn) = Self::application(slot, brand);
+            op(handle, app, conn)
+        });
+        self.root
+            .table
+            .settle(&mut self.root.binding, index, self.now, None);
+        Some(result)
     }
 }

@@ -246,6 +246,18 @@ impl<'d, const DOMAIN: u8, B: stream::Recv> Machine<'d, DOMAIN, B, 0> {
         &mut self,
         run: impl for<'conn> FnOnce(Access<'conn, 'd, DOMAIN, B, 0>) -> R,
     ) -> R {
-        Identity::scope_mut(self, |brand, machine| run(Access::new(machine, brand)))
+        self.scoped((), |access, ()| run(access))
+    }
+}
+
+impl<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize> Machine<'d, DOMAIN, B, TRACKED> {
+    pub(crate) fn scoped<T, R>(
+        &mut self,
+        with: T,
+        run: impl for<'conn> FnOnce(Access<'conn, 'd, DOMAIN, B, TRACKED>, &'conn mut T) -> R,
+    ) -> R {
+        Identity::scope_mut(&mut (self, with), |brand, (machine, with)| {
+            run(Access::new(machine, brand), with)
+        })
     }
 }

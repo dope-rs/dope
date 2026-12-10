@@ -1,13 +1,15 @@
+use crate::common::runtime;
 use dope::core::dope_sys::io::reactor::{
     complete::flags::Flow,
     event::{Reclaimed, Report},
 };
 use dope::core::{
     Errno,
-    driver::{life::Core, route},
-    executor::Build,
+    driver::{life::Core, route, settings::Config},
+    executor::{self, Build, session::App},
 };
-use dope_test::harness::Executor;
+use dope::runtime::shutdown;
+use dope_test::harness::{Executor, scenario::TIMEOUT};
 
 #[derive(Debug)]
 pub struct Teardown<const N: usize> {
@@ -29,13 +31,43 @@ impl<const N: usize> Teardown<N> {
         }
     }
 
-    pub fn try_run<B: Build>(
+    pub(crate) fn try_drive<R>(
+        self,
+        config: Config,
+        body: impl for<'env, 'd> FnOnce(
+            &mut Core<'env, 'd, shutdown::Source, Self>,
+            shutdown::Trigger,
+        ) -> R,
+    ) -> Result<R, runtime::Error> {
+        let (source, stop) = shutdown::Pair::new()
+            .map_err(runtime::Error::Shutdown)?
+            .split();
+        self.try_run(Executor(source, config), |core| body(core, stop))?
+            .map_err(runtime::Error::Retire)
+    }
+
+    pub(crate) fn try_finish<'d, D: executor::raw::App<'d>>(
+        app: &mut App<'_, '_, 'd, D, Self, shutdown::Source>,
+        stop: shutdown::Trigger,
+    ) -> Result<(), runtime::Error> {
+        stop.fire().map_err(runtime::Error::Signal)?;
+        app.run(TIMEOUT).map(drop).map_err(runtime::Error::Drive)
+    }
+
+    pub fn try_run<B: Build, R>(
         mut self,
-        executor: Executor<B>,
-        body: impl for<'env, 'd> FnOnce(&mut Core<'env, 'd, B::Shutdown, Self>),
-    ) -> Result<Result<(), Error>, String> {
-        executor.try_run(&mut self, body)?;
-        Ok(self.verify())
+        Executor(source, config): Executor<B>,
+        body: impl for<'env, 'd> FnOnce(&mut Core<'env, 'd, B::Shutdown, Self>) -> R,
+    ) -> Result<Result<R, Error>, runtime::Error> {
+        let output = source.run(
+            config,
+            (),
+            body,
+            &mut self,
+            |body, _, core| body(core),
+            |result| result.map_err(runtime::Error::from),
+        )?;
+        Ok(self.verify().map(|()| output))
     }
 
     pub fn verify(self) -> Result<(), Error> {

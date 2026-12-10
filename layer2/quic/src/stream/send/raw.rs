@@ -4,63 +4,110 @@ use crate::stream::{self, send};
 use o3::{
     buffer::storage::inline,
     depot::{self, arena::linked, capacity},
+    mem::slot::{self, Occupied},
 };
 
-/// # Safety
-/// The unchanged input owns at most two buffers through admission, publication or disposal.
-/// Demand excludes empty buffers and gives exact wire, resident, logical-range and node counts.
-pub unsafe trait Batch<'d>: Sized {
-    type Admitted;
-    type Error: Into<send::Overflow>;
+pub struct Demand<P> {
+    pub charge: stream::Charge,
+    pub chunks: capacity::Count,
+    pub plan: P,
+}
 
-    fn demand(&self) -> Result<(usize, usize, usize, capacity::Count), Self::Error>;
-    fn admit(self) -> Self::Admitted;
+impl<P> Demand<P> {
+    pub fn inline(len: usize, plan: P) -> Self {
+        let chunks = u32::from(len != 0);
+        Self {
+            charge: stream::Charge {
+                wire_bytes: len,
+                resident_bytes: 0,
+                segments: chunks as usize,
+            },
+            chunks: capacity::Count::new(chunks),
+            plan,
+        }
+    }
+}
+
+/// The input remains in its caller's storage after rejection.
+pub struct Retained;
+
+impl<'d, T: Batch<'d, Rejected = Self>> From<T> for Retained {
+    fn from(loan: T) -> Self {
+        drop(loan);
+        Self
+    }
+}
+
+/// # Safety
+/// Demand counts the unchanged input’s exact wire, resident, range and node costs for at most two nonempty buffers.
+/// Rejection returns the original input or ends its loan without consuming the queued value.
+pub unsafe trait Batch<'d>: Sized {
+    type Plan;
+    type Error: Into<send::Overflow>;
+    type Rejected: From<Self>;
+
+    fn demand<'out>(
+        &self,
+        out: slot::raw::Vacant<'out, Demand<Self::Plan>>,
+    ) -> Result<Occupied<'out, Demand<Self::Plan>>, Self::Error>;
 
     /// # Safety
-    /// The private admission retained this unchanged input with the complete
-    /// exact node reservation. Consume every nonempty owner once, without failure.
+    /// A supplied plan was measured from this unchanged source.
+    unsafe fn discard(self, _: Option<&Demand<Self::Plan>>) {
+        drop(self);
+    }
+
+    /// # Safety
+    /// This is the unchanged input measured by the plan, with the complete exact
+    /// node reservation. Consume every nonempty owner once, without failure.
     unsafe fn publish(
-        owner: Self::Admitted,
+        self,
+        demand: &Demand<Self::Plan>,
         nodes: linked::raw::Reserve<send::Buffer<'d>, linked::raw::Bound<'_, send::Buffer<'d>>>,
     ) -> send::Boundary;
 }
 
 unsafe impl<'d> Batch<'d> for send::Buffer<'d> {
-    type Admitted = Self;
+    type Plan = bool;
     type Error = Infallible;
+    type Rejected = Self;
 
-    fn demand(&self) -> Result<(usize, usize, usize, capacity::Count), Infallible> {
+    fn demand<'out>(
+        &self,
+        out: slot::raw::Vacant<'out, Demand<bool>>,
+    ) -> Result<Occupied<'out, Demand<bool>>, Infallible> {
         let charge = stream::Charge::for_buffer(self);
-        Ok((
-            charge.wire_bytes,
-            charge.resident_bytes,
-            charge.segments,
-            capacity::Count::new(u32::from(charge.wire_bytes != 0)),
-        ))
-    }
-
-    fn admit(self) -> Self {
-        self
+        let emit = charge.wire_bytes != 0;
+        Ok(out.insert(Demand {
+            charge,
+            chunks: capacity::Count::new(u32::from(emit)),
+            plan: emit,
+        }))
     }
 
     unsafe fn publish(
-        owner: Self,
+        self,
+        demand: &Demand<Self::Plan>,
         nodes: linked::raw::Reserve<Self, linked::raw::Bound<'_, Self>>,
     ) -> send::Boundary {
         let mut nodes = ManuallyDrop::new(nodes);
-        if !owner.is_empty() {
+        if demand.plan {
             // SAFETY: this original nonempty owner consumes its one admitted debit.
-            linked::raw::Reserve::append(unsafe { depot::raw::Proof::new(&mut nodes) }, owner);
+            linked::raw::Reserve::append(unsafe { depot::raw::Proof::new(&mut nodes) }, self);
         }
         send::Boundary::More
     }
 }
 
 unsafe impl<'d> Batch<'d> for (send::Buffer<'d>, Option<send::Buffer<'d>>, send::Boundary) {
-    type Admitted = Self;
+    type Plan = [bool; 2];
     type Error = send::Overflow;
+    type Rejected = Self;
 
-    fn demand(&self) -> Result<(usize, usize, usize, capacity::Count), send::Overflow> {
+    fn demand<'out>(
+        &self,
+        out: slot::raw::Vacant<'out, Demand<[bool; 2]>>,
+    ) -> Result<Occupied<'out, Demand<[bool; 2]>>, send::Overflow> {
         let head = stream::Charge::for_buffer(&self.0);
         let tail = match &self.1 {
             Some(tail) => stream::Charge::for_buffer(tail),
@@ -79,29 +126,32 @@ unsafe impl<'d> Batch<'d> for (send::Buffer<'d>, Option<send::Buffer<'d>>, send:
                 right: tail.resident_bytes,
             },
         )?;
-        Ok((
-            wire,
-            resident,
-            head.segments + tail.segments,
-            capacity::Count::new(u32::from(head.wire_bytes != 0) + u32::from(tail.wire_bytes != 0)),
-        ))
-    }
-
-    fn admit(self) -> Self {
-        self
+        let first = head.wire_bytes != 0;
+        let second = tail.wire_bytes != 0;
+        Ok(out.insert(Demand {
+            charge: stream::Charge {
+                wire_bytes: wire,
+                resident_bytes: resident,
+                segments: head.segments + tail.segments,
+            },
+            chunks: capacity::Count::new(u32::from(first) + u32::from(second)),
+            plan: [first, second],
+        }))
     }
 
     unsafe fn publish(
-        owner: Self,
+        self,
+        demand: &Demand<Self::Plan>,
         nodes: linked::raw::Reserve<send::Buffer<'d>, linked::raw::Bound<'_, send::Buffer<'d>>>,
     ) -> send::Boundary {
-        let (head, tail, boundary) = owner;
+        let (head, tail, boundary) = self;
+        let [first, second] = demand.plan;
         let mut nodes = ManuallyDrop::new(nodes);
-        if !head.is_empty() {
+        if first {
             linked::raw::Reserve::append(unsafe { depot::raw::Proof::new(&mut nodes) }, head);
         }
         if let Some(tail) = tail
-            && !tail.is_empty()
+            && second
         {
             linked::raw::Reserve::append(unsafe { depot::raw::Proof::new(&mut nodes) }, tail);
         }
@@ -110,32 +160,28 @@ unsafe impl<'d> Batch<'d> for (send::Buffer<'d>, Option<send::Buffer<'d>>, send:
 }
 
 unsafe impl<'d> Batch<'d> for inline::Bytes {
-    type Admitted = Self;
+    type Plan = bool;
     type Error = Infallible;
+    type Rejected = Self;
 
-    fn demand(&self) -> Result<(usize, usize, usize, capacity::Count), Infallible> {
-        let nonempty = u32::from(!self.is_empty());
-        Ok((
-            self.len(),
-            0,
-            nonempty as usize,
-            capacity::Count::new(nonempty),
-        ))
-    }
-
-    fn admit(self) -> Self {
-        self
+    fn demand<'out>(
+        &self,
+        out: slot::raw::Vacant<'out, Demand<bool>>,
+    ) -> Result<Occupied<'out, Demand<bool>>, Infallible> {
+        let len = self.len();
+        Ok(out.insert(Demand::inline(len, len != 0)))
     }
 
     unsafe fn publish(
-        owner: Self,
+        self,
+        demand: &Demand<Self::Plan>,
         nodes: linked::raw::Reserve<send::Buffer<'d>, linked::raw::Bound<'_, send::Buffer<'d>>>,
     ) -> send::Boundary {
         let mut nodes = ManuallyDrop::new(nodes);
-        if !owner.is_empty() {
+        if demand.plan {
             linked::raw::Reserve::append(
                 unsafe { depot::raw::Proof::new(&mut nodes) },
-                send::Buffer::Inline(owner),
+                send::Buffer::Inline(self),
             );
         }
         send::Boundary::More

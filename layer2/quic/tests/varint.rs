@@ -43,8 +43,6 @@ fn packed_keeps_identity() {
             let stored = Packed::new(id, mark);
             assert!(stored.id() == id);
             assert!(stored.mark() == mark);
-            assert!(stored.id().kind() == id.kind());
-            assert_eq!(stored.id().number(), id.number());
         }
     }
     for value in [Id::MAX + 1, u64::MAX] {

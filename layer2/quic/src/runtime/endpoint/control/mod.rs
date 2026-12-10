@@ -20,7 +20,7 @@ use crate::{
 };
 use dope::core::driver::schedule::clock;
 use dope::manifold::network::datagram::Rejected;
-use o3::{base::cell::region::Identity, buffer, mem};
+use o3::{buffer, mem};
 use std::{net, ops::Deref, pin};
 pub(in crate::runtime::endpoint) mod sender;
 
@@ -166,9 +166,7 @@ where
         let this = self.endpoint.as_mut().project();
         config.cap_udp(this.transport.packet);
         let mux = this.mux;
-        Identity::scope(|brand| {
-            mux.reconnect_in(brand, (), &mut config, again, route, now.into_raw())
-        })
+        mux.reconnect_in((), &mut config, again, route, now.into_raw())
     }
 }
 

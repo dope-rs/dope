@@ -29,6 +29,13 @@ pub(in crate::conn) struct Demand {
     pub(in crate::conn) streams: Count,
 }
 
+impl Demand {
+    pub(in crate::conn) const ZERO: Self = Self {
+        controls: Count::ZERO,
+        streams: Count::ZERO,
+    };
+}
+
 #[derive(Clone, Copy)]
 #[repr(transparent)]
 pub(in crate::conn::output) struct Transmission(u8);

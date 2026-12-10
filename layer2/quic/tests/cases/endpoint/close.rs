@@ -1,5 +1,5 @@
 use crate::assert_live;
-use crate::common::peer::udp::recv;
+use crate::common::peer::udp::{self, recv};
 use crate::common::suite::drive::WAIT;
 use crate::common::suite::peers::packet::recv_open;
 use crate::common::{
@@ -80,14 +80,11 @@ fn releases_queued_payloads() {
                 .expect("installed queue receiver");
             let remote = server.local_addr();
             driven = PROPAGATE
-                .run_for(core, server, TIMEOUT, |app| {
+                .run(core, server, TIMEOUT, |app| {
                     'input: {
                         let bound: Bound<Span> = TIMEOUT.into();
                         let mut buffer = [0; 2048];
-                        assert_eq!(
-                            socket.send_to(&initial, remote).expect("Initial send"),
-                            initial.len()
-                        );
+                        udp::send(&socket, remote, &initial).expect("Initial send");
                         loop {
                             let mut turn = app.turn(bound)?;
                             if let Some((endpoint, _)) = turn.step()
@@ -110,10 +107,7 @@ fn releases_queued_payloads() {
                             turn.wait(bound, Duration::from_millis(10))?;
                         }
                         let finish = peer.finish(None).expect("client Finished once");
-                        assert_eq!(
-                            socket.send_to(&finish, remote).expect("Finished send"),
-                            finish.len()
-                        );
+                        udp::send(&socket, remote, &finish).expect("Finished send");
                         let handle = loop {
                             let mut turn = app.turn(bound)?;
                             let ready = if let Some((endpoint, _)) = turn.step() {
@@ -137,10 +131,7 @@ fn releases_queued_payloads() {
                         let seed = peer
                             .packet(b"\x0a\x02\x04held\x0b\x0a\x01c")
                             .expect("original seed");
-                        assert_eq!(
-                            socket.send_to(&seed, remote).expect("seed send"),
-                            seed.len()
-                        );
+                        udp::send(&socket, remote, &seed).expect("seed send");
                         loop {
                             let mut turn = app.turn(bound)?;
                             if let Some((endpoint, _)) = turn.step()
@@ -207,21 +198,15 @@ fn releases_queued_payloads() {
                         let mut frames = vec![0x0e, 2, 4, 0x44, 0];
                         frames.resize(5 + 1024, 0x53);
                         let ready = peer.packet(&frames).expect("original ready input");
-                        assert_eq!(
-                            socket.send_to(&ready, remote).expect("ready send"),
-                            ready.len()
-                        );
+                        udp::send(&socket, remote, &ready).expect("ready send");
                         let mut frames = vec![0x0e, 2, 0x48, 4, 0x44, 0];
                         frames.resize(6 + 1024, 0x53);
                         let gap = peer.packet(&frames).expect("original gap input");
-                        assert_eq!(socket.send_to(&gap, remote).expect("gap send"), gap.len());
+                        udp::send(&socket, remote, &gap).expect("gap send");
                         let mut frames = vec![0x30];
                         frames.resize(1 + 1024, 0x53);
                         let datagram = peer.packet(&frames).expect("original DATAGRAM input");
-                        assert_eq!(
-                            socket.send_to(&datagram, remote).expect("DATAGRAM send"),
-                            datagram.len()
-                        );
+                        udp::send(&socket, remote, &datagram).expect("DATAGRAM send");
                         loop {
                             let mut turn = app.turn(bound)?;
                             if let Some((endpoint, _)) = turn.step()
@@ -328,7 +313,7 @@ fn initial_close_floor() {
                 .bind::<_, owner::Owned>(Initial, core.driver())
                 .expect("native client");
             PROPAGATE
-                .run_for(core, client, TIMEOUT, |app| {
+                .run(core, client, TIMEOUT, |app| {
                     let bound: Bound<Span> = Duration::from_secs(2).into();
                     loop {
                         let mut turn = app.turn(bound).expect("Initial close connect turn");
@@ -383,13 +368,7 @@ fn initial_close_floor() {
 #[test]
 fn retains_first_cause() {
     use crate::common::{peer, recovery};
-    use dope::core::{
-        driver::{
-            route::Id,
-            settings::{self, claim::Needs},
-        },
-        io::datagram::payload::Len,
-    };
+    use dope::core::{driver::route::Id, io::datagram::payload::Len};
     use dope_quic::{
         conn::life::options::{self, Options},
         proto::param,
@@ -429,12 +408,7 @@ fn retains_first_cause() {
             },
         )
         .expect("native close receiver");
-        let settings = Needs::from_tree(&plan.as_ref())
-            .expect("actual receiver claims")
-            .apply_to(Config::driver(settings::Datagram::new(
-                settings::Buffers::try_from(32_u32).expect("receive buffers"),
-                Len::fixed::<8192>(),
-            )))
+        let settings = retry::Events::layout::<false>(32, Len::fixed::<8192>(), plan.as_ref())
             .expect("native close input capacity");
         let socket = Socket::bind(retry::BIND).expect("original wire peer");
         socket.nonblock(true);
@@ -452,13 +426,10 @@ fn retains_first_cause() {
                     .expect("installed close receiver");
                 let remote = server.local_addr();
                 PROPAGATE
-                    .run_for(core, server, TIMEOUT, |app| {
+                    .run(core, server, TIMEOUT, |app| {
                         let bound: Bound<Span> = TIMEOUT.into();
                         let mut buffer = [0; 8192];
-                        assert_eq!(
-                            socket.send_to(&initial, remote).expect("Initial send"),
-                            initial.len()
-                        );
+                        udp::send(&socket, remote, &initial).expect("Initial send");
                         loop {
                             let turn = app.turn(bound).expect("peer close handshake turn");
                             if let Some(wire) =
@@ -477,10 +448,7 @@ fn retains_first_cause() {
                                 .expect("peer close handshake wait");
                         }
                         let finish = peer.finish(None).expect("client Finished once");
-                        assert_eq!(
-                            socket.send_to(&finish, remote).expect("Finished send"),
-                            finish.len()
-                        );
+                        udp::send(&socket, remote, &finish).expect("Finished send");
                         let handle = loop {
                             let mut turn = app.turn(bound).expect("peer close ready turn");
                             let ready = turn.step().and_then(|(endpoint, _)| {
@@ -500,10 +468,7 @@ fn retains_first_cause() {
                                 .expect("peer close ready wait");
                         };
                         let wire = peer.packet(&frames).expect("original close input");
-                        assert_eq!(
-                            socket.send_to(&wire, remote).expect("close input send"),
-                            wire.len()
-                        );
+                        udp::send(&socket, remote, &wire).expect("close input send");
                         loop {
                             let mut turn = app.turn(bound).expect("peer close retirement turn");
                             let retired = turn.step().is_some_and(|(mut endpoint, step)| {

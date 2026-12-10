@@ -11,10 +11,9 @@ use crate::{
 use packet::kind;
 use std::{mem, time};
 
-pub(crate) mod count;
 mod ranges;
 
-pub(crate) use ranges::Iter;
+pub(crate) use ranges::{AckView, Count};
 
 pub(crate) trait Space {
     const EPOCH: conn::Epoch;
@@ -228,7 +227,7 @@ enum AckDebt {
 #[derive(Default)]
 pub(crate) struct Receive {
     packets: ranges::Window,
-    pub(crate) largest_time: Option<time::Instant>,
+    largest_time: Option<time::Instant>,
     max_ack_delay_ms: u16,
     ack_debt: AckDebt,
     ack_delay_exponent: u8,
@@ -278,7 +277,8 @@ impl Spaces {
     pub(crate) fn ack_intent<K: AckSpace, const DUE: bool>(
         &self,
         now: time::Instant,
-    ) -> Option<(ranges::AckView<'_>, AckCommit)> {
+        room: usize,
+    ) -> Option<(AckView<'_>, usize, AckCommit)> {
         let ready = if DUE {
             self.is_ack_ready::<K>(now)
         } else {
@@ -288,14 +288,15 @@ impl Spaces {
             return None;
         }
         let receive = K::EPOCH.bind(&self.spaces);
-        let mut ranges = receive.packets.ack()?;
+        let received = receive.largest_time?;
+        let mut ranges = receive.packets.ack();
         if K::DELAYED {
-            let received = receive.largest_time.unwrap_or(now);
             let micros = now.saturating_duration_since(received).as_micros()
                 >> u32::from(receive.ack_delay_exponent);
             ranges.delay = varint::VarInt::saturate(micros);
         }
-        Some((ranges, AckCommit::from_epoch(K::EPOCH)))
+        let spare = ranges.spare(room)?;
+        Some((ranges, spare, AckCommit::from_epoch(K::EPOCH)))
     }
 
     /// Commits one admitted packet and updates the exact ACK debt owner.
@@ -308,7 +309,11 @@ impl Spaces {
         now: time::Instant,
     ) -> Schedule {
         let receive = epoch.bind_mut(&mut self.spaces);
-        let order = receive.record(fresh, now);
+        let expected = receive.expected_pn();
+        let order = receive.packets.insert(fresh, expected);
+        if order.is_ge() {
+            receive.largest_time = Some(now);
+        }
         if !elicits {
             return Schedule::Same;
         }
@@ -326,7 +331,7 @@ impl Spaces {
             AckDebt::None => {
                 let delay = time::Duration::from_millis(u64::from(receive.max_ack_delay_ms));
                 self.application_ack_deadline = Some(now.checked_add(delay).unwrap_or(now));
-                receive.ack_debt = if order == Order::Gap || delay.is_zero() {
+                receive.ack_debt = if !order.is_eq() || delay.is_zero() {
                     AckDebt::Ready
                 } else {
                     AckDebt::Waiting
@@ -360,12 +365,6 @@ impl Spaces {
 #[repr(transparent)]
 pub(crate) struct Fresh(header::Number);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Order {
-    Next,
-    Gap,
-}
-
 pub(crate) enum Schedule {
     Same,
     Changed,
@@ -373,25 +372,15 @@ pub(crate) enum Schedule {
 
 impl Receive {
     pub(crate) fn expected_pn(&self) -> u64 {
-        self.packets.largest().map_or(0, |pn| pn.get() + 1)
+        if self.largest_time.is_some() {
+            self.packets.largest.get() + 1
+        } else {
+            0
+        }
     }
 
     pub(crate) fn admit(&self, pn: header::Number) -> Option<Fresh> {
         self.packets.is_fresh(pn).then_some(Fresh(pn))
-    }
-
-    fn record(&mut self, fresh: Fresh, now: time::Instant) -> Order {
-        let pn = fresh.0;
-        let prior = self.packets.largest();
-        self.packets.insert(fresh);
-        if prior.is_none_or(|largest| pn > largest) {
-            self.largest_time = Some(now);
-        }
-        if prior.map_or(pn.get() == 0, |largest| largest.get() + 1 == pn.get()) {
-            Order::Next
-        } else {
-            Order::Gap
-        }
     }
 }
 

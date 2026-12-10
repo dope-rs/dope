@@ -1,4 +1,4 @@
-use crate::common::peer::udp::recv;
+use crate::common::peer::udp::{self, recv};
 use crate::common::suite::drive::{Step, WAIT, once, until, wait_for};
 use crate::common::{
     peer, recovery,
@@ -6,14 +6,7 @@ use crate::common::{
     runtime::relay,
     suite::peers::{packet::Session, tls::Auth},
 };
-use dope::core::{
-    driver::{
-        route::Id,
-        settings::{self, claim::Needs},
-    },
-    executor::session,
-    io::datagram::payload::Len,
-};
+use dope::core::{driver::route::Id, executor::session, io::datagram::payload::Len};
 use dope_quic::{
     conn::{
         self,
@@ -26,11 +19,7 @@ use dope_quic::{
     errors::{self, Connect},
     proto::param,
     runtime::{
-        endpoint::{
-            self, client,
-            config::Config,
-            owner::{self, pool},
-        },
+        endpoint::{self, client, config::Config, owner},
         receive,
     },
     security::crypto::error,
@@ -68,13 +57,12 @@ fn rejects_initial_pool() {
         ..ENDPOINT
     })
     .expect("server plan");
-    let settings = Needs::from_tree(&plan)
-        .expect("actual endpoint claim")
-        .apply_to(Config::driver(settings::Datagram::new(
-            settings::Buffers::try_from(32u32).expect("receive entries"),
-            Len::try_from(payload).expect("full coalesced receive extent"),
-        )))
-        .expect("native receive capacity");
+    let settings = Events::layout::<false>(
+        32,
+        Len::try_from(payload).expect("full coalesced receive extent"),
+        &plan,
+    )
+    .expect("native receive capacity");
     let socket = Socket::bind(BIND).expect("client socket");
     recovery::Teardown::new([Id::fixed::<0>()])
         .try_run(Executor((), settings), |core| {
@@ -87,14 +75,14 @@ fn rejects_initial_pool() {
                     .now()
                     .try_add(Duration::from_secs(5))
                     .expect("Initial deadline");
-                let endpoint = pool::Binding::<0>::new(&servers)
-                    .bind(BIND, &mut relaylog, plan, driver)
+                let endpoint = plan
+                    .bind(BIND, &servers, &mut relaylog, driver)
                     .expect("pooled server endpoint");
                 (endpoint, timeout)
             };
             let remote = endpoint.local_addr();
             session::PROPAGATE
-                .run_for(core, endpoint, TIMEOUT, |app| {
+                .run(core, endpoint, TIMEOUT, |app| {
                     for (index, (wire, created)) in [
                         (invalid.clone(), 0),
                         (badhead, 1),
@@ -104,10 +92,7 @@ fn rejects_initial_pool() {
                     .into_iter()
                     .enumerate()
                     {
-                        assert_eq!(
-                            socket.send_to(&wire, remote).expect("Initial send"),
-                            wire.len()
-                        );
+                        udp::send(&socket, remote, &wire).expect("Initial send");
                         wait_for(app, (), WAIT, |Step(endpoint, step)| {
                             assert!(!timeout.is_due(step.now()), "Initial receive deadline");
                             let events = endpoint.handler();
@@ -213,7 +198,7 @@ fn returns_client_lease() {
             };
             let remote = endpoint.local_addr();
             session::PROPAGATE
-                .run_for(core, endpoint, TIMEOUT, |app| {
+                .run(core, endpoint, TIMEOUT, |app| {
                     let (handle, admitted) = once(app, (), WAIT, |Step(mut endpoint, step)| {
                         assert!(!timeout.is_due(step.now()), "client admission deadline");
                         let handle = endpoint
@@ -340,18 +325,15 @@ fn returns_server_lease() {
                 let timeout = started
                     .try_add(Duration::from_secs(30))
                     .expect("idle deadline");
-                let endpoint = pool::Binding::<0>::new(&servers)
-                    .bind(BIND, &mut relaylog, plan, driver)
+                let endpoint = plan
+                    .bind(BIND, &servers, &mut relaylog, driver)
                     .expect("pooled server endpoint");
                 (endpoint, timeout, started.into_raw())
             };
             let remote = endpoint.local_addr();
             session::PROPAGATE
-                .run_for(core, endpoint, TIMEOUT, |app| {
-                    assert_eq!(
-                        socket.send_to(&initial, remote).expect("client Initial"),
-                        initial.len()
-                    );
+                .run(core, endpoint, TIMEOUT, |app| {
+                    udp::send(&socket, remote, &initial).expect("client Initial");
                     let handle = until(app, (), WAIT, |Step(endpoint, step)| {
                         assert!(!timeout.is_due(step.now()), "server admission deadline");
                         assert!(endpoint.handler().received.is_empty());
@@ -376,12 +358,7 @@ fn returns_server_lease() {
                         }
                     })
                     .expect("server retirement turn");
-                    assert_eq!(
-                        socket
-                            .send_to(&initial, remote)
-                            .expect("replacement Initial"),
-                        initial.len()
-                    );
+                    udp::send(&socket, remote, &initial).expect("replacement Initial");
                     wait_for(app, (), WAIT, |Step(endpoint, step)| {
                         assert!(!timeout.is_due(step.now()), "server lease reuse deadline");
                         assert!(endpoint.handler().received.is_empty());

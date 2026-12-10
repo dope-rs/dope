@@ -44,7 +44,7 @@ impl Entry {
         if !self.has_pending() || !matches!(self.phase(), Phase::Open | Phase::Marked) {
             return queue::Work::Blocked(0);
         }
-        if self.pending.len() == 0 && matches!(self.boundary(0), send::Boundary::End) {
+        if self.pending.len() == 0 {
             return queue::Work::Ready;
         }
         let budget = peer.budget(0);
@@ -135,14 +135,6 @@ impl Entry {
 
     pub(in crate::conn) fn has_pending(&self) -> bool {
         self.pending.len() != 0 || matches!(self.phase, Phase::Marked)
-    }
-
-    pub(in crate::conn) fn boundary(&self, take: usize) -> send::Boundary {
-        if take >= self.pending.len() as usize && matches!(self.phase, Phase::Marked) {
-            send::Boundary::End
-        } else {
-            send::Boundary::More
-        }
     }
 
     pub(in crate::conn) fn stop_error(&self) -> Option<errors::Code> {

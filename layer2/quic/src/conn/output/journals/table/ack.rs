@@ -1,6 +1,7 @@
 use crate::conn::output::journals::{
     pools,
     table::{Table, try_loss},
+    window,
 };
 use crate::conn::{
     output::{cc, control::journal::storage, recovery},
@@ -75,11 +76,7 @@ where
             flight,
         } = &mut egress.recovery.packet_journals;
         let ring = epoch.bind_mut(rings);
-        if ring
-            .values()
-            .next()
-            .is_none_or(|packet| packet.pn.get() > largest)
-        {
+        if window::raw::edge::<false>(ring).is_none_or(|packet| packet.pn.get() > largest) {
             (Ok(()), Some(largest))
         } else {
             let (first, mut rest) = ranges.spans();

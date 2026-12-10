@@ -22,9 +22,12 @@ use std::time::Duration;
 
 #[test]
 fn shares_one_resident() {
-    for (control, stopped) in [
-        (bytes::RESIDENT_CREDIT, None),
-        (bytes::RESIDENT_STOP, Some(Code::from_u8(7))),
+    let code = Some(Code::from_u8(7));
+    for (prior, control, stopped) in [
+        (None, bytes::RESIDENT_CREDIT, None),
+        (None, bytes::RESIDENT_STOP, code),
+        (Some(bytes::RESIDENT_CREDIT), bytes::RESIDENT_CREDIT, None),
+        (Some(&[0x0a, 0, 0][..]), bytes::RESIDENT_STOP, code),
     ] {
         let params = param::Set::builder()
             .initial_data(4)
@@ -43,6 +46,16 @@ fn shares_one_resident() {
             Duration::from_secs(5),
             |app, peer, socket, remote, handle, _, bound| {
                 let id = Id::new(0).expect("peer stream");
+                if let Some(prior) = prior {
+                    let packet = peer.packet(prior).expect("first stream half");
+                    relay::send(socket, remote, None, &packet).expect("first half");
+                    wait_for(app, bound, WAIT, |Step(mut endpoint, step)| {
+                        assert_live(endpoint.connections(step.now()), handle, |conn| {
+                            conn.registry().handle(id).is_some()
+                        })
+                    })
+                    .expect("first half published");
+                }
                 let mut frames = Vec::from([0x0a, 0, 1, bytes::RESIDENT_DATA[0]]);
                 frames.extend_from_slice(control);
                 let packet = peer.packet(&frames).expect("stream and control packet");

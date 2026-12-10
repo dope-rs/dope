@@ -14,18 +14,15 @@ use crate::common::{
         tls,
     },
 };
-use dope::{
-    core::{
-        driver::route::Id,
-        executor::{
-            drive::{
-                self,
-                clock::{Bound, Span},
-            },
-            session,
+use dope::core::{
+    driver::route::Id,
+    executor::{
+        drive::{
+            self,
+            clock::{Bound, Span},
         },
+        session,
     },
-    runtime::shutdown,
 };
 use dope_quic::{
     client::{self, EndpointSpec, RetryCause, SlotId, build},
@@ -46,7 +43,6 @@ use dope_quic::{
     stream::send,
     wire::packet::{cid, kind, long},
 };
-use dope_test::harness::Executor;
 use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
 use std::{marker::PhantomData, net::Ipv4Addr, num::NonZero, sync::Arc, time::Duration};
 
@@ -73,15 +69,12 @@ fn check_events(observed: Observed, connects: u32) {
 #[test]
 fn immediate_reuses_slot() {
     let (serve, dial, auth, options) = retry::endpoints().expect("datagram TLS endpoints");
-    let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let settings = Events::settings(64, (serve.as_ref(), dial.as_ref())).expect("endpoint claims");
-    let mut teardown =
-        recovery::Teardown::new([Id::fixed::<SERVER_ROUTE>(), Id::fixed::<CLIENT_ROUTE>()]);
     let history = traces::History::default();
     let observed = Observed::default();
     let mut stale = false;
-    Executor(source, settings)
-        .try_run(&mut teardown, |core| {
+    recovery::Teardown::new([Id::fixed::<SERVER_ROUTE>(), Id::fixed::<CLIENT_ROUTE>()])
+        .try_drive(settings, |core, stop| {
             let driver = core.driver();
             let server = serve.bind(Close(&observed), driver).expect("server");
             let client = build::Builder::flat(
@@ -100,12 +93,11 @@ fn immediate_reuses_slot() {
             .bind(dial, driver)
             .expect("owned client");
             let slot = SlotId::from_index(0);
-            assert!(client.smoothed_rtt(slot).is_none());
             assert!(client.path_stats(slot).is_none());
             assert!(client.path_stats(SlotId::from_index(1)).is_none());
             let bound: Bound<Span> = REOPEN_TIMEOUT.into();
             let result: Result<(), drive::Error> = session::PROPAGATE
-                .run_for(core, Causal { server, client }, TIMEOUT, |app| {
+                .run(core, Causal { server, client }, TIMEOUT, |app| {
                     loop {
                         let mut turn = app.turn(bound)?;
                         if let Some((mut ends, step)) = turn.step() {
@@ -147,8 +139,7 @@ fn immediate_reuses_slot() {
                 .expect("session retirement");
             assert!(matches!(result, Err(drive::Error::Shutdown)), "{result:?}");
         })
-        .expect("native retirement");
-    teardown.verify().expect("both receives retired");
+        .expect("QUIC driver and receive retirement");
     check_events(observed, Events::CONNECTIONS);
     assert!(stale, "retired attempt was not exercised");
     let attempts = history.attempts.take();
@@ -179,12 +170,10 @@ fn borrowed_attempt_context() {
     )
     .expect("bounded endpoint");
     let settings = Events::settings(8, dial.as_ref()).expect("endpoint claim");
-    let mut teardown = recovery::Teardown::new([Id::fixed::<CLIENT_ROUTE>()]);
-    let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let history = traces::History::default();
     let observed = Observed::default();
-    Executor(source, settings)
-        .try_run(&mut teardown, |core| {
+    recovery::Teardown::new([Id::fixed::<CLIENT_ROUTE>()])
+        .try_drive(settings, |core, stop| {
             let client = build::Builder::flat(
                 vec![EndpointSpec {
                     addr: ([127, 0, 0, 1], 9).into(),
@@ -204,7 +193,7 @@ fn borrowed_attempt_context() {
             .bind(dial, core.driver())
             .expect("client");
             session::PROPAGATE
-                .run_for(core, client, TIMEOUT, |app| {
+                .run(core, client, TIMEOUT, |app| {
                     app.inspect().protocol().observe();
                     let elapsed = app.run(Duration::from_millis(20)).err();
                     assert!(
@@ -217,8 +206,7 @@ fn borrowed_attempt_context() {
                 .expect("session retirement")
                 .expect("deferred attempt");
         })
-        .expect("native retirement");
-    teardown.verify().expect("receive retired");
+        .expect("QUIC driver and receive retirement");
     check_events(observed, 0);
     let attempts = history.attempts.take();
     let retries = history.retries.take();
@@ -239,13 +227,10 @@ fn borrowed_attempt_context() {
 fn pool_recycles() {
     let (serve, dial, auth, options) = retry::endpoints().expect("datagram TLS endpoints");
     let pool = clients::Pool::new(auth, NonZero::<usize>::MIN);
-    let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let settings = Events::settings(64, (serve.as_ref(), dial.as_ref())).expect("endpoint claims");
-    let mut teardown =
-        recovery::Teardown::new([Id::fixed::<SERVER_ROUTE>(), Id::fixed::<CLIENT_ROUTE>()]);
     let observed = Observed::default();
     let backoff = traces::Immediate::default();
-    Executor(source, settings).try_run(&mut teardown, |core| {
+    recovery::Teardown::new([Id::fixed::<SERVER_ROUTE>(), Id::fixed::<CLIENT_ROUTE>()]).try_drive(settings, |core, stop| {
         let driver = core.driver();
         let server = serve
             .bind(Close::<false>(&observed), driver)
@@ -263,7 +248,7 @@ fn pool_recycles() {
         .bind(dial, driver)
         .expect("pooled client");
         let bound: Bound<Span> = REOPEN_TIMEOUT.into();
-        let result: Result<(), drive::Error> = session::PROPAGATE.run_for(core, Pooled { server, client }, TIMEOUT, |app| {
+        let result: Result<(), drive::Error> = session::PROPAGATE.run(core, Pooled { server, client }, TIMEOUT, |app| {
             loop {
                 let mut turn = app.turn(bound)?;
                 if let Some((mut ends, step)) = turn.step() {
@@ -281,8 +266,8 @@ fn pool_recycles() {
             }
         }).expect("session retirement");
         assert!(matches!(result, Err(drive::Error::Shutdown)), "{result:?}");
-    }).expect("native retirement");
-    teardown.verify().expect("both receives retired");
+    })
+    .expect("QUIC driver and receive retirement");
     check_events(observed, Events::CONNECTIONS);
     assert!(backoff.0.get().is_none(), "{:?}", backoff.0.get());
 }
@@ -319,12 +304,11 @@ fn keeps_issuing_shard() {
             },
         )
         .expect("two slots");
-        let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         let settings = Events::settings(32, dial.as_ref()).expect("endpoint claim");
         recovery::Teardown::new([Id::fixed::<CLIENT_ROUTE>()])
-            .try_run(Executor(source, settings), |core| {
+            .try_drive(settings, |core, stop| {
                 let mut events = Pull::<PhantomData<receive::Copied>>::default();
-                let client = build::Builder::sharded(
+                let client = build::Builder::dense(
                     vec![peer],
                     &pool,
                     routing::Count::try_from(2_u16).expect("two shards"),
@@ -338,7 +322,7 @@ fn keeps_issuing_shard() {
                 .expect("routed client");
                 let remote = client.local_addr();
                 let bound: Bound<Span> = TIMEOUT.into();
-                let outcome = session::PROPAGATE.run_for(core, client, TIMEOUT, |app| {
+                let outcome = session::PROPAGATE.run(core, client, TIMEOUT, |app| {
                     let mut opened = false;
                     let mut accepted: Option<Session> = None;
                     let mut key = None;
@@ -455,16 +439,14 @@ fn keeps_issuing_shard() {
                         }
                         turn.wait(bound, WAIT)?;
                     }
-                    stop.fire().expect("shutdown");
-                    app.run(TIMEOUT).map(|_| ())
+                    recovery::Teardown::try_finish(app, stop)
                 });
                 assert!(events.error.is_none(), "{:?}", events.error);
                 outcome
                     .expect("session retirement")
                     .expect("routed handshake");
             })
-            .expect("native retirement")
-            .expect("routed receive retired");
+            .expect("QUIC driver and receive retirement");
     }
     assert_eq!(issued.len(), 6);
     issued.sort_unstable();

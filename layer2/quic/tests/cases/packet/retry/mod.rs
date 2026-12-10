@@ -1,22 +1,16 @@
+use crate::common::peer::udp;
 use crate::common::suite::drive::{Step, WAIT, wait_for};
 mod token;
 
-use crate::common::retry::{BIND, ENDPOINT};
+use crate::common::retry::{BIND, ENDPOINT, Events};
 
 use crate::common::{peer, recovery, runtime::relay};
-use dope::{
-    core::{
-        driver::{
-            route::Id,
-            settings::{self, claim::Needs},
-        },
-        executor::{
-            drive::clock::{Bound, Span},
-            session,
-        },
-        io::datagram::payload::Len,
+use dope::core::{
+    driver::route::Id,
+    executor::{
+        drive::clock::{Bound, Span},
+        session,
     },
-    runtime::shutdown,
 };
 use dope_quic::{
     conn::life::options::Options,
@@ -26,11 +20,7 @@ use dope_quic::{
     },
     wire::{frame, packet::long::retry},
 };
-use dope_test::harness::Executor;
-use dope_test::harness::{
-    peer::{Error, udp::Socket},
-    scenario::TIMEOUT,
-};
+use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
 use std::time::Duration;
 
 #[test]
@@ -53,13 +43,7 @@ fn reuses_completed_backing() {
             },
         )
         .expect("native server");
-        let settings = Needs::from_tree(plan.as_ref())
-            .expect("endpoint claim")
-            .apply_to(Config::driver(settings::Datagram::new(
-                settings::Buffers::try_from(32u32).expect("receive entries"),
-                Len::try_from(2048u32).expect("receive extent"),
-            )))
-            .expect("native receive capacity");
+        let settings = Events::settings(32, plan.as_ref()).expect("native receive capacity");
         let socket = Socket::bind(BIND).expect("client socket");
         socket.nonblock(true);
         let packet = if reset {
@@ -69,9 +53,8 @@ fn reuses_completed_backing() {
                 .seal(&[frame::TYPE_PING])
                 .expect("authenticated Initial")
         };
-        let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         recovery::Teardown::new([Id::fixed::<0>()])
-            .try_run(Executor(source, settings), |core| {
+            .try_drive(settings, |core, stop| {
                 let mut events = relay::Events::default();
                 let bound: Bound<Span> = Duration::from_secs(2).into();
                 let endpoint = plan
@@ -79,21 +62,15 @@ fn reuses_completed_backing() {
                     .expect("server endpoint");
                 let remote = endpoint.local_addr();
                 session::PROPAGATE
-                    .run_for(core, endpoint, TIMEOUT, |app| {
+                    .run(core, endpoint, TIMEOUT, |app| {
                         let mut buffer = [0; 2048];
                         for round in 0..2 {
-                            assert_eq!(
-                                socket.send_to(&packet, remote).expect("control input"),
-                                packet.len(),
-                            );
+                            udp::send(&socket, remote, &packet).expect("control input");
                             let len = loop {
-                                match socket.recv_from(&mut buffer) {
-                                    Ok((len, from)) => {
-                                        assert_eq!(from, remote);
-                                        break len;
-                                    }
-                                    Err(Error::Syscall(error)) if error.is_block() => {}
-                                    Err(error) => panic!("control response: {error:?}"),
+                                if let Some(wire) = udp::recv(&socket, remote, &mut buffer)
+                                    .expect("control response")
+                                {
+                                    break wire.len();
                                 }
                                 let mut turn = app.turn(bound).expect("control output turn");
                                 let _ = turn.step();
@@ -133,8 +110,7 @@ fn reuses_completed_backing() {
                             })
                             .expect("completion");
                         }
-                        stop.fire().expect("shutdown");
-                        app.run(TIMEOUT).map(|_| ())
+                        recovery::Teardown::try_finish(app, stop)
                     })
                     .expect("native retirement")
                     .expect("application");
@@ -145,7 +121,6 @@ fn reuses_completed_backing() {
                 );
                 assert!(events.received.is_empty(), "{:?}", events.received);
             })
-            .expect("driver retirement")
-            .expect("endpoint retirement");
+            .expect("QUIC driver and receive retirement");
     }
 }

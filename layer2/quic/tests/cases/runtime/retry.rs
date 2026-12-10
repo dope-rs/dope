@@ -94,7 +94,7 @@ fn retained_packet_lifetime() {
             let remote = server.local_addr();
             let auth = tls::client(key).expect("client TLS authority");
             PROPAGATE
-                .run_for(core, Pair { server, client }, TIMEOUT, |app| {
+                .run(core, Pair { server, client }, TIMEOUT, |app| {
                     let handles = once(
                         app,
                         bound,
@@ -439,8 +439,7 @@ fn retained_packet_lifetime() {
                     .expect("replacement handshake");
                     drop(packet);
                     assert_eq!(arena.available(), 2);
-                    stop.fire().expect("shutdown signal");
-                    app.run(TIMEOUT).map(|_| ())
+                    recovery::Teardown::try_finish(app, stop)
                 })
                 .expect("session retirement")
                 .expect("application completion");

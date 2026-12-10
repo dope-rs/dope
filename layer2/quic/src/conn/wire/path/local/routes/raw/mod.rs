@@ -1,5 +1,7 @@
+mod rows;
 mod timers;
 mod tokens;
+pub(crate) use rows::{Front, Rows};
 pub(super) use timers::Timers;
 
 use crate::conn::wire::path::local::routes::{Notification, Slot};
@@ -19,7 +21,7 @@ use o3::{
         self,
         array::Index,
         capacity, heap,
-        queue::{indexed::planes, links, tagged},
+        queue::{links, tagged},
     },
     mem,
 };
@@ -33,39 +35,6 @@ type Popped<'a, 'd, I, C, const DOMAIN: u8, B, T> = (
     id::Handle<I, DOMAIN>,
     &'a mut Slot<'d, C, DOMAIN, B, T>,
 );
-
-type Rows<T> = array::raw::Block<
-    planes::Node<mem::raw::Storage<T, Epoch>, { mux::QUEUE_PLANES }>,
-    capacity::Limit<{ mux::MAX_CONNECTIONS }>,
-    [links::raw::Chain<u32>; mux::QUEUE_PLANES],
->;
-
-#[derive(Default)]
-pub(crate) struct Epoch {
-    generation: u32,
-    used: bool,
-}
-
-impl Epoch {
-    pub(crate) const fn get(&self) -> u32 {
-        self.generation
-    }
-
-    pub(crate) fn matches(&self, epoch: u32) -> bool {
-        self.used && self.generation == epoch
-    }
-
-    fn is_reusable(&self) -> bool {
-        self.generation != u32::MAX
-    }
-
-    /// Consumes the next generation retained by the private FREE front.
-    pub(super) fn issue(&mut self) -> u32 {
-        self.generation = self.generation.wrapping_add(u32::from(self.used));
-        self.used = true;
-        self.generation
-    }
-}
 
 pub(crate) struct Registry<'d, A: auth::Mode<'d, DOMAIN>, C, const DOMAIN: u8, B: stream::Recv> {
     pub(crate) entries: Rows<Slot<'d, C, DOMAIN, B, A::Session>>,
@@ -90,20 +59,10 @@ where
                     .and_then(heap::raw::Capacity::allocate)
                     .map_err(router::Error::Deadlines)?,
             },
-            entries: array::raw::Block::try_new(
-                slots,
-                [const { links::raw::Chain::new() }; mux::QUEUE_PLANES],
-            )
-            .map_err(|error| router::Error::Entries {
+            entries: Rows::try_new(slots).map_err(|error| router::Error::Entries {
                 capacity: slots,
                 error,
-            })?
-            .init(|index| {
-                // SAFETY: the admitted Limit bounds this row and excludes END.
-                let index =
-                    unsafe { <links::Index as depot::raw::Compact>::from_raw(index as u32) };
-                planes::Node::new(index, mem::raw::Storage::new(Epoch::default()))
-            }),
+            })?,
             cids: array::raw::Block::try_new(
                 (slots.get() * 2).next_power_of_two(),
                 binding.issuer.hash_seed::<{ CID_HASH_LANE }>(),
@@ -185,7 +144,7 @@ where
     }
 
     pub(crate) fn sync_queue<const PLANE: usize>(&self, index: links::Index, next: Option<bool>) {
-        const { assert!(PLANE < mux::QUEUE_PLANES) };
+        const { assert!(PLANE < mux::FREE_QUEUE) };
         let Some(next) = next else { return };
         // SAFETY: The private operation retains this physical row and this plane.
         let hook = &unsafe { self.entries.get_unchecked(index.get()) }.hooks[PLANE];
@@ -219,13 +178,6 @@ where
         self.active -= 1;
         occupied
     }
-    pub(super) fn release_row(&self, index: links::Index) {
-        let storage = &unsafe { self.entries.get_unchecked(index.get()) }.value;
-        if storage.metadata().is_reusable() {
-            self.sync_queue::<{ mux::FREE_QUEUE }>(index, Some(true));
-        }
-    }
-
     pub(super) fn unlink(&mut self, row: links::Index) {
         for ordinal in Index::<{ conn::MAX_ACTIVE_CONNECTION_IDS + 1 }>::iter() {
             let index = Ordinal::node(row, ordinal);
@@ -316,7 +268,7 @@ where
                 Some(next) => slot.generation = next,
                 None => state.cids.burned |= ordinal.bit(),
             }
-            let index = Ordinal::node(row, key.slot_index().widen());
+            let index = Ordinal::node(row, Index::from_bit(ordinal).widen());
             let cell = unsafe { depot::raw::Project::project(&*self, index) };
             let Some(value) = cell.get() else { continue };
             if value.local() != Some(key) {
@@ -353,18 +305,19 @@ where
                 issue.issues |= issued.bit();
                 break;
             };
-            let index = Ordinal::node(row, key.slot_index().widen());
-            unsafe { mem::raw::Storage::vacancy(depot::raw::Project::project(&mut *self, index)) }
-                .insert(local::Assigned::new(value, Some(key), index));
-            self.link(index, hash);
+            let at = Index::from_bit(issued);
+            let index = Ordinal::node(row, at.widen());
             let state = &mut unsafe { self.slot_mut(row) }.conn.protocol.path.local;
-            let cid: &mut local::Cid = unsafe {
-                mem::raw::Storage::project_mut(
-                    &mut key.slot_index().get_mut(&mut state.cids.slots).cid,
-                )
-            };
+            let slot = at.get_mut(&mut state.cids.slots);
+            let cid: &mut local::Cid = unsafe { mem::raw::Storage::project_mut(&mut slot.cid) };
             let issue: &local::Issuance = unsafe { mem::raw::Storage::project(&state.issuance) };
             cid.reset_token = issue.secret.token_for(value.as_slice());
+            unsafe { mem::raw::Storage::vacancy(&mut slot.node) }.insert(local::Assigned::new(
+                value,
+                Some(key),
+                index,
+            ));
+            self.link(index, hash);
         }
     }
 }
@@ -420,8 +373,7 @@ where
     B: stream::Recv,
 {
     unsafe fn hook_raw(&self, index: links::Index) -> &links::Hook {
-        const { assert!(PLANE < mux::QUEUE_PLANES) };
-        &unsafe { self.entries.get_unchecked(index.get()) }.hooks[PLANE]
+        unsafe { depot::raw::Hooks::<PLANE>::hook_raw(&self.entries, index) }
     }
 }
 

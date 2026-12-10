@@ -1,10 +1,15 @@
+use crate::conn;
+use crate::proto::datagram::Size;
 use crate::wire::packet::header;
 use std::{num, time};
 
+use crate::proto::path::Peer;
 use crate::{
     proto::recovery::INITIAL_RTT, proto::recovery::pacer, proto::recovery::pmtud,
     proto::recovery::reno,
 };
+
+type Maximum = Size<{ pmtud::MAX_PMTU }>;
 
 /// Application-space packet number encoded as nonzero `pn + 1`.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -28,7 +33,7 @@ pub struct State {
     cc: reno::NewReno,
     pacer: pacer::Pacer,
     pmtud: pmtud::Pmtud,
-    packet_ceiling: pmtud::Maximum,
+    packet_ceiling: Maximum,
     probe: Option<(Packet, pmtud::Probe)>,
 }
 
@@ -39,13 +44,13 @@ pub struct Metrics<'a> {
 }
 
 impl State {
-    pub(in crate::conn) fn new(max_pmtu: pmtud::Maximum) -> Self {
+    pub(in crate::conn) fn new(max_pmtu: Maximum) -> Self {
         let cc = reno::NewReno::new(pmtud::BASE_PMTU);
         let pacer = pacer::Pacer::new(cc.window(), INITIAL_RTT, cc.mtu());
         Self {
             cc,
             pacer,
-            pmtud: pmtud::Pmtud::new(pmtud::Maximum::MIN),
+            pmtud: pmtud::Pmtud::new(Maximum::MIN),
             packet_ceiling: max_pmtu,
             probe: None,
         }
@@ -132,16 +137,27 @@ impl State {
             .reconfigure(now, self.cc.window(), rtt, self.cc.mtu());
     }
 
-    pub(in crate::conn) fn set_peer_max(&mut self, max: u64) -> Option<pmtud::Maximum> {
-        let capped = pmtud::Maximum::new(self.packet_ceiling.get().min(max))?;
-        self.packet_ceiling = capped;
-        self.pmtud.start(capped);
-        Some(capped)
+    pub(in crate::conn) fn set_peer_max(&mut self, max: u64) -> Result<(), conn::Error> {
+        self.packet_ceiling = Maximum::new(u64::from(self.packet_ceiling.get()).min(max))
+            .ok_or(conn::Error::TransportParameterMismatch)?;
+        self.pmtud.start(self.packet_ceiling);
+        Ok(())
     }
 
-    pub(in crate::conn) fn restart_path(&mut self) {
+    pub(in crate::conn) fn bind_path(&mut self, peer: Peer) {
+        if !peer.is_relayed() && peer.addr().ip().to_canonical().is_loopback() {
+            self.pacer.set_burst(
+                num::NonZero::<u64>::MIN.saturating_add(crate::conn::MAX_BATCH_PACKETS as u64 - 1),
+            );
+        }
+    }
+
+    pub(in crate::conn) fn restart_path(&mut self, peer: Option<Peer>) {
         *self = Self::new(self.packet_ceiling);
         self.pmtud = pmtud::Pmtud::new(self.packet_ceiling);
+        if let Some(peer) = peer {
+            self.bind_path(peer);
+        }
     }
 
     pub const fn metrics(&self) -> Metrics<'_> {

@@ -1,4 +1,3 @@
-use dope_quic::runtime::mux::handler::{Observe, SocketEvent};
 use dope_quic::runtime::mux::{Disposition, handler::Change};
 use std::{
     cell::{Cell, OnceCell},
@@ -151,19 +150,8 @@ impl<'d> handler::Handler<'d, 0, Vec<u8>, id::Driver<'d>> for Server<'_> {
         assert!(!self.0.server_closed.replace(true));
     }
 
-    fn observer(
-        self: Pin<&mut Self>,
-        interest: handler::Interest,
-    ) -> Option<impl for<'event> Observe<SocketEvent<'event, id::Driver<'d>, 0>>> {
-        matches!(interest, handler::Interest::Transport).then_some(self)
-    }
-}
-
-impl<'event, 'd> Observe<SocketEvent<'event, id::Driver<'d>, 0>> for Pin<&mut Server<'_>> {
-    fn observe(self, event: SocketEvent<'event, id::Driver<'d>, 0>) {
-        if let SocketEvent::Packet(_, error, _) = event {
-            self.0.record(0, Unexpected::Receive(error));
-        }
+    fn packet_error(self: Pin<&mut Self>, _: SocketAddr, error: errors::Receive, _: usize) {
+        self.0.record(0, Unexpected::Receive(error));
     }
 }
 

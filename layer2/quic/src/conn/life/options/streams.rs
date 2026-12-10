@@ -1,7 +1,7 @@
 use std::num;
 
 use crate::conn;
-use crate::conn::life::options::Invalid;
+use crate::conn::life::options::{Field, Invalid};
 use crate::wire::ranges;
 use conn::stream::{self, event::queue};
 
@@ -48,46 +48,42 @@ impl Streams {
             Err(error) => return Err(error),
         };
         let Some(recv) = Parts::new(self.receive_segments) else {
-            return Err(Invalid::ReceiveSegments {
-                actual: self.receive_segments,
-                minimum: 1,
-                maximum: conn::MAX_QUEUE_CAPACITY,
-            });
+            return Err(Invalid::new(
+                Field::ReceiveSegments,
+                self.receive_segments as u64,
+                1,
+                conn::MAX_QUEUE_CAPACITY as u64,
+            ));
         };
         let Some(bytes) = num::NonZero::new(self.max_send_bytes) else {
-            return Err(Invalid::SendBytes {
-                actual: self.max_send_bytes,
-                minimum: 1,
-                maximum: usize::MAX,
-            });
+            return Err(Invalid::new(Field::SendBytes, 0, 1, usize::MAX as u64));
         };
         let Some(resident) = num::NonZero::new(self.max_send_resident) else {
-            return Err(Invalid::SendResident {
-                actual: self.max_send_resident,
-                minimum: 1,
-                maximum: usize::MAX,
-            });
+            return Err(Invalid::new(Field::SendResident, 0, 1, usize::MAX as u64));
         };
         let Some(send) = Parts::new(self.send_segments) else {
-            return Err(Invalid::SendSegments {
-                actual: self.send_segments,
-                minimum: 1,
-                maximum: conn::MAX_QUEUE_CAPACITY,
-            });
+            return Err(Invalid::new(
+                Field::SendSegments,
+                self.send_segments as u64,
+                1,
+                conn::MAX_QUEUE_CAPACITY as u64,
+            ));
         };
         let Some(bidi) = stream::Count::from_usize(self.local_bidi) else {
-            return Err(Invalid::LocalBidi {
-                actual: self.local_bidi,
-                minimum: 0,
-                maximum: conn::MAX_STREAMS as usize,
-            });
+            return Err(Invalid::new(
+                Field::LocalBidi,
+                self.local_bidi as u64,
+                0,
+                conn::MAX_STREAMS,
+            ));
         };
         let Some(uni) = stream::Count::from_usize(self.local_uni) else {
-            return Err(Invalid::LocalUni {
-                actual: self.local_uni,
-                minimum: 0,
-                maximum: conn::MAX_STREAMS as usize,
-            });
+            return Err(Invalid::new(
+                Field::LocalUni,
+                self.local_uni as u64,
+                0,
+                conn::MAX_STREAMS,
+            ));
         };
         let local = [bidi, uni];
         Ok(Limits {
@@ -104,6 +100,10 @@ impl Streams {
 }
 
 impl Parts {
+    pub(in crate::conn) const fn nonzero(self) -> num::NonZero<usize> {
+        self.0
+    }
+
     const fn new(value: usize) -> Option<Self> {
         match num::NonZero::new(value) {
             Some(value) if value.get() <= conn::MAX_QUEUE_CAPACITY => Some(Self(value)),

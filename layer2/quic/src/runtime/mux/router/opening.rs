@@ -1,10 +1,13 @@
 use crate::{
-    conn::life::{initial, options},
+    conn::{
+        life::{initial, options},
+        wire::path::local::routes,
+    },
     errors,
     proto::datagram::Size,
     runtime::{
         mux::{
-            self, auth,
+            auth,
             router::{State, routing::issuer::Source as _},
         },
         routing::PeerRoute,
@@ -17,7 +20,7 @@ use std::time;
 
 pub(crate) struct Opening<'a, 'd, A: auth::Mode<'d, DOMAIN>, C, const DOMAIN: u8, B: stream::Recv> {
     pub(crate) root: &'a mut State<'d, A, C, DOMAIN, B>,
-    pub(crate) index: links::Index,
+    pub(crate) front: routes::raw::Front,
     pub(crate) limit: Size,
     pub(crate) now: time::Instant,
     local: (cid::Id, u64),
@@ -28,14 +31,14 @@ impl<'a, 'd, A: auth::Mode<'d, DOMAIN>, C, const DOMAIN: u8, B: stream::Recv>
 {
     pub(super) fn new(
         root: &'a mut State<'d, A, C, DOMAIN, B>,
-        index: links::Index,
+        front: routes::raw::Front,
         limit: Size,
         local: (cid::Id, u64),
         now: time::Instant,
     ) -> Self {
         Self {
             root,
-            index,
+            front,
             limit,
             local,
             now,
@@ -50,8 +53,11 @@ impl<'a, 'd, A: auth::Mode<'d, DOMAIN>, C, const DOMAIN: u8, B: stream::Recv>
         if root.lifecycle.shutting_down {
             return Err(errors::Preflight::Closed);
         }
-        let index = root.table.registry.entries.state()[mux::FREE_QUEUE]
-            .first()
+        let front = root
+            .table
+            .registry
+            .entries
+            .front()
             .ok_or(errors::Preflight::Capacity)?;
         let limit = root
             .binding
@@ -61,7 +67,7 @@ impl<'a, 'd, A: auth::Mode<'d, DOMAIN>, C, const DOMAIN: u8, B: stream::Recv>
             .binding
             .next_cid(&root.table.registry, None)
             .ok_or(errors::Preflight::IdentifierSpaceExhausted)?;
-        Ok(Self::new(root, index, limit, local, now))
+        Ok(Self::new(root, front, limit, local, now))
     }
 
     pub(super) fn request<'o>(
@@ -89,10 +95,10 @@ impl<'a, 'd, A: auth::Mode<'d, DOMAIN>, C, const DOMAIN: u8, B: stream::Recv>
         Ok((open, client))
     }
 
-    pub(crate) fn activate(self, alias: Option<(cid::Id, u64)>) {
-        self.root.table.publish_cids(self.index, self.local, alias);
+    pub(crate) fn activate(self, index: links::Index, alias: Option<(cid::Id, u64)>) {
+        self.root.table.publish_cids(index, self.local, alias);
         self.root
             .table
-            .settle(&mut self.root.binding, self.index, self.now, None);
+            .settle(&mut self.root.binding, index, self.now, None);
     }
 }

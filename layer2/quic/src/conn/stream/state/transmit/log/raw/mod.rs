@@ -5,12 +5,16 @@ use crate::conn::stream::state::transmit::log::{
 use crate::conn::{
     machine::storage::compact,
     output::journals::{self, pools},
-    stream::state::transmit::{self, queue},
+    stream::state::transmit::{self, FRAME_FIN, FRAME_HEADER, FRAME_WHOLE, queue},
 };
-use crate::stream::outbound::Written;
+use crate::{
+    stream::{outbound::Range, send::Boundary},
+    wire::varint,
+};
 use o3::depot::arena::slab::key;
 use o3::depot::capacity::{Count, Reason};
 use o3::depot::{self, array, index::Initialized, queue::links};
+use std::num::NonZero;
 
 mod pending;
 mod scan;
@@ -61,23 +65,8 @@ unsafe impl<const PLANE: usize> depot::raw::Hooks<PLANE> for Groups {
     }
 }
 
-pub(super) fn index<Tag>(key: key::Handle<Tag>) -> links::Index {
-    // SAFETY: every live key was admitted below the compact endpoint sentinel.
-    unsafe { depot::raw::Word::from_offset(key.index() as usize) }
-}
-
-unsafe fn group_at<'a>(core: &'a mut Groups, at: links::Index) -> GroupEntry<'a> {
-    unsafe { compact::raw::project(core, at) }
-}
-
-/// # Safety
-/// The index remains initialized in this exclusively borrowed node store.
-pub(super) unsafe fn node_at<'a>(core: &'a mut Nodes, at: links::Index) -> NodeEntry<'a> {
-    unsafe { compact::raw::project(core, at) }
-}
-
 fn unlink_group<const PLANE: usize>(group: &GroupEntry<'_>, queue: &links::raw::Chain) {
-    let at = index(*group.key());
+    let at = compact::raw::index(group);
     if compact::raw::read(group)
         .hook::<PLANE>()
         .is_linked(at.get())
@@ -97,7 +86,7 @@ fn next_group(groups: &Groups, nodes: &Nodes, next: Option<links::Index>) -> Opt
 
 fn unlink_probe(group: &GroupEntry<'_>, nodes: &Nodes, queues: &mut journal::Queues) {
     let key = *group.key();
-    let at = index(key);
+    let at = compact::raw::index(group);
     let hook = &compact::raw::read(group).probe;
     if hook.is_linked(at.get()) {
         if queues
@@ -147,7 +136,7 @@ pub(super) fn untrack(
     } else {
         &compact::raw::read(group).nodes.inflight
     };
-    let at = index(*node.key());
+    let at = compact::raw::index(node);
     if compact::raw::read(node).delivery.is_linked(at.get()) {
         unsafe { depot::raw::Hooks::<1>::chain_unlink(&**node.source(), queue, at).idle() };
         if carriers == 0 && compact::raw::read(group).active {
@@ -185,7 +174,7 @@ pub(super) fn cancel(mut group: GroupEntry<'_>, nodes: &Nodes, queues: &mut jour
             depot::raw::Hooks::<2>::chain_push(
                 &**group.source(),
                 &queues.reclaim,
-                index(*group.key()),
+                compact::raw::index(&group),
             );
         }
     }
@@ -205,7 +194,7 @@ pub(super) fn remove_node<'a, const ACTIVE: bool>(
         depot::raw::Hooks::<0>::chain_unlink(
             &**node.source(),
             &compact::raw::read(group).nodes.all,
-            index(*node.key()),
+            compact::raw::index(&node),
         );
     }
     compact::raw::discard(node);
@@ -234,14 +223,15 @@ pub(super) fn transfer<const RESEND: bool>(
     };
     let hooks = &**node.source();
     unsafe {
-        let detached = depot::raw::Hooks::<1>::chain_unlink(hooks, source, index(*node.key()));
+        let detached =
+            depot::raw::Hooks::<1>::chain_unlink(hooks, source, compact::raw::index(node));
         depot::raw::Hooks::<1>::push(hooks, detached, target);
     }
     if RESEND {
         if compact::raw::read(group).nodes.retry.is_empty() {
             unlink_group::<0>(group, &queues.retry);
         }
-        let at = index(*group.key());
+        let at = compact::raw::index(group);
         if !compact::raw::read(group).probe.is_linked(at.get()) {
             unsafe {
                 depot::raw::Hooks::<1>::chain_push(&**group.source(), &queues.probe.chain, at)
@@ -252,7 +242,7 @@ pub(super) fn transfer<const RESEND: bool>(
         if compact::raw::read(group).nodes.inflight.is_empty() {
             unlink_probe(group, node.source(), queues);
         }
-        let at = index(*group.key());
+        let at = compact::raw::index(group);
         if !compact::raw::read(group).retry.is_linked(at.get()) {
             unsafe { depot::raw::Hooks::<0>::chain_push(&**group.source(), &queues.retry, at) };
         }
@@ -276,10 +266,10 @@ pub(super) unsafe fn reclaim<const WHOLE: bool>(
     journal: &mut journal::Journal,
     head: links::Index,
 ) {
-    let mut group = unsafe { group_at(&mut journal.groups, head) };
+    let mut group: GroupEntry<'_> = unsafe { compact::raw::project(&mut journal.groups, head) };
     loop {
         let at = unsafe { compact::raw::read(&group).nodes.all.front_key() };
-        let node = unsafe { node_at(&mut journal.nodes, at) };
+        let node: NodeEntry<'_> = unsafe { compact::raw::project(&mut journal.nodes, at) };
         remove_node::<false>(node, &mut group, &mut journal.queues);
         if compact::raw::read(&group).len == 0 {
             unsafe {
@@ -328,8 +318,8 @@ pub(super) unsafe fn cancel_selected(
 }
 
 /// # Safety
-/// This unchanged emission retains the selections, scalar totals and capacities
-/// admitted by journal::reserve and the packet pools.
+/// The emission retains admitted selections, totals and capacities through seal.
+/// Partial fresh selections also retain their active link.
 pub(in crate::conn) unsafe fn commit_streams<const N: usize>(
     state: &mut transmit::State<'_>,
     entries: &mut array::Vec<journal::Entry, N>,
@@ -355,35 +345,47 @@ pub(in crate::conn) unsafe fn commit_streams<const N: usize>(
         };
         unsafe { pools::raw::push_stream(pools, packet, handle) };
     }
-    for &row in fresh {
+    for &[window, flags, low, high] in fresh {
         // SAFETY: the sealed packet retains this index in its unchanged scheduler window.
-        let owner = unsafe { *state.scratch_pending.get_unchecked(usize::from(row[0])) };
-        let live = unsafe {
-            depot::raw::Proof::<_, Initialized<journal::Insert>>::new((&mut state.map, owner))
+        let owner = unsafe { *state.scratch_pending.get_unchecked(usize::from(window)) };
+        // SAFETY: the frozen emission retains this exact occupied generation through seal.
+        let mut slot = unsafe { depot::raw::Project::project(&mut state.map.core, owner.0) };
+        let entry = slot.get_mut();
+        let extent = entry.pending;
+        let bytes = u16::from_le_bytes([low, high]);
+        let whole = flags & FRAME_WHOLE != 0;
+        let (prefix, pending) = if whole {
+            (extent, varint::Span::empty(extent.end()))
+        } else {
+            // SAFETY: the sealed row carries the prefix encoded from this unchanged span.
+            unsafe { varint::raw::split(extent, u64::from(bytes)) }
         };
-        let mut sender: queue::Occupied<'_, '_, journal::Insert> = live.into();
-        let written = Written::restore(row, sender.state().pending);
-        let (send, owner) = sender.group();
+        let fin = flags & FRAME_FIN != 0;
+        let boundary = if fin { Boundary::End } else { Boundary::More };
+        let range = Range::new(prefix, boundary);
+        let header = u16::from(flags & FRAME_HEADER);
+        let wire_len = NonZero::<u16>::MIN.saturating_add(bytes + (header - 1));
         let journal::Journal {
             nodes,
             groups,
             queues,
             ..
         } = &mut state.deliveries;
-        let mut group: GroupEntry<'_> = match *owner {
+        let mut group: GroupEntry<'_> = match entry.delivery_group {
             Some(id)
                 if matches!(
                     groups.get(id.index(), id.generation()),
-                    Some(group) if group.active && group.owner == send
+                    Some((_, group)) if group.active && group.owner == owner
                 ) =>
             unsafe { depot::raw::Proof::new((groups, id)) },
             _ => {
-                let group: GroupEntry<'_> = unsafe { compact::raw::insert(groups, send) };
-                *owner = Some(*group.key());
+                let group: GroupEntry<'_> = unsafe { compact::raw::insert(groups, owner) };
+                entry.delivery_group = Some(*group.key());
                 group
             }
         };
-        let node: NodeEntry<'_> = unsafe { compact::raw::insert(nodes, (*group.key(), &written)) };
+        let node: NodeEntry<'_> =
+            unsafe { compact::raw::insert(nodes, (*group.key(), range, wire_len)) };
         queues.ledger.active += 1;
         let key = *node.key();
         if compact::raw::read(&group).nodes.inflight.is_empty() {
@@ -391,7 +393,7 @@ pub(in crate::conn) unsafe fn commit_streams<const N: usize>(
                 depot::raw::Hooks::<1>::chain_push(
                     &**group.source(),
                     &queues.probe.chain,
-                    index(*group.key()),
+                    compact::raw::index(&group),
                 );
             }
         }
@@ -399,16 +401,22 @@ pub(in crate::conn) unsafe fn commit_streams<const N: usize>(
             depot::raw::Hooks::<0>::chain_push(
                 &**node.source(),
                 &compact::raw::read(&group).nodes.all,
-                index(key),
+                compact::raw::index(&node),
             );
             depot::raw::Hooks::<1>::chain_push(
                 &**node.source(),
                 &compact::raw::read(&group).nodes.inflight,
-                index(key),
+                compact::raw::index(&node),
             );
         }
         compact::raw::write(&mut group).len += 1;
-        sender.publish(written);
+        entry.pending = pending;
+        if fin {
+            entry.phase = queue::Phase::Sent;
+        }
+        if whole {
+            slot.set_active(false);
+        }
         unsafe { pools::raw::push_stream(pools, packet, key) };
     }
     state.map.data.pending = pending;
@@ -424,7 +432,7 @@ pub(super) fn active_group(
     groups: &mut Groups,
     key: key::Handle<GroupTag>,
 ) -> Option<GroupEntry<'_>> {
-    if !groups.get(key.index(), key.generation())?.active {
+    if !groups.get(key.index(), key.generation())?.1.active {
         return None;
     }
     // SAFETY: the live generation and its active state were checked under this loan.

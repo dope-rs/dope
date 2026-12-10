@@ -1,4 +1,7 @@
-use crate::conn::output;
+use crate::conn::{
+    output::{self, journals::table},
+    wire::path,
+};
 use crate::wire::packet::header::Payload;
 use o3::buffer;
 use std::{num::NonZero, time};
@@ -43,13 +46,14 @@ pub(in crate::conn) enum CryptoIntent {
 pub(in crate::conn) enum AppIntent {
     AckOnly,
     CongestionControlledPacket,
-    CongestionControlledDatagram,
+    CongestionControlledDatagram(Option<usize>),
 }
 
-pub(in crate::conn::output::transmit) enum Pooled {
+pub(in crate::conn::output::transmit) enum Pooled<'a> {
     Ready {
         number: numbers::Packet,
         limit: NonZero<usize>,
+        entry: table::Vacant<'a, kind::OneRtt>,
     },
     Paced(time::Instant),
 }
@@ -58,8 +62,7 @@ fn is_isolated<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
     conn: &conn::Machine<'_, DOMAIN, B, TRACKED>,
 ) -> bool {
     let egress = &conn.protocol.egress;
-    !egress.lifecycle.state.is_closing()
-        && !egress.derived.is_pending()
+    !egress.derived.is_pending()
         && !conn.streams.state.receive.has_ctrl(&conn.protocol.control)
         && !conn.protocol.control.storage.has_sendable()
         && !egress.recovery.probe.allowance.is_armed()
@@ -86,56 +89,47 @@ pub(in crate::conn) fn next_probe<const DOMAIN: u8, B: stream::Recv, const TRACK
     metrics.next_probe(NonZero::new(ceiling as u16)?)
 }
 
-/// Shares admission between direct publication and externally retained retries.
-pub(in crate::conn::output::transmit) fn pooled<
-    const DOMAIN: u8,
-    B: stream::Recv,
-    const TRACKED: usize,
->(
+pub(super) fn can_pool<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
     conn: &conn::Machine<'_, DOMAIN, B, TRACKED>,
+) -> bool {
+    conn.protocol.egress.datagrams.pending_datagrams.is_empty() && is_isolated(conn)
+}
+
+pub(super) fn pooled<'a>(
+    egress: &'a mut output::Egress,
+    path: &path::State,
     now: time::Instant,
     max: NonZero<usize>,
-) -> Option<Pooled> {
-    let egress = &conn.protocol.egress;
-    if !egress.datagrams.pending_datagrams.is_empty() || !is_isolated(conn) {
-        return None;
-    }
-    let number = conn::Epoch::Application
-        .bind(&egress.recovery.spaces)
-        .next()?;
-    if !can_track(egress) {
-        return None;
-    }
+) -> Option<Pooled<'a>> {
+    let space = conn::Epoch::Application.bind(&egress.recovery.spaces);
+    let table = &mut egress.recovery.packet_journals;
+    let flight = table.flight();
+    let (number, entry) = table.datagram(space)?;
     let normal = max
         .get()
         .min(egress.cc.metrics().current_mtu() as usize)
-        .min(usize::from(conn.protocol.path.address.max_payload().get()));
-    let limit = NonZero::new(limit(
-        &egress.activity,
-        conn.protocol.path.address.overhead(),
-        normal,
-    )?)?;
-    let flight = egress.recovery.packet_journals.flight();
+        .min(usize::from(path.address.max_payload().get()));
+    let limit = NonZero::new(egress.activity.limit(&path.address, normal)?)?;
     if !egress.cc.allows_send(now, flight) {
         if egress.cc.has_window(flight) {
             return egress.cc.release().map(Pooled::Paced);
         }
         return None;
     }
-    Some(Pooled::Ready { number, limit })
+    Some(Pooled::Ready {
+        number,
+        limit,
+        entry,
+    })
 }
 
 /// Selects GSO only when exact byte ledgers predict a useful train.
 pub(crate) fn is_gso_ready<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
     conn: &conn::Machine<'_, DOMAIN, B, TRACKED>,
     bytes: usize,
-    packets: usize,
 ) -> bool {
     let egress = &conn.protocol.egress;
     let queue = &egress.datagrams.pending_datagrams;
-    if packets <= 1 {
-        return true;
-    }
     if queue.is_empty() {
         let streams = &conn.streams.state.transmit;
         let pn_len = conn::Epoch::Application
@@ -146,10 +140,10 @@ pub(crate) fn is_gso_ready<const DOMAIN: u8, B: stream::Recv, const TRACKED: usi
             });
         let payload =
             bytes.saturating_sub(1 + conn.protocol.path.peer.id().len() + pn_len + conn::TAG_LEN);
-        return streams.deliveries.has_floor(payload, packets)
-            || streams.map.pending() > bytes.saturating_mul(packets - 1);
+        return streams.deliveries.has_floor(payload, 4)
+            || streams.map.pending() > bytes.saturating_mul(3);
     }
-    egress.datagrams.bytes() > bytes.saturating_mul(packets - 1)
+    egress.datagrams.bytes() > bytes.saturating_mul(3)
 }
 
 /// Returns an isolated DATAGRAM wire size safe for cross-connection GSO.
@@ -159,8 +153,10 @@ pub(crate) fn gso_len<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
     max: usize,
 ) -> Option<usize> {
     let egress = &conn.protocol.egress;
+    let payload = egress.datagrams.pending_datagrams.front()?.len();
     let path = &conn.protocol.path;
     if !conn.protocol.handshake.keys.has_write()
+        || egress.lifecycle.state.is_closing()
         || !is_isolated(conn)
         || conn.receive.packet_numbers.has_ack::<kind::OneRtt>()
         || conn.protocol.control.has_output()
@@ -168,7 +164,6 @@ pub(crate) fn gso_len<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
     {
         return None;
     }
-    let payload = egress.datagrams.pending_datagrams.front()?.len();
     let number = conn::Epoch::Application
         .bind(&egress.recovery.spaces)
         .next()?;
@@ -178,7 +173,7 @@ pub(crate) fn gso_len<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
     let normal = max
         .min(egress.cc.metrics().current_mtu() as usize)
         .min(usize::from(path.address.max_payload().get()));
-    let allowed = limit(&egress.activity, path.address.overhead(), normal)?;
+    let allowed = egress.activity.limit(&path.address, normal)?;
     (packet <= allowed).then_some(packet)
 }
 
@@ -188,10 +183,7 @@ pub(crate) fn can_send<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
 ) -> bool {
     let egress = &conn.protocol.egress;
     let flight = egress.recovery.packet_journals.flight();
-    egress
-        .activity
-        .available(conn.protocol.path.address.overhead())
-        != 0
+    egress.activity.available(&conn.protocol.path.address) != 0
         && egress.cc.allows_send(now, flight)
 }
 
@@ -212,7 +204,7 @@ pub(in crate::conn::output::transmit) fn plan_crypto<
             .protocol
             .egress
             .activity
-            .available(conn.protocol.path.address.overhead())
+            .available(&conn.protocol.path.address)
             != 0
     {
         CryptoIntent::AckOnly
@@ -225,51 +217,37 @@ pub(in crate::conn::output::transmit) fn plan_crypto<
 /// Projects one Application-space send from authoritative owner ledgers.
 /// Ordering preserves ACK coalescing when an in-flight packet may be sent,
 /// but falls back to a physically ACK-only packet when cwnd/pacing blocks.
-pub(in crate::conn) fn plan_app<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
+pub(super) fn plan_app<const GSO: bool, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
     conn: &conn::Machine<'_, DOMAIN, B, TRACKED>,
     now: time::Instant,
 ) -> Option<AppIntent> {
-    if !conn.protocol.handshake.keys.has_write() {
-        return None;
-    }
-    let ack = conn
-        .receive
-        .packet_numbers
-        .is_ack_ready::<kind::OneRtt>(now)
-        && fit::can_app::<true, DOMAIN, B, TRACKED>(conn, now, AppIntent::AckOnly);
-    if ack && conn.protocol.control.has_output() {
+    let protocol = &conn.protocol;
+    let crypto = &protocol.handshake.crypto;
+    let due = !GSO && fit::can_app::<{ fit::ACK }, true, false, _, _, _>(conn, now);
+    if due && protocol.control.has_output() {
         return Some(AppIntent::AckOnly);
     }
-    let can_send = can_send(conn, now);
-    let packet = conn.protocol.control.storage.has_sendable()
-        || conn
-            .protocol
-            .handshake
-            .crypto
-            .has_sendable(conn::Epoch::Application)
-        || conn.streams.state.transmit.deliveries.has_retry()
-        || conn.streams.state.transmit.has_snapshot();
-    if can_send {
-        if packet
-            && fit::can_app::<true, DOMAIN, B, TRACKED>(
-                conn,
-                now,
-                AppIntent::CongestionControlledPacket,
-            )
+    if can_send(conn, now) {
+        if (protocol.control.storage.has_sendable()
+            || crypto.has_sendable(conn::Epoch::Application)
+            || conn.streams.state.transmit.deliveries.has_retry()
+            || conn.streams.state.transmit.has_snapshot())
+            && fit::can_app::<{ fit::PACKET }, false, GSO, _, _, _>(conn, now)
         {
             return Some(AppIntent::CongestionControlledPacket);
         }
-        if !conn.protocol.egress.datagrams.pending_datagrams.is_empty()
-            && fit::can_app::<true, DOMAIN, B, TRACKED>(
-                conn,
-                now,
-                AppIntent::CongestionControlledDatagram,
-            )
+        if let Some(data) = protocol.egress.datagrams.pending_datagrams.front()
+            && fit::can_app::<{ fit::DATAGRAM }, false, false, _, _, _>(conn, now)
         {
-            return Some(AppIntent::CongestionControlledDatagram);
+            let payload = conn.view().payload_max();
+            let fits = payload.is_some_and(|max| data.len() <= max);
+            if fits || can_track(&protocol.egress) {
+                return Some(AppIntent::CongestionControlledDatagram(payload));
+            }
         }
     }
-    ack.then_some(AppIntent::AckOnly)
+    (due || (GSO && fit::can_app::<{ fit::ACK }, true, false, _, _, _>(conn, now)))
+        .then_some(AppIntent::AckOnly)
 }
 
 fn has_crypto<K: numbers::AckSpace, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
@@ -329,15 +307,14 @@ pub(crate) fn deadline<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
         return None;
     }
     if let Some(close) = egress.lifecycle.close() {
-        let max = limit(
-            &egress.activity,
-            path.address.overhead(),
-            egress.cc.metrics().current_mtu() as usize,
-        )?;
+        let max = egress
+            .activity
+            .limit(&path.address, egress.cc.metrics().current_mtu() as usize)?;
         let (epoch, limit) = if let Some(write) = keys.write() {
             let epoch = conn::Epoch::Application;
             let number = epoch.bind(&egress.recovery.spaces).next()?;
             let header = short::Ref::new(
+                [],
                 path.peer.id().as_ref_id(),
                 number.encoding(),
                 write.is_key_phase(),
@@ -358,7 +335,7 @@ pub(crate) fn deadline<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
         builder::Close::admit(close, epoch, limit)?;
         return Some(now);
     }
-    let amplify = egress.activity.available(path.address.overhead()) != 0;
+    let amplify = egress.activity.available(&path.address) != 0;
     if egress.recovery.probe.allowance.is_armed()
         && egress
             .recovery
@@ -375,12 +352,7 @@ pub(crate) fn deadline<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
                 now,
                 CryptoIntent::AckOnly,
             )
-            || (keys.has_write()
-                && conn
-                    .receive
-                    .packet_numbers
-                    .is_ack_ready::<kind::OneRtt>(now)
-                && fit::can_app::<true, DOMAIN, B, TRACKED>(conn, now, AppIntent::AckOnly)))
+            || (keys.has_write() && fit::can_app::<{ fit::ACK }, true, false, _, _, _>(conn, now)))
     {
         return Some(now);
     }
@@ -388,7 +360,7 @@ pub(crate) fn deadline<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
     let ack_at = if keys.has_write()
         && amplify
         && let Some(at) = conn.receive.packet_numbers.ack_deadline()
-        && fit::can_app::<false, DOMAIN, B, TRACKED>(conn, now, AppIntent::AckOnly)
+        && fit::can_app::<{ fit::ACK }, false, false, _, _, _>(conn, now)
     {
         Some(at)
     } else {
@@ -454,10 +426,15 @@ pub(in crate::conn) fn reconcile<const DOMAIN: u8, B: stream::Recv, const TRACKE
         conn.mark(conn::Effects::SCHEDULER);
         return None;
     }
-    if !conn.protocol.handshake.keys.has_write() {
+    if !conn.protocol.handshake.keys.has_write() || !can_pool(conn) {
         return None;
     }
-    match pooled(conn, now, NonZero::<usize>::MAX)? {
+    match pooled(
+        &mut conn.protocol.egress,
+        &conn.protocol.path,
+        now,
+        NonZero::<usize>::MAX,
+    )? {
         Pooled::Paced(due) => return Some(due),
         Pooled::Ready { .. } => {}
     }
@@ -474,15 +451,5 @@ pub(super) fn can_track(egress: &output::Egress) -> bool {
     egress
         .recovery
         .packet_journals
-        .has_room_for(conn::Epoch::Application, pn, 2)
-}
-
-pub(super) fn limit(activity: &output::Activity, overhead: usize, request: usize) -> Option<usize> {
-    let credit = activity.available(overhead);
-    let ceiling = if credit < request as u64 {
-        credit as usize
-    } else {
-        request
-    };
-    (ceiling != 0).then_some(ceiling)
+        .can_append(conn::Epoch::Application, pn, 1)
 }

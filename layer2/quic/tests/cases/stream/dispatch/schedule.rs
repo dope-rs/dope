@@ -82,148 +82,225 @@ fn packed_loss() -> Result<(), peer::Setup> {
 }
 
 fn packed<const LOST: bool>() -> Result<(), peer::Setup> {
-    let mut config = Config::new(64, 4_096, 0, 17);
-    config.local = Some([0, 17]);
-    let params = config.try_build()?;
-    let delay = Duration::from_millis(u64::from(params.params().timing().ack_ms()));
-    let Connections(mut server, mut client, mut work) = Connections::try_new(
-        params,
-        config.try_build()?,
-        cid::Id::try_from([0x71; 8]).map_err(peer::Setup::Id)?,
-    )?;
-    client.access(|mut client| {
-        server.access(|mut server| {
-            let streams: [_; 17] = array::from_fn(|index| {
-                let stream = client.sender().open_uni().expect("stream");
-                if LOST {
-                    let parts = (
-                        send::Buffer::Owned(vec![index as u8]),
-                        None,
-                        send::Boundary::End,
-                    );
-                    assert!(matches!(
-                        client.sender().try_send(stream, parts),
-                        SendOutcome::Accepted
-                    ));
-                } else {
-                    client.sender().send(stream, &[index as u8]).expect("byte");
-                    client.sender().finish(stream).expect("FIN");
-                }
-                stream.id()
-            });
-            let admitted = *client.view().send().charge();
-            let mut bytes = Vec::new();
-            let mut ranges = Vec::new();
-            let mut now = client.view().send_at(Instant::now());
-            {
-                let (mut packets, result) =
-                    client
-                        .packets()
-                        .send_into(&mut bytes, &mut ranges, now, 1, 1_200);
-                result.expect("one packet");
-                let first = packets.next().expect("sealed packet");
-                if !LOST {
-                    server
-                        .packets()
-                        .recv(&mut work, first, now)
-                        .expect("peer input");
-                }
-            }
-            if LOST {
-                assert_eq!((admitted.wire_bytes, admitted.segments), (17, 17));
-                assert!(admitted.resident_bytes >= 17);
-                for marker in 0..3 {
-                    client
-                        .packets()
-                        .try_datagram(vec![marker])
-                        .expect("gap marker");
-                    now = client.view().send_at(now + Duration::from_millis(1));
-                    let (mut packets, result) =
-                        client
-                            .packets()
-                            .send_into(&mut bytes, &mut ranges, now, 1, 1_200);
-                    result.expect("marker output");
-                    let packet = packets.next().expect("sealed marker");
-                    server
-                        .packets()
-                        .recv(&mut work, packet, now)
-                        .expect("marker input");
-                    assert_eq!(
-                        server.packets().pop_datagram().as_deref(),
-                        Some(&[marker][..])
-                    );
-                }
-                now = server
-                    .view()
-                    .send_at(now + delay + Duration::from_millis(1));
-                let (packets, result) = server.packets().send(now);
-                result.expect("gap ACK output");
-                assert!(!packets.is_empty());
-                for mut packet in packets {
-                    client
-                        .packets()
-                        .recv(&mut work, packet.as_mut(), now)
-                        .expect("gap ACK");
-                }
-                let journals = &client.view().output().recovery.packet_journals;
-                assert_eq!(journals.count(Epoch::Application), 0);
-                assert!(
-                    streams
-                        .iter()
-                        .all(|&id| !server.view().try_fin(id).expect("peer FIN"))
-                );
-                for expected in [16, 17] {
-                    now = client.view().send_at(now + Duration::from_millis(1));
-                    let (mut packets, result) =
-                        client
-                            .packets()
-                            .send_into(&mut bytes, &mut ranges, now, 1, 1_200);
-                    result.expect("retransmission");
-                    let packet = packets.next().expect("sealed retransmission");
-                    server
-                        .packets()
-                        .recv(&mut work, packet, now)
-                        .expect("peer retry input");
-                    let finished = streams
-                        .iter()
-                        .filter(|&&id| server.view().try_fin(id).expect("peer FIN"));
-                    assert_eq!(finished.count(), expected);
-                }
-            }
-            assert!(*client.view().send().charge() == admitted);
-            for (index, id) in streams.iter().copied().enumerate() {
-                let stream = server.registry().resolve_recv(id).expect("peer stream");
-                assert_eq!(
-                    server.receiver().recv(stream, ()).as_deref(),
-                    Some(&[index as u8][..])
-                );
-                assert!(server.view().try_fin(id).expect("peer FIN"));
-                assert_eq!(client.view().try_buffered(id).expect("awaiting ACK"), 1);
-                assert!(!client.view().try_done(id).expect("awaiting FIN ACK"));
-            }
-            let ack_at = server
-                .view()
-                .send_at(now + delay + Duration::from_millis(1));
-            let (packets, result) = server.packets().send(ack_at);
-            result.expect("ACK output");
-            for mut packet in packets {
-                client
-                    .packets()
-                    .recv(&mut work, packet.as_mut(), ack_at)
-                    .expect("ACK input");
-            }
-            for id in streams {
-                assert_eq!(client.view().try_buffered(id).expect("released byte"), 0);
-                assert!(client.view().try_done(id).expect("acknowledged FIN"));
-            }
-            assert!(*client.view().send().charge() == Default::default());
-            if LOST {
-                let journals = &client.view().output().recovery.packet_journals;
-                assert_eq!(journals.count(Epoch::Application), 0);
-            }
-        });
-    });
-    Ok(())
+    use dope::core::driver::{life::domain, settings, storage::Roots};
+    use dope_test::{alloc::Tracker, reclaim::Events};
+    use o3::buffer::storage::provided::raw::Arena;
+    use std::num::NonZeroU32;
+    use zeroize::Zeroizing;
+
+    let mut owner = Zeroizing::new(vec![1u8; 32]);
+    owner.truncate(1);
+    let pointer = owner.as_ptr();
+    let capacity = owner.capacity();
+    let upload = [0u8];
+    let upload = upload.as_slice();
+    let mut arena = Arena::try_allocate(NonZeroU32::MIN)
+        .expect("application slot")
+        .initialize(());
+    let mut place = domain::Place::default();
+    let settings = settings::Config::default().with_domains(settings::Domain::fixed::<1>());
+    domain::Generation::try_new(settings, &mut place)
+        .unwrap_or_else(|error| panic!("driver: {:?}", error.kind()))
+        .scope(
+            &mut arena,
+            |Roots(root), core| {
+                let budget = core
+                    .driver()
+                    .storage()
+                    .allocator()
+                    .try_budget(capacity)
+                    .expect("resident domain");
+                let mut config = Config::new(64, 4_096, 0, 17);
+                config.local = Some([0, 17]);
+                let params = config.try_build()?;
+                let delay = Duration::from_millis(u64::from(params.params().timing().ack_ms()));
+                let Connections(mut server, mut client, mut work) = Connections::try_new(
+                    params,
+                    config.try_build()?,
+                    cid::Id::try_from([0x71; 8]).map_err(peer::Setup::Id)?,
+                )?;
+                client.access(|mut client| {
+                    server.access(|mut server| {
+                        let provided = Tracker::no_alloc(|| {
+                            let loan = root
+                                .vacant()
+                                .expect("application slot")
+                                .try_insert(owner, u32::try_from(capacity).expect("capacity"))
+                                .map_err(|error| error.discard())
+                                .expect("original owner");
+                            let account = loan
+                                .into_shared()
+                                .try_account(&budget)
+                                .expect("resident charge");
+                            assert_eq!(account.as_ref().as_ptr(), pointer);
+                            [upload.into(), account.into()].map(|owner| {
+                                send::Buffer::Retained(
+                                    segments::raw::Data::<'_, (), Infallible>::new(owner)
+                                        .expect("nonempty input"),
+                                )
+                            })
+                        });
+                        let mut provided = provided.into_iter();
+                        let streams: [_; 17] = array::from_fn(|index| {
+                            let stream = client.sender().open_uni().expect("stream");
+                            if let Some(part) = provided.next() {
+                                Tracker::no_alloc(|| {
+                                    assert!(matches!(
+                                        client
+                                            .sender()
+                                            .try_send(stream, (part, None, send::Boundary::End)),
+                                        SendOutcome::Accepted
+                                    ))
+                                });
+                            } else if LOST {
+                                let parts = (
+                                    send::Buffer::Owned(vec![index as u8]),
+                                    None,
+                                    send::Boundary::End,
+                                );
+                                assert!(matches!(
+                                    client.sender().try_send(stream, parts),
+                                    SendOutcome::Accepted
+                                ));
+                            } else {
+                                client.sender().send(stream, &[index as u8]).expect("byte");
+                                client.sender().finish(stream).expect("FIN");
+                            }
+                            stream.id()
+                        });
+                        let admitted = *client.view().send().charge();
+                        let mut bytes = Vec::new();
+                        let mut ranges = Vec::new();
+                        let mut now = client.view().send_at(Instant::now());
+                        {
+                            let (mut packets, result) =
+                                client
+                                    .packets()
+                                    .send_into(&mut bytes, &mut ranges, now, 1, 1_200);
+                            result.expect("one packet");
+                            let first = packets.next().expect("sealed packet");
+                            if !LOST {
+                                server
+                                    .packets()
+                                    .recv(&mut work, first, now)
+                                    .expect("peer input");
+                            }
+                        }
+                        assert!(root.pop_returned().is_none());
+                        assert_eq!(budget.resident(), capacity);
+                        if LOST {
+                            assert_eq!((admitted.wire_bytes, admitted.segments), (17, 17));
+                            assert!(admitted.resident_bytes >= 17);
+                            for marker in 0..3 {
+                                client
+                                    .packets()
+                                    .try_datagram(vec![marker])
+                                    .expect("gap marker");
+                                now = client.view().send_at(now + Duration::from_millis(1));
+                                let (mut packets, result) = client.packets().send_into(
+                                    &mut bytes,
+                                    &mut ranges,
+                                    now,
+                                    1,
+                                    1_200,
+                                );
+                                result.expect("marker output");
+                                let packet = packets.next().expect("sealed marker");
+                                server
+                                    .packets()
+                                    .recv(&mut work, packet, now)
+                                    .expect("marker input");
+                                assert_eq!(
+                                    server.packets().pop_datagram().as_deref(),
+                                    Some(&[marker][..])
+                                );
+                            }
+                            now = server
+                                .view()
+                                .send_at(now + delay + Duration::from_millis(1));
+                            let (packets, result) = server.packets().send(now);
+                            result.expect("gap ACK output");
+                            assert!(!packets.is_empty());
+                            for mut packet in packets {
+                                client
+                                    .packets()
+                                    .recv(&mut work, packet.as_mut(), now)
+                                    .expect("gap ACK");
+                            }
+                            let journals = &client.view().output().recovery.packet_journals;
+                            assert_eq!(journals.count(Epoch::Application), 0);
+                            assert!(
+                                streams
+                                    .iter()
+                                    .all(|&id| !server.view().try_fin(id).expect("peer FIN"))
+                            );
+                            assert!(root.pop_returned().is_none());
+                            assert_eq!(budget.resident(), capacity);
+                            for expected in [16, 17] {
+                                now = client.view().send_at(now + Duration::from_millis(1));
+                                let (mut packets, result) = client.packets().send_into(
+                                    &mut bytes,
+                                    &mut ranges,
+                                    now,
+                                    1,
+                                    1_200,
+                                );
+                                result.expect("retransmission");
+                                let packet = packets.next().expect("sealed retransmission");
+                                server
+                                    .packets()
+                                    .recv(&mut work, packet, now)
+                                    .expect("peer retry input");
+                                let finished = streams
+                                    .iter()
+                                    .filter(|&&id| server.view().try_fin(id).expect("peer FIN"));
+                                assert_eq!(finished.count(), expected);
+                            }
+                        }
+                        assert!(*client.view().send().charge() == admitted);
+                        for (index, id) in streams.iter().copied().enumerate() {
+                            let stream = server.registry().resolve_recv(id).expect("peer stream");
+                            assert_eq!(
+                                server.receiver().recv(stream, ()).as_deref(),
+                                Some(&[index as u8][..])
+                            );
+                            assert!(server.view().try_fin(id).expect("peer FIN"));
+                            assert_eq!(client.view().try_buffered(id).expect("awaiting ACK"), 1);
+                            assert!(!client.view().try_done(id).expect("awaiting FIN ACK"));
+                        }
+                        let ack_at = server
+                            .view()
+                            .send_at(now + delay + Duration::from_millis(1));
+                        let (packets, result) = server.packets().send(ack_at);
+                        result.expect("ACK output");
+                        for mut packet in packets {
+                            client
+                                .packets()
+                                .recv(&mut work, packet.as_mut(), ack_at)
+                                .expect("ACK input");
+                        }
+                        for id in streams {
+                            assert_eq!(client.view().try_buffered(id).expect("released byte"), 0);
+                            assert!(client.view().try_done(id).expect("acknowledged FIN"));
+                        }
+                        assert!(*client.view().send().charge() == Default::default());
+                        let returned = root.pop_returned().expect("ACK releases original owner");
+                        assert_eq!(returned.as_ptr(), pointer);
+                        assert_eq!(returned.as_slice(), &[1]);
+                        assert_eq!(budget.resident(), 0);
+                        drop(returned);
+                        assert!(root.pop_returned().is_none());
+                        if LOST {
+                            let journals = &client.view().output().recovery.packet_journals;
+                            assert_eq!(journals.count(Epoch::Application), 0);
+                        }
+                    });
+                });
+                Ok(())
+            },
+            &mut Events::default(),
+        )
+        .unwrap_or_else(|error| panic!("retirement: {:?}", error.cause()))
 }
 
 #[test]

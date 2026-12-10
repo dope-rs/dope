@@ -30,7 +30,6 @@ use dope_quic::{
         varint::VarInt,
     },
 };
-use dope_test::harness::Executor;
 use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
@@ -91,14 +90,12 @@ fn check(widths: &[usize], targets: usize, lengths: &[usize], lost: usize) {
     let plan =
         server::Plan::<0, receive::Copied>::new(BIND, server, options, limits).expect("server");
     let settings = retry::Events::settings(32, plan.as_ref()).expect("native claims");
-    let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
-    let (source, stop) = shutdown::Pair::new().expect("shutdown").split();
-    Executor(source, settings)
-        .try_run(&mut teardown, |core| {
+    recovery::Teardown::new([Id::fixed::<0>()])
+        .try_drive(settings, |core, stop| {
             let mut events = Events::default();
             let server = plan.bind(&mut events, core.driver()).expect("bound server");
             session::PROPAGATE
-                .run_for(core, server, TIMEOUT, |app| {
+                .run(core, server, TIMEOUT, |app| {
                     let remote = app.inspect().get_ref().local_addr();
                     for (index, peer) in peers.iter_mut().enumerate() {
                         udp::send(
@@ -112,16 +109,14 @@ fn check(widths: &[usize], targets: usize, lengths: &[usize], lost: usize) {
                     if targets == 1 && peers.len() == 4 {
                         check_partial_receive(app, &sockets[0], remote, &mut peers[0], owner);
                     }
-                    stop.fire().expect("shutdown signal");
-                    app.run(TIMEOUT).map(|_| ())
+                    recovery::Teardown::try_finish(app, stop)
                 })
                 .expect("session retirement")
                 .expect("native application");
             assert!(events.error.is_none(), "{:?}", events.error);
             assert!(events.transmitted.is_empty(), "{:?}", events.transmitted);
         })
-        .expect("driver retirement");
-    teardown.verify().expect("native receive retirement");
+        .expect("QUIC driver and receive retirement");
 }
 
 fn transfer<'d>(

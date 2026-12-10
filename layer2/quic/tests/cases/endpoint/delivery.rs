@@ -1,9 +1,9 @@
 use crate::common::{
     peer::udp,
     protocol, recovery,
-    retry::BIND,
+    retry::{BIND, Events},
     suite::{
-        mux::dispatch::Defer,
+        mux::dispatch::{Defer, Deferrals},
         peers::{
             cid,
             packet::{
@@ -13,27 +13,14 @@ use crate::common::{
         },
     },
 };
-use dope::{
-    core::{
-        driver::{
-            route::Id,
-            settings::{self, claim::Needs},
-        },
-        executor::session::PROPAGATE,
-    },
-    runtime::shutdown,
-};
+use dope::core::{driver::route::Id, executor::session::PROPAGATE, io::datagram::payload::Len};
 use dope_quic::{
     conn::{Epoch, life::options::Options, stream::Event},
     errors::Code,
     proto::param,
-    runtime::{
-        endpoint::{config::Config, server},
-        receive,
-    },
+    runtime::{endpoint::server, receive},
     wire::stream,
 };
-use dope_test::harness::Executor;
 use dope_test::harness::{observe::VecCellExt as _, peer::udp::Socket, scenario::TIMEOUT};
 use std::rc::Rc;
 
@@ -57,15 +44,12 @@ fn deferred_reset() {
         protocol::DISPATCH,
     )
     .expect("server");
-    let settings = Needs::from_tree(plan.as_ref())
-        .expect("claim")
-        .apply_exact(Config::driver(settings::Datagram::fixed::<32, 2048>()))
-        .expect("settings");
+    let settings =
+        Events::layout::<true>(32, Len::fixed::<2048>(), plan.as_ref()).expect("settings");
     let socket = Socket::bind(BIND).expect("peer socket");
     socket.nonblock(true);
-    let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     recovery::Teardown::new([Id::fixed::<0>()])
-        .try_run(Executor(source, settings), |core| {
+        .try_drive(settings, |core, stop| {
             let deadline = core
                 .driver_ref()
                 .clock()
@@ -77,7 +61,7 @@ fn deferred_reset() {
             let endpoint = plan.bind(defer, core.driver()).expect("install");
             let remote = endpoint.local_addr();
             PROPAGATE
-                .run_for(core, endpoint, TIMEOUT, |app| {
+                .run(core, endpoint, TIMEOUT, |app| {
                     let _ = cid::handshake(app, &mut peer, &socket, remote, &initial, deadline)
                         .expect("peer exchange");
                     while state.established.is_empty() {
@@ -197,13 +181,154 @@ fn deferred_reset() {
                         cid::advance(app, deadline).expect("peer exchange");
                     }
                     assert!(!state.certificates.get());
-                    stop.fire().expect("shutdown");
-                    app.run(TIMEOUT).map(|_| ())
+                    recovery::Teardown::try_finish(app, stop)
                 })
                 .expect("native retirement")
                 .expect("application");
             assert!(state.error.borrow().is_none(), "{:?}", state.error.borrow());
         })
-        .expect("driver retirement")
-        .expect("receive reclaimed");
+        .expect("QUIC driver and receive retirement");
+}
+
+fn request(frames: &mut Vec<u8>, ordinal: u16) {
+    frames.push(0x0b);
+    frames.extend((0x4000 | (ordinal * 4)).to_be_bytes());
+    frames.extend([1, b'r']);
+}
+
+fn readable(ordinal: u16) -> Event {
+    Event::Readable {
+        id: stream::Id::new(u64::from(ordinal) * 4).expect("client bidi stream"),
+    }
+}
+
+fn delivered(state: &Deferrals<'_>) -> Vec<Event> {
+    let history = state.attempts.take();
+    let events = history.iter().map(|&(_, event, _)| event).collect();
+    state.attempts.set(history);
+    events
+}
+
+#[test]
+fn batched_events() {
+    let (client, server, _) = protocol::configs::<0x3b, 8>().expect("TLS");
+    let params = param::Set::builder()
+        .idle_ms(30_000)
+        .initial_data(1 << 20)
+        .local_bidi(1 << 20)
+        .remote_bidi(1 << 20)
+        .bidi_count(512)
+        .datagram(Some(1200))
+        .try_build()
+        .expect("parameters");
+    let mut peer = packet::Session::try_new(client, &params).expect("wire client");
+    let initial = peer.initial().expect("Initial");
+    let plan = server::Plan::<0, receive::Copied>::new(
+        BIND,
+        server,
+        Options::try_from(params).expect("options"),
+        protocol::DISPATCH,
+    )
+    .expect("server");
+    let settings =
+        Events::layout::<true>(32, Len::fixed::<2048>(), plan.as_ref()).expect("settings");
+    let socket = Socket::bind(BIND).expect("peer socket");
+    socket.nonblock(true);
+    recovery::Teardown::new([Id::fixed::<0>()])
+        .try_drive(settings, |core, stop| {
+            let deadline = core
+                .driver_ref()
+                .clock()
+                .now()
+                .try_add(TIMEOUT)
+                .expect("deadline");
+            let defer = Defer::default();
+            let state = Rc::clone(&defer.state);
+            let endpoint = plan.bind(defer, core.driver()).expect("install");
+            let remote = endpoint.local_addr();
+            PROPAGATE
+                .run(core, endpoint, TIMEOUT, |app| {
+                    let _ = cid::handshake(app, &mut peer, &socket, remote, &initial, deadline)
+                        .expect("peer exchange");
+                    while state.established.is_empty() {
+                        cid::advance(app, deadline).expect("peer exchange");
+                    }
+                    for half in [16..216u16, 216..416] {
+                        let mut frames = Vec::new();
+                        for ordinal in half {
+                            request(&mut frames, ordinal);
+                        }
+                        udp::send(&socket, remote, &peer.packet(&frames).expect("requests"))
+                            .expect("send datagram");
+                    }
+                    while state.attempts.len() < 400 {
+                        cid::advance(app, deadline).expect("peer exchange");
+                    }
+                    let mut expected: Vec<_> = (16..416).map(readable).collect();
+                    assert!(delivered(&state) == expected);
+                    udp::send(
+                        &socket,
+                        remote,
+                        &peer.packet(&[0x31, 1, b'x']).expect("DATAGRAM"),
+                    )
+                    .expect("send datagram");
+                    while state.datagrams.is_empty() {
+                        cid::advance(app, deadline).expect("peer exchange");
+                    }
+                    let mut frames = Vec::new();
+                    for ordinal in 416..419 {
+                        request(&mut frames, ordinal);
+                        expected.push(readable(ordinal));
+                    }
+                    frames.extend([0x31, 1, b'y']);
+                    udp::send(&socket, remote, &peer.packet(&frames).expect("mixed"))
+                        .expect("send datagram");
+                    while state.datagrams.len() < 2 || state.attempts.len() < 403 {
+                        cid::advance(app, deadline).expect("peer exchange");
+                    }
+                    assert_eq!(state.datagrams.take(), [400, 401]);
+                    assert!(delivered(&state) == expected);
+                    state
+                        .close_at
+                        .set(Some(stream::Id::new(420 * 4).expect("client bidi stream")));
+                    let mut frames = Vec::new();
+                    for ordinal in 419..422 {
+                        request(&mut frames, ordinal);
+                    }
+                    expected.extend([readable(419), readable(420)]);
+                    udp::send(&socket, remote, &peer.packet(&frames).expect("closing"))
+                        .expect("send datagram");
+                    let mut buffer = [0; 2048];
+                    'closed: loop {
+                        if let Some(wire) =
+                            udp::recv(&socket, remote, &mut buffer).expect("receive datagram")
+                            && let Some(short) = peer
+                                .receive(wire, &socket, remote, None)
+                                .expect("server flight")
+                        {
+                            let opened = peer.open(short).expect("server packet");
+                            for item in Frames::new(opened.body()) {
+                                match item.expect("native frame") {
+                                    Item::AppClose { code, .. } => {
+                                        assert_eq!(code, 0x5b);
+                                        break 'closed;
+                                    }
+                                    Item::Crypto { offset, data } => peer
+                                        .crypto_data(Epoch::Application, offset, data)
+                                        .expect("post-handshake TLS"),
+                                    _ => {}
+                                }
+                            }
+                            continue;
+                        }
+                        cid::advance(app, deadline).expect("peer exchange");
+                    }
+                    assert!(delivered(&state) == expected);
+                    recovery::Teardown::try_finish(app, stop)
+                })
+                .expect("native retirement")
+                .expect("application");
+            assert!(state.error.borrow().is_none(), "{:?}", state.error.borrow());
+        })
+        .expect("QUIC driver and receive retirement");
 }

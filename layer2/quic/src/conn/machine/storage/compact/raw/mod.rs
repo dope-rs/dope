@@ -29,8 +29,13 @@ const _: () = {
 pub(in crate::conn) fn read<'a, T, Tag, const MAX: u32, P>(
     live: &'a Selected<&mut compact::raw::Core<T, key::Generation<MAX>>, key::Handle<Tag, MAX>, P>,
 ) -> &'a T {
-    let index = unsafe { depot::raw::Word::from_offset(live.key().index() as usize) };
-    unsafe { live.source().slot(index).value.assume_init_ref() }
+    unsafe { live.source().slot(index(live)).value.assume_init_ref() }
+}
+
+pub(in crate::conn) fn index<T, Tag, const MAX: u32, P>(
+    live: &Selected<&mut compact::raw::Core<T, key::Generation<MAX>>, key::Handle<Tag, MAX>, P>,
+) -> links::Index {
+    unsafe { depot::raw::Word::from_offset(live.key().index() as usize) }
 }
 
 pub(in crate::conn) fn write<'a, T, Tag, const MAX: u32, P>(
@@ -48,8 +53,8 @@ pub(in crate::conn) fn write<'a, T, Tag, const MAX: u32, P>(
 pub(in crate::conn) fn discard<T, Tag, const MAX: u32, P>(
     live: Selected<&mut compact::raw::Core<T, key::Generation<MAX>>, key::Handle<Tag, MAX>, P>,
 ) {
-    let (core, key) = live.into_inner();
-    let index: links::Index = unsafe { depot::raw::Word::from_offset(key.index() as usize) };
+    let index = index(&live);
+    let (core, _) = live.into_inner();
     compact::raw::Core::project_mut(unsafe {
         depot::raw::Proof::<_, Initialized<P>>::new(((core, ()), index))
     })

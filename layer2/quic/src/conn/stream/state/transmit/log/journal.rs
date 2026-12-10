@@ -1,9 +1,8 @@
+use crate::conn::stream::state::transmit;
 use crate::conn::stream::state::transmit::log::NodeTag;
-use crate::conn::stream::state::transmit::{self, queue};
 use crate::conn::{
     life::options::capacity, machine::storage::compact, stream::state::transmit::log,
 };
-use crate::stream::outbound;
 use o3::depot::arena::slab::key;
 use o3::depot::{
     arena::slab::key::Generation,
@@ -35,8 +34,6 @@ pub(in crate::conn) enum Entry {
     Probe(log::Probe),
 }
 
-pub(in crate::conn::stream::state::transmit) enum Insert {}
-
 #[derive(Debug)]
 pub(in crate::conn) enum ReserveError {
     Capacity { reason: Reason, records: usize },
@@ -52,8 +49,8 @@ pub(in crate::conn) fn reserve(
     if let Some(next) = sent.checked_add(bytes) {
         sent = next;
     } else {
-        for &row in fresh {
-            let added = u64::from(outbound::Written::selected_len(row));
+        for &[_, _, low, high] in fresh {
+            let added = u64::from(u16::from_le_bytes([low, high]));
             sent = sent.checked_add(added).ok_or(ReserveError::Credit {
                 sent,
                 additional: added,
@@ -160,11 +157,4 @@ impl Journal {
 const _: () = {
     assert!(mem::size_of::<Ledger>() == mem::size_of::<u32>());
     assert!(mem::size_of::<Entry>() <= 3 * mem::size_of::<u64>());
-    assert!(
-        mem::size_of::<queue::Occupied<'static, 'static, Insert>>() == 4 * mem::size_of::<usize>()
-    );
-    assert!(
-        mem::size_of::<Option<queue::Occupied<'static, 'static, Insert>>>()
-            == mem::size_of::<queue::Occupied<'static, 'static, Insert>>()
-    );
 };

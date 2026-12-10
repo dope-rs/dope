@@ -210,13 +210,17 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for Cap
         }
     }
 
+    fn packet_error(self: Pin<&mut Self>, from: SocketAddr, error: errors::Receive, len: usize) {
+        self.events.packet.set(Some((from, len, error)));
+    }
+
     fn observer(
         self: Pin<&mut Self>,
         interest: handler::Interest,
     ) -> Option<impl for<'event> Observe<SocketEvent<'event, id::Driver<'d>, ID>>> {
         matches!(
             interest,
-            handler::Interest::Transport | handler::Interest::Socket | handler::Interest::Queued
+            handler::Interest::Transmit | handler::Interest::Socket | handler::Interest::Queued
         )
         .then_some(self)
     }
@@ -227,9 +231,6 @@ impl<'event, 'd, const ID: u8> Observe<SocketEvent<'event, id::Driver<'d>, ID>>
 {
     fn observe(self, event: SocketEvent<'event, id::Driver<'d>, ID>) {
         match event {
-            SocketEvent::Packet(from, error, len) => {
-                self.events.packet.set(Some((from, len, error)));
-            }
             SocketEvent::Transmit(error) => {
                 let this = self.get_mut();
                 let mut ledger = this.network.0.borrow_mut();

@@ -7,15 +7,12 @@ use crate::common::{
     retry::{BIND, ENDPOINT, Events, traces::Immediate},
     suite::peers::tls,
 };
-use dope::{
-    core::{
-        driver::route::Id,
-        executor::{
-            drive::clock::{Bound, Span},
-            session,
-        },
+use dope::core::{
+    driver::route::Id,
+    executor::{
+        drive::clock::{Bound, Span},
+        session,
     },
-    runtime::shutdown,
 };
 use dope_quic::runtime::mux::router::Set;
 use dope_quic::{
@@ -28,7 +25,6 @@ use dope_quic::{
         receive,
     },
 };
-use dope_test::harness::Executor;
 use dope_test::harness::scenario::TIMEOUT;
 use std::time::Duration;
 
@@ -56,13 +52,11 @@ fn retains_datagram_sources() {
     )
     .expect("server plan");
     let dial = Plan::<1>::new(BIND, limits).expect("client plan");
-    let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let settings = Events::settings(16, (serve.as_ref(), dial.as_ref())).expect("driver claims");
     let retry = Immediate::default();
-    let mut teardown = recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]);
     let mut received = Vec::<(client::AttemptId, Vec<u8>)>::new();
-    Executor(source, settings)
-        .try_run(&mut teardown, |core| {
+    recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()])
+        .try_drive(settings, |core, stop| {
             let mut srv_obs = Server::default();
             let mut protocol = Pull::<usize>::default();
 
@@ -93,7 +87,7 @@ fn retains_datagram_sources() {
                 (server, client, bound)
             };
             let outcome =
-                session::PROPAGATE.run_for(core, DatagramApp { server, client }, TIMEOUT, |app| {
+                session::PROPAGATE.run(core, DatagramApp { server, client }, TIMEOUT, |app| {
                     let handles = until(app, bound, WAIT, |Step(mut ends, step)| {
                         if ends.client.protocol().connected == 0b111
                             && ends.server.handler().connected.len() == 3
@@ -234,8 +228,7 @@ fn retains_datagram_sources() {
                 .expect("session completion")
                 .expect("application completion");
         })
-        .expect("driver retirement");
+        .expect("driver and receive retirement");
     assert_eq!(received.len(), 5);
     assert!(retry.0.get().is_none());
-    teardown.verify().expect("receive retirement");
 }

@@ -54,6 +54,20 @@ pub(super) fn slices(window: &journals::Window) -> (&[journals::Packet], &[journ
     }
 }
 
+pub(in crate::conn::output::journals) fn edge<const LAST: bool>(
+    window: &journals::Window,
+) -> Option<&journals::Packet> {
+    let state = window.block.state();
+    let last = state.len.get().checked_sub(1)?;
+    let index = if LAST {
+        state.physical(window.block.extent().get(), last)
+    } else {
+        state.head.get()
+    };
+    // SAFETY: both ends of the borrowed, nonempty window are initialized.
+    Some(unsafe { (*window.block.as_ptr().add(index)).assume_init_ref() })
+}
+
 pub(in crate::conn::output::journals) struct Scan<'a, const REVERSE: bool> {
     window: &'a mut journals::Window,
     len: usize,
@@ -109,11 +123,29 @@ impl<'a, const REVERSE: bool> Scan<'a, REVERSE> {
     }
 
     pub(super) fn finish(mut self, total: &mut usize) {
+        let kept = self.step - self.edge - self.holes;
+        let pending = self.len - self.step;
+        let compact = self.holes != 0 && kept < pending;
         if self.holes != 0 {
-            for step in self.step..self.len {
-                let offset = self.offset(step);
-                let packet = self.slot(offset);
-                self.keep(packet, offset);
+            if compact {
+                for step in (self.edge..self.edge + kept).rev() {
+                    let offset = self.offset(step) + if REVERSE { self.holes } else { 0 };
+                    let target = if REVERSE {
+                        offset - self.holes
+                    } else {
+                        offset + self.holes
+                    };
+                    let packet = self.slot(offset);
+                    let target = self.slot(target);
+                    // SAFETY: reverse iteration moves the packed survivors into the adjacent holes.
+                    unsafe { target.copy_from_nonoverlapping(packet, 1) };
+                }
+            } else {
+                for step in self.step..self.len {
+                    let offset = self.offset(step);
+                    let packet = self.slot(offset);
+                    self.keep(packet, offset);
+                }
             }
         }
         let removed = self.edge + self.holes;
@@ -121,7 +153,13 @@ impl<'a, const REVERSE: bool> Scan<'a, REVERSE> {
             return;
         }
         *total -= removed;
-        let advance = if REVERSE { self.holes } else { self.edge };
+        let advance = if compact {
+            if REVERSE { 0 } else { removed }
+        } else if REVERSE {
+            self.holes
+        } else {
+            self.edge
+        };
         let capacity = self.window.block.extent().get();
         let state = self.window.block.state_mut();
         state.len = Count::new((self.len - removed) as u32);

@@ -9,7 +9,6 @@ use dope::core::{
 };
 use dope::runtime::shutdown;
 use dope_quic::runtime::mux::handler::Delivery;
-use dope_quic::runtime::mux::handler::{Observe, SocketEvent};
 use dope_quic::runtime::mux::{Disposition, handler::Change};
 use dope_quic::{
     conn::{
@@ -196,21 +195,10 @@ impl<'d, B: stream::Recv> Handler<'d, 0, B, id::Driver<'d>> for &mut QueuedClose
         Ok(())
     }
 
-    fn observer(
-        self: Pin<&mut Self>,
-        interest: handler::Interest,
-    ) -> Option<impl for<'event> Observe<SocketEvent<'event, id::Driver<'d>, 0>>> {
-        matches!(interest, handler::Interest::Transport).then_some(self)
-    }
-}
-
-impl<'event, 'd> Observe<SocketEvent<'event, id::Driver<'d>, 0>> for Pin<&mut &mut QueuedClose> {
-    fn observe(self, event: SocketEvent<'event, id::Driver<'d>, 0>) {
-        if let SocketEvent::Packet(_, error, _) = event {
-            let outcome = &mut self.get_mut().0;
-            if outcome.is_ok() {
-                *outcome = Err(error);
-            }
+    fn packet_error(self: Pin<&mut Self>, _: SocketAddr, error: errors::Receive, _: usize) {
+        let outcome = &mut self.get_mut().0;
+        if outcome.is_ok() {
+            *outcome = Err(error);
         }
     }
 }
@@ -300,19 +288,8 @@ impl<'d, B: stream::Recv> Handler<'d, 0, B, id::Driver<'d>> for PeerClosing<'d> 
         Disposition::Accept
     }
 
-    fn observer(
-        self: Pin<&mut Self>,
-        interest: handler::Interest,
-    ) -> Option<impl for<'event> Observe<SocketEvent<'event, id::Driver<'d>, 0>>> {
-        matches!(interest, handler::Interest::Transport).then_some(self)
-    }
-}
-
-impl<'event, 'd> Observe<SocketEvent<'event, id::Driver<'d>, 0>> for Pin<&mut PeerClosing<'d>> {
-    fn observe(self, event: SocketEvent<'event, id::Driver<'d>, 0>) {
-        if let SocketEvent::Packet(_, error, _) = event {
-            self.get_mut().errors.push(error);
-        }
+    fn packet_error(self: Pin<&mut Self>, _: SocketAddr, error: errors::Receive, _: usize) {
+        self.get_mut().errors.push(error);
     }
 }
 
@@ -413,19 +390,8 @@ impl<'d> Handler<'d, 0, Vec<u8>, id::Driver<'d>> for &mut Events {
         Disposition::Accept
     }
 
-    fn observer(
-        self: Pin<&mut Self>,
-        interest: handler::Interest,
-    ) -> Option<impl for<'event> Observe<SocketEvent<'event, id::Driver<'d>, 0>>> {
-        matches!(interest, handler::Interest::Transport).then_some(self)
-    }
-}
-
-impl<'event, 'd> Observe<SocketEvent<'event, id::Driver<'d>, 0>> for Pin<&mut &mut Events> {
-    fn observe(self, event: SocketEvent<'event, id::Driver<'d>, 0>) {
-        if let SocketEvent::Packet(_, error, _) = event
-            && !matches!(error, errors::Receive::Packet(conn::Error::FinalSize))
-        {
+    fn packet_error(self: Pin<&mut Self>, _: SocketAddr, error: errors::Receive, _: usize) {
+        if !matches!(error, errors::Receive::Packet(conn::Error::FinalSize)) {
             let outcome = &mut self.get_mut().0;
             if !matches!(outcome, Some(Err(_))) {
                 *outcome = Some(Err(Error::Receive(error)));

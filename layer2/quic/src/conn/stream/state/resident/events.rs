@@ -1,11 +1,8 @@
-use crate::conn::stream::{
-    resident::{Key, MAX_GENERATION},
-    state,
-};
+use crate::conn::stream::{Row, resident::Key, state};
 use crate::wire::stream;
-use o3::{base::num::bounded, depot::map::resident};
+use o3::base::num::bounded;
 
-use state::resident::{hash::Hash, node, table};
+use state::resident::{node, table};
 
 pub(in crate::conn) enum Hold {
     Added,
@@ -13,7 +10,7 @@ pub(in crate::conn) enum Hold {
 }
 
 pub(in crate::conn) struct Held<'a, const SEND: bool> {
-    entry: resident::Occupied<'a, node::Node, Hash, MAX_GENERATION>,
+    entry: Row<'a>,
 }
 
 #[repr(transparent)]
@@ -27,11 +24,30 @@ impl<'a, const SEND: bool> State<'a, SEND> {
     }
 
     pub(in crate::conn) fn hold(self, key: Key, id: stream::Id) -> Option<(Hold, Held<'a, SEND>)> {
-        let mut entry = self
+        let entry = self
             .table
             .core
             .exact(key.0, bounded::U64::mask(id.get()))
             .ok()?;
+        Held::hold(entry)
+    }
+
+    pub(in crate::conn::stream) fn hold_id(self, id: stream::Id) -> Option<(Hold, Held<'a, SEND>)> {
+        Held::hold(self.table.row(id)?)
+    }
+
+    pub(in crate::conn) fn held(self, key: Key, id: stream::Id) -> Option<Held<'a, SEND>> {
+        let entry = self
+            .table
+            .core
+            .exact(key.0, bounded::U64::mask(id.get()))
+            .ok()?;
+        Held::from_row(entry)
+    }
+}
+
+impl<'a, const SEND: bool> Held<'a, SEND> {
+    fn hold(mut entry: Row<'a>) -> Option<(Hold, Self)> {
         let word = entry.get_mut().word_mut::<SEND>();
         if *word & node::SLOT_MASK >= node::SLOT_CLAIMED {
             return None;
@@ -42,23 +58,17 @@ impl<'a, const SEND: bool> State<'a, SEND> {
             *word |= node::EVENT;
             Hold::Added
         };
-        Some((hold, Held { entry }))
+        Some((hold, Self { entry }))
     }
 
-    pub(in crate::conn) fn held(self, key: Key, id: stream::Id) -> Option<Held<'a, SEND>> {
-        let mut entry = self
-            .table
-            .core
-            .exact(key.0, bounded::U64::mask(id.get()))
-            .ok()?;
-        if *entry.get_mut().word_mut::<SEND>() & node::EVENT == 0 {
-            return None;
-        }
-        Some(Held { entry })
+    fn from_row(entry: Row<'a>) -> Option<Self> {
+        entry.get().has_event::<SEND>().then_some(Self { entry })
     }
-}
 
-impl<const SEND: bool> Held<'_, SEND> {
+    pub(in crate::conn::stream) fn key(&self) -> Key {
+        Key(self.entry.key())
+    }
+
     pub(in crate::conn) fn release(mut self) {
         *self.entry.get_mut().word_mut::<SEND>() &= !node::EVENT;
         table::retire_idle(self.entry);

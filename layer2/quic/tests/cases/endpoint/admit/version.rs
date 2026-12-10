@@ -1,10 +1,10 @@
-use crate::common::peer::udp::recv;
+use crate::common::peer::udp::{self, recv};
 use crate::common::suite::drive::{Step, WAIT, once};
 use crate::common::suite::peers::packet::receive_open;
 use crate::common::{
     peer::{Initial, raw, sealer},
     recovery,
-    retry::BIND,
+    retry::{BIND, Events},
     runtime::relay,
     suite::{
         mux::{install::Counter, version},
@@ -14,19 +14,13 @@ use crate::common::{
         },
     },
 };
-use dope::{
-    core::{
-        driver::{
-            route::Id,
-            settings::{self, claim::Needs},
-        },
-        executor::{
-            drive::clock::{Bound, Span},
-            session,
-        },
-        io::datagram::payload::Len,
+use dope::core::{
+    driver::route::Id,
+    executor::{
+        drive::clock::{Bound, Span},
+        session,
     },
-    runtime::shutdown,
+    io::datagram::payload::Len,
 };
 use dope_quic::{
     config::keys,
@@ -42,7 +36,6 @@ use dope_quic::{
         varint::VarInt,
     },
 };
-use dope_test::harness::Executor;
 use dope_test::harness::{
     peer::{self, udp::Socket},
     scenario::TIMEOUT,
@@ -82,25 +75,23 @@ fn server_negotiates() {
             },
         )
         .expect("server plan");
-        let settings = Needs::from_tree(plan.as_ref())
-            .expect("endpoint claim")
-            .apply_exact(Config::driver(settings::Datagram::new(
-                settings::Buffers::try_from(32_u32).expect("receive slots"),
-                Len::try_from(ENDPOINT.packet_buffer_bytes).expect("receive capacity"),
-            )))
-            .expect("native resources");
+        let settings = Events::layout::<true>(
+            32,
+            Len::fixed::<{ ENDPOINT.packet_buffer_bytes }>(),
+            plan.as_ref(),
+        )
+        .expect("native resources");
         let socket = Socket::bind(BIND).expect("peer socket");
         socket.nonblock(true);
-        let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         recovery::Teardown::new([Id::fixed::<0>()])
-            .try_run(Executor(source, settings), |core| {
+            .try_drive(settings, |core, stop| {
                 let mut events = relay::Events::default();
                 let endpoint = plan
                     .bind(&mut events, core.driver())
                     .expect("server endpoint");
                 let remote = endpoint.local_addr();
                 session::PROPAGATE
-                    .run_for(core, endpoint, TIMEOUT, |app| {
+                    .run(core, endpoint, TIMEOUT, |app| {
                         let bound: Bound<Span> = TIMEOUT.into();
                         match mode {
                             0 => {
@@ -132,10 +123,7 @@ fn server_negotiates() {
                                         if actual == original.len()
                                 ));
                                 assert_eq!(short, original);
-                                assert_eq!(
-                                    socket.send_to(&short, remote).expect("small Initial"),
-                                    short.len()
-                                );
+                                udp::send(&socket, remote, &short).expect("small Initial");
                                 header.truncate(offset);
                                 header.extend_from_slice(VarInt::from_u16(4116).pack().as_ref());
                                 header.resize(1200, 0);
@@ -143,25 +131,16 @@ fn server_negotiates() {
                                     long::Admission::try_new(header.as_mut_slice()),
                                     Err(decode::Error::Packet(_))
                                 ));
-                                assert_eq!(
-                                    socket.send_to(&header, remote).expect("truncated Initial"),
-                                    header.len()
-                                );
+                                udp::send(&socket, remote, &header).expect("truncated Initial");
                                 let small = version::unsupported(&[1], &[2], 1199);
-                                assert_eq!(
-                                    socket.send_to(&small, remote).expect("small version"),
-                                    small.len()
-                                );
+                                udp::send(&socket, remote, &small).expect("small version");
                             }
                             1 => {
                                 for index in 0..16 {
                                     let wire = Initial::new(&[index; 8], &[index + 16; 8], 0)
                                         .seal(&[0])
                                         .expect("opening Initial");
-                                    assert_eq!(
-                                        socket.send_to(&wire, remote).expect("Initial flood"),
-                                        wire.len()
-                                    );
+                                    udp::send(&socket, remote, &wire).expect("Initial flood");
                                 }
                             }
                             _ => {
@@ -171,10 +150,7 @@ fn server_negotiates() {
                                 })
                                 .expect("seal");
                                 let wire = peer.initial().expect("client Initial");
-                                assert_eq!(
-                                    socket.send_to(&wire, remote).expect("sealed Initial"),
-                                    wire.len()
-                                );
+                                udp::send(&socket, remote, &wire).expect("sealed Initial");
                             }
                         }
                         let probes = [(8, 12, 0xc0), (0, 255, 0xb0), (255, 0, 0x80)];
@@ -184,10 +160,7 @@ fn server_negotiates() {
                             let scid = vec![0x42; scid_len];
                             let mut request = version::unsupported(&dcid, &scid, 1200);
                             request[0] = first;
-                            assert_eq!(
-                                socket.send_to(&request, remote).expect("version probe"),
-                                request.len()
-                            );
+                            udp::send(&socket, remote, &request).expect("version probe");
                             let mut expected = version::negotiation(&scid, &dcid, &[QUIC_V1]);
                             expected[0] = 0xc0;
                             let mut buffer = [0; 2048];
@@ -240,10 +213,7 @@ fn server_negotiates() {
                                 let wire = Initial::new(&[index; 8], &[index + 16; 8], 1)
                                     .seal(&crypto)
                                     .expect("protected invalid TLS");
-                                assert_eq!(
-                                    socket.send_to(&wire, remote).expect("invalid TLS send"),
-                                    wire.len()
-                                );
+                                udp::send(&socket, remote, &wire).expect("invalid TLS send");
                             }
                             loop {
                                 let mut turn = app.turn(bound).expect("TLS rejection turn");
@@ -267,8 +237,7 @@ fn server_negotiates() {
                             }
                         }
                         assert!(peer.tls.is_handshaking());
-                        stop.fire().expect("shutdown");
-                        app.run(TIMEOUT).map(|_| ())
+                        recovery::Teardown::try_finish(app, stop)
                     })
                     .expect("native retirement")
                     .expect("application");
@@ -281,8 +250,7 @@ fn server_negotiates() {
                     assert!(events.received.is_empty(), "{:?}", events.received);
                 }
             })
-            .expect("driver retirement")
-            .expect("native receive retirement");
+            .expect("QUIC driver and receive retirement");
     }
 }
 
@@ -293,26 +261,24 @@ fn negotiates_retry() {
         let auth = tls::client(key).expect("client authority");
         let server = Arc::new(identity.server().expect("server TLS"));
         let plan = client::Plan::<0>::new(BIND, ENDPOINT).expect("client plan");
-        let settings = Needs::from_tree(plan.as_ref())
-            .expect("endpoint claim")
-            .apply_exact(Config::driver(settings::Datagram::new(
-                settings::Buffers::try_from(32_u32).expect("receive slots"),
-                Len::try_from(ENDPOINT.packet_buffer_bytes).expect("receive capacity"),
-            )))
-            .expect("native resources");
+        let settings = Events::layout::<true>(
+            32,
+            Len::fixed::<{ ENDPOINT.packet_buffer_bytes }>(),
+            plan.as_ref(),
+        )
+        .expect("native resources");
         let socket = Socket::bind(BIND).expect("wire server socket");
         socket.nonblock(true);
         let peer = socket.local_addr().expect("server address");
-        let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         recovery::Teardown::new([Id::fixed::<0>()])
-            .try_run(Executor(source, settings), |core| {
+            .try_drive(settings, |core, stop| {
                 let mut events = Counter::default();
                 let endpoint = plan
                     .bind::<_, owner::Owned>(&mut events, core.driver())
                     .expect("client endpoint");
                 let remote = endpoint.local_addr();
                 session::PROPAGATE
-                    .run_for(core, endpoint, TIMEOUT, |app| {
+                    .run(core, endpoint, TIMEOUT, |app| {
                         let bound: Bound<Span> = TIMEOUT.into();
                         let handle = loop {
                             let mut turn = app.turn(bound).expect("connect turn");
@@ -356,10 +322,7 @@ fn negotiates_retry() {
                         };
                         let response =
                             version::negotiation(local.as_slice(), original.as_slice(), versions);
-                        assert_eq!(
-                            socket.send_to(&response, remote).expect("negotiation send"),
-                            response.len()
-                        );
+                        udp::send(&socket, remote, &response).expect("negotiation send");
                         if !accept {
                             loop {
                                 let mut turn = app.turn(bound).expect("no-version turn");
@@ -387,10 +350,7 @@ fn negotiates_retry() {
                                 b"retry",
                             )
                             .expect("valid Retry");
-                            assert_eq!(
-                                socket.send_to(&retry, remote).expect("Retry send"),
-                                retry.len()
-                            );
+                            udp::send(&socket, remote, &retry).expect("Retry send");
                             let retried = loop {
                                 let turn = app.turn(bound).expect("Retry Initial turn");
                                 if let Some(wire) = recv(&socket, remote, &mut buffer)
@@ -411,12 +371,7 @@ fn negotiates_retry() {
                                 original.as_slice(),
                                 &[0xface_b00c],
                             );
-                            assert_eq!(
-                                socket
-                                    .send_to(&response, remote)
-                                    .expect("post-Retry negotiation"),
-                                response.len()
-                            );
+                            udp::send(&socket, remote, &response).expect("post-Retry negotiation");
                             let mut encoded = Vec::new();
                             param::Set::default()
                                 .bind_server(&retry_id, &original, Some(&retry_id), None)
@@ -455,14 +410,12 @@ fn negotiates_retry() {
                                     .expect("post-Retry handshake wait");
                             }
                         }
-                        stop.fire().expect("shutdown");
-                        app.run(TIMEOUT).map(|_| ())
+                        recovery::Teardown::try_finish(app, stop)
                     })
                     .expect("native retirement")
                     .expect("application");
                 assert!(events.received.is_none(), "{:?}", events.received);
             })
-            .expect("driver retirement")
-            .expect("native receive retirement");
+            .expect("QUIC driver and receive retirement");
     }
 }

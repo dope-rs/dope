@@ -161,13 +161,17 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for &mu
         mux::Disposition::Accept
     }
 
+    fn packet_error(self: Pin<&mut Self>, _: SocketAddr, error: errors::Receive, _: usize) {
+        self.get_mut().fail(Error::Receive(error));
+    }
+
     fn observer(
         self: Pin<&mut Self>,
         interest: handler::Interest,
     ) -> Option<impl for<'event> Observe<SocketEvent<'event, id::Driver<'d>, ID>>> {
         matches!(
             interest,
-            handler::Interest::Transport | handler::Interest::Socket | handler::Interest::Queued
+            handler::Interest::Transmit | handler::Interest::Socket | handler::Interest::Queued
         )
         .then_some(self)
     }
@@ -178,9 +182,6 @@ impl<'event, 'd, const ID: u8> Observe<SocketEvent<'event, id::Driver<'d>, ID>>
 {
     fn observe(self, event: SocketEvent<'event, id::Driver<'d>, ID>) {
         match event {
-            SocketEvent::Packet(_, error, _) => {
-                self.get_mut().fail(Error::Receive(error));
-            }
             SocketEvent::Transmit(error) => {
                 self.get_mut().transmitted.push(error);
             }
@@ -303,7 +304,7 @@ impl Pair<'_, '_, '_> {
                 let bound: Bound<Span> = budget.into();
                 let remote = server.local_addr();
                 let session =
-                    PROPAGATE.run_for(core, Pair { server, client }, TIMEOUT, |app| 'active: {
+                    PROPAGATE.run(core, Pair { server, client }, TIMEOUT, |app| 'active: {
                         let client = loop {
                             let mut turn = app.turn(bound).map_err(Error::Drive)?;
                             if let Some((mut peers, step)) = turn.step() {

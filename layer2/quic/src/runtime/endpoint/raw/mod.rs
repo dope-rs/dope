@@ -207,7 +207,6 @@ impl Storage {
         &mut self,
         slot: &mut routes::Slot<'d, C, DOMAIN, B, T>,
         handle: id::Handle<I, DOMAIN>,
-        peers: usize,
         now: time::Instant,
     ) -> Result<Flush, transmit::Error> {
         let max = NonZero::<usize>::from(NonZero::<u16>::from(if slot.flags.first_flush {
@@ -215,7 +214,6 @@ impl Storage {
         } else {
             slot.max_packet_bytes
         }));
-        let size = max.get();
         let view = slot.conn.view();
         let control = view.control().has_output();
         let overhead = if control {
@@ -226,67 +224,57 @@ impl Storage {
             slot.peer_addr.overhead()
         };
         let outer = max.saturating_add(overhead);
+        let room = self.pending.remaining();
+        let space = self.bytes_capacity.saturating_sub(self.pending.bytes());
+        if room == 0 || space < outer.get() {
+            return Ok(Flush::Backpressure);
+        }
+        let sizing = transmit::Limits::new(&slot.conn, max.get());
         let mut gso = match (self.cache.gso, view.path().gso) {
-            (Some(limits), Some(path)) if permit::is_gso_ready(&slot.conn, size, 4) => {
+            (Some(limits), Some(path)) if permit::is_gso_ready(&slot.conn, sizing.mtu) => {
                 Some((limits, path))
             }
             _ => None,
         };
-        let quota = match gso {
+        let (quota, bytes, width) = match gso {
             Some((limits, _)) => {
-                let max = limits.capacity().count();
-                max.div_ceil(peers.saturating_add(1))
-                    .max(mux::FLUSH_PACKET_QUANTUM.min(max))
-                    .min(max)
+                let bytes = space
+                    .min(FLUSH_BYTE_QUANTUM)
+                    .min(limits.max_bytes().into_raw())
+                    .min(Gso::wire_room(self.bytes_capacity, 1));
+                (limits.capacity().count(), bytes, sizing.mtu + overhead)
             }
-            None => mux::FLUSH_PACKET_QUANTUM,
+            None => (
+                mux::FLUSH_PACKET_QUANTUM,
+                space.min(FLUSH_BYTE_QUANTUM.max(outer.get())),
+                outer.get(),
+            ),
         };
-        let room = self.pending.remaining().min(quota);
-        if room == 0 {
-            return Ok(Flush::Backpressure);
-        }
-        let space = self.bytes_capacity.saturating_sub(self.pending.bytes());
-        let chunk = match gso {
-            Some((limits, _)) => FLUSH_BYTE_QUANTUM.min(limits.max_bytes().into_raw()),
-            None => FLUSH_BYTE_QUANTUM,
-        };
-        let bytes = space.min(chunk.max(outer.get()));
-        let mut count = room.min(bytes / outer).min(conn::MAX_BATCH_PACKETS);
-        if count == 0 {
-            return Ok(Flush::Backpressure);
-        }
-        if let Some((limits, _)) = gso {
-            count = if control {
-                1
-            } else {
-                let count = count.min(limits.capacity().count());
-                Gso::capacity::<false>(limits, self.bytes_capacity, outer, count)
-            };
-            if count < 2 {
-                gso = None;
-                count = 1;
-            }
+        let mut count = room
+            .min(quota)
+            .min(bytes / width)
+            .min(conn::MAX_BATCH_PACKETS);
+        if gso.is_some() && (control || bytes < outer.get() || count < 2) {
+            gso = None;
+            count = 1;
         }
         let (sent, result) = if let Some((_, path)) = gso {
-            let peer = slot.peer_addr;
             let mut buffer = Vec::new();
-            match self.gso(&mut buffer, count, bytes, outer.get(), 1)? {
+            let wire = (count * width).max(outer.get());
+            match self.gso(&mut buffer, count, wire, 1)? {
                 None => (0, Ok(())),
                 Some(mut flight) => {
                     let before = flight.batch.packets();
-                    let mut targets = [None];
                     let result = batch::fill(
                         &mut slot.conn,
                         &mut flight.batch,
-                        &peer,
+                        &slot.peer_addr,
                         now,
                         count,
-                        size,
-                        &mut targets,
+                        sizing,
                     );
                     flight.committed(handle, path, before);
-                    let addr = targets[0].unwrap_or(peer.addr());
-                    (flight.finish(addr), result)
+                    (flight.finish(slot.peer_addr.addr()), result)
                 }
             }
         } else {
@@ -297,8 +285,7 @@ impl Storage {
                 &slot.peer_addr,
                 now,
                 count,
-                size,
-                &mut [],
+                sizing,
             );
             (self.pending.packets - before, result)
         };
@@ -306,11 +293,8 @@ impl Storage {
             slot.flags.first_flush = false;
         }
         result?;
-        let more = permit::has_pending(&slot.conn);
-        if more && sent != 0 {
+        if sent != 0 && permit::has_pending(&slot.conn) {
             Ok(Flush::More)
-        } else if more {
-            Ok(Flush::Waiting)
         } else {
             Ok(Flush::Idle)
         }
@@ -368,25 +352,25 @@ impl Storage {
             .min(conn::MAX_BATCH_PACKETS)
             .min(self.pending.remaining())
             .min(self.bytes_capacity.saturating_sub(self.pending.bytes()) / max);
-        Gso::capacity::<true>(limits, self.bytes_capacity, max, count)
+        Gso::capacity(limits, self.bytes_capacity, max, count)
     }
 
     pub(in crate::runtime) fn gso<'a>(
         &'a mut self,
         bytes: &'a mut Vec<u8>,
         packet: usize,
-        byte: usize,
-        outer: usize,
+        wire: usize,
         peers: usize,
     ) -> Result<Option<Gso<'a>>, transmit::Admission> {
-        let Some(slot) = self.reserve(packet, byte) else {
+        let Some(limits) = self.cache.gso else {
             return Ok(None);
         };
-        let Some(limits) = slot.cache.gso else {
+        let wire = wire.min(limits.max_bytes().into_raw());
+        let Some(slot) = self.reserve(packet, wire) else {
             return Ok(None);
         };
         *bytes = slot.cache.recycled.pop().unwrap_or_default();
-        Gso::try_new(slot, limits, bytes, packet, outer, peers).map(Some)
+        Gso::try_new(slot, limits, bytes, wire, peers).map(Some)
     }
 }
 
@@ -397,7 +381,7 @@ impl packet::raw::Sink<1> for Storage {
         Self: 'a;
     type Target = Value<Vec<u8>>;
     type Destination = Peer;
-    const PAD: bool = false;
+    const GSO: bool = false;
 
     fn reserve(
         &mut self,

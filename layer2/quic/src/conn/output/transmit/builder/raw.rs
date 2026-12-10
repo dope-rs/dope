@@ -1,9 +1,32 @@
-use crate::conn;
-use crate::conn::output::transmit::{Admission, builder::ack};
+use crate::conn::output::transmit::Admission;
 use crate::proto::recovery::numbers;
-use crate::wire::{frame, varint};
-use o3::alloc;
+use crate::wire::frame::ack::MIN_LEN;
+use crate::wire::{frame, packet::kind, varint};
+use o3::{alloc, buffer::write};
 use std::time;
+
+pub(in crate::conn::output::transmit) fn pooled_ack(
+    spaces: &numbers::Spaces,
+    now: time::Instant,
+    front: &mut [u8],
+    header: usize,
+    limit: usize,
+) -> (numbers::AckCommit, usize) {
+    let end = front.len().saturating_sub(1);
+    let room = limit.min(end.saturating_sub(header));
+    if room < MIN_LEN {
+        return (numbers::AckCommit::NONE, 0);
+    }
+    let Some((ranges, spare, commit)) = spaces.ack_intent::<kind::OneRtt, false>(now, room) else {
+        return (numbers::AckCommit::NONE, 0);
+    };
+    let (selected, bytes) = ranges.additional.select::<true>(spare);
+    let len = room - spare + bytes;
+    let mut out = write::raw::Slice::new(&mut front[end - len..end]);
+    // SAFETY: the writer covers exactly the selected header and ranges.
+    let Ok(()) = unsafe { write_ack(ranges, selected, &mut out) };
+    (commit, len)
+}
 
 pub(in crate::conn::output::transmit) unsafe fn ack<
     K: numbers::AckSpace,
@@ -15,38 +38,36 @@ pub(in crate::conn::output::transmit) unsafe fn ack<
     out: &mut W,
     limit: usize,
 ) -> Result<numbers::AckCommit, W::ExactError> {
-    let Some((ranges, commit)) = spaces.ack_intent::<K, DUE>(now) else {
-        return Ok(numbers::AckCommit::NONE);
-    };
-    let largest = ranges.largest;
-    let delay = ranges.delay;
-    let first = ranges.first_range;
     let room = limit.saturating_sub(out.as_ref().len());
-    let base = ack::base(largest, delay, first);
-    if base > room {
+    let Some((ranges, spare, commit)) = spaces.ack_intent::<K, DUE>(now, room) else {
         return Ok(numbers::AckCommit::NONE);
-    }
-    let selected = if room >= conn::MAX_GENERATED_ACK_FRAME_BYTES {
-        ranges.additional.remaining()
-    } else {
-        ack::select(base, ranges.additional.clone(), room).0
     };
+    let (selected, _) = ranges.additional.select::<false>(spare);
+    // SAFETY: selection is bounded by the admitted packet suffix.
+    unsafe { write_ack(ranges, selected, out)? };
+    Ok(commit)
+}
 
-    let count = varint::VarInt::from_u16(selected.into_u16());
+unsafe fn write_ack<W: frame::raw::Writer<true>>(
+    ranges: numbers::AckView<'_>,
+    selected: numbers::Count,
+    out: &mut W,
+) -> Result<(), W::ExactError> {
+    let count = selected.get();
     // SAFETY: the header and each selected pair fit the admitted packet suffix.
     unsafe {
         out.write([
             &[frame::TYPE_ACK],
-            largest.pack().as_ref(),
-            delay.pack().as_ref(),
-            count.pack().as_ref(),
-            first.pack().as_ref(),
+            ranges.largest.pack().as_ref(),
+            ranges.delay.pack().as_ref(),
+            varint::VarInt::from_u16(count).pack().as_ref(),
+            ranges.first_range.pack().as_ref(),
         ])?;
-        for (gap, range) in ranges.additional.take(selected.len()) {
+        for (gap, range) in ranges.additional.take(usize::from(count)) {
             out.write([gap.pack().as_ref(), range.pack().as_ref()])?;
         }
     }
-    Ok(commit)
+    Ok(())
 }
 
 /// # Safety

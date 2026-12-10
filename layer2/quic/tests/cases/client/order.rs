@@ -1,3 +1,4 @@
+use crate::common::peer::udp;
 use std::{array, mem, sync::Arc, time::Duration};
 
 use crate::common::{
@@ -10,15 +11,12 @@ use crate::common::{
         tls,
     },
 };
-use dope::{
-    core::{
-        driver::route::Id,
-        executor::{
-            drive::clock::{Bound, Span},
-            session,
-        },
+use dope::core::{
+    driver::route::Id,
+    executor::{
+        drive::clock::{Bound, Span},
+        session,
     },
-    runtime::shutdown,
 };
 use dope_quic::{
     client::{self, build, protocol::Stream},
@@ -26,7 +24,7 @@ use dope_quic::{
     proto::param,
     runtime::{
         endpoint::{client::Plan, config::Config},
-        receive,
+        receive, routing,
     },
     wire::{
         frame,
@@ -34,7 +32,6 @@ use dope_quic::{
         varint::VarInt,
     },
 };
-use dope_test::harness::Executor;
 use dope_test::harness::{
     peer::{Error, udp::Socket},
     scenario::TIMEOUT,
@@ -66,12 +63,10 @@ fn connects_before_stream() {
         },
     )
     .expect("two client connections");
-    let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let settings = Events::settings(16, plan.as_ref()).expect("driver claims");
     let mut protocol: Pull = Default::default();
-    let mut teardown = recovery::Teardown::new([Id::fixed::<1>()]);
-    Executor(source, settings)
-        .try_run(&mut teardown, |core| {
+    recovery::Teardown::new([Id::fixed::<1>()])
+        .try_drive(settings, |core, stop| {
             let (client, timeout) = {
                 let driver = core.driver();
                 let timeout = driver
@@ -87,6 +82,7 @@ fn connects_before_stream() {
                 let client = build::Builder::dense(
                     paths,
                     tls::client(public).expect("client TLS"),
+                    routing::Plain,
                     Options::try_from(params.clone()).expect("client options"),
                     &mut protocol,
                     Immediate::default(),
@@ -101,7 +97,7 @@ fn connects_before_stream() {
                 (client, timeout)
             };
             session::PROPAGATE
-                .run_for(core, client, TIMEOUT, |app| {
+                .run(core, client, TIMEOUT, |app| {
                     let bound: Bound<Span> = Duration::from_secs(2).into();
                     let mut sent = 0u8;
                     let mut ready = 0u8;
@@ -160,10 +156,7 @@ fn connects_before_stream() {
                                 );
                                 output.extend(payload);
                                 assert_eq!(ready & bit, 0);
-                                assert_eq!(
-                                    peer.send_to(&output, from).expect("coalesced native send"),
-                                    output.len()
-                                );
+                                udp::send(peer, from, &output).expect("coalesced native send");
                                 sent |= bit;
                                 break;
                             }
@@ -217,15 +210,13 @@ fn connects_before_stream() {
                         }
                         turn.wait(bound, Duration::from_millis(1))?;
                     }
-                    stop.fire().expect("shutdown signal");
-                    app.run(TIMEOUT).map(|_| ())
+                    recovery::Teardown::try_finish(app, stop)
                 })
                 .expect("session completion")
                 .expect("application completion");
         })
-        .expect("native driver retirement");
+        .expect("driver and receive retirement");
     assert_eq!(protocol.connected, 3);
     assert_eq!(protocol.closed, protocol.connected.count_ones());
     assert!(protocol.error.is_none(), "{:?}", protocol.error);
-    teardown.verify().expect("exact receive retirement");
 }

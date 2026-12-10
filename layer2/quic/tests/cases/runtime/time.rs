@@ -1,4 +1,4 @@
-use crate::common::peer::udp::recv;
+use crate::common::peer::udp::{self, recv};
 use crate::common::suite::drive::{Step, wait_for};
 use crate::common::{
     peer::{self, Initial},
@@ -6,16 +6,12 @@ use crate::common::{
     retry::{BIND, ENDPOINT, Events},
     runtime::relay,
 };
-use dope::{
-    core::{driver::route::Id, executor::session::PROPAGATE},
-    runtime::shutdown,
-};
+use dope::core::{driver::route::Id, executor::session::PROPAGATE};
 use dope_quic::{
     conn::life::options::Options,
     runtime::{endpoint::server, receive},
     wire::packet::version,
 };
-use dope_test::harness::Executor;
 use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
 use std::time::Duration;
 
@@ -38,9 +34,8 @@ fn bad_domain_drops() {
         .token(&[0x5a; 23])
         .seal(&[0x01])
         .expect("malformed token domain");
-    let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     recovery::Teardown::new([Id::fixed::<0>()])
-        .try_run(Executor(source, settings), |core| {
+        .try_drive(settings, |core, stop| {
             let mut events = relay::Events::default();
             let timeout = core
                 .driver_ref()
@@ -53,12 +48,9 @@ fn bad_domain_drops() {
                 .expect("server endpoint");
             let remote = server.local_addr();
             PROPAGATE
-                .run_for(core, server, TIMEOUT, |app| {
+                .run(core, server, TIMEOUT, |app| {
                     for packet in [initial.as_slice(), &relay::NEGOTIATION] {
-                        assert_eq!(
-                            socket.send_to(packet, remote).expect("native input"),
-                            packet.len()
-                        );
+                        udp::send(&socket, remote, packet).expect("native input");
                     }
                     let mut buffer = [0; 2048];
                     wait_for(app, (), Duration::from_millis(1), |Step(server, step)| {
@@ -74,8 +66,7 @@ fn bad_domain_drops() {
                         }
                         false
                     })?;
-                    stop.fire().expect("shutdown signal");
-                    app.run(TIMEOUT).map(|_| ())
+                    recovery::Teardown::try_finish(app, stop)
                 })
                 .expect("session retirement")
                 .expect("application completion");
@@ -94,6 +85,5 @@ fn bad_domain_drops() {
                 events.socket_failures
             );
         })
-        .expect("native driver retirement")
-        .expect("exact receive retirement");
+        .expect("QUIC driver and receive retirement");
 }

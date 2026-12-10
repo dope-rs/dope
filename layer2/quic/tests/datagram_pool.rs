@@ -149,7 +149,7 @@ fn failure_keeps_position() {
         actual: 0,
         required: 16,
     };
-    let ((), allocs) = Tracker::usage(|| {
+    Tracker::no_alloc(|| {
         assert!(
             packets
                 .try_send(|packet| {
@@ -177,7 +177,6 @@ fn failure_keeps_position() {
         ));
         assert_eq!(arena.available(), 2);
     });
-    assert_eq!(allocs, (0, 0));
 }
 
 #[test]

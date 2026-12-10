@@ -1,5 +1,3 @@
-use crate::conn::stream::{Admission, Discard};
-use crate::stream::send;
 use crate::wire::stream::Id;
 
 /// Exact stream source presented to one atomic send admission.
@@ -26,9 +24,9 @@ pub enum Cause {
 }
 
 #[must_use]
-pub enum Outcome<'a, 'd, W: send::raw::Batch<'d>, E, const TRACKED: usize = 1> {
-    Admitted(Admission<'a, 'd, W, TRACKED>),
-    Discarded(Discard<'a, 'd, W, TRACKED>),
+pub enum Outcome<W, E> {
+    Published,
+    Discarded(Cause),
     Blocked { owner: W },
     Failed { owner: W, error: E },
 }

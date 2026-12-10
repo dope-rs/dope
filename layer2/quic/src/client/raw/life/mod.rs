@@ -89,14 +89,13 @@ impl<'d, const DOMAIN: u8> Store<'d, DOMAIN> {
         &mut self,
         due: Attempt,
         backoff: &impl client::Backoff,
-        scope: Identity<'_>,
         seen: time::Instant,
     ) {
         let index = due.index;
         let Some((position, row)) = Endpoint::reservation(&mut self.table, &due) else {
             return;
         };
-        match due.retry(backoff, scope, false, seen) {
+        match due.retry(backoff, false, seen) {
             Ok((next, at)) => {
                 row.attempt = next;
                 unsafe {
@@ -185,7 +184,6 @@ impl<'d, const DOMAIN: u8> Store<'d, DOMAIN> {
         &mut self,
         handle: id::Handle<id::Driver<'d>, DOMAIN>,
         backoff: &impl client::Backoff,
-        scope: Identity<'_>,
         seen: time::Instant,
     ) {
         let Some(reverse) = self.reverse.get_mut(handle.index() as usize) else {
@@ -206,7 +204,7 @@ impl<'d, const DOMAIN: u8> Store<'d, DOMAIN> {
         row.payload.write(Payload { attempt: due.id() });
         row.phase = Phase::Control;
         let failure = if matches!(self.table.admission, Admission::Open) {
-            match due.retry(backoff, scope, !matches!(phase, Live::Handshaking), seen) {
+            match due.retry(backoff, !matches!(phase, Live::Handshaking), seen) {
                 Ok((next, at)) => {
                     row.attempt = next;
                     // SAFETY: the retired native row owns one free position and has no heap entry.

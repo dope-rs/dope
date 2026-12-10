@@ -47,7 +47,7 @@ impl<'conn, B: Recv, const TRACKED: usize> Receiver<'_, 'conn, '_, B, TRACKED> {
                 .initial_stream_data
                 .credit(streams::Relative::new(id, state.local()));
             let mut slots = state.receive.map.parts();
-            let map::Slot::Occupied(mut slot) = slots.entry(id, &state.resident) else {
+            let Some(mut slot) = slots.get(id, &state.resident) else {
                 break 'read D::EMPTY;
             };
             let (value, free) = dst.transfer(slot.borrow());
@@ -66,7 +66,7 @@ impl<'conn, B: Recv, const TRACKED: usize> Receiver<'_, 'conn, '_, B, TRACKED> {
             }
             let Streams { state, events } = &mut *self.streams;
             let mut slots = state.receive.map.parts();
-            let map::Slot::Occupied(slot) = slots.entry(id, &state.resident) else {
+            let Some(slot) = slots.get(id, &state.resident) else {
                 break 'take (None, false);
             };
             let (held, retired) = slot.hold(self.control, &mut state.resident, events);
@@ -83,8 +83,7 @@ impl<'conn, B: Recv, const TRACKED: usize> Receiver<'_, 'conn, '_, B, TRACKED> {
         let outcome = 'take: {
             let Streams { state, events } = &mut *self.streams;
             let mut slots = state.receive.map.parts();
-            let map::Slot::Occupied(slot) = slots.try_prepared(handle.local(), &state.resident)?
-            else {
+            let Some(slot) = slots.try_get(handle.local(), &state.resident)? else {
                 break 'take (None, false);
             };
             if self.closing {

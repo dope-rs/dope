@@ -4,7 +4,6 @@ use std::net;
 use o3::depot::capacity;
 
 use dope::core::driver;
-use dope::manifold::network::datagram::Source;
 
 use crate::conn::id;
 use crate::runtime::endpoint::{self, config, owner, udp};
@@ -59,13 +58,9 @@ impl<const ID: u8, R: receive::Policy, U: udp::Protocol> Plan<ID, R, U> {
         M: owner::Binding<'d, ID>,
         M::Mode: auth::Mode<'d, ID, LocalRoute = routing::Plain, Random = <auth::Owned<routing::Plain, id::Driver<'d>> as auth::Mode<'d, ID>>::Random>,
 {
-        let socket = self.endpoint.open::<H, M, _, _>(
-            Source::Bind(self.bind),
-            self.udp,
-            driver,
-            routing::Plain,
-            None,
-        )?;
+        let socket =
+            self.endpoint
+                .open::<H, M, _, _>(self.bind, self.udp, driver, routing::Plain, None)?;
         Ok(endpoint::Endpoint::new(
             socket,
             events,
@@ -84,7 +79,7 @@ impl<const ID: u8, R: receive::Policy, U: udp::Protocol> Plan<ID, R, U> {
         A: app::Driver<'d, H, ID, R::Buffer<'d>>,
     {
         let socket = self.endpoint.open::<H, owner::Owned, _, _>(
-            Source::Bind(self.bind),
+            self.bind,
             self.udp,
             driver,
             routing::Plain,

@@ -6,7 +6,7 @@ use slot::{Capacity, Free, Handle, Index, Node, Occupied, Reusable};
 use crate::conn::stream::resident::slot;
 
 pub(in crate::conn) struct Table<Side, Value, Auxiliary> {
-    pub(in crate::conn::stream::resident::slot) nodes: Vec<Node<Side, Value, Auxiliary>>,
+    pub(in crate::conn::stream::resident::slot) nodes: Vec<Node<Value, Auxiliary>>,
     pub(in crate::conn::stream::resident::slot) free: Option<Free>,
     pub(in crate::conn::stream::resident::slot) available: u32,
     side: marker::PhantomData<fn() -> Side>,

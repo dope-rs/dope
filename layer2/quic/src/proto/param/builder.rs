@@ -1,95 +1,36 @@
 use crate::{proto::param, wire::varint};
+use o3::base::num::bounded;
 use param::codec;
 
-pub(super) struct Limit {
-    id: u8,
-    minimum: u64,
-    maximum: u64,
-}
+pub(super) struct Limit<const MIN: u64 = 0, const MAX: u64 = { varint::VarInt::MAX }>(u8);
 
-impl Limit {
-    fn try_bind(&self, value: u64) -> Result<varint::VarInt, param::Error> {
-        self.check(value)?;
-        varint::VarInt::new(value).ok_or_else(|| self.error(value))
+impl<const MIN: u64, const MAX: u64> Limit<MIN, MAX> {
+    fn try_bind(self, value: u64) -> Result<varint::VarInt, param::Error> {
+        Ok(varint::VarInt::from_bounded(self.check(value)?.widen()))
     }
 
-    pub(super) fn check(&self, value: u64) -> Result<(), param::Error> {
-        if value < self.minimum || value > self.maximum {
-            return Err(self.error(value));
-        }
-        Ok(())
-    }
-
-    fn error(&self, value: u64) -> param::Error {
-        param::Error::OutOfRange {
-            id: u64::from(self.id),
+    pub(super) fn check(self, value: u64) -> Result<bounded::U64<MIN, MAX>, param::Error> {
+        bounded::U64::new(value).ok_or_else(|| param::Error::OutOfRange {
+            id: u64::from(self.0),
             value,
-            minimum: self.minimum,
-            maximum: self.maximum,
-        }
+            minimum: MIN,
+            maximum: MAX,
+        })
     }
 }
 
-const IDLE: Limit = Limit {
-    id: codec::ID_MAX_IDLE_TIMEOUT,
-    minimum: 0,
-    maximum: varint::VarInt::MAX,
-};
-pub(super) const UDP: Limit = Limit {
-    id: codec::ID_MAX_UDP_PAYLOAD_SIZE,
-    minimum: 1200,
-    maximum: varint::VarInt::MAX,
-};
-const DATA: Limit = Limit {
-    id: codec::ID_INITIAL_MAX_DATA,
-    minimum: 0,
-    maximum: varint::VarInt::MAX,
-};
-const LOCAL: Limit = Limit {
-    id: codec::ID_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL,
-    minimum: 0,
-    maximum: varint::VarInt::MAX,
-};
-const REMOTE: Limit = Limit {
-    id: codec::ID_INITIAL_MAX_STREAM_DATA_BIDI_REMOTE,
-    minimum: 0,
-    maximum: varint::VarInt::MAX,
-};
-const STREAM_UNI: Limit = Limit {
-    id: codec::ID_INITIAL_MAX_STREAM_DATA_UNI,
-    minimum: 0,
-    maximum: varint::VarInt::MAX,
-};
-pub(super) const BIDI: Limit = Limit {
-    id: codec::ID_INITIAL_MAX_STREAMS_BIDI,
-    minimum: 0,
-    maximum: 1_u64 << 60,
-};
-pub(super) const UNIS: Limit = Limit {
-    id: codec::ID_INITIAL_MAX_STREAMS_UNI,
-    minimum: 0,
-    maximum: 1_u64 << 60,
-};
-pub(super) const ACK_EXP: Limit = Limit {
-    id: codec::ID_ACK_DELAY_EXPONENT,
-    minimum: 0,
-    maximum: 20,
-};
-pub(super) const ACK_MS: Limit = Limit {
-    id: codec::ID_MAX_ACK_DELAY,
-    minimum: 0,
-    maximum: (1_u64 << 14) - 1,
-};
-pub(super) const CID: Limit = Limit {
-    id: codec::ID_ACTIVE_CONNECTION_ID_LIMIT,
-    minimum: 2,
-    maximum: varint::VarInt::MAX,
-};
-const DGRAM: Limit = Limit {
-    id: codec::ID_MAX_DATAGRAM_FRAME_SIZE,
-    minimum: 0,
-    maximum: varint::VarInt::MAX,
-};
+const IDLE: Limit = Limit(codec::ID_MAX_IDLE_TIMEOUT);
+pub(super) const UDP: Limit<1200> = Limit(codec::ID_MAX_UDP_PAYLOAD_SIZE);
+const DATA: Limit = Limit(codec::ID_INITIAL_MAX_DATA);
+const LOCAL: Limit = Limit(codec::ID_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL);
+const REMOTE: Limit = Limit(codec::ID_INITIAL_MAX_STREAM_DATA_BIDI_REMOTE);
+const STREAM_UNI: Limit = Limit(codec::ID_INITIAL_MAX_STREAM_DATA_UNI);
+pub(super) const BIDI: Limit<0, { 1_u64 << 60 }> = Limit(codec::ID_INITIAL_MAX_STREAMS_BIDI);
+pub(super) const UNIS: Limit<0, { 1_u64 << 60 }> = Limit(codec::ID_INITIAL_MAX_STREAMS_UNI);
+pub(super) const ACK_EXP: Limit<0, 20> = Limit(codec::ID_ACK_DELAY_EXPONENT);
+pub(super) const ACK_MS: Limit<0, { (1_u64 << 14) - 1 }> = Limit(codec::ID_MAX_ACK_DELAY);
+pub(super) const CID: Limit<2> = Limit(codec::ID_ACTIVE_CONNECTION_ID_LIMIT);
+const DGRAM: Limit = Limit(codec::ID_MAX_DATAGRAM_FRAME_SIZE);
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct TimingDraft {

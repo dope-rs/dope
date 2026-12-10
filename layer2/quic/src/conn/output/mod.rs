@@ -18,11 +18,12 @@ pub use count::Count;
 pub(super) use derived::Derived;
 
 use crate::errors;
+use crate::proto::datagram::Size;
 use crate::proto::recovery::{RttTracker, numbers, pmtud};
 
 use crate::conn::life::options::capacity;
 use crate::conn::life::status::phase::Close;
-use crate::conn::wire::tls::ciphers;
+use crate::conn::wire::{path::address::state, tls::ciphers};
 use crate::conn::{self, Epoch, State, Timing};
 use crate::wire::stream::Initiator;
 
@@ -30,7 +31,7 @@ pub(super) struct Setup {
     pub(super) packet_journal_capacity: capacity::Capacity<capacity::Packet>,
     pub(super) control_journal_capacity: capacity::Capacity<capacity::Control>,
     pub(super) stream_journal_capacity: capacity::Capacity<capacity::Stream>,
-    pub(super) max_pmtu: pmtud::Maximum,
+    pub(super) max_pmtu: Size<{ pmtud::MAX_PMTU }>,
     pub(super) pending_datagrams_capacity: bounded::Usize<{ crate::conn::MAX_QUEUE_CAPACITY }>,
     pub(super) peer_address_validated: bool,
 }
@@ -264,7 +265,7 @@ impl Activity {
         received.saturating_mul(3).saturating_sub(sent)
     }
 
-    pub(in crate::conn::output) fn available(&self, overhead: usize) -> u64 {
+    pub(in crate::conn::output) fn available(&self, path: &state::State) -> u64 {
         if self.peer_address_validated {
             return u64::MAX;
         }
@@ -274,7 +275,12 @@ impl Activity {
             self.outer_amplification_received,
             self.outer_amplification_sent,
         );
-        inner.min(outer.saturating_sub(overhead as u64))
+        inner.min(outer.saturating_sub(path.overhead() as u64))
+    }
+
+    pub(in crate::conn::output) fn limit(&self, path: &state::State, max: usize) -> Option<usize> {
+        let max = max.min(usize::try_from(self.available(path)).unwrap_or(usize::MAX));
+        (max != 0).then_some(max)
     }
 
     fn charge(&self, bytes: NonZero<usize>, received: u64, sent: u64) -> Option<u64> {

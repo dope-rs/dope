@@ -3,13 +3,13 @@ use crate::conn::stream::resident::slot::store::recv::map;
 use crate::conn::stream::state::{
     Access, Local, Peer, State, receive,
     receive::credits,
-    resident::{events, table},
+    resident::{events, sides::Claim, table},
     streams,
     streams::closed,
     transmit,
     transmit::queue,
 };
-use crate::conn::stream::{Admission, Build, Capacities, Discard, Error, Event, resident};
+use crate::conn::stream::{Build, Capacities, Error, Event, resident};
 use crate::conn::{
     self,
     life::options,
@@ -21,14 +21,13 @@ use crate::{
     proto::param,
     stream::{
         self, release,
-        send::{self, admit},
+        send::{Limit, admit},
     },
     wire::stream::{Direction, Id, Initiator},
 };
 use o3::alloc::VecExt as _;
-use queue::{Target, budget};
+use queue::Target;
 use std::{
-    marker::PhantomData,
     mem,
     ops::{self, ControlFlow},
 };
@@ -53,6 +52,10 @@ impl<B: stream::Recv> ops::DerefMut for Streams<'_, B> {
 }
 
 impl<B: stream::Recv> Streams<'_, B> {
+    pub(in crate::conn) const fn send_limit(&self) -> &Limit {
+        self.state.transmit.map.data.budget.limit()
+    }
+
     pub(in crate::conn) fn try_new(
         local: Initiator,
         journal: Capacity<Stream>,
@@ -184,13 +187,8 @@ impl<B: stream::Recv> Streams<'_, B> {
         access: Access,
         ready: bool,
     ) -> Result<(), Error> {
-        if !ready {
-            return Err(Error::NotEstablished);
-        }
-        if !self.can_access(id, access) {
-            return Err(Error::InvalidStream);
-        }
-        Ok(())
+        let stream = streams::Relative::new(id, self.local());
+        access.validate::<true>(stream, &self.local_initiated, &self.peer_initiated, ready)
     }
 
     pub(in crate::conn) fn send_bytes(
@@ -226,14 +224,15 @@ impl<B: stream::Recv> Streams<'_, B> {
             return Ok(());
         }
         let stream = streams::Relative::new(id, self.state.local());
-        let credit = queue::Entry::limit(params, stream);
         let state = &mut self.state;
         let (registry, transmit) = (&mut state.resident, &mut state.transmit);
-        let _ = local.bind(
+        let row = local.select(registry)?;
+        queue::bind::<resident::Local, false>(
             &mut transmit.map.core,
-            registry,
-            credit,
-            queue::Preparation::new(stream),
+            row.claim(id),
+            id,
+            stream,
+            params,
         )?;
         Ok(())
     }
@@ -261,22 +260,32 @@ impl<B: stream::Recv> Streams<'_, B> {
         Ok(())
     }
 
-    pub(in crate::conn) fn stop_sending(
+    pub(in crate::conn) fn stop_sending<T: Target>(
         &mut self,
-        id: Id,
+        target: T,
         error: errors::Code,
         ready: bool,
         control: &mut control::State,
-    ) -> Result<(), Error> {
-        self.validate(id, Access::Receive, ready)?;
-        if !self.state.is_recv_done(id) {
-            let state = &mut self.state;
-            let (registry, receive) = (&mut state.resident, &mut state.receive);
-            let mut slots = receive.map.parts();
-            let Some(mut occupied) = slots.entry(id, registry).insert(registry) else {
-                return Err(Error::Capacity);
-            };
-            occupied.stop(control, error);
+    ) -> Result<(), T::Error> {
+        let id = target.into();
+        let role = self.state.local();
+        let State {
+            resident,
+            receive,
+            closed,
+            local_initiated: local,
+            peer_initiated: peer,
+            ..
+        } = &mut self.state;
+        let row = target.select(resident)?;
+        Access::Receive.validate::<true>(streams::Relative::new(id, role), local, peer, ready)?;
+        if !closed::Half::try_receive(id, role).is_some_and(|half| closed.contains(half)) {
+            receive
+                .map
+                .parts()
+                .bind(id, row.claim(id))
+                .ok_or(Error::Capacity)?
+                .stop(control, error);
         }
         Ok(())
     }
@@ -305,20 +314,11 @@ impl<B: stream::Recv> Streams<'_, B> {
         let opened = opened + 1;
         let next = Id::new(raw + 4).unwrap_or(id);
         let stream = streams::Relative::new(id, self.state.local());
-        let credit = queue::Entry::limit(params, stream);
         let state = &mut self.state;
         let (registry, transmit) = (&mut state.resident, &mut state.transmit);
-        let Some((key, _)) = queue::prepare(
-            &mut transmit.map.core,
-            id,
-            None,
-            credit,
-            queue::Preparation::Create,
-            registry,
-        )?
-        else {
-            return Err(Error::Capacity);
-        };
+        let side = registry.claim(id);
+        let key = side.key().ok_or(Error::Capacity)?;
+        queue::bind::<Id, true>(&mut transmit.map.core, side, id, stream, params)?;
         let local = &mut self.state.local_initiated;
         *dir.bind_mut(&mut local.next) = next;
         *dir.bind_mut(&mut local.opened) = opened;
@@ -341,14 +341,15 @@ impl<'d, B: stream::Recv> Streams<'d, B> {
         self.validate(id, Access::Send, ready)?;
         if !self.is_send_done(id) {
             let stream = streams::Relative::new(id, self.local());
-            let credit = queue::Entry::limit(peer.transport_params.as_ref(), stream);
             let Streams { state, events } = self;
             let transmit = &mut state.transmit;
-            if let Some(entry) = target.bind(
+            let row = target.select(&mut state.resident)?;
+            if let Some(entry) = queue::bind::<T, false>(
                 &mut transmit.map.core,
-                &mut state.resident,
-                credit,
-                queue::Preparation::new(stream),
+                row.claim(id),
+                id,
+                stream,
+                peer.transport_params.as_ref(),
             )? {
                 queue::Occupied {
                     entry,
@@ -367,120 +368,6 @@ impl<'d, B: stream::Recv> Streams<'d, B> {
         peer.reconcile.insert(conn::Effects::STREAMS);
         Ok(())
     }
-
-    pub(in crate::conn) fn prepare<'a, T, W, const TRACKED: usize>(
-        &'a mut self,
-        target: T,
-        owner: W,
-        peer: &'a mut conn::PeerState<TRACKED>,
-        ready: bool,
-    ) -> admit::Outcome<'a, 'd, W, T::Error, TRACKED>
-    where
-        T: Target,
-        W: send::raw::Batch<'d>,
-    {
-        let params = peer.transport_params.as_ref();
-        let effects = &mut peer.reconcile;
-        let id = target.into();
-        if let Err(error) = self.validate(id, Access::Send, ready) {
-            return admit::Outcome::Failed {
-                owner,
-                error: error.into(),
-            };
-        }
-        let finished = self.is_send_done(id);
-        let state = &mut self.state;
-        let local = &state.local_initiated;
-        let map = &mut state.transmit.map;
-        let queue::Map { core, data } = map;
-        let table = &mut state.resident;
-        let queue::Data {
-            lanes,
-            pending,
-            budget,
-            ..
-        } = data;
-        let cause = 'admit: {
-            if finished {
-                break 'admit admit::Cause::PeerRetired;
-            }
-            let (wire, resident, segments, chunks) = match owner.demand() {
-                Ok(demand) => demand,
-                Err(error) => {
-                    return admit::Outcome::Failed {
-                        owner,
-                        error: Error::Demand(error.into()).into(),
-                    };
-                }
-            };
-            let charge = stream::Charge {
-                wire_bytes: wire,
-                resident_bytes: resident,
-                segments,
-            };
-            let stream = streams::Relative::new(id, local.next[0].initiator());
-            if let Err(denied) = budget.check(charge) {
-                if let Some(cause) = target.terminal(core, table, stream.is_local()) {
-                    break 'admit cause;
-                }
-                return match denied {
-                    budget::Denied::Blocked => {
-                        budget.block();
-                        admit::Outcome::Blocked { owner }
-                    }
-                    budget::Denied::TooLarge => admit::Outcome::Failed {
-                        owner,
-                        error: Error::ValueOutOfRange.into(),
-                    },
-                };
-            }
-            let credit = queue::Entry::limit(params, stream);
-            let mode = queue::Preparation::new(stream);
-            let entry = match target.bind(core, table, credit, mode) {
-                Ok(Some(entry)) => entry,
-                Ok(None) => break 'admit admit::Cause::Retired,
-                Err(error) => return admit::Outcome::Failed { owner, error },
-            };
-            let handle = queue::Handle::from_storage(entry.handle());
-            if let Err(cause) = entry.get().open() {
-                break 'admit cause;
-            }
-            let Some(append) = entry.get().pending.try_extend(charge.wire_bytes as u64) else {
-                return admit::Outcome::Failed {
-                    owner,
-                    error: Error::ValueOutOfRange.into(),
-                };
-            };
-            let Some(next) = pending.checked_add(charge.wire_bytes) else {
-                return admit::Outcome::Failed {
-                    owner,
-                    error: Error::ValueOutOfRange.into(),
-                };
-            };
-            if let Err(error) = lanes.check(chunks) {
-                return admit::Outcome::Failed {
-                    owner,
-                    error: Error::Chunks(error).into(),
-                };
-            }
-            return admit::Outcome::Admitted(Admission {
-                owner: owner.admit(),
-                map,
-                handle,
-                chunks,
-                append,
-                next,
-                charge,
-                effects: effects.as_mut(),
-            });
-        };
-        admit::Outcome::Discarded(Discard {
-            owner,
-            cause,
-            domain: PhantomData,
-            effects: effects.as_mut(),
-        })
-    }
 }
 
-const _: () = assert!(mem::size_of::<Streams<'static, Vec<u8>>>() == 104 * mem::size_of::<usize>());
+const _: () = assert!(mem::size_of::<Streams<'static, Vec<u8>>>() == 103 * mem::size_of::<usize>());

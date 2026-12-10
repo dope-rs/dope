@@ -3,7 +3,10 @@ use std::num;
 
 use o3::depot::capacity;
 
-use crate::conn::{self, life::options::Invalid};
+use crate::conn::{
+    self,
+    life::options::{Field, Invalid},
+};
 
 #[derive(Clone, Copy)]
 #[repr(transparent)]
@@ -20,11 +23,12 @@ impl Plan {
             assert!(conn::MAX_QUEUE_CAPACITY <= u32::MAX as usize);
         }
         if capacity == 0 || capacity > conn::MAX_QUEUE_CAPACITY {
-            return Err(Invalid::StreamEvents {
-                actual: capacity,
-                minimum: 1,
-                maximum: conn::MAX_QUEUE_CAPACITY,
-            });
+            return Err(Invalid::new(
+                Field::StreamEvents,
+                capacity as u64,
+                1,
+                conn::MAX_QUEUE_CAPACITY as u64,
+            ));
         }
         Ok(Self(
             num::NonZero::<u32>::MIN.saturating_add(capacity as u32 - 1),

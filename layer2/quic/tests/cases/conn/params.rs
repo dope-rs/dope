@@ -5,10 +5,7 @@ use crate::common::{
     retry::{BIND, ENDPOINT, Events},
     suite::peers::{cid::handshake, packet, tls::Auth},
 };
-use dope::{
-    core::{driver::route::Id, executor::session},
-    runtime::shutdown,
-};
+use dope::core::{driver::route::Id, executor::session};
 use dope_quic::{
     conn::{
         self,
@@ -22,7 +19,6 @@ use dope_quic::{
         varint::{self, VarInt},
     },
 };
-use dope_test::harness::Executor;
 use dope_test::{
     alloc::Tracker,
     harness::{peer::udp::Socket, scenario::TIMEOUT},
@@ -232,9 +228,8 @@ fn preferred_server_only() {
     let settings = Events::settings(32, plan.as_ref()).expect("endpoint claims");
     let socket = Socket::bind(BIND).expect("client socket");
     socket.nonblock(true);
-    let (source, stop) = shutdown::Pair::new().expect("shutdown").split();
     Teardown::new([Id::fixed::<0>()])
-        .try_run(Executor(source, settings), |core| {
+        .try_drive(settings, |core, stop| {
             let deadline = core
                 .driver_ref()
                 .clock()
@@ -244,7 +239,7 @@ fn preferred_server_only() {
             let endpoint = plan.bind(Auth::default(), core.driver()).expect("endpoint");
             let remote = endpoint.local_addr();
             session::PROPAGATE
-                .run_for(core, endpoint, TIMEOUT, |app| {
+                .run(core, endpoint, TIMEOUT, |app| {
                     handshake(app, &mut peer, &socket, remote, &initial, deadline)
                         .expect("peer exchange");
                     until(app, (), WAIT, |Step(endpoint, step)| {
@@ -257,12 +252,10 @@ fn preferred_server_only() {
                         Some(())
                     })
                     .expect("parameter admission");
-                    stop.fire().expect("shutdown");
-                    app.run(TIMEOUT).map(|_| ())
+                    Teardown::try_finish(app, stop)
                 })
                 .expect("native retirement")
                 .expect("application");
         })
-        .expect("driver retirement")
-        .expect("endpoint retirement");
+        .expect("QUIC driver and receive retirement");
 }

@@ -28,17 +28,15 @@ impl<'a, const PROBE: bool> Scan<'a, PROBE> {
     }
 
     fn bind(journal: &'a journal::Journal, position: Position) -> Option<Self> {
-        let group = journal
+        let (group_at, group) = journal
             .groups
             .get(position.group.index(), position.group.generation())?;
-        let group_at = log::raw::index(position.group);
         if !(if PROBE { &group.probe } else { &group.retry }).is_linked(group_at.get()) {
             return None;
         }
-        let node = journal
+        let (node_at, node) = journal
             .nodes
             .get(position.node.index(), position.node.generation())?;
-        let node_at = log::raw::index(position.node);
         if !node.delivery.is_linked(node_at.get()) || node.group != position.group {
             return None;
         }

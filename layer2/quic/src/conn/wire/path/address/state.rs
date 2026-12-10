@@ -319,10 +319,8 @@ impl State {
         self.observed.retain(|path| path.key != key);
     }
 
-    pub(in crate::conn) fn bind(&mut self, address: Peer) {
-        if self.active.is_none() {
-            self.active = Some(address);
-        }
+    pub(in crate::conn) fn bind(&mut self, address: Peer) -> Peer {
+        *self.active.get_or_insert(address)
     }
 
     pub(in crate::conn) fn begin(

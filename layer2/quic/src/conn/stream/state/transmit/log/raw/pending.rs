@@ -29,7 +29,7 @@ impl<'a> Pending<'a> {
             groups,
             queues,
         } = journal;
-        let value = nodes.get(handle.index(), handle.generation())?;
+        let (_, value) = nodes.get(handle.index(), handle.generation())?;
         if value.is_acked(handle) {
             return None;
         }
@@ -57,7 +57,7 @@ impl<'a> Pending<'a> {
         } = self;
         // SAFETY: the acknowledged node belongs to this group's nonempty all chain.
         let first = unsafe { compact::raw::read(group).nodes.all.front_key() };
-        if first == log::raw::index(*node.key()) {
+        if first == compact::raw::index(node) {
             return ControlFlow::Continue(());
         }
         let (key, head) = unsafe { log::raw::node_ref(node.source(), first) };
@@ -119,7 +119,8 @@ impl<'a> Pending<'a> {
         let id = sender.id();
         let (bytes, last) = self.retire();
         let closed = {
-            let (entry, mut chunks, _, budget, buffers) = transmit::raw::parts(&mut sender);
+            let (entry, mut chunks, _, budget, buffers) =
+                transmit::raw::parts(&mut sender.entry, sender.data);
             let mut released = Batch::<M>::wire_bytes(bytes);
             {
                 let mut lane = chunks.borrow_mut();
@@ -196,7 +197,7 @@ impl<'a> Pending<'a> {
         if value.carriers == 0
             || !value
                 .delivery
-                .is_linked(log::raw::index(*self.node.key()).get())
+                .is_linked(compact::raw::index(&self.node).get())
         {
             return;
         }

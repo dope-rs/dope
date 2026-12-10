@@ -63,10 +63,7 @@ impl Server<'_> {
     }
 }
 
-pub const DEFAULT_MAX_UDP_PAYLOAD_SIZE: u64 = 65527;
-pub const DEFAULT_ACK_DELAY_EXPONENT: u8 = 3;
-pub const DEFAULT_MAX_ACK_DELAY_MS: u16 = 25;
-pub const DEFAULT_ACTIVE_CONNECTION_ID_LIMIT: u64 = 2;
+pub const DEFAULT_ACK_DELAY_EXPONENT: u8 = Set::DEFAULT.timing.ack_exponent();
 
 /// Numerically validated QUIC proto parameters.
 /// Unvalidated input enters through [`Builder`]; connection identity is bound
@@ -154,7 +151,7 @@ impl Flow {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Identity {
     disable_active_migration: bool,
     preferred_address: bool,
@@ -229,29 +226,11 @@ impl Set {
         },
     };
 
-    pub fn builder() -> Builder {
-        Builder {
-            identity: Self::DEFAULT.identity,
-            timing: builder::TimingDraft {
-                idle: 0,
-                ack_exp: u64::from(DEFAULT_ACK_DELAY_EXPONENT),
-                ack_ms: u64::from(DEFAULT_MAX_ACK_DELAY_MS),
-            },
-            flow: builder::FlowDraft {
-                udp: DEFAULT_MAX_UDP_PAYLOAD_SIZE,
-                data: 0,
-                local: 0,
-                remote: 0,
-                uni: 0,
-                bidi: 0,
-                unis: 0,
-                dgram: None,
-            },
-            cid: DEFAULT_ACTIVE_CONNECTION_ID_LIMIT,
-        }
+    pub const fn builder() -> Builder {
+        const { Self::DEFAULT.to_builder() }
     }
 
-    pub fn to_builder(&self) -> Builder {
+    pub const fn to_builder(&self) -> Builder {
         Builder {
             timing: builder::TimingDraft {
                 idle: self.timing.max_idle_timeout_ms.get(),
@@ -266,10 +245,10 @@ impl Set {
                 uni: self.flow.initial_max_stream_data_uni.get(),
                 bidi: self.flow.initial_max_streams_bidi.get(),
                 unis: self.flow.initial_max_streams_uni.get(),
-                dgram: self.flow.max_datagram_frame_size.map(varint::VarInt::get),
+                dgram: self.flow.datagram(),
             },
             cid: self.identity.active_connection_id_limit.get(),
-            identity: self.identity.clone(),
+            identity: self.identity,
         }
     }
 

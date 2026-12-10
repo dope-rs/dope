@@ -1,6 +1,5 @@
 use crate::runtime::endpoint::{SocketState, udp};
 use crate::wire::packet::long::retry;
-pub mod pool;
 
 use std::{marker, mem};
 

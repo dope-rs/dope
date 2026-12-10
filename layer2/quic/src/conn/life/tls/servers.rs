@@ -2,7 +2,6 @@ use o3::mem::{Lease, lease};
 use std::num::NonZero;
 
 use o3::mem::quota;
-use rustls::ServerConfig;
 
 use crate::{conn::life::accept, errors};
 
@@ -22,10 +21,6 @@ impl<const DOMAIN: u8> Pool<DOMAIN> {
 
     pub const fn authority(&self) -> &accept::Authority<DOMAIN> {
         &self.auth
-    }
-
-    pub fn reconfigure(&self, config: ServerConfig) -> Result<(), errors::Connect> {
-        self.auth.reconfigure(config)
     }
 
     pub(crate) fn reserve(&self) -> Result<Lease<quota::Return<'_>, lease::Open>, errors::Connect> {

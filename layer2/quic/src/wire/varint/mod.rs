@@ -1,6 +1,9 @@
 use std::num::NonZero;
 
-use o3::{base::num::bounded, buffer::storage::inline};
+use o3::{
+    base::num::bounded,
+    buffer::{bytes::Prefix, storage::inline},
+};
 
 use crate::wire::packet::header;
 
@@ -110,22 +113,6 @@ impl Span {
             end: VarInt(value | VarInt::tag(value)),
         })
     }
-
-    /// Splits at most `limit` bytes from this exact interval.
-    pub(crate) fn split_prefix(self, limit: u64) -> (Self, Self) {
-        let value = self.start.get() + limit.min(self.len());
-        let middle = VarInt(value | VarInt::tag(value));
-        (
-            Self {
-                start: self.start,
-                end: middle,
-            },
-            Self {
-                start: middle,
-                end: self.end,
-            },
-        )
-    }
 }
 
 pub(crate) struct Decoded<'wire> {
@@ -174,7 +161,7 @@ impl<'wire> Decoded<'wire> {
     }
 }
 
-pub(in crate::wire) mod raw;
+pub(crate) mod raw;
 
 impl VarInt {
     pub const MAX: u64 = (1u64 << 62) - 1;
@@ -263,6 +250,10 @@ impl VarInt {
         pack_minimum(self, bounded::raw::NonZeroU32::exact::<1>())
     }
 
+    pub fn write<const LEFT: usize>(self, out: inline::Fill<'_, LEFT, u8>) {
+        write_minimum(self, bounded::raw::NonZeroU32::exact::<1>(), out);
+    }
+
     pub fn decode(input: &[u8]) -> Result<(Self, usize), Error> {
         let decoded = Decoded::parse(input)?;
         Ok((decoded.value, input.len() - decoded.rest.len()))
@@ -276,16 +267,12 @@ impl VarInt {
     }
 
     pub(crate) fn skip(input: &[u8]) -> Result<&[u8], Error> {
-        Ok(Self::split(input)?.1)
-    }
-
-    fn split(input: &[u8]) -> Result<(&[u8], &[u8]), Error> {
         let first = *input.first().ok_or(Error::Underflow {
             actual: 0,
             required: 1,
         })?;
         let len = 1usize << (first >> 6);
-        input.split_at_checked(len).ok_or(Error::Underflow {
+        input.get(len..).ok_or(Error::Underflow {
             actual: input.len(),
             required: len,
         })
@@ -296,12 +283,23 @@ pub(crate) fn pack_minimum(
     number: VarInt,
     minimum: bounded::raw::NonZeroU32<1, 2>,
 ) -> inline::Bytes<8> {
+    let mut bytes = inline::Bytes::new();
+    write_minimum(number, minimum, inline::Fill::new(&mut bytes));
+    bytes
+}
+
+fn write_minimum<const LEFT: usize>(
+    number: VarInt,
+    minimum: bounded::raw::NonZeroU32<1, 2>,
+    out: inline::Fill<'_, LEFT, u8>,
+) {
+    const { assert!(LEFT >= 8) }
     let value = number.get();
     match (number.0 >> VarInt::TAG_SHIFT).max(u64::from(minimum.get() - 1)) {
-        0 => inline::Bytes::from([value as u8]),
-        1 => inline::Bytes::from(((value as u16) | 0x4000).to_be_bytes()),
-        2 => inline::Bytes::from(((value as u32) | 0x8000_0000).to_be_bytes()),
-        _ => inline::Bytes::from((value | 0xC000_0000_0000_0000).to_be_bytes()),
+        0 => out.finish(Prefix::new(&[value as u8])),
+        1 => out.finish(Prefix::new(&((value as u16) | 0x4000).to_be_bytes())),
+        2 => out.finish(Prefix::new(&((value as u32) | 0x8000_0000).to_be_bytes())),
+        _ => out.finish(Prefix::new(&(value | 0xC000_0000_0000_0000).to_be_bytes())),
     }
 }
 

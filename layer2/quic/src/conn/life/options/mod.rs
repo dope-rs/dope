@@ -111,7 +111,7 @@ impl Options {
     }
 
     pub const fn max_pmtu(&self) -> u64 {
-        self.transport.max_pmtu().get()
+        self.transport.max_pmtu().get() as u64
     }
 
     pub(crate) fn cap_udp(&mut self, cap: Size) {
@@ -149,111 +149,50 @@ impl TryFrom<param::Set> for Options {
 
 /// Exact reason connection options could not be promoted.
 #[derive(Debug)]
-pub enum Invalid {
-    PacketJournal {
-        actual: usize,
-        minimum: usize,
-        maximum: usize,
-    },
-    CryptoJournal {
-        actual: usize,
-        minimum: usize,
-        maximum: usize,
-    },
-    ControlJournal {
-        actual: usize,
-        minimum: usize,
-        maximum: usize,
-    },
-    StreamJournal {
-        actual: usize,
-        minimum: usize,
-        maximum: usize,
-    },
-    Pmtu {
+pub struct Invalid {
+    pub field: Field,
+    pub actual: u64,
+    pub minimum: u64,
+    pub maximum: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Field {
+    PacketJournal,
+    CryptoJournal,
+    ControlJournal,
+    StreamJournal,
+    Pmtu,
+    PendingDatagrams,
+    IncomingDatagrams,
+    StreamEvents,
+    ReceiveSegments,
+    SendBytes,
+    SendResident,
+    SendSegments,
+    LocalBidi,
+    LocalUni,
+    InitialData,
+    LocalBidiData,
+    RemoteBidiData,
+    StreamUniData,
+    PeerBidi,
+    PeerUni,
+    ConnectionIds,
+}
+
+impl Invalid {
+    pub(in crate::conn) const fn new(
+        field: Field,
         actual: u64,
         minimum: u64,
         maximum: u64,
-    },
-    PendingDatagrams {
-        actual: usize,
-        minimum: usize,
-        maximum: usize,
-    },
-    IncomingDatagrams {
-        actual: usize,
-        minimum: usize,
-        maximum: usize,
-    },
-    StreamEvents {
-        actual: usize,
-        minimum: usize,
-        maximum: usize,
-    },
-    ReceiveSegments {
-        actual: usize,
-        minimum: usize,
-        maximum: usize,
-    },
-    SendBytes {
-        actual: usize,
-        minimum: usize,
-        maximum: usize,
-    },
-    SendResident {
-        actual: usize,
-        minimum: usize,
-        maximum: usize,
-    },
-    SendSegments {
-        actual: usize,
-        minimum: usize,
-        maximum: usize,
-    },
-    LocalBidi {
-        actual: usize,
-        minimum: usize,
-        maximum: usize,
-    },
-    LocalUni {
-        actual: usize,
-        minimum: usize,
-        maximum: usize,
-    },
-    InitialData {
-        actual: u64,
-        minimum: u64,
-        maximum: u64,
-    },
-    LocalBidiData {
-        actual: u64,
-        minimum: u64,
-        maximum: u64,
-    },
-    RemoteBidiData {
-        actual: u64,
-        minimum: u64,
-        maximum: u64,
-    },
-    StreamUniData {
-        actual: u64,
-        minimum: u64,
-        maximum: u64,
-    },
-    PeerBidi {
-        actual: u64,
-        minimum: u64,
-        maximum: u64,
-    },
-    PeerUni {
-        actual: u64,
-        minimum: u64,
-        maximum: u64,
-    },
-    ConnectionIds {
-        actual: u64,
-        minimum: u64,
-        maximum: u64,
-    },
-    Reconnect,
+    ) -> Self {
+        Self {
+            field,
+            actual,
+            minimum,
+            maximum,
+        }
+    }
 }

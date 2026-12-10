@@ -14,17 +14,7 @@ use crate::common::{
         },
     },
 };
-use dope::{
-    core::{
-        driver::{
-            route::Id,
-            settings::{self, claim::Needs},
-        },
-        executor::session,
-        io::datagram::payload::Len,
-    },
-    runtime::shutdown,
-};
+use dope::core::{driver::route::Id, executor::session, io::datagram::payload::Len};
 use dope_quic::{
     conn::Epoch,
     errors,
@@ -35,7 +25,6 @@ use dope_quic::{
     },
     wire::{frame, packet::cid},
 };
-use dope_test::harness::Executor;
 use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
 use std::time::Duration;
 
@@ -53,9 +42,8 @@ fn ack_recycles_cids() {
     let settings = Events::settings(32, plan.as_ref()).expect("endpoint claims");
     let active = Socket::bind(BIND).expect("peer");
     active.nonblock(true);
-    let (source, stop) = shutdown::Pair::new().expect("shutdown").split();
     Teardown::new([Id::fixed::<0>()])
-        .try_run(Executor(source, settings), |core| {
+        .try_drive(settings, |core, stop| {
             let deadline = core
                 .driver_ref()
                 .clock()
@@ -67,7 +55,7 @@ fn ack_recycles_cids() {
                 .expect("bind");
             let remote = endpoint.local_addr();
             session::PROPAGATE
-                .run_for(core, endpoint, TIMEOUT, |app| {
+                .run(core, endpoint, TIMEOUT, |app| {
                     let mut received =
                         handshake(app, &mut peer, &active, remote, &initial, deadline)
                             .expect("peer handshake");
@@ -141,14 +129,12 @@ fn ack_recycles_cids() {
                             advance(app, deadline).expect("QUIC turn");
                         }
                     }
-                    stop.fire().expect("shutdown");
-                    app.run(TIMEOUT).map(|_| ())
+                    Teardown::try_finish(app, stop)
                 })
                 .expect("session")
                 .expect("retirement scenario");
         })
-        .expect("retirement")
-        .expect("native completion");
+        .expect("QUIC driver and receive retirement");
 }
 
 #[test]
@@ -166,8 +152,7 @@ fn challenge_owns_cid() {
     }
     let target = probe.local_addr().expect("candidate address");
     let other = third.local_addr().expect("third address");
-    let (source, stop) = shutdown::Pair::new().expect("shutdown").split();
-    Teardown::new([Id::fixed::<0>()]).try_run(Executor(source, settings), |core| {
+    Teardown::new([Id::fixed::<0>()]).try_drive(settings, |core, stop| {
         let deadline = core
             .driver_ref()
             .clock()
@@ -178,7 +163,7 @@ fn challenge_owns_cid() {
             .bind(ReplyEvents::default(), core.driver())
             .expect("bind");
         let remote = endpoint.local_addr();
-        session::PROPAGATE.run_for(core, endpoint, TIMEOUT, |app| {
+        session::PROPAGATE.run(core, endpoint, TIMEOUT, |app| {
             let mut received = handshake(app, &mut peer, &active, remote, &initial, deadline).expect("peer handshake");
             let handle = establish(app, &mut peer, &active, remote, deadline, &mut received).expect("established connection");
             let mut buffer = [0; 2048];
@@ -225,12 +210,10 @@ fn challenge_owns_cid() {
             assert!(view.output().lifecycle.state.is_ready());
             assert_eq!(view.path().ingress().peer().map(Peer::addr), Some(target));
             assert!(udp::recv(&third, remote, &mut buffer).expect("receive datagram").is_none());
-            stop.fire().expect("shutdown");
-            app.run(TIMEOUT).map(|_| ())
+            Teardown::try_finish(app, stop)
         }).expect("session").expect("candidate scenario");
     })
-    .expect("retirement")
-    .expect("native completion");
+    .expect("QUIC driver and receive retirement");
 }
 
 #[test]
@@ -249,18 +232,16 @@ fn accepts_opaque_peer_cids() {
         },
     )
     .expect("server");
-    let settings = Needs::from_tree(plan.as_ref())
-        .expect("claims")
-        .apply_to(Config::driver(settings::Datagram::new(
-            settings::Buffers::try_from(32u32).expect("receive entries"),
-            Len::try_from(length).expect("receive length"),
-        )))
-        .expect("driver");
+    let settings = Events::layout::<false>(
+        32,
+        Len::try_from(length).expect("receive length"),
+        plan.as_ref(),
+    )
+    .expect("driver");
     let active = Socket::bind(BIND).expect("peer");
     active.nonblock(true);
-    let (source, stop) = shutdown::Pair::new().expect("shutdown").split();
     Teardown::new([Id::fixed::<0>()])
-        .try_run(Executor(source, settings), |core| {
+        .try_drive(settings, |core, stop| {
             let deadline = core
                 .driver_ref()
                 .clock()
@@ -272,7 +253,7 @@ fn accepts_opaque_peer_cids() {
                 .expect("bind");
             let remote = endpoint.local_addr();
             session::PROPAGATE
-                .run_for(core, endpoint, TIMEOUT, |app| {
+                .run(core, endpoint, TIMEOUT, |app| {
                     let mut received =
                         handshake(app, &mut peer, &active, remote, &initial, deadline)
                             .expect("peer handshake");
@@ -310,12 +291,10 @@ fn accepts_opaque_peer_cids() {
                                 .is_ready()
                         );
                     }
-                    stop.fire().expect("shutdown");
-                    app.run(TIMEOUT).map(|_| ())
+                    Teardown::try_finish(app, stop)
                 })
                 .expect("session")
                 .expect("opaque CID scenario");
         })
-        .expect("retirement")
-        .expect("native completion");
+        .expect("QUIC driver and receive retirement");
 }

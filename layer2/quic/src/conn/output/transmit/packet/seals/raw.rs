@@ -24,12 +24,62 @@ use crate::wire::{
 };
 use crate::{conn, proto::recovery::numbers, security::crypto, stream};
 use o3::{
+    base::Either,
     buffer::write::{self, Commit},
     depot::array,
 };
 use std::{num::NonZero, ptr, slice, time};
 
 pub(in crate::conn::output::transmit::packet) unsafe fn write<
+    const LONG: bool,
+    const TYPE: u8,
+    const CLOSE: bool,
+    const PTO: bool,
+    const ACK: bool,
+    O: packet::raw::Sink<RANGE>,
+    const RANGE: usize,
+    const DOMAIN: u8,
+    B: stream::Recv,
+    const TRACKED: usize,
+    const C: usize,
+    const S: usize,
+>(
+    conn: &mut conn::Machine<'_, DOMAIN, B, TRACKED>,
+    reserved: &mut O::Packet<'_>,
+    outer: u32,
+    target: &O::Destination,
+    now: time::Instant,
+) -> Result<Option<(bool, bool, [usize; RANGE])>, Admission> {
+    let keys = &conn.protocol.handshake.keys.long;
+    if (CLOSE || (LONG && TYPE != LONG_INITIAL && TYPE != LONG_ZERO_RTT))
+        && keys.handshake().is_some()
+    {
+        // SAFETY: the selected writer retains the original reservation and extent.
+        unsafe {
+            write_kind::<kind::Handshake, CLOSE, PTO, ACK, O, RANGE, _, _, _, C, S>(
+                conn, reserved, outer, target, now,
+            )
+        }
+    } else if (CLOSE || (LONG && TYPE == LONG_INITIAL)) && keys.initial().is_some() {
+        // SAFETY: the selected writer retains the original reservation and extent.
+        unsafe {
+            write_kind::<kind::Initial, CLOSE, PTO, ACK, O, RANGE, _, _, _, C, S>(
+                conn, reserved, outer, target, now,
+            )
+        }
+    } else if !CLOSE && LONG && TYPE == LONG_ZERO_RTT && keys.early().is_some() {
+        // SAFETY: the selected writer retains the original reservation and extent.
+        unsafe {
+            write_kind::<kind::ZeroRtt, CLOSE, PTO, ACK, O, RANGE, _, _, _, C, S>(
+                conn, reserved, outer, target, now,
+            )
+        }
+    } else {
+        Ok(None)
+    }
+}
+
+unsafe fn write_kind<
     K: seals::LongKind,
     const CLOSE: bool,
     const PTO: bool,
@@ -90,7 +140,6 @@ pub(in crate::conn::output::transmit::packet) unsafe fn write<
     };
     let head_max = fields.header_len::<K>(limit as u16);
     let body = start + head_max;
-    conn.scratch.frames.clear();
     let mut packet = records::Frames::<C, S>::new(&mut conn.scratch.frames);
     let mut ack = numbers::AckCommit::NONE;
     let mut selected = None;
@@ -112,9 +161,7 @@ pub(in crate::conn::output::transmit::packet) unsafe fn write<
             {
                 let pad = limit - frames.as_ref().len();
                 // SAFETY: this packet retains the complete admitted Initial body.
-                unsafe {
-                    encode::raw::Transaction::fill_exact(&mut frames, pad, frame::TYPE_PADDING)
-                }?;
+                unsafe { encode::raw::Transaction::pad(&mut frames, pad) };
             }
             flight = false;
         } else if K::TYPE == LONG_ZERO_RTT {
@@ -183,10 +230,10 @@ pub(in crate::conn::output::transmit::packet) unsafe fn write<
                 }
             } else if !ACK
                 && elicits
-                && conn.protocol.egress.recovery.packet_journals.has_room_for(
+                && conn.protocol.egress.recovery.packet_journals.can_append(
                     K::EPOCH,
                     number.full(),
-                    2,
+                    1,
                 )
             {
                 selected = unsafe {
@@ -205,9 +252,7 @@ pub(in crate::conn::output::transmit::packet) unsafe fn write<
                 && frames.as_ref().len() < limit;
             if padded {
                 let needed = limit - frames.as_ref().len();
-                unsafe {
-                    encode::raw::Transaction::fill_exact(&mut frames, needed, frame::TYPE_PADDING)
-                }?;
+                unsafe { encode::raw::Transaction::pad(&mut frames, needed) };
             }
             flight = elicit || padded;
         }
@@ -222,7 +267,7 @@ pub(in crate::conn::output::transmit::packet) unsafe fn write<
     let admitted = if tracked {
         Some(packet.reserve::<K>(
             &mut conn.streams.state.transmit,
-            &mut conn.protocol.egress.recovery.packet_journals,
+            Either::Right(&mut conn.protocol.egress.recovery.packet_journals),
             number.protected(),
             fresh,
         )?)
@@ -300,13 +345,14 @@ pub(in crate::conn::output::transmit::packet) unsafe fn write<
         bytes,
         now,
     );
-    if let Some(record) = admitted {
+    if let Some((record, totals)) = admitted {
         // SAFETY: the same owner retains every frozen selection and all three admissions.
         unsafe {
             record.commit(
                 &mut conn.protocol,
                 &mut conn.streams.state,
                 &mut packet,
+                totals,
                 &sent,
                 crypto,
             )

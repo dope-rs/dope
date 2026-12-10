@@ -98,8 +98,10 @@ impl<'d> State<'d> {
     }
 
     pub(in crate::conn) fn wake_stream(&mut self, id: Id, registry: &Table) {
-        if let Some((_, mut occupied)) = self.map.bind(id, registry) {
-            occupied.refresh(true);
+        if let Some((_, slot)) = registry.find::<true>(id)
+            && let Some(mut occupied) = self.map.bind(slot, id)
+        {
+            occupied.refresh();
         }
     }
 
@@ -140,7 +142,7 @@ impl<'d> State<'d> {
             } else {
                 credit.replace(limit, control);
             }
-            occupied.refresh(true);
+            occupied.refresh();
         }
     }
 
@@ -153,7 +155,7 @@ impl<'d> State<'d> {
                 continue;
             };
             occupied.reject_early(&mut self.deliveries, control)?;
-            occupied.refresh(true);
+            occupied.refresh();
         }
         self.peer.reject_early();
         Ok(())

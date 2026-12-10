@@ -6,7 +6,6 @@ use crate::{
         self, id,
         machine::Reset,
         output::transmit::permit,
-        scope,
         wire::{
             ingress,
             path::{
@@ -67,7 +66,6 @@ where
     pub(crate) fn install<H>(
         open: router::Opening<'_, 'd, A, C, DOMAIN, B>,
         mut handler: pin::Pin<&mut H>,
-        brand: Identity<'_>,
         mut conn: conn::Machine<'d, DOMAIN, B>,
         tls: Option<A::Session>,
         peer: Peer,
@@ -76,7 +74,6 @@ where
     where
         H: handler::Handler<'d, DOMAIN, B, A::Identity, Connection = C>,
     {
-        let index = open.index;
         let binding = &open.root.binding;
         let registry = &mut open.root.table.registry;
         conn.protocol.egress.lifecycle.deadline = match binding.opening_lifetime {
@@ -86,23 +83,20 @@ where
             ),
             None => None,
         };
-        conn.protocol.path.address.bind(peer);
-        let free = &registry.entries.state()[mux::FREE_QUEUE];
-        unsafe { depot::raw::Hooks::<{ mux::FREE_QUEUE }>::chain_pop(registry, free, index) }
-            .idle();
-        let storage = &mut unsafe { registry.entries.get_unchecked_mut(index.get()) }.value;
+        let active = conn.protocol.path.address.bind(peer);
+        conn.protocol.egress.cc.bind_path(active);
+        // SAFETY: Opening holds the exclusive state from admission; binding does not issue rows.
+        let (index, storage) = unsafe { registry.entries.issue(open.front) };
         let handle = binding
             .domain
-            .handle(index.position(), storage.metadata_mut().issue());
+            .handle(index.position(), storage.metadata().get());
         conn.peer.reconcile.insert(conn::Effects::ROUTING);
-        let app = match H::create(
-            handler.as_mut(),
-            scope::Access::new(&mut conn, brand.reborrow()),
-            handle,
-        ) {
+        let app = match conn.scoped(handler.as_mut(), |access, handler| {
+            H::create(handler.as_mut(), access, handle)
+        }) {
             Ok(app) => app,
             Err(handler::Rejected) => {
-                registry.release_row(index);
+                unsafe { registry.entries.release(index) };
                 return Err(errors::Connect::ApplicationRejected);
             }
         };
@@ -120,7 +114,7 @@ where
                 stream_first: false,
             },
         });
-        open.activate(alias);
+        open.activate(index, alias);
         Ok(handle)
     }
 
@@ -231,18 +225,18 @@ where
         unsafe { self.resets.clear(index) };
         let mut occupied = unsafe { self.registry.retire(index) };
         let slot = occupied.get_mut();
-        let app = slot.take_app(handler.as_mut(), brand.reborrow(), handle);
+        let app = slot.take_app(handler.as_mut(), handle);
         let _tls = slot.tls.take();
         occupied.clear();
         if let Some(app) = app {
             H::close(
                 handler.as_mut(),
-                handler::Close::new(brand.reborrow(), now),
+                handler::Close::new(brand, now),
                 app,
                 handle,
             );
         }
-        self.registry.release_row(index);
+        unsafe { self.registry.entries.release(index) };
     }
 
     pub(crate) fn detect(&mut self, from: Peer, token: reset::Token, now: time::Instant) -> Reset {
@@ -278,67 +272,60 @@ where
         now: time::Instant,
         output: Option<bool>,
     ) {
-        let (dirty, notify, flush, app, retry, input) = {
-            let slot = unsafe { self.registry.slot_mut(index) };
-            let conn = &mut slot.conn;
-            let retry = permit::reconcile(conn, now);
-            if conn.protocol.egress.lifecycle.state != conn::State::Handshaking {
-                slot.tls = None;
-            }
-            let dirty = conn.peer.reconcile.take();
-            if dirty.is_empty() {
-                return;
-            }
-            let closing = conn.protocol.egress.lifecycle.state.is_closing();
-            let app = if closing { Some(false) } else { dirty.ready() };
-            let input = if app.is_some() || dirty.contains(conn::Effects::NOTIFY) {
-                Some((
-                    !conn.streams.events.is_empty(),
-                    !conn.receive.datagrams.is_empty(),
-                ))
-            } else {
-                None
-            };
-            if dirty.contains(conn::Effects::ROUTING)
-                && let Some(active) = conn.protocol.path.ingress().peer()
-            {
-                slot.peer_addr = active;
-            }
-            let notify = if dirty.contains(conn::Effects::NOTIFY) {
-                Some(if closing {
-                    slot.connection.is_some()
-                } else {
-                    input.is_some_and(|(stream, datagram)| stream || datagram)
-                        || (conn.protocol.egress.lifecycle.state == conn::State::Established
-                            && slot.flags.notification != Notification::Ready)
-                })
-            } else {
-                None
-            };
-            let flush = if dirty.contains(conn::Effects::OUTPUT) {
-                Some(
-                    if conn.protocol.egress.lifecycle.state == conn::State::Closed {
-                        false
-                    } else if let Some(output) = output {
-                        output
-                    } else {
-                        permit::deadline(conn, now).is_some_and(|deadline| deadline <= now)
-                    },
-                )
-            } else {
-                None
-            };
-            (dirty, notify, flush, app, retry, input)
+        let slot = unsafe { self.registry.slot_mut(index) };
+        let conn = &mut slot.conn;
+        let retry = permit::reconcile(conn, now);
+        let state = conn.protocol.egress.lifecycle.state;
+        if !state.is_opening() {
+            slot.tls = None;
+        }
+        let dirty = conn.peer.reconcile.take();
+        if dirty.is_empty() {
+            return;
+        }
+        let closing = state.is_closing();
+        let routing = dirty.contains(conn::Effects::ROUTING);
+        let flush = dirty.contains(conn::Effects::OUTPUT);
+        let app = if closing { Some(false) } else { dirty.ready() };
+        let input = if app.is_some() || dirty.contains(conn::Effects::NOTIFY) {
+            Some((
+                !conn.streams.events.is_empty(),
+                !conn.receive.datagrams.is_empty(),
+            ))
+        } else {
+            None
         };
-        if flush.is_some() || dirty.contains(conn::Effects::ROUTING) {
+        if routing && let Some(active) = conn.protocol.path.ingress().peer() {
+            slot.peer_addr = active;
+        }
+        let notify = if dirty.contains(conn::Effects::NOTIFY) {
+            Some(if closing {
+                slot.connection.is_some()
+            } else {
+                input.is_some_and(|(stream, datagram)| stream || datagram)
+                    || (state.is_ready() && slot.flags.notification != Notification::Ready)
+            })
+        } else {
+            None
+        };
+        let output = if output.is_none()
+            && !closing
+            && flush
+            && routing
+            && conn.protocol.path.local.is_dirty()
+        {
+            Some(permit::deadline(conn, now).is_some_and(|due| due <= now))
+        } else {
+            output
+        };
+        if flush || routing {
             self.flush_blocked = 0;
         }
-        if dirty.contains(conn::Effects::ROUTING) {
+        if routing {
             self.registry.reconcile(index, binding, &mut self.resets);
         }
         let registry = &self.registry;
         registry.sync_queue::<{ mux::NOTIFY_QUEUE }>(index, notify);
-        registry.sync_queue::<{ mux::FLUSH_QUEUE }>(index, flush);
         registry.sync_queue::<{ mux::APPLICATION_QUEUE }>(index, app);
         if let Some((stream, datagram)) = input {
             let node = unsafe { registry.entries.get_unchecked(index.get()) };
@@ -346,21 +333,41 @@ where
             registry.sync_queue::<{ mux::STREAM_QUEUE }>(index, Some(ready && stream));
             registry.sync_queue::<{ mux::DATAGRAM_QUEUE }>(index, Some(ready && datagram));
         }
-        if let Some(update) = dirty.deadline() {
-            // SAFETY: effect reconciliation retains this initialized row through the update.
-            let row = unsafe { depot::raw::Proof::new((&mut self.registry, index)) };
-            routes::raw::Timers::refresh(row, now, update, retry);
-        }
-        if dirty.contains(conn::Effects::EARLY_DATA_REJECTED) {
-            let slot = unsafe { self.registry.slot_mut(index) };
-            if !slot.conn.protocol.egress.lifecycle.state.is_closing() {
-                slot.conn
-                    .peer
-                    .reconcile
-                    .insert(conn::Effects::EARLY_DATA_REJECTED | conn::Effects::NOTIFY);
-                self.registry
-                    .sync_queue::<{ mux::NOTIFY_QUEUE }>(index, Some(true));
+        let update = dirty.deadline();
+        if flush || update.is_some() {
+            let node = unsafe { registry.entries.get_unchecked(index.get()) };
+            let closed = state.is_closed();
+            let queued = if closed {
+                Some(false)
+            } else if flush {
+                output
+            } else {
+                Some(index.is_linked(&node.hooks[mux::FLUSH_QUEUE]))
+            };
+            let due = match queued {
+                Some(true) => None,
+                Some(false) if closed || update.is_none() => None,
+                _ => permit::deadline(&unsafe { node.value.project() }.conn, now),
+            };
+            let ready = queued.unwrap_or_else(|| due.is_some_and(|at| at <= now));
+            if flush {
+                registry.sync_queue::<{ mux::FLUSH_QUEUE }>(index, Some(ready));
             }
+            if let Some(mode) = update {
+                let egress = permit::earliest(if ready { None } else { due }, retry);
+                // SAFETY: effect reconciliation retains this initialized row through the update.
+                let row = unsafe { depot::raw::Proof::new((&mut self.registry, index)) };
+                routes::raw::Timers::refresh(row, now, mode, egress);
+            }
+        }
+        if dirty.contains(conn::Effects::EARLY_DATA_REJECTED) && !closing {
+            let slot = unsafe { self.registry.slot_mut(index) };
+            slot.conn
+                .peer
+                .reconcile
+                .insert(conn::Effects::EARLY_DATA_REJECTED | conn::Effects::NOTIFY);
+            self.registry
+                .sync_queue::<{ mux::NOTIFY_QUEUE }>(index, Some(true));
         }
     }
 
@@ -416,7 +423,7 @@ where
         else {
             return Ok(None);
         };
-        let result = Identity::scope_mut(slot, |brand, slot| slot.datagram(bridge, brand, handle));
+        let result = slot.datagram(bridge, handle);
         self.settle(binding, index, now, None);
         result
     }
@@ -436,8 +443,7 @@ where
         else {
             return Ok(None);
         };
-        let result =
-            Identity::scope_mut(slot, |brand, slot| slot.pull_stream(bridge, brand, handle));
+        let result = slot.pull_stream(bridge, handle);
         self.settle(binding, index, now, None);
         result
     }
@@ -449,7 +455,7 @@ where
     B: stream::Recv,
 {
     fn from(table: &Table<'d, A, C, DOMAIN, B>) -> Self {
-        if !table.registry.entries.state()[mux::FREE_QUEUE].is_empty() {
+        if table.registry.entries.front().is_some() {
             Self::Available
         } else if table.registry.retained != 0 {
             Self::Retained

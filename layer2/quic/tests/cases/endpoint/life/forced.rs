@@ -76,7 +76,7 @@ fn forced_finish_reclaims() {
                 .expect("client");
                 (server, client)
             };
-            let outcome = PROPAGATE.run_for(core, App { server, client }, Duration::ZERO, |app| {
+            let outcome = PROPAGATE.run(core, App { server, client }, Duration::ZERO, |app| {
                 app.run(TIMEOUT).map(|_| ())
             });
             matches!(

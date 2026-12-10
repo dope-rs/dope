@@ -128,11 +128,7 @@ fn wraps_and_retires() {
                 };
                 match input {
                     514 => assert_eq!(ack, (0, 2)),
-                    516 => assert_eq!(ack, (512, 0)),
-                    517 => {
-                        assert_eq!(ack.1, 0);
-                        assert!(ack.0 < target - first);
-                    }
+                    516 | 517 => assert_eq!(ack, (512, 0)),
                     _ => {}
                 }
             }

@@ -45,7 +45,6 @@ use dope_quic::{
         packet::{cid, long},
     },
 };
-use dope_test::harness::Executor;
 use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
 use rustls::{Side, crypto::aws_lc_rs::cipher_suite};
 use std::{
@@ -132,16 +131,15 @@ fn recovers_key_phases() {
         let socket = Socket::bind(BIND).expect("peer socket");
         socket.nonblock(true);
         let address = socket.local_addr().expect("peer address");
-        let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         Teardown::new([Id::fixed::<0>()])
-            .try_run(Executor(source, settings), |core| {
+            .try_drive(settings, |core, stop| {
                 let bound: Bound<Span> = Duration::from_secs(30).into();
                 let endpoint = plan
                     .bind(Auth::default(), core.driver())
                     .expect("bound endpoint");
                 let remote = endpoint.local_addr();
                 session::PROPAGATE
-                    .run_for(core, endpoint, TIMEOUT, |app| {
+                    .run(core, endpoint, TIMEOUT, |app| {
                         let mut config = options::Config::default();
                         config.path.params = params;
                         config.journals.crypto = Capacity::constant::<1>();
@@ -191,14 +189,12 @@ fn recovers_key_phases() {
                         flight.handle = server;
                         flight.peer = &mut cli_peer;
                         key_update(app, &mut flight, client, verified);
-                        stop.fire().expect("shutdown");
-                        app.run(TIMEOUT).map(|_| ())
+                        Teardown::try_finish(app, stop)
                     })
                     .expect("native retirement")
                     .expect("application");
             })
-            .expect("driver retirement")
-            .expect("endpoint retirement");
+            .expect("QUIC driver and receive retirement");
     }
 }
 

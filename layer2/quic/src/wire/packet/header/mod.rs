@@ -1,9 +1,6 @@
 use std::{marker, mem};
 
-mod prefix;
 pub(crate) mod widths;
-
-pub(crate) use prefix::Prefix;
 
 /// A packet number proven to fit QUIC's nonce domain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

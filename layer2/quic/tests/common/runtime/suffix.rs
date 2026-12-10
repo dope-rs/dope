@@ -9,11 +9,11 @@ use dope::core::{
         schedule, settings,
     },
     executor,
-    io::{datagram::ReceiveError, event::Selected},
+    io::datagram::ReceiveError,
 };
 use dope::manifold::network::datagram::{
     self, packet, send,
-    socket::{self, Complete as _, Step},
+    socket::{self, Event, Step},
 };
 use dope_quic::runtime::endpoint::Payload;
 use dope_test::harness::observe::VecCellExt as _;
@@ -99,24 +99,14 @@ unsafe impl<'d> executor::raw::App<'d> for App<'d> {
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let mut this = owner.project();
-        let receive = this.socket.as_mut().receive();
-        let received = match event.select() {
-            Selected::RecvData(member) => member.complete::<false>(receive, driver)?,
-            Selected::RecvEof(member) => member.complete::<true>(receive, driver)?,
-            Selected::RecvCancelled(member) => member.complete::<false>(receive, driver)?,
-            Selected::RecvExhausted(member) => member.complete::<false>(receive, driver)?,
-            Selected::RecvStarved(member) => member.complete::<false>(receive, driver)?,
-            Selected::RecvFailed(member) => member.complete::<false>(receive, driver)?,
-            Selected::SendOwned(member) => {
+        match this.socket.as_mut().receive().dispatch(event, driver) {
+            Event::Receive(packet) => this.sender.packet(packet),
+            Event::Send(member) => {
                 if let Some((outcome, payload)) = this.socket.settle(member)? {
                     this.sender.settle(outcome, payload);
                 }
-                return ControlFlow::Continue(());
             }
-            other => return ControlFlow::Break(other.dispatch()),
-        };
-        if let Some(packet) = received {
-            this.sender.packet(packet);
+            Event::Return(flow) => return flow,
         }
         ControlFlow::Continue(())
     }

@@ -3,7 +3,7 @@ use crate::common::suite::drive::{Step, WAIT, wait_for};
 use crate::common::{
     peer::{raw, udp},
     protocol, recovery,
-    retry::{BIND, ENDPOINT},
+    retry::{BIND, ENDPOINT, Events},
     runtime::relay,
     suite::peers::{
         self, Authority,
@@ -14,19 +14,13 @@ use crate::common::{
         },
     },
 };
-use dope::{
-    core::{
-        driver::{
-            route,
-            settings::{self, claim::Needs},
-        },
-        executor::{
-            drive::clock::{Bound, Span},
-            session,
-        },
-        io::datagram::payload::Len,
+use dope::core::{
+    driver::route,
+    executor::{
+        drive::clock::{Bound, Span},
+        session,
     },
-    runtime::shutdown,
+    io::datagram::payload::Len,
 };
 use dope_quic::{
     conn::{
@@ -39,13 +33,9 @@ use dope_quic::{
         stream,
     },
     proto::{early, param},
-    runtime::{
-        endpoint::{self, config::Config, owner::pool},
-        receive,
-    },
+    runtime::{endpoint, receive},
     wire::{frame, packet::cid, stream::Id, varint::VarInt},
 };
-use dope_test::harness::Executor;
 use dope_test::{
     alloc::Tracker,
     harness::{peer::udp::Socket, scenario::TIMEOUT},
@@ -334,13 +324,12 @@ fn early_replay_and_tickets() {
                 let plan = endpoint::Plan::<0, receive::Adaptive>::new(ENDPOINT)
                     .expect("native server plan");
                 let payload = u32::try_from(initial.len()).expect("protected Initial extent");
-                let settings = Needs::from_tree(&plan)
-                    .expect("actual endpoint claim")
-                    .apply_to(Config::driver(settings::Datagram::new(
-                        settings::Buffers::try_from(32u32).expect("receive entries"),
-                        Len::try_from(payload).expect("actual protected receive extent"),
-                    )))
-                    .expect("actual native receive capacity");
+                let settings = Events::layout::<false>(
+                    32,
+                    Len::try_from(payload).expect("actual protected receive extent"),
+                    &plan,
+                )
+                .expect("actual native receive capacity");
                 let socket = Socket::bind(BIND).expect("client socket");
                 socket.nonblock(true);
                 let read = !resumed || limit.is_some() || counts == [0];
@@ -349,9 +338,8 @@ fn early_replay_and_tickets() {
                 } else {
                     Vec::new()
                 };
-                let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
                 recovery::Teardown::new([route::Id::fixed::<0>()])
-                    .try_run(Executor(source, settings), |core| {
+                    .try_drive(settings, |core, stop| {
                         let mut relaylog = relay::Events::default();
                         let exhaust = (resumed && limit == Some(4)) || close;
                         let (endpoint, bound) = {
@@ -363,14 +351,14 @@ fn early_replay_and_tickets() {
                             } else {
                                 &pool
                             };
-                            let endpoint = pool::Binding::<0>::new(target)
-                                .bind(BIND, &mut relaylog, plan, driver)
+                            let endpoint = plan
+                                .bind(BIND, target, &mut relaylog, driver)
                                 .expect("same native server authority");
                             (endpoint, bound)
                         };
                         let remote = endpoint.local_addr();
                         session::PROPAGATE
-                            .run_for(core, endpoint, TIMEOUT, |app| {
+                            .run(core, endpoint, TIMEOUT, |app| {
                                 udp::send(&socket, remote, &initial).expect("send datagram");
                                 if let Some(early) = &early {
                                     udp::send(&socket, remote, early).expect("send datagram");
@@ -387,8 +375,7 @@ fn early_replay_and_tickets() {
                                         close.then_some(&peer),
                                         bound,
                                     );
-                                    stop.fire().expect("amplification shutdown");
-                                    return app.run(TIMEOUT).map(|_| ());
+                                    return recovery::Teardown::try_finish(app, stop);
                                 }
                                 let mut tlsdone = None;
                                 let mut received = Vec::new();
@@ -450,8 +437,7 @@ fn early_replay_and_tickets() {
                                                 let _ = turn
                                                     .finish()
                                                     .expect("finish early identity turn");
-                                                stop.fire().expect("early identity shutdown");
-                                                return app.run(TIMEOUT).map(|_| ());
+                                                return recovery::Teardown::try_finish(app, stop);
                                             }
                                             if (!resumed || received.len() == earlylen)
                                                 && let Some(finish) = tlsdone.take()
@@ -731,15 +717,13 @@ fn early_replay_and_tickets() {
                                         }
                                     );
                                 }
-                                stop.fire().expect("shutdown");
-                                app.run(TIMEOUT).map(|_| ())
+                                recovery::Teardown::try_finish(app, stop)
                             })
                             .expect("native retirement")
                             .expect("application");
                         healthy(&relaylog);
                     })
-                    .expect("driver retirement")
-                    .expect("endpoint retirement");
+                    .expect("QUIC driver and receive retirement");
             }
         }
     }

@@ -1,4 +1,4 @@
-use crate::common::peer::udp::recv;
+use crate::common::peer::udp::{self, recv};
 use crate::common::suite::drive::WAIT;
 use crate::common::suite::peers::packet::recv_open;
 use crate::common::{
@@ -11,10 +11,7 @@ use crate::common::{
 };
 use dope::{
     core::{
-        driver::{
-            route,
-            settings::{self, claim::Needs},
-        },
+        driver::route,
         executor::{
             Build as _,
             drive::{
@@ -23,7 +20,6 @@ use dope::{
             },
             session::PROPAGATE,
         },
-        io::datagram::payload::Len,
     },
     runtime::shutdown,
 };
@@ -31,7 +27,7 @@ use dope_quic::{
     conn::{scope::Access, stream::event},
     errors,
     runtime::{
-        endpoint::{client, config::Config, server},
+        endpoint::{client, server},
         receive,
     },
     wire::{stream::Id, varint::VarInt},
@@ -70,13 +66,7 @@ fn reused_slot_is_clear() {
     .expect("server plan");
     let client = client::Plan::<1>::new(bind, endpoint).expect("client plan");
     let claims = (server.as_ref(), client.as_ref());
-    let settings = Needs::from_tree(&claims)
-        .expect("endpoint claims")
-        .apply_to(Config::driver(settings::Datagram::new(
-            settings::Buffers::try_from(128_u32).expect("receive buffers"),
-            Len::try_from(2048).expect("packet size"),
-        )))
-        .expect("driver configuration");
+    let settings = retry::Events::settings(128, claims).expect("driver configuration");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let mut teardown = recovery::Teardown::new([route::Id::fixed::<0>(), route::Id::fixed::<1>()]);
     let mut releases = Vec::new();
@@ -97,7 +87,7 @@ fn reused_slot_is_clear() {
             let remote = server.local_addr();
             let auth = tls::client(key).expect("client TLS");
             driven = PROPAGATE
-                .run_for(core, Pair { server, client }, TIMEOUT, |app| {
+                .run(core, Pair { server, client }, TIMEOUT, |app| {
                     let bound: Bound<Span> = TIMEOUT.into();
                     let key = loop {
                         let mut turn = app.turn(bound).map_err(runtime::Error::Drive)?;
@@ -173,14 +163,11 @@ fn releases_final_size_hold() {
                 .expect("receiver endpoint");
             let remote = server.local_addr();
             driven = PROPAGATE
-                .run_for(core, server, TIMEOUT, |app| {
+                .run(core, server, TIMEOUT, |app| {
                     'input: {
                         let bound: Bound<Span> = TIMEOUT.into();
                         let mut buffer = [0; 2048];
-                        assert_eq!(
-                            socket.send_to(&initial, remote).expect("Initial send"),
-                            initial.len()
-                        );
+                        udp::send(&socket, remote, &initial).expect("Initial send");
                         loop {
                             let mut turn = app.turn(bound)?;
                             if let Some((endpoint, _)) = turn.step()
@@ -203,10 +190,7 @@ fn releases_final_size_hold() {
                             turn.wait(bound, Duration::from_millis(10))?;
                         }
                         let finish = peer.finish(None).expect("Finished once");
-                        assert_eq!(
-                            socket.send_to(&finish, remote).expect("Finished send"),
-                            finish.len()
-                        );
+                        udp::send(&socket, remote, &finish).expect("Finished send");
                         let handle = loop {
                             let mut turn = app.turn(bound)?;
                             let ready = if let Some((endpoint, _)) = turn.step() {
@@ -228,10 +212,7 @@ fn releases_final_size_hold() {
                             turn.wait(bound, Duration::from_millis(10))?;
                         };
                         let input = peer.packet(bytes::HELD_FIN).expect("held FIN packet");
-                        assert_eq!(
-                            socket.send_to(&input, remote).expect("held FIN send"),
-                            input.len()
-                        );
+                        udp::send(&socket, remote, &input).expect("held FIN send");
                         let stream = Id::new(0).expect("peer Bidi0");
                         loop {
                             let mut turn = app.turn(bound)?;
@@ -282,10 +263,7 @@ fn releases_final_size_hold() {
                                 ack[0] = frame::TYPE_ACK;
                                 ack[1..1 + width].copy_from_slice(largest.as_ref());
                                 let ack = peer.packet(&ack[..width + 4]).expect("reply ACK packet");
-                                assert_eq!(
-                                    socket.send_to(&ack, remote).expect("reply ACK send"),
-                                    ack.len()
-                                );
+                                udp::send(&socket, remote, &ack).expect("reply ACK send");
                             }
                             if let Some((endpoint, _)) = turn.step() {
                                 if matches!(&endpoint.handler().0, Some(Err(_))) {
@@ -306,10 +284,7 @@ fn releases_final_size_hold() {
                         let repeat = peer
                             .packet(bytes::HELD_FIN)
                             .expect("fresh packet with original FIN");
-                        assert_eq!(
-                            socket.send_to(&repeat, remote).expect("duplicate FIN send"),
-                            repeat.len()
-                        );
+                        udp::send(&socket, remote, &repeat).expect("duplicate FIN send");
                         loop {
                             let mut turn = app.turn(bound)?;
                             if let Some((endpoint, _)) = turn.step()
@@ -366,10 +341,7 @@ fn releases_final_size_hold() {
                         let reset = peer
                             .packet(bytes::HELD_BAD_RESET)
                             .expect("invalid final size packet");
-                        assert_eq!(
-                            socket.send_to(&reset, remote).expect("invalid RESET send"),
-                            reset.len()
-                        );
+                        udp::send(&socket, remote, &reset).expect("invalid RESET send");
                         loop {
                             let mut turn = app.turn(bound)?;
                             if let Some((mut endpoint, step)) = turn.step() {

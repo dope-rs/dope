@@ -1,6 +1,5 @@
 use crate::common::{retry::traces::Immediate, runtime::Error};
 use dope::core::driver::schedule::clock;
-use dope_quic::runtime::mux::handler::{Observe, SocketEvent};
 use dope_quic::runtime::mux::{Disposition, handler::Change};
 use dope_quic::{
     client::{self, protocol},
@@ -61,21 +60,8 @@ impl<'d, const DOMAIN: u8> handler::Handler<'d, DOMAIN, Vec<u8>, id::Driver<'d>>
         Disposition::Accept
     }
 
-    fn observer(
-        self: Pin<&mut Self>,
-        interest: handler::Interest,
-    ) -> Option<impl for<'event> Observe<SocketEvent<'event, id::Driver<'d>, DOMAIN>>> {
-        matches!(interest, handler::Interest::Transport).then_some(self)
-    }
-}
-
-impl<'event, 'd, const DOMAIN: u8> Observe<SocketEvent<'event, id::Driver<'d>, DOMAIN>>
-    for Pin<&mut &mut Server<'d, DOMAIN>>
-{
-    fn observe(self, event: SocketEvent<'event, id::Driver<'d>, DOMAIN>) {
-        if let SocketEvent::Packet(_, error, _) = event {
-            self.get_mut().error.get_or_insert(Error::Receive(error));
-        }
+    fn packet_error(self: Pin<&mut Self>, _: SocketAddr, error: errors::Receive, _: usize) {
+        self.get_mut().error.get_or_insert(Error::Receive(error));
     }
 }
 

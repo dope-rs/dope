@@ -1,7 +1,8 @@
 mod error;
 pub(crate) mod inserts;
+mod mask;
 pub(crate) mod plan;
-mod sealed;
+pub(crate) use mask::Mask;
 
 pub use error::Error;
 

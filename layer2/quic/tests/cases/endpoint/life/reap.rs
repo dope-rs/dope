@@ -6,15 +6,12 @@ use crate::common::{
     runtime::reap::{self, Pair},
     suite::peers::tls,
 };
-use dope::{
-    core::{
-        driver::route::Id,
-        executor::{
-            drive::clock::{Bound, Span},
-            session::PROPAGATE,
-        },
+use dope::core::{
+    driver::route::Id,
+    executor::{
+        drive::clock::{Bound, Span},
+        session::PROPAGATE,
     },
-    runtime::shutdown,
 };
 use dope_quic::{
     conn::{Epoch, life::options::Options, stream::SendOutcome},
@@ -26,7 +23,6 @@ use dope_quic::{
     },
     stream::{release::Cause, send},
 };
-use dope_test::harness::Executor;
 use dope_test::harness::scenario::TIMEOUT;
 use o3::buffer::resident;
 use o3::buffer::storage;
@@ -59,12 +55,10 @@ fn reap_precedes_reuse() {
         .expect("server plan");
         let dial = client::Plan::<1>::new(BIND, limits).expect("client plan");
         let auth = tls::client(public).expect("client authority");
-        let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         let settings =
             Events::settings(16, (serve.as_ref(), dial.as_ref())).expect("native claims");
-        let mut teardown = recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]);
-        let failures = Executor(source, settings)
-            .try_run(&mut teardown, |core| {
+        let failures = recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()])
+            .try_drive(settings, |core, stop| {
                 let mut srv_log = reap::Events::default();
                 let mut cli_log = reap::Events::default();
                 let (server, client, bound) = {
@@ -76,7 +70,7 @@ fn reap_precedes_reuse() {
                 };
                 let remote = server.local_addr();
                 PROPAGATE
-                    .run_for(core, Pair { server, client }, TIMEOUT, |app| {
+                    .run(core, Pair { server, client }, TIMEOUT, |app| {
                         let handle = once(app, bound, WAIT, |Step(mut peers, step)| {
                             peers
                                 .client
@@ -375,15 +369,13 @@ fn reap_precedes_reuse() {
                             },
                         )
                         .expect("generation reuse");
-                        stop.fire().expect("shutdown");
-                        app.run(TIMEOUT).map(|_| ())
+                        recovery::Teardown::try_finish(app, stop)
                     })
                     .expect("session retirement")
                     .expect("native application");
                 (srv_log.failure, cli_log.failure)
             })
-            .expect("driver retirement");
-        teardown.verify().expect("native retirement");
+            .expect("QUIC driver and receive retirement");
         assert!(failures.0.is_none(), "{:?}", failures.0);
         assert!(failures.1.is_none(), "{:?}", failures.1);
     }

@@ -23,11 +23,8 @@ use dope::core::driver::{
 use dope::core::executor;
 use dope::manifold::network::datagram::packet::{Packet, Retainer};
 use mux::app::{Driver, drive, has_work};
+use o3::buffer::{resident, storage::provided};
 use o3::mem::quota;
-use o3::{
-    base::cell::region::Identity,
-    buffer::{resident, storage::provided},
-};
 use output::{gate::Gate, quantum::Quantum};
 use std::{convert, net, num, ops::ControlFlow, pin};
 use stream::release;
@@ -152,16 +149,7 @@ where
         mut options: options::Options,
     ) -> Result<id::Handle<id::Driver<'d>, ID>, errors::Connect> {
         let mux = self.endpoint.as_mut().project().mux;
-        Identity::scope(|brand| {
-            mux.route_in(
-                brand,
-                peer,
-                auth,
-                &mut options,
-                routing::Plain,
-                now.into_raw(),
-            )
-        })
+        mux.route_in(peer, auth, &mut options, routing::Plain, now.into_raw())
     }
 }
 

@@ -12,11 +12,14 @@ use std::{marker, num};
 use o3::{base::marker::ThreadBound, depot::map::resident};
 
 use crate::{
-    conn::{scope::Access, stream::state},
+    conn::{
+        scope::Access,
+        stream::{Row, state},
+    },
     stream::Recv,
     wire::stream,
 };
-use state::resident::{hash::Hash, node, table};
+use state::resident::{node, table};
 
 pub(in crate::conn::stream) const MAX_GENERATION: u32 = u32::MAX >> 1;
 
@@ -169,7 +172,7 @@ impl<'conn> Handle<'conn> {
 }
 
 pub struct Bound<'a> {
-    entry: resident::Occupied<'a, node::Node, Hash, MAX_GENERATION>,
+    entry: Row<'a>,
 }
 
 impl<'a> Bound<'a> {

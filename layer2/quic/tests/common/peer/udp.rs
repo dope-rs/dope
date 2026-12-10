@@ -1,4 +1,4 @@
-use crate::common::runtime::relay;
+use crate::common::runtime::relay::SendError;
 use dope_test::harness::peer::{Error, udp::Socket};
 use std::net::SocketAddr;
 
@@ -25,10 +25,13 @@ pub(crate) fn recv_from<'a>(
     }
 }
 
-pub(crate) fn send(
-    socket: &Socket<'_>,
-    remote: SocketAddr,
-    bytes: &[u8],
-) -> Result<(), relay::SendError> {
-    relay::send(socket, remote, None, bytes)
+pub(crate) fn send(socket: &Socket<'_>, remote: SocketAddr, bytes: &[u8]) -> Result<(), SendError> {
+    let actual = socket.send_to(bytes, remote).map_err(SendError::Socket)?;
+    if actual != bytes.len() {
+        return Err(SendError::Partial {
+            actual,
+            expected: bytes.len(),
+        });
+    }
+    Ok(())
 }

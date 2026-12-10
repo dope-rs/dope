@@ -1,11 +1,13 @@
 use std::{marker, mem, num::NonZero};
 
-use crate::conn::{self, life::options::Invalid};
+use crate::conn::{
+    self,
+    life::options::{Field, Invalid},
+};
 
 pub trait Role {
     const MIN: NonZero<u16>;
-
-    fn invalid(actual: usize) -> Invalid;
+    const FIELD: Field;
 }
 
 pub enum Packet {}
@@ -18,52 +20,24 @@ pub enum Stream {}
 
 impl Role for Packet {
     const MIN: NonZero<u16> = NonZero::<u16>::MIN.saturating_add(1);
-
-    fn invalid(actual: usize) -> Invalid {
-        Invalid::PacketJournal {
-            actual,
-            minimum: Self::MIN.get() as usize,
-            maximum: u16::MAX as usize,
-        }
-    }
+    const FIELD: Field = Field::PacketJournal;
 }
 
 impl Role for Crypto {
     const MIN: NonZero<u16> = NonZero::<u16>::MIN;
-
-    fn invalid(actual: usize) -> Invalid {
-        Invalid::CryptoJournal {
-            actual,
-            minimum: Self::MIN.get() as usize,
-            maximum: u16::MAX as usize,
-        }
-    }
+    const FIELD: Field = Field::CryptoJournal;
 }
 
 impl Role for Control {
     const MIN: NonZero<u16> =
         NonZero::<u16>::MIN.saturating_add(conn::PACKET_CONTROL_CAPACITY as u16 * 2 - 1);
-
-    fn invalid(actual: usize) -> Invalid {
-        Invalid::ControlJournal {
-            actual,
-            minimum: Self::MIN.get() as usize,
-            maximum: u16::MAX as usize,
-        }
-    }
+    const FIELD: Field = Field::ControlJournal;
 }
 
 impl Role for Stream {
     const MIN: NonZero<u16> =
         NonZero::<u16>::MIN.saturating_add(conn::RECOVERY_STREAM_LIMIT as u16 * 2 - 1);
-
-    fn invalid(actual: usize) -> Invalid {
-        Invalid::StreamJournal {
-            actual,
-            minimum: Self::MIN.get() as usize,
-            maximum: u16::MAX as usize,
-        }
-    }
+    const FIELD: Field = Field::StreamJournal;
 }
 
 /// Exact, role-bound journal capacity promoted at configuration.
@@ -98,7 +72,12 @@ impl<R: Role> TryFrom<usize> for Capacity<R> {
         {
             return Ok(Self(value, marker::PhantomData));
         }
-        Err(R::invalid(actual))
+        Err(Invalid::new(
+            R::FIELD,
+            actual as u64,
+            R::MIN.get() as u64,
+            u16::MAX as u64,
+        ))
     }
 }
 

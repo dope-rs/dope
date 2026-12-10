@@ -16,7 +16,7 @@ use dope_quic::{
     stream::{RecvBuffer, release, send::admit},
 };
 use o3::buffer::hold::{self, evidence};
-use std::pin::Pin;
+use std::{net::SocketAddr, pin::Pin};
 
 #[derive(Default)]
 pub struct Capture<'d> {
@@ -69,13 +69,17 @@ impl<'d> handler::Handler<'d, 0, RecvBuffer<'d>, id::Driver<'d>> for &mut Captur
         Disposition::Accept
     }
 
+    fn packet_error(self: Pin<&mut Self>, _: SocketAddr, error: errors::Receive, _: usize) {
+        self.get_mut().received.get_or_insert(error);
+    }
+
     fn observer(
         self: Pin<&mut Self>,
         interest: handler::Interest,
     ) -> Option<impl for<'event> Observe<SocketEvent<'event, id::Driver<'d>, 0>>> {
         matches!(
             interest,
-            handler::Interest::Transport | handler::Interest::Socket
+            handler::Interest::Transmit | handler::Interest::Socket
         )
         .then_some(self)
     }
@@ -84,9 +88,6 @@ impl<'d> handler::Handler<'d, 0, RecvBuffer<'d>, id::Driver<'d>> for &mut Captur
 impl<'event, 'd> Observe<SocketEvent<'event, id::Driver<'d>, 0>> for Pin<&mut &mut Capture<'d>> {
     fn observe(self, event: SocketEvent<'event, id::Driver<'d>, 0>) {
         match event {
-            SocketEvent::Packet(_, error, _) => {
-                self.get_mut().received.get_or_insert(error);
-            }
             SocketEvent::Transmit(error) => {
                 self.get_mut().transmitted.get_or_insert(error);
             }

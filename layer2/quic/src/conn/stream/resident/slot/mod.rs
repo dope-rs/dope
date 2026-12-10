@@ -113,11 +113,11 @@ impl<Side> PartialEq for Handle<Side> {
 
 impl<Side> Eq for Handle<Side> {}
 
-struct Node<Side, Value, Auxiliary> {
+struct Node<Value, Auxiliary> {
     id: stream::Id,
     generation: Generation<MAX_GENERATION>,
     value: Value,
-    link: keyed::Link<Handle<Side>>,
+    link: keyed::Link<Index>,
     vacancy: Vacancy,
     auxiliary: Auxiliary,
 }
@@ -167,7 +167,7 @@ const _: () =
 const _: () = assert!(std::mem::size_of::<Option<Index>>() == 4);
 const _: () = assert!(std::mem::size_of::<Vacancy>() == 4);
 const _: () = assert!(std::mem::size_of::<Option<Free>>() == 4);
-const _: () = assert!(std::mem::size_of::<Node<(), u64, u64>>() == 40);
+const _: () = assert!(std::mem::size_of::<Node<u64, u64>>() == 40);
 
 mod occupied;
 mod raw;

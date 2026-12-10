@@ -1,4 +1,3 @@
-use dope_quic::runtime::mux::handler::{Observe, SocketEvent};
 use dope_quic::runtime::mux::{Disposition, handler::Change};
 pub mod domains;
 pub mod failure;
@@ -139,21 +138,8 @@ impl<'d, const READY: bool> handler::Handler<'d, SERVER_ROUTE, Vec<u8>, id::Driv
         }
     }
 
-    fn observer(
-        self: Pin<&mut Self>,
-        interest: handler::Interest,
-    ) -> Option<impl for<'event> Observe<SocketEvent<'event, id::Driver<'d>, SERVER_ROUTE>>> {
-        matches!(interest, handler::Interest::Transport).then_some(self)
-    }
-}
-
-impl<'event, 'd, const READY: bool> Observe<SocketEvent<'event, id::Driver<'d>, SERVER_ROUTE>>
-    for Pin<&mut Close<'_, READY>>
-{
-    fn observe(self, event: SocketEvent<'event, id::Driver<'d>, SERVER_ROUTE>) {
-        if let SocketEvent::Packet(_, error, _) = event {
-            self.0.packet.set(Some(error));
-        }
+    fn packet_error(self: Pin<&mut Self>, _: SocketAddr, error: errors::Receive, _: usize) {
+        self.0.packet.set(Some(error));
     }
 }
 
@@ -197,11 +183,24 @@ impl<'a> Events<'a> {
     }
 
     pub fn settings(entries: u32, res: impl settings::Resource) -> Result<settings::Config, Claim> {
-        let baseline = Config::driver(settings::Datagram::new(
+        Self::layout::<false>(entries, Len::fixed::<2048>(), res)
+    }
+
+    pub fn layout<const EXACT: bool>(
+        entries: u32,
+        len: Len,
+        res: impl settings::Resource,
+    ) -> Result<settings::Config, Claim> {
+        let base = Config::driver(settings::Datagram::new(
             settings::Buffers::try_from(entries)?,
-            Len::fixed::<2048>(),
+            len,
         ));
-        Needs::from_tree(&res)?.apply_to(baseline)
+        let needs = Needs::from_tree(&res)?;
+        if EXACT {
+            needs.apply_exact(base)
+        } else {
+            needs.apply_to(base)
+        }
     }
 
     pub fn observe(&self) {

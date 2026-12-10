@@ -1,4 +1,5 @@
 use crate::assert_live;
+use crate::common::retry;
 use crate::common::{
     peer,
     receive::{Events, State, take_pair},
@@ -8,11 +9,7 @@ use crate::common::{
 use dope::{
     core::{
         control,
-        driver::{
-            route::Id,
-            schedule::clock,
-            settings::{self, claim::Needs},
-        },
+        driver::{route::Id, schedule::clock},
         executor::session,
         io::datagram::payload::Len,
     },
@@ -31,18 +28,12 @@ use dope_quic::{
     errors::SendFailure,
     proto::{cid::Rotation, param},
     runtime::{
-        endpoint::{
-            self, client,
-            config::Config,
-            owner::{self, pool},
-            server,
-        },
+        endpoint::{self, client, config::Config, owner, server},
         receive,
     },
     stream::RecvBuffer,
     wire::stream,
 };
-use dope_test::harness::Executor;
 use dope_test::{alloc::Tracker, harness::scenario::TIMEOUT};
 use o3::buffer::Residency;
 use std::{net::SocketAddr, num::NonZero, ops::ControlFlow, time::Duration};
@@ -281,16 +272,14 @@ fn retains_receive_owners() {
     )
     .expect("server plan");
     let client = client::Plan::<1, receive::Adaptive>::new(bind, ENDPOINT).expect("client plan");
-    let settings = Needs::from_tree(&(server.as_ref(), client.as_ref()))
-        .expect("endpoint claims")
-        .apply_exact(Config::driver(settings::Datagram::new(
-            settings::Buffers::try_from(64_u32).expect("original receive slots"),
-            Len::try_from(ENDPOINT.packet_buffer_bytes).expect("original receive capacity"),
-        )))
-        .expect("native resources");
-    let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
+    let settings = retry::Events::layout::<true>(
+        64,
+        Len::fixed::<{ ENDPOINT.packet_buffer_bytes }>(),
+        (server.as_ref(), client.as_ref()),
+    )
+    .expect("native resources");
     recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()])
-        .try_run(Executor(source, settings), |core| {
+        .try_drive(settings, |core, stop| {
             let (server, client, timeout) = {
                 let driver = core.driver();
                 let timeout = driver
@@ -309,7 +298,7 @@ fn retains_receive_owners() {
             };
             let peer = server.local_addr();
             session::PROPAGATE
-                .run_for(
+                .run(
                     core,
                     Receiver {
                         server,
@@ -339,8 +328,7 @@ fn retains_receive_owners() {
                 .expect("native session retirement")
                 .expect("receive application");
         })
-        .expect("driver retirement")
-        .expect("both endpoint receives retire once");
+        .expect("QUIC driver and receive retirement");
 }
 
 #[pin_project::pin_project]
@@ -442,16 +430,14 @@ fn reuses_pooled_tls() {
         let server = endpoint::Plan::<0, receive::Adaptive>::new(ENDPOINT).expect("server plan");
         let client =
             client::Plan::<1, receive::Adaptive>::new(bind, ENDPOINT).expect("client plan");
-        let settings = Needs::from_tree(&(&server, client.as_ref()))
-            .expect("endpoint claims")
-            .apply_exact(Config::driver(settings::Datagram::new(
-                settings::Buffers::try_from(64_u32).expect("original receive slots"),
-                Len::try_from(ENDPOINT.packet_buffer_bytes).expect("original receive capacity"),
-            )))
-            .expect("native resources");
-        let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
+        let settings = retry::Events::layout::<true>(
+            64,
+            Len::fixed::<{ ENDPOINT.packet_buffer_bytes }>(),
+            (&server, client.as_ref()),
+        )
+        .expect("native resources");
         recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()])
-            .try_run(Executor(source, settings), |core| {
+            .try_drive(settings, |core, stop| {
                 let (server, client, timeout) = {
                     let driver = core.driver();
                     let timeout = driver
@@ -460,8 +446,8 @@ fn reuses_pooled_tls() {
                         .now()
                         .try_add(Duration::from_secs(2))
                         .expect("original pooled deadline");
-                    let server = pool::Binding::new(&srv_pool)
-                        .bind(bind, Events::default(), server, driver)
+                    let server = server
+                        .bind(bind, &srv_pool, Events::default(), driver)
                         .expect("installed pooled server");
                     let client = client
                         .bind(Events::default(), driver)
@@ -470,7 +456,7 @@ fn reuses_pooled_tls() {
                 };
                 let peer = server.local_addr();
                 session::PROPAGATE
-                    .run_for(
+                    .run(
                         core,
                         Pooled {
                             server,
@@ -500,7 +486,6 @@ fn reuses_pooled_tls() {
                     .expect("pooled session retirement")
                     .expect("pooled native application");
             })
-            .expect("driver retirement")
-            .expect("both pooled endpoint receives retire once");
+            .expect("QUIC driver and receive retirement");
     }
 }

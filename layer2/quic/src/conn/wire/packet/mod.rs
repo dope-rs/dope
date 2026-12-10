@@ -3,22 +3,21 @@ use crate::conn::output::{
     transmit::{Admission, packet},
 };
 use crate::proto::path::Peer;
-use std::{net::SocketAddr, num::NonZero};
+use std::num::NonZero;
 pub(crate) mod raw;
 
-pub(crate) trait Destination: Copy {
-    fn select(active: &Self, selected: Option<&Peer>) -> Self;
+pub(crate) trait Destination: Sized {
+    fn routed(peer: &Peer) -> Option<Self>;
     fn max_payload(&self) -> NonZero<u16>;
     fn overhead(&self) -> usize;
     fn prefix(&self) -> &[u8];
-    fn address(&self) -> Option<SocketAddr>;
     fn admit<P>(&self, activity: &Activity, bytes: NonZero<usize>)
     -> Result<AmpSent, Admission<P>>;
 }
 
 impl Destination for () {
-    fn select(active: &Self, _: Option<&Peer>) -> Self {
-        *active
+    fn routed(_: &Peer) -> Option<Self> {
+        None
     }
 
     fn max_payload(&self) -> NonZero<u16> {
@@ -31,10 +30,6 @@ impl Destination for () {
 
     fn prefix(&self) -> &[u8] {
         &[]
-    }
-
-    fn address(&self) -> Option<SocketAddr> {
-        None
     }
 
     fn admit<P>(

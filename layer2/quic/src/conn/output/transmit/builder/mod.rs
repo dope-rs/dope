@@ -8,7 +8,6 @@ use crate::{
 
 use std::num::NonZero;
 
-pub(in crate::conn) mod ack;
 pub(in crate::conn::output::transmit) mod raw;
 
 pub(in crate::conn::output::transmit) fn limit_for<K: kind::Long>(

@@ -2,7 +2,7 @@ use crate::common::suite::drive::{Step, WAIT, wait_for};
 use crate::common::{
     peer::{raw, udp},
     protocol, recovery,
-    retry::BIND,
+    retry::{BIND, Events},
     suite::{mux::install::Counter, peers::packet},
 };
 use dope::core::{
@@ -16,6 +16,7 @@ use dope::core::{
         drive::clock::{Bound, Span},
         session::PROPAGATE,
     },
+    io::datagram::payload::Len,
 };
 use dope::runtime::shutdown;
 use dope_quic::{
@@ -106,7 +107,7 @@ fn alias_and_handle_owners() {
                 let endpoint = plan.bind(&mut events, core.driver()).expect("install");
                 let remote = endpoint.local_addr();
                 let first = PROPAGATE
-                    .run_for(core, endpoint, TIMEOUT, |app| {
+                    .run(core, endpoint, TIMEOUT, |app| {
                         let bound: Bound<Span> = TIMEOUT.into();
                         let mut first: Option<id::Handle<id::Driver<'_>, 0>> = None;
                         for row in 0..=usize::from(prior.is_some()) {
@@ -262,20 +263,17 @@ fn shares_server_cid() {
         protocol::INSTALL,
     )
     .expect("server");
-    let settings = Needs::from_tree(plan.as_ref())
-        .expect("claim")
-        .apply_exact(Config::driver(settings::Datagram::fixed::<32, 2048>()))
-        .expect("settings");
+    let settings =
+        Events::layout::<true>(32, Len::fixed::<2048>(), plan.as_ref()).expect("settings");
     let socket = Socket::bind(BIND).expect("peer socket");
     socket.nonblock(true);
-    let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     recovery::Teardown::new([route::Id::fixed::<0>()])
-        .try_run(Executor(source, settings), |core| {
+        .try_drive(settings, |core, stop| {
             let mut events = Counter::default();
             let endpoint = plan.bind(&mut events, core.driver()).expect("install");
             let remote = endpoint.local_addr();
             PROPAGATE
-                .run_for(core, endpoint, TIMEOUT, |app| {
+                .run(core, endpoint, TIMEOUT, |app| {
                     let bound: Bound<Span> = TIMEOUT.into();
                     let mut issued = None;
                     let mut buffer = [0; 2048];
@@ -335,13 +333,11 @@ fn shares_server_cid() {
                             .wait(bound, Duration::from_millis(10))
                             .expect("wait");
                     }
-                    stop.fire().expect("shutdown");
-                    app.run(TIMEOUT).map(|_| ())
+                    recovery::Teardown::try_finish(app, stop)
                 })
                 .expect("native retirement")
                 .expect("application");
             assert!(events.received.is_none(), "{:?}", events.received);
         })
-        .expect("driver retirement")
-        .expect("receive reclaimed");
+        .expect("QUIC driver and receive retirement");
 }

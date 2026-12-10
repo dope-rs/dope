@@ -10,8 +10,13 @@ pub mod suffix;
 use crate::common::{recovery, suite::peers::packet};
 use dope::core::{
     Errno,
-    driver::{result::SubmitError, schedule::clock, settings::errors::Claim},
-    executor::drive,
+    driver::{
+        life::{creation::Cause, domain},
+        result::{Refused, SubmitError},
+        schedule::clock,
+        settings::errors::Claim,
+    },
+    executor::{Kind, drive},
     io::datagram::ReceiveError,
 };
 use dope::manifold::network::datagram::RejectCause;
@@ -28,7 +33,7 @@ use dope_quic::{
     errors::{self, detail},
 };
 use dope_test::harness::peer;
-use std::{net::SocketAddr, time::Instant};
+use std::{convert::Infallible, net::SocketAddr, time::Instant};
 
 #[derive(Debug)]
 pub enum Error {
@@ -40,6 +45,16 @@ pub enum Error {
     Timer(clock::Range),
     Shutdown(shutdown::CreateError),
     Signal(shutdown::FireError),
+    Refused(Refused),
+    Cleanup {
+        primary: String,
+        cleanup: String,
+    },
+    DriverRelease {
+        primary: String,
+        cleanup: String,
+    },
+    Domain(domain::Cause<Infallible>),
     Retire(recovery::Error),
     Socket(peer::Error),
     Relay(relay::SendError),
@@ -78,6 +93,29 @@ pub enum Error {
         actual: SocketAddr,
         expected: SocketAddr,
     },
+}
+
+impl From<Cause<'_, &Infallible>> for Error {
+    fn from(cause: Cause<'_, &Infallible>) -> Self {
+        match cause {
+            Cause::Create(Kind::Refused(error)) => Self::Refused(error.clone()),
+            Cause::Create(Kind::Cleanup(primary, cleanup)) => Self::Cleanup {
+                primary: format!("{primary:?}"),
+                cleanup: format!("{cleanup:?}"),
+            },
+            Cause::Create(Kind::Release(primary, cleanup)) => Self::DriverRelease {
+                primary: format!("{primary:?}"),
+                cleanup: format!("{cleanup:?}"),
+            },
+            Cause::Domain(error) => Self::Domain(error.map_storage(|never| *never)),
+        }
+    }
+}
+
+impl From<drive::Error> for Error {
+    fn from(error: drive::Error) -> Self {
+        Self::Drive(error)
+    }
 }
 
 impl Error {

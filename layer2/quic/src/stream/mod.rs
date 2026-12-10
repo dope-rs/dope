@@ -4,21 +4,20 @@ pub use extent::Extent;
 use o3::{
     alloc,
     buffer::{
-        self, resident,
+        bytes::Source,
+        resident,
         storage::{self, inline},
     },
     depot::capacity,
     mem::rc,
 };
 use o3::{alloc::BoxSliceExt as _, buffer::write::consume::Consume as _};
-pub use payload::Payload;
 pub(crate) use sealed::batch::Batch;
 pub use sealed::buffer::RecvBuffer;
-use std::{mem, ops};
+use std::mem;
 use storage::range;
 
 mod extent;
-mod payload;
 mod sealed;
 
 pub(crate) mod outbound;
@@ -102,9 +101,12 @@ impl From<detail::Ranges> for Capacity {
 #[repr(transparent)]
 pub struct Projection<B>(B);
 
-impl<B> Projection<B> {
-    fn new(bytes: B) -> Self {
-        Self(bytes)
+impl<B: Recv> Projection<B> {
+    pub(crate) fn try_owned(source: Source<'_, Self>) -> Result<Self, Capacity> {
+        match source {
+            Source::Borrowed(bytes) => B::try_copy(bytes).map(Self),
+            Source::Owned(owned) => Ok(owned),
+        }
     }
 
     pub(crate) fn into_inner(self) -> B {
@@ -166,11 +168,11 @@ impl Recv for Vec<u8> {
     }
 
     fn try_slice(&self, extent: Extent) -> Result<Projection<Self>, Capacity> {
-        Ok(Projection::new(try_copied_range(self, extent.range())?))
+        Self::try_copy(extent.try_bytes(self)?).map(Projection)
     }
 
     fn try_project(self, extent: Extent) -> Result<Projection<Self>, Capacity> {
-        Ok(Projection::new(try_owned_range(self, extent.range())?))
+        extent.try_restrict(self).map(Projection)
     }
 
     fn into_suffix(mut self, max: usize) -> Self {
@@ -187,24 +189,6 @@ impl<'d> Retain<'d> for Vec<u8> {
         let owner = storage::Shared::try_from(self)?;
         Ok(storage::Shared::<resident::State<'_>>::from(owner))
     }
-}
-
-fn try_copied_range(bytes: &[u8], range: ops::Range<usize>) -> Result<Vec<u8>, Capacity> {
-    let bound = bytes.len();
-    let Some(bytes) = bytes.get(range.clone()) else {
-        return Err(Capacity::Range(range::Error::new(range, bound)));
-    };
-    <Vec<u8> as Recv>::try_copy(bytes)
-}
-
-fn try_owned_range<S: buffer::raw::Store>(
-    mut bytes: S,
-    range: ops::Range<usize>,
-) -> Result<S, Capacity> {
-    buffer::raw::Store::project(
-        buffer::raw::Input::try_select(&mut bytes, range).map_err(Capacity::Range)?,
-    );
-    Ok(bytes)
 }
 
 pub const INLINE_SEND_CAPACITY: usize = inline::CAPACITY;

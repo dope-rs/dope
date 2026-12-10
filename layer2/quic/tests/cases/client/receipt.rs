@@ -85,7 +85,7 @@ fn retains_stage_receipt() {
                 (server, client, timeout)
             };
             session::PROPAGATE
-                .run_for(core, DatagramApp { server, client }, TIMEOUT, |app| {
+                .run(core, DatagramApp { server, client }, TIMEOUT, |app| {
                     {
                         let mut packet = arena.try_acquire(32).expect("first packet");
                         packet.payload_mut().fill(1);
@@ -153,8 +153,7 @@ fn retains_stage_receipt() {
                         assert_eq!(arena.available(), 1);
                     }
                     assert_eq!(arena.available(), 2);
-                    stop.fire().expect("shutdown signal");
-                    app.run(TIMEOUT).map(|_| ())
+                    recovery::Teardown::try_finish(app, stop)
                 })
                 .expect("session finish")
                 .expect("application finish");

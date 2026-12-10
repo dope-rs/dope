@@ -316,7 +316,7 @@ impl State {
     }
 
     pub(in crate::conn) fn set_peer(&mut self, id: cid::Id) -> Result<(), conn::Error> {
-        self.peer.set_id(id)?;
+        self.peer.replacement(&id)?.commit()?;
         self.origin.peer_first_scid = Some(id);
         Ok(())
     }
@@ -368,43 +368,45 @@ impl State {
         }
         Ok(result)
     }
-    pub(in crate::conn) fn output_route(
+    pub(in crate::conn) fn output_route<const N: usize>(
         &self,
         control: &control::State,
         ceiling: usize,
-        packet: &numbers::Packet,
+        packets: &[numbers::Packet; N],
     ) -> (OutputRoute, &cid::Id, usize, Option<&Peer>) {
-        for path in control.paths() {
-            let Some(observed) = self.address.get(path) else {
-                continue;
-            };
-            let cid = if self.address.active.as_ref() == Some(&observed.address) {
-                Some(self.peer.id())
-            } else if self
-                .address
-                .candidate
-                .is_some_and(|item| item.path() == path)
-            {
-                self.peer.spare()
-            } else if self
-                .address
-                .previous
-                .is_some_and(|item| item.path() == path)
-            {
-                self.peer.previous()
-            } else {
-                None
-            };
-            let Some(cid) = cid else {
-                continue;
-            };
-            if let Some(limit) = observed.packet_limit(ceiling, cid, packet) {
-                return (
-                    OutputRoute { path: Some(path) },
-                    cid,
-                    limit,
-                    Some(&observed.address),
-                );
+        if let Some(packet) = packets.first() {
+            for path in control.paths() {
+                let Some(observed) = self.address.get(path) else {
+                    continue;
+                };
+                let cid = if self.address.active.as_ref() == Some(&observed.address) {
+                    Some(self.peer.id())
+                } else if self
+                    .address
+                    .candidate
+                    .is_some_and(|item| item.path() == path)
+                {
+                    self.peer.spare()
+                } else if self
+                    .address
+                    .previous
+                    .is_some_and(|item| item.path() == path)
+                {
+                    self.peer.previous()
+                } else {
+                    None
+                };
+                let Some(cid) = cid else {
+                    continue;
+                };
+                if let Some(limit) = observed.packet_limit(ceiling, cid, packet) {
+                    return (
+                        OutputRoute { path: Some(path) },
+                        cid,
+                        limit,
+                        Some(&observed.address),
+                    );
+                }
             }
         }
         (

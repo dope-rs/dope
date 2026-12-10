@@ -6,15 +6,12 @@ use crate::common::{
     retry::{BIND, ENDPOINT, Events, domains, failure, traces::Immediate},
     suite::peers::tls,
 };
-use dope::{
-    core::{
-        driver::route::Id,
-        executor::{
-            drive::clock::{Bound, Span},
-            session,
-        },
+use dope::core::{
+    driver::route::Id,
+    executor::{
+        drive::clock::{Bound, Span},
+        session,
     },
-    runtime::shutdown,
 };
 use dope_quic::runtime::mux::{handler::writable, router::Set};
 use dope_quic::{
@@ -22,7 +19,6 @@ use dope_quic::{
     errors,
     runtime::endpoint::client::Plan,
 };
-use dope_test::harness::Executor;
 use dope_test::harness::scenario::TIMEOUT;
 use std::{cell::Cell, net::UdpSocket, time::Duration};
 
@@ -34,10 +30,9 @@ fn rejects_foreign_attempt() {
     let first = Plan::<1>::new(BIND, ENDPOINT).expect("first endpoint");
     let second = Plan::<2>::new(BIND, ENDPOINT).expect("second endpoint");
     let attempts = [Cell::new(None), Cell::new(None)];
-    let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let settings = Events::settings(16, (first.as_ref(), second.as_ref())).expect("driver claims");
     recovery::Teardown::new([Id::fixed::<1>(), Id::fixed::<2>()])
-        .try_run(Executor(source, settings), |core| {
+        .try_drive(settings, |core, stop| {
             let mut first_rx = failure::Events::new(writable::Off, []);
             let mut next_rx = failure::Events::new(writable::Off, []);
             let (first, second, timeout, bound) = {
@@ -80,7 +75,7 @@ fn rejects_foreign_attempt() {
                 (first, second, timeout, bound)
             };
             session::PROPAGATE
-                .run_for(core, domains::App { first, second }, TIMEOUT, |app| {
+                .run(core, domains::App { first, second }, TIMEOUT, |app| {
                     loop {
                         let mut turn = app.turn(bound).expect("attempt-domain turn");
                         let checked = if let Some((mut ends, step)) = turn.step() {
@@ -89,43 +84,24 @@ fn rejects_foreign_attempt() {
                                 assert_eq!(first.slot(), second.slot());
                                 assert_eq!(first.generation(), second.generation());
                                 assert_ne!(first, second);
-                                let now = step.now();
+                                let now = step.now().into_raw();
                                 let (life, state) = ends.first.connections();
-                                for (attempt, expected) in [
-                                    (first, Ok(())),
-                                    (second, Err(errors::Access::InvalidHandle)),
-                                ] {
-                                    let result = match life
-                                        .resolve(state.domain().identity(), attempt)
-                                    {
-                                        Ok(handle) => {
-                                            Set::new(state, now.into_raw()).run(handle, |conn| {
-                                                let _ = conn?;
-                                                Ok(())
-                                            })
-                                        }
-                                        Err(error) => Err(error),
-                                    };
-                                    assert_eq!(result, expected);
-                                }
+                                let domain = state.domain().identity();
+                                assert_eq!(
+                                    life.resolve(domain, second),
+                                    Err(errors::Access::InvalidHandle),
+                                );
+                                let handle = life.resolve(domain, first).expect("first attempt");
+                                Set::new(state, now)
+                                    .run(handle, |conn| conn.map(|_| ()))
+                                    .expect("first live connection");
                                 let (life, state) = ends.second.connections();
-                                for (attempt, expected) in [
-                                    (second, Ok(())),
-                                    (first, Err(errors::Access::InvalidHandle)),
-                                ] {
-                                    let result = match life
-                                        .resolve(state.domain().identity(), attempt)
-                                    {
-                                        Ok(handle) => {
-                                            Set::new(state, now.into_raw()).run(handle, |conn| {
-                                                let _ = conn?;
-                                                Ok(())
-                                            })
-                                        }
-                                        Err(error) => Err(error),
-                                    };
-                                    assert_eq!(result, expected);
-                                }
+                                let handle = life
+                                    .resolve(state.domain().identity(), second)
+                                    .expect("second attempt");
+                                Set::new(state, now)
+                                    .run(handle, |conn| conn.map(|_| ()))
+                                    .expect("second live connection");
                                 true
                             } else {
                                 assert!(
@@ -152,6 +128,5 @@ fn rejects_foreign_attempt() {
                 .expect("session completion")
                 .expect("application completion");
         })
-        .expect("native driver retirement")
-        .expect("exact receive retirement");
+        .expect("QUIC driver and receive retirement");
 }

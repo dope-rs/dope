@@ -1,6 +1,5 @@
 use crate::wire::packet::header::widths;
-use o3::{alloc, buffer::write, mem::Rejected};
-use write::Init as _;
+use o3::mem::Rejected;
 
 use crate::wire::packet::{cid, header, kind, long};
 
@@ -63,21 +62,22 @@ impl<P: long::Buffer> Protected<P> {
     }
 }
 
-pub(crate) struct Ref<'wire, P = [u8; 0]> {
+pub(crate) struct Ref<'wire, P> {
     pub(super) prefix: P,
     pub(super) dcid: cid::Ref<'wire>,
     pub(super) encoding: widths::Encoding,
     pub(super) phase: bool,
 }
 
-impl<'wire> Ref<'wire> {
+impl<'wire, P> Ref<'wire, P> {
     pub(crate) const fn new(
+        prefix: P,
         dcid: cid::Ref<'wire>,
         encoding: widths::Encoding,
         phase: bool,
     ) -> Self {
         Self {
-            prefix: [],
+            prefix,
             dcid,
             encoding,
             phase,
@@ -86,21 +86,5 @@ impl<'wire> Ref<'wire> {
 
     pub(crate) fn layout(&self) -> header::Layout<kind::OneRtt> {
         header::Layout::new(self.encoding, 1 + self.dcid.len())
-    }
-
-    pub(crate) fn prefix<'out>(
-        self,
-        out: &'out mut Vec<u8>,
-        prefix: &[u8],
-    ) -> Result<header::Prefix<&'out mut Vec<u8>>, alloc::Error> {
-        out.clear();
-        let layout = self.layout();
-        write::Append::new(out).try_init(Ref {
-            prefix,
-            dcid: self.dcid,
-            encoding: self.encoding,
-            phase: self.phase,
-        })?;
-        Ok(header::Prefix::new(out, layout, prefix.len()))
     }
 }

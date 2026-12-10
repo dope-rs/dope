@@ -129,7 +129,7 @@ impl<'d> Link<'d> {
                     .bind(ReplyEvents::default(), core.driver())
                     .map_err(Error::Bind)?;
                 let remote = endpoint.local_addr();
-                Ok(session::PROPAGATE.run_for(core, endpoint, TIMEOUT, |app| {
+                Ok(session::PROPAGATE.run(core, endpoint, TIMEOUT, |app| {
                     let mut numbers =
                         cid::handshake(app, &mut peer, &active, remote, &initial, deadline)?;
                     let handle =
@@ -146,8 +146,7 @@ impl<'d> Link<'d> {
                         &alt,
                         numbers,
                     );
-                    stop.fire().map_err(Error::Signal)?;
-                    app.run(TIMEOUT).map(|_| ()).map_err(Error::Drive)
+                    Teardown::try_finish(app, stop)
                 }))
             },
             crate::assert_session,

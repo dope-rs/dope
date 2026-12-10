@@ -90,12 +90,12 @@ where
         ))
     }
 
-    pub(in crate::conn) fn get(&self, index: u32, epoch: G) -> Option<&T> {
-        let slot = slot(self, index)?;
+    pub(in crate::conn) fn get(&self, index: u32, epoch: G) -> Option<(links::Index, &T)> {
+        let (at, slot) = slot(self, index)?;
         if slot.next != compact::raw::NONE || slot.generation != epoch {
             return None;
         }
-        Some(unsafe { slot.value.assume_init_ref() })
+        Some((at, unsafe { slot.value.assume_init_ref() }))
     }
 
     pub(in crate::conn) const fn state(&self) -> &State {
@@ -121,12 +121,14 @@ where
     }
 }
 
-fn slot<T, G>(store: &Core<T, G>, index: u32) -> Option<&compact::Slot<T, G>>
+fn slot<T, G>(store: &Core<T, G>, index: u32) -> Option<(links::Index, &compact::Slot<T, G>)>
 where
     G: Step,
 {
-    (index < store.state().initialized().raw())
-        .then(|| unsafe { store.slot(links::Index::from(NonZero::new_unchecked(index + 1))) })
+    (index < store.state().initialized().raw()).then(|| {
+        let at = unsafe { links::Index::from(NonZero::new_unchecked(index + 1)) };
+        (at, unsafe { store.slot(at) })
+    })
 }
 
 impl<T, G> Drop for Core<T, G>

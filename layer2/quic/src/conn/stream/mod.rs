@@ -1,23 +1,20 @@
 use crate::{
     conn,
-    stream::{
-        self,
-        send::{self, Overflow, admit},
-    },
-    wire::{stream::Id, varint},
+    stream::send::{Overflow, admit},
+    wire::stream::Id,
 };
 use o3::{
     alloc,
     base::{cell::region, num::bounded},
-    depot::capacity,
+    depot::{capacity, map::resident::Occupied},
 };
 use resident::slot::{self, plane, store, store::recv::map};
 use state::{
-    resident::table,
+    resident::{hash::Hash, node::Node, table},
     streams::closed,
-    transmit::{self, queue, queue::budget},
+    transmit::{queue, queue::budget},
 };
-use std::{marker::PhantomData, mem};
+use std::mem;
 
 pub mod abandon;
 mod build;
@@ -30,6 +27,8 @@ mod streams;
 
 pub use build::Build;
 pub(super) use streams::Streams;
+
+type Row<'a> = Occupied<'a, Node, Hash, { resident::MAX_GENERATION }>;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Error {
@@ -172,58 +171,5 @@ const _: () = assert!(mem::size_of::<Event>() == 3 * mem::size_of::<u64>());
 const _: () = assert!(mem::size_of::<BoundEvent<'static>>() == 4 * mem::size_of::<u64>());
 const _: () = assert!(mem::size_of::<Capacities>() == 5 * mem::size_of::<u32>());
 
-/// Original input and its exact capacity under one unchanged send-map loan.
-pub struct Admission<'a, 'd, W: send::raw::Batch<'d>, const TRACKED: usize = 1> {
-    owner: W::Admitted,
-    map: &'a mut queue::Map<'d>,
-    handle: queue::Handle,
-    chunks: capacity::Count,
-    append: varint::Span,
-    next: usize,
-    charge: stream::Charge,
-    effects: conn::Effects<TRACKED, &'a mut u8>,
-}
-
-impl<'d, W: send::raw::Batch<'d>, const TRACKED: usize> Admission<'_, 'd, W, TRACKED> {
-    pub fn get(&self) -> &W::Admitted {
-        &self.owner
-    }
-
-    pub fn wire_bytes(&self) -> usize {
-        self.charge.wire_bytes
-    }
-
-    pub fn commit(self) {
-        transmit::raw::publish(self).insert(conn::Effects::STREAMS);
-    }
-}
-
-/// The original input whose terminal stream requires disposal, not publication.
-pub struct Discard<'a, 'd, W, const TRACKED: usize = 1> {
-    owner: W,
-    cause: admit::Cause,
-    domain: PhantomData<region::Identity<'d>>,
-    effects: conn::Effects<TRACKED, &'a mut u8>,
-}
-
-impl<W, const TRACKED: usize> Discard<'_, '_, W, TRACKED> {
-    pub fn get(&self) -> &W {
-        &self.owner
-    }
-
-    pub const fn cause(&self) -> admit::Cause {
-        self.cause
-    }
-}
-
-impl<'d, W: send::raw::Batch<'d>, const TRACKED: usize> Discard<'_, 'd, W, TRACKED> {
-    pub fn commit(mut self) {
-        drop(self.owner.admit());
-
-        self.effects.insert(conn::Effects::STREAMS);
-    }
-}
-
-type Core = store::Pool<queue::Side, queue::Entry, (), plane::RoundRobin<queue::Side>>;
-type Slot<'a, P = ()> =
-    store::Occupied<'a, queue::Side, queue::Entry, (), plane::RoundRobin<queue::Side>, P>;
+type Core = store::Pool<queue::Side, queue::Entry, (), plane::RoundRobin>;
+type Slot<'a> = store::Occupied<'a, queue::Side, queue::Entry, (), plane::RoundRobin>;

@@ -9,15 +9,12 @@ use crate::common::{
         frames::{Frames, Item},
     },
 };
-use dope::{
-    core::{
-        driver::route::Id,
-        executor::{
-            drive::clock::{Bound, Span},
-            session,
-        },
+use dope::core::{
+    driver::route::Id,
+    executor::{
+        drive::clock::{Bound, Span},
+        session,
     },
-    runtime::shutdown,
 };
 use dope_quic::{
     config::keys,
@@ -30,7 +27,6 @@ use dope_quic::{
         packet::{cid, long},
     },
 };
-use dope_test::harness::Executor;
 use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
 use std::{sync::Arc, time::Duration};
 
@@ -92,15 +88,14 @@ fn protection_failures() {
         let socket = Socket::bind(BIND).expect("peer socket");
         socket.nonblock(true);
         let address = socket.local_addr().expect("peer address");
-        let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         Teardown::new([Id::fixed::<0>()])
-            .try_run(Executor(source, settings), |core| {
+            .try_drive(settings, |core, stop| {
                 let mut faults = sealer::Faults::default();
                 let endpoint = plan
                     .bind(&mut faults, core.driver())
                     .expect("bound endpoint");
                 let remote = endpoint.local_addr();
-                session::PROPAGATE.run_for(core, endpoint, TIMEOUT, |app| {
+                session::PROPAGATE.run(core, endpoint, TIMEOUT, |app| {
                     let bound: Bound<Span> = TIMEOUT.into();
                     let wait = Duration::from_millis(10);
                     udp::send(&socket, remote, &peer.initial().expect("client Initial"))
@@ -282,8 +277,7 @@ fn protection_failures() {
                             .expect("Handshake fault");
                         }
                     }
-                    stop.fire().expect("shutdown");
-                    app.run(TIMEOUT).map(|_| ())
+                    Teardown::try_finish(app, stop)
                 })
                 .expect("endpoint retirement")
                 .expect("application");
@@ -292,7 +286,6 @@ fn protection_failures() {
                 assert!(faults.receive_error.is_none(), "{:?}", faults.receive_error);
                 assert!(faults.rejected.is_none(), "{:?}", faults.rejected);
             })
-            .expect("driver retirement")
-            .expect("native retirement");
+            .expect("QUIC driver and receive retirement");
     }
 }

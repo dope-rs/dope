@@ -17,7 +17,7 @@ use o3::{alloc, depot};
 use std::mem;
 
 pub(in crate::conn) use active::Active;
-pub(in crate::conn) use entries::{Occupied, Resolved, Slot, Vacant};
+pub(in crate::conn) use entries::{Occupied, Resolved, Slot};
 pub(in crate::conn) use loans::{Credit, Held, Merge};
 pub(in crate::conn) use slots::Slots;
 pub(in crate::conn) use storage::Storage;

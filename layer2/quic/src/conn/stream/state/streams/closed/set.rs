@@ -8,6 +8,7 @@ use crate::conn::stream::state::streams::closed::storage::sealed::index::RawInde
 use crate::conn::stream::state::streams::closed::tree::edit::Edit;
 use crate::conn::stream::state::streams::closed::tree::entry::Entry;
 use crate::conn::stream::state::streams::closed::tree::view;
+use crate::wire::stream;
 
 /// Closed stream halves retained after their resident entries are released.
 pub(in crate::conn) struct Set {
@@ -33,6 +34,10 @@ impl Set {
             Kind::PeerUniRecv => self.insert_lane::<lane::PeerUniRecv>(number),
             Kind::PeerBidiSend => self.insert_lane::<lane::PeerBidiSend>(number),
         }
+    }
+
+    pub(in crate::conn) fn is_send_done(&self, id: stream::Id, local: stream::Initiator) -> bool {
+        closed::Half::try_send(id, local).is_some_and(|half| self.contains(half))
     }
 
     pub(in crate::conn) fn contains(&self, half: closed::Half) -> bool {

@@ -8,7 +8,7 @@ use std::{collections, convert::Infallible, num::NonZero};
 
 use crate::conn::output::{Count, control};
 use crate::wire::packet::header;
-use crate::{conn, proto::datagram};
+use crate::{conn, proto::datagram, stream};
 
 pub(crate) mod batch;
 
@@ -16,6 +16,24 @@ pub(in crate::conn) mod builder;
 pub(crate) mod packet;
 pub(crate) mod permit;
 mod stage;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Limits {
+    pub(crate) mtu: usize,
+    maximum: usize,
+}
+
+impl Limits {
+    pub(crate) fn new<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
+        conn: &conn::Machine<'_, DOMAIN, B, TRACKED>,
+        maximum: usize,
+    ) -> Self {
+        Self {
+            mtu: maximum.min(conn.protocol.egress.cc.metrics().current_mtu() as usize),
+            maximum,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Admission<P = error::Error> {

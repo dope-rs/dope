@@ -4,18 +4,12 @@ use crate::stream::outbound;
 
 use crate::conn::stream::event::queue;
 use crate::conn::{self, life::options};
-use crate::stream;
+use crate::stream::{self, send::Limit};
 use std::{mem, num};
 
 pub(in crate::conn::stream) enum Denied {
     Blocked,
     TooLarge,
-}
-
-struct Limit {
-    wire: num::NonZero<usize>,
-    resident: num::NonZero<usize>,
-    parts: options::Parts,
 }
 
 /// Connection-wide ownership accounting and edge-triggered retry wakeup.
@@ -40,16 +34,10 @@ impl Budget {
             limit: Limit {
                 wire,
                 resident,
-                parts,
+                segments: parts.nonzero(),
             },
             wake: bounded::raw::U32::exact::<0>(),
         }
-    }
-
-    fn fits_limit(&self, charge: stream::Charge) -> bool {
-        charge.wire_bytes <= self.limit.wire.get()
-            && charge.resident_bytes <= self.limit.resident.get()
-            && charge.segments <= self.limit.parts.get()
     }
 
     pub(super) fn admit(&mut self, charge: stream::Charge) -> Result<(), Denied> {
@@ -66,17 +54,26 @@ impl Budget {
         self.wake = bounded::raw::U32::exact::<1>();
     }
 
+    pub(in crate::conn::stream) const fn limit(&self) -> &Limit {
+        &self.limit
+    }
+
     pub(in crate::conn::stream) fn check(&self, charge: stream::Charge) -> Result<(), Denied> {
-        if !self.fits_limit(charge) {
-            return Err(Denied::TooLarge);
-        }
-        if charge.wire_bytes > self.limit.wire.get() - self.used.wire_bytes
-            || charge.resident_bytes > self.limit.resident.get() - self.used.resident_bytes
-            || charge.segments > self.limit.parts.get() - self.used.segments
+        let Limit {
+            wire,
+            resident,
+            segments,
+        } = self.limit;
+        if charge.wire_bytes <= wire.get() - self.used.wire_bytes
+            && charge.resident_bytes <= resident.get() - self.used.resident_bytes
+            && charge.segments <= segments.get() - self.used.segments
         {
-            return Err(Denied::Blocked);
+            Ok(())
+        } else if !self.limit.fits(charge) {
+            Err(Denied::TooLarge)
+        } else {
+            Err(Denied::Blocked)
         }
-        Ok(())
     }
 
     /// The queue retains this exact budget unchanged between admission and publication.

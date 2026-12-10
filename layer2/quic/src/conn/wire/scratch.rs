@@ -1,10 +1,10 @@
-use std::{mem, ops};
+use std::mem;
 
-use o3::alloc::{self, VecExt as _};
+use o3::alloc;
 
 use crate::conn::stream::resident::slot::store::recv::map;
 use crate::conn::wire::ingress::frames::record;
-use crate::wire::ranges::{self, inserts};
+use crate::wire::ranges::Mask;
 
 /// Bounded metadata storage shared by one serialized receive lane.
 /// It never owns packet payloads; its exclusive borrow prevents reentrancy.
@@ -14,8 +14,7 @@ pub(in crate::conn) struct Scratch {
 }
 
 pub(in crate::conn) struct Buffers {
-    pub(in crate::conn) segments: Vec<ops::Range<u64>>,
-    pub(in crate::conn) parts: Vec<inserts::Part>,
+    pub(in crate::conn) ranges: Mask,
     pub(in crate::conn) crypto: record::Scratch,
     pub(in crate::conn) streams: map::Storage,
 }
@@ -25,8 +24,7 @@ impl Scratch {
         Ok(Self {
             records: record::Storage::try_new()?,
             buffers: Buffers {
-                segments: Vec::try_new(ranges::MAX)?,
-                parts: Vec::try_new(ranges::MAX)?,
+                ranges: Mask::try_new()?,
                 crypto: record::Scratch::try_new()?,
                 streams: map::Storage::try_new()?,
             },
@@ -37,8 +35,7 @@ impl Scratch {
 const _: () = assert!(
     mem::size_of::<Scratch>()
         == std::mem::size_of::<record::Storage>()
-            + std::mem::size_of::<Vec<ops::Range<u64>>>()
-            + std::mem::size_of::<Vec<inserts::Part>>()
+            + std::mem::size_of::<Mask>()
             + std::mem::size_of::<record::Scratch>()
             + std::mem::size_of::<map::Storage>()
 );

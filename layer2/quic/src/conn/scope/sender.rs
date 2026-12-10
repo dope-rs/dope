@@ -2,11 +2,14 @@ use crate::{
     conn::{
         self,
         output::control,
-        stream::{Error, SendOutcome, Streams, abandon, id, resident, state::Stop},
+        stream::{
+            Error, SendOutcome, Streams, abandon, id, resident,
+            state::{Access, Stop, transmit},
+        },
     },
     errors::{self, detail},
     stream::{Recv, release, send},
-    wire::stream::{Direction, Initiator},
+    wire::stream::{Direction, Id, Initiator},
 };
 use o3::base::cell::region::Identity;
 use send::admit;
@@ -70,28 +73,26 @@ impl<'a, 'conn, 'd, B: Recv, const TRACKED: usize> Sender<'a, 'conn, 'd, B, TRAC
         self,
         stream: id::Identity<'conn, 0>,
         owner: W,
-    ) -> SendOutcome<W> {
-        match self.try_admit(stream, owner) {
-            admit::Outcome::Admitted(admitted) => {
-                admitted.commit();
-                SendOutcome::Accepted
-            }
-            admit::Outcome::Discarded(discard) => {
-                discard.commit();
-                SendOutcome::Accepted
-            }
+    ) -> SendOutcome<W::Rejected> {
+        match self.try_submit(stream, owner) {
+            admit::Outcome::Published | admit::Outcome::Discarded(_) => SendOutcome::Accepted,
             admit::Outcome::Blocked { owner } => SendOutcome::Blocked(owner),
             admit::Outcome::Failed { owner, error } => SendOutcome::Failed { owner, error },
         }
     }
 
-    pub fn try_admit<W: send::raw::Batch<'d>>(
+    pub fn try_submit<W: send::raw::Batch<'d>>(
         self,
         stream: id::Identity<'conn, 0>,
         owner: W,
-    ) -> admit::Outcome<'a, 'd, W, Error, TRACKED> {
-        self.streams
-            .prepare(stream.id(), owner, self.peer, self.ready)
+    ) -> admit::Outcome<W::Rejected, Error> {
+        transmit::raw::submit::<false, false, _, _, _, _, TRACKED>(
+            &mut self.streams.state,
+            stream.id(),
+            owner,
+            self.peer,
+            self.ready,
+        )
     }
 
     pub fn finish(self, stream: id::Identity<'conn, 0>) -> Result<(), Error> {
@@ -115,9 +116,42 @@ impl<'a, 'conn, 'd, B: Recv, const TRACKED: usize> Sender<'a, 'conn, 'd, B, TRAC
         self,
         handle: resident::Handle<'conn>,
         owner: W,
-    ) -> admit::Outcome<'a, 'd, W, resident::Error, TRACKED> {
-        self.streams
-            .prepare(handle.local(), owner, self.peer, self.ready)
+    ) -> admit::Outcome<W::Rejected, resident::Error> {
+        transmit::raw::submit::<false, true, _, _, _, _, TRACKED>(
+            &mut self.streams.state,
+            handle.local(),
+            owner,
+            self.peer,
+            self.ready,
+        )
+    }
+
+    pub fn try_write_at<W: send::raw::Batch<'d>>(
+        self,
+        _: resident::Owner<'conn>,
+        id: Id,
+        key: Option<resident::Key>,
+        owner: W,
+    ) -> admit::Outcome<W::Rejected, resident::Error> {
+        let state = &mut self.streams.state;
+        if let Some(key) = key {
+            return transmit::raw::submit::<true, true, _, _, _, _, TRACKED>(
+                state,
+                resident::Local::new(id, key),
+                owner,
+                self.peer,
+                self.ready,
+            );
+        }
+        if let Err(error) = Access::Send.check(id, state.local()) {
+            return admit::Outcome::Failed {
+                owner: owner.into(),
+                error: error.into(),
+            };
+        }
+        transmit::raw::submit::<false, false, _, _, _, _, TRACKED>(
+            state, id, owner, self.peer, self.ready,
+        )
     }
 
     pub fn try_reset<E: release::Sink>(
@@ -158,14 +192,10 @@ impl<'a, 'conn, 'd, B: Recv, const TRACKED: usize> Sender<'a, 'conn, 'd, B, TRAC
         handle: resident::Handle<'conn>,
         code: errors::Code,
     ) -> Result<(), resident::Error> {
-        let id = self
-            .streams
-            .state
-            .resident
-            .try_id(handle.local())
-            .map_err(resident::Error::Stale)?;
-        let id = id::Identity::new(self.brand, id);
-        self.stop(id, code).map_err(resident::Error::Stream)
+        self.streams
+            .stop_sending(handle.local(), code, self.ready, self.control)?;
+        self.peer.reconcile.insert(conn::Effects::STREAMS);
+        Ok(())
     }
 
     pub fn abandon_with<E: release::Sink>(
@@ -184,13 +214,16 @@ impl<'a, 'conn, 'd, B: Recv, const TRACKED: usize> Sender<'a, 'conn, 'd, B, TRAC
             peer,
             ..
         } = self;
-        let impact = streams
+        if let Some(impact) = streams
             .state
-            .plan_stop(id)
-            .map_err(abandon::Error::Access)?;
-        if impact.active {
+            .plan_send(id, true)
+            .map_err(abandon::Error::Access)?
+        {
             detail::Slot::Send
-                .check(impact.stream_slots, streams.state.transmit.map.vacancy())
+                .check(
+                    usize::from(impact.stream),
+                    streams.state.transmit.map.vacancy(),
+                )
                 .map_err(abandon::Error::Capacity)?;
             detail::Slot::Resident
                 .check(
@@ -200,7 +233,7 @@ impl<'a, 'conn, 'd, B: Recv, const TRACKED: usize> Sender<'a, 'conn, 'd, B, TRAC
                 .map_err(abandon::Error::Capacity)?;
             let mut events = streams
                 .events
-                .try_reserve(impact.event_slots)
+                .try_reserve(usize::from(impact.event))
                 .map_err(abandon::Error::Events)?;
             Stop {
                 code,

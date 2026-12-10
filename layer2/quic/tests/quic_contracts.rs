@@ -119,7 +119,7 @@ fn probes_while_streaming() {
             let serving = first.local_addr();
             let other = second.local_addr();
             let bound: Bound<Span> = TIMEOUT.into();
-            session::PROPAGATE.run_for(
+            session::PROPAGATE.run(
                 core,
                 Peers {
                     first,

@@ -1,9 +1,9 @@
 use crate::common::runtime::Error;
 use dope::core::driver::schedule::clock;
-use dope_quic::runtime::mux::handler::{Observe, SocketEvent};
 use dope_quic::runtime::mux::{Disposition, handler::Change};
 use dope_quic::{
     conn::{id, scope::Access, wire::ingress::events},
+    errors,
     runtime::{
         endpoint::Endpoint,
         mux::handler::{self, writable},
@@ -11,7 +11,7 @@ use dope_quic::{
     stream::{release, send::admit},
 };
 use o3::buffer::hold::{self, evidence};
-use std::pin::Pin;
+use std::{net::SocketAddr, pin::Pin};
 
 #[derive(Default)]
 pub struct Events<'d, const ID: u8> {
@@ -76,21 +76,8 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for &mu
         this.closed.push(handle);
     }
 
-    fn observer(
-        self: Pin<&mut Self>,
-        interest: handler::Interest,
-    ) -> Option<impl for<'event> Observe<SocketEvent<'event, id::Driver<'d>, ID>>> {
-        matches!(interest, handler::Interest::Transport).then_some(self)
-    }
-}
-
-impl<'event, 'd, const ID: u8> Observe<SocketEvent<'event, id::Driver<'d>, ID>>
-    for Pin<&mut &mut Events<'d, ID>>
-{
-    fn observe(self, event: SocketEvent<'event, id::Driver<'d>, ID>) {
-        if let SocketEvent::Packet(_, error, _) = event {
-            self.get_mut().failure.get_or_insert(Error::Receive(error));
-        }
+    fn packet_error(self: Pin<&mut Self>, _: SocketAddr, error: errors::Receive, _: usize) {
+        self.get_mut().failure.get_or_insert(Error::Receive(error));
     }
 }
 

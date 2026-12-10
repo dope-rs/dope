@@ -218,7 +218,7 @@ where
         session.progress.state = State::Failed;
         return Err(conn::Error::Tls(wire::Tls::Epoch(epoch)));
     }
-    if let Err(error) = session.tls.read_hs(data) {
+    if let Err(error) = session.tls.read_hs_in_space(data, epoch.into()) {
         session.progress.state = State::Failed;
         if matches!(
             error,
@@ -279,10 +279,7 @@ where
         }
         transmit.set_credit(&remote, local, early, ctrl);
         streams.local_initiated.peer_max = counts;
-        egress
-            .cc
-            .set_peer_max(flow.udp_max())
-            .ok_or(conn::Error::TransportParameterMismatch)?;
+        egress.cc.set_peer_max(flow.udp_max())?;
         egress.recovery.peer_max_ack_delay =
             time::Duration::from_millis(u64::from(timing.ack_ms()));
         path.local.issue(id.cid_limit(), &mut egress.derived);

@@ -22,17 +22,16 @@ impl Attempt {
 
     pub(in crate::client) fn retry(
         &self,
-        backoff: &impl client::Backoff,
-        scope: Identity<'_>,
+        mut backoff: &impl client::Backoff,
         restart: bool,
         seen: time::Instant,
     ) -> Result<(client::AttemptState, time::Instant), Failure> {
         let attempt = self.id();
-        let retry =
-            client::RetryScope::new(scope.reborrow(), attempt, self.attempt.ordinal, restart)
-                .map_err(|cause| Failure::Exhausted { attempt, cause })?;
-        let next = retry.next_state();
-        let delay = backoff.retry_after(retry);
+        let (next, delay) = Identity::scope_mut(&mut backoff, |scope, backoff| {
+            client::RetryScope::new(scope, attempt, self.attempt.ordinal, restart)
+                .map(|retry| (retry.next_state(), backoff.retry_after(retry)))
+        })
+        .map_err(|cause| Failure::Exhausted { attempt, cause })?;
         let at = conn::Timing::try_deadline(seen, delay)
             .map_err(|cause| Failure::Timing { attempt, cause })?;
         Ok((next, at))

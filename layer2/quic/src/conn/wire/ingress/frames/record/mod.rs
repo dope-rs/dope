@@ -35,30 +35,23 @@ pub(in crate::conn) use records::Records;
 pub(in crate::conn) use storage::{Group, Storage};
 
 #[derive(Clone, Copy, Default)]
-#[repr(transparent)]
-pub(in crate::conn) struct PayloadPlan(u64);
+pub(in crate::conn) struct PayloadPlan {
+    pub(in crate::conn) record: Record,
+    start: u16,
+}
 
 impl PayloadPlan {
-    pub(in crate::conn) const fn record(self) -> Record {
-        Record::from_bits(self.0 as u32)
-    }
-
-    const fn start(self) -> usize {
-        (self.0 >> u32::BITS) as u16 as usize
-    }
-
     pub(in crate::conn) fn range(self) -> ops::Range<usize> {
-        let start = self.start();
-        start..start + self.record().bytes()
+        let start = usize::from(self.start);
+        start..start + self.record.bytes()
     }
+}
 
-    fn set_record(&mut self, record: Record) {
-        self.0 = u64::from(record.bits());
-    }
-
-    fn set_start(&mut self, start: usize) {
-        self.0 = u64::from(self.0 as u32) | u64::from(start as u16) << u32::BITS;
-    }
+#[derive(Clone, Copy, Default)]
+pub(in crate::conn) struct Reserve {
+    /// Packet bytes and at most MAX existing one-datagram gaps become ready.
+    pub(in crate::conn) bytes: u32,
+    pub(in crate::conn) gaps: u16,
 }
 
 /// A row's kind, immutable identity, and kind-specific admission remain together.
@@ -123,11 +116,18 @@ enum Status {
 
 pub(in crate::conn) struct StreamRecord {
     pub(in crate::conn) offset: varint::VarInt,
-    pub(in crate::conn) data: ops::Range<usize>,
+    wire: ops::Range<u16>,
+    pub(in crate::conn) reserve: Reserve,
     pub(in crate::conn) boundary: frame::Boundary,
     pub(in crate::conn) key: Option<resident::Key>,
     pub(in crate::conn) payload: PayloadPlan,
     admission: Status,
+}
+
+impl StreamRecord {
+    pub(in crate::conn) fn data(&self) -> ops::Range<usize> {
+        usize::from(self.wire.start)..usize::from(self.wire.end)
+    }
 }
 
 struct ResetRecord {
@@ -147,22 +147,13 @@ pub(in crate::conn) struct Ack<'wire> {
     pub(in crate::conn) ranges: ranges::Validated<'wire>,
 }
 
+#[derive(Default)]
 pub(super) struct Impact {
     pub(super) accepted_bytes: usize,
-    pub(super) stream_slots: usize,
-    pub(super) event_slots: usize,
     pub(super) flow_control_bytes: u64,
-}
-
-impl Impact {
-    const fn none() -> Self {
-        Self {
-            accepted_bytes: 0,
-            stream_slots: 0,
-            event_slots: 0,
-            flow_control_bytes: 0,
-        }
-    }
+    pub(super) stream: bool,
+    pub(super) resident: bool,
+    pub(super) event: bool,
 }
 
 impl FrameRecord<'_> {
@@ -248,8 +239,6 @@ where
     let mut elicit = false;
     let work = &mut scratch.storage;
     let buffers = &mut work.buffers;
-    buffers.segments.clear();
-    buffers.parts.clear();
     let result = work.records.with(bytes, |mut records| {
         let body = records.body();
         if let Some(error) = records.read(meta.kind(), local, slots, max, &mut elicit)? {

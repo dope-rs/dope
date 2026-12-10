@@ -1,6 +1,6 @@
 use crate::{
     client::{self, protocol},
-    conn::{self, id, output::transmit, scope, stream::BoundEvent, wire::path::local},
+    conn::{self, id, output::transmit, stream::BoundEvent, wire::path::local},
     errors,
     proto::{datagram::Size, path::Peer},
     runtime::mux::{self, handler},
@@ -66,7 +66,6 @@ impl<'d, C, const DOMAIN: u8, B: stream::Recv, T> Slot<'d, C, DOMAIN, B, T> {
     pub(super) fn take_app<I, H>(
         &mut self,
         mut handler: pin::Pin<&mut H>,
-        brand: Identity<'_>,
         handle: id::Handle<I, DOMAIN>,
     ) -> Option<C>
     where
@@ -77,13 +76,15 @@ impl<'d, C, const DOMAIN: u8, B: stream::Recv, T> Slot<'d, C, DOMAIN, B, T> {
         let mut app = self.connection.take()?;
         let conn = &mut self.conn;
         if H::CLOSING {
-            H::transition(
-                handler.as_mut(),
-                &mut app,
-                scope::Access::new(conn, brand.reborrow()),
-                handle,
-                handler::Change::Closing,
-            );
+            conn.scoped((handler.as_mut(), &mut app), |access, (handler, app)| {
+                H::transition(
+                    handler.as_mut(),
+                    app,
+                    access,
+                    handle,
+                    handler::Change::Closing,
+                )
+            });
         }
         conn.streams
             .cancel(&mut conn.peer.reconcile, &mut handler, handle);
@@ -102,7 +103,7 @@ impl<'d, C, const DOMAIN: u8, B: stream::Recv, T> Slot<'d, C, DOMAIN, B, T> {
         for<'h> pin::Pin<&'h mut H>: release::Sink<id::Handle<I, DOMAIN>>,
     {
         if self.conn.protocol.egress.lifecycle.state.is_closing() {
-            if let Some(app) = self.take_app(handler.as_mut(), brand.reborrow(), handle) {
+            if let Some(app) = self.take_app(handler.as_mut(), handle) {
                 H::close(handler, handler::Close::new(brand, at.into()), app, handle);
             }
             return;
@@ -124,13 +125,15 @@ impl<'d, C, const DOMAIN: u8, B: stream::Recv, T> Slot<'d, C, DOMAIN, B, T> {
                 .reconcile
                 .remove(conn::Effects::EARLY_DATA_REJECTED);
             if H::EARLY_REJECTED {
-                H::transition(
-                    handler.as_mut(),
-                    app,
-                    scope::Access::new(&mut *conn, brand.reborrow()),
-                    handle,
-                    handler::Change::EarlyRejected,
-                );
+                conn.scoped((handler.as_mut(), &mut *app), |access, (handler, app)| {
+                    H::transition(
+                        handler.as_mut(),
+                        app,
+                        access,
+                        handle,
+                        handler::Change::EarlyRejected,
+                    )
+                });
             }
             conn.peer.reconcile.insert(conn::Effects::NOTIFY);
             return;
@@ -139,13 +142,15 @@ impl<'d, C, const DOMAIN: u8, B: stream::Recv, T> Slot<'d, C, DOMAIN, B, T> {
             && flags.notification != Notification::Ready
         {
             flags.notification = if H::ESTABLISHED
-                && H::transition(
-                    handler.as_mut(),
-                    app,
-                    scope::Access::new(&mut *conn, brand.reborrow()),
-                    handle,
-                    handler::Change::Established(at),
-                ) == mux::Disposition::Defer
+                && conn.scoped((handler.as_mut(), &mut *app), |access, (handler, app)| {
+                    H::transition(
+                        handler.as_mut(),
+                        app,
+                        access,
+                        handle,
+                        handler::Change::Established(at),
+                    )
+                }) == mux::Disposition::Defer
             {
                 Notification::Pending
             } else {
@@ -172,22 +177,33 @@ impl<'d, C, const DOMAIN: u8, B: stream::Recv, T> Slot<'d, C, DOMAIN, B, T> {
                     }
                     continue;
                 }
-                let Some(event) = conn.streams.events.poll_mux() else {
-                    continue;
-                };
-                flags.stream_first = false;
-                let access = scope::Access::new(&mut *conn, brand.reborrow());
-                let event = BoundEvent::new(access.brand(), event.event(), event.stream_key());
-                let action = if ready {
-                    H::stream::<true>(handler.as_mut(), app, access, handle, event, at)
-                } else {
-                    H::stream::<false>(handler.as_mut(), app, access, handle, event, at)
-                };
-                let accept = action == mux::Disposition::Accept;
-                conn.streams.finish_mux(accept);
-                if ready || accept {
+                let mut budget = conn::MAX_FRAMES_PER_PACKET;
+                while let Some(event) = conn.streams.events.poll_mux() {
+                    flags.stream_first = false;
+                    let (event, key) = (event.event(), event.stream_key());
+                    let action =
+                        conn.scoped((handler.as_mut(), &mut *app), |access, (handler, app)| {
+                            let event = BoundEvent::new(access.brand(), event, key);
+                            if ready {
+                                H::stream::<true>(handler.as_mut(), app, access, handle, event, at)
+                            } else {
+                                H::stream::<false>(handler.as_mut(), app, access, handle, event, at)
+                            }
+                        });
+                    let accept = action == mux::Disposition::Accept;
+                    conn.streams.finish_mux(accept);
+                    if !(ready || accept) {
+                        break;
+                    }
                     conn.peer.reconcile.insert(conn::Effects::NOTIFY);
-                    return;
+                    budget -= 1;
+                    if !(ready && accept)
+                        || budget == 0
+                        || !conn.receive.datagrams.is_empty()
+                        || conn.protocol.egress.lifecycle.state.is_closing()
+                    {
+                        return;
+                    }
                 }
             } else {
                 if H::DATAGRAMS == handler::Delivery::Pull {
@@ -200,14 +216,9 @@ impl<'d, C, const DOMAIN: u8, B: stream::Recv, T> Slot<'d, C, DOMAIN, B, T> {
                     continue;
                 };
                 flags.stream_first = true;
-                H::datagram(
-                    handler.as_mut(),
-                    app,
-                    scope::Access::new(&mut *conn, brand.reborrow()),
-                    handle,
-                    data,
-                    at,
-                );
+                conn.scoped((handler.as_mut(), &mut *app), |access, (handler, app)| {
+                    H::datagram(handler.as_mut(), app, access, handle, data, at)
+                });
                 conn.peer.reconcile.insert(conn::Effects::NOTIFY);
                 return;
             }
@@ -262,46 +273,46 @@ impl<'d, const DOMAIN: u8, B: stream::Recv, T> Slot<'d, (), DOMAIN, B, T> {
     pub(super) fn datagram<P, K>(
         &mut self,
         bridge: pin::Pin<&mut client::Bridge<'d, DOMAIN, P, K>>,
-        brand: Identity<'_>,
         handle: id::Handle<id::Driver<'d>, DOMAIN>,
     ) -> Result<Option<(client::AttemptId, B)>, errors::Access>
     where
         P: protocol::Protocol<'d, Receive = B>,
         K: client::Backoff,
     {
-        let mut conn = scope::Access::new(&mut self.conn, brand.reborrow());
-        let Some(bound) = bridge.bind_input(handle, &mut conn)? else {
-            return Ok(None);
-        };
-        let data = conn.machine.receive.datagrams.pop_front();
-        let pending = bridge.has_input(&mut conn);
-        conn.set_ready(pending);
-        Ok(data.map(|data| (bound.attempt_id(), data)))
+        self.conn.scoped(bridge, |mut conn, bridge| {
+            let Some(bound) = bridge.bind_input(handle, &mut conn)? else {
+                return Ok(None);
+            };
+            let data = conn.machine.receive.datagrams.pop_front();
+            let pending = bridge.has_input(&mut conn);
+            conn.set_ready(pending);
+            Ok(data.map(|data| (bound.attempt_id(), data)))
+        })
     }
 
     pub(super) fn pull_stream<P, K>(
         &mut self,
-        mut bridge: pin::Pin<&mut client::Bridge<'d, DOMAIN, P, K>>,
-        brand: Identity<'_>,
+        bridge: pin::Pin<&mut client::Bridge<'d, DOMAIN, P, K>>,
         handle: id::Handle<id::Driver<'d>, DOMAIN>,
     ) -> Result<Option<(client::AttemptId, protocol::Stream<B>)>, errors::Access>
     where
         P: protocol::Protocol<'d, Receive = B>,
         K: client::Backoff,
     {
-        let mut conn = scope::Access::new(&mut self.conn, brand.reborrow());
-        let Some(bound) = bridge.bind_input(handle, &mut conn)? else {
-            return Ok(None);
-        };
-        let input = if let Some(event) = conn.machine.streams.events.poll_mux() {
-            let (input, accept) = bridge.as_mut().receive(&mut conn, event.event());
-            conn.machine.streams.finish_mux(accept);
-            input
-        } else {
-            None
-        };
-        let pending = bridge.has_input(&mut conn);
-        conn.set_ready(pending);
-        Ok(input.map(|input| (bound.attempt_id(), input)))
+        self.conn.scoped(bridge, |mut conn, bridge| {
+            let Some(bound) = bridge.bind_input(handle, &mut conn)? else {
+                return Ok(None);
+            };
+            let input = if let Some(event) = conn.machine.streams.events.poll_mux() {
+                let (input, accept) = bridge.as_mut().receive(&mut conn, event.event());
+                conn.machine.streams.finish_mux(accept);
+                input
+            } else {
+                None
+            };
+            let pending = bridge.has_input(&mut conn);
+            conn.set_ready(pending);
+            Ok(input.map(|input| (bound.attempt_id(), input)))
+        })
     }
 }

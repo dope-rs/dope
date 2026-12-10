@@ -1,6 +1,6 @@
 //! Retransmittable stream storage tied to its retained owner lifetime.
 
-use std::convert::Infallible;
+use std::{convert::Infallible, mem::MaybeUninit, num::NonZero};
 
 use o3::buffer::{
     self, hold, segments,
@@ -12,6 +12,21 @@ pub mod admit;
 mod copied;
 pub mod raw;
 pub use copied::Copied;
+
+/// Absolute capacity of a connection's stream send queue.
+pub struct Limit {
+    pub(crate) wire: NonZero<usize>,
+    pub(crate) resident: NonZero<usize>,
+    pub(crate) segments: NonZero<usize>,
+}
+
+impl Limit {
+    pub const fn fits(&self, charge: crate::stream::Charge) -> bool {
+        charge.wire_bytes <= self.wire.get()
+            && charge.resident_bytes <= self.resident.get()
+            && charge.segments <= self.segments.get()
+    }
+}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 #[repr(u8)]
@@ -53,6 +68,18 @@ pub enum Buffer<'d> {
 impl Buffer<'_> {
     pub fn inline(bytes: &[u8]) -> Result<Self, consume::Error> {
         inline::Bytes::from_slice(bytes).map(Self::Inline)
+    }
+
+    pub fn write_inline(slot: &mut MaybeUninit<Self>, input: &inline::Bytes) {
+        let output = Self::init_inline(slot);
+        *output = *input;
+    }
+
+    pub fn init_inline(slot: &mut MaybeUninit<Self>) -> &mut inline::Bytes {
+        let Self::Inline(output) = slot.write(Self::Inline(inline::Bytes::new())) else {
+            unreachable!("inline");
+        };
+        output
     }
 
     pub fn len(&self) -> usize {
@@ -107,19 +134,24 @@ impl From<storage::Exact> for Buffer<'_> {
     }
 }
 
-impl From<&Buffer<'_>> for hold::Charge {
-    fn from(body: &Buffer<'_>) -> Self {
-        match body {
-            Buffer::Inline(_) => Self::default(),
-            Buffer::Copied(body) => Self::from_owner(body.as_slice().len(), body.resident()),
-            Buffer::Owned(body) => Self::from_owner(body.len(), body.capacity()),
-            Buffer::Allocated(body) => Self::from_owner(body.len(), body.capacity()),
-            Buffer::Complete(body) => {
+impl Buffer<'_> {
+    pub fn write_charge<'out>(
+        &self,
+        out: &'out mut MaybeUninit<hold::Charge>,
+    ) -> &'out mut hold::Charge {
+        use hold::Charge;
+        let charge = match self {
+            Self::Inline(_) => Charge::default(),
+            Self::Copied(body) => Charge::from_owner(body.as_slice().len(), body.resident()),
+            Self::Owned(body) => Charge::from_owner(body.len(), body.capacity()),
+            Self::Allocated(body) => Charge::from_owner(body.len(), body.capacity()),
+            Self::Complete(body) => {
                 let resident = buffer::Residency::resident(body);
-                Self::from_owner(resident, resident)
+                Charge::from_owner(resident, resident)
             }
-            Buffer::Retained(body) => body.charge(),
-        }
+            Self::Retained(body) => return body.write_charge(out),
+        };
+        out.write(charge)
     }
 }
 

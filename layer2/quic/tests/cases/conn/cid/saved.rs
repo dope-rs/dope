@@ -6,10 +6,7 @@ use crate::common::{
     retry::{BIND, ENDPOINT, Events},
     suite::peers::{cid::advance, config::Parameters as _, packet, tls::Auth},
 };
-use dope::{
-    core::{driver::route::Id, executor::session},
-    runtime::shutdown,
-};
+use dope::core::{driver::route::Id, executor::session};
 use dope_quic::{
     conn::life::{options::Options, tls::clients},
     errors,
@@ -23,7 +20,6 @@ use dope_quic::{
         packet::{cid, long},
     },
 };
-use dope_test::harness::Executor;
 use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
 use rustls::{client::ClientSessionStore as _, pki_types::ServerName};
 use std::sync::Arc;
@@ -51,9 +47,8 @@ fn reuses_opaque_peer_cid() {
         )
         .expect("client");
         let settings = Events::settings(32, plan.as_ref()).expect("claims");
-        let (source, stop) = shutdown::Pair::new().expect("shutdown").split();
         Teardown::new([Id::fixed::<0>()])
-            .try_run(Executor(source, settings), |core| {
+            .try_drive(settings, |core, stop| {
                 let deadline = core
                     .driver_ref()
                     .clock()
@@ -65,7 +60,7 @@ fn reuses_opaque_peer_cid() {
                     .expect("bind");
                 let remote = endpoint.local_addr();
                 session::PROPAGATE
-                    .run_for(core, endpoint, TIMEOUT, |app| {
+                    .run(core, endpoint, TIMEOUT, |app| {
                         let handle = once(app, (), WAIT, |Step(mut end, step)| {
                             let now = step.now();
                             if resumed {
@@ -200,14 +195,12 @@ fn reuses_opaque_peer_cid() {
                                 .expect("save");
                             }
                         }
-                        stop.fire().expect("shutdown");
-                        app.run(TIMEOUT).map(|_| ())
+                        Teardown::try_finish(app, stop)
                     })
                     .expect("session")
                     .expect("reconnect scenario");
             })
-            .expect("retirement")
-            .expect("native completion");
+            .expect("QUIC driver and receive retirement");
         if !resumed {
             let mut buf = [0; 2048];
             while udp::recv_from(&socket, &mut buf)

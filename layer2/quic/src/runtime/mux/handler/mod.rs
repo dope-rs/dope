@@ -16,20 +16,16 @@ pub mod writable;
 #[repr(C)]
 pub struct Close<'scope> {
     at: time::Instant,
-    brand: Identity<'scope>,
+    _brand: Identity<'scope>,
 }
 
 impl<'scope> Close<'scope> {
     pub(crate) fn new(brand: Identity<'scope>, at: time::Instant) -> Self {
-        Self { at, brand }
+        Self { at, _brand: brand }
     }
 
     pub(crate) fn at(&self) -> time::Instant {
         self.at
-    }
-
-    pub(crate) const fn brand(&self) -> Identity<'scope> {
-        self.brand
     }
 }
 
@@ -56,7 +52,7 @@ pub enum Change<T> {
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum Interest {
-    Transport,
+    Transmit,
     Socket,
     Queued,
     Flight,
@@ -64,7 +60,6 @@ pub enum Interest {
 }
 
 pub enum SocketEvent<'a, I: id::Temporal, const DOMAIN: u8> {
-    Packet(SocketAddr, errors::Receive, usize),
     Transmit(errors::Transmit<I, DOMAIN>),
     Receive(id::Domain<I, DOMAIN>, ReceiveError),
     Rejected(id::Domain<I, DOMAIN>, RejectCause),
@@ -158,6 +153,10 @@ pub trait Handler<'d, const DOMAIN: u8, B: stream::Recv, I: id::Temporal = id::D
         _: id::Handle<I, DOMAIN>,
     ) {
         drop(state);
+    }
+
+    fn packet_error(self: Pin<&mut Self>, _: SocketAddr, error: errors::Receive, _: usize) {
+        drop(error);
     }
 
     fn observer(

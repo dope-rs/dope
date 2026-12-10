@@ -29,7 +29,6 @@ use dope_quic::{
     runtime::endpoint::{Endpoint, client, config::Config, owner},
     wire::{frame, packet::cid::Id, varint::VarInt},
 };
-use dope_test::harness::Executor;
 use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
 use std::{net::Ipv4Addr, sync::Arc, time::Duration};
 
@@ -131,9 +130,8 @@ fn connect(case: Case) {
     let socket = Socket::bind(BIND).expect("server socket");
     socket.nonblock(true);
     let address = socket.local_addr().expect("server address");
-    let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     Teardown::new([route::Id::fixed::<0>()])
-        .try_run(Executor(source, settings), |core| {
+        .try_drive(settings, |core, stop| {
             let deadline = core
                 .driver_ref()
                 .clock()
@@ -145,7 +143,7 @@ fn connect(case: Case) {
                 .expect("client endpoint");
             let remote = endpoint.local_addr();
             session::PROPAGATE
-                .run_for(core, endpoint, TIMEOUT, |app| {
+                .run(core, endpoint, TIMEOUT, |app| {
                     let handle = once(app, (), WAIT, |Step(mut endpoint, step)| {
                         assert!(!deadline.is_due(step.now()));
                         let handle = endpoint
@@ -264,14 +262,12 @@ fn connect(case: Case) {
                             _ => {}
                         }
                     }
-                    stop.fire().expect("shutdown");
-                    app.run(TIMEOUT).map(|_| ())
+                    Teardown::try_finish(app, stop)
                 })
                 .expect("session retirement")
                 .expect("client application");
         })
-        .expect("driver retirement")
-        .expect("endpoint retirement");
+        .expect("QUIC driver and receive retirement");
 }
 
 fn limits<'d>(

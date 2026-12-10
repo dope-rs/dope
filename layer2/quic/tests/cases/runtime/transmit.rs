@@ -1,3 +1,4 @@
+use crate::common::retry;
 use dope_quic::conn::life::options::capacity::Capacity;
 
 use crate::common::{
@@ -9,22 +10,12 @@ use crate::common::{
     },
     suite::peers::tls,
 };
-use dope::{
-    core::executor::session,
-    core::{
-        driver::{
-            route::Id,
-            settings::{self, claim::Needs},
-        },
-        io::datagram::payload::Len,
-    },
-    runtime::shutdown,
-};
+use dope::{core::driver::route::Id, core::executor::session, runtime::shutdown};
 use dope_quic::{
     conn::{life::options::Options, output::transmit},
     proto::param,
     runtime::{
-        endpoint::{self, client, config::Config, server},
+        endpoint::{self, client, server},
         receive,
     },
 };
@@ -53,13 +44,7 @@ fn retains_scalar_failure() {
     .expect("server plan");
     let client = client::Plan::<CLIENT_ROUTE>::new(bind, ENDPOINT).expect("client plan");
     let claims = (server.as_ref(), client.as_ref());
-    let config = Needs::from_tree(&claims)
-        .expect("endpoint claims")
-        .apply_to(Config::driver(settings::Datagram::new(
-            settings::Buffers::try_from(128_u32).expect("receive buffers"),
-            Len::try_from(2048).expect("packet size"),
-        )))
-        .expect("driver configuration");
+    let config = retry::Events::settings(128, claims).expect("driver configuration");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let stop = Rc::new(Cell::new(Some(stop)));
     recovery::Teardown::new([Id::fixed::<SERVER_ROUTE>(), Id::fixed::<CLIENT_ROUTE>()])
@@ -118,7 +103,7 @@ fn retains_scalar_failure() {
                 (server, client, timeout)
             };
             session::PROPAGATE
-                .run_for(
+                .run(
                     core,
                     App {
                         server,

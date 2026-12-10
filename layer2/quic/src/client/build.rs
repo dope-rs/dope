@@ -55,6 +55,29 @@ impl WorkLimits {
     }
 }
 
+/// Admitted shard count and CID format for a dense client topology.
+pub trait Dense<A>: routing::Sealed {
+    type Route: routing::PeerRoute;
+
+    fn count(self) -> routing::Count;
+}
+
+impl<A> Dense<A> for routing::Plain {
+    type Route = routing::Plain;
+
+    fn count(self) -> routing::Count {
+        routing::Count::MIN
+    }
+}
+
+impl Dense<&clients::Pool> for routing::Count {
+    type Route = routing::Shard;
+
+    fn count(self) -> routing::Count {
+        self
+    }
+}
+
 pub struct Builder<P, A, B, C, R: routing::PeerRoute = routing::Plain> {
     topology: topology::Topology<A, R>,
     config_provider: C,
@@ -80,31 +103,17 @@ impl<P, A, B, C> Builder<P, A, B, C, routing::Plain> {
         )
     }
 
-    pub fn dense(
+    pub fn dense<S: Dense<A>>(
         paths: Vec<net::SocketAddr>,
         auth: A,
+        shards: S,
         configs: C,
         protocol: P,
         backoff: B,
         config: client::Config,
-    ) -> Result<Self, Error> {
-        let topology = topology::Topology::dense(paths, auth, routing::Count::MIN)?;
-        Ok(Self::new(topology, configs, protocol, backoff, config))
-    }
-}
-
-impl<'tls, P, B, C> Builder<P, &'tls clients::Pool, B, C, routing::Shard> {
-    pub fn sharded(
-        paths: Vec<net::SocketAddr>,
-        pool: &'tls clients::Pool,
-        shards: routing::Count,
-        configs: C,
-        protocol: P,
-        backoff: B,
-        config: client::Config,
-    ) -> Result<Self, Error> {
-        let topology = topology::Topology::dense(paths, pool, shards)?;
-        Ok(Self::new(topology, configs, protocol, backoff, config))
+    ) -> Result<Builder<P, A, B, C, S::Route>, Error> {
+        let topology = topology::Topology::dense(paths, auth, shards)?;
+        Ok(Builder::new(topology, configs, protocol, backoff, config))
     }
 }
 

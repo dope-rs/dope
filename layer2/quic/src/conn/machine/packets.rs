@@ -129,15 +129,8 @@ impl<'d, const DOMAIN: u8, B: stream::Recv> Packets<'_, 'd, DOMAIN, B, 0> {
                 );
             }
         };
-        let result = batch::fill::<DOMAIN, B, 0, _, 0, 1>(
-            self.0,
-            &mut out,
-            &(),
-            now,
-            packets,
-            pmtud::MAX_PMTU as usize,
-            &mut [],
-        );
+        let limits = transmit::Limits::new(self.0, pmtud::MAX_PMTU as usize);
+        let result = batch::fill::<DOMAIN, B, 0, _, 1>(self.0, &mut out, &(), now, packets, limits);
         (out, result)
     }
 

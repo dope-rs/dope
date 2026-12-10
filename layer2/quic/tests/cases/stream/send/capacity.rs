@@ -3,7 +3,7 @@ use crate::common::suite::drive::{Step, WAIT, once, until, wait_for};
 use crate::common::{peer::Config, runtime::gso, suite::owners::Capture};
 use dope_quic::conn::life::options::{self, Options};
 use dope_quic::{
-    conn::stream::{Error, Event, SendOutcome, abandon},
+    conn::stream::{Error, Event, SendOutcome, abandon, resident::Owner},
     errors::{
         Code,
         detail::{Capacity, Slot},
@@ -33,103 +33,98 @@ fn full_terminal_cause() {
             |app, _, client, bound| {
                 let mut terminal = None;
                 wait_for(app, bound, WAIT, |mut turn| {
-assert_live(turn.client(), client, |mut conn| {
-                            let id = if cause == admit::Cause::Retired {
-                                let Some(id) = terminal else {
-                                    let handle = conn
-                                        .sender().open_handle(Direction::Bidi)
-                                        .expect("local stream");
-                                    handle.try_attach(&mut conn).expect("retain binding");
-                                    let parts =
-                                        (send::Buffer::Owned(vec![1]), None, send::Boundary::End);
-                                    let admitted = match conn.sender().try_write(handle, parts) {
-                                        admit::Outcome::Admitted(value) => Some(value),
-                                        _ => None,
-                                    }
-                                    .expect("local FIN admission");
-                                    admitted.commit();
-                                    terminal = Some(handle.id());
-                                    return false;
-                                };
-                                if !conn.view().try_done(id).expect("terminal direction") {
-                                    return false;
-                                }
-                                let handle = conn.registry().handle(id).expect("retained binding");
-                                let send = conn.registry().resolve_send(id).expect("retired send");
-                                assert_eq!(
-                                    conn.sender().send(send, b"late"),
-                                    Err(Error::Discarded(cause))
-                                );
-                                assert_eq!(conn.sender().send(send, &[]), Ok(()));
-                                conn.sender().finish(send).expect("retired finish is inert");
-                                assert!(!conn.view().try_open(id).expect("send direction"));
-                                conn.sender().try_prepare(handle).expect("retired send");
+                    assert_live(turn.client(), client, |mut conn| {
+                        let id = if cause == admit::Cause::Retired {
+                            let Some(id) = terminal else {
+                                let handle = conn
+                                    .sender()
+                                    .open_handle(Direction::Bidi)
+                                    .expect("local stream");
+                                handle.try_attach(&mut conn).expect("retain binding");
                                 let parts =
-                                    (send::Buffer::Owned(vec![2]), None, send::Boundary::End);
-                                let discard = match conn.sender().try_write(handle, parts) {
-                                    admit::Outcome::Discarded(value) => Some(value),
-                                    _ => None,
-                                }
-                                .expect("retired owner with spare budget");
-                                assert_eq!(discard.cause(), cause);
-                                discard.commit();
-                                let mut released = Vec::new();
-                                conn.sender().try_reset(handle, Code::ZERO, &mut Capture(&mut released))
-                                    .expect("retired reset");
-                                assert!(released.is_empty());
-                                id
-                            } else {
-                                let stream = conn.sender().open_bidi().expect("terminal stream");
-                                if cause == admit::Cause::Reset {
-                                    conn.sender().reset(stream.send(), Code::ZERO, &mut ()).expect("reset");
-                                } else {
-                                    conn.sender().finish(stream.send()).expect("FIN");
-                                }
-                                stream.id()
+                                    (send::Buffer::Owned(vec![1]), None, send::Boundary::End);
+                                assert!(matches!(
+                                    conn.sender().try_write(handle, parts),
+                                    admit::Outcome::Published
+                                ));
+                                terminal = Some(handle.id());
+                                return false;
                             };
-                            let busy = conn.sender().open_bidi().expect("busy stream");
-                            assert!(matches!(
-                                conn.sender().try_send(busy.send(), send::Buffer::Owned(vec![1; 64])),
-                                SendOutcome::Accepted
-                            ));
-                            let stream = conn.registry().resolve_send(id).expect("terminal direction");
+                            if !conn.view().try_done(id).expect("terminal direction") {
+                                return false;
+                            }
+                            let handle = conn.registry().handle(id).expect("retained binding");
+                            let send = conn.registry().resolve_send(id).expect("retired send");
                             assert_eq!(
-                                conn.view()
-                                    .try_done(id)
-                                    .expect("terminal direction"),
-                                cause == admit::Cause::Retired
-                            );
-                            assert_eq!(
-                                conn.sender().send(stream, b"late"),
+                                conn.sender().send(send, b"late"),
                                 Err(Error::Discarded(cause))
                             );
+                            assert_eq!(conn.sender().send(send, &[]), Ok(()));
+                            conn.sender().finish(send).expect("retired finish is inert");
+                            assert!(!conn.view().try_open(id).expect("send direction"));
+                            conn.sender().try_prepare(handle).expect("retired send");
+                            let parts = (send::Buffer::Owned(vec![2]), None, send::Boundary::End);
                             assert!(matches!(
-                                conn.sender().try_send(stream, send::Buffer::Owned(vec![2; 4])),
-                                SendOutcome::Accepted
+                                conn.sender().try_write(handle, parts),
+                                admit::Outcome::Discarded(found) if found == cause
                             ));
-                            let discard =
-                                match conn.sender().try_admit(stream, send::Buffer::Owned(vec![3; 4])) {
-                                    admit::Outcome::Discarded(discard) => Some(discard),
-                                    _ => None,
-                                }
-                                .expect("terminal disposition");
-                            assert!(matches!(discard.get(), send::Buffer::Owned(bytes) if bytes.as_slice() == [3; 4]));
-                            assert_eq!(discard.cause(), cause);
-                            discard.commit();
-                            let handle = conn.registry().handle(id).expect("terminal resident");
-                            let discard =
-                                match conn.sender().try_write(handle, send::Buffer::Owned(vec![4; 4])) {
-                                    admit::Outcome::Discarded(discard) => Some(discard),
-                                    _ => None,
-                                }
-                                .expect("resident terminal disposition");
-                            assert!(matches!(discard.get(), send::Buffer::Owned(bytes) if bytes.as_slice() == [4; 4]));
-                            assert_eq!(discard.cause(), cause);
-                            discard.commit();
-                            assert_eq!(conn.view().send().charge().resident_bytes, 64);
-                            true
-                        })
-}).expect("terminal send");
+                            let mut released = Vec::new();
+                            conn.sender()
+                                .try_reset(handle, Code::ZERO, &mut Capture(&mut released))
+                                .expect("retired reset");
+                            assert!(released.is_empty());
+                            id
+                        } else {
+                            let stream = conn.sender().open_bidi().expect("terminal stream");
+                            if cause == admit::Cause::Reset {
+                                conn.sender()
+                                    .reset(stream.send(), Code::ZERO, &mut ())
+                                    .expect("reset");
+                            } else {
+                                conn.sender().finish(stream.send()).expect("FIN");
+                            }
+                            stream.id()
+                        };
+                        let busy = conn.sender().open_bidi().expect("busy stream");
+                        assert!(matches!(
+                            conn.sender()
+                                .try_send(busy.send(), send::Buffer::Owned(vec![1; 64])),
+                            SendOutcome::Accepted
+                        ));
+                        let stream = conn
+                            .registry()
+                            .resolve_send(id)
+                            .expect("terminal direction");
+                        assert_eq!(
+                            conn.view().try_done(id).expect("terminal direction"),
+                            cause == admit::Cause::Retired
+                        );
+                        assert_eq!(
+                            conn.sender().send(stream, b"late"),
+                            Err(Error::Discarded(cause))
+                        );
+                        assert!(matches!(
+                            conn.sender()
+                                .try_send(stream, send::Buffer::Owned(vec![2; 4])),
+                            SendOutcome::Accepted
+                        ));
+                        assert!(matches!(
+                            conn.sender().try_submit(stream, send::Buffer::Owned(vec![3; 4])),
+                            admit::Outcome::Discarded(found) if found == cause
+                        ));
+                        let handle = conn.registry().handle(id).expect("terminal resident");
+                        let owner = Owner::try_new(&conn, conn.registry().origin())
+                            .expect("resident owner");
+                        assert!(matches!(
+                            conn.sender().try_write_at(owner, id, Some(handle.local().key()),
+                                send::Buffer::Owned(vec![4; 4])),
+                            admit::Outcome::Discarded(found) if found == cause
+                        ));
+                        assert_eq!(conn.view().send().charge().resident_bytes, 64);
+                        true
+                    })
+                })
+                .expect("terminal send");
             },
         )
         .expect("native terminal send");
@@ -229,7 +224,7 @@ if peers.server.handler().streams.iter().any(
                             _ => None,
                         }.expect("unchanged rejected owner");
                         assert!(matches!(&owner, send::Buffer::Owned(bytes) if bytes.as_ptr() == pointer));
-                        let owner = match conn.sender().try_admit(low, owner) {
+                        let owner = match conn.sender().try_submit(low, owner) {
                             admit::Outcome::Failed { owner, error } => {
                                 assert_eq!(error, Error::Capacity);
                                 Some(owner)

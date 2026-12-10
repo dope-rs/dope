@@ -165,3 +165,73 @@ fn admission_and_retirement() {
         .expect("native application");
     }
 }
+
+#[test]
+fn unordered_retirement() {
+    let build = || Config::new(1 << 20, 1 << 20, 4, 0).try_build();
+    gso::Pair::try_run(
+        build().expect("server transport"),
+        build().expect("client transport"),
+        Duration::from_secs(5),
+        |app, server, client, bound| {
+            let rounds = [[1_u64, 3, 2, 0], [3, 2, 1, 0], [0, 2, 1, 3]];
+            for (round, order) in rounds.into_iter().enumerate() {
+                let base = round as u64 * 4;
+                let mut opened = 0;
+                wait_for(app, bound, WAIT, |mut turn| {
+                    assert_live(turn.client(), client, |mut conn| {
+                        while opened < 4 {
+                            let stream = match conn.sender().open_bidi() {
+                                Ok(stream) => stream.send(),
+                                Err(Error::PeerLimit) => return false,
+                                Err(error) => panic!("unexpected stream limit error: {error:?}"),
+                            };
+                            assert_eq!(stream.id().get(), (base + opened) * 4);
+                            conn.sender().send(stream, b"request").expect("request");
+                            conn.sender().finish(stream).expect("request FIN");
+                            opened += 1;
+                        }
+                        assert!(matches!(conn.sender().open_bidi(), Err(Error::PeerLimit)));
+                        true
+                    })
+                })
+                .expect("stream admission turn");
+                for number in order {
+                    let id = Id::new((base + number) * 4).expect("request stream");
+                    wait_for(app, bound, WAIT, |mut turn| {
+                        assert_live(turn.server(), server, |mut conn| {
+                            let recv = conn.registry().resolve_recv(id).expect("receive direction");
+                            let Some(held) = conn.receiver().hold(recv) else {
+                                return false;
+                            };
+                            assert_eq!(held.release(&mut conn).as_slice(), b"request");
+                            assert!(conn.registry().is_recv_eof(recv));
+                            let send = conn
+                                .registry()
+                                .resolve_send(id)
+                                .expect("response direction");
+                            conn.sender().send(send, b"response").expect("response");
+                            conn.sender().finish(send).expect("response FIN");
+                            true
+                        })
+                    })
+                    .expect("request receive turn");
+                }
+            }
+            wait_for(app, bound, WAIT, |mut turn| {
+                assert_live(turn.client(), client, |mut conn| {
+                    match conn.sender().open_bidi() {
+                        Ok(stream) => {
+                            assert_eq!(stream.id().get(), 48);
+                            true
+                        }
+                        Err(Error::PeerLimit) => false,
+                        Err(error) => panic!("unexpected stream retirement error: {error:?}"),
+                    }
+                })
+            })
+            .expect("retirement turn")
+        },
+    )
+    .expect("native application");
+}

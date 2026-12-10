@@ -1,19 +1,16 @@
-use crate::common::peer::udp::recv;
+use crate::common::peer::udp::{self, recv};
 use crate::common::suite::drive::{Step, WAIT, wait_for};
 use crate::common::{
     peer, recovery,
     retry::{BIND, ENDPOINT, Events},
     suite::mux::{install::Counter, version},
 };
-use dope::{
-    core::{
-        driver::route::Id,
-        executor::{
-            drive::clock::{Bound, Span},
-            session,
-        },
+use dope::core::{
+    driver::route::Id,
+    executor::{
+        drive::clock::{Bound, Span},
+        session,
     },
-    runtime::shutdown,
 };
 use dope_quic::{
     conn::life::options::Options,
@@ -23,7 +20,6 @@ use dope_quic::{
     },
     wire::packet::QUIC_V1,
 };
-use dope_test::harness::Executor;
 use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
 
 #[test]
@@ -56,16 +52,15 @@ fn routes_initial_dcids() {
         let settings = Events::settings(32, plan.as_ref()).expect("endpoint claim");
         let socket = Socket::bind(BIND).expect("client socket");
         socket.nonblock(true);
-        let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         recovery::Teardown::new([Id::fixed::<0>()])
-            .try_run(Executor(source, settings), |core| {
+            .try_drive(settings, |core, stop| {
                 let mut events = Counter::default();
                 let endpoint = plan
                     .bind(&mut events, core.driver())
                     .expect("server endpoint");
                 let remote = endpoint.local_addr();
                 session::PROPAGATE
-                    .run_for(core, endpoint, TIMEOUT, |app| {
+                    .run(core, endpoint, TIMEOUT, |app| {
                         let bound: Bound<Span> = TIMEOUT.into();
                         let mut buffer = [0; 2048];
                         for (number, &(dcid, scid, count)) in inputs.iter().enumerate() {
@@ -78,10 +73,7 @@ fn routes_initial_dcids() {
                                 version::negotiation(&marker, &[0x71; 8], &[QUIC_V1]);
                             expected[0] = 0xc0;
                             for wire in [&packet, &request] {
-                                assert_eq!(
-                                    socket.send_to(wire, remote).expect("ordered Initial input"),
-                                    wire.len(),
-                                );
+                                udp::send(&socket, remote, wire).expect("ordered Initial input");
                             }
                             wait_for(app, bound, WAIT, |Step(endpoint, _)| {
                                 if let Some(wire) = recv(&socket, remote, &mut buffer)
@@ -101,14 +93,12 @@ fn routes_initial_dcids() {
                             })
                             .expect("Initial admission");
                         }
-                        stop.fire().expect("shutdown");
-                        app.run(TIMEOUT).map(|_| ())
+                        recovery::Teardown::try_finish(app, stop)
                     })
                     .expect("native retirement")
                     .expect("application");
                 assert!(events.received.is_none(), "{:?}", events.received);
             })
-            .expect("driver retirement")
-            .expect("endpoint retirement");
+            .expect("QUIC driver and receive retirement");
     }
 }

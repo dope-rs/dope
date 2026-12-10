@@ -6,17 +6,13 @@ use crate::common::{
     runtime::relay,
     suite::peers::packet::{self, Session},
 };
-use dope::{
-    core::{driver::route::Id, executor::session},
-    runtime::shutdown,
-};
+use dope::core::{driver::route::Id, executor::session};
 use dope_quic::{
     conn::life::options::{self, Options},
     proto::param,
     runtime::{endpoint::server, receive},
     wire::packet::{cid, long},
 };
-use dope_test::harness::Executor;
 use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
 use std::time::Duration;
 
@@ -50,9 +46,8 @@ fn reset_identity_and_reuse() {
             .map_or(&[0xab; 8][..], |(cid, _)| cid.as_slice());
         let mut short = [0x40; 30];
         short[1..1 + id.len()].copy_from_slice(id);
-        let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         recovery::Teardown::new([Id::fixed::<0>()])
-            .try_run(Executor(source, settings), |core| {
+            .try_drive(settings, |core, stop| {
                 let mut events = relay::Events::default();
                 let deadline = core
                     .driver_ref()
@@ -65,7 +60,7 @@ fn reset_identity_and_reuse() {
                     .expect("server endpoint");
                 let remote = endpoint.local_addr();
                 session::PROPAGATE
-                    .run_for(core, endpoint, TIMEOUT, |app| {
+                    .run(core, endpoint, TIMEOUT, |app| {
                         let mut buffer = [0; 2048];
                         let mut previous = None;
                         for _ in 0..2 {
@@ -163,8 +158,7 @@ fn reset_identity_and_reuse() {
                                 issued = Some((scid.expect("server CID"), token));
                             }
                         }
-                        stop.fire().expect("shutdown");
-                        app.run(TIMEOUT).map(|_| ())
+                        recovery::Teardown::try_finish(app, stop)
                     })
                     .expect("native retirement")
                     .expect("application");
@@ -175,7 +169,6 @@ fn reset_identity_and_reuse() {
                     events.socket_failures
                 );
             })
-            .expect("driver retirement")
-            .expect("endpoint retirement");
+            .expect("QUIC driver and receive retirement");
     }
 }

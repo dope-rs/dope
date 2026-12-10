@@ -33,12 +33,11 @@ pub(super) fn reserve<B: stream::Recv>(
     let mut bytes = 0_u64;
     let mut order = records.receives.as_slice();
     while let Some(group) = record::Group::take(&mut order, records.frames) {
-        let id = group.id();
-        let impact = group.plan(state, &mut buffers.segments, &mut buffers.parts)?;
+        let impact = group.plan(state, buffers.streams.shadow(), &mut buffers.ranges)?;
         records.payloads.add_bytes(impact.accepted_bytes)?;
-        recv += impact.stream_slots;
-        resident += usize::from(impact.stream_slots != 0 && state.resident.key(id).is_none());
-        events += impact.event_slots;
+        recv += usize::from(impact.stream);
+        resident += usize::from(impact.resident);
+        events += usize::from(impact.event);
         bytes = bytes
             .checked_add(impact.flow_control_bytes)
             .ok_or(detail::Plan::Credit {
@@ -49,21 +48,13 @@ pub(super) fn reserve<B: stream::Recv>(
     let mut order = records.sends.as_slice();
     let mut receives = records.receives.as_slice();
     while let Some(mut group) = record::Group::take(&mut order, records.frames) {
-        let id = group.id();
-        let slots = if group.has_stop() {
-            let impact = state.plan_stop(id)?;
-            if impact.active {
-                group.admit_stops(impact.key);
-            }
-            events += impact.event_slots;
-            impact.stream_slots
-        } else {
-            state.plan_credit(id)?
+        let Some(impact) = state.plan_send(group.id, !group.from_terminal.is_empty())? else {
+            continue;
         };
-        send += slots;
-        if slots != 0 && state.resident.key(id).is_none() {
-            resident += usize::from(!group.has_recv(&mut receives));
-        }
+        group.admit_stops(impact.key);
+        events += usize::from(impact.event);
+        send += usize::from(impact.stream);
+        resident += usize::from(impact.key.is_none() && !group.has_recv(&mut receives));
     }
     detail::Slot::Receive.check(recv, state.receive.map.parts().available())?;
     detail::Slot::Send.check(send, state.transmit.map.vacancy())?;
@@ -107,14 +98,14 @@ pub(super) fn deliver<
                     if state.is_recv_done(id) {
                         continue;
                     }
-                    let plan = stream.payload.record();
+                    let plan = stream.payload.record;
                     let State {
                         resident: table,
                         receive: recv,
                         ..
                     } = &mut *state;
                     let mut slots = recv.map.parts();
-                    let Some(mut slot) = slots.prepared(id, stream.key, table).insert(table) else {
+                    let Some(mut slot) = slots.install(id, stream.key, table) else {
                         continue;
                     };
                     slot.observe(stream.offset, plan, stream.boundary);
@@ -141,7 +132,7 @@ pub(super) fn deliver<
                             slot.push_reset(events, table, reset.code);
                             match slot.try_reclaim() {
                                 Ok(reclaim) => {
-                                    reclaim.remove(table, ctrl);
+                                    reclaim.remove::<false>(table, ctrl, None);
                                     true
                                 }
                                 Err(slot) => {
@@ -150,7 +141,7 @@ pub(super) fn deliver<
                                 }
                             }
                         }
-                        map::Slot::Vacant(_) => {
+                        map::Slot::Vacant => {
                             events.reset_orphan(id, reset.code);
                             true
                         }

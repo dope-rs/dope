@@ -107,14 +107,22 @@ struct Node {
     delivery: Hook,
 }
 
-impl From<(Index, (key::Handle<GroupTag>, &outbound::Written))> for Node {
+impl
+    From<(
+        Index,
+        (key::Handle<GroupTag>, outbound::Range, num::NonZero<u16>),
+    )> for Node
+{
     fn from(
-        (index, (group, written)): (Index, (key::Handle<GroupTag>, &outbound::Written)),
+        (index, (group, range, wire_len)): (
+            Index,
+            (key::Handle<GroupTag>, outbound::Range, num::NonZero<u16>),
+        ),
     ) -> Self {
         Self {
             group,
-            range: written.range(),
-            wire_len: written.wire_len(),
+            range,
+            wire_len,
             carriers: 1,
             all: Hook::new(index),
             delivery: Hook::new(index),

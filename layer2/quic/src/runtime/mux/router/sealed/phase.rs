@@ -1,7 +1,7 @@
 use crate::{
     conn::{
         self, id,
-        output::transmit::{batch, permit},
+        output::transmit::{Limits, batch, permit},
         wire::packet::Destination as _,
         wire::path::local::routes,
     },
@@ -113,7 +113,6 @@ impl Phase {
                         if room < 4 {
                             break 'group;
                         }
-                        let take = room.min(conn::MAX_BATCH_PACKETS);
                         let mut picks = copy::Vec::<
                             (links::Index, NonZero<u64>),
                             { conn::MAX_BATCH_PACKETS },
@@ -123,16 +122,16 @@ impl Phase {
                             let node = unsafe { table.registry.entries.get_unchecked(index.get()) };
                             next = node.hooks[mux::FLUSH_QUEUE].next_index();
                             let slot = unsafe { node.value.project() };
-                            let Some((path, maximum, encoded)) = Self::segment(slot, now) else {
-                                continue;
-                            };
-                            if slot.peer_addr != peer || maximum != limit || encoded != bytes {
-                                continue;
-                            }
-                            let Some(pick) = picks.vacancy() else { break };
-                            pick.insert((index, path));
-                            if picks.len() == take {
-                                break;
+                            if slot.peer_addr == peer
+                                && let Some((path, maximum, encoded)) = Self::segment(slot, now)
+                                && maximum == limit
+                                && encoded == bytes
+                            {
+                                let Some(pick) = picks.vacancy() else { break };
+                                pick.insert((index, path));
+                                if picks.len() == room {
+                                    break;
+                                }
                             }
                         }
                         let picks = &*picks;
@@ -140,9 +139,7 @@ impl Phase {
                         if len < 4 {
                             break 'group;
                         }
-                        let bytes = outgoing
-                            .bytes_capacity
-                            .saturating_sub(outgoing.pending.bytes());
+                        let wire = len * (limit.get() + peer.overhead());
                         for &(index, _) in picks {
                             // SAFETY: this bounded scan picked distinct members of this queue.
                             // No hook mutation occurs between selection and these detachments.
@@ -169,13 +166,7 @@ impl Phase {
                         let result = {
                             let entries = &mut table.registry.entries;
                             let mut buffer = Vec::new();
-                            match outgoing.gso(
-                                &mut buffer,
-                                len,
-                                bytes,
-                                limit.get() + peer.overhead(),
-                                len,
-                            ) {
+                            match outgoing.gso(&mut buffer, len, wire, len) {
                                 Err(error) => {
                                     let storage =
                                         &unsafe { entries.get_unchecked(index.get()) }.value;
@@ -197,14 +188,14 @@ impl Phase {
                                                 .handle(index.position(), storage.metadata().get());
                                             let slot = unsafe { storage.project_mut() };
                                             let before = flight.batch.packets();
+                                            let sizing = Limits::new(&slot.conn, limit.get());
                                             let result = batch::fill(
                                                 &mut slot.conn,
                                                 &mut flight.batch,
                                                 &slot.peer_addr,
                                                 now,
                                                 1,
-                                                limit.get(),
-                                                &mut [],
+                                                sizing,
                                             );
                                             flight.committed(handle, path, before);
                                             if let Err(error) = result {
@@ -235,7 +226,6 @@ impl Phase {
                         )
                         .idle();
                     }
-                    let peers = queue.len();
                     let (handle, round) = {
                         let entries = &mut table.registry.entries;
                         let storage = &mut unsafe { entries.get_unchecked_mut(index.get()) }.value;
@@ -244,7 +234,7 @@ impl Phase {
                             .handle(index.position(), storage.metadata().get());
                         let slot = unsafe { storage.project_mut() };
                         slot.conn.mark(conn::Effects::TRANSMIT);
-                        (handle, outgoing.flush(slot, handle, peers, now))
+                        (handle, outgoing.flush(slot, handle, now))
                     };
                     let ready = matches!(&round, Ok(Flush::More | Flush::Backpressure) | Err(_));
                     table.settle(binding, index, now, Some(ready));

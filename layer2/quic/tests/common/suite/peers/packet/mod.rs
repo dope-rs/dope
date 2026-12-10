@@ -397,7 +397,7 @@ impl Session {
             let bytes = &data[skipped as usize..];
             *consumed += bytes.len() as u64;
             self.tls
-                .read_hs(bytes)
+                .read_hs_in_space(bytes, epoch.into())
                 .map_err(dope_tls::Error::Tls)
                 .map_err(Error::Tls)?;
             self.wire.write(&mut self.tls, self.numbers[2])?;

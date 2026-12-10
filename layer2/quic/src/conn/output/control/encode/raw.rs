@@ -39,12 +39,11 @@ pub(in crate::conn) unsafe trait Transaction:
 
     /// # Safety
     /// The same packet admitted this padding in its remaining suffix.
-    unsafe fn fill_exact(&mut self, count: usize, byte: u8) -> Result<(), Self::ExactError> {
+    unsafe fn pad(&mut self, count: usize) {
         // SAFETY: the complete padding is initialized before publication.
         let (len, suffix) = unsafe { self.suffix() };
-        unsafe { suffix.as_mut_ptr().write_bytes(byte, count) };
+        unsafe { suffix.as_mut_ptr().write_bytes(frame::TYPE_PADDING, count) };
         *len = buffer::raw::Length::from_usize(buffer::raw::Length::into_usize(*len) + count);
-        Ok(())
     }
 }
 

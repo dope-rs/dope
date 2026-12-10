@@ -1,5 +1,5 @@
 use crate::common::suite::drive::WAIT;
-use crate::common::{recovery, runtime::Error, suite::peers::packet};
+use crate::common::{peer::udp, recovery, runtime::Error, suite::peers::packet};
 use dope::core::executor::session::PROPAGATE;
 use dope::core::{
     driver::route,
@@ -52,14 +52,7 @@ pub(crate) fn send(
     } else {
         packet
     };
-    let actual = socket.send_to(wire, remote).map_err(SendError::Socket)?;
-    if actual != wire.len() {
-        return Err(SendError::Partial {
-            actual,
-            expected: wire.len(),
-        });
-    }
-    Ok(())
+    udp::send(socket, remote, wire)
 }
 
 pub(crate) fn frame(ticket: Option<Ticket>, packet: &[u8]) -> Result<Vec<u8>, alloc::Error> {
@@ -147,13 +140,17 @@ impl<'d, B: stream::Recv> handler::Handler<'d, 0, B, id::Driver<'d>> for &mut Ev
         Disposition::Accept
     }
 
+    fn packet_error(self: Pin<&mut Self>, _: SocketAddr, error: errors::Receive, _: usize) {
+        self.get_mut().received.push(error);
+    }
+
     fn observer(
         self: Pin<&mut Self>,
         interest: handler::Interest,
     ) -> Option<impl for<'event> Observe<SocketEvent<'event, id::Driver<'d>, 0>>> {
         matches!(
             interest,
-            handler::Interest::Transport | handler::Interest::Socket | handler::Interest::Queued
+            handler::Interest::Transmit | handler::Interest::Socket | handler::Interest::Queued
         )
         .then_some(self)
     }
@@ -162,9 +159,6 @@ impl<'d, B: stream::Recv> handler::Handler<'d, 0, B, id::Driver<'d>> for &mut Ev
 impl<'event, 'd> Observe<SocketEvent<'event, id::Driver<'d>, 0>> for Pin<&mut &mut Events<'d>> {
     fn observe(self, event: SocketEvent<'event, id::Driver<'d>, 0>) {
         match event {
-            SocketEvent::Packet(_from, error, _len) => {
-                self.get_mut().received.push(error);
-            }
             SocketEvent::Transmit(error) => {
                 let (_, cause) = error.into_parts();
                 self.get_mut()
@@ -245,21 +239,8 @@ impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for &mu
         Ok(())
     }
 
-    fn observer(
-        self: Pin<&mut Self>,
-        interest: handler::Interest,
-    ) -> Option<impl for<'event> Observe<SocketEvent<'event, id::Driver<'d>, ID>>> {
-        matches!(interest, handler::Interest::Transport).then_some(self)
-    }
-}
-
-impl<'event, 'd, const ID: u8> Observe<SocketEvent<'event, id::Driver<'d>, ID>>
-    for Pin<&mut &mut Client>
-{
-    fn observe(self, event: SocketEvent<'event, id::Driver<'d>, ID>) {
-        if let SocketEvent::Packet(_from, error, _len) = event {
-            self.get_mut().received.get_or_insert(error);
-        }
+    fn packet_error(self: Pin<&mut Self>, _: SocketAddr, error: errors::Receive, _: usize) {
+        self.get_mut().received.get_or_insert(error);
     }
 }
 
@@ -319,7 +300,7 @@ impl Events<'_> {
                 let mut events = Events::default();
                 let endpoint = plan.bind(&mut events, core.driver()).map_err(Error::Bind)?;
                 let remote = endpoint.local_addr();
-                let native = PROPAGATE.run_for(core, endpoint, TIMEOUT, |app| {
+                let native = PROPAGATE.run(core, endpoint, TIMEOUT, |app| {
                     let bound: Bound<Span> = budget.into();
                     let initial = peer.initial().map_err(Error::Peer)?;
                     send(&socket, remote, None, &initial).map_err(Error::Relay)?;

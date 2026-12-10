@@ -14,10 +14,7 @@ use crate::common::{
     },
 };
 use aws_lc_rs::hmac;
-use dope::{
-    core::{driver::route::Id, executor::session::PROPAGATE},
-    runtime::shutdown,
-};
+use dope::core::{driver::route::Id, executor::session::PROPAGATE};
 use dope_quic::{
     conn::{
         self, Epoch,
@@ -30,12 +27,7 @@ use dope_quic::{
     errors,
     proto::{param, path::Peer},
     runtime::{
-        endpoint::{
-            self, client,
-            config::Config,
-            owner::{self, pool},
-            server,
-        },
+        endpoint::{self, client, config::Config, owner, server},
         receive, routing,
     },
     security::relay::Key,
@@ -48,7 +40,6 @@ use dope_quic::{
         },
     },
 };
-use dope_test::harness::Executor;
 use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
 use rustls::Side;
 use std::{
@@ -128,9 +119,8 @@ fn validates_retry() {
         )
         .expect("server plan");
         let settings = Events::settings(32, plan.as_ref()).expect("endpoint resources");
-        let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         recovery::Teardown::new([Id::fixed::<0>()])
-            .try_run(Executor(source, settings), |core| {
+            .try_drive(settings, |core, stop| {
                 let mut events = relay::Events::default();
                 let deadline = core
                     .driver_ref()
@@ -145,7 +135,7 @@ fn validates_retry() {
                 let socket = Socket::bind(BIND).expect("client socket");
                 socket.nonblock(true);
                 PROPAGATE
-                    .run_for(core, endpoint, TIMEOUT, |app| {
+                    .run(core, endpoint, TIMEOUT, |app| {
                         let initial = Initial::new(&ORIGINAL, &CLIENT, 0)
                             .seal(&[frame::TYPE_PING])
                             .expect("Initial");
@@ -222,8 +212,7 @@ fn validates_retry() {
                             false
                         })
                         .expect("Retry");
-                        stop.fire().expect("shutdown");
-                        app.run(TIMEOUT).map(|_| ())
+                        recovery::Teardown::try_finish(app, stop)
                     })
                     .expect("native retirement")
                     .expect("application");
@@ -236,8 +225,7 @@ fn validates_retry() {
                 assert!(events.diagnostics.is_none(), "{:?}", events.diagnostics);
                 assert_eq!(events.certificates, 0);
             })
-            .expect("driver retirement")
-            .expect("endpoint retirement");
+            .expect("QUIC driver and receive retirement");
     }
 }
 
@@ -276,9 +264,8 @@ fn retry_identity_and_limit() {
         let socket = Socket::bind(BIND).expect("server socket");
         socket.nonblock(true);
         let address = socket.local_addr().expect("server address");
-        let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         recovery::Teardown::new([Id::fixed::<0>()])
-            .try_run(Executor(source, settings), |core| {
+            .try_drive(settings, |core, stop| {
                 let mut events = relay::Events::default();
                 let deadline = core
                     .driver_ref()
@@ -291,7 +278,7 @@ fn retry_identity_and_limit() {
                     .expect("client endpoint");
                 let remote = endpoint.local_addr();
                 PROPAGATE
-                    .run_for(core, endpoint, TIMEOUT, |app| {
+                    .run(core, endpoint, TIMEOUT, |app| {
                         let handle = once(app, (), WAIT, |Step(mut endpoint, step)| {
                             endpoint
                                 .connect(
@@ -441,8 +428,7 @@ fn retry_identity_and_limit() {
                             turn.wait((), Duration::from_millis(10))
                                 .expect("client Retry wait");
                         }
-                        stop.fire().expect("shutdown");
-                        app.run(TIMEOUT).map(|_| ())
+                        recovery::Teardown::try_finish(app, stop)
                     })
                     .expect("native retirement")
                     .expect("application");
@@ -462,8 +448,7 @@ fn retry_identity_and_limit() {
                     assert!(events.received.is_empty(), "{:?}", events.received);
                 }
             })
-            .expect("driver retirement")
-            .expect("endpoint retirement");
+            .expect("QUIC driver and receive retirement");
     }
 }
 
@@ -476,7 +461,7 @@ fn retry_binds_full_route() {
         .expect("server authority");
     let pool = servers::Pool::new(auth, NonZero::new(4).expect("handshake capacity"));
     let bind = routing::Single::new(BIND);
-    let plan = endpoint::Plan::<0, receive::Adaptive>::single(
+    let plan = endpoint::Plan::<0, receive::Adaptive>::for_socket(
         Config {
             max_conns: 4,
             outgoing_capacity: 8,
@@ -505,9 +490,8 @@ fn retry_binds_full_route() {
     assert_eq!(initial.len(), 1200);
     let framed = relay::frame(Some(ticket), &initial).expect("ticket framing");
     assert_eq!(framed.len(), 1231);
-    let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     recovery::Teardown::new([Id::fixed::<0>()])
-        .try_run(Executor(source, settings), |core| {
+        .try_drive(settings, |core, stop| {
             let mut events = relay::Events::default();
             let deadline = core
                 .driver_ref()
@@ -515,13 +499,13 @@ fn retry_binds_full_route() {
                 .now()
                 .try_add(Duration::from_secs(2))
                 .expect("relay deadline");
-            let endpoint = pool::Binding::new(&pool)
-                .bind_single(bind, &mut events, plan, core.driver())
+            let endpoint = plan
+                .bind(bind, &pool, &mut events, core.driver())
                 .expect("relay endpoint");
             let remote = endpoint.local_addr();
             udp::send(&first, remote, &framed).expect("send datagram");
             PROPAGATE
-                .run_for(core, endpoint, TIMEOUT, |app| {
+                .run(core, endpoint, TIMEOUT, |app| {
                     let mut buffer = [0; 2048];
                     let mut pending: Option<Vec<u8>> = None;
                     let mut sent = false;
@@ -572,8 +556,7 @@ fn retry_binds_full_route() {
                         }
                         false
                     })?;
-                    stop.fire().expect("shutdown");
-                    app.run(TIMEOUT).map(|_| ())
+                    recovery::Teardown::try_finish(app, stop)
                 })
                 .expect("native retirement")
                 .expect("application");
@@ -585,6 +568,5 @@ fn retry_binds_full_route() {
             );
             assert_eq!(events.certificates, 0);
         })
-        .expect("driver retirement")
-        .expect("endpoint retirement");
+        .expect("QUIC driver and receive retirement");
 }

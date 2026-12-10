@@ -44,10 +44,6 @@ impl<'wire> Notice<cid::Ref<'wire>> {
 }
 
 impl<C> Notice<C> {
-    pub fn id(&self) -> &C {
-        &self.id
-    }
-
     pub(crate) fn into_parts(self) -> (C, [u8; 16]) {
         (self.id, self.token)
     }

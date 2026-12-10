@@ -306,14 +306,6 @@ impl<P: buffer::raw::Source> Parsed<P> {
         Ok(read.bind(packet))
     }
 
-    pub fn kind(&self) -> Type {
-        match self {
-            Self::Initial(_) => Type::Initial,
-            Self::ZeroRtt(_) => Type::ZeroRtt,
-            Self::Handshake(_) => Type::Handshake,
-        }
-    }
-
     pub fn scid(&self) -> cid::Id {
         self.scid_ref().into_owned()
     }

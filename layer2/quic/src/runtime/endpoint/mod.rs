@@ -23,7 +23,7 @@ use std::{
 use crate::{
     conn::{
         id,
-        life::{accept, status},
+        life::{accept, status, tls::servers},
     },
     errors,
     proto::{
@@ -198,31 +198,14 @@ impl<const ID: u8, R: receive::Policy> Plan<ID, R> {
         Self::build(config, config.outgoing_bytes_capacity, None)
     }
 
-    /// Reserves the outer datagram extent selected by this socket's routing plan.
-    pub fn routed(
+    pub fn for_socket(
         config: config::Config,
-        binding: &routing::Binding<'_>,
+        socket: &impl routing::Socket,
     ) -> Result<Self, config::Error> {
-        match binding.framing() {
-            Some((prefix, address)) => Self::framed(config, prefix, address),
-            None => Self::new(config),
-        }
-    }
-
-    /// Reserves return-ticket storage for one unsharded native UDP socket.
-    pub fn single(
-        config: config::Config,
-        binding: &routing::Single,
-    ) -> Result<Self, config::Error> {
-        let (prefix, address) = binding.framing();
-        Self::framed(config, prefix, address)
-    }
-
-    fn framed(
-        config: config::Config,
-        prefix: PrefixPlan,
-        address: net::SocketAddr,
-    ) -> Result<Self, config::Error> {
+        let framing = routing::framing(socket);
+        let Some((prefix, _)) = framing else {
+            return Self::new(config);
+        };
         let bytes = config
             .outgoing_capacity
             .checked_mul(usize::from(prefix.extent().get()))
@@ -232,7 +215,7 @@ impl<const ID: u8, R: receive::Policy> Plan<ID, R> {
                 bytes: config.outgoing_bytes_capacity,
                 prefix: prefix.extent(),
             })?;
-        Self::build(config, bytes, Some((prefix, address)))
+        Self::build(config, bytes, framing)
     }
 
     fn build(
@@ -252,7 +235,7 @@ impl<const ID: u8, R: receive::Policy> Plan<ID, R> {
         }
         let buffers = settings::Buffers::try_from(config.packet_buffer_slots.max(2))
             .map_err(config::Error::Receive)?;
-        let Some(packet) = Size::new(config.packet_buffer_bytes) else {
+        let Some(packet) = Size::new(config.packet_buffer_bytes.into()) else {
             return Err(config::Error::PacketBytes {
                 got: config.packet_buffer_bytes,
             });
@@ -284,23 +267,37 @@ impl<const ID: u8, R: receive::Policy> Plan<ID, R> {
         })
     }
 
-    pub const fn len(&self) -> usize {
-        self.capacity.connections()
-    }
-
-    pub const fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    fn admit(&self, framing: Option<(PrefixPlan, net::SocketAddr)>) -> Result<(), BindError> {
-        let framing = framing.map(|(prefix, address)| (prefix, address.maximum()));
+    pub fn bind<'tls, 'pool, 'd, S, H>(
+        self,
+        socket: S,
+        pool: &'tls servers::Pool<ID>,
+        events: H,
+        driver: &mut driver::Local<'d>,
+    ) -> Bound<'d, ID, H, R, Idle, owner::Pooled<'tls, S::Route>, Sealed<'pool>>
+    where
+        S: routing::Socket + 'd,
+        H: handler::Handler<'d, ID, R::Buffer<'d>, id::Driver<'d>>,
+    {
+        let framing =
+            routing::framing(&socket).map(|(prefix, address)| (prefix, address.maximum()));
         if self.framing != framing {
             return Err(BindError::Framing {
                 plan: self.framing,
                 socket: framing,
             });
         }
-        Ok(())
+        let mut config = pool.authority().options().copy();
+        config.cap_udp(self.packet);
+        let routing::Parts(source, route) = socket.into_parts();
+        let server = auth::PooledServer { config, pool };
+        let socket = self.open::<H, owner::Pooled<'tls, S::Route>, _, _>(
+            source,
+            udp::Off,
+            driver,
+            route,
+            Some(server),
+        )?;
+        Ok(Endpoint::new(socket, events, Idle::new()))
     }
 }
 
@@ -430,7 +427,7 @@ where
 impl<const ID: u8, R: receive::Policy> Plan<ID, R> {
     fn open<'d, 'g: 'd, H, M, Q, U: udp::Protocol>(
         self,
-        source: Source<'g>,
+        source: impl Into<Source<'g>>,
         udp: U,
         driver: &mut driver::Local<'d>,
         route: <M::Mode as auth::Mode<'d, ID>>::LocalRoute,
@@ -460,7 +457,9 @@ impl<const ID: u8, R: receive::Policy> Plan<ID, R> {
                 let datagram = self.datagram.prepare(driver).map_err(BindError::Datagram)?;
                 let now = driver.driver_ref().clock().now().into_raw();
                 rotation = self.cid_rotation.schedule_at(now);
-                datagram.open(source, driver).map_err(BindError::Datagram)?
+                datagram
+                    .bind::<true>(source, driver)
+                    .map_err(BindError::Datagram)?
             },
             rotation,
             packet: self.packet,

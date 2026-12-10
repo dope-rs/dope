@@ -1,4 +1,4 @@
-use crate::cases::stream::receive::resident;
+use crate::cases::stream::receive::resident::writable;
 use crate::common::{recovery, runtime, suite::owners::Pair};
 use dope::core::executor::{drive::clock, session};
 use dope::runtime::shutdown;
@@ -7,9 +7,10 @@ use dope_quic::conn::{
     stream::{
         Error, event,
         recv::hold,
-        resident::{Attach, Bind, Bound, Fault, Owner},
+        resident::{self, Attach, Bind, Bound, Fault, Local, Owner},
     },
 };
+use dope_quic::stream::send::{Buffer, admit::Outcome};
 use std::ops::ControlFlow;
 
 fn foreign<T, U>(result: Result<U, hold::ReleaseError<T>>) -> T {
@@ -24,7 +25,7 @@ pub(super) fn reused<'case: 'd, 'd>(
     bound: clock::Bound<clock::Span>,
 ) -> Result<(), runtime::Error> {
     let id = Pair::until(app, client, bound, |_, mut sender, _, _, _| {
-        resident::writable(&mut sender);
+        writable(&mut sender);
         if sender.view().output().lifecycle.state.is_ready() {
             let stream = sender.sender().open_uni().expect("empty stream");
             assert!(matches!(
@@ -41,7 +42,7 @@ pub(super) fn reused<'case: 'd, 'd>(
         ControlFlow::Continue(())
     })?;
     let first = Pair::until(app, client, bound, |mut conn, mut sender, _, _, _| {
-        resident::writable(&mut sender);
+        writable(&mut sender);
         assert!(matches!(
             conn.view().try_open(id),
             Err(Error::InvalidDirection)
@@ -78,7 +79,7 @@ pub(super) fn reused<'case: 'd, 'd>(
     let mut binding = None;
     let (second, origin, retired) =
         Pair::until(app, client, bound, |mut conn, mut sender, _, _, _| {
-            resident::writable(&mut sender);
+            writable(&mut sender);
             let stream = loop {
                 match conn.receiver().poll_event() {
                     Some(event::Item::Writable) => {}
@@ -181,7 +182,7 @@ pub(super) fn reused<'case: 'd, 'd>(
         })?;
     let mut read = 0;
     Pair::until(app, client, bound, |mut conn, mut sender, _, _, _| {
-        resident::writable(&mut sender);
+        writable(&mut sender);
         let stream = loop {
             match conn.receiver().poll_event() {
                 Some(event::Item::Writable) => {}
@@ -201,12 +202,18 @@ pub(super) fn reused<'case: 'd, 'd>(
             .expect("second resident handle");
         if read == 0 {
             let reused = handle.local().key();
-            assert_eq!(reused.raw().get() as u32, retired.key().raw().get() as u32);
-            assert_ne!(reused.raw().get() >> 32, retired.key().raw().get() >> 32);
             let owner = Owner::try_new(&conn, origin).expect("resident origin");
             assert!(matches!(
                 owner.bind(&conn, retired),
                 Err(stale) if stale.local() == retired && stale.actual().is_none()
+            ));
+            let local = Local::new(second, retired.key());
+            let bytes = vec![7];
+            let original = bytes.as_ptr();
+            assert!(matches!(
+                conn.sender().try_write_at(owner, local.id(), Some(local.key()), Buffer::Owned(bytes)),
+                Outcome::Failed { owner: Buffer::Owned(bytes), error: resident::Error::Stale(stale) }
+                    if bytes.as_ptr() == original && stale.local() == local && stale.actual() == Some(reused)
             ));
             assert!(handle.try_slot(&conn) == Ok(None));
         }

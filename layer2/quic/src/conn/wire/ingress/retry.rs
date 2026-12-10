@@ -32,25 +32,23 @@ pub(super) fn receive<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usiz
         let odcid = input.protocol.path.origin.original_dcid;
         let local = input.protocol.path.local.id();
         let buf = &mut input.scratch.header;
-        let (peer, size) = {
-            let check = match retry.verify_into(odcid.as_ref_id(), local.as_ref_id(), buf) {
-                Ok(check) => check,
-                Err(error) => {
-                    buf.clear();
-                    break 'retry Err(conn::Error::Retry(error));
-                }
-            };
-            let Some(valid) = check else {
-                break 'retry Ok(());
-            };
-            verified = true;
-            let peer = valid.scid().into_owned();
-            let size = valid.token().len();
-            if let Err(error) = input.protocol.path.peer.validate_id(peer.as_ref_id()) {
+        let valid = match retry.verify_into(odcid.as_ref_id(), local.as_ref_id(), buf) {
+            Ok(Some(valid)) => valid,
+            Ok(None) => break 'retry Ok(()),
+            Err(error) => {
+                buf.clear();
+                break 'retry Err(conn::Error::Retry(error));
+            }
+        };
+        verified = true;
+        let peer = valid.scid().into_owned();
+        let size = valid.token().len();
+        let update = match input.protocol.path.peer.replacement(&peer) {
+            Ok(update) => update,
+            Err(error) => {
                 buf.clear();
                 break 'retry Err(error);
             }
-            (peer, size)
         };
         *buf = input.protocol.path.origin.retry(mem::take(buf));
         let pmtu = input.protocol.egress.cc.metrics().current_mtu() as usize;
@@ -102,7 +100,7 @@ pub(super) fn receive<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usiz
             .long
             .replace(keys.peer, keys.local);
         input.protocol.path.origin.retry_source_cid = Some(peer);
-        if let Err(error) = input.protocol.path.peer.set_id(peer) {
+        if let Err(error) = update.commit() {
             break 'retry Err(error);
         };
         input.protocol.control.probe.record_retry();

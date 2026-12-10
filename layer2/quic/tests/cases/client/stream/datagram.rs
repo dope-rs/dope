@@ -7,15 +7,12 @@ use crate::common::{
     retry::{BIND, ENDPOINT, Events, traces::Immediate},
     suite::peers::tls,
 };
-use dope::{
-    core::{
-        driver::route::Id,
-        executor::{
-            drive::clock::{Bound, Span},
-            session,
-        },
+use dope::core::{
+    driver::route::Id,
+    executor::{
+        drive::clock::{Bound, Span},
+        session,
     },
-    runtime::shutdown,
 };
 use dope_quic::{
     client::{self, EndpointSpec, build, protocol::Stream},
@@ -26,7 +23,6 @@ use dope_quic::{
         receive,
     },
 };
-use dope_test::harness::Executor;
 use dope_test::harness::scenario::TIMEOUT;
 use o3::buffer::Residency as _;
 use std::time::Duration;
@@ -66,14 +62,11 @@ fn retains_mixed_pull() {
         },
     )
     .expect("client plan");
-    let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let settings = Events::settings(16, ((first.as_ref(), second.as_ref()), plan.as_ref()))
         .expect("driver claims");
     let retry = Immediate::default();
-    let mut teardown =
-        recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<2>(), Id::fixed::<1>()]);
-    Executor(source, settings)
-        .try_run(&mut teardown, |core| {
+    recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<2>(), Id::fixed::<1>()])
+        .try_drive(settings, |core, stop| {
             let mut first_rx = Server::default();
             let mut secondrx = Server::default();
             let mut protocol = Pull::default();
@@ -105,7 +98,7 @@ fn retains_mixed_pull() {
                 .expect("client endpoint");
                 (first, second, client, bound)
             };
-            let outcome = session::PROPAGATE.run_for(
+            let outcome = session::PROPAGATE.run(
                 core,
                 StreamApp {
                     first,
@@ -394,7 +387,6 @@ fn retains_mixed_pull() {
                 .expect("session completion")
                 .expect("application completion");
         })
-        .expect("driver retirement");
+        .expect("driver and receive retirement");
     assert!(retry.0.get().is_none());
-    teardown.verify().expect("receive retirement");
 }

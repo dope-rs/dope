@@ -20,7 +20,7 @@ pub(in crate::conn::stream::state::transmit) struct Schedule {
 }
 
 impl Schedule {
-    fn reconcile<P>(&mut self, work: Work, slot: &mut Slot<'_, P>) {
+    fn reconcile(&mut self, work: Work, slot: &mut Slot<'_>) {
         let active = match work {
             Work::Ready => {
                 self.dirty = true;

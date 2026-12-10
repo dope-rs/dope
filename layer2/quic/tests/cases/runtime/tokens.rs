@@ -1,4 +1,5 @@
-use crate::common::retry::{BIND, ENDPOINT};
+use crate::common::peer::udp;
+use crate::common::retry::{BIND, ENDPOINT, Events};
 use crate::common::suite::drive::{Step, WAIT, once};
 
 use crate::common::{
@@ -9,17 +10,13 @@ use crate::common::{
 use aws_lc_rs::hmac;
 use dope::{
     core::{
-        driver::{
-            route::Id,
-            settings::{self, claim::Needs},
-        },
+        driver::route::Id,
         executor::{
             drive::clock::{Bound, Span},
             session,
         },
-        io::datagram::payload::Len,
     },
-    runtime::{civil, shutdown},
+    runtime::civil,
 };
 use dope_quic::{
     conn::life::options::Options,
@@ -32,11 +29,7 @@ use dope_quic::{
         packet::{cid, long::retry},
     },
 };
-use dope_test::harness::Executor;
-use dope_test::harness::{
-    peer::{Error, udp::Socket},
-    scenario::TIMEOUT,
-};
+use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
 use rustls::Side;
 use std::{net::SocketAddr, time::Duration};
 
@@ -58,13 +51,7 @@ fn admits_address_tokens() {
         },
     )
     .expect("native server");
-    let settings = Needs::from_tree(plan.as_ref())
-        .expect("endpoint claim")
-        .apply_to(Config::driver(settings::Datagram::new(
-            settings::Buffers::try_from(32u32).expect("receive entries"),
-            Len::try_from(2048u32).expect("receive extent"),
-        )))
-        .expect("native receive capacity");
+    let settings = Events::settings(32, plan.as_ref()).expect("native receive capacity");
     let socket = Socket::bind(BIND).expect("token owner socket");
     socket.nonblock(true);
     let other = Socket::bind(BIND).expect("other endpoint");
@@ -89,9 +76,8 @@ fn admits_address_tokens() {
     let original = [0x53; 9];
     let scid = [0x54; 8];
     let read = initial_key(&original, Side::Client).expect("server Initial key");
-    let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     recovery::Teardown::new([Id::fixed::<0>()])
-        .try_run(Executor(source, settings), |core| {
+        .try_drive(settings, |core, stop| {
             let mut events = relay::Events::default();
             let bound: Bound<Span> = Duration::from_secs(2).into();
             let endpoint = plan
@@ -99,7 +85,7 @@ fn admits_address_tokens() {
                 .expect("server endpoint");
             let remote = endpoint.local_addr();
             session::PROPAGATE
-                .run_for(core, endpoint, TIMEOUT, |app| {
+                .run(core, endpoint, TIMEOUT, |app| {
                     let mut buffer = [0; 2048];
                     for (expires, corrupt, port) in [
                         (expiry, true, false),
@@ -122,18 +108,12 @@ fn admits_address_tokens() {
                             .seal(&[frame::TYPE_PING])
                             .expect("authenticated Initial with address token");
                         let socket = if port { &other } else { &socket };
-                        assert_eq!(
-                            socket.send_to(&packet, remote).expect("token Initial"),
-                            packet.len(),
-                        );
+                        udp::send(socket, remote, &packet).expect("token Initial");
                         let len = loop {
-                            match socket.recv_from(&mut buffer) {
-                                Ok((len, from)) => {
-                                    assert_eq!(from, remote);
-                                    break len;
-                                }
-                                Err(Error::Syscall(error)) if error.is_block() => {}
-                                Err(error) => panic!("token response: {error:?}"),
+                            if let Some(wire) =
+                                udp::recv(socket, remote, &mut buffer).expect("token response")
+                            {
+                                break wire.len();
                             }
                             let mut turn = app.turn(bound).expect("token input turn");
                             let _ = turn.step();
@@ -177,8 +157,7 @@ fn admits_address_tokens() {
                         })
                         .expect("token observation");
                     }
-                    stop.fire().expect("shutdown");
-                    app.run(TIMEOUT).map(|_| ())
+                    recovery::Teardown::try_finish(app, stop)
                 })
                 .expect("native retirement")
                 .expect("application");
@@ -189,6 +168,5 @@ fn admits_address_tokens() {
             );
             assert!(events.received.is_empty(), "{:?}", events.received);
         })
-        .expect("driver retirement")
-        .expect("endpoint retirement");
+        .expect("QUIC driver and receive retirement");
 }

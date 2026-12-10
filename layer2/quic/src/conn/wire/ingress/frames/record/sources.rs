@@ -3,14 +3,13 @@ use std::{mem, num::NonZero, ops};
 use dope::manifold::network::datagram::packet;
 use o3::buffer::storage::provided;
 use o3::buffer::write::{Sink as _, SpareExt as _};
-use o3::buffer::{self, hold, storage};
+use o3::buffer::{self, bytes, hold, storage};
 
-use crate::conn::stream::state::State;
 use crate::conn::wire::ingress::frames::record;
-use crate::conn::wire::scratch;
 use crate::errors::detail;
 use crate::stream::{self, retain};
 use crate::wire::frame::body;
+use crate::wire::ranges::Mask;
 
 pub(in crate::conn) struct Payload<'body> {
     wire: ops::Range<usize>,
@@ -23,7 +22,7 @@ pub(in crate::conn) trait Backing<B: stream::Recv> {
     fn stream<'body>(
         &self,
         payload: Payload<'body>,
-    ) -> Result<stream::Payload<'body, B>, detail::Backing>;
+    ) -> Result<bytes::Source<'body, B>, detail::Backing>;
 }
 
 pub(in crate::conn::wire::ingress) trait Source<B: stream::Recv>:
@@ -31,11 +30,10 @@ pub(in crate::conn::wire::ingress) trait Source<B: stream::Recv>:
 {
     type Backing: Backing<B>;
 
-    fn prepare<'wire, 'source>(
+    fn prepare<'wire>(
         self,
         records: &mut record::Records<'_, '_, '_, 'wire, '_, '_, '_, '_>,
-        work: &mut scratch::Buffers,
-        state: &State<'source, B>,
+        ranges: &Mask,
     ) -> Result<Self::Backing, detail::Preparation>;
 }
 
@@ -57,11 +55,10 @@ impl<'body> Payload<'body> {
 impl<B: stream::Recv> Source<B> for () {
     type Backing = Self;
 
-    fn prepare<'wire, 'source>(
+    fn prepare<'wire>(
         self,
         _: &mut record::Records<'_, '_, '_, 'wire, '_, '_, '_, '_>,
-        _: &mut scratch::Buffers,
-        _: &State<'source, B>,
+        _: &Mask,
     ) -> Result<Self::Backing, detail::Preparation> {
         Ok(self)
     }
@@ -75,8 +72,8 @@ impl<B: stream::Recv> Backing<B> for () {
     fn stream<'body>(
         &self,
         payload: Payload<'body>,
-    ) -> Result<stream::Payload<'body, B>, detail::Backing> {
-        Ok(stream::Payload::Borrowed(payload.bytes))
+    ) -> Result<bytes::Source<'body, B>, detail::Backing> {
+        Ok(bytes::Source::Borrowed(payload.bytes))
     }
 }
 
@@ -152,11 +149,10 @@ where
 {
     type Backing = Storage<<P::Storage as provided::Frozen<'d>>::Account>;
 
-    fn prepare<'wire, 'source>(
+    fn prepare<'wire>(
         self,
         records: &mut record::Records<'_, '_, '_, 'wire, '_, '_, '_, '_>,
-        work: &mut scratch::Buffers,
-        state: &State<'source, stream::RecvBuffer<'d, ADAPTIVE>>,
+        ranges: &Mask,
     ) -> Result<Self::Backing, detail::Preparation> {
         const POLICY: hold::Policy = hold::Policy::new(1, 4);
         let bytes = records.payloads.bytes;
@@ -183,24 +179,23 @@ where
                 let bytes = body::resolve(body, data.clone())
                     .map_err(detail::Copying::from)
                     .map_err(detail::Preparation::Copy)?;
-                payload.set_start(writer.len());
+                payload.start = writer.len() as u16;
                 writer
                     .write_slice(bytes)
                     .map_err(detail::Copying::from)
                     .map_err(detail::Preparation::Copy)?;
             }
         }
-        let mut order = records.receives.as_slice();
-        while let Some(group) = record::Group::take(&mut order, records.frames) {
-            group
-                .copy(
-                    state,
-                    &mut work.segments,
-                    &mut work.parts,
-                    body,
-                    &mut writer,
-                )
-                .map_err(detail::Preparation::Copy)?;
+        for &index in records.receives.as_slice() {
+            if let record::Kind::Stream(row) = &mut records.frames.get_mut(index).kind
+                && row.admission == record::Status::Stream
+            {
+                row.payload.start = writer.len() as u16;
+                row.payload
+                    .record
+                    .try_copy(ranges, row.offset, body, row.data(), &mut writer)
+                    .map_err(detail::Preparation::Copy)?;
+            }
         }
         writer
             .try_complete()
@@ -222,8 +217,8 @@ impl<'d, A: retain::Retain<'d>, const ADAPTIVE: bool> Backing<stream::RecvBuffer
     fn stream<'body>(
         &self,
         payload: Payload<'body>,
-    ) -> Result<stream::Payload<'body, stream::RecvBuffer<'d, ADAPTIVE>>, detail::Backing> {
-        Ok(stream::Payload::Owned(
+    ) -> Result<bytes::Source<'body, stream::RecvBuffer<'d, ADAPTIVE>>, detail::Backing> {
+        Ok(bytes::Source::Owned(
             self.buffer(payload).map_err(detail::Backing::Payload)?,
         ))
     }

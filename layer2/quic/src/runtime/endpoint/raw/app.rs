@@ -17,14 +17,11 @@ use dope::core::{
         schedule, settings,
     },
     executor,
-    io::{
-        datagram::ReceiveError,
-        event::{Dispatch, Selected},
-    },
+    io::{datagram::ReceiveError, event::Dispatch},
 };
 use dope::manifold::network::datagram::{
     send,
-    socket::{Complete as _, Step},
+    socket::{Event, Step},
 };
 use o3::buffer;
 use std::{net, ops::ControlFlow, pin};
@@ -155,33 +152,23 @@ where
         _: schedule::Turn<'_, 'd>,
         driver: &mut Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
-        let now = driver.driver_ref().clock().now();
+        let clock = driver.driver_ref().clock();
         let mut this = owner.project();
-        let receive = this.input.as_mut().receive();
-        let received = match event.select() {
-            Selected::RecvData(member) => member.complete::<false>(receive, driver)?,
-            Selected::RecvEof(member) => member.complete::<true>(receive, driver)?,
-            Selected::RecvCancelled(member) => member.complete::<false>(receive, driver)?,
-            Selected::RecvExhausted(member) => member.complete::<false>(receive, driver)?,
-            Selected::RecvStarved(member) => member.complete::<false>(receive, driver)?,
-            Selected::RecvFailed(member) => member.complete::<false>(receive, driver)?,
-            Selected::SendOwned(member) => {
+        match this.input.as_mut().receive().dispatch(event, driver) {
+            Event::Receive(packet) => this.transport.packet(this.mux, packet, this.input, clock),
+            Event::Send(member) => {
                 let owner = member.operation();
                 if let Some((outcome, done)) = this.input.settle(member)? {
-                    this.transport.settle(
+                    this.transport.settle::<false, _>(
                         this.mux.as_mut(),
                         send::Owner::Flight(owner),
                         outcome,
                         done,
-                        now,
+                        clock.now(),
                     );
                 }
-                return ControlFlow::Continue(());
             }
-            other => return ControlFlow::Break(other.dispatch()),
-        };
-        if let Some(packet) = received {
-            this.transport.packet(this.mux, packet, this.input, now);
+            Event::Return(flow) => return flow,
         }
         ControlFlow::Continue(())
     }
@@ -199,13 +186,12 @@ where
             let at = proof.clock().now();
             while let Some((owner, outcome, done)) = sends.pop() {
                 this.transport
-                    .settle(this.mux.as_mut(), owner, outcome, done, at);
+                    .settle::<true, _>(this.mux.as_mut(), owner, outcome, done, at);
             }
         }
         this.input.as_mut().receive().finish(proof);
         let resident = this.input.retainer().residency();
         this.mux.as_mut().finalized(resident);
-        this.mux.finish(proof);
     }
 }
 
@@ -277,8 +263,9 @@ unsafe fn drive_socket<'d, const ID: u8, H, B, A, M, Q, U: udp::Protocol>(
         };
         if let Err(error) = result {
             let this = endpoint.project();
+            let fault = Err(ReceiveError::Submit(error));
             this.transport
-                .packet(this.mux, Err(ReceiveError::Submit(error)), this.input, now);
+                .packet(this.mux, fault, this.input, turn.clock());
             return;
         }
     }

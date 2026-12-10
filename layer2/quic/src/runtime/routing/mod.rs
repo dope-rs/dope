@@ -4,6 +4,7 @@
 use std::{mem, net, num::NonZero};
 
 use dope::core::io::datagram;
+use dope::manifold::network::datagram::Source;
 use dope_sys::io::socket::route::{
     Plan, count,
     selector::{Bootstrap, PrefixPlan, Selector},
@@ -12,7 +13,9 @@ use dope_sys::io::socket::route::{
 use crate::security::relay::Ticket;
 use crate::wire::packet::{self, cid};
 
+mod parts;
 mod sealed;
+pub(crate) use parts::Parts;
 pub(crate) use sealed::Sealed;
 
 /// Unmodified entropy carried by both plain and routed connection IDs.
@@ -65,29 +68,33 @@ impl Count {
         self.0.encode()
     }
 
-    pub fn dense_len(self, paths: usize) -> Option<usize> {
-        self.extent(NonZero::new(paths)?)
-    }
-
     pub fn resolve(self, paths: usize, index: usize) -> Option<(Shard, usize)> {
+        self.layout(paths)?.resolve(index)
+    }
+
+    pub(crate) fn layout(self, paths: usize) -> Option<Layout> {
         let paths = NonZero::new(paths)?;
-        if index >= self.extent(paths)? {
-            return None;
-        }
-        let shard = Shard::from_index((index / paths) as u8);
-        Some((shard, index % paths))
+        let capacity = usize::from(self.0.encode()).checked_mul(paths.get())?;
+        Some(Layout { paths, capacity })
+    }
+}
+
+pub(crate) struct Layout {
+    paths: NonZero<usize>,
+    capacity: usize,
+}
+
+impl Layout {
+    pub(crate) const fn capacity(&self) -> usize {
+        self.capacity
     }
 
-    pub fn index(self, paths: usize, shard: Shard, path: usize) -> Option<usize> {
-        if paths == 0 || path >= paths {
+    pub(crate) fn resolve(&self, index: usize) -> Option<(Shard, usize)> {
+        if index >= self.capacity {
             return None;
         }
-        let index = self.0.index(shard.index())?;
-        index.into_raw().checked_mul(paths)?.checked_add(path)
-    }
-
-    fn extent(self, paths: NonZero<usize>) -> Option<usize> {
-        usize::from(self.0.encode()).checked_mul(paths.get())
+        let shard = Shard::from_index((index / self.paths) as u8);
+        Some((shard, index % self.paths))
     }
 }
 
@@ -125,11 +132,13 @@ impl From<count::Index> for Shard {
 }
 
 impl Sealed for Shard {}
+impl Sealed for Count {}
 
 /// Compile-time local-CID auth carried by one mux.
 /// Sealing prevents external fabrication of socket routing auth.
 #[doc(hidden)]
 pub trait LocalRoute: Sealed {
+    type Native<'g>: Into<Source<'g>>;
     type Format: PeerRoute;
 
     fn format(&self) -> Self::Format;
@@ -177,6 +186,7 @@ pub struct Plain;
 impl Sealed for Plain {}
 
 impl LocalRoute for Plain {
+    type Native<'g> = net::SocketAddr;
     type Format = Self;
 
     fn format(&self) -> Self::Format {
@@ -216,6 +226,45 @@ impl PeerRoute for Shard {
     }
 }
 
+/// A socket intent with its admitted CID format and native ownership.
+pub trait Socket: Sealed + Sized {
+    type Route: LocalRoute;
+
+    fn route(&self) -> &Self::Route;
+    fn local_addr(&self) -> net::SocketAddr;
+
+    #[doc(hidden)]
+    fn into_parts<'g>(self) -> Parts<'g, Self::Route>
+    where
+        Self: 'g;
+}
+
+pub(crate) fn framing(socket: &impl Socket) -> Option<(PrefixPlan, net::SocketAddr)> {
+    socket
+        .route()
+        .prefix()
+        .map(|prefix| (prefix, socket.local_addr()))
+}
+
+impl Socket for net::SocketAddr {
+    type Route = Plain;
+
+    fn route(&self) -> &Plain {
+        &Plain
+    }
+
+    fn local_addr(&self) -> net::SocketAddr {
+        *self
+    }
+
+    fn into_parts<'g>(self) -> Parts<'g, Plain>
+    where
+        Self: 'g,
+    {
+        Parts(self, Plain)
+    }
+}
+
 /// One unsharded socket intent admitting direct packets and one return ticket.
 pub struct Single {
     address: net::SocketAddr,
@@ -225,13 +274,26 @@ impl Single {
     pub const fn new(address: net::SocketAddr) -> Self {
         Self { address }
     }
+}
 
-    pub(crate) const fn framing(&self) -> (PrefixPlan, net::SocketAddr) {
-        (PREFIX, self.address)
+impl Sealed for Single {}
+
+impl Socket for Single {
+    type Route = SingleRoute;
+
+    fn route(&self) -> &SingleRoute {
+        &SingleRoute(())
     }
 
-    pub(crate) fn into_parts(self) -> (net::SocketAddr, SingleRoute) {
-        (self.address, SingleRoute(()))
+    fn local_addr(&self) -> net::SocketAddr {
+        self.address
+    }
+
+    fn into_parts<'g>(self) -> Parts<'g, SingleRoute>
+    where
+        Self: 'g,
+    {
+        Parts(self.address, SingleRoute(()))
     }
 }
 
@@ -241,6 +303,7 @@ pub struct SingleRoute(());
 impl Sealed for SingleRoute {}
 
 impl LocalRoute for SingleRoute {
+    type Native<'g> = net::SocketAddr;
     type Format = Plain;
 
     fn format(&self) -> Self::Format {
@@ -262,6 +325,7 @@ pub struct Routed {
 impl Sealed for Routed {}
 
 impl LocalRoute for Routed {
+    type Native<'g> = datagram::Lease<'g>;
     type Format = Shard;
 
     fn format(&self) -> Self::Format {
@@ -279,19 +343,24 @@ pub struct Binding<'g> {
     route: Routed,
 }
 
-impl<'g> Binding<'g> {
-    pub const fn shard(&self) -> Shard {
-        self.route.shard
+impl Sealed for Binding<'_> {}
+
+impl Socket for Binding<'_> {
+    type Route = Routed;
+
+    fn route(&self) -> &Routed {
+        &self.route
     }
 
-    pub(crate) fn framing(&self) -> Option<(PrefixPlan, net::SocketAddr)> {
-        self.route
-            .prefix
-            .map(|prefix| (prefix, self.socket.local_addr()))
+    fn local_addr(&self) -> net::SocketAddr {
+        self.socket.local_addr()
     }
 
-    pub(crate) fn into_parts(self) -> (datagram::Lease<'g>, Routed) {
-        (self.socket, self.route)
+    fn into_parts<'g>(self) -> Parts<'g, Routed>
+    where
+        Self: 'g,
+    {
+        Parts(self.socket.shorten(), self.route)
     }
 }
 
@@ -313,7 +382,7 @@ impl Group {
 
     fn install(addr: net::SocketAddr, plan: Plan) -> Result<Self, datagram::Error> {
         Ok(Self {
-            native: datagram::Group::bind(addr, plan.with_boot(BOOTSTRAP))?,
+            native: datagram::Group::bind::<true>(addr, plan.with_boot(BOOTSTRAP))?,
             prefix: plan.prefix(),
         })
     }

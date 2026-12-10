@@ -1,7 +1,7 @@
 use crate::conn::stream::{
     Count, Error,
     event::queue::{Pending, Permit, Push},
-    resident::{Key, slot::store::recv::map},
+    resident::Key,
     state::{
         resident::{events, table},
         streams::closed,
@@ -99,6 +99,36 @@ impl Access {
     fn allows(self, stream: streams::Relative) -> bool {
         matches!(stream.direction(), Direction::Bidi)
             || matches!(self, Self::Send) == stream.is_local()
+    }
+
+    fn is_open<const CHECK_DIRECTION: bool>(
+        self,
+        stream: streams::Relative,
+        local: &Local,
+        peer: &Peer,
+    ) -> bool {
+        (!CHECK_DIRECTION || self.allows(stream))
+            && if stream.is_local() {
+                stream.number() < *stream.direction().bind(&local.opened)
+            } else {
+                peer.is_open(stream)
+            }
+    }
+
+    pub(in crate::conn) fn validate<const CHECK_DIRECTION: bool>(
+        self,
+        stream: streams::Relative,
+        local: &Local,
+        peer: &Peer,
+        ready: bool,
+    ) -> Result<(), Error> {
+        if !ready {
+            return Err(Error::NotEstablished);
+        }
+        if !self.is_open::<CHECK_DIRECTION>(stream, local, peer) {
+            return Err(Error::InvalidStream);
+        }
+        Ok(())
     }
 
     pub(in crate::conn) fn check(self, id: Id, local: Initiator) -> Result<(), Error> {
@@ -204,12 +234,7 @@ impl<B: stream::Recv> State<'_, B> {
 
     pub(in crate::conn) fn can_access(&self, id: Id, access: Access) -> bool {
         let stream = streams::Relative::new(id, self.local());
-        access.allows(stream)
-            && if stream.is_local() {
-                stream.number() < *stream.direction().bind(&self.local_initiated.opened)
-            } else {
-                self.peer_initiated.is_open(stream)
-            }
+        access.is_open::<true>(stream, &self.local_initiated, &self.peer_initiated)
     }
 
     pub(in crate::conn) fn has_recv_fin<const DELIVERED: bool>(&self, id: Id) -> bool {
@@ -232,7 +257,7 @@ impl<B: stream::Recv> State<'_, B> {
     }
 
     pub(in crate::conn) fn is_send_done(&self, id: Id) -> bool {
-        closed::Half::try_send(id, self.local()).is_some_and(|half| self.closed.contains(half))
+        self.closed.is_send_done(id, self.local())
     }
 
     pub(in crate::conn) fn close_recv(&mut self, id: Id, ctrl: &mut control::State) {
@@ -297,17 +322,14 @@ impl<B: stream::Recv> State<'_, B> {
             ..
         } = self;
         let mut slots = recv.map.parts();
-        let map::Slot::Occupied(slot) = slots.entry(id, table) else {
+        let Some(slot) = slots.get(id, table) else {
             return;
         };
         if !slot.state().is_eof() || slot.state().is_reset() {
             return;
         }
         match slot.try_reclaim() {
-            Ok(mut reclaim) => {
-                reclaim.cancel_read(events, table);
-                reclaim.remove(table, ctrl);
-            }
+            Ok(reclaim) => reclaim.remove::<true>(table, ctrl, Some(events)),
             Err(slot) => {
                 slot.retain(ctrl);
                 return;
@@ -351,48 +373,37 @@ impl<B: stream::Recv> State<'_, B> {
         let credit = occupied.credit_mut();
         if limit > credit.limit() {
             credit.replace(limit, ctrl);
-            occupied.refresh(true);
+            occupied.refresh();
         }
         Ok(())
     }
 
-    pub(in crate::conn) fn plan_stop(&self, id: Id) -> Result<queue::StopImpact, detail::Access> {
+    pub(in crate::conn) fn plan_send(
+        &self,
+        id: Id,
+        stop: bool,
+    ) -> Result<Option<queue::Impact>, detail::Access> {
         self.try_peer(id, Access::Send)?;
-        if self.is_send_done(id) {
-            return Ok(queue::StopImpact::NONE);
+        let local = streams::Relative::new(id, self.local()).is_local();
+        if local && !stop || self.is_send_done(id) {
+            return Ok(None);
         }
-        let create = !streams::Relative::new(id, self.local()).is_local();
-        let key = self.resident.key(id);
-        if let Some(key) = key
-            && self.transmit.map.find_key(key, &self.resident).is_some()
+        let row = self.resident.lookup(id);
+        if let Some((key, node)) = row
+            && let Some(slot) = node.slot::<true>()
+            && self.transmit.map.core.current(slot).is_some()
         {
-            return Ok(queue::StopImpact {
+            return Ok(stop.then(|| queue::Impact {
                 key: Some(key),
-                active: true,
-                event_slots: usize::from(!self.resident.has_event::<true>(key)),
-                stream_slots: 0,
-            });
+                event: !node.has_event::<true>(),
+                stream: false,
+            }));
         }
-        Ok(if create {
-            queue::StopImpact {
-                key,
-                active: true,
-                event_slots: 1,
-                stream_slots: 1,
-            }
-        } else {
-            queue::StopImpact::NONE
-        })
-    }
-
-    pub(in crate::conn) fn plan_credit(&self, id: Id) -> Result<usize, detail::Access> {
-        self.try_peer(id, Access::Send)?;
-        if self.is_send_done(id) {
-            return Ok(0);
-        }
-        let create = !streams::Relative::new(id, self.local()).is_local();
-        let active = self.transmit.map.find(id, &self.resident).is_some();
-        Ok(usize::from(create && !active))
+        Ok((!local).then_some(queue::Impact {
+            key: row.map(|row| row.0),
+            event: stop,
+            stream: true,
+        }))
     }
 
     fn release_peer(&mut self, dir: Direction, ctrl: &mut control::State) {
@@ -424,4 +435,4 @@ impl<B: stream::Recv> State<'_, B> {
 
 const _: () = assert!(mem::size_of::<Peer>() == 10 * mem::size_of::<u64>());
 
-const _: () = assert!(mem::size_of::<State<'static, Vec<u8>>>() == 98 * mem::size_of::<usize>());
+const _: () = assert!(mem::size_of::<State<'static, Vec<u8>>>() == 97 * mem::size_of::<usize>());

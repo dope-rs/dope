@@ -3,22 +3,16 @@ use crate::common::suite::drive::{Step, WAIT, once};
 use crate::common::{
     peer::{raw, udp},
     protocol, recovery,
-    retry::BIND,
+    retry::{self, BIND},
     suite::mux::dispatch::{Capture, Events},
 };
-use dope::{
-    core::{
-        driver::{
-            route::Id,
-            settings::{self, claim::Needs},
-        },
-        executor::{
-            drive::clock::{Bound, Span},
-            session,
-        },
-        io::datagram::payload::Len,
+use dope::core::{
+    driver::route::Id,
+    executor::{
+        drive::clock::{Bound, Span},
+        session,
     },
-    runtime::shutdown,
+    io::datagram::payload::Len,
 };
 use dope_quic::{
     conn::{
@@ -30,7 +24,6 @@ use dope_quic::{
     proto::param,
     runtime::{endpoint::config::Config, receive::Copied},
 };
-use dope_test::harness::Executor;
 use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
 use dope_tls::config::keys;
 use rustls::{
@@ -125,19 +118,17 @@ fn run_handshake(reject: Option<Rejection>) {
     )
     .expect("server plan");
     let client = client::Plan::<1, Copied>::new(BIND, config).expect("client plan");
-    let settings = Needs::from_tree(&(server.as_ref(), client.as_ref()))
-        .expect("endpoint claims")
-        .apply_exact(Config::driver(settings::Datagram::new(
-            settings::Buffers::try_from(64_u32).expect("receive slots"),
-            Len::try_from(config.packet_buffer_bytes).expect("receive capacity"),
-        )))
-        .expect("native resources");
+    let settings = retry::Events::layout::<true>(
+        64,
+        Len::try_from(config.packet_buffer_bytes).expect("receive capacity"),
+        (server.as_ref(), client.as_ref()),
+    )
+    .expect("native resources");
     let socket = Socket::bind(BIND).expect("wire relay");
     socket.nonblock(true);
     let proxy = socket.local_addr().expect("relay address");
-    let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()])
-        .try_run(Executor(source, settings), |core| {
+        .try_drive(settings, |core, stop| {
             let srv_obs = Capture::default();
             let srv_log = Rc::clone(&srv_obs.events);
             let cli_obs = Capture::default();
@@ -151,7 +142,7 @@ fn run_handshake(reject: Option<Rejection>) {
             };
             let srv_addr = server.local_addr();
             let cli_addr = client.local_addr();
-            let result = session::PROPAGATE.run_for(
+            let result = session::PROPAGATE.run(
                 core,
                 protocol::Dispatch { server, client },
                 TIMEOUT,
@@ -540,16 +531,14 @@ fn run_handshake(reject: Option<Rejection>) {
                                 .expect("client retirement wait");
                         }
                     }
-                    stop.fire().expect("shutdown");
-                    app.run(TIMEOUT).map(|_| ())
+                    recovery::Teardown::try_finish(app, stop)
                 },
             );
             assert_events(&srv_log.borrow());
             assert_events(&cli_log.borrow());
             result.expect("native retirement").expect("application");
         })
-        .expect("driver retirement")
-        .expect("both native receives retire once");
+        .expect("QUIC driver and receive retirement");
 }
 
 #[test]

@@ -1,14 +1,13 @@
 use crate::common::peer;
 use crate::common::recovery;
+use crate::common::retry;
 use crate::common::suite::peers::tls;
 use capture::Capture;
 use capture::Connect;
 use capture::Events;
 use capture::Observed;
 use dope::core::driver::route::Id;
-use dope::core::driver::settings;
 use dope::core::executor::session;
-use dope::core::{driver::settings::claim::Needs, io::datagram::payload::Len};
 use dope::manifold::network::datagram;
 use dope::runtime::shutdown;
 use dope_quic::conn::life::options::Options;
@@ -81,13 +80,7 @@ fn saturated_progress() {
             )
             .expect("loopback client resources must form an endpoint plan");
             let claims = (srv_plan.as_ref(), cli_plan.as_ref());
-            let base = Config::driver(settings::Datagram::new(
-                settings::Buffers::try_from(128_u32).expect("fixture receive buffers"),
-                Len::try_from(2048).expect("fixture packet size"),
-            ));
-            let config = Needs::from_tree(&claims)
-                .expect("server and client resource claims must compose")
-                .apply_to(base)
+            let config = retry::Events::settings(128, claims)
                 .expect("composed endpoint claims must fit the driver baseline");
             let (srv_out, cli_out) = {
                 let mut teardown = recovery::Teardown::new([
@@ -149,7 +142,7 @@ fn saturated_progress() {
                         (server, client, timeout)
                     };
 
-                    session::PROPAGATE.run_for(
+                    session::PROPAGATE.run(
                         core,
                         App {
                             server,

@@ -1,13 +1,12 @@
-use o3::depot::arena::slab::key;
 use o3::{buffer::segments::scatter, depot::arena::linked};
 
 use crate::wire::varint;
 use crate::{
     conn, errors,
-    stream::{Batch, outbound, release, send},
+    stream::{Batch, release, send::admit},
 };
 use conn::stream::event::queue::Pending;
-use conn::stream::{self, resident};
+use conn::stream::{self, Slot};
 use conn::{
     output::control,
     stream::state::transmit::{self, log, queue},
@@ -15,9 +14,7 @@ use conn::{
 use control::kind::StreamBlock;
 use log::journal;
 
-use queue::{Data, Handle, Phase, Side};
-use resident::slot::{plane, store};
-use send::admit;
+use queue::{Data, Phase};
 
 #[derive(Default)]
 pub(in crate::conn::stream) struct Cursor {
@@ -32,16 +29,18 @@ impl Cursor {
     }
 }
 
-impl<P> Occupied<'_, '_, P> {
+impl Occupied<'_, '_> {
     pub(in crate::conn::stream) fn mark_fin(&mut self) {
-        if self.entry.get().open().is_ok() {
-            self.entry.get_mut().phase = Phase::Marked;
-            self.refresh(true);
+        let entry = self.entry.get_mut();
+        if entry.open().is_ok() {
+            entry.phase = Phase::Marked;
+            self.data.schedule(&mut self.entry, true);
         }
     }
 
     fn discard<M: release::Mode>(&mut self, log: &mut journal::Journal) -> Batch<M> {
-        let (entry, mut chunks, pending, _, buffers) = transmit::raw::parts(self);
+        let (entry, mut chunks, pending, _, buffers) =
+            transmit::raw::parts(&mut self.entry, self.data);
         let unsent = entry.pending.len() as usize;
         if let Some(group) = entry.delivery_group.take() {
             log.cancel(group);
@@ -99,7 +98,7 @@ impl<P> Occupied<'_, '_, P> {
                 admit::Source::new(self.id()),
                 release::Cause::Reset,
             );
-            self.refresh(true);
+            self.data.schedule(&mut self.entry, true);
         }
     }
 
@@ -127,7 +126,7 @@ impl<P> Occupied<'_, '_, P> {
             effects,
             &mut release::Bound::new(evidence, ()),
         );
-        self.refresh(true);
+        self.data.schedule(&mut self.entry, true);
     }
 
     pub(in crate::conn::stream) fn close<I: Copy, E: release::Sink<I>, const TRACKED: usize>(
@@ -156,7 +155,7 @@ impl<P> Occupied<'_, '_, P> {
         control: &mut control::State,
     ) -> Result<(), conn::Error> {
         use crate::wire::varint;
-        let (entry, _, pending, _, _) = transmit::raw::parts(self);
+        let (entry, _, pending, _, _) = transmit::raw::parts(&mut self.entry, self.data);
         let reset = match entry.phase() {
             Phase::Deferred(code) => Some(*code),
             Phase::Reset { code, owner } => {
@@ -189,33 +188,12 @@ impl<P> Occupied<'_, '_, P> {
     }
 }
 
-impl Occupied<'_, '_, journal::Insert> {
-    pub(in crate::conn::stream) fn group(
-        &mut self,
-    ) -> (Handle, &mut Option<key::Handle<log::GroupTag>>) {
-        (
-            Handle::from_storage(self.entry.handle()),
-            &mut self.entry.get_mut().delivery_group,
-        )
-    }
-
-    pub(in crate::conn::stream) fn publish(mut self, written: outbound::Written) {
-        let entry = self.entry.get_mut();
-        entry.pending = written.pending;
-        if matches!(written.boundary, send::Boundary::End) {
-            entry.phase = Phase::Sent;
-        }
-        self.refresh(false);
-    }
-}
-
-pub(in crate::conn) struct Occupied<'map, 'd, P = ()> {
-    pub(in crate::conn) entry:
-        store::Occupied<'map, Side, queue::Entry, (), plane::RoundRobin<Side>, P>,
+pub(in crate::conn) struct Occupied<'map, 'd> {
+    pub(in crate::conn) entry: Slot<'map>,
     pub(in crate::conn) data: &'map mut Data<'d>,
 }
 
-impl<P> Occupied<'_, '_, P> {
+impl Occupied<'_, '_> {
     pub(in crate::conn) fn id(&self) -> stream::Id {
         self.entry.id()
     }
@@ -228,14 +206,10 @@ impl<P> Occupied<'_, '_, P> {
         &mut self.entry.get_mut().credit
     }
 
-    pub(in crate::conn::stream) fn refresh(&mut self, changed: bool) {
-        let active = {
-            let entry = self.entry.get();
-            entry.is_deferred()
-                || entry.has_pending()
-                    && matches!(entry.phase(), queue::Phase::Open | queue::Phase::Marked)
-        };
-        self.entry.set_active(active);
-        self.data.schedule.dirty |= changed && active;
+    pub(in crate::conn::stream) fn refresh(&mut self) {
+        let entry = self.entry.get();
+        let active = entry.is_deferred()
+            || entry.has_pending() && matches!(entry.phase(), Phase::Open | Phase::Marked);
+        self.data.schedule(&mut self.entry, active);
     }
 }

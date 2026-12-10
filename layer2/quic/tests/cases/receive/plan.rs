@@ -1,6 +1,7 @@
 use crate::assert_live;
 use crate::common::runtime::relay;
 use crate::common::suite::drive::{Step, WAIT, until, wait_for};
+use crate::common::suite::peers::cid::stream_options;
 use dope_quic::{
     conn::{
         Error,
@@ -15,18 +16,8 @@ use std::time::Duration;
 
 #[test]
 fn fin_before_prefix() {
-    let params = param::Set::builder()
-        .initial_data(4096)
-        .stream_uni(2048)
-        .uni_count(3)
-        .try_build()
-        .expect("original transport limits");
-    let mut draft: options::Config = Default::default();
-    draft.path.params = params;
-    draft.streams.local_uni = 3;
-    draft.streams.receive_segments = 1;
     relay::Events::try_run::<receive::Copied>(
-        Options::try_from(draft).expect("single gap slot"),
+        stream_options().expect("single gap slot"),
         Duration::from_secs(5),
         |app, peer, socket, remote, handle, _, bound| {
             assert_eq!(app.inspect().handler().certificates, 0);
@@ -65,21 +56,21 @@ fn reuses_full_indices() {
     let params = param::Set::builder()
         .initial_data(4096)
         .stream_uni(2048)
-        .uni_count(3)
+        .uni_count(65)
         .try_build()
         .expect("original transport limits");
     let mut draft: options::Config = Default::default();
     draft.path.params = params;
-    draft.streams.local_uni = 3;
+    draft.streams.local_uni = 65;
     draft.streams.receive_segments = 3;
     relay::Events::try_run::<receive::Copied>(
         Options::try_from(draft).expect("original gap slots"),
         Duration::from_secs(5),
         |app, peer, socket, remote, handle, _, bound| {
             let mut frames = Vec::new();
+            let rows: [&[u8]; 3] = [b"\x0a\x41\x02\x01c", b"\x0a\x02\x01a", b"\x0a\x06\x01b"];
             for index in 0..256 {
-                let (id, data) = [(10, b'c'), (2, b'a'), (6, b'b')][index % 3];
-                frames.extend_from_slice(&[0x0a, id, 1, data]);
+                frames.extend_from_slice(rows[index % rows.len()]);
             }
             let packet = peer.packet(&frames).expect("full frame index packet");
             relay::send(socket, remote, None, &packet).expect("full index send");
@@ -91,7 +82,7 @@ fn reuses_full_indices() {
                     if conn.registry().handle(first).is_none() {
                         return false;
                     }
-                    for (id, expected) in [(2, b"a"), (6, b"b"), (10, b"c")] {
+                    for (id, expected) in [(2, b"a"), (6, b"b"), (258, b"c")] {
                         let stream = conn
                             .registry()
                             .resolve_recv(Id::new(id).expect("peer stream"))
@@ -102,7 +93,9 @@ fn reuses_full_indices() {
                 })
             })
             .expect("full index");
-            let short = peer.packet(&[0x0f, 2, 1, 1, b'd']).expect("stream suffix");
+            let short = peer
+                .packet(b"\x0a\x41\x02\x00\x0f\x02\x01\x01d\x0a\x41\x02\x00")
+                .expect("stream suffix");
             relay::send(socket, remote, None, &short).expect("suffix send");
             wait_for(app, bound, WAIT, |Step(mut endpoint, step)| {
                 assert!(endpoint.handler().received.is_empty());

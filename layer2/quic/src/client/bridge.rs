@@ -59,14 +59,9 @@ impl<'d, const DOMAIN: u8, P: protocol::Protocol<'d>, B: client::Backoff> Bridge
         self.project().table
     }
 
-    pub(super) fn defer(
-        self: pin::Pin<&mut Self>,
-        scope: Identity<'_>,
-        due: life::Attempt,
-        seen: time::Instant,
-    ) {
+    pub(super) fn defer(self: pin::Pin<&mut Self>, due: life::Attempt, seen: time::Instant) {
         let this = self.project();
-        this.table.defer(due, this.backoff, scope, seen);
+        this.table.defer(due, this.backoff, seen);
     }
 
     pub(crate) fn bind_input<'scope>(
@@ -143,38 +138,41 @@ impl<'d, const DOMAIN: u8, P: protocol::Protocol<'d>, B: client::Backoff> Bridge
         (Some(protocol::Stream::Readable { id, data, end }), end)
     }
 
-    pub(super) fn drain_close(
-        mut self: pin::Pin<&mut Self>,
-        scope: Identity<'_>,
-        budget: usize,
-    ) -> usize {
+    pub(super) fn drain_close(mut self: pin::Pin<&mut Self>, budget: usize) -> usize {
         let mut left = budget;
         while left != 0 {
             let this = self.as_mut().project();
-            let Some(slot) = this.table.closed(scope.reborrow()) else {
+            let closed = Identity::scope_mut(
+                &mut (this.protocol, this.table),
+                |scope, (protocol, table)| {
+                    let slot = table.closed(scope)?;
+                    protocol::Protocol::close(protocol.as_mut(), slot);
+                    Some(())
+                },
+            );
+            if closed.is_none() {
                 break;
-            };
+            }
             left -= 1;
-            protocol::Protocol::close(this.protocol, slot);
         }
         left
     }
 
-    pub(super) fn connect<'scope>(
-        self: pin::Pin<&'scope mut Self>,
-        scope: Identity<'scope>,
-    ) -> Option<id::Handle<id::Driver<'d>, DOMAIN>> {
+    pub(super) fn connect(self: pin::Pin<&mut Self>) -> Option<id::Handle<id::Driver<'d>, DOMAIN>> {
         let this = self.project();
-        let (slot, handle) = this.table.ready(scope)?;
-        protocol::Protocol::connect(this.protocol, slot);
-        Some(handle)
+        Identity::scope_mut(
+            &mut (this.protocol, this.table),
+            |scope, (protocol, table)| {
+                let (slot, handle) = table.ready(scope)?;
+                protocol::Protocol::connect(protocol.as_mut(), slot);
+                Some(handle)
+            },
+        )
     }
 
     pub(super) fn drain_events(mut self: pin::Pin<&mut Self>) {
-        Identity::scope(|scope| {
-            self.as_mut().drain_close(scope.reborrow(), usize::MAX);
-            while self.as_mut().connect(scope.reborrow()).is_some() {}
-        });
+        self.as_mut().drain_close(usize::MAX);
+        while self.as_mut().connect().is_some() {}
     }
 }
 
@@ -218,10 +216,11 @@ where
                 if let Some(attempt) = this.table.reconnect(handle, again)
                     && P::CLOSING
                 {
-                    let brand = conn.brand();
-                    let slot = client::SlotScope::new(brand.reborrow(), attempt);
-                    this.protocol
-                        .notice(protocol::Notice::Closing(slot, conn.view()));
+                    Identity::scope_mut(&mut conn, |brand, conn| {
+                        let slot = client::SlotScope::new(brand, attempt);
+                        this.protocol
+                            .notice(protocol::Notice::Closing(slot, conn.view()));
+                    });
                 }
             }
             _ => {}
@@ -305,8 +304,7 @@ where
         handle: id::Handle<id::Driver<'d>, DOMAIN>,
     ) {
         let this = self.project();
-        this.table
-            .retire(handle, this.backoff, close.brand(), close.at());
+        this.table.retire(handle, this.backoff, close.at());
     }
 
     fn writable(
@@ -319,16 +317,21 @@ where
         P::Writable::is_pending(&self.writable)
     }
 
+    fn packet_error(
+        self: pin::Pin<&mut Self>,
+        from: SocketAddr,
+        error: errors::Receive,
+        len: usize,
+    ) {
+        self.project().protocol.packet_error(from, error, len);
+    }
+
     fn observer(
         self: pin::Pin<&mut Self>,
         interest: handler::Interest,
     ) -> Option<impl for<'event> Observe<handler::SocketEvent<'event, id::Driver<'d>, DOMAIN>>>
     {
-        matches!(
-            interest,
-            handler::Interest::Transport | handler::Interest::Socket
-        )
-        .then_some(self)
+        matches!(interest, handler::Interest::Socket).then_some(self)
     }
 }
 
@@ -341,9 +344,6 @@ where
 {
     fn observe(self, event: handler::SocketEvent<'event, id::Driver<'d>, DOMAIN>) {
         match event {
-            handler::SocketEvent::Packet(from, error, len) => {
-                self.project().protocol.packet_error(from, error, len);
-            }
             handler::SocketEvent::Receive(_, error) => {
                 let this = self.project();
                 if let ReceiveError::Submit(error) = error

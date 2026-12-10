@@ -18,7 +18,6 @@ use dope_quic::{
     stream::release,
     wire::stream,
 };
-use dope_test::harness::Executor;
 use o3::buffer::hold::evidence;
 use std::{net::SocketAddr, pin::Pin};
 
@@ -267,9 +266,8 @@ fn recycles_control_credit() {
     let client = client::Plan::<1>::new(retry::BIND, loopback::ENDPOINT).expect("native client");
     let settings = retry::Events::settings(64, (server.as_ref(), client.as_ref()))
         .expect("both endpoint claims");
-    let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()])
-        .try_run(Executor(source, settings), |core| {
+        .try_drive(settings, |core, stop| {
             let (server, client) = {
                 let driver = core.driver();
                 (
@@ -283,7 +281,7 @@ fn recycles_control_credit() {
             };
             let remote = server.local_addr();
             session::PROPAGATE
-                .run_for(
+                .run(
                     core,
                     ControlRetry {
                         server,
@@ -305,6 +303,5 @@ fn recycles_control_credit() {
                 .expect("native session retirement")
                 .expect("control retry application");
         })
-        .expect("native driver retirement")
-        .expect("both endpoint completion and cancellation");
+        .expect("QUIC driver and receive retirement");
 }

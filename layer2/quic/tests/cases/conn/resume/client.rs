@@ -14,15 +14,12 @@ use crate::common::{
         tls::Auth,
     },
 };
-use dope::{
-    core::{
-        driver::route::Id,
-        executor::{
-            drive::clock::{Bound, Span},
-            session,
-        },
+use dope::core::{
+    driver::route::Id,
+    executor::{
+        drive::clock::{Bound, Span},
+        session,
     },
-    runtime::shutdown,
 };
 use dope_quic::{
     conn::{
@@ -43,7 +40,6 @@ use dope_quic::{
         packet::{cid, kind},
     },
 };
-use dope_test::harness::Executor;
 use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
 use dope_tls::config::keys;
 use rustls::{
@@ -415,8 +411,7 @@ fn early_credit_and_output() {
                 let socket = Socket::bind(BIND).expect("server socket");
                 socket.nonblock(true);
                 let peer = socket.local_addr().expect("server address");
-                let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-                recovery::Teardown::new([Id::fixed::<0>()]).try_run(Executor(source, settings), |core| {
+                recovery::Teardown::new([Id::fixed::<0>()]).try_drive(settings, |core, stop| {
                     let (endpoint, bound) = {
                         let driver = core.driver();
                         let bound: Bound<Span> = Duration::from_secs(2).into();
@@ -427,7 +422,7 @@ fn early_credit_and_output() {
                         )
                     };
                     let remote = endpoint.local_addr();
-                    session::PROPAGATE.run_for(core, endpoint, TIMEOUT, |app| {
+                    session::PROPAGATE.run(core, endpoint, TIMEOUT, |app| {
                             let mut payload = (resumed && queued != 0).then(|| {
                                 if policy == Some(Same) {
                                     b"native".to_vec()
@@ -691,12 +686,10 @@ fn early_credit_and_output() {
                                 turn.wait(bound, Duration::from_millis(10))
                                     .expect("resumption wait");
                             }
-                            stop.fire().expect("shutdown");
-                            app.run(TIMEOUT).map(|_| ())
+                            recovery::Teardown::try_finish(app, stop)
                     }).expect("native retirement").expect("application");
                 })
-                .expect("driver retirement")
-                .expect("endpoint retirement");
+                .expect("QUIC driver and receive retirement");
                 if !resumed {
                     let ticket = cache
                         .take_tls13_ticket(name)

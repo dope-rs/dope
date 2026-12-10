@@ -1,18 +1,18 @@
-use std::{mem, num::NonZero, ops::ControlFlow};
+use std::{mem, ops::ControlFlow};
 
 use o3::depot::queue::indexed::keyed;
 
 use crate::conn::stream::resident::slot;
 
-pub(in crate::conn) trait Policy<Side>: Default {
-    fn set_active<Value, Auxiliary>(
+pub(in crate::conn) trait Policy: Default {
+    fn set_active<Side, Value, Auxiliary>(
         &mut self,
-        core: &mut Core<Side>,
+        core: &mut Core,
         entry: &mut slot::Occupied<'_, Side, Value, Auxiliary>,
         active: bool,
     );
 
-    fn remove<V, A>(
+    fn remove<Side, V, A>(
         &mut self,
         member: keyed::Slot<slot::Activity<'_, '_, Side, V, A>>,
         length: &mut u32,
@@ -25,35 +25,25 @@ pub(in crate::conn) struct HeadOnly {
     pub(super) dirty: bool,
 }
 
-pub(in crate::conn) struct RoundRobin<Side> {
-    pub(super) cursor: Option<slot::Handle<Side>>,
+#[derive(Default)]
+pub(in crate::conn) struct RoundRobin {
+    /// The cursor names a linked member of this pool until removal.
+    pub(super) cursor: Option<slot::Index>,
 }
 
-impl<Side> Default for RoundRobin<Side> {
-    fn default() -> Self {
-        Self { cursor: None }
-    }
-}
-
-pub(in crate::conn) struct Core<Side> {
-    pub(super) queue: keyed::Fifo<slot::Handle<Side>>,
+#[derive(Default)]
+pub(in crate::conn) struct Core {
+    pub(super) queue: keyed::Fifo<slot::Index>,
     pub(super) length: u32,
 }
 
-pub(in crate::conn) struct Plane<Side, P> {
-    pub(super) core: Core<Side>,
+pub(in crate::conn) struct Plane<P> {
+    pub(super) core: Core,
     pub(super) policy: P,
 }
 
-impl<Side> Core<Side> {
-    fn new() -> Self {
-        Self {
-            queue: keyed::Fifo::new(),
-            length: 0,
-        }
-    }
-
-    fn link<Value, Auxiliary>(
+impl Core {
+    fn link<Side, Value, Auxiliary>(
         &mut self,
         entry: &mut slot::Occupied<'_, Side, Value, Auxiliary>,
     ) -> ControlFlow<()> {
@@ -67,10 +57,10 @@ impl<Side> Core<Side> {
     }
 }
 
-impl<Side> Policy<Side> for HeadOnly {
-    fn set_active<Value, Auxiliary>(
+impl Policy for HeadOnly {
+    fn set_active<Side, Value, Auxiliary>(
         &mut self,
-        core: &mut Core<Side>,
+        core: &mut Core,
         entry: &mut slot::Occupied<'_, Side, Value, Auxiliary>,
         active: bool,
     ) {
@@ -85,7 +75,7 @@ impl<Side> Policy<Side> for HeadOnly {
         }
     }
 
-    fn remove<V, A>(
+    fn remove<Side, V, A>(
         &mut self,
         member: keyed::Slot<slot::Activity<'_, '_, Side, V, A>>,
         length: &mut u32,
@@ -98,19 +88,19 @@ impl<Side> Policy<Side> for HeadOnly {
     }
 }
 
-impl<Side> Policy<Side> for RoundRobin<Side> {
-    fn set_active<Value, Auxiliary>(
+impl Policy for RoundRobin {
+    fn set_active<Side, Value, Auxiliary>(
         &mut self,
-        core: &mut Core<Side>,
+        core: &mut Core,
         entry: &mut slot::Occupied<'_, Side, Value, Auxiliary>,
         active: bool,
     ) {
-        let key = entry.handle();
         if active {
+            let index = entry.node;
             let first = core.length == 0;
             let _ = core.link(entry);
             if first {
-                self.cursor = Some(key);
+                self.cursor = Some(index);
             }
             return;
         }
@@ -119,33 +109,30 @@ impl<Side> Policy<Side> for RoundRobin<Side> {
         }
     }
 
-    fn remove<V, A>(
+    fn remove<Side, V, A>(
         &mut self,
         member: keyed::Slot<slot::Activity<'_, '_, Side, V, A>>,
         length: &mut u32,
     ) {
-        let key = member.key();
-        let next = member.successor().map(slot::Activity::handle);
+        let cursor =
+            (self.cursor == Some(member.key())).then(|| member.successor().map(|next| *next.key()));
         let vacant = member.remove().release();
         *length -= 1;
-        if self.cursor == Some(key) {
+        if let Some(next) = cursor {
             self.cursor = next.or_else(|| vacant.front());
-        }
-        if *length == 0 {
-            self.cursor = None;
         }
     }
 }
 
-impl<Side, P: Policy<Side>> Plane<Side, P> {
+impl<P: Policy> Plane<P> {
     pub(super) fn new() -> Self {
         Self {
-            core: Core::new(),
+            core: Core::default(),
             policy: P::default(),
         }
     }
 
-    pub(in crate::conn) fn set_active<Value, Auxiliary>(
+    pub(in crate::conn) fn set_active<Side, Value, Auxiliary>(
         &mut self,
         entry: &mut slot::Occupied<'_, Side, Value, Auxiliary>,
         active: bool,
@@ -154,7 +141,7 @@ impl<Side, P: Policy<Side>> Plane<Side, P> {
     }
 }
 
-impl<Side, P> Plane<Side, P> {
+impl<P> Plane<P> {
     pub(in crate::conn) fn length(&self) -> usize {
         self.core.length as usize
     }
@@ -162,10 +149,9 @@ impl<Side, P> Plane<Side, P> {
 
 const _: () = {
     assert!(mem::size_of::<HeadOnly>() == 2 * mem::size_of::<u32>());
-    assert!(mem::size_of::<RoundRobin<()>>() == mem::size_of::<Option<NonZero<u64>>>());
+    assert!(mem::size_of::<RoundRobin>() == mem::size_of::<u32>());
     assert!(
-        mem::size_of::<Plane<(), HeadOnly>>()
-            == mem::size_of::<Core<()>>() + mem::size_of::<HeadOnly>()
+        mem::size_of::<Plane<HeadOnly>>() == mem::size_of::<Core>() + mem::size_of::<HeadOnly>()
     );
-    assert!(mem::size_of::<Plane<(), RoundRobin<()>>>() == 6 * mem::size_of::<u32>());
+    assert!(mem::size_of::<Plane<RoundRobin>>() == 4 * mem::size_of::<u32>());
 };

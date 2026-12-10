@@ -51,8 +51,8 @@ impl From<net::SocketAddr> for Peer {
 }
 
 impl Destination for Peer {
-    fn select(active: &Self, selected: Option<&Peer>) -> Self {
-        selected.copied().unwrap_or(*active)
+    fn routed(peer: &Peer) -> Option<Self> {
+        Some(*peer)
     }
 
     fn max_payload(&self) -> NonZero<u16> {
@@ -69,10 +69,6 @@ impl Destination for Peer {
             Some(ticket) => ticket.as_bytes(),
             None => &[],
         }
-    }
-
-    fn address(&self) -> Option<net::SocketAddr> {
-        Some(self.addr())
     }
 
     fn admit<P>(

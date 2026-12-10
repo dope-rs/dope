@@ -6,15 +6,12 @@ use crate::common::{
     runtime::gso::{self, Events, Pair},
     suite::peers::tls,
 };
-use dope::{
-    core::{
-        driver::route::Id,
-        executor::{
-            drive::clock::{Bound, Span},
-            session::PROPAGATE,
-        },
+use dope::core::{
+    driver::route::Id,
+    executor::{
+        drive::clock::{Bound, Span},
+        session::PROPAGATE,
     },
-    runtime::shutdown,
 };
 use dope_quic::{
     conn::Epoch,
@@ -24,7 +21,6 @@ use dope_quic::{
         receive,
     },
 };
-use dope_test::harness::Executor;
 use dope_test::harness::scenario::TIMEOUT;
 use std::time::Duration;
 
@@ -53,10 +49,9 @@ fn groups_keep_storage() {
         .expect("server plan");
         let dial = client::Plan::<1>::new(BIND, limits).expect("client plan");
         let auth = tls::client(public).expect("client authority");
-        let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         let settings = retry::Events::settings(32, (serve.as_ref(), dial.as_ref()))
             .expect("actual native claims");
-        recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]).try_run(Executor(source, settings), |core| {
+        recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]).try_drive(settings, |core, stop| {
             let mut srv_log = Events::default();
             let mut cli_log = Events::default();
             let (server, client, bound) = {
@@ -67,7 +62,7 @@ fn groups_keep_storage() {
                 (server, client, bound)
             };
             let remote = server.local_addr();
-            PROPAGATE.run_for(core, Pair { server, client }, TIMEOUT, |app| {
+            PROPAGATE.run(core, Pair { server, client }, TIMEOUT, |app| {
                     let handles = once(app, bound, WAIT, |Step(mut peers, step)| {
                         (0..conns)
                             .map(|ordinal| {
@@ -229,8 +224,7 @@ fn groups_keep_storage() {
                                 ready
                             }).expect("datagram completion turn")
                     }
-                    stop.fire().expect("shutdown");
-                    app.run(TIMEOUT).map(|_| ())
+                    recovery::Teardown::try_finish(app, stop)
                 })
                 .expect("session retirement")
                 .expect("native application");
@@ -239,7 +233,6 @@ fn groups_keep_storage() {
             assert!(cli_log.error.is_none(), "{:?}", cli_log.error);
             assert!(cli_log.transmitted.is_empty(), "{:?}", cli_log.transmitted);
         })
-        .expect("driver retirement")
-        .expect("native retirement");
+        .expect("QUIC driver and receive retirement");
     }
 }

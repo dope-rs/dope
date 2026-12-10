@@ -372,13 +372,17 @@ impl<'d> handler::Handler<'d, 0, Vec<u8>> for &mut Faults<'d> {
         Ok(())
     }
 
+    fn packet_error(self: Pin<&mut Self>, _: SocketAddr, error: errors::Receive, _: usize) {
+        assert!(self.get_mut().receive.replace(error).is_none());
+    }
+
     fn observer(
         self: Pin<&mut Self>,
         interest: handler::Interest,
     ) -> Option<impl for<'event> Observe<SocketEvent<'event, id::Driver<'d>, 0>>> {
         matches!(
             interest,
-            handler::Interest::Transport | handler::Interest::Socket
+            handler::Interest::Transmit | handler::Interest::Socket
         )
         .then_some(self)
     }
@@ -387,9 +391,6 @@ impl<'d> handler::Handler<'d, 0, Vec<u8>> for &mut Faults<'d> {
 impl<'event, 'd> Observe<SocketEvent<'event, id::Driver<'d>, 0>> for Pin<&mut &mut Faults<'d>> {
     fn observe(self, event: SocketEvent<'event, id::Driver<'d>, 0>) {
         match event {
-            SocketEvent::Packet(_, error, _) => {
-                assert!(self.get_mut().receive.replace(error).is_none());
-            }
             SocketEvent::Transmit(error) => {
                 assert!(self.get_mut().transmit.replace(error).is_none());
             }

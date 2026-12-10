@@ -6,7 +6,8 @@ fn invalid_limits() {
     draft.path.max_pmtu = u64::MAX;
     assert!(matches!(
         Options::try_from(draft),
-        Err(options::Invalid::Pmtu {
+        Err(options::Invalid {
+            field: options::Field::Pmtu,
             actual,
             minimum: 1_200,
             maximum: 65_527,
@@ -16,7 +17,8 @@ fn invalid_limits() {
     draft.streams.local_bidi = 65_537;
     assert!(matches!(
         Options::try_from(draft),
-        Err(options::Invalid::LocalBidi {
+        Err(options::Invalid {
+            field: options::Field::LocalBidi,
             actual: 65_537,
             minimum: 0,
             maximum: 65_536,
@@ -26,7 +28,8 @@ fn invalid_limits() {
     draft.streams.local_uni = 65_537;
     assert!(matches!(
         Options::try_from(draft),
-        Err(options::Invalid::LocalUni {
+        Err(options::Invalid {
+            field: options::Field::LocalUni,
             actual: 65_537,
             minimum: 0,
             maximum: 65_536,
@@ -36,10 +39,11 @@ fn invalid_limits() {
     draft.streams.events = usize::MAX;
     assert!(matches!(
         Options::try_from(draft),
-        Err(options::Invalid::StreamEvents {
+        Err(options::Invalid {
+            field: options::Field::StreamEvents,
             actual,
             minimum: 1,
             maximum: 65_536,
-        }) if actual == usize::MAX
+        }) if actual == usize::MAX as u64
     ));
 }

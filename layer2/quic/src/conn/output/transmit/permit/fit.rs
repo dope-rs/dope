@@ -1,9 +1,8 @@
 use crate::conn::output::control::encode;
 use crate::conn::output::transmit::permit;
-use std::{num::NonZero, time};
+use std::{array, num::NonZero, time};
 
-use crate::conn::output::transmit::builder::ack;
-use crate::conn::output::transmit::permit::{AppIntent, CryptoIntent};
+use crate::conn::output::transmit::permit::CryptoIntent;
 use crate::{
     conn::{
         self,
@@ -117,7 +116,7 @@ pub(in crate::conn) fn can_probe<'d, const DOMAIN: u8, B: stream::Recv, const TR
     }
     let pn = epoch.bind(&conn.protocol.egress.recovery.spaces).next_pn;
     let journals = &conn.protocol.egress.recovery.packet_journals;
-    if !journals.has_room_for(epoch, pn, 1)
+    if !journals.can_append(epoch, pn, 0)
         || (epoch == conn::Epoch::Application
             && !journals
                 .pools
@@ -128,10 +127,10 @@ pub(in crate::conn) fn can_probe<'d, const DOMAIN: u8, B: stream::Recv, const TR
     if conn.protocol.egress.activity.peer_address_validated && epoch != conn::Epoch::Initial {
         return true;
     }
-    let Some(max) = permit::limit(
-        &conn.protocol.egress.activity,
-        conn.protocol.path.address.overhead(),
-        conn.protocol.egress.cc.metrics().current_mtu() as usize,
+    let egress = &conn.protocol.egress;
+    let Some(max) = egress.activity.limit(
+        &conn.protocol.path.address,
+        egress.cc.metrics().current_mtu() as usize,
     ) else {
         return false;
     };
@@ -201,18 +200,18 @@ pub(super) fn can_crypto<
     if K::TYPE != packet::LONG_INITIAL
         && conn.protocol.egress.activity.peer_address_validated
         && (intent == CryptoIntent::AckOnly
-            || conn.protocol.egress.recovery.packet_journals.has_room_for(
+            || conn.protocol.egress.recovery.packet_journals.can_append(
                 K::EPOCH,
                 K::EPOCH.bind(&conn.protocol.egress.recovery.spaces).next_pn,
-                2,
+                1,
             ))
     {
         return true;
     }
-    let Some(max) = permit::limit(
-        &conn.protocol.egress.activity,
-        conn.protocol.path.address.overhead(),
-        conn.protocol.egress.cc.metrics().current_mtu() as usize,
+    let egress = &conn.protocol.egress;
+    let Some(max) = egress.activity.limit(
+        &conn.protocol.path.address,
+        egress.cc.metrics().current_mtu() as usize,
     ) else {
         return false;
     };
@@ -221,22 +220,20 @@ pub(super) fn can_crypto<
     };
     let limit = limit.get();
     let client = K::TYPE == packet::LONG_INITIAL && matches!(conn.peer.local, Initiator::Client);
-    let ack = if client && limit <= conn::MAX_GENERATED_ACK_FRAME_BYTES {
-        ack::encoded_len::<K, true>(&conn.receive.packet_numbers, now, limit)
-    } else {
-        ack::minimum::<K, true>(&conn.receive.packet_numbers, now)
-    };
-    if let Some(needed) = ack
-        && needed <= limit
+    if let Some((ack, spare, _)) = conn
+        .receive
+        .packet_numbers
+        .ack_intent::<K, true>(now, limit)
     {
         return !client
-            || needed == limit
+            || spare == 0
             || ((intent != CryptoIntent::AckOnly || permit::can_send(conn, now))
-                && conn.protocol.egress.recovery.packet_journals.has_room_for(
+                && conn.protocol.egress.recovery.packet_journals.can_append(
                     K::EPOCH,
                     number.full(),
-                    2,
-                ));
+                    1,
+                ))
+            || ack.additional.is_full(spare);
     }
     intent == CryptoIntent::CongestionControlledPacket
         && elicits
@@ -245,155 +242,127 @@ pub(super) fn can_crypto<
             .egress
             .recovery
             .packet_journals
-            .has_room_for(K::EPOCH, number.full(), 2)
+            .can_append(K::EPOCH, number.full(), 1)
         && conn.protocol.handshake.crypto.can_write(K::EPOCH, limit)
 }
 
+pub(super) const ACK: u8 = 0;
+pub(super) const PACKET: u8 = 1;
+pub(super) const DATAGRAM: u8 = 2;
+
 pub(super) fn can_app<
     'd,
+    const INTENT: u8,
     const DUE: bool,
+    const ACTIVE_ONLY: bool,
     const DOMAIN: u8,
     B: stream::Recv,
     const TRACKED: usize,
 >(
     conn: &conn::Machine<'d, DOMAIN, B, TRACKED>,
     now: time::Instant,
-    intent: AppIntent,
 ) -> bool {
-    let valid = conn.protocol.egress.activity.peer_address_validated;
-    if valid && intent == AppIntent::AckOnly {
+    const { assert!(matches!(INTENT, ACK | PACKET | DATAGRAM)) };
+    let protocol = &conn.protocol;
+    let path = &protocol.path;
+    let control = &protocol.control;
+    let egress = &protocol.egress;
+    let numbers = &conn.receive.packet_numbers;
+    if INTENT == ACK && DUE && !numbers.is_ack_ready::<kind::OneRtt>(now) {
+        return false;
+    }
+    let valid = egress.activity.peer_address_validated;
+    if valid && INTENT != PACKET {
         return true;
     }
-    let track = permit::can_track(&conn.protocol.egress);
-    if valid && intent == AppIntent::CongestionControlledDatagram {
-        return track;
-    }
-    let capacity = conn.protocol.egress.recovery.packet_journals.pools.budget();
-    let controls = capacity.controls.get() != 0;
-    let streams = capacity.streams.get() != 0
-        && (conn.streams.state.transmit.deliveries.has_retry()
-            || (conn.streams.state.transmit.deliveries.has_room(1)
-                && conn
-                    .streams
-                    .state
-                    .transmit
-                    .has_work(&conn.protocol.control, permit::can_control(conn))));
-    if valid && !conn.protocol.control.has_output() {
+    let track = INTENT == PACKET && permit::can_track(egress);
+    let (controls, streams) = if INTENT == PACKET {
+        let capacity = egress.recovery.packet_journals.pools.budget();
+        let controls = capacity.controls.get() != 0;
+        let streams = capacity.streams.get() != 0
+            && (conn.streams.state.transmit.deliveries.has_retry()
+                || (conn.streams.state.transmit.deliveries.has_room(1)
+                    && conn
+                        .streams
+                        .state
+                        .transmit
+                        .has_work(control, permit::can_control(conn))));
+        (controls, streams)
+    } else {
+        (false, false)
+    };
+    if INTENT == PACKET && valid && (ACTIVE_ONLY || !control.has_output()) {
         return track
-            && ((controls && conn.protocol.control.storage.has_sendable())
-                || conn
-                    .protocol
+            && ((controls && control.storage.has_sendable())
+                || protocol
                     .handshake
                     .crypto
                     .has_sendable(conn::Epoch::Application)
                 || streams);
     }
     let Some(number) = conn::Epoch::Application
-        .bind(&conn.protocol.egress.recovery.spaces)
+        .bind(&egress.recovery.spaces)
         .next()
     else {
         return false;
     };
-    let Some(max) = permit::limit(
-        &conn.protocol.egress.activity,
-        conn.protocol.path.address.overhead(),
-        conn.protocol.egress.cc.metrics().current_mtu() as usize,
-    ) else {
+    let Some(max) = egress
+        .activity
+        .limit(&path.address, egress.cc.metrics().current_mtu() as usize)
+    else {
         return false;
     };
-    let (route, cid, max, _) = if intent == AppIntent::CongestionControlledPacket {
-        conn.protocol
-            .path
-            .output_route(&conn.protocol.control, max, &number)
-    } else {
-        (
-            path::OutputRoute::ACTIVE,
-            conn.protocol.path.peer.id(),
-            max,
-            None,
-        )
+    let (route, cid, max, _) = match INTENT {
+        PACKET if ACTIVE_ONLY => path.output_route(control, max, &[]),
+        PACKET => path.output_route(control, max, array::from_ref(&number)),
+        _ => (path::OutputRoute::ACTIVE, path.peer.id(), max, None),
     };
     let width = Width::from_pn(number.encoding());
     let limit = builder::short_for(max, 1 + cid.len() + width.get(), width);
     if limit == 0 {
         return false;
     }
-    if intent == AppIntent::AckOnly {
-        return ack::minimum::<kind::OneRtt, DUE>(&conn.receive.packet_numbers, now)
-            .is_some_and(|needed| needed <= limit);
-    }
-    if intent == AppIntent::CongestionControlledDatagram {
-        return track
-            && conn
-                .protocol
-                .egress
-                .datagrams
-                .pending_datagrams
-                .front()
-                .is_some_and(|data| data.len() < limit);
+    if INTENT == DATAGRAM {
+        return egress
+            .datagrams
+            .pending_datagrams
+            .front()
+            .is_some_and(|data| data.len() < limit);
     }
     if route.path().is_some() {
         return track
             && controls
-            && encode::fit::<{ control::PATH_RESPONSE }, false>(
-                &conn.protocol.control,
-                &conn.protocol.path,
-                route,
-                limit,
-            )
-            .or_else(|| {
-                encode::fit::<{ control::PATH_CHALLENGE }, false>(
-                    &conn.protocol.control,
-                    &conn.protocol.path,
-                    route,
-                    limit,
-                )
-            })
-            .unwrap_or(false);
+            && encode::fit::<{ control::PATH_RESPONSE }, false>(control, path, route, limit)
+                .or_else(|| {
+                    encode::fit::<{ control::PATH_CHALLENGE }, false>(control, path, route, limit)
+                })
+                .unwrap_or(false);
     }
-    if ack::minimum::<kind::OneRtt, false>(&conn.receive.packet_numbers, now)
-        .is_some_and(|needed| needed <= limit)
-    {
-        return true;
+    let ack = numbers
+        .ack_intent::<kind::OneRtt, false>(now, limit)
+        .is_some();
+    if INTENT == ACK || ack {
+        return ack;
     }
     track
         && ((controls
-            && encode::fit::<{ control::PREFIX }, false>(
-                &conn.protocol.control,
-                &conn.protocol.path,
-                route,
-                limit,
-            )
-            .unwrap_or(false))
-            || conn
-                .protocol
+            && encode::fit::<{ control::PREFIX }, false>(control, path, route, limit)
+                .unwrap_or(false))
+            || protocol
                 .handshake
                 .crypto
                 .can_write(conn::Epoch::Application, limit)
             || (controls
-                && encode::fit::<{ control::PATH_RESPONSE }, true>(
-                    &conn.protocol.control,
-                    &conn.protocol.path,
-                    route,
-                    limit,
-                )
-                .or_else(|| {
-                    encode::fit::<{ control::PATH_CHALLENGE }, true>(
-                        &conn.protocol.control,
-                        &conn.protocol.path,
-                        route,
-                        limit,
-                    )
-                })
-                .or_else(|| {
-                    encode::fit::<{ control::SUFFIX }, false>(
-                        &conn.protocol.control,
-                        &conn.protocol.path,
-                        route,
-                        limit,
-                    )
-                })
-                .unwrap_or(false))
+                && encode::fit::<{ control::PATH_RESPONSE }, true>(control, path, route, limit)
+                    .or_else(|| {
+                        encode::fit::<{ control::PATH_CHALLENGE }, true>(
+                            control, path, route, limit,
+                        )
+                    })
+                    .or_else(|| {
+                        encode::fit::<{ control::SUFFIX }, false>(control, path, route, limit)
+                    })
+                    .unwrap_or(false))
             || (valid && streams))
 }
 
@@ -415,36 +384,24 @@ pub(super) fn has_app<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usiz
     {
         return true;
     }
-    (conn
-        .receive
-        .packet_numbers
-        .is_ack_ready::<kind::OneRtt>(now)
-        && can_app::<true, DOMAIN, B, TRACKED>(conn, now, AppIntent::AckOnly))
-        || ((conn.protocol.control.storage.has_sendable()
-            || conn
-                .protocol
-                .handshake
-                .crypto
-                .has_sendable(conn::Epoch::Application)
-            || (valid && permit::has_stream(conn)))
-            && can_app::<false, DOMAIN, B, TRACKED>(
-                conn,
-                now,
-                AppIntent::CongestionControlledPacket,
-            ))
+    ((conn.protocol.control.storage.has_sendable()
+        || conn
+            .protocol
+            .handshake
+            .crypto
+            .has_sendable(conn::Epoch::Application)
+        || (valid && permit::has_stream(conn)))
+        && can_app::<PACKET, false, false, _, _, _>(conn, now))
         || (!conn.protocol.egress.datagrams.pending_datagrams.is_empty()
-            && can_app::<false, DOMAIN, B, TRACKED>(
-                conn,
-                now,
-                AppIntent::CongestionControlledDatagram,
-            ))
+            && permit::can_track(&conn.protocol.egress)
+            && can_app::<DATAGRAM, false, false, _, _, _>(conn, now))
         || permit::next_probe(conn).is_some_and(|probe| {
             permit::can_track(&conn.protocol.egress)
-                && permit::limit(
-                    &conn.protocol.egress.activity,
-                    conn.protocol.path.address.overhead(),
-                    probe.get(),
-                )
-                .is_some_and(|max| probe.get() <= max)
+                && conn
+                    .protocol
+                    .egress
+                    .activity
+                    .limit(&conn.protocol.path.address, probe.get())
+                    .is_some_and(|max| probe.get() <= max)
         })
 }

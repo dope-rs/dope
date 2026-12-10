@@ -17,6 +17,7 @@ use crate::{
 };
 use map::storage::Bound;
 use o3::alloc::VecExt as _;
+use o3::buffer::bytes::Source;
 use o3::depot::arena::linked;
 use o3::depot::{self, map::Entry};
 use std::{mem, num::NonZero, ops};
@@ -30,7 +31,7 @@ pub unsafe trait Queue<B: stream::Recv<Ready = Self>>: Default {
     type Input<'body>: AsRef<[u8]>;
     const SEGMENTED: bool;
     fn try_prepare<'body>(
-        payload: stream::Payload<'body, stream::Projection<B>>,
+        payload: Source<'body, stream::Projection<B>>,
     ) -> Result<Self::Input<'body>, stream::Capacity>;
     fn append<'a>(
         view: &mut views::Write<'a, '_, B>,
@@ -63,10 +64,10 @@ pub unsafe trait Queue<B: stream::Recv<Ready = Self>>: Default {
 }
 
 unsafe impl Queue<Vec<u8>> for Vec<u8> {
-    type Input<'body> = stream::Payload<'body, stream::Projection<Vec<u8>>>;
+    type Input<'body> = Source<'body, stream::Projection<Vec<u8>>>;
 
     fn try_prepare<'body>(
-        payload: stream::Payload<'body, stream::Projection<Vec<u8>>>,
+        payload: Source<'body, stream::Projection<Vec<u8>>>,
     ) -> Result<Self::Input<'body>, stream::Capacity> {
         Ok(payload)
     }
@@ -83,12 +84,8 @@ unsafe impl Queue<Vec<u8>> for Vec<u8> {
         Vec<u8>: 'a,
     {
         match input {
-            stream::Payload::Borrowed(bytes) => {
-                view.entry.buffer.assembled.extend_from_slice(bytes)
-            }
-            stream::Payload::Owned(bytes) => {
-                append(&mut view.entry.buffer.assembled, bytes.into_inner())
-            }
+            Source::Borrowed(bytes) => view.entry.buffer.assembled.extend_from_slice(bytes),
+            Source::Owned(bytes) => append(&mut view.entry.buffer.assembled, bytes.into_inner()),
         }
     }
 
@@ -158,9 +155,9 @@ unsafe impl<'d, const ADAPTIVE: bool> Queue<stream::RecvBuffer<'d, ADAPTIVE>>
     type Input<'body> = stream::Projection<stream::RecvBuffer<'d, ADAPTIVE>>;
 
     fn try_prepare<'body>(
-        payload: stream::Payload<'body, Self::Input<'body>>,
+        payload: Source<'body, Self::Input<'body>>,
     ) -> Result<Self::Input<'body>, stream::Capacity> {
-        payload.try_owned()
+        stream::Projection::try_owned(payload)
     }
 
     fn append<'a>(

@@ -1,4 +1,4 @@
-use crate::common::peer::udp::recv;
+use crate::common::peer::udp::{self, recv};
 use crate::common::suite::drive::{Step, WAIT, wait_for};
 use crate::common::{
     peer::raw,
@@ -12,25 +12,21 @@ use crate::common::{
         },
     },
 };
-use dope::{
-    core::{driver::route::Id, executor::session},
-    runtime::shutdown,
-};
+use dope::core::{driver::route::Id, executor::session};
 use dope_quic::{
     conn::{self, life::options::Options, wire::Handshake},
     errors,
     proto::param,
     runtime::{endpoint::server, receive},
 };
-use dope_test::harness::Executor;
 use dope_test::harness::{
     peer::{self, udp::Socket},
     scenario::TIMEOUT,
 };
-use dope_tls::config::{Ext as _, ProviderExt as _, keys};
+use dope_tls::config::{Ext as _, keys};
 use rustls::{
-    AlertDescription, ClientConfig, Error, ServerConfig, crypto::CryptoProvider,
-    pki_types::PrivatePkcs8KeyDer, server::WebPkiClientVerifier,
+    AlertDescription, ClientConfig, Error, ServerConfig, pki_types::PrivatePkcs8KeyDer,
+    server::WebPkiClientVerifier,
 };
 use std::{sync::Arc, time::Duration};
 
@@ -55,10 +51,12 @@ fn authenticate(kind: Kind, corrupt: bool) {
                 .with_root_certificates(Arc::clone(&roots))
                 .with_client_auth_cert(vec![CERT], PrivatePkcs8KeyDer::from(KEY).into())
                 .expect("client certificate");
-            let verifier =
-                WebPkiClientVerifier::builder_with_provider(roots, CryptoProvider::tls13())
-                    .build()
-                    .expect("client certificate verifier");
+            let verifier = WebPkiClientVerifier::builder_with_provider(
+                roots,
+                Arc::new(ServerConfig::provider()),
+            )
+            .build()
+            .expect("client certificate verifier");
             let mut server = ServerConfig::try_tls13()
                 .expect("TLS13 server builder")
                 .with_client_cert_verifier(verifier)
@@ -80,9 +78,8 @@ fn authenticate(kind: Kind, corrupt: bool) {
     let settings = Events::settings(32, plan.as_ref()).expect("actual endpoint claim");
     let socket = Socket::bind(BIND).expect("certificate peer socket");
     socket.nonblock(true);
-    let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     recovery::Teardown::new([Id::fixed::<0>()])
-        .try_run(Executor(source, settings), |core| {
+        .try_drive(settings, |core, stop| {
             let (endpoint, timeout) = {
                 let driver = core.driver();
                 let timeout = driver
@@ -99,11 +96,8 @@ fn authenticate(kind: Kind, corrupt: bool) {
             };
             let remote = endpoint.local_addr();
             session::PROPAGATE
-                .run_for(core, endpoint, TIMEOUT, |app| {
-                    assert_eq!(
-                        socket.send_to(&initial, remote).expect("Initial send"),
-                        initial.len(),
-                    );
+                .run(core, endpoint, TIMEOUT, |app| {
+                    udp::send(&socket, remote, &initial).expect("Initial send");
                     let finish = loop {
                         let mut buffer = [0; 2048];
                         let finished = if let Some(wire) = recv(&socket, remote, &mut buffer)
@@ -132,12 +126,7 @@ fn authenticate(kind: Kind, corrupt: bool) {
                         turn.wait((), Duration::from_millis(10))
                             .expect("native handshake wait");
                     };
-                    assert_eq!(
-                        socket
-                            .send_to(&finish, remote)
-                            .expect("certificate flight send"),
-                        finish.len(),
-                    );
+                    udp::send(&socket, remote, &finish).expect("certificate flight send");
                     wait_for(app, (), WAIT, |Step(endpoint, step)| {
                         assert!(!timeout.is_due(step.now()), "authentication deadline");
                         let auth = endpoint.handler();
@@ -173,14 +162,12 @@ fn authenticate(kind: Kind, corrupt: bool) {
                         }
                     })
                     .expect("native authentication turn");
-                    stop.fire().expect("shutdown");
-                    app.run(TIMEOUT).map(|_| ())
+                    recovery::Teardown::try_finish(app, stop)
                 })
                 .expect("native certificate retirement")
                 .expect("native certificate application");
         })
-        .expect("native driver retirement")
-        .expect("certificate completion and cancellation");
+        .expect("QUIC driver and receive retirement");
 }
 
 #[test]
@@ -213,9 +200,8 @@ fn schedules_initial_close() {
     let settings = Events::settings(32, plan.as_ref()).expect("actual endpoint claim");
     let socket = Socket::bind(BIND).expect("ALPN peer socket");
     socket.nonblock(true);
-    let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     recovery::Teardown::new([Id::fixed::<0>()])
-        .try_run(Executor(source, settings), |core| {
+        .try_drive(settings, |core, stop| {
             let (endpoint, timeout) = {
                 let driver = core.driver();
                 let timeout = driver
@@ -231,11 +217,8 @@ fn schedules_initial_close() {
             };
             let remote = endpoint.local_addr();
             session::PROPAGATE
-                .run_for(core, endpoint, TIMEOUT, |app| {
-                    assert_eq!(
-                        socket.send_to(&initial, remote).expect("ALPN Initial send"),
-                        initial.len(),
-                    );
+                .run(core, endpoint, TIMEOUT, |app| {
+                    udp::send(&socket, remote, &initial).expect("ALPN Initial send");
                     loop {
                         let mut buffer = [0; 2048];
                         let received = match socket.recv_from(&mut buffer) {
@@ -275,12 +258,10 @@ fn schedules_initial_close() {
                     ));
                     assert!(auth.certificates.is_empty());
                     assert!(auth.ready.is_none());
-                    stop.fire().expect("shutdown");
-                    app.run(TIMEOUT).map(|_| ())
+                    recovery::Teardown::try_finish(app, stop)
                 })
                 .expect("native ALPN retirement")
                 .expect("native ALPN application");
         })
-        .expect("native driver retirement")
-        .expect("ALPN completion and cancellation");
+        .expect("QUIC driver and receive retirement");
 }

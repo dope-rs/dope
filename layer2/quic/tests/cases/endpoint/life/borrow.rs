@@ -1,24 +1,18 @@
 use crate::common::{
     peer, recovery,
-    retry::BIND,
+    retry::{BIND, Events},
     suite::{
         mux::pinned::{Capture, Counts},
         peers::tls,
     },
 };
-use dope::{
-    core::{
-        driver::{
-            route::Id,
-            settings::{self, claim::Needs},
-        },
-        executor::{
-            drive::clock::{Bound, Span},
-            session,
-        },
-        io::datagram::payload::Len,
+use dope::core::{
+    driver::route::Id,
+    executor::{
+        drive::clock::{Bound, Span},
+        session,
     },
-    runtime::shutdown,
+    io::datagram::payload::Len,
 };
 use dope_quic::{
     conn::life::options::Options,
@@ -28,7 +22,6 @@ use dope_quic::{
         receive,
     },
 };
-use dope_test::harness::Executor;
 use dope_test::harness::{observe::VecCellExt as _, scenario::TIMEOUT};
 use std::time::Duration;
 
@@ -73,16 +66,14 @@ fn pin_keeps_address() {
     )
     .expect("server plan");
     let client = client::Plan::<1, receive::Copied>::new(BIND, ENDPOINT).expect("client plan");
-    let settings = Needs::from_tree(&(server.as_ref(), client.as_ref()))
-        .expect("two endpoint claims")
-        .apply_exact(Config::driver(settings::Datagram::new(
-            settings::Buffers::try_from(32_u32).expect("receive slots"),
-            Len::try_from(ENDPOINT.packet_buffer_bytes).expect("receive capacity"),
-        )))
-        .expect("native resources");
-    let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
+    let settings = Events::layout::<true>(
+        32,
+        Len::fixed::<{ ENDPOINT.packet_buffer_bytes }>(),
+        (server.as_ref(), client.as_ref()),
+    )
+    .expect("native resources");
     recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()])
-        .try_run(Executor(source, settings), |core| {
+        .try_drive(settings, |core, stop| {
             let (server, client) = {
                 let driver = core.driver();
                 (
@@ -96,7 +87,7 @@ fn pin_keeps_address() {
             };
             let remote = server.local_addr();
             session::PROPAGATE
-                .run_for(core, Borrowed { server, client }, TIMEOUT, |app| {
+                .run(core, Borrowed { server, client }, TIMEOUT, |app| {
                     let bound: Bound<Span> = TIMEOUT.into();
                     let handle = loop {
                         let mut turn = app.turn(bound).expect("connection turn");
@@ -174,14 +165,12 @@ fn pin_keeps_address() {
                         turn.wait(bound, Duration::from_millis(10))
                             .expect("local terminal wait");
                     }
-                    stop.fire().expect("shutdown");
-                    app.run(TIMEOUT).map(|_| ())
+                    recovery::Teardown::try_finish(app, stop)
                 })
                 .expect("native retirement")
                 .expect("application");
         })
-        .expect("driver retirement")
-        .expect("both native receives retire once");
+        .expect("QUIC driver and receive retirement");
     assert_eq!(local.shutting.take(), [(1, 0)]);
     assert_eq!(local.retired.take(), [(2, 1)]);
     assert_eq!(peer.shutting.take(), [(1, 0)]);

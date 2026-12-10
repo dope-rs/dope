@@ -1,6 +1,5 @@
 use crate::conn::stream::resident::slot::{
-    Activity, Free, Handle, Index, MAX_GENERATION, Node, Occupied, Reusable, Table, Vacancy, plane,
-    store,
+    Activity, Free, Index, MAX_GENERATION, Node, Occupied, Reusable, Table, Vacancy, plane, store,
 };
 use crate::{conn::Selected, wire::stream};
 use o3::{
@@ -10,41 +9,45 @@ use o3::{
 };
 use std::num::NonZero;
 
-// SAFETY: identity includes the lifetime generation and the direct slot index.
-unsafe impl<Side> depot::raw::Address for Handle<Side> {
-    fn index(self) -> usize {
-        self.position.get()
-    }
-}
-
-pub(super) fn node<'b, S, V, A>(entry: &'b Occupied<'_, S, V, A>) -> &'b Node<S, V, A> {
+pub(super) fn node<'b, S, V, A>(entry: &'b Occupied<'_, S, V, A>) -> &'b Node<V, A> {
     // SAFETY: only the resident table can issue this initialized, retained slot.
     unsafe { entry.table.nodes.get_unchecked(entry.node.get()) }
 }
 
-pub(super) fn node_mut<'b, S, V, A>(entry: &'b mut Occupied<'_, S, V, A>) -> &'b mut Node<S, V, A> {
+pub(super) fn node_mut<'b, S, V, A>(entry: &'b mut Occupied<'_, S, V, A>) -> &'b mut Node<V, A> {
     // SAFETY: the occupied slot exclusively retains this table until the loan ends.
     unsafe { at_mut(entry.table, entry.node) }
 }
 
+pub(super) fn stored<'a, S, V: Reusable, A: Default, P: plane::Policy>(
+    entry: &'a store::Occupied<'_, S, V, A, P>,
+) -> &'a Node<V, A> {
+    // SAFETY: the exclusive root retains the previously admitted slot.
+    unsafe { entry.owner.storage.nodes.get_unchecked(entry.node.get()) }
+}
+
+pub(super) fn stored_mut<'a, S, V: Reusable, A: Default, P: plane::Policy>(
+    entry: &'a mut store::Occupied<'_, S, V, A, P>,
+) -> &'a mut Node<V, A> {
+    // SAFETY: this is the unchanged slot of the same exclusive root.
+    unsafe { at_mut(&mut entry.owner.storage, entry.node) }
+}
+
 /// # Safety
 /// This table still contains the initialized index issued by its slot owner.
-pub(super) unsafe fn at_mut<S, V, A>(
-    table: &mut Table<S, V, A>,
-    index: Index,
-) -> &mut Node<S, V, A> {
+pub(super) unsafe fn at_mut<S, V, A>(table: &mut Table<S, V, A>, index: Index) -> &mut Node<V, A> {
     unsafe { table.nodes.get_unchecked_mut(index.get()) }
 }
 
 pub(super) fn selected<'b, S, V, A>(
     live: Selected<&'b Activity<'_, '_, S, V, A>, Index, ()>,
-) -> &'b Node<S, V, A> {
+) -> &'b Node<V, A> {
     let (activity, index) = live.into_inner();
     // SAFETY: the FIFO retains the selected initialized node in this table.
     unsafe { activity.entry.table.nodes.get_unchecked(index.get()) }
 }
 
-pub(super) fn member<'b, 'a, S, V: Reusable, A: Default, P: plane::Policy<S>>(
+pub(super) fn member<'b, 'a, S, V: Reusable, A: Default, P: plane::Policy>(
     active: &'b mut store::Active<'a, S, V, A, P>,
 ) -> (
     keyed::Slot<Activity<'b, 'a, S, V, A>>,

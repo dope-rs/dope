@@ -4,7 +4,7 @@ pub mod detail;
 use std::{convert::Infallible, mem, net};
 
 use conn::{id, output::transmit};
-use dope::{core::Errno, core::driver::schedule::sequence, runtime::civil};
+use dope::{core::driver::schedule::sequence, runtime::civil};
 use dope_sys::io::socket::route::selector;
 use life::options;
 use o3::{alloc, base::time, buffer::write::consume, mem::rc};
@@ -92,17 +92,14 @@ impl TryFrom<u64> for Code {
 pub enum Connect {
     Allocation(alloc::Error),
     ApplicationRejected,
-    Authority(rustls::Error),
     AuthorityMismatch,
     Closed,
     Capacity,
     ConnectionId(consume::Error),
-    Entropy(Errno),
     RandomSpaceExhausted(sequence::Exhausted),
     IdentifierSpaceExhausted,
     InvalidConfig,
     Options(Invalid),
-    Param(alloc::Error),
     Protocol(conn::Error),
     Reference(rc::Error),
     Setup(rustls::Error),

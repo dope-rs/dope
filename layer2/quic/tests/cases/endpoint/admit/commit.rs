@@ -3,7 +3,7 @@ use crate::common::suite::peers::packet::receive_open;
 use crate::common::{
     peer::raw,
     recovery,
-    retry::BIND,
+    retry::{BIND, Events},
     suite::peers::{
         packet::{
             Session,
@@ -12,19 +12,13 @@ use crate::common::{
         tls::{self, Auth},
     },
 };
-use dope::{
-    core::{
-        driver::{
-            route::Id,
-            settings::{self, claim::Needs},
-        },
-        executor::{
-            drive::clock::{Bound, Span},
-            session,
-        },
-        io::datagram::payload::Len,
+use dope::core::{
+    driver::route::Id,
+    executor::{
+        drive::clock::{Bound, Span},
+        session,
     },
-    runtime::shutdown,
+    io::datagram::payload::Len,
 };
 use dope_quic::{
     conn::life::options::Options,
@@ -36,7 +30,6 @@ use dope_quic::{
     },
     wire::{frame, packet::cid},
 };
-use dope_test::harness::Executor;
 use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
 use std::{sync::Arc, time::Duration};
 
@@ -65,25 +58,23 @@ fn error_keeps_terminal() {
         opening_lifetime: None,
     };
     let plan = client::Plan::<0>::new(BIND, config).expect("client plan");
-    let settings = Needs::from_tree(plan.as_ref())
-        .expect("endpoint claim")
-        .apply_exact(Config::driver(settings::Datagram::new(
-            settings::Buffers::try_from(32_u32).expect("receive slots"),
-            Len::try_from(config.packet_buffer_bytes).expect("receive capacity"),
-        )))
-        .expect("native resources");
+    let settings = Events::layout::<true>(
+        32,
+        Len::try_from(config.packet_buffer_bytes).expect("receive capacity"),
+        plan.as_ref(),
+    )
+    .expect("native resources");
     let socket = Socket::bind(BIND).expect("wire server socket");
     socket.nonblock(true);
     let peer = socket.local_addr().expect("server address");
-    let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     recovery::Teardown::new([Id::fixed::<0>()])
-        .try_run(Executor(source, settings), |core| {
+        .try_drive(settings, |core, stop| {
             let endpoint = plan
                 .bind::<_, owner::Owned>(Auth::default(), core.driver())
                 .expect("client endpoint");
             let remote = endpoint.local_addr();
             session::PROPAGATE
-                .run_for(core, endpoint, TIMEOUT, |app| {
+                .run(core, endpoint, TIMEOUT, |app| {
                     let bound: Bound<Span> = TIMEOUT.into();
                     let handle = loop {
                         let mut turn = app.turn(bound).expect("connect turn");
@@ -188,12 +179,10 @@ fn error_keeps_terminal() {
                         turn.wait(bound, Duration::from_millis(10))
                             .expect("terminal wire wait");
                     }
-                    stop.fire().expect("shutdown");
-                    app.run(TIMEOUT).map(|_| ())
+                    recovery::Teardown::try_finish(app, stop)
                 })
                 .expect("native retirement")
                 .expect("application");
         })
-        .expect("driver retirement")
-        .expect("native receive retirement");
+        .expect("QUIC driver and receive retirement");
 }

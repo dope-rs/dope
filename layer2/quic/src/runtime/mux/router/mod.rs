@@ -87,7 +87,7 @@ impl<'d, A: auth::Mode<'d, DOMAIN>, const DOMAIN: u8> Binding<'d, A, DOMAIN> {
             .route
             .prefix()
             .map_or(0, |prefix| usize::from(prefix.extent().get()));
-        Size::new(options.packet_max().min(out.checked_sub(overhead)?) as u32)
+        Size::new(options.packet_max().min(out.checked_sub(overhead)?) as u64)
     }
     pub(crate) fn next_cid<C, B: stream::Recv>(
         &mut self,
@@ -169,17 +169,14 @@ impl<
         let mux = self.project();
         let open = Opening::preflight(mux.state, options, now.into_raw())?;
         let (auth, tls) = quota.reserve()?;
-        Identity::scope(|scope| {
-            let conn = open
-                .request(dcid, options)
-                .try_direct(auth.try_clone()?, Plain, None)?;
-            routes::Table::install(open, mux.handler, scope, conn, tls, peer.into(), None)
-        })
+        let conn = open
+            .request(dcid, options)
+            .try_direct(auth.try_clone()?, Plain, None)?;
+        routes::Table::install(open, mux.handler, conn, tls, peer.into(), None)
     }
 
     pub(crate) fn route_in<R, Q>(
         self: pin::Pin<&mut Self>,
-        scope: Identity<'_>,
         peer: net::SocketAddr,
         quota: Q,
         options: &mut options::Options,
@@ -194,12 +191,11 @@ impl<
         let (open, client) = Opening::client(this.state, options, route, now)?;
         let (auth, tls) = quota.reserve()?;
         let conn = client.try_direct(auth.try_clone()?, route, None)?;
-        routes::Table::install(open, this.handler, scope, conn, tls, peer.into(), None)
+        routes::Table::install(open, this.handler, conn, tls, peer.into(), None)
     }
 
     pub(crate) fn reconnect_in<R, Q>(
         self: pin::Pin<&mut Self>,
-        scope: Identity<'_>,
         quota: Q,
         options: &mut options::Options,
         again: Reconnect,
@@ -236,7 +232,7 @@ impl<
         let conn = client
             .try_direct(auth, route, Some(token))
             .map_err(errors::Reconnect::consumed)?;
-        routes::Table::install(open, this.handler, scope, conn, tls, peer.into(), None)
+        routes::Table::install(open, this.handler, conn, tls, peer.into(), None)
             .map_err(errors::Reconnect::consumed)
     }
 
@@ -298,7 +294,7 @@ impl<
             Err(error) => {
                 let handle = *error.connection();
                 if let Some(observer) =
-                    H::observer(turn.handler.as_mut(), handler::Interest::Transport)
+                    H::observer(turn.handler.as_mut(), handler::Interest::Transmit)
                 {
                     observer.observe(SocketEvent::Transmit(error));
                 }

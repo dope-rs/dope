@@ -1,7 +1,7 @@
 use crate::{
     conn::{
         self,
-        output::transmit::permit::{self, earliest, fit},
+        output::transmit::permit::{earliest, fit},
         wire::path::local::routes::{self, Notification},
     },
     runtime::mux::{self, REAP_QUEUE, auth},
@@ -28,30 +28,6 @@ pub(in crate::conn::wire::path::local::routes) struct Timers {
 }
 
 impl Timers {
-    fn next<const DOMAIN: u8, B: stream::Recv>(
-        conn: &conn::Machine<'_, DOMAIN, B>,
-        now: time::Instant,
-        send: bool,
-        retry: Option<time::Instant>,
-    ) -> Option<time::Instant> {
-        let life = &conn.protocol.egress.lifecycle;
-        let output = if send {
-            permit::deadline(conn, now)
-        } else {
-            None
-        };
-        if life.state.is_closing() {
-            earliest(Some(life.deadline.unwrap_or(now)), output)
-        } else {
-            let recovery = fit::timer_deadline(conn);
-            let path = conn.protocol.path.address.deadline();
-            earliest(
-                earliest(earliest(recovery, path), earliest(output, retry)),
-                conn.peer.application_deadline,
-            )
-        }
-    }
-
     pub(in crate::conn::wire::path::local::routes) fn refresh<
         'd,
         A: auth::Mode<'d, DOMAIN>,
@@ -62,7 +38,7 @@ impl Timers {
         mut row: Row<'_, routes::raw::Registry<'d, A, C, DOMAIN, B>>,
         now: time::Instant,
         mode: conn::DeadlineMode,
-        retry: Option<time::Instant>,
+        egress: Option<time::Instant>,
     ) {
         // SAFETY: refreshing a timer changes neither this row's admission nor its initialization.
         let (registry, index) = unsafe { row.as_mut() }.into_inner();
@@ -92,10 +68,15 @@ impl Timers {
             }
             return;
         }
-        let send = !index.is_linked(&node.hooks[mux::FLUSH_QUEUE]);
-        let slot = unsafe { node.value.project() };
-        let due = Self::next(&slot.conn, now, send, retry);
-        Self::schedule(row, due, mode);
+        let conn = &unsafe { node.value.project() }.conn;
+        let due = if state.is_closing() {
+            Some(conn.protocol.egress.lifecycle.deadline.unwrap_or(now))
+        } else {
+            let recovery = fit::timer_deadline(conn);
+            let path = conn.protocol.path.address.deadline();
+            earliest(earliest(recovery, path), conn.peer.application_deadline)
+        };
+        Self::schedule(row, earliest(due, egress), mode);
     }
 
     pub(super) fn schedule<'d, A: auth::Mode<'d, DOMAIN>, C, const DOMAIN: u8, B: stream::Recv>(

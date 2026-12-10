@@ -116,7 +116,7 @@ unsafe fn move_ready(
         }
         vacant
     } else {
-        links::Detached::from_source(unsafe { depot::raw::Proof::new((hook, index)) })
+        unsafe { links::raw::Detached::new(hook, index) }
     };
     if let Some(lane) = new {
         unsafe { depot::raw::Hooks::<0>::push(slots, vacant, lane.bind(&set.ready)) };

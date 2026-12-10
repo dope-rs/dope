@@ -1,10 +1,9 @@
 use dope_quic::conn::{id, scope::Access};
 use dope_quic::errors;
 use dope_quic::runtime::mux::handler;
-use dope_quic::runtime::mux::handler::{Observe, SocketEvent};
 use dope_quic::{conn::wire::ingress::events, runtime::mux::handler::writable, stream::release};
 use o3::buffer::hold::evidence;
-use std::pin::Pin;
+use std::{net::SocketAddr, pin::Pin};
 
 pub struct Reject<'d> {
     pub attempts: Vec<id::Handle<id::Driver<'d>, 0>>,
@@ -23,7 +22,7 @@ impl<'d> handler::Handler<'d, 0, Vec<u8>, id::Driver<'d>> for Reject<'d> {
     ) -> Result<Self::Connection, handler::Rejected> {
         let this = self.get_mut();
         this.attempts.push(handle);
-        if this.attempts.len() == 1 {
+        if this.attempts.len() <= 2 {
             Err(handler::Rejected)
         } else {
             Ok(b"connection".to_vec())
@@ -39,22 +38,11 @@ impl<'d> handler::Handler<'d, 0, Vec<u8>, id::Driver<'d>> for Reject<'d> {
         self.get_mut().closed.push((handle, conn));
     }
 
-    fn observer(
-        self: Pin<&mut Self>,
-        interest: handler::Interest,
-    ) -> Option<impl for<'event> Observe<SocketEvent<'event, id::Driver<'d>, 0>>> {
-        matches!(interest, handler::Interest::Transport).then_some(self)
-    }
-}
-
-impl<'event, 'd> Observe<SocketEvent<'event, id::Driver<'d>, 0>> for Pin<&mut Reject<'d>> {
-    fn observe(self, event: SocketEvent<'event, id::Driver<'d>, 0>) {
-        if let SocketEvent::Packet(_, error, _) = event {
-            assert!(
-                matches!(error, errors::Receive::ApplicationRejected),
-                "{error:?}"
-            );
-        }
+    fn packet_error(self: Pin<&mut Self>, _: SocketAddr, error: errors::Receive, _: usize) {
+        assert!(
+            matches!(error, errors::Receive::ApplicationRejected),
+            "{error:?}"
+        );
     }
 }
 

@@ -15,10 +15,7 @@ use crate::common::{
         },
     },
 };
-use dope::{
-    core::{driver::route::Id, executor::session},
-    runtime::shutdown,
-};
+use dope::core::{driver::route::Id, executor::session};
 use dope_quic::{
     conn::{
         self, Epoch,
@@ -36,7 +33,6 @@ use dope_quic::{
         packet::{cid, long},
     },
 };
-use dope_test::harness::Executor;
 use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
 use rustls::Side;
 use std::{net::Ipv4Addr, sync::Arc};
@@ -103,9 +99,8 @@ fn retires_client_reset() {
         let socket = Socket::bind(BIND).expect("server socket");
         socket.nonblock(true);
         let address = socket.local_addr().expect("server address");
-        let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         recovery::Teardown::new([Id::fixed::<0>()])
-            .try_run(Executor(source, settings), |core| {
+            .try_drive(settings, |core, stop| {
                 let mut events = relay::Events::default();
                 let deadline = core
                     .driver_ref()
@@ -118,7 +113,7 @@ fn retires_client_reset() {
                     .expect("install");
                 let remote = endpoint.local_addr();
                 session::PROPAGATE
-                    .run_for(core, endpoint, TIMEOUT, |app| {
+                    .run(core, endpoint, TIMEOUT, |app| {
                         let mut peers: Vec<(Session, _, cid::Id)> = Vec::new();
                         let mut buffer = [0; 2048];
                         for index in 0..count {
@@ -340,8 +335,7 @@ fn retires_client_reset() {
                         if replace {
                             assert_ne!(peers[0].1, peers[1].1);
                         }
-                        stop.fire().expect("shutdown");
-                        app.run(TIMEOUT).map(|_| ())
+                        recovery::Teardown::try_finish(app, stop)
                     })
                     .expect("native retirement")
                     .expect("application");
@@ -365,8 +359,7 @@ fn retires_client_reset() {
                     assert!(events.received.is_empty(), "{:?}", events.received);
                 }
             })
-            .expect("driver retirement")
-            .expect("receive reclaimed");
+            .expect("QUIC driver and receive retirement");
     }
 }
 
@@ -412,8 +405,7 @@ fn checks_reset_tails() {
         let settings = Events::settings(32, plan.as_ref()).expect("endpoint settings");
         let socket = Socket::bind(BIND).expect("peer socket");
         socket.nonblock(true);
-        let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-        recovery::Teardown::new([Id::fixed::<0>()]).try_run(Executor(source, settings), |core| {
+        recovery::Teardown::new([Id::fixed::<0>()]).try_drive(settings, |core, stop| {
             let mut events = relay::Events::default();
             let deadline = core
                 .driver_ref()
@@ -423,7 +415,7 @@ fn checks_reset_tails() {
                 .expect("deadline");
             let endpoint = plan.bind(&mut events, core.driver()).expect("install");
             let remote = endpoint.local_addr();
-            session::PROPAGATE.run_for(core, endpoint, TIMEOUT, |app| {
+            session::PROPAGATE.run(core, endpoint, TIMEOUT, |app| {
                     assert!(
                         handshake(app, &mut peer, &socket, remote, &initial, deadline).expect("peer exchange").is_empty()
                     );
@@ -589,8 +581,7 @@ assert!(!deadline.is_due(step.now()), "reset deadline");
 false
 }).expect("reset outcome");
                     }
-                    stop.fire().expect("shutdown");
-                    app.run(TIMEOUT).map(|_| ())
+                    recovery::Teardown::try_finish(app, stop)
                 })
                 .expect("native retirement")
                 .expect("application");
@@ -612,7 +603,6 @@ false
                 assert!(events.received.is_empty(), "{:?}", events.received);
             }
         })
-        .expect("driver retirement")
-        .expect("receive reclaimed");
+        .expect("QUIC driver and receive retirement");
     }
 }

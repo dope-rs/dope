@@ -22,7 +22,8 @@ pub(crate) trait Sink<const RANGE: usize> {
     where
         Self: 'a;
     type Target: write::Commit;
-    const PAD: bool;
+    /// Segmented storage is admitted for the active destination before encoding.
+    const GSO: bool;
 
     fn reserve(
         &mut self,
@@ -64,7 +65,7 @@ impl<'batch> Sink<0> for datagram::raw::GsoBatch<'batch> {
         Self: 'a;
     type Target = u32;
     type Destination = Peer;
-    const PAD: bool = true;
+    const GSO: bool = true;
 
     fn reserve(
         &mut self,
@@ -106,7 +107,7 @@ impl Sink<1> for Vec<retry::Suffix> {
         Self: 'a;
     type Target = Value<Vec<u8>>;
     type Destination = ();
-    const PAD: bool = false;
+    const GSO: bool = false;
 
     fn reserve(
         &mut self,
@@ -158,7 +159,7 @@ impl Sink<1> for (&mut Vec<u8>, &mut Vec<Range<u16>>) {
         Self: 'a;
     type Target = u32;
     type Destination = ();
-    const PAD: bool = false;
+    const GSO: bool = false;
 
     fn reserve(
         &mut self,
@@ -248,14 +249,14 @@ pub(in crate::conn) fn fill<'a, const DOMAIN: u8, B: stream::Recv>(
 ) -> (Packets<'a>, Result<(), transmit::Error>) {
     bytes.clear();
     ranges.clear();
+    let limits = transmit::Limits::new(conn, maximum);
     let result = batch::fill(
         conn,
         &mut (&mut *bytes, &mut *ranges),
         &(),
         now,
         packets,
-        maximum,
-        &mut [],
+        limits,
     );
     (
         Packets {

@@ -1,7 +1,7 @@
 use o3::base::num::bounded;
 
 use crate::conn;
-use crate::conn::life::options::Invalid;
+use crate::conn::life::options::{Field, Invalid};
 
 pub struct Dgram {
     pub pending: usize,
@@ -24,18 +24,20 @@ impl Dgram {
 
     pub(super) const fn try_prove(self) -> Result<Datagrams, Invalid> {
         let Ok(pending) = Capacity::ZERO.try_add(self.pending) else {
-            return Err(Invalid::PendingDatagrams {
-                actual: self.pending,
-                minimum: 0,
-                maximum: conn::MAX_QUEUE_CAPACITY,
-            });
+            return Err(Invalid::new(
+                Field::PendingDatagrams,
+                self.pending as u64,
+                0,
+                conn::MAX_QUEUE_CAPACITY as u64,
+            ));
         };
         let Ok(incoming) = Capacity::ZERO.try_add(self.incoming) else {
-            return Err(Invalid::IncomingDatagrams {
-                actual: self.incoming,
-                minimum: 0,
-                maximum: conn::MAX_QUEUE_CAPACITY,
-            });
+            return Err(Invalid::new(
+                Field::IncomingDatagrams,
+                self.incoming as u64,
+                0,
+                conn::MAX_QUEUE_CAPACITY as u64,
+            ));
         };
         Ok(Datagrams { pending, incoming })
     }
