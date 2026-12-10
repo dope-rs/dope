@@ -1,16 +1,15 @@
-use std::{marker, net, num, time::Duration};
+use std::{marker, net::SocketAddr, num, time::Duration};
 
 use dope::{
     core::driver::schedule::clock,
-    manifold::service::{self, discover},
+    manifold::service::{self, Published, discover},
     runtime::civil,
 };
-use o3::{base::cell::region, depot::array};
+use o3::base::cell::region;
 use storage::queries::state::{self, poll};
 
 use crate::{
     config,
-    query::answer::addr,
     storage::{self, range},
 };
 
@@ -25,6 +24,10 @@ mod source;
 pub use metadata::Metadata;
 pub use reason::Reason;
 pub(crate) use source::Source;
+
+type Peers<const N: usize> = Published<SocketAddr, SocketAddr, N, true>;
+type Action<'d, 'out, const N: usize> =
+    discover::Action<'d, &'out mut Peers<N>, Metadata, error::Error<error::Completion<N>>>;
 
 pub struct Discovery<'storage, 's, 'd, P, const LANES: usize, const ADDRESSES: usize, B = ()> {
     source: Source<'storage, 's, 'd, LANES, ADDRESSES>,
@@ -78,9 +81,9 @@ where
     }
 
     /// Reserves a withdrawal revision; expiry may advance it during a lookup.
-    fn publication(&self) -> Result<service::Revision, service::Exhausted> {
+    fn publication(&self, query: bool) -> Result<service::Revision, service::Exhausted> {
         let next = self.revision.try_next()?;
-        if matches!(self.source, Source::Query { .. }) {
+        if query {
             next.try_next()?;
         }
         Ok(next)
@@ -93,19 +96,12 @@ where
         }
     }
 
-    fn failed(
+    fn failed<'out>(
         &mut self,
         now: clock::Moment<'d>,
         reason: Reason,
         error: error::Error<error::Completion<ADDRESSES>>,
-    ) -> discover::Action<
-        'd,
-        net::SocketAddr,
-        net::SocketAddr,
-        Metadata,
-        error::Error<error::Completion<ADDRESSES>>,
-        ADDRESSES,
-    > {
+    ) -> Action<'d, 'out, ADDRESSES> {
         let due = if error.terminal().is_some() {
             self.schedule.stop();
             None
@@ -123,31 +119,18 @@ where
         }
     }
 
-    fn publish(
+    fn publish<'out>(
         &mut self,
         now: clock::Moment<'d>,
         reason: Reason,
         answer: state::Answer<ADDRESSES>,
         times: range::Range,
-    ) -> discover::Action<
-        'd,
-        net::SocketAddr,
-        net::SocketAddr,
-        Metadata,
-        error::Error<error::Completion<ADDRESSES>>,
-        ADDRESSES,
-    > {
-        let state::Answer {
-            addresses: addrs,
-            started_at: start,
-            completed_at: done,
-            valid_until: until,
-        } = answer;
-        let query = matches!(self.source, Source::Query { .. });
-        let start = now.moment_at(start);
-        let done = now.moment_at(done);
-        let until = now.deadline_at(until);
-        let rev = match self.publication() {
+        slot: &'out mut Option<Peers<ADDRESSES>>,
+    ) -> Action<'d, 'out, ADDRESSES> {
+        let start = now.moment_at(answer.started_at);
+        let done = now.moment_at(answer.completed_at);
+        let until = now.deadline_at(answer.valid_until);
+        let rev = match self.publication(true) {
             Ok(rev) => rev,
             Err(source) => {
                 return self.failed(
@@ -161,71 +144,42 @@ where
                 );
             }
         };
-        let addrs = match &self.source {
-            Source::Literal(address) => {
-                array::Vec::from_one(service::Endpoint::new(*address, *address))
-            }
-            Source::Query { .. } => addrs.bind(self.port.get()),
-        };
-        let view = service::Snapshot::from_vec(rev, addrs);
-        let timing = (|| -> Result<_, clock::Range> {
-            let next = now.try_add(self.refresh.minimum)?;
-            if !query {
-                return Ok((next, until, None, None));
-            }
-            let cap = done.try_add(self.refresh.maximum_ttl)?;
+        let timing = (|| {
+            let next = now
+                .try_add(self.refresh.minimum)
+                .map_err(error::Kind::Clock)?;
+            let cap = done
+                .try_add(self.refresh.maximum_ttl)
+                .map_err(error::Kind::Clock)?;
             let valid = until.min(cap);
-            let pref = match valid.checked_sub(self.refresh.before) {
-                Some(pref) => pref,
-                None => now.into(),
-            };
-            let at = Some(pref.max(next).min(valid));
-            let fresh = Some((valid, valid.try_add(self.refresh.stale)?));
-            Ok((next, valid, at, fresh))
+            let pref = valid.checked_sub(self.refresh.before).unwrap_or(now.into());
+            let at = pref.max(next).min(valid);
+            let stale = valid
+                .try_add(self.refresh.stale)
+                .map_err(error::Kind::Clock)?;
+            let metadata = Metadata::try_new(reason, times, start, done, valid, at)
+                .map_err(error::Kind::Timing)?;
+            Ok((next, valid, at, stale, metadata))
         })();
-        let (next, valid, at, fresh) = match timing {
+        let (next, valid, at, stale, metadata) = match timing {
             Ok(timing) => timing,
-            Err(source) => {
-                return self.failed(
-                    now,
-                    reason,
-                    error::Error::query(error::Kind::Clock(source), times),
-                );
-            }
-        };
-        let metadata = match Metadata::try_new(reason, times, start, done, valid, at) {
-            Ok(metadata) => metadata,
-            Err(source) => {
-                return self.failed(
-                    now,
-                    reason,
-                    error::Error::query(error::Kind::Timing(source), times),
-                );
-            }
+            Err(kind) => return self.failed(now, reason, error::Error::query(kind, times)),
         };
         self.revision = rev;
-        self.schedule.install(next, at, fresh);
+        self.schedule.install(next, Some(at), Some((valid, stale)));
+        let due = if self.schedule.requested.is_some() {
+            next.min(valid)
+        } else {
+            at
+        };
         discover::Action::Published {
-            snapshot: view,
+            snapshot: answer.addresses.bind(slot, rev, self.port.get()),
             metadata,
-            poll_at: match self.schedule.requested {
-                Some(_) => self.next_poll(self.schedule.next()),
-                None => self.next_poll(at),
-            },
+            poll_at: Some(due),
         }
     }
 
-    fn expire(
-        &mut self,
-        now: clock::Moment<'d>,
-    ) -> discover::Action<
-        'd,
-        net::SocketAddr,
-        net::SocketAddr,
-        Metadata,
-        error::Error<error::Completion<ADDRESSES>>,
-        ADDRESSES,
-    > {
+    fn expire<'out>(&mut self, now: clock::Moment<'d>) -> Action<'d, 'out, ADDRESSES> {
         self.schedule.expire(now);
         let rev = match self.revision.try_next() {
             Ok(rev) => rev,
@@ -244,26 +198,25 @@ where
         }
     }
 
-    fn resolve(
+    fn resolve<'out>(
         &mut self,
         now: clock::Moment<'d>,
         reason: Reason,
-        address: net::SocketAddr,
-    ) -> discover::Action<
-        'd,
-        net::SocketAddr,
-        net::SocketAddr,
-        Metadata,
-        error::Error<error::Completion<ADDRESSES>>,
-        ADDRESSES,
-    > {
+        address: SocketAddr,
+        rev: service::Revision,
+        slot: &'out mut Option<Peers<ADDRESSES>>,
+    ) -> Action<'d, 'out, ADDRESSES> {
         let unix = match self.clock.observe(&now) {
             Ok(stamp) => stamp,
             Err(source) => return self.failed(now, reason, error::Error::Clock { source }),
         };
         let times = range::Range::at(unix);
-        let until = match now.try_add(Duration::from_secs(86_400)) {
-            Ok(until) => until.into_raw(),
+        let ttl = Duration::from_secs(86_400);
+        let next = match now
+            .try_add(ttl)
+            .and_then(|_until| now.try_add(self.refresh.minimum))
+        {
+            Ok(next) => next,
             Err(source) => {
                 return self.failed(
                     now,
@@ -272,14 +225,13 @@ where
                 );
             }
         };
-        let raw = now.into_raw();
-        let answer = state::Answer {
-            addresses: addr::Addresses::singleton(address.ip()),
-            started_at: raw,
-            completed_at: raw,
-            valid_until: until,
-        };
-        self.publish(now, reason, answer, times)
+        self.revision = rev;
+        self.schedule.install(next, None, None);
+        discover::Action::Published {
+            snapshot: slot.insert(Peers::literal(rev, address)),
+            metadata: Metadata::new(reason, times, Duration::ZERO, ttl, None),
+            poll_at: None,
+        }
     }
 }
 
@@ -312,12 +264,13 @@ where
     }
 }
 
-impl<'d, P, const LANES: usize, const ADDRESSES: usize, B>
-    discover::PollAt<'d, net::SocketAddr, net::SocketAddr, ADDRESSES>
+impl<'d, P, const LANES: usize, const ADDRESSES: usize, B> discover::PollAt<'d>
     for Discovery<'_, '_, 'd, P, LANES, ADDRESSES, B>
 where
     P: refresh::Policy,
 {
+    type Snapshot = Peers<ADDRESSES>;
+
     fn is_ready(&self, token: &region::Token<region::Identity<'d, 1>>) -> bool {
         match &self.source {
             Source::Literal(_) => false,
@@ -325,18 +278,12 @@ where
         }
     }
 
-    fn poll_at(
+    fn poll_at<'out>(
         &mut self,
         token: &mut region::Token<region::Identity<'d, 1>>,
         now: clock::Moment<'d>,
-    ) -> discover::Action<
-        'd,
-        net::SocketAddr,
-        net::SocketAddr,
-        Self::Metadata<'d>,
-        Self::Error,
-        ADDRESSES,
-    > {
+        slot: &'out mut Option<Self::Snapshot>,
+    ) -> Action<'d, 'out, ADDRESSES> {
         let polled = match &self.source {
             Source::Literal(_) => poll::State::Idle,
             Source::Query { lane, .. } => lane.poll(token, now.into_raw()),
@@ -369,7 +316,7 @@ where
                 };
                 let times = range::Range::new(start, done);
                 return match result {
-                    Ok(answer) => self.publish(now, reason, answer, times),
+                    Ok(answer) => self.publish(now, reason, answer, times, slot),
                     Err(kind) => self.failed(now, reason, error::Error::query(kind, times)),
                 };
             }
@@ -413,13 +360,14 @@ where
                 poll_at: self.next_poll(self.schedule.refresh_at),
             };
         };
-        if let Err(source) = self.publication() {
-            return self.failed(now, reason, error::Error::Revision { source });
-        }
+        let rev = match self.publication(matches!(self.source, Source::Query { .. })) {
+            Ok(rev) => rev,
+            Err(source) => return self.failed(now, reason, error::Error::Revision { source }),
+        };
         let (start, stamp) = match &mut self.source {
             Source::Literal(address) => {
                 let address = *address;
-                return self.resolve(now, reason, address);
+                return self.resolve(now, reason, address, rev, slot);
             }
             Source::Query { name, lane } => {
                 let stamp = match self.clock.observe(&now) {

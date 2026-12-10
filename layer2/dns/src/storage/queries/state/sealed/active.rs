@@ -96,13 +96,7 @@ impl<'s, const N: usize> Active<'_, 's, N> {
         unsafe {
             (*self.row).value = match next {
                 state::Branch::Active(never) => match never {},
-                state::Branch::Done {
-                    addresses: addrs,
-                    valid_until: until,
-                } => state::Branch::Done {
-                    addresses: addrs,
-                    valid_until: until,
-                },
+                state::Branch::Done(addrs, until) => state::Branch::Done(addrs, until),
                 state::Branch::Empty => state::Branch::Empty,
                 state::Branch::Failed(cause) => state::Branch::Failed(cause),
             };
@@ -135,11 +129,7 @@ impl<'s, const N: usize> Active<'_, 's, N> {
                             .finish(live, state::Branch::Failed(error::Kind::Timing(cause)));
                     }
                 };
-                let next = state::Branch::Done {
-                    addresses: values,
-                    valid_until: until,
-                };
-                self.finish(live, next)
+                self.finish(live, state::Branch::Done(values, until))
             }
             reply::Reply::Alias { name, ttl, hops } => {
                 let name = match crate::host::Name::try_decode(name) {

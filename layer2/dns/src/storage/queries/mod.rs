@@ -28,7 +28,7 @@ use crate::{
     lookup::error,
     net::entropy,
     storage::queries::{ledger::sealed, state::poll},
-    wire::{frames, tx::Id},
+    wire::{Id, frames},
 };
 
 pub(crate) mod index;

@@ -4,7 +4,7 @@ use o3::{
     alloc::{self, BoxArrayExt as _},
     depot::index::set,
 };
-use wire::tx::Id;
+use wire::Id;
 
 use crate::{
     config,

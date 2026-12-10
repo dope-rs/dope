@@ -35,7 +35,7 @@ use crate::common::{
     lookup::{
         cases::*,
         failure::Run,
-        server::{Alter, Cookie, Mode, Peer, Reply},
+        server::{Alter, Cookie, Mode, Peer, QUESTION, Reply},
     },
 };
 
@@ -99,28 +99,78 @@ fn reports_receive_errors() {
 }
 
 #[test]
-fn response_scenarios() {
-    for (mode, rounds, tries, want) in [
-        (FILTER, 2, 1, Ok(1)),
-        (ALIAS, 2, 1, Ok(2)),
+fn alias_paths() {
+    for (mode, want) in [
+        (Mode::Stream(Reply::Interleaved), CAPACITY),
         (
             Mode::Reply(Reply::Aliases([
-                b"\x04edge\x07example\0",
-                b"\x04EDGE\x07EXAMPLE\0",
+                (QUESTION, b"\x04edge\x07example\0"),
+                (QUESTION, b"\x04EDGE\x07EXAMPLE\0"),
             ])),
-            2,
-            1,
             Ok(2),
         ),
         (
             Mode::Stream(Reply::Aliases([
-                b"\x04edge\x07example\0",
-                b"\x04next\x07example\0",
+                (QUESTION, b"\x04edge\x07example\0"),
+                (QUESTION, b"\x04next\x07example\0"),
             ])),
-            2,
-            1,
             Err(Kind::Malformed(Malformed::AliasConflict)),
         ),
+        (
+            Mode::Reply(Reply::Aliases([
+                (b"\x04edge\xc0\x10", b"\x04last\xc0\x10"),
+                (QUESTION, b"\x04EDGE\x07EXAMPLE\0"),
+            ])),
+            Ok(2),
+        ),
+        (
+            Mode::Reply(Reply::Alias(None, QUESTION)),
+            Err(Kind::Malformed(Malformed::AliasHops {
+                actual: 17,
+                maximum: 16,
+            })),
+        ),
+        (
+            Mode::Stream(Reply::Alias(None, b"\x03api\xc0\x0d")),
+            Err(Kind::Malformed(Malformed::Packet(Packet::Label {
+                offset: 13,
+                value: b'a',
+            }))),
+        ),
+        (
+            Mode::Stream(Reply::Aliases([
+                (QUESTION, b"\xc0\x0d"),
+                (QUESTION, b"\xc0\x0d"),
+            ])),
+            Err(Kind::Malformed(Malformed::Packet(Packet::Label {
+                offset: 13,
+                value: b'a',
+            }))),
+        ),
+    ] {
+        response("api.example:443", mode, 2, 1, want);
+    }
+}
+
+#[test]
+fn alias_record_limit() {
+    response(
+        "api.example:443",
+        Mode::Stream(Reply::Repeated(34, false)),
+        2,
+        1,
+        Err(Kind::Malformed(Malformed::AliasRecords {
+            actual: 34,
+            maximum: 32,
+        })),
+    );
+}
+
+#[test]
+fn response_scenarios() {
+    for (mode, rounds, tries, want) in [
+        (FILTER, 2, 1, Ok(1)),
+        (ALIAS, 2, 1, Ok(2)),
         (Mode::Follow(b"\x04edge\xc0\x10"), 3, 1, Ok(12)),
         (
             Mode::Reply(Reply::Alias(None, b"\0")),
@@ -159,7 +209,7 @@ fn response_scenarios() {
             ))),
         ),
         (FULL, 2, 1, CAPACITY),
-        (Mode::Refused, 3, 2, Ok(4)),
+        (Mode::Reply(Reply::Family), 2, 1, CAPACITY),
         (Mode::Reply(Reply::Name), 2, 1, Err(Kind::Name)),
         (Mode::Reply(Reply::Empty), 2, 1, Err(Kind::Empty)),
         (Mode::Code(2), 2, 1, Err(Kind::Server { code: 2 })),
@@ -183,7 +233,6 @@ fn response_scenarios() {
                 reason: close::Reason::Remote,
             }),
         ),
-        (Mode::Partial, 2, 2, Ok(7)),
         (Mode::Cookie(Cookie::Missing), 2, 1, Ok(8)),
         (Mode::Code(2048), 2, 1, Err(Kind::Server { code: 2048 })),
         (Mode::Alter(Alter::Wrong), 2, 1, Ok(10)),
@@ -192,28 +241,32 @@ fn response_scenarios() {
         (Mode::Alter(Alter::Forward), 2, 1, Ok(10)),
         (Mode::Alter(Alter::AliasConflict), 2, 1, Ok(10)),
     ] {
-        let server = (Peer::new(mode, rounds)).expect("DNS fixture server must start");
-        let servers =
-            config::Servers::try_new([server.addr]).expect("fixture server list must be valid");
-        let ((out, start), worker) = Join::scope(server, STACK, |worker| {
-            let start = Instant::now();
-            let out = resolve(
-                "api.example:443",
-                servers,
-                tries,
-                Duration::from_secs(1),
-                Duration::from_secs(u64::from(tries)),
-            );
-            ((out, start), worker.finish())
-        })
-        .expect("DNS worker start");
-        worker.expect("DNS fixture server must finish");
-        check(out.expect("response fixture plan"), want);
-        assert!(
-            start.elapsed() < Duration::from_secs(2),
-            "retry waited for timeout"
-        );
+        response("api.example:443", mode, rounds, tries, want);
     }
+}
+
+fn response(target: &str, mode: Mode<'_>, rounds: usize, tries: u8, want: Result<u8, Kind>) {
+    let server = (Peer::new(mode, rounds)).expect("DNS fixture server must start");
+    let servers =
+        config::Servers::try_new([server.addr]).expect("fixture server list must be valid");
+    let ((out, start), worker) = Join::scope(server, STACK, |worker| {
+        let start = Instant::now();
+        let out = resolve(
+            target,
+            servers,
+            tries,
+            Duration::from_secs(1),
+            Duration::from_secs(u64::from(tries)),
+        );
+        ((out, start), worker.finish())
+    })
+    .expect("DNS worker start");
+    worker.expect("DNS fixture server must finish");
+    check(out.expect("response fixture plan"), want);
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "retry waited for timeout"
+    );
 }
 
 #[test]
@@ -339,22 +392,7 @@ fn fills_maximum_query() {
         "d".repeat(61),
     );
     for (mode, rounds, want) in [(Mode::Refused, 3, 4), (Mode::Partial, 2, 7)] {
-        let server = (Peer::new(mode, rounds)).expect("the maximum-name peer must start");
-        let servers = (config::Servers::try_new([server.addr]))
-            .expect("the local peer is a valid DNS server");
-        let (out, worker) = Join::scope(server, STACK, |worker| {
-            let out = resolve(
-                &target,
-                servers,
-                2,
-                Duration::from_secs(1),
-                Duration::from_secs(2),
-            );
-            (out, worker.finish())
-        })
-        .expect("maximum-name worker start");
-        worker.expect("the peer must observe the complete maximum-name query");
-        check(out.expect("maximum-name fixture plan"), Ok(want));
+        response(&target, mode, rounds, 2, Ok(want));
     }
 }
 
@@ -403,7 +441,7 @@ fn resolve_configured<const LANES: usize>(
         |plan, storage, core| {
             let resolver = plan.bind(storage.pinned().get_ref(), core.driver())?;
             let now = (LANES == 2).then(|| core.driver().driver_ref().clock().now());
-            Ok::<_, creation::Error>(PROPAGATE.run_for(
+            Ok::<_, creation::Error>(PROPAGATE.run(
                 core,
                 resolver,
                 TIMEOUT,
@@ -434,7 +472,7 @@ fn resolve_configured<const LANES: usize>(
                         for query in [&mut lane, &mut second] {
                             query.refresh_at(now, discover::Reason::Startup);
                             if !matches!(
-                                query.poll_at(app.state_token(), now),
+                                query.poll_at(app.state_token(), now, &mut None),
                                 discover::Action::Pending { .. }
                             ) {
                                 return Err(Run::LaneAdmission);
@@ -457,15 +495,17 @@ fn resolve_configured<const LANES: usize>(
                             app,
                             PollFn::new(move |cx| {
                                 let now = cx.driver().driver_ref().clock().now();
+                                let mut slot = None;
                                 let (action, count) = Tracker::count(|| {
                                     if !start {
                                         query.refresh_at(now, discover::Reason::Startup);
                                         start = true;
                                     }
-                                    let action = query.poll_at(cx.driver().state_token(), now);
+                                    let token = cx.driver().state_token();
+                                    let action = query.poll_at(token, now, &mut slot);
                                     if matches!(action, discover::Action::Pending { .. })
                                         && !matches!(
-                                            query.poll_at(cx.driver().state_token(), now),
+                                            query.poll_at(token, now, &mut None),
                                             discover::Action::Pending { .. }
                                         )
                                     {
@@ -486,8 +526,8 @@ fn resolve_configured<const LANES: usize>(
                                     | discover::Action::Expired { .. } => {}
                                     discover::Action::Published { snapshot, .. } => {
                                         return Poll::Ready(Ok(Ok(snapshot
-                                            .into_iter()
-                                            .next()
+                                            .endpoints()
+                                            .first()
                                             .map(|item| *item.id()))));
                                     }
                                     discover::Action::Failed { error, .. } => {

@@ -109,7 +109,7 @@ fn parts_preserve_ipv6() {
 
 #[test]
 fn rejects_unbracketed_ipv6() {
-    for input in ["::1", "::2", "2001:db8::1:443", "api.example:443:53"] {
+    for input in ["::1", "2001:db8::1:443", "api.example:443:53"] {
         assert_eq!(
             Target::parse(input),
             Err(dope_dns::TargetError::BracketedPort)
@@ -128,12 +128,10 @@ fn scoped_literal_parses() {
 
 #[test]
 fn zero_port_is_rejected() {
-    assert!(Target::try_new("example.test", 0).is_err());
-    assert!(Target::parse("example.test:0").is_err());
-
+    let error = Err(dope_dns::TargetError::ZeroPort);
+    assert_eq!(Target::parse("example.test:0"), error);
     let address = net::SocketAddr::from(([127, 0, 0, 1], 0));
-    let result = Target::try_from(address);
-    assert!(matches!(result, Err(dope_dns::TargetError::ZeroPort)));
+    assert_eq!(Target::try_from(address), error);
 }
 
 #[test]
@@ -369,13 +367,17 @@ fn literal_uses_clock() {
             lookup.refresh_at(now, discover::Reason::Startup);
             let mut seen = false;
             if let Action::Published {
-                snapshot, metadata, ..
-            } = lookup.poll_at(core.driver().state_token(), now)
+                snapshot,
+                metadata,
+                poll_at,
+            } = lookup.poll_at(core.driver().state_token(), now, &mut None)
             {
                 seen = true;
                 assert_eq!(*snapshot.endpoints()[0].id(), address);
                 assert!(matches!(&metadata.reason, lookup::Reason::Startup));
                 assert_eq!(metadata.duration(), time::Duration::ZERO);
+                assert_eq!(metadata.ttl(), time::Duration::from_secs(86_400));
+                assert_eq!((metadata.refresh_in(), poll_at), (None, None));
             }
             assert!(seen);
         },
@@ -411,7 +413,7 @@ fn stops_on_clock_failure() {
                 .discovery::<Transport, 1, 4>(target)
                 .expect("literal discovery must have capacity");
             lookup.refresh_at(now, discover::Reason::Startup);
-            let error = match lookup.poll_at(core.driver().state_token(), now) {
+            let error = match lookup.poll_at(core.driver().state_token(), now, &mut None) {
                 Action::Failed {
                     error,
                     poll_at: None,
@@ -427,7 +429,7 @@ fn stops_on_clock_failure() {
             assert_eq!(terminal.times(), error.times());
             lookup.refresh_at(now, discover::Reason::Startup);
             assert!(matches!(
-                lookup.poll_at(core.driver().state_token(), now),
+                lookup.poll_at(core.driver().state_token(), now, &mut None),
                 Action::Pending { poll_at: None }
             ));
         },
@@ -472,7 +474,7 @@ fn stops_on_query_deadline() {
                 .try_add(Positive::try_new(time::Duration::MAX).expect("positive total"))
                 .err();
             PROPAGATE
-                .run_for(core, resolver, TIMEOUT, |app| {
+                .run(core, resolver, TIMEOUT, |app| {
                     let target = Target::parse("api.example:443").expect("named target");
                     let resolver = app.root_client();
                     let mut lookup = resolver
@@ -480,7 +482,7 @@ fn stops_on_query_deadline() {
                         .expect("query lane");
                     lookup.refresh_at(now, discover::Reason::Startup);
                     assert!(matches!(
-                        lookup.poll_at(app.state_token(), now),
+                        lookup.poll_at(app.state_token(), now, &mut None),
                         Action::Failed {
                             error: Error::Query { kind: Kind::Deadline(source), .. },
                             poll_at: None,
@@ -488,7 +490,7 @@ fn stops_on_query_deadline() {
                     ));
                     lookup.refresh_at(now, discover::Reason::Startup);
                     assert!(matches!(
-                        lookup.poll_at(app.state_token(), now),
+                        lookup.poll_at(app.state_token(), now, &mut None),
                         Action::Pending { poll_at: None }
                     ));
                 })

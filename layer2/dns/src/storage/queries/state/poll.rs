@@ -13,3 +13,9 @@ pub(crate) struct Ready<const N: usize> {
     pub(crate) completed_at: time::Instant,
     pub(crate) result: Result<state::Answer<N>, error::Kind>,
 }
+
+pub(crate) enum State<const N: usize> {
+    Idle,
+    Pending(Option<time::Instant>),
+    Complete(Ready<N>),
+}

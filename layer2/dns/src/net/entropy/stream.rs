@@ -2,7 +2,7 @@ use std::{hash, mem};
 
 use dope::runtime::random::{self, Domain, Namespace};
 
-use crate::wire::tx;
+use crate::wire;
 
 const STREAM_DOMAIN: Domain = Namespace::new(*b"dns\0str\0").fixed();
 
@@ -24,9 +24,9 @@ impl<'d> Stream<'d> {
         Self { root }
     }
 
-    pub(crate) fn start<T: hash::Hash + ?Sized>(&self, conn: &T) -> tx::Id {
+    pub(crate) fn start<T: hash::Hash + ?Sized>(&self, conn: &T) -> wire::Id {
         let [_, _, _, _, _, _, a, b] = self.root.hash::<CONNECTION_LANE, _>(conn).into_bytes();
-        tx::Id::from_bytes([a, b])
+        wire::Id::from_bytes([a, b])
     }
 }
 

@@ -117,7 +117,7 @@ impl<B> Resolution<'_, '_, '_, '_, B> {
         if run.resolved.len() == run.stop_after {
             return None;
         }
-        let (value, poll_at) = match query.poll_at(token, now) {
+        let (value, poll_at) = match query.poll_at(token, now, &mut None) {
             Action::Pending { poll_at } => return poll_at,
             Action::Stale { poll_at, .. } => {
                 run.changes.set(run.changes.get() + 1);

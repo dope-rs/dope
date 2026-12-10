@@ -14,7 +14,7 @@ use dope::{
         executor,
         io::{
             datagram::{ReceiveError, source::Source},
-            event::{Dispatch, Selected},
+            event::Dispatch,
         },
         topology::lending,
     },
@@ -22,7 +22,7 @@ use dope::{
         app::creation,
         network::datagram::{
             plan, send,
-            socket::{self, Complete as _, Step},
+            socket::{self, Event, Step},
         },
     },
 };
@@ -83,7 +83,7 @@ impl<'life, 's, 'd, ID: Identity, const LANES: usize, const ADDRESSES: usize, R:
             *server.get_mut(&mut sources) =
                 Source::try_new(addr, peer).map_err(creation::Error::DatagramSource)?;
         }
-        let socket = plan.prepare(ctx)?.bind(addr, ctx)?;
+        let socket = plan.prepare(ctx)?.bind::<false>(addr, ctx)?;
         db.queries.bind_udp(ctx.state_token());
         Ok(Self {
             socket,
@@ -171,34 +171,24 @@ unsafe impl<'d, ID: Identity, const LANES: usize, const ADDRESSES: usize, R: Rep
         _: schedule::Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl event::Report<Event = Reported>>,
     ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
-        let now = driver.driver_ref().clock().now();
+        let clock = driver.driver_ref().clock();
         let mut this = owner.as_mut().project();
-        let receive = this.socket.as_mut().receive();
-        let received = match event.select() {
-            Selected::RecvData(member) => member.complete::<false>(receive, driver)?,
-            Selected::RecvEof(member) => member.complete::<true>(receive, driver)?,
-            Selected::RecvCancelled(member) => member.complete::<false>(receive, driver)?,
-            Selected::RecvExhausted(member) => member.complete::<false>(receive, driver)?,
-            Selected::RecvStarved(member) => member.complete::<false>(receive, driver)?,
-            Selected::RecvFailed(member) => member.complete::<false>(receive, driver)?,
-            Selected::SendOwned(member) => {
-                if let Some((outcome, done)) = this.socket.settle(member)? {
-                    sealed::settle(this.db, outcome, done, now, driver.context().state_token());
-                }
-                return ControlFlow::Continue(());
-            }
-            other => return ControlFlow::Break(other.dispatch()),
-        };
-        match received {
-            Some(Ok((addr, packet))) => receive::udp(
+        match this.socket.as_mut().receive().dispatch(event, driver) {
+            Event::Receive(Ok((addr, packet))) => receive::udp(
                 &this.db.queries,
                 driver.context().state_token(),
                 addr,
                 packet.as_ref(),
-                now.into_raw(),
+                clock.now().into_raw(),
             ),
-            Some(Err(cause)) => this.report.receive(cause),
-            None => {}
+            Event::Receive(Err(cause)) => this.report.receive(cause),
+            Event::Send(member) => {
+                if let Some((outcome, done)) = this.socket.settle(member)? {
+                    let state = driver.context().state_token();
+                    sealed::settle(this.db, outcome, done, clock.now(), state);
+                }
+            }
+            Event::Return(flow) => return flow,
         }
         ControlFlow::Continue(())
     }

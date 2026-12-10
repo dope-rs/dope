@@ -20,6 +20,23 @@ pub struct Metadata {
 }
 
 impl Metadata {
+    pub(super) const fn new(
+        reason: lookup::Reason,
+        times: range::Range,
+        duration: Duration,
+        ttl: Duration,
+        refresh: Option<Duration>,
+    ) -> Self {
+        Self {
+            reason,
+            started_unix_ns: times.start,
+            completed_unix_ns: times.done,
+            duration,
+            ttl,
+            refresh,
+        }
+    }
+
     /// Earlier replies may expire while another family or alias remains pending.
     pub(super) fn try_new<'d>(
         reason: lookup::Reason,
@@ -27,22 +44,15 @@ impl Metadata {
         start: clock::Moment<'d>,
         done: clock::Moment<'d>,
         valid: clock::Deadline<'d>,
-        at: Option<clock::Deadline<'d>>,
+        at: clock::Deadline<'d>,
     ) -> Result<Self, error::Timing> {
         let duration = done.try_since(start).ok_or(error::Timing::Duration {
             started: start.into_raw(),
             completed: done.into_raw(),
         })?;
         let ttl = valid.into_raw().saturating_duration_since(done.into_raw());
-        let refresh = at.map(|at| at.into_raw().saturating_duration_since(done.into_raw()));
-        Ok(Self {
-            reason,
-            started_unix_ns: times.start,
-            completed_unix_ns: times.done,
-            duration,
-            ttl,
-            refresh,
-        })
+        let refresh = at.into_raw().saturating_duration_since(done.into_raw());
+        Ok(Self::new(reason, times, duration, ttl, Some(refresh)))
     }
 
     pub const fn duration(&self) -> Duration {

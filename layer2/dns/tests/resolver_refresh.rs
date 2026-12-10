@@ -6,8 +6,7 @@ use dope::{
     core::{
         driver::schedule::clock::Deadline,
         executor::{
-            Build as _,
-            drive::{self, clock},
+            Build as _, drive,
             session::{PROPAGATE, Session},
         },
     },
@@ -60,7 +59,7 @@ fn stops_pending_datagram() {
                 .expect("DNS install");
             let (result, ()) = PROPAGATE.lend(core, owner, |core, head| {
                 let resolver = head.root_client();
-                let mut session = match Session::admit(core, head, None) {
+                let mut session = match Session::admit(core, head, scenario::TIMEOUT) {
                     Ok(session) => session,
                     Err(done) => return (done, ()),
                 };
@@ -72,7 +71,7 @@ fn stops_pending_datagram() {
                     };
                 query.refresh_at(now, discover::Reason::Startup);
                 assert!(matches!(
-                    query.poll_at(session.driver().state_token(), now),
+                    query.poll_at(session.driver().state_token(), now, &mut None),
                     discover::Action::Pending { .. }
                 ));
                 let next = Cell::new(Some(now.into()));
@@ -81,11 +80,7 @@ fn stops_pending_datagram() {
                     run: &run,
                     next: &next,
                 };
-                let done = session.with_app::<clock::Bound<clock::Span>, _, _, _, drive::Error>(
-                    app,
-                    scenario::TIMEOUT,
-                    |_| (),
-                );
+                let done = session.with_app::<_, _, _, drive::Error>(app, |_| ());
                 (done, ())
             });
             result.expect("pending DNS shutdown");
@@ -189,10 +184,11 @@ fn refresh_cases() {
                 let now = core.driver().driver_ref().clock().now();
                 let (result, ()) = PROPAGATE.lend(core, owner, |core, head| {
                     let resolver = head.root_client();
-                    let mut session = match Session::admit(core, head, Some(now.into())) {
-                        Ok(session) => session,
-                        Err(done) => return (done, ()),
-                    };
+                    let mut session =
+                        match Session::admit(core, head, (now.into(), scenario::TIMEOUT)) {
+                            Ok(session) => session,
+                            Err(done) => return (done, ()),
+                        };
                     let mut query = match resolver
                         .discovery::<Transport>(session.driver().state_token(), target)
                     {
@@ -206,13 +202,13 @@ fn refresh_cases() {
                         run: &run,
                         next: &next,
                     };
-                    let done = session.with_at_for(app, scenario::TIMEOUT, |app| {
+                    let done = session.with_app(app, |app| {
                         let mut server = server;
                         let mut delay = delay;
                         let mut now = Deadline::from(now);
                         while run.resolved.len() < run.stop_after {
                             let fixed = app
-                                .drive_on((now, scenario::TIMEOUT), run.until(&mut server))
+                                .drive((now, scenario::TIMEOUT), run.until(&mut server))
                                 .map_err(Advance::Drive)?;
                             if let Some(error) = run.fault.get() {
                                 return Err(Advance::Observed(error));
@@ -252,11 +248,7 @@ fn refresh_cases() {
         );
 
         match check {
-            Check::Both(_) => {
-                let mut sets = run.resolved.take();
-                sets[0].sort();
-                assert_eq!(sets[0], BOTH);
-            }
+            Check::Both(_) => assert_eq!(run.resolved.take()[0], BOTH),
             Check::Retained => {
                 assert_eq!(run.published.take().len(), 3);
                 let mut sets = run.resolved.take();

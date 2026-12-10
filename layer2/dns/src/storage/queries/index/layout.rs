@@ -8,14 +8,14 @@ use crate::{
         self,
         queries::{Index, index},
     },
-    wire::tx,
+    wire,
 };
 
 #[derive(Clone, Copy)]
 pub(in crate::storage) struct Layout {
     lanes: Domain<index::LaneTag, u16>,
     branches: Domain<index::Branch, u16>,
-    transactions: Domain<tx::Id, u16>,
+    transactions: Domain<wire::Id, u16>,
 }
 
 impl Layout {
@@ -39,7 +39,7 @@ impl Layout {
             ));
         }
         let branches = Domain::try_new(count).map_err(storage::Error::Branches)?;
-        let ids = Domain::try_new(tx::Id::CAPACITY).map_err(storage::Error::Transactions)?;
+        let ids = Domain::try_new(wire::Id::CAPACITY).map_err(storage::Error::Transactions)?;
         Ok(Self {
             lanes,
             branches,
@@ -55,7 +55,7 @@ impl Layout {
         self.branches
     }
 
-    pub(in crate::storage) const fn transactions(self) -> Domain<tx::Id, u16> {
+    pub(in crate::storage) const fn transactions(self) -> Domain<wire::Id, u16> {
         self.transactions
     }
 }

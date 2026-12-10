@@ -3,7 +3,7 @@ use std::mem;
 use dope::net::link::egress::data;
 use o3::buffer::{self, storage::inline};
 
-use crate::wire::{frames, tx::Id};
+use crate::wire::{Id, frames};
 
 mod lease;
 mod live;

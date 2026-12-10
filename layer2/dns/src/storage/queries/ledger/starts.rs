@@ -18,7 +18,7 @@ use crate::{
     net::entropy,
     query::family,
     storage::queries::{Finish, Index, Submission, index, ledger, state, stream, tx},
-    wire::{frames, tx::Id},
+    wire::{Id, frames},
 };
 
 #[must_use = "a located DNS request remains pending until acquired"]

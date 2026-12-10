@@ -105,14 +105,6 @@ pub struct Handle<'app, 's, 'd: 'app, R: ?Sized, const LANES: usize, const ADDRE
 impl<'app, 's, 'd, R: ?Sized, const LANES: usize, const ADDRESSES: usize>
     Handle<'app, 's, 'd, R, LANES, ADDRESSES>
 {
-    /// Borrows this resolver for a shorter application scope in the same driver.
-    pub fn reborrow(&self) -> Handle<'_, 's, 'd, R, LANES, ADDRESSES> {
-        Handle {
-            state: self.state,
-            bound: self.bound.borrow(),
-        }
-    }
-
     pub fn discovery<P: refresh::Policy>(
         &self,
         token: &mut region::Token<region::Identity<'d, 1>>,

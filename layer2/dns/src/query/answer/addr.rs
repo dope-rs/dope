@@ -1,18 +1,13 @@
 use std::net;
 
-use dope::manifold::service;
-use o3::depot::array::{self, copy};
+use dope::manifold::service::{self, address::Set};
+use o3::depot::array;
 
-#[repr(transparent)]
-#[derive(Debug)]
-pub(crate) struct Addresses<const N: usize> {
-    values: copy::Vec<net::IpAddr, N>,
-}
+use crate::query::family;
 
-pub(crate) enum Insert {
-    Added,
-    Present,
-    Full,
+pub(crate) enum Addresses<const N: usize> {
+    Four(Set<net::Ipv4Addr, N>),
+    Six(Set<net::Ipv6Addr, N>),
 }
 
 impl<const N: usize> Addresses<N> {
@@ -24,52 +19,44 @@ impl<const N: usize> Addresses<N> {
         );
     };
 
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(version: family::Version) -> Self {
         let () = Self::VALID;
-        Self {
-            values: copy::Vec::new(),
+        match version {
+            family::Version::Four => Self::Four(Set::default()),
+            family::Version::Six => Self::Six(Set::default()),
         }
     }
 
-    pub(crate) fn singleton(value: net::IpAddr) -> Self {
-        let () = Self::VALID;
-        Self {
-            values: copy::Vec::from_one(value),
+    pub(crate) fn try_insert(
+        &mut self,
+        data: &[u8],
+    ) -> Result<Result<(), array::Error>, family::Error> {
+        match self {
+            Self::Four(set) => Ok(set.try_insert(net::Ipv4Addr::from(
+                family::Version::Four.octets::<4>(data)?,
+            ))),
+            Self::Six(set) => Ok(set.try_insert(net::Ipv6Addr::from(
+                family::Version::Six.octets::<16>(data)?,
+            ))),
         }
     }
 
-    pub(crate) fn insert(&mut self, value: net::IpAddr) -> Insert {
-        if self.values.contains(&value) {
-            return Insert::Present;
+    pub(crate) fn try_concat(
+        &self,
+        other: Option<&Self>,
+    ) -> Result<Set<net::IpAddr, N>, array::Error> {
+        match (self, other) {
+            (Self::Four(set), None) => Set::try_join(Some(set), None),
+            (Self::Six(set), None) => Set::try_join(None, Some(set)),
+            (Self::Four(four), Some(Self::Six(six))) => Set::try_join(Some(four), Some(six)),
+            _ => unreachable!("family"),
         }
-        let Some(vacant) = self.values.vacancy() else {
-            return Insert::Full;
-        };
-        vacant.insert(value);
-        Insert::Added
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.values.len()
-    }
-
-    pub(crate) fn bind(
-        self,
-        port: u16,
-    ) -> array::Vec<service::Endpoint<net::SocketAddr, net::SocketAddr>, N> {
-        let mut peers = array::Vec::new();
-        peers.map_from(&self.values, |address| {
-            let addr = net::SocketAddr::new(*address, port);
-            service::Endpoint::new(addr, addr)
-        });
-        peers
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.values.is_empty()
-    }
-
-    pub(crate) fn as_slice(&self) -> &[net::IpAddr] {
-        &self.values
+        match self {
+            Self::Four(set) => set.as_slice().is_empty(),
+            Self::Six(set) => set.as_slice().is_empty(),
+        }
     }
 }

@@ -42,7 +42,7 @@ fn tcp_quiet_selection() {
             let now = core.driver_ref().clock().now();
             let (result, ()) = PROPAGATE.lend(core, owner, |core, head| {
                 let resolver = head.root_client();
-                let mut session = match Session::admit(core, head, Some(now.into())) {
+                let mut session = match Session::admit(core, head, (now.into(), TIMEOUT)) {
                     Ok(session) => session,
                     Err(done) => return (done, ()),
                 };
@@ -59,8 +59,7 @@ fn tcp_quiet_selection() {
                     run: &run,
                     next: &next,
                 };
-                let done =
-                    session.with_at_for(app, TIMEOUT, |app| server.drive(app, now.into(), &run));
+                let done = session.with_app(app, |app| server.drive(app, now.into(), &run));
                 (done, ())
             });
             Ok::<_, Setup>(result)

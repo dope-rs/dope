@@ -33,7 +33,15 @@ pub(in crate::wire) struct Bound<'packet, 'id> {
 #[derive(Clone, Copy)]
 pub(in crate::wire) struct Name<'id> {
     offset: Offset,
+    /// Inline start, sole pointer target, or `u16::MAX` for a prefixed pointer.
+    anchor: Offset,
     packet: region::Identity<'id>,
+}
+
+impl Name<'_> {
+    fn is_at_inline(self, other: Self) -> bool {
+        self.anchor == other.offset && other.anchor == other.offset
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -43,24 +51,6 @@ pub(in crate::wire) struct Record<'id> {
     class: records::Class,
     ttl: u32,
     pub(in crate::wire) data: raw::Span<'id>,
-}
-
-/// The exact immutable record sequence already traversed by a checked cursor.
-pub(in crate::wire) struct Records<'packet, 'id> {
-    cursor: raw::Cursor<'packet, 'id, raw::Validated>,
-    left: u16,
-}
-
-impl<'id> Iterator for Records<'_, 'id> {
-    type Item = Record<'id>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.left == 0 {
-            return None;
-        }
-        self.left -= 1;
-        Some(validated(self.cursor.record()))
-    }
 }
 
 /// Callers discard this traversal on its first error.
@@ -127,8 +117,12 @@ impl<'packet, 'id> Bound<'packet, 'id> {
     pub(in crate::wire) fn eq_host(
         self,
         name: Name<'id>,
+        question: Name<'id>,
         expected: &crate::host::Name,
     ) -> Result<bool, error::Packet> {
+        if name.is_at_inline(question) {
+            return Ok(true);
+        }
         self.labels(name).matches(expected.labels().map(Ok))
     }
 
@@ -184,6 +178,9 @@ impl<'packet, 'id> Bound<'packet, 'id> {
         actual: Name<'id>,
         expected: Name<'id>,
     ) -> Result<bool, error::Packet> {
+        if actual.is_at_inline(expected) || expected.is_at_inline(actual) {
+            return Ok(true);
+        }
         self.labels(actual).matches(self.labels(expected))
     }
 
@@ -212,6 +209,7 @@ impl<'packet, 'id> Bound<'packet, 'id> {
         let Name {
             offset,
             packet: _proof,
+            ..
         } = name;
         Labels {
             packet: self.packet,
@@ -231,8 +229,8 @@ impl<'id> Record<'id> {
         self.kind
     }
 
-    pub(in crate::wire) const fn class(self) -> records::Class {
-        self.class
+    pub(in crate::wire) fn is_in(self, kind: records::Kind) -> bool {
+        self.kind == kind && self.class == records::Class::IN
     }
 
     pub(in crate::wire) const fn ttl(self) -> u32 {
@@ -337,7 +335,7 @@ fn bytes<'packet>(
 }
 
 const _: () = {
-    assert!(mem::size_of::<Name<'static>>() == mem::size_of::<u16>());
+    assert!(mem::size_of::<Name<'static>>() == 2 * mem::size_of::<u16>());
     assert!(mem::size_of::<Record<'static>>() == 16);
     assert!(mem::size_of::<raw::Cursor<'static, 'static>>() == 3 * mem::size_of::<usize>());
     assert!(

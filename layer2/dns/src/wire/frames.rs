@@ -5,7 +5,7 @@ use o3::buffer::{self, bytes, pool, storage::inline};
 use crate::{
     query::family,
     storage::queries::tx::Epoch,
-    wire::{cookies, records, tx},
+    wire::{Id, cookies, records},
 };
 
 const LEGACY_DATAGRAM_BYTES: usize = 512;
@@ -26,24 +26,20 @@ pub(crate) const MAX_STREAM_FRAME_BYTES: usize =
 type Buffer = pool::Cursor<pool::Width<MAX_QUERY_BYTES>>;
 
 pub(crate) struct Datagram {
-    id: tx::Id,
+    id: Id,
     /// Preserves allocation identity through delayed transport settlement.
     epoch: Epoch,
     buffer: Buffer,
 }
 
 pub(crate) struct Builder<'a> {
-    id: tx::Id,
+    id: Id,
     name: &'a crate::host::Name,
     family: family::Version,
 }
 
 impl<'a> Builder<'a> {
-    pub(crate) const fn new(
-        id: tx::Id,
-        name: &'a crate::host::Name,
-        family: family::Version,
-    ) -> Self {
+    pub(crate) const fn new(id: Id, name: &'a crate::host::Name, family: family::Version) -> Self {
         Self { id, name, family }
     }
 
@@ -133,7 +129,7 @@ impl<'a> Builder<'a> {
 }
 
 impl Datagram {
-    pub(crate) const fn transaction(&self) -> (tx::Id, Epoch) {
+    pub(crate) const fn transaction(&self) -> (Id, Epoch) {
         (self.id, self.epoch)
     }
 }

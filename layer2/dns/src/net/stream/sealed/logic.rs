@@ -89,13 +89,6 @@ impl<'life, 's, 'd, ID: Identity, const LANES: usize, const N: usize>
     fn reject(close: &impl close::Request) {
         close.request(close::Directive::reconnect(close::Reason::Protocol));
     }
-
-    fn fail(&self, cause: codec::Error, id: conn::Id<'d, ID>, close: &impl close::Request) {
-        if let Some(bind) = self.bind(id) {
-            self.retire(bind, Some(error::Kind::Stream(cause)));
-        }
-        Self::reject(close);
-    }
 }
 
 impl<'d, ID: Identity, const LANES: usize, const N: usize> session::Observation<'d, Self, (), ID>
@@ -145,6 +138,8 @@ where
     type Codec = codec::Prefix;
     type Pending = Infallible;
 
+    const DRIVER_ADMISSION: bool = true;
+
     fn codec(&self) -> &Self::Codec {
         &self.codec
     }
@@ -154,58 +149,52 @@ where
         conn: &mut session::Connection<'w, 'd, ID, Self, W>,
         output: Destination<'_, 'd, Self::Send, ID>,
         _: &resident::Budget<'d>,
-        work: &mut A,
+        _: &mut A,
         close: &conn::Closing,
         driver: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
+        const { assert!(codec::MAX_FRAME <= transfer::MAX_BYTES) };
         let id = output.id();
-        if !conn.next(work, false)? {
-            return Ok(false);
-        }
-        {
-            let (storage, _, _, _) = conn.parts();
-            let count = codec::Prefix::required(storage.as_ref());
-            if storage.as_ref().len() < count.get() {
-                conn.direct();
-                return conn.wait(Some(count.get()));
-            }
-            match buffer::raw::Input::from(storage)
-                .try_prefix::<{ transfer::MAX_BYTES as u32 }>(size_of::<u16>(), count)
-            {
-                Ok(selected) => {
-                    'packet: {
-                        let Some(bind) = self.bind(id) else {
-                            Self::reject(close);
-                            break 'packet;
-                        };
-                        let now = driver.driver_ref().clock().now();
-                        let frame = selected.view();
-                        let status = match try_stream(
-                            &self.root.queries,
-                            driver.state_token(),
-                            bind.server,
-                            frame.as_slice(),
-                            now,
-                        ) {
-                            Ok(status) => status,
-                            Err(cause) => {
-                                self.retire(
-                                    bind,
-                                    Some(error::Kind::Malformed(error::Malformed::Packet(cause))),
-                                );
-                                Self::reject(close);
-                                break 'packet;
-                            }
-                        };
-                        if let Some(reason) = bind.close(status) {
-                            close.request(close::Directive::reconnect(reason));
-                        }
-                    }
-                    selected.commit();
+        let (storage, _, _, _) = conn.parts();
+        let bytes = storage.as_ref();
+        let count = codec::Prefix::required(bytes);
+        let Some(frame) = bytes.get(codec::HEADER..count.get() as usize) else {
+            conn.direct();
+            return conn.wait(Some(count.get() as usize));
+        };
+        'packet: {
+            let Some(bind) = self.bind(id) else {
+                Self::reject(close);
+                break 'packet;
+            };
+            let now = driver.driver_ref().clock().now();
+            let status = match try_stream(
+                &self.root.queries,
+                driver.state_token(),
+                bind.server,
+                frame,
+                now,
+            ) {
+                Ok(status) => status,
+                Err(cause) => {
+                    self.retire(
+                        bind,
+                        Some(error::Kind::Malformed(error::Malformed::Packet(cause))),
+                    );
+                    Self::reject(close);
+                    break 'packet;
                 }
-                Err(error) => self.fail(codec::Error::Input(error), id, close),
+            };
+            if let Some(reason) = bind.close(status) {
+                close.request(close::Directive::reconnect(reason));
             }
         }
+        // SAFETY: the unchanged exclusive source contains the complete bounded frame.
+        unsafe {
+            buffer::raw::Input::from(storage)
+                .prefix::<{ transfer::MAX_BYTES as u32 }>(codec::HEADER, count)
+        }
+        .commit();
         *conn.direct() = response::raw::Pending::default();
         Ok(true)
     }
@@ -215,16 +204,16 @@ where
         conn: &mut session::Connection<'w, 'd, ID, Self, W>,
         output: Destination<'_, 'd, Self::Send, ID>,
         _: &resident::Budget<'d>,
-        work: &mut A,
+        _: &mut A,
         close: &impl close::Request,
         _: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
-        if conn.admit(work).is_pending() {
-            return Ok(false);
-        }
         let (storage, _, _, _) = conn.parts();
-        if let Err(error) = codec::Prefix::finish(storage.as_ref()) {
-            self.fail(error, output.id(), close);
+        if let Err(cause) = codec::Prefix::finish(storage.as_ref()) {
+            if let Some(bind) = self.bind(output.id()) {
+                self.retire(bind, Some(error::Kind::Stream(cause)));
+            }
+            Self::reject(close);
         }
         *conn.clear(&self.codec) = response::raw::Pending::default();
         Ok(true)

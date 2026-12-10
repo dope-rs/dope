@@ -1,10 +1,10 @@
-use std::{convert::Infallible, marker};
+use std::{convert::Infallible, iter, marker, num::NonZero, ops};
 
 use crate::wire::response::aliases::Chain;
 use o3::base::cell::region;
 
 use crate::wire::packet::{
-    self, Bound, Labels, Name, Offset, Packet, Part, Read, Record, Records, error, records,
+    self, Bound, Labels, Name, Offset, Packet, Part, Read, Record, error, records,
 };
 
 #[derive(Clone, Copy)]
@@ -226,27 +226,36 @@ impl<'packet, 'id, M: Mode> Cursor<'packet, 'id, M> {
     pub(in crate::wire) fn name(&mut self) -> Result<Name<'id>, M::Error> {
         let offset = self.position;
         let mut prefix = 0usize;
-        loop {
-            // SAFETY: unchecked cursors are retained only by a validated Records traversal.
+        let anchor = loop {
+            let position = self.position;
+            // SAFETY: unchecked cursors retain the exact immutable record traversal.
             let part = unsafe {
                 Label {
                     packet: self.packet.packet,
-                    position: self.position,
+                    position,
                 }
                 .decode::<M>()?
             };
             self.position = part.end();
-            let Part::Label(label) = part else {
-                break;
+            let label = match part {
+                Part::Pointer { target, .. } => {
+                    break if position == offset {
+                        target
+                    } else {
+                        Offset::new(u16::MAX)
+                    };
+                }
+                Part::Label(label) => label,
             };
             if label.bytes.is_empty() {
-                break;
+                break offset;
             }
             prefix += label.bytes.len() + 1;
             M::prefix(prefix + 1)?;
-        }
+        };
         Ok(Name {
             offset,
+            anchor,
             packet: self.packet.proof,
         })
     }
@@ -310,23 +319,54 @@ pub(in crate::wire) struct Cursor<'packet, 'id, M = Checked> {
     pub(super) mode: marker::PhantomData<M>,
 }
 
-impl<'packet, 'id> Cursor<'packet, 'id> {
+pub(in crate::wire) struct Answers<'id> {
+    first: Option<Record<'id>>,
+    rest: ops::Range<Offset>,
+}
+
+impl<'id> Answers<'id> {
     pub(in crate::wire) fn records(
+        self,
+        packet: Bound<'_, 'id>,
+    ) -> impl Iterator<Item = Record<'id>> {
+        let mut cursor = Cursor::<Validated> {
+            packet,
+            position: self.rest.start,
+            mode: marker::PhantomData,
+        };
+        self.first.into_iter().chain(iter::from_fn(move || {
+            (cursor.position != self.rest.end).then(|| packet::validated(cursor.record()))
+        }))
+    }
+}
+
+impl<'packet, 'id> Cursor<'packet, 'id> {
+    pub(in crate::wire) fn answers<'storage>(
         &mut self,
         count: u16,
-        chain: &mut Chain<'id>,
-    ) -> Result<Records<'packet, 'id>, error::Packet> {
-        let start = *self;
+        chain: Chain<'storage, 'id>,
+    ) -> Result<(Answers<'id>, Result<Chain<'storage, 'id>, NonZero<u16>>), error::Packet> {
+        let mut chain = Ok(chain);
+        let mut answers = Answers {
+            first: None,
+            rest: self.position..self.position,
+        };
         for _ in 0..count {
-            chain.record(self.record()?, self.packet)?;
+            let record = self.record()?;
+            if record.is_in(records::Kind::CNAME) {
+                let target = record.name(self.packet)?;
+                chain = match chain {
+                    Ok(chain) => chain.push(record, target),
+                    Err(actual) => Err(actual.saturating_add(1)),
+                };
+            } else {
+                if answers.first.is_none() {
+                    answers.first = Some(record);
+                    answers.rest.start = self.position;
+                }
+                answers.rest.end = self.position;
+            }
         }
-        Ok(Records {
-            cursor: Cursor {
-                packet: start.packet,
-                position: start.position,
-                mode: marker::PhantomData,
-            },
-            left: count,
-        })
+        Ok((answers, chain))
     }
 }

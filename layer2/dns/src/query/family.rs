@@ -1,5 +1,3 @@
-use std::net;
-
 use crate::wire::records;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,28 +29,14 @@ impl Version {
         }
     }
 
-    pub(crate) fn decode(self, data: &[u8]) -> Result<net::IpAddr, Error> {
-        match self {
-            Self::Four => {
-                let [a, b, c, d] = data else {
-                    return Err(Error {
-                        version: self,
-                        actual: data.len(),
-                        expected: 4,
-                    });
-                };
-                Ok(net::IpAddr::from([*a, *b, *c, *d]))
-            }
-            Self::Six => {
-                let Ok(bytes) = <[u8; 16]>::try_from(data) else {
-                    return Err(Error {
-                        version: self,
-                        actual: data.len(),
-                        expected: 16,
-                    });
-                };
-                Ok(net::IpAddr::from(bytes))
-            }
+    pub(crate) fn octets<const N: usize>(self, data: &[u8]) -> Result<[u8; N], Error> {
+        match data.try_into() {
+            Ok(bytes) => Ok(bytes),
+            Err(_) => Err(Error {
+                version: self,
+                actual: data.len(),
+                expected: N,
+            }),
         }
     }
 

@@ -5,7 +5,7 @@ use std::mem;
 use crate::{
     lookup::error,
     query::{answer::reply, family},
-    wire::{Offset, cookies, packet, records, tx},
+    wire::{Id, Offset, cookies, packet, records},
 };
 
 const HEADER_BYTES: Offset = Offset::new(12);
@@ -31,7 +31,7 @@ struct Envelope<'packet, const N: usize> {
 
 pub(crate) struct Decoder<'packet> {
     packet: packet::Packet<'packet>,
-    transaction: tx::Id,
+    transaction: Id,
 }
 
 impl<'packet> Decoder<'packet> {
@@ -44,14 +44,14 @@ impl<'packet> Decoder<'packet> {
                 required: TRANSACTION_BYTES,
             });
         };
-        let id = tx::Id::from_wire(u16::from_be_bytes([*a, *b]));
+        let id = Id::from_wire(u16::from_be_bytes([*a, *b]));
         Ok(Self {
             packet,
             transaction: id,
         })
     }
 
-    pub(crate) const fn transaction(&self) -> tx::Id {
+    pub(crate) const fn transaction(&self) -> Id {
         self.transaction
     }
 
@@ -138,9 +138,9 @@ impl<'packet> Decoder<'packet> {
             });
         }
 
-        let mut chain = aliases::Chain::new();
-        let records = cursor
-            .records(answer, &mut chain)
+        let mut storage = mem::MaybeUninit::uninit();
+        let (answers, chain) = cursor
+            .answers(answer, aliases::Chain::new(&mut storage))
             .map_err(error::Malformed::Packet)?;
         let mut ext = 0u8;
         let mut opt = false;
@@ -182,14 +182,13 @@ impl<'packet> Decoder<'packet> {
         let code = u16::from(ext) << 4 | (flags & 0x000f);
         let reply = if flags & 0x0200 != 0 {
             reply::Reply::Truncated
-        } else if let Some(error) = chain.take() {
-            reply::Reply::Malformed(error)
         } else {
-            match code {
-                0 => chain.resolve(packet, records, name, family)?,
-                3 => reply::Reply::NameError,
-                5 => reply::Reply::Refused,
-                code => reply::Reply::Server { code },
+            match (chain, code) {
+                (Err(actual), _) => reply::Reply::Malformed(aliases::overflow(actual)),
+                (Ok(chain), 0) => chain.resolve(packet, answers, (qname, name), family)?,
+                (_, 3) => reply::Reply::NameError,
+                (_, 5) => reply::Reply::Refused,
+                (_, code) => reply::Reply::Server { code },
             }
         };
         Ok(Envelope {

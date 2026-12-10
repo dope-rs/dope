@@ -9,6 +9,7 @@ const A: u16 = 1;
 const CNAME: u16 = 5;
 const COOKIE: u16 = 10;
 const QOFF: usize = 12;
+pub const QUESTION: &[u8] = &[0xc0, QOFF as u8];
 const LIMIT: Duration = Duration::from_secs(3);
 const COOKIE_BYTES: [u8; 32] = [b's'; 32];
 
@@ -22,10 +23,12 @@ struct Query<B> {
 #[derive(Clone, Copy)]
 pub enum Reply<'a> {
     Addrs(&'a [[u8; 4]], bool, bool),
+    Family,
     Alias(Option<[u8; 4]>, &'a [u8]),
-    Aliases([&'a [u8]; 2]),
+    Aliases([(&'a [u8], &'a [u8]); 2]),
+    Interleaved,
     Empty,
-    Cut(u8),
+    Repeated(u8, bool),
     Refused,
     Name,
 }
@@ -86,9 +89,11 @@ impl<B: AsRef<[u8]>> Query<B> {
         let edns = matches!(reply, Reply::Addrs(_, _, true));
         let count = match reply {
             Reply::Addrs(vals, root, _) => vals.len() + usize::from(root),
+            Reply::Family => 1,
             Reply::Alias(addr, _) => 1 + usize::from(addr.is_some()),
             Reply::Aliases(_) => 3,
-            Reply::Cut(count) => usize::from(count),
+            Reply::Interleaved => 4,
+            Reply::Repeated(count, _) => usize::from(count),
             Reply::Empty | Reply::Refused | Reply::Name => 0,
         };
         let count = u8::try_from(count).map_err(Server::Length)?;
@@ -97,39 +102,48 @@ impl<B: AsRef<[u8]>> Query<B> {
             Reply::Name => 3,
             _ => 0,
         };
-        let cut = u16::from(matches!(reply, Reply::Cut(_))) << 9;
+        let cut = u16::from(matches!(reply, Reply::Repeated(_, true))) << 9;
         let flags: u16 = 0x8180 | cut | code;
         let mut out = Vec::from([buf[0], buf[1]]);
         out.extend_from_slice(&flags.to_be_bytes());
         out.extend_from_slice(&[0, 1, 0, count, 0, 0, 0, u8::from(client.is_some() || edns)]);
         out.extend_from_slice(&buf[QOFF..self.end]);
-        let owner = [0xc0, QOFF as u8];
         match reply {
+            Reply::Family => {
+                let value: &[u8] = if self.kind == A { &[0; 4] } else { &[0; 16] };
+                record(&mut out, QUESTION, self.kind, value)?;
+            }
             Reply::Addrs(vals, root, _) => {
                 if root {
                     record(&mut out, &[0], A, &[198, 51, 100, 9])?;
                 }
                 for value in vals {
-                    record(&mut out, &owner, A, value)?;
+                    record(&mut out, QUESTION, A, value)?;
                 }
             }
             Reply::Alias(addr, alias) => {
-                let pos = out.len() + 12;
-                record(&mut out, &owner, CNAME, alias)?;
+                record(&mut out, QUESTION, CNAME, alias)?;
                 if let Some(addr) = addr {
+                    let pos = out.len() - alias.len();
                     record(&mut out, &ptr(pos)?, A, &addr)?;
                 }
             }
-            Reply::Aliases(aliases) => {
-                let pos = out.len() + 12;
-                for alias in aliases {
-                    record(&mut out, &owner, CNAME, alias)?;
-                }
+            Reply::Aliases([(first, alias), (second, other)]) => {
+                record(&mut out, first, CNAME, alias)?;
+                let pos = out.len() - alias.len();
+                record(&mut out, second, CNAME, other)?;
                 record(&mut out, &ptr(pos)?, A, &[192, 0, 2, 2])?;
             }
-            Reply::Cut(count) => {
+            Reply::Interleaved => {
+                let owner = ptr(out.len())?;
+                record(&mut out, b"\x04edge\x07example\0", A, &[192, 0, 2, 1])?;
+                record(&mut out, QUESTION, CNAME, &owner)?;
+                record(&mut out, b"\x04else\xc0\x0d", A, &[])?;
+                record(&mut out, &owner, A, &[192, 0, 2, 2])?;
+            }
+            Reply::Repeated(count, _) => {
                 for _ in 0..count {
-                    record(&mut out, &owner, CNAME, b"\x04edge\x07example\0")?;
+                    record(&mut out, QUESTION, CNAME, b"\x04edge\x07example\0")?;
                 }
             }
             Reply::Empty | Reply::Refused | Reply::Name => {}
@@ -203,7 +217,7 @@ impl Alter {
             Self::Forward => {
                 let pos = buf
                     .windows(2)
-                    .position(|part| part == [0xc0, QOFF as u8])
+                    .position(|part| part == QUESTION)
                     .ok_or(Server::Pointer)?;
                 *buf.get_mut(pos..)
                     .and_then(<[u8]>::first_chunk_mut::<2>)
@@ -211,7 +225,10 @@ impl Alter {
             }
             Self::AliasConflict => {
                 *buf = query.reply(
-                    Reply::Aliases([b"\x04edge\x07example\0", b"\x04next\x07example\0"]),
+                    Reply::Aliases([
+                        (QUESTION, b"\x04edge\x07example\0"),
+                        (QUESTION, b"\x04next\x07example\0"),
+                    ]),
                     true,
                 )?;
             }
@@ -331,7 +348,11 @@ impl Mode<'_> {
                         Reply::Empty
                     }
                 }
-                Self::Reply(reply) if query.kind == A || matches!(reply, Reply::Name) => reply,
+                Self::Reply(reply)
+                    if query.kind == A || matches!(reply, Reply::Name | Reply::Family) =>
+                {
+                    reply
+                }
                 Self::Reply(_) => Reply::Empty,
                 Self::Follow(alias) if query.kind == A => {
                     self = Self::Reply(Reply::Addrs(&[[192, 0, 2, 12]], false, false));
@@ -366,10 +387,10 @@ impl Mode<'_> {
                     )
                 }
                 Self::Cookie(_) if query.kind == A => Reply::Addrs(&[[192, 0, 2, 8]], false, false),
-                Self::Partial => Reply::Cut(0),
-                Self::Stream(_) if query.kind == A => Reply::Cut(33),
+                Self::Partial => Reply::Repeated(0, true),
+                Self::Stream(_) if query.kind == A => Reply::Repeated(33, true),
                 Self::Stream(_) => Reply::Empty,
-                Self::Malformed(_) | Self::Close(_) if query.kind == A => Reply::Cut(0),
+                Self::Malformed(_) | Self::Close(_) if query.kind == A => Reply::Repeated(0, true),
                 Self::Malformed(_) | Self::Close(_) | Self::Cookie(_) | Self::Code(_) => {
                     Reply::Empty
                 }

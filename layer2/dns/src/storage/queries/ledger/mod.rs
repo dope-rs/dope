@@ -11,7 +11,7 @@ use crate::{
     query::family,
     storage,
     storage::queries::{Index, index, state, stream, tx},
-    wire::tx::Id,
+    wire::Id,
 };
 
 mod registry;

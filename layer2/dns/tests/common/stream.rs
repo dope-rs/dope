@@ -170,7 +170,7 @@ impl Server<'_> {
     ) -> Result<(), Advance<'run>> {
         loop {
             let done = app
-                .drive_on(
+                .drive(
                     (now, TIMEOUT),
                     Until {
                         server: &mut self,

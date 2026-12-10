@@ -1,4 +1,4 @@
-use crate::wire::tx::Id;
+use crate::wire::Id;
 
 /// A connection-owned, non-wrapping permutation cursor over the complete DNS
 /// transaction-ID space. Request rollback never rewinds it.

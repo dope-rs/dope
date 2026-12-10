@@ -3,12 +3,12 @@ use o3::{
     depot::index::{bitmap::Fill, set},
 };
 
-use crate::{config, storage::queries::index, wire::tx};
+use crate::{config, storage::queries::index, wire};
 
 /// Immutable configuration and transaction storage borrowed by one resolver state.
 pub struct Store {
     pub(in crate::storage) config: config::Validated,
-    pub(in crate::storage) ids: set::State<tx::Id, u16, 2, set::Disjoint>,
+    pub(in crate::storage) ids: set::State<wire::Id, u16, 2, set::Disjoint>,
     pub(in crate::storage) pending: set::State<index::Branch, u16, { config::MAX_SERVERS + 1 }>,
 }
 

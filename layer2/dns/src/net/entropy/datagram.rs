@@ -3,7 +3,7 @@ use std::mem;
 use dope::runtime::random::{self, Domain, Namespace};
 use random::Entropy;
 
-use crate::wire::{cookies, tx};
+use crate::wire::{self, cookies};
 
 const DATAGRAM_DOMAIN: Domain = Namespace::new(*b"dns\0dgr\0").fixed();
 
@@ -26,9 +26,9 @@ impl<'d> Datagram<'d> {
         Self { root }
     }
 
-    pub(crate) fn start(&self, cursor: u64) -> tx::Id {
+    pub(crate) fn start(&self, cursor: u64) -> wire::Id {
         let [_, _, _, _, _, _, a, b] = self.root.word::<TRANSACTION_LANE>(cursor).into_bytes();
-        tx::Id::from_bytes([a, b])
+        wire::Id::from_bytes([a, b])
     }
 
     pub(crate) fn cookie(&self, input: u64) -> cookies::Client {

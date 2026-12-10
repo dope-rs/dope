@@ -6,7 +6,7 @@ use o3::base::time::{Nanos, Unix};
 use crate::{
     config, host,
     lookup::{self, error},
-    query::{answer::addr, family},
+    query::family,
     storage::queries::{Entry, state},
 };
 
@@ -60,59 +60,29 @@ impl<'s, const N: usize> Query<'s, N> {
         &self,
         now: Instant,
     ) -> Option<Result<state::Answer<N>, error::Kind>> {
-        if self
-            .branches
-            .iter()
-            .any(|row| matches!(row.value, state::Branch::Active(_)))
-        {
-            return None;
-        }
-        let mut answer: Option<state::Answer<N>> = None;
-        let mut cap = None;
-        let mut failed: Option<error::Kind> = None;
-        for branch in &self.branches {
-            match &branch.value {
-                state::Branch::Done {
-                    addresses: values,
-                    valid_until: until,
-                } => {
-                    let answer = answer.get_or_insert_with(|| state::Answer {
-                        addresses: addr::Addresses::new(),
-                        started_at: self.started_at,
-                        completed_at: now,
-                        valid_until: *until,
-                    });
-                    answer.valid_until = answer.valid_until.min(*until);
-                    for &value in values.as_slice() {
-                        match answer.addresses.insert(value) {
-                            addr::Insert::Added | addr::Insert::Present => {}
-                            addr::Insert::Full => {
-                                cap = Some(answer.addresses.len() + 1);
-                            }
-                        }
-                    }
-                }
-                state::Branch::Failed(kind)
-                    if failed.is_none_or(|prior| kind.is_terminal() && !prior.is_terminal()) =>
-                {
-                    failed = Some(*kind);
-                }
-                state::Branch::Failed(_) | state::Branch::Empty => {}
-                state::Branch::Active(_) => {
-                    return None;
-                }
-            }
-        }
-        if let Some(actual) = cap {
-            return Some(Err(error::Kind::Capacity { limit: N, actual }));
-        }
-        if let Some(kind) = failed {
-            return Some(Err(kind));
-        }
+        use state::Branch::{Active, Done, Empty, Failed};
+
+        let [four, six] = &self.branches;
+        let (head, tail, until) = match (&four.value, &six.value) {
+            (Active(_), _) | (_, Active(_)) => return None,
+            (Failed(a), Failed(b)) if b.is_terminal() && !a.is_terminal() => return Some(Err(*b)),
+            (Failed(kind), _) | (_, Failed(kind)) => return Some(Err(*kind)),
+            (Empty, Empty) => return Some(Err(error::Kind::Empty)),
+            (Done(addrs, until), Empty) | (Empty, Done(addrs, until)) => (addrs, None, *until),
+            (Done(addrs, first), Done(tail, last)) => (addrs, Some(tail), (*first).min(*last)),
+        };
         Some(
-            answer
-                .filter(|answer| !answer.addresses.is_empty())
-                .ok_or(error::Kind::Empty),
+            head.try_concat(tail)
+                .map(|addrs| state::Answer {
+                    addresses: addrs,
+                    started_at: self.started_at,
+                    completed_at: now,
+                    valid_until: until,
+                })
+                .map_err(|err| error::Kind::Capacity {
+                    limit: err.capacity,
+                    actual: N + 1,
+                }),
         )
     }
 
