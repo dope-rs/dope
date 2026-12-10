@@ -2,7 +2,6 @@ use dope::core::driver::route::KeyTag;
 use dope_tls::tls::Tls;
 use rustls::ServerConnection;
 type Wire = Tls<ServerConnection>;
-use crate::common::fiber::Bound;
 use dope::core::driver::settings::claim::Needs;
 use dope::core::executor::{Build as _, session::PROPAGATE};
 use dope_test::harness::scenario::TIMEOUT;
@@ -13,11 +12,8 @@ use dope_test::reclaim::Reports;
 use std::io;
 use std::net::Shutdown;
 
+use dope::core::driver::{route::table::conn::Capacity, storage};
 use dope::core::io::transfer::Length as _;
-use dope::core::{
-    driver::{route::table::conn::Capacity, storage},
-    io::socket,
-};
 use dope::manifold::network::listener;
 use dope::manifold::network::wire::terminal;
 use dope::manifold::timing::Balanced;
@@ -25,7 +21,7 @@ use dope::net::tcp::Tcp;
 use dope::runtime::random::HashState;
 use dope_fiber::net::{
     error::read,
-    server::{Config, Listener, Plan},
+    server::{Listener, Plan},
 };
 use dope_test::harness::peer;
 use dope_tls::Error;
@@ -48,7 +44,7 @@ enum Input {
 fn assert_end(input: Input) {
     {
         let (end, pubkey) = Peer::try_server().expect("TLS fixture initialization");
-        let (bound, addr) = Bound::try_new().expect("reserve TLS listener").into_parts();
+        let bound = Peer::bind().expect("reserve TLS listener");
         let capacity = Capacity::fixed::<1>();
         let plan = Plan::<Wire>::try_new(capacity).expect("listener storage");
         let config = Needs::from_tree(&plan)
@@ -66,19 +62,9 @@ fn assert_end(input: Input) {
                 let store = plan
                     .try_build(core.driver().storage())
                     .expect("listener port must initialize");
-                let config = Config {
-                    direct_flights: 1.into(),
-                    bind: addr,
-                    backlog: socket::Backlog::fixed::<16>(),
-                    stream: Default::default(),
-                    transport: Default::default(),
-                    egress: Default::default(),
-                    bound,
-                    wire: {
-                        let Ok(edge) = plan.wire_domain().bind(end);
-                        edge
-                    },
-                };
+                let Ok(wire) = plan.wire_domain().bind(end);
+                let config = Peer::config(bound, 1, wire);
+                let addr = config.bind;
                 let mut rejected = Vec::new();
                 let watch = listener::Watch::new();
                 let pool = Listener::<KeyTag<0>, Tcp, Wire, _>::adopt(
@@ -130,15 +116,18 @@ fn assert_end(input: Input) {
                                 }
                             },
                             |client| {
-                                let driven = PROPAGATE.run_for(core, App { pool }, TIMEOUT, |app| {
-                                    let stream = app.drive(dope_fiber::fiber!('_ => async move {
-                                        accept.accept().await
-                                    }));
+                                let driven = PROPAGATE.run(core, App { pool }, TIMEOUT, |app| {
+                                    let stream = app.drive(
+                                        (),
+                                        dope_fiber::fiber!('_ => async move {
+                                            accept.accept().await
+                                        }),
+                                    );
                                     let stream = stream.expect("drive TLS connection accept");
                                     let mut stream = stream.ok().expect("accept TLS connection");
 
                                     {
-                                        let plain = app.drive(stream.read());
+                                        let plain = app.drive((), stream.read());
                                         let plain =
                                             plain.expect("drive authenticated plaintext read");
                                         let mut plain = plain
@@ -159,7 +148,7 @@ fn assert_end(input: Input) {
                                         assert!(plain.is_empty());
                                     }
 
-                                    let result = app.drive(stream.read());
+                                    let result = app.drive((), stream.read());
                                     let cause = {
                                         result
                                             .expect("drive terminal read")
@@ -167,7 +156,7 @@ fn assert_end(input: Input) {
                                             .expect("read must fail after authenticated plaintext")
                                     };
                                     let cause = match cause {
-                                        read::Read::Wire(cause) => Some(cause),
+                                        read::Read::Edge(read::Edge::Wire(cause)) => Some(cause),
                                         _ => None,
                                     }
                                     .expect("read must preserve the exact TLS failure");
@@ -190,7 +179,7 @@ fn assert_end(input: Input) {
                                         ),
                                     }
 
-                                    assert!(matches!(app.drive(stream.read()), Ok(Ok(None))));
+                                    assert!(matches!(app.drive((), stream.read()), Ok(Ok(None))));
                                     peer::Peer::at(addr)
                                         .with(
                                             move |socket| {
@@ -200,13 +189,13 @@ fn assert_end(input: Input) {
                                             },
                                             |peer| {
                                                 let mut next = app
-                                                    .drive(accept.accept())
+                                                    .drive((), accept.accept())
                                                     .expect("drive replacement accept")
                                                     .ok()
                                                     .expect("capacity one must accept again");
                                                 drop(stream);
                                                 assert!(matches!(
-                                                    app.drive(next.write_all(b"ok")),
+                                                    app.drive((), next.write_all(b"ok")),
                                                     Ok(Ok(()))
                                                 ));
                                                 assert_eq!(

@@ -1,29 +1,78 @@
-use dope::core::driver::{receive::credit, route};
-use std::{cell, convert, marker, num, sync::Arc};
+use dope::core::driver::{route, schedule::maint};
+use std::{cell, convert, marker, num, ops::ControlFlow, sync::Arc};
 
 use dope::manifold::network::wire;
-use o3::{base::marker::ThreadBound, buffer::pool, depot::capacity, mem::quota};
-use wire::{domain, open, receive::reserve::Resource};
+use dope::net;
+use o3::{
+    base::marker::ThreadBound,
+    buffer::{pool, pool::owners},
+    depot::capacity,
+    mem::quota,
+};
+use wire::{domain, open};
 
 use crate::error;
-use crate::state::buffers;
-use crate::tls::receive::waiters;
-use crate::tls::{self, client, output, roles};
+use crate::tls::receive::waiters::{self, sealed};
+use crate::tls::{self, client, output::sealed::Storage, roles};
 
 pub mod layout;
+
+type Span<'a> = pool::Span<owners::Plain, pool::Borrowed<'a>>;
+
+pub trait ReceivePool: Sized {
+    type Warm;
+
+    fn try_new(layout: pool::Layout, warm: Self::Warm) -> Result<Self, net::Resource>;
+    fn has_space(&self) -> bool;
+    fn try_borrow(&self) -> Result<Option<Span<'_>>, error::Error>;
+}
+
+impl ReceivePool for pool::Pool {
+    type Warm = ();
+
+    fn try_new(layout: pool::Layout, (): ()) -> Result<Self, net::Resource> {
+        Self::try_from(layout).map_err(net::Resource::Exhausted)
+    }
+
+    fn has_space(&self) -> bool {
+        self.available() != 0
+    }
+
+    fn try_borrow(&self) -> Result<Option<Span<'_>>, error::Error> {
+        Ok(self.borrow())
+    }
+}
+
+impl ReceivePool for pool::Growing {
+    type Warm = num::NonZero<u32>;
+
+    fn try_new(layout: pool::Layout, warm: Self::Warm) -> Result<Self, net::Resource> {
+        Self::try_warm(layout, warm).map_err(net::Resource::Pool)
+    }
+
+    fn has_space(&self) -> bool {
+        !self.is_full()
+    }
+
+    fn try_borrow(&self) -> Result<Option<Span<'_>>, error::Error> {
+        self.try_borrow()
+            .map_err(|cause| error::Error::Allocation(cause.into()))
+    }
+}
 
 /// Worker-owned connection admission and reusable transport buffers.
 pub struct Sessions<
     R: roles::Protocol = rustls::ServerConnection,
     ID: route::Identity = route::KeyTag<0>,
+    P = pool::Pool,
 > {
     pub(super) capacity: capacity::Count,
-    pub(super) buffers: cell::OnceCell<Pools>,
+    pub(super) buffers: cell::OnceCell<Pools<P>>,
     role: marker::PhantomData<fn() -> (R, ID)>,
     _bound: ThreadBound,
 }
 
-impl<R: roles::Protocol, ID: route::Identity> Sessions<R, ID> {
+impl<R: roles::Protocol, ID: route::Identity, P> Sessions<R, ID, P> {
     /// Records exact connection capacity; binding allocates transport storage.
     pub fn try_new(cap: usize) -> Result<Self, capacity::Error> {
         Ok(Self::from_count(capacity::Count::try_from(cap)?))
@@ -43,25 +92,27 @@ pub struct Bound<
     'd,
     R: roles::Protocol = rustls::ServerConnection,
     ID: route::Identity = route::KeyTag<0>,
+    P: ReceivePool = pool::Pool,
 > {
-    pub(super) plan: layout::Plan,
-    pub(super) role: R::Config,
-    pub(super) storage: &'d Sessions<R, ID>,
+    pub(super) config: Config<R, P>,
+    pub(super) storage: &'d Sessions<R, ID, P>,
 }
 
-pub struct Config<R: roles::Protocol = rustls::ServerConnection> {
+pub struct Config<R: roles::Protocol = rustls::ServerConnection, P: ReceivePool = pool::Pool> {
     pub(super) role: R::Config,
-    plan: layout::Plan,
+    pub(super) plan: layout::Plan,
+    pub(super) warm: P::Warm,
     _bound: ThreadBound,
 }
 
-impl<R: roles::Protocol> Config<R> {
+impl<R: roles::Protocol, P: ReceivePool> Config<R, P> {
     #[doc(hidden)]
-    pub fn bind<'d, ID: route::Identity>(self, store: &'d Sessions<R, ID>) -> Bound<'d, R, ID> {
-        let Self { role, plan, .. } = self;
+    pub fn bind<'d, ID: route::Identity>(
+        self,
+        store: &'d Sessions<R, ID, P>,
+    ) -> Bound<'d, R, ID, P> {
         Bound {
-            plan,
-            role,
+            config: self,
             storage: store,
         }
     }
@@ -80,25 +131,30 @@ impl<R: roles::Protocol> Config<R> {
         self
     }
 
-    /// Allocates `warm` receive slots at binding, rejecting values above the limit.
-    /// Later growth preserves the limit and returns exact allocation errors.
-    /// Without this option, binding preallocates the entire receive pool.
-    pub fn with_growth(mut self, warm: num::NonZero<u32>) -> Self {
-        self.plan = self.plan.with_growth(warm);
-        self
-    }
-
     pub const fn plan(&self) -> layout::Plan {
         self.plan
     }
 }
 
-impl<R: roles::Protocol, ID: route::Identity> domain::Plan<tls::Tls<R>, ID> for Config<R> {
+impl<R: roles::Protocol> Config<R> {
+    pub fn with_growth(self, warm: num::NonZero<u32>) -> Config<R, pool::Growing> {
+        Config {
+            role: self.role,
+            plan: self.plan,
+            warm,
+            _bound: self._bound,
+        }
+    }
+}
+
+impl<R: roles::Protocol, ID: route::Identity, P: ReceivePool> domain::Plan<tls::Tls<R, P>, ID>
+    for Config<R, P>
+{
     type Error = convert::Infallible;
 
-    fn bind<'d>(self, store: &'d Sessions<R, ID>) -> Result<Bound<'d, R, ID>, Self::Error>
+    fn bind<'d>(self, store: &'d Sessions<R, ID, P>) -> Result<Bound<'d, R, ID, P>, Self::Error>
     where
-        tls::Tls<R>: 'd,
+        tls::Tls<R, P>: 'd,
         ID: 'd,
     {
         Ok(Config::bind(self, store))
@@ -110,6 +166,7 @@ impl<T: Into<client::Plan>> From<T> for Config<rustls::ClientConnection> {
         Self {
             role: target.into(),
             plan: layout::Plan::new(),
+            warm: (),
             _bound: ThreadBound::NEW,
         }
     }
@@ -120,28 +177,31 @@ impl From<Arc<rustls::ServerConfig>> for Config<rustls::ServerConnection> {
         Self {
             role,
             plan: layout::Plan::new(),
+            warm: (),
             _bound: ThreadBound::NEW,
         }
     }
 }
 
-pub(super) struct Pools {
+pub(super) struct Pools<P> {
+    pub(super) recv: P,
     pub(super) sessions: quota::Ledger,
-    pub(super) recv: buffers::Receive,
-    pub(super) send: pool::Pool,
+    pub(super) send: tls::SendPool,
 }
 
-pub struct Runtime<'w, 'd, R: roles::Protocol + 'w, ID: route::Identity + 'w>
+pub struct Runtime<'w, 'd, R: roles::Protocol + 'w, ID: route::Identity + 'w, P = pool::Pool>
 where
     'd: 'w,
 {
-    pub(super) pending: Option<(tls::Connection<'w, R, ID>, output::Storage<'w>)>,
-    pub(super) buffers: &'w Pools,
+    pub(super) pending: Option<(tls::Connection<'w, R, ID>, Storage<'w>)>,
+    pub(super) buffers: &'w Pools<P>,
     pub(super) waiters: waiters::Queue<'d, ID>,
     pub(super) role: R::Config,
 }
 
-impl<ID: route::Identity> domain::Reconfigure for Runtime<'_, '_, rustls::ServerConnection, ID> {
+impl<ID: route::Identity, P> domain::Reconfigure
+    for Runtime<'_, '_, rustls::ServerConnection, ID, P>
+{
     type Config = Arc<rustls::ServerConfig>;
 
     /// Replaces future server policy and discards the cached opening.
@@ -152,40 +212,28 @@ impl<ID: route::Identity> domain::Reconfigure for Runtime<'_, '_, rustls::Server
     }
 }
 
-impl<R: roles::Protocol, ID: route::Identity> Runtime<'_, '_, R, ID> {
-    fn ready(&self) -> Option<Resource> {
-        let resource = if self.waiters.has_waiters(Resource::Recv) {
-            Resource::Recv
-        } else if self.waiters.has_waiters(Resource::Send) && self.buffers.send.available() != 0 {
-            Resource::Send
-        } else {
-            return None;
-        };
-        match &self.buffers.recv {
-            buffers::Receive::Fixed(pool) => pool.available() != 0,
-            buffers::Receive::Growing(pool) => !pool.is_full(),
-        }
-        .then_some(resource)
-    }
-}
-
-impl<'w, 'd, R: roles::Protocol + 'w, ID: route::Identity + 'w>
-    open::Runtime<'w, 'd, tls::Tls<R>, ID> for Runtime<'w, 'd, R, ID>
+impl<'w, 'd, R: roles::Protocol + 'w, ID: route::Identity + 'w, P: ReceivePool>
+    open::Runtime<'w, 'd, tls::Tls<R, P>, ID> for Runtime<'w, 'd, R, ID, P>
 {
     fn is_ready(&self) -> bool {
-        self.ready().is_some()
+        self.waiters
+            .ready(&self.buffers.recv, &self.buffers.send)
+            .is_some()
     }
 
-    fn take_ready(&mut self) -> Option<credit::Held<'d, ID>> {
-        self.waiters.take(self.ready()?)
+    fn retry_ready(&mut self, work: maint::Work<'_, 'd>) -> ControlFlow<()> {
+        sealed::retry_ready(
+            &mut self.waiters,
+            &self.buffers.recv,
+            &self.buffers.send,
+            work,
+        )
     }
 
     fn try_open(
         &mut self,
-    ) -> Result<
-        Option<(tls::Connection<'w, R, ID>, output::Storage<'w>)>,
-        open::Error<'w, tls::Tls<R>>,
-    > {
+    ) -> Result<Option<(tls::Connection<'w, R, ID>, Storage<'w>)>, open::Error<'w, tls::Tls<R, P>>>
+    {
         if let Some(parts) = self.pending.take() {
             return Ok(Some(parts));
         }
@@ -201,12 +249,7 @@ impl<'w, 'd, R: roles::Protocol + 'w, ID: route::Identity + 'w>
             None
         };
         let opened = R::open(&self.role, roles::Contract(())).and_then(|conn| {
-            tls::Connection::new(
-                conn,
-                self.buffers,
-                lease,
-                output::Storage { buffer: pending },
-            )
+            tls::Connection::new(conn, &self.buffers.send, lease, Storage { buffer: pending })
         });
         match opened {
             Ok(parts) => Ok(Some(parts)),
@@ -215,7 +258,7 @@ impl<'w, 'd, R: roles::Protocol + 'w, ID: route::Identity + 'w>
         }
     }
 
-    fn retry(&mut self, wire: tls::Connection<'w, R, ID>, send: output::Storage<'w>) {
+    fn retry(&mut self, wire: tls::Connection<'w, R, ID>, send: Storage<'w>) {
         self.pending = Some((wire, send));
     }
 }

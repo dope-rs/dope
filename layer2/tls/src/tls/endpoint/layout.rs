@@ -4,7 +4,7 @@ use dope::manifold::network::wire::domain;
 use dope::net;
 use o3::{base::num::bounded, buffer::pool};
 
-use crate::staging;
+use crate::{staging, tls::SendWidth};
 
 const DEFAULT_STAGED_RECORDS: usize = 64;
 const DEFAULT_CIPHERTEXT_SLOTS: usize = 128;
@@ -47,7 +47,6 @@ impl TryFrom<usize> for Staged {
 pub struct Plan {
     staged: Option<Staged>,
     send: num::NonZero<usize>,
-    growing: Option<num::NonZero<u32>>,
 }
 
 impl Plan {
@@ -55,7 +54,6 @@ impl Plan {
         Self {
             staged: None,
             send: num::NonZero::<usize>::MIN.saturating_add(DEFAULT_CIPHERTEXT_SLOTS - 1),
-            growing: None,
         }
     }
 
@@ -66,11 +64,6 @@ impl Plan {
 
     pub(super) const fn with_send(mut self, max: num::NonZero<usize>) -> Self {
         self.send = max;
-        self
-    }
-
-    pub(super) const fn with_growth(mut self, warm: num::NonZero<u32>) -> Self {
-        self.growing = Some(warm);
         self
     }
 
@@ -86,54 +79,23 @@ impl Plan {
                     .div_ceil(staging::MAX_PLAINTEXT),
             ),
         };
-        let recv = held + 1;
-        let send = self.send.min(cap).get();
-        Layout::try_new(recv, send, self.growing)
+        let recv = pool::Layout::new(held + 1, staging::MAX_PLAINTEXT).map_err(|cause| {
+            net::Resource::BufferLayout(net::BufferLayout::new(net::BufferKind::Receive, cause))
+        })?;
+        let send = SendWidth::new(self.send.min(cap).get()).map_err(|cause| {
+            net::Resource::BufferLayout(net::BufferLayout::new(net::BufferKind::Send, cause))
+        })?;
+        Ok(Layout { recv, send })
     }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct Layout {
     pub(in crate::tls) recv: pool::Layout,
-    pub(in crate::tls) send: pool::Layout,
-    pub(in crate::tls) growing: Option<num::NonZero<u32>>,
+    pub(in crate::tls) send: SendWidth,
 }
 
 impl Layout {
-    fn try_new(
-        rslots: usize,
-        sslots: usize,
-        growing: Option<num::NonZero<u32>>,
-    ) -> Result<Self, net::Resource> {
-        let recv = pool::Layout::new(rslots, staging::MAX_PLAINTEXT).map_err(|cause| {
-            net::Resource::BufferLayout(net::BufferLayout::new(net::BufferKind::Receive, cause))
-        })?;
-        let send = pool::Layout::new(sslots, staging::TLS_STAGING_CAP).map_err(|cause| {
-            net::Resource::BufferLayout(net::BufferLayout::new(net::BufferKind::Send, cause))
-        })?;
-        Ok(Self {
-            recv,
-            send,
-            growing,
-        })
-    }
-
-    pub fn recv_slots(self) -> u32 {
-        self.recv.slots()
-    }
-
-    pub fn send_slots(self) -> u32 {
-        self.send.slots()
-    }
-
-    pub fn recv_cap(self) -> usize {
-        staging::MAX_PLAINTEXT
-    }
-
-    pub fn send_cap(self) -> usize {
-        staging::TLS_STAGING_CAP
-    }
-
     /// Returns the maximum pool payload bytes without allocator or pool metadata.
     /// Growing receive pools allocate only their warm group when bound.
     pub fn payload(self) -> usize {

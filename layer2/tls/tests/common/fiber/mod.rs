@@ -1,17 +1,15 @@
-use dope_tls::config::keys::Identity;
-use dope_tls::tls::Tls;
-use rustls::ServerConnection;
-type Wire = Tls<ServerConnection>;
-mod bound;
 use crate::common::native::{self, Error};
 use crate::common::state::{SEED, name};
-pub use bound::Bound;
 use dope::core::driver::route::KeyTag;
+use dope::core::io::socket::{self, Backlog, BindError};
 use dope::manifold::network::wire::open;
 use dope::net::tcp::Tcp;
-use dope_fiber::net::server::Listener;
+use dope_fiber::net::server::{Config, Listener};
 use dope_test::harness::peer;
+use dope_tls::config::keys::Identity;
 use dope_tls::tls::endpoint;
+use dope_tls::tls::{Tls, endpoint::ReceivePool};
+use rustls::ServerConnection;
 use std::{
     io::{self, BufRead as _, Write},
     sync::Arc,
@@ -26,10 +24,17 @@ pub const MAX_CONNECTIONS: usize = 4;
 #[pin_project::pin_project]
 #[derive(dope::Application)]
 #[dispatcher(driver = 'd)]
-pub struct App<'watch, 'scope, 'w, 'd: 'w, F: FnMut(open::Error<'w, Wire>)> {
+pub struct App<
+    'watch,
+    'scope,
+    'w,
+    'd: 'w,
+    P: ReceivePool + 'd,
+    F: FnMut(open::Error<'w, Tls<ServerConnection, P>>),
+> {
     #[pin]
     #[app]
-    pub pool: Listener<'watch, 'scope, 'w, 'd, KeyTag<0>, Tcp, Wire, F>,
+    pub pool: Listener<'watch, 'scope, 'w, 'd, KeyTag<0>, Tcp, Tls<ServerConnection, P>, F>,
 }
 
 pub struct Peer<'socket> {
@@ -38,6 +43,23 @@ pub struct Peer<'socket> {
 }
 
 impl<'socket> Peer<'socket> {
+    pub fn bind() -> Result<socket::Listener, BindError> {
+        socket::Listener::bind(([127, 0, 0, 1], 0).into())
+    }
+
+    pub fn config<R>(bound: socket::Listener, flights: usize, wire: R) -> Config<Tcp, R> {
+        Config {
+            direct_flights: flights.into(),
+            bind: bound.local_addr(),
+            backlog: Backlog::fixed::<16>(),
+            stream: Default::default(),
+            transport: Default::default(),
+            egress: Default::default(),
+            bound,
+            wire,
+        }
+    }
+
     pub fn try_server() -> Result<(endpoint::Config, [u8; 32]), dope_tls::Error> {
         let key = Identity::from_seed(&SEED)?;
         let pubkey = key.public_key();

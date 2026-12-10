@@ -1,4 +1,4 @@
-use crate::error;
+use crate::{Pooled, error};
 use o3::base::num::bounded::Usize;
 use std::mem::{self, MaybeUninit};
 
@@ -8,17 +8,13 @@ use o3::buffer::write::consume::scope;
 use o3::buffer::{
     self,
     bytes::bounded,
-    hold, pool,
-    pool::owners,
-    resident, storage,
+    hold, resident, storage,
     write::consume::{self, Consume},
 };
 
-type Staged<'w> = storage::Shared<Option<owners::Edge<owners::Plain, pool::Borrowed<'w>>>>;
-
 /// Authenticated plaintext in its original pooled and provided owners.
 pub struct Retained<'w, 'd> {
-    staged: Option<bounded::Value<Staged<'w>>>,
+    staged: Option<bounded::Value<Pooled<'w>>>,
     plain: Option<crate::Shared<'d>>,
     remaining: transfer::Len,
 }
@@ -64,38 +60,44 @@ unsafe impl<'d> receive::raw::Cursor<'d> for Retained<'_, 'd> {
 
 const _: () = assert!(
     mem::size_of::<Retained<'_, '_>>()
-        <= mem::size_of::<
-            Option<storage::Shared<Option<owners::Edge<owners::Plain, pool::Borrowed<'_>>>>>,
-        >() + mem::size_of::<Option<crate::Shared<'_>>>()
+        <= mem::size_of::<Option<Pooled<'_>>>()
+            + mem::size_of::<Option<crate::Shared<'_>>>()
             + mem::size_of::<usize>()
 );
 
 impl<'w, 'd> Retained<'w, 'd> {
-    pub(in crate::tls) fn try_new(
-        staged: Option<Staged<'w>>,
+    pub(in crate::tls) fn from_plain(plain: crate::Shared<'d>) -> Option<Self> {
+        let len = transfer::Length::len(&plain);
+        (!len.is_zero()).then_some(Self {
+            staged: None,
+            plain: Some(plain),
+            remaining: len,
+        })
+    }
+
+    pub(in crate::tls) fn try_staged(
+        staged: Pooled<'w>,
         plain: crate::Shared<'d>,
-    ) -> Result<Option<Self>, error::Error> {
-        let staged = staged.filter(|chunk| !chunk.as_ref().is_empty());
-        let body = plain.as_ref().len();
-        let plain = (body != 0).then_some(plain);
-        let stage = staged.as_ref().map_or(0, |chunk| chunk.as_ref().len());
-        let len = Usize::<{ transfer::MAX_BYTES }>::ZERO
-            .try_add(stage)
-            .map_err(error::Error::Staged)?
-            .try_add(body)
-            .map_err(error::Error::Retained)?;
-        if len.get() == 0 {
-            return Ok(None);
-        }
-        let staged = staged.map(|chunk| {
-            // SAFETY: the first addition admitted this stable owner's exact length within MAX_BYTES.
-            bounded::Value::from_raw(unsafe { bounded::raw::Input::new(chunk) })
-        });
-        Ok(Some(Self {
-            staged,
+    ) -> Result<Self, error::Error> {
+        let body = transfer::Length::len(&plain);
+        let plain = (!body.is_zero()).then_some(plain);
+        let stage = Usize::<{ transfer::MAX_BYTES }>::ZERO
+            .try_add(staged.as_ref().len())
+            .map_err(error::Error::Staged)?;
+        let total = if plain.is_some() {
+            stage
+                .try_add(body.into_raw())
+                .map_err(error::Error::Retained)?
+        } else {
+            stage
+        };
+        // SAFETY: stage admitted this immutable owner's exact length.
+        let staged = bounded::Value::from_raw(unsafe { bounded::raw::Input::new(staged) });
+        Ok(Self {
+            staged: Some(staged),
             plain,
-            remaining: transfer::Len::from_count(len),
-        }))
+            remaining: transfer::Len::from_count(total),
+        })
     }
 
     /// `used` is the exact byte count consumed from this cursor's head.
@@ -189,7 +191,7 @@ unsafe impl<'w, 'd> hold::raw::Retain<'d> for Retained<'w, 'd> {
         if let Some(staged) = &source.staged {
             // SAFETY: the selected range belongs to this same staged head.
             let view = unsafe { <_ as hold::raw::Retain<'d>>::project(view, staged) };
-            <bounded::Value<Staged<'w>> as hold::raw::Retain<'d>>::try_retain(view, budget, place)
+            <bounded::Value<Pooled<'w>> as hold::raw::Retain<'d>>::try_retain(view, budget, place)
         } else if let Some(plain) = &source.plain {
             // SAFETY: the cursor's authenticated range is within this same backing.
             let view = unsafe { <_ as hold::raw::Retain<'d>>::project(view, plain) };
@@ -210,7 +212,7 @@ unsafe impl<'w, 'd> hold::raw::Retain<'d> for Retained<'w, 'd> {
         if let Some(staged) = &source.staged {
             // SAFETY: the selected range belongs to this same staged head.
             let view = unsafe { <_ as hold::raw::Retain<'d>>::project(view, staged) };
-            <bounded::Value<Staged<'w>> as hold::raw::Retain<'d>>::try_share(
+            <bounded::Value<Pooled<'w>> as hold::raw::Retain<'d>>::try_share(
                 view, budget, limit, place,
             )
         } else if let Some(plain) = &source.plain {

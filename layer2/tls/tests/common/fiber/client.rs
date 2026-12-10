@@ -104,16 +104,16 @@ impl<const N: usize> Case<N> {
                     |(), _, core| {
                         let Ok(wire) = plan.wire_domain().bind(end);
                         let store = plan.try_build(core.driver().storage())?;
-                        let handle = store.handle();
+                        let handle = &store;
                         let machine = store.machine_in(wire, core.driver())?;
-                        Ok::<_, Error>(PROPAGATE.run_for(core, machine, TIMEOUT, |app| {
-                            app.drive(dope_fiber::fiber!('_ => async move {
+                        Ok::<_, Error>(PROPAGATE.run(core, machine, TIMEOUT, |app| {
+                            app.drive((), dope_fiber::fiber!('_ => async move {
                                 let mut stream = handle.connect(addr).await
                                     .map_err(|cause| Either::Left(format!("{:?}", cause.map_ref(open::Error::cause))))?;
                                 if kind.is_none() {
                                     let rejected = stream.read().await.err().map(|cause| matches!(
                                         cause.map_ref(terminal::Error::causes),
-                                        read::Read::Wire((dope_tls::Error::Tls(rustls::Error::AlertReceived(AlertDescription::NoApplicationProtocol)), None))
+                                        read::Read::Edge(read::Edge::Wire((dope_tls::Error::Tls(rustls::Error::AlertReceived(AlertDescription::NoApplicationProtocol)), None)))
                                     ));
                                     return Ok((Vec::new(), rejected));
                                 }

@@ -1,10 +1,10 @@
-use std::io::{self, BufRead as _};
+use std::io::{self, BufRead as _, Read as _};
 
 use dope::core::driver::route;
-use o3::buffer;
+use o3::{buffer, mem::slot};
 
 use crate::{
-    error, staging,
+    Pooled, error, staging,
     state::{buffers, staged},
     tls::{conn::Connection, roles},
 };
@@ -17,12 +17,15 @@ struct Input<'a> {
     len: usize,
 }
 
+type Control<'a> = Result<slot::raw::Vacant<'a, error::Error>, slot::Occupied<'a, error::Error>>;
+
 /// Publishes the authenticated prefix in its original input or pool owner.
-pub(crate) fn read<'d, B, R: roles::Protocol + 'd, ID: route::Identity + 'd>(
+pub(crate) fn read<'out, 'd, B, R: roles::Protocol + 'd, ID: route::Identity + 'd>(
     state: &mut Connection<'d, R, ID>,
-    mut bytes: B,
+    bytes: &mut B,
     recv: buffers::Reserve<'d>,
-) -> (staged::Output<'d>, B)
+    error: slot::raw::Vacant<'out, error::Error>,
+) -> (Option<Pooled<'d>>, Control<'out>)
 where
     B: buffer::raw::Mutable + buffer::raw::Store,
 {
@@ -32,28 +35,26 @@ where
         len: 0,
     };
     let mut staged = staged::Staged::Ready(recv);
-    let mut result = Ok(());
-    while input.used != input.bytes.len() && !state.peer_closed && !state.failed {
-        // SAFETY: used starts at zero. Rustls read_tls returns this exact
-        // slice reader's count unchanged, bounded by the unread suffix;
-        // no operation changes this private input projection.
-        let mut tail = unsafe { input.bytes.get_unchecked(input.used..) };
-        let count = match state.native.read_tls(&mut tail) {
-            Ok(count) => count,
-            Err(cause) => {
-                result = Err(error::Error::Io(cause));
-                break;
-            }
+    let result = loop {
+        if state.peer_closed || state.failed {
+            break Ok(error);
+        }
+        let mut tail = match input.bytes.get(input.used..) {
+            Some(tail) if !tail.is_empty() => tail,
+            _ => break Ok(error),
         };
-        input.used += count;
-        if count == 0 {
-            break;
+        if let Err(cause) = state.native.read_tls(&mut tail) {
+            break Err(error.insert(error::Error::Io(cause)));
         }
-        result = process(state).and(copy_plain(&mut input, state, &mut staged));
-        if result.is_err() {
-            break;
+        let used = input.bytes.len() - tail.len();
+        if used == input.used {
+            break Ok(error);
         }
-    }
+        input.used = used;
+        if let Err(cause) = process(&mut input, state, &mut staged) {
+            break Err(error.insert(cause));
+        }
+    };
     state.failed |= result.is_err();
     let chunk = match staged {
         staged::Staged::Ready(recv) => {
@@ -63,23 +64,44 @@ where
         staged::Staged::Retained(chunk) => Some(chunk),
         staged::Staged::Released => None,
     };
-    let output = staged::Output {
-        chunk,
-        control: result,
-    };
     let len = input.len;
     // SAFETY: Mutable lent the owner's exact stable extent. Only authenticated
     // writes advance len, each within the consumed ciphertext of that same loan.
-    B::restrict(unsafe { buffer::raw::Input::from_parts(&mut bytes, 0..len) });
-    (output, bytes)
+    B::restrict(unsafe { buffer::raw::Input::from_parts(bytes, 0..len) });
+    (chunk, result)
 }
 
 fn process<'d, R: roles::Protocol + 'd, ID: route::Identity + 'd>(
+    input: &mut Input<'_>,
     state: &mut Connection<'d, R, ID>,
+    staged: &mut staged::Staged<'d>,
 ) -> Result<(), error::Error> {
-    let output = state.native.process_new_packets()?;
-    state.peer_closed |= output.peer_has_closed();
-    state.update()
+    let control = match state.native.process_new_packets() {
+        Ok(output) => {
+            state.peer_closed |= output.peer_has_closed();
+            let control = if state.can_write() && output.tls_bytes_to_write() == 0 {
+                state.update_keys()
+            } else {
+                Ok(())
+            };
+            let count = output.plaintext_bytes_to_read();
+            if count <= input.used - input.len {
+                let end = input.len + count;
+                // SAFETY: end <= used, within this exclusive input. Updating
+                // outbound keys leaves the reported plaintext queue unchanged.
+                let target = unsafe { input.bytes.get_unchecked_mut(input.len..end) };
+                let copied = state
+                    .native
+                    .reader()
+                    .read_exact(target)
+                    .map(|()| input.len = end);
+                return control.and(copied.map_err(error::Error::Io));
+            }
+            control
+        }
+        Err(cause) => Err(cause.into()),
+    };
+    control.and(copy_plain(input, state, staged))
 }
 
 /// Promotes the first complete record when it contains earlier input.

@@ -1,11 +1,12 @@
+use dope::manifold::network::listener::native::Fixed;
 use o3::buffer::write::Sink as _;
 use rustls::ServerConnection;
+use std::mem::MaybeUninit;
 use std::net::IpAddr;
 use std::{
     cell::Cell,
     convert,
     io::{self, Read as _},
-    mem::MaybeUninit,
     net::Shutdown,
     pin::Pin,
 };
@@ -48,6 +49,8 @@ use crate::common::{
 };
 
 type Wire = Tls<ServerConnection>;
+type Ctx<'a, 'w, 'd, ID, G> =
+    conn::Ctx<'a, 'w, 'd, ID, Wire, storage::Shared<resident::State<'d>>, (), exec::Guaranteed<G>>;
 
 pub const LEN: usize = 50_000;
 pub const CAPACITY_BODY: &[u8] = b"direct reply after ciphertext release";
@@ -85,16 +88,7 @@ pub enum Event {
 impl Reply<'_> {
     fn reply<'d, ID: Identity>(
         &self,
-        conn: &mut conn::Ctx<
-            '_,
-            '_,
-            'd,
-            ID,
-            Wire,
-            storage::Shared<resident::State<'d>>,
-            (),
-            exec::Guaranteed<bound::AtMost<LEN>>,
-        >,
+        conn: &mut Ctx<'_, '_, 'd, ID, bound::AtMost<LEN>>,
         driver: &mut driver::Local<'d>,
     ) {
         let bytes = match Shared::try_copy(&self.body) {
@@ -114,26 +108,17 @@ impl Reply<'_> {
     }
 
     fn send<'d, ID: Identity, G: bound::Bound>(
-        conn: &mut conn::Ctx<
-            '_,
-            '_,
-            'd,
-            ID,
-            Wire,
-            storage::Shared<resident::State<'d>>,
-            (),
-            exec::Guaranteed<G>,
-        >,
+        conn: &mut Ctx<'_, '_, 'd, ID, G>,
         driver: &mut driver::Local<'d>,
         bytes: storage::Shared<resident::State<'d>>,
     ) -> Event {
-        let mut place = MaybeUninit::uninit();
-        match write::raw::Output::try_new(conn, driver, &mut place) {
+        let mut backing = MaybeUninit::uninit();
+        match write::raw::Turn::try_admit::<false>(conn, driver, &mut backing) {
             Ok(mut output) => {
                 let head = output.get_mut().header().write_slice(PREFIX);
                 match head {
-                    Ok(()) => match write::raw::Output::try_publish(
-                        write::raw::Output::stage(output, bytes),
+                    Ok(()) => match write::raw::Staged::try_publish(
+                        write::raw::Turn::stage(output, bytes),
                         (),
                         write::End::Open,
                     ) {
@@ -152,6 +137,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for Reply<'_> {
     type Conn = bool;
     type Build = convert::Infallible;
     type Wire = Wire;
+    type Native = Fixed;
     type WireFailure = Self;
     type Activity = events::Enabled;
     type Closing = events::Enabled;
@@ -164,6 +150,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for Reply<'_> {
         self: Pin<&Self>,
         _: &Seed,
         _: Option<&IpAddr>,
+        _: &(),
     ) -> Result<Self::Conn, Self::Build> {
         Ok(false)
     }
@@ -171,16 +158,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for Reply<'_> {
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         state: &mut bool,
-        mut conn: conn::Ctx<
-            '_,
-            'w,
-            'd,
-            ID,
-            Wire,
-            storage::Shared<resident::State<'d>>,
-            (),
-            exec::Guaranteed<bound::AtMost<LEN>>,
-        >,
+        mut conn: Ctx<'_, 'w, 'd, ID, bound::AtMost<LEN>>,
         chunk: R,
         driver: &mut driver::Local<'d>,
     ) -> Outcome
@@ -212,16 +190,7 @@ impl<'w, 'd: 'w, ID: Identity> events::Activity<'w, 'd, ID, Self> for Reply<'_> 
     fn wake(
         self: Pin<&mut Self>,
         state: &mut bool,
-        mut conn: conn::Ctx<
-            '_,
-            'w,
-            'd,
-            ID,
-            Wire,
-            storage::Shared<resident::State<'d>>,
-            (),
-            exec::Guaranteed<bound::AtMost<LEN>>,
-        >,
+        mut conn: Ctx<'_, 'w, 'd, ID, bound::AtMost<LEN>>,
         driver: &mut driver::Local<'d>,
         reason: events::Wake,
     ) {
@@ -254,16 +223,7 @@ impl<'r, 'w, 'd: 'w, ID: Identity> failures::Policy<'w, 'd, Reply<'r>, ID> for R
     fn wire_failed<'e>(
         app: Pin<&mut Reply<'r>>,
         _: &mut bool,
-        _: conn::Ctx<
-            'e,
-            'w,
-            'd,
-            ID,
-            Wire,
-            storage::Shared<resident::State<'d>>,
-            (),
-            exec::Guaranteed<bound::AtMost<LEN>>,
-        >,
+        _: Ctx<'e, 'w, 'd, ID, bound::AtMost<LEN>>,
         cause: terminal::Error<'w, Wire>,
     ) {
         (app.get_mut().observe)(Event::Wire(cause.into_parts()));
@@ -294,6 +254,7 @@ impl<'w, 'd: 'w> Application<'w, 'd, KeyTag<0>> for Capacity<'_, 'd> {
     type Conn = bool;
     type Build = convert::Infallible;
     type Wire = Wire;
+    type Native = Fixed;
     type WireFailure = Self;
     type Activity = events::Enabled;
     type Closing = events::Enabled;
@@ -321,6 +282,7 @@ impl<'w, 'd: 'w> Application<'w, 'd, KeyTag<0>> for Capacity<'_, 'd> {
         self: Pin<&Self>,
         _: &Seed,
         _: Option<&IpAddr>,
+        _: &(),
     ) -> Result<Self::Conn, Self::Build> {
         Ok(false)
     }
@@ -328,16 +290,7 @@ impl<'w, 'd: 'w> Application<'w, 'd, KeyTag<0>> for Capacity<'_, 'd> {
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         _: &mut bool,
-        conn: conn::Ctx<
-            '_,
-            'w,
-            'd,
-            KeyTag<0>,
-            Wire,
-            storage::Shared<resident::State<'d>>,
-            (),
-            exec::Guaranteed<bound::AtMost<{ CAPACITY_BODY.len() }>>,
-        >,
+        conn: Ctx<'_, 'w, 'd, KeyTag<0>, bound::AtMost<{ CAPACITY_BODY.len() }>>,
         chunk: R,
         _: &mut driver::Local<'d>,
     ) -> Outcome
@@ -359,16 +312,7 @@ impl<'w, 'd: 'w> events::Activity<'w, 'd, KeyTag<0>, Self> for Capacity<'_, 'd> 
     fn wake(
         self: Pin<&mut Self>,
         state: &mut bool,
-        mut conn: conn::Ctx<
-            '_,
-            'w,
-            'd,
-            KeyTag<0>,
-            Wire,
-            storage::Shared<resident::State<'d>>,
-            (),
-            exec::Guaranteed<bound::AtMost<{ CAPACITY_BODY.len() }>>,
-        >,
+        mut conn: Ctx<'_, 'w, 'd, KeyTag<0>, bound::AtMost<{ CAPACITY_BODY.len() }>>,
         driver: &mut driver::Local<'d>,
         reason: events::Wake,
     ) {
@@ -412,16 +356,7 @@ impl<'r, 'w, 'd: 'w> failures::Policy<'w, 'd, Capacity<'r, 'd>, KeyTag<0>> for C
     fn wire_failed<'e>(
         app: Pin<&mut Capacity<'r, 'd>>,
         _: &mut bool,
-        _: conn::Ctx<
-            'e,
-            'w,
-            'd,
-            KeyTag<0>,
-            Wire,
-            storage::Shared<resident::State<'d>>,
-            (),
-            exec::Guaranteed<bound::AtMost<{ CAPACITY_BODY.len() }>>,
-        >,
+        _: Ctx<'e, 'w, 'd, KeyTag<0>, bound::AtMost<{ CAPACITY_BODY.len() }>>,
         cause: terminal::Error<'w, Wire>,
     ) {
         (app.get_mut().reply.observe)(Event::Wire(cause.into_parts()));

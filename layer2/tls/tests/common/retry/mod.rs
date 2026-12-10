@@ -7,7 +7,7 @@ use dope::core::{
         route::{self, KeyTag, indices::SlotIndex, kind::Class},
         schedule::ready,
         settings::{self, claim::Needs, errors},
-        storage::{Exhausted, Resident},
+        storage::{Exhausted, Resident, Value},
     },
     executor::{self, Build as _, drive, session},
     io::{
@@ -54,6 +54,7 @@ use o3::{
     mem::credit,
 };
 use rustls::ServerConnection;
+use std::marker;
 use std::{
     cell::{Cell, RefCell},
     convert::Infallible,
@@ -66,7 +67,7 @@ use std::{
 mod server;
 
 type Route = KeyTag<0>;
-type Wire = Tls<ServerConnection>;
+type Wire<P> = Tls<ServerConnection, P>;
 type Body<'d> = storage::Shared<resident::State<'d>>;
 const PARTIAL_BYTES: usize = 128 * 1024;
 const FIRST: &[u8] = &[b's'; 512];
@@ -554,9 +555,29 @@ impl Case {
     }
 
     fn exercise(self) -> Result<(), Error> {
-        let case = self;
         let key = Identity::from_seed(&state::SEED).map_err(Error::Tls)?;
         let pubkey = key.public_key();
+        let wire = endpoint::Config::from(Arc::new(key.server().map_err(Error::Tls)?)).with_send(
+            NonZero::<usize>::MIN
+                .saturating_add(usize::from(matches!(self, Case::Updates | Case::Failed))),
+        );
+        if self == Case::Scoped {
+            self.with_wire(
+                wire.with_staged(Staged::fixed::<0>())
+                    .with_growth(NonZero::<u32>::MIN),
+                pubkey,
+            )
+        } else {
+            self.with_wire(wire, pubkey)
+        }
+    }
+
+    fn with_wire<P: endpoint::ReceivePool>(
+        self,
+        wire: endpoint::Config<ServerConnection, P>,
+        pubkey: [u8; 32],
+    ) -> Result<(), Error> {
+        let case = self;
         let net = Config::<Tcp> {
             max_connections: 2,
             per_ip: None,
@@ -582,13 +603,14 @@ impl Case {
             .with_queues(state::QUEUES)
             .with_receive(settings::Receive::fixed::<8, 4096>())
             .with_domains(settings::Domain::fixed::<2>());
+        let owner = Owner::<Wire<P>, Route>::try_new(net.connections()).map_err(Error::Resource)?;
         let result = ()
             .run(
                 config,
-                (),
-                (),
+                Value::new(owner),
+                wire,
                 &mut reports,
-                |(), _, session| {
+                |wire, storage, session| {
                     let seen = Seen::new(case);
                     let budget = session
                         .driver()
@@ -612,7 +634,7 @@ impl Case {
                         let (socket, _) = install::Install::bind_udp(
                             session.driver(),
                             ([127, 0, 0, 1], 0).into(),
-                            socket::Config::for_datagram(None),
+                            socket::Config::<false>::for_datagram(None),
                         )
                         .map_err(Error::Bind)?;
                         let flights = session
@@ -633,27 +655,16 @@ impl Case {
                     } else {
                         None
                     };
-                    let owner = Owner::<Wire, Route>::try_new(net.connections())
-                        .map_err(Error::Resource)?;
-                    let mut wire =
-                        endpoint::Config::from(Arc::new(key.server().map_err(Error::Tls)?))
-                            .with_send(NonZero::<usize>::MIN.saturating_add(usize::from(
-                                matches!(case, Case::Updates | Case::Failed),
-                            )));
-                    if case == Case::Scoped {
-                        wire = wire
-                            .with_staged(Staged::fixed::<0>())
-                            .with_growth(NonZero::<u32>::MIN);
-                    }
-                    let Ok(endpoint) = owner.bind(wire);
+                    let Ok(endpoint) = storage.pinned().get_ref().bind(wire);
                     let hash = random::HashState::new(session.driver(), listener::Domain::DEFAULT);
                     let watch = listener::Watch::new();
-                    let prepared =
-                        listener::Install::<Route, Bundle<Tcp, Wire, timing::Throughput>, _>::new(
-                            net, endpoint,
-                        )
-                        .prepare::<_, _, _>(hash, session.driver())
-                        .map_err(Error::Creation)?;
+                    let prepared = listener::Install::<
+                        Route,
+                        Bundle<Tcp, Wire<P>, timing::Throughput>,
+                        _,
+                    >::new(net, endpoint)
+                    .prepare::<_, _, _>(hash, session.driver())
+                    .map_err(Error::Creation)?;
                     let listener = prepared
                         .build(
                             server::Server {
@@ -661,6 +672,7 @@ impl Case {
                                 budget: &budget,
                                 bodies: [Some(first), Some(second)],
                                 pressure,
+                                pool: marker::PhantomData,
                             },
                             &watch,
                             session.driver(),
@@ -672,7 +684,7 @@ impl Case {
                         Peer::try_new(&sockets[0], pubkey)?,
                         Peer::try_new(&sockets[1], pubkey)?,
                     ];
-                    let result = session::OBSERVE.run_for(
+                    let result = session::OBSERVE.run(
                         session,
                         server::Observed {
                             listener,

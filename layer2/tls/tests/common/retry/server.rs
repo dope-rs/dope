@@ -16,8 +16,10 @@ use dope::core::{
     io::{
         event::{self, Dispatch},
         fd::handles::Descriptor,
+        socket,
     },
 };
+use dope::manifold::network::listener::native::Fixed;
 use dope::manifold::{
     app::{
         env::Bundle,
@@ -39,6 +41,7 @@ use dope::manifold::{
 };
 use dope::net::tcp::Tcp;
 use dope_test::harness::signals::Progress as _;
+use dope_tls::tls::endpoint::ReceivePool;
 use o3::{
     buffer::{
         self, Residency as _, bytes,
@@ -53,11 +56,11 @@ use std::{
     task::Poll,
 };
 
-type Mode = exec::Fallible;
-type Ctx<'a, 'w, 'd> = conn::Ctx<'a, 'w, 'd, Route, Wire, Body<'d>, u8, Mode>;
+type Ctx<'a, 'w, 'd, P> = conn::Ctx<'a, 'w, 'd, Route, Wire<P>, Body<'d>, u8>;
 const TAGS: [u8; 2] = [17, 23];
 
-pub(super) struct Server<'a, 'd> {
+pub(super) struct Server<'a, 'd, P> {
+    pub(super) pool: PhantomData<fn() -> P>,
     pub(super) seen: &'a Seen<'d>,
     pub(super) budget: &'a resident::Budget<'d>,
     pub(super) bodies: [Option<Body<'d>>; 2],
@@ -67,19 +70,25 @@ pub(super) struct Server<'a, 'd> {
         route::Target<'d, Route>,
     )>,
 }
-impl<'w, 'd: 'w> handler::Application<'w, 'd, Route> for Server<'_, 'd> {
+impl<'w, 'd: 'w, P: ReceivePool + 'd> handler::Application<'w, 'd, Route> for Server<'_, 'd, P> {
     type Conn = bool;
     type Build = Infallible;
-    type Wire = Wire;
+    type Wire = Wire<P>;
+    type Native = Fixed;
     type WireFailure = Self;
     type Activity = events::Enabled;
     type Closing = events::Enabled;
     type Egress = Body<'d>;
     type EgressTag = u8;
-    type EgressMode = Mode;
+    type EgressMode = exec::Fallible;
     type Input = receive::Scoped<true>;
 
-    fn connection(self: Pin<&Self>, _: &Seed, _: Option<&IpAddr>) -> Result<bool, Infallible> {
+    fn connection(
+        self: Pin<&Self>,
+        _: &Seed,
+        _: Option<&IpAddr>,
+        _: &resident::Budget<'d>,
+    ) -> Result<bool, Infallible> {
         Ok(false)
     }
     fn seal(self: Pin<&mut Self>) -> Pin<&mut Self> {
@@ -88,7 +97,7 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, Route> for Server<'_, 'd> {
         }
         self
     }
-    fn accept(self: Pin<&mut Self>, _: &mut bool, conn: Ctx<'_, 'w, 'd>) -> receive::Outcome {
+    fn accept(self: Pin<&mut Self>, _: &mut bool, conn: Ctx<'_, 'w, 'd, P>) -> receive::Outcome {
         let seen = self.seen;
         let index = conn.id().index().into_usize();
         let link = &seen.links[index];
@@ -99,7 +108,7 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, Route> for Server<'_, 'd> {
     fn is_blocked(
         self: Pin<&Self>,
         _: &bool,
-        _: conn::Ref<'_, 'w, 'd, Route, Wire>,
+        _: conn::Ref<'_, 'w, 'd, Route, Wire<P>>,
         _: Pending,
     ) -> bool {
         self.seen.scoped.blocked.get()
@@ -141,8 +150,8 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, Route> for Server<'_, 'd> {
     fn receive<'s, R: bytes::TryRetain>(
         self: Pin<&mut Self>,
         _: &mut bool,
-        conn: Ctx<'_, 'w, 'd>,
-        mut input: scoped::Input<'s, 'w, 'd, Wire>,
+        conn: Ctx<'_, 'w, 'd, P>,
+        mut input: Option<scoped::Head<'s, 'w, 'd, Wire<P>>>,
         _: &mut driver::Local<'d>,
     ) -> Result<receive::Outcome, scoped::Pending<'s>>
     where
@@ -153,7 +162,7 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, Route> for Server<'_, 'd> {
         if conn.control().protocol() != Poll::Ready(None) {
             seen.fail(Error::Receive);
         }
-        while let Some(head) = input.head() {
+        while let Some(head) = input {
             let bytes = head.input();
             let bytes = bytes.as_ref();
             let staged = seen.case == Case::Scoped && bytes == FIRST;
@@ -221,11 +230,11 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, Route> for Server<'_, 'd> {
     }
 }
 
-impl<'w, 'd: 'w> events::Activity<'w, 'd, Route, Self> for Server<'_, 'd> {
+impl<'w, 'd: 'w, P: ReceivePool + 'd> events::Activity<'w, 'd, Route, Self> for Server<'_, 'd, P> {
     fn wake(
         self: Pin<&mut Self>,
         used: &mut bool,
-        mut conn: Ctx<'_, 'w, 'd>,
+        mut conn: Ctx<'_, 'w, 'd, P>,
         driver: &mut driver::Local<'d>,
         reason: events::Wake,
     ) {
@@ -241,7 +250,10 @@ impl<'w, 'd: 'w> events::Activity<'w, 'd, Route, Self> for Server<'_, 'd> {
                 if let Some((socket, flights, target)) = &this.pressure {
                     let mut admitted = 0;
                     for _ in 0..513 {
-                        match flights.shutdown(&mut *driver, socket, *target) {
+                        // SAFETY: the installed server retains the pressure descriptor through drain.
+                        match unsafe {
+                            socket::raw::Endpoint::shutdown(socket, &mut *driver, flights, *target)
+                        } {
                             Ok(flight) => {
                                 drop(flight);
                                 admitted += 1;
@@ -310,7 +322,7 @@ impl<'w, 'd: 'w> events::Activity<'w, 'd, Route, Self> for Server<'_, 'd> {
     }
 }
 
-impl<'w, 'd: 'w> events::Closing<'w, 'd, Route, Self> for Server<'_, 'd> {
+impl<'w, 'd: 'w, P: ReceivePool + 'd> events::Closing<'w, 'd, Route, Self> for Server<'_, 'd, P> {
     fn closing(self: Pin<&mut Self>, _: &mut bool, end: events::End<'_, 'd, Route>) {
         if let events::End::Closing(id) = end {
             self.seen.links[id.index().into_usize()]
@@ -320,18 +332,20 @@ impl<'w, 'd: 'w> events::Closing<'w, 'd, Route, Self> for Server<'_, 'd> {
         }
     }
 }
-impl<'a, 'w, 'd: 'w> failures::Policy<'w, 'd, Server<'a, 'd>, Route> for Server<'a, 'd> {
-    fn open_failed(app: Pin<&mut Server<'a, 'd>>, error: failures::Open<'w, Wire>) {
+impl<'a, 'w, 'd: 'w, P: ReceivePool + 'd> failures::Policy<'w, 'd, Server<'a, 'd, P>, Route>
+    for Server<'a, 'd, P>
+{
+    fn open_failed(app: Pin<&mut Server<'a, 'd, P>>, error: failures::Open<'w, Wire<P>>) {
         app.seen.fail(Error::Native(match error {
             failures::Open::Wire(error) => native::Error::Config(error.into_cause()),
             failures::Open::Peer(error) => native::Error::Socket(error),
         }));
     }
     fn wire_failed(
-        app: Pin<&mut Server<'a, 'd>>,
+        app: Pin<&mut Server<'a, 'd, P>>,
         _: &mut bool,
-        conn: Ctx<'_, 'w, 'd>,
-        error: terminal::Error<'w, Wire>,
+        conn: Ctx<'_, 'w, 'd, P>,
+        error: terminal::Error<'w, Wire<P>>,
     ) {
         if app.seen.case != Case::Failed || conn.id().index().into_usize() != 0 {
             app.seen.fail(Error::Receive);
@@ -353,24 +367,24 @@ impl<'a, 'w, 'd: 'w> failures::Policy<'w, 'd, Server<'a, 'd>, Route> for Server<
     }
 }
 #[pin_project::pin_project]
-pub(super) struct Observed<'a, 'watch, 'w, 'd: 'w> {
+pub(super) struct Observed<'a, 'watch, 'w, 'd: 'w, P: ReceivePool + 'd> {
     #[pin]
     pub(super) listener: listener::Listener<
         'watch,
         'w,
         'd,
         Route,
-        Server<'a, 'd>,
-        Bundle<Tcp, Wire, timing::Throughput>,
+        Server<'a, 'd, P>,
+        Bundle<Tcp, Wire<P>, timing::Throughput>,
     >,
     pub(super) seen: &'a Seen<'d>,
     pub(super) pending: Option<event::Retained<'d, PhantomData<Route>>>,
 }
-impl<'d> executor::raw::Layout<'d> for Observed<'_, '_, '_, 'd> {
+impl<'d, P: ReceivePool + 'd> executor::raw::Layout<'d> for Observed<'_, '_, '_, 'd, P> {
     type Scope = PhantomData<Route>;
     type ParkPlan = ();
 }
-impl<'d> Observed<'_, '_, '_, 'd> {
+impl<'d, P: ReceivePool + 'd> Observed<'_, '_, '_, 'd, P> {
     fn replay(
         self: Pin<&mut Self>,
         turn: schedule::Turn<'_, 'd>,
@@ -391,7 +405,7 @@ impl<'d> Observed<'_, '_, '_, 'd> {
 // delayed. Shutdown returns it to that same listener before native retirement.
 // Pressure operations use the disjoint MAX slot on this same route; Server owns
 // that descriptor and its flight group until this installed owner is retired.
-unsafe impl<'d> executor::raw::App<'d> for Observed<'_, '_, '_, 'd> {
+unsafe impl<'d, P: ReceivePool + 'd> executor::raw::App<'d> for Observed<'_, '_, '_, 'd, P> {
     const ROUTES: settings::Routes = settings::Routes::singleton::<Route>();
     const WAKE_ROUTES: settings::Routes = Self::ROUTES;
     const PARK: bool = true;

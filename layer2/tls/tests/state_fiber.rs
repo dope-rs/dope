@@ -2,7 +2,6 @@ use dope::core::driver::route::KeyTag;
 use dope_tls::tls::Tls;
 use rustls::ServerConnection;
 type Wire = Tls<ServerConnection>;
-use crate::common::fiber::Bound;
 use dope::core::driver::settings::claim::Needs;
 use dope::core::executor::{Build as _, session::PROPAGATE};
 use dope_test::harness::scenario::TIMEOUT;
@@ -10,17 +9,14 @@ use std::iter;
 pub mod common;
 
 use dope::core::driver::route::{FrameworkTag, Tag, kind};
+use dope::core::driver::{route::table::conn::Capacity, storage};
 use dope::core::io::transfer::Length as _;
-use dope::core::{
-    driver::{route::table::conn::Capacity, storage},
-    io::socket,
-};
 use dope::manifold::network::listener;
 use dope::manifold::network::wire::terminal;
 use dope::manifold::timing::Balanced;
 use dope::net::tcp::Tcp;
 use dope::runtime::random::HashState;
-use dope_fiber::net::server::{Config, Listener, Plan};
+use dope_fiber::net::server::{Listener, Plan};
 use dope_test::harness::peer;
 use dope_test::reclaim::Reports;
 
@@ -47,7 +43,7 @@ fn run_client(socket: &peer::Stream<'_>, pubkey: [u8; 32]) -> Vec<u8> {
 fn records_share_cursors() {
     {
         let (end, pubkey) = Peer::try_server().expect("TLS fixture initialization");
-        let (bound, addr) = Bound::try_new().expect("reserve TLS listener").into_parts();
+        let bound = Peer::bind().expect("reserve TLS listener");
         let capacity = Capacity::fixed::<MAX_CONNECTIONS>();
         let plan = Plan::<Wire>::try_new(capacity).expect("listener storage");
         let config = Needs::from_tree(&plan)
@@ -58,19 +54,9 @@ fn records_share_cursors() {
                 let hash = HashState::new(core.driver(), listener::Domain::DEFAULT);
                 let plan = loan.pinned().get_ref();
                 let store = plan.try_build(core.driver().storage()).expect("listener port must initialize");
-                let config = Config {
-                    direct_flights: MAX_CONNECTIONS.into(),
-                    bind: addr,
-                    backlog: socket::Backlog::fixed::<16>(),
-                    stream: Default::default(),
-                    transport: Default::default(),
-                    egress: Default::default(),
-                    bound,
-                    wire: {
-                        let Ok(edge) = plan.wire_domain().bind(end);
-                        edge
-                    },
-                };
+                let Ok(wire) = plan.wire_domain().bind(end);
+                let config = Peer::config(bound, MAX_CONNECTIONS, wire);
+                let addr = config.bind;
                 let mut rejected = Vec::new();
                 let watch = listener::Watch::new();
                 let pool = Listener::<KeyTag<0>, Tcp, Wire, _>::adopt(
@@ -81,12 +67,12 @@ fn records_share_cursors() {
                     {
                         let accept = pool.handle();
                         peer::Peer::at(addr).with(move |socket| run_client(socket, pubkey), |client| {
-                        let data = PROPAGATE.run_for(core, App { pool }, TIMEOUT, |app| {
-                                let stream = app.drive(dope_fiber::fiber!('_ => async move {
+                        let data = PROPAGATE.run(core, App { pool }, TIMEOUT, |app| {
+                                let stream = app.drive((), dope_fiber::fiber!('_ => async move {
                                     accept.accept().await
                                 }))?;
                                 let stream = stream.ok().expect("accept TLS connection");
-                                app.drive(dope_fiber::fiber!('_ => async move {
+                                app.drive((), dope_fiber::fiber!('_ => async move {
                                     let mut stream = stream;
                                     let want = FIRST.len() + SECOND.len() + TAIL_RECORDS;
                                     let mut data = Vec::with_capacity(want);

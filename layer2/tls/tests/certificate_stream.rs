@@ -21,8 +21,8 @@ use std::sync::Arc;
 #[test]
 fn endpoint_reports_cause() {
     for kind in [Kind::Raw, Kind::X509] {
-        let (client, _) = kind.configs().expect("client config");
-        TcpScript::with(move |stream| kind.serve(stream), |server| {
+        let (client, config) = kind.configs().expect("certificate configs");
+        TcpScript::with(move |stream| Kind::serve(config, stream), |server| {
         let addr = server.addr();
         let end = endpoint::Config::from((Arc::new(client), state::name()));
         let plan =
@@ -33,10 +33,10 @@ fn endpoint_reports_cause() {
                 let plan = loan.pinned().get_ref();
                 let Ok(wire) = plan.wire_domain().bind(end);
                 let store = plan.try_build(core.driver().storage()).expect("client storage");
-                let handle = store.handle();
+                let handle = &store;
                 let machine = store.machine_in(wire, core.driver()).expect("TLS machine");
-                let result = PROPAGATE.run_for(core, machine, TIMEOUT, |app| {
-                        let result = app.drive(dope_fiber::fiber!('_ => async move {
+                let result = PROPAGATE.run(core, machine, TIMEOUT, |app| {
+                        let result = app.drive((), dope_fiber::fiber!('_ => async move {
                             let opened = handle.connect(addr).await;
                             assert!(opened.is_ok(), "client connection: {:?}", opened.as_ref().err().map(|cause| cause.map_ref(open::Error::cause)));
                             let mut stream = opened.ok().expect("connected client");
@@ -44,7 +44,7 @@ fn endpoint_reports_cause() {
                                 .expect("rejected certificate cannot publish a connection read");
                             assert!(matches!(
                                 cause.map_ref(terminal::Error::causes),
-                                read::Read::Wire((dope_tls::Error::Tls(error), None)) if *error == kind.error()
+                                read::Read::Edge(read::Edge::Wire((dope_tls::Error::Tls(error), None))) if *error == kind.error()
                             ), "certificate rejection must drain its terminal alert: {:?}", cause.map_ref(terminal::Error::causes));
                         }));
                         assert!(result.is_ok(), "TLS failure observation must finish within the bounded driver scope");

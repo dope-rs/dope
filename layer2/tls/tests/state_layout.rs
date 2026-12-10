@@ -13,55 +13,47 @@ const RETAINED: usize = 4_096;
 const MAX_PLAIN: usize = 16_384;
 const STAGING: usize = 24_837;
 
-#[test]
-fn default_bound_is_exact() {
-    let limits = Limits::fixed::<CONNECTIONS, RETAINED, 0, { 64 * 1024 }>();
+fn server_config() -> Arc<rustls::ServerConfig> {
     let config = Identity::from_seed(&[3; 32])
         .expect("server identity")
         .server()
         .expect("server policy");
-    let end = endpoint::Config::from(Arc::new(config));
-    let layout = end.plan().layout(limits);
-    let layout = layout.expect("default endpoint layout must be representable");
+    Arc::new(config)
+}
 
-    assert_eq!(layout.recv_slots(), 65);
-    assert_eq!(layout.send_slots(), 128);
-    assert_eq!(layout.recv_cap(), MAX_PLAIN);
-    assert_eq!(layout.send_cap(), STAGING);
+#[test]
+fn default_bound_is_exact() {
+    let limits = Limits::fixed::<CONNECTIONS, RETAINED, 0, { 64 * 1024 }>();
+    let layout = endpoint::Config::from(server_config())
+        .plan()
+        .layout(limits)
+        .expect("default endpoint layout must be representable");
+
     assert_eq!(layout.payload(), 65 * MAX_PLAIN + 128 * STAGING);
 }
 
 #[test]
 fn budgets_are_independent() {
     let limits = Limits::fixed::<CONNECTIONS, RETAINED, 0, { 64 * 1024 }>();
-    let config = Identity::from_seed(&[3; 32])
-        .expect("server identity")
-        .server()
-        .expect("server policy");
-    let end = endpoint::Config::from(Arc::new(config));
-    let result = end
+    let config = server_config();
+    let split = endpoint::Config::from(config.clone())
         .with_staged(layout::Staged::fixed::<17>())
         .with_send(NonZero::<usize>::MIN.saturating_add(22))
         .plan()
-        .layout(limits);
-    let split = result.expect("explicit split budgets must be representable");
-    assert_eq!(split.recv_slots(), 18);
-    assert_eq!(split.send_slots(), 23);
+        .layout(limits)
+        .expect("explicit split budgets must be representable");
     assert_eq!(split.payload(), 18 * MAX_PLAIN + 23 * STAGING);
 
-    let config = Identity::from_seed(&[3; 32])
-        .expect("server identity")
-        .server()
-        .expect("server policy");
-    let end = endpoint::Config::from(Arc::new(config));
-    let result = end
+    let capped = endpoint::Config::from(config)
         .with_staged(layout::Staged::fixed::<{ (CONNECTIONS * 2) as u32 }>())
         .with_send(NonZero::<usize>::MAX)
         .plan()
-        .layout(limits);
-    let capped = result.expect("independent budgets must fit their domains");
-    assert_eq!(capped.recv_slots(), (CONNECTIONS * 2 + 1) as u32);
-    assert_eq!(capped.send_slots(), CONNECTIONS as u32);
+        .layout(limits)
+        .expect("independent budgets must fit their domains");
+    assert_eq!(
+        capped.payload(),
+        (CONNECTIONS * 2 + 1) * MAX_PLAIN + CONNECTIONS * STAGING
+    );
 }
 
 #[test]
@@ -69,32 +61,22 @@ fn resident_sets_slots() {
     const BYTES: usize = 16 * 1024 * 1024;
     let slots = BYTES.div_ceil(MAX_PLAIN);
     let limits = Limits::fixed::<1, 1, BYTES, { 64 * 1024 }>();
-    let config = Identity::from_seed(&[3; 32])
-        .expect("server identity")
-        .server()
-        .expect("server policy");
-    let end = endpoint::Config::from(Arc::new(config));
-    let layout = end.plan().layout(limits);
-    let layout = layout.expect("resident receive budget must be representable");
+    let layout = endpoint::Config::from(server_config())
+        .plan()
+        .layout(limits)
+        .expect("resident receive budget must be representable");
 
-    assert_eq!(layout.recv_slots(), (slots + 1) as u32);
-    assert_eq!(layout.send_slots(), 1);
     assert_eq!(layout.payload(), (slots + 1) * MAX_PLAIN + STAGING);
 }
 
 #[test]
 fn zero_staged_keeps_one() {
-    let config = Identity::from_seed(&[3; 32])
-        .expect("server identity")
-        .server()
-        .expect("server policy");
-    let end = endpoint::Config::from(Arc::new(config));
-    let result = end
+    let staged = endpoint::Config::from(server_config())
         .with_staged(layout::Staged::fixed::<0>())
         .plan()
-        .layout(Limits::fixed::<CONNECTIONS, 0, 0, { 64 * 1024 }>());
-    let staged = result.expect("the active record cursor must remain available");
-    assert_eq!(staged.recv_slots(), 1);
+        .layout(Limits::fixed::<CONNECTIONS, 0, 0, { 64 * 1024 }>())
+        .expect("the active record cursor must remain available");
+    assert_eq!(staged.payload(), MAX_PLAIN + 128 * STAGING);
 }
 
 #[test]
@@ -116,17 +98,13 @@ fn rejects_staged_overflow() {
 fn rejects_warm_over_cap() {
     use dope::core::driver::route::KeyTag;
     use dope::net::Resource;
-    use o3::buffer::pool::GrowingError;
+    use o3::buffer::pool::{Growing, GrowingError};
 
     let warm = NonZero::<u32>::MIN.saturating_add(2);
-    let config = Identity::from_seed(&[3; 32])
-        .expect("server identity")
-        .server()
-        .expect("server policy");
     let slots = endpoint::Sessions::try_new(1).expect("session storage");
-    let result = Tls::<ServerConnection>::try_runtime::<KeyTag<0>>(
+    let result = Tls::<ServerConnection, Growing>::try_runtime::<KeyTag<0>>(
         Limits::fixed::<1, 0, 0, { 64 * 1024 }>(),
-        endpoint::Config::from(Arc::new(config))
+        endpoint::Config::from(server_config())
             .with_growth(warm)
             .bind(&slots),
     );

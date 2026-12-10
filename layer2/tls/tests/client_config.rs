@@ -1,15 +1,17 @@
 use rustls::{ClientConnection, ServerConnection};
-use std::sync::Arc;
+use std::{mem::MaybeUninit, sync::Arc};
 
 use dope::core::driver::route::KeyTag;
 use dope::manifold::network::wire::domain::{Bootstrap as _, Limits, Reconfigure as _};
 use dope::manifold::network::wire::open::Runtime as _;
+use dope::manifold::network::wire::send::{Availability, Store as _};
 use dope_test::alloc::Tracker;
 use dope_tls::{
     config::{Ext as _, keys::Identity},
     roots::Ext as _,
-    tls::{Tls, client::Plan, endpoint},
+    tls::{Tls, client::Plan, endpoint, output::sealed::Storage},
 };
+use o3::mem::slot;
 use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
 
 #[global_allocator]
@@ -52,11 +54,15 @@ fn configs_stay_alive() {
     )
     .expect("endpoint runtime");
     let (client, send) = run.try_open().unwrap_or_default().expect("client");
-    drop(send);
     drop(run);
+    assert!(!send.view().as_slice().is_empty());
     assert!(retained.upgrade().is_some());
     drop(client);
     assert!(retained.upgrade().is_none());
+    assert!(matches!(
+        Storage::release(slot::raw::Vacant::new(&mut MaybeUninit::uninit()).insert(send)),
+        Availability::Released
+    ));
 
     let config = key.server().expect("server config");
     let native = Arc::new(config.clone());

@@ -2,7 +2,7 @@ pub mod common;
 
 use std::{process::Termination, sync::Arc, time::Duration};
 
-use common::{Signer, fiber::client, times::Fixed};
+use common::{fiber::client, state::certs::Kind, times::Fixed};
 use dope_tls::{config::Ext as _, tls::client::Plan};
 use rustls::{
     ClientConfig, HandshakeKind, RootCertStore, ServerConfig,
@@ -11,14 +11,11 @@ use rustls::{
 
 #[test]
 fn clones_resume() -> impl Termination {
-    let signer = Signer::new([9; 32]);
-    let cert = CertificateDer::from(
-        signer
-            .certificate("host.local", rcgen::CertificateParams::default())
-            .expect("signed certificate"),
-    );
+    let (cert, key) = Kind::certificate([9; 32], "host.local").expect("signed certificate");
     let mut roots = RootCertStore::empty();
-    roots.add(cert.clone()).expect("trust anchor");
+    roots
+        .add(CertificateDer::from_slice(cert.as_ref()))
+        .expect("trust anchor");
     let clock = Arc::new(Fixed(UnixTime::since_unix_epoch(Duration::from_secs(
         1_735_689_600,
     ))));
@@ -34,7 +31,7 @@ fn clones_resume() -> impl Termination {
     let mut server = ServerConfig::try_tls13()
         .expect("server builder")
         .with_no_client_auth()
-        .with_single_cert(vec![cert], signer.key())
+        .with_single_cert(vec![cert], key)
         .expect("server identity");
     server.time_provider = clock;
 

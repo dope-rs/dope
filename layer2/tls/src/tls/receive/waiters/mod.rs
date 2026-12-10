@@ -12,13 +12,15 @@ use o3::{
 use dope::core::driver::{receive::credit, route, route::table::conn};
 use dope::manifold::network::wire::receive::reserve;
 
+use crate::tls::{SendPool, endpoint::ReceivePool};
+
 const LANES: usize = 2;
 type Heads = [links::raw::Chain; LANES];
 type Domain = tagged::Domain<Heads, conn::Capacity>;
 
 use reserve::Resource;
 
-mod sealed;
+pub(in crate::tls) mod sealed;
 
 pub struct Blocked<'a, 'd, ID: route::Identity> {
     pub(in crate::tls) waiters: &'a mut Queue<'d, ID>,
@@ -57,12 +59,27 @@ impl<'d, ID: route::Identity> Queue<'d, ID> {
         }
     }
 
-    pub(in crate::tls) fn has_waiters(&self, kind: Resource) -> bool {
-        self.lane(kind).1.first().is_some()
+    fn front(&self, kind: Resource) -> Option<(NonZero<u32>, links::Index)> {
+        let (endpoint, head) = self.lane(kind);
+        Some((endpoint, head.first()?))
     }
 
-    pub(in crate::tls) fn take(&mut self, kind: Resource) -> Option<credit::Held<'d, ID>> {
-        Some(sealed::pop(self, kind)?.into_inner())
+    pub(in crate::tls) fn ready(
+        &self,
+        recv: &impl ReceivePool,
+        send: &SendPool,
+    ) -> Option<(NonZero<u32>, links::Index)> {
+        let front = match self.front(Resource::Recv) {
+            Some(front) => front,
+            None => {
+                let front = self.front(Resource::Send)?;
+                if send.available() == 0 {
+                    return None;
+                }
+                front
+            }
+        };
+        recv.has_space().then_some(front)
     }
 }
 
@@ -102,8 +119,8 @@ impl<ID: route::Identity> reserve::Registration for Registration<'_, '_, ID> {
 
 impl<'d, ID: route::Identity> reserve::Resources<'d, ID> for &mut Queue<'d, ID> {
     fn wake(self, kind: Resource) {
-        if let Some(guard) = self.take(kind) {
-            guard.retry();
+        if let Some(held) = sealed::pop(self, kind) {
+            held.into_inner().retry();
         }
     }
 

@@ -51,5 +51,5 @@ fn alpn_allocation_retries() {
         .try_open()
         .unwrap_or_default()
         .expect("retry must reuse the session and send slots");
-    assert!(!parts.1.as_slice().is_empty());
+    assert!(!parts.1.view().as_slice().is_empty());
 }

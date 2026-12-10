@@ -1,5 +1,9 @@
-use crate::tls::{Cursor, Tls, endpoint, output, roles};
-use crate::{error, staging, state};
+use crate::tls::{
+    Cursor, SendPool, Tls, endpoint,
+    output::{self, sealed::Storage},
+    roles,
+};
+use crate::{error, staging};
 use dope::core::{driver::route, io::transfer};
 use dope::manifold::network::wire::{
     send::{self, progress},
@@ -23,7 +27,7 @@ pub struct Connection<
     ID: route::Identity + 'd = route::KeyTag<0>,
 > {
     pub(crate) native: R,
-    pub(super) buffers: &'d endpoint::Pools,
+    pub(super) pool: &'d SendPool,
     pub(crate) peer_closed: bool,
     pub(crate) local_closed: bool,
     pub(crate) failed: bool,
@@ -35,13 +39,13 @@ pub struct Connection<
 impl<'d, R: roles::Protocol + 'd, ID: route::Identity + 'd> Connection<'d, R, ID> {
     pub(super) fn new(
         native: R,
-        buffers: &'d endpoint::Pools,
+        pool: &'d SendPool,
         lease: Lease<quota::Return<'d>, lease::Open>,
-        mut send: output::Storage<'d>,
-    ) -> Result<(Self, output::Storage<'d>), error::Error> {
+        mut send: Storage<'d>,
+    ) -> Result<(Self, Storage<'d>), error::Error> {
         let mut conn = Self {
             native,
-            buffers,
+            pool,
             peer_closed: false,
             local_closed: false,
             failed: false,
@@ -49,16 +53,17 @@ impl<'d, R: roles::Protocol + 'd, ID: route::Identity + 'd> Connection<'d, R, ID
             _thread: ThreadBound::NEW,
             role: marker::PhantomData,
         };
-        if let Some(out) = send.buffer.as_mut() {
-            state::drain(&mut conn.native, out)?;
-        } else if conn.native.wants_write() {
-            return Err(error::Error::BufferUnavailable);
+        if conn.native.wants_write() {
+            let Some(out) = send.buffer.as_mut() else {
+                return Err(error::Error::BufferUnavailable);
+            };
+            output::drain(&mut conn.native, out, true)?;
         }
         let _ = send.free_empty();
         Ok((conn, send))
     }
 
-    fn can_write(&self) -> bool {
+    pub(crate) fn can_write(&self) -> bool {
         !self.failed && !self.local_closed && !self.native.is_handshaking()
     }
 
@@ -79,11 +84,16 @@ impl<'d, R: roles::Protocol + 'd, ID: route::Identity + 'd> Connection<'d, R, ID
             self.local_closed = true;
             self.native.send_close_notify();
         }
-        state::drain(&mut self.native, out)
+        let pending = self.native.wants_write();
+        output::drain(&mut self.native, out, pending)
     }
 
-    pub(super) fn drain(&mut self, out: &mut Cursor<'d>) -> Result<(), error::Error> {
-        let result = state::drain(&mut self.native, out);
+    pub(super) fn drain(
+        &mut self,
+        out: &mut Cursor<'d>,
+        pending: bool,
+    ) -> Result<(), error::Error> {
+        let result = output::drain(&mut self.native, out, pending);
         if result.is_err() {
             self.failed = true;
         }
@@ -95,67 +105,66 @@ impl<'d, R: roles::Protocol + 'd, ID: route::Identity + 'd> Connection<'d, R, ID
         out: &mut Cursor<'d>,
         input: &mut progress::Input<'input, I>,
     ) -> Result<(), error::Error> {
-        self.drain(out)?;
-        if self.can_write() {
-            while !input.is_empty() && out.spare_len() != 0 && !self.native.wants_write() {
-                let limit = transfer::Len::fixed::<{ staging::MAX_PLAINTEXT }>();
-                let written = match input.write_to(limit, &mut self.native.writer()) {
-                    Ok(n) => n,
-                    Err(cause) => {
-                        self.failed = true;
-                        return Err(error::Error::Io(cause));
-                    }
-                };
-                self.drain(out)?;
-                if written == 0 {
-                    break;
-                }
+        let mut writable = self.can_write();
+        let limit = transfer::Len::fixed::<{ staging::MAX_PLAINTEXT }>();
+        loop {
+            self.drain(out, self.native.wants_write())?;
+            if !writable || input.is_empty() || out.spare_len() == 0 {
+                return Ok(());
             }
+            writable = match input.write_to(limit, &mut self.native.writer()) {
+                Ok(n) => n != 0,
+                Err(cause) => {
+                    self.failed = true;
+                    return Err(error::Error::Io(cause));
+                }
+            };
         }
-        Ok(())
     }
 
-    pub(crate) fn update(&mut self) -> Result<(), crate::Error> {
-        if self.can_write() && !self.native.wants_write() && self.native.writer().write(&[])? != 0 {
+    pub(crate) fn update_keys(&mut self) -> Result<(), crate::Error> {
+        if self.native.writer().write(&[])? != 0 {
             return Err(crate::Error::InvalidBufferProgress);
         }
         Ok(())
     }
 
-    pub(super) fn resume(
-        &mut self,
-        send: &mut output::Storage<'d>,
-        end: terminal::Drain<'_, 'd, Tls<R>>,
-    ) -> Poll<()> {
-        match self.update() {
+    pub(super) fn prepare_send(&mut self) -> Result<bool, crate::Error> {
+        if self.native.wants_write() {
+            return Ok(true);
+        }
+        if !self.can_write() {
+            return Ok(false);
+        }
+        match self.update_keys() {
+            Ok(()) => Ok(self.native.wants_write()),
             Err(cause) => {
                 self.failed = true;
-                end.fail(cause);
+                Err(cause)
             }
-            Ok(()) if self.native.wants_write() => {
-                let Some(out) = send.try_buffer(&self.buffers.send) else {
+        }
+    }
+
+    pub(super) fn resume<P: endpoint::ReceivePool>(
+        &mut self,
+        send: &mut Storage<'d>,
+        end: terminal::Drain<'_, 'd, Tls<R, P>>,
+    ) -> Poll<()> {
+        match self.prepare_send() {
+            Err(cause) => end.fail(cause),
+            Ok(true) => {
+                let Some(out) = send.try_buffer(self.pool) else {
                     return Poll::Pending;
                 };
                 if out.is_empty()
-                    && let Err(cause) = self.drain(out)
+                    && let Err(cause) = self.drain(out, true)
                 {
                     end.fail(cause);
                 }
             }
-            Ok(()) => {}
+            Ok(false) => {}
         }
         Poll::Ready(())
-    }
-
-    pub(super) fn refill(&mut self, out: &mut Cursor<'d>) -> Result<(), error::Error> {
-        if out.is_empty() {
-            if let Err(cause) = self.update() {
-                self.failed = true;
-                return Err(cause);
-            }
-            self.drain(out)?;
-        }
-        Ok(())
     }
 }
 

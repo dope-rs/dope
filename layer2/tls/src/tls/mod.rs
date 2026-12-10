@@ -1,24 +1,25 @@
-use crate::tls::endpoint::{Bound, Pools, Runtime, Sessions};
+use crate::tls::endpoint::{Bound, Pools, ReceivePool, Runtime, Sessions};
+use crate::tls::output::sealed::{Storage, Vacant};
 use crate::tls::receive::{Batch, Transaction, release, sealed::Retained, waiters};
 use crate::{
     error,
-    state::{self, buffers, sealed, staged},
+    state::{buffers::Reserve, sealed},
 };
+use dope::core::driver::receive::Target;
 use dope::core::driver::{route, route::table::conn::Capacity};
 use dope::manifold::network::conn::pool::recv::storage;
 use dope::manifold::network::wire::{
-    self, domain, failure,
+    domain, failure,
     receive::{Chunk, Policy, eof, mode, publish, reserve},
-    send::{self, Store as _, progress},
     terminal,
 };
 use dope::net;
 use o3::{
-    buffer::pool,
-    mem::{Lease, lease, quota},
+    buffer::{pool, pool::owners::Plain, pool::state::Uninit},
+    mem::{Lease, lease, quota, slot},
 };
 use reserve::{Resource, Resources as _};
-use std::{marker, task::Poll};
+use std::{marker, mem::MaybeUninit};
 
 pub mod client;
 pub mod conn;
@@ -30,232 +31,87 @@ pub mod roles;
 
 use crate::tls::conn::Connection;
 
-type Cursor<'d> = pool::Cursor<pool::Layout, pool::Borrowed<'d>>;
-type Buffered<'a, 'd> = Lease<output::Vacant<'a, 'd>, lease::Open>;
+type SendWidth = pool::Width<{ crate::staging::TLS_STAGING_CAP }>;
+type SendPool = pool::Pool<Uninit, Plain<SendWidth>>;
+type Cursor<'d> = pool::Cursor<SendWidth, pool::Borrowed<'d>>;
+type Buffered<'a, 'd> = Lease<Vacant<'a, 'd>, lease::Open>;
 
-impl<R: roles::Protocol> failure::Errors<failure::Open> for Tls<R> {
+impl<R: roles::Protocol, P: ReceivePool> failure::Errors<failure::Open> for Tls<R, P> {
     type Error<'d>
         = error::Error
     where
         Self: 'd;
 }
-impl<R: roles::Protocol> failure::Errors<failure::Terminal> for Tls<R> {
+impl<R: roles::Protocol, P: ReceivePool> failure::Errors<failure::Terminal> for Tls<R, P> {
     type Error<'d>
         = error::Error
     where
         Self: 'd;
 }
-pub struct Tls<R: roles::Protocol = rustls::ServerConnection>(marker::PhantomData<R>);
+pub struct Tls<R: roles::Protocol = rustls::ServerConnection, P: ReceivePool = pool::Pool>(
+    marker::PhantomData<(R, fn() -> P)>,
+);
 
-impl<R: roles::Protocol> wire::Spec for Tls<R> {
-    type Connection<'d, ID: route::Identity + 'd>
-        = Connection<'d, R, ID>
-    where
-        Self: 'd;
-    type Storage<ID: route::Identity> = endpoint::Sessions<R, ID>;
-    type Binding<'d, ID: route::Identity + 'd>
-        = endpoint::Bound<'d, R, ID>
-    where
-        Self: 'd;
-    type Runtime<'w, 'd, ID: route::Identity + 'w>
-        = endpoint::Runtime<'w, 'd, R, ID>
-    where
-        Self: 'w,
-        'd: 'w;
-    type SendStorage<'d>
-        = output::Storage<'d>
-    where
-        Self: 'd;
-    type OpenFailure = failure::Possible;
-    type TerminalFailure = failure::Possible;
-    type Bootstrap = Self;
-    type Receive = Self;
-
-    fn has_capacity<'w, 'd: 'w, ID: route::Identity + 'w>(
-        run: &endpoint::Runtime<'w, 'd, R, ID>,
-    ) -> bool
-    where
-        Self: 'w,
-    {
-        run.buffers.send.available() != 0
-    }
-
-    fn encode<'input, 'w, ID: route::Identity + 'w, I: send::Source<'input>>(
-        wire: &mut Connection<'w, R, ID>,
-        send: &mut output::Storage<'w>,
-        input: &mut progress::Input<'input, I>,
-    ) -> Poll<Result<(), terminal::Error<'w, Self>>>
-    where
-        Self: 'w,
-    {
-        if input.is_empty() && send.as_slice().is_empty() && !wire.native.wants_write() {
-            return Poll::Ready(Ok(()));
-        }
-        let Some(egress) = send.try_buffer(&wire.buffers.send) else {
-            return Poll::Pending;
-        };
-        let result = wire.encode(egress, input);
-        let _ = send.free_empty();
-        Poll::Ready(result.map_err(terminal::Error::from_cause))
-    }
-
-    fn after_send<'w, ID: route::Identity + 'w>(
-        wire: &mut Connection<'w, R, ID>,
-        send: &mut output::Storage<'w>,
-    ) -> (Result<(), terminal::Error<'w, Self>>, send::Availability)
-    where
-        Self: 'w,
-    {
-        let Some(egress) = send.buffer.as_mut() else {
-            return (Ok(()), send::Availability::Unchanged);
-        };
-        let result = wire.refill(egress).map_err(terminal::Error::from_cause);
-        (result, send.free_empty())
-    }
-
-    fn settle_send<'w, ID: route::Identity + 'w>(
-        wire: &mut Connection<'w, R, ID>,
-        send: &mut output::Storage<'w>,
-        end: Option<terminal::Drain<'_, 'w, Self>>,
-    ) -> (Poll<()>, send::Availability)
-    where
-        Self: 'w,
-    {
-        if let Some(end) = end
-            && wire.resume(send, end).is_pending()
-        {
-            return (Poll::Pending, send::Availability::Unchanged);
-        }
-        (Poll::Ready(()), send.free_empty())
-    }
-
-    fn flush_send<'w, ID: route::Identity + 'w>(
-        wire: &mut Connection<'w, R, ID>,
-        send: &mut output::Storage<'w>,
-    ) -> Poll<Result<(), terminal::Error<'w, Self>>>
-    where
-        Self: 'w,
-    {
-        if send.as_slice().is_empty() && !wire.native.wants_write() {
-            return Poll::Ready(Ok(()));
-        }
-        let Some(egress) = send.try_buffer(&wire.buffers.send) else {
-            return Poll::Pending;
-        };
-        let result = wire.drain(egress);
-        let _ = send.free_empty();
-        Poll::Ready(result.map_err(terminal::Error::from_cause))
-    }
-
-    fn drain_send<'w, ID: route::Identity + 'w>(
-        wire: &mut Connection<'w, R, ID>,
-        send: &mut output::Storage<'w>,
-        end: Option<terminal::Drain<'_, 'w, Self>>,
-    ) -> Poll<()>
-    where
-        Self: 'w,
-    {
-        Self::settle_send::<ID>(wire, send, end).0
-    }
-
-    fn close_send<'w, ID: route::Identity + 'w>(
-        wire: &mut Connection<'w, R, ID>,
-        send: &mut output::Storage<'w>,
-    ) -> Poll<Result<(), terminal::Error<'w, Self>>>
-    where
-        Self: 'w,
-    {
-        let Some(buffer) = send.try_buffer(&wire.buffers.send) else {
-            return Poll::Pending;
-        };
-        let result = wire.seal_close(buffer);
-        let _ = send.free_empty();
-        Poll::Ready(result.map_err(terminal::Error::from_cause))
-    }
-
-    fn protocol<'a, 'w, ID: route::Identity + 'w>(
-        conn: &'a Self::Connection<'w, ID>,
-    ) -> Poll<Option<&'a [u8]>>
-    where
-        Self: 'w,
-    {
-        if !conn.native.is_handshaking() {
-            Poll::Ready(conn.native.alpn_protocol())
-        } else {
-            Poll::Pending
-        }
-    }
-}
-
-impl<R: roles::Protocol> domain::Allocate<Tls<R>> for Tls<R> {
-    fn try_storage<ID: route::Identity>(cap: Capacity) -> Result<Sessions<R, ID>, net::Resource> {
+impl<R: roles::Protocol, P: ReceivePool> domain::Allocate<Tls<R, P>> for Tls<R, P> {
+    fn try_storage<ID: route::Identity>(
+        cap: Capacity,
+    ) -> Result<Sessions<R, ID, P>, net::Resource> {
         Ok(Sessions::from_count(cap.entries()))
     }
 }
 
-impl<R: roles::Protocol> domain::Bootstrap<Tls<R>> for Tls<R> {
+impl<R: roles::Protocol, P: ReceivePool> domain::Bootstrap<Tls<R, P>> for Tls<R, P> {
     fn try_runtime<'w, 'd, ID: route::Identity + 'w>(
         limits: domain::Limits,
-        bound: Bound<'w, R, ID>,
-    ) -> Result<Runtime<'w, 'd, R, ID>, net::Resource>
+        bound: Bound<'w, R, ID, P>,
+    ) -> Result<Runtime<'w, 'd, R, ID, P>, net::Resource>
     where
-        Tls<R>: 'w,
+        Tls<R, P>: 'w,
         'd: 'w,
     {
-        let layout = bound.plan.layout(limits)?;
-        let Bound {
-            role,
-            storage: store,
-            ..
-        } = bound;
-        if store.buffers.get().is_some() {
+        let Bound { config, storage } = bound;
+        let layout = config.plan.layout(limits)?;
+        if storage.buffers.get().is_some() {
             return Err(net::Resource::Binding(net::BindingError::AlreadyBound));
         }
         let init = Pools {
-            sessions: quota::Ledger::new(store.capacity.get()),
-            recv: match layout.growing {
-                Some(warm) => buffers::Receive::Growing(
-                    pool::Growing::try_warm(layout.recv, warm).map_err(net::Resource::Pool)?,
-                ),
-                None => buffers::Receive::Fixed(
-                    pool::Pool::try_from(layout.recv).map_err(net::Resource::Exhausted)?,
-                ),
-            },
+            recv: P::try_new(layout.recv, config.warm)?,
+            sessions: quota::Ledger::new(storage.capacity.get()),
             send: pool::Pool::try_from(layout.send).map_err(net::Resource::Exhausted)?,
         };
-        let (waiters, init) = (
-            waiters::Queue::try_new(limits.connections()).map_err(net::Resource::Queue)?,
-            init,
-        );
-        if store.buffers.get().is_some() {
+        let waiters =
+            waiters::Queue::try_new(limits.connections()).map_err(net::Resource::Queue)?;
+        if storage.buffers.set(init).is_err() {
             return Err(net::Resource::Binding(net::BindingError::AlreadyBound));
         }
-        let pools = store.buffers.get_or_init(|| init);
+        let Some(pools) = storage.buffers.get() else {
+            unreachable!("pool");
+        };
         Ok(Runtime {
             pending: None,
             buffers: pools,
             waiters,
-            role,
+            role: config.role,
         })
     }
 }
 
-impl<R: roles::Protocol> reserve::Kind<Tls<R>> for Tls<R> {
+impl<R: roles::Protocol, P: ReceivePool> reserve::Kind<Tls<R, P>> for Tls<R, P> {
     type Store<M: storage::raw::Mode> = mode::Enabled;
     type Failure<'w>
-        = terminal::Error<'w, Tls<R>>
+        = terminal::Error<'w, Tls<R, P>>
     where
-        Tls<R>: 'w;
+        Tls<R, P>: 'w;
     type Block<'a, 'w, 'd, ID: route::Identity + 'w, M: storage::raw::Mode>
         = reserve::Waiting<waiters::Blocked<'a, 'd, ID>>
     where
-        Tls<R>: 'w,
+        Tls<R, P>: 'w,
         'd: 'w,
         'w: 'a;
     type Transaction<'a, 'w, 'd, ID: route::Identity + 'w>
-        = Transaction<'a, 'w, 'd, R, ID>
+        = Transaction<'a, 'w, 'd, R, ID, P>
     where
-        Tls<R>: 'w,
+        Tls<R, P>: 'w,
         'd: 'w,
         'w: 'a;
 
@@ -263,20 +119,20 @@ impl<R: roles::Protocol> reserve::Kind<Tls<R>> for Tls<R> {
     /// defers new native TLS output to after_send, preserving wire order.
     fn reserve<'a, 'w, 'd, ID: route::Identity + 'w, M: storage::raw::Mode>(
         wire: &'a mut Connection<'w, R, ID>,
-        send: Option<&'a mut output::Storage<'w>>,
-        run: &'a mut endpoint::Runtime<'w, 'd, R, ID>,
+        send: Option<&'a mut Storage<'w>>,
+        run: &'a mut endpoint::Runtime<'w, 'd, R, ID, P>,
     ) -> reserve::Outcome<
         Self::Transaction<'a, 'w, 'd, ID>,
         Self::Block<'a, 'w, 'd, ID, M>,
-        terminal::Error<'w, Tls<R>>,
+        terminal::Error<'w, Tls<R, P>>,
     >
     where
-        Tls<R>: 'w,
+        Tls<R, P>: 'w,
         'd: 'w,
         'w: 'a,
     {
-        let recv = match wire.buffers.recv.try_reserve() {
-            Ok(Some(recv)) => recv,
+        let recv = match run.buffers.recv.try_borrow() {
+            Ok(Some(recv)) => Reserve(recv),
             Ok(None) => {
                 return reserve::Outcome::Blocked(reserve::Waiting(waiters::Blocked {
                     waiters: &mut run.waiters,
@@ -285,13 +141,11 @@ impl<R: roles::Protocol> reserve::Kind<Tls<R>> for Tls<R> {
             }
             Err(cause) => {
                 wire.failed = true;
-                return reserve::Outcome::Failed(terminal::Error::from_cause(
-                    error::Error::Allocation(cause.into()),
-                ));
+                return reserve::Outcome::Failed(terminal::Error::from_cause(cause));
             }
         };
         let send = if let (true, Some(send)) = (wire.native.is_handshaking(), send) {
-            let Some(send) = send.reserve(&wire.buffers.send) else {
+            let Some(send) = send.reserve(wire.pool) else {
                 drop(recv);
                 run.waiters.wake(Resource::Recv);
                 return reserve::Outcome::Blocked(reserve::Waiting(waiters::Blocked {
@@ -311,17 +165,17 @@ impl<R: roles::Protocol> reserve::Kind<Tls<R>> for Tls<R> {
         })
     }
     fn resources<'a, 'w, 'd: 'w, ID: route::Identity + 'w>(
-        run: &'a mut endpoint::Runtime<'w, 'd, R, ID>,
+        run: &'a mut endpoint::Runtime<'w, 'd, R, ID, P>,
     ) -> Option<impl reserve::Resources<'d, ID> + 'a>
     where
-        Tls<R>: 'w,
+        Tls<R, P>: 'w,
         'w: 'a,
     {
         Some(&mut run.waiters)
     }
 }
 
-impl<R: roles::Protocol> Policy<Tls<R>> for Tls<R> {
+impl<R: roles::Protocol, P: ReceivePool> Policy<Tls<R, P>> for Tls<R, P> {
     type Batch<'a>
         = Batch<'a>
     where
@@ -332,7 +186,7 @@ impl<R: roles::Protocol> Policy<Tls<R>> for Tls<R> {
         Self: 'w,
         'd: 'w;
     type Native<'w, 'd>
-        = Chunk<'w, 'd, Tls<R>, mode::Disabled>
+        = Chunk<'w, 'd, Tls<R, P>, mode::Disabled>
     where
         Self: 'w,
         'd: 'w;
@@ -343,9 +197,9 @@ impl<R: roles::Protocol> Policy<Tls<R>> for Tls<R> {
     type Discard = mode::Disabled;
 
     fn process<'a, 'input, 'w, 'd, ID: route::Identity + 'w>(
-        txn: Transaction<'a, 'w, 'd, R, ID>,
-        bytes: &'input mut [u8],
-        end: terminal::Both<'_, 'd, terminal::Error<'w, Self>>,
+        txn: Transaction<'a, 'w, 'd, R, ID, P>,
+        mut bytes: &'input mut [u8],
+        end: terminal::Both<'_, 'd, terminal::Error<'w, Self>, impl Target<'d>>,
     ) -> Self::Batch<'input>
     where
         Self: 'w,
@@ -358,20 +212,22 @@ impl<R: roles::Protocol> Policy<Tls<R>> for Tls<R> {
             run,
             recv,
         } = txn;
-        let (staged::Output { chunk, control }, plain) = sealed::read(wire, bytes, recv);
+        let mut cause = MaybeUninit::uninit();
+        let (chunk, result) =
+            sealed::read(wire, &mut bytes, recv, slot::raw::Vacant::new(&mut cause));
         let released = chunk.is_none();
         let output = Batch {
             owned: chunk,
-            plain: (!plain.is_empty()).then_some(plain),
+            plain: (!bytes.is_empty()).then_some(bytes),
         };
-        finish(wire, send, run, control, released, end);
+        finish(wire, send, run, result.err(), released, end);
         output
     }
 
     fn read_lease<'a, 'w, 'd, ID: route::Identity + 'w>(
-        txn: Transaction<'a, 'w, 'd, R, ID>,
-        bytes: crate::Received<'d>,
-        end: terminal::Both<'_, 'd, terminal::Error<'w, Self>>,
+        txn: Transaction<'a, 'w, 'd, R, ID, P>,
+        mut bytes: crate::Received<'d>,
+        end: terminal::Both<'_, 'd, terminal::Error<'w, Self>, impl Target<'d>>,
     ) -> Option<Self::Native<'w, 'd>>
     where
         Self: 'w,
@@ -384,34 +240,32 @@ impl<R: roles::Protocol> Policy<Tls<R>> for Tls<R> {
             run,
             recv,
         } = txn;
-        let (
-            staged::Output {
-                chunk,
-                control: mut result,
-            },
-            plain,
-        ) = sealed::read(wire, bytes, recv);
-        let mut released = chunk.is_none();
-        let output = match Retained::try_new(chunk, plain.into()) {
-            Ok(output) => output,
-            Err(cause) => {
-                wire.failed = true;
-                released = true;
-                if result.is_ok() {
-                    result = Err(cause);
+        let mut cause = MaybeUninit::uninit();
+        let (chunk, mut result) =
+            sealed::read(wire, &mut bytes, recv, slot::raw::Vacant::new(&mut cause));
+        let plain = bytes.into();
+        let (output, released) = match chunk {
+            None => (Retained::from_plain(plain), true),
+            Some(chunk) => match Retained::try_staged(chunk, plain) {
+                Ok(output) => (Some(output), false),
+                Err(cause) => {
+                    wire.failed = true;
+                    if let Ok(vacant) = result {
+                        result = Err(vacant.insert(cause));
+                    }
+                    (None, true)
                 }
-                None
-            }
+            },
         };
-        finish(wire, send, run, result, released, end);
+        finish(wire, send, run, result.err(), released, end);
         output.map(Chunk::from_raw)
     }
 }
 
-impl<R: roles::Protocol> eof::Eof<Tls<R>> for Tls<R> {
+impl<R: roles::Protocol, P: ReceivePool> eof::Eof<Tls<R, P>> for Tls<R, P> {
     fn eof<'w, 'd: 'w, ID: route::Identity + 'w>(
         wire: &mut Connection<'w, R, ID>,
-        end: terminal::Send<'_, 'd, terminal::Error<'w, Self>>,
+        end: terminal::Send<'_, 'd, terminal::Error<'w, Self>, impl Target<'d>>,
     ) where
         Self: 'w,
     {
@@ -423,27 +277,37 @@ impl<R: roles::Protocol> eof::Eof<Tls<R>> for Tls<R> {
     }
 }
 
-fn finish<'a, 'w, 'd: 'w, R: roles::Protocol + 'w, ID: route::Identity + 'w>(
+fn finish<'a, 'w, 'd: 'w, R: roles::Protocol + 'w, ID: route::Identity + 'w, P: ReceivePool>(
     wire: &'a mut Connection<'w, R, ID>,
     mut send: Option<Buffered<'a, 'w>>,
-    run: &'a mut endpoint::Runtime<'w, 'd, R, ID>,
-    result: Result<(), crate::Error>,
+    run: &'a mut endpoint::Runtime<'w, 'd, R, ID, P>,
+    error: Option<slot::Occupied<'_, crate::Error>>,
     released: bool,
-    end: terminal::Both<'_, 'd, terminal::Error<'w, Tls<R>>>,
+    end: terminal::Both<'_, 'd, terminal::Error<'w, Tls<R, P>>, impl Target<'d>>,
 ) where
     'w: 'a,
 {
     let flushed = match send.as_mut() {
-        Some(send) => state::drain(&mut wire.native, send.item_mut()),
+        Some(send) => {
+            let pending = wire.native.wants_write();
+            output::drain(&mut wire.native, send.item_mut(), pending)
+        }
         None => Ok(()),
     };
     let closed = wire.peer_closed;
     release(send, run, released);
-    match result.and(flushed) {
-        Ok(()) if closed => end.eof(),
-        Ok(()) => {}
-        Err(cause) => end.terminal(terminal::Terminal::Failed(terminal::Error::from_cause(
-            cause,
-        ))),
-    }
+    let cause = if let Some(cause) = error {
+        drop(flushed);
+        cause.into_inner()
+    } else if let Err(cause) = flushed {
+        cause
+    } else {
+        if closed {
+            end.eof();
+        }
+        return;
+    };
+    end.terminal(terminal::Terminal::Failed(terminal::Error::from_cause(
+        cause,
+    )));
 }

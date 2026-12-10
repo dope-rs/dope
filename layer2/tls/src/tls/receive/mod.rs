@@ -4,11 +4,11 @@ use dope::manifold::network::wire::{
     send,
 };
 use o3::buffer::bytes;
-use o3::buffer::{pool, pool::owners, storage};
 use reserve::{Resource, Resources as _};
 use std::num;
 
 use crate::{
+    Pooled,
     state::buffers,
     tls::{self, Buffered, endpoint, roles},
 };
@@ -18,25 +18,24 @@ pub mod sealed;
 pub mod waiters;
 
 pub struct Batch<'a> {
-    pub(super) owned:
-        Option<storage::Shared<Option<owners::Edge<owners::Plain, pool::Borrowed<'a>>>>>,
+    pub(super) owned: Option<Pooled<'a>>,
     pub(super) plain: Option<&'a [u8]>,
 }
 
 /// Holds the admitted receive slot and any handshake output loan through processing.
-pub struct Transaction<'a, 'w, 'd, R: roles::Protocol + 'w, ID: route::Identity + 'w>
+pub struct Transaction<'a, 'w, 'd, R: roles::Protocol + 'w, ID: route::Identity + 'w, P>
 where
     'd: 'w,
 {
     pub(super) wire: &'a mut tls::Connection<'w, R, ID>,
     pub(super) send: Option<Buffered<'a, 'w>>,
-    pub(super) run: &'a mut endpoint::Runtime<'w, 'd, R, ID>,
+    pub(super) run: &'a mut endpoint::Runtime<'w, 'd, R, ID, P>,
     pub(super) recv: buffers::Reserve<'w>,
 }
 
-pub(in crate::tls) fn release<'w, 'd: 'w, R: roles::Protocol + 'w, ID: route::Identity + 'w>(
+pub(in crate::tls) fn release<'w, 'd: 'w, R: roles::Protocol + 'w, ID: route::Identity + 'w, P>(
     send: Option<Buffered<'_, 'w>>,
-    run: &mut endpoint::Runtime<'w, 'd, R, ID>,
+    run: &mut endpoint::Runtime<'w, 'd, R, ID, P>,
     released: bool,
 ) {
     if released {
@@ -50,15 +49,14 @@ pub(in crate::tls) fn release<'w, 'd: 'w, R: roles::Protocol + 'w, ID: route::Id
     }
 }
 
-impl<'w, R: roles::Protocol + 'w, ID: route::Identity + 'w> Transaction<'_, 'w, '_, R, ID> {
+impl<'w, R: roles::Protocol + 'w, ID: route::Identity + 'w, P> Transaction<'_, 'w, '_, R, ID, P> {
     pub fn complete(self) {
         drop(self.recv);
         release(self.send, self.run, true);
     }
 }
 impl<'a> Iterator for Batch<'a> {
-    type Item =
-        bytes::Source<'a, storage::Shared<Option<owners::Edge<owners::Plain, pool::Borrowed<'a>>>>>;
+    type Item = bytes::Source<'a, Pooled<'a>>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if let Some(owned) = self.owned.take() {

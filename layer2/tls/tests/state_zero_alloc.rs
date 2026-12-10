@@ -29,43 +29,15 @@ fn full_admission_no_alloc() {
         .try_open()
         .unwrap_or_default()
         .expect("first client open");
-    let hello = first.1.as_slice().to_vec();
+    let hello = first.1.view().as_slice().to_vec();
     assert!(!hello.is_empty());
 
     let (full, activity) = Tracker::counts(|| run.try_open());
     assert!(matches!(full, Ok(None)));
     assert_eq!(activity, [0, 0]);
-    assert_eq!(first.1.as_slice(), hello);
+    assert_eq!(first.1.view().as_slice(), hello);
     drop(first);
     assert!(matches!(run.try_open(), Ok(Some(_))));
-}
-
-#[test]
-fn rejects_rebinding() {
-    let pool = endpoint::Sessions::<ServerConnection>::try_new(1).expect("one session slot");
-    let config = Arc::new(
-        Identity::from_seed(&[11; 32])
-            .expect("server identity")
-            .server()
-            .expect("server configuration"),
-    );
-    let runtime = Tls::<ServerConnection>::try_runtime::<KeyTag<0>>(
-        Limits::fixed::<1, 0, 0, { 64 * 1024 }>(),
-        endpoint::Config::from(config.clone()).bind(&pool),
-    )
-    .expect("bind storage");
-    drop(runtime);
-
-    let result = Tls::<ServerConnection>::try_runtime::<KeyTag<0>>(
-        Limits::fixed::<1, 0, 0, { 64 * 1024 }>(),
-        endpoint::Config::from(config).bind(&pool),
-    );
-    assert!(matches!(
-        result,
-        Err(dope::net::Resource::Binding(
-            dope::net::BindingError::AlreadyBound
-        ))
-    ));
 }
 
 #[test]
@@ -77,14 +49,13 @@ fn failed_binding_retries() {
             .server()
             .expect("server configuration"),
     );
-    let (result, activity) = Tracker::activity(|| {
-        Tracker::fail_after(2, || {
-            Tls::<ServerConnection>::try_runtime::<KeyTag<0>>(
-                Limits::fixed::<1, 0, 0, { 64 * 1024 }>(),
-                endpoint::Config::from(config.clone()).bind(&pool),
-            )
-        })
-    });
+    let bind = || {
+        Tls::<ServerConnection>::try_runtime::<KeyTag<0>>(
+            Limits::fixed::<1, 0, 0, { 64 * 1024 }>(),
+            endpoint::Config::from(config.clone()).bind(&pool),
+        )
+    };
+    let (result, activity) = Tracker::activity(|| Tracker::fail_after(2, bind));
     assert!(matches!(
         result,
         Err(dope::net::Resource::Queue(o3::alloc::Error::Exhausted))
@@ -93,10 +64,13 @@ fn failed_binding_retries() {
     assert_eq!(activity.deallocations, 2);
     assert_eq!(activity.allocated_bytes, activity.deallocated_bytes);
 
-    let mut runtime = Tls::<ServerConnection>::try_runtime::<KeyTag<0>>(
-        Limits::fixed::<1, 0, 0, { 64 * 1024 }>(),
-        endpoint::Config::from(config).bind(&pool),
-    )
-    .expect("retry unbound storage");
+    let mut runtime = bind().expect("retry unbound storage");
     assert!(matches!(runtime.try_open(), Ok(Some(_))));
+    drop(runtime);
+    assert!(matches!(
+        bind(),
+        Err(dope::net::Resource::Binding(
+            dope::net::BindingError::AlreadyBound
+        ))
+    ));
 }

@@ -95,17 +95,17 @@ fn reconnects() {
                         let plan = loan.pinned().get_ref();
                         let Ok(wire) = plan.wire_domain().bind(config);
                         let store = plan.try_build(core.driver().storage()).expect("client port storage");
-                        let handle = store.handle();
+                        let handle = &store;
                         let machine = store.machine_in(wire, core.driver()).expect("TLS machine");
-                        let result = PROPAGATE.run_for(core, machine, TIMEOUT, |app| {
+                        let result = PROPAGATE.run(core, machine, TIMEOUT, |app| {
                                 for _ in 0..2 {
-                                    let stream = app.drive(dope_fiber::fiber!('_ => async move {
+                                    let stream = app.drive((), dope_fiber::fiber!('_ => async move {
                                         handle.connect(addr).await
                                     }));
                                     let mut stream = stream.expect("drive TLS connect")
                                         .map_err(|cause| format!("{:?}", cause.map_ref(open::Error::cause)))
                                         .expect("connect TLS peer");
-                                    let result = app.drive(dope_fiber::fiber!('_ => async move {
+                                    let result = app.drive((), dope_fiber::fiber!('_ => async move {
                                         assert!(stream.write_all(PING).await.is_ok(), "write request");
                                         let mut bytes = Vec::with_capacity(PONG.len());
                                         while bytes.len() < PONG.len() {
@@ -125,7 +125,7 @@ fn reconnects() {
                                         assert!(stream.write_all(ACK).await.is_ok(), "write after key update");
                                         let tail = stream.read().await;
                                         let cause = match tail {
-                                            Err(read::Read::Wire(cause)) => Some(cause),
+                                            Err(read::Read::Edge(read::Edge::Wire(cause))) => Some(cause),
                                             _ => None,
                                         }.expect("abrupt native peer EOF must preserve truncation");
                                         let (cause, closing) = cause.into_parts();

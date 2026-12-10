@@ -1,20 +1,12 @@
-use o3::buffer::{pool, pool::owners, storage};
 use std::mem;
 
-use crate::{error, state::buffers};
-
-/// Authenticated plaintext retaining its actual pool loan and exact processing result.
-pub(crate) struct Output<'d> {
-    pub(crate) chunk:
-        Option<storage::Shared<Option<owners::Edge<owners::Plain, pool::Borrowed<'d>>>>>,
-    pub(crate) control: Result<(), crate::Error>,
-}
+use crate::{Pooled, error, state::buffers};
 
 /// The admitted receive loan is either still exclusive or has been published
 /// once as the authenticated prefix retained by this read operation.
 pub(super) enum Staged<'d> {
     Ready(buffers::Reserve<'d>),
-    Retained(storage::Shared<Option<owners::Edge<owners::Plain, pool::Borrowed<'d>>>>),
+    Retained(Pooled<'d>),
     Released,
 }
 

@@ -1,7 +1,31 @@
-use crate::tls::receive::waiters::{Queue, Vacant};
-use dope::core::driver::{receive::credit, route};
+use crate::tls::{
+    SendPool,
+    endpoint::ReceivePool,
+    receive::waiters::{Queue, Vacant},
+};
+use dope::core::driver::{receive::credit, route, schedule::maint};
 use dope::manifold::network::wire::receive::reserve::Resource;
 use o3::{depot::queue::links, mem::slot};
+use std::{num::NonZero, ops::ControlFlow};
+
+pub(in crate::tls) fn retry_ready<'d, ID: route::Identity>(
+    queue: &mut Queue<'d, ID>,
+    recv: &impl ReceivePool,
+    send: &SendPool,
+    work: maint::Work<'_, 'd>,
+) -> ControlFlow<()> {
+    let Some((endpoint, index)) = queue.ready(recv, send) else {
+        return ControlFlow::Continue(());
+    };
+    let Some(_permit) = work.permit() else {
+        return ControlFlow::Break(());
+    };
+    // SAFETY: the exclusive queue loan keeps the selected head linked.
+    unsafe { unlink_front(queue, endpoint, index) }
+        .into_inner()
+        .retry();
+    ControlFlow::Continue(())
+}
 
 pub(super) fn push<'d, ID: route::Identity>(slot: Vacant<'_, 'd, ID>, held: credit::Held<'d, ID>) {
     // SAFETY: the consumed vacancy retains this exact block, detached node and lane.
@@ -18,14 +42,22 @@ pub(super) fn pop<'a, 'd, ID: route::Identity>(
     queue: &'a mut Queue<'d, ID>,
     kind: Resource,
 ) -> Option<slot::Occupied<'a, credit::Held<'d, ID>>> {
-    let (endpoint, head) = queue.lane(kind);
-    let index = head.first()?;
-    // SAFETY: the head identifies an initialized credit in this exact block.
-    // Unlinking under the exclusive loan transfers its sole destructor.
+    let (endpoint, index) = queue.front(kind)?;
+    // SAFETY: this is the selected front of the exclusively borrowed queue.
+    Some(unsafe { unlink_front(queue, endpoint, index) })
+}
+
+unsafe fn unlink_front<'a, 'd, ID: route::Identity>(
+    queue: &'a mut Queue<'d, ID>,
+    endpoint: NonZero<u32>,
+    index: links::Index,
+) -> slot::Occupied<'a, credit::Held<'d, ID>> {
+    // SAFETY: the linked front contains one initialized credit. Unlinking
+    // under the exclusive loan transfers its sole destructor.
     unsafe {
         let node = queue.waiters.get_unchecked(index.get());
         node.hook.unlink_front(&queue.waiters, endpoint, index);
-        Some(slot::raw::Vacant::new(&mut *node.value.get()).assume_init())
+        slot::raw::Vacant::new(&mut *node.value.get()).assume_init()
     }
 }
 

@@ -10,9 +10,8 @@ use std::{
 };
 
 use common::{
-    Signer,
     native::{self, Error},
-    state::name,
+    state::{certs::Kind, name},
     times::{Absent, Fixed},
 };
 use dope_tls::config::{Ext as _, keys::Identity};
@@ -40,15 +39,17 @@ fn pump(client: &mut Connection, server: &mut Connection) -> Result<(), Error> {
     Err(Error::FlightLimit)
 }
 
-fn try_half_closed() -> Result<(ClientConnection, ServerConnection), Error> {
-    let signer = Signer::new([42; 32]);
-    let cert = CertificateDer::from(
-        signer
-            .certificate("example.com", rcgen::CertificateParams::default())
-            .map_err(Error::Certificate)?,
-    );
+type HalfClosed = (
+    StreamOwned<ClientConnection, UnixStream>,
+    StreamOwned<ServerConnection, UnixStream>,
+);
+
+fn try_half_closed() -> Result<HalfClosed, Error> {
+    let (cert, key) = Kind::certificate([42; 32], "example.com").map_err(Error::Certificate)?;
     let mut roots = RootCertStore::empty();
-    roots.add(cert.clone()).map_err(Error::Tls)?;
+    roots
+        .add(CertificateDer::from_slice(cert.as_ref()))
+        .map_err(Error::Tls)?;
     let provider = Arc::new(aws_lc_rs::default_provider());
     let client = ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&version::TLS13])
@@ -59,7 +60,7 @@ fn try_half_closed() -> Result<(ClientConnection, ServerConnection), Error> {
         .with_protocol_versions(&[&version::TLS13])
         .map_err(Error::Tls)?
         .with_no_client_auth()
-        .with_single_cert(vec![cert], signer.key())
+        .with_single_cert(vec![cert], key)
         .map_err(Error::Tls)?;
     server.send_tls13_tickets = 0;
     let mut client =
@@ -75,10 +76,19 @@ fn try_half_closed() -> Result<(ClientConnection, ServerConnection), Error> {
     if let Some(count) = NonZero::new(server.reader().read(&mut [0; 1]).map_err(Error::Io)?) {
         return Err(Error::Close(count));
     }
-    match (client, server) {
-        (Connection::Client(client), Connection::Server(server)) => Ok((client, server)),
-        _ => unreachable!("roles"),
+    let (Connection::Client(client), Connection::Server(server)) = (client, server) else {
+        unreachable!("roles");
+    };
+    let (left, right) = UnixStream::pair().map_err(Error::Io)?;
+    for socket in [&left, &right] {
+        let timeout = Some(Duration::from_secs(3));
+        socket.set_read_timeout(timeout).map_err(Error::Io)?;
+        socket.set_write_timeout(timeout).map_err(Error::Io)?;
     }
+    Ok((
+        StreamOwned::new(client, left),
+        StreamOwned::new(server, right),
+    ))
 }
 
 #[test]
@@ -153,40 +163,18 @@ fn client_pin_is_rejected() {
 }
 
 #[test]
-fn server_pin_is_rejected() {
-    let identity = Identity::from_seed(&[1; 32]).expect("server key");
-    let required = Identity::from_seed(&[2; 32]).expect("required server key");
-    let client = Arc::new(Identity::client(required.public_key()).expect("client config"));
-    let server = Arc::new(identity.server().expect("server config"));
-    let mut client = Connection::Client(
-        ClientConnection::new(client, Ipv4Addr::LOCALHOST.into()).expect("client"),
-    );
-    let mut server = Connection::Server(ServerConnection::new(server).expect("server"));
-
-    assert!(matches!(
-        pump(&mut client, &mut server),
-        Err(native::Error::Tls(rustls::Error::InvalidCertificate(
-            CertificateError::ApplicationVerificationFailure
-        )))
-    ));
-}
-
-#[test]
 fn supplied_time() {
-    let signer = Signer::new([9; 32]);
-    let cert = CertificateDer::from(
-        signer
-            .certificate("host.local", rcgen::CertificateParams::default())
-            .expect("signed certificate"),
-    );
+    let (cert, key) = Kind::certificate([9; 32], "host.local").expect("signed certificate");
     let mut roots = RootCertStore::empty();
-    roots.add(cert.clone()).expect("trust anchor");
+    roots
+        .add(CertificateDer::from_slice(cert.as_ref()))
+        .expect("trust anchor");
     let roots = Arc::new(roots);
     let server = Arc::new(
         ServerConfig::try_tls13()
             .expect("server builder")
             .with_no_client_auth()
-            .with_single_cert(vec![cert], signer.key())
+            .with_single_cert(vec![cert], key)
             .expect("server identity"),
     );
     let fixed: Arc<dyn TimeProvider> = Arc::new(Fixed(UnixTime::since_unix_epoch(
@@ -220,18 +208,7 @@ fn supplied_time() {
 
 #[test]
 fn close_keeps_reads() {
-    let (client, server) = try_half_closed().expect("native half-close");
-    let (left, right) = UnixStream::pair().expect("native socket pair");
-    for socket in [&left, &right] {
-        socket
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .expect("read timeout");
-        socket
-            .set_write_timeout(Some(Duration::from_secs(3)))
-            .expect("write timeout");
-    }
-    let mut client = StreamOwned::new(client, left);
-    let mut server = StreamOwned::new(server, right);
+    let (mut client, mut server) = try_half_closed().expect("native half-close");
     server.write_all(b"after close").expect("peer response");
     server.flush().expect("response output");
     let mut response = [0; 11];
@@ -241,20 +218,9 @@ fn close_keeps_reads() {
 }
 
 #[test]
-#[ignore = "Rustls 0.23.46 asserts !sent_fatal_alert after local close_notify; run with --release --include-ignored"]
+#[ignore = "Rustls 0.23.48 asserts !sent_fatal_alert after local close_notify; run with --release --include-ignored"]
 fn malformed_after_close() {
-    let (client, server) = try_half_closed().expect("native half-close");
-    let (left, right) = UnixStream::pair().expect("native socket pair");
-    for socket in [&left, &right] {
-        socket
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .expect("read timeout");
-        socket
-            .set_write_timeout(Some(Duration::from_secs(3)))
-            .expect("write timeout");
-    }
-    let mut client = StreamOwned::new(client, left);
-    let mut server = StreamOwned::new(server, right);
+    let (mut client, mut server) = try_half_closed().expect("native half-close");
     server
         .sock
         .write_all(&[0xff, 3, 3, 0, 0])

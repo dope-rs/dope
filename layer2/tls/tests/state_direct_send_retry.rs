@@ -189,7 +189,7 @@ fn released_direct() {
                 .with_many::<2, _, _>(
                     move |sockets| Capacity::exchange(sockets, pubkey),
                     |client| {
-                        let driven = PROPAGATE.run_for(
+                        let driven = PROPAGATE.run(
                             sess,
                             listen,
                             if forced { Duration::ZERO } else { TIMEOUT },
