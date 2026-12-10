@@ -1,15 +1,19 @@
-use dope_manifold::network::conn::egress::{self, exec::Fallible};
+use dope_manifold::network::conn::{
+    egress::{self, exec::Fallible},
+    pool::recv::input::Kind,
+};
 use o3::buffer::storage;
 use o3::buffer::write::{Sink as _, consume};
+use std::mem::MaybeUninit;
 use std::net::IpAddr;
-use std::{cell::Cell, convert, marker, mem::MaybeUninit, pin::Pin, rc::Rc, time::Instant};
+use std::{cell::Cell, convert, marker, pin::Pin, rc::Rc, time::Instant};
 
 use dope_core::{
     driver::Seed,
     driver::{self, route},
+    io::transfer,
 };
 use dope_manifold::network::wire::Identity;
-use dope_manifold::network::wire::receive::mode::Disabled;
 use dope_manifold::network::wire::receive::{Chunk, discard};
 use dope_manifold::{
     app::receive::{self, Outcome, limits},
@@ -23,7 +27,8 @@ use o3::buffer::{bytes::TryRetain, resident};
 
 pub const PREFIX: &[u8] = b"discard-this-prefix";
 pub const PAYLOAD: &[u8] = b"keep-this-payload";
-pub(crate) const PREFIX_LENGTH: discard::Prefix = discard::Prefix::fixed::<{ PREFIX.len() }>();
+pub(crate) const PREFIX_LENGTH: transfer::NonZero =
+    transfer::NonZero::fixed_size::<{ PREFIX.len() }>();
 pub const REQUEST: &[u8] = b"!";
 pub const ACK: &[u8] = b"ack";
 
@@ -64,6 +69,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)> Application<'w, 
     type Conn = Vec<u8>;
     type Build = convert::Infallible;
     type Wire = Identity;
+    type Native = crate::common::Fixed;
     type WireFailure = failures::Close;
     type Activity = events::Enabled;
     type Closing = events::Enabled;
@@ -76,6 +82,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)> Application<'w, 
         self: Pin<&Self>,
         _: &Seed,
         _: Option<&IpAddr>,
+        _: &(),
     ) -> Result<Self::Conn, Self::Build> {
         Ok(Vec::new())
     }
@@ -83,7 +90,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)> Application<'w, 
     fn timeout(
         self: Pin<&mut Self>,
         _: &mut Vec<u8>,
-        _: conn::Ctx<'_, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
+        _: crate::common::Context<'_, 'w, 'd, ID, Self>,
         _: &mut driver::Local<'d>,
     ) -> handler::Timeout<'d> {
         if let Finish::Timeout(expired) = &self.as_ref().get_ref().finish {
@@ -104,16 +111,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)> Application<'w, 
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         state: &mut Vec<u8>,
-        mut conn: conn::Ctx<
-            '_,
-            'w,
-            'd,
-            ID,
-            Identity,
-            storage::Shared<resident::State<'d>>,
-            (),
-            Fallible,
-        >,
+        mut conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
         chunk: R,
         driver: &mut driver::Local<'d>,
     ) -> Outcome
@@ -129,14 +127,14 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)> Application<'w, 
         }
         observe(Event::Request(chunk));
         state.extend_from_slice(chunk);
-        let mut slot = MaybeUninit::uninit();
-        let result = match write::raw::Output::try_prefix(&mut conn, driver, &mut slot) {
+        let mut backing = MaybeUninit::uninit();
+        let result = match write::raw::Turn::try_prefix(&mut conn, driver, &mut backing) {
             Ok(mut output) => {
                 if let Err(cause) = output.get_mut().header().write_slice(ACK) {
                     observe(Event::Prefix(cause));
                     return Outcome::Failed(receive::Failure::Contract);
                 }
-                write::raw::Output::finish(output, write::End::Open);
+                drop(write::raw::Turn::finish(output, write::End::Open));
                 Ok(())
             }
             Err(cause) => Err(cause),
@@ -159,7 +157,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)> events::Activity
     fn wake(
         self: Pin<&mut Self>,
         _: &mut Vec<u8>,
-        _: conn::Ctx<'_, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
+        _: crate::common::Context<'_, 'w, 'd, ID, Self>,
         _: &mut driver::Local<'d>,
         reason: events::Wake,
     ) {
@@ -188,101 +186,45 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)> events::Closing<
     }
 }
 
-impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)> Application<'w, 'd, ID>
-    for Payload<receive::Borrowed, F>
+trait Input:
+    receive::Mode<Identity, Kind: for<'call> Kind<Identity, Completion<'call> = Outcome>>
 {
-    type Conn = Vec<u8>;
-    type Build = convert::Infallible;
-    type Wire = Identity;
-    type WireFailure = failures::Close;
-    type Activity = ();
-    type Closing = events::Enabled;
-    type Egress = storage::Shared<resident::State<'d>>;
-    type EgressTag = ();
-    type EgressMode = Fallible;
-    type Input = receive::Borrowed;
-
-    fn connection(
-        self: Pin<&Self>,
-        _: &Seed,
-        _: Option<&IpAddr>,
-    ) -> Result<Self::Conn, Self::Build> {
-        Ok(Vec::new())
-    }
-
-    fn accept(
-        self: Pin<&mut Self>,
-        _: &mut Vec<u8>,
-        mut conn: conn::Ctx<
-            '_,
-            'w,
-            'd,
-            ID,
-            Identity,
-            storage::Shared<resident::State<'d>>,
-            (),
-            Fallible,
-        >,
-    ) -> Outcome {
-        (self.observe)(Event::Discard(conn.try_discard(PREFIX_LENGTH)));
-        Outcome::Continue
-    }
-
-    fn receive<'call, R: TryRetain>(
-        self: Pin<&mut Self>,
-        state: &mut Vec<u8>,
-        conn: conn::Ctx<
-            '_,
-            'w,
-            'd,
-            ID,
-            Identity,
-            storage::Shared<resident::State<'d>>,
-            (),
-            Fallible,
-        >,
-        chunk: R,
-        driver: &mut driver::Local<'d>,
-    ) -> Outcome
-    where
-        'w: 'call,
-    {
-        let this = self.as_ref().get_ref();
-        reply(&this.observe, state, conn, chunk.as_ref(), driver)
-    }
+    type Bytes<'call, 'w: 'call, 'd: 'w, R: TryRetain>: AsRef<[u8]>
+        + From<<Self::Kind as Kind<Identity>>::Value<'call, 'w, 'd, R>>;
+    const RETENTION: Self::Limit;
 }
 
-impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)> events::Closing<'w, 'd, ID, Self>
-    for Payload<receive::Borrowed, F>
-{
-    fn closing(self: Pin<&mut Self>, _: &mut Vec<u8>, end: events::End<'_, 'd, ID>) {
-        let gate = match end {
-            events::End::Closing(_) => &self.gate,
-            events::End::Retired(_) => &self.retired,
-        };
-        gate.hit();
-    }
+impl Input for receive::Borrowed {
+    type Bytes<'call, 'w: 'call, 'd: 'w, R: TryRetain> = R;
+    const RETENTION: () = ();
 }
 
-impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)> Application<'w, 'd, ID>
-    for Payload<receive::Owned, F>
-{
-    type Conn = Vec<u8>;
-    type Build = convert::Infallible;
-    type Wire = Identity;
-    type WireFailure = failures::Close;
-    type Activity = ();
-    type Closing = events::Enabled;
-    type Egress = storage::Shared<resident::State<'d>>;
-    type EgressTag = ();
-    type EgressMode = Fallible;
-    type Input = receive::Owned;
+impl Input for receive::Owned {
+    type Bytes<'call, 'w: 'call, 'd: 'w, R: TryRetain> = Chunk<'w, 'd, Identity>;
     const RETENTION: limits::Retention = limits::Retention::new(1, 0);
+}
+
+impl<'w, 'd: 'w, ID: route::Identity, I: Input, F: for<'a> Fn(Event<'a>)> Application<'w, 'd, ID>
+    for Payload<I, F>
+{
+    type Conn = Vec<u8>;
+    type Build = convert::Infallible;
+    type Wire = Identity;
+    type Native = crate::common::Fixed;
+    type WireFailure = failures::Close;
+    type Activity = ();
+    type Closing = events::Enabled;
+    type Egress = storage::Shared<resident::State<'d>>;
+    type EgressTag = ();
+    type EgressMode = Fallible;
+    type Input = I;
+    const RETENTION: I::Limit = I::RETENTION;
 
     fn connection(
         self: Pin<&Self>,
         _: &Seed,
         _: Option<&IpAddr>,
+        _: &<I as receive::Resources>::Authority<'d>,
     ) -> Result<Self::Conn, Self::Build> {
         Ok(Vec::new())
     }
@@ -290,16 +232,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)> Application<'w, 
     fn accept(
         self: Pin<&mut Self>,
         _: &mut Vec<u8>,
-        mut conn: conn::Ctx<
-            '_,
-            'w,
-            'd,
-            ID,
-            Identity,
-            storage::Shared<resident::State<'d>>,
-            (),
-            Fallible,
-        >,
+        mut conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
     ) -> Outcome {
         (self.observe)(Event::Discard(conn.try_discard(PREFIX_LENGTH)));
         Outcome::Continue
@@ -308,29 +241,41 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)> Application<'w, 
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         state: &mut Vec<u8>,
-        conn: conn::Ctx<
-            '_,
-            'w,
-            'd,
-            ID,
-            Identity,
-            storage::Shared<resident::State<'d>>,
-            (),
-            Fallible,
-        >,
-        chunk: Chunk<'w, 'd, Identity, Disabled>,
+        mut conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
+        chunk: <I::Kind as Kind<Identity>>::Value<'call, 'w, 'd, R>,
         driver: &mut driver::Local<'d>,
     ) -> Outcome
     where
         'w: 'call,
     {
-        let this = self.as_ref().get_ref();
-        reply(&this.observe, state, conn, chunk.as_ref(), driver)
+        let observe = &self.observe;
+        let chunk = I::Bytes::<'call, 'w, 'd, R>::from(chunk);
+        state.extend_from_slice(chunk.as_ref());
+        observe(Event::Payload(state));
+        if state.len() != PAYLOAD.len() {
+            return Outcome::Continue;
+        }
+        let mut backing = MaybeUninit::uninit();
+        let result = match write::raw::Turn::try_prefix(&mut conn, driver, &mut backing) {
+            Ok(mut output) => {
+                let mut prefix = output.get_mut().header();
+                observe(Event::Length(state.len()));
+                if let Err(cause) = prefix.write_slice(PAYLOAD) {
+                    observe(Event::Prefix(cause));
+                    return Outcome::Failed(receive::Failure::Contract);
+                }
+                drop(write::raw::Turn::finish(output, write::End::Open));
+                Ok(())
+            }
+            Err(cause) => Err(cause),
+        };
+        observe(Event::Write(result));
+        Outcome::CloseAfter
     }
 }
 
-impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)> events::Closing<'w, 'd, ID, Self>
-    for Payload<receive::Owned, F>
+impl<'w, 'd: 'w, ID: route::Identity, I: Input, F: for<'a> Fn(Event<'a>)>
+    events::Closing<'w, 'd, ID, Self> for Payload<I, F>
 {
     fn closing(self: Pin<&mut Self>, _: &mut Vec<u8>, end: events::End<'_, 'd, ID>) {
         let gate = match end {
@@ -339,43 +284,4 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)> events::Closing<
         };
         gate.hit();
     }
-}
-
-fn reply<'w, 'd: 'w, ID: route::Identity>(
-    observe: &impl for<'a> Fn(Event<'a>),
-    state: &mut Vec<u8>,
-    mut conn: conn::Ctx<
-        '_,
-        'w,
-        'd,
-        ID,
-        Identity,
-        storage::Shared<resident::State<'d>>,
-        (),
-        Fallible,
-    >,
-    chunk: &[u8],
-    driver: &mut driver::Local<'d>,
-) -> Outcome {
-    state.extend_from_slice(chunk);
-    observe(Event::Payload(state));
-    if state.len() != PAYLOAD.len() {
-        return Outcome::Continue;
-    }
-    let mut slot = MaybeUninit::uninit();
-    let result = match write::raw::Output::try_prefix(&mut conn, driver, &mut slot) {
-        Ok(mut output) => {
-            let mut prefix = output.get_mut().header();
-            observe(Event::Length(state.len()));
-            if let Err(cause) = prefix.write_slice(PAYLOAD) {
-                observe(Event::Prefix(cause));
-                return Outcome::Failed(receive::Failure::Contract);
-            }
-            write::raw::Output::finish(output, write::End::Open);
-            Ok(())
-        }
-        Err(cause) => Err(cause),
-    };
-    observe(Event::Write(result));
-    Outcome::CloseAfter
 }

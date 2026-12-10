@@ -1,3 +1,4 @@
+use dope_core::driver::receive::Target;
 use dope_manifold::network::conn::egress::exec::Fallible;
 use std::net::IpAddr;
 use std::{
@@ -55,6 +56,7 @@ impl<'source: 'd, 'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for A
     type Build = convert::Infallible;
     type Conn = ();
     type Wire = Identity;
+    type Native = crate::common::Fixed;
     type WireFailure = failures::Close;
     type Activity = ();
     type Closing = events::Enabled;
@@ -67,6 +69,7 @@ impl<'source: 'd, 'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for A
         self: Pin<&Self>,
         _: &Seed,
         _: Option<&IpAddr>,
+        _: &(),
     ) -> Result<Self::Conn, Self::Build> {
         self.opened.hit();
         Ok(())
@@ -75,7 +78,7 @@ impl<'source: 'd, 'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for A
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         _: &mut (),
-        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, Self::Egress, (), Fallible>,
+        mut conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
         chunk: R,
         driver: &mut driver::Local<'d>,
     ) -> Outcome
@@ -155,6 +158,7 @@ impl<'w, 'd: 'w, ID: route::Identity, const DRAIN: bool> Application<'w, 'd, ID>
     type Build = convert::Infallible;
     type Conn = (DynamicState, bool);
     type Wire = Identity;
+    type Native = crate::common::Fixed;
     type WireFailure = failures::Close;
     type Activity = events::Enabled;
     type Closing = events::Enabled;
@@ -168,6 +172,7 @@ impl<'w, 'd: 'w, ID: route::Identity, const DRAIN: bool> Application<'w, 'd, ID>
         self: Pin<&Self>,
         _: &Seed,
         _: Option<&IpAddr>,
+        _: &resident::Budget<'d>,
     ) -> Result<Self::Conn, Self::Build> {
         Ok((DynamicState::default(), self.gated))
     }
@@ -188,15 +193,15 @@ impl<'w, 'd: 'w, ID: route::Identity, const DRAIN: bool> Application<'w, 'd, ID>
     fn receive<'s, R: TryRetain>(
         self: Pin<&mut Self>,
         state: &mut Self::Conn,
-        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, Shared<resident::State<'d>>, (), Fallible>,
-        chunk: scoped::Input<'s, 'w, 'd, Identity>,
+        mut conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
+        chunk: Option<scoped::Head<'s, 'w, 'd, Identity>>,
         driver: &mut driver::Local<'d>,
     ) -> Result<Outcome, scoped::Pending<'s>>
     where
         'w: 's,
     {
         let this = self.get_mut();
-        let Some(head) = chunk.head() else {
+        let Some(head) = chunk else {
             return Ok(Outcome::Failed(Failure::Contract));
         };
         this.seen.record(Ok(head.input().as_ref().to_vec()));
@@ -232,7 +237,7 @@ impl<'w, 'd: 'w, ID: route::Identity, const DRAIN: bool> Application<'w, 'd, ID>
                 return Ok(Outcome::Failed(Failure::Contract));
             }
         };
-        next.settle()?;
+        scoped::Head::settle(next)?;
         Ok(Outcome::Continue)
     }
 }
@@ -243,7 +248,7 @@ impl<'w, 'd: 'w, ID: route::Identity, const DRAIN: bool> events::Activity<'w, 'd
     fn wake(
         self: Pin<&mut Self>,
         state: &mut (DynamicState, bool),
-        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, Shared<resident::State<'d>>, (), Fallible>,
+        mut conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
         _: &mut driver::Local<'d>,
         reason: events::Wake,
     ) {
@@ -354,7 +359,7 @@ impl receive::Policy<BorrowedWire> for BorrowedWire {
     fn process<'a, 'input, 'w, 'd, ID: route::Identity + 'w>(
         (): (),
         bytes: &'input mut [u8],
-        _: terminal::Both<'_, 'd, terminal::Error<'w, BorrowedWire>>,
+        _: terminal::Both<'_, 'd, terminal::Error<'w, BorrowedWire>, impl Target<'d>>,
     ) -> Self::Batch<'input>
     where
         'd: 'w,
@@ -366,7 +371,7 @@ impl receive::Policy<BorrowedWire> for BorrowedWire {
     fn read_lease<'a, 'w, 'd, ID: route::Identity + 'w>(
         (): (),
         bytes: crate::common::Received<'d>,
-        _: terminal::Both<'_, 'd, terminal::Error<'w, BorrowedWire>>,
+        _: terminal::Both<'_, 'd, terminal::Error<'w, BorrowedWire>, impl Target<'d>>,
     ) -> Option<Self::Native<'w, 'd>>
     where
         'd: 'w,
@@ -413,6 +418,7 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for BorrowedApp {
     type Build = convert::Infallible;
     type Conn = ();
     type Wire = BorrowedWire;
+    type Native = crate::common::Fixed;
     type WireFailure = failures::Close;
     type Activity = ();
     type Closing = events::Enabled;
@@ -437,6 +443,7 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for BorrowedApp {
         self: Pin<&Self>,
         _: &Seed,
         _: Option<&IpAddr>,
+        _: &(),
     ) -> Result<Self::Conn, Self::Build> {
         Ok(())
     }
@@ -444,16 +451,7 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for BorrowedApp {
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         _: &mut (),
-        mut conn: conn::Ctx<
-            '_,
-            'w,
-            'd,
-            ID,
-            BorrowedWire,
-            Shared<resident::State<'d>>,
-            (),
-            Fallible,
-        >,
+        mut conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
         chunk: R,
         driver: &mut driver::Local<'d>,
     ) -> Outcome

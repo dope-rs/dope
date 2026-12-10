@@ -1,3 +1,4 @@
+use dope_test::fibers::Reach as _;
 use std::{
     net::{Ipv4Addr, Shutdown},
     rc::Rc,
@@ -81,12 +82,11 @@ fn retained_receive() {
                 let link = store
                     .machine_in(Local::new(Rc::clone(&probe)), core.driver())
                     .expect("gated connector");
-                let conn = store.handle();
                 PROPAGATE
-                    .run_for(core, link, scenario::TIMEOUT, |app| {
+                    .run(core, link, scenario::TIMEOUT, |app| {
                         {
                             let mut io = app
-                                .drive_on(GUARD, conn.connect(addr))?
+                                .drive(GUARD, store.connect(addr))?
                                 .ok()
                                 .expect("gated connection");
                             let peer = listener
@@ -97,10 +97,8 @@ fn retained_receive() {
                             peer.read_wait(Some(GUARD)).expect("read timeout");
                             peer.write_wait(Some(GUARD)).expect("write timeout");
                             peer.write_all(b"H").expect("handshake");
-                            fibers::TEST
-                                .try_wait(app, &probe.established, 1)
-                                .expect("received handshake");
-                            assert!(app.drive_on(GUARD, io.write_all(b"ping"))?.is_ok());
+                            app.reach(&probe.established, 1);
+                            assert!(app.drive(GUARD, io.write_all(b"ping"))?.is_ok());
                             let mut request = [0; 4];
                             peer.read_exact(&mut request).expect("request");
                             assert_eq!(request, *b"ping");
@@ -137,12 +135,10 @@ fn retained_receive() {
                                         }
                                     }
                                     if got.is_empty() {
-                                        fibers::TEST
-                                            .try_wait(app, &probe.retained, 1)
-                                            .expect("retained input");
+                                        app.reach(&probe.retained, 1);
                                     }
                                     let mut lease = app
-                                        .drive_on(GUARD, io.read())?
+                                        .drive(GUARD, io.read())?
                                         .ok()
                                         .expect("credited read")
                                         .expect("credited input");
@@ -160,7 +156,7 @@ fn retained_receive() {
                                 if case == 0 {
                                     let mut got = Vec::new();
                                     while let Some(mut lease) =
-                                        app.drive_on(GUARD, io.read())?.ok().expect("reply")
+                                        app.drive(GUARD, io.read())?.ok().expect("reply")
                                     {
                                         lease
                                             .try_copy_to(&mut got, usize::MAX)
@@ -168,13 +164,11 @@ fn retained_receive() {
                                     }
                                     assert_eq!(got, response);
                                 } else if case == 2 {
-                                    fibers::TEST
-                                        .try_wait(app, &probe.retained, 1)
-                                        .expect("retained input");
+                                    app.reach(&probe.retained, 1);
                                 } else {
                                     {
                                         let lease = app
-                                            .drive_on(GUARD, io.read())?
+                                            .drive(GUARD, io.read())?
                                             .ok()
                                             .expect("close-credit read")
                                             .expect("close-credit lease");
@@ -186,15 +180,13 @@ fn retained_receive() {
                                         );
                                     }
                                     for gate in [&probe.eof, &probe.retired] {
-                                        fibers::TEST.try_wait(app, gate, 1).expect("retirement");
+                                        app.reach(gate, 1);
                                     }
                                 }
                             }
                         }
                         if case == 2 {
-                            fibers::TEST
-                                .try_wait(app, &probe.retired, 1)
-                                .expect("unread cursor retirement");
+                            app.reach(&probe.retired, 1);
                         }
                         if case != 0 {
                             assert!(probe.released.get() > 0, "retained cursor returns credit");

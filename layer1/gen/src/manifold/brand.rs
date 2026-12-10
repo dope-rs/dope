@@ -1,50 +1,50 @@
+use std::borrow::Cow;
+
+use proc_macro2::Span;
+
+use crate::{
+    Failure,
+    failure::{App, Manifold},
+    tokens,
+};
+
 pub(crate) struct Brand {
     lifetime: syn::Lifetime,
     added: bool,
-    source: proc_macro2::TokenStream,
-}
-
-pub(crate) enum Inference {
-    Selected(Brand),
-    Ambiguous,
+    used: Vec<(usize, syn::Ident)>,
 }
 
 impl Brand {
-    pub(crate) fn infer(generics: &syn::Generics, source: &proc_macro2::TokenStream) -> Inference {
-        let mut life = generics.lifetimes();
-        let Some(param) = life.next() else {
-            return Inference::Selected(Self {
-                lifetime: crate::tokens::lifetime(source, "__d"),
-                added: true,
-                source: source.clone(),
-            });
-        };
-        if life.next().is_some() {
-            Inference::Ambiguous
-        } else {
-            Inference::Selected(Self {
-                lifetime: param.lifetime.clone(),
-                added: false,
-                source: source.clone(),
-            })
-        }
-    }
-
-    pub(crate) fn explicit(
+    pub(crate) fn try_new(
         generics: &syn::Generics,
-        source: &proc_macro2::TokenStream,
-        selected: &syn::Ident,
+        driver: Option<syn::Ident>,
+        source: proc_macro2::TokenStream,
     ) -> Result<Self, Failure> {
-        let Some(param) = generics
-            .lifetimes()
-            .find(|param| param.lifetime.ident == *selected)
-        else {
-            return Err(Failure::new(selected, Manifold::Lifetime));
-        };
+        let mut params = generics.lifetimes();
+        let selected =
+            params.find(|param| driver.as_ref().is_none_or(|id| param.lifetime.ident == *id));
+        match driver {
+            Some(name) if selected.is_none() => {
+                return Err(Failure::new(&name, Manifold::Lifetime));
+            }
+            None if params.next().is_some() => {
+                return Err(Failure::new(generics, App::DriverLifetime));
+            }
+            _ => {}
+        }
+        let mut used = Vec::new();
+        tokens::visit_idents(source, &mut |(id, name)| {
+            if name.starts_with("__") || name.trim_end_matches('_') == "root" {
+                used.push((name.len(), id));
+            }
+        });
         Ok(Self {
-            lifetime: param.lifetime.clone(),
-            added: false,
-            source: source.clone(),
+            lifetime: selected.map_or_else(
+                || lifetime(ident(&used, "__d")),
+                |param| param.lifetime.clone(),
+            ),
+            added: selected.is_none(),
+            used,
         })
     }
 
@@ -53,11 +53,11 @@ impl Brand {
     }
 
     pub(crate) fn fresh(&self, name: &str) -> syn::Lifetime {
-        crate::tokens::lifetime(&self.source, name)
+        lifetime(self.ident(name))
     }
 
     pub(crate) fn ident(&self, name: &str) -> syn::Ident {
-        crate::tokens::ident(&self.source, name)
+        ident(&self.used, name)
     }
 
     pub(crate) fn generics(&self, source: &syn::Generics) -> syn::Generics {
@@ -69,4 +69,21 @@ impl Brand {
         generics
     }
 }
-use crate::{Failure, failure::Manifold};
+
+fn ident(used: &[(usize, syn::Ident)], name: &str) -> syn::Ident {
+    let mut name = Cow::Borrowed(name);
+    while used
+        .iter()
+        .any(|(len, id)| *len == name.len() && id.to_string().ends_with(name.as_ref()))
+    {
+        name.to_mut().push('_');
+    }
+    syn::Ident::new(&name, Span::mixed_site())
+}
+
+fn lifetime(ident: syn::Ident) -> syn::Lifetime {
+    syn::Lifetime {
+        apostrophe: ident.span(),
+        ident,
+    }
+}

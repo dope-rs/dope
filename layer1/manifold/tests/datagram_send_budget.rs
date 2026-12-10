@@ -9,7 +9,7 @@ use {
         scenario,
     },
     dope_core::{
-        driver::route::{FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table::Parts},
+        driver::route::{FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind},
         executor::session::PROPAGATE,
     },
     dope_manifold::network::datagram::{
@@ -21,7 +21,7 @@ use {
         harness::signals::{Gate, Progress as _},
         reclaim::Reports,
     },
-    o3::{base::num::Epoch, buffer::storage::NonEmpty},
+    o3::buffer::storage::NonEmpty,
     std::{cell::Cell, net, num::NonZero, time::Duration},
 };
 
@@ -69,7 +69,7 @@ fn charges_complete_slot() {
             let addr = endpoint.local_addr(SlotIndex::ZERO).expect("listener");
             assert!(matches!(sender.send_to(&[], addr), Ok(0)));
 
-            let outcome = PROPAGATE.run_for(session, endpoint, Duration::from_secs(2), |app| {
+            let outcome = PROPAGATE.run(session, endpoint, Duration::from_secs(2), |app| {
                 let progress = fibers::TEST.try_wait(app, &rejected, 1);
                 assert_eq!(errors.take(), []);
                 progress.expect("progress wait");
@@ -79,14 +79,7 @@ fn charges_complete_slot() {
         })
         .expect("native lifecycle");
     assert_eq!(sent.hits(), 0);
-    assert!(
-        reports
-            .matches_one(&Receive::<KeyTag<0>>(Parts::new(
-                SlotIndex::ZERO,
-                Epoch::INITIAL,
-            )))
-            .expect("reclaim validation")
-    );
+    Receive::<KeyTag<0>>::expect_one(&reports);
 }
 
 #[test]
@@ -132,7 +125,7 @@ fn completion_releases() {
                 .expect("endpoint bind failed")
             };
 
-            let outcome = PROPAGATE.run_for(session, endpoint, Duration::from_secs(2), |app| {
+            let outcome = PROPAGATE.run(session, endpoint, Duration::from_secs(2), |app| {
                 let progress = fibers::TEST.try_wait(app, &released, 1);
                 assert_eq!(errors.take(), []);
                 progress.expect("progress wait");
@@ -141,14 +134,7 @@ fn completion_releases() {
             assert!(outcome.is_ok(), "application teardown");
         })
         .expect("native lifecycle");
-    assert!(
-        reports
-            .matches_one(&Receive::<KeyTag<0>>(Parts::new(
-                SlotIndex::ZERO,
-                Epoch::INITIAL,
-            )))
-            .expect("reclaim validation")
-    );
+    Receive::<KeyTag<0>>::expect_one(&reports);
 
     assert_eq!(received.hits(), 0, "send budget fixture received a packet");
 }

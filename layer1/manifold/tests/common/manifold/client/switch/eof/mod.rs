@@ -42,6 +42,7 @@ pub struct Stages {
     pub(crate) closed: signals::Gate,
 }
 
+#[derive(Clone)]
 pub struct Deferred {
     pub(crate) waiting: signals::Gate,
     pub(crate) release: signals::Gate,
@@ -79,12 +80,8 @@ impl<'d> Maintain<'d> for &Case<Eof<'d>> {
 
 impl<'d> app::Prepare<'d, (), Shared> for &mut Case<Eof<'d>> {
     fn prepare(self, out: app::Output<'_, 'd, (), Shared>) {
-        if self.state.target.get().is_none() {
-            self.audit.faults.record(Switch(Error::Unregistered));
-        }
-        if !out.queue.is_empty() {
-            self.audit.faults.record(Switch(Error::PendingOutput));
-        }
+        self.audit
+            .prepared(self.state.target.get().is_some(), &out.queue);
     }
 }
 
@@ -186,6 +183,8 @@ impl<'w, 'd: 'w> session::Parser<'w, 'd, Identity> for Case<Eof<'d>> {
     type Codec = Decode;
     type Pending = ();
 
+    const DRIVER_ADMISSION: bool = true;
+
     fn codec(&self) -> &Decode {
         &self.state.decode
     }
@@ -195,13 +194,10 @@ impl<'w, 'd: 'w> session::Parser<'w, 'd, Identity> for Case<Eof<'d>> {
         input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, Identity>,
         _: Destination<'_, 'd, Self::Send>,
         _: &resident::Budget<'d>,
-        work: &mut A,
+        _: &mut A,
         close: &conn::Closing,
         _: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
-        if !input.next(work, false)? {
-            return Ok(false);
-        }
         let (_, state, _, _) = input.parts();
         if let Err(cause) = self.state.decode.parsed(state) {
             self.reject(cause);
@@ -217,13 +213,10 @@ impl<'w, 'd: 'w> session::Parser<'w, 'd, Identity> for Case<Eof<'d>> {
         input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, Identity>,
         _: Destination<'_, 'd, Self::Send>,
         _: &resident::Budget<'d>,
-        work: &mut A,
+        _: &mut A,
         close: &impl close::Request,
         _: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
-        if input.admit(work).is_pending() {
-            return Ok(false);
-        }
         let result = {
             let (storage, state, _, _) = input.parts();
             self.state.decode.finish(state, storage.as_ref())

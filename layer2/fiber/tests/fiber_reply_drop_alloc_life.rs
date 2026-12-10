@@ -1,6 +1,6 @@
 use dope::core::driver::settings::Config;
 use dope::manifold::timing::Throughput;
-use dope_fiber::reply::{self, recv::attach::Error, usage};
+use dope_fiber::reply::{self, raw::Receiver, recv::attach::Error, usage};
 use dope_test::harness::Executor;
 use dope_test::reclaim::Events;
 
@@ -8,10 +8,10 @@ pub mod common;
 
 use dope_fiber::reply::recv;
 use o3::{
-    base::cell::region,
+    base::cell::brand,
     mem::{credit::fair, slot},
 };
-use std::{mem::MaybeUninit, task::Poll};
+use std::{mem::MaybeUninit, pin, task::Poll};
 
 use crate::common::storage::replies::support::{self, Cause, Counted, Drops, Maintenance};
 
@@ -22,14 +22,14 @@ fn deferral_holds_credit() {
 
     let failures = Drops::new();
     let values = Drops::new();
-    region::Token::scope(|mut token| {
-        let layout =
-            layout::Layout::single(layout::Entries::new(2), limit(1, 1, 1)).expect("reply layout");
+    brand::Identity::scope_pinned(pin::pin!(()), |_, (mut token, mut issue), _| {
+        let layout = layout::Layout::new(support::capacity(1, 2, 1, 1, 1), limit(1, 1, 1))
+            .expect("reply layout");
         let arena = Counted::try_arena(layout, token.proof()).expect("reply arena");
         let lane = arena
             .try_lane(reply::raw::LaneIndex::ZERO)
             .expect("reply lane");
-        let source = Counted::try_receiver(lane, &mut token).expect("reply");
+        let source = Counted::try_receiver(lane, &mut token, &mut issue).expect("reply");
         let mut failure = Counted::from(&Cause::new(7, &failures));
         failure.bytes = 1;
         assert!(
@@ -37,7 +37,7 @@ fn deferral_holds_credit() {
                 .try_fail(failure)
                 .is_ok()
         );
-        let next = Counted::try_receiver(lane, &mut token).expect("reply");
+        let next = Counted::try_receiver(lane, &mut token, &mut issue).expect("reply");
         assert_eq!(failures.count(), 0);
         let (value, cause) =
             match reply::raw::Push::new(lane, &mut token).try_push(Counted::mixed(&values)) {
@@ -65,15 +65,15 @@ fn deferral_holds_credit() {
 
 #[test]
 fn attach_credit() {
-    region::Token::scope(|mut token| {
+    brand::Identity::scope_pinned(pin::pin!(()), |_, (mut token, mut issue), _| {
         let layout = support::layout(2, 2, [[2; 3], [1; 3]]).expect("reply layout");
         {
             let arena = Counted::try_arena(layout, token.proof()).expect("reply arena");
             let lane = arena.try_lane(reply::raw::LaneIndex::ZERO);
             let lane = (lane).expect("lane exists");
 
-            let first = Counted::try_receiver(lane, &mut token).expect("reply");
-            let result = Counted::try_receiver(lane, &mut token);
+            let first = Counted::try_receiver(lane, &mut token, &mut issue).expect("reply");
+            let result = Counted::try_receiver(lane, &mut token, &mut issue);
             assert!(matches!(
                 result,
                 Err(Error::Capacity {
@@ -99,7 +99,8 @@ fn terminal_follows_values() {
 
     Executor((), Config::for_profile::<Throughput>())
         .try_run(&mut reports, |session| {
-            let proof = session.driver().region_token().proof();
+            let (token, issue) = session.driver().regions_mut();
+            let proof = token.proof();
             let layout =
                 support::layout(1, 1, [[4, 2 * SCALAR.len() + 1, 4]; 2]).expect("reply layout");
             {
@@ -108,16 +109,12 @@ fn terminal_follows_values() {
                     .try_arena::<Counted<'_>, ()>()
                     .expect("reply arena");
                 let lane = (arena.try_lane(reply::raw::LaneIndex::ZERO)).expect("lane exists");
-                let response = reply::raw::Receiver::try_new(
-                    lane,
-                    session.driver().region_token(),
-                    [recv::Accepted::Complete],
-                    (),
-                )
-                .expect("reply registration");
+                let response =
+                    Receiver::try_new(lane, token, issue, [recv::Accepted::Complete], ())
+                        .expect("reply registration");
                 for _ in 0..2 {
                     assert!(
-                        reply::raw::Push::new(lane, session.driver().region_token())
+                        reply::raw::Push::new(lane, token)
                             .try_push(Scalar {
                                 bytes: SCALAR,
                                 drops: &drops
@@ -127,16 +124,15 @@ fn terminal_follows_values() {
                 }
                 let mut failure = Counted::from(&Cause::new(7, &drops));
                 failure.bytes = 2;
-                let (mut failure, cause) =
-                    match reply::raw::Push::new(lane, session.driver().region_token())
-                        .try_failure()
-                        .expect("attached front")
-                        .try_fail(failure)
-                    {
-                        Err((value, usage::Acquire::Capacity(cause))) => Some((value, cause)),
-                        _ => None,
-                    }
-                    .expect("terminal limit");
+                let (mut failure, cause) = match reply::raw::Push::new(lane, token)
+                    .try_failure()
+                    .expect("attached front")
+                    .try_fail(failure)
+                {
+                    Err((value, usage::Acquire::Capacity(cause))) => Some((value, cause)),
+                    _ => None,
+                }
+                .expect("terminal limit");
                 assert_eq!(
                     cause,
                     usage::Capacity::Limit {
@@ -148,15 +144,11 @@ fn terminal_follows_values() {
                 );
                 assert_eq!(drops.count(), 0);
                 failure.bytes = 0;
-                assert!(
-                    reply::raw::Push::new(lane, session.driver().region_token())
-                        .try_fail(failure)
-                        .is_ok()
-                );
+                assert!(reply::raw::Push::new(lane, token).try_fail(failure).is_ok());
 
                 for expected in 1..=2 {
-                    let Poll::Ready(Ok(Some(row))) = response
-                        .poll_stream::<support::Error>(session.driver().region_token(), None)
+                    let Poll::Ready(Ok(Some(row))) =
+                        response.poll_stream::<support::Error>(token, None)
                     else {
                         panic!("queued row")
                     };
@@ -165,24 +157,20 @@ fn terminal_follows_values() {
                     assert_eq!(drops.count(), expected);
                 }
                 assert!(matches!(
-                    response.poll_stream::<support::Error>(session.driver().region_token(), None),
+                    response.poll_stream::<support::Error>(token, None),
                     Poll::Ready(Err(support::Error::Failed(Some(7))))
                 ));
                 response.retire();
 
-                let mut drain = Maintenance::new(&arena, &drops);
+                let mut drain = Maintenance::new(&arena);
                 drain
                     .try_drain(session)
                     .expect("finalize failed reply maintenance");
                 let released = drain.released.drain(..);
                 assert!(released.map(|lane| lane.index().get()).eq([0]));
-                let next = reply::raw::Receiver::try_new(
-                    lane,
-                    session.driver().region_token(),
-                    [recv::Accepted::Payload],
-                    (),
-                )
-                .expect("reply registration");
+                let (token, issue) = session.driver().regions_mut();
+                let next = Receiver::try_new(lane, token, issue, [recv::Accepted::Payload], ())
+                    .expect("reply registration");
                 next.retire();
             };
         })
@@ -199,26 +187,26 @@ fn reuse_waits_for_owner() {
 
     Executor((), Config::for_profile::<Throughput>())
         .try_run(&mut reports, |session| {
-            let proof = session.driver().region_token().proof();
+            let (token, issue) = session.driver().regions_mut();
+            let proof = token.proof();
             let layout = support::layout(1, 1, [[4, 1, 4]; 2]).expect("reply layout");
             {
                 let arena = Counted::try_arena(layout, proof).expect("reply arena");
                 let lane = (arena.try_lane(reply::raw::LaneIndex::ZERO)).expect("lane exists");
-                assert!(lane.admission(session.driver().region_token()).is_ok());
-                let response =
-                    Counted::try_receiver(lane, session.driver().region_token()).expect("reply");
+                assert!(lane.admission().is_ok());
+                let response = Counted::try_receiver(lane, token, issue).expect("reply");
                 assert!(
-                    reply::raw::Push::new(lane, session.driver().region_token())
+                    reply::raw::Push::new(lane, token)
                         .try_push(Counted::data(&drops))
                         .is_ok()
                 );
-                reply::raw::Push::new(lane, session.driver().region_token()).complete();
+                reply::raw::Push::new(lane, token).complete();
 
-                let mut drain = Maintenance::new(&arena, &drops);
+                let mut drain = Maintenance::new(&arena);
                 {
                     let mut place = MaybeUninit::uninit();
                     let Poll::Ready(Ok(Some(retained))) = response.poll_held::<support::Error>(
-                        session.driver().region_token(),
+                        token,
                         None,
                         slot::raw::Vacant::new(&mut place),
                     ) else {
@@ -227,10 +215,10 @@ fn reuse_waits_for_owner() {
                     response.retire();
 
                     assert!(matches!(
-                        lane.admission(session.driver().region_token()),
+                        lane.admission(),
                         Err(o3::depot::arena::slab::Vacancy::Full)
                     ));
-                    let result = Counted::try_receiver(lane, session.driver().region_token());
+                    let result = Counted::try_receiver(lane, token, issue);
                     assert!(matches!(
                         result,
                         Err(Error::Full { len, capacity })
@@ -245,16 +233,16 @@ fn reuse_waits_for_owner() {
                 drain
                     .try_drain(session)
                     .expect("finalize retained owner maintenance");
-                assert!(lane.admission(session.driver().region_token()).is_ok());
-                let next =
-                    Counted::try_receiver(lane, session.driver().region_token()).expect("reply");
+                let (token, issue) = session.driver().regions_mut();
+                assert!(lane.admission().is_ok());
+                let next = Counted::try_receiver(lane, token, issue).expect("reply");
                 let released = drain.released.drain(..);
                 assert!(
                     released.map(|lane| lane.index().get()).eq([0]),
                     "retained-owner retirement reports its exact lane"
                 );
                 assert!(
-                    reply::raw::Push::new(lane, session.driver().region_token())
+                    reply::raw::Push::new(lane, token)
                         .try_push(Counted::data(&drops))
                         .is_ok()
                 );
@@ -269,12 +257,12 @@ fn reuse_waits_for_owner() {
 
 #[test]
 fn releases_stay_distinct() {
-    let drops = Drops::new();
     let mut reports = Events(Vec::with_capacity(1));
 
     Executor((), Config::for_profile::<Throughput>())
         .try_run(&mut reports, |session| {
-            let proof = session.driver().region_token().proof();
+            let (token, issue) = session.driver().regions_mut();
+            let proof = token.proof();
             let layout = support::layout(2, 2, [[2; 3], [1; 3]]).expect("reply layout");
             {
                 let arena = Counted::try_arena(layout, proof).expect("reply arena");
@@ -282,17 +270,16 @@ fn releases_stay_distinct() {
                 let right =
                     (arena.try_lane(reply::raw::LaneIndex::new::<1>())).expect("right lane");
                 {
-                    let left_rx = Counted::try_receiver(left, session.driver().region_token())
-                        .expect("reply registration");
-                    let right_rx = Counted::try_receiver(right, session.driver().region_token())
-                        .expect("right reply");
-                    reply::raw::Push::new(left, session.driver().region_token()).complete();
-                    reply::raw::Push::new(right, session.driver().region_token()).complete();
+                    let left_rx =
+                        Counted::try_receiver(left, token, issue).expect("reply registration");
+                    let right_rx = Counted::try_receiver(right, token, issue).expect("right reply");
+                    reply::raw::Push::new(left, token).complete();
+                    reply::raw::Push::new(right, token).complete();
                     left_rx.retire();
                     right_rx.retire();
                 }
 
-                let mut drain = Maintenance::new(&arena, &drops);
+                let mut drain = Maintenance::new(&arena);
                 drain
                     .try_drain(session)
                     .expect("finalize multi-lane reply maintenance");

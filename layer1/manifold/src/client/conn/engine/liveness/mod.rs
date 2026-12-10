@@ -107,9 +107,7 @@ where
         'd: 'w,
         ID: 'w,
     {
-        let before = X::earliest(self);
-        self.book.arm_after(source, kind, now, window);
-        self.sync(before, target);
+        self.arm_at(source, target, kind, now.clamp_add(window));
     }
 
     pub(in crate::client) fn ensure_after<'w, W: wire::Spec + 'w + 'd>(
@@ -137,9 +135,12 @@ where
         'd: 'w,
         ID: 'w,
     {
-        let before = X::earliest(self);
-        self.book.cancel(source, kind);
-        self.sync(before, target);
+        if let Some(removed) = self.book.cancel(source, kind) {
+            let after = X::earliest(self);
+            if after.is_none_or(|next| next > removed) {
+                self.set(after, target);
+            }
+        }
     }
 
     pub(in crate::client) fn arm_inbound<'w, W: wire::Spec + 'w + 'd>(

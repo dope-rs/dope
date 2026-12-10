@@ -1,5 +1,6 @@
 use dope::core::executor::{session::PROPAGATE, task::PollFn};
 use dope::manifold::network::wire::domain::Local;
+use dope_test::fibers::Reach as _;
 use dope_test::harness::{
     GUARD,
     peer::{self, TcpAcceptor},
@@ -32,16 +33,14 @@ fn reuses_after_late_error() {
                 let port = store
                     .machine_in(Local::new(Rc::clone(&state)), core.driver())
                     .expect("late-error connector must be constructed");
-                let conn = store.handle();
-
                 let driven = PROPAGATE
-                    .run_for(
+                    .run(
                         core,
                         port,
                         scenario::TIMEOUT,
                         |app| -> Result<(), drive::Error> {
                             let io = app
-                                .drive(conn.connect(addr))?
+                                .drive((), store.connect(addr))?
                                 .ok()
                                 .expect("first connection must succeed");
                             let first = listener
@@ -49,9 +48,7 @@ fn reuses_after_late_error() {
                                 .expect("first accept")
                                 .expect("first connection");
                             drop(io);
-                            fibers::TEST
-                                .try_wait(app, &state.retired, 1)
-                                .expect("bounded progress");
+                            app.reach(&state.retired, 1);
                             first.nonblock(true);
                             assert_eq!(
                                 fibers::TEST
@@ -72,7 +69,7 @@ fn reuses_after_late_error() {
                                 0
                             );
 
-                            let opened = app.drive(conn.connect(addr))?;
+                            let opened = app.drive((), store.connect(addr))?;
                             assert!(opened.is_ok(), "reused connection must succeed");
                             let _next = listener
                                 .accept_for(GUARD)

@@ -1,3 +1,4 @@
+use dope_test::fibers::Reach as _;
 use dope_test::harness::Executor;
 pub mod common;
 
@@ -27,7 +28,6 @@ use {
     dope_net::{link::egress, tcp::Tcp},
     dope_runtime::random,
     dope_test::{
-        fibers,
         harness::{
             observe::Trace,
             peer::Peer,
@@ -53,10 +53,10 @@ fn wait_keeps_deadlines() {
             .expect("listener resources")
             .resolve::<Profile>()
             .expect("listener settings");
-        let mut reports = Reports::<_>::new(settings, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-
-        Executor((), settings)
-            .try_run(&mut reports, |core| {
+        Executor::audit(
+            settings,
+            [<FrameworkTag<kind::Any> as Tag>::ROUTE],
+            |core| {
                 let config = config::Prepared {
                     connections: Capacity::fixed::<1>(),
                     per_ip: None,
@@ -109,10 +109,10 @@ fn wait_keeps_deadlines() {
                     let addr = server.local_addr();
                     let start = core.driver().driver_ref().clock().now().into();
                     let bounded = PROPAGATE
-                        .run_at(core, server, start, Duration::from_secs(2), |app| {
+                        .run(core, server, (start, Duration::from_secs(2)), |app| {
                             let peer = Peer::at(addr).try_connect().expect("connect peer");
                             peer.write_all(b"REQ").expect("write request");
-                            app.drive_on(
+                            app.drive(
                                 (start, Duration::from_secs(1)),
                                 Until(|| (if abandon { &entered } else { &received }).hits() >= 1),
                             )
@@ -126,7 +126,7 @@ fn wait_keeps_deadlines() {
                                     0
                                 }))
                                 .expect("close coordinate");
-                            app.drive_on(
+                            app.drive(
                                 (begin, Duration::from_secs(1)),
                                 Until(|| {
                                     (if abandon { &received } else { &entered }).hits()
@@ -139,7 +139,7 @@ fn wait_keeps_deadlines() {
                                 .try_add(Duration::from_millis(if draining { 42 } else { 101 }))
                                 .expect("deadline coordinate");
                             let bounded = app
-                                .drive_on(
+                                .drive(
                                     (due, Duration::from_millis(200)),
                                     Until(|| closed.hits() >= 1),
                                 )
@@ -151,9 +151,8 @@ fn wait_keeps_deadlines() {
                         .expect("listener teardown");
                     assert!(bounded, "close wait lost its deadline; draining={draining}");
                 }
-            })
-            .expect("native lifecycle");
-        reports.assert_empty();
+            },
+        );
         let observed = faults.values().expect("listener observations");
         assert!(observed.is_empty(), "{observed:?}");
     }
@@ -195,14 +194,12 @@ fn shutdown_keeps_deadline() {
                     )
                     .map_err(Failure::Install)?;
                 PROPAGATE
-                    .run_for(session, native, Duration::from_secs(2), |case| {
+                    .run(session, native, Duration::from_secs(2), |case| {
                         let peer = Peer::at(case.inspect().local_addr())
                             .try_connect()
                             .expect("connect peer");
                         peer.write_all(b"REQ").expect("write request");
-                        fibers::TEST
-                            .try_wait(case, &received, 1)
-                            .expect("receive request");
+                        case.reach(&received, 1);
                         peer
                     })
                     .map_err(Failure::Application)

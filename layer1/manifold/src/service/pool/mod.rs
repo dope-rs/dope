@@ -145,15 +145,19 @@ where
         {
             dialer.dials.ready = held.released(update);
         }
-        dialer.poll::<A, E, X>(links, liveness, now, target, driver, feedback)
+        dialer.poll(links, liveness, now, target, driver, feedback)
     }
 
-    pub(crate) fn try_sync(
+    pub(crate) fn try_sync<const UNIQUE: bool>(
         &mut self,
-        set: service::Snapshot<service::Endpoint<I, T::Addr>, N>,
+        set: &mut service::Published<I, T::Addr, N, UNIQUE>,
         cap: table::Capacity,
     ) -> Result<service::Change, service::Reconcile> {
-        let change = self.dialer.members.try_apply(set)?;
+        let change = self
+            .dialer
+            .members
+            .try_apply(set)
+            .inspect_err(|_cause| drop(set.0.endpoints.drain()))?;
         if <R::State>::AUTHORITATIVE
             && let dials::Queue::Deferred(held) = &self.dialer.dials.ready
         {
@@ -306,8 +310,8 @@ where
         let disabled = self.feedback.is_enabled() && !enabled;
         self.feedback.set(enabled);
         let source = self.feedback.source();
-        let changed = self.dialer.members.set_demand(source, token);
-        if (disabled || changed.is_break())
+        let scan = self.dialer.members.set_demand(source, token);
+        if (disabled || scan.is_break())
             && let Some(scan) = self.retirements.scan()
         {
             scan.arm(cap);

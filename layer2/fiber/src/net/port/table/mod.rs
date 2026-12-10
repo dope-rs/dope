@@ -3,7 +3,7 @@ use crate::core::driver::route::{indices::SlotIndex, table::conn};
 use crate::manifold::app::receive::limits;
 use crate::manifold::client::app::request::Requests;
 use crate::manifold::network::conn::identity;
-use crate::net::port::active;
+use crate::net::port::Activation;
 use crate::net::port::entry;
 use crate::net::port::state;
 use crate::net::port::{self, entry::Entry};
@@ -59,33 +59,33 @@ impl<'d, R, E, I: identity::Identity> Table<'d, R, E, I> {
         channel::Channel { port: self }
     }
 
-    pub(crate) fn activate(&self, token: I, wake: wake::RootWaker<'d>) -> active::Activation {
+    pub(crate) fn activate(&self, token: I, wake: wake::RootWaker<'d>) -> Activation {
         self.activate_as(token, Some(wake))
     }
 
-    pub(crate) fn defer(&self, token: I) -> active::Activation {
+    pub(crate) fn defer(&self, token: I) -> Activation {
         self.activate_as(token, None)
     }
 
-    fn activate_as(&self, token: I, wake: Option<wake::RootWaker<'d>>) -> active::Activation {
+    fn activate_as(&self, token: I, wake: Option<wake::RootWaker<'d>>) -> Activation {
         let Some(entry) = self.store.at(token.slot()) else {
-            return active::Activation::Rejected;
+            return Activation::Rejected;
         };
         if self.shutting_down.get() || !entry.links.is_empty() || !entry.state.is_empty() {
-            return active::Activation::Rejected;
+            return Activation::Rejected;
         }
         match entry.requests.presence() {
-            entry::Presence::Present => return active::Activation::Rejected,
+            entry::Presence::Present => return Activation::Rejected,
             entry::Presence::Absent => {}
         }
         if state::Change::Retained == entry.state.activate() {
-            return active::Activation::Rejected;
+            return Activation::Rejected;
         }
         entry.root_wake.set(wake);
         entry.requests.close.set(false);
         entry.drain_waiting.set(false);
         entry.token.set(Some(token));
-        active::Activation::Active
+        Activation::Active
     }
 
     pub(crate) fn drain<ROUTE: Identity>(

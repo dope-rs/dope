@@ -1,22 +1,16 @@
 use std::cell;
 
-use crate::network::conn::Receive;
-use crate::network::wire::terminal;
+use crate::network::conn::{Cause, Receive};
+use crate::network::wire::{self, terminal};
 use dope_core::driver::{
+    receive::Target,
     result::{SubmitCause, SubmitError},
-    schedule::ready,
 };
 
-use crate::network::conn::slot::{
-    transmit::outcome::Progress,
-    types::{CloseGate, Readiness},
-};
-
-#[derive(Clone, Copy)]
-enum Phase {
-    Open,
-    Draining,
-    Closing,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Closing {
+    Drain,
+    Immediate,
 }
 
 #[derive(Clone, Copy)]
@@ -35,88 +29,85 @@ enum Fact {
 #[repr(transparent)]
 struct Flags(u8);
 
-pub(crate) struct State {
-    phase: cell::Cell<Phase>,
+pub(crate) struct Lifecycle {
+    closing: cell::Cell<u8>,
     pub(crate) close: Close,
     waiting: bool,
 }
 
-impl State {
+impl Lifecycle {
     pub(super) fn new() -> Self {
         Self {
-            phase: cell::Cell::new(Phase::Open),
+            closing: cell::Cell::new(0),
             close: Close::new(),
             waiting: false,
         }
     }
 
-    pub(crate) fn discard<E>(
+    pub(crate) fn discard<'w, 'd, W: wire::Spec + 'w>(
         &mut self,
-        recv: &mut Receive<'_>,
-        end: &mut terminal::State<E>,
-        ready: ready::Handle<'_>,
+        recv: &mut Receive<'d>,
+        end: &mut terminal::State<terminal::Error<'w, W>>,
+        ready: impl Target<'d>,
+        cause: Cause,
     ) {
-        self.waiting = false;
+        self.wait_send::<W>(false);
         self.close.flags.set(Fact::Discarded);
-        self.phase.set(Phase::Closing);
+        self.close(cause);
         let resumed = end.is_pending() && recv.resume_app(true).is_some();
         if matches!(end.finish_send(), terminal::Wake::Ready) || resumed {
             ready.activate();
         }
     }
 
-    pub(in crate::network::conn) fn is_waiting(&self) -> bool {
-        self.waiting
+    pub(in crate::network::conn) fn is_waiting<W: wire::Spec>(&self) -> bool {
+        W::SEND_CAN_WAIT && self.waiting
     }
 
-    pub(in crate::network::conn) fn wait_send(&mut self, waiting: bool) {
-        self.waiting = waiting;
-    }
-
-    pub(in crate::network::conn) fn idle<const CLOSE: bool>(&mut self) -> Progress {
-        self.wait_send(false);
-        if CLOSE {
-            self.close();
-            Progress::Ended
-        } else {
-            Progress::Idle
+    pub(in crate::network::conn) fn wait_send<W: wire::Spec>(&mut self, waiting: bool) {
+        if W::SEND_CAN_WAIT {
+            self.waiting = waiting;
         }
     }
 
     pub(crate) fn is_closing(&self) -> bool {
-        matches!(self.phase.get(), Phase::Closing)
+        self.closing.get() >= Cause::IMMEDIATE
     }
 
-    pub(in crate::network::conn) fn close(&self) {
-        self.phase.set(Phase::Closing);
+    pub(in crate::network::conn) fn close(&self, cause: Cause) -> Cause {
+        let held = match self.closing.get() {
+            0 => cause as u8,
+            held => held,
+        };
+        self.closing.set(held | Cause::IMMEDIATE);
+        self.cause().unwrap_or(cause)
     }
 
     pub(in crate::network::conn) fn is_draining(&self) -> bool {
-        matches!(self.phase.get(), Phase::Draining)
+        matches!(self.closing.get(), 1..Cause::IMMEDIATE)
     }
 
-    pub(in crate::network::conn) fn drain(&mut self) {
-        if matches!(self.phase.get(), Phase::Open) {
-            self.phase.set(Phase::Draining);
+    pub(in crate::network::conn) fn drain(&mut self, cause: Cause) {
+        if self.closing.get() == 0 {
+            self.closing.set(cause as u8);
         }
     }
 
-    pub(in crate::network::conn) fn close_due(&self, sending: bool, gate: CloseGate) -> Readiness {
-        if sending {
-            return Readiness::Waiting;
+    pub(in crate::network::conn) fn closing(&self) -> Option<Closing> {
+        match self.closing.get() {
+            0 => None,
+            1..Cause::IMMEDIATE => Some(Closing::Drain),
+            _ => Some(Closing::Immediate),
         }
-        match self.phase.get() {
-            Phase::Open => Readiness::Waiting,
-            Phase::Draining => match gate {
-                CloseGate::Immediate => Readiness::Due,
-                CloseGate::Deferred => Readiness::Waiting,
-            },
-            Phase::Closing => Readiness::Due,
-        }
+    }
+
+    pub(crate) fn cause(&self) -> Option<Cause> {
+        let class = usize::from(self.closing.get() & !Cause::IMMEDIATE);
+        Cause::ALL.get(class.wrapping_sub(1)).copied()
     }
 }
 
-pub(crate) struct Close {
+pub struct Close {
     flags: Flags,
     pub(crate) owner: Ownership,
 }
@@ -130,13 +121,6 @@ pub(crate) enum Ownership {
 pub(in crate::network::conn) enum Request {
     Ready,
     Discarded,
-    Duplicate,
-}
-
-#[must_use]
-pub(in crate::network::conn) enum Seal {
-    Ready,
-    Missing,
     Duplicate,
 }
 
@@ -183,14 +167,8 @@ impl Close {
         Request::Ready
     }
 
-    pub(in crate::network::conn) fn check_seal(&self) -> Seal {
-        if !self.flags.contains(Fact::GracefulRequested) {
-            return Seal::Missing;
-        }
-        if self.flags.contains(Fact::GracefulSealed) {
-            return Seal::Duplicate;
-        }
-        Seal::Ready
+    pub(in crate::network::conn) fn can_seal(&self) -> bool {
+        self.flags.contains(Fact::GracefulRequested) && !self.flags.contains(Fact::GracefulSealed)
     }
 
     pub(in crate::network::conn) fn seal(&mut self) {
@@ -268,13 +246,12 @@ const _: () = {
     assert!(mem::size_of::<Close>() == mem::size_of::<Flags>() + mem::size_of::<Ownership>());
     assert!(mem::align_of::<Close>() == mem::align_of::<u8>());
     assert!(
-        mem::size_of::<State>()
-            == mem::size_of::<cell::Cell<Phase>>()
-                + mem::size_of::<Close>()
-                + mem::size_of::<bool>()
+        mem::size_of::<Lifecycle>()
+            == mem::size_of::<u8>() + mem::size_of::<Close>() + mem::size_of::<bool>()
     );
-    assert!(mem::align_of::<State>() == mem::align_of::<u8>());
+    assert!(mem::align_of::<Lifecycle>() == mem::align_of::<u8>());
+    assert!(Cause::ALL.len() < Cause::IMMEDIATE as usize);
+    assert!(mem::size_of::<Option<Cause>>() == 1);
     assert!(mem::size_of::<Request>() == 1);
-    assert!(mem::size_of::<Seal>() == 1);
     assert!(mem::size_of::<Shutdown>() == 1);
 };

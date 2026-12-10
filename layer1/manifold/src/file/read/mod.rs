@@ -26,9 +26,10 @@ mod reader;
 mod sealed;
 
 pub use reader::Reader;
+use sealed::replies::Inspect;
 use sealed::requests;
 pub use sealed::{
-    replies::{Operation, Poll, Ticket},
+    replies::{Opened, Opening, Operation, Poll, Ticket},
     requests::Batch,
 };
 
@@ -143,6 +144,7 @@ type Parts<F, R, O> = (F, Lease<R, Open>, O);
 
 type Meta = (file::Kind, fs::Len, Option<metadata::Identity>);
 
+#[repr(transparent)]
 pub struct Metadata(fs::File);
 
 impl Metadata {
@@ -169,6 +171,13 @@ pub enum Error {
 pub enum MetadataError {
     Operation(Error),
     Value(metadata::Error),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenError {
+    Open(Error),
+    Metadata(MetadataError),
+    Closed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -256,19 +265,36 @@ impl<'d, R: Return<Item: buffer::raw::Target>> Port<'d, R> {
         request: O,
         waiter: Option<wake::Waker<'d>>,
     ) -> Result<Ticket<'_, 'd, O, R>, Rejected<O, Admission>> {
-        if !self.accepting.get() {
-            return Err(Rejected::new(request, Admission::Closed));
+        match self.try_slot() {
+            Ok(slot) => Ok(self.start(slot, request, waiter)),
+            Err(error) => Err(Rejected::new(request, error)),
         }
-        let Some((slot, ())) = self.slots.queue::<FREE>().next() else {
-            return Err(Rejected::new(request, Admission::Full));
-        };
+    }
+
+    fn try_slot(&self) -> Result<Slot<'_, 'd, R>, Admission> {
+        if !self.accepting.get() {
+            return Err(Admission::Closed);
+        }
+        self.slots
+            .queue::<FREE>()
+            .next()
+            .map(|(slot, ())| slot)
+            .ok_or(Admission::Full)
+    }
+
+    fn start<'a, O: Request<R>>(
+        &self,
+        slot: Slot<'a, 'd, R>,
+        request: O,
+        waiter: Option<wake::Waker<'d>>,
+    ) -> Ticket<'a, 'd, O, R> {
         slot.state().insert(request, waiter);
         self.pending.set(self.pending.get() + 1);
         slot.push::<WORK>(());
-        Ok(Ticket {
+        Ticket {
             slot,
             operation: marker::PhantomData,
-        })
+        }
     }
 
     fn settle(&self, slot: &Slot<'_, 'd, R>) -> ops::ControlFlow<()> {

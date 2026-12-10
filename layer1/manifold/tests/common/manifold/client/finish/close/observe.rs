@@ -26,7 +26,6 @@ use o3::{
 };
 
 use crate::common::contract::codec::{Outbound, Pending, errors};
-use crate::common::manifold::client::finish::close::run::Exhausted;
 use crate::common::manifold::client::switch::terminal::plain::Decode;
 use crate::common::manifold::client::{self, Error::Finish, Report, finish::Error};
 
@@ -75,10 +74,14 @@ impl Events<'_> {
 
 pub trait Input<E>: Codec + Sized {
     fn decode<'w, 'd: 'w, W: wire::Spec + 'd>(
-        app: &mut Session<'d, Self, E>,
+        _: &mut Session<'d, Self, E>,
         input: &mut session::Connection<'w, 'd, KeyTag<0>, Session<'d, Self, E>, W>,
-        close: &conn::Closing,
-    ) -> Result<bool, receive::Failure>;
+        _: &conn::Closing,
+    ) -> Result<bool, receive::Failure> {
+        let next = input.wait(None);
+        input.direct();
+        next
+    }
 
     fn decode_eof<'w, 'd: 'w, W: wire::Spec + 'd>(
         app: &mut Session<'d, Self, E>,
@@ -250,6 +253,8 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, C: Input<E>, E> session::Parser<'w, 'd, W>
         Session::quarantine(self, conn);
     }
 
+    const DRIVER_ADMISSION: bool = true;
+
     fn codec(&self) -> &Self::Codec {
         &self.codec
     }
@@ -259,13 +264,10 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, C: Input<E>, E> session::Parser<'w, 'd, W>
         input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, W>,
         _: Destination<'_, 'd, Shared>,
         _: &resident::Budget<'d>,
-        work: &mut A,
+        _: &mut A,
         close: &conn::Closing,
         _: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
-        if !input.next(work, false)? {
-            return Ok(false);
-        }
         C::decode(self, input, close)
     }
 
@@ -274,13 +276,10 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, C: Input<E>, E> session::Parser<'w, 'd, W>
         input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, W>,
         _: Destination<'_, 'd, Shared>,
         _: &resident::Budget<'d>,
-        work: &mut A,
+        _: &mut A,
         close: &impl close::Request,
         _: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
-        if input.admit(work).is_pending() {
-            return Ok(false);
-        }
         C::decode_eof(self, input, close)
     }
 }
@@ -318,16 +317,6 @@ impl Input<errors::Inbound> for Outbound {
 }
 
 impl<const N: usize> Input<errors::Truncated> for Pending<N> {
-    fn decode<'w, 'd: 'w, W: wire::Spec + 'd>(
-        _: &mut Session<'d, Self, errors::Truncated>,
-        input: &mut session::Connection<'w, 'd, KeyTag<0>, Session<'d, Self, errors::Truncated>, W>,
-        _: &conn::Closing,
-    ) -> Result<bool, receive::Failure> {
-        let next = input.wait(None);
-        input.direct();
-        next
-    }
-
     fn decode_eof<'w, 'd: 'w, W: wire::Spec + 'd>(
         app: &mut Session<'d, Self, errors::Truncated>,
         input: &mut session::Connection<'w, 'd, KeyTag<0>, Session<'d, Self, errors::Truncated>, W>,
@@ -342,17 +331,7 @@ impl<const N: usize> Input<errors::Truncated> for Pending<N> {
     }
 }
 
-impl Input<Infallible> for Exhausted {
-    fn decode<'w, 'd: 'w, W: wire::Spec + 'd>(
-        _: &mut Session<'d, Self, Infallible>,
-        input: &mut session::Connection<'w, 'd, KeyTag<0>, Session<'d, Self, Infallible>, W>,
-        _: &conn::Closing,
-    ) -> Result<bool, receive::Failure> {
-        let next = input.wait(None);
-        input.direct();
-        next
-    }
-
+impl Input<Infallible> for Pending<1> {
     fn decode_eof<'w, 'd: 'w, W: wire::Spec + 'd>(
         app: &mut Session<'d, Self, Infallible>,
         input: &mut session::Connection<'w, 'd, KeyTag<0>, Session<'d, Self, Infallible>, W>,

@@ -3,6 +3,7 @@ use dope_core::executor::Build as _;
 use dope_core::{driver::life::creation, executor::session::PROPAGATE};
 use std::convert::Infallible;
 pub mod common;
+use dope_test::fibers::Reach as _;
 
 use std::{
     cell::Cell,
@@ -83,7 +84,7 @@ fn owner_survives_barrier() {
             let target = Rc::new(Cell::new(None));
             let bytes = Bytes {
                 suffix: Rc::new(Cell::new(ptr::null())),
-                raw: Rc::new(Cell::new(Vec::new())),
+                raw: Default::default(),
                 expected: bytes,
             };
             let head = signals::Gate::new();
@@ -131,9 +132,9 @@ source,
 runtime.driver(),
 ).expect("create transition connector");
 
-                let result = PROPAGATE.run_for(runtime, host, Duration::from_secs(2), |running| {
+                let result = PROPAGATE.run(runtime, host, Duration::from_secs(2), |running| {
                     running
-                        .drive_on(GUARD, Until(|| target.get().is_some()))
+                        .drive(GUARD, Until(|| target.get().is_some()))
                         .expect("native connection");
                     let stream = stream.insert(
                         listener
@@ -146,9 +147,7 @@ runtime.driver(),
                     stream.write_wait(Some(GUARD)).expect("write deadline");
                     if staged {
                         stream.write_all(b"Q").expect("write retained prefix");
-                        fibers::TEST
-                            .try_wait(&mut *running, &prefix, 1)
-                            .expect("progress");
+                        running.reach(&prefix, 1);
                         assert_eq!(input.get()[0], Some(session::Input::Partial));
                     }
                     stream
@@ -166,9 +165,7 @@ runtime.driver(),
                             .expect("native EOF after head");
                     }
                     if matches!(behavior, Mode::Blocked) {
-                        fibers::TEST
-                            .try_wait(&mut *running, &held, 1)
-                            .expect("progress");
+                        running.reach(&held, 1);
                         assert_eq!(head.hits(), 0);
                         assert_eq!(settled.get(), 0);
                         assert_eq!(
@@ -178,16 +175,14 @@ runtime.driver(),
                         );
                         target.get().expect("generation readiness target").wake();
                     }
-                    fibers::TEST
-                        .try_wait(&mut *running, &head, 1)
-                        .expect("progress");
+                    running.reach(&head, 1);
                     assert_eq!(
                         Rc::strong_count(&settled),
                         2,
                         "settlement releases its owner"
                     );
                     assert!(
-                        bytes.snapshot().is_empty(),
+                        bytes.raw.borrow().is_empty(),
                         "barrier must retain the suffix"
                     );
                     match behavior {
@@ -213,7 +208,7 @@ runtime.driver(),
                                 bytes.expected,
                                 audit.values()
                             );
-                            assert_eq!(bytes.snapshot().as_slice(), bytes.expected);
+                            assert_eq!(bytes.raw.borrow().as_slice(), bytes.expected);
                         }
                         Mode::Yield | Mode::Blocked => {
                             let progress = fibers::TEST.try_wait(&mut *running, &retired, 1);
@@ -228,9 +223,7 @@ runtime.driver(),
                     }
                 });
                 assert!(result.is_ok(), "application teardown");
-                assert!(matches!(audit.values(),
-                    Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
-                ));
+                audit.assert_idle();
                 assert_eq!(
                     input.get()[1],
                     Some(match behavior {
@@ -239,7 +232,7 @@ runtime.driver(),
                     })
                 );
                 match behavior {
-                    Mode::Duplex => assert_eq!(bytes.snapshot().as_slice(), bytes.expected),
+                    Mode::Duplex => assert_eq!(bytes.raw.borrow().as_slice(), bytes.expected),
                     Mode::Yield | Mode::Blocked => assert_eq!(retired.hits(), 1),
                 }
                 assert_eq!(prefix.hits(), u32::from(staged));
@@ -431,9 +424,9 @@ fn run<W>(
                     renewal: None,
                     pending: None,
                 };
-                let result = PROPAGATE.run_for(runtime, host, Duration::from_secs(2), |running| {
+                let result = PROPAGATE.run(runtime, host, Duration::from_secs(2), |running| {
                     running
-                        .drive_on(GUARD, Until(|| target.get().is_some()))
+                        .drive(GUARD, Until(|| target.get().is_some()))
                         .expect("native connection");
                     let stream = stream.insert(
                         listener
@@ -446,23 +439,17 @@ fn run<W>(
                     stream.write_wait(Some(GUARD)).expect("write deadline");
                     if prefix {
                         stream.write_all(b"P").expect("write partial prefix");
-                        fibers::TEST
-                            .try_wait(&mut *running, &partial, 1)
-                            .expect("progress");
+                        running.reach(&partial, 1);
                         assert_eq!(growth.hits(), 1);
                         assert_eq!(input.get(), Some(session::Input::Empty));
                     }
                     let frames = vec![b'H'; count.get()];
                     let sent = stream.write(&frames).expect("write causal frames");
                     assert_ne!(sent, 0, "causal input");
-                    fibers::TEST
-                        .try_wait(&mut *running, &blocked, 1)
-                        .expect("progress");
+                    running.reach(&blocked, 1);
                     if closing {
                         let retired = retired.as_ref().expect("retirement gate");
-                        fibers::TEST
-                            .try_wait(&mut *running, retired, 1)
-                            .expect("progress");
+                        running.reach(retired, 1);
                         assert_eq!(retired.hits(), 1);
                         assert_eq!(cleared.hits(), 1);
                         assert_eq!(commit.hits(), 0);
@@ -470,9 +457,7 @@ fn run<W>(
                     }
                     assert_eq!(input.get(), Some(session::Input::Blocked));
                     if let Some(terminal) = &terminal {
-                        fibers::TEST
-                            .try_wait(&mut *running, &terminal.queued, 1)
-                            .expect("progress");
+                        running.reach(&terminal.queued, 1);
                         assert!(
                             terminal
                                 .events
@@ -517,23 +502,17 @@ fn run<W>(
                             .expect("write causal suffix");
                         stream.nonblock(false);
                     }
-                    fibers::TEST
-                        .try_wait(&mut *running, &commit, want.get())
-                        .expect("progress");
+                    running.reach(&commit, want.get());
                     assert_eq!(tries.get(), attempts.get());
                     if terminal.is_none() {
                         assert_eq!(input.get(), Some(session::Input::Empty));
                     }
                     if let Some(retired) = &retired {
-                        fibers::TEST
-                            .try_wait(&mut *running, retired, 1)
-                            .expect("progress");
+                        running.reach(retired, 1);
                     }
                 });
                 assert!(result.is_ok(), "application teardown");
-                assert!(matches!(audit.values(),
-                    Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
-                ));
+                audit.assert_idle();
                 assert_eq!(tries.get(), if closing { 1 } else { attempts.get() });
                 assert_eq!(partial.hits(), u32::from(prefix));
                 assert_eq!(growth.hits(), u32::from(prefix));

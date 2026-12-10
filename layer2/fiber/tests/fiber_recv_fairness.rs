@@ -5,6 +5,7 @@ use dope::{
     runtime::random::HashState,
 };
 use dope_core::driver::route::KeyTag;
+use dope_test::fibers::Reach as _;
 use dope_test::harness::{GUARD, scenario};
 pub mod common;
 
@@ -26,7 +27,6 @@ use dope_fiber::net::{
     server::{Config, Listener, Plan},
 };
 use dope_test::{
-    fibers,
     harness::{peer::Peer, signals::Gate},
     reclaim::Reports,
 };
@@ -96,7 +96,7 @@ fn hoarder_yields_to_peer() {
                     )
                     .expect("listener must bind");
                     let pool = server.handle();
-                    let result = PROPAGATE.run_for(core, server, scenario::TIMEOUT,
+                    let result = PROPAGATE.run(core, server, scenario::TIMEOUT,
                         |app| -> Result<(), drive::Error> {
                             let hoarder = Peer::at(addr).try_connect().expect("connect hoarder");
                             let peer = Peer::at(addr).try_connect().expect("connect probe");
@@ -107,15 +107,15 @@ fn hoarder_yields_to_peer() {
                             }
                             hoarder.write_all(&[b'H'; QUEUE_CAP]).expect("fill receive queue");
                             let bulk = app.drive(
-                                dope_fiber::fiber!('_ => async move { pool.accept().await }),
+                                (), dope_fiber::fiber!('_ => async move { pool.accept().await }),
                             )?;
                             assert!(bulk.is_ok(), "accept hoarder");
                             let mut probe = (app.drive(
-                                dope_fiber::fiber!('_ => async move { pool.accept().await }),
+                                (), dope_fiber::fiber!('_ => async move { pool.accept().await }),
                             )?).ok().expect("accept probe");
-                            fibers::TEST.try_wait(app, &seen, QUEUE_CAP as u32).expect("bounded progress");
+                            app.reach(&seen, QUEUE_CAP as u32);
                             peer.write_all(b"P").expect("probe peer must remain connected");
-                            app.drive( dope_fiber::fiber!('_ => async move {
+                            app.drive( (), dope_fiber::fiber!('_ => async move {
                                 {
                                     let read = probe.read().await;
                                     assert!(read.is_ok(), "read typed probe input: {:?}",

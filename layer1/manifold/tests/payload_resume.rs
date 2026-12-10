@@ -1,9 +1,6 @@
 use {
     dope_core::io::transfer,
-    dope_net::link::egress::{
-        Charge,
-        data::{Offset, raw::Payload as _},
-    },
+    dope_net::link::egress::data::{Offset, raw::Payload as _},
     o3::{
         base::Either,
         buffer::{
@@ -37,8 +34,11 @@ fn resume_keeps_owner() {
         };
         let expected = b"abcdefghi";
         let mut position = (scatter::raw::Position::default(), ());
-        let charge = payload.charge();
-        assert_eq!(Charge::of(&payload).resident().get(), charge.resident_bytes);
+        let measured = payload.measure::<true>();
+        let extent = payload.extent::<true>();
+        assert_eq!(measured.0, expected.len());
+        assert_eq!(extent.bytes().get(), measured.0);
+        assert_eq!(extent.resident().get(), measured.1.resident_bytes);
         for start in [4, 7] {
             let offset = Offset::from_len(transfer::Len::try_new(start).expect("offset"));
             // SAFETY: each offset lies within the same retained payload.
@@ -51,6 +51,6 @@ fn resume_keeps_owner() {
             }
             assert_eq!(used, expected.len());
         }
-        assert_eq!(payload.charge(), charge);
+        assert_eq!(payload.measure::<true>(), measured);
     }
 }

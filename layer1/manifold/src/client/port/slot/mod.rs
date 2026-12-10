@@ -1,5 +1,5 @@
 use dope_core::driver::route::Identity;
-use dope_net::link::egress::{Charge, Rejection, data, lane};
+use dope_net::link::egress::{Rejection, data, lane};
 use o3::{
     base::cell::region,
     mem::{Rejected, slot},
@@ -47,14 +47,14 @@ impl<'a, 'token, 'd, B, ID: Identity, K: Copy> Slot<'a, 'token, 'd, B, ID, K> {
         let Some(proof) = entry.state().writable(conn) else {
             return Err(Rejected::new(body, error::Write::Inactive));
         };
-        let charge = Charge::of(&body);
+        let charge = body.extent::<true>();
         let geometry = match charge.try_geometry() {
             Ok(geometry) => geometry,
             Err(cause) => return Err(Rejected::new(body, error::Write::Rejected(cause.into()))),
         };
         let queue = entry.queue();
-        let index = match queue.try_one(token, geometry) {
-            Ok(index) => index,
+        let (index, node) = match queue.try_one(token, geometry) {
+            Ok(slot) => slot.into_parts(),
             Err(cause) => {
                 return Err(Rejected::new(
                     body,
@@ -62,11 +62,11 @@ impl<'a, 'token, 'd, B, ID: Identity, K: Copy> Slot<'a, 'token, 'd, B, ID, K> {
                 ));
             }
         };
-        if entry.state().begin(proof).is_pending() {
+        if proof.begin().is_pending() {
             queue.rollback_one(token, index, geometry.resident());
             return Ok(Err(body));
         }
-        let cell = token.borrow_mut(&queue.pool.store.node(index).cell);
+        let cell = token.borrow_mut(&node.cell);
         cell.value.write((body, MaybeUninit::new(tag)));
         cell.initialize(geometry);
         Ok(Ok(output.insert(Self {

@@ -1,4 +1,3 @@
-use crate::network::conn::slot::types::Readiness;
 use crate::network::listener::handler::events;
 use dope_core::dope_sys::io::reactor::event::Report;
 use std::{ops::ControlFlow, pin};
@@ -14,7 +13,7 @@ use crate::{
     network::{
         conn::{pool, slot::types},
         listener::{
-            self, conn,
+            self,
             handler::Application,
             runtime::{control, ingress, policies},
             writer::phase,
@@ -51,49 +50,30 @@ pub(in crate::network::listener) unsafe fn activate<'turn, 'w, 'd: 'w, ID: Ident
         let fields = listener.as_mut().project();
         let (slab, egress, mut call) = listener::Dispatch::parts(fields, turn);
         let key = pool::Key::from_target(target);
-        let Ok((mut resident, mut recv)) = slab.try_entry(key) else {
+        let Ok((mut resident, recv)) = slab.try_entry(key) else {
             return;
         };
         let (output, queue) = egress.lanes.bind_mut(key);
-        let close = {
-            {
-                let types::Entry {
-                    control: source,
-                    state,
-                } = &mut **resident.get_mut();
-                let conn::State {
-                    conn: app_conn,
-                    admission: _,
-                } = state;
-                let scope = call.writer.scope(source, output, key, queue);
-                events::Wake::Activate.dispatch::<ID, A>(
-                    call.app.as_mut(),
-                    app_conn,
-                    scope,
-                    driver.context(),
-                );
-            }
-            phase::current::<ID, A>(
-                &mut resident,
-                &mut recv,
-                call.app.as_ref(),
-                &output.send,
-                queue,
-                call.writer.pending.bound(key),
-                None,
-            ) == Readiness::Due
-        };
-        if close {
-            let _ = listener::raw::settle::<false, ID, A>(
-                resident,
-                recv,
-                (ControlFlow::Break(true), false),
-                &mut call,
-                output,
-                queue,
-                driver,
-            );
-        }
+        let types::Entry {
+            control: source,
+            state,
+        } = &mut **resident.get_mut();
+        let scope = call.writer.scope(source, output, key, queue);
+        events::Wake::Activate.dispatch::<ID, A>(
+            call.app.as_mut(),
+            &mut state.conn,
+            scope,
+            driver.context(),
+        );
+        let _ = listener::raw::settle::<false, ID, A>(
+            resident,
+            recv,
+            (ControlFlow::Continue(None), false),
+            &mut call,
+            output,
+            queue,
+            driver,
+        );
     }
     phase::flush_dirty(listener.as_mut(), turn, driver);
 }

@@ -4,7 +4,7 @@ use std::{
 };
 
 use dope_core::{driver::schedule::ready, io::transfer};
-use dope_net::link::egress::{self, data, data::position, lane::Lane};
+use dope_net::link::egress::{self, Rejection, data, data::position, lane::Lane};
 use o3::{
     base::cell::region,
     depot,
@@ -13,7 +13,10 @@ use o3::{
 
 use crate::network::conn::egress::{
     NonEmpty, Pending, credit,
-    metadata::{Front, Local, batch, lane, pool, pool::store::index::Index},
+    metadata::{
+        Front, Local, batch, lane, pool,
+        pool::store::{self, index::Index},
+    },
     reserve::{self, demand, error},
 };
 use credit::Access as _;
@@ -71,6 +74,22 @@ impl<'queue, 'd, T, K: Copy, M, D: demand::Mode, P: position::State>
             .store
             .append(token, &self.state().links, index, Some(index));
     }
+
+    /// # Safety
+    /// `node` is this queue's detached slot at `index`, with an initialized payload
+    /// and tag storage. `geometry` describes that exact payload.
+    pub(crate) unsafe fn publish(
+        self,
+        token: &mut region::Token<region::Identity<'d>>,
+        index: Index<'d>,
+        node: &store::raw::Node<'d, T, K, P>,
+        geometry: egress::Geometry,
+    ) {
+        unsafe { token.borrow_mut(&node.cell).retain(geometry) };
+        self.pool
+            .store
+            .append(token, &self.state().links, index, Some(index));
+    }
 }
 
 impl<'queue, 'd, T, K: Copy, M: credit::Access<'d>, D: demand::Mode, P: position::State>
@@ -91,11 +110,38 @@ impl<'queue, 'd, T, K: Copy, M: credit::Access<'d>, D: demand::Mode, P: position
         Some(body)
     }
 
+    pub(crate) fn try_push<E: From<Rejection>>(
+        self,
+        token: &mut region::Token<region::Identity<'d>>,
+        charge: egress::Charge,
+        body: T,
+        tag: K,
+    ) -> Result<(), Rejected<T, E>> {
+        let geometry = match charge.try_geometry() {
+            Ok(geometry) => geometry,
+            Err(cause) => return Err(Rejected::new(body, Rejection::from(cause).into())),
+        };
+        let amount = credit::Amount::new(egress::Entries::new(1), geometry.resident());
+        if !credit::Lane::new(self).account().fits(amount) {
+            let error = Rejection::LaneCapacity { charge };
+            return Err(Rejected::new(body, error.into()));
+        }
+        let taken = match self.try_one(token, geometry) {
+            Ok(taken) => taken,
+            Err(cause) => {
+                let error = Rejection::Capacity { charge, cause };
+                return Err(Rejected::new(body, error.into()));
+            }
+        };
+        self.commit(token, taken, body, tag, geometry);
+        Ok(())
+    }
+
     pub(crate) fn try_one(
         self,
         token: &mut region::Token<region::Identity<'d>>,
         geometry: egress::Geometry,
-    ) -> Result<Index<'d>, egress::Admission> {
+    ) -> Result<store::Taken<'queue, 'd, T, K, P>, egress::Admission> {
         let amount = credit::Amount::new(egress::Entries::new(1), geometry.resident());
         let Some(front) = self.pool.store.free.get() else {
             return Err(egress::Admission::Storage {
@@ -105,8 +151,7 @@ impl<'queue, 'd, T, K: Copy, M: credit::Access<'d>, D: demand::Mode, P: position
             });
         };
         self.pool.credit.mode.try_acquire(token, self, amount)?;
-        self.pool.store.take_through(token, front);
-        Ok(front)
+        Ok(self.pool.store.take_through(token, front))
     }
 
     pub(crate) fn rollback_one(
@@ -125,42 +170,20 @@ impl<'queue, 'd, T, K: Copy, M: credit::Access<'d>, D: demand::Mode, P: position
         );
     }
 
-    pub(crate) unsafe fn publish(
-        self,
-        token: &mut region::Token<region::Identity<'d>>,
-        index: Index<'d>,
-        geometry: egress::Geometry,
-        rest: egress::Resident,
-    ) {
-        let cell = token.borrow_mut(&self.pool.store.node(index).cell);
-        unsafe { cell.retain(geometry) };
-        self.pool
-            .store
-            .append(token, &self.state().links, index, Some(index));
-        if rest != egress::Resident::ZERO {
-            let lane = credit::Lane::new(self);
-            M::refund(
-                token,
-                lane,
-                lane.account(),
-                credit::Amount::new(egress::Entries::new(0), rest),
-            );
-        }
-    }
-
     pub(crate) fn commit(
         self,
         token: &mut region::Token<region::Identity<'d>>,
-        index: Index<'d>,
+        slot: store::Taken<'queue, 'd, T, K, P>,
         body: T,
         tag: K,
         geometry: egress::Geometry,
     ) {
-        let cell = token.borrow_mut(&self.pool.store.node(index).cell);
-        cell.insert(body, tag, geometry);
-        self.pool
-            .store
-            .append(token, &self.state().links, index, Some(index));
+        let (index, node) = slot.into_parts();
+        token
+            .borrow_mut(&node.cell)
+            .value
+            .write((body, MaybeUninit::new(tag)));
+        unsafe { self.publish(token, index, node, geometry) };
     }
 }
 
@@ -171,33 +194,11 @@ impl<'d, T, M: credit::Access<'d>, D: demand::Mode, P: position::State>
         self,
         token: &mut region::Token<region::Identity<'d>>,
         body: T,
-    ) -> Result<(), Rejected<T, egress::Rejection>>
+    ) -> Result<(), Rejected<T, Rejection>>
     where
         T: data::raw::Payload<'d>,
     {
-        let charge = egress::Charge::of(&body);
-        let geometry = match charge.try_geometry() {
-            Ok(geometry) => geometry,
-            Err(cause) => return Err(Rejected::new(body, cause.into())),
-        };
-        let amount = credit::Amount::new(egress::Entries::new(1), geometry.resident());
-        if !credit::Lane::new(self).account().fits(amount) {
-            return Err(Rejected::new(
-                body,
-                egress::Rejection::LaneCapacity { charge },
-            ));
-        }
-        let index = match self.try_one(token, geometry) {
-            Ok(index) => index,
-            Err(cause) => {
-                return Err(Rejected::new(
-                    body,
-                    egress::Rejection::Capacity { charge, cause },
-                ));
-            }
-        };
-        self.commit(token, index, body, (), geometry);
-        Ok(())
+        self.try_push(token, body.extent::<true>(), body, ())
     }
 
     pub fn try_insert(
@@ -206,11 +207,11 @@ impl<'d, T, M: credit::Access<'d>, D: demand::Mode, P: position::State>
         load: NonEmpty<T>,
     ) -> Result<(), error::Capacity<T>> {
         let geometry = load.geometry();
-        let index = match self.try_one(token, geometry) {
-            Ok(index) => index,
+        let taken = match self.try_one(token, geometry) {
+            Ok(taken) => taken,
             Err(cause) => return Err(error::Capacity { load, cause }),
         };
-        self.commit(token, index, load.into_inner(), (), geometry);
+        self.commit(token, taken, load.into_inner(), (), geometry);
         Ok(())
     }
 }
@@ -223,32 +224,34 @@ impl<'queue, 'd, T, K: Copy, D: demand::Mode, P: position::State>
         token: &mut region::Token<region::Identity<'d>>,
         bounds: Q,
         target: ready::Target<'d>,
-    ) -> task::Poll<Result<Q::Slots<'d>, egress::Admission>> {
+    ) -> task::Poll<Result<Q::Slots<'d>, error::Full>> {
         let queued = credit::Queued::new(Q::ENTRIES, bounds.resident());
-        match self.pool.credit.mode.poll(token, self, queued, target) {
+        let lane = credit::Lane::new(self);
+        if Q::CHECK_LANE && !lane.account().fits(queued.amount()) {
+            return task::Poll::Ready(Err(error::Full::Lane(queued.amount().into())));
+        }
+        let charged = match credit::Ready::poll(token, lane, queued, target) {
             task::Poll::Pending => return task::Poll::Pending,
             task::Poll::Ready(Err(cause)) => {
-                return task::Poll::Ready(Err(egress::Admission::Tickets {
-                    lane: self.lane,
-                    cause,
-                }));
+                return task::Poll::Ready(Err(error::Full::Admission(
+                    egress::Admission::Tickets {
+                        lane: self.lane,
+                        cause,
+                    },
+                )));
             }
-            task::Poll::Ready(Ok(())) => {}
-        }
-        // SAFETY: the preceding poll charged this exact queue for these slots.
-        task::Poll::Ready(match unsafe { bounds.take(self, token) } {
+            task::Poll::Ready(Ok(charged)) => charged,
+        };
+        task::Poll::Ready(match bounds.take(self, token, charged) {
             Ok(slots) => Ok(slots),
             Err(free) => {
-                let lane = credit::Lane::new(self);
-                credit::Ready::refund(token, lane, lane.account(), queued.amount());
-                Err(egress::Admission::Storage {
+                let amount = queued.amount();
+                credit::Ready::refund(token, lane, lane.account(), amount);
+                Err(error::Full::Admission(egress::Admission::Storage {
                     lane: self.lane,
-                    requested: egress::Credit::new(
-                        queued.amount().entries(),
-                        queued.amount().resident(),
-                    ),
+                    requested: amount.into(),
                     available: free,
-                })
+                }))
             }
         })
     }
@@ -256,28 +259,25 @@ impl<'queue, 'd, T, K: Copy, D: demand::Mode, P: position::State>
     pub(crate) fn acknowledge<'body>(
         self,
         account: credit::Account<'_, 'd>,
-        cursor: &mut Option<Index<'d>>,
-        bytes: &mut transfer::Len,
+        cursor: &mut Option<(Index<'d>, transfer::NonZero)>,
         token: &'body mut region::Token<region::Identity<'d>>,
     ) -> Option<slot::Occupied<'body, (T, MaybeUninit<K>)>>
     where
         'queue: 'body,
     {
-        let amount = bytes.nonzero()?;
-        let index = (*cursor)?;
+        let (index, bytes) = (*cursor)?;
         let node = self.pool.store.node(index);
-        let rest = {
-            let cell = token.borrow_mut(&node.cell);
-            let used = transfer::Len::from_nonzero(amount);
-            if let Some(rest) = cell.remaining.checked_sub(used) {
-                cell.remaining = transfer::Len::from_nonzero(rest);
-                return None;
-            }
-            used.abs_diff(cell.remaining)
-        };
+        let cell = token.borrow_mut(&node.cell);
+        let used = transfer::Len::from_nonzero(bytes);
+        let size = cell.remaining;
+        if let Some(left) = size.checked_sub(used)
+            && !left.is_zero()
+        {
+            cell.remaining = left;
+            return None;
+        }
         let (next, body) = unsafe { node.retire(self, account, index, token) };
-        *cursor = next;
-        *bytes = rest;
+        *cursor = next.and_then(|next| Some((next, used.abs_diff(size).nonzero()?)));
         Some(body)
     }
 }

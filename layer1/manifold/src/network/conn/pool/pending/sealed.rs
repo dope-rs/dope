@@ -46,10 +46,10 @@ pub(super) fn current<ID: Identity, T>(
     table::Slab::current(unsafe { depot::raw::Proof::new((slab, index.lane())) })
 }
 
-pub(super) fn claim<'a, 'w, 'd: 'w, ID, W, S, M, C>(
-    round: &'a mut Round<'_, 'w, 'd, ID, W, S, M, C>,
+pub(super) fn claim<'a, 'w, 'd: 'w, ID, W, S, M, C, N>(
+    round: &'a mut Round<'_, 'w, 'd, ID, W, S, M, C, N>,
     work: maint::Work<'_, 'd>,
-) -> Option<pool::Selected<'a, 'w, 'd, ID, W, S, M, C>>
+) -> Option<pool::Selected<'a, 'w, 'd, ID, W, S, M, C, N>>
 where
     ID: Identity + 'w,
     W: wire::Spec + 'w + 'd,

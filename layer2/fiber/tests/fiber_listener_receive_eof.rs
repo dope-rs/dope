@@ -18,7 +18,7 @@ use dope::net::tcp::Tcp;
 use dope_fiber::net::{
     error::{
         Write,
-        read::{Read, Transmit},
+        read::{Edge, Read},
     },
     server::{Config, Listener, Plan},
 };
@@ -80,8 +80,8 @@ fn writes_after_eof() {
                 peer.shutdown(Shutdown::Write).expect("peer EOF");
                 let handle = listener.handle();
                 PROPAGATE
-                    .run_for(core, listener, scenario::TIMEOUT, |app| {
-                        app.drive(dope_fiber::fiber!('_ => async move {
+                    .run(core, listener, scenario::TIMEOUT, |app| {
+                        app.drive((), dope_fiber::fiber!('_ => async move {
                             let mut io = handle.accept().await.ok().expect("accept");
                             let mut tail = Vec::new();
                             while let Some(mut chunk) = io.read().await.ok().expect("receive") {
@@ -101,7 +101,7 @@ fn writes_after_eof() {
                                     if payload.as_ref() == b"x"
                             ));
                             assert!(matches!(io.read().await,
-                                Err(Read::Transmit(Transmit::Io(SendFailure::Queued(error))))
+                                Err(Read::Edge(Edge::Transmit(dope::manifold::network::listener::conn::Transmit::Send(dope::manifold::client::conn::Transmit::Io(SendFailure::Queued(error))))))
                                     if error.is_pipe() || error.is_reset()
                             ));
                             assert!(matches!(io.read().await, Ok(None)));

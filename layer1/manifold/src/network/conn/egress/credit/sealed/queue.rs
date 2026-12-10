@@ -1,11 +1,14 @@
-use std::{marker::PhantomData, mem, num::NonZero};
+use std::{cell, marker::PhantomData, mem, num::NonZero, task::Poll};
 
-use dope_core::driver::schedule::ready::{Retained, Stale};
+use dope_core::driver::{
+    self,
+    schedule::ready::{Retained, Stale, Target},
+};
 use dope_net::link::egress::{self, create, lane::Capacity};
-use o3::alloc;
+use o3::{alloc, base::cell::region};
 
 use crate::network::conn::egress::credit::{
-    Account, Amount, Lane, Pool, Queued, Ready, demand::Demand, tree,
+    Account, Amount, Lane, Pool, Queued, demand::Demand, tree,
 };
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -67,12 +70,6 @@ impl<'d> Record<'d> {
             }),
         }
     }
-}
-
-pub(in crate::network::conn::egress::credit) enum Resume {
-    Waiting,
-    Queued,
-    Granted,
 }
 
 #[repr(transparent)]
@@ -179,52 +176,6 @@ impl<'d> Queue<'d> {
         }
     }
 
-    pub(in crate::network::conn::egress::credit) fn resume(
-        &mut self,
-        lane: Lane<'_, 'd, Ready<'d>>,
-        key: Retained<'d>,
-        amount: Queued,
-    ) -> Result<Resume, egress::Tickets> {
-        let index = tree::Index::from(lane);
-        let (records, mut nodes) = Self::planes(&mut self.memory);
-        // SAFETY: the admitted lane selects its own initialized record.
-        let record = unsafe { records.get_unchecked_mut(index.offset()) };
-        let request = Request { key, amount };
-        match record.state(index) {
-            State::Idle => {}
-            State::Waiting(waiting, held) => {
-                if *held == request {
-                    return Ok(Resume::Waiting);
-                }
-                *held = request;
-                self.tree
-                    .refresh(&mut nodes, waiting, Demand::queued(lane.account(), amount));
-                return Ok(Resume::Queued);
-            }
-            State::Granted(grant) if *grant.request == request => {
-                *grant.kind = Kind::Idle;
-                return Ok(Resume::Granted);
-            }
-            State::Granted(grant) => grant.refund(lane.account()),
-        }
-        let account = lane.account();
-        let demand = Demand::queued(account, amount);
-        if demand == Demand::ZERO || (self.tree.is_empty() && lane.is_covered(demand)) {
-            // SAFETY: zero demand is protected; otherwise all shared demand is available.
-            unsafe { account.acquire(amount.amount()) };
-            return Ok(Resume::Granted);
-        }
-        if self.tree.is_empty() {
-            self.ticket = tree::Ticket::FIRST;
-        }
-        let ticket = self.ticket.issue()?;
-        record.request.write(request);
-        record.bypasses.write(0);
-        record.kind = Kind::Waiting;
-        self.tree.insert(&mut nodes, index, demand, ticket);
-        Ok(Resume::Queued)
-    }
-
     pub(in crate::network::conn::egress::credit) fn cancel(
         &mut self,
         lane: Lane<'_, 'd, Ready<'d>>,
@@ -254,10 +205,9 @@ impl<'d> Queue<'d> {
                 break 'eligible false;
             };
             let shared = Amount::from_raw(pool.store.shared.get());
-            let Some(selected) = self.tree.eligible(&nodes, shared) else {
-                break 'eligible false;
-            };
-            if selected != oldest {
+            let selected = if oldest.fits(&nodes, shared) {
+                oldest
+            } else {
                 // SAFETY: a tree candidate is waiting in this table with an initialized bypass counter.
                 let count = unsafe {
                     records
@@ -268,8 +218,12 @@ impl<'d> Queue<'d> {
                 if *count >= pool.store.count.position().get() - 1 {
                     break 'eligible false;
                 }
+                let Some(selected) = self.tree.eligible(&nodes, shared) else {
+                    break 'eligible false;
+                };
                 *count += 1;
-            }
+                selected
+            };
             self.tree.remove(&mut nodes, selected);
             // SAFETY: removing this candidate changes only tree links; its original request remains.
             let record = unsafe { records.get_unchecked_mut(selected.offset()) };
@@ -289,6 +243,89 @@ impl<'d> Queue<'d> {
             self.has_waiting()
         };
         pool.mode.pending.set(pending);
+    }
+}
+
+pub struct Charged<'d>(PhantomData<fn(&'d ()) -> &'d ()>);
+
+pub struct Ready<'d> {
+    pub(in crate::network::conn::egress::credit) owner: driver::Reference<'d>,
+    pub(in crate::network::conn::egress::credit) wait:
+        region::Value<region::Identity<'d>, Queue<'d>>,
+    pub(in crate::network::conn::egress::credit) pending: cell::Cell<bool>,
+}
+
+impl<'d> Ready<'d> {
+    pub(in crate::network::conn::egress::credit) fn try_new(
+        token: &region::Token<region::Identity<'d>>,
+        owner: driver::Reference<'d>,
+        lanes: Capacity,
+    ) -> Result<Self, create::Error> {
+        Ok(Self {
+            owner,
+            wait: token.bind(Queue::try_new(lanes)?),
+            pending: cell::Cell::new(false),
+        })
+    }
+
+    pub(crate) fn poll(
+        token: &mut region::Token<region::Identity<'d>>,
+        lane: Lane<'_, 'd, Self>,
+        amount: Queued,
+        target: Target<'d>,
+    ) -> Poll<Result<Charged<'d>, egress::Tickets>> {
+        let index = tree::Index::from(lane);
+        let mode = &lane.pool.mode;
+        let queue = token.borrow_mut(&mode.wait);
+        let (records, mut nodes) = Queue::planes(&mut queue.memory);
+        // SAFETY: the admitted lane selects its own initialized record.
+        let record = unsafe { records.get_unchecked_mut(index.offset()) };
+        let request = Request {
+            key: target.key(),
+            amount,
+        };
+        let account = lane.account();
+        let refund = match record.state(index) {
+            State::Idle => false,
+            State::Waiting(waiting, held) => {
+                if *held == request {
+                    return Poll::Pending;
+                }
+                *held = request;
+                queue
+                    .tree
+                    .refresh(&mut nodes, waiting, Demand::queued(account, amount));
+                mode.pending.set(true);
+                return Poll::Pending;
+            }
+            State::Granted(grant) if *grant.request == request => {
+                *grant.kind = Kind::Idle;
+                return Poll::Ready(Ok(Charged(PhantomData)));
+            }
+            State::Granted(grant) => {
+                grant.refund(account);
+                true
+            }
+        };
+        let demand = Demand::queued(account, amount);
+        if demand == Demand::ZERO || (queue.tree.is_empty() && lane.is_covered(demand)) {
+            // SAFETY: zero demand is protected; otherwise all shared demand is available.
+            unsafe { account.acquire(amount.amount()) };
+            if refund {
+                mode.pending.set(queue.has_waiting());
+            }
+            return Poll::Ready(Ok(Charged(PhantomData)));
+        }
+        if queue.tree.is_empty() {
+            queue.ticket = tree::Ticket::FIRST;
+        }
+        mode.pending.set(true);
+        let ticket = queue.ticket.issue()?;
+        record.request.write(request);
+        record.bypasses.write(0);
+        record.kind = Kind::Waiting;
+        queue.tree.insert(&mut nodes, index, demand, ticket);
+        Poll::Pending
     }
 }
 

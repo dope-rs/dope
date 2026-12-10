@@ -1,38 +1,71 @@
 use crate::network::wire::send::progress::Input;
-use dope_core::dope_sys::io::reactor::event::kind;
 use dope_core::io::socket::msg;
-use dope_core::{driver::retained::flight, io::transfer};
+use dope_core::io::transfer;
+use o3::buffer;
 use o3::mem::slot;
-use o3::{buffer, buffer::segments::scatter, depot::array};
-use std::io;
+use std::{io, marker::PhantomData};
 
 pub mod progress;
 pub mod raw;
 pub mod reclaim;
 
-pub trait Consume: Store {
-    fn consume_max(&mut self, max: transfer::Len);
+pub struct Identity<W>(PhantomData<fn(W) -> W>);
+
+impl Identity<super::Identity> {
+    pub(super) const PLAIN: Self = Self(PhantomData);
+}
+
+pub trait Consume: Store {}
+
+pub struct Complete<'a, S> {
+    store: &'a mut S,
+    sent: transfer::Len,
+    left: Option<transfer::NonZero>,
+}
+
+impl<'a, S> Complete<'a, S> {
+    /// # Safety
+    /// The matching flight submitted this store's exact unchanged output.
+    /// For direct sends the store is empty and the count belongs to the input.
+    pub(in crate::network) unsafe fn new(
+        store: &'a mut S,
+        sent: transfer::Len,
+        left: Option<transfer::NonZero>,
+    ) -> Self {
+        Self { store, sent, left }
+    }
+
+    pub fn into_parts(self) -> (&'a mut S, transfer::Len, Option<transfer::NonZero>) {
+        (self.store, self.sent, self.left)
+    }
 }
 
 pub trait Store: Sized {
-    fn as_slice(&self) -> &[u8];
+    fn view(&self) -> transfer::View<'_>;
+    fn output(&mut self) -> Option<transfer::View<'_, true>> {
+        self.view().nonempty()
+    }
     fn release(storage: slot::Occupied<'_, Self>) -> Availability;
+    fn consume(done: Complete<'_, Self>) -> &mut Self {
+        done.store
+    }
 }
 
 impl Store for () {
-    fn as_slice(&self) -> &[u8] {
-        &[]
+    fn view(&self) -> transfer::View<'_> {
+        transfer::View::prefix(&[])
     }
     fn release(_: slot::Occupied<'_, Self>) -> Availability {
         Availability::Unchanged
     }
 }
 
-#[derive(Clone, Copy, Default)]
-pub struct Empty;
-
 pub trait Source<'a>: raw::Payload<'a> + Sized {
     type Cursor: Copy + buffer::raw::Scatter<'a>;
+
+    fn span(&self) -> Option<transfer::View<'a, true>> {
+        None
+    }
 
     fn input(&self) -> Input<'a, Self>;
     fn write(
@@ -42,8 +75,12 @@ pub trait Source<'a>: raw::Payload<'a> + Sized {
     ) -> io::Result<usize>;
 }
 
-impl<'a> Source<'a> for transfer::View<'a> {
+impl<'a, const NONEMPTY: bool> Source<'a> for transfer::View<'a, NONEMPTY> {
     type Cursor = &'a [u8];
+
+    fn span(&self) -> Option<transfer::View<'a, true>> {
+        if NONEMPTY { self.nonempty() } else { None }
+    }
 
     fn input(&self) -> Input<'a, Self> {
         let (cursor, total) = self.into_parts();
@@ -64,7 +101,7 @@ impl<'a> Source<'a> for transfer::View<'a> {
 }
 
 impl<'a, const N: usize> Source<'a> for msg::Vectored<'a, N> {
-    type Cursor = msg::raw::Cursor<'a>;
+    type Cursor = msg::raw::Cursor<'a, N>;
 
     fn input(&self) -> Input<'a, Self> {
         Input {
@@ -78,23 +115,7 @@ impl<'a, const N: usize> Source<'a> for msg::Vectored<'a, N> {
         limit: transfer::Len,
         writer: &mut impl io::Write,
     ) -> io::Result<usize> {
-        let mut trial = *cursor;
-        let mut chunks = scatter::Take::<_>::new(&mut trial, limit.into_raw());
-        let offered = chunks.len();
-        let mut slices = array::Vec::<io::IoSlice<'_>, N>::new();
-        while let Some(slot) = slices.vacancy() {
-            let Some(chunk) = chunks.next() else {
-                break;
-            };
-            slot.insert(io::IoSlice::new(chunk.bytes()));
-        }
-        let written = writer.write_vectored(slices.as_slice())?;
-        if written >= offered {
-            *cursor = trial;
-            return Ok(offered);
-        }
-        for _ in scatter::Take::<_>::new(cursor, written) {}
-        Ok(written)
+        cursor.write(limit, writer).map(transfer::Len::into_raw)
     }
 }
 
@@ -104,9 +125,4 @@ impl<'a, const N: usize> Source<'a> for msg::Vectored<'a, N> {
 pub enum Availability {
     Unchanged = 0,
     Released = 1 << 1,
-}
-
-pub struct Submitted<'d> {
-    pub bytes: transfer::NonZero,
-    pub flight: flight::Flight<'d, kind::Send>,
 }

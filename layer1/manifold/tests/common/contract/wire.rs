@@ -114,6 +114,7 @@ impl<'body: 'd, 'w, 'd: 'w, ID: Identity, const N: usize, const COPY: bool, cons
     type Conn = ();
     type Build = Infallible;
     type Wire = Self;
+    type Native = crate::common::Fixed;
     type WireFailure = Self;
     type Activity = ();
     type Closing = events::Enabled;
@@ -122,14 +123,19 @@ impl<'body: 'd, 'w, 'd: 'w, ID: Identity, const N: usize, const COPY: bool, cons
     type EgressMode = Fallible;
     type Input = Borrowed;
 
-    fn connection(self: Pin<&Self>, _: &Seed, _: Option<&IpAddr>) -> Result<(), Infallible> {
+    fn connection(
+        self: Pin<&Self>,
+        _: &Seed,
+        _: Option<&IpAddr>,
+        _: &(),
+    ) -> Result<(), Infallible> {
         Ok(())
     }
 
     fn receive<'call, I: TryRetain>(
         self: Pin<&mut Self>,
         _: &mut (),
-        mut conn: conn::Ctx<'_, 'w, 'd, ID, Self, &'body [u8], usize, Fallible>,
+        mut conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
         input: I,
         driver: &mut driver::Local<'d>,
     ) -> Outcome
@@ -198,7 +204,7 @@ impl<'body: 'd, 'w, 'd: 'w, ID: Identity, const N: usize, const COPY: bool, cons
     fn wire_failed(
         app: Pin<&mut Self>,
         _: &mut (),
-        _: conn::Ctx<'_, 'w, 'd, ID, Self, &'body [u8], usize, Fallible>,
+        _: crate::common::Context<'_, 'w, 'd, ID, Self>,
         cause: terminal::Error<'w, Self>,
     ) {
         assert_eq!(cause.into_parts(), (7, None));

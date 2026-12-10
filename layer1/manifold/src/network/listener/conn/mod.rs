@@ -1,11 +1,11 @@
 use crate::app::receive;
-use crate::network::conn::egress::credit::Access as _;
+use crate::client::conn;
 use crate::network::listener::conn::deadline::Kind;
-use std::ops::ControlFlow;
-use std::{
-    mem::{align_of, size_of},
-    task,
+use crate::network::{
+    Setup,
+    conn::{Cause, setup::Native},
 };
+use std::mem::{align_of, size_of};
 
 use dope_core::{
     driver::{
@@ -17,36 +17,30 @@ use dope_core::{
     },
     io::transfer,
 };
-use dope_net::link::egress::{Entries, data};
+use dope_net::link::egress::data;
 use o3::{
-    base::{Either, num::bounded},
+    base::num::bounded,
     mem::{self, Rejected, slot::Occupied},
 };
 
 use crate::network::{
     conn::{
-        egress::{
-            self, credit, exec,
-            reserve::{error::Full, exact},
-        },
+        egress::{self, exec},
         event, identity,
         pool::{self, pending},
-        slot::{
-            transmit::{self, outcome},
-            types,
-        },
+        slot::types,
     },
     listener::{
-        Queue,
+        self, Queue,
         runtime::accept,
-        writer::{flow, memory, state, timers::Schedule},
+        writer::{flow, state, timers::Schedule},
     },
     wire::{self, receive::discard},
 };
 
+pub mod deadline;
 pub mod write;
 use write::body;
-pub mod deadline;
 
 type Tagged<'a, S, G, K> = Occupied<'a, (egress::NonEmpty<S, G>, K)>;
 type Sent<T> = Result<(), Rejected<T, body::Error>>;
@@ -63,16 +57,33 @@ pub enum Failure {
     Deadline(deadline::Error),
 }
 
-#[derive(Clone, Copy)]
+impl Failure {
+    pub const fn cause(&self) -> Cause {
+        match self {
+            Self::Option(_) | Self::Tuning(_) => Cause::Setup,
+            Self::Submit(_) | Self::Park(_) => Cause::Capacity,
+            Self::Receive(error) => Cause::transport(*error),
+            Self::Application(_) => Cause::Application,
+            Self::Write(_) => Cause::Egress,
+            Self::Timeout(_) | Self::Deadline(_) => Cause::Timeout,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Transmit {
-    Io(event::SendFailure<dope_core::Errno>),
-    Invalid(transmit::Invalid),
-    Rejected(event::SendFailure<result::SubmitError>),
+    Send(conn::Transmit),
     Payload {
         offset: transfer::Len,
         length: transfer::Len,
         remaining: transfer::Len,
     },
+}
+
+impl From<conn::Transmit> for Transmit {
+    fn from(failure: conn::Transmit) -> Self {
+        Self::Send(failure)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -117,12 +128,12 @@ pub(in crate::network::listener) struct State<'d, ID: Identity, C> {
     pub(in crate::network::listener) admission: Option<accept::Admission<'d, ID>>,
 }
 
-pub struct Ref<'a, 'w, 'd: 'w, ID: Identity, W: wire::Spec + 'w + 'd> {
-    control: &'a types::Control<'w, 'd, ID, W>,
+pub struct Ref<'a, 'w, 'd: 'w, ID: Identity, W: wire::Spec + 'w + 'd, N: Native<'d> = Setup<'d>> {
+    control: &'a types::Control<'w, 'd, ID, W, N>,
 }
 
-impl<'a, 'w, 'd, ID: Identity, W: wire::Spec + 'w + 'd> Ref<'a, 'w, 'd, ID, W> {
-    pub(super) fn new(control: &'a types::Control<'w, 'd, ID, W>) -> Self {
+impl<'a, 'w, 'd, ID: Identity, W: wire::Spec + 'w + 'd, N: Native<'d>> Ref<'a, 'w, 'd, ID, W, N> {
+    pub(super) fn new(control: &'a types::Control<'w, 'd, ID, W, N>) -> Self {
         Self { control }
     }
 
@@ -135,17 +146,14 @@ impl<'a, 'w, 'd, ID: Identity, W: wire::Spec + 'w + 'd> Ref<'a, 'w, 'd, ID, W> {
     }
 }
 
-pub struct Drained<'a, 'w, 'd: 'w, ID: Identity, W: wire::Spec + 'w + 'd> {
-    control: &'a mut types::Control<'w, 'd, ID, W>,
+pub struct Drained<'a, 'w, 'd: 'w, ID: Identity, W: wire::Spec + 'w + 'd, N: Native<'d> = Setup<'d>>
+{
+    control: &'a mut types::Control<'w, 'd, ID, W, N>,
 }
 
-impl<'w, 'd, ID: Identity, W: wire::Spec + 'w + 'd> Drained<'_, 'w, 'd, ID, W> {
-    pub fn id(&self) -> Id<'d, ID> {
-        Id(self.control.key())
-    }
-
+impl<'w, 'd, ID: Identity, W: wire::Spec + 'w + 'd, N: Native<'d>> Drained<'_, 'w, 'd, ID, W, N> {
     pub fn close_after(&mut self) {
-        self.control.close_after();
+        self.control.close_after(Cause::Drain);
     }
 }
 
@@ -192,40 +200,77 @@ pub struct Ctx<
     ID: Identity,
     W: wire::Spec + 'w + 'd,
     B: data::raw::Payload<'d>,
-    K: Copy,
-    M: exec::Mode,
+    K: Copy = (),
+    M: exec::Mode = exec::Fallible,
+    N: Native<'d> = Setup<'d>,
 > {
-    pub(in crate::network::listener) source: &'a mut types::Control<'w, 'd, ID, W>,
-    pub(in crate::network::listener) state: &'a mut Control<'d, B, K>,
     pub(in crate::network::listener) schedule: Option<&'a mut Schedule<'d, ID>>,
-    pub(in crate::network::listener) writes: &'a mut memory::Arena<'d, ID, B, K>,
-    pub(in crate::network::listener) slots: &'a flight::raw::Slots<'d, ID>,
-    pub(in crate::network::listener) pending: pending::Handle<'a, 'd, ID>,
-    pub(in crate::network::listener) queue: Queue<'a, 'd, B, K, M>,
+    pub(in crate::network::listener) egress: Egress<'a, 'w, 'd, ID, W, B, K, M, N>,
     pub(in crate::network::listener) work: app::Work<'a, 'd>,
 }
 
-impl<'a, 'w, 'd, ID: Identity, W, B, K, M> Ctx<'a, 'w, 'd, ID, W, B, K, M>
+pub(in crate::network::listener) struct Egress<
+    'a,
+    'w,
+    'd: 'w,
+    ID: Identity,
+    W: wire::Spec + 'w + 'd,
+    B: data::raw::Payload<'d>,
+    K: Copy,
+    M: exec::Mode,
+    N: Native<'d>,
+> {
+    pub(in crate::network::listener) native: NativeEgress<'a, 'w, 'd, ID, W, B, K, N>,
+    pub(in crate::network::listener) writes: &'a mut listener::raw::Arena<'d, ID, B, K, N>,
+    pub(in crate::network::listener) queue: Queue<'a, 'd, B, K, M>,
+}
+
+pub(in crate::network::listener) struct NativeEgress<
+    'a,
+    'w,
+    'd: 'w,
+    ID: Identity,
+    W: wire::Spec + 'w + 'd,
+    B: data::raw::Payload<'d>,
+    K: Copy,
+    N: Native<'d>,
+> {
+    pub(in crate::network::listener) source: &'a mut types::Control<'w, 'd, ID, W, N>,
+    pub(in crate::network::listener) state: &'a mut Control<'d, B, K>,
+    pub(in crate::network::listener) slots: &'a flight::raw::Slots<'d, ID>,
+    pub(in crate::network::listener) pending: pending::Handle<'a, 'd, ID>,
+}
+
+impl<'a, 'w, 'd, ID: Identity, W, B, K, M, N: Native<'d>> Ctx<'a, 'w, 'd, ID, W, B, K, M, N>
 where
     W: wire::Spec + 'w + 'd,
     B: data::raw::Payload<'d>,
     K: Copy,
     M: exec::Mode,
 {
-    pub fn id(&self) -> Id<'d, ID> {
-        Id(self.source.key())
+    pub(in crate::network::listener) fn progress(&mut self, driver: &driver::Local<'d>) {
+        if self.egress.native.source.terminal.has_send() {
+            self.egress.native.pending.wake();
+        }
+        if let Some(schedule) = self.schedule.as_deref_mut() {
+            schedule.progress(self.egress.native.source, driver.driver_ref().clock().now());
+        }
     }
 
-    pub fn control(&self) -> &types::Control<'w, 'd, ID, W> {
-        self.source
+    pub fn id(&self) -> Id<'d, ID> {
+        Id(self.egress.native.source.key())
+    }
+
+    pub fn control(&self) -> &types::Control<'w, 'd, ID, W, N> {
+        self.egress.native.source
     }
 
     pub fn pending(&self) -> egress::Pending {
         if matches!(
             flow::current(
-                &self.source.send_status(),
-                &self.state.send,
-                self.queue.pending()
+                &self.egress.native.source.send_status(),
+                &self.egress.native.state.send,
+                self.egress.queue.pending()
             ),
             flow::Flow::Clear,
         ) {
@@ -236,19 +281,19 @@ where
     }
 
     pub fn failure(&self) -> Option<&Failure> {
-        self.state.failure.as_ref()
+        self.egress.native.state.failure.as_ref()
     }
 
     pub fn close_after(&mut self) {
-        self.source.close_after();
+        self.egress.native.source.close_after(Cause::Handler);
     }
 
     pub fn shutdown(&mut self) {
-        self.source.shutdown();
+        self.egress.native.source.shutdown();
     }
 
-    pub fn try_discard(&mut self, prefix: discard::Prefix) -> discard::Start {
-        self.source.try_discard(prefix)
+    pub fn try_discard(&mut self, prefix: transfer::NonZero) -> discard::Start {
+        self.egress.native.source.try_discard(prefix)
     }
 
     pub fn work(&self) -> app::Work<'a, 'd> {
@@ -256,8 +301,8 @@ where
     }
 
     pub fn reject(&mut self, cause: Failure) {
-        self.state.fail(cause);
-        self.source.close_after();
+        self.egress.native.source.close_after(cause.cause());
+        self.egress.native.state.fail(cause);
     }
 
     pub fn try_ensure(&mut self, now: clock::Moment<'d>) -> Result<(), deadline::Error> {
@@ -265,7 +310,7 @@ where
             .schedule
             .as_deref_mut()
             .ok_or(deadline::Error::Sealed)?;
-        schedule.try_ensure(self.source, now, None)
+        schedule.try_ensure(self.egress.native.source, now, None)
     }
 
     pub fn try_arm(&mut self, at: clock::Deadline<'d>) -> Result<(), deadline::Error> {
@@ -273,24 +318,28 @@ where
             .schedule
             .as_deref_mut()
             .ok_or(deadline::Error::Sealed)?;
-        schedule.try_arm(self.source, at)
+        schedule.try_arm(self.egress.native.source, at)
     }
 
     pub fn cancel(&mut self) {
         if let Some(schedule) = self.schedule.as_deref_mut() {
-            schedule.cancel(self.source, Kind::Application);
+            schedule.cancel(self.egress.native.source, Kind::Application);
         }
     }
 
-    pub(in crate::network::listener) fn reborrow(&mut self) -> Ctx<'_, 'w, 'd, ID, W, B, K, M> {
+    pub(in crate::network::listener) fn reborrow(&mut self) -> Ctx<'_, 'w, 'd, ID, W, B, K, M, N> {
         Ctx {
-            source: &mut *self.source,
-            state: &mut *self.state,
             schedule: self.schedule.as_deref_mut(),
-            writes: &mut *self.writes,
-            slots: self.slots,
-            pending: self.pending,
-            queue: self.queue,
+            egress: Egress {
+                native: NativeEgress {
+                    source: &mut *self.egress.native.source,
+                    state: &mut *self.egress.native.state,
+                    slots: self.egress.native.slots,
+                    pending: self.egress.native.pending,
+                },
+                writes: &mut *self.egress.writes,
+                queue: self.egress.queue,
+            },
             work: self.work,
         }
     }
@@ -305,130 +354,15 @@ where
         K: 'd,
         S: mem::raw::Convert<B, BRANCH> + 'd,
     {
-        use body::Error;
-
-        let Some(work) = self.work.lease() else {
-            self.source.io().wake_target().wake();
-            return Err(Rejected::new(value, Error::Deferred(write::Deferred::Turn)));
-        };
-        let now = driver.driver_ref().clock().now();
-        let sending = self.source.send_status();
-        if sending.is_closed() {
-            return Err(Rejected::new(value, Error::Closed));
-        }
-        let Some(schedule) = self.schedule.as_deref_mut() else {
-            return Err(Rejected::new(value, Error::Closed));
-        };
-        let target = self.source.io().wake_target();
-        let physical = pool::Physical::bind(self.source.key());
-        let current = flow::current(&sending, &self.state.send, self.queue.pending());
-        let lane = credit::Lane::new(self.queue);
-        let progress = match self.writes.try_claim(
-            current,
-            &self.state.send,
-            lane,
-            physical,
-            target,
-            driver.region_token(),
-        ) {
-            Ok(home) => {
-                use memory::raw::Direct;
-                Direct::begin_body::<S, M::Bound, BRANCH>(&mut self.state.send, home, value);
-                schedule.ensure_send(self.source, now);
-                memory::raw::advance_send(
-                    self.source,
-                    &mut self.state.send,
-                    self.slots,
-                    self.pending,
-                    driver,
-                )
-            }
-            Err(direct) => {
-                let geometry = value.0.geometry();
-                let amount = credit::Amount::new(Entries::new(1), geometry.resident());
-                if !lane.account().fits(amount) {
-                    let cause = match direct {
-                        memory::Deferred::Absent => {
-                            let _ = self.writes.headers.cancel(physical, target);
-                            None
-                        }
-                        memory::Deferred::Busy => match self.writes.cancel_wait(physical, target) {
-                            ControlFlow::Continue(()) => Some(write::Deferred::OrderedDrain),
-                            ControlFlow::Break(()) => None,
-                        },
-                        memory::Deferred::Capacity => Some(write::Deferred::Capacity),
-                    };
-                    lane.cancel(driver.region_token());
-                    let cause = match cause {
-                        Some(cause) => {
-                            schedule.ensure_send(self.source, now);
-                            Error::Deferred(cause)
-                        }
-                        None => Error::Rejected(egress::Reject::Geometry(Full::Reserve(
-                            exact::Failure::Lane {
-                                lane: self.queue.lane,
-                                geometry,
-                            },
-                        ))),
-                    };
-                    return Err(Rejected::new(value, cause));
-                }
-                let _ = self.writes.cancel_wait(physical, target);
-                let token = driver.region_token();
-                match self.queue.pool.credit.mode.poll(
-                    token,
-                    self.queue,
-                    credit::Queued::one(geometry.resident()),
-                    target,
-                ) {
-                    task::Poll::Pending => {
-                        schedule.ensure_send(self.source, now);
-                        return Err(Rejected::new(
-                            value,
-                            Error::Deferred(write::Deferred::Capacity),
-                        ));
-                    }
-                    task::Poll::Ready(Err(cause)) => {
-                        return Err(Rejected::new(
-                            value,
-                            Error::Unavailable(exact::Failure::Tickets {
-                                lane: self.queue.lane,
-                                cause,
-                            }),
-                        ));
-                    }
-                    task::Poll::Ready(Ok(())) => {}
-                }
-                let Some(index) = self.queue.pool.store.take_one(token) else {
-                    credit::Ready::refund(token, lane, lane.account(), amount);
-                    return Err(Rejected::new(
-                        value,
-                        Error::Unavailable(exact::Failure::Storage {
-                            lane: self.queue.lane,
-                            geometry,
-                        }),
-                    ));
-                };
-                let (value, tag) = value.into_inner();
-                let body = <S as mem::raw::Convert<B, BRANCH>>::into(value.into_inner());
-                self.queue
-                    .commit(token, index, Either::Right(body), tag, geometry);
-                outcome::Progress::Idle
-            }
-        };
-        let _permit = work.commit();
-        if !matches!(progress, outcome::Progress::Submitted) {
-            self.pending.wake();
-        }
-        Ok(())
+        write::raw::send(self, value, driver)
     }
 
-    pub fn try_drain(self) -> Result<Drained<'a, 'w, 'd, ID, W>, Self> {
+    pub fn try_drain(self) -> Result<Drained<'a, 'w, 'd, ID, W, N>, Self> {
         if matches!(self.pending(), egress::Pending::Present) {
             return Err(self);
         }
         Ok(Drained {
-            control: self.source,
+            control: self.egress.native.source,
         })
     }
 }

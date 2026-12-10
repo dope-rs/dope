@@ -78,10 +78,10 @@ fn routes_work_budget() {
                 for _ in 0..4 {
                     client.send_to(&[1, 2], front).expect("request burst");
                 }
-                let result = PROPAGATE.run_for(scope, endpoint, Duration::from_secs(2), |app| {
+                let result = PROPAGATE.run(scope, endpoint, Duration::from_secs(2), |app| {
                     let mut bytes = [0; 8];
                     for _ in 0..4 {
-                        let result = app.drive_on(
+                        let result = app.drive(
                             Duration::from_secs(2),
                             group::Read {
                                 socket: &upstream,
@@ -102,7 +102,7 @@ fn routes_work_budget() {
                         upstream.send_to(&[3, 4], member).expect("reply burst");
                     }
                     for _ in 0..4 {
-                        let result = app.drive_on(
+                        let result = app.drive(
                             Duration::from_secs(2),
                             group::Read {
                                 socket: &client,
@@ -183,9 +183,9 @@ fn admission_keeps_owner() {
                 let front = endpoint.local_addr(SlotIndex::ZERO).expect("front socket");
                 let outgoing = endpoint.local_addr(slot).expect("selected socket");
                 client.send_to(&[1, 2], front).expect("request");
-                let result = PROPAGATE.run_for(scope, endpoint, Duration::from_secs(2), |app| {
+                let result = PROPAGATE.run(scope, endpoint, Duration::from_secs(2), |app| {
                     let mut bytes = [0; 8];
-                    let result = app.drive_on(
+                    let result = app.drive(
                         Duration::from_secs(2),
                         group::Read {
                             socket: &client,
@@ -251,7 +251,7 @@ fn reports_native_failure() {
             .expect("IPv4 group bind");
             let front = endpoint.local_addr(SlotIndex::ZERO).expect("front socket");
             client.send_to(&[1], front).expect("request");
-            let result = PROPAGATE.run_for(scope, endpoint, Duration::from_secs(2), |app| {
+            let result = PROPAGATE.run(scope, endpoint, Duration::from_secs(2), |app| {
                 let progress = fibers::TEST.try_wait(app, &sent, 2);
                 assert_eq!(errors.take(), []);
                 progress.expect("native send failure");
@@ -305,7 +305,7 @@ fn forced_finish_retains() {
             .expect("group bind");
             let front = endpoint.local_addr(SlotIndex::ZERO).expect("front socket");
             client.send_to(&[1, 2], front).expect("request owner");
-            let result = PROPAGATE.run_for(scope, endpoint, Duration::ZERO, |app| {
+            let result = PROPAGATE.run(scope, endpoint, Duration::ZERO, |app| {
                 let progress = fibers::TEST.try_wait(app, &received, 1);
                 assert_eq!(errors.take(), []);
                 progress.expect("forward admission");

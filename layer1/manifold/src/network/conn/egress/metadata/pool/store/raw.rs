@@ -8,7 +8,9 @@ use dope_net::link::egress::{
 use o3::{alloc, base::cell::region, depot, depot::arena::linked::fifo::ends, mem::slot};
 
 use crate::network::conn::egress::{
-    credit, metadata, metadata::pool::store::index::Index, reserve::demand,
+    credit, metadata,
+    metadata::pool::store::{Taken, index::Index},
+    reserve::demand,
 };
 
 #[repr(C)]
@@ -177,10 +179,8 @@ impl<'d, T, K: Copy, P: position::State> Slab<'d, T, K, P> {
     pub(crate) fn take_one(
         &self,
         token: &mut region::Token<region::Identity<'d>>,
-    ) -> Option<Index<'d>> {
-        let first = self.free.get()?;
-        self.take_through(token, first);
-        Some(first)
+    ) -> Option<Taken<'_, 'd, T, K, P>> {
+        Some(self.take_through(token, self.free.get()?))
     }
 
     pub(crate) fn take_pair(
@@ -197,8 +197,10 @@ impl<'d, T, K: Copy, P: position::State> Slab<'d, T, K, P> {
         &self,
         token: &region::Token<region::Identity<'d>>,
         last: Index<'d>,
-    ) {
-        self.free.set(self.next(token, last));
+    ) -> Taken<'_, 'd, T, K, P> {
+        let node = self.node(last);
+        self.free.set(token.borrow(&node.cell).next);
+        Taken { index: last, node }
     }
 
     pub(crate) fn next(

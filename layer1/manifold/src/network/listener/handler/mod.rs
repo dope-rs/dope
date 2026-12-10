@@ -11,7 +11,10 @@ use crate::network::{
     conn::egress::{self, exec},
     wire,
 };
-use crate::{app::receive, network::listener::conn};
+use crate::{
+    app::receive,
+    network::listener::{Context, conn, native},
+};
 
 pub mod events;
 pub mod failures;
@@ -120,9 +123,14 @@ pub enum Drain {
 pub trait Application<'w, 'd: 'w, ID: Identity>: Sized {
     type Conn;
     type Build: failures::Build<Self>;
-    type Activity: events::Select<Self, Target: events::Activity<'w, 'd, ID, Self>>;
+    type Activity: events::Select<
+            Self,
+            Target: events::Activity<'w, 'd, ID, Self>,
+            Send: events::Sent<'w, 'd, ID, Self>,
+        >;
     type Closing: events::Select<Self, Target: events::Closing<'w, 'd, ID, Self>>;
     type Wire: wire::Spec + 'd;
+    type Native: native::Policy;
     type WireFailure: failures::Policy<'w, 'd, Self, ID>;
     /// The single egress representation owned by this application for the
     /// complete generative driver lifetime.
@@ -143,16 +151,7 @@ pub trait Application<'w, 'd: 'w, ID: Identity>: Sized {
     fn receive<'call, I: bytes::TryRetain>(
         self: pin::Pin<&mut Self>,
         state: &mut Self::Conn,
-        conn: conn::Ctx<
-            '_,
-            'w,
-            'd,
-            ID,
-            Self::Wire,
-            Self::Egress,
-            Self::EgressTag,
-            Self::EgressMode,
-        >,
+        conn: Context<'_, 'w, 'd, ID, Self>,
         input: <<Self::Input as input::Mode<Self::Wire>>::Kind as input::Kind<Self::Wire>>::Value<
             'call,
             'w,
@@ -189,6 +188,7 @@ pub trait Application<'w, 'd: 'w, ID: Identity>: Sized {
         self: pin::Pin<&Self>,
         seed: &Seed,
         peer: Option<&IpAddr>,
+        receive: &<Self::Input as receive::Resources>::Authority<'d>,
     ) -> Result<Self::Conn, Self::Build>;
 
     fn deadline(self: pin::Pin<&Self>, _: clock::Clock<'_, 'd>) -> Option<clock::Deadline<'d>> {
@@ -198,7 +198,7 @@ pub trait Application<'w, 'd: 'w, ID: Identity>: Sized {
     fn timeout(
         self: pin::Pin<&mut Self>,
         _: &mut Self::Conn,
-        _: conn::Ctx<'_, 'w, 'd, ID, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
+        _: Context<'_, 'w, 'd, ID, Self>,
         _: &mut driver::Local<'d>,
     ) -> Timeout<'d> {
         Timeout::Discard
@@ -207,7 +207,7 @@ pub trait Application<'w, 'd: 'w, ID: Identity>: Sized {
     fn drain(
         self: pin::Pin<&mut Self>,
         _: &mut Self::Conn,
-        _: conn::Ctx<'_, 'w, 'd, ID, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
+        _: Context<'_, 'w, 'd, ID, Self>,
         _: &mut driver::Local<'d>,
     ) -> Drain {
         Drain::Discard
@@ -217,7 +217,7 @@ pub trait Application<'w, 'd: 'w, ID: Identity>: Sized {
     fn is_blocked(
         self: pin::Pin<&Self>,
         _: &Self::Conn,
-        _: conn::Ref<'_, 'w, 'd, ID, Self::Wire>,
+        _: conn::Ref<'_, 'w, 'd, ID, Self::Wire, <Self::Native as native::Policy>::Connection<'d>>,
         pending: egress::Pending,
     ) -> bool {
         <Self::Input as receive::Policy>::EGRESS_COUPLED
@@ -227,7 +227,7 @@ pub trait Application<'w, 'd: 'w, ID: Identity>: Sized {
     fn close_gate(
         self: pin::Pin<&Self>,
         _: &Self::Conn,
-        _: conn::Ref<'_, 'w, 'd, ID, Self::Wire>,
+        _: conn::Ref<'_, 'w, 'd, ID, Self::Wire, <Self::Native as native::Policy>::Connection<'d>>,
     ) -> CloseGate {
         CloseGate::Immediate
     }
@@ -235,7 +235,7 @@ pub trait Application<'w, 'd: 'w, ID: Identity>: Sized {
     fn accept(
         self: pin::Pin<&mut Self>,
         _: &mut Self::Conn,
-        _: conn::Ctx<'_, 'w, 'd, ID, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
+        _: Context<'_, 'w, 'd, ID, Self>,
     ) -> receive::Outcome {
         receive::Outcome::Continue
     }

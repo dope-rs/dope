@@ -61,7 +61,7 @@ where
         P: socket::Prepared,
     {
         let capacity = caps.primary();
-        let total = caps.total();
+        let total = caps.total;
         let io =
             oneshot::raw::Pool::prepare(indices::Edge::from(capacity), capacity.into(), driver)?;
         Ok((self, Transport::new(io), total))

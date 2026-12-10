@@ -1,46 +1,33 @@
 use crate::reply::{
-    self,
     order::{self, Depth},
-    retain::{grant::amounts, pool},
+    retain::{
+        grant::amounts,
+        pool::{self, owner::Owner},
+    },
     usage::{self, Footprint, amount::Amount},
 };
 use o3::mem::{Lease, lease};
 
 type Reserved<'a, 's, 'd, E, K, const KINDS: usize> = (
     Lease<order::raw::Refund<'a, 's, 'd, amounts::Failure, KINDS>, lease::Open>,
-    order::raw::Slot<'a, 's, 'd, K>,
-    &'a mut reply::raw::End<E>,
-    &'a mut reply::raw::Signal<'d>,
+    order::raw::Slot<'a, 'd, E, K>,
 );
 
 pub struct Failure<'a, 's, 'd, E, K = (), const KINDS: usize = 1> {
-    order: order::raw::Slot<'a, 's, 'd, K>,
-    owner: &'a mut pool::Owner<KINDS>,
-    end: &'a mut reply::raw::End<E>,
-    signal: &'a mut reply::raw::Signal<'d>,
+    pub(in crate::reply) order: order::raw::Slot<'a, 'd, E, K>,
+    pub(in crate::reply) key: pool::Key<'s, 'd>,
+    pub(in crate::reply) owner: &'a mut Owner<KINDS>,
 }
 
 impl<'a, 's, 'd, E, K, const KINDS: usize> Failure<'a, 's, 'd, E, K, KINDS> {
-    pub(in crate::reply) const fn new(
-        order: order::raw::Slot<'a, 's, 'd, K>,
-        owner: &'a mut pool::Owner<KINDS>,
-        end: &'a mut reply::raw::End<E>,
-        signal: &'a mut reply::raw::Signal<'d>,
-    ) -> Self {
-        Self {
-            order,
-            owner,
-            end,
-            signal,
-        }
-    }
-
     pub(in crate::reply) fn fail_pop<'cause, C>(self, cause: &'cause C) -> Depth
     where
         E: From<&'cause C>,
     {
-        unsafe { self.end.fail_zero(cause) };
-        self.order.finish(self.signal)
+        let value = E::from(cause);
+        self.key.cancel_entry();
+        // SAFETY: this conversion produces a zero-resource failure.
+        unsafe { self.order.fail(value, amounts::Failure::empty()) }.into()
     }
 
     /// # Safety
@@ -50,28 +37,25 @@ impl<'a, 's, 'd, E, K, const KINDS: usize> Failure<'a, 's, 'd, E, K, KINDS> {
         self,
         usage: usage::Usage,
     ) -> Result<Reserved<'a, 's, 'd, E, K, KINDS>, usage::Acquire> {
-        let Self {
-            order,
-            owner,
-            end,
-            signal,
-        } = self;
-        let amount = amounts::Failure::new(usage);
-        let accepted = owner.acceptance;
-        let lease = order::raw::Refund::try_new(owner, order.key, amount, accepted)?;
-        Ok((lease, order, end, signal))
+        let accepted = self.owner.acceptance;
+        let lease = order::raw::Refund::try_new(
+            self.owner,
+            self.key,
+            amounts::Failure::new(usage),
+            accepted,
+        )?;
+        Ok((lease, self.order))
     }
 }
 
 impl<E: Footprint, K, const KINDS: usize> Failure<'_, '_, '_, E, K, KINDS> {
     pub fn try_fail(self, value: E) -> Result<Depth, (E, usage::Acquire)> {
         let usage = value.footprint().usage();
-        let (lease, order, end, signal) = match unsafe { self.try_reserve(usage) } {
+        let (lease, order) = match unsafe { self.try_reserve(usage) } {
             Ok(admitted) => admitted,
             Err(cause) => return Err((value, cause)),
         };
-        unsafe { end.fail(value, *lease.item()) };
-        let _ = lease.into_parts();
-        Ok(order.finish(signal))
+        let (_, amount) = lease.into_parts();
+        Ok(unsafe { order.fail(value, amount) }.into())
     }
 }

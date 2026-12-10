@@ -1,3 +1,4 @@
+use dope_net::link::egress::data::raw::Payload as _;
 pub mod common;
 
 use {
@@ -29,7 +30,7 @@ fn rollback_reuses() {
         let arena = Arena::<&[u8]>::try_new(&token, stored).expect("metadata arena");
         let queue = arena.get(LANE).expect("lane").queue();
 
-        let ((), alloc) = Tracker::usage(|| {
+        Tracker::no_alloc(|| {
             assert!(matches!(queue.try_enqueue(&mut token, A), Ok(())));
             let plan = batch::Plan::new(egress::Entries::new(2), egress::Resident::ZERO)
                 .expect("two payloads");
@@ -69,7 +70,7 @@ fn rollback_reuses() {
                 .err()
                 .map(|failure| failure.into_parts())
                 .expect("full queue");
-            assert_eq!(cause, LANE.capacity::<1, 0>(egress::Charge::of(&REJECTED)));
+            assert_eq!(cause, LANE.capacity::<1, 0>(REJECTED.extent::<true>()));
             assert_eq!(denied.as_ptr(), REJECTED.as_ptr());
             assert_eq!(denied.len(), REJECTED.len());
 
@@ -79,8 +80,6 @@ fn rollback_reuses() {
             }
             assert!(queue.is_empty());
         });
-
-        assert_eq!(alloc, (0, 0));
     });
 }
 
@@ -95,7 +94,7 @@ fn admission_keeps_queue() {
         let arena = Arena::<&[u8]>::try_new(&token, stored).expect("metadata arena");
         let queue = arena.get(LANE).expect("lane").queue();
 
-        let ((), alloc) = Tracker::usage(|| {
+        Tracker::no_alloc(|| {
             let plan = batch::Plan::new(egress::Entries::new(2), egress::Resident::ZERO)
                 .expect("two payloads");
             assert!(matches!(batch::Draft::try_new(queue, &mut token, plan),
@@ -103,8 +102,6 @@ fn admission_keeps_queue() {
             ));
             assert!(queue.is_empty());
         });
-
-        assert_eq!(alloc, (0, 0));
     });
 }
 
@@ -124,7 +121,7 @@ fn resident_once() {
         let arena = Arena::<pool::Cursor>::try_new(&token, stored).expect("metadata arena");
         let queue = arena.get(LANE).expect("lane").queue();
 
-        let ((), alloc) = Tracker::usage(|| {
+        Tracker::no_alloc(|| {
             let plan =
                 batch::Plan::new(egress::Entries::new(2), egress::Resident::new(bytes as u32))
                     .expect("resident batch");
@@ -137,7 +134,6 @@ fn resident_once() {
             sink.try_push(b).ok().expect("second payload");
             assert!(sink.publish().is_ok());
         });
-        assert_eq!(alloc, (0, 0));
         for want in [A, B] {
             let front = queue.take_front(&mut token).expect("published owner");
             assert_eq!(front.into_inner().as_ref(), want);

@@ -1,3 +1,4 @@
+use std::mem::MaybeUninit;
 use std::net::IpAddr;
 use {
     dope_core::driver::{self, Seed, route},
@@ -6,10 +7,7 @@ use {
         network::{
             conn::egress::{self, exec},
             listener::{
-                conn::{
-                    self,
-                    write::{self, error},
-                },
+                conn::write::{self, error},
                 handler::{Application, events, failures},
             },
             wire::Identity,
@@ -22,7 +20,7 @@ use {
         storage,
         write::Sink as _,
     },
-    std::{cell::Cell, convert, mem::MaybeUninit, pin::Pin, rc::Rc},
+    std::{cell::Cell, convert, pin::Pin, rc::Rc},
 };
 
 type Payload<'d> = storage::Shared<resident::State<'d>>;
@@ -51,6 +49,7 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Admit {
     type Conn = ();
     type Build = convert::Infallible;
     type Wire = Identity;
+    type Native = crate::common::Fixed;
     type WireFailure = failures::Close;
     type Activity = ();
     type Closing = events::Enabled;
@@ -63,6 +62,7 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Admit {
         self: Pin<&Self>,
         _: &Seed,
         _: Option<&IpAddr>,
+        _: &(),
     ) -> Result<Self::Conn, Self::Build> {
         Ok(())
     }
@@ -70,7 +70,7 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Admit {
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         _: &mut (),
-        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, Payload<'d>, (), Self::EgressMode>,
+        mut conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
         chunk: R,
         driver: &mut driver::Local<'d>,
     ) -> Outcome
@@ -101,22 +101,25 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Admit {
             (FIRST_REPLY.as_slice(), None),
             (SECOND_REPLY.as_slice(), None),
         ] {
-            let mut slot = MaybeUninit::uninit();
-            let result = match write::raw::Output::try_new(&mut conn, driver, &mut slot) {
+            let mut backing = MaybeUninit::uninit();
+            let result = match write::raw::Turn::try_admit::<false>(&mut conn, driver, &mut backing)
+            {
                 Ok(mut output) => {
                     let (first, rest) = header.split_at(1);
                     assert!(output.get_mut().header().write_slice(first).is_ok());
                     assert!(output.get_mut().header().write_slice(rest).is_ok());
                     match body {
-                        Some(body) => assert!(
-                            write::raw::Output::try_publish(
-                                write::raw::Output::stage(output, body),
-                                (),
-                                write::End::Open,
+                        Some(body) => {
+                            assert!(
+                                write::raw::Staged::try_publish(
+                                    write::raw::Turn::stage(output, body),
+                                    (),
+                                    write::End::Open
+                                )
+                                .is_ok()
                             )
-                            .is_ok()
-                        ),
-                        None => write::raw::Output::finish(output, write::End::Open),
+                        }
+                        None => drop(write::raw::Turn::finish(output, write::End::Open)),
                     }
                     Ok(())
                 }

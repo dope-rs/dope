@@ -1,5 +1,6 @@
 use dope_core::{driver::schedule::clock::Deadline, executor::session};
 pub mod common;
+use dope_test::fibers::Reach as _;
 
 use std::{
     cell::Cell,
@@ -29,7 +30,6 @@ use dope_net::tcp::Tcp;
 use dope_runtime::random;
 use dope_test::harness::Executor;
 use dope_test::{
-    fibers,
     harness::{
         GUARD,
         observe::Trace,
@@ -110,8 +110,8 @@ fn due_backoff_progresses() {
             let due = now.clamp_add(backoff);
             let host = Exhausted::new(pool, due, &injected, &events);
             session::PROPAGATE
-                .run_at(session, host, now.into(), Duration::from_secs(2), |app| {
-                    app.drive_on((Deadline::from(now), GUARD), Until(|| conn.hits() == 2))
+                .run(session, host, (now.into(), Duration::from_secs(2)), |app| {
+                    app.drive((Deadline::from(now), GUARD), Until(|| conn.hits() == 2))
                         .expect("initial connections");
                     let [first, retained] = [(); 2].map(|()| {
                         server
@@ -120,13 +120,13 @@ fn due_backoff_progresses() {
                             .expect("initial peer")
                     });
                     drop(first);
-                    app.drive_on(
+                    app.drive(
                         (Deadline::from(now), GUARD),
                         Until(|| Events::snapshot(&events).closed.len() == 1),
                     )
                     .expect("one retired epoch");
                     let initial = chosen.values().expect("initial attempts").len();
-                    app.drive_on((due, GUARD), Root(&polls))
+                    app.drive((due, GUARD), Root(&polls))
                         .expect("fixed point after due backoff");
                     assert_eq!(
                         injected.get(),
@@ -142,9 +142,7 @@ fn due_backoff_progresses() {
         .expect("native lifecycle");
     drop(result);
     reports.assert_empty();
-    assert!(matches!(audit.values(),
-        Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
-    ));
+    audit.assert_idle();
 }
 
 #[test]
@@ -178,10 +176,8 @@ fn stale_epoch_is_ignored() {
                 )
                 .expect("native preparation");
                 session::PROPAGATE
-                    .run_for(session, host, Duration::from_secs(2), |case| {
-                        fibers::TEST
-                            .try_wait(case, &conn, 2)
-                            .expect("progress wait");
+                    .run(session, host, Duration::from_secs(2), |case| {
+                        case.reach(&conn, 2);
                         let [first, second] = [(); 2].map(|()| {
                             server
                                 .accept_for(GUARD)
@@ -189,24 +185,16 @@ fn stale_epoch_is_ignored() {
                                 .expect("initial peer")
                         });
                         drop(first);
-                        fibers::TEST
-                            .try_wait(case, &closed, 1)
-                            .expect("progress wait");
-                        fibers::TEST
-                            .try_wait(case, &conn, 3)
-                            .expect("progress wait");
+                        case.reach(&closed, 1);
+                        case.reach(&conn, 3);
                         let probe = server
                             .accept_for(GUARD)
                             .expect("accept probe peer")
                             .expect("probe peer");
                         let start = Instant::now();
                         drop(second);
-                        fibers::TEST
-                            .try_wait(case, &closed, 2)
-                            .expect("progress wait");
-                        fibers::TEST
-                            .try_wait(case, &conn, 4)
-                            .expect("progress wait");
+                        case.reach(&closed, 2);
+                        case.reach(&conn, 4);
                         let latency = start.elapsed();
                         let next = server
                             .accept_for(GUARD)
@@ -222,9 +210,7 @@ fn stale_epoch_is_ignored() {
         output
     };
 
-    assert!(matches!(audit.values(),
-        Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
-    ));
+    audit.assert_idle();
     assert_eq!(conn.hits(), closed.hits());
 }
 
@@ -244,70 +230,62 @@ fn next_endpoint_connects() {
     .expect("connector capacity");
 
     let config = (plan.configured()).expect("configure executor");
-    let mut reclaim1 = Reports::<_>::new(config, [Id::fixed::<0>()]);
+    Executor::audit(config, [Id::fixed::<0>()], |runtime| {
+        let target = Session::new(codec::Outbound);
+        let events = target.events.clone();
+        let errors = target.errors.clone();
+        let audit = target.audit.clone();
+        let gate = target.gate.clone();
+        let backoff = random::HashState::new(runtime.driver(), Domain::DEFAULT);
+        let set = Snapshot::from_vec(
+            Revision::new(1),
+            array::Vec::from_fn(Len::exact::<2>(), |slot| {
+                let addr = if slot.index() == 0 { bad } else { good };
+                Endpoint::new(addr, addr)
+            }),
+        );
+        {
+            let host = plan
+                .bind(Identity, backoff)
+                .prepare::<_, _, _, sync::Preserve, _, Bundle<Tcp, Identity, Balanced>, 16>(
+                    ingress::Plan::none(),
+                    failures::Root,
+                    target,
+                    set,
+                    runtime.driver(),
+                )
+                .expect("create connector");
 
-    Executor((), config)
-        .try_run(&mut reclaim1, |runtime| {
-            let target = Session::new(codec::Outbound);
-            let events = target.events.clone();
-            let errors = target.errors.clone();
-            let audit = target.audit.clone();
-            let gate = target.gate.clone();
-            let backoff = random::HashState::new(runtime.driver(), Domain::DEFAULT);
-            let set = Snapshot::from_vec(
-                Revision::new(1),
-                array::Vec::from_fn(Len::exact::<2>(), |slot| {
-                    let addr = if slot.index() == 0 { bad } else { good };
-                    Endpoint::new(addr, addr)
-                }),
-            );
-            {
-                let host = plan
-                    .bind(Identity, backoff)
-                    .prepare::<_, _, _, sync::Preserve, _, Bundle<Tcp, Identity, Balanced>, 16>(
-                        ingress::Plan::none(),
-                        failures::Root,
-                        target,
-                        set,
-                        runtime.driver(),
-                    )
-                    .expect("create connector");
-
-                let result =
-                    session::PROPAGATE.run_for(runtime, host, Duration::from_secs(2), |app| {
-                        fibers::TEST.try_wait(app, &gate, 1).expect("driver wait");
-                        drop(
-                            server
-                                .accept_for(GUARD)
-                                .expect("accept good peer")
-                                .expect("connected good peer"),
-                        );
-                    });
-                assert!(result.is_ok(), "application teardown");
-            }
-            assert!(matches!(audit.values(),
-                Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
-            ));
-            let observed = Events::snapshot(&events);
-            assert_eq!(gate.hits() as usize, observed.conn.len());
-            assert!(observed.replies.is_some(), "reply count overflowed");
-            assert!(
-                observed.is_ordered(),
-                "{:?}",
-                (&observed.conn, &observed.closed, &observed.quarantined)
-            );
-            assert!(
-                observed
-                    .peers
-                    .iter()
-                    .copied()
-                    .map(|peer| peer.into_std().expect("TCP peer address"))
-                    .eq([good])
-            );
-            assert!(errors.values().expect("codec observations").is_empty());
-        })
-        .expect("native lifecycle");
-    reclaim1.assert_empty();
+            let result = session::PROPAGATE.run(runtime, host, Duration::from_secs(2), |app| {
+                app.reach(&gate, 1);
+                drop(
+                    server
+                        .accept_for(GUARD)
+                        .expect("accept good peer")
+                        .expect("connected good peer"),
+                );
+            });
+            assert!(result.is_ok(), "application teardown");
+        }
+        audit.assert_idle();
+        let observed = Events::snapshot(&events);
+        assert_eq!(gate.hits() as usize, observed.conn.len());
+        assert!(observed.replies.is_some(), "reply count overflowed");
+        assert!(
+            observed.is_ordered(),
+            "{:?}",
+            (&observed.conn, &observed.closed, &observed.quarantined)
+        );
+        assert!(
+            observed
+                .peers
+                .iter()
+                .copied()
+                .map(|peer| peer.into_std().expect("TCP peer address"))
+                .eq([good])
+        );
+        assert!(errors.values().expect("codec observations").is_empty());
+    });
 }
 
 /// Successful connections and neutral lifetime rotations preserve endpoint selection order.
@@ -326,83 +304,75 @@ fn recovery_keeps_turn() {
     .expect("two connections")
     .with_ttl(Positive::from_millis::<100>());
     let config = plan.configured().expect("round robin resources");
-    let mut reclaim1 = Reports::<_>::new(config, [Id::fixed::<0>()]);
+    Executor::audit(config, [Id::fixed::<0>()], |runtime| {
+        use dope_manifold::client::session::ingress::Plan;
 
-    Executor((), config)
-        .try_run(&mut reclaim1, |runtime| {
-            use dope_manifold::client::session::ingress::Plan;
-
-            let target = Session::new(codec::Outbound);
-            let events = target.events.clone();
-            let errors = target.errors.clone();
-            let audit = target.audit.clone();
-            let opened = target.gate.clone();
-            let set = Snapshot::from_vec(
-                Revision::new(1),
-                addrs
-                    .map(|addr| {
-                        Endpoint::new(
+        let target = Session::new(codec::Outbound);
+        let events = target.events.clone();
+        let errors = target.errors.clone();
+        let audit = target.audit.clone();
+        let opened = target.gate.clone();
+        let set = Snapshot::from_vec(
+            Revision::new(1),
+            addrs
+                .map(|addr| {
+                    Endpoint::new(
+                        addr,
+                        Address {
                             addr,
-                            Address {
-                                addr,
-                                chosen: chosen.clone(),
-                            },
-                        )
-                    })
-                    .into(),
-            );
-            let hash = random::HashState::new(runtime.driver(), Domain::DEFAULT);
-            {
-                let host = plan
-                    .bind(Identity, hash)
-                    .prepare::<_, _, _, Preserve, _, Bundle<Net, Identity, Balanced>, 2>(
-                        Plan::none(),
-                        failures::Root,
-                        target,
-                        set,
-                        runtime.driver(),
+                            chosen: chosen.clone(),
+                        },
                     )
-                    .expect("install round robin connector");
+                })
+                .into(),
+        );
+        let hash = random::HashState::new(runtime.driver(), Domain::DEFAULT);
+        {
+            let host = plan
+                .bind(Identity, hash)
+                .prepare::<_, _, _, Preserve, _, Bundle<Net, Identity, Balanced>, 2>(
+                    Plan::none(),
+                    failures::Root,
+                    target,
+                    set,
+                    runtime.driver(),
+                )
+                .expect("install round robin connector");
 
-                let now = runtime.driver().driver_ref().clock().now();
-                let result = session::PROPAGATE.run_at(
-                    runtime,
-                    host,
-                    now.into(),
-                    Duration::from_secs(2),
-                    |app| {
-                        app.drive_on(Deadline::from(now), Until(|| opened.hits() == 2))
-                            .expect("both endpoints recover");
-                        assert_eq!(*chosen.values().expect("chosen endpoints"), addrs);
-                        app.drive_on(
-                            now.clamp_add(Duration::from_millis(100)),
-                            Until(|| opened.hits() == 4),
-                        )
-                        .expect("both endpoints rotate without backoff");
-                        assert_eq!(Events::snapshot(&events).closed.len(), 2);
-                    },
-                );
-                assert!(result.is_ok(), "round robin application teardown");
-            }
-            assert!(matches!(audit.values(),
-                Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
-            ));
-            assert_eq!(
-                *chosen.values().expect("chosen endpoints"),
-                [addrs[0], addrs[1], addrs[0], addrs[1]]
+            let now = runtime.driver().driver_ref().clock().now();
+            let result = session::PROPAGATE.run(
+                runtime,
+                host,
+                (now.into(), Duration::from_secs(2)),
+                |app| {
+                    app.drive(Deadline::from(now), Until(|| opened.hits() == 2))
+                        .expect("both endpoints recover");
+                    assert_eq!(*chosen.values().expect("chosen endpoints"), addrs);
+                    app.drive(
+                        now.clamp_add(Duration::from_millis(100)),
+                        Until(|| opened.hits() == 4),
+                    )
+                    .expect("both endpoints rotate without backoff");
+                    assert_eq!(Events::snapshot(&events).closed.len(), 2);
+                },
             );
-            assert!(errors.values().expect("codec observations").is_empty());
-            let observed = Events::snapshot(&events);
-            assert_eq!(opened.hits() as usize, observed.conn.len());
-            assert!(observed.replies.is_some(), "reply count overflowed");
-            assert!(
-                observed.is_ordered(),
-                "{:?}",
-                (&observed.conn, &observed.closed, &observed.quarantined)
-            );
-        })
-        .expect("native lifecycle");
-    reclaim1.assert_empty();
+            assert!(result.is_ok(), "round robin application teardown");
+        }
+        audit.assert_idle();
+        assert_eq!(
+            *chosen.values().expect("chosen endpoints"),
+            [addrs[0], addrs[1], addrs[0], addrs[1]]
+        );
+        assert!(errors.values().expect("codec observations").is_empty());
+        let observed = Events::snapshot(&events);
+        assert_eq!(opened.hits() as usize, observed.conn.len());
+        assert!(observed.replies.is_some(), "reply count overflowed");
+        assert!(
+            observed.is_ordered(),
+            "{:?}",
+            (&observed.conn, &observed.closed, &observed.quarantined)
+        );
+    });
 
     for server in servers {
         for _ in 0..2 {

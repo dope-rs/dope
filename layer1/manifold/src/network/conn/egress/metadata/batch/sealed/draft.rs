@@ -54,7 +54,7 @@ where
                 return Err(batch::Rejected { load, reason });
             }
         };
-        let Some(index) = self.queue.pool.store.take_one(self.token) else {
+        let Some(slot) = self.queue.pool.store.take_one(self.token) else {
             let reason = Rejection::Capacity {
                 charge: load.charge(),
                 cause: Admission::Storage {
@@ -66,7 +66,7 @@ where
             return Err(batch::Rejected { load, reason });
         };
         self.remaining = rest;
-        let node = self.queue.pool.store.node(index);
+        let (index, node) = slot.into_parts();
         let cell = self.token.borrow_mut(&node.cell);
         cell.insert(load.into_inner(), (), geometry);
         self.queue

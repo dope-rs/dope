@@ -71,7 +71,7 @@ impl<'d, W> Config<'d, W> {
         let mut ctl =
             service::Pool::try_new(cap, retry, opts, feedback).map_err(creation::Error::Pool)?;
         if let Some(set) = snapshot {
-            ctl.try_sync(set, cap.into())
+            ctl.try_sync(&mut set.into(), cap.into())
                 .map_err(creation::Error::Service)?;
         }
         let ingress = match staging::Storage::try_new(app.codec(), limits, cap, driver) {

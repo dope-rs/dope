@@ -1,3 +1,4 @@
+use crate::client::AttemptError;
 use std::{cell, marker::PhantomData, mem::size_of, task::Poll};
 
 use dope_core::{
@@ -158,14 +159,14 @@ where
         &self,
         key: attempt::Id<'d, ID>,
         plan: attempt::StreamTarget<T>,
-    ) -> Result<(), storage::Error<attempt::Tag<'d, ID>>> {
+    ) -> Result<(), AttemptError<'d, ID>> {
         storage::raw::defer(&self.table, key, plan)
     }
 
     pub(in crate::client) fn reject(
         &self,
         key: attempt::Id<'d, ID>,
-    ) -> Result<(), storage::Error<attempt::Tag<'d, ID>>> {
+    ) -> Result<(), AttemptError<'d, ID>> {
         let mut entry = self.table.try_slot(key)?;
         Node::state(&mut entry).done();
         Ok(())
@@ -174,7 +175,7 @@ where
     pub(in crate::client) fn disconnect(
         &self,
         key: attempt::Id<'d, ID>,
-    ) -> Result<(), storage::Error<attempt::Tag<'d, ID>>> {
+    ) -> Result<(), AttemptError<'d, ID>> {
         let table = &self.table;
         let mut entry = table.try_slot(key)?;
         let state = Node::state(&mut entry);
@@ -193,7 +194,7 @@ where
         &self,
         key: attempt::Id<'d, ID>,
         local: pool::Key<'d, ID>,
-    ) -> Result<(), storage::Error<attempt::Tag<'d, ID>>> {
+    ) -> Result<(), AttemptError<'d, ID>> {
         let mut entry = self.table.try_slot(key)?;
         Node::state(&mut entry).bind(local);
         Ok(())
@@ -202,7 +203,7 @@ where
     pub(in crate::client) fn failed(
         &self,
         key: attempt::Id<'d, ID>,
-    ) -> Result<attempt::Transition, storage::Error<attempt::Tag<'d, ID>>> {
+    ) -> Result<attempt::Transition, AttemptError<'d, ID>> {
         let table = &self.table;
         let mut entry = table.try_slot(key)?;
         let state = Node::state(&mut entry);
@@ -223,8 +224,7 @@ where
     pub(in crate::client) fn close(
         &self,
         key: attempt::Id<'d, ID>,
-    ) -> Result<Option<attempt::Completion<'_, 'd, ID, &Self>>, storage::Error<attempt::Tag<'d, ID>>>
-    {
+    ) -> Result<Option<attempt::Completion<'_, 'd, ID, &Self>>, AttemptError<'d, ID>> {
         let mut entry = self.table.try_slot(key)?;
         let state = Node::state(&mut entry);
         if !matches!(state.phase(), Phase::Opening | Phase::Submitted) {
@@ -371,7 +371,7 @@ impl<'d, T: dope_net::Transport, C, O, ID: Identity> attempt::Control<'d, T, ID>
 {
     type Mode = mode::Local;
     type Discovery = ();
-    type Error = storage::Error<attempt::Tag<'d, ID>>;
+    type Error = AttemptError<'d, ID>;
 
     fn capacity(&self) -> capacity::Count {
         capacity::Count::new(self.table.nodes.capacity() as u32)

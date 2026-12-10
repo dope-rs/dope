@@ -25,7 +25,6 @@ use o3::{
         hold::limits,
         storage::{self, provided},
     },
-    depot::capacity,
 };
 
 type Received<'d> =
@@ -83,7 +82,6 @@ pub enum ConfigError {
         actual: usize,
         maximum: usize,
     },
-    ListenerPeerCapacity(capacity::Error),
     ListenerBoundedEgress {
         body: ResidentSize,
     },

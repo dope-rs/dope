@@ -1,4 +1,5 @@
 mod proof;
+pub mod raw;
 use dope_core::io::transfer;
 pub(crate) use proof::Proof;
 

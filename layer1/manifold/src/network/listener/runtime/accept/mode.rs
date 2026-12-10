@@ -1,7 +1,9 @@
+use crate::network::listener::runtime::accept;
 use dope_core::driver::{
+    self,
     life::{self, finish},
     retained::{
-        accept::{Entry, Lane, Slots},
+        accept::{Entry, Lane, Readiness, Slots},
         arm,
     },
     route::{self, Identity, indices},
@@ -12,6 +14,7 @@ use o3::{
     base::num::{Step, bounded},
     depot::capacity,
 };
+use std::ops::ControlFlow;
 use {
     dope_core::dope_sys::io::reactor::event::{Report, kind::Accept},
     o3::base::num::Epoch,
@@ -41,7 +44,7 @@ impl LaneId {
     }
 }
 
-pub(in crate::network::listener) struct Lanes<'d, ID: Identity> {
+pub struct Lanes<'d, ID: Identity> {
     pub(in crate::network::listener) entries: Slots<'d, <ID as route::Materialize<Accept>>::With>,
     pub(in crate::network::listener) cursor: LaneId,
     pub(in crate::network::listener) accepting: bool,
@@ -91,7 +94,7 @@ impl<'d, ID: Identity> Lanes<'d, ID> {
     }
 }
 
-pub(in crate::network::listener) enum Mode<'d, ID: Identity> {
+pub enum Mode<'d, ID: Identity> {
     Multishot {
         arm: arm::State<'d, <ID as route::Materialize<Accept>>::With>,
         accepting: bool,
@@ -130,8 +133,12 @@ impl<'d, ID: Identity> Mode<'d, ID> {
             accepting: true,
         }))
     }
+}
 
-    pub(in crate::network::listener) fn is_stopped(&self) -> bool {
+impl<'d, ID: Identity> accept::raw::Control<'d, <ID as route::Materialize<Accept>>::With>
+    for Mode<'d, ID>
+{
+    fn is_stopped(&self) -> bool {
         match self {
             Self::Multishot {
                 accepting: accept, ..
@@ -140,17 +147,14 @@ impl<'d, ID: Identity> Mode<'d, ID> {
         }
     }
 
-    pub(super) fn in_flight(&self) -> usize {
+    fn is_active(&self) -> bool {
         match self {
-            Self::Multishot { arm, .. } => usize::from(arm.is_live()),
-            Self::Oneshot(lanes) => lanes.entries.active(),
+            Self::Multishot { arm, .. } => arm.is_live(),
+            Self::Oneshot(lanes) => lanes.entries.active() != 0,
         }
     }
 
-    pub(super) fn stop(
-        &mut self,
-        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) {
+    fn stop(&mut self, driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>) {
         match self {
             Self::Multishot {
                 arm,
@@ -166,10 +170,7 @@ impl<'d, ID: Identity> Mode<'d, ID> {
         }
     }
 
-    pub(super) fn finish(
-        &mut self,
-        proof: &mut finish::Finish<'_, 'd, impl Report<Event = crate::Reported>>,
-    ) {
+    fn finish(&mut self, proof: &mut finish::Finish<'_, 'd, impl Report<Event = crate::Reported>>) {
         match self {
             Self::Multishot {
                 arm,
@@ -183,6 +184,49 @@ impl<'d, ID: Identity> Mode<'d, ID> {
                 lanes.accepting = false;
             }
         }
+    }
+    fn multishot(
+        &mut self,
+    ) -> Option<&mut arm::State<'d, <ID as route::Materialize<Accept>>::With>> {
+        match self {
+            Self::Multishot { arm, .. } => Some(arm),
+            Self::Oneshot(_) => None,
+        }
+    }
+    fn progress(
+        &self,
+        room: capacity::Count,
+        retry: bool,
+        driver: driver::Reference<'d>,
+    ) -> ControlFlow<(), bool> {
+        if retry {
+            if let Self::Multishot { arm, .. } = self {
+                arm.progress()?;
+            }
+            return ControlFlow::Continue(false);
+        }
+        match self {
+            Self::Multishot {
+                arm,
+                accepting: open,
+            } => {
+                if arm.is_live() {
+                    return arm.progress();
+                }
+                if !*open || room == capacity::Count::EMPTY {
+                    return ControlFlow::Continue(false);
+                }
+            }
+            Self::Oneshot(lanes) => {
+                if !lanes.accepting {
+                    return lanes.entries.progress();
+                }
+                if lanes.demand(room) == 0 {
+                    return ControlFlow::Continue(lanes.entries.active() != 0);
+                }
+            }
+        }
+        Readiness::from(driver).progress()
     }
 }
 

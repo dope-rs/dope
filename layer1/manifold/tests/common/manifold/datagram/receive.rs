@@ -1,4 +1,4 @@
-use dope_core::driver::route::{Identity, Materialize, table};
+use dope_core::driver::route::{Identity, Materialize, indices::SlotIndex, table};
 use dope_core::{
     dope_sys::io::reactor::{
         complete::flags::Flow,
@@ -6,7 +6,8 @@ use dope_core::{
     },
     driver::route::kind::Kind,
 };
-use dope_test::reclaim::Matches;
+use dope_test::reclaim::{Matches, Reports};
+use o3::base::num::Epoch;
 
 pub struct Receive<ID: Identity>(pub(crate) table::Parts<<ID as Materialize<kind::Recv>>::With>);
 
@@ -19,5 +20,16 @@ impl<ID: Identity> Matches<crate::common::Reported> for Receive<ID> {
             && target.epoch() == self.0.epoch()
             && *result == Err(dope_core::Errno::CANCELED)
             && matches!(flow, Flow::Last))
+    }
+}
+
+impl<ID: Identity> Receive<ID> {
+    #[track_caller]
+    pub fn expect_one<const ROUTES: usize>(reports: &Reports<ROUTES>) {
+        let expected = Self(table::Parts::new(SlotIndex::ZERO, Epoch::INITIAL));
+        assert!(
+            matches!(reports.matches_one(&expected), Ok(true)),
+            "{reports:?}"
+        );
     }
 }

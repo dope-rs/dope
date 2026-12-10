@@ -1,6 +1,7 @@
 use dope_core::{Backend, dope_sys::io::socket::option::Source as _};
 use dope_test::harness::peer::Error;
 pub mod common;
+use dope_test::fibers::Reach as _;
 
 use std::{cell::Cell, rc::Rc};
 
@@ -53,14 +54,10 @@ fn keeps_write_failure() {
                     .try_connect()
                     .expect("peer");
                 peer.write_all(b"reject").expect("write trigger");
-                fibers::TEST
-                    .try_wait(case, &rejected, 1)
-                    .expect("drive progress");
+                case.reach(&rejected, 1);
                 assert_eq!(retired.hits(), 0);
                 Backend::reset::<Error>(peer).expect("reset rejected connection");
-                fibers::TEST
-                    .try_wait(case, &retired, 1)
-                    .expect("drive progress");
+                case.reach(&retired, 1);
             },
         )
         .expect("listener lifecycle");
@@ -68,54 +65,15 @@ fn keeps_write_failure() {
 
 #[test]
 fn hard_abort_wins() {
-    let close = Gate::new();
-    let done = Gate::new();
-    let events = Rc::new(Cell::new(Vec::new()));
-    let wire = Rc::new(wire::Probe::new(Rc::clone(&events), Mode::FailOnEof));
-    let setup = Listener::<receive::Coupled>::new::<4>(Default::default());
-    setup
-        .run::<Bundle<Tcp, Wire, Throughput>, _, _, _>(
-            Probe::<_> {
-                close: close.clone(),
-                retired: done.clone(),
-                events: Rc::clone(&events),
-                ingress: Ingress::Fail,
-                observe: Ingress::success,
-            },
-            Rc::clone(&wire),
-            |case| {
-                Peer::at(case.inspect().local_addr())
-                    .with(
-                        |stream| Half::try_run(stream, b"abort before eof observation"),
-                        |peer| {
-                            fibers::TEST
-                                .try_wait(case, &close, 1)
-                                .expect("drive progress");
-                            fibers::TEST
-                                .try_wait(case, &done, 1)
-                                .expect("drive progress");
-                            assert!(
-                                peer.finish()
-                                    .expect("peer finish")
-                                    .expect("peer I/O")
-                                    .is_empty()
-                            );
-                        },
-                    )
-                    .expect("peer spawn");
-            },
-        )
-        .expect("listener lifecycle");
-    wire.check();
-    assert_eq!(wire.eof_count(), 0);
-    assert!(
-        events.take().as_slice()
-            == [
-                Event::Chunk(b"abort before eof observation".to_vec()),
-                Event::Close,
-                Event::Application(receive::Failure::Contract),
-                Event::Retired,
-            ]
+    let request = b"abort before eof observation";
+    assert_eq!(
+        exchange::<4>(Ingress::Fail, Mode::FailOnEof, request, b""),
+        [
+            Event::Chunk(request.to_vec()),
+            Event::Close,
+            Event::Application(receive::Failure::Contract),
+            Event::Retired,
+        ]
     );
 }
 
@@ -128,6 +86,7 @@ fn exchange<const COUNT: usize>(
     let close = Gate::new();
     let retired = Gate::new();
     let wire = Rc::new(wire::Probe::new(Rc::default(), mode));
+    let fin = matches!(mode, Mode::FailOnEof);
     Listener::<receive::Coupled>::new::<COUNT>(Default::default())
         .run::<Bundle<Tcp, Wire, Throughput>, _, _, _>(
             Probe::<_> {
@@ -139,18 +98,27 @@ fn exchange<const COUNT: usize>(
             },
             Rc::clone(&wire),
             |case| {
-                Peer::at(case.inspect().local_addr()).exchange(request.to_vec(), |peer| {
-                    fibers::TEST
-                        .try_wait(case, &close, 1)
-                        .map_err(|cause| ("close", cause))?;
-                    fibers::TEST
-                        .try_wait(case, &retired, 1)
-                        .map_err(|cause| ("retire", cause))?;
-                    let received = peer
-                        .finish()
-                        .map(|io| io.map(|bytes| assert_eq!(bytes, reply)));
-                    Ok::<_, (&str, fibers::Run)>(received)
-                })
+                Peer::at(case.inspect().local_addr()).with(
+                    move |stream| {
+                        if fin {
+                            return Half::try_run(stream, request);
+                        }
+                        stream.write_all(request).map_err(Half::Write)?;
+                        Peer::try_read_all(stream).map_err(Half::Read)
+                    },
+                    |peer| {
+                        fibers::TEST
+                            .try_wait(case, &close, 1)
+                            .map_err(|cause| ("close", cause))?;
+                        fibers::TEST
+                            .try_wait(case, &retired, 1)
+                            .map_err(|cause| ("retire", cause))?;
+                        let received = peer
+                            .finish()
+                            .map(|io| io.map(|bytes| assert_eq!(bytes, reply)));
+                        Ok::<_, (&str, fibers::Run)>(received)
+                    },
+                )
             },
         )
         .expect("listener lifecycle")
@@ -159,6 +127,9 @@ fn exchange<const COUNT: usize>(
         .expect("peer finish")
         .expect("peer I/O");
     wire.check();
+    if fin {
+        assert_eq!(wire.eof_count(), 0);
+    }
     wire.events.take()
 }
 
@@ -197,9 +168,7 @@ fn keeps_accept_failure() {
                 let peer = Peer::at(case.inspect().local_addr())
                     .try_read(GUARD)
                     .expect("peer");
-                fibers::TEST
-                    .try_wait(case, &done, 1)
-                    .expect("drive progress");
+                case.reach(&done, 1);
                 assert!(Peer::try_read_all(&peer).expect("peer EOF").is_empty());
             },
         )
@@ -230,12 +199,8 @@ fn drains_scoped_tail() {
             |case| {
                 Peer::at(case.inspect().local_addr())
                     .exchange(b"scoped terminal".to_vec(), |peer| {
-                        fibers::TEST
-                            .try_wait(case, &close, 1)
-                            .expect("drive progress");
-                        fibers::TEST
-                            .try_wait(case, &done, 1)
-                            .expect("drive progress");
+                        case.reach(&close, 1);
+                        case.reach(&done, 1);
                         assert_eq!(peer.finish().expect("peer finish").expect("peer I/O"), b"!");
                     })
                     .expect("peer spawn");

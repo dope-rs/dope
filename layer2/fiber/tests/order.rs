@@ -1,8 +1,8 @@
 use dope_fiber::reply::usage::Usage;
-use dope_fiber::reply::{self, recv::Accepted};
+use dope_fiber::reply::{self, raw::Receiver, recv::Accepted};
 use dope_test::alloc::Tracker;
-use o3::base::cell::region::Token;
-use std::array;
+use o3::base::cell::brand;
+use std::{array, pin};
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
@@ -13,7 +13,7 @@ use crate::common::storage::replies::support::layout;
 #[test]
 fn rotates_without_alloc() {
     let layout = layout(3, 6, [[6; 3], [1; 3]]).expect("reply layout");
-    Token::scope(|mut token| {
+    brand::Identity::scope_pinned(pin::pin!(()), |_, (mut token, mut issue), _| {
         let arena = reply::raw::Storage::<(), Usage>::try_new(layout, token.proof())
             .expect("reply storage")
             .try_arena::<(), u8>()
@@ -25,12 +25,18 @@ fn rotates_without_alloc() {
         ]
         .map(|index| arena.try_lane(index).expect("reply lane"));
         let replies = array::from_fn::<_, 3, _>(|index| {
-            reply::raw::Receiver::try_new(lanes[index], &mut token, [Accepted::Unit], index as u8)
-                .expect("reply reply")
+            Receiver::try_new(
+                lanes[index],
+                &mut token,
+                &mut issue,
+                [Accepted::Unit],
+                index as u8,
+            )
+            .expect("reply reply")
         });
         let measure = Tracker::begin();
         for lane in lanes {
-            lane.activate(&mut token);
+            lane.activate();
         }
         for expected in [0, 1, 2] {
             let selected = arena
@@ -39,8 +45,8 @@ fn rotates_without_alloc() {
             assert_eq!(selected, Some(expected));
         }
         lanes[1].deactivate(&mut token);
-        lanes[1].activate(&mut token);
-        lanes[1].activate(&mut token);
+        lanes[1].activate();
+        lanes[1].activate();
         for expected in [0, 2, 1, 0] {
             let selected = arena
                 .pick_active(&mut token)
@@ -61,7 +67,7 @@ fn rotates_without_alloc() {
 #[test]
 fn preserves_peer_reserve() {
     let layout = layout(2, 3, [[3; 3], [1; 3]]).expect("reply layout");
-    Token::scope(|mut token| {
+    brand::Identity::scope_pinned(pin::pin!(()), |_, (mut token, mut issue), _| {
         let arena = reply::raw::Storage::<(), Usage>::try_new(layout, token.proof())
             .expect("reply storage")
             .try_arena::<(), u8>()
@@ -72,21 +78,21 @@ fn preserves_peer_reserve() {
         let right = arena
             .try_lane(reply::raw::LaneIndex::new::<1>())
             .expect("right lane");
-        left.activate(&mut token);
-        right.activate(&mut token);
+        left.activate();
+        right.activate();
         let measure = Tracker::begin();
         let first =
-            reply::raw::Receiver::try_new(left, &mut token, [Accepted::Unit], 10).expect("first");
+            Receiver::try_new(left, &mut token, &mut issue, [Accepted::Unit], 10).expect("first");
         let second =
-            reply::raw::Receiver::try_new(left, &mut token, [Accepted::Unit], 11).expect("second");
+            Receiver::try_new(left, &mut token, &mut issue, [Accepted::Unit], 11).expect("second");
         let selected = arena.pick_active(&mut token).expect("protected peer entry");
-        let third = reply::raw::Receiver::try_new(selected, &mut token, [Accepted::Unit], 20)
+        let third = Receiver::try_new(selected, &mut token, &mut issue, [Accepted::Unit], 20)
             .expect("peer");
         assert_eq!(right.front_tag(&token).copied(), Some(20));
         assert_eq!(left.front_tag(&token).copied(), Some(10));
         assert!(arena.pick_active(&mut token).is_none());
         left.deactivate(&mut token);
-        left.activate(&mut token);
+        left.activate();
         assert!(arena.pick_active(&mut token).is_none());
         assert_eq!(reply::raw::Push::new(left, &mut token).complete().get(), 1);
         assert_eq!(left.front_tag(&token).copied(), Some(11));

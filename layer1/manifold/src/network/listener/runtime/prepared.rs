@@ -5,16 +5,15 @@ use dope_core::driver::{
     route::{Identity, lease},
     schedule::ready::task::owner,
 };
-use dope_net::{Listen, Transport, link::egress::data};
+use dope_net::{Listen, link::egress::data};
 
 use crate::{
     app::{creation, env, receive},
     network::{
         conn::{egress::exec, pool::change},
         listener::{
-            self, IOV_CAP, config, conn, handler,
+            self, IOV_CAP, config, conn, handler, native,
             runtime::{self, accept},
-            writer::memory,
         },
     },
 };
@@ -32,8 +31,9 @@ where
     pub(super) bound: Option<<E::Transport as Listen>::BoundListener>,
     pub(super) lifetime: Option<handler::Lifetime>,
     pub(super) application: Option<handler::Timing>,
-    pub(super) accept: accept::Prepared<'d, ID>,
-    pub(super) writes: memory::Arena<'d, ID, B, K>,
+    pub(super) accept: accept::Prepared<'d, ID, E::Native>,
+    pub(super) writes:
+        listener::raw::Arena<'d, ID, B, K, <E::Native as native::Policy>::Connection<'d>>,
     pub(super) pool: change::raw::Storage<
         'd,
         ID,
@@ -68,11 +68,13 @@ where
         driver: &mut driver::Local<'d>,
     ) -> Result<listener::Listener<'watch, 'w, 'd, ID, A, E>, creation::Error>
     where
+        E::Native: native::Listen<E::Transport>,
         A: handler::Application<
                 'w,
                 'd,
                 ID,
                 Wire = E::Wire,
+                Native = E::Native,
                 Egress = B,
                 EgressTag = K,
                 EgressMode = M,
@@ -96,26 +98,21 @@ where
             <A::Input as receive::Mode<A::Wire>>::capacity(A::retention(&app), conns)
                 .map_err(creation::Error::Config)?;
         let recv = <A::Input as receive::Resources>::provision(bytes, driver)?;
-        let pool = pool.prepare::<E::Wire, conn::State<'d, ID, A::Conn>, A::Input, R, ()>(
+        let pool = pool.prepare::<E::Wire, conn::State<'d, ID, A::Conn>, A::Input, R, (), <E::Native as native::Policy>::Connection<'d>>(
             retain, bytes, wire, driver,
         )?;
         let base = lifetime.unwrap_or_else(handler::Lifetime::persistent);
         let times = timing.unwrap_or_default().combine(A::TIMING);
         let sched = runtime::Schedule::new();
         let mut route = Owner::try_reserve(driver).map_err(creation::Error::Route)?;
-        let bound = match bound {
-            Some(source) => <E::Transport as Listen>::adopt(route.driver(), source),
-            None => <E::Transport as Listen>::bind(
-                route.driver(),
-                &config.bind,
-                config.backlog,
-                &config.transport,
-            ),
-        };
-        let (fd, addr) = bound.map_err(creation::Error::Binding)?;
-        let opts = <E::Transport as Transport>::options(config.stream);
+        let (fd, addr) = <E::Native as native::Listen<E::Transport>>::bind::<ID>(
+            route.driver(),
+            &config,
+            bound,
+            accept.permit,
+        )?;
         let (accept, acc_req) = accept
-            .bind::<A>(fd, opts, watch)
+            .bind(fd, A::PEER_ADDRESS, watch, route.driver().driver_ref())
             .map_err(creation::Error::Allocation)?;
         let (pool, pool_req) = pool;
         let flights = route

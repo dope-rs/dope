@@ -3,33 +3,20 @@ use std::{borrow::Cow, collections::BTreeSet, iter, mem};
 
 use crate::{Failure, failure};
 
-pub(crate) fn ident(source: &TokenStream, name: &str) -> syn::Ident {
-    let mut name = Cow::Borrowed(name);
-    while any_ident(source.clone(), &mut |spelling| spelling == name) {
-        name.to_mut().push('_');
-    }
-    syn::Ident::new(&name, Span::mixed_site())
-}
-
-pub(crate) fn lifetime(source: &TokenStream, name: &str) -> syn::Lifetime {
-    let name = ident(source, name);
-    syn::Lifetime::new(&format!("'{name}"), name.span())
-}
-
 pub(crate) fn idents<const N: usize, const M: usize>(
     source: TokenStream,
     names: [&str; N],
     extra: [&str; M],
 ) -> ([syn::Ident; N], [syn::Ident; M]) {
     let mut used = BTreeSet::new();
-    any_ident(source, &mut |spelling| {
+    visit_idents(source, &mut |token| {
+        let spelling = token.1;
         let stem = spelling.trim_end_matches('_');
         for base in names.iter().chain(&extra) {
             if base.len() >= stem.len() && spelling.starts_with(base) {
                 used.insert((*base, spelling.len()));
             }
         }
-        false
     });
     let span = Span::mixed_site();
     let fresh = |base: &str| {
@@ -45,15 +32,17 @@ pub(crate) fn idents<const N: usize, const M: usize>(
     (names.map(fresh), extra.map(fresh))
 }
 
-fn any_ident(source: TokenStream, matches: &mut impl FnMut(&str) -> bool) -> bool {
-    source.into_iter().any(|token| match token {
-        TokenTree::Ident(ident) => {
-            let ident = ident.to_string();
-            matches(ident.strip_prefix("r#").unwrap_or(&ident))
+pub(crate) fn visit_idents(source: TokenStream, visit: &mut impl FnMut((syn::Ident, &str))) {
+    for token in source {
+        match token {
+            TokenTree::Ident(ident) => {
+                let text = ident.to_string();
+                visit((ident, text.strip_prefix("r#").unwrap_or(&text)))
+            }
+            TokenTree::Group(group) => visit_idents(group.stream(), visit),
+            _ => (),
         }
-        TokenTree::Group(group) => any_ident(group.stream(), matches),
-        _ => false,
-    })
+    }
 }
 
 pub(crate) struct Code {

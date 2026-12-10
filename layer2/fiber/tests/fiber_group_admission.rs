@@ -1,5 +1,5 @@
 use dope::manifold::timing::Throughput;
-use dope_test::harness::Executor;
+use dope_test::{fibers::Harness, harness::Executor};
 use o3::base::num::Epoch;
 use std::{cell::Cell, mem::MaybeUninit, pin::Pin, time::Instant};
 
@@ -26,15 +26,7 @@ fn transfers_one_credit() {
                 let (_, context, schedule) = core.split();
                 let turn = schedule.begin_at(Sample::new(Instant::now()));
                 let driver = context.context();
-                let core = driver.driver_ref();
-                let root = core
-                    .ready()
-                    .make_slot(
-                        core.targets::<KeyTag<0>>()
-                            .bind(SlotIndex::ZERO, Epoch::INITIAL)
-                            .dispatch(),
-                    )
-                    .expect("root");
+                let root = Harness::try_root(driver.driver_ref()).expect("root");
                 let mut storage = MaybeUninit::uninit();
                 let mut group = Group::try_with(
                     slot::raw::Vacant::new(&mut storage),
@@ -156,15 +148,7 @@ fn seed_partial_drop() {
                 let (_, context, schedule) = core.split();
                 let turn = schedule.begin_at(Sample::new(Instant::now()));
                 let driver = context.context();
-                let core = driver.driver_ref();
-                let root = core
-                    .ready()
-                    .make_slot(
-                        core.targets::<KeyTag<0>>()
-                            .bind(SlotIndex::ZERO, Epoch::INITIAL)
-                            .dispatch(),
-                    )
-                    .expect("parent ready slot");
+                let root = Harness::try_root(driver.driver_ref()).expect("parent ready slot");
                 let polls = Rc::new(Cell::new(0));
                 let drops = Rc::new(Cell::new(0));
                 let wake = Rc::new(Cell::new(None));

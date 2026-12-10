@@ -87,8 +87,9 @@ impl net::Listen for Native {
         addr: &SocketAddr,
         cap: socket::Backlog,
         config: &Self::ListenerConfig,
+        options: &mut Set,
     ) -> Result<(handles::Descriptor<'d>, SocketAddr), net::BindingError> {
-        <Tcp as net::Listen>::bind(driver, addr, cap, config)
+        <Tcp as net::Listen>::bind(driver, addr, cap, config, options)
     }
 
     fn adopt<'d>(

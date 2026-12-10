@@ -17,25 +17,4 @@ impl<const N: usize> Group<N> {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(in crate::reply) struct Entries(u32);
-
-impl Entries {
-    pub(in crate::reply) const EMPTY: Self = Self(0);
-
-    /// Admits the entry units this exact amount carries.
-    pub(in crate::reply) fn admit<const N: usize>(self, amount: Group<N>) -> Self {
-        Self(self.0 + amount.get() as u32)
-    }
-
-    /// Releases the entry units this exact amount carries.
-    pub(in crate::reply) fn release<const N: usize>(self, amount: Group<N>) -> Self {
-        Self(self.0 - amount.get() as u32)
-    }
-
-    pub(in crate::reply) const fn get(self) -> usize {
-        self.0 as usize
-    }
-}
-
 const _: [(); size_of::<Group<0>>()] = [(); 0];

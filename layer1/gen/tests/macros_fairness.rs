@@ -40,9 +40,9 @@ fn sparse_admitted_turns() {
                 },
             };
             PROPAGATE
-                .run_for(session, app, TIMEOUT, |app| {
+                .run(session, app, TIMEOUT, |app| {
                     let snapshot = app
-                        .drive_on(TIMEOUT, Rounds::new(&SPARSE_WINDOWS, &active, &counts))
+                        .drive(TIMEOUT, Rounds::new(&SPARSE_WINDOWS, &active, &counts))
                         .expect("bounded sparse turns")
                         .expect("remaining application credit");
                     assert_eq!(snapshot.len(), SPARSE_WINDOWS.len());
@@ -89,9 +89,9 @@ fn coordinated_progress() {
                 count: Rc::clone(&counts[0]),
             };
             PROPAGATE
-                .run_for(session, app, TIMEOUT, |app| {
+                .run(session, app, TIMEOUT, |app| {
                     let snapshot = app
-                        .drive_on(TIMEOUT, Rounds::new(&COORD_WINDOWS, &active, &counts))
+                        .drive(TIMEOUT, Rounds::new(&COORD_WINDOWS, &active, &counts))
                         .expect("bounded coordinator turns")
                         .expect("remaining application credit");
                     assert!(
@@ -126,9 +126,9 @@ fn refunded_coord_resumes() {
                 observed: Rc::clone(&observed),
             };
             PROPAGATE
-                .run_for(session, app, TIMEOUT, |app| {
+                .run(session, app, TIMEOUT, |app| {
                     let calls = app
-                        .drive_on(TIMEOUT, AwaitWork { observed })
+                        .drive(TIMEOUT, AwaitWork { observed })
                         .expect("exhausted coordinator resumes without a root wake");
                     assert_eq!(calls, COORD_TARGET);
                 })
@@ -141,7 +141,7 @@ fn refunded_coord_resumes() {
 }
 
 #[test]
-fn idle_tree() {
+fn idle_and_absent_trees() {
     ().run(
         native::CONFIG,
         (),
@@ -163,29 +163,15 @@ fn idle_tree() {
                 },
             };
             PROPAGATE
-                .run_for(session, app, TIMEOUT, |app| {
+                .run(session, app, TIMEOUT, |app| {
                     let snapshot = app
-                        .drive_on(TIMEOUT, Rounds::new(&IDLE_WINDOW, &active, &counts))
+                        .drive(TIMEOUT, Rounds::new(&IDLE_WINDOW, &active, &counts))
                         .expect("one idle coordinator pass")
                         .expect("remaining application credit");
                     assert_eq!(snapshot, [[1; 130]]);
                 })
                 .expect("application teardown");
-        },
-        |result| {
-            assert!(result.is_ok(), "{result:?}");
-        },
-    );
-}
 
-#[test]
-fn absent_tree() {
-    ().run(
-        native::CONFIG,
-        (),
-        (),
-        &mut native::Report,
-        |_, _, session| {
             let active = Rc::new(Cell::new(false));
             let counts = array::from_fn::<_, 129, _>(|_| Rc::new(Cell::new(0)));
             let nodes = array::from_fn(|index| Rc::clone(&counts[index]));
@@ -198,9 +184,9 @@ fn absent_tree() {
                 second: None,
             };
             PROPAGATE
-                .run_for(session, app, TIMEOUT, |app| {
+                .run(session, app, TIMEOUT, |app| {
                     let snapshot = app
-                        .drive_on(TIMEOUT, Rounds::new(&IDLE_WINDOW, &active, &counts))
+                        .drive(TIMEOUT, Rounds::new(&IDLE_WINDOW, &active, &counts))
                         .expect("one pass with an absent subtree")
                         .expect("remaining application credit");
                     assert_eq!(snapshot, [[1; 129]]);
@@ -241,7 +227,7 @@ fn reject_live_limit() {
                 },
                 guard: Guard(&drops),
             };
-            let result = PROPAGATE.run_for(session, app, TIMEOUT, |_| {
+            let result = PROPAGATE.run(session, app, TIMEOUT, |_| {
                 entered.set(true);
             });
             assert!(matches!(
@@ -284,9 +270,9 @@ fn unselected_tree() {
                 second: Unselected,
             };
             PROPAGATE
-                .run_at(session, app, start, TIMEOUT, |app| {
+                .run(session, app, (start, TIMEOUT), |app| {
                     let fixed = app
-                        .drive_on(
+                        .drive(
                             (start, TIMEOUT),
                             Rounds::new(&IDLE_WINDOW, &active, &counts),
                         )
@@ -318,9 +304,9 @@ fn native_coord_share() {
                     count: Rc::clone(&counts[1]),
                 },
             };
-            PROPAGATE.run_for(session, app, TIMEOUT, |app| {
+            PROPAGATE.run(session, app, TIMEOUT, |app| {
                 let snapshot = app
-                    .drive_on(TIMEOUT, Rounds::new(&COORD_WINDOWS[..2], &active, &counts))
+                    .drive(TIMEOUT, Rounds::new(&COORD_WINDOWS[..2], &active, &counts))
                     .expect("mixed coordinator turns")
                     .expect("remaining application credit");
                 assert!(

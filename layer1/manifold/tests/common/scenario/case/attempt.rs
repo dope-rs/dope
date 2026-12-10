@@ -2,7 +2,7 @@ use dope_manifold::network::conn::egress::metadata::Queue;
 use o3::mem::slot;
 use std::{marker, net};
 
-use crate::common::manifold::client::{self, Report, connect::dial::empty::Trace};
+use crate::common::manifold::client::{self, connect::dial::empty::Trace};
 use o3::{base::cell::region, buffer::storage::Shared};
 
 use dope_core::driver::{
@@ -154,7 +154,6 @@ impl<O, C, ID: Identity> storage::Create for Mailbox<O, C, ID> {
 
 pub struct Observe<'a, F> {
     pub invoke: F,
-    pub audit: &'a Report,
     pub trace: &'a Trace,
 }
 
@@ -210,10 +209,32 @@ pub(crate) fn settle<'d, C, ID: Identity, E: From<Settlement>, const N: usize>(
     }
 }
 
+pub(crate) fn prepare<'source: 'w, 'w, 'd: 'w, C, O, N>(
+    source: &'source mailbox::Domain<'d, tcp::Tcp, C, O>,
+    app: N,
+    capacity: Capacity,
+    driver: &mut driver::Local<'d>,
+) -> Result<Client<'source, 'w, 'd, KeyTag<0>, N, C, O>, creation::Error>
+where
+    N: app::Owned<'w, 'd, wire::Identity, Continuation = resume::Complete>,
+{
+    engine::Machine::prepare(
+        wire::Identity,
+        ((), failures::Root, app),
+        source,
+        side::Disabled,
+        (
+            side::Capacities::standard(capacity),
+            Config::default(),
+            None,
+        ),
+        driver,
+    )
+}
+
 impl<'test, F> Observe<'test, F> {
     pub fn prepare<'source: 'w, 'w, 'd: 'w, C, O>(
         source: &'source mailbox::Domain<'d, tcp::Tcp, C, O>,
-        audit: &'test Report,
         trace: &'test Trace,
         invoke: F,
         driver: &mut driver::Local<'d>,
@@ -222,24 +243,10 @@ impl<'test, F> Observe<'test, F> {
         Self: 'w,
         F: for<'receipt> FnMut(Receipt<'receipt, 'source, 'd, C, O>),
     {
-        engine::Machine::prepare(
-            wire::Identity,
-            (
-                (),
-                failures::Root,
-                Self {
-                    invoke,
-                    audit,
-                    trace,
-                },
-            ),
+        prepare(
             source,
-            side::Disabled,
-            (
-                side::Capacities::standard(Capacity::fixed::<1>()),
-                Default::default(),
-                None,
-            ),
+            Self { invoke, trace },
+            Capacity::fixed::<1>(),
             driver,
         )
     }
@@ -261,7 +268,10 @@ impl<'w, 'd: 'w, F> app::Application<'w, 'd, wire::Identity> for Observe<'_, F> 
         _: &impl close::Request,
         _: &mut driver::Local<'d>,
     ) {
-        self.audit.faults.record(client::Error::Receive(cause));
+        self.trace
+            .audit
+            .faults
+            .record(client::Error::Receive(cause));
     }
 
     fn disconnect(
@@ -316,7 +326,10 @@ impl<'source, 'w, 'd: 'w, C, O, F>
         cause: open::Exhaustion,
         _: &mut driver::Local<'d>,
     ) {
-        self.audit.faults.record(client::Error::Exhaust(cause));
+        self.trace
+            .audit
+            .faults
+            .record(client::Error::Exhaust(cause));
     }
 }
 

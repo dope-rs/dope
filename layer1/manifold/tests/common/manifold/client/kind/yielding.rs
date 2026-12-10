@@ -1,4 +1,4 @@
-use crate::common::scenario::case::attempt::settle;
+use crate::common::{Source, scenario::case::attempt::settle};
 use dope_manifold::client::app::SendEvents;
 use dope_manifold::network::conn::egress::metadata::Queue;
 use std::{cell::Cell, rc::Rc, task::Poll};
@@ -8,21 +8,17 @@ use dope_manifold::{
     app::receive::{self, limits::Retention},
     client::{
         app::{self, Application, connect::Full, failure::Observed, request, resume},
-        attempt::{self, queue::mailbox},
         close::{self, Directive, LocalOrigin, Reason},
-        conn::{self, open},
-        session,
+        conn, session,
     },
     network::wire::{Identity, receive::Chunk},
 };
-use dope_net::tcp::Tcp;
 use dope_test::harness::signals::{Gate, Progress as _};
 use o3::{base::cell::region, buffer::storage::Shared, mem::slot};
 
-use crate::common::manifold::client::{self, Error::Kind, Report, kind::Error};
+use crate::common::manifold::client::{self, Case, Error::Kind, kind::Error};
 
 pub struct Yielding {
-    pub(crate) audit: Rc<Report>,
     pub(crate) conn: Gate,
     pub(crate) quiesced: Gate,
     pub(crate) retired: Gate,
@@ -30,10 +26,10 @@ pub struct Yielding {
     pub(crate) checks: Rc<Cell<usize>>,
 }
 
-impl app::Stop for &mut Yielding {
+impl app::Stop for &mut Case<Yielding> {
     fn stop(self) {
-        let quiesced = self.quiesced.hits();
-        let retired = self.retired.hits();
+        let quiesced = self.state.quiesced.hits();
+        let retired = self.state.retired.hits();
         if (quiesced, retired) != (1, 1) {
             self.audit
                 .faults
@@ -42,7 +38,7 @@ impl app::Stop for &mut Yielding {
     }
 }
 
-impl<'w, 'd: 'w, ID: route::Identity + 'd> Application<'w, 'd, Identity, ID> for Yielding {
+impl<'w, 'd: 'w, ID: route::Identity + 'd> Application<'w, 'd, Identity, ID> for Case<Yielding> {
     type ConnState = ();
     type Continuation = resume::Complete;
     type Connect = Full;
@@ -51,10 +47,10 @@ impl<'w, 'd: 'w, ID: route::Identity + 'd> Application<'w, 'd, Identity, ID> for
     type Requests = request::Enabled;
 
     fn quiesce(&self, _: conn::Id<'d, ID>, _: &mut driver::Local<'d>) -> Poll<()> {
-        let checks = self.checks.get() + 1;
-        self.checks.set(checks);
+        let checks = self.state.checks.get() + 1;
+        self.state.checks.set(checks);
         if checks > 1 {
-            self.quiesced.hit();
+            self.state.quiesced.hit();
             Poll::Ready(())
         } else {
             Poll::Pending
@@ -84,7 +80,7 @@ impl<'w, 'd: 'w, ID: route::Identity + 'd> Application<'w, 'd, Identity, ID> for
         _: &mut Option<conn::Transmit>,
         _: &mut driver::Local<'d>,
     ) {
-        self.retired.hit();
+        self.state.retired.hit();
     }
 
     fn stopping(&mut self) -> Option<impl app::Stop> {
@@ -92,7 +88,7 @@ impl<'w, 'd: 'w, ID: route::Identity + 'd> Application<'w, 'd, Identity, ID> for
     }
 }
 
-impl<'w, 'd: 'w, ID: route::Identity + 'd> app::Owned<'w, 'd, Identity, ID> for Yielding {
+impl<'w, 'd: 'w, ID: route::Identity + 'd> app::Owned<'w, 'd, Identity, ID> for Case<Yielding> {
     const RETENTION: Retention = Retention::NONE;
 
     fn chunk(
@@ -108,12 +104,11 @@ impl<'w, 'd: 'w, ID: route::Identity + 'd> app::Owned<'w, 'd, Identity, ID> for 
 }
 
 impl<'source, 'w, 'd: 'w, ID: route::Identity + 'd>
-    app::Connected<'w, 'd, Identity, ID, &'source mailbox::Domain<'d, Tcp, u64, (), ID>>
-    for Yielding
+    app::Connected<'w, 'd, Identity, ID, Source<'source, 'd, u64, ID>> for Case<Yielding>
 {
     fn connect(
         &mut self,
-        opened: conn::Activation<'_, 'd, ID, &'source mailbox::Domain<'d, Tcp, u64, (), ID>>,
+        opened: conn::Activation<'_, 'd, ID, Source<'source, 'd, u64, ID>>,
         _: &mut (),
         _: &conn::Closing,
         _: Queue<'_, 'd, Shared>,
@@ -121,48 +116,19 @@ impl<'source, 'w, 'd: 'w, ID: route::Identity + 'd>
     ) {
         let (key, _, _, _) = opened.into_parts();
         settle(key, &self.audit.faults);
-        self.conn.hit();
-        self.pending.set(true);
+        self.state.conn.hit();
+        self.state.pending.set(true);
     }
 }
 
-impl<'source, 'w, 'd: 'w, ID: route::Identity + 'd>
-    app::Exhausted<'w, 'd, Identity, ID, &'source mailbox::Domain<'d, Tcp, u64, (), ID>>
-    for Yielding
-{
-    fn exhaust(
-        &mut self,
-        key: attempt::Completion<'_, 'd, ID, &'source mailbox::Domain<'d, Tcp, u64, (), ID>>,
-        cause: open::Exhaustion,
-        _: &mut driver::Local<'d>,
-    ) {
-        settle(key, &self.audit.faults);
-        self.audit.faults.record(client::Error::Open(cause));
-    }
-}
-
-impl<'source, 'w, 'd: 'w, ID: route::Identity + 'd>
-    app::Failed<'w, 'd, Identity, ID, &'source mailbox::Domain<'d, Tcp, u64, (), ID>> for Yielding
-{
-    fn failed(
-        &mut self,
-        key: attempt::Completion<'_, 'd, ID, &'source mailbox::Domain<'d, Tcp, u64, (), ID>>,
-        error: attempt::ConnectFault,
-        _: &mut driver::Local<'d>,
-    ) {
-        settle(key, &self.audit.faults);
-        self.audit.faults.record(client::Error::Connect(error));
-    }
-}
-
-impl<'w, 'd: 'w, ID: route::Identity + 'd> app::Requests<'w, 'd, Identity, ID> for Yielding {
+impl<'w, 'd: 'w, ID: route::Identity + 'd> app::Requests<'w, 'd, Identity, ID> for Case<Yielding> {
     fn drain(
         &self,
         _: &mut session::Connection<'w, 'd, ID, Self, Identity>,
         requests: &mut request::Requests<'_, '_, 'd, Shared, ID>,
         _: &mut region::Token<region::Identity<'d, 1>>,
     ) {
-        if self.pending.replace(false) {
+        if self.state.pending.replace(false) {
             requests.close(Directive::cut_final(Reason::Local(
                 LocalOrigin::ResourceFailure,
             )));

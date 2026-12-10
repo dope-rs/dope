@@ -11,7 +11,7 @@ use o3::base::num::bounded;
 use crate::{
     client::{app, attempt, close, session},
     network::{
-        conn::{event, identity, pool, slot::transmit},
+        conn::{Cause, event, identity, pool, slot::transmit},
         wire,
     },
 };
@@ -372,6 +372,11 @@ impl Closing {
 
     pub(in crate::client) fn reason(&self) -> Option<close::Reason> {
         self.state.get().map(|state| state.rule.reason())
+    }
+
+    pub(in crate::client) fn cause(&self) -> Cause {
+        self.reason()
+            .map_or(Cause::Handler, |reason| reason.cause())
     }
 }
 

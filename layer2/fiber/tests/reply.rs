@@ -1,4 +1,4 @@
-use dope_fiber::reply;
+use dope_fiber::reply::{self, raw::Receiver};
 use dope_fiber::reply::{
     layout,
     layout::{Data, Entries, Error, Lanes, Layout},
@@ -68,13 +68,14 @@ fn rejects_invalid_limits() {
 #[test]
 fn rejects_live_pressure() {
     use dope_fiber::reply::{recv, usage};
-    use o3::base::cell::region;
+    use o3::base::cell::brand;
+    use std::pin;
 
     use crate::common::storage::replies::support::{Cause, Counted, Drops};
 
     let drops = Drops::new();
     let layout = Layout::bounded(capacity(2, 2, 4, 4, 4)).expect("bounded layout");
-    region::Token::scope(|mut token| {
+    brand::Identity::scope_pinned(pin::pin!(()), |_, (mut token, mut issue), _| {
         {
             let arena = reply::raw::Storage::<_, usage::Usage>::try_new(layout, token.proof())
                 .expect("reply storage")
@@ -86,12 +87,22 @@ fn rejects_live_pressure() {
             let second = arena
                 .try_lane(reply::raw::LaneIndex::new::<1>())
                 .expect("second lane");
-            let collect =
-                reply::raw::Receiver::try_new(first, &mut token, [recv::Accepted::Collected], ())
-                    .expect("collect");
-            let stream =
-                reply::raw::Receiver::try_new(second, &mut token, [recv::Accepted::Payload], ())
-                    .expect("stream");
+            let collect = Receiver::try_new(
+                first,
+                &mut token,
+                &mut issue,
+                [recv::Accepted::Collected],
+                (),
+            )
+            .expect("collect");
+            let stream = Receiver::try_new(
+                second,
+                &mut token,
+                &mut issue,
+                [recv::Accepted::Payload],
+                (),
+            )
+            .expect("stream");
             for _ in 0..2 {
                 assert!(
                     reply::raw::Push::new(first, &mut token)

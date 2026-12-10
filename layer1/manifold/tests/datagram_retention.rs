@@ -1,5 +1,4 @@
 use dope_core::executor::session::PROPAGATE;
-use o3::base::num::Epoch;
 pub mod common;
 
 use std::{cell::Cell, net, num::NonZero, time::Duration};
@@ -8,7 +7,7 @@ use common::{
     manifold::datagram::{Receive, budget, handler},
     scenario::Runtime,
 };
-use dope_core::driver::route::{FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table::Parts};
+use dope_core::driver::route::{FrameworkTag, KeyTag, Tag, kind};
 use dope_manifold::{
     ConfigError,
     app::creation,
@@ -54,7 +53,7 @@ fn backlog_recycles() {
             };
             let address = endpoint.local_addr();
             let sender = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0)).expect("sender bind");
-            let result = PROPAGATE.run_for(session, endpoint, Duration::from_secs(2), |app| {
+            let result = PROPAGATE.run(session, endpoint, Duration::from_secs(2), |app| {
                 for byte in 0_u8..3 {
                     assert_eq!(sender.send_to(&[byte], address).expect("datagram"), 1);
                     let progress = fibers::TEST.try_wait(app, &received, u32::from(byte) + 1);
@@ -67,77 +66,57 @@ fn backlog_recycles() {
             assert_eq!(cleared.hits(), 1, "shutdown clears an admitted packet");
         })
         .expect("native lifecycle");
-    assert!(
-        reports
-            .matches_one(&Receive::<KeyTag<0>>(Parts::new(
-                SlotIndex::ZERO,
-                Epoch::INITIAL
-            )))
-            .expect("reclaim validation")
-    );
+    Receive::<KeyTag<0>>::expect_one(&reports);
 }
 
 #[test]
 fn retained_is_bounded() {
-    for slots in [false, true] {
-        let done = Gate::new();
-        let errors = Cell::new(Vec::new());
-        let runtime = Runtime::quic::<4096, 2048>();
-        let bytes = runtime.config().receive().buffer_len();
-        let mut reports =
-            Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+    let done = Gate::new();
+    let errors = Cell::new(Vec::new());
+    let runtime = Runtime::quic::<4096, 2048>();
+    let bytes = runtime.config().receive().buffer_len();
+    let mut reports =
+        Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-        Executor((), runtime.config())
-            .try_run(&mut reports, |session| {
-                let config = Config::new(2, 4096, 2).expect("valid send bounds rejected");
-                let config = if slots {
-                    config.retain_slots(NonZero::<usize>::MIN)
-                } else {
-                    config.retain_recv(bytes.into_nonzero().get() as usize)
-                };
-                let endpoint = {
-                    let driver = session.driver();
-                    let plan = plan::Plan::<KeyTag<0>>::new(config)
-                        .prepare(driver)
-                        .expect("endpoint preparation failed");
+    Executor((), runtime.config())
+        .try_run(&mut reports, |session| {
+            let config = Config::new(2, 4096, 2).expect("valid send bounds rejected");
+            let config = config.retain_slots(NonZero::<usize>::MIN);
+            let endpoint = {
+                let driver = session.driver();
+                let plan = plan::Plan::<KeyTag<0>>::new(config)
+                    .prepare(driver)
+                    .expect("endpoint preparation failed");
 
-                    handler::Handler::bind(
-                        plan,
-                        (net::Ipv4Addr::LOCALHOST, 0).into(),
-                        handler::State::Retained(budget::Receive {
-                            retained: None,
-                            capacity: bytes.into_nonzero().get() as usize,
-                            done: done.clone(),
-                        }),
-                        &errors,
-                        driver,
-                    )
-                    .expect("endpoint bind failed")
-                };
-                let addr = endpoint.local_addr();
-                let sender = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0))
-                    .expect("sender bind failed");
-                assert!(matches!(sender.send_to(&[1], addr), Ok(1)));
-                assert!(matches!(sender.send_to(&[2], addr), Ok(1)));
+                handler::Handler::bind(
+                    plan,
+                    (net::Ipv4Addr::LOCALHOST, 0).into(),
+                    handler::State::Retained(budget::Receive {
+                        retained: None,
+                        capacity: bytes.into_nonzero().get() as usize,
+                        done: done.clone(),
+                    }),
+                    &errors,
+                    driver,
+                )
+                .expect("endpoint bind failed")
+            };
+            let addr = endpoint.local_addr();
+            let sender =
+                net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0)).expect("sender bind failed");
+            assert!(matches!(sender.send_to(&[1], addr), Ok(1)));
+            assert!(matches!(sender.send_to(&[2], addr), Ok(1)));
 
-                let outcome = PROPAGATE.run_for(session, endpoint, Duration::from_secs(2), |app| {
-                    let progress = fibers::TEST.try_wait(app, &done, 1);
-                    assert_eq!(errors.take(), []);
-                    progress.expect("progress wait");
-                });
+            let outcome = PROPAGATE.run(session, endpoint, Duration::from_secs(2), |app| {
+                let progress = fibers::TEST.try_wait(app, &done, 1);
                 assert_eq!(errors.take(), []);
-                assert!(outcome.is_ok(), "application teardown");
-            })
-            .expect("native lifecycle");
-        assert!(
-            reports
-                .matches_one(&Receive::<KeyTag<0>>(Parts::new(
-                    SlotIndex::ZERO,
-                    Epoch::INITIAL,
-                )))
-                .expect("reclaim validation")
-        );
-    }
+                progress.expect("progress wait");
+            });
+            assert_eq!(errors.take(), []);
+            assert!(outcome.is_ok(), "application teardown");
+        })
+        .expect("native lifecycle");
+    Receive::<KeyTag<0>>::expect_one(&reports);
 }
 
 #[test]

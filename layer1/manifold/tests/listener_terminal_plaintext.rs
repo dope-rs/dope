@@ -1,4 +1,5 @@
 pub mod common;
+use dope_test::fibers::Reach as _;
 
 use std::{cell::Cell, rc::Rc};
 
@@ -8,7 +9,6 @@ use dope_manifold::{
     timing::Throughput,
 };
 use dope_net::tcp::Tcp;
-use dope_test::fibers;
 use dope_test::harness::{
     peer::{self, Peer},
     signals::Gate,
@@ -60,12 +60,8 @@ fn resumes_owned_plaintext() {
                             Ok(response)
                         },
                         |peer| {
-                            fibers::TEST
-                                .try_wait(case, &close, 1)
-                                .expect("drive progress");
-                            fibers::TEST
-                                .try_wait(case, &retired, 1)
-                                .expect("drive progress");
+                            case.reach(&close, 1);
+                            case.reach(&retired, 1);
                             assert_eq!(
                                 &peer.finish().expect("peer finish").expect("peer I/O"),
                                 OWNED_REPLY
@@ -111,12 +107,8 @@ fn retires_plaintext() {
             |case| {
                 Peer::at(case.inspect().local_addr())
                     .exchange(b"terminal".to_vec(), |peer| {
-                        fibers::TEST
-                            .try_wait(case, &close, 1)
-                            .expect("drive progress");
-                        fibers::TEST
-                            .try_wait(case, &retired, 1)
-                            .expect("drive progress");
+                        case.reach(&close, 1);
+                        case.reach(&retired, 1);
                         assert!(
                             peer.finish()
                                 .expect("peer finish")

@@ -47,10 +47,6 @@ impl<'d, ID: Identity> Timer<'d, ID> {
         self.alarm.arm(deadline, wake);
     }
 
-    pub(crate) fn is_armed(&self) -> bool {
-        self.alarm.is_armed()
-    }
-
     pub(crate) fn cancel(&self) {
         self.alarm.clear();
     }

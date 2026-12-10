@@ -15,7 +15,7 @@ impl<'a, 'd, A: amount::Amount> LeaseEdge<'a, 'd, amounts::Failure<A>> {
         &self,
         charge: amounts::Failure<A>,
     ) -> Result<retain::Held<'a, 'd>, rc::Error> {
-        self.active.try_hold(charge)
+        unsafe { self.active.try_hold::<false>(charge.usage()) }
     }
 
     pub(in crate::reply::retain) fn transferred(self) {

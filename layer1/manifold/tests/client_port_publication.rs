@@ -1,5 +1,6 @@
 use crate::common::manifold::client::Report;
 use dope_core::executor::{Build as _, session::PROPAGATE};
+use dope_test::fibers::Reach as _;
 pub mod common;
 
 use std::{cell::Cell, rc::Rc, time::Duration};
@@ -13,7 +14,6 @@ use dope_manifold::{
 };
 use dope_net::tcp::Tcp;
 use dope_test::{
-    fibers,
     harness::{GUARD, peer::TcpAcceptor, signals::Gate},
     reclaim::Events,
 };
@@ -53,22 +53,19 @@ fn deadline_retires_queue() {
                 .expect("header and body");
             let (engine, attempt) = Attempt::new(address)
                 .build::<_, _, Bundle<Tcp, Identity, Throughput>, _>(
-                    App {
+                    audit.case(App {
                         pending: Cell::new(Some(payload)),
-                        audit: Rc::clone(&audit),
                         closed: closed.clone(),
                         reason: Rc::clone(&reason),
-                    },
+                    }),
                     source,
                     Identity,
                     core.driver(),
                 )
                 .expect("attempt admission");
             PROPAGATE
-                .run_for(core, engine, Duration::from_secs(2), |running| {
-                    fibers::TEST
-                        .try_wait(running, &closed, 1)
-                        .expect("immediate retirement");
+                .run(core, engine, Duration::from_secs(2), |running| {
+                    running.reach(&closed, 1);
                     assert_eq!(reason.get(), Some(Reason::EndpointRetired));
                     let stream = peer.accept_for(GUARD).expect("accept").expect("connected");
                     stream.read_wait(Some(GUARD)).expect("peer deadline");

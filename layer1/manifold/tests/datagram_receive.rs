@@ -1,7 +1,7 @@
 use dope_core::executor::Build as _;
 use dope_core::{driver::life::creation, executor::session::PROPAGATE};
-use o3::base::num::Epoch;
 use std::convert::Infallible;
+use std::num::NonZero;
 pub mod common;
 
 use std::{
@@ -11,7 +11,7 @@ use std::{
 };
 
 use dope_core::{
-    driver::route::{FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table::Parts},
+    driver::route::{FrameworkTag, KeyTag, Tag, kind},
     io::datagram::{Cause, ReceiveError},
 };
 use dope_manifold::network::datagram::plan::{Config, Plan};
@@ -45,14 +45,13 @@ fn packet_return_resumes() {
     let done = Gate::new();
     let errors = Cell::new(Vec::new());
     let runtime = Runtime::quic::<2, 1>();
-    let bytes = runtime.config().receive().buffer_len();
     let mut reports =
         Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
     Executor((), runtime.config())
         .try_run(&mut reports, |session| {
             let config = Config::new(1, 1, 1).expect("valid datagram bounds rejected");
-            let config = config.retain_recv(2 * bytes.into_nonzero().get() as usize);
+            let config = config.retain_slots(NonZero::<usize>::MIN.saturating_add(1));
             let receiver = {
                 let driver = session.driver();
                 let plan = Plan::<KeyTag<0>>::new(config)
@@ -76,7 +75,7 @@ fn packet_return_resumes() {
                 assert!(matches!(sender.send_to(&[payload], addr), Ok(1)));
             }
 
-            let outcome = PROPAGATE.run_for(session, receiver, Duration::from_secs(2), |app| {
+            let outcome = PROPAGATE.run(session, receiver, Duration::from_secs(2), |app| {
                 let progress = fibers::TEST.try_wait(app, &done, 1);
                 assert_eq!(errors.take(), []);
                 progress.expect("progress wait");
@@ -85,14 +84,7 @@ fn packet_return_resumes() {
             assert!(outcome.is_ok(), "application teardown");
         })
         .expect("native lifecycle");
-    assert!(
-        reports
-            .matches_one(&Receive::<KeyTag<0>>(Parts::new(
-                SlotIndex::ZERO,
-                Epoch::INITIAL,
-            )))
-            .expect("reclaim validation")
-    );
+    Receive::<KeyTag<0>>::expect_one(&reports);
 }
 
 fn assert_packet<const BYTES: u32>(
@@ -145,7 +137,7 @@ fn assert_packet<const BYTES: u32>(
             }
             assert!(matches!(sender.send_to(payload, addr), Ok(len) if len == payload.len()));
 
-            let outcome = PROPAGATE.run_for(session, receiver, Duration::from_secs(2), |app| {
+            let outcome = PROPAGATE.run(session, receiver, Duration::from_secs(2), |app| {
                 let progress = fibers::TEST.try_wait(app, &gate, 1);
                 assert_eq!(errors.take(), []);
                 progress.expect("progress wait");
@@ -155,12 +147,5 @@ fn assert_packet<const BYTES: u32>(
         },
         finish,
     );
-    assert!(
-        reports
-            .matches_one(&Receive::<KeyTag<0>>(Parts::new(
-                SlotIndex::ZERO,
-                Epoch::INITIAL,
-            )))
-            .expect("reclaim validation")
-    );
+    Receive::<KeyTag<0>>::expect_one(&reports);
 }

@@ -1,6 +1,6 @@
 use std::marker;
 
-use dope_core::driver::{self, route::Identity, schedule::ready::task::owner};
+use dope_core::driver::{self, route::Identity};
 use dope_net::link::egress::data;
 use dope_runtime::random;
 
@@ -12,9 +12,8 @@ use crate::{
     network::{
         conn::{egress::exec, pool::change},
         listener::{
-            self, IOV_CAP, config, conn, handler,
-            runtime::accept,
-            writer::memory::{self, geometry::Geometry},
+            self, IOV_CAP, config, conn, handler, runtime::accept,
+            writer::memory::geometry::Geometry,
         },
     },
 };
@@ -49,12 +48,6 @@ where
             env: marker::PhantomData,
             owner: marker::PhantomData,
         }
-    }
-
-    /// Binds application construction to this listener's capacity and driver clock.
-    pub fn binding<'d: 'w>(&self, driver: driver::Reference<'d>) -> driver::Binding<'d> {
-        let capacity = owner::Capacity::from(self.config.connections());
-        driver::Binding::new(driver.timer(), capacity)
     }
 
     pub fn with_bound(
@@ -102,24 +95,15 @@ where
             owner,
         } = self;
         let conns = plan.connections();
-        let count = conns.entries().get();
         let shape = Geometry::<M>::resolve(plan.egress, plan.direct_flights, conns)
             .map_err(creation::Error::Config)?;
-        let maximum = driver.driver_ref().accept_cap().count().get();
-        if count > maximum {
-            return Err(creation::Error::Config(
-                crate::ConfigError::ListenerAcceptCapacity {
-                    actual: count,
-                    maximum,
-                },
-            ));
-        }
         let limit = plan
             .per_ip
             .unwrap_or(<E::Admission as quota::Policy>::PER_IP);
-        let accept = accept::Prepared::<ID>::try_new(conns, limit, hash)?;
+        let accept =
+            accept::Prepared::<ID, E::Native>::try_new(conns, limit, hash, driver.driver_ref())?;
         let (writes, setup) =
-            memory::Arena::<ID, B, K>::try_new(shape, conns.into(), driver.driver_ref())
+            listener::raw::Arena::try_new(shape, conns.into(), driver.driver_ref())
                 .map_err(creation::Error::Allocation)?;
         let pool = change::raw::Storage::<ID, _, K, IOV_CAP, _, conn::Control<'d, B, K>>::try_new(
             setup, driver,

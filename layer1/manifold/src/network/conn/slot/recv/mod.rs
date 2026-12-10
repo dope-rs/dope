@@ -5,7 +5,12 @@ use dope_core::{
         complete::flags::Flow,
         event::{Report, kind},
     },
-    driver::{life::Lifecycle, retained::flight, route},
+    driver::{
+        life::Lifecycle,
+        receive::{Registration, Target},
+        retained::flight,
+        route,
+    },
 };
 use std::mem::{align_of, size_of};
 
@@ -295,12 +300,13 @@ impl Arming {
         };
     }
 
-    pub(crate) fn cancel(&mut self) {
+    pub(crate) fn clear<'d>(&mut self, receiver: impl Target<'d>) {
         self.state = match self.state {
             Arm::BufferProbeActive => Arm::Active,
             Arm::BufferProbeReady | Arm::BufferWaiting | Arm::BufferReady => Arm::Exhausted,
-            state => state,
+            _ => return,
         };
+        Registration::clear(receiver);
     }
 }
 

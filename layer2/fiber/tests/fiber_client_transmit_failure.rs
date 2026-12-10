@@ -14,7 +14,7 @@ use dope_fiber::net::{
     client::Plan,
     error::{
         Write,
-        read::{Read, Transmit},
+        read::{Edge, Read},
     },
 };
 use dope_test::{
@@ -42,27 +42,26 @@ fn reports_send_failure() {
             let store = plan.try_build(core.driver().storage()).expect("port");
             {
                 let link = store.machine(core.driver()).expect("client installation");
-                let handle = store.handle();
                 PROPAGATE
-                    .run_for(core, link, scenario::TIMEOUT, |app| {
-                        let mut stream = app.drive(handle.connect(addr))?.ok().expect("connect");
+                    .run(core, link, scenario::TIMEOUT, |app| {
+                        let mut stream = app.drive((), store.connect(addr))?.ok().expect("connect");
                         let peer = listener
                             .accept_for(scenario::TIMEOUT)
                             .expect("accept peer")
                             .expect("connected peer");
                         peer.shutdown(Shutdown::Write).expect("receive EOF");
-                        assert!(matches!(app.drive(stream.read())?, Ok(None)));
+                        assert!(matches!(app.drive((), stream.read())?, Ok(None)));
                         Backend::reset::<Error>(&peer).expect("reset on close");
                         drop(peer);
                         assert!(matches!(
-                            app.drive(stream.write_all(b"x"))?,
+                            app.drive((), stream.write_all(b"x"))?,
                             Err(Write::ConnectionFailed { payload: None })
                         ));
-                        assert!(matches!(app.drive(stream.read())?,
-                            Err(Read::Transmit(Transmit::Io(SendFailure::Queued(error))))
+                        assert!(matches!(app.drive((), stream.read())?,
+                            Err(Read::Edge(Edge::Transmit(dope::manifold::network::listener::conn::Transmit::Send(dope::manifold::client::conn::Transmit::Io(SendFailure::Queued(error))))))
                                 if error.is_pipe() || error.is_reset()
                         ));
-                        assert!(matches!(app.drive(stream.read())?, Ok(None)));
+                        assert!(matches!(app.drive((), stream.read())?, Ok(None)));
                         Ok::<_, drive::Error>(())
                     })
                     .expect("client lifecycle")

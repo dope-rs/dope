@@ -1,5 +1,6 @@
 //! One-allocation exact deadline authority for a listener lane.
 
+use crate::network::conn::setup::Native;
 use crate::network::{
     conn::{pool, slot::types::Control},
     listener::{
@@ -9,7 +10,7 @@ use crate::network::{
     wire,
 };
 use crate::timing;
-use dope_core::driver::{route::Identity, schedule::clock};
+use dope_core::driver::{self, route::Identity, schedule::clock};
 use o3::{
     base::time::Positive,
     depot::{capacity, heap},
@@ -55,9 +56,9 @@ impl<'d> Lane<'d> {
     fn set<ID: Identity>(entry: Entry<'_, 'd, ID>, kind: Kind, at: clock::Deadline<'d>) {
         let next = (at, kind);
         match entry {
-            Entry::Occupied(mut slot, first) => {
+            Entry::Occupied(mut slot) => {
                 slot.lane().deadlines[kind.index()] = Some(at);
-                if next < first {
+                if next < slot.value() {
                     slot.replace(next);
                 }
             }
@@ -120,16 +121,14 @@ impl<'d, ID: Identity> Schedule<'d, ID> {
         } else {
             Event::Updated
         };
-        match lane.next() {
-            Some(next) => slot.replace(next),
-            None => slot.remove(),
-        }
+        let next = lane.next();
+        slot.commit(next);
         Some(event)
     }
 
     pub(in crate::network::listener) fn is_due(
         &mut self,
-        source: &Control<'_, 'd, ID, impl wire::Spec>,
+        source: &Control<'_, 'd, ID, impl wire::Spec, impl Native<'d>>,
         now: clock::Moment<'d>,
     ) -> bool {
         sealed::entry(self, source)
@@ -139,7 +138,7 @@ impl<'d, ID: Identity> Schedule<'d, ID> {
 
     pub(in crate::network::listener) fn cancel(
         &mut self,
-        source: &Control<'_, 'd, ID, impl wire::Spec>,
+        source: &Control<'_, 'd, ID, impl wire::Spec, impl Native<'d>>,
         kind: Kind,
     ) {
         if let Some(lane) = sealed::entry(self, source).lane() {
@@ -149,9 +148,9 @@ impl<'d, ID: Identity> Schedule<'d, ID> {
 
     pub(in crate::network::listener) fn clear(
         &mut self,
-        source: &Control<'_, 'd, ID, impl wire::Spec>,
+        source: &Control<'_, 'd, ID, impl wire::Spec, impl Native<'d>>,
     ) {
-        if let Entry::Occupied(slot, _) = sealed::entry(self, source) {
+        if let Entry::Occupied(slot) = sealed::entry(self, source) {
             slot.remove();
         }
     }
@@ -168,7 +167,7 @@ impl<'d, ID: Identity> Schedule<'d, ID> {
 
     pub(in crate::network::listener) fn open(
         &mut self,
-        source: &Control<'_, 'd, ID, impl wire::Spec>,
+        source: &Control<'_, 'd, ID, impl wire::Spec, impl Native<'d>>,
         now: clock::Moment<'d>,
     ) {
         let inbound = (now.clamp_add(self.inbound), Kind::Inbound);
@@ -183,37 +182,47 @@ impl<'d, ID: Identity> Schedule<'d, ID> {
 
     pub(in crate::network::listener) fn progress(
         &mut self,
-        source: &Control<'_, 'd, ID, impl wire::Spec>,
+        source: &Control<'_, 'd, ID, impl wire::Spec, impl Native<'d>>,
         now: clock::Moment<'d>,
     ) {
         let at = now.clamp_add(self.inbound);
         Lane::arm(sealed::entry(self, source), Kind::Inbound, at);
     }
 
-    pub(in crate::network::listener) fn ensure(
+    fn missing(
         &mut self,
-        source: &Control<'_, 'd, ID, impl wire::Spec>,
+        source: &Control<'_, 'd, ID, impl wire::Spec, impl Native<'d>>,
         kind: Kind,
+    ) -> Option<Entry<'_, 'd, ID>> {
+        let mut entry = sealed::entry(self, source);
+        Lane::deadline(&mut entry, kind).is_none().then_some(entry)
+    }
+
+    pub(in crate::network::listener) fn ensure_drain(
+        &mut self,
+        source: &Control<'_, 'd, ID, impl wire::Spec, impl Native<'d>>,
         now: clock::Moment<'d>,
         window: Positive,
     ) {
-        let mut entry = sealed::entry(self, source);
-        if Lane::deadline(&mut entry, kind).is_none() {
-            Lane::set(entry, kind, now.clamp_add(window));
+        if let Some(entry) = self.missing(source, Kind::Drain) {
+            Lane::set(entry, Kind::Drain, now.clamp_add(window));
         }
     }
 
     pub(in crate::network::listener) fn ensure_send(
         &mut self,
-        source: &Control<'_, 'd, ID, impl wire::Spec>,
-        now: clock::Moment<'d>,
+        source: &Control<'_, 'd, ID, impl wire::Spec, impl Native<'d>>,
+        driver: driver::Reference<'d>,
     ) {
-        self.ensure(source, Kind::Send, now, self.send);
+        let window = self.send;
+        if let Some(entry) = self.missing(source, Kind::Send) {
+            Lane::set(entry, Kind::Send, driver.clock().now().clamp_add(window));
+        }
     }
 
     pub(in crate::network::listener) fn try_ensure(
         &mut self,
-        source: &Control<'_, 'd, ID, impl wire::Spec>,
+        source: &Control<'_, 'd, ID, impl wire::Spec, impl Native<'d>>,
         since: clock::Moment<'d>,
         refresh: Option<clock::Moment<'d>>,
     ) -> Result<(), Error> {
@@ -238,7 +247,7 @@ impl<'d, ID: Identity> Schedule<'d, ID> {
 
     pub(in crate::network::listener) fn try_arm(
         &mut self,
-        source: &Control<'_, 'd, ID, impl wire::Spec>,
+        source: &Control<'_, 'd, ID, impl wire::Spec, impl Native<'d>>,
         at: clock::Deadline<'d>,
     ) -> Result<(), Error> {
         if !self.application.is_managed() {
@@ -250,7 +259,7 @@ impl<'d, ID: Identity> Schedule<'d, ID> {
 
     pub(in crate::network::listener) fn apply(
         &mut self,
-        source: &Control<'_, 'd, ID, impl wire::Spec>,
+        source: &Control<'_, 'd, ID, impl wire::Spec, impl Native<'d>>,
         update: handler::Deadline<'d>,
         now: clock::Moment<'d>,
     ) -> Result<(), Error> {
@@ -266,7 +275,7 @@ impl<'d, ID: Identity> Schedule<'d, ID> {
 
     pub(in crate::network::listener) fn closing(
         &mut self,
-        source: &Control<'_, 'd, ID, impl wire::Spec>,
+        source: &Control<'_, 'd, ID, impl wire::Spec, impl Native<'d>>,
         now: clock::Moment<'d>,
     ) {
         let window = self.send;

@@ -6,18 +6,31 @@ pub mod wire;
 
 use conn::{
     pool::recv::{self, input, storage::tail},
+    setup,
     slot::types::Entry,
+};
+use dope_core::{
+    dope_sys::io::reactor::event::kind,
+    io::{fd::handles, socket::pending},
 };
 use std::mem::ManuallyDrop;
 use wire::receive::{Policy, reserve::Kind};
+
+type Setup<'d> = setup::Setup<
+    handles::Creation<'d>,
+    handles::Descriptor<'d>,
+    pending::raw::Owner<'d, kind::Tuning>,
+    pending::raw::Owner<'d, kind::Connect, ()>,
+>;
 
 type Store<W, M> = <<<W as wire::Spec>::Receive as Policy<W>>::Reserve as Kind<W>>::Store<
     <M as input::Mode<W>>::Storage,
 >;
 type Tail<'w, 'd, W, M> = <<M as input::Mode<W>>::Kind as input::Kind<W>>::Tail<'w, 'd>;
-type Row<'w, 'd, ID, W, S> = ManuallyDrop<Entry<'w, 'd, ID, W, S>>;
+type Row<'w, 'd, ID, W, S, N = Setup<'d>> = ManuallyDrop<Entry<'w, 'd, ID, W, S, N>>;
 
-type Resident<'w, 'd, ID, W, S, M, C = ()> =
-    tail::Table<Row<'w, 'd, ID, W, S>, ID, Tail<'w, 'd, W, M>, recv::State<'d, Store<W, M>, C>>;
-type Slot<'a, 'w, 'd, ID, W, S, M> = tail::Slot<'a, Row<'w, 'd, ID, W, S>, ID, Tail<'w, 'd, W, M>>;
+type Resident<'w, 'd, ID, W, S, M, C = (), N = Setup<'d>> =
+    tail::Table<Row<'w, 'd, ID, W, S, N>, ID, Tail<'w, 'd, W, M>, recv::State<'d, Store<W, M>, C>>;
+type Slot<'a, 'w, 'd, ID, W, S, M, N = Setup<'d>> =
+    tail::Slot<'a, Row<'w, 'd, ID, W, S, N>, ID, Tail<'w, 'd, W, M>>;
 type Receive<'a, 'd, ID, W, M, C = ()> = recv::Borrow<'a, 'd, ID, Store<W, M>, C>;

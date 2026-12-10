@@ -1,4 +1,5 @@
-use dope_core::driver::{receive::credit, route::Identity};
+use dope_core::driver::{route::Identity, schedule::maint};
+use std::ops::ControlFlow;
 
 use crate::network::wire::{self, failure};
 
@@ -45,8 +46,8 @@ pub trait Runtime<'w, 'd: 'w, W: wire::Spec + 'w, ID: Identity + 'w> {
         false
     }
 
-    fn take_ready(&mut self) -> Option<credit::Held<'d, ID>> {
-        None
+    fn retry_ready(&mut self, _: maint::Work<'_, 'd>) -> ControlFlow<()> {
+        ControlFlow::Continue(())
     }
 
     fn try_open(&mut self) -> Result<Option<Opened<'w, W, ID>>, Error<'w, W>>;

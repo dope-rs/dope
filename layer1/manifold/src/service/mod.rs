@@ -1,8 +1,11 @@
+use std::{net::SocketAddr, ops::Deref};
+
 use o3::{
     alloc,
     depot::{array, heap},
 };
 
+pub mod address;
 pub mod bindings;
 pub mod observe;
 mod opening;
@@ -131,6 +134,38 @@ impl<E, const N: usize> IntoIterator for Snapshot<E, N> {
 
     fn into_iter(self) -> Self::IntoIter {
         self.endpoints.into_iter()
+    }
+}
+
+/// Immutable discovery result whose type preserves the producer's uniqueness proof.
+pub struct Published<I, A, const N: usize, const UNIQUE: bool = false>(Snapshot<Endpoint<I, A>, N>);
+
+impl<I, A, const N: usize, const UNIQUE: bool> Published<I, A, N, UNIQUE> {
+    pub(crate) fn empty(revision: Revision) -> Self {
+        Self(Snapshot::empty(revision))
+    }
+}
+
+impl<const N: usize> Published<SocketAddr, SocketAddr, N, true> {
+    pub fn literal(revision: Revision, address: SocketAddr) -> Self {
+        Self(Snapshot::from_one(
+            revision,
+            Endpoint::new(address, address),
+        ))
+    }
+}
+
+impl<I, A, const N: usize> From<Snapshot<Endpoint<I, A>, N>> for Published<I, A, N> {
+    fn from(snapshot: Snapshot<Endpoint<I, A>, N>) -> Self {
+        Self(snapshot)
+    }
+}
+
+impl<I, A, const N: usize, const UNIQUE: bool> Deref for Published<I, A, N, UNIQUE> {
+    type Target = Snapshot<Endpoint<I, A>, N>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
 }
 

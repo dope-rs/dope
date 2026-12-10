@@ -1,6 +1,5 @@
 //! Generation-bound request admission and final-link publication.
 
-use credit::Access as _;
 use std::{
     mem::{ManuallyDrop, MaybeUninit},
     task,
@@ -8,7 +7,7 @@ use std::{
 
 use crate::network::conn::egress::{
     self, credit,
-    metadata::{self, pool::store::index::Index},
+    metadata::{self, pool::store},
     reserve::exact,
 };
 use dope_core::driver::{
@@ -23,6 +22,9 @@ use o3::{
 };
 
 use crate::client::{close, conn};
+use store::index::Index;
+
+type Taken<'turn, 'd, B> = store::Taken<'turn, 'd, B, (), <B as data::raw::Payload<'d>>::Position>;
 
 mod sealed;
 
@@ -126,21 +128,21 @@ impl<'turn, 'd, B: data::raw::Payload<'d>, ID: Identity> Requests<'_, 'turn, 'd,
         self.region
     }
 
+    /// Reports whether source credit was released. `Ready(())` means the source is empty.
     pub fn drain_from<W: egress::Weight>(
         &mut self,
         source: fair::raw::Binding<'_, 'd, egress::NonEmpty<B>, W>,
-    ) -> (bool, Result<(), exact::Failure>)
+    ) -> (bool, Result<task::Poll<()>, exact::Failure>)
     where
         B: Unpin,
     {
-        let mut released = false;
-        while let Some(next) = sealed::transfer(self, source) {
-            match next {
-                Ok(()) => released = true,
-                Err(cause) => return (released, Err(cause)),
-            }
-        }
-        (released, Ok(()))
+        let (released, result) = sealed::drain(self, source);
+        let result = match result {
+            Ok(()) => Ok(task::Poll::Ready(())),
+            Err(Refusal::Saturated | Refusal::Exhausted) => Ok(task::Poll::Pending),
+            Err(Refusal::Rejected(cause)) => Err(cause),
+        };
+        (released, result)
     }
 
     pub fn admit(
@@ -148,8 +150,8 @@ impl<'turn, 'd, B: data::raw::Payload<'d>, ID: Identity> Requests<'_, 'turn, 'd,
         value: egress::NonEmpty<B>,
     ) -> Result<Admission<'_, 'turn, 'd, B>, egress::NonEmpty<B>> {
         match self.claim(&value) {
-            Ok((index, geometry)) => Ok(Admission::Ready(
-                self.install::<0, _>(index, geometry, value),
+            Ok((slot, geometry)) => Ok(Admission::Ready(
+                self.install::<0, _>(slot, geometry, value),
             )),
             Err(Refusal::Exhausted) => Err(value),
             Err(Refusal::Saturated) => Ok(Admission::Saturated(value)),
@@ -166,36 +168,40 @@ impl<'turn, 'd, B: data::raw::Payload<'d>, ID: Identity> Requests<'_, 'turn, 'd,
         S: mem::raw::Convert<B, BRANCH>,
         R: Return<Item = egress::NonEmpty<S>>,
     {
-        let (index, geometry) = match self.claim(&value) {
+        let (slot, geometry) = match self.claim(&value) {
             Ok(claim) => claim,
             Err(cause) => {
                 owner.return_item(value);
                 return Err(cause);
             }
         };
-        Ok((owner, self.install::<BRANCH, _>(index, geometry, value)))
+        Ok((owner, self.install::<BRANCH, _>(slot, geometry, value)))
     }
 
-    fn claim<S>(&mut self, value: &egress::NonEmpty<S>) -> Result<(Index<'d>, Geometry), Refusal> {
+    fn claim<S>(
+        &mut self,
+        value: &egress::NonEmpty<S>,
+    ) -> Result<(Taken<'turn, 'd, B>, Geometry), Refusal> {
         let permit = self.permit().ok_or(Refusal::Exhausted)?;
         let geometry = value.geometry();
-        let index = self
+        let slot = self
             .reserve(permit, geometry)
             .map_err(|cause| match cause {
                 Capacity::Waiting => Refusal::Saturated,
                 Capacity::Rejected(cause) => Refusal::Rejected(cause),
             })?;
-        Ok((index, geometry))
+        Ok((slot, geometry))
     }
 
     fn install<const BRANCH: u8, S: mem::raw::Convert<B, BRANCH>>(
         &mut self,
-        index: Index<'d>,
+        slot: Taken<'turn, 'd, B>,
         geometry: Geometry,
         value: egress::NonEmpty<S>,
     ) -> Ready<'_, 'turn, 'd, B> {
         let queue = self.queue;
-        let cell = self.region.borrow_mut(&queue.pool.store.node(index).cell);
+        let (index, node) = slot.into_parts();
+        let cell = self.region.borrow_mut(&node.cell);
         cell.value
             .write((S::into(value.into_inner()), MaybeUninit::new(())));
         cell.initialize(geometry);
@@ -220,47 +226,27 @@ impl<'turn, 'd, B: data::raw::Payload<'d>, ID: Identity> Requests<'_, 'turn, 'd,
         &mut self,
         _permit: app::Permit<'turn, 'd>,
         geometry: Geometry,
-    ) -> Result<Index<'d>, Capacity> {
+    ) -> Result<Taken<'turn, 'd, B>, Capacity> {
         let queue = self.queue;
         let amount = credit::Amount::new(Entries::new(1), geometry.resident());
-        let failure = 'admit: {
-            if !credit::Lane::new(queue).account().fits(amount) {
-                break 'admit exact::Failure::Lane {
-                    lane: queue.lane,
-                    geometry,
-                };
-            }
-            match queue.pool.credit.mode.poll(
-                self.region,
-                queue,
-                credit::Queued::one(geometry.resident()),
-                self.wake,
-            ) {
-                task::Poll::Pending => {
-                    self.state.insert(Flag::Waiting);
-                    return Err(Capacity::Waiting);
-                }
-                task::Poll::Ready(Err(cause)) => {
-                    break 'admit exact::Failure::Tickets {
-                        lane: queue.lane,
-                        cause,
-                    };
-                }
-                task::Poll::Ready(Ok(())) => {}
-            }
-            let Some(index) = queue.pool.store.take_one(self.region) else {
-                let lane = credit::Lane::new(queue);
-                credit::Ready::refund(self.region, lane, lane.account(), amount);
-                break 'admit exact::Failure::Storage {
-                    lane: queue.lane,
-                    geometry,
-                };
-            };
-            self.state.remove(Flag::Waiting);
-            return Ok(index);
+        let poll = if credit::Lane::new(queue).account().fits(amount) {
+            exact::poll(queue, self.region, geometry, self.wake)
+        } else {
+            task::Poll::Ready(Err(exact::Failure::Lane {
+                lane: queue.lane,
+                geometry,
+            }))
         };
-        self.state.remove(Flag::Waiting);
-        Err(Capacity::Rejected(failure))
+        match poll {
+            task::Poll::Pending => {
+                self.state.insert(Flag::Waiting);
+                Err(Capacity::Waiting)
+            }
+            task::Poll::Ready(result) => {
+                self.state.remove(Flag::Waiting);
+                result.map_err(Capacity::Rejected)
+            }
+        }
     }
 
     pub fn close(&mut self, close: close::Directive) {

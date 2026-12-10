@@ -6,26 +6,21 @@ use {
             requests::{self, Requests},
         },
     },
-    dope_core::{
-        driver::route::Id,
-        executor::{Build as _, session::PROPAGATE},
-    },
+    dope_core::{driver::route::Id, executor::session::PROPAGATE},
     dope_manifold::app::env::Bundle,
     dope_net::{link::egress, tcp::Tcp},
-    dope_test::{
-        fibers,
-        harness::{
-            GUARD,
-            observe::Trace,
-            peer,
-            signals::{Gate, Progress as _},
-        },
-        reclaim::Reports,
+    dope_test::harness::{
+        GUARD,
+        observe::Trace,
+        peer,
+        signals::{Gate, Progress as _},
     },
     o3::depot::queue::pool::fair,
     std::{array, cell::Cell, net::Ipv4Addr, rc::Rc, time::Duration},
 };
 pub mod common;
+use dope_test::fibers::Reach as _;
+use dope_test::harness::Executor;
 
 #[test]
 fn credit_grants_source() {
@@ -55,14 +50,11 @@ fn credit_grants_source() {
     let sent = Gate::new();
     let audit = Rc::new(Report::default());
     let config = settings::Config::for_profile::<Profile<2000>>();
-    let mut reports = Reports::new(config, [Id::fixed::<0>()]);
-
-    ().run(
+    Executor::stored(
         config,
         Mailbox::<()>::new(capacity::Count::new(4)),
-        (),
-        &mut reports,
-        |(), storage, core| {
+        [Id::fixed::<0>()],
+        |storage, core| {
             let source = storage.pinned().get_ref();
             let attempts: [_; 4] = array::from_fn(|index| {
                 let target =
@@ -72,8 +64,7 @@ fn credit_grants_source() {
                     .expect("attempt slot")
                     .start(index as u64, target)
             });
-            let app = requests::Lane {
-                audit: audit.clone(),
+            let app = audit.case(requests::Lane {
                 requests: Requests {
                     pending: fair::Lanes::try_new(
                         fair::Plan::new(4, 4).expect("request lanes"),
@@ -89,7 +80,7 @@ fn credit_grants_source() {
                 conn: conn.clone(),
                 moved: moved.clone(),
                 sent: sent.clone(),
-            };
+            });
             let native =
                 engine::Machine::<_, _, _, Bundle<Tcp, Identity, Profile<2000>>, _, _>::prepare(
                     Identity,
@@ -106,8 +97,8 @@ fn credit_grants_source() {
                 .expect("install client");
 
             PROPAGATE
-                .run_for(core, native, Duration::from_secs(2), |app| {
-                    fibers::TEST.try_wait(app, &conn, 4).expect("progress wait");
+                .run(core, native, Duration::from_secs(2), |app| {
+                    app.reach(&conn, 4);
                     let peers = peers.insert(array::from_fn(|index| {
                         servers[index]
                             .accept_for(GUARD)
@@ -119,10 +110,8 @@ fn credit_grants_source() {
                         peer.read_wait(Some(GUARD)).expect("read deadline");
                         peer.write_wait(Some(GUARD)).expect("write deadline");
                     }
-                    fibers::TEST
-                        .try_wait(app, &moved, 4)
-                        .expect("progress wait");
-                    fibers::TEST.try_wait(app, &sent, 4).expect("progress wait");
+                    app.reach(&moved, 4);
+                    app.reach(&sent, 4);
                     for (&(address, marker), &length) in admitted
                         .values()
                         .expect("admitted requests")
@@ -144,9 +133,7 @@ fn credit_grants_source() {
                 let _ = attempt.cancel();
             }
         },
-        |result| result.expect("native storage and retirement"),
     );
-    reports.assert_empty();
     assert!(matches!(audit.faults.values().as_deref(), Ok([])));
     assert_eq!(audit.cancelled.get(), Some(0));
     assert_eq!(next.get(), 4);

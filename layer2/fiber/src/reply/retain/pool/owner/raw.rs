@@ -1,8 +1,11 @@
-use crate::reply::Length;
 use crate::reply::recv;
 use crate::reply::retain::{Claim, grant::amounts, pool::Key};
 use crate::reply::usage::{self, Acquire, amount};
-use o3::mem::{self, rc};
+use crate::reply::{Item, Length};
+use o3::{
+    depot,
+    mem::{self, rc},
+};
 use std::mem::size_of;
 
 #[derive(Default)]
@@ -17,10 +20,7 @@ impl Sum {
         usage::Usage::new(usage::Bytes::new(self.0[2]), self.0[1])
     }
 
-    pub(in crate::reply) fn try_acquire<
-        A: mem::raw::Amount<3, usize> + Into<amounts::Requested>,
-        const KINDS: usize,
-    >(
+    pub(in crate::reply) fn try_acquire<A: mem::raw::Amount<3, usize>, const KINDS: usize>(
         &mut self,
         resident: Key<'_, '_>,
         amount: A,
@@ -97,27 +97,39 @@ impl Sum {
     }
 
     /// # Safety
+    /// The front is charged to this exact resident and sum.
+    pub(in crate::reply) unsafe fn discard<D, A: amount::Amount>(
+        &mut self,
+        key: Key<'_, '_>,
+        front: depot::raw::Front<'_, '_, Item<D, A>, false>,
+    ) {
+        let amount = front.get().1;
+        front.discard();
+        unsafe { self.refund::<false, _>(key, amount) };
+    }
+
+    /// # Safety
     /// The original member remains in this resident's FIFO until its scalar lease is admitted.
-    pub(in crate::reply) unsafe fn try_node<'a, 'd, A: usage::ValueAmount>(
+    pub(in crate::reply) unsafe fn try_node<'a, 'd, const WAKE: bool, A: usage::ValueAmount>(
         &mut self,
         resident: Key<'a, 'd>,
         amount: amounts::Value<A>,
     ) -> Result<Claim<'a, 'd, amounts::Failure<A>>, rc::Error> {
         let lease = resident.try_lease(amount.retained())?;
         // SAFETY: the published lease now carries the still-accounted payload.
-        unsafe { self.detach(resident, amount) };
+        unsafe { self.detach::<WAKE, _>(resident, amount) };
         Ok(lease)
     }
 
     /// # Safety
     /// The retained payload was admitted and published; its data node still belongs to this sum.
-    pub(in crate::reply) unsafe fn detach<A: amount::Amount>(
+    pub(in crate::reply) unsafe fn detach<const WAKE: bool, A: amount::Amount>(
         &mut self,
         resident: Key<'_, '_>,
         amount: amounts::Value<A>,
     ) {
         self.take(amount);
-        resident.refund::<true, _>(amounts::Data);
+        resident.refund::<WAKE, _>(amounts::Data);
     }
 
     fn take<A: mem::raw::Amount<3, usize>>(&mut self, amount: A) {

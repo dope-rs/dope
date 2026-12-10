@@ -5,12 +5,10 @@ use crate::{
     network::{
         conn::{
             pool::{self, pending},
+            setup::Native,
             slot::types,
         },
-        listener::{
-            self, Connections, conn, handler,
-            writer::{memory, timers},
-        },
+        listener::{self, Connections, conn, handler, writer::timers},
         wire,
     },
     timing,
@@ -58,7 +56,8 @@ where
     A: handler::Application<'w, 'd, ID>,
 {
     pub(super) pool: Connections<'w, 'd, ID, A>,
-    pub(super) writes: memory::Arena<'d, ID, A::Egress, A::EgressTag>,
+    pub(super) writes:
+        listener::raw::Arena<'d, ID, A::Egress, A::EgressTag, listener::Connection<'w, 'd, ID, A>>,
     pub(super) deadlines: timers::Schedule<'d, ID>,
 }
 
@@ -68,7 +67,13 @@ where
 {
     pub(super) fn try_new<P: timing::Policy>(
         pool: Connections<'w, 'd, ID, A>,
-        writes: memory::Arena<'d, ID, A::Egress, A::EgressTag>,
+        writes: listener::raw::Arena<
+            'd,
+            ID,
+            A::Egress,
+            A::EgressTag,
+            listener::Connection<'w, 'd, ID, A>,
+        >,
         life: handler::Lifetime,
         times: handler::Timing,
     ) -> Result<Self, heap::Error> {
@@ -90,43 +95,67 @@ pub(super) struct Dispatch<
     A: handler::Application<'w, 'd, ID>,
 > {
     pub(super) app: Pin<&'a mut A>,
-    pub(super) accept: Pin<&'a mut Accept<'watch, 'd, ID>>,
+    pub(super) accept: Pin<&'a mut Accept<'watch, 'd, ID, A::Native>>,
     pub(super) authority: &'a <A::Input as Resources>::Authority<'d>,
     pub(super) runtime: &'a mut <A::Wire as wire::Spec>::Runtime<'w, 'd, ID>,
-    pub(super) writer: Writer<'a, 'd, ID, A::Egress, A::EgressTag>,
+    pub(super) writer:
+        Writer<'a, 'd, ID, A::Egress, A::EgressTag, listener::Connection<'w, 'd, ID, A>>,
 }
 
-pub(super) struct Writer<'a, 'd, ID: Identity, B: data::raw::Payload<'d>, K: Copy> {
+pub(super) struct Writer<'a, 'd, ID: Identity, B: data::raw::Payload<'d>, K: Copy, N: Native<'d>> {
     pub(super) timers: &'a mut timers::Schedule<'d, ID>,
-    pub(super) writes: &'a mut memory::Arena<'d, ID, B, K>,
+    pub(super) writes: &'a mut listener::raw::Arena<'d, ID, B, K, N>,
     pub(super) flights: &'a flight::raw::Slots<'d, ID>,
     pub(super) pending: &'a pending::Queue<'d, ID>,
     pub(super) turn: Turn<'a, 'd>,
 }
 
-impl<'d, ID: Identity + 'd, B: data::raw::Payload<'d>, K: Copy> Writer<'_, 'd, ID, B, K> {
+impl<'d, ID: Identity + 'd, B: data::raw::Payload<'d>, K: Copy, N: Native<'d>>
+    Writer<'_, 'd, ID, B, K, N>
+{
     pub(super) fn scope<'a, 'w: 'a, W, M>(
         &'a mut self,
-        source: &'a mut types::Control<'w, 'd, ID, W>,
+        source: &'a mut types::Control<'w, 'd, ID, W, N>,
         state: &'a mut conn::Control<'d, B, K>,
         key: pool::Key<'d, ID>,
         queue: listener::Queue<'a, 'd, B, K, M>,
-    ) -> conn::Ctx<'a, 'w, 'd, ID, W, B, K, M>
+    ) -> conn::Ctx<'a, 'w, 'd, ID, W, B, K, M, N>
     where
         'd: 'w,
         W: wire::Spec + 'w + 'd,
         M: exec::Mode,
     {
-        let schedule = source.io().has_owner().then_some(&mut *self.timers);
+        let owned = source.io().has_owner();
+        self.scope_owned(source, state, key, queue, owned)
+    }
+
+    pub(super) fn scope_owned<'a, 'w: 'a, W, M>(
+        &'a mut self,
+        source: &'a mut types::Control<'w, 'd, ID, W, N>,
+        state: &'a mut conn::Control<'d, B, K>,
+        key: pool::Key<'d, ID>,
+        queue: listener::Queue<'a, 'd, B, K, M>,
+        owned: bool,
+    ) -> conn::Ctx<'a, 'w, 'd, ID, W, B, K, M, N>
+    where
+        'd: 'w,
+        W: wire::Spec + 'w + 'd,
+        M: exec::Mode,
+    {
+        let schedule = owned.then_some(&mut *self.timers);
         let pending = self.pending.bound(key);
         conn::Ctx {
-            source,
-            state,
             schedule,
-            writes: self.writes,
-            slots: self.flights,
-            pending,
-            queue,
+            egress: conn::Egress {
+                native: conn::NativeEgress {
+                    source,
+                    state,
+                    slots: self.flights,
+                    pending,
+                },
+                writes: self.writes,
+                queue,
+            },
             work: self.turn.app(),
         }
     }
@@ -140,6 +169,8 @@ type Parts<'a, 'watch, 'w, 'd, ID, A> = (
         <A as handler::Application<'w, 'd, ID>>::Wire,
         listener::Record<'w, 'd, A, ID>,
         <A as handler::Application<'w, 'd, ID>>::Input,
+        (),
+        listener::Connection<'w, 'd, ID, A>,
     >,
     &'a mut listener::Egress<'w, 'd, ID, A>,
     Dispatch<'a, 'watch, 'w, 'd, ID, A>,

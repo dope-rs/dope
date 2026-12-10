@@ -1,4 +1,5 @@
 pub mod common;
+use dope_test::fibers::Reach as _;
 
 use std::{
     net::Shutdown,
@@ -73,9 +74,7 @@ fn send_replays_receive() {
                     peer.set_nodelay(true).expect("peer nodelay");
                     peer.write_wait(Some(GUARD)).expect("peer write timeout");
                     peer.write_all(b"A").expect("first input");
-                    fibers::TEST
-                        .try_wait(case, &first, 1)
-                        .expect("drive progress");
+                    case.reach(&first, 1);
                     peer.write_all(b"B").expect("second input");
                     peer.shutdown(Shutdown::Write).expect("peer half-close");
                     fibers::TEST
@@ -87,34 +86,11 @@ fn send_replays_receive() {
                         "a fresh completion overtook the live send owner"
                     );
                     peer.nonblock(true);
-                    let started = Instant::now();
-                    let mut received = 0;
-                    let mut bytes = [0; 4096];
-                    loop {
-                        assert!(started.elapsed() < GUARD, "peer drain timeout");
-                        match peer.read(&mut bytes) {
-                            Ok(0) => break,
-                            Ok(count) => {
-                                assert!(bytes[..count].iter().all(|byte| *byte == 0x5a));
-                                received += count;
-                            }
-                            Err(error) => {
-                                assert!(
-                                    matches!(error, peer::Error::Syscall(error)
-                if error.is_block() || error.is_intr()),
-                                    "read peer: {error:?}"
-                                );
-                                case.drive(fibers::Yield::new()).expect("drive peer");
-                            }
-                        }
-                    }
-                    assert_eq!(received, BODY_LEN);
-                    fibers::TEST
-                        .try_wait(case, &second, 1)
-                        .expect("drive progress");
-                    fibers::TEST
-                        .try_wait(case, &closed, 1)
-                        .expect("drive progress");
+                    let reply = case.drain(&peer);
+                    assert!(reply.iter().all(|byte| *byte == 0x5a));
+                    assert_eq!(reply.len(), BODY_LEN);
+                    case.reach(&second, 1);
+                    case.reach(&closed, 1);
                 },
             )
             .expect("listener lifecycle");
@@ -176,20 +152,14 @@ fn receive_gated<const DRAIN: bool>(gate: bool) {
                 peer.set_nodelay(true).expect("peer nodelay");
                 peer.write_wait(Some(GUARD)).expect("peer write timeout");
                 peer.write_all(b"A").expect("first input");
-                fibers::TEST
-                    .try_wait(case, &first, 1)
-                    .expect("drive progress");
+                case.reach(&first, 1);
                 peer.write_all(b"B").expect("second input");
-                fibers::TEST
-                    .try_wait(case, &prefix, 1)
-                    .expect("drive progress");
+                case.reach(&prefix, 1);
                 fibers::TEST
                     .try_pause(case, Duration::from_millis(100))
                     .expect("drive pause");
                 if !gate {
-                    fibers::TEST
-                        .try_wait(case, &second, 1)
-                        .expect("drive progress");
+                    case.reach(&second, 1);
                 }
                 assert_eq!(
                     &*seen.values().expect("gated observations"),
@@ -201,37 +171,12 @@ fn receive_gated<const DRAIN: bool>(gate: bool) {
                 );
                 assert_eq!(drain.hits(), 0, "prefix progress forged a drain proof");
                 peer.nonblock(true);
-                let started = Instant::now();
-                let mut received = 0;
-                let mut bytes = [0; 4096];
-                loop {
-                    assert!(started.elapsed() < GUARD, "peer drain timeout");
-                    match peer.read(&mut bytes) {
-                        Ok(0) => break,
-                        Ok(count) => {
-                            assert!(bytes[..count].iter().all(|byte| *byte == 0x6b));
-                            received += count;
-                        }
-                        Err(error) => {
-                            assert!(
-                                matches!(error, peer::Error::Syscall(error)
-            if error.is_block() || error.is_intr()),
-                                "read peer: {error:?}"
-                            );
-                            case.drive(fibers::Yield::new()).expect("drive peer");
-                        }
-                    }
-                }
-                assert_eq!(received, BODY_LEN);
-                fibers::TEST
-                    .try_wait(case, &drain, 1)
-                    .expect("drive progress");
-                fibers::TEST
-                    .try_wait(case, &second, 1)
-                    .expect("drive progress");
-                fibers::TEST
-                    .try_wait(case, &closed, 1)
-                    .expect("drive progress");
+                let reply = case.drain(&peer);
+                assert!(reply.iter().all(|byte| *byte == 0x6b));
+                assert_eq!(reply.len(), BODY_LEN);
+                case.reach(&drain, 1);
+                case.reach(&second, 1);
+                case.reach(&closed, 1);
                 assert_eq!(
                     &*seen.values().expect("gated observations"),
                     &if gate {
@@ -282,17 +227,13 @@ fn reservation_tracks_send() {
                 peer.set_nodelay(true).expect("peer nodelay");
                 peer.write_wait(Some(GUARD)).expect("peer write timeout");
                 peer.write_all(b"A").expect("first input");
-                fibers::TEST
-                    .try_wait(case, &first, 1)
-                    .expect("drive progress");
+                case.reach(&first, 1);
                 assert_eq!(&*written.values().expect("write result"), &[true]);
                 fibers::TEST
                     .try_pause(case, Duration::from_millis(100))
                     .expect("drive blocked send");
                 peer.write_all(b"B").expect("second input");
-                fibers::TEST
-                    .try_wait(case, &second, 1)
-                    .expect("drive progress");
+                case.reach(&second, 1);
                 assert_eq!(
                     &*reserves.values().expect("receive reservations"),
                     &[true, false],
@@ -318,13 +259,11 @@ fn reservation_tracks_send() {
             if error.is_block() || error.is_intr()),
                                 "read peer: {error:?}"
                             );
-                            case.drive(fibers::Yield::new()).expect("drive peer");
+                            case.drive((), fibers::Yield::new()).expect("drive peer");
                         }
                     }
                 }
-                fibers::TEST
-                    .try_wait(case, &sent, 1)
-                    .expect("drive progress");
+                case.reach(&sent, 1);
                 assert_eq!(
                     &*released.values().expect("send release"),
                     &[true],
@@ -333,9 +272,7 @@ fn reservation_tracks_send() {
                 peer.nonblock(false);
                 peer.write_all(b"C").expect("completed input");
                 peer.shutdown(Shutdown::Write).expect("peer half-close");
-                fibers::TEST
-                    .try_wait(case, &closed, 1)
-                    .expect("drive progress");
+                case.reach(&closed, 1);
                 peer.nonblock(true);
                 let started = Instant::now();
                 loop {
@@ -351,7 +288,8 @@ fn reservation_tracks_send() {
             if error.is_block() || error.is_intr()),
                                 "read peer EOF: {error:?}"
                             );
-                            case.drive(fibers::Yield::new()).expect("drive peer EOF");
+                            case.drive((), fibers::Yield::new())
+                                .expect("drive peer EOF");
                         }
                     }
                 }

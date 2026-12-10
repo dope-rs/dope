@@ -16,7 +16,7 @@ pub(in crate::network::listener) struct Geometry<M: exec::Mode> {
 }
 
 impl<M: exec::Mode> Geometry<M> {
-    pub(super) fn into_parts(
+    pub(in crate::network::listener) fn into_parts(
         self,
     ) -> (
         Setup<M>,

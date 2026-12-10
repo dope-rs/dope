@@ -1,7 +1,9 @@
 use dope_manifold::network::conn::egress::{self, exec::Fallible};
+use o3::buffer::resident;
 use o3::buffer::write::Sink as _;
+use std::mem::MaybeUninit;
 use std::net::IpAddr;
-use std::{cell::Cell, convert, mem::MaybeUninit, pin::Pin, rc::Rc, time::Duration};
+use std::{cell::Cell, convert, pin::Pin, rc::Rc, time::Duration};
 
 use dope_core::driver::{self, Seed, route::Identity, schedule::ready::task::owner::Identity as _};
 use dope_manifold::network::conn::slot::types::CloseGate;
@@ -54,6 +56,7 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CON
     type Conn = State;
     type Build = convert::Infallible;
     type Wire = Wire;
+    type Native = crate::common::Fixed;
     type WireFailure = Failure;
     type Activity = events::Enabled;
     type Closing = events::Enabled;
@@ -67,6 +70,7 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CON
         self: Pin<&Self>,
         _: &Seed,
         _: Option<&IpAddr>,
+        _: &resident::Budget<'d>,
     ) -> Result<Self::Conn, Self::Build> {
         Ok(State::First)
     }
@@ -74,7 +78,7 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CON
     fn timeout(
         self: Pin<&mut Self>,
         state: &mut State,
-        conn: conn::Ctx<'_, 'w, 'd, ID, Wire, Shared, (), Fallible>,
+        conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
         driver: &mut driver::Local<'d>,
     ) -> handler::Timeout<'d> {
         if matches!(*state, State::Eof) && self.finish.hits() != 0 {
@@ -116,15 +120,15 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CON
     fn receive<'s, R: TryRetain>(
         self: Pin<&mut Self>,
         state: &mut State,
-        mut conn: conn::Ctx<'_, 'w, 'd, ID, Wire, Shared, (), Fallible>,
-        chunk: scoped::Input<'s, 'w, 'd, Wire>,
+        mut conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
+        chunk: Option<scoped::Head<'s, 'w, 'd, Wire>>,
         driver: &mut driver::Local<'d>,
     ) -> Result<Outcome, scoped::Pending<'s>>
     where
         'w: 's,
     {
         let this = self.get_mut();
-        let Some(head) = chunk.head() else {
+        let Some(head) = chunk else {
             (this.observe)(Observation::Empty);
             return Ok(Outcome::Failed(receive::Failure::Contract));
         };
@@ -139,14 +143,14 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CON
             if !CONTROL {
                 this.events
                     .push(Event::Deferred(head.input().as_ref().to_vec()));
-                let mut slot = MaybeUninit::uninit();
-                let result = match write::raw::Output::try_prefix(&mut conn, driver, &mut slot) {
+                let mut backing = MaybeUninit::uninit();
+                let result = match write::raw::Turn::try_prefix(&mut conn, driver, &mut backing) {
                     Ok(mut output) => {
                         if let Err(cause) = output.get_mut().header().write_slice(b"before") {
                             (this.observe)(Observation::Prefix(cause));
                             return Ok(Outcome::Failed(receive::Failure::Contract));
                         }
-                        write::raw::Output::finish(output, write::End::Open);
+                        drop(write::raw::Turn::finish(output, write::End::Open));
                         Ok(())
                     }
                     Err(cause) => Err(cause),
@@ -167,7 +171,7 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CON
                 return Ok(Outcome::Failed(receive::Failure::Contract));
             }
         };
-        next.settle()?;
+        scoped::Head::settle(next)?;
         (this.observe)(Observation::Replay);
         *state = State::Consumed;
         Ok(Outcome::Continue)
@@ -180,7 +184,7 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CON
     fn wake(
         self: Pin<&mut Self>,
         state: &mut State,
-        mut conn: conn::Ctx<'_, 'w, 'd, ID, Wire, Shared, (), Fallible>,
+        mut conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
         driver: &mut driver::Local<'d>,
         reason: events::Wake,
     ) {
@@ -192,14 +196,14 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CON
             this.eof.hit();
             *state = State::Eof;
             if !CONTROL {
-                let mut slot = MaybeUninit::uninit();
-                let result = match write::raw::Output::try_prefix(&mut conn, driver, &mut slot) {
+                let mut backing = MaybeUninit::uninit();
+                let result = match write::raw::Turn::try_prefix(&mut conn, driver, &mut backing) {
                     Ok(mut output) => {
                         if let Err(cause) = output.get_mut().header().write_slice(b"after") {
                             (this.observe)(Observation::Prefix(cause));
                             return;
                         }
-                        write::raw::Output::finish(output, write::End::Open);
+                        drop(write::raw::Turn::finish(output, write::End::Open));
                         Ok(())
                     }
                     Err(cause) => Err(cause),
@@ -244,7 +248,7 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CON
     fn wire_failed<'e>(
         app: Pin<&mut Probe<F, CONTROL>>,
         _: &mut State,
-        conn: conn::Ctx<'e, 'w, 'd, ID, Wire, Shared, (), Fallible>,
+        conn: crate::common::Context<'e, 'w, 'd, ID, Probe<F, CONTROL>>,
         cause: terminal::Error<'w, Wire>,
     ) {
         let (cause, closing) = cause.into_parts();

@@ -1,4 +1,4 @@
-use crate::common::scenario::case::attempt::settle;
+use crate::common::{Source, scenario::case::attempt::settle};
 use dope_manifold::client::app::SendEvents;
 use dope_manifold::network::conn::egress::metadata::Queue;
 use std::{cell::Cell, rc::Rc};
@@ -8,34 +8,30 @@ use dope_manifold::{
     app::receive::{self, limits::Retention},
     client::{
         app::{self, Application, connect, failure::Observed, request, resume},
-        attempt::{self, queue::mailbox},
-        close,
-        conn::{self, open},
+        close, conn,
     },
     network::{
         conn::egress,
         wire::{self, receive::Chunk},
     },
 };
-use dope_net::tcp::Tcp;
 use dope_test::harness::signals::Gate;
 use o3::{base::cell::region, buffer::storage::Shared, mem::slot};
 
-use crate::common::manifold::client::{self, Report};
+use crate::common::manifold::client::Case;
 
 pub struct Rejected {
-    pub(crate) audit: Rc<Report>,
     pub(crate) gate: Gate,
     pub(crate) scoped: Rc<Cell<u32>>,
 }
 
-impl Rejected {
+impl Case<Rejected> {
     pub(crate) fn mark(&self) {
-        self.scoped.set(self.scoped.get() + 1);
+        self.state.scoped.set(self.state.scoped.get() + 1);
     }
 }
 
-impl<'d, ID: Identity + 'd> SendEvents<'d, Shared, ID> for &mut Rejected {
+impl<'d, ID: Identity + 'd> SendEvents<'d, Shared, ID> for &mut Case<Rejected> {
     fn sent(
         self,
         _: conn::Id<'d, ID>,
@@ -50,13 +46,13 @@ impl<'d, ID: Identity + 'd> SendEvents<'d, Shared, ID> for &mut Rejected {
     }
 }
 
-impl<'d, ID: Identity + 'd> app::Prepare<'d, (), Shared, ID> for &mut Rejected {
+impl<'d, ID: Identity + 'd> app::Prepare<'d, (), Shared, ID> for &mut Case<Rejected> {
     fn prepare(self, _: app::Output<'_, 'd, (), Shared, ID>) {
         self.mark();
     }
 }
 
-impl<'w, 'd: 'w, ID: Identity + 'd> Application<'w, 'd, wire::Identity, ID> for Rejected {
+impl<'w, 'd: 'w, ID: Identity + 'd> Application<'w, 'd, wire::Identity, ID> for Case<Rejected> {
     type ConnState = ();
     type Continuation = resume::Complete;
     type Connect = connect::Full;
@@ -116,7 +112,7 @@ impl<'w, 'd: 'w, ID: Identity + 'd> Application<'w, 'd, wire::Identity, ID> for 
     }
 }
 
-impl<'w, 'd: 'w, ID: Identity + 'd> app::Owned<'w, 'd, wire::Identity, ID> for Rejected {
+impl<'w, 'd: 'w, ID: Identity + 'd> app::Owned<'w, 'd, wire::Identity, ID> for Case<Rejected> {
     const RETENTION: Retention = Retention::NONE;
 
     fn chunk(
@@ -132,14 +128,13 @@ impl<'w, 'd: 'w, ID: Identity + 'd> app::Owned<'w, 'd, wire::Identity, ID> for R
 }
 
 impl<'source, 'w, 'd: 'w, ID: Identity + 'd>
-    app::Connected<'w, 'd, wire::Identity, ID, &'source mailbox::Domain<'d, Tcp, (), (), ID>>
-    for Rejected
+    app::Connected<'w, 'd, wire::Identity, ID, Source<'source, 'd, (), ID>> for Case<Rejected>
 {
     fn register(
         &self,
-        _: &conn::Activation<'_, 'd, ID, &'source mailbox::Domain<'d, Tcp, (), (), ID>>,
+        _: &conn::Activation<'_, 'd, ID, Source<'source, 'd, (), ID>>,
     ) -> app::Admission {
-        self.gate.hit();
+        self.state.gate.hit();
         app::Admission::Rejected(close::Directive::cut_final(close::Reason::Local(
             close::LocalOrigin::ResourceFailure,
         )))
@@ -147,7 +142,7 @@ impl<'source, 'w, 'd: 'w, ID: Identity + 'd>
 
     fn connect(
         &mut self,
-        opened: conn::Activation<'_, 'd, ID, &'source mailbox::Domain<'d, Tcp, (), (), ID>>,
+        opened: conn::Activation<'_, 'd, ID, Source<'source, 'd, (), ID>>,
         _: &mut (),
         _: &conn::Closing,
         _: Queue<'_, 'd, Shared>,
@@ -156,35 +151,5 @@ impl<'source, 'w, 'd: 'w, ID: Identity + 'd>
         let (key, _, _, _) = opened.into_parts();
         settle(key, &self.audit.faults);
         self.mark();
-    }
-}
-
-impl<'source, 'w, 'd: 'w, ID: Identity + 'd>
-    app::Exhausted<'w, 'd, wire::Identity, ID, &'source mailbox::Domain<'d, Tcp, (), (), ID>>
-    for Rejected
-{
-    fn exhaust(
-        &mut self,
-        key: attempt::Completion<'_, 'd, ID, &'source mailbox::Domain<'d, Tcp, (), (), ID>>,
-        cause: open::Exhaustion,
-        _: &mut driver::Local<'d>,
-    ) {
-        settle(key, &self.audit.faults);
-        self.audit.faults.record(client::Error::Open(cause));
-    }
-}
-
-impl<'source, 'w, 'd: 'w, ID: Identity + 'd>
-    app::Failed<'w, 'd, wire::Identity, ID, &'source mailbox::Domain<'d, Tcp, (), (), ID>>
-    for Rejected
-{
-    fn failed(
-        &mut self,
-        key: attempt::Completion<'_, 'd, ID, &'source mailbox::Domain<'d, Tcp, (), (), ID>>,
-        cause: attempt::ConnectFault,
-        _: &mut driver::Local<'d>,
-    ) {
-        settle(key, &self.audit.faults);
-        self.audit.faults.record(client::Error::Connect(cause));
     }
 }

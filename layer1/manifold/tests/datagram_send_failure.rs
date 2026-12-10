@@ -8,7 +8,7 @@ use {
         dope_sys::io::reactor::event::kind::Send,
         driver::{
             retained::flight,
-            route::{FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table::Parts},
+            route::{FrameworkTag, KeyTag, Tag, kind},
         },
         executor::session::PROPAGATE,
         io::socket::install::Install,
@@ -23,7 +23,6 @@ use {
         harness::signals::{Gate, Progress as _},
         reclaim::Reports,
     },
-    o3::base::num::Epoch,
     std::{cell::Cell, net, rc::Rc, time::Duration},
 };
 
@@ -100,7 +99,7 @@ fn settles_exact_owner() {
                 (socket, flights, retained)
             };
 
-            let outcome = PROPAGATE.run_for(
+            let outcome = PROPAGATE.run(
                 core,
                 terminal::Observed {
                     endpoint,
@@ -131,14 +130,7 @@ fn settles_exact_owner() {
             assert!(outcome.is_ok(), "application teardown");
         })
         .expect("native lifecycle");
-    assert!(
-        reports
-            .matches_one(&Receive::<KeyTag<0>>(Parts::new(
-                SlotIndex::ZERO,
-                Epoch::INITIAL,
-            )))
-            .expect("reclaim validation")
-    );
+    Receive::<KeyTag<0>>::expect_one(&reports);
 
     assert_eq!(drops.get(), 1, "typed backing is destroyed once");
     let events = events.take();

@@ -1,19 +1,21 @@
-use std::{convert::Infallible, pin::Pin};
+use std::{convert::Infallible, marker::PhantomData, pin::Pin};
 
 use dope_core::driver::{self, route::Identity};
 
-use crate::network::listener::handler::Application;
+use crate::network::listener::{Context, handler::Application};
 use crate::network::{listener::conn, wire::terminal};
 
 pub trait Select<A> {
     type Target;
+    type Send;
     fn get(app: Pin<&mut A>) -> Option<Pin<&mut Self::Target>>;
 }
 
-pub struct Enabled;
+pub struct Enabled<S = ()>(PhantomData<fn() -> S>);
 
-impl<A> Select<A> for Enabled {
+impl<A, S> Select<A> for Enabled<S> {
     type Target = A;
+    type Send = S;
 
     fn get(app: Pin<&mut A>) -> Option<Pin<&mut A>> {
         Some(app)
@@ -22,9 +24,42 @@ impl<A> Select<A> for Enabled {
 
 impl<A> Select<A> for () {
     type Target = Infallible;
+    type Send = ();
 
     fn get(_: Pin<&mut A>) -> Option<Pin<&mut Infallible>> {
         None
+    }
+}
+
+pub trait Sent<'w, 'd: 'w, ID: Identity, A: Application<'w, 'd, ID>> {
+    type Work;
+
+    fn select(state: &A::Conn) -> Option<Self::Work>;
+
+    fn resume(
+        work: Self::Work,
+        app: Pin<&mut A>,
+        state: &mut A::Conn,
+        ctx: Context<'_, 'w, 'd, ID, A>,
+        driver: &mut driver::Local<'d>,
+    );
+}
+
+impl<'w, 'd: 'w, ID: Identity, A: Application<'w, 'd, ID>> Sent<'w, 'd, ID, A> for () {
+    type Work = Wake;
+
+    fn select(_: &A::Conn) -> Option<Self::Work> {
+        A::NOTIFY.then_some(Wake::Sent)
+    }
+
+    fn resume(
+        work: Self::Work,
+        app: Pin<&mut A>,
+        state: &mut A::Conn,
+        ctx: Context<'_, 'w, 'd, ID, A>,
+        driver: &mut driver::Local<'d>,
+    ) {
+        work.dispatch::<ID, A>(app, state, ctx, driver);
     }
 }
 
@@ -39,7 +74,7 @@ pub trait Activity<'w, 'd: 'w, ID: Identity, A: Application<'w, 'd, ID>> {
     fn wake(
         self: Pin<&mut Self>,
         state: &mut A::Conn,
-        ctx: conn::Ctx<'_, 'w, 'd, ID, A::Wire, A::Egress, A::EgressTag, A::EgressMode>,
+        ctx: Context<'_, 'w, 'd, ID, A>,
         driver: &mut driver::Local<'d>,
         reason: Wake,
     );
@@ -49,7 +84,7 @@ impl<'w, 'd: 'w, ID: Identity, A: Application<'w, 'd, ID>> Activity<'w, 'd, ID, 
     fn wake(
         self: Pin<&mut Self>,
         _: &mut A::Conn,
-        _: conn::Ctx<'_, 'w, 'd, ID, A::Wire, A::Egress, A::EgressTag, A::EgressMode>,
+        _: Context<'_, 'w, 'd, ID, A>,
         _: &mut driver::Local<'d>,
         _: Wake,
     ) {
@@ -77,7 +112,7 @@ impl Wake {
         self,
         app: Pin<&mut A>,
         state: &mut A::Conn,
-        ctx: conn::Ctx<'_, 'w, 'd, ID, A::Wire, A::Egress, A::EgressTag, A::EgressMode>,
+        ctx: Context<'_, 'w, 'd, ID, A>,
         driver: &mut driver::Local<'d>,
     ) {
         if let Some(handler) = A::Activity::get(app) {

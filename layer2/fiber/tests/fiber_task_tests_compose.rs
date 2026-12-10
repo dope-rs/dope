@@ -1,5 +1,5 @@
-use dope_test::harness::Executor;
-use o3::base::{Either, num::Epoch};
+use dope_test::{fibers::Harness, harness::Executor};
+use o3::base::Either;
 use std::{
     array,
     cell::Cell,
@@ -11,7 +11,6 @@ use std::{
 
 use dope::core::driver::{
     self,
-    route::{KeyTag, indices::SlotIndex},
     schedule::{self, ready::Capacity},
     settings::Config,
 };
@@ -70,11 +69,7 @@ where
     let admitted = (0..schedule::LIMIT - 3)
         .filter(|_| turn.app().permit().is_some())
         .count();
-    let core = driver.driver_ref();
-    let targets = core.targets::<KeyTag<0>>();
-    let root = core
-        .ready()
-        .make_slot(targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch())?;
+    let root = Harness::try_root(driver.driver_ref())?;
     let polls = {
         let mut context = Context::new(root.target(), turn.app(), &mut *driver);
         array::from_fn(|_| {
@@ -91,12 +86,7 @@ fn awaits_share_ceiling() {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
-            let core = driver.driver_ref();
-            let targets = core.targets::<KeyTag<0>>();
-            let root = core
-                .ready()
-                .make_slot(targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch());
-            let root = (root).expect("ready slot");
+            let root = Harness::try_root(driver.driver_ref()).expect("ready slot");
             let target = root.target();
             let done = Rc::new(Cell::new(0));
             let observed = Rc::clone(&done);
@@ -134,15 +124,7 @@ fn returns_keep_admission() {
                 for _ in 1..schedule::LIMIT {
                     assert!(turn.turn().app().permit().is_some());
                 }
-                let core = driver.driver_ref();
-                let root = core
-                    .ready()
-                    .make_slot(
-                        core.targets::<KeyTag<0>>()
-                            .bind(SlotIndex::ZERO, Epoch::INITIAL)
-                            .dispatch(),
-                    )
-                    .expect("ready slot");
+                let root = Harness::try_root(driver.driver_ref()).expect("ready slot");
                 let entered = Cell::new(0);
                 let mapped = Cell::new(0);
                 let retained = Rc::new(());
@@ -182,13 +164,7 @@ fn lazy_waits_for_admission() {
             for _ in 0..schedule::LIMIT {
                 assert!(turn.turn().app().permit().is_some());
             }
-            let core = driver.driver_ref();
-            let root = core.ready().make_slot(
-                core.targets::<KeyTag<0>>()
-                    .bind(SlotIndex::ZERO, Epoch::INITIAL)
-                    .dispatch(),
-            );
-            let root = (root).expect("ready slot");
+            let root = Harness::try_root(driver.driver_ref()).expect("ready slot");
             let built = Rc::new(Cell::new(0));
             let observed = Rc::clone(&built);
             let mut lazy = pin!(Task::new(dope_fiber::fiber!('_ => async move {
@@ -226,15 +202,7 @@ fn owned_retains_state() {
                 let (_, context, control) = session.split();
                 let turn = control.begin();
                 let driver = context.context();
-                let core = driver.driver_ref();
-                let root = core
-                    .ready()
-                    .make_slot(
-                        core.targets::<KeyTag<0>>()
-                            .bind(SlotIndex::ZERO, Epoch::INITIAL)
-                            .dispatch(),
-                    )
-                    .expect("ready slot");
+                let root = Harness::try_root(driver.driver_ref()).expect("ready slot");
                 let polls = Cell::new(0);
                 let drops = Cell::new(0);
                 {
@@ -287,15 +255,7 @@ fn pins_preserve_admission() {
             for _ in 1..schedule::LIMIT {
                 assert!(turn.turn().app().permit().is_some());
             }
-            let core = driver.driver_ref();
-            let root = core
-                .ready()
-                .make_slot(
-                    core.targets::<KeyTag<0>>()
-                        .bind(SlotIndex::ZERO, Epoch::INITIAL)
-                        .dispatch(),
-                )
-                .expect("ready slot");
+            let root = Harness::try_root(driver.driver_ref()).expect("ready slot");
             let mut fiber = pin!(Task::new(Ready::new(7)));
             let mut borrowed = pin!(Task::new(fiber.as_mut()));
             {
@@ -313,15 +273,7 @@ fn stream_retires_once() {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
-            let core = driver.driver_ref();
-            let root = core
-                .ready()
-                .make_slot(
-                    core.targets::<KeyTag<0>>()
-                        .bind(SlotIndex::ZERO, Epoch::INITIAL)
-                        .dispatch(),
-                )
-                .expect("ready slot");
+            let root = Harness::try_root(driver.driver_ref()).expect("ready slot");
             let state = State::default();
             {
                 let mut stream = pin!(Task::new(Producer::new(&state, true, 7)));
@@ -362,15 +314,7 @@ fn nested_completion() {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
-            let core = driver.driver_ref();
-            let root = core
-                .ready()
-                .make_slot(
-                    core.targets::<KeyTag<0>>()
-                        .bind(SlotIndex::ZERO, Epoch::INITIAL)
-                        .dispatch(),
-                )
-                .expect("ready slot");
+            let root = Harness::try_root(driver.driver_ref()).expect("ready slot");
             let drops = Rc::new(Cell::new(0));
             let polls = Rc::new(Cell::new(0));
             let right = Rc::new(Cell::new(0));
@@ -450,12 +394,7 @@ fn race_resumes_skipped() {
         .try_clean(|scope| {
             {
                 let (_, context, control) = scope.split();
-                let core = context.driver_ref();
-                let targets = core.targets::<KeyTag<0>>();
-                let root = core
-                    .ready()
-                    .make_slot(targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch());
-                let root = (root).expect("ready slot");
+                let root = Harness::try_root(context.driver_ref()).expect("ready slot");
                 let driver = context.context();
                 let left = Rc::new(Cell::new(0));
                 let right = Rc::new(Cell::new(0));
@@ -519,12 +458,7 @@ fn nested_race_restores() {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
-            let core = driver.driver_ref();
-            let targets = core.targets::<KeyTag<0>>();
-            let root = core
-                .ready()
-                .make_slot(targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch());
-            let root = (root).expect("ready slot");
+            let root = Harness::try_root(driver.driver_ref()).expect("ready slot");
             let mut race = pin!(Task::new(Race::new(
                 Race::new(
                     StateProbe {
@@ -596,15 +530,7 @@ fn join_retains_completion() {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
-            let core = driver.driver_ref();
-            let root = core
-                .ready()
-                .make_slot(
-                    core.targets::<KeyTag<0>>()
-                        .bind(SlotIndex::ZERO, Epoch::INITIAL)
-                        .dispatch(),
-                )
-                .expect("ready slot");
+            let root = Harness::try_root(driver.driver_ref()).expect("ready slot");
             let released = Rc::new(Cell::new(0));
             let polls = Rc::new(Cell::new(0));
             let drops = Rc::new(Cell::new(0));

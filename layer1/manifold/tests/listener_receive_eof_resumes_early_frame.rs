@@ -1,7 +1,8 @@
 use dope_manifold::network::wire::terminal;
 pub mod common;
+use dope_test::fibers::Reach as _;
 
-use std::{iter, time::Instant};
+use std::iter;
 
 use common::{
     manifold::listener::defer::preamble::{self, FRAMES, HANDSHAKE, PREFIX},
@@ -9,13 +10,9 @@ use common::{
 };
 use dope_manifold::{app::env::Bundle, timing::Throughput};
 use dope_net::tcp::Tcp;
-use dope_test::{
-    fibers,
-    harness::{
-        GUARD,
-        peer::{self, Peer},
-        signals::{Gate, Progress as _},
-    },
+use dope_test::harness::{
+    peer::Peer,
+    signals::{Gate, Progress as _},
 };
 
 #[test]
@@ -59,37 +56,16 @@ fn eof_resumes_early_frame() {
                 let peer = Peer::at(case.inspect().local_addr())
                     .try_connect()
                     .expect("connect peer");
-                fibers::TEST
-                    .try_wait(case, &admitted, 1)
-                    .expect("admitted early frame");
+                case.reach(&admitted, 1);
                 assert_eq!(wrote.hits(), 0);
                 peer.write_all(HANDSHAKE).expect("final wire input");
-                fibers::TEST
-                    .try_wait(case, &closed, 1)
-                    .expect("flushed EOF close");
+                case.reach(&closed, 1);
                 assert_eq!(eof.hits(), 1);
                 let want: Vec<_> = iter::once(PREFIX)
                     .chain(FRAMES[0].iter().copied())
                     .collect();
                 peer.nonblock(true);
-                let started = Instant::now();
-                let mut reply = Vec::new();
-                let mut bytes = [0; 64];
-                loop {
-                    assert!(started.elapsed() < GUARD, "peer did not observe EOF");
-                    match peer.read(&mut bytes) {
-                        Ok(0) => break,
-                        Ok(count) => reply.extend_from_slice(&bytes[..count]),
-                        Err(error) => {
-                            assert!(
-                                matches!(error, peer::Error::Syscall(error)
-            if error.is_block() || error.is_intr()),
-                                "read peer EOF: {error:?}"
-                            );
-                            case.drive(fibers::Yield::new()).expect("drive peer EOF");
-                        }
-                    }
-                }
+                let reply = case.drain(&peer);
                 assert_eq!(reply, want);
             },
         )

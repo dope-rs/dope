@@ -1,5 +1,6 @@
 use crate::network::wire::receive::Transparent;
 use crate::network::wire::send::{progress, reclaim};
+use dope_core::driver::receive::Target;
 use dope_core::driver::route;
 use std::task::Poll;
 pub mod domain;
@@ -12,6 +13,11 @@ pub mod terminal;
 /// A protocol and route-storage family owned by its enclosing assembly.
 /// Borrowed wire state retains its storage owner independently of the driver brand.
 pub trait Spec: Sized {
+    const IDENTITY: Option<send::Identity<Self>> = None;
+
+    /// Whether wire send operations can wait for shared send capacity.
+    const SEND_CAN_WAIT: bool = true;
+
     type Connection<'d, ID: route::Identity + 'd>: 'd
     where
         Self: 'd;
@@ -52,14 +58,23 @@ pub trait Spec: Sized {
         Poll::Ready(Ok(()))
     }
 
-    fn after_send<'w, ID: route::Identity + 'w>(
+    fn after_send<'a, 'turn, 'w, 'd, ID: route::Identity + 'w>(
         _: &mut Self::Connection<'w, ID>,
-        _: &mut Self::SendStorage<'w>,
-    ) -> (Result<(), terminal::Error<'w, Self>>, send::Availability)
+        done: send::Complete<'a, Self::SendStorage<'w>>,
+        _: terminal::Send<'turn, 'd, terminal::Error<'w, Self>, impl Target<'d>>,
+    ) -> (
+        Option<terminal::Failed<'turn>>,
+        send::Availability,
+        Option<send::raw::Output<'a, Self::SendStorage<'w>>>,
+    )
     where
         Self: 'w,
     {
-        (Ok(()), send::Availability::Unchanged)
+        (
+            None,
+            send::Availability::Unchanged,
+            send::raw::Output::complete(done),
+        )
     }
 
     fn settle_send<'w, ID: route::Identity + 'w>(
@@ -120,6 +135,9 @@ pub trait Spec: Sized {
 pub struct Identity;
 
 impl Spec for Identity {
+    const IDENTITY: Option<send::Identity<Self>> = Some(send::Identity::PLAIN);
+    const SEND_CAN_WAIT: bool = false;
+
     type Connection<'d, ID: route::Identity + 'd>
         = Self
     where

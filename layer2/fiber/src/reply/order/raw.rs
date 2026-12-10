@@ -5,7 +5,7 @@ use crate::reply::{
     recv::Accepted,
     retain::{
         grant::amounts,
-        pool::{self, Key, Owner},
+        pool::{self, Key, owner::Owner},
     },
     usage::Acquire,
 };
@@ -16,67 +16,72 @@ use o3::{
         arena::{linked::fifo::ends, slab},
         capacity,
         index::Initialized,
-        queue::links,
     },
     mem::{self, lease},
 };
-use std::{marker, mem::size_of, num::NonZero, ops::ControlFlow};
+use std::{marker, mem::size_of, ptr};
 type End = Option<reply::raw::EntryKey>;
 
 pub(in crate::reply) struct Lane {
     pub(in crate::reply) ends: ends::Cell<End>,
     pub(in crate::reply) depth: order::Depth,
-    hooks: [links::Hook; 2],
 }
 
 pub struct Queues {
     lanes: array::raw::Block<Lane, capacity::Count>,
-    heads: [links::raw::Cycle; 2],
 }
 
-pub struct Slot<'a, 's, 'd, K> {
+pub struct Slot<'a, 'd, E, K> {
     front: Front<'a>,
     member: &'a mut Member<K>,
-    pub(in crate::reply) key: pool::Key<'s, 'd>,
+    end: &'a mut reply::raw::End<E>,
+    signal: &'a mut reply::raw::Signal<'d>,
 }
 
-impl<'a, 's, 'd, K> Slot<'a, 's, 'd, K> {
-    pub(in crate::reply) const fn new(
+impl<'a, 'd, E, K> Slot<'a, 'd, E, K> {
+    /// # Safety
+    /// All fields belong to the selected front and its end is Open.
+    pub(in crate::reply) unsafe fn new<const N: usize>(
         front: Front<'a>,
-        member: &'a mut Member<K>,
-        key: pool::Key<'s, 'd>,
-    ) -> Self {
-        Self { front, member, key }
+        entry: &'a mut reply::raw::Entry<'d, E, K, N>,
+    ) -> (Self, &'a mut Owner<N>) {
+        (
+            Self {
+                front,
+                member: &mut entry.member,
+                end: &mut entry.state.end,
+                signal: &mut entry.signal,
+            },
+            &mut entry.state.owner,
+        )
     }
 
-    pub(in crate::reply) fn finish(self, signal: &mut reply::raw::Signal<'d>) -> order::Depth {
-        self.completed(signal).into()
-    }
-
-    pub fn completed(self, signal: &'a mut reply::raw::Signal<'d>) -> Removed<'a, 's, 'd, K> {
-        self.key.cancel_entry();
-        self.remove(After::Wake(signal))
-    }
-
-    pub(in crate::reply) unsafe fn drained(
+    pub(in crate::reply) fn complete<const ACK: bool>(
         self,
-        lane: pool::Lane<'s, 'd>,
-    ) -> Removed<'a, 's, 'd, K> {
-        let after = if self.key.state().is_vacant() {
-            After::Retire(self.front.key().index(), lane)
+        cutoff: Option<order::Cutoff>,
+    ) -> (order::Depth, bool) {
+        let clear = cutoff
+            .is_some_and(|cutoff| cutoff.is_empty() || cutoff.key() == Some(self.front.key()));
+        let end = if ACK {
+            reply::raw::End::Acknowledged
         } else {
-            After::Done
+            reply::raw::End::Complete
         };
-        self.remove(after)
+        (self.close(end).into(), clear)
     }
 
-    pub(in crate::reply) fn detached(self) -> Removed<'a, 's, 'd, K> {
-        self.remove(After::Done)
+    /// # Safety
+    /// The wait has been cleared and this value owns the exact transferred amount.
+    pub unsafe fn fail<'s>(self, value: E, amount: amounts::Failure) -> Removed<'a, 's, 'd, K> {
+        self.close(reply::raw::End::Failed(reply::raw::Failed {
+            value,
+            amount,
+        }))
     }
 
-    fn remove(self, after: After<'a, 's, 'd>) -> Removed<'a, 's, 'd, K> {
-        let (depth, tag) = self.front.pop(self.member);
-        Removed { depth, tag, after }
+    fn close<'s>(self, end: reply::raw::End<E>) -> Removed<'a, 's, 'd, K> {
+        unsafe { ptr::write(self.end, end) };
+        unsafe { self.front.pop(self.member, After::Wake(self.signal)) }
     }
 }
 
@@ -86,7 +91,7 @@ pub struct Removed<'a, 's, 'd, K> {
     tag: Option<K>,
     after: After<'a, 's, 'd>,
 }
-enum After<'a, 's, 'd> {
+pub(in crate::reply) enum After<'a, 's, 'd> {
     Wake(&'a mut reply::raw::Signal<'d>),
     Retire(reply::raw::Index, pool::Lane<'s, 'd>),
     Done,
@@ -131,15 +136,25 @@ impl Lane {
     }
 }
 
-impl Front<'_> {
+impl<'a> Front<'a> {
     pub(in crate::reply) const fn key(&self) -> reply::raw::EntryKey {
         self.key
     }
 
-    pub(in crate::reply) fn pop<K>(self, member: &mut Member<K>) -> (order::Depth, Option<K>) {
+    /// # Safety
+    /// The member is the entry selected by this front.
+    pub(in crate::reply) unsafe fn pop<'s, 'd, K>(
+        self,
+        member: &mut Member<K>,
+        after: After<'a, 's, 'd>,
+    ) -> Removed<'a, 's, 'd, K> {
         unsafe { depot::raw::EndsPop::advance(&self.lane.ends, member.next) };
         self.lane.depth.0 = capacity::Count::new(self.lane.depth.0.raw() - 1);
-        (self.lane.depth, member.tag.take())
+        Removed {
+            depth: self.lane.depth,
+            tag: member.tag.take(),
+            after,
+        }
     }
 }
 
@@ -157,24 +172,9 @@ impl Queues {
                     ))
                 }
                 .into();
-                let (_, tag) = front.pop(unsafe { &mut (*entry).member });
-                drop(tag);
+                drop(unsafe { front.pop(&mut (*entry).member, After::Done) });
             }
         }
-    }
-}
-
-fn lane(index: links::Index) -> reply::raw::LaneIndex {
-    // SAFETY: every member was initialized within this layout's lane domain.
-    unsafe { depot::raw::Compact::from_raw(index.raw()) }
-}
-
-// SAFETY: each indexed lane retains two stable, disjoint hook families.
-unsafe impl<const N: usize> depot::raw::Hooks<N> for Queues {
-    unsafe fn hook_raw(&self, index: links::Index) -> &links::Hook {
-        const { assert!(N < 2) };
-        // SAFETY: the caller retains this exact initialized lane index.
-        &unsafe { self.lanes.get_unchecked(index.get()) }.hooks[N]
     }
 }
 
@@ -183,18 +183,11 @@ impl Queues {
         layout: layout::Layout<ONE>,
     ) -> Result<Self, alloc::Error> {
         let count = capacity::Count::new(layout.lane_count().get());
-        let lanes = array::raw::Block::try_new(count, ())?.init(|index| {
-            let index = NonZero::<u32>::MIN.saturating_add(index as u32).into();
-            Lane {
-                ends: ends::Cell::empty(),
-                depth: order::Depth::ZERO,
-                hooks: [index; 2].map(links::Hook::new),
-            }
+        let lanes = array::raw::Block::try_new(count, ())?.repeat_with(|| Lane {
+            ends: ends::Cell::empty(),
+            depth: order::Depth::ZERO,
         });
-        Ok(Self {
-            lanes,
-            heads: [const { links::raw::Cycle::new() }; 2],
-        })
+        Ok(Self { lanes })
     }
 
     pub(in crate::reply) fn view(&self, index: reply::raw::LaneIndex) -> &Lane {
@@ -205,44 +198,6 @@ impl Queues {
     pub(in crate::reply) fn route(&mut self, index: reply::raw::LaneIndex) -> &mut Lane {
         // SAFETY: the arena admits lanes against this immutable layout.
         unsafe { self.lanes.get_unchecked_mut(index.get()) }
-    }
-
-    pub(in crate::reply) fn deactivate(&mut self, lane: reply::raw::LaneIndex) {
-        self.remove::<0>(lane);
-        self.remove::<1>(lane);
-    }
-
-    pub(in crate::reply) fn contains<const N: usize>(&self, lane: reply::raw::LaneIndex) -> bool {
-        let member = links::Index::from(lane);
-        // SAFETY: the caller's admitted reply lane belongs to this queue's stable store.
-        member.is_linked(unsafe { depot::raw::Hooks::<N>::hook_raw(self, member) })
-    }
-
-    pub(in crate::reply) fn next<const N: usize>(&mut self) -> Option<reply::raw::LaneIndex> {
-        const { assert!(N < 2) };
-        let head = self.heads[N].first()?;
-        // SAFETY: only this exact hook family enters the reciprocal ring.
-        unsafe { self.heads[N].advance::<N>(self, head) };
-        Some(lane(head))
-    }
-
-    pub(in crate::reply) fn insert<const N: usize>(
-        &self,
-        lane: reply::raw::LaneIndex,
-    ) -> ControlFlow<()> {
-        if self.contains::<N>(lane) {
-            return ControlFlow::Break(());
-        }
-        // SAFETY: this exact hook is vacant and its family's ring is reciprocal.
-        unsafe { self.heads[N].push::<N>(self, lane.into()) };
-        ControlFlow::Continue(())
-    }
-
-    pub(in crate::reply) fn remove<const N: usize>(&self, lane: reply::raw::LaneIndex) {
-        if self.contains::<N>(lane) {
-            // SAFETY: membership belongs exclusively to this hook family's ring.
-            unsafe { self.heads[N].unlink::<false, N>(self, lane.into()) };
-        }
     }
 }
 
@@ -262,7 +217,7 @@ impl<'a, 's, 'd, A, const KINDS: usize> Refund<'a, 's, 'd, A, KINDS> {
         accepted: [Option<Accepted>; KINDS],
     ) -> Result<mem::Lease<Self, lease::Open>, Acquire>
     where
-        A: mem::raw::Amount<3, usize> + Into<amounts::Requested>,
+        A: mem::raw::Amount<3, usize>,
     {
         owner.sum.try_acquire(key, amount, accepted)?;
         Ok(mem::Lease::open(

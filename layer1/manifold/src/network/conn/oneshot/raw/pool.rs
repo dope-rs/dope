@@ -20,10 +20,17 @@ use dope_core::{
     },
 };
 use dope_net::link::egress::data;
-use o3::depot::{
-    arena::slab::{self, external::errors, lookup},
-    heap,
-    queue::indexed::fifo,
+use o3::{
+    base::num::Epoch,
+    depot::{
+        arena::slab::{
+            self,
+            external::{Vacant, errors, shared},
+            lookup,
+        },
+        heap,
+        queue::indexed::fifo,
+    },
 };
 
 use o3::mem::slot;
@@ -35,7 +42,7 @@ where
 {
     pub(super) routes: routes::Routes<'d, ID>,
     pub(super) flights: flight::raw::Slots<'d, ID>,
-    pub(super) slots: table::CellSlab<oneshot::raw::Cell<'d, A, Address, B>, ID>,
+    pub(super) slots: shared::Storage<oneshot::raw::Cell<'d, A, Address, B>, Epoch, ID>,
     pub(super) retries: fifo::List<routes::Local<'d, ID>, indices::SlotIndex>,
     pub(super) deadlines: Deadlines<'d>,
 }
@@ -51,7 +58,8 @@ where
         driver: &mut driver::Local<'d>,
     ) -> Result<Self, dope_net::Resource> {
         let routes = routes::Routes::try_new(base, cap, driver)?;
-        let slots = table::CellSlab::try_new(cap).map_err(dope_net::Resource::Allocation)?;
+        let slots =
+            shared::Storage::try_new(cap.count()).map_err(dope_net::Resource::Allocation)?;
         let retries = fifo::List::try_count(cap).map_err(dope_net::Resource::Allocation)?;
         let shape = heap::raw::Capacity::<_, u32, (), _, true>::try_new(cap.count())
             .map_err(dope_net::Resource::Heap)?;
@@ -135,7 +143,7 @@ where
 
         let oneshot::raw::Access { slot, position } =
             self.try_access(index).map_err(Rejection::Outside)?;
-        let vacant = match slot.vacancy() {
+        let vacant = match Vacant::allocated(slot) {
             Ok(vacant) => vacant,
             Err(slab::Vacancy::Full) => return Err(Rejection::Busy(Busy::Slot)),
             Err(slab::Vacancy::IdentityExhausted) => {

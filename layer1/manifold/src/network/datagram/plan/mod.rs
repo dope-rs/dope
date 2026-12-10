@@ -24,38 +24,13 @@ pub(in crate::network::datagram) enum Invalid {
     Route(table::Invalid),
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum Retention {
-    Bytes(usize),
-    Slots(num::NonZero<usize>),
-}
-
-impl Retention {
-    fn resolve(self, receive: settings::Receive) -> Result<usize, crate::ConfigError> {
-        match self {
-            Self::Bytes(bytes) => Ok(bytes),
-            Self::Slots(slots) => {
-                let bytes = receive.buffer_len().widen();
-                slots
-                    .checked_mul(bytes)
-                    .map(num::NonZero::get)
-                    .ok_or(crate::ConfigError::DatagramReceiveCapacity { slots, bytes })
-            }
-        }
-    }
-
-    const fn is_empty(self) -> bool {
-        matches!(self, Self::Bytes(0))
-    }
-}
-
 /// Validated bounds for one datagram endpoint.
 #[derive(Clone, Copy)]
 pub struct Config {
     pending_sends: bounds::Pending,
     retained_send_bytes: usize,
     in_flight_sends: bounds::Flights,
-    retained_receive: Retention,
+    retained_receive: Option<num::NonZero<usize>>,
 }
 
 impl Config {
@@ -73,26 +48,20 @@ impl Config {
             pending_sends: pending,
             retained_send_bytes: bytes,
             in_flight_sends: flight,
-            retained_receive: Retention::Bytes(0),
+            retained_receive: None,
         })
-    }
-
-    /// Bounds driver receive storage retained beyond its dispatch turn.
-    pub fn retain_recv(mut self, bytes: usize) -> Self {
-        self.retained_receive = Retention::Bytes(bytes);
-        self
     }
 
     /// Bounds retained packets using the final shared driver's physical slot size.
     pub fn retain_slots(mut self, slots: num::NonZero<usize>) -> Self {
-        self.retained_receive = Retention::Slots(slots);
+        self.retained_receive = Some(slots);
         self
     }
 
     pub(super) const fn domains(&self) -> settings::Domain {
         match (
             self.retained_send_bytes == 0,
-            self.retained_receive.is_empty(),
+            self.retained_receive.is_none(),
         ) {
             (true, true) => settings::Domain::ZERO,
             (false, false) => settings::Domain::fixed::<2>(),
@@ -137,14 +106,20 @@ impl<ID: Identity, M: send::Mode> Plan<ID, M> {
         driver: &mut driver::Local<'d>,
     ) -> Result<datagram::Prepared<'d, ID, B, M>, creation::Error> {
         let config = self.config;
-        let retained = config
-            .retained_receive
-            .resolve(driver.receive())
-            .map_err(creation::Error::Config)?;
+        let bytes = driver.receive().buffer_len().widen();
+        let retained =
+            match config.retained_receive {
+                Some(slots) => slots.checked_mul(bytes).map(num::NonZero::get).ok_or(
+                    creation::Error::Config(crate::ConfigError::DatagramReceiveCapacity {
+                        slots,
+                        bytes,
+                    }),
+                )?,
+                None => 0,
+            };
         let budget = datagram::Prepared::<ID, B, M>::budget(config.retained_send_bytes, driver)?;
         let retain =
             packet::Retainer::new(datagram::Prepared::<ID, B, M>::budget(retained, driver)?);
-        let bytes = driver.receive().buffer_len().widen();
         let space = driver.driver_ref().targets();
         let pending = pending::Pending::try_new(config.pending_sends.into_table(), budget)
             .map_err(creation::Error::Allocation)?;

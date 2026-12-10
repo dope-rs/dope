@@ -67,21 +67,27 @@ where
                 break 'parse Err(Failure::Contract);
             }
         }
-        loop {
+        let cause = loop {
             if !close.status().is_receiving() {
                 break 'parse Ok(());
             }
+            if N::DRIVER_ADMISSION {
+                match conn.prepare(work, false) {
+                    Ok(true) => {}
+                    Ok(false) => break 'parse Ok(()),
+                    Err(cause) => break cause,
+                }
+            }
             let again = match app.decode(conn, output, &storage.budget, work, close, driver) {
                 Ok(again) => again,
-                Err(cause) => {
-                    conn.continuation = response::raw::Pending::default();
-                    break 'parse Err(cause);
-                }
+                Err(cause) => break cause,
             };
             if !again || !matches!(conn.continuation, response::raw::Pending::Idle(_)) {
                 break 'parse Ok(());
             }
-        }
+        };
+        conn.continuation = response::raw::Pending::default();
+        Err(cause)
     };
     if result.is_err() || matches!(conn.continuation, response::raw::Pending::Idle(_)) {
         conn.discard(app.codec());
@@ -96,7 +102,7 @@ where
                 rearm.queue();
             }
             if wake {
-                control.io().ready_handle().activate();
+                control.io().receiver().activate();
             }
         }
     }
@@ -209,7 +215,7 @@ where
         ))
     }
 
-    fn receive<'turn>(
+    fn receive<'turn, const FRESH: bool>(
         mut active: super::Active<'_, 'w, 'd, ID, N, W>,
         ingress: super::Ingress<'_, '_, 'w, 'd, ID, W>,
         chunk: Chunk<'w, 'd, W>,
@@ -239,7 +245,7 @@ where
             }
         };
         let (_, close, ..) = &ingress;
-        app.received(
+        app.received::<FRESH>(
             receipt,
             prefix,
             output.id,
@@ -313,6 +319,10 @@ where
             reason = close.rule.reason();
             if matches!(phase, ClosePhase::Retiring) {
                 if matches!(reason, close::Reason::Remote) {
+                    if N::DRIVER_ADMISSION && conn.admit(&mut work).is_pending() {
+                        pending.wake();
+                        return task::Poll::Pending;
+                    }
                     match app.decode_eof(
                         conn,
                         output,

@@ -1,18 +1,22 @@
 use dope_core::dope_sys::io::{
-    reactor::event::{Entry, Item, Retryable, kind},
+    reactor::{
+        complete::flags::Flow,
+        event::{Retryable, kind},
+    },
     socket::Create,
 };
-use dope_core::driver::{
-    receive::{Exhausted, Stale, credit::error::Arm},
-    result,
-    retained::flight,
-    route::{Identity, table::conn},
+use dope_core::{
+    driver::{
+        receive::{Exhausted, Stale, credit::error::Arm},
+        result,
+        route::{self, table::conn},
+    },
+    io::transfer::{self, progress},
 };
 use o3::{depot::queue::tagged::entry, mem::rc};
 
-use crate::network::conn::pool;
 use crate::network::conn::slot::transmit;
-use crate::network::conn::{Consumed, Source};
+use crate::network::conn::{Source, egress::metadata::pool::store::index::Index};
 
 #[derive(Clone, Copy, Debug)]
 pub enum ConnectError {
@@ -22,32 +26,6 @@ pub enum ConnectError {
     Connect(dope_core::Errno),
     State(rc::Error),
     Receive(dope_core::Errno),
-}
-
-pub enum Socket<'d, ID: Identity, X> {
-    Pending,
-    Failed {
-        key: pool::Key<'d, ID>,
-        attempt: X,
-        cause: ConnectError,
-    },
-    Stale,
-}
-
-pub enum Connect<'d, ID: Identity, X, A> {
-    Connected {
-        key: pool::Key<'d, ID>,
-        attempt: X,
-        peer: A,
-    },
-    Failed {
-        key: pool::Key<'d, ID>,
-        attempt: X,
-        cause: ConnectError,
-    },
-    Cancelled {
-        key: pool::Key<'d, ID>,
-    },
 }
 
 #[derive(Debug)]
@@ -69,18 +47,6 @@ pub enum Disposition {
     Parked(ParkRecv),
     Stale(Stale),
     Drop,
-}
-
-pub enum Dispatch<E> {
-    /// The live receive owner consumed this completion without an application event.
-    Settled,
-    Ready(E, ControlRecv),
-    Deferred,
-    Retired,
-    Observed(E, ControlRecv),
-    Stale(Stale),
-    Rejected(E, ParkError),
-    Missing,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -106,11 +72,21 @@ pub enum ParkRecv {
 #[must_use = "an observed receive completion must be delivered or dropped"]
 pub enum Completion<'d, R = ()> {
     Data(Data<'d, R>),
-    Eof(Entry<flight::Complete<'d>, kind::Recv, Item<()>>),
-    Cancelled(Entry<flight::Complete<'d>, kind::Recv, Item<()>>),
-    Exhausted(Entry<flight::Complete<'d>, kind::Recv, Item<Exhausted<'d>>>),
-    Starved(Entry<flight::Complete<'d>, kind::Recv, Item<Retryable>>),
-    Failed(Entry<flight::Complete<'d>, kind::Recv, Item<dope_core::Errno>>),
+    Control(Buffered<'d>),
+}
+
+pub struct Buffered<'d>(
+    pub(crate) route::Erased<'d, kind::Recv>,
+    pub(crate) Flow,
+    pub(crate) Deferred<'d>,
+);
+
+pub(crate) enum Deferred<'d> {
+    Eof,
+    Cancelled,
+    Exhausted(Exhausted<'d>),
+    Starved(Retryable),
+    Failed(dope_core::Errno),
 }
 
 #[must_use = "observed receive data must be delivered, deferred, or dropped"]
@@ -181,13 +157,13 @@ impl<E> SendFailure<E> {
 
 /// The send result at its retained publication owner.
 #[must_use = "the send outcome must be dispatched"]
-pub enum SendOutcome {
+pub(crate) enum SendOutcome<'d, C> {
     Direct {
-        consumed: Consumed,
+        completed: C,
     },
     DirectClosed,
-    Queued,
-    WriteShutdown,
+    Queued((Index<'d>, transfer::NonZero)),
+    Settled,
     Terminal,
     Deferred,
     Rejected {
@@ -215,5 +191,8 @@ const _: () = {
     assert!(
         std::mem::size_of::<SendFailure<result::SubmitError>>() <= std::mem::size_of::<usize>()
     );
-    assert!(std::mem::size_of::<SendOutcome>() <= 3 * std::mem::size_of::<usize>());
+    assert!(
+        std::mem::size_of::<SendOutcome<'static, progress::raw::Confirmed>>()
+            <= 3 * std::mem::size_of::<usize>()
+    );
 };

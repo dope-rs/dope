@@ -1,12 +1,8 @@
 use dope_core::executor::session::PROPAGATE;
 pub mod common;
+use dope_test::fibers::Reach as _;
 
-use std::{
-    cell::Cell,
-    net::Shutdown,
-    rc::Rc,
-    time::{Duration, Instant},
-};
+use std::{cell::Cell, net::Shutdown, rc::Rc, time::Duration};
 
 use common::{
     manifold::listener::{
@@ -33,10 +29,9 @@ use dope_net::tcp::Tcp;
 use dope_runtime::random;
 use dope_test::harness::Executor;
 use dope_test::{
-    fibers,
     harness::{
         GUARD,
-        peer::{self, Half, Peer},
+        peer::{Half, Peer},
         signals::{Gate, Progress as _},
     },
     reclaim::Reports,
@@ -85,7 +80,7 @@ fn shutdown_keeps_close() {
                 .build(logic, &watch, session.driver())
                 .expect("install listener");
             let addr = listener.local_addr();
-            let result = PROPAGATE.run_for(
+            let result = PROPAGATE.run(
                 session,
                 Cancel {
                     listener,
@@ -99,12 +94,8 @@ fn shutdown_keeps_close() {
                         .with(
                             |stream| Half::try_run(stream, b"x"),
                             |peer| {
-                                fibers::TEST
-                                    .try_wait(app, &close, 1)
-                                    .expect("drive progress");
-                                fibers::TEST
-                                    .try_wait(app, &done, 1)
-                                    .expect("drive progress");
+                                app.reach(&close, 1);
+                                app.reach(&done, 1);
                                 assert_eq!(
                                     peer.finish().expect("peer finish").expect("peer I/O"),
                                     b"!"
@@ -176,27 +167,7 @@ fn half_close_before_gate() {
                 peer.write_all(b"x").expect("write request");
                 peer.shutdown(Shutdown::Write).expect("peer half-close");
                 peer.nonblock(true);
-                let started = Instant::now();
-                let mut reply = Vec::new();
-                let mut bytes = [0; 64];
-                loop {
-                    assert!(
-                        started.elapsed() < GUARD,
-                        "peer did not observe EOF before gate release"
-                    );
-                    match peer.read(&mut bytes) {
-                        Ok(0) => break,
-                        Ok(count) => reply.extend_from_slice(&bytes[..count]),
-                        Err(error) => {
-                            assert!(
-                                matches!(error, peer::Error::Syscall(error)
-            if error.is_block() || error.is_intr()),
-                                "read peer EOF: {error:?}"
-                            );
-                            case.drive(fibers::Yield::new()).expect("drive peer EOF");
-                        }
-                    }
-                }
+                let reply = case.drain(&peer);
                 assert_eq!(reply, b"!");
                 assert_eq!(
                     close.hits(),
@@ -206,12 +177,8 @@ fn half_close_before_gate() {
                 );
                 assert_eq!(done.hits(), 0, "EOF must precede retirement");
                 peer_eof.hit();
-                fibers::TEST
-                    .try_wait(case, &close, 1)
-                    .expect("drive progress");
-                fibers::TEST
-                    .try_wait(case, &done, 1)
-                    .expect("drive progress");
+                case.reach(&close, 1);
+                case.reach(&done, 1);
             },
         )
         .expect("listener lifecycle");
@@ -261,12 +228,8 @@ fn eof_waits_for_release() {
                     .with(
                         |stream| Half::try_run(stream, b"x"),
                         |peer| {
-                            fibers::TEST
-                                .try_wait(case, &close, 1)
-                                .expect("drive progress");
-                            fibers::TEST
-                                .try_wait(case, &done, 1)
-                                .expect("drive progress");
+                            case.reach(&close, 1);
+                            case.reach(&done, 1);
                             assert!(
                                 peer.finish()
                                     .expect("peer finish")
@@ -319,12 +282,10 @@ fn publishes_eof() {
                     .expect("connect peer");
                 peer.write_all(b"close before eof observation")
                     .expect("write request");
-                fibers::TEST
-                    .try_wait(case, &wire.chunk, 1)
-                    .expect("chunk wait");
+                case.reach(&wire.chunk, 1);
                 peer.shutdown(Shutdown::Write).expect("peer half-close");
-                fibers::TEST.try_wait(case, &close, 1).expect("close wait");
-                fibers::TEST.try_wait(case, &done, 1).expect("retired wait");
+                case.reach(&close, 1);
+                case.reach(&done, 1);
                 assert!(Peer::try_read_all(&peer).expect("peer response").is_empty());
             },
         )

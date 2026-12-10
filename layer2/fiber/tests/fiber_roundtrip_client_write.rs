@@ -48,13 +48,11 @@ fn keeps_following_writes() {
                         let port = store
                             .machine(core.driver())
                             .expect("connector machine must be constructed");
-                        let conn = store.handle();
-
                         let driven = PROPAGATE
-                            .run_for(core, port, scenario::TIMEOUT, |app| {
-                                let opened = app.drive(conn.connect(addr))?;
+                            .run(core, port, scenario::TIMEOUT, |app| {
+                                let opened = app.drive((), store.connect(addr))?;
                                 let mut io = opened.ok().expect("client connection must succeed");
-                                let sent = app.drive(dope_fiber::fiber!('_ => async move {
+                                let sent = app.drive((), dope_fiber::fiber!('_ => async move {
                             let output = fibers::TEST.poll_once(io.write_all(b"discarded")).await;
                             assert!(output.is_none());
                             io.write_all(b"kept").await?;
@@ -103,12 +101,10 @@ fn writes_after_receive_eof() {
                 {
                     let port = store.machine(core.driver())
                         .expect("connector machine must be constructed");
-                    let conn = store.handle();
-
-                    let driven = PROPAGATE.run_for(core, port, scenario::TIMEOUT, |app| {
-                        let opened = app.drive(conn.connect(addr))?;
+                    let driven = PROPAGATE.run(core, port, scenario::TIMEOUT, |app| {
+                        let opened = app.drive((), store.connect(addr))?;
                         let mut io = opened.ok().expect("client connection must succeed");
-                        app.drive(dope_fiber::fiber!('_ => async move {
+                        app.drive((), dope_fiber::fiber!('_ => async move {
                             let mut tail = Vec::new();
                             while let Some(mut chunk) = io.read().await.ok().expect("receive must succeed") {
                                 chunk.try_copy_to(&mut tail, usize::MAX).expect("consume tail");

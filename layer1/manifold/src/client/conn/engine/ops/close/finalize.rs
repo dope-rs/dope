@@ -1,13 +1,11 @@
+use crate::client::AttemptError;
 use crate::client::attempt::Contract as _;
 use dope_core::driver::{self, route::Identity, schedule::clock};
 
 use crate::{
     client::{
         app,
-        attempt::{
-            self, mode,
-            queue::{mailbox, storage},
-        },
+        attempt::{self, mode, queue::mailbox},
         close, deadline,
     },
     network::wire,
@@ -68,7 +66,7 @@ where
         match ctrl.close(owner) {
             Ok(Some(receipt)) => app.failed(receipt, cause, driver),
             Ok(None) => {}
-            Err(error) => <storage::Error<attempt::Tag<'d, ID>> as attempt::Report<
+            Err(error) => <AttemptError<'d, ID> as attempt::Report<
                 'w,
                 'd,
                 W,
@@ -84,7 +82,7 @@ where
         owner: attempt::Id<'d, ID>,
         _: close::Reason,
         _: (),
-    ) -> Result<(), storage::Error<attempt::Tag<'d, ID>>> {
+    ) -> Result<(), AttemptError<'d, ID>> {
         ctrl.disconnect(owner)
     }
 }

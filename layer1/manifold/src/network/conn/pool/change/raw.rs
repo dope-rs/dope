@@ -1,14 +1,20 @@
+use crate::network::Setup;
 use crate::network::conn::egress::storage;
-use dope_core::dope_sys::io::reactor::event::Report;
 use std::{
     mem::{ManuallyDrop, MaybeUninit},
     ptr,
 };
 
 use crate::network::wire;
-use crate::network::wire::{domain, send};
+use crate::network::wire::{
+    domain,
+    receive::{Policy, reserve::Kind as _},
+    send,
+};
+use dope_core::dope_sys::io::reactor::event::Report;
 use dope_core::driver::{
-    self, life,
+    self,
+    life::finish::Finish,
     retained::flight,
     route::{
         Identity, lease,
@@ -30,48 +36,9 @@ use crate::network::conn::{
         pending::Queue,
         recv::{input, storage::tail},
     },
+    setup,
     slot::types,
 };
-
-pub(crate) enum Native<'d> {
-    Creating(ptr::NonNull<handles::Creation<'d>>),
-    Descriptor(ptr::NonNull<handles::Descriptor<'d>>),
-}
-
-impl<'d> Native<'d> {
-    /// # Safety
-    /// The quiescent retired resident exclusively owns this field; its enclosing engine must not be dropped.
-    pub(crate) unsafe fn consume(
-        self,
-        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) {
-        match self {
-            Self::Creating(value) => {
-                // SAFETY: the original resident transfers its selected field's
-                // destruction right only after native preparation is quiescent.
-                let owner = unsafe {
-                    slot::raw::Vacant::new(
-                        &mut *value.as_ptr().cast::<MaybeUninit<handles::Creation<'d>>>(),
-                    )
-                    .assume_init()
-                };
-                handles::Creation::detach(owner);
-            }
-            Self::Descriptor(value) => {
-                // SAFETY: the retired resident owns this initialized descriptor.
-                let owner = unsafe {
-                    slot::raw::Vacant::new(
-                        &mut *value
-                            .as_ptr()
-                            .cast::<MaybeUninit<handles::Descriptor<'d>>>(),
-                    )
-                    .assume_init()
-                };
-                driver.release(owner);
-            }
-        }
-    }
-}
 
 pub(crate) struct Storage<
     'd,
@@ -112,13 +79,13 @@ impl<'d, ID: Identity, B: data::raw::Payload<'d>, K: Copy, const IOV: usize, D: 
         })
     }
 
-    pub(crate) fn prepare<'w, W, S, M, R, C>(
+    pub(crate) fn prepare<'w, W, S, M, R, C, N: setup::Native<'d>>(
         self,
         retain: domain::Retained,
         bytes: domain::Resident,
         end: R,
         driver: &mut driver::Local<'d>,
-    ) -> pool::Admission<'w, 'd, ID, W, S, M, B, K, IOV, D, O, C>
+    ) -> pool::Admission<'w, 'd, ID, W, S, M, B, K, IOV, D, O, C, N>
     where
         'd: 'w,
         ID: 'w,
@@ -128,7 +95,7 @@ impl<'d, ID: Identity, B: data::raw::Payload<'d>, K: Copy, const IOV: usize, D: 
     {
         let capacity = self.capacity;
         let slab = tail::Table::<
-            ManuallyDrop<types::Entry<'w, 'd, ID, W, S>>,
+            ManuallyDrop<types::Entry<'w, 'd, ID, W, S, N>>,
             ID,
             pool::Tail<'w, 'd, W, M>,
             _,
@@ -163,15 +130,16 @@ pub(crate) struct Prepared<
     D: demand::Mode,
     O,
     C,
+    N = Setup<'d>,
 > {
-    slab: pool::Resident<'w, 'd, ID, W, S, M, C>,
+    slab: pool::Resident<'w, 'd, ID, W, S, M, C, N>,
     egress: storage::Storage<'d, ID, B, K, IOV, D, O>,
     runtime: W::Runtime<'w, 'd, ID>,
     pending: Queue<'d, ID>,
 }
 
-impl<'w, 'd, ID, W, S, M, B, K, const IOV: usize, D, O, C>
-    Prepared<'w, 'd, ID, W, S, M, B, K, IOV, D, O, C>
+impl<'w, 'd, ID, W, S, M, B, K, const IOV: usize, D, O, C, N: setup::Native<'d>>
+    Prepared<'w, 'd, ID, W, S, M, B, K, IOV, D, O, C, N>
 where
     ID: Identity + 'w,
     W: wire::Spec + 'w + 'd,
@@ -185,7 +153,10 @@ where
         flights: flight::Need<ID>,
         files: table::Capacity,
         driver: &mut driver::Local<'d>,
-    ) -> Result<outbound::Prepared<'d, ID, A, Self>, Resource> {
+    ) -> Result<outbound::Prepared<'d, ID, A, Self>, Resource>
+    where
+        N: setup::Native<'d, Fd = handles::Descriptor<'d>>,
+    {
         let slots = self.slab.capacity();
         if files.count().get() < slots.count().get() {
             return Err(Resource::Config(
@@ -211,7 +182,7 @@ where
         mut self,
         route: lease::Claim<'d, ID>,
         flights: flight::raw::Slots<'d, ID>,
-    ) -> pool::Connections<'w, 'd, ID, W, S, M, B, K, IOV, D, O, C> {
+    ) -> pool::Connections<'w, 'd, ID, W, S, M, B, K, IOV, D, O, C, N> {
         self.slab.access().advance_to(route.next_epoch());
         let keys = pool::Keyspace::from_claim(&route);
         let Self {
@@ -231,37 +202,74 @@ where
     }
 }
 
-pub(crate) unsafe fn drop_state<'w, 'd: 'w, ID: Identity + 'w, W: wire::Spec + 'w, S>(
-    conn: *mut types::Entry<'w, 'd, ID, W, S>,
+pub(crate) unsafe fn drop_state<'w, 'd: 'w, ID: Identity + 'w, W: wire::Spec + 'w, S, N>(
+    conn: *mut types::Entry<'w, 'd, ID, W, S, N>,
 ) {
     unsafe { ptr::drop_in_place(ptr::addr_of_mut!((*conn).state)) };
 }
 
+/// # Safety
+/// The initialized withdrawn entry and drained receive borrow must belong to the same quiescent connection.
+pub(crate) unsafe fn finish<'a, 'b, 'w, 'd: 'w, ID, W, S, M, C: 'b, N: setup::Native<'d>>(
+    entry: &'a mut MaybeUninit<ManuallyDrop<types::Entry<'w, 'd, ID, W, S, N>>>,
+    recv: pool::Receive<'b, 'd, ID, W, M, C>,
+    pending: &Queue<'d, ID>,
+    runtime: &mut W::Runtime<'w, 'd, ID>,
+    finish: &mut Finish<'_, 'd, impl Report<Event = crate::Reported>>,
+) -> slot::Occupied<'a, S>
+where
+    ID: Identity + 'w,
+    W: wire::Spec + 'w + 'd,
+    M: input::Mode<W>,
+{
+    let entry = entry
+        .as_mut_ptr()
+        .cast::<types::Entry<'w, 'd, ID, W, S, N>>();
+    // SAFETY: the withdrawn slot owns both initialized fields with disjoint destruction rights.
+    let key = recv.rearm.key();
+    let (send, close) = unsafe { release::<false, _, _>(&raw mut (*entry).control, key) };
+    if let Err(cause) = close {
+        finish.close_error(key.target(), cause);
+    }
+    pending.retire(key);
+    drop(recv.storage);
+    <W::Receive as Policy<W>>::Reserve::release::<ID>(send, runtime);
+    // SAFETY: only the state remains initialized and the returned loan retains its backing.
+    unsafe { slot::raw::Vacant::new(&mut *(&raw mut (*entry).state).cast()).assume_init() }
+}
+
+/// # Safety
+/// The withdrawn row owns an initialized control whose native work has retired.
 pub(crate) unsafe fn release<
     'w,
     'd: 'w,
-    const CLOSED: bool,
+    const NORMAL: bool,
     ID: Identity + 'w,
     W: wire::Spec + 'w,
 >(
-    control: *mut types::Control<'w, 'd, ID, W>,
-) -> send::Availability {
+    control: *mut types::Control<'w, 'd, ID, W, impl setup::Native<'d>>,
+    key: pool::Key<'d, ID>,
+) -> (send::Availability, Result<(), dope_core::Errno>) {
     unsafe {
+        let native = &raw mut (*control).engine.establish;
+        let mut close = Ok(());
+        if NORMAL {
+            close = setup::raw::Release::retire::<true, _>(native, key.target().dispatch());
+        }
         let send = slot::raw::Vacant::new(
             &mut *ptr::addr_of_mut!((*control).send).cast::<MaybeUninit<W::SendStorage<'w>>>(),
         )
         .assume_init();
         let released = <W::SendStorage<'w> as send::Store>::release(send);
-        if CLOSED {
-            ptr::drop_in_place(&raw mut (*control).engine.recv);
-            ptr::drop_in_place(&raw mut (*control).engine.lifecycle);
-            ptr::drop_in_place(&raw mut (*control).engine.active);
-            ptr::drop_in_place(&raw mut (*control).engine.discard);
-        } else {
-            ptr::drop_in_place(&raw mut (*control).engine);
+        ptr::drop_in_place(&raw mut (*control).engine.recv);
+        ptr::drop_in_place(&raw mut (*control).engine.lifecycle);
+        ptr::drop_in_place(&raw mut (*control).engine.active);
+        ptr::drop_in_place(&raw mut (*control).engine.discard);
+        if !NORMAL {
+            close = setup::raw::Release::retire::<false, _>(native, key.target().dispatch());
         }
         ptr::drop_in_place(ptr::addr_of_mut!((*control).terminal));
         ptr::drop_in_place(ptr::addr_of_mut!((*control).wire));
-        released
+        (released, close)
     }
 }

@@ -100,12 +100,12 @@ impl<'d, T, ID: Identity, S, P: storage::raw::Mode, R> Table<T, ID, S, recv::Sta
         })
     }
 
-    pub(crate) fn reserve<'a>(
+    pub(crate) fn grant<'a>(
         &'a mut self,
         queue: &pending::Queue<'d, ID>,
         capacity: conn::Capacity,
-    ) -> Result<storage::Vacant<'a, 'd, T, ID, S, P, R>, slab::Vacancy> {
-        let entry = queue.reserve(&mut self.slab, capacity)?;
+    ) -> Result<storage::Grant<'a, 'd, T, ID, S, P, R>, slab::Vacancy> {
+        let entry = queue.grant(&mut self.slab, capacity)?;
         Ok(storage::raw::Row {
             entry,
             tail: &mut self.tail,
@@ -113,10 +113,11 @@ impl<'d, T, ID: Identity, S, P: storage::raw::Mode, R> Table<T, ID, S, recv::Sta
         })
     }
 
-    pub(crate) fn detach(&self, credit: Credit<'_, 'd>) {
+    pub(crate) fn finish(&self, credit: Credit<'_, 'd>) -> Option<table::Capacity> {
         if let Some(storage) = P::credits::<R>(&self.storage.storage) {
             credit.detach(storage);
         }
+        (!self.slab.is_empty()).then(|| self.slab.capacity())
     }
 
     pub(crate) fn pending(&self) -> usize {

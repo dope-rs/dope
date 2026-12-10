@@ -21,7 +21,7 @@ use crate::{
         },
         wire,
     },
-    service::{self, discover, observe, sync},
+    service::{Published, discover, observe, sync},
 };
 
 pub(crate) trait Cycle<'d> {
@@ -163,13 +163,17 @@ where
     }
 }
 
-impl<'w, 'd: 'w, ID: Identity + 'd, N, R, I, O, E, const ENDPOINTS: usize, S, H> Cycle<'d>
+impl<'w, 'd: 'w, ID: Identity + 'd, N, R, I, O, E, const ENDPOINTS: usize, S, H, const UNIQUE: bool>
+    Cycle<'d>
     for Pooled<'w, 'd, ID, N, E, R, I, ENDPOINTS, discover::Refreshing<'d, S, O>, side::Disabled, H>
 where
     N: session::Parser<'w, 'd, E::Wire, ID>,
     S: discover::Output
         + discover::RefreshAt<'d>
-        + discover::PollAt<'d, I, <E::Transport as Transport>::Addr, ENDPOINTS>,
+        + discover::PollAt<
+            'd,
+            Snapshot = Published<I, <E::Transport as Transport>::Addr, ENDPOINTS, UNIQUE>,
+        >,
     R: sync::Policy,
     I: Eq,
     E: env::Spec,
@@ -232,7 +236,9 @@ where
                             .source
                             .refresh_at(now, discover::Reason::Failure(cause));
                     }
-                    let action = discover::PollAt::poll_at(&mut refresh.source, token, now);
+                    let mut slot = None;
+                    let action =
+                        discover::PollAt::poll_at(&mut refresh.source, token, now, &mut slot);
                     let (snapshot, poll_at) = match action {
                         discover::Action::Published {
                             snapshot,
@@ -241,13 +247,12 @@ where
                         } => {
                             refresh
                                 .observer
-                                .resolved(&refresh.source, &snapshot, metadata);
+                                .resolved(&refresh.source, snapshot, metadata);
                             (snapshot, poll_at)
                         }
                         discover::Action::Expired { revision, poll_at } => {
-                            let snapshot = service::Snapshot::empty(revision);
                             refresh.observer.expired(&refresh.source, revision);
-                            (snapshot, poll_at)
+                            (slot.insert(Published::empty(revision)), poll_at)
                         }
                         discover::Action::Pending { poll_at } => {
                             refresh.poll_at = poll_at;

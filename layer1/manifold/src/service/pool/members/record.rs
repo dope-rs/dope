@@ -22,7 +22,7 @@ pub(super) struct Health {
 }
 
 #[derive(Debug)]
-pub(super) struct Exhausted;
+pub(in crate::service::pool) struct Exhausted;
 
 impl Health {
     const fn new() -> Self {

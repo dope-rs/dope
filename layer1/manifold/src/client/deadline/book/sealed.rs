@@ -8,6 +8,6 @@ pub(super) fn entry<'a, 'd, ID: Identity>(
     owner: &'a mut Book<'d, ID>,
     source: &types::Control<'_, 'd, ID, impl wire::Spec>,
 ) -> Entry<'a, 'd, ID> {
-    // SAFETY: only primary-pool controls use this book, allocated from that primary capacity.
+    // SAFETY: the book belongs to this primary pool. Close clears the timer before releasing the row.
     unsafe { owner.entries.entry(source) }
 }

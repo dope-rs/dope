@@ -1,4 +1,5 @@
 use dope::core::{driver::settings::Config, executor::session::PROPAGATE};
+use dope_test::fibers::Reach as _;
 pub mod common;
 
 use std::{array, cell::Cell};
@@ -15,11 +16,7 @@ use dope::manifold::service::bindings::failures;
 use dope::manifold::timing::Balanced;
 use dope::net::tcp::Tcp;
 use dope_test::harness::Executor;
-use dope_test::{
-    fibers,
-    harness::{observe::Trace, peer::TcpScript, scenario, signals::Gate},
-    reclaim::Reports,
-};
+use dope_test::harness::{observe::Trace, peer::TcpScript, scenario, signals::Gate};
 use o3::depot::capacity;
 
 #[test]
@@ -35,59 +32,52 @@ fn connection_selects_lane() {
             let ready = Gate::new();
             let checked = Cell::new(false);
             let setup = Config::for_profile::<Balanced>();
-            let mut reports = Reports::new(setup, [Id::fixed::<0>()]);
-            Executor((), setup)
-                .try_run(&mut reports, |session| {
-                    let errors = Trace::new();
-                    let source = Domain::<Tcp, (), (), KeyTag<0>>::try_new(
-                        capacity::Count::new(2),
-                        &mut session.driver().storage(),
-                    )
-                    .expect("attempt source");
-                    let attempts = array::from_fn::<_, 2, _>(|_| {
-                        source
-                            .try_reserve()
-                            .expect("attempt")
-                            .start((), StreamTarget::new(&server.addr(), option::Set::EMPTY))
-                    });
-                    let client =
-                        engine::Machine::<_, _, _, Bundle<Tcp, Identity, Balanced>>::prepare(
-                            Identity,
-                            (
-                                (),
-                                failures::Root,
-                                position::Session {
-                                    connected: &ready,
-                                    checked: &checked,
-                                    errors: &errors,
-                                },
-                            ),
-                            &source,
-                            side::Disabled,
-                            (
-                                side::Capacities::standard(Capacity::fixed::<2>()),
-                                Default::default(),
-                                None,
-                            ),
-                            session.driver(),
-                        )
-                        .expect("client machine");
-                    PROPAGATE
-                        .run_for(session, client, scenario::TIMEOUT, |app| {
-                            fibers::TEST
-                                .try_wait(app, &ready, 2)
-                                .expect("connection progress");
-                            assert!(checked.get(), "second connection checked");
-                        })
-                        .expect("client teardown");
-                    for attempt in attempts {
-                        let _ = attempt.cancel();
-                    }
-                    let faults = errors.values().expect("client observations");
-                    assert!(faults.is_empty(), "{faults:?}");
-                })
-                .expect("driver lifecycle");
-            reports.assert_empty();
+            Executor::audit(setup, [Id::fixed::<0>()], |session| {
+                let errors = Trace::new();
+                let source = Domain::<Tcp, (), (), KeyTag<0>>::try_new(
+                    capacity::Count::new(2),
+                    &mut session.driver().storage(),
+                )
+                .expect("attempt source");
+                let attempts = array::from_fn::<_, 2, _>(|_| {
+                    source
+                        .try_reserve()
+                        .expect("attempt")
+                        .start((), StreamTarget::new(&server.addr(), option::Set::EMPTY))
+                });
+                let client = engine::Machine::<_, _, _, Bundle<Tcp, Identity, Balanced>>::prepare(
+                    Identity,
+                    (
+                        (),
+                        failures::Root,
+                        position::Session {
+                            connected: &ready,
+                            checked: &checked,
+                            errors: &errors,
+                        },
+                    ),
+                    &source,
+                    side::Disabled,
+                    (
+                        side::Capacities::standard(Capacity::fixed::<2>()),
+                        Default::default(),
+                        None,
+                    ),
+                    session.driver(),
+                )
+                .expect("client machine");
+                PROPAGATE
+                    .run(session, client, scenario::TIMEOUT, |app| {
+                        app.reach(&ready, 2);
+                        assert!(checked.get(), "second connection checked");
+                    })
+                    .expect("client teardown");
+                for attempt in attempts {
+                    let _ = attempt.cancel();
+                }
+                let faults = errors.values().expect("client observations");
+                assert!(faults.is_empty(), "{faults:?}");
+            });
             server.finish().expect("connected peers");
         },
     )

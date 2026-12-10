@@ -1,4 +1,4 @@
-use dope_test::harness::Executor;
+use dope_test::{fibers::Harness, harness::Executor};
 use std::{cell::Cell, pin::pin, rc::Rc, task::Poll};
 
 use dope::core::driver::{
@@ -36,13 +36,7 @@ fn indexed_construction() {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
-            let core = driver.driver_ref();
-            let root = core.ready().make_slot(
-                core.targets::<KeyTag<0>>()
-                    .bind(SlotIndex::ZERO, Epoch::INITIAL)
-                    .dispatch(),
-            );
-            let root = (root).expect("ready slot");
+            let root = Harness::try_root(driver.driver_ref()).expect("ready slot");
             let target = root.target();
             let pool = Pool::<8>::try_new(RootWaker::from(target));
             let mut pool = (pool).expect("indexed batch pool");
@@ -96,13 +90,7 @@ fn construction_has_ceiling() {
     Executor((), Config::for_profile::<Throughput>())
         .try_clean(|session| {
             let driver = session.driver();
-            let core = driver.driver_ref();
-            let root = core.ready().make_slot(
-                core.targets::<KeyTag<0>>()
-                    .bind(SlotIndex::ZERO, Epoch::INITIAL)
-                    .dispatch(),
-            );
-            let root = (root).expect("ready slot");
+            let root = Harness::try_root(driver.driver_ref()).expect("ready slot");
             let parent = RootWaker::from(root.target());
 
             let (inline, (allocs, bytes)) = Tracker::usage(|| Pool::<8>::try_new(parent));
@@ -149,12 +137,7 @@ fn batches_share_ceiling() {
             const WIDTH: usize = 64;
             const BATCHES: usize = schedule::LIMIT / WIDTH;
 
-            let core = driver.driver_ref();
-            let targets = core.targets::<KeyTag<0>>();
-            let root = core
-                .ready()
-                .make_slot(targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch());
-            let root = (root).expect("ready slot");
+            let root = Harness::try_root(driver.driver_ref()).expect("ready slot");
             let target = root.target();
             let polls = Rc::new(Cell::new(0));
             let domain = Pool::<WIDTH>::try_new(RootWaker::from(target));
@@ -162,7 +145,7 @@ fn batches_share_ceiling() {
 
             {
                 let mut context = Context::new(target, turn.turn().app(), &mut *driver);
-                let (allocs, bytes) = Tracker::during(|| {
+                Tracker::no_alloc(|| {
                     for _ in 0..BATCHES {
                         let fibers = from_fn(|index| Probe {
                             polls: Rc::clone(&polls),
@@ -177,7 +160,6 @@ fn batches_share_ceiling() {
                         );
                     }
                 });
-                assert_eq!((allocs, bytes), (0, 0));
                 assert_eq!(polls.get(), BATCHES * WIDTH);
 
                 let fibers = from_fn(|index| Probe {
@@ -264,12 +246,7 @@ fn nested_wake_reaches_root() {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
-            let core = driver.driver_ref();
-            let dispatch = core
-                .targets::<KeyTag<0>>()
-                .bind(SlotIndex::ZERO, Epoch::INITIAL)
-                .dispatch();
-            let root = core.ready().make_slot(dispatch).expect("root slot");
+            let root = Harness::try_root(driver.driver_ref()).expect("root slot");
             let target = root.target();
             let mut inner = Pool::<1>::try_new(RootWaker::from(target)).expect("inner pool");
             let mut outer = Pool::<1>::try_new(RootWaker::from(target)).expect("outer pool");
@@ -336,12 +313,7 @@ fn rejects_foreign_wake() {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
-            let core = driver.driver_ref();
-            let dispatch = core
-                .targets::<KeyTag<0>>()
-                .bind(SlotIndex::ZERO, Epoch::INITIAL)
-                .dispatch();
-            let root = core.ready().make_slot(dispatch).expect("root slot");
+            let root = Harness::try_root(driver.driver_ref()).expect("root slot");
             let target = root.target();
             let mut pool = Pool::<2>::try_new(target.into()).expect("two task credits");
             let mut cx = Context::new(target, turn.turn().app(), driver);

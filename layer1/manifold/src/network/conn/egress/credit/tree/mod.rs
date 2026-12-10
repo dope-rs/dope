@@ -1,13 +1,13 @@
 use std::num;
 
-use dope_net::link::egress;
+use dope_net::link::egress::{self, lane};
 
 mod edit;
 
 use edit::Edit;
 
 use crate::network::conn::egress::credit::{self, demand::Demand};
-pub(in crate::network::conn::egress::credit) use sealed::nodes::{Nodes, Waiting};
+pub(in crate::network::conn::egress::credit) use sealed::nodes::Nodes;
 
 mod sealed;
 
@@ -25,6 +25,35 @@ impl Index {
 
     pub(in crate::network::conn::egress::credit) const fn offset(self) -> usize {
         (self.0.get() - 1) as usize
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+#[repr(transparent)]
+pub(super) struct Waiting(Index);
+
+impl Waiting {
+    pub(super) fn fits(self, nodes: &Nodes<'_>, shared: credit::Amount) -> bool {
+        let node = nodes.get(self.0);
+        let entries = match node.entries {
+            Entries::Zero => 0,
+            Entries::One => 1,
+            Entries::Two => 2,
+        };
+        egress::Entries::new(entries) <= shared.entries() && node.resident <= shared.resident()
+    }
+
+    pub(super) const fn lane(self) -> lane::Lane {
+        lane::Lane::at(self.0.0)
+    }
+
+    pub(super) const fn offset(self) -> usize {
+        self.0.offset()
+    }
+
+    /// The record at this index must be waiting in its original tree.
+    pub(super) const unsafe fn linked(index: Index) -> Self {
+        Self(index)
     }
 }
 

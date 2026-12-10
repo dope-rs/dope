@@ -1,47 +1,13 @@
 //! Type-selected raw receive discard.
 
 use dope_core::io::{transfer, transfer::Length as _};
-use o3::buffer::write::consume::Consume as _;
 use receive::mode;
 
 use crate::network::wire::receive;
 
-mod state;
+mod sealed;
 
-pub use state::State;
-
-/// A non-empty raw receive prefix owned by one discard request.
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(transparent)]
-pub struct Prefix(transfer::NonZero);
-
-impl Prefix {
-    pub const ONE: Self = Self(transfer::NonZero::fixed_size::<1>());
-
-    /// Seals an already-proved non-zero length.
-    pub const fn new(bytes: transfer::NonZero) -> Self {
-        Self(bytes)
-    }
-
-    /// Admits a nonzero prefix that fits the transfer ABI bound.
-    pub const fn try_new(bytes: usize) -> Option<Self> {
-        match transfer::NonZero::try_new(bytes) {
-            Some(bytes) => Some(Self(bytes)),
-            None => None,
-        }
-    }
-
-    /// Seals a compile-time non-empty logical prefix.
-    pub const fn fixed<const BYTES: usize>() -> Self {
-        Self(transfer::NonZero::fixed_size::<BYTES>())
-    }
-
-    fn consume(self, bytes: &mut crate::Received<'_>) -> Option<Self> {
-        let total = transfer::Len::from_nonzero(self.0);
-        let used = transfer::Len::prefix(bytes.consume_max(total.into_raw()), total);
-        total.checked_sub(used).map(Self)
-    }
-}
+pub use sealed::state::State;
 
 /// Storage and operations selected by a wire's raw receive capability.
 /// Wires select a capability marker rather than supplying policy objects.
@@ -53,7 +19,7 @@ pub trait Policy: mode::Flag {
     const STATE: Self::State;
 
     /// Starts discarding an exact raw prefix.
-    fn begin(state: &mut Self::State, prefix: Prefix) -> Start;
+    fn begin(state: &mut Self::State, prefix: transfer::NonZero) -> Start;
 
     /// Reports whether the connection still owns an incomplete raw prefix.
     fn is_pending(state: &Self::State) -> bool;
@@ -71,7 +37,7 @@ pub enum Start {
     Closing,
     Unsupported {
         /// Exact raw-prefix length rejected by this capability.
-        requested: Prefix,
+        requested: transfer::NonZero,
     },
 }
 
@@ -80,7 +46,7 @@ impl Policy for mode::Disabled {
 
     const STATE: Self::State = ();
 
-    fn begin(state: &mut Self::State, prefix: Prefix) -> Start {
+    fn begin(state: &mut Self::State, prefix: transfer::NonZero) -> Start {
         let () = *state;
         Start::Unsupported { requested: prefix }
     }
@@ -98,9 +64,9 @@ impl Policy for mode::Disabled {
 impl Policy for mode::Enabled {
     type State = State;
 
-    const STATE: Self::State = State::EMPTY;
+    const STATE: State = State { remaining: None };
 
-    fn begin(state: &mut Self::State, prefix: Prefix) -> Start {
+    fn begin(state: &mut State, prefix: transfer::NonZero) -> Start {
         if state.remaining.is_some() {
             return Start::Busy;
         }
@@ -108,27 +74,25 @@ impl Policy for mode::Enabled {
         Start::Started
     }
 
-    fn is_pending(state: &Self::State) -> bool {
+    fn is_pending(state: &State) -> bool {
         state.remaining.is_some()
     }
 
-    fn consume(state: &mut Self::State, bytes: &mut crate::Received<'_>) -> Option<bool> {
-        let finished = if let Some(prefix) = state.remaining {
-            state.remaining = prefix.consume(bytes);
-            state.remaining.is_none()
+    fn consume(state: &mut State, bytes: &mut crate::Received<'_>) -> Option<bool> {
+        if let Some(limit) = state.remaining {
+            state.consume(bytes, limit)
         } else {
-            false
-        };
-        bytes.len().is_zero().then_some(finished)
+            bytes.len().is_zero().then_some(false)
+        }
     }
 }
 
 const _: () = {
     use std::mem;
 
-    assert!(mem::size_of::<Prefix>() == mem::size_of::<transfer::NonZero>());
-    assert!(mem::size_of::<Option<Prefix>>() == mem::size_of::<transfer::NonZero>());
     assert!(mem::size_of::<<mode::Disabled as Policy>::State>() == 0);
-    assert!(mem::size_of::<<mode::Enabled as Policy>::State>() == mem::size_of::<Prefix>());
-    assert!(mem::size_of::<Start>() == 2 * mem::size_of::<Prefix>());
+    assert!(
+        mem::size_of::<<mode::Enabled as Policy>::State>() == mem::size_of::<transfer::NonZero>()
+    );
+    assert!(mem::size_of::<Start>() == 2 * mem::size_of::<transfer::NonZero>());
 };

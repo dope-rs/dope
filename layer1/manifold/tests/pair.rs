@@ -1,10 +1,7 @@
 use {
     dope_core::io::transfer,
     dope_manifold::network::conn::egress::{self, pair},
-    dope_net::link::egress::{
-        Charge,
-        data::{self, raw::Payload as _},
-    },
+    dope_net::link::egress::data::{self, raw::Payload as _},
     dope_test::alloc::Tracker,
     o3::buffer::{
         self, pool,
@@ -65,11 +62,12 @@ fn remeasures_empty_owners() {
         prefix.try_append(head).expect("prefix bytes").commit();
         let resident = buffer::Residency::resident(&prefix) + buffer::Residency::resident(&body);
         let pair = pair::Source::try_new(prefix, body).ok().expect("pair");
-        let charge = pair.as_inner().charge();
+        let (wire, charge) = pair.as_inner().measure::<true>();
+        assert_eq!(wire, 4);
         assert_eq!(charge.logical_bytes, logical);
         assert_eq!(charge.owners, owners);
         assert_eq!(charge.resident_bytes, resident);
-        assert_eq!(Charge::of(pair.as_inner()), pair.charge());
+        assert_eq!(pair.as_inner().extent::<true>(), pair.charge());
         assert!(egress::NonEmpty::<_, bound::AtMost<0>>::try_bound(pair.into_inner()).is_err());
     }
 }
@@ -87,13 +85,13 @@ fn resumes_split_edges() {
         let body = storage::Shared::<resident::State<'_>>::from(&bytes[split..]);
         let head_ptr = prefix.as_ref().as_ptr();
         let body_ptr = body.as_ref().as_ptr();
-        let ((), activity) = Tracker::usage(|| {
+        Tracker::no_alloc(|| {
             let pair = pair::Source::try_new(prefix, body)
                 .map_err(|rejected| rejected.into_parts().2)
                 .expect("pair");
             let payload = pair.as_inner();
             assert!(pair.geometry().wire() == transfer::NonZero::fixed::<6>());
-            assert_eq!(payload.charge().resident_bytes, 16);
+            assert_eq!(payload.retained(), 16);
             let mut position = ();
             for start in 0..bytes.len() {
                 let offset = transfer::Len::try_new(start).expect("offset");
@@ -119,7 +117,6 @@ fn resumes_split_edges() {
                 assert_eq!(used, bytes.len());
             }
         });
-        assert_eq!(activity, (0, 0));
         assert_eq!(pool.available(), 1);
     }
 }

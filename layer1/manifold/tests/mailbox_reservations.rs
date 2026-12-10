@@ -23,6 +23,7 @@ use dope_manifold::{
 };
 use dope_test::{
     alloc::Tracker,
+    fibers::Harness,
     harness::{GUARD, observe::Trace},
     reclaim::Events,
 };
@@ -32,7 +33,7 @@ use o3::{
 };
 
 use crate::common::{
-    manifold::{client::Report, root::Until},
+    manifold::root::Until,
     scenario::{
         case::attempt::{Mailbox, Observe},
         ports::Loopback,
@@ -52,14 +53,9 @@ fn avoids_allocation() {
         &mut reports,
         |(), storage, core| {
             let mailbox = storage.pinned().get_ref();
-            let driver = core.driver_ref();
-            let dispatch = driver
-                .targets::<KeyTag<0>>()
-                .bind(SlotIndex::ZERO, Epoch::INITIAL)
-                .dispatch();
-            let ready = driver.ready().make_slot(dispatch).expect("ready slot");
+            let ready = Harness::try_root(core.driver_ref()).expect("ready slot");
             let (_, life, work) = core.split();
-            let cost = Tracker::during(|| {
+            Tracker::no_alloc(|| {
                 for value in 0..10_000 {
                     let lease = mailbox
                         .try_reserve()
@@ -74,7 +70,6 @@ fn avoids_allocation() {
                     ));
                 }
             });
-            assert_eq!(cost, (0, 0));
             assert!(mailbox.has_room());
         },
         |native| native.expect("native lifecycle"),
@@ -108,11 +103,10 @@ fn returns_reservations() {
                     .start(7, Loopback(0).target()),
             ));
             let second = Cell::new(None);
-            let audit = Report::default();
+
             let attempts = Default::default();
             let machine = Observe::prepare(
                 mailbox,
-                &audit,
                 &attempts,
                 |receipt| {
                     if let Some(lease) = first.take() {
@@ -151,8 +145,8 @@ fn returns_reservations() {
             )
             .expect("attempt consumer");
             PROPAGATE
-                .run_for(core, machine, GUARD, |app| {
-                    app.drive_on(
+                .run(core, machine, GUARD, |app| {
+                    app.drive(
                         GUARD,
                         Until(|| attempts.failed.values().expect("attempts").len() == 2),
                     )
@@ -208,15 +202,13 @@ fn wakes_latest() {
             }
 
             let settled = Cell::new(None);
-            let audit = Report::default();
+
             let attempts = Default::default();
             let machine = Observe::prepare(
                 mailbox,
-                &audit,
                 &attempts,
                 |receipt| {
-                    let (result, cost) = Tracker::usage(|| receipt.try_settle(91));
-                    assert_eq!(cost, (0, 0));
+                    let result = Tracker::no_alloc(|| receipt.try_settle(91));
                     let (context, waiter) = result.expect("settlement");
                     assert_eq!(context, 9);
                     settled.set(waiter);
@@ -225,21 +217,21 @@ fn wakes_latest() {
             )
             .expect("attempt consumer");
             PROPAGATE
-                .run_for(core, machine, GUARD, |app| {
-                    app.drive_on(GUARD, Until(|| settled.get().is_some()))
+                .run(core, machine, GUARD, |app| {
+                    app.drive(GUARD, Until(|| settled.get().is_some()))
                         .expect("native report");
                 })
                 .expect("machine retirement");
             let waiter = settled.take().expect("registered waiter");
             assert!(waiter == Waker::from(latest.target()));
-            assert_eq!(Tracker::during(|| waiter.wake()), (0, 0));
+            Tracker::no_alloc(|| waiter.wake());
             let trace = Trace::<_, 1>::try_drain(core).expect("ready dispatch");
             assert!(trace.matches(&[second]).expect("exact dispatch"));
 
             let (_, life, work) = core.split();
             let turn = work.begin();
             let mut cx = Context::new(latest.target(), turn.turn().app(), life.context());
-            let cost = Tracker::during(|| {
+            Tracker::no_alloc(|| {
                 let done = match cx.try_poll(task.as_mut()) {
                     PollResult::Polled(Poll::Ready(done)) => Some(done),
                     _ => None,
@@ -248,7 +240,6 @@ fn wakes_latest() {
                 assert_eq!(done.0, 91);
                 done.1.cancel();
             });
-            assert_eq!(cost, (0, 0));
             assert!(mailbox.has_room());
         },
         |native| native.expect("native lifecycle"),

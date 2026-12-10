@@ -1,52 +1,35 @@
 use crate::reply;
-use crate::reply::retain::grant::{amounts, entries};
-use crate::reply::retain::pool::sealed::Resident;
+use crate::reply::retain::grant::{Plan, amounts, entries};
+use crate::reply::retain::pool::sealed::{Core, Key, Resident};
 use crate::reply::retain::pool::wake::Wake;
-use crate::reply::{Length, layout, retain};
+use crate::reply::{
+    Length, layout,
+    recv::{attach, groups},
+    retain,
+    usage::amount,
+};
 use o3::alloc;
-use o3::alloc::array;
-use o3::depot;
+use o3::alloc::{array, tail};
 use o3::depot::arena::linked::fifo::ends;
+use o3::depot::{self, queue::links};
 use o3::mem::{self, credit::fair, rc};
 use std::cell;
-use std::marker;
 use std::mem::size_of;
 use std::num::NonZero;
-const END: u32 = u32::MAX - 1;
+const END: Slot = Slot(u32::MAX - 1);
 const VACANT: u32 = u32::MAX;
 
 struct Row<'region> {
     wake: Wake<'region>,
     held: retain::raw::Counts,
+    hooks: [links::Hook; 2],
 }
 
 pub(in crate::reply) struct Accounts<'region> {
     slots: array::raw::Block<Row<'region>, NonZero<u32>, retain::raw::Pools>,
-    entries: cell::Cell<entries::Entries>,
-    pub(super) chains: [Round<reply::raw::LaneIndex>; 3],
-}
-
-struct Links<'a, 'region> {
-    accounts: &'a Accounts<'region>,
-    part: fair::Axis<3>,
-}
-
-// SAFETY: every stored lane comes from this exact admitted array, and each axis
-// always uses its own chain and each row's matching link.
-unsafe impl Domain<reply::raw::LaneIndex> for Links<'_, '_> {
-    fn chain(&self) -> &ends::Cell<Slot<reply::raw::LaneIndex>> {
-        &self.accounts.chains[self.part.index()].chain
-    }
-
-    fn link(&self, index: reply::raw::LaneIndex) -> &Link<reply::raw::LaneIndex> {
-        // SAFETY: Axis<3> selects one of the three links in this row.
-        unsafe {
-            self.accounts
-                .wake(index)
-                .links
-                .get_unchecked(self.part.index())
-        }
-    }
+    entries: cell::Cell<u32>,
+    pub(super) chains: [Round; 3],
+    heads: [links::raw::Cycle; 2],
 }
 
 impl<'region> Accounts<'region> {
@@ -55,15 +38,16 @@ impl<'region> Accounts<'region> {
     ) -> Result<Self, alloc::Error> {
         let pools = retain::raw::Pools::new(layout.admission(), layout.payload());
         Ok(Self {
-            slots: array::raw::Block::try_new(layout.lane_count(), pools)?.repeat_with(|| {
-                const {
-                    Row {
-                        wake: Wake::new(),
-                        held: retain::raw::Counts::new([0], [0; 3]),
-                    }
+            slots: array::raw::Block::try_new(layout.lane_count(), pools)?.init(|position| {
+                let index = NonZero::<u32>::MIN.saturating_add(position as u32).into();
+                Row {
+                    wake: Wake::new(),
+                    held: retain::raw::Counts::new([0], [0; 3]),
+                    hooks: [index; 2].map(links::Hook::new),
                 }
             }),
-            entries: cell::Cell::new(entries::Entries::EMPTY),
+            heads: [const { links::raw::Cycle::new() }; 2],
+            entries: cell::Cell::new(0),
             chains: [const { Round::new() }; 3],
         })
     }
@@ -89,19 +73,47 @@ impl<'region> Accounts<'region> {
         self.lane(lane).1
     }
 
+    fn link(&self, part: fair::Axis<3>, lane: reply::raw::LaneIndex) -> &Link {
+        // SAFETY: Axis<3> selects one of the three links in this lane.
+        unsafe { self.wake(lane).links.get_unchecked(part.index()) }
+    }
+
     pub(super) fn queue(&self, part: fair::Axis<3>, lane: reply::raw::LaneIndex) {
-        Links {
-            accounts: self,
-            part,
+        let link = self.link(part, lane);
+        if link.0.get() != VACANT {
+            return;
         }
-        .push_back(lane);
+        link.0.set(END.0);
+        let chain = &self.chains[part.index()].chain;
+        let previous = chain.back();
+        if let Some(tail) = previous {
+            self.link(part, tail)
+                .0
+                .set(depot::raw::Compact::into_raw(lane));
+        }
+        // SAFETY: the vacant link and the saved tail belong to this exact axis.
+        ends::Cell::push_back(unsafe { depot::raw::Proof::new((chain, lane, previous)) });
     }
 
     pub(super) fn advance(&self, part: fair::Axis<3>) -> Option<reply::raw::LaneIndex> {
-        self.chains[part.index()].advance(&Links {
-            accounts: self,
-            part,
-        })
+        let round = &self.chains[part.index()];
+        if round.through.get() == END {
+            if !round.dirty.get() {
+                return None;
+            }
+            round.dirty.set(false);
+            round
+                .through
+                .set(round.chain.back().map_or(END, Slot::from));
+        }
+        let front = round.chain.head()?;
+        if Slot::from(front) == round.through.get() {
+            round.through.set(END);
+        }
+        let next = self.link(part, front).0.replace(VACANT);
+        // SAFETY: the live front's successor on this axis is END or a lane in this array.
+        unsafe { depot::raw::EndsPop::advance(&round.chain, Slot(next)) };
+        Some(front)
     }
 
     pub(in crate::reply) fn shared_slots(&self) -> [usize; 1] {
@@ -109,38 +121,155 @@ impl<'region> Accounts<'region> {
     }
 
     pub(in crate::reply) fn used_entries(&self) -> Length {
-        Length::new(self.entries.get().get())
+        Length::new(self.entries.get() as usize)
     }
 
     /// # Safety
-    /// The returning owner consumes its matching source's exact outstanding amount once.
-    pub(in crate::reply::retain) unsafe fn refund<A: mem::raw::Amount<3, usize>>(
+    /// The lane owns each selected charge being returned.
+    pub(in crate::reply) unsafe fn refund<
+        A: mem::raw::Amount<3, usize>,
+        const N: usize,
+        const PAYLOAD: bool,
+        const ENTRIES: bool,
+    >(
         &self,
         lane: reply::raw::LaneIndex,
         amount: A,
     ) {
-        unsafe { self.state(lane).release(amount) };
-        let units = amount.get();
-        for axis in A::AXES {
-            if units[axis] != 0 {
-                self.chains[axis].refund();
+        let row = self.row(lane);
+        let state = self.slots.state().state(&row.held);
+        if PAYLOAD {
+            unsafe { state.release(amount) };
+            let units = amount.get();
+            for axis in A::AXES {
+                let round = &self.chains[axis];
+                if units[axis] != 0 && !round.chain.is_empty() {
+                    round.dirty.set(true);
+                }
+            }
+        }
+        if ENTRIES {
+            let index = links::Index::from(lane);
+            let amount = entries::Group::<N>::VALUE;
+            let left = unsafe { state.give_entries(amount) };
+            self.entries.set(self.entries.get() - amount.get() as u32);
+            if left < Plan::<1>::RESERVE[0] && index.is_linked(&row.hooks[0]) {
+                // SAFETY: returning the last charge vacates the protected hook.
+                unsafe {
+                    self.heads[1].push::<1>(self, links::raw::Detached::new(&row.hooks[1], index))
+                };
             }
         }
     }
 
-    pub(in crate::reply) fn enter<const N: usize>(&self, amount: entries::Group<N>) {
-        self.entries.set(self.entries.get().admit(amount));
-    }
-
-    /// # Safety
-    /// The caller owns the outstanding entry units issued by this exact lane.
-    pub(in crate::reply) unsafe fn release<const N: usize>(
+    pub(in crate::reply) fn enter<const N: usize>(
         &self,
-        source: retain::raw::State<'_>,
+        lane: reply::raw::LaneIndex,
         amount: entries::Group<N>,
     ) {
-        unsafe { source.give_entries(amount) };
-        self.entries.set(self.entries.get().release(amount));
+        self.row(lane).unlink::<1>(self, lane.into());
+        self.entries.set(self.entries.get() + amount.get() as u32);
+    }
+
+    pub(in crate::reply) fn activate(&self, lane: reply::raw::LaneIndex) {
+        let row = self.row(lane);
+        let index = links::Index::from(lane);
+        if index.is_linked(&row.hooks[0]) {
+            return;
+        }
+        // SAFETY: this newly active lane was absent from both rings.
+        unsafe {
+            self.heads[0].push::<0>(self, links::raw::Detached::new(&row.hooks[0], index));
+            if row.held.has_reserve() {
+                self.heads[1].push::<1>(self, links::raw::Detached::new(&row.hooks[1], index));
+            }
+        }
+    }
+
+    pub(in crate::reply) fn deactivate(&self, lane: reply::raw::LaneIndex) {
+        let row = self.row(lane);
+        let index = links::Index::from(lane);
+        row.unlink::<0>(self, index);
+        row.unlink::<1>(self, index);
+    }
+
+    pub(in crate::reply) fn next<const N: usize>(
+        &self,
+        stop: Option<reply::raw::LaneIndex>,
+    ) -> Option<reply::raw::LaneIndex> {
+        let head = self.heads[N].first()?;
+        let index = lane(head);
+        if stop == Some(index) {
+            return None;
+        }
+        // SAFETY: only this exact hook family enters the reciprocal ring.
+        unsafe { self.heads[N].advance::<N>(self, head) };
+        Some(index)
+    }
+}
+
+/// # Safety
+/// The issuer holds this lane's exclusive admission. A scalar already owns its vacancy.
+pub(in crate::reply) unsafe fn try_charge_group<
+    'd,
+    D,
+    A: amount::Amount,
+    E,
+    K,
+    const ONE: bool,
+    const KINDS: usize,
+    const N: usize,
+>(
+    group: &reply::raw::Group<reply::raw::Lane<'_, 'd, D, A, E, K, ONE, KINDS>, N>,
+    _issue: &groups::raw::Issuer<'_, 'd>,
+) -> Result<(), attach::Error> {
+    let lane = group.0;
+    let accounts = &lane.arena.backing.resources.lanes().credits;
+    let amount = entries::Group::<N>::VALUE;
+    let slots = &lane.arena.slots;
+    let limit = if N == 0 {
+        usize::MAX
+    } else {
+        let Some(limit) = slots.remaining().get().checked_sub(amount.get()) else {
+            return Err(attach::Error::IdentityExhausted);
+        };
+        limit
+    };
+    let used = accounts.entries.get();
+    if used as usize > limit {
+        return Err(attach::Error::full(slots));
+    }
+    let row = accounts.row(lane.index);
+    accounts
+        .slots
+        .state()
+        .state(&row.held)
+        .entries::<true, N>(amount)
+        .map_err(|cause| attach::Error::entries(lane.index, cause))?;
+    row.unlink::<1>(accounts, lane.index.into());
+    accounts.entries.set(used + amount.get() as u32);
+    Ok(())
+}
+
+fn lane(index: links::Index) -> reply::raw::LaneIndex {
+    // SAFETY: every member was initialized within this layout's lane domain.
+    unsafe { depot::raw::Compact::from_raw(index.raw()) }
+}
+
+// SAFETY: each indexed lane retains two stable, disjoint hook families.
+unsafe impl<const N: usize> depot::raw::Hooks<N> for Accounts<'_> {
+    unsafe fn hook_raw(&self, index: links::Index) -> &links::Hook {
+        const { assert!(N < 2) };
+        &self.row(lane(index)).hooks[N]
+    }
+}
+
+impl Row<'_> {
+    fn unlink<const N: usize>(&self, owner: &Accounts<'_>, index: links::Index) {
+        if index.is_linked(&self.hooks[N]) {
+            // SAFETY: membership belongs exclusively to this hook family's ring.
+            unsafe { owner.heads[N].unlink::<false, N>(owner, index) };
+        }
     }
 }
 
@@ -174,215 +303,81 @@ impl Queue {
         ends::Cell::push_back(unsafe { depot::raw::Proof::new((&self.0, index, previous)) });
     }
 
-    pub(super) fn pop<'a>(
+    // SAFETY: this queue belongs to the supplied view and links only its entries.
+    pub(super) unsafe fn pop<'a, 'region>(
         &self,
-        states: &'a [Resident],
-    ) -> Option<(reply::raw::Index, &'a Resident)> {
+        view: tail::raw::View<'a, Core<'region>, Resident, NonZero<u32>>,
+    ) -> Option<(reply::raw::Index, Key<'a, 'region>)> {
         let front = self.0.head()?;
         let index: reply::raw::Index = unsafe { depot::raw::Compact::from_raw(front) };
-        let entry = unsafe { states.get_unchecked(index.get()) };
-        unsafe { depot::raw::EndsPop::advance(&self.0, entry.next.get()) };
-        Some((index, entry))
+        let key = unsafe { Key::new(view, index) };
+        unsafe { depot::raw::EndsPop::advance(&self.0, key.state().next.get()) };
+        Some((index, key))
     }
-}
-
-/// One chain paired permanently with its exact stable link projection.
-/// # Safety
-/// Stored and operation-proved identities map injectively to stable, non-reentrant links in this chain.
-pub(super) unsafe trait Domain<I: depot::raw::Compact> {
-    fn chain(&self) -> &ends::Cell<Slot<I>>;
-
-    fn link(&self, index: I) -> &Link<I>;
-
-    /// Publishes `index` as this chain's back unless its link is already linked.
-    fn push_back(&self, index: I) {
-        let link = self.link(index);
-        if link.is_linked() {
-            return;
-        }
-        link.begin();
-        push(self, index);
-    }
-}
-
-#[repr(C)]
-pub(super) struct Word<I> {
-    raw: u32,
-    index: marker::PhantomData<fn(I) -> I>,
-}
-
-#[repr(C)]
-pub(super) struct Slot<I> {
-    raw: u32,
-    index: marker::PhantomData<fn(I) -> I>,
 }
 
 #[repr(transparent)]
-pub(super) struct Link<I>(cell::Cell<Slot<I>>);
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct Slot(u32);
 
-pub(super) struct Round<I> {
-    pub(super) chain: ends::Cell<Slot<I>>,
-    through: cell::Cell<Slot<I>>,
-    dirty: cell::Cell<bool>,
-}
-
-impl<I> Copy for Word<I> {}
-
-impl<I> Clone for Word<I> {
-    fn clone(&self) -> Self {
-        *self
+impl From<reply::raw::LaneIndex> for Slot {
+    fn from(lane: reply::raw::LaneIndex) -> Self {
+        Self(depot::raw::Compact::into_raw(lane))
     }
 }
 
-impl<I> Copy for Slot<I> {}
-
-impl<I> Clone for Slot<I> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<I> PartialEq for Word<I> {
-    fn eq(&self, other: &Self) -> bool {
-        self.raw == other.raw
-    }
-}
-impl<I> Eq for Word<I> {}
-impl<I> PartialEq for Slot<I> {
-    fn eq(&self, other: &Self) -> bool {
-        self.raw == other.raw
-    }
-}
-impl<I> Eq for Slot<I> {}
-
-// SAFETY: END decodes only to None; every present word round-trips unchanged.
-unsafe impl<I> depot::raw::Link for Slot<I> {
-    type Item = Word<I>;
-    const NONE: Self = Self::new(END);
+// SAFETY: a stored successor is END or the unchanged encoding of a live lane.
+unsafe impl depot::raw::Link for Slot {
+    type Item = reply::raw::LaneIndex;
+    const NONE: Self = END;
 
     fn item(self) -> Option<Self::Item> {
-        (self.raw != END).then_some(Word {
-            raw: self.raw,
-            index: marker::PhantomData,
-        })
+        if self == END {
+            return None;
+        }
+        // SAFETY: VACANT is confined to detached row links, outside the chain.
+        Some(unsafe { depot::raw::Compact::from_raw(self.0) })
     }
 
     unsafe fn some(item: Self::Item) -> Self {
-        Self::from_word(item)
+        Self::from(item)
     }
 }
 
-impl<I: depot::raw::Compact> Word<I> {
-    fn new(index: I) -> Self {
-        const { assert!(I::MAX < END, "bound") };
-        Self {
-            raw: index.into_raw(),
-            index: marker::PhantomData,
-        }
-    }
+#[repr(transparent)]
+pub(super) struct Link(cell::Cell<u32>);
 
-    fn index(self) -> I {
-        // SAFETY: Word retains the exact encoding produced by this compact domain.
-        unsafe { I::from_raw(self.raw) }
-    }
-}
-
-impl<I> Slot<I> {
-    const NONE: Self = Self::new(END);
-    const VACANT: Self = Self::new(VACANT);
-
-    const fn new(raw: u32) -> Self {
-        Self {
-            raw,
-            index: marker::PhantomData,
-        }
-    }
-
-    const fn from_word(word: Word<I>) -> Self {
-        Self::new(word.raw)
-    }
-}
-
-impl<I> Link<I> {
+impl Link {
     pub(super) const fn new() -> Self {
-        Self(cell::Cell::new(Slot::VACANT))
-    }
-
-    pub(super) fn is_linked(&self) -> bool {
-        self.0.get().raw != VACANT
-    }
-
-    fn begin(&self) {
-        self.0.set(Slot::new(END));
-    }
-
-    fn append(&self, word: Word<I>) {
-        self.0.set(Slot::from_word(word));
-    }
-
-    fn take(&self) -> Slot<I> {
-        self.0.replace(Slot::VACANT)
+        Self(cell::Cell::new(VACANT))
     }
 }
 
-impl<I> Round<I> {
-    pub(super) const fn new() -> Self {
+pub(super) struct Round {
+    chain: ends::Cell<Slot>,
+    through: cell::Cell<Slot>,
+    dirty: cell::Cell<bool>,
+}
+
+impl Round {
+    const fn new() -> Self {
         Self {
             chain: ends::Cell::empty(),
-            through: cell::Cell::new(Slot::NONE),
+            through: cell::Cell::new(END),
             dirty: cell::Cell::new(false),
         }
     }
 
-    pub(super) fn refund(&self) {
-        if !self.chain.is_empty() {
-            self.dirty.set(true);
-        }
-    }
-
     pub(super) fn has_pending(&self) -> bool {
-        self.through.get() != Slot::NONE || self.dirty.get()
+        self.through.get() != END || self.dirty.get()
     }
 }
 
-impl<I: depot::raw::Compact> Round<I> {
-    /// Advances one fair round over `domain`, the chain this round tracks.
-    ///
-    /// Both endpoints and links are read through `domain`, so a mispaired round
-    /// can only skew the walk order, never detach a foreign link.
-    pub(super) fn advance<D: Domain<I> + ?Sized>(&self, domain: &D) -> Option<I> {
-        let chain = domain.chain();
-        if self.through.get() == Slot::NONE {
-            if !self.dirty.replace(false) {
-                return None;
-            }
-            self.through
-                .set(chain.back().map_or(Slot::NONE, Slot::from_word));
-        }
-        let front = chain.head()?;
-        if Slot::from_word(front) == self.through.get() {
-            self.through.set(Slot::NONE);
-        }
-        let index = front.index();
-        unsafe { depot::raw::EndsPop::advance(chain, domain.link(index).take()) };
-        Some(index)
-    }
-}
-
-fn push<I: depot::raw::Compact, D: Domain<I> + ?Sized>(domain: &D, index: I) {
-    let word = Word::new(index);
-    let chain = domain.chain();
-    let previous = chain.back();
-    if let Some(previous) = previous {
-        domain.link(previous.index()).append(word);
-    }
-    ends::Cell::push_back(unsafe { depot::raw::Proof::new((chain, word, previous)) });
-}
-
+const _: () = assert!(<reply::raw::LaneIndex as depot::raw::Compact>::MAX < END.0);
 const _: [(); size_of::<Queue>()] = [(); 2 * size_of::<u32>()];
-const _: [(); size_of::<Link<()>>()] = [(); size_of::<u32>()];
-const _: [(); size_of::<ends::Cell<Slot<()>>>()] = [(); 2 * size_of::<u32>()];
-const _: [(); size_of::<Round<()>>()] = [(); 4 * size_of::<u32>()];
+const _: [(); size_of::<Link>()] = [(); size_of::<u32>()];
+const _: [(); size_of::<ends::Cell<Slot>>()] = [(); 2 * size_of::<u32>()];
+const _: [(); size_of::<Round>()] = [(); 4 * size_of::<u32>()];
 
 pub(super) struct Edges<T> {
     count: mem::raw::Count,
@@ -408,8 +403,10 @@ impl<T> Edges<T> {
         !mem::raw::Edge::is_empty(self)
     }
 
-    pub(super) fn try_hold(&self) -> Result<(), rc::Error> {
-        if self.is_active() {
+    /// # Safety
+    /// FIRST requires the sole admission of an empty edge domain.
+    pub(super) unsafe fn try_hold<const FIRST: bool>(&self) -> Result<(), rc::Error> {
+        if !FIRST && self.is_active() {
             // SAFETY: this local domain stays nonempty until the hold completes.
             unsafe { mem::raw::Edge::try_retain(self) }
         } else {
@@ -440,9 +437,11 @@ impl<const BYTES: bool> Edges<Option<amounts::Units<BYTES>>> {
         self.saved.take()
     }
 
-    pub(super) fn add(&self, amount: amounts::Units<BYTES>) {
-        let previous = self.saved.get().map_or(0, |saved| saved.0.get());
-        let total = previous.wrapping_add(amount.0.get());
+    pub(super) fn add<const FIRST: bool>(&self, amount: amounts::Units<BYTES>) {
+        let previous = if FIRST { None } else { self.saved.get() };
+        let total = previous
+            .map_or(0, |saved| saved.0.get())
+            .wrapping_add(amount.0.get());
         self.saved.set(NonZero::new(total).map(amounts::Units));
     }
 }

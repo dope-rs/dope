@@ -42,7 +42,6 @@ use crate::{
                 self,
                 change::{self, close::finish_recv},
                 outbound,
-                recv::storage::tail,
             },
             setup,
             slot::types,
@@ -50,7 +49,6 @@ use crate::{
         wire::{
             self,
             open::{Error, Runtime as _},
-            receive::{Policy, reserve::Kind as _},
         },
     },
 };
@@ -156,8 +154,8 @@ where
     ) -> Opening<'_, 'w, 'd, ID, N, E::Wire> {
         use open::Attempt::{Deferred, Failed, Submitted};
         let pool = &mut *self.pool;
-        let lease = match pool.pending.reserve(&mut pool.slab.slab, self.primary) {
-            Ok(lease) => lease,
+        let lease = match pool.pending.grant(&mut pool.slab.slab, self.primary) {
+            Ok(grant) => grant.reserve(),
             Err(slab::Vacancy::Full) => return Deferred(open::Deferred::Capacity),
             Err(slab::Vacancy::IdentityExhausted) => {
                 return Failed(open::Failure::IdentityExhausted);
@@ -394,22 +392,20 @@ where
         finish: &mut finish::Finish<'_, 'd, impl Report<Event = crate::Reported>>,
     ) {
         let pool = &mut *self.pool;
-        pool.slab.detach(finish.credit());
-        if pool.slab.is_empty() {
+        let Some(cap) = pool.slab.finish(finish.credit()) else {
             return;
-        }
-        for index in pool.slab.capacity() {
-            let Some((mut resident, mut recv)) = tail::Slot::at(&mut pool.slab, *pool.keys, index)
-            else {
+        };
+        for index in cap {
+            let Some((resident, mut recv)) = finish_recv::<ID, E::Wire, _, Owned, _, _>(
+                &mut pool.slab,
+                *pool.keys,
+                index,
+                &mut pool.runtime,
+                finish,
+            ) else {
                 continue;
             };
             let key = recv.rearm.key();
-            finish_recv::<ID, E::Wire, _, Owned, engine::Receipt<'w, 'd, ID, N, E::Wire>>(
-                &mut resident,
-                &mut recv,
-                &mut pool.runtime,
-                finish,
-            );
             {
                 let (lane, queue) = pool.egress.lanes.bind_mut(key);
                 credit::Lane::new(queue).cancel(finish.region_token());
@@ -421,19 +417,16 @@ where
             }
             recv.rearm.remove();
             let mut backing = resident.into_entry().retire().into_uninit();
-            // SAFETY: retirement keeps the initialized slot exclusively reserved until backing drops.
-            let types::Entry { control, state } =
-                &mut **unsafe { backing.get_mut().assume_init_mut() };
-            // SAFETY: native work finished; control and state have disjoint destruction rights.
-            let send = unsafe { change::raw::release::<false, _, _>(control) };
-            pool.pending.retire(key);
-            drop(recv.storage);
-            <<E::Wire as wire::Spec>::Receive as Policy<E::Wire>>::Reserve::release::<ID>(
-                send,
-                &mut pool.runtime,
-            );
-            // SAFETY: only the application state remains initialized in the withdrawn slot.
-            unsafe { ptr::drop_in_place(state) };
+            // SAFETY: finish_recv drained the matching receive owner; backing retains the slot.
+            drop(unsafe {
+                change::raw::finish::<ID, E::Wire, _, Owned, _, _>(
+                    backing.get_mut(),
+                    recv,
+                    &pool.pending,
+                    &mut pool.runtime,
+                    finish,
+                )
+            });
         }
     }
 }

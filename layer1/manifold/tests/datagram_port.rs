@@ -27,7 +27,7 @@ use {
     o3::base::{marker::ThreadBound, num::Epoch},
     std::{
         cell::Cell,
-        net::{Ipv4Addr, UdpSocket},
+        net::{Ipv4Addr, SocketAddr, UdpSocket},
         num::NonZero,
         time::Duration,
     },
@@ -54,13 +54,12 @@ fn binds_concurrently() {
                 .try_run(&mut events1, |first| {
                     let endpoint =
                         handler::Handler::idle(received.clone(), addr, &errors, first.driver())?;
-                    let result = PROPAGATE.run_for(first, endpoint, Duration::from_secs(2), |_| {
+                    let result = PROPAGATE.run(first, endpoint, Duration::from_secs(2), |_| {
                         let config = scenario::Runtime::quic::<4096, 2048>().config();
-                        let mut events2 =
-                            Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-
-                        Executor((), config)
-                            .try_run(&mut events2, |second| {
+                        Executor::audit(
+                            config,
+                            [<FrameworkTag<kind::Any> as Tag>::ROUTE],
+                            |second| {
                                 let endpoint = handler::Handler::idle(
                                     received.clone(),
                                     addr,
@@ -69,17 +68,12 @@ fn binds_concurrently() {
                                 )
                                 .expect("SO_REUSEPORT must permit a second live bind");
                                 assert_eq!(endpoint.local_addr(), addr);
-                                let result = PROPAGATE.run_for(
-                                    second,
-                                    endpoint,
-                                    Duration::from_secs(2),
-                                    |_| {},
-                                );
+                                let result =
+                                    PROPAGATE.run(second, endpoint, Duration::from_secs(2), |_| {});
                                 assert_eq!(errors.take(), []);
                                 assert!(result.is_ok(), "second endpoint teardown");
-                            })
-                            .expect("native lifecycle");
-                        events2.assert_empty();
+                            },
+                        );
                     });
                     assert_eq!(errors.take(), []);
                     assert!(result.is_ok(), "first endpoint teardown");
@@ -112,10 +106,10 @@ fn finish_reuses_slot() {
         .with_files(settings::FileSlots::fixed::<0, 1>())
         .with_domains(settings::Domain::fixed::<8>());
     let received = Gate::new();
-    let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-
-    Executor((), config)
-        .try_run(&mut reports, |session| {
+    Executor::audit(
+        config,
+        [<FrameworkTag<kind::Any> as Tag>::ROUTE],
+        |session| {
             for _ in 0..8 {
                 let endpoint = {
                     let driver = session.driver();
@@ -127,13 +121,12 @@ fn finish_reuses_slot() {
                     )
                     .expect("fixed slot must be reclaimed")
                 };
-                let result = PROPAGATE.run_for(session, endpoint, Duration::from_secs(2), |_| {});
+                let result = PROPAGATE.run(session, endpoint, Duration::from_secs(2), |_| {});
                 assert_eq!(errors.take(), []);
                 assert!(result.is_ok(), "endpoint teardown");
             }
-        })
-        .expect("native lifecycle");
-    reports.assert_empty();
+        },
+    );
     assert_eq!(received.hits(), 0, "idle sockets received a packet");
 }
 
@@ -160,7 +153,7 @@ fn reinstall_keeps_identity() {
                     .prepare::<Vec<u8>>(driver)
                     .expect("endpoint preparation");
                 let endpoint = prepared
-                    .bind((Ipv4Addr::LOCALHOST, 0).into(), driver)
+                    .bind::<false>(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), driver)
                     .expect("endpoint bind");
                 let mut endpoint = Box::pin(endpoint);
                 for byte in [1, 2] {
@@ -175,7 +168,7 @@ fn reinstall_keeps_identity() {
             }
             assert!(
                 PROPAGATE
-                    .run_for(session, Empty {}, Duration::from_secs(2), |_| {})
+                    .run(session, Empty {}, Duration::from_secs(2), |_| {})
                     .is_ok(),
                 "uninstalled endpoint retirement"
             );
@@ -205,7 +198,7 @@ fn reinstall_keeps_identity() {
                     )
                     .expect("reinstalled endpoint")
                 };
-                let result = PROPAGATE.run_for(session, endpoint, Duration::from_secs(2), |app| {
+                let result = PROPAGATE.run(session, endpoint, Duration::from_secs(2), |app| {
                     let progress = fibers::TEST.try_wait(app, &settled, 1);
                     assert_eq!(errors.take(), []);
                     progress.expect("send completion");
@@ -227,10 +220,10 @@ fn retains_exhaustion() {
     let config = scenario::Runtime::quic::<64, 2048>()
         .config()
         .with_files(settings::FileSlots::fixed::<0, 1>());
-    let mut reports = Reports::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-
-    Executor((), config)
-        .try_run(&mut reports, |session| {
+    Executor::audit(
+        config,
+        [<FrameworkTag<kind::Any> as Tag>::ROUTE],
+        |session| {
             {
                 let driver = session.driver();
                 let owner = lease::Owner::<KeyTag<0>>::try_reserve(driver)
@@ -246,7 +239,7 @@ fn retains_exhaustion() {
                     let endpoint = plan::Plan::<KeyTag<0>>::new(send)
                         .prepare::<Vec<u8>>(driver)
                         .expect("endpoint preparation")
-                        .bind((Ipv4Addr::LOCALHOST, 0).into(), driver)
+                        .bind::<false>(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), driver)
                         .expect("endpoint bind");
                     let mut endpoint = Box::pin(endpoint);
                     let mut socket = endpoint.as_mut();
@@ -269,14 +262,13 @@ fn retains_exhaustion() {
                 }
                 assert!(
                     PROPAGATE
-                        .run_for(session, Empty {}, Duration::from_secs(2), |_| {})
+                        .run(session, Empty {}, Duration::from_secs(2), |_| {})
                         .is_ok(),
                     "uninstalled endpoint retirement"
                 );
             }
-        })
-        .expect("native lifecycle");
-    reports.assert_empty();
+        },
+    );
 }
 
 #[test]
@@ -300,7 +292,7 @@ fn shutdown_reaps_slot() {
             )
             .expect("first endpoint bind failed")
         };
-        let result = PROPAGATE.run_for(session, endpoint, Duration::ZERO, |_| {});
+        let result = PROPAGATE.run(session, endpoint, Duration::ZERO, |_| {});
         assert_eq!(errors.take(), []);
         assert!(
             matches!(result, Err(dope_core::executor::session::Error::Quiesce { output: (), drive, disarm: None })
@@ -317,7 +309,7 @@ fn shutdown_reaps_slot() {
             )
             .expect("forced endpoint must release its only fixed slot")
         };
-        let result = PROPAGATE.run_for(session, endpoint, Duration::from_secs(2), |_| {});
+        let result = PROPAGATE.run(session, endpoint, Duration::from_secs(2), |_| {});
         assert_eq!(errors.take(), []);
         assert!(result.is_ok(), "endpoint teardown");
     }).expect("native lifecycle");

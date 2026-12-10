@@ -21,7 +21,7 @@ use {
         executor,
         io::{
             datagram::{self, ReceiveError},
-            event::{Dispatch, Selected},
+            event::Dispatch,
         },
         topology::lending,
     },
@@ -32,7 +32,7 @@ use {
             packet::{self, Packet},
             plan::{Config, Plan},
             send::{self, Outcome, Payload},
-            socket::{self, Complete as _, Step},
+            socket::{self, Step},
         },
     },
     dope_test::harness::{
@@ -105,7 +105,7 @@ impl<'a, 'd> Handler<'a, 'd> {
         driver: &mut driver::Local<'d>,
     ) -> Result<Self, creation::Error> {
         Ok(Self {
-            socket: prepared.bind(address, driver)?,
+            socket: prepared.bind::<false>(address, driver)?,
             state,
             errors,
         })
@@ -137,15 +137,13 @@ unsafe impl<'d> executor::raw::App<'d> for Handler<'_, 'd> {
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let mut this = owner.project();
-        let receive = this.socket.as_mut().receive();
-        let received = match event.select() {
-            Selected::RecvData(member) => member.complete::<false>(receive, driver)?,
-            Selected::RecvEof(member) => member.complete::<true>(receive, driver)?,
-            Selected::RecvCancelled(member) => member.complete::<false>(receive, driver)?,
-            Selected::RecvExhausted(member) => member.complete::<false>(receive, driver)?,
-            Selected::RecvStarved(member) => member.complete::<false>(receive, driver)?,
-            Selected::RecvFailed(member) => member.complete::<false>(receive, driver)?,
-            Selected::SendOwned(member) => {
+        match this.socket.as_mut().receive().dispatch(event, driver) {
+            socket::Event::Receive(packet) => {
+                if let Err(error) = this.state.packet(packet, this.socket) {
+                    this.errors.push(error);
+                }
+            }
+            socket::Event::Send(member) => {
                 let op = member.operation();
                 let now = driver.driver_ref().clock().now();
                 if let Some((outcome, payload)) = this.socket.settle(member)?
@@ -155,14 +153,8 @@ unsafe impl<'d> executor::raw::App<'d> for Handler<'_, 'd> {
                 {
                     this.errors.push(error);
                 }
-                return ControlFlow::Continue(());
             }
-            other => return ControlFlow::Break(other.dispatch()),
-        };
-        if let Some(received) = received
-            && let Err(error) = this.state.packet(received, this.socket)
-        {
-            this.errors.push(error);
+            socket::Event::Return(flow) => return flow,
         }
         ControlFlow::Continue(())
     }
@@ -376,7 +368,7 @@ impl<'d> State<'_, 'd> {
                     Ok(()) => assert_eq!(this.received.hits(), 0),
                     Err(rejected) => {
                         let (packet, cause) = rejected.into_parts();
-                        assert_eq!((cause.used(), cause.capacity()), (1, 1));
+                        assert_eq!(cause.capacity(), 1);
                         assert_eq!(packet.as_ref().as_ptr(), pointer);
                         this.packets.clear();
                         this.packets

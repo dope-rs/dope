@@ -110,7 +110,7 @@ where
             _,
             Option<Lease<'d, { client::IOV_CAP }>>,
         >::try_new(setup, driver)?
-        .prepare::<E::Wire, Record<'w, 'd, ID, N, E::Wire>, Owned, _, Receipt<'w, 'd, ID, N, E::Wire>>(
+        .prepare::<E::Wire, Record<'w, 'd, ID, N, E::Wire>, Owned, _, Receipt<'w, 'd, ID, N, E::Wire>, _>(
             retain, bytes, wire, driver,
         )?;
         let timer = driver.driver_ref().timer();

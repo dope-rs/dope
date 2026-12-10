@@ -31,13 +31,12 @@ fn failed_dial_reuses_slot() {
             let storage = plan
                 .try_build(core.driver().storage())
                 .expect("client port storage");
-            let handle = storage.handle();
             let conn = storage.machine(core.driver()).expect("client machine");
             PROPAGATE
-                .run_for(core, conn, scenario::TIMEOUT, |app| {
+                .run(core, conn, scenario::TIMEOUT, |app| {
                     for _ in 0..2 {
                         let result = app
-                            .drive(handle.connect(SocketAddr::from(([127, 0, 0, 1], 0))))
+                            .drive((), storage.connect(SocketAddr::from(([127, 0, 0, 1], 0))))
                             .expect("connect fiber stalled");
                         assert!(
                             matches!(

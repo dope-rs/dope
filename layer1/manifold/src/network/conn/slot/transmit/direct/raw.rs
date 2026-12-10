@@ -1,5 +1,6 @@
 use crate::network::conn::{
-    Source, Submission,
+    Source, send_input,
+    setup::Native,
     slot::{transmit::outcome, types},
 };
 use crate::network::wire::{
@@ -7,10 +8,15 @@ use crate::network::wire::{
     send::{self, reclaim::Proof},
     terminal,
 };
-use dope_core::driver::{self, retained::flight, route::Identity};
+use dope_core::{
+    Errno,
+    driver::{self, retained::flight, route::Identity},
+    io::socket,
+};
 
 /// # Safety
 /// The input and native message remain fixed through terminal completion or quiescence.
+/// `ADMITTED` requires the original exclusive writer's open, vacant reservation.
 pub(in crate::network) unsafe fn submit<
     'send,
     'w: 'send,
@@ -18,33 +24,43 @@ pub(in crate::network) unsafe fn submit<
     ID: Identity + 'w,
     W: wire::Spec + 'w,
     I: send::Source<'send>,
+    const ADMITTED: bool,
+    N: Native<'d>,
 >(
-    slot: &'send mut types::Control<'w, 'd, ID, W>,
+    slot: &'send mut types::Control<'w, 'd, ID, W, N>,
     plain: I,
     slots: &flight::raw::Slots<'d, ID>,
     driver: &mut driver::Local<'d>,
-) -> outcome::Handoff<<W::SendStorage<'w> as Proof>::Credit> {
-    if slot.engine.lifecycle.close.is_discarded() {
-        return outcome::Handoff::blocked();
+) -> Result<outcome::Handoff<<W::SendStorage<'w> as Proof>::Credit>, Errno> {
+    use outcome::{Handoff, Progress};
+    use socket::raw::Endpoint as _;
+    if !ADMITTED && slot.engine.lifecycle.close.is_discarded() {
+        return Ok(Handoff::empty(Progress::Idle));
     }
-    let handle = slot.engine.establish.ready_handle();
-    let end = match slot.terminal.send(&mut slot.engine.recv, handle) {
-        terminal::Admission::Open(end) => end,
-        terminal::Admission::Closed => return outcome::Handoff::blocked(),
-    };
     let Some(fd) = slot.engine.establish.fd() else {
-        return outcome::Handoff::blocked();
+        return Ok(Handoff::empty(Progress::Idle));
     };
-    let Some(active) = slot.engine.active.vacant() else {
-        return outcome::Handoff::blocked();
+    let end = match slot.terminal.send(&mut slot.engine.recv, fd.receiver()) {
+        terminal::Admission::Open(end) => end,
+        terminal::Admission::Closed => return Ok(Handoff::empty(Progress::Idle)),
     };
-    Submission {
-        active,
-        state: &mut slot.engine.lifecycle,
-        fd,
-        slots,
-        target: slot.key.target(),
-        source: Source::Direct,
-    }
-    .input::<W, I>(&mut slot.wire, &mut slot.send, end, plain, driver)
+    let active = if ADMITTED {
+        // SAFETY: the direct reservation established vacancy and owns this slot until submission.
+        unsafe { slot.engine.active.vacancy() }
+    } else {
+        let Some(active) = slot.engine.active.vacant() else {
+            return Ok(Handoff::empty(Progress::Idle));
+        };
+        active
+    };
+    let target = slot.key.target();
+    Ok(send_input::<ID, W, I, _>(
+        (active, &mut slot.engine.lifecycle),
+        (fd, slots, target),
+        Source::Direct,
+        (&mut slot.wire, &mut slot.send),
+        end,
+        plain,
+        driver,
+    ))
 }

@@ -1,3 +1,4 @@
+use crate::client::AttemptError;
 use std::{
     cell::{Cell, UnsafeCell},
     mem::ManuallyDrop,
@@ -10,7 +11,10 @@ use dope_net::Transport;
 use o3::base::num::bounded;
 use o3::depot::{
     self,
-    arena::slab::{self, key::Generation},
+    arena::slab::{
+        self,
+        key::{Generation, Handle},
+    },
     index,
     queue::{links, tagged},
 };
@@ -20,7 +24,7 @@ use crate::client::attempt::{
     queue::{
         self, mailbox,
         storage::{
-            self, Resident,
+            Resident,
             sealed::{Entry, Node, Table},
         },
     },
@@ -39,7 +43,7 @@ pub(super) unsafe fn admit<'a, 'd, T: Transport, ID: Identity>(
 
 fn id<'d, ID: Identity>(index: links::Index, epoch: Generation) -> attempt::Id<'d, ID> {
     attempt::Id {
-        handle: storage::Key::new(bounded::raw::U32::from_one(index.position()), epoch),
+        handle: Handle::from_index(bounded::raw::U32::from_one(index.position()), epoch),
     }
 }
 
@@ -64,7 +68,7 @@ pub(in crate::client::attempt::queue) fn defer<'d, T: Transport, ID: Identity>(
     table: &Table<'d, T, ID>,
     key: attempt::Id<'d, ID>,
     plan: attempt::StreamTarget<T>,
-) -> Result<(), storage::Error<attempt::Tag<'d, ID>>> {
+) -> Result<(), AttemptError<'d, ID>> {
     let mut row = table.try_slot(key)?;
     *Node::state(&mut row) = Entry::queued(plan);
     table.deferred.set(Some(key));

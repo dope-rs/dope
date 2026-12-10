@@ -1,6 +1,6 @@
 use dope_core::io::transfer;
 
-use crate::link::egress::{Geometry, Resident, ResidentSize, WireBytes, data, load};
+use crate::link::egress::{Geometry, Resident, ResidentSize, WireBytes, load};
 
 /// Exact final-link accounting for one retained payload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10,13 +10,6 @@ pub struct Charge {
 }
 
 impl Charge {
-    pub fn of<'d, B: data::raw::Payload<'d>>(value: &B) -> Self {
-        Self {
-            wire: WireBytes::new(value.len()),
-            resident: ResidentSize::new(value.retained()),
-        }
-    }
-
     pub const fn bytes(self) -> WireBytes {
         self.wire
     }

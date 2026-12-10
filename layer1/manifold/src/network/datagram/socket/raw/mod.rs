@@ -64,18 +64,6 @@ impl<'d, ID: Identity, B: buffer::raw::Source, M: send::Segmented> State<'d, ID,
     }
 }
 
-impl<'d, ID: Identity, M: send::Segmented> State<'d, ID, crate::Received<'d>, M> {
-    pub fn queue_packet<'turn>(
-        self: pin::Pin<&mut Self>,
-        packet: packet::Packet<'turn, 'd>,
-        addr: M::Address,
-    ) -> Result<(), Rejected<packet::Packet<'turn, 'd>>> {
-        self.project()
-            .sender
-            .try_receive(packet, *addr.borrow(), M::control(addr, None))
-    }
-}
-
 impl<ID: Identity, B: buffer::Residency + buffer::raw::Source> State<'_, ID, B, send::Sourced> {
     /// Queues bytes using the source and peer selected together during setup.
     pub fn queue(

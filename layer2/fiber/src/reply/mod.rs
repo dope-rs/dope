@@ -72,7 +72,17 @@ impl<D, A: amount::Amount, E, K> Batch<'_, '_, D, A, E, K> {
 
     pub fn iter(&self) -> BatchIter<'_, D, A> {
         BatchIter {
-            inner: self.contents.as_ref().map(raw::Terminal::iter),
+            inner: self.contents.as_ref().map(|slot| slot.view::<false>().1),
+        }
+    }
+
+    pub fn view(&self) -> (usage::Usage, BatchIter<'_, D, A>) {
+        match &self.contents {
+            Some(slot) => {
+                let (usage, iter) = slot.view::<true>();
+                (usage, BatchIter { inner: Some(iter) })
+            }
+            None => (usage::Usage::ZERO, BatchIter { inner: None }),
         }
     }
 }
@@ -95,14 +105,6 @@ const _: () = assert!(size_of::<Work>() == size_of::<u8>());
 pub enum Progress {
     Complete(order::Depth),
     Pending(order::Depth),
-}
-
-impl Progress {
-    pub const fn depth(self) -> order::Depth {
-        match self {
-            Self::Complete(depth) | Self::Pending(depth) => depth,
-        }
-    }
 }
 
 const _: () = assert!(size_of::<Progress>() == 2 * size_of::<order::Depth>());

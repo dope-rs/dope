@@ -3,7 +3,7 @@ use std::{convert::Infallible, pin};
 use crate::network::wire::{self, failure, open, terminal};
 use dope_core::{dope_sys::io::socket::addr, driver::route::Identity};
 
-use crate::network::listener::{conn, handler};
+use crate::network::listener::{Context, handler};
 
 pub trait Build<A> {
     fn rejected(self, app: pin::Pin<&mut A>);
@@ -27,7 +27,7 @@ pub trait Policy<'w, 'd: 'w, A: handler::Application<'w, 'd, ID>, ID: Identity> 
     fn wire_failed(
         app: pin::Pin<&mut A>,
         state: &mut A::Conn,
-        conn: conn::Ctx<'_, 'w, 'd, ID, A::Wire, A::Egress, A::EgressTag, A::EgressMode>,
+        conn: Context<'_, 'w, 'd, ID, A>,
         cause: terminal::Error<'w, A::Wire>,
     );
 }
@@ -49,7 +49,7 @@ where
     fn wire_failed(
         _: pin::Pin<&mut A>,
         _: &mut A::Conn,
-        _: conn::Ctx<'_, 'w, 'd, ID, A::Wire, A::Egress, A::EgressTag, A::EgressMode>,
+        _: Context<'_, 'w, 'd, ID, A>,
         cause: terminal::Error<'w, A::Wire>,
     ) {
         cause.eliminate()

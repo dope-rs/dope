@@ -2,6 +2,7 @@ use crate::client::conn::{
     engine::ops::close::{Finalize, gate},
     open,
 };
+use crate::network::conn::Cause;
 use dope_core::dope_sys::io::reactor::event::Report;
 use std::{
     cell::Cell,
@@ -189,7 +190,7 @@ where
                     );
                     if done.is_pending() {
                         if matches!(packed.take_urgency(), claim::Urgency::Immediate) {
-                            control.discard();
+                            control.discard(packed.rule.reason().cause());
                         }
                         return Some((resident, recv));
                     }
@@ -206,7 +207,7 @@ where
             };
             let (before, after) = packed.complete(rule);
             if matches!(before, claim::Urgency::Immediate) {
-                control.discard();
+                control.discard(rule.reason().cause());
             }
             state.liveness.closing(
                 control,
@@ -215,7 +216,7 @@ where
                 <E::Timing as timing::Policy>::SEND_DEADLINE,
             );
             if matches!(after, claim::Urgency::Immediate) {
-                control.discard();
+                control.discard(rule.reason().cause());
             }
         }
     } else {
@@ -225,12 +226,12 @@ where
         );
         if packed.phase == conn::ClosePhase::Claimed {
             if matches!(packed.take_urgency(), claim::Urgency::Immediate) {
-                control.discard();
+                control.discard(packed.rule.reason().cause());
             }
             return Some((resident, recv));
         }
         if matches!(packed.finalize(), claim::Urgency::Immediate) {
-            control.discard();
+            control.discard(packed.rule.reason().cause());
         }
         state.liveness.clear(control, target);
         owner = local.owner.attempt();
@@ -294,7 +295,7 @@ where
                             match transmit::seal(control, flights, driver.context()) {
                                 transmit::Finalize::Armed(()) => {
                                     let waiting = control.send_status().is_waiting();
-                                    pending.bound(key).wait_send(waiting);
+                                    pending.bound(key).wait_send::<E::Wire>(waiting);
                                     close::release_send::<ID, E::Wire>(pending, runtime);
                                     if !waiting {
                                         control.io().wake_target().wake();
@@ -316,7 +317,7 @@ where
                                                 .controller
                                                 .rejected(owner, failure.into_error());
                                             packed.apply(Directive::from_submit(error));
-                                            control.discard();
+                                            control.discard(Cause::Capacity);
                                         }
                                     }
                                 }
@@ -344,16 +345,13 @@ where
                         node.retire(queue, credit::Lane::new(queue).account(), index, native)
                     };
                     if !control.send_status().is_waiting() {
-                        pending.bound(key).wait_send(false);
+                        pending.bound(key).wait_send::<E::Wire>(false);
                     }
                     close::release_send::<ID, E::Wire>(pending, runtime);
                     app::cancel::<_, ID>(state.app.send_events(), body.split().0, app_id);
                     control.io().wake_target().wake();
                     break 'retained;
                 }
-                let Some((native, handle, _)) = control.engine.establish.terminal() else {
-                    break 'close None;
-                };
                 if control.engine.recv.is_armed() {
                     break 'close None;
                 }
@@ -369,7 +367,7 @@ where
                 let app_conn = match local.phase.as_mut() {
                     Some(active) => {
                         if state.app.quiesce(id, driver.context()).is_pending() {
-                            break 'close Some(handle.target());
+                            break 'close Some(control.io().wake_target());
                         }
                         Some((
                             ptr::from_mut(&mut active.conn),
@@ -380,12 +378,11 @@ where
                 };
                 recv.rearm.remove();
                 let backing = resident.into_entry().retire().into_uninit();
-                handle.set_target(key.target().dispatch());
                 // SAFETY: the detached generation owns the quiescent descriptor and its backing stays reserved.
-                let send = unsafe {
-                    native.consume(driver);
-                    change::raw::release::<true, _, _>(pointer)
-                };
+                let (send, close) = unsafe { change::raw::release::<true, _, _>(pointer, key) };
+                if let Err(cause) = close {
+                    driver.close_error(key.target(), cause);
+                }
                 <<<E::Wire as wire::Spec>::Receive as receive::Policy<E::Wire>>::Reserve as Kind<
                     E::Wire,
                 >>::release::<ID>(send, runtime);
@@ -439,7 +436,7 @@ where
                 break 'retired result;
             };
             if !control.send_status().is_waiting() {
-                pending.bound(key).wait_send(false);
+                pending.bound(key).wait_send::<E::Wire>(false);
             }
             close::release_send::<ID, E::Wire>(pending, runtime);
             if let Some(retry) = retry {

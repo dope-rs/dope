@@ -72,12 +72,8 @@ impl Case<Retry<'_>> {
 impl<'d> app::Prepare<'d, (), Shared> for &mut Case<Retry<'d>> {
     fn prepare(self, out: app::Output<'_, 'd, (), Shared>) {
         self.state.stages.input.set(Some(out.input));
-        if self.state.target.get().is_none() {
-            self.audit.faults.record(Switch(Error::Unregistered));
-        }
-        if !out.queue.is_empty() {
-            self.audit.faults.record(Switch(Error::PendingOutput));
-        }
+        self.audit
+            .prepared(self.state.target.get().is_some(), &out.queue);
     }
 }
 
@@ -226,52 +222,35 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W> for Case<Retry<'
         }
         let limit = input.limit();
         let (storage, state, _, _) = input.parts();
-        match self.state.decode.decode(storage, state, limit) {
-            ControlFlow::Break(Ok(false)) => {
-                let next = input.wait(None);
-                input.direct();
-                next
+        let (head, selected) = match self.state.decode.decode(storage, state, limit) {
+            Ok(parsed) => parsed,
+            Err(partial) => return partial.resume(input, close, &self.audit),
+        };
+        let attempt = self.state.tries.get();
+        self.state.tries.set(attempt + 1);
+        if attempt == 0 {
+            self.state.suffix.set(head.suffix);
+            self.state.stages.blocked.hit();
+            if self.state.closing {
+                close.request(close::Directive::cut_final(close::Reason::Protocol));
             }
-            ControlFlow::Break(more) => {
-                input.direct();
-                more?;
-                input.preserve()?;
-                Ok(true)
-            }
-            ControlFlow::Continue(Err(cause)) => {
-                self.audit.faults.record(client::Error::Decode(cause));
-                input.direct();
-                close.request(close::Directive::reconnect(close::Reason::Protocol));
-                Ok(false)
-            }
-            ControlFlow::Continue(Ok((head, selected))) => {
-                let attempt = self.state.tries.get();
-                self.state.tries.set(attempt + 1);
-                if attempt == 0 {
-                    self.state.suffix.set(head.suffix);
-                    self.state.stages.blocked.hit();
-                    if self.state.closing {
-                        close.request(close::Directive::cut_final(close::Reason::Protocol));
-                    }
-                    drop(selected);
-                    *input.direct() = response::raw::Pending::InputBlocked;
-                    return Ok(false);
-                }
-                if attempt == 1 && head.suffix != self.state.suffix.get() {
-                    self.audit.faults.record(Switch(Error::Suffix {
-                        actual: head.suffix,
-                        expected: self.state.suffix.get(),
-                    }));
-                }
-                self.state.stages.commit.hit();
-                if let Some(terminal) = &self.state.stages.terminal {
-                    terminal.events.record(queued::Event::Input);
-                }
-                selected.commit();
-                input.direct();
-                Ok(true)
-            }
+            drop(selected);
+            *input.direct() = response::raw::Pending::InputBlocked;
+            return Ok(false);
         }
+        if attempt == 1 && head.suffix != self.state.suffix.get() {
+            self.audit.faults.record(Switch(Error::Suffix {
+                actual: head.suffix,
+                expected: self.state.suffix.get(),
+            }));
+        }
+        self.state.stages.commit.hit();
+        if let Some(terminal) = &self.state.stages.terminal {
+            terminal.events.record(queued::Event::Input);
+        }
+        selected.commit();
+        input.direct();
+        Ok(true)
     }
 
     fn decode_eof<A: work::Admission>(
@@ -283,17 +262,11 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W> for Case<Retry<'
         close: &impl close::Request,
         _: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
-        if input.admit(work).is_pending() {
-            return Ok(false);
-        }
-        if let Err(cause) = self.state.decode.finish(input.parts().1) {
-            self.audit.faults.record(client::Error::Decode(cause));
-            input.clear(&self.state.decode);
-            close.request(close::Directive::reconnect(close::Reason::Protocol));
-            return Ok(true);
-        }
-        input.clear(&self.state.decode);
-        Ok(true)
+        Ok(self
+            .state
+            .decode
+            .finish(input, work, close, &self.audit)
+            .is_ready())
     }
 }
 

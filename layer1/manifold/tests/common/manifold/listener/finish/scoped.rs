@@ -5,10 +5,7 @@ use {
         app::receive::{self, Outcome, limits::Budget},
         network::{
             conn::egress::exec::Fallible,
-            listener::{
-                conn,
-                handler::{Application, events, failures},
-            },
+            listener::handler::{Application, events, failures},
             wire::{Identity, receive::scoped},
         },
     },
@@ -35,6 +32,7 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for App {
     type Conn = bool;
     type Build = convert::Infallible;
     type Wire = Identity;
+    type Native = crate::common::Fixed;
     type WireFailure = failures::Close;
     type Activity = ();
     type Closing = events::Enabled;
@@ -47,6 +45,7 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for App {
         self: Pin<&Self>,
         _: &Seed,
         _: Option<&IpAddr>,
+        _: &resident::Budget<'d>,
     ) -> Result<Self::Conn, Self::Build> {
         Ok(false)
     }
@@ -58,15 +57,15 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for App {
     fn receive<'s, R: TryRetain>(
         self: Pin<&mut Self>,
         state: &mut bool,
-        _: conn::Ctx<'_, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
-        chunk: scoped::Input<'s, 'w, 'd, Identity>,
+        _: crate::common::Context<'_, 'w, 'd, ID, Self>,
+        chunk: Option<scoped::Head<'s, 'w, 'd, Identity>>,
         _: &mut driver::Local<'d>,
     ) -> Result<Outcome, scoped::Pending<'s>>
     where
         'w: 's,
     {
         let this = self.get_mut();
-        let Some(head) = chunk.head() else {
+        let Some(head) = chunk else {
             this.seen.record(Event::Empty);
             return Ok(Outcome::CloseAfter);
         };
@@ -77,7 +76,7 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for App {
             return Err(head.defer());
         }
         match head.finish() {
-            Ok(input) => input.settle()?,
+            Ok(next) => scoped::Head::settle(next)?,
             Err(cause) => {
                 this.seen.record(Event::Failure(cause));
                 return Ok(Outcome::CloseAfter);

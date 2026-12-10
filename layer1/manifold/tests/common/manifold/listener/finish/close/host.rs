@@ -32,6 +32,7 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for App<'d> {
     type Conn = ();
     type Build = Infallible;
     type Wire = Identity;
+    type Native = crate::common::Fixed;
     type WireFailure = failures::Close;
     type Activity = ();
     type Closing = events::Enabled;
@@ -40,23 +41,19 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for App<'d> {
     type EgressMode = Fallible;
     type Input = receive::Borrowed;
 
-    fn connection(self: Pin<&Self>, _: &Seed, _: Option<&IpAddr>) -> Result<(), Infallible> {
+    fn connection(
+        self: Pin<&Self>,
+        _: &Seed,
+        _: Option<&IpAddr>,
+        _: &(),
+    ) -> Result<(), Infallible> {
         Ok(())
     }
 
     fn accept(
         self: Pin<&mut Self>,
         _: &mut (),
-        conn: conn::Ctx<
-            '_,
-            'w,
-            'd,
-            KeyTag<0>,
-            Identity,
-            storage::Shared<resident::State<'d>>,
-            (),
-            Fallible,
-        >,
+        conn: crate::common::Context<'_, 'w, 'd, KeyTag<0>, Self>,
     ) -> receive::Outcome {
         self.id.set(Some(conn.id()));
         self.accepted.hit();
@@ -66,16 +63,7 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for App<'d> {
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         _: &mut (),
-        conn: conn::Ctx<
-            '_,
-            'w,
-            'd,
-            KeyTag<0>,
-            Identity,
-            storage::Shared<resident::State<'d>>,
-            (),
-            Fallible,
-        >,
+        conn: crate::common::Context<'_, 'w, 'd, KeyTag<0>, Self>,
         _: R,
         _: &mut driver::Local<'d>,
     ) -> receive::Outcome

@@ -34,10 +34,11 @@ unsafe impl<'a: 'd, 'd> data::raw::Payload<'d> for Payload<'a> {
         self.bytes.len()
     }
 
-    fn charge(&self) -> hold::Charge {
+    fn measure<const WIRE: bool>(&self) -> (usize, hold::Charge) {
+        let wire = if WIRE { self.len() } else { 0 };
         self.charges
             .set(self.charges.get().and_then(|count| count.checked_add(1)));
-        hold::Charge::from_owner(self.bytes.len(), 0)
+        (wire, hold::Charge::from_owner(self.bytes.len(), 0))
     }
 
     unsafe fn resume(&self, _: &mut Self::Position, offset: data::Offset) -> Self::Cursor<'_> {

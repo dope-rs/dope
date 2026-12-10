@@ -6,16 +6,18 @@ use crate::{
     Failure,
     app::{Owner, Spec, State},
     failure::App,
-    manifold::{Brand, Inference},
+    manifold::Brand,
 };
 
 /// Validates every field before classifying aggregate ownership failures.
-pub(super) fn parse(mut input: syn::DeriveInput) -> Result<Spec, Failure> {
+pub(super) fn parse(
+    mut input: syn::DeriveInput,
+    source: proc_macro2::TokenStream,
+) -> Result<Spec, Failure> {
     use syn::{Data, Fields};
 
     use crate::manifold::attr;
 
-    let source = quote::ToTokens::to_token_stream(&input);
     Receiver::apply(&mut input);
     attr::check(&input.attrs)?;
     let (core, driver, coord, lending) = options::parse(&mut input.attrs)?;
@@ -35,15 +37,7 @@ pub(super) fn parse(mut input: syn::DeriveInput) -> Result<Spec, Failure> {
         }
     };
 
-    let brand = match driver {
-        Some(lifetime) => Brand::explicit(&input.generics, &source, &lifetime)?,
-        None => match Brand::infer(&input.generics, &source) {
-            Inference::Selected(brand) => brand,
-            Inference::Ambiguous => {
-                return Err(Failure::new(&input.generics, App::DriverLifetime));
-            }
-        },
-    };
+    let brand = Brand::try_new(&input.generics, driver, source)?;
     let mut owners = Vec::<Owner>::with_capacity(named.named.len());
     let mut states = Vec::new();
     for field in &named.named {

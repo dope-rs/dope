@@ -1,4 +1,3 @@
-use crate::network::conn::slot::types::Readiness;
 use crate::network::listener::conn::deadline::Kind;
 use crate::network::wire::{
     self,
@@ -18,6 +17,7 @@ use crate::{
     app::env,
     network::{
         conn::{
+            Cause,
             pool::{
                 self,
                 recv::{input, storage::tail},
@@ -75,27 +75,17 @@ pub(in crate::network::listener) fn sweep<'watch, 'w, 'd: 'w, const SEAL: bool, 
             continue;
         };
         let key = recv.rearm.key();
-        if SEAL {
-            resident.get_mut().close_after();
-        }
         let (output, queue) = egress.lanes.bind_mut(key);
-        if SEAL
-            && phase::current(
-                &mut resident,
-                &mut recv,
-                call.app.as_ref(),
-                &output.send,
-                queue,
-                call.writer.pending.bound(key),
-                None,
-            ) != Readiness::Due
-        {
-            continue;
+        if SEAL {
+            resident.get_mut().close_after(Cause::Drain);
+            if !phase::is_due(&mut resident, &mut recv, &call, &output.send, queue, None) {
+                continue;
+            }
         }
-        let _ = listener::raw::settle::<false, ID, A>(
+        let _ = listener::raw::finish::<false, ID, A>(
             resident,
             recv,
-            (ControlFlow::Break(true), false),
+            (true, false),
             &mut call,
             output,
             queue,
@@ -142,23 +132,23 @@ fn expired<'watch, 'w, 'd: 'w, ID, A, E>(
 {
     let this = root.project();
     let (slab, egress, mut call) = listener::Dispatch::parts(this, turn);
-    let Ok((mut resident, mut recv)) = slab.try_entry(key) else {
+    let Ok((mut resident, recv)) = slab.try_entry(key) else {
         return;
     };
     let (output, queue) = egress.lanes.bind_mut(key);
-    let discard = 'action: {
+    let step = 'action: {
         let conn = &mut **resident.get_mut();
         match kind {
             Kind::Inbound | Kind::Send | Kind::Drain => {
                 output.fail(conn::Failure::Timeout(kind));
-                conn.discard();
-                true
+                conn.discard(Cause::Timeout);
+                ControlFlow::Break(true)
             }
             Kind::Absolute => {
                 let Some(drain) = call.writer.timers.drain() else {
                     output.fail(conn::Failure::Timeout(kind));
-                    conn.discard();
-                    break 'action true;
+                    conn.discard(Cause::Timeout);
+                    break 'action ControlFlow::Break(true);
                 };
                 let types::Entry {
                     control: source,
@@ -167,18 +157,18 @@ fn expired<'watch, 'w, 'd: 'w, ID, A, E>(
                 let conn::State { conn: app_conn, .. } = state;
                 let mut scope = call.writer.scope(source, output, key, queue);
                 if let Some(schedule) = scope.schedule.as_deref_mut() {
-                    schedule.ensure(scope.source, Kind::Drain, now, drain);
+                    schedule.ensure_drain(scope.egress.native.source, now, drain);
                 }
                 match A::drain(call.app.as_mut(), app_conn, scope, driver.context()) {
-                    handler::Drain::Pending => false,
+                    handler::Drain::Pending => ControlFlow::Continue(None),
                     handler::Drain::Complete => {
-                        source.close_after();
-                        false
+                        source.close_after(Cause::Drain);
+                        ControlFlow::Continue(None)
                     }
                     handler::Drain::Discard => {
                         output.fail(conn::Failure::Timeout(kind));
-                        source.discard();
-                        true
+                        source.discard(Cause::Timeout);
+                        ControlFlow::Break(true)
                     }
                 }
             }
@@ -196,54 +186,45 @@ fn expired<'watch, 'w, 'd: 'w, ID, A, E>(
                     driver.context(),
                 ) {
                     handler::Timeout::Discard => {
-                        scope.state.fail(conn::Failure::Timeout(kind));
-                        scope.source.discard();
-                        true
+                        scope.egress.native.state.fail(conn::Failure::Timeout(kind));
+                        scope.egress.native.source.discard(Cause::Timeout);
+                        ControlFlow::Break(true)
                     }
                     handler::Timeout::CloseAfter => {
-                        scope.source.end_discard();
-                        scope.source.close_after();
-                        false
+                        scope.egress.native.source.end_discard();
+                        scope.egress.native.source.close_after(Cause::Timeout);
+                        ControlFlow::Continue(None)
                     }
                     handler::Timeout::Continue(update) => match scope.schedule {
-                        Some(schedule) => match schedule.apply(scope.source, update, now) {
-                            Ok(()) => false,
-                            Err(cause) => {
-                                scope.state.fail(conn::Failure::Deadline(cause));
-                                scope.source.discard();
-                                true
+                        Some(schedule) => {
+                            match schedule.apply(scope.egress.native.source, update, now) {
+                                Ok(()) => ControlFlow::Continue(None),
+                                Err(cause) => {
+                                    scope
+                                        .egress
+                                        .native
+                                        .state
+                                        .fail(conn::Failure::Deadline(cause));
+                                    scope.egress.native.source.discard(Cause::Timeout);
+                                    ControlFlow::Break(true)
+                                }
                             }
-                        },
-                        None => false,
+                        }
+                        None => ControlFlow::Continue(None),
                     },
                 }
             }
         }
     };
-    let close = if discard {
-        true
-    } else {
-        phase::current(
-            &mut resident,
-            &mut recv,
-            call.app.as_ref(),
-            &output.send,
-            queue,
-            call.writer.pending.bound(key),
-            None,
-        ) == Readiness::Due
-    };
-    if close {
-        let _ = listener::raw::settle::<false, ID, A>(
-            resident,
-            recv,
-            (ControlFlow::Break(true), false),
-            &mut call,
-            output,
-            queue,
-            driver,
-        );
-    }
+    let _ = listener::raw::settle::<false, ID, A>(
+        resident,
+        recv,
+        (step, false),
+        &mut call,
+        output,
+        queue,
+        driver,
+    );
 }
 
 pub(in crate::network::listener) fn due<'watch, 'w, 'd: 'w, ID: Identity + 'd, A, E>(

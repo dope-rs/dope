@@ -1,7 +1,7 @@
 use crate::client::close::Request as _;
 use crate::network::conn::egress::metadata::pool::store::index::Index;
 use dope_core::driver::retained::flight;
-use dope_core::io::transfer::Len;
+use dope_core::io::transfer::NonZero;
 use dope_net::link::egress::data;
 
 use dope_core::driver::{
@@ -18,7 +18,7 @@ use crate::{
         self,
         app::{self, Prepare as _, request, resume},
         attempt,
-        close::{Directive, Reason},
+        close::Directive,
         conn::{
             self, claim,
             engine::{
@@ -31,10 +31,10 @@ use crate::{
     network::{
         conn::{
             egress::{
-                credit,
+                self, credit,
                 storage::{Entry, Lease},
             },
-            pool::{pending, send},
+            pool::{pending, send::sealed},
             slot::transmit::{self, outcome},
         },
         wire::{
@@ -136,47 +136,37 @@ pub(in crate::client::conn::engine) fn submit<'w, 'd: 'w, ID: Identity + 'd, N, 
         handle.wake();
     }
     let armed = slot.send_status().is_inflight();
-    let done = match send::raw::submit_queue(&mut slot.control, lane, queue, slots, flights, driver)
-    {
+    let done = match sealed::submit_queue(&mut slot.control, lane, queue, slots, flights, driver) {
         ControlFlow::Break(done) => done,
-        ControlFlow::Continue((advance, head, bytes)) => {
-            release(queue, head, bytes, driver);
-            match advance {
-                reclaim::Advance::Ready if !queue.is_empty() => {
-                    transmit::Attempt::Runnable(advance)
-                }
-                _ => transmit::Attempt::Quiescent(advance),
-            }
+        ControlFlow::Continue(prefix) => {
+            release(queue, prefix, driver);
+            transmit::Attempt::Reclaimed(queue.pending())
         }
     };
-    handle.wait_send(slot.send_status().is_waiting());
     let status = slot.send_status();
+    handle.wait_send::<E::Wire>(status.is_waiting());
     let live = slot.state.work.has_requests()
         || !queue.is_empty()
         || status.is_inflight()
         || status.retention() == outcome::Retention::Held
         || status.is_closing();
+    let progress = if live {
+        Deadline::Progress
+    } else {
+        Deadline::Cancel
+    };
     let (advance, update) = match done {
-        transmit::Attempt::Runnable(advance) => {
+        transmit::Attempt::Runnable => {
             handle.wake();
-            (
-                advance,
-                if live {
-                    Deadline::Progress
-                } else {
-                    Deadline::Cancel
-                },
-            )
+            (reclaim::Advance::Idle, progress)
         }
-        transmit::Attempt::Quiescent(reclaim::Advance::Ready) => (
-            reclaim::Advance::Ready,
-            if live {
-                Deadline::Progress
-            } else {
-                Deadline::Cancel
-            },
-        ),
-        transmit::Attempt::Waiting | transmit::Attempt::Quiescent(reclaim::Advance::Idle) => (
+        transmit::Attempt::Reclaimed(pending) => {
+            if pending == egress::Pending::Present {
+                handle.wake();
+            }
+            (reclaim::Advance::Ready, progress)
+        }
+        transmit::Attempt::Waiting | transmit::Attempt::Quiescent => (
             reclaim::Advance::Idle,
             if !live {
                 Deadline::Cancel
@@ -186,19 +176,6 @@ pub(in crate::client::conn::engine) fn submit<'w, 'd: 'w, ID: Identity + 'd, N, 
                 Deadline::Ensure
             },
         ),
-        transmit::Attempt::Invalid(error) => {
-            conn::Closing::record(
-                &mut slot.state.closing.transmit,
-                &mut slot.state.closing.transmit_pending,
-                conn::Transmit::Invalid(error),
-            );
-            conn::Closing::apply(
-                slot.state.closing.state.get_mut(),
-                Directive::reconnect(Reason::Transport),
-            );
-            handle.wake();
-            (reclaim::Advance::Idle, Deadline::None)
-        }
         transmit::Attempt::Rejected(failure, advance) => {
             conn::Closing::record(
                 &mut slot.state.closing.transmit,
@@ -216,42 +193,32 @@ pub(in crate::client::conn::engine) fn submit<'w, 'd: 'w, ID: Identity + 'd, N, 
             (advance, Deadline::None)
         }
     };
+    let now = turn.clock().now();
     update.apply(
         &mut state.liveness,
         &slot.control,
         target,
-        driver.driver_ref().clock().now(),
+        now,
         <E::Timing as timing::Policy>::SEND_DEADLINE,
     );
-    if bound
-        && !W::SendStorage::<'w>::RETAINS_DIRECT_INPUT
-        && matches!(advance, reclaim::Advance::Ready)
-    {
-        state.drain(slot, handle, queue, target, turn.reborrow(), driver);
-    }
-
     if bound {
-        refresh::inspect::<ID, N, E, X>(
-            &state.app,
-            slot,
-            &mut state.liveness,
-            target,
-            driver.driver_ref().clock().now(),
-            driver,
-        );
+        if !W::SendStorage::<'w>::RETAINS_DIRECT_INPUT && matches!(advance, reclaim::Advance::Ready)
+        {
+            state.drain(slot, handle, queue, target, turn.reborrow(), driver);
+        }
+        refresh::inspect::<ID, N, E, X>(&state.app, slot, &mut state.liveness, target, now, driver);
     }
 }
 
 pub(super) fn release<'d, T: data::raw::Payload<'d>>(
     queue: engine::Queue<'_, 'd, T>,
-    head: Index<'d>,
-    mut bytes: Len,
+    (head, bytes): (Index<'d>, NonZero),
     driver: &mut driver::Local<'d>,
 ) {
-    let mut cursor = Some(head);
+    let mut cursor = Some((head, bytes));
     let token = driver.region_token();
     let account = credit::Lane::new(queue).account();
-    while let Some(body) = queue.acknowledge(account, &mut cursor, &mut bytes, token) {
+    while let Some(body) = queue.acknowledge(account, &mut cursor, token) {
         drop(body);
     }
 }

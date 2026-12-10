@@ -1,5 +1,6 @@
 use dope_core::driver::Seed;
 use dope_manifold::network::conn::egress::exec::Fallible;
+use o3::buffer::resident;
 use o3::buffer::write::{
     Sink as _,
     consume::{self, scope},
@@ -100,6 +101,7 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const GAT
     type Conn = ();
     type Build = convert::Infallible;
     type Wire = Wire;
+    type Native = crate::common::Fixed;
     type WireFailure = Failure;
     type Activity = events::Enabled;
     type Closing = events::Enabled;
@@ -112,6 +114,7 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const GAT
         self: Pin<&Self>,
         _: &Seed,
         _: Option<&IpAddr>,
+        _: &(),
     ) -> Result<Self::Conn, Self::Build> {
         Ok(())
     }
@@ -119,7 +122,7 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const GAT
     fn accept(
         self: Pin<&mut Self>,
         _: &mut (),
-        _: conn::Ctx<'_, 'w, 'd, ID, Wire, Shared, (), Fallible>,
+        _: crate::common::Context<'_, 'w, 'd, ID, Self>,
     ) -> Outcome {
         match &self.get_mut().ingress {
             Ingress::AcceptFailure(cause) => Outcome::Failed(*cause),
@@ -140,7 +143,7 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const GAT
     fn timeout(
         self: Pin<&mut Self>,
         _: &mut (),
-        mut conn: conn::Ctx<'_, 'w, 'd, ID, Wire, Shared, (), Fallible>,
+        mut conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
         driver: &mut driver::Local<'d>,
     ) -> handler::Timeout<'d> {
         let this = self.get_mut();
@@ -206,7 +209,7 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const GAT
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         _: &mut (),
-        mut conn: conn::Ctx<'_, 'w, 'd, ID, Wire, Shared, (), Fallible>,
+        mut conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
         chunk: R,
         driver: &mut driver::Local<'d>,
     ) -> Outcome
@@ -236,14 +239,14 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const GAT
                 Outcome::Continue
             }
             Ingress::Reply => {
-                let mut slot = MaybeUninit::uninit();
-                let result = match write::raw::Output::try_prefix(&mut conn, driver, &mut slot) {
+                let mut backing = MaybeUninit::uninit();
+                let result = match write::raw::Turn::try_prefix(&mut conn, driver, &mut backing) {
                     Ok(mut output) => {
                         if let Err(cause) = output.get_mut().header().write_slice(b"reply") {
                             (this.observe)(Observation::Prefix(cause));
                             return Outcome::Failed(receive::Failure::Contract);
                         }
-                        write::raw::Output::finish(output, write::End::Open);
+                        drop(write::raw::Turn::finish(output, write::End::Open));
                         Ok(())
                     }
                     Err(cause) => Err(cause),
@@ -277,7 +280,7 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const GAT
     fn wake(
         self: Pin<&mut Self>,
         _: &mut (),
-        mut conn: conn::Ctx<'_, 'w, 'd, ID, Wire, Shared, (), Fallible>,
+        mut conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
         driver: &mut driver::Local<'d>,
         reason: events::Wake,
     ) {
@@ -336,7 +339,7 @@ where
     fn wire_failed<'e>(
         app: Pin<&mut Probe<F, GATED>>,
         _: &mut (),
-        conn: conn::Ctx<'e, 'w, 'd, ID, Wire, Shared, (), Fallible>,
+        conn: crate::common::Context<'e, 'w, 'd, ID, Probe<F, GATED>>,
         cause: terminal::Error<'w, Wire>,
     ) {
         let this = app.get_mut();
@@ -359,6 +362,7 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin> Applicati
     type Conn = Scope;
     type Build = convert::Infallible;
     type Wire = Wire;
+    type Native = crate::common::Fixed;
     type WireFailure = Failure;
     type Activity = ();
     type Closing = events::Enabled;
@@ -371,6 +375,7 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin> Applicati
         self: Pin<&Self>,
         _: &Seed,
         _: Option<&IpAddr>,
+        _: &resident::Budget<'d>,
     ) -> Result<Self::Conn, Self::Build> {
         Ok(Scope::First)
     }
@@ -382,15 +387,15 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin> Applicati
     fn receive<'s, R: TryRetain>(
         self: Pin<&mut Self>,
         state: &mut Scope,
-        _: conn::Ctx<'_, 'w, 'd, ID, Wire, Shared, (), Fallible>,
-        chunk: scoped::Input<'s, 'w, 'd, Wire>,
+        _: crate::common::Context<'_, 'w, 'd, ID, Self>,
+        chunk: Option<scoped::Head<'s, 'w, 'd, Wire>>,
         _: &mut driver::Local<'d>,
     ) -> Result<Outcome, scoped::Pending<'s>>
     where
         'w: 's,
     {
         let this = self.get_mut();
-        let Some(head) = chunk.head() else {
+        let Some(head) = chunk else {
             (this.observe)(Observation::Empty);
             return Ok(Outcome::Failed(receive::Failure::Contract));
         };
@@ -409,7 +414,7 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin> Applicati
                         return Ok(Outcome::Failed(receive::Failure::Contract));
                     }
                 };
-                next.settle()?;
+                scoped::Head::settle(next)?;
                 (this.observe)(Observation::Replay);
                 Ok(Outcome::Continue)
             }
@@ -453,7 +458,7 @@ where
     fn wire_failed<'e>(
         app: Pin<&mut Scoped<F>>,
         _: &mut Scope,
-        conn: conn::Ctx<'e, 'w, 'd, ID, Wire, Shared, (), Fallible>,
+        conn: crate::common::Context<'e, 'w, 'd, ID, Scoped<F>>,
         cause: terminal::Error<'w, Wire>,
     ) {
         let this = app.get_mut();

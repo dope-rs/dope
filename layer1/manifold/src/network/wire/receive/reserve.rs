@@ -1,23 +1,18 @@
 use std::convert::Infallible;
 
 use crate::network::conn::pool::recv::storage;
-use crate::network::conn::{Duplex, event, pool::recv};
+use crate::network::conn::{event, pool::recv};
 use crate::network::wire::send::Availability;
 use dope_core::driver::{
-    receive::credit,
+    receive::{Target, credit},
     route::{Identity, table::conn},
+    schedule::ready,
 };
 use o3::depot::queue::tagged::entry;
 use o3::mem::slot;
-use receive::{discard, mode};
+use receive::mode;
 
 use crate::network::wire::{self, receive, terminal};
-
-mod borrowed;
-mod direct;
-
-pub use borrowed::Borrowed;
-pub use direct::Direct;
 
 /// A resource wait which owns the runtime borrow needed to register it.
 pub trait Wait<'d, ID: Identity> {
@@ -137,6 +132,34 @@ pub trait Kind<W: wire::Spec> {
     }
 }
 
+/// An immediate reservation lends the connection to the receive policy.
+impl<W: wire::Spec> Kind<W> for () {
+    type Store<M: storage::raw::Mode> = M;
+    type Transaction<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>
+        = &'a mut W::Connection<'w, ID>
+    where
+        W: 'w;
+    type Block<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w, M: storage::raw::Mode>
+        = Infallible
+    where
+        W: 'w;
+    type Failure<'w>
+        = Infallible
+    where
+        W: 'w;
+
+    fn reserve<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w, M: storage::raw::Mode>(
+        wire: &'a mut W::Connection<'w, ID>,
+        _: Option<&'a mut W::SendStorage<'w>>,
+        _: &'a mut W::Runtime<'w, 'd, ID>,
+    ) -> Outcome<&'a mut W::Connection<'w, ID>, Infallible, Infallible>
+    where
+        W: 'w,
+    {
+        Outcome::Ready(wire)
+    }
+}
+
 /// Exact outcome of reserving receive resources.
 #[must_use]
 pub enum Outcome<T, B, E> {
@@ -150,11 +173,12 @@ pub enum Outcome<T, B, E> {
 
 /// A blocked reservation parks its observed event in the policy-selected storage.
 pub trait Park<'d, ID: Identity, M: storage::raw::Mode>: Sized {
-    fn park<'s, C: 's, D: discard::Policy>(
+    fn park<'s, C: 's, E>(
         self,
         storage: &mut M::Bound<'s, 'd, C>,
         rearm: &mut recv::Rearm<'_, 'd, ID>,
-        engine: &mut Duplex<'d, D>,
+        end: terminal::Both<'_, 'd, E, impl Target<'d>>,
+        wake: ready::Target<'d>,
         input: (slot::Occupied<'_, crate::Received<'d>>, C),
     ) -> event::ParkRecv
     where
@@ -162,11 +186,12 @@ pub trait Park<'d, ID: Identity, M: storage::raw::Mode>: Sized {
 }
 
 impl<'d, ID: Identity, M: storage::raw::Mode> Park<'d, ID, M> for Infallible {
-    fn park<'s, C: 's, D: discard::Policy>(
+    fn park<'s, C: 's, E>(
         self,
         _: &mut M::Bound<'s, 'd, C>,
         _: &mut recv::Rearm<'_, 'd, ID>,
-        _: &mut Duplex<'d, D>,
+        _: terminal::Both<'_, 'd, E, impl Target<'d>>,
+        _: ready::Target<'d>,
         _: (slot::Occupied<'_, crate::Received<'d>>, C),
     ) -> event::ParkRecv
     where
@@ -179,25 +204,25 @@ impl<'d, ID: Identity, M: storage::raw::Mode> Park<'d, ID, M> for Infallible {
 pub struct Waiting<B>(pub B);
 
 impl<'d, ID: Identity, B: Wait<'d, ID>> Park<'d, ID, mode::Enabled> for Waiting<B> {
-    fn park<'s, C: 's, D: discard::Policy>(
+    fn park<'s, C: 's, E>(
         self,
         storage: &mut storage::Loan<'s, 'd, C>,
         rearm: &mut recv::Rearm<'_, 'd, ID>,
-        engine: &mut Duplex<'d, D>,
+        end: terminal::Both<'_, 'd, E, impl Target<'d>>,
+        wake: ready::Target<'d>,
         input: (slot::Occupied<'_, crate::Received<'d>>, C),
     ) -> event::ParkRecv
     where
         'd: 's,
     {
-        let pending = match <mode::Enabled as storage::raw::Mode>::binding::<ID, C>(storage).arm(
-            rearm.key().target().dispatch(),
-            engine.ready_handle().target(),
-        ) {
+        let pending = match <mode::Enabled as storage::raw::Mode>::binding::<ID, C>(storage)
+            .arm(rearm.key().target().dispatch(), wake)
+        {
             Ok(pending) => pending,
             Err(cause) => return event::ParkRecv::Failed(event::ParkError::Credit(cause)),
         };
-        engine.recv.pause();
-        let cancel = engine.recv.has_cancel();
+        end.recv.pause();
+        let cancel = end.recv.has_cancel();
         let entry = match self.0.register(pending) {
             Ok(entry) => entry,
             Err(cause) => return event::ParkRecv::Failed(event::ParkError::Register(cause)),
@@ -207,11 +232,11 @@ impl<'d, ID: Identity, B: Wait<'d, ID>> Park<'d, ID, mode::Enabled> for Waiting<
             return event::ParkRecv::Failed(event::ParkError::Full);
         };
         let event = event::Data::new(input.0.into_inner(), input.1);
-        vacant.append(event::Completion::Data(event));
+        vacant
+            .insert(event::Completion::Data(event))
+            .publish::<true>();
         entry.commit();
-        if cancel {
-            rearm.queue();
-        }
+        rearm.queue_if(cancel);
         event::ParkRecv::Deferred
     }
 }

@@ -1,6 +1,9 @@
 use crate::common::contract::codec::{self, errors::Truncated};
 use crate::common::manifold::client::switch::decode;
-use crate::common::scenario::case::attempt::Settlement;
+use crate::common::{
+    Source,
+    scenario::case::attempt::{Settlement, settle},
+};
 use dope_core::Errno;
 use dope_core::driver::{
     self,
@@ -8,7 +11,6 @@ use dope_core::driver::{
     settings::{self, claim::Needs, errors},
 };
 use dope_manifold::client::{Destination, app::failure::Observed};
-use dope_manifold::timing;
 use dope_manifold::{
     app::receive,
     client::{
@@ -22,6 +24,7 @@ use dope_manifold::{
     client::{attempt, conn::open},
     network::conn::egress::reserve::exact,
 };
+use dope_manifold::{network::conn::egress::metadata::Queue, timing};
 use dope_net::link::egress;
 use dope_test::harness::observe::{self, Trace};
 use o3::{
@@ -226,6 +229,38 @@ where
     }
 }
 
+impl<'s, 'w, 'd: 'w, ID: Identity + 'd, C, S>
+    app::Failed<'w, 'd, wire::Identity, ID, Source<'s, 'd, C, ID>> for Case<S>
+where
+    Self: app::Application<'w, 'd, wire::Identity, ID, Failure = Observed>,
+{
+    fn failed(
+        &mut self,
+        receipt: attempt::Completion<'_, 'd, ID, Source<'s, 'd, C, ID>>,
+        cause: attempt::ConnectFault,
+        _: &mut driver::Local<'d>,
+    ) {
+        settle(receipt, &self.audit.faults);
+        self.audit.faults.record(Error::Connect(cause));
+    }
+}
+
+impl<'s, 'w, 'd: 'w, ID: Identity + 'd, C, S>
+    app::Exhausted<'w, 'd, wire::Identity, ID, Source<'s, 'd, C, ID>> for Case<S>
+where
+    Self: app::Application<'w, 'd, wire::Identity, ID>,
+{
+    fn exhaust(
+        &mut self,
+        receipt: attempt::Completion<'_, 'd, ID, Source<'s, 'd, C, ID>>,
+        cause: open::Exhaustion,
+        _: &mut driver::Local<'d>,
+    ) {
+        settle(receipt, &self.audit.faults);
+        self.audit.faults.record(Error::Open(cause));
+    }
+}
+
 pub(crate) struct SendCounts<'a, const RELEASE_FIRST: bool>(&'a Report);
 
 impl<'d, T, ID: Identity, const RELEASE_FIRST: bool> SendEvents<'d, T, ID>
@@ -263,6 +298,17 @@ impl Default for Report {
 type Values<'a> = (cell::Ref<'a, [Error]>, [Option<usize>; 2]);
 
 impl Report {
+    fn prepared(&self, attached: bool, queue: &Queue<'_, '_, Shared>) {
+        if !attached {
+            self.faults
+                .record(Error::Switch(switch::Error::Unregistered));
+        }
+        if !queue.is_empty() {
+            self.faults
+                .record(Error::Switch(switch::Error::PendingOutput));
+        }
+    }
+
     pub fn case<S>(self: &Rc<Self>, state: S) -> Case<S> {
         Case {
             audit: Rc::clone(self),
@@ -278,6 +324,15 @@ impl Report {
     pub fn values(&self) -> Result<Values<'_>, observe::Error> {
         let faults = self.faults.values()?;
         Ok((faults, [self.sent.get(), self.cancelled.get()]))
+    }
+
+    #[track_caller]
+    pub fn assert_idle(&self) {
+        let values = self.values();
+        assert!(
+            matches!(&values, Ok((faults, [Some(0), Some(0)])) if faults.is_empty()),
+            "{values:?}"
+        );
     }
 
     pub fn record_sent(&self) {

@@ -1,3 +1,4 @@
+use std::mem::MaybeUninit;
 use std::net::IpAddr;
 use {
     crate::common::manifold::listener::finish::close::wire::Wire,
@@ -17,7 +18,7 @@ use {
     },
     dope_test::harness::{peer, signals::Gate},
     o3::buffer::{bytes::TryRetain, resident, storage, write::Sink as _},
-    std::{convert, mem::MaybeUninit, pin::Pin},
+    std::{convert, pin::Pin},
 };
 
 pub const REPLY: &[u8] = b"<<EOF-REPLY>>";
@@ -37,6 +38,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for Fence {
     type Conn = Phase<'d>;
     type Build = convert::Infallible;
     type Wire = Wire;
+    type Native = crate::common::Fixed;
     type WireFailure = failures::Close;
     type Activity = events::Enabled;
     type Closing = events::Enabled;
@@ -50,6 +52,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for Fence {
         self: Pin<&Self>,
         _: &Seed,
         _: Option<&IpAddr>,
+        _: &(),
     ) -> Result<Self::Conn, Self::Build> {
         Ok(Phase::Fresh)
     }
@@ -68,7 +71,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for Fence {
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         state: &mut Phase<'d>,
-        _: conn::Ctx<'_, 'w, 'd, ID, Wire, storage::Shared<resident::State<'d>>, (), Fallible>,
+        _: crate::common::Context<'_, 'w, 'd, ID, Self>,
         chunk: R,
         driver: &mut driver::Local<'d>,
     ) -> Outcome
@@ -85,16 +88,7 @@ impl<'w, 'd: 'w, ID: Identity> events::Activity<'w, 'd, ID, Self> for Fence {
     fn wake(
         self: Pin<&mut Self>,
         state: &mut Phase<'d>,
-        mut conn: conn::Ctx<
-            '_,
-            'w,
-            'd,
-            ID,
-            Wire,
-            storage::Shared<resident::State<'d>>,
-            (),
-            Fallible,
-        >,
+        mut conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
         driver: &mut driver::Local<'d>,
         reason: events::Wake,
     ) {
@@ -117,11 +111,11 @@ impl<'w, 'd: 'w, ID: Identity> events::Activity<'w, 'd, ID, Self> for Fence {
                     match *state {
                         Phase::Seen(input) => {
                             *state = Phase::Held(input);
-                            let mut slot = MaybeUninit::uninit();
-                            match write::raw::Output::try_prefix(&mut conn, driver, &mut slot) {
+                            let mut backing = MaybeUninit::uninit();
+                            match write::raw::Turn::try_prefix(&mut conn, driver, &mut backing) {
                                 Ok(mut output) => {
                                     assert!(output.get_mut().header().write_slice(REPLY).is_ok());
-                                    write::raw::Output::finish(output, write::End::Open);
+                                    drop(write::raw::Turn::finish(output, write::End::Open));
                                     true
                                 }
                                 Err(_) => false,
@@ -168,6 +162,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for Duplex {
     type Conn = Stage;
     type Build = convert::Infallible;
     type Wire = Wire;
+    type Native = crate::common::Fixed;
     type WireFailure = failures::Close;
     type Activity = ();
     type Closing = events::Enabled;
@@ -180,6 +175,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for Duplex {
         self: Pin<&Self>,
         _: &Seed,
         _: Option<&IpAddr>,
+        _: &(),
     ) -> Result<Self::Conn, Self::Build> {
         Ok(Stage::Fresh)
     }
@@ -187,16 +183,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for Duplex {
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         state: &mut Stage,
-        mut conn: conn::Ctx<
-            '_,
-            'w,
-            'd,
-            ID,
-            Wire,
-            storage::Shared<resident::State<'d>>,
-            (),
-            Fallible,
-        >,
+        mut conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
         chunk: R,
         driver: &mut driver::Local<'d>,
     ) -> Outcome
@@ -207,12 +194,12 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for Duplex {
         match *state {
             Stage::Fresh => {
                 *state = Stage::Seen;
-                let mut slot = MaybeUninit::uninit();
+                let mut backing = MaybeUninit::uninit();
                 assert!(
-                    match write::raw::Output::try_prefix(&mut conn, driver, &mut slot) {
+                    match write::raw::Turn::try_prefix(&mut conn, driver, &mut backing) {
                         Ok(mut output) => {
                             assert!(output.get_mut().header().write_slice(REPLY).is_ok());
-                            write::raw::Output::finish(output, write::End::Open);
+                            drop(write::raw::Turn::finish(output, write::End::Open));
                             true
                         }
                         Err(_) => false,
@@ -220,9 +207,9 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for Duplex {
                     "prefix admission"
                 );
                 conn.shutdown();
-                let mut slot = MaybeUninit::uninit();
+                let mut backing = MaybeUninit::uninit();
                 assert!(matches!(
-                    write::raw::Output::try_prefix(&mut conn, driver, &mut slot),
+                    write::raw::Turn::try_prefix(&mut conn, driver, &mut backing),
                     Err(error::Admission::Closed)
                 ));
             }

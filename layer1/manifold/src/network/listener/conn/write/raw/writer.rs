@@ -1,192 +1,140 @@
+use crate::network::conn::setup::Native;
 use crate::network::{
     conn::{
         egress::{
             self, Reject, credit, exec,
             reserve::{self, error::Full},
         },
-        pool::{self, pending},
-        slot::{transmit::outcome, types},
+        slot::transmit::direct,
     },
     listener::{
         self, Queue,
         conn::{
+            NativeEgress,
             deadline::Kind,
-            write::{self, Deferred, End, error::Admission},
+            write::{self, Deferred, error::Admission},
         },
-        writer::{flow, memory, state, timers},
+        writer::{flow, timers},
     },
     wire,
 };
-use dope_core::{
-    driver::{self, retained::flight, route::Identity, schedule::app},
-    io::transfer,
-};
-use dope_net::link::egress::{Credit, data};
+use dope_core::driver::{self, route::Identity};
+use dope_net::link::egress::data;
 use o3::buffer::resident::bound;
-use std::{ops::ControlFlow, task};
+use std::{mem::MaybeUninit, task};
 
-#[repr(C)]
-pub(super) struct Writer<
-    'a,
-    'w,
-    'd: 'a + 'w,
+pub(super) fn select<'a, 'w, 'd: 'a + 'w, ID, W, B, K, M, N, Q, G, const LAZY: bool>(
+    native: &mut NativeEgress<'_, 'w, 'd, ID, W, B, K, N>,
+    arena: &'a listener::raw::Arena<'d, ID, B, K, N>,
+    queue: Queue<'_, 'd, B, K, M>,
+    schedule: &mut timers::Schedule<'d, ID>,
+    driver: &mut driver::Local<'d>,
+    output: &mut MaybeUninit<write::raw::Placement<'a, 'd, B, K, N, Q, G>>,
+) -> Result<(), Admission>
+where
     ID: Identity,
     W: wire::Spec + 'w + 'd,
     B: data::raw::Payload<'d>,
     K: Copy,
-> {
-    pub(super) source: &'a mut types::Control<'w, 'd, ID, W>,
-    pub(super) send: &'a mut state::Send<'d, B, K>,
-    pub(super) schedule: &'a mut timers::Schedule<'d, ID>,
-    pub(super) writes: &'a mut memory::Arena<'d, ID, B, K>,
-    pub(super) pending: pending::Handle<'a, 'd, ID>,
-    pub(super) driver: &'a mut driver::Local<'d>,
+    M: exec::Mode,
+    N: Native<'d>,
+    Q: reserve::Geometry + for<'mode> TryFrom<&'mode listener::Reserve<M>>,
+    G: bound::Bound,
+{
+    use write::raw::{Place, Storage};
+
+    let source = direct::Open::try_new(native.source).ok_or(Admission::Closed)?;
+    let queued = queue.pending();
+    let send = &mut native.state.send;
+    let selected = if LAZY {
+        arena
+            .select::<W, M, 1>(&source, queued, send)
+            .map(|[grant]| grant)
+    } else {
+        arena
+            .select::<W, M, 0>(&source, queued, send)
+            .map(|[]| None)
+    };
+    let (direct, physical, target) = match selected {
+        Ok(grant) => {
+            output.write(match grant {
+                Some(full) => Place::full(full),
+                None => Place::bound(Storage::Direct),
+            });
+            return Ok(());
+        }
+        Err(rejected) => rejected,
+    };
+    let lane = credit::Lane::new(queue);
+    let prepared = if let bound::Limit::AtMost(_, proof) = G::LIMIT
+        && let Ok(bounds) = Q::try_from(&queue.pool.mode)
+        && let Some(headers) = arena.headers_for::<M>()
+        && let Some(header) = headers.member(physical)
+    {
+        Some((headers, header, proof, bounds))
+    } else {
+        None
+    };
+    let Some((headers, header, proof, bounds)) = prepared else {
+        let Some(cause) =
+            arena.unqueued::<M>(direct, physical, target, lane, driver.region_token())
+        else {
+            return Err(Admission::Rejected(Reject::Header));
+        };
+        schedule.ensure_send(native.source, driver.driver_ref());
+        return Err(Admission::Deferred(cause));
+    };
+    let _ = arena.cancel_body(physical, target);
+    let Some(header) = header.claim(target) else {
+        lane.cancel(driver.region_token());
+        schedule.ensure_send(native.source, driver.driver_ref());
+        return Err(Admission::Deferred(Deferred::Capacity));
+    };
+    let reserved = match queue.poll_reserve(driver.region_token(), bounds, target) {
+        task::Poll::Ready(Ok(slots)) => slots,
+        task::Poll::Ready(Err(cause)) => {
+            unsafe { headers.recycle(header) };
+            if matches!(cause, Full::Lane(_)) {
+                lane.cancel(driver.region_token());
+            }
+            cancel_idle(native, schedule, queued);
+            return Err(Admission::Rejected(Reject::Geometry(cause)));
+        }
+        task::Poll::Pending => {
+            unsafe { headers.recycle(header) };
+            schedule.ensure_send(native.source, driver.driver_ref());
+            return Err(Admission::Deferred(Deferred::Capacity));
+        }
+    };
+    let slots = G::store(
+        proof,
+        (
+            listener::raw::Lease {
+                entry: header.into_raw(),
+            },
+            reserved,
+            queued,
+        ),
+    );
+    output.write(Place::bound(Storage::Queued(slots)));
+    Ok(())
 }
 
-impl<'a, 'w, 'd, ID: Identity, W: wire::Spec + 'w + 'd, B: data::raw::Payload<'d>, K: Copy>
-    Writer<'a, 'w, 'd, ID, W, B, K>
+pub(super) fn cancel_idle<'w, 'd: 'w, ID, W, B, K, N>(
+    native: &mut NativeEgress<'_, 'w, 'd, ID, W, B, K, N>,
+    schedule: &mut timers::Schedule<'d, ID>,
+    pending: egress::Pending,
+) where
+    ID: Identity,
+    W: wire::Spec + 'w + 'd,
+    B: data::raw::Payload<'d>,
+    K: Copy,
+    N: Native<'d>,
 {
-    pub(super) fn reserve<M: exec::Mode, Q, G: bound::Bound>(
-        &mut self,
-        slots: &'a flight::raw::Slots<'d, ID>,
-        queue: Queue<'a, 'd, B, K, M>,
-    ) -> Result<write::raw::Claim<'a, 'd, ID, B, K, M, Q, G>, Admission>
-    where
-        Q: reserve::Geometry + for<'mode> TryFrom<&'mode listener::Reserve<M>>,
-    {
-        let target = self.source.io().wake_target();
-        let physical = pool::Physical::bind(self.source.key());
-        let queued = queue.pending();
-        let current = flow::current(&self.source.send_status(), self.send, queued);
-        let lane = credit::Lane::new(queue);
-        let direct = match self.writes.try_claim(
-            current,
-            self.send,
-            lane,
-            physical,
-            target,
-            self.driver.region_token(),
-        ) {
-            Ok(home) => return Ok(write::raw::Claim::Direct { home, slots }),
-            Err(cause) => cause,
-        };
-        let header = self.writes.headers.member(physical);
-        let prepared = match G::LIMIT {
-            bound::Limit::AtMost(_, proof) => Q::try_from(&queue.pool.mode)
-                .ok()
-                .map(|bounds| (proof, bounds)),
-            bound::Limit::Unbounded => None,
-        };
-        let Some((header, (proof, bounds))) = header.zip(prepared) else {
-            let cause = match direct {
-                memory::Deferred::Absent => {
-                    let _ = self.writes.headers.cancel(physical, target);
-                    None
-                }
-                memory::Deferred::Busy => match self.writes.cancel_wait(physical, target) {
-                    ControlFlow::Continue(()) => Some(Deferred::OrderedDrain),
-                    ControlFlow::Break(()) => None,
-                },
-                memory::Deferred::Capacity => Some(Deferred::Capacity),
-            };
-            lane.cancel(self.driver.region_token());
-            let Some(cause) = cause else {
-                return Err(Admission::Rejected(Reject::Header));
-            };
-            self.schedule
-                .ensure_send(self.source, self.driver.driver_ref().clock().now());
-            return Err(Admission::Deferred(cause));
-        };
-        let _ = self.writes.cancel_body(physical, target);
-        let Some(header) = header.claim(target) else {
-            lane.cancel(self.driver.region_token());
-            self.schedule
-                .ensure_send(self.source, self.driver.driver_ref().clock().now());
-            return Err(Admission::Deferred(Deferred::Capacity));
-        };
-        if Q::CHECK_LANE
-            && !lane
-                .account()
-                .fits(credit::Queued::new(Q::ENTRIES, bounds.resident()).amount())
-        {
-            // SAFETY: this unpublished header still borrows its issuing gate.
-            unsafe { self.writes.headers.recycle(header) };
-            lane.cancel(self.driver.region_token());
-            self.cancel_idle(queued);
-            return Err(Admission::Rejected(Reject::Geometry(Full::Lane(
-                Credit::new(Q::ENTRIES.into_credit(), bounds.resident()),
-            ))));
-        }
-        let now = self.driver.driver_ref().clock().now();
-        let reserved = match queue.poll_reserve(self.driver.region_token(), bounds, target) {
-            task::Poll::Ready(Ok(slots)) => slots,
-            task::Poll::Ready(Err(cause)) => {
-                unsafe { self.writes.headers.recycle(header) };
-                self.cancel_idle(queued);
-                return Err(Admission::Rejected(Reject::Geometry(Full::Admission(
-                    cause,
-                ))));
-            }
-            task::Poll::Pending => {
-                unsafe { self.writes.headers.recycle(header) };
-                self.schedule.ensure_send(self.source, now);
-                return Err(Admission::Deferred(Deferred::Capacity));
-            }
-        };
-        Ok(write::raw::Claim::Queued(G::store(
-            proof,
-            (
-                listener::raw::Lease {
-                    entry: header.into_raw(),
-                },
-                reserved,
-                queue,
-                queued,
-            ),
-        )))
-    }
-
-    pub(super) fn cancel_idle(&mut self, pending: egress::Pending) {
-        if matches!(
-            flow::current(&self.source.send_status(), self.send, pending),
-            flow::Flow::Clear
-        ) {
-            self.schedule.cancel(self.source, Kind::Send);
-        }
-    }
-
-    pub(super) fn end(&mut self, end: End) {
-        match end {
-            End::Open => {}
-            End::Shutdown => self.source.shutdown(),
-            End::Close => self.source.close_after(),
-        }
-    }
-
-    pub(super) fn commit(&mut self, work: app::Lease<'a, 'd>, end: End) {
-        let _permit = work.commit();
-        self.end(end);
-        self.pending.wake();
-    }
-
-    pub(super) fn begin_direct(
-        &mut self,
-        home: memory::DirectSlot<'d, B, K>,
-        slots: &flight::raw::Slots<'d, ID>,
-        total: transfer::NonZero,
-        body: Option<transfer::NonZero>,
-        work: app::Lease<'a, 'd>,
-        end: End,
+    if matches!(
+        flow::current(&native.source.send_status(), &native.state.send, pending),
+        flow::Flow::Clear
     ) {
-        self.send.begin(home, total, body);
-        self.schedule
-            .ensure_send(self.source, self.driver.driver_ref().clock().now());
-        let progress =
-            memory::raw::advance_send(self.source, self.send, slots, self.pending, self.driver);
-        let _permit = work.commit();
-        self.end(end);
-        if !matches!(progress, outcome::Progress::Submitted) {
-            self.pending.wake();
-        }
+        schedule.cancel(native.source, Kind::Send);
     }
 }

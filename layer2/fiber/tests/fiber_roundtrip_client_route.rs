@@ -1,3 +1,4 @@
+use dope_test::fibers::Reach as _;
 use std::{pin::Pin, rc::Rc, time::Duration};
 
 use dope::{
@@ -37,26 +38,10 @@ pub mod common;
 use common::network::rounds::{
     CopyTo as _,
     client::{
-        Exchange, MAX_CONN, Runtime,
+        Exchange, Runtime,
         gated::{Probe, Wire},
     },
 };
-
-fn try_reply(
-    peer: &mut peer::TcpAcceptor<'_>,
-    reply: &[u8],
-    tries: usize,
-) -> Result<(), peer::Error> {
-    for _ in 0..tries {
-        let stream = peer.accept()?;
-        stream.read_wait(Some(Duration::from_secs(2)))?;
-        let mut req = [0u8; 64];
-        if matches!(stream.read(&mut req), Ok(n) if n > 0) {
-            return stream.write_all(reply);
-        }
-    }
-    Ok(())
-}
 
 fn try_ping<'d, D: executor::raw::App<'d>, W>(
     app: &mut session::App<
@@ -71,13 +56,13 @@ fn try_ping<'d, D: executor::raw::App<'d>, W>(
 where
     W: Spec<TerminalFailure = failure::Never> + 'd,
 {
-    let sent = app.drive(io.write_all(b"ping"))?;
+    let sent = app.drive((), io.write_all(b"ping"))?;
     if let Err(error) = sent {
         return Ok(Err(Exchange::Write(error)));
     }
     let mut got = Vec::new();
     loop {
-        let received = app.drive(io.read())?;
+        let received = app.drive((), io.read())?;
         match received {
             Ok(Some(mut lease)) => {
                 if let Err(error) = lease.try_copy_to(&mut got, usize::MAX) {
@@ -115,60 +100,20 @@ fn rejects_duplicate_route() {
 }
 
 #[test]
-fn roundtrip() {
-    let reply: &[u8] = b"PONG-fiber-connector-roundtrip";
-    AcceptScript::with(
-        |peer| try_reply(peer, reply, 1),
-        |server| {
-            let addr = server.addr();
-
-            let plan = Plan::<Tcp, Identity>::new(Capacity::fixed::<MAX_CONN>(), Identity);
-            let Runtime(executor, mut reports) = Runtime::try_new(&plan).expect("client runtime");
-            executor
-                .try_run(&mut reports, move |core| {
-                    let store = plan
-                        .try_build(core.driver().storage())
-                        .expect("client port storage");
-                    {
-                        let port = store
-                            .machine(core.driver())
-                            .expect("the connector route must bind once");
-                        let second = store.machine(core.driver());
-                        assert!(matches!(
-                            second,
-                            Err(Error::Descriptor(outbound::Error::Occupied))
-                        ));
-                        let conn = store.handle();
-                        let driven = PROPAGATE
-                            .run_for(core, port, scenario::TIMEOUT, |app| {
-                                let opened = app.drive(conn.connect(addr))?;
-                                let io = opened
-                                    .ok()
-                                    .expect("the roundtrip connector must open its connection");
-                                try_ping(app, io).map(|result| {
-                                    assert_eq!(result.ok().expect("complete ping roundtrip"), reply)
-                                })
-                            })
-                            .expect("the connector roundtrip application must tear down cleanly");
-                        driven.expect("roundtrip fiber stalled");
-                    }
-                    server
-                        .finish()
-                        .expect("the roundtrip reply-server thread must join")
-                        .expect("the roundtrip reply server must complete its accept");
-                })
-                .expect("driver lifecycle");
-            reports.assert_empty();
-        },
-    )
-    .expect("reply server");
-}
-
-#[test]
 fn reuses_cancelled_slot() {
     let reply: &[u8] = b"PONG-after-cancel";
     AcceptScript::with(
-        |peer| try_reply(peer, reply, 2),
+        |peer| -> Result<(), peer::Error> {
+            for _ in 0..2 {
+                let stream = peer.accept()?;
+                stream.read_wait(Some(Duration::from_secs(2)))?;
+                let mut req = [0u8; 64];
+                if matches!(stream.read(&mut req), Ok(n) if n > 0) {
+                    return stream.write_all(reply);
+                }
+            }
+            Ok(())
+        },
         |server| {
             let addr = server.addr();
 
@@ -183,14 +128,16 @@ fn reuses_cancelled_slot() {
                         let port = store
                             .machine(core.driver())
                             .expect("the cancelled-slot connector must build from its storage");
-                        let conn = store.handle();
-
+                        assert!(matches!(
+                            store.machine(core.driver()),
+                            Err(Error::Descriptor(outbound::Error::Occupied))
+                        ));
                         let driven = PROPAGATE
-                            .run_for(core, port, scenario::TIMEOUT, |app| {
+                            .run(core, port, scenario::TIMEOUT, |app| {
                                 let output =
-                                    app.drive(fibers::TEST.poll_once(conn.connect(addr)))?;
+                                    app.drive((), fibers::TEST.poll_once(store.connect(addr)))?;
                                 assert!(output.is_none());
-                                let opened = app.drive(conn.connect(addr))?;
+                                let opened = app.drive((), store.connect(addr))?;
                                 let io = opened
                                     .ok()
                                     .expect("the second connection must open after cancellation");
@@ -251,25 +198,19 @@ fn reuses_settled_slot() {
                         let port = store
                             .machine_in(Local::new(Rc::clone(&probe)), core.driver())
                             .expect("the settled-cancel connector must build from its storage");
-                        let handle = store.handle();
-
                         let driven = PROPAGATE
-                            .run_for(core, port, scenario::TIMEOUT, |app| {
+                            .run(core, port, scenario::TIMEOUT, |app| {
                                 {
-                                    let mut old = Task::new(handle.connect(addr));
+                                    let mut old = Task::new(store.connect(addr));
                                     let first =
-                                        app.drive(fibers::TEST.poll_once(Pin::new(&mut old)))?;
+                                        app.drive((), fibers::TEST.poll_once(Pin::new(&mut old)))?;
                                     assert!(first.is_none(), "connect must own a pending ticket");
 
-                                    fibers::TEST
-                                        .try_wait(app, &probe.established, 1)
-                                        .expect("bounded progress");
+                                    app.reach(&probe.established, 1);
                                 }
-                                fibers::TEST
-                                    .try_wait(app, &probe.retired, 1)
-                                    .expect("bounded progress");
+                                app.reach(&probe.retired, 1);
 
-                                let opened = app.drive(handle.connect(addr))?;
+                                let opened = app.drive((), store.connect(addr))?;
                                 let next = (opened).ok().expect(
                                     "the replacement connection must open after retirement",
                                 );

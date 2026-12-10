@@ -5,7 +5,7 @@ use crate::{
         conn::{self, claim, engine},
     },
     network::{
-        conn::slot::types::{self, CloseGate, Readiness},
+        conn::{slot::types, state::Closing},
         wire,
     },
 };
@@ -23,10 +23,11 @@ where
     N: app::Application<'w, 'd, W, ID>,
 {
     if !slot.state.closing.is_withdrawn() {
-        if matches!(slot.close_due(CloseGate::Immediate), Readiness::Waiting) {
+        let (mode, ready) = slot.close_status()?;
+        if !ready {
             return None;
         }
-        if slot.io().is_draining()
+        if mode == Closing::Drain
             && let Some(active) = &slot.state.phase
             && matches!(
                 app.fence(
@@ -54,7 +55,7 @@ pub(in crate::client::conn::engine) fn take_urgency<
 ) -> claim::Urgency {
     let urgency = closing.take_urgency();
     if matches!(urgency, claim::Urgency::Immediate) {
-        control.discard();
+        control.discard(closing.cause());
     }
     urgency
 }
@@ -64,9 +65,17 @@ pub(in crate::client::conn::engine) fn apply<'w, 'd: 'w, ID: Identity + 'w, W: w
     closing: &mut conn::Closing,
     rule: Directive,
 ) -> (bool, claim::Urgency) {
+    let decision = apply_rule(closing, rule);
+    if matches!(decision.1, claim::Urgency::Immediate) {
+        control.discard(closing.cause());
+    }
+    decision
+}
+
+fn apply_rule(closing: &mut conn::Closing, rule: Directive) -> (bool, claim::Urgency) {
     let claimed =
         conn::Closing::apply(closing.state.get_mut(), rule).phase == conn::ClosePhase::Claimed;
-    (claimed, take_urgency(control, closing))
+    (claimed, closing.take_urgency())
 }
 
 pub(in crate::client::conn::engine) fn request<
@@ -80,14 +89,29 @@ pub(in crate::client::conn::engine) fn request<
     control: &mut types::Control<'w, 'd, ID, W>,
     closing: &mut conn::Closing,
 ) -> ControlFlow<()> {
-    let Some(rule) = app.take_close(conn::Id::from_key(control.key())) else {
-        return ControlFlow::Continue(());
-    };
-    control.io().wake_target().wake();
-    let (claimed, urgency) = apply(control, closing, rule);
-    if claimed || matches!(urgency, claim::Urgency::Immediate) {
-        ControlFlow::Break(())
-    } else {
-        ControlFlow::Continue(())
+    if let Some((claimed, urgency)) = requested(app, control, closing) {
+        if matches!(urgency, claim::Urgency::Immediate) {
+            control.discard(closing.cause());
+            return ControlFlow::Break(());
+        }
+        if claimed {
+            return ControlFlow::Break(());
+        }
     }
+    ControlFlow::Continue(())
+}
+
+pub(in crate::client::conn::engine) fn requested<'w, 'd: 'w, ID, W, N>(
+    app: &N,
+    control: &types::Control<'w, 'd, ID, W>,
+    closing: &mut conn::Closing,
+) -> Option<(bool, claim::Urgency)>
+where
+    ID: Identity + 'd,
+    W: wire::Spec + 'd,
+    N: app::Application<'w, 'd, W, ID>,
+{
+    let rule = app.take_close(conn::Id::from_key(control.key()))?;
+    control.io().wake_target().wake();
+    Some(apply_rule(closing, rule))
 }

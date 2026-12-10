@@ -1,13 +1,14 @@
 use crate::reply::{
     self, input, order, recv,
-    retain::pool,
+    retain::{grant::amounts, pool},
     usage::{self, Footprint, amount},
 };
 use o3::{
     base::cell::region,
     depot::{self, index::Initialized},
-    mem::slot,
+    mem,
 };
+use std::borrow::Borrow;
 
 pub struct Push<
     'a,
@@ -20,11 +21,11 @@ pub struct Push<
     const ONE: bool = false,
     const KINDS: usize = 1,
 > {
-    pub(in crate::reply) front: Option<(
+    front: Option<(
         order::raw::Front<'a>,
         *mut reply::raw::Entry<'d, E, K, KINDS>,
     )>,
-    pub(in crate::reply) arena: &'s reply::raw::Arena<'d, D, A, E, K, ONE, KINDS>,
+    lane: reply::raw::Lane<'s, 'd, D, A, E, K, ONE, KINDS>,
 }
 
 impl<'a, 's: 'a, 'd, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
@@ -45,10 +46,7 @@ impl<'a, 's: 'a, 'd, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: u
             .into();
             (front, entry)
         });
-        Self {
-            front,
-            arena: lane.arena,
-        }
+        Self { front, lane }
     }
 
     pub fn tag(&self) -> Option<&K> {
@@ -86,16 +84,10 @@ impl<'a, 's: 'a, 'd, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: u
         self.close(())
     }
 
-    pub fn fail_tag<C>(self, cause: &C) -> Option<order::raw::Removed<'a, 's, 'd, K>>
+    pub fn fail<C, R>(self, cause: &C) -> Option<R>
     where
         E: for<'v> From<&'v C>,
-    {
-        self.close(reply::raw::Cause(cause))
-    }
-
-    pub(super) fn fail<C>(self, cause: &C) -> Option<order::Depth>
-    where
-        E: for<'v> From<&'v C>,
+        R: From<order::raw::Removed<'a, 's, 'd, K>>,
     {
         self.close(reply::raw::Cause(cause))
     }
@@ -104,24 +96,25 @@ impl<'a, 's: 'a, 'd, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: u
     where
         R: From<order::raw::Removed<'a, 's, 'd, K>>,
     {
-        let lane = self.arena;
+        let lane = self.lane;
         let (front, entry) = self.front?;
-        let key = unsafe { lane.backing.resources.key(front.key().index()) };
-        let order = order::raw::Slot::new(front, unsafe { &mut (*entry).member }, key);
-        let end = unsafe { &mut (*entry).state.end };
-        let signal = unsafe { &mut (*entry).signal };
-        Some(match end {
-            reply::raw::End::Open => {
+        let index = front.key().index();
+        // SAFETY: this lane retains exclusive access to its selected front.
+        let entry = unsafe { &mut *entry };
+        let res = &lane.arena.backing.resources;
+        let after = match &mut entry.state.end {
+            end @ reply::raw::End::Open => {
                 *end = terminal.into();
-                order.completed(signal).into()
+                res.lanes().cancel_entry(lane.index, index);
+                order::raw::After::Wake(&mut entry.signal)
             }
-            reply::raw::End::Drained => {
-                let index = order.key.state().lane();
-                unsafe { order.drained(pool::Lane::new(reply::raw::Lane { arena: lane, index })) }
-                    .into()
+            reply::raw::End::Drained if unsafe { res.key(index) }.state().is_vacant() => {
+                order::raw::After::Retire(index, pool::Lane::new(lane))
             }
-            _ => order.detached().into(),
-        })
+            _ => order::raw::After::Done,
+        };
+        // SAFETY: the front selected this member and original resource lane.
+        Some(unsafe { front.pop(&mut entry.member, after) }.into())
     }
 }
 
@@ -138,21 +131,21 @@ impl<D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
 impl<'a, 's: 'a, 'd, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
     Push<'a, 's, 'd, D, A, E, K, ONE, KINDS>
 {
-    pub fn try_failure(self) -> Result<reply::raw::Failure<'a, 's, 'd, E, K, KINDS>, order::Front> {
-        let (front, entry) = self.front.ok_or(order::Front::Empty)?;
+    pub fn try_failure(
+        &mut self,
+    ) -> Result<reply::raw::Failure<'a, 's, 'd, E, K, KINDS>, order::Front> {
+        let (front, entry) = self.front.take().ok_or(order::Front::Empty)?;
         if !matches!(unsafe { &(*entry).state.end }, reply::raw::End::Open) {
+            self.front = Some((front, entry));
             return Err(order::Front::Detached);
         }
-        let key = unsafe { self.arena.backing.resources.key(front.key().index()) };
-        Ok(reply::raw::Failure::new(
-            order::raw::Slot::new(front, unsafe { &mut (*entry).member }, key),
-            unsafe { &mut (*entry).state.owner },
-            unsafe { &mut (*entry).state.end },
-            unsafe { &mut (*entry).signal },
-        ))
+        let key = unsafe { self.lane.arena.backing.resources.key(front.key().index()) };
+        // SAFETY: the open front lends disjoint fields of its original entry.
+        let (order, owner) = unsafe { order::raw::Slot::new(front, &mut *entry) };
+        Ok(reply::raw::Failure { order, owner, key })
     }
 
-    pub fn try_fail(self, value: E) -> Result<order::Depth, usage::InsertError<E>>
+    pub fn try_fail(mut self, value: E) -> Result<order::Depth, usage::InsertError<E>>
     where
         E: Footprint,
     {
@@ -166,73 +159,85 @@ impl<'a, 's: 'a, 'd, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: u
     }
 }
 
+fn target<'a, 's, 'd, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>(
+    push: &'a mut Push<'_, 's, 'd, D, A, E, K, ONE, KINDS>,
+) -> Result<
+    (
+        input::Collected<'a, 's, 'd, D, A, KINDS>,
+        &'a mut reply::raw::Signal<'d>,
+    ),
+    order::Front,
+> {
+    let (front, entry) = push.front.as_ref().ok_or(order::Front::Empty)?;
+    // SAFETY: the selected front keeps this live entry exclusively loaned.
+    let entry = unsafe { &mut **entry };
+    if !matches!(entry.state.end, reply::raw::End::Open) {
+        return Err(order::Front::Detached);
+    }
+    let backing = &push.lane.arena.backing;
+    let key = unsafe { backing.resources.key(front.key().index()) };
+    Ok((
+        input::Collected {
+            owner: &mut entry.state.owner,
+            items: &backing.items,
+            key,
+        },
+        &mut entry.signal,
+    ))
+}
+
 impl<'a, 's: 'a, 'd, D, A: amount::Amount, E, K, const ONE: bool>
     Push<'a, 's, 'd, D, A, E, K, ONE, 1>
 {
     pub fn input(&mut self) -> Result<input::Target<'_, 's, 'd, D, A>, order::Front> {
-        let (front, entry) = self.front.as_ref().ok_or(order::Front::Empty)?;
-        let entry = *entry;
-        if !matches!(unsafe { &(*entry).state.end }, reply::raw::End::Open) {
-            return Err(order::Front::Detached);
-        }
-        let key = unsafe { self.arena.backing.resources.key(front.key().index()) };
-        input::Target::new(
-            unsafe { &mut (*entry).state.owner },
-            &self.arena.backing.items,
-            key,
-            unsafe { &mut (*entry).signal },
-        )
+        let (target, signal) = target(self)?;
+        input::Target::new(target, signal)
     }
 
-    pub fn try_push(self, value: D) -> Result<(), usage::InsertError<D>>
+    pub fn try_push<V>(mut self, value: V) -> Result<(), usage::InsertError<V>>
     where
         D: Footprint<Amount = A>,
+        V: Borrow<D> + mem::raw::Convert<D>,
     {
-        let amount = value.footprint();
-        self.insert(value, amount)
-    }
-
-    pub fn try_insert<'v>(
-        self,
-        value: slot::Occupied<'v, D>,
-    ) -> Result<(), usage::InsertError<slot::Occupied<'v, D>>>
-    where
-        D: Footprint<Amount = A>,
-    {
-        let amount = value.footprint();
-        self.insert(value, amount)
-    }
-
-    fn insert<V: input::Source<D>>(
-        mut self,
-        value: V,
-        amount: A,
-    ) -> Result<(), usage::InsertError<V>>
-    where
-        D: Footprint<Amount = A>,
-    {
+        let amount = value.borrow().footprint();
         match self.input() {
-            Ok(target) => target.insert(value, amount),
+            Ok(input::Target::Discard) => Ok(()),
+            Ok(input::Target::Single(target)) => {
+                reply::raw::Vacant::insert(target.reserve(amount), value)
+                    .map(|signal| signal.notify())
+            }
+            Ok(input::Target::Collected(target)) => {
+                reply::raw::Vacant::insert(target.reserve(amount), value)
+            }
             Err(front) => Err(usage::InsertError::Front { value, front }),
         }
     }
 }
 
-impl<'a, 's: 'a, 'd, D, A: amount::Amount, E, K, const ONE: bool>
-    Push<'a, 's, 'd, D, A, E, K, ONE, 0>
-{
-    pub fn input(&mut self) -> Result<input::Single<'_, 's, 'd, D, A, 0>, order::Front> {
-        let (front, entry) = self.front.as_ref().ok_or(order::Front::Empty)?;
-        let entry = *entry;
-        if !matches!(unsafe { &(*entry).state.end }, reply::raw::End::Open) {
-            return Err(order::Front::Detached);
-        }
-        let key = unsafe { self.arena.backing.resources.key(front.key().index()) };
-        Ok(input::Single::new(
-            unsafe { &mut (*entry).state.owner },
-            &self.arena.backing.items,
-            key,
-            unsafe { &mut (*entry).signal },
-        ))
+impl<'a, 's: 'a, 'd, D, A: amount::Amount, E, K> Push<'a, 's, 'd, D, A, E, K, true, 0> {
+    pub fn ack(
+        &mut self,
+        amount: usage::Counted,
+        cutoff: Option<order::Cutoff>,
+    ) -> Result<(order::Depth, bool), usage::InsertError<()>> {
+        let reply::raw::Failure { order, owner, key } = self.try_failure()?;
+        owner
+            .sum
+            .try_acquire(key, amounts::Value::new(amount), [])
+            .map_err(|cause| cause.insert(()))?;
+        Ok(order.complete::<true>(cutoff))
+    }
+
+    pub fn reserve(
+        &mut self,
+        amount: A,
+    ) -> Result<
+        reply::raw::Vacant<'a, 's, 'd, D, A, order::raw::Slot<'a, 'd, E, K>, 0>,
+        usage::InsertError<()>,
+    > {
+        let items = &self.lane.arena.backing.items;
+        let reply::raw::Failure { order, owner, key } = self.try_failure()?;
+        reply::raw::Vacant::reserve(items, owner, key, amount, [], order)
+            .map_err(|cause| cause.insert(()))
     }
 }

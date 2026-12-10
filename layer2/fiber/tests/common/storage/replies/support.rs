@@ -96,8 +96,9 @@ impl<'a> Counted<'a> {
     pub fn try_receiver<'s, 'd>(
         lane: reply::raw::Lane<'s, 'd, Self, Usage>,
         token: &mut region::Token<region::Identity<'d>>,
+        issue: &mut region::Token<region::Identity<'d, 1>>,
     ) -> Result<reply::raw::Receiver<&'s reply::raw::Arena<'d, Self, Usage>>, attach::Error> {
-        reply::raw::Receiver::try_new(lane, token, [Accepted::Payload], ())
+        reply::raw::Receiver::try_new(lane, token, issue, [Accepted::Payload], ())
     }
 
     pub const fn data(drops: &'a Drops) -> Self {
@@ -171,21 +172,14 @@ impl From<Counted<'_>> for Error {
 
 pub struct Maintenance<'scope, 'region, 'a, D: usage::Footprint = Counted<'a>> {
     arena: &'scope reply::raw::Arena<'region, D, D::Amount, Counted<'a>>,
-    drops: &'a Drops,
     pub(crate) released: Vec<reply::raw::Released>,
-    pub(crate) max_drops: usize,
 }
 
 impl<'scope, 'region, 'a, D: usage::Footprint> Maintenance<'scope, 'region, 'a, D> {
-    pub const fn new(
-        arena: &'scope reply::raw::Arena<'region, D, D::Amount, Counted<'a>>,
-        drops: &'a Drops,
-    ) -> Self {
+    pub const fn new(arena: &'scope reply::raw::Arena<'region, D, D::Amount, Counted<'a>>) -> Self {
         Self {
             arena,
-            drops,
             released: Vec::new(),
-            max_drops: 0,
         }
     }
 
@@ -193,7 +187,7 @@ impl<'scope, 'region, 'a, D: usage::Footprint> Maintenance<'scope, 'region, 'a, 
         &mut self,
         session: &mut life::Core<'_, 'region, (), impl Report<Event = crate::common::Reported>>,
     ) -> Result<(), session::Error<()>> {
-        PROPAGATE.run_for(session, self, scenario::TIMEOUT, |_| ())
+        PROPAGATE.run(session, self, scenario::TIMEOUT, |_| ())
     }
 }
 
@@ -234,15 +228,11 @@ unsafe impl<'region, D: usage::Footprint> executor::raw::App<'region>
         'region: 'driver + 'turn,
     {
         let this = app.get_mut();
-        let before = this.drops.count();
         if let Some(released) = this
             .arena
             .maintain(turn.app(), driver.context().region_token())
         {
             this.released.push(released);
         }
-        this.max_drops = this
-            .max_drops
-            .max(this.drops.count().saturating_sub(before));
     }
 }

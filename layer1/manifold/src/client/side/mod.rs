@@ -1,12 +1,15 @@
 use dope_net::link::egress::data;
-use std::mem;
+use std::{marker::PhantomData, mem};
 
 use dope_core::driver::route::{
     Identity, KeyTag,
     table::{self, conn},
 };
 
-use crate::client::{attempt, conn::Id};
+use crate::{
+    client::{attempt, conn::Id},
+    network::client::topology::plan,
+};
 pub(in crate::client) mod complete;
 mod error;
 pub mod mode;
@@ -31,28 +34,33 @@ impl Capacities {
     pub(crate) const fn primary(self) -> conn::Capacity {
         self.primary
     }
-
-    pub(crate) const fn total(self) -> conn::Capacity {
-        self.total
-    }
 }
 
-/// Primary and cancellation-slot capacities proved valid as one side domain.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
-pub struct Capacity(Capacities);
+pub struct Capacity<M = plan::Side>(Capacities, crate::Family<M>);
 
-impl Capacity {
-    pub fn try_new(primary: conn::Capacity) -> Result<Self, table::Invalid> {
-        let total = conn::Capacity::try_from(primary.scale::<2>().get())?;
-        Ok(Self(Capacities { primary, total }))
+impl<M> Capacity<M> {
+    pub fn try_new(primary: conn::Capacity) -> Result<Self, table::Invalid>
+    where
+        M: plan::Mode,
+    {
+        let mut counts = Capacities::standard(primary);
+        if M::SIDE_SOCKETS {
+            counts.total = conn::Capacity::try_from(primary.scale::<2>().get())?;
+        }
+        Ok(Self(counts, PhantomData))
     }
 
-    pub const fn primary(self) -> conn::Capacity {
+    pub const fn primary(&self) -> conn::Capacity {
         self.0.primary()
     }
 
-    pub(crate) const fn into_inner(self) -> Capacities {
+    pub const fn total(&self) -> conn::Capacity {
+        self.0.total
+    }
+
+    pub(crate) const fn capacities(&self) -> Capacities {
         self.0
     }
 }

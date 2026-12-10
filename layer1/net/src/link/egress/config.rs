@@ -26,20 +26,6 @@ impl Config {
         shared: BANK,
     };
 
-    /// Keeps the default reserves so any of these lanes can admit one frame in an empty arena.
-    pub fn for_frame(lanes: lane::Capacity, frame: transfer::NonZero) -> Self {
-        let frame = frame.into_nonzero().get();
-        let bank = BANK.resident().raw();
-        if frame <= bank {
-            return Self::DEFAULT;
-        }
-        let shared = bank.max(frame - BANK.resident().floor(lanes).raw());
-        Self {
-            shared: Credit::new(BANK.entries(), Resident::new(shared)),
-            ..Self::DEFAULT
-        }
-    }
-
     pub const fn shared(shared: Credit) -> Self {
         Self {
             kind: Kind::Shared,

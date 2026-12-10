@@ -1,21 +1,16 @@
 use dope::core::driver::settings::Config;
-use dope::core::executor::drive;
 use dope::manifold::timing::Throughput;
 use dope_fiber::reply::{self, Progress, Work, usage};
 use dope_test::harness::Executor;
-use dope_test::{alloc, alloc::Tracker, harness::scenario, reclaim::Events};
+use dope_test::{alloc, alloc::Tracker, reclaim::Events};
 use std::{array, mem::MaybeUninit, task::Poll};
 
 pub mod common;
 
-use dope_core::executor::session::PROPAGATE;
 use dope_fiber::reply::order::{Depth, Front};
-use o3::{base::cell::region, mem::slot};
+use o3::mem::slot;
 
-use crate::common::storage::replies::{
-    retire::*,
-    support::{self, Counted, Drops, Maintenance},
-};
+use crate::common::storage::replies::support::{self, Counted, Drops, Maintenance};
 
 #[global_allocator]
 static ALLOCATOR: alloc::Tracker = Tracker::new();
@@ -25,38 +20,34 @@ fn retry_after_cancel() -> Result<(), String> {
     let drops = Drops::new();
     let mut reports = Events::default();
     Executor((), Config::for_profile::<Throughput>()).try_run(&mut reports, |session| {
-        let proof = session.driver().region_token().proof();
+        let (token, issue) = session.driver().regions_mut();
+        let proof = token.proof();
         let layout = support::layout(1, 4, [[4, 1, 4]; 2]).expect("reply layout");
         {
             let arena = Counted::try_arena(layout, proof).expect("reply arena");
             let lane = arena
                 .try_lane(reply::raw::LaneIndex::ZERO)
                 .expect("reply lane");
-            let source = Counted::try_receiver(lane, session.driver().region_token())
-                .expect("reply registration");
+            let source = Counted::try_receiver(lane, token, issue).expect("reply registration");
             assert!(
-                reply::raw::Push::new(lane, session.driver().region_token())
+                reply::raw::Push::new(lane, token)
                     .try_push(Counted::mixed(&drops))
                     .is_ok()
             );
-            reply::raw::Push::new(lane, session.driver().region_token()).complete();
+            reply::raw::Push::new(lane, token).complete();
             let mut place = MaybeUninit::uninit();
-            let Poll::Ready(Ok(Some(held))) = source.poll_held::<support::Error>(
-                session.driver().region_token(),
-                None,
-                slot::raw::Vacant::new(&mut place),
-            ) else {
+            let Poll::Ready(Ok(Some(held))) =
+                source.poll_held::<support::Error>(token, None, slot::raw::Vacant::new(&mut place))
+            else {
                 return Err("expected a retained reply");
             };
             source.retire();
 
-            let blocked = Counted::try_receiver(lane, session.driver().region_token())
-                .expect("reply registration");
-            let next = Counted::try_receiver(lane, session.driver().region_token())
-                .expect("reply registration");
+            let blocked = Counted::try_receiver(lane, token, issue).expect("reply registration");
+            assert_eq!(lane.depth(token).get(), 1);
+            let next = Counted::try_receiver(lane, token, issue).expect("reply registration");
             let Err(usage::InsertError::Backpressure { value, cause }) =
-                reply::raw::Push::new(lane, session.driver().region_token())
-                    .try_push(Counted::mixed(&drops))
+                reply::raw::Push::new(lane, token).try_push(Counted::mixed(&drops))
             else {
                 return Err("expected byte backpressure");
             };
@@ -65,7 +56,7 @@ fn retry_after_cancel() -> Result<(), String> {
             assert_eq!(drops.count(), 0);
 
             blocked.retire();
-            let mut drain = Maintenance::new(&arena, &drops);
+            let mut drain = Maintenance::new(&arena);
             drain.try_drain(session).expect("retire blocked reply");
             assert!(matches!(
                 reply::raw::Push::new(lane, session.driver().region_token()).try_failure(),
@@ -94,7 +85,9 @@ fn retry_after_cancel() -> Result<(), String> {
                 reply::raw::Push::new(lane, session.driver().region_token()).front(),
                 Front::Open
             ));
-            reply::raw::Push::new(lane, session.driver().region_token()).complete();
+            let token = session.driver().region_token();
+            assert!(reply::raw::Push::new(lane, token).complete() == Depth::ZERO);
+            assert!(reply::raw::Push::new(lane, token).front() == Front::Empty);
             next.retire();
             drop(held);
         };
@@ -106,184 +99,107 @@ fn retry_after_cancel() -> Result<(), String> {
 }
 
 #[test]
-fn keeps_reply_order() {
-    region::Token::scope(|mut token| {
-        let layout = support::layout(1, 4, [[4, 1, 4]; 2]).expect("reply layout");
-        {
+fn drops_one_per_step() {
+    let drops = Drops::new();
+    let failures = Drops::new();
+    let mut reports = Events(Vec::with_capacity(1));
+
+    Executor((), Config::for_profile::<Throughput>())
+        .try_run(&mut reports, |core| {
+            let (_, driver, control) = core.split();
+            let (token, issue) = driver.context().regions_mut();
+            let layout = support::layout(1, 4, [[4, 1, 4]; 2]).expect("reply layout");
             let arena = Counted::try_arena(layout, token.proof()).expect("reply arena");
             let lane = arena
                 .try_lane(reply::raw::LaneIndex::ZERO)
-                .expect("lane exists");
-            let replies = array::from_fn::<_, 2, _>(|index| {
-                let reply = Counted::try_receiver(lane, &mut token).expect("reply");
-                assert_eq!(lane.depth(&token).get(), index + 1);
-                reply
-            });
-
-            assert_eq!(lane.depth(&token).get(), 2);
-            assert_eq!(reply::raw::Push::new(lane, &mut token).complete().get(), 1);
-            assert!((reply::raw::Push::new(lane, &mut token).front()) == (Front::Open));
-            assert!((reply::raw::Push::new(lane, &mut token).complete()) == (Depth::ZERO));
-            assert!((reply::raw::Push::new(lane, &mut token).front()) == (Front::Empty));
-            for reply in replies {
-                reply.retire();
-            }
-        };
-    });
-}
-
-#[test]
-fn drops_one_per_step() {
-    let drops = Drops::new();
-    let mut reports = Events(Vec::with_capacity(1));
-
-    Executor((), Config::for_profile::<Throughput>())
-        .try_run(&mut reports, |session| {
-            let proof = session.driver().region_token().proof();
-            let layout = support::layout(1, 4, [[4, 1, 4]; 2]).expect("reply layout");
-            {
-                let arena = Counted::try_arena(layout, proof).expect("reply arena");
-                let lane = arena
-                    .try_lane(reply::raw::LaneIndex::ZERO)
-                    .expect("lane exists");
-                let reply = Counted::try_receiver(lane, session.driver().region_token())
-                    .expect("reply registration");
-                for _ in 0..3 {
-                    assert!(
-                        reply::raw::Push::new(lane, session.driver().region_token())
-                            .try_push(Counted::data(&drops))
-                            .is_ok()
-                    );
-                }
+                .expect("reply lane");
+            let reply = Counted::try_receiver(lane, token, issue).expect("reply registration");
+            for _ in 0..3 {
                 assert!(
-                    reply::raw::Push::new(lane, session.driver().region_token())
-                        .try_fail(Counted::mixed(&drops))
+                    reply::raw::Push::new(lane, token)
+                        .try_push(Counted::data(&drops))
                         .is_ok()
                 );
-                reply.retire();
+            }
+            assert!(
+                reply::raw::Push::new(lane, token)
+                    .try_fail(Counted::mixed(&failures))
+                    .is_ok()
+            );
+            reply.retire();
 
-                assert_eq!(arena.inflight().get(), 1);
-                assert_eq!(drops.count(), 0);
-                assert!((arena.work()) == (Work::Pending));
-                let mut drain = Maintenance::new(&arena, &drops);
-                drain
-                    .try_drain(session)
-                    .expect("finalize bounded reply maintenance");
-                assert!(drain.max_drops <= 1);
-                assert_eq!(arena.inflight().get(), 0);
-                let released = drain.released.drain(..);
-                assert!(released.map(|lane| lane.index().get()).eq([0]));
-                assert!((arena.work()) == (Work::Idle));
-                assert_eq!(drops.count(), 4);
-            };
+            assert_eq!(arena.inflight().get(), 1);
+            assert_eq!((drops.count(), failures.count()), (0, 0));
+            assert!(arena.work() == Work::Pending);
+            for expected in 1..=3 {
+                let turn = control.begin();
+                assert!(arena.maintain(turn.turn().app(), token).is_none());
+                assert_eq!((drops.count(), failures.count()), (expected, 0));
+            }
+            let turn = control.begin();
+            let released = arena
+                .maintain(turn.turn().app(), token)
+                .expect("retired reply");
+            assert_eq!(released.index(), lane.index());
+            assert_eq!((drops.count(), failures.count()), (3, 1));
+            assert_eq!(arena.inflight().get(), 0);
+            assert!(arena.work() == Work::Idle);
         })
         .expect("driver lifecycle");
     reports.assert_stop();
 }
 
 #[test]
-fn complete_during_drain() {
-    let drops = Drops::new();
-    let mut reports = Events(Vec::with_capacity(1));
-
-    Executor((), Config::for_profile::<Throughput>())
-        .try_run(&mut reports, |session| {
-            let proof = session.driver().region_token().proof();
-            let layout = support::layout(1, 4, [[4, 1, 4]; 2]).expect("reply layout");
-            {
-                let arena = Counted::try_arena(layout, proof).expect("reply arena");
-                let lane = arena
-                    .try_lane(reply::raw::LaneIndex::ZERO)
-                    .expect("lane exists");
-                let reply = Counted::try_receiver(lane, session.driver().region_token())
-                    .expect("reply registration");
-                for _ in 0..4 {
-                    assert!(
-                        reply::raw::Push::new(lane, session.driver().region_token())
-                            .try_push(Counted::data(&drops))
-                            .is_ok()
-                    );
-                }
-                reply.retire();
-
-                let mut drain = Maintenance::new(&arena, &drops);
-                PROPAGATE
-                    .run_for(session, &mut drain, scenario::TIMEOUT, |app| {
-                        let (dropped, front, depth) = app.drive(Step {
-                            drops: &drops,
-                            lane,
-                        })?;
-                        assert_eq!(dropped, 1);
-                        assert!(front == Front::Detached);
-                        assert!(depth == Depth::ZERO);
-                        Ok::<(), drive::Error>(())
-                    })
-                    .expect("finish active reply retirement")
-                    .expect("observe first retired item");
-                assert!(drain.max_drops <= 1);
-                assert_eq!(drops.count(), 4);
-                assert_eq!(arena.inflight().get(), 0);
-                let released = drain.released.drain(..);
-                assert!(released.map(|lane| lane.index().get()).eq([0]));
-                assert!((arena.work()) == (Work::Idle));
-            };
-        })
-        .expect("driver lifecycle");
-    reports.assert_stop();
-}
-
-#[test]
-fn partial_stays_live() {
-    for values in [0, 4] {
+fn releases_detached_reply() {
+    for (values, before) in [(0, 0_usize), (4, 1), (4, 4)] {
         let drops = Drops::new();
         let mut reports = Events(Vec::with_capacity(1));
 
         Executor((), Config::for_profile::<Throughput>())
-            .try_run(&mut reports, |session| {
-                let proof = session.driver().region_token().proof();
+            .try_run(&mut reports, |core| {
+                let (_, driver, control) = core.split();
+                let (token, issue) = driver.context().regions_mut();
                 let layout = support::layout(1, 4, [[4, 1, 4]; 2]).expect("reply layout");
-                {
-                    let arena = Counted::try_arena(layout, proof).expect("reply arena");
-                    let lane = arena
-                        .try_lane(reply::raw::LaneIndex::ZERO)
-                        .expect("lane exists");
-                    let reply = Counted::try_receiver(lane, session.driver().region_token())
-                        .expect("reply registration");
-                    assert_eq!(lane.depth(session.driver().region_token()).get(), 1);
-                    for _ in 0..values {
-                        assert!(
-                            reply::raw::Push::new(lane, session.driver().region_token())
-                                .try_push(Counted::data(&drops))
-                                .is_ok()
-                        );
-                    }
-                    reply.retire();
-
-                    let mut drain = Maintenance::new(&arena, &drops);
-                    drain
-                        .try_drain(session)
-                        .expect("finalize partial reply retirement");
+                let arena = Counted::try_arena(layout, token.proof()).expect("reply arena");
+                let lane = arena
+                    .try_lane(reply::raw::LaneIndex::ZERO)
+                    .expect("reply lane");
+                let reply = Counted::try_receiver(lane, token, issue).expect("reply registration");
+                assert_eq!(lane.depth(token).get(), 1);
+                for _ in 0..values {
                     assert!(
-                        (reply::raw::Push::new(lane, session.driver().region_token()).front())
-                            == (Front::Detached)
+                        reply::raw::Push::new(lane, token)
+                            .try_push(Counted::data(&drops))
+                            .is_ok()
                     );
-                    assert_eq!(lane.depth(session.driver().region_token()).get(), 1);
-                    assert_eq!(drops.count(), values);
-                    assert_eq!(arena.inflight().get(), 1);
-                    assert!(drain.released.is_empty());
+                }
+                reply.retire();
 
-                    reply::raw::Push::new(lane, session.driver().region_token()).complete();
-                    assert_eq!(lane.depth(session.driver().region_token()).get(), 0);
-                    assert_eq!(arena.inflight().get(), 1);
-                    drain
-                        .try_drain(session)
-                        .expect("finalize detached reply reclaim");
-                    assert_eq!(drops.count(), values);
-                    assert_eq!(arena.inflight().get(), 0);
-                    let released = drain.released.drain(..);
-                    assert!(released.map(|lane| lane.index().get()).eq([0]));
-                    assert!((arena.work()) == (Work::Idle));
-                };
+                for step in 1..=before.max(1) {
+                    let turn = control.begin();
+                    assert!(arena.maintain(turn.turn().app(), token).is_none());
+                    assert_eq!(drops.count(), step.min(values));
+                }
+                assert!(reply::raw::Push::new(lane, token).front() == Front::Detached);
+                assert_eq!(lane.depth(token).get(), 1);
+                assert_eq!(arena.inflight().get(), 1);
+                assert!(reply::raw::Push::new(lane, token).complete() == Depth::ZERO);
+                assert_eq!(lane.depth(token).get(), 0);
+                assert_eq!(arena.inflight().get(), 1);
+
+                for expected in before + 1..values {
+                    let turn = control.begin();
+                    assert!(arena.maintain(turn.turn().app(), token).is_none());
+                    assert_eq!(drops.count(), expected);
+                }
+                let turn = control.begin();
+                let released = arena
+                    .maintain(turn.turn().app(), token)
+                    .expect("retired reply");
+                assert_eq!(released.index(), lane.index());
+                assert_eq!(drops.count(), values);
+                assert_eq!(arena.inflight().get(), 0);
+                assert!(arena.work() == Work::Idle);
             })
             .expect("driver lifecycle");
         reports.assert_stop();
@@ -304,12 +220,12 @@ fn failure_uses_budget() {
             let (_, driver, control) = core.split();
             let layout = support::layout(1, 4, [[4, 1, 4]; 2]).expect("reply layout");
             {
-                let arena = Counted::try_arena(layout, driver.context().region_token().proof())
-                    .expect("reply arena");
+                let (token, issue) = driver.context().regions_mut();
+                let arena = Counted::try_arena(layout, token.proof()).expect("reply arena");
                 let lane = arena.try_lane(reply::raw::LaneIndex::ZERO);
                 let lane = (lane).expect("required fixture outcome");
                 let replies = array::from_fn::<_, 3, _>(|_| {
-                    Counted::try_receiver(lane, driver.context().region_token()).expect("reply")
+                    Counted::try_receiver(lane, token, issue).expect("reply")
                 });
                 let cause = Cause::new(17, &drops);
                 for expected in [2, 1, 0] {
@@ -317,12 +233,10 @@ fn failure_uses_budget() {
                     let measure = Tracker::begin();
                     let work = turn.turn().app();
                     let quota = work.share::<{ schedule::LIMIT }>();
-                    let progress = lane.fail(work, driver.context().region_token(), &cause);
+                    let progress = lane.fail(work, token, &cause);
                     if expected == 0 {
                         assert_eq!(work.remaining(), 0);
-                        assert!(
-                            lane.fail(work, driver.context().region_token(), &cause) == progress
-                        );
+                        assert!(lane.fail(work, token, &cause) == progress);
                     }
                     drop(quota);
                     assert_eq!(measure.finish().allocations, 0);
@@ -336,7 +250,7 @@ fn failure_uses_budget() {
                 }
                 let turn = control.begin();
                 assert!(
-                    (lane.fail(turn.turn().app(), driver.context().region_token(), &cause))
+                    (lane.fail(turn.turn().app(), token, &cause))
                         == (Progress::Complete(Depth::ZERO))
                 );
                 for reply in replies {

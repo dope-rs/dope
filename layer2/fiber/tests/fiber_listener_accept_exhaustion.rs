@@ -82,66 +82,70 @@ fn accept_exhaustion() {
                     .expect("install listener");
                     let handle = listener.handle();
                     PROPAGATE
-                        .run_for(
+                        .run(
                             core,
                             App::new(listener, &seen, &failure, cancel.then_some(&accepted)),
                             scenario::TIMEOUT,
                             |app| {
-                                let (mut io, peer) = if cancel {
-                                    let mut tasks = pin!(
-                                        Pool::try_owned(
-                                            Count::new(2),
-                                            owner::Capacity::new(NonZero::<u32>::MIN),
-                                        )
-                                        .expect("accept task storage")
-                                    );
-                                    let owner = owner::Owner::from(Stamp(
-                                        owner::Lane::from(SlotIndex::ZERO),
-                                        owner::Generation::from_u32(0),
-                                    ));
-                                    assert!(tasks.as_ref().owners().register(owner).is_ok());
-                                    let (result, peer) = region::Token::scope_pinned(
-                                        tasks.as_mut(),
-                                        |token, source| {
-                                            let tasks = Scope::new(source, token);
-                                            app.drive_on(
-                                                scenario::TIMEOUT,
-                                                CancelFirst {
-                                                    tasks,
-                                                    owner,
-                                                    handle,
-                                                    accepted: &accepted,
-                                                    addr,
-                                                    peer: None,
-                                                    first: None,
-                                                },
+                                let (mut io, peer) =
+                                    if cancel {
+                                        let mut tasks = pin!(
+                                            Pool::try_owned(
+                                                Count::new(2),
+                                                owner::Capacity::new(NonZero::<u32>::MIN),
                                             )
-                                        },
-                                    )
-                                    .expect("surviving waiter must wake after cancellation")
-                                    .ok()
-                                    .expect("waiter admission and peer connection");
-                                    (
-                                        result
-                                            .ok()
-                                            .expect("surviving waiter must accept the connection"),
-                                        peer.expect("connected peer"),
-                                    )
-                                } else {
-                                    app.drive(dope_fiber::fiber!('_ => async move {
+                                            .expect("accept task storage")
+                                        );
+                                        let owner = owner::Owner::from(Stamp(
+                                            owner::Lane::from(SlotIndex::ZERO),
+                                            owner::Generation::from_u32(0),
+                                        ));
+                                        assert!(tasks.as_ref().owners().register(owner).is_ok());
+                                        let (result, peer) = region::Token::scope_pinned(
+                                            tasks.as_mut(),
+                                            |token, source| {
+                                                let tasks = Scope::new(source, token);
+                                                app.drive(
+                                                    scenario::TIMEOUT,
+                                                    CancelFirst {
+                                                        tasks,
+                                                        owner,
+                                                        handle,
+                                                        accepted: &accepted,
+                                                        addr,
+                                                        peer: None,
+                                                        first: None,
+                                                    },
+                                                )
+                                            },
+                                        )
+                                        .expect("surviving waiter must wake after cancellation")
+                                        .ok()
+                                        .expect("waiter admission and peer connection");
+                                        (
+                                            result.ok().expect(
+                                                "surviving waiter must accept the connection",
+                                            ),
+                                            peer.expect("connected peer"),
+                                        )
+                                    } else {
+                                        app.drive((), dope_fiber::fiber!('_ => async move {
                                         let peer = Peer::at(addr)
                                             .try_read(scenario::TIMEOUT)
                                             .expect("connect");
                                         let io = handle.accept().await.ok().expect("accept");
                                         (io, peer)
                                     }))?
-                                };
-                                app.drive(dope_fiber::fiber!('_ => async move {
-                                    assert!(io.write_all(b"x").await.is_ok(), "reply");
-                                    let mut reply = [0];
-                                    peer.read_exact(&mut reply).expect("accepted reply");
-                                    assert_eq!(reply, *b"x");
-                                }))
+                                    };
+                                app.drive(
+                                    (),
+                                    dope_fiber::fiber!('_ => async move {
+                                        assert!(io.write_all(b"x").await.is_ok(), "reply");
+                                        let mut reply = [0];
+                                        peer.read_exact(&mut reply).expect("accepted reply");
+                                        assert_eq!(reply, *b"x");
+                                    }),
+                                )
                             },
                         )
                         .expect("drive listener")
@@ -222,14 +226,14 @@ fn completion_failure() {
                 }
                 let handle = listener.handle();
                 PROPAGATE
-                    .run_for(
+                    .run(
                         core,
                         App::new(listener, &seen, &failure, None),
                         scenario::TIMEOUT,
                         |app| {
                             if shutdown.is_err() {
                                 assert!(
-                                    app.drive(fibers::TEST.poll_once(handle.accept()))
+                                    app.drive((), fibers::TEST.poll_once(handle.accept()))
                                         .expect("poll live listener")
                                         .is_none()
                                 );

@@ -2,9 +2,9 @@ use crate::core::driver;
 use crate::manifold::app::receive;
 use crate::manifold::app::receive::Failure;
 use crate::manifold::app::receive::limits;
-use crate::manifold::network::listener::conn;
 use crate::manifold::network::listener::handler;
 use crate::manifold::network::listener::handler::{events, failures};
+use crate::manifold::network::listener::{conn, native};
 use crate::net::error::read;
 use crate::net::port;
 use crate::net::port::table::channel::Quiescence;
@@ -33,10 +33,7 @@ pub struct Queue<'scope, 'w, 'd: 'w, W: wire::Spec, F, ID: Identity> {
 }
 
 impl<'d, W: wire::Spec + 'd, F, ID: Identity> Queue<'_, '_, 'd, W, F, ID> {
-    fn sync_send(
-        &self,
-        conn: &conn::Ctx<'_, '_, 'd, ID, W, storage::Shared<resident::State<'d>>, (), Fallible>,
-    ) {
+    fn sync_send(&self, conn: &conn::Ctx<'_, '_, 'd, ID, W, storage::Shared<resident::State<'d>>>) {
         let id = conn.id();
         let pending = conn.pending();
         self.port.connections.channel().sync_send(id, pending);
@@ -51,6 +48,7 @@ where
     type Conn = ();
     type Build = convert::Infallible;
     type Wire = W;
+    type Native = native::Fixed;
     type WireFailure = Self;
     type Activity = events::Enabled;
     type Closing = events::Enabled;
@@ -78,6 +76,7 @@ where
         self: pin::Pin<&Self>,
         _: &Seed,
         _: Option<&IpAddr>,
+        _: &(),
     ) -> Result<Self::Conn, Self::Build> {
         Ok(())
     }
@@ -96,7 +95,7 @@ where
     fn accept(
         self: pin::Pin<&mut Self>,
         _: &mut (),
-        conn: conn::Ctx<'_, 'w, 'd, ID, W, Self::Egress, (), Fallible>,
+        conn: conn::Ctx<'_, 'w, 'd, ID, W, Self::Egress>,
     ) -> receive::Outcome {
         let work = conn.work();
         let port = self.get_mut().port;
@@ -112,7 +111,7 @@ where
     fn receive<'call, I: bytes::TryRetain>(
         self: pin::Pin<&mut Self>,
         _: &mut (),
-        conn: conn::Ctx<'_, 'w, 'd, ID, W, Self::Egress, (), Fallible>,
+        conn: conn::Ctx<'_, 'w, 'd, ID, W, Self::Egress>,
         chunk: Chunk<'w, 'd, W>,
         driver: &mut driver::Local<'d>,
     ) -> receive::Outcome
@@ -142,7 +141,7 @@ where
     fn wake(
         self: pin::Pin<&mut Self>,
         _: &mut (),
-        conn: conn::Ctx<'_, 'w, 'd, ID, W, storage::Shared<resident::State<'d>>, (), Fallible>,
+        conn: conn::Ctx<'_, 'w, 'd, ID, W, storage::Shared<resident::State<'d>>>,
         _: &mut driver::Local<'d>,
         reason: events::Wake,
     ) {
@@ -197,7 +196,7 @@ where
                 if let Some(cause) = conn.transmit() {
                     port.connections
                         .channel()
-                        .fail_edge(conn.id(), read::Edge::Transmit(cause.into()));
+                        .fail_edge(conn.id(), read::Edge::Transmit(*cause));
                 }
                 port.connections.channel().closed(conn.id());
                 port.connections.channel().retire_send(conn.id());
@@ -223,7 +222,7 @@ where
     fn wire_failed(
         app: pin::Pin<&mut Self>,
         _: &mut (),
-        conn: conn::Ctx<'_, 'w, 'd, ID, W, storage::Shared<resident::State<'d>>, (), Fallible>,
+        conn: conn::Ctx<'_, 'w, 'd, ID, W, storage::Shared<resident::State<'d>>>,
         cause: terminal::Error<'w, W>,
     ) {
         app.get_mut()

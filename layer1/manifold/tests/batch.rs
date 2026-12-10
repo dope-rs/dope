@@ -33,7 +33,7 @@ fn retry_keeps_measurement() {
             let lane = lane::Lane::at(NonZero::<u32>::MIN);
             let queue = arena.get(lane).expect("metadata lane").queue();
 
-            let ((), allocs) = Tracker::usage(|| {
+            Tracker::no_alloc(|| {
                 let [first, second] = [&bytes[..1], &bytes[..]].map(|bytes| {
                     NonEmpty::try_new(Payload {
                         bytes,
@@ -93,7 +93,6 @@ fn retry_keeps_measurement() {
                 assert!(queue.is_empty());
                 assert_eq!((lengths.get(), charges.get()), (Some(2), Some(2)));
             });
-            assert_eq!(allocs, (0, 0));
         });
     }
 }

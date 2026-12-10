@@ -27,10 +27,10 @@ pub struct Handoff<C: reclaim::Credit> {
 }
 
 impl<C: reclaim::Credit> Handoff<C> {
-    pub(in crate::network::conn) fn blocked() -> Self {
+    pub(in crate::network::conn) fn empty(progress: Progress) -> Self {
         Self {
             credit: C::EMPTY,
-            progress: Progress::Idle,
+            progress,
         }
     }
 

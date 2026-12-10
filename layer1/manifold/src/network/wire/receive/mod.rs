@@ -1,4 +1,5 @@
 use crate::network::conn::slot::recv;
+use dope_core::driver::receive::Target;
 use o3::buffer::{self, bytes, hold};
 use std::marker;
 use std::option;
@@ -21,6 +22,9 @@ pub mod scoped;
 
 /// Receive conversion selected by the wire.
 pub trait Policy<W: wire::Spec<Receive = Self>>: Sized {
+    /// Native conversion leaves application observations unchanged during direct delivery.
+    const PRESERVES_RECEIPT: bool = false;
+
     type Batch<'input>: Iterator<Item: bytes::TryRetain + 'input> + raw::Batch
     where
         W: 'input;
@@ -41,7 +45,7 @@ pub trait Policy<W: wire::Spec<Receive = Self>>: Sized {
     fn process<'a, 'input, 'w, 'd, ID: Identity + 'w>(
         txn: <Self::Reserve as reserve::Kind<W>>::Transaction<'a, 'w, 'd, ID>,
         bytes: &'input mut [u8],
-        end: terminal::Both<'_, 'd, terminal::Error<'w, W>>,
+        end: terminal::Both<'_, 'd, terminal::Error<'w, W>, impl Target<'d>>,
     ) -> Self::Batch<'input>
     where
         W: 'w,
@@ -51,7 +55,7 @@ pub trait Policy<W: wire::Spec<Receive = Self>>: Sized {
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
         txn: <Self::Reserve as reserve::Kind<W>>::Transaction<'a, 'w, 'd, ID>,
         bytes: crate::Received<'d>,
-        end: terminal::Both<'_, 'd, terminal::Error<'w, W>>,
+        end: terminal::Both<'_, 'd, terminal::Error<'w, W>, impl Target<'d>>,
     ) -> Option<Self::Native<'w, 'd>>
     where
         W: 'w,
@@ -67,6 +71,8 @@ where
     W: wire::Spec<Receive = Self>,
     D: discard::Policy,
 {
+    const PRESERVES_RECEIPT: bool = true;
+
     type Batch<'input>
         = option::IntoIter<&'input [u8]>
     where
@@ -82,15 +88,15 @@ where
         W: 'w,
         'd: 'w;
     type Eof = eof::Clean;
-    type Reserve = reserve::Direct;
+    type Reserve = ();
     type Credit = mode::Disabled;
     type Discard = D;
     type Publication = publish::Raw;
 
     fn process<'a, 'input, 'w, 'd, ID: Identity + 'w>(
-        (): (),
+        _: &'a mut W::Connection<'w, ID>,
         bytes: &'input mut [u8],
-        _: terminal::Both<'_, 'd, terminal::Error<'w, W>>,
+        _: terminal::Both<'_, 'd, terminal::Error<'w, W>, impl Target<'d>>,
     ) -> Self::Batch<'input>
     where
         W: 'w,
@@ -101,9 +107,9 @@ where
     }
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
-        (): (),
+        _: &'a mut W::Connection<'w, ID>,
         bytes: crate::Received<'d>,
-        _: terminal::Both<'_, 'd, terminal::Error<'w, W>>,
+        _: terminal::Both<'_, 'd, terminal::Error<'w, W>, impl Target<'d>>,
     ) -> Option<Self::Native<'w, 'd>>
     where
         W: 'w,

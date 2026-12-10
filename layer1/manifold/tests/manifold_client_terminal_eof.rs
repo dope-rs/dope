@@ -6,7 +6,7 @@ use {
                 Report,
                 switch::{
                     eof::{self, Stages, decode},
-                    terminal::{Eof, Terminal},
+                    terminal::Eof,
                 },
             },
             root::Until,
@@ -31,7 +31,6 @@ use {
     },
     dope_net::tcp::Tcp,
     dope_test::{
-        fibers,
         harness::{
             GUARD, peer,
             signals::{self, Progress as _},
@@ -43,95 +42,15 @@ use {
 };
 
 pub mod common;
+use dope_test::fibers::Reach as _;
 
 #[test]
-fn eof_retries_finish() {
-    peer::TcpScript::with(
-        |stream| {
-            stream.write_all(b"T")?;
-            stream.shutdown(Shutdown::Write)?;
-            stream.read_to_end(&mut Vec::new())
-        },
-        |peer| {
-            let parses = Rc::new(Cell::new(0));
-            let finishes = Rc::new(Cell::new(0));
-            let phase = Rc::new(Cell::new(0));
-            let blocked = signals::Gate::new();
-            let commit = signals::Gate::new();
-            let settled = signals::Gate::new();
-            let closed = signals::Gate::new();
-            let audit = Rc::new(Report::default());
-
-            let setup = Connector::<1>::new(
-                peer.addr(),
-                Duration::from_millis(10),
-                Duration::from_millis(50),
-            );
-            let (config, plan, catalog) = setup
-                .prepare::<KeyTag<0>, Bundle<Tcp, wire::Identity, Balanced>>()
-                .expect("prepare actual client layout");
-
-            {
-                let mut reports = Reports::new(config, [<KeyTag<0> as Tag>::ROUTE]);
-                Executor((), config)
-                    .try_run(&mut reports, |session| {
-                        let app = audit.case(eof::Eof {
-                            target: Cell::new(None),
-                            decode: decode::Decode {
-                                parses: parses.clone(),
-                                finishes: finishes.clone(),
-                            },
-                            phase: phase.clone(),
-                            stages: Stages {
-                                blocked: blocked.clone(),
-                                commit: commit.clone(),
-                                settled: settled.clone(),
-                                closed: closed.clone(),
-                            },
-                            deferred: None,
-                        });
-
-                        let host = Connector::build::<
-                            KeyTag<0>,
-                            _,
-                            Bundle<Tcp, wire::Identity, Balanced>,
-                        >(plan, catalog, app, session.driver())
-                        .expect("native preparation");
-                        PROPAGATE
-                            .run_for(session, host, Duration::from_secs(2), |case| {
-                                fibers::TEST.try_wait(case, &blocked, 1).expect("progress");
-                                fibers::TEST.try_wait(case, &commit, 1).expect("progress");
-                                fibers::TEST.try_wait(case, &settled, 1).expect("progress");
-                                fibers::TEST.try_wait(case, &closed, 1).expect("progress");
-                            })
-                            .expect("application lifecycle")
-                    })
-                    .expect("native lifecycle");
-                reports.assert_empty();
-            }
-
-            assert!(matches!(audit.values(),
-                Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
-            ));
-            assert_eq!(
-                [blocked.hits(), commit.hits(), settled.hits(), closed.hits()],
-                [1; 4]
-            );
-            assert_eq!(phase.get(), 4);
-            assert_eq!(parses.get(), 1);
-            assert_eq!(finishes.get(), 2);
-            assert!(matches!(peer.finish(), Ok(Ok(_))), "finish terminal peer");
-        },
-    )
-    .expect("spawn terminal peer");
-}
-
-#[test]
-fn eof_waits_and_cancels() {
-    for cancel in [
-        None,
-        Some(Reason::Timeout(deadline::Kind::Lifetime)),
-        Some(Reason::Local(LocalOrigin::RuntimeShutdown)),
+fn eof_retry_and_cancel() {
+    for (defer, cancel) in [
+        (false, None),
+        (true, None),
+        (true, Some(Reason::Timeout(deadline::Kind::Lifetime))),
+        (true, Some(Reason::Local(LocalOrigin::RuntimeShutdown))),
     ] {
         peer::TcpScript::with(
             |stream| {
@@ -144,9 +63,14 @@ fn eof_waits_and_cancels() {
                 let finishes = Rc::new(Cell::new(0));
                 let phase = Rc::new(Cell::new(0));
                 let blocked = signals::Gate::new();
-                let waiting = signals::Gate::new();
-                let release = signals::Gate::new();
+                let commit = signals::Gate::new();
+                let settled = signals::Gate::new();
                 let closed = signals::Gate::new();
+                let deferred = defer.then(|| eof::Deferred {
+                    waiting: signals::Gate::new(),
+                    release: signals::Gate::new(),
+                    cancel,
+                });
                 let audit = Rc::new(Report::default());
                 let setup = Connector::<1>::new(
                     peer.addr(),
@@ -161,76 +85,79 @@ fn eof_waits_and_cancels() {
                 };
                 let (config, plan, catalog) = setup
                     .prepare::<KeyTag<0>, Bundle<Tcp, wire::Identity, Balanced>>()
-                    .expect("prepare blocked EOF client");
-                {
-                    let mut reports = Reports::new(config, [<KeyTag<0> as Tag>::ROUTE]);
-                    Executor((), config)
-                        .try_run(&mut reports, |session| {
-                            let app = audit.case(eof::Eof {
-                                target: Cell::new(None),
-                                decode: decode::Decode {
-                                    parses,
-                                    finishes: finishes.clone(),
-                                },
-                                phase: phase.clone(),
-                                stages: Stages {
-                                    blocked: blocked.clone(),
-                                    commit: signals::Gate::new(),
-                                    settled: signals::Gate::new(),
-                                    closed: closed.clone(),
-                                },
-                                deferred: Some(eof::Deferred {
-                                    waiting: waiting.clone(),
-                                    release: release.clone(),
-                                    cancel,
-                                }),
-                            });
-
-                            let host = Connector::build::<
-                                KeyTag<0>,
-                                _,
-                                Bundle<Tcp, wire::Identity, Balanced>,
-                            >(
-                                plan, catalog, app, session.driver()
-                            )
-                            .expect("native preparation");
-                            let now = session.driver().driver_ref().clock().now();
-                            PROPAGATE
-                                .run_at(session, host, now.into(), Duration::from_secs(2), |app| {
-                                    app.drive_on(
-                                        (Deadline::from(now), GUARD),
-                                        Until(|| blocked.hits() >= 1),
-                                    )
-                                    .expect("blocked EOF reaches a fixed point");
-                                    assert_eq!(waiting.hits(), 1, "blocked connection became idle");
-                                    assert_eq!(finishes.get(), 1);
-                                    assert_eq!(closed.hits(), 0);
-                                    if cancel != Some(Reason::Local(LocalOrigin::RuntimeShutdown)) {
-                                        let at = if cancel.is_none() {
-                                            release.hit();
-                                            now.into()
-                                        } else {
-                                            now.clamp_add(lifetime.get())
-                                        };
-                                        app.drive_on((at, GUARD), Until(|| closed.hits() >= 1))
-                                            .expect("blocked EOF connection closed");
-                                    }
-                                })
-                                .expect("application lifecycle")
-                        })
-                        .expect("native lifecycle");
-                    reports.assert_empty();
-                }
-                assert!(matches!(audit.values(),
-                    Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
-                ));
+                    .expect("prepare EOF client");
+                Executor::audit(config, [<KeyTag<0> as Tag>::ROUTE], |session| {
+                    let app = audit.case(eof::Eof {
+                        target: Cell::new(None),
+                        decode: decode::Decode {
+                            parses: parses.clone(),
+                            finishes: finishes.clone(),
+                        },
+                        phase: phase.clone(),
+                        stages: Stages {
+                            blocked: blocked.clone(),
+                            commit: commit.clone(),
+                            settled: settled.clone(),
+                            closed: closed.clone(),
+                        },
+                        deferred: deferred.clone(),
+                    });
+                    let host = Connector::build::<
+                        KeyTag<0>,
+                        _,
+                        Bundle<Tcp, wire::Identity, Balanced>,
+                    >(plan, catalog, app, session.driver())
+                    .expect("native preparation");
+                    if let Some(wait) = &deferred {
+                        let now = session.driver().driver_ref().clock().now();
+                        PROPAGATE
+                            .run(session, host, (now.into(), Duration::from_secs(2)), |app| {
+                                app.drive(
+                                    (Deadline::from(now), GUARD),
+                                    Until(|| blocked.hits() >= 1),
+                                )
+                                .expect("blocked EOF reaches a fixed point");
+                                assert_eq!(
+                                    wait.waiting.hits(),
+                                    1,
+                                    "blocked connection became idle"
+                                );
+                                assert_eq!(finishes.get(), 1);
+                                assert_eq!(closed.hits(), 0);
+                                if cancel != Some(Reason::Local(LocalOrigin::RuntimeShutdown)) {
+                                    let at = if cancel.is_none() {
+                                        wait.release.hit();
+                                        now.into()
+                                    } else {
+                                        now.clamp_add(lifetime.get())
+                                    };
+                                    app.drive((at, GUARD), Until(|| closed.hits() >= 1))
+                                        .expect("blocked EOF connection closed");
+                                }
+                            })
+                            .expect("application lifecycle");
+                    } else {
+                        PROPAGATE
+                            .run(session, host, Duration::from_secs(2), |case| {
+                                for gate in [&blocked, &commit, &settled, &closed] {
+                                    case.reach(gate, 1);
+                                }
+                            })
+                            .expect("application lifecycle");
+                    }
+                });
+                audit.assert_idle();
                 assert_eq!(closed.hits(), 1);
                 assert_eq!(finishes.get(), if cancel.is_none() { 2 } else { 1 });
                 assert_eq!(phase.get(), if cancel.is_none() { 4 } else { 1 });
+                if !defer {
+                    assert_eq!([blocked.hits(), commit.hits(), settled.hits()], [1; 3]);
+                    assert_eq!(parses.get(), 1);
+                }
                 assert!(matches!(peer.finish(), Ok(Ok(_))));
             },
         )
-        .expect("spawn blocked EOF peer");
+        .expect("spawn EOF peer");
     }
 }
 
@@ -239,19 +166,13 @@ fn eof_commits_then_settles() {
     for (split, excess) in [(true, false), (true, true), (false, false), (false, true)] {
         let listener =
             peer::TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("bind terminal peer");
-        let terminal = Terminal::new(Eof {
-            conn: signals::LocalGate::new(),
-            partial: signals::LocalGate::new(),
-            full: signals::LocalGate::new(),
-            reason: if excess {
-                Reason::Ingress(receive::Failure::ParseCapacity)
-            } else {
-                Reason::Remote
-            },
+        let terminal = Eof::new(if excess {
+            Reason::Ingress(receive::Failure::ParseCapacity)
+        } else {
+            Reason::Remote
         });
-        let conn = terminal.input.conn.handle();
-        let partial = terminal.input.partial.handle();
-        let full = terminal.input.full.handle();
+        let conn = terminal.conn.handle();
+        let [partial, full] = terminal.received.each_ref().map(signals::LocalGate::handle);
         let commit = terminal.commit.handle();
         let settled = terminal.settled.handle();
         let closed = terminal.closed.handle();
@@ -278,8 +199,8 @@ fn eof_commits_then_settles() {
                     >(plan, catalog, app, session.driver())
                     .expect("native preparation");
                     PROPAGATE
-                        .run_for(session, host, Duration::from_secs(2), |case| {
-                            fibers::TEST.try_wait(case, &conn, 1).expect("progress");
+                        .run(session, host, Duration::from_secs(2), |case| {
+                            case.reach(&conn, 1);
                             let stream = listener
                                 .accept_for(GUARD)
                                 .expect("accept terminal peer")
@@ -293,12 +214,12 @@ fn eof_commits_then_settles() {
                                 .expect("terminal write deadline");
                             if split {
                                 stream.write_all(b"T").expect("write terminal input");
-                                fibers::TEST.try_wait(case, &partial, 1).expect("progress");
+                                case.reach(&partial, 1);
                                 stream.write_all(b"T").expect("fill terminal input");
                             } else {
                                 stream.write_all(b"TT").expect("write full terminal input");
                             }
-                            fibers::TEST.try_wait(case, &full, 1).expect("progress");
+                            case.reach(&full, 1);
                             if !split {
                                 assert_eq!(partial.hits(), 0, "first input fills the limit");
                             }
@@ -306,10 +227,10 @@ fn eof_commits_then_settles() {
                                 stream.write_all(b"X").expect("exceed terminal capacity");
                             } else {
                                 stream.shutdown(Shutdown::Write).expect("terminal EOF");
-                                fibers::TEST.try_wait(case, &commit, 1).expect("progress");
-                                fibers::TEST.try_wait(case, &settled, 1).expect("progress");
+                                case.reach(&commit, 1);
+                                case.reach(&settled, 1);
                             }
-                            fibers::TEST.try_wait(case, &closed, 1).expect("progress");
+                            case.reach(&closed, 1);
                             stream
                         })
                         .expect("application lifecycle")
@@ -319,9 +240,7 @@ fn eof_commits_then_settles() {
             output
         };
 
-        assert!(matches!(audit.values(),
-            Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
-        ));
+        audit.assert_idle();
         let accepted = u32::from(!excess);
         assert_eq!(
             [commit.hits(), settled.hits(), closed.hits()],

@@ -25,7 +25,7 @@ use o3::{
 };
 pub(crate) use report::Report;
 
-use crate::client::attempt::queue::storage;
+use crate::client::AttemptKey;
 
 /// Attempt ownership classifiers used by connector control implementations.
 pub mod mode;
@@ -54,19 +54,19 @@ pub struct Tag<'d, ID: Identity>(marker::PhantomData<fn(region::Identity<'d>) ->
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(transparent)]
 pub struct Id<'d, ID: Identity = KeyTag<0>> {
-    handle: storage::Key<Tag<'d, ID>>,
+    handle: AttemptKey<'d, ID>,
 }
 
 impl<ID: Identity> Id<'_, ID> {
     pub(crate) fn from_epoch(slot: indices::SlotIndex, epoch: key::Generation) -> Self {
         Self {
-            handle: storage::Key::new(bounded::raw::U32::from_one(slot.into()), epoch),
+            handle: key::Handle::from_index(bounded::raw::U32::from_one(slot.into()), epoch),
         }
     }
 
     pub(crate) fn next(self) -> Option<Self> {
         Some(Self {
-            handle: storage::Key::new(self.index(), self.generation().checked_add(1)?),
+            handle: key::Handle::from_index(self.index(), self.generation().checked_add(1)?),
         })
     }
 
@@ -113,18 +113,8 @@ pub enum Connection<R = ()> {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ResizeError {
-    pub(super) requested: capacity::Count,
-    pub(super) available: capacity::Count,
-}
-
-impl ResizeError {
-    pub const fn requested(self) -> capacity::Count {
-        self.requested
-    }
-
-    pub const fn available(self) -> capacity::Count {
-        self.available
-    }
+    pub requested: capacity::Count,
+    pub available: capacity::Count,
 }
 
 /// Library-owned connector scheduling state machine.

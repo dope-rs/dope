@@ -1,3 +1,5 @@
+use dope_manifold::network::listener::native::Fixed;
+use dope_test::fibers::Reach as _;
 pub mod common;
 
 use std::{
@@ -55,7 +57,8 @@ fn payload_modes() {
 fn run<I, F: for<'a> Fn(Event<'a>)>(observe: F)
 where
     I: receive::Mode<Identity>,
-    for<'d> Payload<I, F>: Application<'d, 'd, KeyTag<0>, Wire = Identity, Input = I>,
+    for<'d> Payload<I, F>:
+        Application<'d, 'd, KeyTag<0>, Wire = Identity, Input = I, Native = Fixed>,
     for<'watch, 'd> listener::Listener<'watch, 'd, 'd, KeyTag<0>, Payload<I, F>, Bundle<Tcp, Identity, Throughput>>:
         executor::raw::App<'d>,
 {
@@ -163,7 +166,7 @@ fn partial_prefix_finishes() {
                             Ok((released, trailing))
                         },
                         |peer| {
-                            fibers::TEST.try_wait(case, &retired, 1).expect("retirement");
+                            case.reach(&retired, 1);
                             let (released, trailing) = peer
                                 .finish()
                                 .expect("finish prefix peer")

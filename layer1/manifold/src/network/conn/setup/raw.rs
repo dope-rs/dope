@@ -1,13 +1,13 @@
 use crate::network::{
     conn::{self, setup, slot::types},
-    wire,
+    listener, wire,
 };
 use dope_core::{
     dope_sys::io::reactor::event::{Connect, Entry, kind},
     driver::{
         self,
         retained::flight,
-        route::{self, Identity, kind::Flight},
+        route::{self, Identity},
     },
     io::{
         fd::handles,
@@ -49,7 +49,7 @@ pub(crate) fn connected<'d>(
     }
 }
 
-unsafe fn complete<'d, K: Flight, P: Copy, V: Copy, E: Copy>(
+unsafe fn complete<'d, K: kind::Flight, P: Copy, V: Copy, E: Copy>(
     tag: *mut setup::Setup,
     owner: &mut pending::raw::Owner<'d, K, P>,
     done: &Entry<flight::Complete<'d>, K, Result<V, E>>,
@@ -122,6 +122,85 @@ pub(crate) unsafe fn created<
     // SAFETY: only the repr(C,u8) tag changes; its new payload is already initialized.
     unsafe { place.cast::<setup::Setup>().write(next) };
     result
+}
+
+pub trait Release<'d>: Sized {
+    /// # Safety
+    /// The withdrawn row owns this quiescent field's sole destruction right.
+    unsafe fn retire<const NORMAL: bool, Tag: route::Tag>(
+        owner: *mut Self,
+        target: route::Operation<'d, Tag>,
+    ) -> Result<(), dope_core::Errno>;
+}
+
+pub(crate) fn try_install<'p, 'd: 'p, ID: Identity>(
+    mut place: slot::raw::Vacant<'p, setup::Owned<'d>>,
+    listener: &socket::raw::Listener<'d, ID>,
+    socket: socket::raw::Accepted,
+    target: route::Operation<'d, ID>,
+) -> Result<slot::Occupied<'p, setup::Owned<'d>>, (listener::AcceptError, Option<dope_core::Errno>)>
+{
+    let owner = place.get_mut().as_mut_ptr();
+    // SAFETY: this vacant row exclusively lends its uninitialized stream field.
+    let field = unsafe { &mut *(&raw mut (*owner).stream).cast::<MaybeUninit<_>>() };
+    let mut stream = listener
+        .try_install(socket, target, field)
+        .map_err(|(cause, socket)| (listener::AcceptError::Stream(cause), socket.close().err()))?;
+    // SAFETY: the vacant root field is disjoint from the initialized stream.
+    let root = unsafe { &mut *(&raw mut (*owner).root).cast::<MaybeUninit<_>>() };
+    if let Err(cause) = stream.get_mut().try_root_in(root) {
+        return Err((
+            listener::AcceptError::Ready(cause),
+            socket::raw::Stream::retire(stream).err(),
+        ));
+    }
+    stream.into_uninit();
+    // SAFETY: both fields are initialized in place, and the stream transfers its destructor.
+    Ok(unsafe { place.assume_init() })
+}
+
+pub(crate) fn close(owner: slot::Occupied<'_, setup::Owned<'_>>) -> Result<(), dope_core::Errno> {
+    let place = owner.into_uninit().get_mut().as_mut_ptr();
+    // SAFETY: the occupied owner transferred its stream's sole destructor; root is Copy.
+    socket::raw::Stream::retire(unsafe { occupied(&mut (*place).stream) })
+}
+
+impl<'d> Release<'d> for setup::Owned<'d> {
+    unsafe fn retire<const NORMAL: bool, Tag: route::Tag>(
+        owner: *mut Self,
+        _: route::Operation<'d, Tag>,
+    ) -> Result<(), dope_core::Errno> {
+        // SAFETY: this withdrawn row owns the quiescent stream and its sole destruction right.
+        close(unsafe { occupied(&mut *owner) })
+    }
+}
+
+impl<'d> Release<'d> for conn::Setup<'d> {
+    unsafe fn retire<const NORMAL: bool, Tag: route::Tag>(
+        setup: *mut Self,
+        target: route::Operation<'d, Tag>,
+    ) -> Result<(), dope_core::Errno> {
+        if !NORMAL {
+            // SAFETY: Finish established native quiescence before withdrawing this initialized owner.
+            unsafe { ptr::drop_in_place(setup) };
+            return Ok(());
+        }
+        // SAFETY: the completed field stays initialized and exclusively owned until this call.
+        match unsafe { &mut *setup } {
+            setup::Setup::Creating(owner) => {
+                owner.ready_handle().set_target(target);
+                // SAFETY: the withdrawn row transfers this creation's destruction right.
+                handles::Creation::detach(unsafe { occupied(owner) });
+            }
+            setup::Setup::Idle(fd) | setup::Setup::Connected(fd) => {
+                fd.ready_handle().set_target(target);
+                // SAFETY: the withdrawn row transfers this descriptor's destruction right.
+                drop(unsafe { occupied(fd) });
+            }
+            setup::Setup::Tuning(_) | setup::Setup::Connecting(_) => unreachable!("pending"),
+        }
+        Ok(())
+    }
 }
 
 unsafe fn occupied<T>(value: &mut T) -> slot::Occupied<'_, T> {

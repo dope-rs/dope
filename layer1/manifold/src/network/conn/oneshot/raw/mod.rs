@@ -9,7 +9,7 @@ use dope_core::{
     driver::{
         self, life, result,
         retained::flight,
-        route::{self, Identity, indices, table},
+        route::{self, Identity, indices},
     },
     io::{
         fd::handles,
@@ -19,8 +19,13 @@ use dope_core::{
 };
 use o3::depot::{
     self,
-    arena::slab::{external::errors, lookup},
+    arena::slab::{
+        entries::{Allocated, Interior},
+        external::{self, errors, shared},
+        lookup,
+    },
     heap,
+    index::Initialized,
     queue::indexed::{exact, fifo},
 };
 
@@ -36,8 +41,12 @@ pub use pool::Pool;
 pub(in crate::network::conn::oneshot) use cell::Cell;
 use cell::Phase;
 
+type Slot<'a, T, ID> =
+    depot::raw::Proof<(&'a shared::Storage<T, Epoch, ID>, u32), Initialized<Allocated>>;
+type Occupied<'a, T, ID> = external::Occupied<'a, T, Epoch, ID, Interior<true>>;
+
 pub(super) struct Access<'a, 'd, ID: Identity, A: 'd, P: socket::Prepared, B: 'd> {
-    slot: route::raw::Slot<'a, Cell<'d, A, P, B>, ID>,
+    slot: Slot<'a, Cell<'d, A, P, B>, ID>,
     position: Position<'a, 'd, ID>,
 }
 
@@ -57,7 +66,7 @@ where
     /// The index must come from this pool's segment or one of its retained queues.
     pub(super) unsafe fn new(pool: &'a mut Pool<'d, ID, A, P, B>, index: routes::Index) -> Self {
         // SAFETY: the consumed Pool admission retains its actual slots allocation.
-        let slot = unsafe { depot::raw::Proof::new((pool.slots.raw(), index.local())) }.into();
+        let slot = unsafe { depot::raw::Proof::new((&pool.slots, index.local().index().get())) };
         Self {
             slot,
             position: Position {
@@ -87,7 +96,7 @@ where
 impl<'a, 'd, ID: Identity> Position<'a, 'd, ID> {
     fn bind<A, P: socket::Prepared, B>(
         self,
-        current: table::Current<'a, Cell<'d, A, P, B>, ID>,
+        current: Occupied<'a, Cell<'d, A, P, B>, ID>,
         epoch: Epoch,
     ) -> Entry<'a, 'd, ID, A, P, B> {
         let local = self.routes.bind(self.index, epoch);
@@ -104,7 +113,7 @@ impl<'a, 'd, ID: Identity> Position<'a, 'd, ID> {
 }
 
 pub(super) struct Entry<'a, 'd, ID: Identity, A: 'd, P: socket::Prepared, B: 'd> {
-    current: table::Current<'a, Cell<'d, A, P, B>, ID>,
+    current: Occupied<'a, Cell<'d, A, P, B>, ID>,
     local: routes::Local<'d, ID>,
     retry: exact::Entry<'a, routes::Local<'d, ID>, indices::SlotIndex>,
     flights: &'a flight::raw::Slots<'d, ID>,
@@ -130,7 +139,7 @@ where
         access: Access<'a, 'd, ID, A, P, B>,
         epoch: Epoch,
     ) -> Result<Self, errors::Lookup<Epoch, ID, ()>> {
-        let current = access.slot.try_key(epoch)?;
+        let current = Occupied::try_bound(access.slot, epoch)?;
         Ok(access.position.bind(current, epoch))
     }
 
@@ -195,8 +204,8 @@ where
     pub(super) fn try_at(
         access: Access<'a, 'd, ID, A, P, B>,
     ) -> Result<Self, lookup::Error<(), convert::Infallible>> {
-        let current = access.slot.try_entry()?;
-        let epoch = current.key().epoch();
+        let current = Occupied::allocated(access.slot)?;
+        let epoch = current.key().generation();
         Ok(access.position.bind(current, epoch))
     }
 
@@ -207,7 +216,7 @@ where
         target: route::Target<'d, ID>,
         flights: &flight::raw::Slots<'d, ID>,
         driver: &mut driver::Local<'d>,
-    ) -> Result<Option<send::Submitted<'d>>, result::SubmitError> {
+    ) -> Result<Option<socket::raw::Submitted<'d>>, result::SubmitError> {
         use send::raw::Payload as _;
 
         // SAFETY: only exact accepted CQ prefixes advance offset; StableOwner
@@ -218,14 +227,17 @@ where
 
     fn submitted(
         mut self,
-        sent: Result<Option<send::Submitted<'d>>, result::SubmitError>,
+        sent: Result<Option<socket::raw::Submitted<'d>>, result::SubmitError>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) -> Result<Progress<A>, result::SubmitError> {
         let state = &mut self.current.get_mut().phase;
         let phase = &raw mut state.kind;
         match sent {
             Ok(None) => Ok(self.finish(Ok(()), driver)),
-            Ok(Some(send::Submitted { bytes, flight })) => {
+            Ok(Some(socket::raw::Submitted {
+                remaining: bytes,
+                flight,
+            })) => {
                 // SAFETY: the native union retains its descriptor prefix. Install
                 // only the vacant Flight and Copy byte count before publishing Sending.
                 unsafe {

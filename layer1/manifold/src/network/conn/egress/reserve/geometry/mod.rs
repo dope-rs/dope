@@ -2,9 +2,9 @@ use dope_net::link::egress::Resident;
 
 use crate::network::conn::egress::reserve::Entries;
 
-pub(super) mod raw;
+pub(super) mod sealed;
 
-pub trait Geometry: raw::Slots {
+pub trait Geometry: sealed::Slots {
     const CHECK_LANE: bool;
     const ENTRIES: Entries;
     const PREFIX: Resident;

@@ -1,10 +1,9 @@
 use dope_core::dope_sys::io::reactor::event::Report;
-use std::{ops::ControlFlow, pin, ptr};
+use std::{ops::ControlFlow, pin};
 
 use dope_core::{
     driver::{
         life::{self, finish::Finish},
-        retained::{accept::Readiness, arm},
         route::{self, Identity, kind::Any},
         schedule::{self, Turn},
         settings,
@@ -12,33 +11,24 @@ use dope_core::{
     executor,
     io::event::{Dispatch, Selected},
 };
-use o3::depot::capacity;
 
 use crate::{
     app::env,
     network::{
         conn::{
             egress::credit,
-            pool::{
-                change::{self, close},
-                recv::storage::tail,
-            },
-            slot::types,
+            pool::change::{self, close},
         },
         listener::{
-            self, AcceptError, Listener, handler,
+            self, Listener, handler,
             runtime::{
-                Phase,
-                accept::{mode, open::tune, sealed::accept},
+                Phase, accept,
                 control::{expire, sweep},
                 ingress, policies,
             },
-            writer::phase,
+            writer::{memory, phase},
         },
-        wire::{
-            self, open,
-            receive::{Policy, reserve::Kind as _},
-        },
+        wire::open,
     },
 };
 
@@ -86,112 +76,14 @@ where
             let phase = this.as_mut().project().schedule.next_phase();
             match phase {
                 Phase::Accept => {
-                    let work = turn.reborrow().maint();
-                    let sent = 'accept: {
-                        let fields = this.as_mut().project();
-                        if fields.accept.as_ref().get_ref().mode.is_stopped() {
-                            let runnable = match &fields.accept.as_ref().get_ref().mode {
-                                mode::Mode::Multishot { arm, .. } => arm.progress().is_break(),
-                                mode::Mode::Oneshot(lanes) => lanes.entries.progress().is_break(),
-                            };
-                            if runnable && let Some(_permit) = work.permit() {
-                                fields.accept.stop_accept(driver);
-                            }
-                            break 'accept Ok(());
-                        }
-                        let this = fields.accept.project();
-                        let ready = match *this.retry {
-                            Some(until) if !until.is_due(driver.driver_ref().clock().now()) => {
-                                false
-                            }
-                            Some(_) => {
-                                *this.retry = None;
-                                true
-                            }
-                            None => true,
-                        };
-                        let Some(fd) = this.fd.as_ref().get_ref() else {
-                            break 'accept Ok(());
-                        };
-                        match this.mode {
-                            mode::Mode::Multishot { arm, .. } => {
-                                if arm.is_live() {
-                                    if arm.progress().is_break()
-                                        && let Some(_permit) = work.permit()
-                                    {
-                                        arm.stop(driver);
-                                    }
-                                    break 'accept Ok(());
-                                }
-                                if !ready
-                                    || fields.owner.pool.slab.available() == capacity::Count::EMPTY
-                                {
-                                    break 'accept Ok(());
-                                }
-                                let Some(work) = work.lease() else {
-                                    break 'accept Ok(());
-                                };
-                                arm.restart();
-                                let Some(arming) = arm.begin() else {
-                                    break 'accept Ok(());
-                                };
-                                let sent = arming.accept(driver.context(), this.flights, fd);
-                                let _ = work.into_parts();
-                                if let arm::Submission::Failed(error) = sent {
-                                    break 'accept Err(error);
-                                }
-                            }
-                            mode::Mode::Oneshot(lanes) => {
-                                if !ready {
-                                    break 'accept Ok(());
-                                }
-                                let mut left = lanes.demand(fields.owner.pool.slab.available());
-                                for _ in 0..lanes.entries.capacity() {
-                                    if left == 0 || work.remaining() == 0 {
-                                        break;
-                                    }
-                                    let Some(mode::Turn {
-                                        ordinal,
-                                        lane,
-                                        cursor,
-                                    }) = lanes.next()
-                                    else {
-                                        break;
-                                    };
-                                    let Some(work) = work.lease() else {
-                                        break;
-                                    };
-                                    let Some(arming) = lane.begin() else {
-                                        continue;
-                                    };
-                                    // SAFETY: the installed listener owner retains this exact
-                                    // pinned lane through terminal completion or quiescence.
-                                    let admitted = unsafe {
-                                        arming.submit(driver.context(), this.flights, fd)
-                                    };
-                                    let _ = work.into_parts();
-                                    match admitted {
-                                        arm::Submission::Armed => left -= 1,
-                                        arm::Submission::Deferred => {
-                                            *cursor = ordinal;
-                                            break;
-                                        }
-                                        arm::Submission::Failed(error) => {
-                                            break 'accept Err(error);
-                                        }
-                                    };
-                                }
-                            }
-                        }
-                        Ok(())
+                    // SAFETY: the executor pins and retains this installed listener through quiescence.
+                    unsafe {
+                        <A::Native as accept::raw::Source>::park(
+                            this.as_mut(),
+                            turn.reborrow(),
+                            driver,
+                        )
                     };
-                    if let Err(error) = sent {
-                        this.as_mut()
-                            .project()
-                            .accept
-                            .failed(AcceptError::Submit(error));
-                        this.as_mut().seal(driver);
-                    }
                 }
                 Phase::Ingress => {
                     Self::flush(this.as_mut(), turn.reborrow(), driver);
@@ -234,47 +126,11 @@ where
         if !retained && this.schedule.is_sealing() {
             return ControlFlow::Break(());
         }
-        let accept = this.accept.project_ref();
-        let mut io = false;
-        let retry = match accept.fd.get_ref() {
-            None => None,
-            Some(fd) => {
-                if let Some(until) = accept.retry {
-                    if let mode::Mode::Multishot { arm, .. } = accept.mode {
-                        arm.progress()?;
-                    }
-                    Some(until)
-                } else {
-                    io = 'mode: {
-                        match accept.mode {
-                            mode::Mode::Multishot {
-                                arm,
-                                accepting: open,
-                            } => {
-                                if arm.is_live() {
-                                    break 'mode arm.progress()?;
-                                }
-                                if !*open
-                                    || this.owner.pool.slab.available() == capacity::Count::EMPTY
-                                {
-                                    break 'mode false;
-                                }
-                            }
-                            mode::Mode::Oneshot(lanes) => {
-                                if !lanes.accepting {
-                                    break 'mode lanes.entries.progress()?;
-                                }
-                                if lanes.demand(this.owner.pool.slab.available()) == 0 {
-                                    break 'mode lanes.entries.active() != 0;
-                                }
-                            }
-                        }
-                        Readiness::from(fd.driver()).progress()?
-                    };
-                    None
-                }
-            }
-        };
+        let io = this.accept.progress(
+            this.owner.pool.slab.available(),
+            this.owner.pool.keys.driver(),
+        )?;
+        let retry = this.accept.retry.as_ref();
         if let Some(waits) = state {
             if let Some(until) = this.owner.deadlines.earliest() {
                 waits.until(until);
@@ -336,16 +192,12 @@ where
                 let (token, result) = member.take_routed();
                 send::pump_send(this.as_mut(), token, result, turn.reborrow(), &mut *driver)
             }
-            Selected::Accept(member) => {
-                let done = member.into_slot();
-                accept(this.as_mut(), done, turn.reborrow(), &mut *driver);
-            }
-            Selected::Tuning(member) => {
-                if let Err(member) = tune(this.as_mut(), member, turn.reborrow(), &mut *driver) {
-                    return ControlFlow::Break(member.dispatch());
-                }
-            }
-            other => return ControlFlow::Break(other.dispatch()),
+            other => <A::Native as accept::raw::Source>::event(
+                this.as_mut(),
+                other,
+                turn.reborrow(),
+                driver,
+            )?,
         }
         Self::flush(this.as_mut(), turn.reborrow(), &mut *driver);
         phase::flush_dirty(this, turn.reborrow(), &mut *driver);
@@ -358,24 +210,22 @@ where
         finish: &mut Finish<'_, 'd, impl Report<Event = crate::Reported>>,
     ) {
         let mut this = app.project();
-        this.accept.finish(finish);
+        this.accept.finish(this.owner.pool.keys.driver(), finish);
         let listener::Owner { pool, writes, .. } = this.owner;
-        pool.slab.detach(finish.credit());
-        if pool.slab.is_empty() {
+        let Some(cap) = pool.slab.finish(finish.credit()) else {
             return;
-        }
-        for index in pool.slab.capacity() {
-            let Some((mut resident, mut recv)) = tail::Slot::at(&mut pool.slab, *pool.keys, index)
-            else {
+        };
+        for index in cap {
+            let Some((resident, mut recv)) = close::finish_recv::<ID, A::Wire, _, A::Input, (), _>(
+                &mut pool.slab,
+                *pool.keys,
+                index,
+                &mut pool.runtime,
+                finish,
+            ) else {
                 continue;
             };
             let key = recv.rearm.key();
-            close::finish_recv::<ID, A::Wire, _, A::Input, ()>(
-                &mut resident,
-                &mut recv,
-                &mut pool.runtime,
-                finish,
-            );
             let (output, queue) = pool.egress.lanes.bind_mut(key);
             credit::Lane::new(queue).cancel(finish.region_token());
             drop(output.send.descriptor.take());
@@ -389,23 +239,25 @@ where
                     &writes.headers,
                 );
             }
-            let body = output.send.detach(writes);
+            let (kind, body) = memory::raw::DirectSlot::release::<_, true>(
+                &mut output.send,
+                writes,
+                handler::Disposition::Closed,
+            );
             recv.rearm.remove();
             let mut backing = resident.into_entry().retire().into_uninit();
-            // SAFETY: the withdrawn slot holds the initialized entry until this scope releases it.
-            let types::Entry { control, state } =
-                &mut **unsafe { backing.get_mut().assume_init_mut() };
-            // SAFETY: native work is quiescent and the withdrawn entry owns its control fields.
-            let send = unsafe { change::raw::release::<false, _, _>(control) };
-            pool.pending.retire(key);
-            drop(recv.storage);
-            <<A::Wire as wire::Spec>::Receive as Policy<A::Wire>>::Reserve::release::<ID>(
-                send,
-                &mut pool.runtime,
-            );
-            super::release_body(this.app.as_mut(), key, body, handler::Disposition::Closed);
-            // SAFETY: the disjoint application state is initialized and has one remaining owner.
-            unsafe { ptr::drop_in_place(state) };
+            // SAFETY: finish_recv drained the matching receive owner; backing retains the slot.
+            let state = unsafe {
+                change::raw::finish::<ID, A::Wire, _, A::Input, _, _>(
+                    backing.get_mut(),
+                    recv,
+                    &pool.pending,
+                    &mut pool.runtime,
+                    finish,
+                )
+            };
+            super::release_body(this.app.as_mut(), key, body, kind);
+            drop(state);
             output.failure = None;
         }
     }

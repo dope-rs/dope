@@ -1,7 +1,10 @@
 use crate::reply::{
     self, Batch, order,
-    recv::{self, attach, groups::Members},
-    retain::{self, grant::amounts, pool},
+    recv::{
+        self, attach,
+        groups::{self, Members},
+    },
+    retain::{self, pool},
     usage::{self, amount},
 };
 use dope::core::driver::schedule::ready::wake::Waker;
@@ -20,8 +23,7 @@ use std::{
 pub struct Receiver<R, const N: usize = 0> {
     pub(in crate::reply) arena: R,
     pub(in crate::reply) lane: reply::raw::LaneIndex,
-    pub(in crate::reply) terminal: reply::raw::Index,
-    pub(in crate::reply) commands: [reply::raw::Index; N],
+    pub(in crate::reply) slots: (reply::raw::Index, [reply::raw::Index; N]),
 }
 
 type PollItem<T, E> = task::Poll<Result<Option<T>, E>>;
@@ -36,19 +38,17 @@ impl<'s, R, const N: usize> Receiver<&'s R, N> {
     where
         's: 'a,
     {
-        let arena = group.arena;
-        let lane = group.lane;
-        let single = move |&terminal: &reply::raw::Index| Receiver {
+        let super::Cursor {
+            lane: (arena, lane),
+            slots: (terminal, commands),
+            ..
+        } = super::Cursor::new(group);
+        let single = move |&index| Receiver {
             arena,
             lane,
-            terminal,
-            commands: [],
+            slots: (index, []),
         };
-        let terminal = single(&group.terminal);
-        let mut place = group.into_uninit();
-        // SAFETY: this consumed owner lends the unchanged initialized indices for 'a.
-        let commands = unsafe { &(*place.get_mut().as_ptr()).commands };
-        (terminal, Members(commands.iter().map(single)))
+        (single(terminal), Members(commands.iter().map(single)))
     }
 }
 
@@ -62,17 +62,23 @@ impl<'s, 'd, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize, co
         }
     }
 
-    fn slot<'a>(
-        &self,
-        token: &'a mut region::Token<region::Identity<'d>>,
-    ) -> reply::raw::Slot<'a, 's, 'd, D, A, E, KINDS>
-    where
-        's: 'a,
-    {
-        reply::raw::Arena::slot(token, unsafe {
-            depot::raw::Proof::<_, Initialized<Self>>::new((self.arena, self.terminal))
-        })
+    pub fn retire_group(group: slot::Occupied<'_, Self>) {
+        retire_tail(group.lane(), &group.slots.1, group.slots.0);
     }
+}
+
+pub(super) fn retire_tail<D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>(
+    lane: reply::raw::Lane<'_, '_, D, A, E, K, ONE, KINDS>,
+    commands: &[reply::raw::Index],
+    terminal: reply::raw::Index,
+) {
+    for &index in commands {
+        lane.arena
+            .backing
+            .resources
+            .defer(reply::raw::Retired::new(index));
+    }
+    pool::Lane::new(lane).defer(reply::raw::Retired::new(terminal));
 }
 
 impl<'d, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
@@ -83,33 +89,39 @@ impl<'d, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
     /// to its tag until the returned borrow ends.
     pub unsafe fn tag_mut(&mut self) -> Option<&mut K> {
         let live =
-            unsafe { depot::raw::Proof::<_, Initialized<Self>>::new((self.arena, self.terminal)) };
+            unsafe { depot::raw::Proof::<_, Initialized<Self>>::new((self.arena, self.slots.0)) };
         unsafe { (*reply::raw::Arena::entry(&live)).member.tag.as_mut() }
     }
 
-    pub fn retire_order(self, token: &region::Token<region::Identity<'d>>) -> order::State {
-        let order = reply::raw::Arena::order_of(token, unsafe {
-            depot::raw::Proof::<_, Initialized<Self>>::new((self.arena, self.terminal))
-        });
+    pub fn retire_order(self, _token: &region::Token<region::Identity<'d>>) -> order::State {
+        let live =
+            unsafe { depot::raw::Proof::<_, Initialized<Self>>::new((self.arena, self.slots.0)) };
+        let linked = unsafe { (*reply::raw::Arena::entry(&live)).member.tag.is_some() };
         self.retire();
-        order
+        match linked {
+            true => order::State::Linked,
+            false => order::State::Detached,
+        }
     }
 
     pub fn retire(self) {
-        pool::Lane::new(self.lane()).defer(reply::raw::Retired::new(self.terminal));
+        pool::Lane::new(self.lane()).defer(reply::raw::Retired::new(self.slots.0));
     }
 
     pub fn retire_in(
         self,
         token: &mut region::Token<region::Identity<'d>>,
     ) -> Option<reply::raw::Released> {
-        let freed = self
-            .arena
-            .retire(token, reply::raw::Retired::new(self.terminal));
+        // SAFETY: this consumed receiver owns the terminal in this arena.
+        let retired = unsafe {
+            let key = self.arena.backing.resources.key(self.slots.0);
+            depot::raw::Proof::new((self.slots.0, key))
+        };
+        let freed = self.arena.retire(token, retired);
         if freed.is_none() {
             pool::Lane::new(self.lane()).wake();
         }
-        freed.map(reply::raw::Released::new)
+        freed
     }
 }
 
@@ -121,18 +133,18 @@ impl<'s, 'd, D, A: amount::Amount, E, K> Receiver<&'s reply::raw::Arena<'d, D, A
         token: &mut region::Token<region::Identity<'d>>,
         wake: Option<Waker<'d>>,
     ) -> task::Poll<Result<Batch<'s, 'd, D, A, E, K>, E>> {
-        let mut slot = self.slot(token);
-        let result = ready!(slot.end::<false, E>(wake));
+        let mut slot = reply::raw::Arena::slot(token, self);
+        let result = ready!(slot.end(wake));
         let contents = match result {
-            Ok(()) if !slot.state.owner.data.is_empty() => {
+            Ok(_) if !slot.entry.get_mut().state.owner.data.is_empty() => {
                 // SAFETY: Ready transfers this sole admission to the completed batch.
                 Some(reply::raw::Terminal(unsafe {
-                    depot::raw::Proof::new((self.arena, self.terminal))
+                    depot::raw::Proof::new((self.arena, self.slots.0))
                 }))
             }
             result => {
                 unsafe { slot.backing.resources.key(slot.index) }.defer_retire();
-                result?;
+                let _ = result?;
                 None
             }
         };
@@ -140,15 +152,57 @@ impl<'s, 'd, D, A: amount::Amount, E, K> Receiver<&'s reply::raw::Arena<'d, D, A
     }
 }
 
-impl<'d, D, A: amount::Amount, E, K, const N: usize>
-    Receiver<&reply::raw::Arena<'d, D, A, E, K>, N>
+impl<'s, 'd, D, A: amount::Amount, E, K, const N: usize>
+    Receiver<&'s reply::raw::Arena<'d, D, A, E, K>, N>
 {
     pub fn poll_unit(
         &self,
         token: &mut region::Token<region::Identity<'d>>,
         wake: Option<Waker<'d>>,
     ) -> task::Poll<Result<(), E>> {
-        self.slot(token).end::<false, E>(wake)
+        reply::raw::Arena::slot(token, self)
+            .end(wake)
+            .map(|result| result.map(drop))
+    }
+
+    /// Writes the leading values to `rows` and subsequent outcomes to `outcomes`. Returns the prefix length.
+    pub fn collect<V, F>(
+        group: slot::Occupied<'_, Self>,
+        token: &mut region::Token<region::Identity<'d>>,
+        settled: bool,
+        rows: &[Cell<MaybeUninit<V>>; N],
+        outcomes: &[Cell<MaybeUninit<F>>; N],
+    ) -> usize
+    where
+        A: usage::ValueAmount,
+        V: From<retain::raw::Node<'s, 'd, D, A>>,
+        F: From<retain::raw::Node<'s, 'd, D, A>> + From<task::Poll<Option<E>>> + From<rc::Error>,
+    {
+        let (terminal, commands) = Self::split(group);
+        let pool = &terminal.arena.backing.resources;
+        let pending = if settled {
+            terminal.retire();
+            None
+        } else {
+            Some(terminal)
+        };
+        let mut outputs = commands.into_iter().zip(rows).zip(outcomes);
+        let prefix = outputs
+            .by_ref()
+            .position(|((command, row), outcome)| {
+                let failed = command.observe(token, row, outcome).is_break();
+                pool.defer(reply::raw::Retired::new(command.slots.0));
+                failed
+            })
+            .unwrap_or(N);
+        for ((command, _), outcome) in outputs {
+            let _ = command.observe(token, outcome, outcome);
+            pool.defer(reply::raw::Retired::new(command.slots.0));
+        }
+        if let Some(terminal) = pending {
+            terminal.retire();
+        }
+        prefix
     }
 }
 
@@ -160,9 +214,9 @@ impl<'s, 'd, D, A: usage::ValueAmount, E, K, const KINDS: usize>
         token: &mut region::Token<region::Identity<'d>>,
         wake: Option<Waker<'d>>,
     ) -> PollItem<retain::raw::Node<'s, 'd, D, A>, F> {
-        let mut slot = self.slot(token);
-        ready!(slot.end::<false, F>(wake))?;
-        task::Poll::Ready(slot.try_first().map_err(F::from))
+        let mut slot = reply::raw::Arena::slot(token, self);
+        let _ = ready!(slot.end(wake))?;
+        task::Poll::Ready(slot.try_first::<false>().map_err(F::from))
     }
 
     pub fn observe<V, F>(
@@ -175,9 +229,9 @@ impl<'s, 'd, D, A: usage::ValueAmount, E, K, const KINDS: usize>
         V: From<retain::raw::Node<'s, 'd, D, A>>,
         F: From<task::Poll<Option<E>>> + From<rc::Error>,
     {
-        let mut slot = self.slot(token);
-        let cause = match slot.end::<false, E>(None) {
-            task::Poll::Ready(Ok(())) => match slot.try_node(value) {
+        let mut slot = reply::raw::Arena::slot(token, self);
+        let cause = match slot.end(None) {
+            task::Poll::Ready(Ok(_)) => match slot.try_node::<false, _>(value) {
                 Ok(ControlFlow::Continue(())) => return ControlFlow::Continue(()),
                 Ok(ControlFlow::Break(())) => F::from(task::Poll::Ready(None)),
                 Err(error) => F::from(error),
@@ -194,11 +248,11 @@ impl<'s, 'd, D, A: usage::ValueAmount, E, K, const KINDS: usize>
         token: &mut region::Token<region::Identity<'d>>,
         wake: Option<Waker<'d>>,
     ) -> PollItem<retain::raw::Node<'s, 'd, D, A>, F> {
-        let mut slot = self.slot(token);
-        if let Some(node) = slot.try_first()? {
+        let mut slot = reply::raw::Arena::slot(token, self);
+        if let Some(node) = slot.try_first::<true>()? {
             return task::Poll::Ready(Ok(Some(node)));
         }
-        ready!(slot.end::<false, F>(wake))?;
+        let _ = ready!(slot.end(wake))?;
         task::Poll::Ready(Ok(None))
     }
 }
@@ -206,33 +260,37 @@ impl<'s, 'd, D, A: usage::ValueAmount, E, K, const KINDS: usize>
 impl<'s, 'd, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
     Receiver<&'s reply::raw::Arena<'d, D, A, E, K, ONE, KINDS>>
 {
+    pub fn try_new(
+        lane: reply::raw::Lane<'s, 'd, D, A, E, K, ONE, KINDS>,
+        token: &mut region::Token<region::Identity<'d>>,
+        issue: &mut region::Token<region::Identity<'d, 1>>,
+        accept: [recv::Accepted; KINDS],
+        tag: K,
+    ) -> Result<Self, attach::Error> {
+        groups::raw::Registration::new(lane, issue).try_register(token, accept, (tag, None))
+    }
+}
+
+impl<'s, 'd, D, A: amount::Amount, E, K, const KINDS: usize>
+    Receiver<&'s reply::raw::Arena<'d, D, A, E, K, false, KINDS>>
+{
     pub fn poll_held<'out, F: From<E> + From<rc::Error>>(
         &self,
         token: &mut region::Token<region::Identity<'d>>,
         wake: Option<Waker<'d>>,
-        place: <retain::Held<'s, 'd> as retain::Output<'out, 's, D, A, ONE>>::Place,
-    ) -> PollItem<<retain::Held<'s, 'd> as retain::Output<'out, 's, D, A, ONE>>::Value, F>
-    where
-        retain::Held<'s, 'd>: retain::Output<'out, 's, D, A, ONE>,
-    {
-        let mut slot = self.slot(token);
-        ready!(slot.end::<false, F>(wake))?;
-        let owner = &mut slot.state.owner;
-        let Some((index, front)) = (unsafe { slot.backing.items.fifo_front(&owner.data) }) else {
+        place: slot::raw::Vacant<'out, retain::Retained<'s, 'd, D>>,
+    ) -> PollItem<slot::Occupied<'out, retain::Retained<'s, 'd, D>>, F> {
+        let mut slot = reply::raw::Arena::slot(token, self);
+        let _ = ready!(slot.end(wake))?;
+        let Some(front) = slot.front::<false>() else {
             return task::Poll::Ready(Ok(None));
         };
-        let amount = amounts::Value::new(front.1.usage());
-        let key = unsafe { slot.backing.resources.key(slot.index) };
-        let held = match key.try_hold(amount.retained()) {
-            Ok(held) => held,
-            Err(cause) => return task::Poll::Ready(Err(F::from(cause))),
-        };
-        let item = depot::raw::Arena::fifo_detach(unsafe {
-            depot::raw::Proof::new(((&slot.backing.items, &mut owner.data), index))
-        });
-        let retained = retain::Output::<'out, 's, D, A, ONE>::store(held, place, item);
-        unsafe { owner.sum.detach(key, amount) };
-        task::Poll::Ready(Ok(Some(retained)))
+        let node = front.retain().map_err(F::from)?;
+        task::Poll::Ready(Ok(Some(retain::Retained::place(
+            place,
+            node.value,
+            node._claim,
+        ))))
     }
 }
 
@@ -244,40 +302,16 @@ impl<'d, D, A: amount::Amount, K, const KINDS: usize>
         token: &mut region::Token<region::Identity<'d>>,
         wake: Option<Waker<'d>>,
     ) -> task::Poll<Option<D>> {
-        let mut slot = self.slot(token);
-        if let Some(index) = slot.state.owner.data.head() {
-            // SAFETY: this exact live head and FIFO belong to the exclusively loaned slot.
-            let (value, amount) = depot::raw::Arena::fifo_detach(unsafe {
-                depot::raw::Proof::new(((&slot.backing.items, &mut slot.state.owner.data), index))
-            })
-            .into_inner();
+        let mut slot = reply::raw::Arena::slot(token, self);
+        // SAFETY: this FIFO belongs to the exclusively loaned slot in this arena.
+        let owner = &mut slot.entry.get_mut().state.owner;
+        if let Some(front) = unsafe { slot.backing.items.fifo_front(&mut owner.data) } {
+            let (value, amount) = front.detach().into_inner();
             let key = unsafe { slot.backing.resources.key(slot.index) };
             // SAFETY: this removed item still owns its unchanged amount in this slot's sum.
-            unsafe { slot.state.owner.sum.refund::<true, _>(key, amount) };
+            unsafe { owner.sum.refund::<true, _>(key, amount) };
             return task::Poll::Ready(Some(value));
         }
-        match ready!(slot.end::<true, D>(wake)) {
-            Ok(()) => task::Poll::Ready(None),
-            Err(value) => task::Poll::Ready(Some(value)),
-        }
-    }
-}
-impl<'s, 'd, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
-    Receiver<&'s reply::raw::Arena<'d, D, A, E, K, ONE, KINDS>>
-{
-    pub fn try_new(
-        lane: reply::raw::Lane<'s, 'd, D, A, E, K, ONE, KINDS>,
-        token: &mut region::Token<region::Identity<'d>>,
-        accept: [recv::Accepted; KINDS],
-        tag: K,
-    ) -> Result<Self, attach::Error> {
-        Ok(lane
-            .reserve::<0>(token)?
-            .publish(
-                &mut MaybeUninit::uninit(),
-                ([].into(), accept),
-                (tag, accept),
-            )
-            .into_inner())
+        slot.end(wake).map(Result::err)
     }
 }

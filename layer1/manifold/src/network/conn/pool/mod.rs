@@ -1,4 +1,4 @@
-use crate::network::conn::egress::storage::Storage;
+use crate::network::conn::{Setup, egress::storage::Storage, setup::Native};
 use o3::base::num::Epoch;
 use std::marker;
 
@@ -53,8 +53,10 @@ impl<'d, ID: Identity> Physical<'d, ID> {
 
 type Lookup<T, ID> = Result<T, errors::Lookup<Epoch, ID>>;
 
-type Selected<'a, 'w, 'd, ID, W, S, M, C> =
-    (Slot<'a, 'w, 'd, ID, W, S, M>, Receive<'a, 'd, ID, W, M, C>);
+type Selected<'a, 'w, 'd, ID, W, S, M, C, N = Setup<'d>> = (
+    Slot<'a, 'w, 'd, ID, W, S, M, N>,
+    Receive<'a, 'd, ID, W, M, C>,
+);
 
 pub(crate) struct Io<'a, 'd, ID: Identity, E, R> {
     pub(crate) flights: &'a flight::raw::Slots<'d, ID>,
@@ -74,14 +76,14 @@ impl<'d, ID: Identity, E, R> Io<'_, 'd, ID, E, R> {
     }
 }
 
-type Parts<'a, 'w, 'd, ID, W, S, M, B, K, const IOV: usize, D, O, C> = (
-    &'a mut Resident<'w, 'd, ID, W, S, M, C>,
+type Parts<'a, 'w, 'd, ID, W, S, M, B, K, const IOV: usize, D, O, C, N> = (
+    &'a mut Resident<'w, 'd, ID, W, S, M, C, N>,
     Io<'a, 'd, ID, Storage<'d, ID, B, K, IOV, D, O>, <W as wire::Spec>::Runtime<'w, 'd, ID>>,
 );
 
-type Admission<'w, 'd, ID, W, S, M, B, K, const IOV: usize, D, O, C> = Result<
+type Admission<'w, 'd, ID, W, S, M, B, K, const IOV: usize, D, O, C, N> = Result<
     (
-        change::raw::Prepared<'w, 'd, ID, W, S, M, B, K, IOV, D, O, C>,
+        change::raw::Prepared<'w, 'd, ID, W, S, M, B, K, IOV, D, O, C, N>,
         flight::Need<ID>,
     ),
     dope_net::Resource,
@@ -100,17 +102,18 @@ pub(crate) struct Connections<
     D: demand::Mode,
     O,
     C = (),
+    N = Setup<'d>,
 > {
     pub(crate) keys: lease::Owner<'d, ID, Keyspace<'d, ID>>,
     pub(crate) flights: flight::raw::Slots<'d, ID>,
-    pub(crate) slab: Resident<'w, 'd, ID, W, S, M, C>,
+    pub(crate) slab: Resident<'w, 'd, ID, W, S, M, C, N>,
     pub(crate) egress: Storage<'d, ID, B, K, IOV, D, O>,
     pub(crate) runtime: W::Runtime<'w, 'd, ID>,
     pub(crate) pending: pending::Queue<'d, ID>,
 }
 
-impl<'w, 'd, ID, W, S, M, B, K, const IOV: usize, D, O, C> Drop
-    for Connections<'w, 'd, ID, W, S, M, B, K, IOV, D, O, C>
+impl<'w, 'd, ID, W, S, M, B, K, const IOV: usize, D, O, C, N> Drop
+    for Connections<'w, 'd, ID, W, S, M, B, K, IOV, D, O, C, N>
 where
     ID: Identity + 'w,
     W: wire::Spec + 'w + 'd,
@@ -124,8 +127,8 @@ where
     }
 }
 
-impl<'w, 'd, ID, W, S, M, B, K, const IOV: usize, D, O, C>
-    Connections<'w, 'd, ID, W, S, M, B, K, IOV, D, O, C>
+impl<'w, 'd, ID, W, S, M, B, K, const IOV: usize, D, O, C, N>
+    Connections<'w, 'd, ID, W, S, M, B, K, IOV, D, O, C, N>
 where
     ID: Identity + 'w,
     W: wire::Spec + 'w + 'd,
@@ -133,8 +136,9 @@ where
     B: data::raw::Payload<'d>,
     K: Copy,
     D: demand::Mode,
+    N: Native<'d>,
 {
-    pub(crate) fn parts(&mut self) -> Parts<'_, 'w, 'd, ID, W, S, M, B, K, IOV, D, O, C> {
+    pub(crate) fn parts(&mut self) -> Parts<'_, 'w, 'd, ID, W, S, M, B, K, IOV, D, O, C, N> {
         (
             &mut self.slab,
             Io {
@@ -153,7 +157,7 @@ where
     pub(crate) fn resume_recv(
         &mut self,
         target: route::Target<'d, ID>,
-    ) -> Lookup<ready::Key<'d>, ID> {
+    ) -> Lookup<ready::Target<'d>, ID> {
         let key = Key::from_target(target);
         let Self {
             slab,
@@ -183,6 +187,6 @@ where
                 pending.bound(key).wake();
             }
         }
-        Ok(slot.io().ready_handle().key())
+        Ok(slot.wake_target())
     }
 }

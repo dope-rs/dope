@@ -1,4 +1,5 @@
 use dope::core::executor::session::PROPAGATE;
+use dope_test::fibers::Reach as _;
 use dope_test::harness::{peer::TcpScript, scenario, signals::Gate};
 
 pub mod common;
@@ -14,7 +15,6 @@ use dope_fiber::net::{
     error::read::{Edge, Local, Read},
     read::Config,
 };
-use dope_test::fibers;
 use o3::buffer::write::consume::Consume as _;
 
 use crate::common::network::rounds::client::{
@@ -62,23 +62,20 @@ fn retains_both_failures() {
                                 core.driver(),
                             )
                             .expect("capacity connector must be constructed");
-                        let conn = store.handle();
                         let driven = PROPAGATE
-                            .run_for(
+                            .run(
                                 core,
                                 port,
                                 scenario::TIMEOUT,
                                 |app| -> Result<(), drive::Error> {
-                                    let opened = app.drive(conn.connect(addr))?;
+                                    let opened = app.drive((), store.connect(addr))?;
                                     let mut io =
                                         (opened).ok().expect("capacity connection must succeed");
-                                    fibers::TEST
-                                        .try_wait(app, &seen, 1)
-                                        .expect("bounded progress");
+                                    app.reach(&seen, 1);
                                     let mut bytes = 0;
                                     let error =
                                         loop {
-                                            match app.drive(io.read())? {
+                                            match app.drive((), io.read())? {
                                                 Ok(lease) => bytes += lease
                                                     .expect(
                                                         "wire failure must not collapse into close",
@@ -87,7 +84,7 @@ fn retains_both_failures() {
                                                 Err(error) => break error,
                                             }
                                         };
-                                    let closed = app.drive(io.read())?;
+                                    let closed = app.drive((), io.read())?;
                                     assert!(bytes <= BUFFER_CAP);
                                     assert!(matches!(error,
                                         Read::LocalThenEdge {

@@ -1,3 +1,5 @@
+use dope_core::driver::receive::Target;
+use std::mem::MaybeUninit;
 use std::net::IpAddr;
 use {
     crate::common::Buffer,
@@ -7,15 +9,12 @@ use {
         network::{
             conn::egress::exec::Fallible,
             listener::{
-                conn::{
-                    self,
-                    write::{self, error},
-                },
+                conn::write::{self, error},
                 handler::{Application, events, failures},
             },
             wire::{
                 self, failure, open,
-                receive::{self, mode, publish},
+                receive::{self, eof, mode, publish},
                 send::{self, progress},
                 terminal::{self, End},
             },
@@ -30,8 +29,7 @@ use {
             consume::{self, Consume as _},
         },
     },
-    std::{convert, mem::MaybeUninit, option, pin::Pin, task::Poll},
-    wire::receive::{eof, reserve},
+    std::{convert, option, pin::Pin, task::Poll},
 };
 
 pub const HANDSHAKE: &[u8] = b"hellohello";
@@ -67,8 +65,10 @@ where
         self.pending == HANDSHAKE.len()
     }
 
-    fn finish<'w, 'd: 'w>(&self, end: terminal::Both<'_, 'd, terminal::Error<'w, Self>>)
-    where
+    fn finish<'w, 'd: 'w>(
+        &self,
+        end: terminal::Both<'_, 'd, terminal::Error<'w, Self>, impl Target<'d>>,
+    ) where
         Self: 'w,
     {
         if self.eof_on_ready && self.is_ready() {
@@ -116,15 +116,15 @@ where
         Preamble<F>: 'w,
         'd: 'w;
     type Eof = eof::Clean;
-    type Reserve = reserve::Borrowed;
+    type Reserve = ();
     type Credit = mode::Disabled;
     type Discard = mode::Enabled;
     type Publication = publish::Decoded;
 
     fn process<'a, 'input, 'w, 'd, ID: Identity + 'w>(
-        wire: <Self::Reserve as reserve::Kind<Preamble<F>>>::Transaction<'a, 'w, 'd, ID>,
+        wire: &'a mut Preamble<F>,
         bytes: &'input mut [u8],
-        end: terminal::Both<'_, 'd, terminal::Error<'w, Preamble<F>>>,
+        end: terminal::Both<'_, 'd, terminal::Error<'w, Preamble<F>>, impl Target<'d>>,
     ) -> Self::Batch<'input>
     where
         Preamble<F>: 'w,
@@ -143,9 +143,9 @@ where
     }
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
-        wire: <Self::Reserve as reserve::Kind<Preamble<F>>>::Transaction<'a, 'w, 'd, ID>,
+        wire: &'a mut Preamble<F>,
         bytes: crate::common::Received<'d>,
-        end: terminal::Both<'_, 'd, terminal::Error<'w, Preamble<F>>>,
+        end: terminal::Both<'_, 'd, terminal::Error<'w, Preamble<F>>, impl Target<'d>>,
     ) -> Option<Self::Native<'w, 'd>>
     where
         Preamble<F>: 'w,
@@ -232,6 +232,7 @@ where
     type Conn = u8;
     type Build = convert::Infallible;
     type Wire = Preamble<F>;
+    type Native = crate::common::Fixed;
     type WireFailure = failures::Close;
     type Activity = events::Enabled;
     type Closing = events::Enabled;
@@ -245,6 +246,7 @@ where
         self: Pin<&Self>,
         _: &Seed,
         _: Option<&IpAddr>,
+        _: &(),
     ) -> Result<Self::Conn, Self::Build> {
         Ok(0)
     }
@@ -252,16 +254,7 @@ where
     fn accept(
         self: Pin<&mut Self>,
         _: &mut u8,
-        conn: conn::Ctx<
-            '_,
-            'w,
-            'd,
-            ID,
-            Preamble<F>,
-            storage::Shared<resident::State<'d>>,
-            (),
-            Fallible,
-        >,
+        conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
     ) -> Outcome {
         conn.control().wake_target().wake();
         Outcome::Continue
@@ -270,16 +263,7 @@ where
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         _: &mut u8,
-        _: conn::Ctx<
-            '_,
-            'w,
-            'd,
-            ID,
-            Preamble<F>,
-            storage::Shared<resident::State<'d>>,
-            (),
-            Fallible,
-        >,
+        _: crate::common::Context<'_, 'w, 'd, ID, Self>,
         chunk: R,
         _: &mut driver::Local<'d>,
     ) -> Outcome
@@ -298,16 +282,7 @@ where
     fn wake(
         self: Pin<&mut Self>,
         state: &mut u8,
-        mut conn: conn::Ctx<
-            '_,
-            'w,
-            'd,
-            ID,
-            Preamble<F>,
-            storage::Shared<resident::State<'d>>,
-            (),
-            Fallible,
-        >,
+        mut conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
         driver: &mut driver::Local<'d>,
         reason: events::Wake,
     ) {
@@ -315,8 +290,8 @@ where
             events::Wake::Activate => {
                 let this = self.get_mut();
                 for frame in this.frames.iter().skip(usize::from(*state)) {
-                    let mut slot = MaybeUninit::uninit();
-                    let result = match write::raw::Output::try_prefix(&mut conn, driver, &mut slot)
+                    let mut backing = MaybeUninit::uninit();
+                    let result = match write::raw::Turn::try_prefix(&mut conn, driver, &mut backing)
                     {
                         Ok(mut output) => {
                             let mut prefix = output.get_mut().header();
@@ -325,7 +300,7 @@ where
                                 return;
                             }
                             *state += 1;
-                            write::raw::Output::finish(output, write::End::Open);
+                            drop(write::raw::Turn::finish(output, write::End::Open));
                             Ok(())
                         }
                         Err(cause) => Err(cause),

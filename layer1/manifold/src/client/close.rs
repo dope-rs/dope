@@ -1,3 +1,4 @@
+use crate::network::conn::Cause;
 use crate::network::conn::egress::reserve::exact;
 use crate::network::conn::event;
 use dope_core::driver::result;
@@ -28,6 +29,20 @@ impl Reason {
         match self {
             Self::Remote => next,
             reason => reason,
+        }
+    }
+
+    pub const fn cause(&self) -> Cause {
+        match self {
+            Self::Local(LocalOrigin::RuntimeShutdown) | Self::EndpointRetired => Cause::Drain,
+            Self::Local(_) => Cause::Handler,
+            Self::Capacity(_) | Self::Receive(_) => Cause::Capacity,
+            Self::Transport => Cause::Transport,
+            Self::Timeout(_) => Cause::Timeout,
+            Self::Protocol => Cause::Protocol,
+            Self::Remote => Cause::PeerEof,
+            Self::Ingress(_) => Cause::Application,
+            Self::Egress(_) => Cause::Egress,
         }
     }
 }

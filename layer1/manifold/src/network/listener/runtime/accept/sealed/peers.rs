@@ -1,11 +1,8 @@
-use crate::{
-    app::creation,
-    network::{conn::pool, listener::runtime::accept::Admission},
-};
-use dope_core::driver::route::{Identity, KeyTag, table::Capacity};
+use crate::network::{conn::pool, listener::runtime::accept::Admission};
+use dope_core::driver::route::{Identity, KeyTag, table::conn::Capacity};
 use dope_runtime::random;
 use o3::{
-    alloc::BoxSliceExt as _,
+    alloc::{self, BoxSliceExt as _},
     depot::{self, map},
 };
 use std::{hash::BuildHasher as _, marker, mem, net, num};
@@ -14,7 +11,7 @@ pub(in crate::network::listener::runtime::accept) struct Full;
 
 pub(in crate::network::listener::runtime::accept) struct Peers<'d, ID: Identity> {
     limit: num::NonZero<u32>,
-    table: map::raw::Flat<Peer>,
+    table: map::raw::Flat<Peer, Capacity>,
     peers: Box<[mem::MaybeUninit<net::IpAddr>]>,
     hash: random::HashState<'d>,
     owner: marker::PhantomData<fn(pool::Key<'d, ID>) -> pool::Key<'d, ID>>,
@@ -25,15 +22,11 @@ impl<'d, ID: Identity> Peers<'d, ID> {
         capacity: Capacity,
         limit: num::NonZero<u32>,
         hash: random::HashState<'d>,
-    ) -> Result<Self, creation::Error> {
-        let plan = map::Plan::new(capacity.count().get()).map_err(|cause| {
-            creation::Error::Config(crate::ConfigError::ListenerPeerCapacity(cause))
-        })?;
-        let table = map::raw::Flat::try_new(plan).map_err(creation::Error::Allocation)?;
+    ) -> Result<Self, alloc::Error> {
         Ok(Self {
             limit,
-            table,
-            peers: Box::try_uninit(capacity.count().get()).map_err(creation::Error::Allocation)?,
+            table: map::raw::Flat::try_new(capacity)?,
+            peers: Box::try_uninit(capacity.entries().get())?,
             hash,
             owner: marker::PhantomData,
         })

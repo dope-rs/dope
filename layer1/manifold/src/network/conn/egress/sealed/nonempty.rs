@@ -2,10 +2,9 @@ use crate::network::conn::egress::{Cause, Failure};
 use dope_core::io::transfer;
 use dope_net::link::egress::{Charge, Geometry, Resident, ResidentSize, WireBytes, data, load};
 use o3::{
-    base::Either,
     buffer::{
         resident::{self, bound},
-        storage::Shared,
+        storage::{self, Shared},
     },
     mem::{self, Rejected},
 };
@@ -23,7 +22,7 @@ impl<B> NonEmpty<B> {
     where
         B: data::raw::Payload<'d>,
     {
-        match Charge::of(&value).try_geometry() {
+        match value.extent::<true>().try_geometry() {
             Ok(geometry) => Ok(Self::new(value, geometry)),
             Err(cause) => Err(Rejected::new(value, cause)),
         }
@@ -31,6 +30,16 @@ impl<B> NonEmpty<B> {
 }
 
 impl<'a> NonEmpty<&'a [u8]> {
+    pub const fn try_slice(bytes: &'a [u8]) -> Result<Self, load::Error> {
+        match transfer::Len::try_new(bytes.len()) {
+            Ok(len) => match len.nonzero() {
+                Some(wire) => Ok(Self::new(bytes, Geometry::new(wire, Resident::ZERO))),
+                None => Err(load::Error::Empty(storage::Zero)),
+            },
+            Err(cause) => Err(load::Error::Transfer(cause)),
+        }
+    }
+
     pub const fn fixed<const N: usize>(bytes: &'a [u8; N]) -> Self {
         let wire = transfer::NonZero::fixed_size::<N>();
         Self::new(bytes, Geometry::new(wire, Resident::ZERO))
@@ -50,7 +59,7 @@ impl<B, G: bound::Bound> NonEmpty<B, G> {
     where
         B: data::raw::Payload<'d>,
     {
-        let charge = Charge::of(&value);
+        let charge = value.extent::<true>();
         if let bound::Limit::AtMost(maximum, _) = G::LIMIT
             && charge.resident().get() > maximum
         {
@@ -90,18 +99,6 @@ impl<B, G: bound::Bound> NonEmpty<B, G> {
     pub fn into_inner(self) -> B {
         self.value
     }
-
-    pub fn into_unbound(self) -> NonEmpty<B> {
-        NonEmpty::new(self.value, self.geometry)
-    }
-
-    pub fn into_left<R>(self) -> NonEmpty<Either<B, R>, G> {
-        NonEmpty::new(Either::Left(self.value), self.geometry)
-    }
-
-    pub fn into_right<L>(self) -> NonEmpty<Either<L, B>, G> {
-        NonEmpty::new(Either::Right(self.value), self.geometry)
-    }
 }
 
 impl<'d, G: bound::Bound> NonEmpty<Shared<resident::State<'d>>, G> {
@@ -110,15 +107,6 @@ impl<'d, G: bound::Bound> NonEmpty<Shared<resident::State<'d>>, G> {
             Shared::<resident::State<'_>>::from(bytes.as_slice()),
             Geometry::new(transfer::NonZero::fixed_size::<N>(), Resident::ZERO),
         )
-    }
-}
-
-impl<L, R, G: bound::Bound> NonEmpty<Either<L, R>, G> {
-    pub fn split(self) -> Either<NonEmpty<L, G>, NonEmpty<R, G>> {
-        match self.value {
-            Either::Left(value) => Either::Left(NonEmpty::new(value, self.geometry)),
-            Either::Right(value) => Either::Right(NonEmpty::new(value, self.geometry)),
-        }
     }
 }
 

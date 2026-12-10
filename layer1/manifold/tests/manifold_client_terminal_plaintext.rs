@@ -1,5 +1,6 @@
 use dope_core::executor::session::PROPAGATE;
 pub mod common;
+use dope_test::fibers::Reach as _;
 
 use std::{net::Shutdown, rc::Rc, time::Duration};
 
@@ -63,10 +64,8 @@ fn plaintext_before_failure() {
                     )
                     .expect("native preparation");
                     PROPAGATE
-                        .run_for(session, host, Duration::from_secs(2), |case| {
-                            fibers::TEST
-                                .try_wait(case, &conn, 1)
-                                .expect("progress wait");
+                        .run(session, host, Duration::from_secs(2), |case| {
+                            case.reach(&conn, 1);
                             let stream = listener
                                 .accept_for(GUARD)
                                 .expect("accept plaintext peer")
@@ -174,10 +173,8 @@ fn parse_partial_and_retry() {
                 )
                 .expect("native preparation");
                 PROPAGATE
-                    .run_for(session, host, Duration::from_secs(2), |case| {
-                        fibers::TEST
-                            .try_wait(case, &conn, 1)
-                            .expect("progress wait");
+                    .run(session, host, Duration::from_secs(2), |case| {
+                        case.reach(&conn, 1);
                         let stream = listener
                             .accept_for(GUARD)
                             .expect("accept plain peer")
@@ -188,21 +185,18 @@ fn parse_partial_and_retry() {
                             .write_wait(Some(GUARD))
                             .expect("plain write deadline");
                         stream.write_all(b"P").expect("write partial input");
-                        fibers::TEST
-                            .try_wait(case, &parsed, 1)
-                            .expect("progress wait");
+                        case.reach(&parsed, 1);
                         assert!(matches!(
                             &*events.values().expect("partial input events"),
                             [Event::Parse { len: 1, .. }]
                         ));
                         stream.write_all(b"HH").expect("complete input");
-                        fibers::TEST
-                            .try_wait(case, &parsed, 4)
-                            .expect("progress wait");
+                        case.reach(&parsed, 4);
+                        stream.write_all(b"Q").expect("start three-byte input");
+                        case.reach(&parsed, 5);
+                        stream.write_all(b"R").expect("write incomplete input");
                         stream.shutdown(Shutdown::Write).expect("input EOF");
-                        fibers::TEST
-                            .try_wait(case, &closed, 1)
-                            .expect("progress wait");
+                        case.reach(&closed, 1);
                         stream
                     })
                     .expect("application lifecycle")
@@ -222,7 +216,9 @@ fn parse_partial_and_retry() {
                 Event::Head(b'P'),
                 Event::Parse { pointer: tail, len: 1 },
                 Event::Head(b'H'),
+                Event::Parse { len: 1, .. },
                 Event::Quarantined,
+                Event::Eof(2),
                 Event::Closed(close::Reason::Remote)
             ] if first == retry && *tail != first.wrapping_add(2)
         ),

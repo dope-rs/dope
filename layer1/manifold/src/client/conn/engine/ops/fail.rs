@@ -6,7 +6,10 @@ use dope_core::driver::{self, route::Identity};
 use crate::{
     client::{
         app,
-        attempt::{self, queue::mailbox},
+        attempt::{
+            self,
+            queue::{mailbox, storage},
+        },
     },
     service::{self, discover, sync},
 };
@@ -98,9 +101,9 @@ where
         let (owner, cause) = match ctrl.failed(owner) {
             Ok(attempt::Transition::Applied) => (owner, attempt::ConnectFault::Transport(cause)),
             Ok(attempt::Transition::Stale) => return,
-            Err(error) if error.is_stale() => return,
+            Err(error) if storage::is_stale(&error) => return,
             Err(error) => {
-                let (owner, error) = error.into_event();
+                let (owner, error) = storage::into_event(error);
                 let cause = attempt::ConnectFault::Cleanup { cause, error };
                 (owner, cause)
             }

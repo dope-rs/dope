@@ -62,6 +62,7 @@ impl Weight for () {
     }
 }
 
+#[derive(Debug)]
 pub enum Failure {
     Capacity(Reject),
     Mismatch(Cause),

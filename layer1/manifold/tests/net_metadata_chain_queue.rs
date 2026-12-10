@@ -4,7 +4,9 @@ use {
         self,
         metadata::arena::{Arena, Store},
     },
-    dope_net::link::egress::{Admission, Charge, Config, Credit, Entries, Rejection},
+    dope_net::link::egress::{
+        Admission, Config, Credit, Entries, Rejection, data::raw::Payload as _,
+    },
     dope_test::alloc::Tracker,
     o3::{
         base::{Either, cell::region},
@@ -30,9 +32,9 @@ fn lane_reject_keeps_owner() {
         let arena = Arena::<pool::Cursor>::try_new(&token, stored).expect("metadata arena");
         let queue = arena.get(LANE).expect("lane").queue();
         let value = bufs.try_cursor(D).expect("buffer fixture");
-        let charge = Charge::of(&value);
+        let charge = value.extent::<true>();
 
-        let ((), alloc) = Tracker::usage(|| {
+        Tracker::no_alloc(|| {
             let (value, cause) = queue
                 .try_enqueue(&mut token, value)
                 .err()
@@ -41,8 +43,6 @@ fn lane_reject_keeps_owner() {
             assert_eq!(cause, Rejection::LaneCapacity { charge });
             assert_eq!(value.as_ref(), D);
         });
-
-        assert_eq!(alloc, (0, 0));
     });
 }
 
@@ -56,15 +56,16 @@ fn branch_keeps_owner() {
         .expect("metadata store");
         let arena = Arena::<Either<&[u8], &[u8]>>::try_new(&token, stored).expect("metadata arena");
         let queue = arena.get(LANE).expect("lane").queue();
-        let [first, left, right] = [B, REJECTED, REJECTED]
-            .map(|bytes| egress::NonEmpty::try_new(bytes).expect("nonempty input"));
+        let [first, left, right] = [
+            Either::Right(B),
+            Either::Left(REJECTED),
+            Either::Right(REJECTED),
+        ]
+        .map(|bytes| egress::NonEmpty::try_new(bytes).expect("nonempty input"));
 
-        let ((), alloc) = Tracker::usage(|| {
-            assert!(queue.try_insert(&mut token, first.into_right()).is_ok());
-            for (load, to_left, previous) in [
-                (left.into_left(), true, B),
-                (right.into_right(), false, REJECTED),
-            ] {
+        Tracker::no_alloc(|| {
+            assert!(queue.try_insert(&mut token, first).is_ok());
+            for (load, to_left, previous) in [(left, true, B), (right, false, REJECTED)] {
                 let (load, cause) = queue
                     .try_insert(&mut token, load)
                     .err()
@@ -78,29 +79,28 @@ fn branch_keeps_owner() {
                         available: Entries::new(0),
                     }
                 );
-                let (is_left, value) = match load.split() {
+                let (is_left, value) = match load.into_inner() {
                     Either::Left(value) => (true, value),
                     Either::Right(value) => (false, value),
                 };
                 assert_eq!(is_left, to_left);
-                assert!(ptr::eq(*value.as_inner(), REJECTED));
+                assert!(ptr::eq(value, REJECTED));
                 let front = queue.take_front(&mut token).expect("previous owner");
                 assert!(matches!((front.into_inner(), to_left),
                     (Either::Right(value), true) | (Either::Left(value), false)
                         if ptr::eq(value, previous)
                 ));
-                let retry = if is_left {
-                    value.into_left()
+                let retry = egress::NonEmpty::try_new(if is_left {
+                    Either::Left(value)
                 } else {
-                    value.into_right()
-                };
+                    Either::Right(value)
+                })
+                .expect("nonempty retry");
                 assert!(queue.try_insert(&mut token, retry).is_ok());
             }
             let front = queue.take_front(&mut token).expect("retried right branch");
             assert!(matches!(front.into_inner(), Either::Right(value) if ptr::eq(value, REJECTED)));
         });
-
-        assert_eq!(alloc, (0, 0));
     });
 }
 
@@ -115,7 +115,7 @@ fn front_restore_order() {
         let arena = Arena::<&[u8]>::try_new(&token, stored).expect("metadata arena");
         let queue = arena.get(LANE).expect("lane").queue();
 
-        let ((), alloc) = Tracker::usage(|| {
+        Tracker::no_alloc(|| {
             assert!(matches!(queue.try_enqueue(&mut token, A), Ok(())));
             assert!(matches!(queue.try_enqueue(&mut token, B), Ok(())));
 
@@ -136,7 +136,5 @@ fn front_restore_order() {
             }
             assert!(queue.is_empty());
         });
-
-        assert_eq!(alloc, (0, 0));
     });
 }

@@ -1,20 +1,22 @@
-use crate::network::conn::{
-    self,
-    pool::change::{self, close},
-    state,
+use crate::network::{
+    conn::{self, state},
+    listener,
 };
 use dope_core::{
     dope_sys::engine::admit,
     driver::{self, schedule::ready},
-    io::{fd::handles, socket::pending},
+    io::{
+        fd::handles,
+        socket::{self, pending},
+    },
 };
-use std::{mem, ptr::NonNull, task::Poll};
+use std::{mem, task::Poll};
 
-pub(crate) mod raw;
+pub mod raw;
 
 /// The C layout keeps each native owner at the same payload address through completion.
 #[repr(C, u8)]
-pub(crate) enum Setup<C = (), D = (), T = (), N = ()> {
+pub enum Setup<C = (), D = (), T = (), N = ()> {
     Creating(C),
     Idle(D),
     Tuning(T),
@@ -34,8 +36,78 @@ pub(crate) enum Submission {
     Failed(pending::Cause),
 }
 
-impl<'d> conn::Setup<'d> {
-    pub(crate) fn fd(&self) -> Option<&handles::Descriptor<'d>> {
+pub trait Native<'d>: raw::Release<'d> + listener::raw::Backing + Sized {
+    type Fd: socket::raw::Endpoint<'d>;
+
+    fn fd(&self) -> Option<&Self::Fd>;
+    fn ready(
+        &self,
+    ) -> (
+        <Self::Fd as socket::raw::Endpoint<'d>>::Receiver,
+        ready::Target<'d>,
+    );
+
+    fn receiver(&self) -> <Self::Fd as socket::raw::Endpoint<'d>>::Receiver {
+        self.ready().0
+    }
+
+    fn wake_target(&self) -> ready::Target<'d> {
+        self.ready().1
+    }
+    fn is_connected(&self) -> bool;
+
+    fn stream<'a>(_: &'a Self::Fd) -> Option<&'a socket::raw::Stream<'d>> {
+        None
+    }
+
+    fn cancel(
+        &mut self,
+        _: &mut state::Close,
+        _: &mut driver::Local<'d>,
+    ) -> Result<Poll<()>, admit::Error<crate::CancelRejection>> {
+        Ok(Poll::Ready(()))
+    }
+}
+
+pub struct Owned<'d> {
+    stream: socket::raw::Stream<'d>,
+    root: ready::Target<'d>,
+}
+
+impl<'d> AsRef<socket::raw::Stream<'d>> for Owned<'d> {
+    fn as_ref(&self) -> &socket::raw::Stream<'d> {
+        &self.stream
+    }
+}
+
+impl<'d> Native<'d> for Owned<'d> {
+    type Fd = socket::raw::Stream<'d>;
+
+    fn fd(&self) -> Option<&Self::Fd> {
+        Some(&self.stream)
+    }
+
+    fn stream<'a>(fd: &'a Self::Fd) -> Option<&'a socket::raw::Stream<'d>> {
+        Some(fd)
+    }
+
+    fn ready(
+        &self,
+    ) -> (
+        <Self::Fd as socket::raw::Endpoint<'d>>::Receiver,
+        ready::Target<'d>,
+    ) {
+        (socket::raw::Endpoint::receiver(&self.stream), self.root)
+    }
+
+    fn is_connected(&self) -> bool {
+        true
+    }
+}
+
+impl<'d> Native<'d> for conn::Setup<'d> {
+    type Fd = handles::Descriptor<'d>;
+    fn fd(&self) -> Option<&handles::Descriptor<'d>> {
         Some(match self {
             Self::Creating(_) => return None,
             Self::Idle(fd) | Self::Connected(fd) => fd,
@@ -44,39 +116,16 @@ impl<'d> conn::Setup<'d> {
         })
     }
 
-    pub(crate) fn ready_handle(&self) -> ready::Handle<'d> {
-        match self {
-            Self::Creating(owner) => return owner.ready_handle(),
-            Self::Idle(fd) | Self::Connected(fd) => fd,
-            Self::Tuning(owner) => owner.fd(),
-            Self::Connecting(owner) => owner.fd(),
-        }
-        .ready_handle()
+    fn ready(&self) -> (ready::Handle<'d>, ready::Target<'d>) {
+        let handle = self.ready_handle();
+        (handle, handle.target())
     }
 
-    pub(crate) fn terminal(
-        &mut self,
-    ) -> Option<(change::raw::Native<'d>, ready::Handle<'d>, close::Kind)> {
-        let kind = if matches!(self, Self::Connected(_)) {
-            close::Kind::Connected
-        } else {
-            close::Kind::Opening
-        };
-        let (native, handle) = match self {
-            Self::Creating(owner) => {
-                let handle = owner.ready_handle();
-                (change::raw::Native::Creating(NonNull::from(owner)), handle)
-            }
-            Self::Idle(fd) | Self::Connected(fd) => {
-                let handle = fd.ready_handle();
-                (change::raw::Native::Descriptor(NonNull::from(fd)), handle)
-            }
-            Self::Tuning(_) | Self::Connecting(_) => return None,
-        };
-        Some((native, handle, kind))
+    fn is_connected(&self) -> bool {
+        matches!(self, Self::Connected(_))
     }
 
-    pub(crate) fn cancel(
+    fn cancel(
         &mut self,
         close: &mut state::Close,
         driver: &mut driver::Local<'d>,
@@ -101,12 +150,17 @@ impl<'d> conn::Setup<'d> {
             }
         }
     }
+}
 
-    pub(in crate::network::conn) fn established(&self) -> Option<&handles::Descriptor<'d>> {
+impl<'d> conn::Setup<'d> {
+    pub(crate) fn ready_handle(&self) -> ready::Handle<'d> {
         match self {
-            Self::Connected(fd) => Some(fd),
-            _ => None,
+            Self::Creating(owner) => return owner.ready_handle(),
+            Self::Idle(fd) | Self::Connected(fd) => fd,
+            Self::Tuning(owner) => owner.fd(),
+            Self::Connecting(owner) => owner.fd(),
         }
+        .ready_handle()
     }
 }
 

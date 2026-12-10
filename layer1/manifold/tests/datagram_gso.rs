@@ -121,14 +121,14 @@ fn run_case<M: send::Segmented>(
             )
             .expect("sender bind");
             let origin = SocketAddr::from((Ipv4Addr::LOCALHOST, sender.local_addr().port()));
-            let outcome = PROPAGATE.run_for(session, sender, timeout, |app| {
+            let outcome = PROPAGATE.run(session, sender, timeout, |app| {
                 let progress = fibers::TEST.try_wait(app, &queued, 1);
                 assert_eq!(errors.take(), []);
                 progress.expect("queue admission");
                 let mut buffer = [0; 2048];
                 for segment in want.chunks(size.map_or(total, |size| usize::from(size.get()))) {
                     let (len, source, _) = app
-                        .drive_on(
+                        .drive(
                             timeout,
                             group::Read {
                                 socket: &peer,

@@ -9,6 +9,7 @@ use dope_manifold::{
         conn::{self, open},
         session::{
             self,
+            codec::{self, staging::Buffered},
             response::{self, work},
         },
     },
@@ -17,25 +18,65 @@ use dope_manifold::{
 use dope_test::harness::signals::LocalGate;
 use o3::{
     base::cell::region,
-    buffer::{resident, storage::Shared},
+    buffer::{
+        resident::{self, staging},
+        storage::Shared,
+    },
     mem::slot,
 };
+use std::cell::Cell;
 
-use crate::common::manifold::client::switch::terminal::{Limit, Terminal};
-use crate::common::manifold::client::{self, Error::Switch, switch};
+use crate::common::manifold::client::{self, Error::Switch, Report, switch};
 
 pub struct Eof {
     pub(crate) conn: LocalGate,
-    pub(crate) partial: LocalGate,
-    pub(crate) full: LocalGate,
-    pub(crate) reason: close::Reason,
+    pub(crate) received: [LocalGate; 2],
+    pub(crate) audit: Report,
+    pub(crate) phase: Cell<u8>,
+    pub(crate) commit: LocalGate,
+    pub(crate) settled: LocalGate,
+    pub(crate) closed: LocalGate,
+    reason: close::Reason,
 }
 
-impl Limit for Eof {
-    const MAX: usize = 2;
+impl Eof {
+    pub fn new(reason: close::Reason) -> Self {
+        Self {
+            conn: LocalGate::new(),
+            received: [LocalGate::new(), LocalGate::new()],
+            audit: Report::default(),
+            phase: Cell::new(0),
+            commit: LocalGate::new(),
+            settled: LocalGate::new(),
+            closed: LocalGate::new(),
+            reason,
+        }
+    }
+
+    fn check_phase(&self, actual: u8, expected: u8) {
+        if actual != expected {
+            self.audit
+                .faults
+                .record(Switch(switch::Error::Phase { actual, expected }));
+        }
+    }
 }
 
-impl<'d> app::Prepare<'d, (), Shared> for &mut &Terminal<Eof> {
+impl codec::Codec for Eof {
+    type Staging = Buffered;
+    type State<'d> = bool;
+    type Storage<S> = S;
+
+    fn staging(&self) -> Result<staging::Plan, staging::Error> {
+        staging::Plan::new(1, 2)
+    }
+
+    fn input<'d, S>(&self, source: S, _: resident::Budget<'d>) -> (S, bool) {
+        (source, false)
+    }
+}
+
+impl<'d> app::Prepare<'d, (), Shared> for &mut &Eof {
     fn prepare(self, out: app::Output<'_, 'd, (), Shared>) {
         if !out.queue.is_empty() {
             self.audit
@@ -45,7 +86,7 @@ impl<'d> app::Prepare<'d, (), Shared> for &mut &Terminal<Eof> {
     }
 }
 
-impl<'w, 'd: 'w> app::Application<'w, 'd, Identity> for &Terminal<Eof> {
+impl<'w, 'd: 'w> app::Application<'w, 'd, Identity> for &Eof {
     type ConnState = ();
     type Continuation = resume::Retained;
     type Connect = Full;
@@ -80,16 +121,22 @@ impl<'w, 'd: 'w> app::Application<'w, 'd, Identity> for &Terminal<Eof> {
         _: &mut Option<conn::Transmit>,
         _: &mut driver::Local<'d>,
     ) {
-        let expected = if self.input.reason == close::Reason::Remote {
+        if *reason != self.reason {
+            self.audit
+                .faults
+                .record(Switch(switch::Error::Close(*reason)));
+        }
+        let expected = if self.reason == close::Reason::Remote {
             3
         } else {
             0
         };
-        self.retired(*reason, self.input.reason, expected);
+        self.check_phase(self.phase.get(), expected);
+        self.closed.handle().hit();
     }
 }
 
-impl<'w, 'd: 'w> session::Parser<'w, 'd, Identity> for &Terminal<Eof> {
+impl<'w, 'd: 'w> session::Parser<'w, 'd, Identity> for &Eof {
     fn quarantine(
         &self,
         _: conn::Id<'d, KeyTag<0>>,
@@ -104,8 +151,10 @@ impl<'w, 'd: 'w> session::Parser<'w, 'd, Identity> for &Terminal<Eof> {
     }
 
     type Observation = ();
-    type Codec = Terminal<Eof>;
+    type Codec = Eof;
     type Pending = ();
+
+    const DRIVER_ADMISSION: bool = true;
 
     fn codec(&self) -> &Self::Codec {
         self
@@ -116,18 +165,15 @@ impl<'w, 'd: 'w> session::Parser<'w, 'd, Identity> for &Terminal<Eof> {
         input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, Identity>,
         _: Destination<'_, 'd, Self::Send>,
         _: &resident::Budget<'d>,
-        work: &mut A,
+        _: &mut A,
         _: &conn::Closing,
         _: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
-        if !input.next(work, false)? {
-            return Ok(false);
-        }
         let (storage, state, _, _) = input.parts();
         *state = true;
         match storage.as_ref().len() {
-            1 => self.input.partial.handle().hit(),
-            2 => self.input.full.handle().hit(),
+            1 => self.received[0].handle().hit(),
+            2 => self.received[1].handle().hit(),
             _ => {}
         }
         input.wait_eof()
@@ -138,13 +184,10 @@ impl<'w, 'd: 'w> session::Parser<'w, 'd, Identity> for &Terminal<Eof> {
         input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, Identity>,
         _: Destination<'_, 'd, Self::Send>,
         _: &resident::Budget<'d>,
-        work: &mut A,
+        _: &mut A,
         close: &impl close::Request,
         _: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
-        if input.admit(work).is_pending() {
-            return Ok(false);
-        }
         let cause = {
             let (storage, state, _, _) = input.parts();
             if !*state {
@@ -161,7 +204,7 @@ impl<'w, 'd: 'w> session::Parser<'w, 'd, Identity> for &Terminal<Eof> {
             close.request(close::Directive::reconnect(close::Reason::Protocol));
             return Ok(true);
         }
-        self.prepared();
+        self.check_phase(self.phase.replace(1), 0);
         let target = input.clear(self.codec());
         self.check_phase(self.phase.replace(2), 1);
         self.commit.handle().hit();
@@ -170,7 +213,7 @@ impl<'w, 'd: 'w> session::Parser<'w, 'd, Identity> for &Terminal<Eof> {
     }
 }
 
-impl<'w, 'd: 'w> app::Connected<'w, 'd, Identity> for &Terminal<Eof> {
+impl<'w, 'd: 'w> app::Connected<'w, 'd, Identity> for &Eof {
     fn connect(
         &mut self,
         _: conn::Activation<'_, 'd, KeyTag<0>>,
@@ -180,11 +223,11 @@ impl<'w, 'd: 'w> app::Connected<'w, 'd, Identity> for &Terminal<Eof> {
         _: &mut driver::Local<'d>,
     ) {
         self.check_phase(self.phase.get(), 0);
-        self.input.conn.handle().hit();
+        self.conn.handle().hit();
     }
 }
 
-impl<'w, 'd: 'w> app::Failed<'w, 'd, Identity> for &Terminal<Eof> {
+impl<'w, 'd: 'w> app::Failed<'w, 'd, Identity> for &Eof {
     fn failed(
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
@@ -195,7 +238,7 @@ impl<'w, 'd: 'w> app::Failed<'w, 'd, Identity> for &Terminal<Eof> {
     }
 }
 
-impl<'w, 'd: 'w> app::Exhausted<'w, 'd, Identity> for &Terminal<Eof> {
+impl<'w, 'd: 'w> app::Exhausted<'w, 'd, Identity> for &Eof {
     fn exhaust(
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
@@ -206,10 +249,10 @@ impl<'w, 'd: 'w> app::Exhausted<'w, 'd, Identity> for &Terminal<Eof> {
     }
 }
 
-impl<'t, 'd> response::Resume<'d, &'t Terminal<Eof>, (), KeyTag<0>> for () {
+impl<'t, 'd> response::Resume<'d, &'t Eof, (), KeyTag<0>> for () {
     fn resume<A: work::Admission>(
         pending: response::raw::Ready<'_, Self>,
-        app: &mut &'t Terminal<Eof>,
+        app: &mut &'t Eof,
         _: &mut (),
         _: conn::Id<'d, KeyTag<0>>,
         _: &mut A,

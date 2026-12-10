@@ -1,10 +1,10 @@
 use std::{cell::Cell, option, rc::Rc, task::Poll};
 
 use dope::manifold::network::wire;
-use dope::manifold::network::wire::receive::{eof, mode, publish, reserve};
+use dope::manifold::network::wire::receive::{eof, mode, publish};
 use dope::manifold::network::wire::terminal::Terminal;
 use dope::manifold::network::wire::{failure, open, receive, terminal};
-use dope_core::driver::route::Identity;
+use dope_core::driver::{receive::Target, route::Identity};
 use dope_test::harness::{signals, signals::Gate};
 
 use crate::common::network::rounds::client::fault::Error;
@@ -57,15 +57,15 @@ impl receive::Policy<Wire> for Recv {
     where
         'd: 'w;
     type Eof = eof::State;
-    type Reserve = reserve::Direct;
+    type Reserve = ();
     type Credit = mode::Disabled;
     type Discard = mode::Disabled;
     type Publication = publish::Raw;
 
     fn process<'a, 'input, 'w, 'd, ID: Identity + 'w>(
-        (): (),
+        _: &'a mut Conn,
         bytes: &'input mut [u8],
-        end: terminal::Both<'_, 'd, terminal::Error<'w, Wire>>,
+        end: terminal::Both<'_, 'd, terminal::Error<'w, Wire>, impl Target<'d>>,
     ) -> Self::Batch<'input>
     where
         Wire: 'w,
@@ -82,9 +82,9 @@ impl receive::Policy<Wire> for Recv {
     }
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
-        (): (),
+        _: &'a mut Conn,
         bytes: crate::common::Received<'d>,
-        end: terminal::Both<'_, 'd, terminal::Error<'w, Wire>>,
+        end: terminal::Both<'_, 'd, terminal::Error<'w, Wire>, impl Target<'d>>,
     ) -> Option<Self::Native<'w, 'd>>
     where
         Wire: 'w,
@@ -104,7 +104,7 @@ impl receive::Policy<Wire> for Recv {
 impl eof::Eof<Wire> for Recv {
     fn eof<'w, 'd: 'w, ID: Identity + 'w>(
         wire: &mut Conn,
-        end: terminal::Send<'_, 'd, terminal::Error<'w, Wire>>,
+        end: terminal::Send<'_, 'd, terminal::Error<'w, Wire>, impl Target<'d>>,
     ) where
         Wire: 'w,
     {

@@ -88,7 +88,7 @@ impl<ID: Identity> Plan<ID> {
             } else {
                 members
             };
-            let config = Config::for_datagram(
+            let config = Config::<false>::for_datagram(
                 (slot == SlotIndex::ZERO && addr.port() != 0).then_some(Reuse::Port),
             );
             let (fd, addr) = Install::bind_udp(owner.driver(), addr, config)

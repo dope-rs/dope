@@ -44,6 +44,7 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for App {
     type Build = Infallible;
     type Conn = bool;
     type Wire = Control;
+    type Native = crate::common::Fixed;
     type WireFailure = failures::Close;
     type Activity = events::Enabled;
     type Closing = ();
@@ -52,14 +53,19 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for App {
     type EgressMode = Fallible;
     type Input = receive::Coupled<true>;
 
-    fn connection(self: Pin<&Self>, _: &Seed, _: Option<&IpAddr>) -> Result<bool, Infallible> {
+    fn connection(
+        self: Pin<&Self>,
+        _: &Seed,
+        _: Option<&IpAddr>,
+        _: &(),
+    ) -> Result<bool, Infallible> {
         Ok(true)
     }
 
     fn accept(
         self: Pin<&mut Self>,
         _: &mut bool,
-        conn: conn::Ctx<'_, 'w, 'd, KeyTag<0>, Control, Self::Egress, (), Fallible>,
+        conn: crate::common::Context<'_, 'w, 'd, KeyTag<0>, Self>,
     ) -> receive::Outcome {
         conn.control().wake_target().wake();
         receive::Outcome::Continue
@@ -77,7 +83,7 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for App {
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         _: &mut bool,
-        _: conn::Ctx<'_, 'w, 'd, KeyTag<0>, Control, Self::Egress, (), Fallible>,
+        _: crate::common::Context<'_, 'w, 'd, KeyTag<0>, Self>,
         chunk: R,
         _: &mut driver::Local<'d>,
     ) -> receive::Outcome
@@ -97,16 +103,7 @@ impl<'w, 'd: 'w> events::Activity<'w, 'd, KeyTag<0>, Self> for App {
     fn wake(
         self: Pin<&mut Self>,
         state: &mut bool,
-        conn: conn::Ctx<
-            '_,
-            'w,
-            'd,
-            KeyTag<0>,
-            Control,
-            storage::Shared<resident::State<'d>>,
-            (),
-            Fallible,
-        >,
+        conn: crate::common::Context<'_, 'w, 'd, KeyTag<0>, Self>,
         _: &mut driver::Local<'d>,
         reason: events::Wake,
     ) {

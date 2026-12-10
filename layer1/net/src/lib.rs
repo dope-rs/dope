@@ -114,6 +114,7 @@ pub trait Listen: Transport {
         addr: &Self::Addr,
         cap: socket::Backlog,
         config: &Self::ListenerConfig,
+        options: &mut option::Set,
     ) -> result::Result<(handles::Descriptor<'d>, net::SocketAddr), BindingError>;
 
     fn adopt<'d>(

@@ -28,6 +28,7 @@ use {
     std::{net::Shutdown, num::NonZero, rc::Rc, time::Duration},
 };
 pub mod common;
+use dope_test::fibers::Reach as _;
 
 #[test]
 fn released_stays_sealed() {
@@ -73,9 +74,7 @@ fn released_stays_sealed() {
                         .try_connect()
                         .expect("connect peer");
                     peer.write_all(b"REQ").expect("request");
-                    fibers::TEST
-                        .try_wait(case, &retired, count)
-                        .expect("drive progress");
+                    case.reach(&retired, count);
                     assert!(active.hits() > before, "activation after release");
                 }
             },
@@ -142,18 +141,12 @@ fn persists_then_clears() {
                     let peer = Peer::at(case.inspect().local_addr())
                         .try_connect()
                         .expect("connect lifetime peer");
-                    fibers::TEST
-                        .try_wait(case, &accept, 1)
-                        .expect("drive progress");
+                    case.reach(&accept, 1);
                     if count != 0 {
-                        fibers::TEST
-                            .try_wait(case, &expire, count)
-                            .expect("drive progress");
+                        case.reach(&expire, count);
                     }
                     if closes != 0 {
-                        fibers::TEST
-                            .try_wait(case, &closed, closes)
-                            .expect("drive progress");
+                        case.reach(&closed, closes);
                     } else {
                         fibers::TEST
                             .try_pause(case, Duration::from_millis(50))
@@ -208,15 +201,9 @@ fn drain_bound() {
                     let peer = Peer::at(case.inspect().local_addr())
                         .try_connect()
                         .expect("connect lifetime peer");
-                    fibers::TEST
-                        .try_wait(case, &accept, 1)
-                        .expect("drive progress");
-                    fibers::TEST
-                        .try_wait(case, &begun, 1)
-                        .expect("drive progress");
-                    fibers::TEST
-                        .try_wait(case, &closed, 1)
-                        .expect("drive progress");
+                    case.reach(&accept, 1);
+                    case.reach(&begun, 1);
+                    case.reach(&closed, 1);
                     assert_eq!(expire.hits(), 0);
                     assert_eq!(begun.hits(), 1);
                     let mut response = [0];
@@ -230,9 +217,7 @@ fn drain_bound() {
                     let next = Peer::at(case.inspect().local_addr())
                         .try_connect()
                         .expect("connect next peer");
-                    fibers::TEST
-                        .try_wait(case, &accept, 2)
-                        .expect("drive progress");
+                    case.reach(&accept, 2);
                     assert!(
                         matches!(next.peer_addr(), Ok(addr) if addr == case.inspect().local_addr())
                     );
@@ -244,60 +229,15 @@ fn drain_bound() {
 
 #[test]
 fn past_keeps_own_bounds() {
-    let accept = Gate::new();
-    let expire = Gate::new();
-    let begun = Gate::new();
-    let closed = Gate::new();
-    let events = Rc::new(Trace::new());
-    let mut setup = Listener::new::<1>(Default::default()).lifetime(handler::Lifetime::graceful(
-        Positive::from_millis::<20>(),
-        Positive::from_millis::<20>(),
-    ));
-    setup.timing = handler::Timing::Managed;
-    setup
-        .run::<Bundle<Tcp, Identity, Balanced>, _, _, _>(
-            Lifetime {
-                accept: accept.clone(),
-                expire: expire.clone(),
-                begun,
-                closed: closed.clone(),
-                expiry: Expiry::Rearm {
-                    slot: 0,
-                    count: None,
-                    events: events.clone(),
-                },
-                drain: handler::Drain::Pending,
-                gate: CloseGate::Deferred,
-                observe: |event: Observation<'_>| {
-                    assert!(matches!(
-                        event,
-                        Observation::Deadline(Ok(())) | Observation::Rearm(Some(_))
-                    ))
-                },
-            },
-            Identity,
-            |case| {
-                let _peer = Peer::at(case.inspect().local_addr())
-                    .try_connect()
-                    .expect("connect repeating deadline peer");
-                fibers::TEST
-                    .try_wait(case, &accept, 1)
-                    .expect("drive progress");
-                fibers::TEST
-                    .try_wait(case, &closed, 1)
-                    .expect("drive progress");
-                assert!(expire.hits() > 1, "application deadline was repeatedly due");
-                assert_eq!(
-                    &*events.values().expect("lifetime events"),
-                    &[Event::Drain(0), Event::Close(0)]
-                );
-            },
-        )
-        .expect("listener lifecycle");
+    check_rearmed_lifetime::<1>(Positive::from_millis::<20>());
 }
 
 #[test]
 fn past_keeps_peer_bounds() {
+    check_rearmed_lifetime::<2>(Positive::from_millis::<100>());
+}
+
+fn check_rearmed_lifetime<const COUNT: usize>(lifetime: Positive) {
     let accept = Gate::new();
     let read = LocalGate::new();
     let eof = read.handle();
@@ -305,10 +245,9 @@ fn past_keeps_peer_bounds() {
     let begun = Gate::new();
     let closed = Gate::new();
     let events = Rc::new(Trace::new());
-    let mut setup = Listener::new::<2>(Default::default()).lifetime(handler::Lifetime::graceful(
-        Positive::from_millis::<100>(),
-        Positive::from_millis::<20>(),
-    ));
+    let mut setup = Listener::new::<COUNT>(Default::default()).lifetime(
+        handler::Lifetime::graceful(lifetime, Positive::from_millis::<20>()),
+    );
     setup.timing = handler::Timing::Managed;
     setup
         .run::<Bundle<Tcp, Identity, Balanced>, _, _, _>(
@@ -318,14 +257,14 @@ fn past_keeps_peer_bounds() {
                 begun: begun.clone(),
                 closed: closed.clone(),
                 expiry: Expiry::Rearm {
-                    slot: 1,
+                    slot: COUNT - 1,
                     count: None,
                     events: events.clone(),
                 },
                 drain: handler::Drain::Pending,
                 gate: CloseGate::Deferred,
                 observe: move |event: Observation<'_>| match event {
-                    Observation::PeerEof => eof.hit(),
+                    Observation::PeerEof if COUNT == 2 => eof.hit(),
                     other => assert!(matches!(
                         other,
                         Observation::Deadline(Ok(())) | Observation::Rearm(Some(_))
@@ -334,36 +273,34 @@ fn past_keeps_peer_bounds() {
             },
             Identity,
             |case| {
-                let first = Peer::at(case.inspect().local_addr())
-                    .try_connect()
-                    .expect("connect earlier lifetime peer");
-                fibers::TEST
-                    .try_wait(case, &accept, 1)
-                    .expect("drive progress");
-                first.shutdown(Shutdown::Write).expect("peer FIN");
-                fibers::TEST
-                    .try_wait(case, &eof, 1)
-                    .expect("earlier receive completed before comparing close order");
-                let _second = Peer::at(case.inspect().local_addr())
-                    .try_connect()
-                    .expect("connect repeating deadline peer");
-                fibers::TEST
-                    .try_wait(case, &accept, 2)
-                    .expect("drive progress");
-                assert_eq!(begun.hits(), 0, "both peers precede the lifetime bounds");
-                fibers::TEST
-                    .try_wait(case, &closed, 2)
-                    .expect("drive progress");
+                let peer = Peer::at(case.inspect().local_addr());
+                let first = peer.try_connect().expect("connect lifetime peer");
+                case.reach(&accept, 1);
+                let _second = if COUNT == 2 {
+                    first.shutdown(Shutdown::Write).expect("peer FIN");
+                    case.reach(&eof, 1);
+                    let second = peer.try_connect().expect("connect repeating deadline peer");
+                    case.reach(&accept, 2);
+                    assert_eq!(begun.hits(), 0, "both peers precede the lifetime bounds");
+                    Some(second)
+                } else {
+                    None
+                };
+                case.reach(&closed, COUNT as u32);
                 assert!(expire.hits() > 1, "application deadline was repeatedly due");
                 let events = events.values().expect("lifetime events");
-                let position = |event| {
-                    events
-                        .iter()
-                        .position(|actual| *actual == event)
-                        .expect("connection event")
-                };
-                assert!(position(Event::Drain(0)) < position(Event::Drain(1)));
-                assert!(position(Event::Close(0)) < position(Event::Close(1)));
+                if COUNT == 1 {
+                    assert_eq!(&*events, &[Event::Drain(0), Event::Close(0)]);
+                } else {
+                    let position = |event| {
+                        events
+                            .iter()
+                            .position(|actual| *actual == event)
+                            .expect("connection event")
+                    };
+                    assert!(position(Event::Drain(0)) < position(Event::Drain(1)));
+                    assert!(position(Event::Close(0)) < position(Event::Close(1)));
+                }
             },
         )
         .expect("listener lifecycle");
@@ -403,12 +340,8 @@ fn overdue_stays_admitted() {
                 let _peer = Peer::at(case.inspect().local_addr())
                     .try_connect()
                     .expect("connect overdue backlog peer");
-                fibers::TEST
-                    .try_wait(case, &accept, 1)
-                    .expect("drive progress");
-                fibers::TEST
-                    .try_wait(case, &expire, 3)
-                    .expect("drive progress");
+                case.reach(&accept, 1);
+                case.reach(&expire, 3);
                 fibers::TEST
                     .try_pause(case, Duration::from_millis(20))
                     .expect("drain application backlog");
@@ -469,18 +402,18 @@ fn retained_honors_deadline() {
                 .expect("listener installation");
             let addr = listener.local_addr();
             let start = session.driver().driver_ref().clock().now().into();
-            let expired = PROPAGATE.run_at(session,
+            let expired = PROPAGATE.run(session,
                                     Observed {
                                         listener,
                                         state: Rc::clone(&observed),
                                         pending: None,
                                     },
-                                    start,
-                                    Duration::from_secs(2),
+                                    (start,
+                                    Duration::from_secs(2)),
                                     |app| {
                                         let peer = Peer::at(addr).try_connect().expect("connect peer");
                                         peer.write_all(b"A").expect("write native input");
-                                        let held = app.drive_on((start, Duration::from_secs(1)),
+                                        let held = app.drive((start, Duration::from_secs(1)),
                                             Until(|| observed.intercepted.hits() >= 1),
                                         )
                                         ;
@@ -495,14 +428,14 @@ fn retained_honors_deadline() {
                                         let due = start
                                             .try_add(Duration::from_millis(11))
                                             .expect("expired deadline coordinate");
-                                        app.drive_on((due, Duration::from_secs(1)),
+                                        app.drive((due, Duration::from_secs(1)),
                                             Until(|| done.hits() >= 1),
                                         )
                                         .expect("resolve expired admission");
                                         let count = expired.hits();
                                         observed.hold.set(false);
                                         activate.set(false);
-                                        app.drive_on((due, Duration::from_secs(1)),
+                                        app.drive((due, Duration::from_secs(1)),
                                             Until(|| done.hits() >= (if postpone && trigger { 2 } else { 1 })),
                                         )
                                         .expect("settle held native input");

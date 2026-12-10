@@ -1,3 +1,4 @@
+use dope_core::driver::receive::Target;
 use std::{cell::Cell, convert::Infallible, option, rc::Rc};
 
 use dope_core::driver::{
@@ -151,7 +152,7 @@ impl Policy<Wire> for Receive {
     fn process<'a, 'input, 'w, 'd, ID: Identity + 'w>(
         txn: Reservation,
         _: &'input mut [u8],
-        _: terminal::Both<'_, 'd, terminal::Error<'w, Wire>>,
+        _: terminal::Both<'_, 'd, terminal::Error<'w, Wire>, impl Target<'d>>,
     ) -> Self::Batch<'input>
     where
         'd: 'w,
@@ -163,7 +164,7 @@ impl Policy<Wire> for Receive {
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
         txn: Reservation,
         _: crate::common::Received<'d>,
-        _: terminal::Both<'_, 'd, terminal::Error<'w, Wire>>,
+        _: terminal::Both<'_, 'd, terminal::Error<'w, Wire>, impl Target<'d>>,
     ) -> Option<Self::Native<'w, 'd>>
     where
         'd: 'w,

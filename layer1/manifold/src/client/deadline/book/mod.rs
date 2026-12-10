@@ -17,7 +17,7 @@ mod sealed;
 
 type Priority<'d> = (clock::Deadline<'d>, deadline::Kind);
 type Entry<'a, 'd, ID> = pool::raw::TimerEntry<'a, 'd, ID, deadline::Kind, Lane<'d>>;
-type Current<'a, 'd, ID> = pool::raw::TimerSlot<'a, 'd, ID, deadline::Kind, Lane<'d>, true>;
+type Current<'a, 'd, ID> = pool::raw::TimerSlot<'a, 'd, ID, deadline::Kind, Lane<'d>>;
 
 #[derive(Clone, Copy, Default)]
 struct Lane<'d> {
@@ -92,15 +92,16 @@ impl<'d, ID: Identity> Book<'d, ID> {
     fn arm_fixed(entry: Entry<'_, 'd, ID>, kind: deadline::Fixed, at: clock::Deadline<'d>) {
         let armed = (at, kind.kind());
         match entry {
-            Entry::Occupied(mut slot, first) => {
+            Entry::Occupied(mut slot) => {
                 slot.lane().fixed[kind.index()] = Some(at);
-                Self::changed(slot, first, armed);
+                Self::changed(slot, armed);
             }
             Entry::Vacant(slot) => slot.insert(armed).fixed[kind.index()] = Some(at),
         }
     }
 
-    fn changed(mut slot: Current<'_, 'd, ID>, first: Priority<'d>, armed: Priority<'d>) {
+    fn changed(mut slot: Current<'_, 'd, ID>, armed: Priority<'d>) {
+        let first = slot.value();
         match armed.cmp(&first) {
             Ordering::Less => slot.replace(armed),
             Ordering::Greater if armed.1 == first.1 => {
@@ -112,10 +113,8 @@ impl<'d, ID: Identity> Book<'d, ID> {
     }
 
     fn advance(mut slot: Current<'_, 'd, ID>) {
-        match slot.lane().next() {
-            Some(next) => slot.replace(next),
-            None => slot.remove(),
-        }
+        let next = slot.lane().next();
+        slot.commit(next);
     }
 
     pub(in crate::client) fn arm_at(
@@ -125,16 +124,6 @@ impl<'d, ID: Identity> Book<'d, ID> {
         at: clock::Deadline<'d>,
     ) {
         Self::arm_fixed(sealed::entry(self, source), kind, at);
-    }
-
-    pub(in crate::client) fn arm_after(
-        &mut self,
-        source: &types::Control<'_, 'd, ID, impl wire::Spec>,
-        kind: deadline::Fixed,
-        now: clock::Moment<'d>,
-        window: Positive,
-    ) {
-        self.arm_at(source, kind, now.clamp_add(window));
     }
 
     pub(in crate::client) fn ensure_after(
@@ -158,13 +147,16 @@ impl<'d, ID: Identity> Book<'d, ID> {
         &mut self,
         source: &types::Control<'_, 'd, ID, impl wire::Spec>,
         kind: deadline::Kind,
-    ) {
-        if let Entry::Occupied(mut slot, first) = sealed::entry(self, source) {
+    ) -> Option<clock::Deadline<'d>> {
+        if let Entry::Occupied(mut slot) = sealed::entry(self, source) {
             slot.lane().cancel(kind);
-            if first.1 == kind {
+            let (at, first) = slot.value();
+            if first == kind {
                 Self::advance(slot);
+                return Some(at);
             }
         }
+        None
     }
 
     pub(in crate::client) fn arm_inbound(
@@ -182,11 +174,11 @@ impl<'d, ID: Identity> Book<'d, ID> {
         };
         let armed = (recv.at, deadline::Kind::Inbound);
         match entry {
-            Entry::Occupied(mut slot, first) => {
+            Entry::Occupied(mut slot) => {
                 let lane = slot.lane();
                 if lane.reception != Some(recv) {
                     lane.reception = Some(recv);
-                    Self::changed(slot, first, armed);
+                    Self::changed(slot, armed);
                 }
             }
             Entry::Vacant(slot) => slot.insert(armed).reception = Some(recv),
@@ -197,7 +189,7 @@ impl<'d, ID: Identity> Book<'d, ID> {
         &mut self,
         source: &types::Control<'_, 'd, ID, impl wire::Spec>,
     ) {
-        if let Entry::Occupied(slot, _) = sealed::entry(self, source) {
+        if let Entry::Occupied(slot) = sealed::entry(self, source) {
             slot.remove();
         }
     }

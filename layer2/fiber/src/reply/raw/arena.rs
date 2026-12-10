@@ -1,9 +1,13 @@
 use crate::reply::{
     self, Length, Registered, Work, order,
-    retain::{grant::entries, pool},
-    usage::amount,
+    retain::{
+        self,
+        grant::amounts,
+        pool::{self, owner},
+    },
+    usage::{self, amount},
 };
-use dope::core::driver::schedule::app;
+use dope::core::driver::schedule::{app, ready::wake::Waker};
 use o3::{
     base::cell::region,
     depot::{
@@ -12,8 +16,15 @@ use o3::{
         capacity,
         index::{Initialized, Unborrowed},
     },
+    mem::rc,
 };
-use std::{cell, mem::needs_drop, num::NonZero, ptr};
+use std::{
+    cell, marker,
+    mem::{MaybeUninit, needs_drop},
+    num::NonZero,
+    ops::ControlFlow,
+    ptr, task,
+};
 
 pub struct Arena<
     'd,
@@ -30,6 +41,130 @@ pub struct Arena<
     pub(in crate::reply) backing: reply::raw::Backing<'d, D, A>,
     pub(super) lanes: NonZero<u32>,
     pub(super) next: cell::Cell<reply::raw::Retirement>,
+}
+
+pub(super) struct Slot<'a, 's, 'd, D, A: amount::Amount, E, K, const KINDS: usize> {
+    pub(super) entry: slab::raw::Retirement<'a, reply::raw::Entry<'d, E, K, KINDS>>,
+    pub(super) backing: &'s reply::raw::Backing<'d, D, A>,
+    pub(super) index: reply::raw::Index,
+}
+
+impl<'s, 'd, D, A: amount::Amount, E, K, const KINDS: usize> Slot<'_, 's, 'd, D, A, E, K, KINDS> {
+    pub(super) fn end(
+        &mut self,
+        wake: Option<Waker<'d>>,
+    ) -> task::Poll<Result<ControlFlow<()>, E>> {
+        let entry = self.entry.get_mut();
+        let end = ptr::from_mut(&mut entry.state.end);
+        let failure = match unsafe { &mut *end } {
+            reply::raw::End::Complete => return task::Poll::Ready(Ok(ControlFlow::Continue(()))),
+            reply::raw::End::Acknowledged => return task::Poll::Ready(Ok(ControlFlow::Break(()))),
+            reply::raw::End::Failed(failure) => unsafe {
+                reply::raw::End::take_failed(end, failure)
+            },
+            _ => {
+                if let Some(wake) = wake {
+                    entry.signal.register(wake);
+                }
+                return task::Poll::Pending;
+            }
+        };
+        task::Poll::Ready(Err(failure.refund(
+            &mut entry.state.owner,
+            &self.backing.resources,
+            self.index,
+        )))
+    }
+    pub(super) fn front<const ONE: bool>(
+        &mut self,
+    ) -> Option<reply::raw::Front<'_, 's, 'd, D, A, ONE>> {
+        reply::raw::Front::new(
+            &mut self.entry.get_mut().state.owner,
+            self.backing,
+            self.index,
+        )
+    }
+}
+
+impl<'s, 'd, D, A: usage::ValueAmount, E, K, const KINDS: usize>
+    Slot<'_, 's, 'd, D, A, E, K, KINDS>
+{
+    pub(super) fn try_first<const WAKE: bool>(
+        &mut self,
+    ) -> Result<Option<retain::raw::Node<'s, 'd, D, A>>, rc::Error> {
+        let output = cell::Cell::new(MaybeUninit::uninit());
+        // SAFETY: continuation proves try_node initialized this exact output.
+        Ok(self
+            .try_node::<WAKE, _>(&output)?
+            .continue_value()
+            .map(|()| unsafe { output.into_inner().assume_init() }))
+    }
+
+    pub(super) fn try_node<const WAKE: bool, V: From<retain::raw::Node<'s, 'd, D, A>>>(
+        &mut self,
+        output: &cell::Cell<MaybeUninit<V>>,
+    ) -> Result<ControlFlow<()>, rc::Error> {
+        let owner = &mut self.entry.get_mut().state.owner;
+        let Some(front) = (unsafe { self.backing.items.fifo_front(&mut owner.data) }) else {
+            return Ok(ControlFlow::Break(()));
+        };
+        let key = unsafe { self.backing.resources.key(self.index) };
+        let claim = unsafe { owner.sum.try_node::<WAKE, _>(key, front.get().1) }?;
+        output.set(MaybeUninit::new(V::from(retain::raw::Node {
+            value: front.detach(),
+            _claim: claim,
+            _region: marker::PhantomData,
+        })));
+        Ok(ControlFlow::Continue(()))
+    }
+}
+
+pub(crate) struct State<E, const KINDS: usize = 1> {
+    pub(in crate::reply) end: reply::raw::End<E>,
+    pub(in crate::reply) owner: owner::Owner<KINDS>,
+}
+
+impl<E, const KINDS: usize> State<E, KINDS> {
+    pub(in crate::reply) fn drain<'d, const ONE: bool, const RETIRE: bool, D, A: amount::Amount>(
+        &mut self,
+        backing: &reply::raw::Backing<'d, D, A>,
+        key: pool::Key<'_, 'd>,
+    ) -> Option<Work> {
+        let end = ptr::from_mut(&mut self.end);
+        let failure = match unsafe { &mut *end } {
+            reply::raw::End::Drained if RETIRE => return None,
+            open @ reply::raw::End::Open if RETIRE => {
+                *open = reply::raw::End::Complete;
+                key.cancel_entry();
+                None
+            }
+            reply::raw::End::Failed(failure) => Some(failure),
+            ack @ reply::raw::End::Acknowledged => {
+                *ack = reply::raw::End::Complete;
+                // SAFETY: this unlinked entry owns the charge and has no reply item.
+                unsafe {
+                    self.owner
+                        .sum
+                        .refund::<false, _>(key, amounts::Value::new(self.owner.sum.usage()))
+                };
+                return Some(Work::Idle);
+            }
+            _ => None,
+        };
+        if let Some(front) = unsafe { backing.items.fifo_front(&mut self.owner.data) } {
+            // SAFETY: the retiring slot owns this live FIFO and this exact resource key.
+            unsafe { self.owner.sum.discard(key, front) };
+            if (!ONE && !self.owner.data.is_empty()) || failure.is_some() {
+                return Some(Work::Pending);
+            }
+        } else if let Some(failure) = failure {
+            let reply::raw::Failed { value, amount } =
+                unsafe { reply::raw::End::take_failed(end, failure) };
+            drop(value);
+            unsafe { self.owner.sum.refund::<false, _>(key, amount) };
+        }
+        Some(Work::Idle)
+    }
 }
 
 impl<'d, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
@@ -68,19 +203,25 @@ impl<'d, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
     ) -> Option<reply::raw::Released> {
         self.backing.resources.lanes().advance();
         for _ in 0..2 {
-            let next = self.next.get();
-            self.next.set(next.next());
-            match next {
+            match self.next.get() {
                 reply::raw::Retirement::Released => {
+                    self.next.set(reply::raw::Retirement::Entry);
                     if let Some(released) = self.backing.resources.pop_released() {
-                        return self
-                            .retained(token, released)
-                            .map(reply::raw::Released::new);
+                        let (index, key) = released.into_inner();
+                        // SAFETY: the released entry is live and the token excludes slab loans.
+                        let mut entry = unsafe { self.retirement(index) };
+                        return entry
+                            .get_mut()
+                            .member
+                            .tag
+                            .is_none()
+                            .then(|| unsafe { self.discard::<false>(key.state().lane(), entry) });
                     }
                 }
                 reply::raw::Retirement::Entry => {
+                    self.next.set(reply::raw::Retirement::Released);
                     if let Some(retired) = self.backing.resources.pop_retired() {
-                        return self.retire(token, retired).map(reply::raw::Released::new);
+                        return self.retire(token, retired);
                     }
                 }
             }
@@ -102,13 +243,13 @@ impl<'d, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
 
     pub fn pick_active(
         &self,
-        token: &mut region::Token<region::Identity<'d>>,
+        _token: &mut region::Token<region::Identity<'d>>,
     ) -> Option<reply::raw::Lane<'_, 'd, D, A, E, K, ONE, KINDS>> {
-        let order = token.borrow_mut(&self.order);
-        let index = if self.backing.resources.lanes().credits.shared_slots()[0] != 0 {
-            order.next::<0>()
+        let credits = &self.backing.resources.lanes().credits;
+        let index = if credits.shared_slots()[0] != 0 {
+            credits.next::<0>(None)
         } else {
-            order.next::<1>()
+            credits.next::<1>(None)
         }?;
         Some(reply::raw::Lane { arena: self, index })
     }
@@ -120,11 +261,7 @@ impl<'d, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
     pub fn is_exhausted(&self) -> bool {
         self.slots.remaining().get() == 0
     }
-}
 
-impl<'d, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
-    Arena<'d, D, A, E, K, ONE, KINDS>
-{
     pub(in crate::reply) fn entry<P>(
         bound: &Registered<'_, Self, P>,
     ) -> *mut reply::raw::Entry<'d, E, K, KINDS> {
@@ -138,137 +275,82 @@ impl<'d, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
         .into()
     }
 
-    pub(in crate::reply) fn slot<'a, 's: 'a, P: 'a>(
+    pub(super) fn slot<'a, 's: 'a, const N: usize>(
         _token: &'a mut region::Token<region::Identity<'d>>,
-        bound: Registered<'s, Self, P>,
-    ) -> reply::raw::Slot<'a, 's, 'd, D, A, E, KINDS> {
-        let entry = Self::entry(&bound);
-        let (arena, index) = bound.into_inner();
-        unsafe {
-            reply::raw::Slot {
-                signal: &mut (*entry).signal,
-                state: &mut (*entry).state,
-                backing: &arena.backing,
-                index,
-            }
+        owner: &reply::raw::Receiver<&'s Self, N>,
+    ) -> Slot<'a, 's, 'd, D, A, E, K, KINDS> {
+        // SAFETY: the receiver owns this initialized slot and the token excludes other slot access.
+        Slot {
+            entry: unsafe { owner.arena.retirement(owner.slots.0) },
+            backing: &owner.arena.backing,
+            index: owner.slots.0,
         }
     }
-}
 
-impl<'d, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
-    Arena<'d, D, A, E, K, ONE, KINDS>
-{
-    pub(in crate::reply) fn order_of<P>(
-        _token: &region::Token<region::Identity<'d>>,
-        bound: Registered<'_, Self, P>,
-    ) -> order::State {
-        let pointer = Self::entry(&bound);
-        if unsafe { (*pointer).member.tag.is_some() } {
-            order::State::Linked
+    /// # Safety
+    /// The unlinked entry owns this lane's entry charge. ACK returns its sole payload charge too.
+    pub(super) unsafe fn discard<const ACK: bool>(
+        &self,
+        lane: reply::raw::LaneIndex,
+        mut entry: slab::raw::Retirement<'_, reply::raw::Entry<'d, E, K, KINDS>>,
+    ) -> reply::raw::Released {
+        let usage = if ACK {
+            entry.get_mut().state.owner.sum.usage()
         } else {
-            order::State::Detached
-        }
+            usage::Usage::ZERO
+        };
+        unsafe {
+            self.backing
+                .resources
+                .lanes()
+                .credits
+                .refund::<_, 0, ACK, true>(lane, amounts::Value::new(usage))
+        };
+        entry.discard();
+        reply::raw::Released::new(lane)
     }
-}
 
-impl<'d, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
-    Arena<'d, D, A, E, K, ONE, KINDS>
-{
-    fn discard<P>(
-        retired: depot::raw::Proof<(&Self, reply::raw::Index), Unborrowed<P>>,
-        order: &mut order::raw::Queues,
-    ) -> reply::raw::LaneIndex {
-        let (arena, index) = retired.into_inner();
-        let key = unsafe { arena.backing.resources.key(index) };
-        let lane = key.state().lane();
-        let accounts = &arena.backing.resources.lanes().credits;
-        let source = accounts.state(lane);
-        let reserved = source.is_reserved();
-        // SAFETY: this retired entry owns exactly one outstanding charge from its lane.
-        unsafe { accounts.release(source, entries::Group::<0>::VALUE) };
-        // SAFETY: the consumed retired proof retains this same unborrowed slot.
-        slab::raw::Retirement::discard(unsafe {
-            depot::raw::Proof::<_, Unborrowed<P>>::new((&arena.slots, index.into()))
-        });
-        if reserved && order.contains::<0>(lane) {
-            let _ = order.insert::<1>(lane);
-        }
-        lane
+    /// # Safety
+    /// The index is live and exclusively loaned in this arena.
+    unsafe fn retirement(
+        &self,
+        index: reply::raw::Index,
+    ) -> slab::raw::Retirement<'_, reply::raw::Entry<'d, E, K, KINDS>> {
+        slab::raw::Retirement::from_live(unsafe {
+            depot::raw::Proof::<_, Unborrowed<Self>>::new((&self.slots, index.into()))
+        })
     }
 
     pub(in crate::reply) fn retire(
         &self,
-        token: &mut region::Token<region::Identity<'d>>,
-        retired: reply::raw::Retired,
-    ) -> Option<reply::raw::LaneIndex> {
-        let index = retired.index();
-        let order = token.borrow_mut(&self.order);
-        let live = unsafe {
-            depot::raw::Proof::<_, Initialized<reply::raw::Retired>>::new((
-                &self.slots,
-                index.into(),
-            ))
-        };
-        let entry = live.into();
-        let key = unsafe { self.backing.resources.key(index) };
-        let state = unsafe { &mut (*entry).state };
-        if !matches!(state.end, reply::raw::End::Drained) {
-            if !matches!(
-                state.end,
-                reply::raw::End::Draining | reply::raw::End::DrainingFailed(_)
-            ) {
-                let end = ptr::from_mut(&mut state.end);
-                match unsafe { &mut *end } {
-                    reply::raw::End::Failed(failure) => {
-                        let failure = unsafe { ptr::read(failure) };
-                        unsafe { ptr::write(end, reply::raw::End::DrainingFailed(failure)) };
-                    }
-                    _ => state.end = reply::raw::End::Draining,
+        _token: &mut region::Token<region::Identity<'d>>,
+        retired: depot::raw::Proof<
+            (reply::raw::Index, pool::Key<'_, 'd>),
+            Initialized<reply::raw::Retired>,
+        >,
+    ) -> Option<reply::raw::Released> {
+        let (index, key) = retired.into_inner();
+        // SAFETY: the retiring entry is live and the token excludes slab loans.
+        let mut slot = unsafe { self.retirement(index) };
+        let entry = slot.get_mut();
+        match entry.state.drain::<ONE, true, _, _>(&self.backing, key) {
+            Some(Work::Pending) => {
+                self.backing
+                    .resources
+                    .defer(reply::raw::Retired::new(index));
+                return None;
+            }
+            Some(Work::Idle) => {
+                entry.state.end = reply::raw::End::Drained;
+                if key.state().retire().is_break() || entry.member.tag.is_some() {
+                    return None;
                 }
-                key.cancel_entry();
             }
-            if state.drain(&self.backing, key) == Work::Pending {
-                self.backing.resources.defer(retired);
-                return None;
-            }
-            state.end = reply::raw::End::Drained;
-            if key.state().retire().is_break() || unsafe { (*entry).member.tag.is_some() } {
-                return None;
-            }
+            None => {}
         }
-        Some(Self::discard(
-            unsafe { depot::raw::Proof::<_, Unborrowed<reply::raw::Retired>>::new((self, index)) },
-            order,
-        ))
+        Some(unsafe { self.discard::<false>(key.state().lane(), slot) })
     }
 
-    pub(in crate::reply) fn retained(
-        &self,
-        token: &mut region::Token<region::Identity<'d>>,
-        released: pool::Released<'_>,
-    ) -> Option<reply::raw::LaneIndex> {
-        let index = released.index();
-        let order = token.borrow_mut(&self.order);
-        let live = unsafe {
-            depot::raw::Proof::<_, Initialized<pool::Released<'_>>>::new((
-                &self.slots,
-                index.into(),
-            ))
-        };
-        let entry = live.into();
-        if unsafe { (*entry).member.tag.is_some() } {
-            return None;
-        }
-        Some(Self::discard(
-            unsafe { depot::raw::Proof::<_, Unborrowed<pool::Released<'_>>>::new((self, index)) },
-            order,
-        ))
-    }
-}
-
-impl<D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
-    Arena<'_, D, A, E, K, ONE, KINDS>
-{
     pub fn pop_tag(
         physical: depot::raw::Proof<(&mut Self, reply::raw::LaneIndex), capacity::Physical>,
     ) -> Option<Option<K>> {
@@ -281,7 +363,7 @@ impl<D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
             ))
         }
         .into();
-        Some(front.pop(unsafe { &mut (*entry).member }).1)
+        Some(unsafe { front.pop(&mut (*entry).member, order::raw::After::Done) }.take_tag())
     }
 }
 
@@ -300,7 +382,7 @@ impl<D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize> Drop
                 let index = unsafe { depot::raw::Compact::from_raw(occupied.key().index()) };
                 let key = unsafe { self.backing.resources.key(index) };
                 let state = &mut occupied.get_mut().state;
-                while state.drain(&self.backing, key) == Work::Pending {}
+                while state.drain::<ONE, false, _, _>(&self.backing, key) == Some(Work::Pending) {}
             }
             occupied.discard();
         }

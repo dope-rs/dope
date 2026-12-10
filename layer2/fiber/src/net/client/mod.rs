@@ -10,7 +10,7 @@ use crate::manifold::client::side;
 use crate::manifold::timing;
 use crate::net::error::read;
 use crate::net::port;
-use crate::net::port::active::Activation;
+use crate::net::port::Activation;
 use crate::net::port::table::Table;
 use crate::net::port::table::channel::Quiescence;
 use dope::core;
@@ -102,8 +102,8 @@ pub struct Port<'w, 'd: 'w, T: net::Transport, W: wire::Spec, ID: Identity = Key
 }
 
 impl<'w, 'd, T: net::Transport, W: wire::Spec, ID: Identity> Port<'w, 'd, T, W, ID> {
-    pub fn handle(&self) -> Handle<'_, 'w, 'd, T, W, ID> {
-        Handle { port: self }
+    pub fn connect(&self, addr: T::Addr) -> Connect<'_, 'w, 'd, T, W, ID> {
+        Connect::new(self, addr)
     }
 
     pub fn machine<'scope>(
@@ -171,26 +171,6 @@ type Machine<'scope, 'w, 'd, ID, T, W> = engine::Machine<
     side::Disabled,
     failures::Root,
 >;
-
-pub struct Handle<'scope, 'w, 'd: 'w, T: net::Transport, W: wire::Spec, ID: Identity = KeyTag<0>> {
-    port: &'scope Port<'w, 'd, T, W, ID>,
-}
-
-impl<T: net::Transport, W: wire::Spec, ID: Identity> Copy for Handle<'_, '_, '_, T, W, ID> {}
-
-impl<T: net::Transport, W: wire::Spec, ID: Identity> Clone for Handle<'_, '_, '_, T, W, ID> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<'scope, 'w, 'd, T: net::Transport, W: wire::Spec, ID: Identity>
-    Handle<'scope, 'w, 'd, T, W, ID>
-{
-    pub fn connect(self, addr: T::Addr) -> Connect<'scope, 'w, 'd, T, W, ID> {
-        Connect::new(self, addr)
-    }
-}
 
 const _: () = assert!(
     mem::size_of::<ConnectError<'_, open::Error<'_, wire::Identity>>>()
@@ -290,7 +270,7 @@ impl<'w, 'd: 'w, T: net::Transport, W: wire::Spec + 'd, ID: Identity + 'd>
     ) -> Option<conn::Transmit> {
         self.conns
             .channel()
-            .fail_edge(id, read::Edge::Transmit((&failure).into()));
+            .fail_edge(id, read::Edge::Transmit(failure.into()));
         Some(failure)
     }
 
@@ -333,7 +313,7 @@ impl<'w, 'd: 'w, T: net::Transport, W: wire::Spec + 'd, ID: Identity + 'd>
         if let Some(cause) = transmit.as_ref() {
             self.conns
                 .channel()
-                .fail_edge(id, read::Edge::Transmit(cause.into()));
+                .fail_edge(id, read::Edge::Transmit((*cause).into()));
         }
         self.conns.channel().closed(id);
     }

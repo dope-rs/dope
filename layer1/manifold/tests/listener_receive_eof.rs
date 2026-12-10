@@ -1,5 +1,6 @@
 pub mod common;
 
+use dope_test::fibers::Reach as _;
 use std::{cell::Cell, net::Shutdown, rc::Rc, time::Duration};
 
 use common::{
@@ -62,9 +63,7 @@ fn eof_holds_gated_tail() {
                     .try_read(GUARD)
                     .expect("connect peer");
                 peer.write_all(b"x").expect("write request");
-                fibers::TEST
-                    .try_wait(case, &ready, 1)
-                    .expect("initial scoped input");
+                case.reach(&ready, 1);
                 fibers::TEST
                     .try_pause(case, Duration::from_millis(20))
                     .expect("settle pending send");
@@ -89,9 +88,7 @@ fn eof_holds_gated_tail() {
                 assert_eq!(close.hits(), 0);
 
                 release.hit();
-                fibers::TEST
-                    .try_wait(case, &eof, 1)
-                    .expect("EOF after tail replay");
+                case.reach(&eof, 1);
                 assert_eq!(ready.hits(), 2, "one release must replay the tail once");
                 fibers::TEST
                     .try_pause(case, Duration::from_millis(20))
@@ -104,12 +101,8 @@ fn eof_holds_gated_tail() {
                 assert_eq!(close.hits(), 0, "Hold preserves the write direction");
 
                 end.hit();
-                fibers::TEST
-                    .try_wait(case, &close, 1)
-                    .expect("explicit application close");
-                fibers::TEST
-                    .try_wait(case, &done, 1)
-                    .expect("native retirement");
+                case.reach(&close, 1);
+                case.reach(&done, 1);
                 assert!(
                     Peer::try_read_all(&peer)
                         .expect("explicit close")
@@ -178,7 +171,7 @@ fn eof_flushes_control() {
                     .try_read(GUARD)
                     .expect("connect peer");
                 peer.write_all(b"x").expect("write request");
-                fibers::TEST.try_wait(case, &eof, 1).expect("wire EOF");
+                case.reach(&eof, 1);
                 fibers::TEST
                     .try_pause(case, Duration::from_millis(20))
                     .expect("flush wire control");
@@ -188,7 +181,7 @@ fn eof_flushes_control() {
                 assert_eq!(close.hits(), 0, "control must precede explicit close");
                 assert_eq!(done.hits(), 0);
                 end.hit();
-                fibers::TEST.try_wait(case, &done, 1).expect("retirement");
+                case.reach(&done, 1);
                 assert!(Peer::try_read_all(&peer).expect("peer EOF").is_empty());
             },
         )

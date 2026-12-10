@@ -2,10 +2,11 @@ use dope_core::dope_sys::io::reactor::event::Report;
 use dope_manifold::network::conn::egress::exec::Fallible;
 use o3::buffer::storage;
 use o3::buffer::write::Sink as _;
+use std::mem::MaybeUninit;
 use std::net::IpAddr;
-use std::{convert::Infallible, mem::MaybeUninit, ops::ControlFlow, pin::Pin};
+use std::{convert::Infallible, ops::ControlFlow, pin::Pin, task::Poll};
 
-use dope_core::executor;
+use dope_core::executor::{self, root};
 use dope_core::{
     driver::{self, route::KeyTag, schedule, schedule::ready},
     driver::{Seed, life::Lifecycle},
@@ -67,15 +68,15 @@ fn write<'w, 'd: 'w>(
     driver: &mut driver::Local<'d>,
     byte: u8,
 ) -> Result<(), Either<Admission, consume::Error>> {
-    let mut slot = MaybeUninit::uninit();
+    let mut backing = MaybeUninit::uninit();
     let mut output =
-        write::raw::Output::try_prefix(conn, driver, &mut slot).map_err(Either::Left)?;
+        write::raw::Turn::try_prefix(conn, driver, &mut backing).map_err(Either::Left)?;
     output
         .get_mut()
         .header()
         .write_byte(byte)
         .map_err(Either::Right)?;
-    write::raw::Output::finish(output, write::End::Open);
+    drop(write::raw::Turn::finish(output, write::End::Open));
     Ok(())
 }
 
@@ -83,6 +84,7 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for App<'_, 'd> {
     type Conn = bool;
     type Build = Infallible;
     type Wire = Identity;
+    type Native = crate::common::Fixed;
     type WireFailure = failures::Close;
     type Activity = events::Enabled;
     type Closing = ();
@@ -91,23 +93,19 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for App<'_, 'd> {
     type EgressMode = Fallible;
     type Input = receive::Borrowed;
 
-    fn connection(self: Pin<&Self>, _: &Seed, _: Option<&IpAddr>) -> Result<bool, Infallible> {
+    fn connection(
+        self: Pin<&Self>,
+        _: &Seed,
+        _: Option<&IpAddr>,
+        _: &(),
+    ) -> Result<bool, Infallible> {
         Ok(false)
     }
 
     fn accept(
         self: Pin<&mut Self>,
         _: &mut bool,
-        conn: conn::Ctx<
-            '_,
-            'w,
-            'd,
-            KeyTag<0>,
-            Identity,
-            storage::Shared<resident::State<'d>>,
-            (),
-            Fallible,
-        >,
+        conn: crate::common::Context<'_, 'w, 'd, KeyTag<0>, Self>,
     ) -> receive::Outcome {
         let this = self.get_mut();
         assert!(this.wake.replace(conn.control().wake_target()).is_none());
@@ -128,6 +126,7 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for App<'_, 'd> {
         state: &bool,
         _: conn::Ref<'_, 'w, 'd, KeyTag<0>, Identity>,
     ) -> CloseGate {
+        assert!(!matches!(self.phase, Phase::Open));
         if *state {
             CloseGate::Immediate
         } else {
@@ -138,16 +137,7 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for App<'_, 'd> {
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         state: &mut bool,
-        mut conn: conn::Ctx<
-            '_,
-            'w,
-            'd,
-            KeyTag<0>,
-            Identity,
-            storage::Shared<resident::State<'d>>,
-            (),
-            Fallible,
-        >,
+        mut conn: crate::common::Context<'_, 'w, 'd, KeyTag<0>, Self>,
         chunk: R,
         driver: &mut driver::Local<'d>,
     ) -> receive::Outcome
@@ -170,16 +160,7 @@ impl<'w, 'd: 'w> events::Activity<'w, 'd, KeyTag<0>, Self> for App<'_, 'd> {
     fn wake(
         self: Pin<&mut Self>,
         _: &mut bool,
-        mut conn: conn::Ctx<
-            '_,
-            'w,
-            'd,
-            KeyTag<0>,
-            Identity,
-            storage::Shared<resident::State<'d>>,
-            (),
-            Fallible,
-        >,
+        mut conn: crate::common::Context<'_, 'w, 'd, KeyTag<0>, Self>,
         driver: &mut driver::Local<'d>,
         reason: events::Wake,
     ) {
@@ -239,5 +220,15 @@ unsafe impl<'d> executor::raw::Drain<'d> for Host<'_, 'd> {
         driver: &mut Lifecycle<'d, impl Report<Event = Reported>>,
     ) {
         executor::raw::App::shutdown(self.project().listener, turn, driver);
+    }
+}
+
+pub struct Idle;
+
+impl<'d> root::Root<'d> for Idle {
+    type Output = Infallible;
+
+    fn poll(_: root::Context<'_, 'd, Self>) -> Poll<Infallible> {
+        Poll::Pending
     }
 }

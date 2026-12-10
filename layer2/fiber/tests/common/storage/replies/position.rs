@@ -118,7 +118,7 @@ impl<'source, 'w, 'd: 'w>
         let (key, _, lifetime, _) = opened.into_parts();
         let conn = lifetime.connection();
         if conn.index().into_usize() == 1 {
-            let token = driver.region_token();
+            let (token, issue) = driver.regions_mut();
             for lanes in [1, 2] {
                 let layout = match support::layout(lanes, lanes, [[lanes; 3], [1; 3]]) {
                     Ok(layout) => layout,
@@ -149,10 +149,11 @@ impl<'source, 'w, 'd: 'w>
                     }
                     Ok(lane) => {
                         assert_eq!(lanes, 2);
-                        lane.activate(token);
+                        lane.activate();
                         let response = match reply::raw::Receiver::try_new(
                             lane,
                             token,
+                            issue,
                             [Accepted::Payload],
                             (),
                         ) {

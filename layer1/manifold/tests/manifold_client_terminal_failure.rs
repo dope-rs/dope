@@ -1,5 +1,7 @@
 use dope_core::executor::{Build as _, session::PROPAGATE};
+use dope_test::fibers::Reach as _;
 pub mod common;
+use dope_test::harness::Executor;
 
 use std::{cell::Cell, rc::Rc, time::Duration};
 
@@ -58,7 +60,7 @@ fn wire_failure_wins() {
                         core.driver(),
                     )
                     .expect("native preparation");
-            let result = PROPAGATE.run_for(core,
+            let result = PROPAGATE.run(core,
                 engine,
                 Duration::from_secs(2),
                 |case| {
@@ -139,13 +141,11 @@ fn outgoing<const LATE: bool>() {
             let closed = signals::Gate::new();
             let events = Rc::new(Trace::new());
             let config = Config::for_profile::<Balanced>();
-            let mut reports = Reports::new(config, [<KeyTag<0> as Tag>::ROUTE]);
-            ().run(
+            Executor::stored(
                 config,
                 Mailbox::<(), ()>::new(capacity::Count::new(1)),
-                (),
-                &mut reports,
-                |(), storage, core| {
+                [<KeyTag<0> as Tag>::ROUTE],
+                |storage, core| {
                     let source = storage.pinned().get_ref();
                     let (engine, attempt) = Attempt::new(peer.addr())
                         .build::<KeyTag<0>, _, Bundle<Tcp, Outgoing<LATE>, Balanced>, _>(
@@ -160,17 +160,13 @@ fn outgoing<const LATE: bool>() {
                             core.driver(),
                         )
                         .expect("native preparation");
-                    let result = PROPAGATE.run_for(core, engine, Duration::from_secs(2), |case| {
-                        fibers::TEST
-                            .try_wait(case, &closed, 1)
-                            .expect("drive close");
+                    let result = PROPAGATE.run(core, engine, Duration::from_secs(2), |case| {
+                        case.reach(&closed, 1);
                     });
                     let _ = attempt.cancel();
                     result.expect("application lifecycle");
                 },
-                |native| native.expect("native lifecycle"),
             );
-            reports.assert_empty();
             let events = events.values().expect("terminal observations");
             let expected = if LATE {
                 Cause::Completion
@@ -189,7 +185,7 @@ fn outgoing<const LATE: bool>() {
                 "terminal sequence: {events:?}"
             );
             assert_eq!([conn.hits(), closed.hits()], [1; 2]);
-            let expected: &[u8] = if LATE { b"!" } else { b"" };
+            let expected: &[u8] = if LATE { b"!?" } else { b"" };
             assert_eq!(
                 peer.finish().expect("peer finish").expect("peer I/O"),
                 expected

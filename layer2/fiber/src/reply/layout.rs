@@ -164,19 +164,6 @@ impl Layout<false> {
     pub fn bounded(capacity: Capacity) -> Result<Self, Error> {
         Self::with_limit(capacity, None)
     }
-
-    pub fn single(capacity: Entries, limit: Limit) -> Result<Self, Error> {
-        Self::new(
-            Capacity::new(
-                Lanes::new(1),
-                capacity,
-                limit.data,
-                limit.bytes,
-                limit.values,
-            ),
-            limit,
-        )
-    }
 }
 
 impl Layout<true> {

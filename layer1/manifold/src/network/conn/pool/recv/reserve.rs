@@ -1,3 +1,4 @@
+use crate::network::conn::setup::Native;
 use dope_core::dope_sys::io::reactor::{complete::flags::Flow, event::kind};
 use dope_core::driver::route::{self, Identity};
 
@@ -7,7 +8,7 @@ use crate::network::{
 };
 
 pub(crate) fn observe<'w, 'd: 'w, ID: Identity + 'w, W: wire::Spec + 'w + 'd>(
-    control: &mut types::Control<'w, 'd, ID, W>,
+    control: &mut types::Control<'w, 'd, ID, W, impl Native<'d>>,
     token: route::Erased<'d, kind::Recv>,
     flow: Flow,
 ) -> Result<bool, event::Disposition> {
@@ -28,7 +29,7 @@ pub(crate) fn observe<'w, 'd: 'w, ID: Identity + 'w, W: wire::Spec + 'w + 'd>(
 }
 
 pub(crate) fn replay<'w, 'd: 'w, ID: Identity + 'w, W: wire::Spec + 'w + 'd>(
-    control: &types::Control<'w, 'd, ID, W>,
+    control: &types::Control<'w, 'd, ID, W, impl Native<'d>>,
 ) -> Result<bool, event::Disposition> {
     admitted(
         control,
@@ -37,7 +38,7 @@ pub(crate) fn replay<'w, 'd: 'w, ID: Identity + 'w, W: wire::Spec + 'w + 'd>(
 }
 
 fn admitted<'w, 'd: 'w, ID: Identity + 'w, W: wire::Spec + 'w + 'd>(
-    control: &types::Control<'w, 'd, ID, W>,
+    control: &types::Control<'w, 'd, ID, W, impl Native<'d>>,
     arm: bool,
 ) -> Result<bool, event::Disposition> {
     if control.is_recv_done() {

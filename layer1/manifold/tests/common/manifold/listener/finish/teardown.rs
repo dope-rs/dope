@@ -1,5 +1,6 @@
 //! Listener teardown and retained-credit integration coverage.
 
+use dope_core::driver::receive::Target;
 use std::net::IpAddr;
 use {
     dope_core::driver::{
@@ -16,13 +17,10 @@ use {
         app::receive::{Outcome, Owned, limits},
         network::{
             conn::egress::exec,
-            listener::{
-                conn,
-                handler::{Application, failures},
-            },
+            listener::handler::{Application, failures},
             wire::{
                 self, Identity, failure, open,
-                receive::{self, Chunk, eof, mode, publish, reserve},
+                receive::{self, Chunk, eof, mode, publish},
                 terminal,
             },
         },
@@ -53,15 +51,15 @@ impl receive::Policy<Teardown> for Recv {
         Teardown: 'w,
         'd: 'w;
     type Eof = eof::Clean;
-    type Reserve = reserve::Direct;
+    type Reserve = ();
     type Credit = mode::Enabled;
     type Discard = mode::Enabled;
     type Publication = publish::Raw;
 
     fn process<'a, 'input, 'w, 'd, ID: route::Identity + 'w>(
-        (): (),
+        _: &'a mut Identity,
         bytes: &'input mut [u8],
-        _: terminal::Both<'_, 'd, terminal::Error<'w, Teardown>>,
+        _: terminal::Both<'_, 'd, terminal::Error<'w, Teardown>, impl Target<'d>>,
     ) -> Self::Batch<'input>
     where
         Teardown: 'w,
@@ -72,9 +70,9 @@ impl receive::Policy<Teardown> for Recv {
     }
 
     fn read_lease<'a, 'w, 'd, ID: route::Identity + 'w>(
-        (): (),
+        _: &'a mut Identity,
         bytes: crate::common::Received<'d>,
-        _: terminal::Both<'_, 'd, terminal::Error<'w, Teardown>>,
+        _: terminal::Both<'_, 'd, terminal::Error<'w, Teardown>, impl Target<'d>>,
     ) -> Option<Self::Native<'w, 'd>>
     where
         Teardown: 'w,
@@ -133,6 +131,7 @@ impl<
     type Conn = ();
     type Build = convert::Infallible;
     type Wire = W;
+    type Native = crate::common::Fixed;
     type WireFailure = failures::Close;
     type Activity = ();
     type Closing = ();
@@ -145,6 +144,7 @@ impl<
         self: Pin<&Self>,
         _: &Seed,
         _: Option<&IpAddr>,
+        _: &(),
     ) -> Result<Self::Conn, Self::Build> {
         Ok(())
     }
@@ -152,7 +152,7 @@ impl<
     fn accept(
         self: Pin<&mut Self>,
         _: &mut Self::Conn,
-        _: conn::Ctx<'_, 'w, 'd, ID, W, Self::Egress, (), Self::EgressMode>,
+        _: crate::common::Context<'_, 'w, 'd, ID, Self>,
     ) -> Outcome {
         self.accepted.hit();
         Outcome::Continue
@@ -163,7 +163,7 @@ impl<
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         _: &mut Self::Conn,
-        _: conn::Ctx<'_, 'w, 'd, ID, W, Self::Egress, (), Self::EgressMode>,
+        _: crate::common::Context<'_, 'w, 'd, ID, Self>,
         chunk: Chunk<'w, 'd, W>,
         _: &mut driver::Local<'d>,
     ) -> Outcome

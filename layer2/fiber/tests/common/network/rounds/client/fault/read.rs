@@ -1,10 +1,10 @@
 use std::{marker, ops::ControlFlow, option};
 
 use dope::manifold::network::wire;
-use dope::manifold::network::wire::receive::{eof, mode, publish, reserve};
+use dope::manifold::network::wire::receive::{eof, mode, publish};
 use dope::manifold::network::wire::terminal::Terminal;
 use dope::manifold::network::wire::{failure, open, receive, terminal};
-use dope_core::driver::route::Identity;
+use dope_core::driver::{receive::Target, route::Identity};
 
 use crate::common::network::rounds::client::fault::{self, Error};
 
@@ -69,7 +69,7 @@ impl<S: Observe> receive::Policy<Wire<S>> for Recv {
         Wire<S>: 'w,
         'd: 'w;
     type Eof = eof::State;
-    type Reserve = reserve::Borrowed;
+    type Reserve = ();
     type Credit = mode::Disabled;
     type Discard = mode::Disabled;
     type Publication = publish::Raw;
@@ -77,7 +77,7 @@ impl<S: Observe> receive::Policy<Wire<S>> for Recv {
     fn process<'a, 'input, 'w, 'd, ID: Identity + 'w>(
         wire: &'a mut Conn<'w, S>,
         bytes: &'input mut [u8],
-        end: terminal::Both<'_, 'd, terminal::Error<'w, Wire<S>>>,
+        end: terminal::Both<'_, 'd, terminal::Error<'w, Wire<S>>, impl Target<'d>>,
     ) -> Self::Batch<'input>
     where
         Wire<S>: 'w,
@@ -91,7 +91,7 @@ impl<S: Observe> receive::Policy<Wire<S>> for Recv {
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
         wire: &'a mut Conn<'w, S>,
         bytes: crate::common::Received<'d>,
-        end: terminal::Both<'_, 'd, terminal::Error<'w, Wire<S>>>,
+        end: terminal::Both<'_, 'd, terminal::Error<'w, Wire<S>>, impl Target<'d>>,
     ) -> Option<Self::Native<'w, 'd>>
     where
         Wire<S>: 'w,
@@ -107,7 +107,7 @@ impl<S: Observe> receive::Policy<Wire<S>> for Recv {
 impl<S: Observe> eof::Eof<Wire<S>> for Recv {
     fn eof<'w, 'd: 'w, ID: Identity + 'w>(
         wire: &mut Conn<'w, S>,
-        end: terminal::Send<'_, 'd, terminal::Error<'w, Wire<S>>>,
+        end: terminal::Send<'_, 'd, terminal::Error<'w, Wire<S>>, impl Target<'d>>,
     ) where
         Wire<S>: 'w,
     {
@@ -166,7 +166,7 @@ impl<'w, S: Observe + 'w> Conn<'w, S> {
         &mut self,
         bytes: usize,
         output: T,
-        end: terminal::Both<'_, 'd, terminal::Error<'w, Wire<S>>>,
+        end: terminal::Both<'_, 'd, terminal::Error<'w, Wire<S>>, impl Target<'d>>,
     ) -> T {
         if self.state.observe(bytes).is_break() {
             let cause = terminal::Error::from_cause(Error::Protocol(self.cause));

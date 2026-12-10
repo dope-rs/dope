@@ -6,9 +6,12 @@ use dope::manifold::network::conn::event::ParkError;
 use dope::manifold::network::wire::domain;
 use dope::manifold::timing::Balanced;
 use dope::net::tcp::Tcp;
-use dope_fiber::net::{client::Plan, error::read::Read};
+use dope_fiber::net::{
+    client::Plan,
+    error::read::{Local, Read},
+};
+use dope_test::fibers::Reach as _;
 use dope_test::{
-    fibers,
     harness::{peer::TcpAcceptor, scenario, signals::Progress as _},
     reclaim::Reports,
 };
@@ -40,11 +43,8 @@ fn keeps_receive_rejection() {
                     .machine_in(domain::Local::new(&state), core.driver())
                     .expect("machine construction");
                 let peer = PROPAGATE
-                    .run_for(core, machine, scenario::TIMEOUT, |app| {
-                        let mut io = app
-                            .drive(port.handle().connect(addr))?
-                            .ok()
-                            .expect("connect");
+                    .run(core, machine, scenario::TIMEOUT, |app| {
+                        let mut io = app.drive((), port.connect(addr))?.ok().expect("connect");
                         let peer = listener
                             .accept_for(scenario::TIMEOUT)
                             .expect("accept")
@@ -55,27 +55,23 @@ fn keeps_receive_rejection() {
                         peer.write_wait(Some(scenario::TIMEOUT))
                             .expect("peer write timeout");
                         peer.write_all(b"p").expect("prefix");
-                        fibers::TEST
-                            .try_wait(app, &state.received.handle(), 1)
-                            .expect("receive prefix");
+                        app.reach(&state.received.handle(), 1);
                         peer.write_all(b"r").expect("registration input");
-                        fibers::TEST
-                            .try_wait(app, &state.rejected.handle(), 1)
-                            .expect("register rejection");
+                        app.reach(&state.rejected.handle(), 1);
                         let prefix = app
-                            .drive(io.read())?
+                            .drive((), io.read())?
                             .ok()
                             .flatten()
                             .expect("buffered prefix");
                         assert_eq!(prefix.as_ref(), b"p");
                         drop(prefix);
                         assert!(matches!(
-                            app.drive( io.read())?,
-                            Err(Read::Receive(ParkError::Register(
+                            app.drive( (), io.read())?,
+                            Err(Read::Local(Local::Receive(ParkError::Register(
                                 entry::Error::Index { index: 1, capacity }
-                            ))) if capacity == Capacity::fixed::<1>()
+                            )))) if capacity == Capacity::fixed::<1>()
                         ));
-                        assert!(matches!(app.drive(io.read())?, Ok(None)));
+                        assert!(matches!(app.drive((), io.read())?, Ok(None)));
                         Ok::<_, drive::Error>(peer)
                     })
                     .expect("quiescence")

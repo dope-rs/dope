@@ -186,6 +186,12 @@ pub enum InsertError<C> {
     Front { value: C, front: order::Front },
 }
 
+impl From<order::Front> for InsertError<()> {
+    fn from(front: order::Front) -> Self {
+        Self::Front { value: (), front }
+    }
+}
+
 impl Acquire {
     pub(in crate::reply) fn insert<C>(self, value: C) -> InsertError<C> {
         match self {

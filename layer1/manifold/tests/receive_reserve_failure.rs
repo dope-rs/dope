@@ -1,4 +1,6 @@
-use dope_core::executor::session::PROPAGATE;
+use dope_core::executor::{self, session::PROPAGATE};
+use dope_manifold::network::listener::native::Fixed;
+use dope_test::fibers::Reach as _;
 pub mod common;
 
 use std::time::Duration;
@@ -14,74 +16,41 @@ use dope_core::driver::{
 use dope_manifold::network::wire::domain;
 use dope_manifold::{
     app::{env::Bundle, receive},
-    network::listener::{self, topology::Layout},
+    network::listener::{self, handler::Application, topology::Layout},
     timing::Throughput,
 };
 use dope_net::tcp::Tcp;
 use dope_runtime::random::HashState;
 use dope_test::harness::Executor;
-use dope_test::{fibers, harness::peer::Peer, reclaim::Reports};
+use dope_test::{harness::peer::Peer, reclaim::Reports};
 
 #[test]
 fn batched_keeps_cause() {
-    for retry in [false, true] {
-        let config = One::config();
-        let layout = Layout::<KeyTag<0>, receive::Borrowed>::new(config.connections);
-        let runtime = claim::Needs::from_tree(&layout)
-            .expect("driver needs")
-            .resolve::<Throughput>()
-            .expect("driver layout");
-        let mut reports = Reports::new(runtime, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-        Executor((), runtime)
-            .try_run(&mut reports, |scope| {
-                let state = State::new(retry);
-                let hash = HashState::new(scope.driver(), listener::Domain::DEFAULT);
-                {
-                    let install =
-                        listener::Install::<KeyTag<0>, Bundle<Tcp, Wire, Throughput>, _>::new(
-                            config,
-                            domain::Local::new(&state),
-                        );
-                    let app = App::<receive::Borrowed>::new(&state);
-                    let watch = listener::Watch::new();
-                    let prepared = install
-                        .prepare::<_, _, _>(hash, scope.driver())
-                        .expect("install listener");
-                    let listener = prepared
-                        .build(app, &watch, scope.driver())
-                        .expect("install listener");
-
-                    let addr = listener.local_addr();
-                    let result =
-                        PROPAGATE.run_for(scope, listener, Duration::from_secs(2), |app| {
-                            let peer = Peer::at(addr).try_connect().expect("connect peer");
-                            peer.write_all(b"failure").expect("write receive");
-                            fibers::TEST
-                                .try_wait(app, &state.closed, 1)
-                                .expect("drive failed receive");
-                        });
-                    assert!(result.is_ok(), "finish failed receive");
-                };
-                state.check();
-            })
-            .expect("native lifecycle");
-        reports.closed().expect("retired descriptors");
-    }
+    keeps_cause::<receive::Borrowed>();
 }
 
 #[test]
 fn scoped_keeps_cause() {
+    keeps_cause::<receive::Scoped>();
+}
+
+fn keeps_cause<I: receive::Mode<Wire>>()
+where
+    for<'d> App<'d, I>: Application<'d, 'd, KeyTag<0>, Wire = Wire, Input = I, Native = Fixed>,
+    for<'watch, 'd> listener::Listener<'watch, 'd, 'd, KeyTag<0>, App<'d, I>, Bundle<Tcp, Wire, Throughput>>:
+        executor::raw::App<'d>,
+{
+    let config = One::config();
+    let layout = Layout::<KeyTag<0>, I>::new(config.connections);
+    let runtime = claim::Needs::from_tree(&layout)
+        .expect("driver needs")
+        .resolve::<Throughput>()
+        .expect("driver layout");
     for retry in [false, true] {
-        let config = One::config();
-        let layout = Layout::<KeyTag<0>, receive::Scoped>::new(config.connections);
-        let runtime = claim::Needs::from_tree(&layout)
-            .expect("driver needs")
-            .resolve::<Throughput>()
-            .expect("driver layout");
+        let state = State::new(retry);
         let mut reports = Reports::new(runtime, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
         Executor((), runtime)
             .try_run(&mut reports, |scope| {
-                let state = State::new(retry);
                 let hash = HashState::new(scope.driver(), listener::Domain::DEFAULT);
                 {
                     let install =
@@ -89,7 +58,7 @@ fn scoped_keeps_cause() {
                             config,
                             domain::Local::new(&state),
                         );
-                    let app = App::<receive::Scoped>::new(&state);
+                    let app = App::<I>::new(&state);
                     let watch = listener::Watch::new();
                     let prepared = install
                         .prepare::<_, _, _>(hash, scope.driver())
@@ -99,14 +68,11 @@ fn scoped_keeps_cause() {
                         .expect("install listener");
 
                     let addr = listener.local_addr();
-                    let result =
-                        PROPAGATE.run_for(scope, listener, Duration::from_secs(2), |app| {
-                            let peer = Peer::at(addr).try_connect().expect("connect peer");
-                            peer.write_all(b"failure").expect("write receive");
-                            fibers::TEST
-                                .try_wait(app, &state.closed, 1)
-                                .expect("drive failed receive");
-                        });
+                    let result = PROPAGATE.run(scope, listener, Duration::from_secs(2), |app| {
+                        let peer = Peer::at(addr).try_connect().expect("connect peer");
+                        peer.write_all(b"failure").expect("write receive");
+                        app.reach(&state.closed, 1);
+                    });
                     assert!(result.is_ok(), "finish failed receive");
                 };
                 state.check();

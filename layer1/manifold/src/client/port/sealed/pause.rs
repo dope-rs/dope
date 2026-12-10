@@ -40,13 +40,13 @@ impl<'entry, 'view, 'token, 'turn, 'd, B: data::raw::Payload<'d>, ID: Identity, 
         let conn = requests.connection();
         let slot = port.slot(conn)?;
         Some(Self {
-            bound: (slot, slot.state().suspend(conn)?),
+            bound: (slot.queue(), slot.state().suspend(conn)?),
             drain: requests,
         })
     }
 
     fn select(&mut self) -> Option<Head<'_, 'turn, 'd, Self>> {
-        let index = self.bound.0.queue().state().links.head()?;
+        let index = self.bound.0.state().links.head()?;
         let permit = self.drain.permit()?;
         Some(Head {
             source: self,
@@ -56,8 +56,7 @@ impl<'entry, 'view, 'token, 'turn, 'd, B: data::raw::Payload<'d>, ID: Identity, 
     }
 
     fn current(&self) -> ControlFlow<()> {
-        let (slot, proof) = self.bound;
-        if slot.state().is_suspended(proof) {
+        if self.bound.1.is_paused() {
             ControlFlow::Continue(())
         } else {
             ControlFlow::Break(())
@@ -65,8 +64,9 @@ impl<'entry, 'view, 'token, 'turn, 'd, B: data::raw::Payload<'d>, ID: Identity, 
     }
 
     pub fn head(&mut self) -> Option<(K, Head<'_, 'turn, 'd, Self>)> {
+        self.current().continue_value()?;
         let head = self.select()?;
-        let node = head.source.bound.0.queue().pool.store.node(head.index);
+        let node = head.source.bound.0.pool.store.node(head.index);
         let cell = head.source.drain.region.borrow(&node.cell);
         // SAFETY: the linked port head was published with both its value and its tag.
         let tag = unsafe { cell.value.assume_init_ref().1.assume_init() };
@@ -77,6 +77,10 @@ impl<'entry, 'view, 'token, 'turn, 'd, B: data::raw::Payload<'d>, ID: Identity, 
 impl<'d, B: data::raw::Payload<'d>, ID: Identity> Pause<'_, '_, '_, '_, 'd, B, ID> {
     pub fn advance(&mut self) -> ControlFlow<()> {
         self.current()?;
+        self.transfer()
+    }
+
+    pub(in crate::client::port) fn transfer(&mut self) -> ControlFlow<()> {
         let Some(head) = self.select() else {
             return ControlFlow::Break(());
         };
@@ -97,7 +101,7 @@ impl<'turn, 'd, B: data::raw::Payload<'d>, ID: Identity, K: Copy>
     }
 
     fn submit(self) -> ControlFlow<()> {
-        let queue = self.source.bound.0.queue();
+        let queue = self.source.bound.0;
         let drain = &mut *self.source.drain;
         let node = queue.pool.store.node(self.index);
         // SAFETY: this attached head retains its published geometry until it is unlinked.
@@ -130,7 +134,7 @@ impl<'turn, 'd, B: data::raw::Payload<'d>, ID: Identity, K: Copy>
 
     pub fn discard(self) -> ControlFlow<()> {
         self.source.current()?;
-        let queue = self.source.bound.0.queue();
+        let queue = self.source.bound.0;
         let node = queue.pool.store.node(self.index);
         let account = credit::Lane::new(queue).account();
         // SAFETY: the suspended generation still owns the head selected before region() was lent.
@@ -145,12 +149,8 @@ impl<'d, B: data::raw::Payload<'d>, ID: Identity, K: Copy> Drop
     for Pause<'_, '_, '_, '_, 'd, B, ID, K>
 {
     fn drop(&mut self) {
-        let (slot, proof) = self.bound;
-        let entry = slot.state();
-        entry.restore(proof);
-        if slot.queue().is_empty()
-            && matches!(entry.take_signal(proof), port::raw::Signal::Shutdown)
-        {
+        let (queue, proof) = self.bound;
+        if matches!(proof.restore(queue.is_empty()), port::raw::Signal::Shutdown) {
             self.drain.finish_write();
         }
     }

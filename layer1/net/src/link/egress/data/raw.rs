@@ -1,3 +1,5 @@
+use std::mem::MaybeUninit;
+
 use std::convert::Infallible;
 
 use o3::base::Either;
@@ -10,6 +12,7 @@ use o3::buffer::{
 };
 
 use crate::link::egress::data::{self, position, position::State as _};
+use crate::link::egress::{Charge, ResidentSize, WireBytes};
 
 /// # Safety
 /// Shared access fixes bytes, length, and charge; `resume` yields the admitted suffix.
@@ -25,10 +28,20 @@ pub unsafe trait Payload<'d> {
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
-    fn charge(&self) -> hold::Charge;
-    /// Returns the resident component of `charge()`.
+    /// Returns the ownership charge and, when requested, the exact wire length.
+    fn measure<const WIRE: bool>(&self) -> (usize, hold::Charge);
+    /// Measures retained bytes and, when requested, the exact wire length.
+    fn extent<const WIRE: bool>(&self) -> Charge {
+        let (wire, charge) = self.measure::<WIRE>();
+        Charge::new(
+            WireBytes::new(wire),
+            ResidentSize::new(charge.resident_bytes),
+        )
+    }
+
+    /// Returns the resident component of the ownership charge.
     fn retained(&self) -> usize {
-        self.charge().resident_bytes
+        self.extent::<false>().resident().get()
     }
 
     /// # Safety
@@ -91,13 +104,20 @@ unsafe impl<'d, T: Contiguous<'d>> Payload<'d> for T {
     }
 
     /// Borrowed and static owners have zero retained allocation charge.
-    fn charge(&self) -> hold::Charge {
+    fn measure<const WIRE: bool>(&self) -> (usize, hold::Charge) {
         let resident = self.resident();
-        if resident == 0 {
-            hold::Charge::from_commit(0, 0, 0)
+        let len = if WIRE || resident != 0 { self.len() } else { 0 };
+        let charge = if resident == 0 {
+            hold::Charge::default()
         } else {
-            hold::Charge::from_commit(self.as_ref().len(), resident, 1)
-        }
+            hold::Charge::from_commit(len, resident, 1)
+        };
+        (if WIRE { len } else { 0 }, charge)
+    }
+
+    fn extent<const WIRE: bool>(&self) -> Charge {
+        let wire = if WIRE { self.len() } else { 0 };
+        Charge::new(WireBytes::new(wire), ResidentSize::new(self.resident()))
     }
 
     unsafe fn resume(&self, _: &mut Self::Position, offset: data::Offset) -> Self::Cursor<'_> {
@@ -118,7 +138,7 @@ unsafe impl<'d> Payload<'d> for Infallible {
     fn len(&self) -> usize {
         match *self {}
     }
-    fn charge(&self) -> hold::Charge {
+    fn measure<const WIRE: bool>(&self) -> (usize, hold::Charge) {
         match *self {}
     }
 
@@ -140,12 +160,17 @@ unsafe impl<'source: 'd, 'd, I: Copy, R: Copy> Payload<'d> for segments::raw::Da
         segments::raw::Data::len(self).get()
     }
 
-    fn charge(&self) -> hold::Charge {
-        segments::raw::Data::charge(self)
+    fn measure<const WIRE: bool>(&self) -> (usize, hold::Charge) {
+        let wire = if WIRE { self.len().get() } else { 0 };
+        (wire, *self.write_charge(&mut MaybeUninit::uninit()))
     }
 
-    fn retained(&self) -> usize {
-        buffer::Residency::resident(self)
+    fn extent<const WIRE: bool>(&self) -> Charge {
+        let wire = if WIRE { Payload::len(self) } else { 0 };
+        Charge::new(
+            WireBytes::new(wire),
+            ResidentSize::new(buffer::Residency::resident(self)),
+        )
     }
 
     unsafe fn resume(
@@ -176,17 +201,17 @@ unsafe impl<'d, A: data::raw::Payload<'d>, B: data::raw::Payload<'d>> data::raw:
         }
     }
 
-    fn charge(&self) -> hold::Charge {
+    fn measure<const WIRE: bool>(&self) -> (usize, hold::Charge) {
         match self {
-            Self::Left(value) => value.charge(),
-            Self::Right(value) => value.charge(),
+            Self::Left(value) => value.measure::<WIRE>(),
+            Self::Right(value) => value.measure::<WIRE>(),
         }
     }
 
-    fn retained(&self) -> usize {
+    fn extent<const WIRE: bool>(&self) -> Charge {
         match self {
-            Self::Left(value) => value.retained(),
-            Self::Right(value) => value.retained(),
+            Self::Left(value) => value.extent::<WIRE>(),
+            Self::Right(value) => value.extent::<WIRE>(),
         }
     }
 

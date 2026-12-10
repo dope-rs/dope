@@ -1,4 +1,4 @@
-use std::{net, num::NonZero};
+use std::num::NonZero;
 use {
     dope_core::dope_sys::io::reactor::event::kind::{Recv, Send},
     o3::base::num::Epoch,
@@ -43,25 +43,17 @@ pub struct Prepared<
 }
 
 impl<'d, ID: Identity, B: buffer::raw::Source, M: send::Mode> Prepared<'d, ID, B, M> {
-    pub fn bind(
+    pub fn bind<'g: 'd, const UNFRAGMENTED: bool>(
         self,
-        addr: net::SocketAddr,
-        driver: &mut driver::Local<'d>,
-    ) -> Result<socket::raw::State<'d, ID, B, M>, creation::Error> {
-        self.open(Source::Bind(addr), driver)
-    }
-
-    pub fn open<'g: 'd>(
-        self,
-        source: Source<'g>,
+        source: impl Into<Source<'g>>,
         driver: &mut driver::Local<'d>,
     ) -> Result<socket::raw::State<'d, ID, B, M>, creation::Error> {
         let mut route = lease::Owner::try_reserve(driver).map_err(creation::Error::Route)?;
-        let bound = match source {
+        let bound = match source.into() {
             Source::Bind(addr) => Install::bind_udp(
                 route.driver(),
                 addr,
-                Config::for_datagram((addr.port() != 0).then_some(Reuse::Port)),
+                Config::<UNFRAGMENTED>::for_datagram((addr.port() != 0).then_some(Reuse::Port)),
             ),
             Source::Adopt(lease) => Install::adopt_routed(route.driver(), lease),
         };

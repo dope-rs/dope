@@ -162,7 +162,7 @@ pub(in crate::network::listener) fn resume<'watch, 'w, 'd: 'w, ID: Identity + 'd
                 break;
             }
             if !first && turn.app().permit().is_none() {
-                driver.driver_ref().ready().activate(ready);
+                ready.wake();
                 break;
             }
             if A::Input::replay((resident, recv), &mut call, egress, driver).is_break() {
@@ -171,15 +171,13 @@ pub(in crate::network::listener) fn resume<'watch, 'w, 'd: 'w, ID: Identity + 'd
             first = false;
             continue;
         }
-        let source = &resident.get().control;
-        if !source.terminal.has_eof()
-            && !(source.engine.recv.is_paused() && !source.terminal.is_read_done())
+        if resident.get().control.can_replay()
             && let Some(front) = recv.storage.prepare_pop()
         {
             let mut work = match Budget::<A::Wire>::reserve(turn.app(), !first) {
                 schedule::Capacity::Available(work) => work,
                 schedule::Capacity::Exhausted => {
-                    driver.driver_ref().ready().activate(ready);
+                    ready.wake();
                     break;
                 }
             };
@@ -208,51 +206,13 @@ pub(in crate::network::listener) fn resume<'watch, 'w, 'd: 'w, ID: Identity + 'd
                         Some(cause)
                     }
                 },
-                event::Completion::Eof(value) => {
-                    controls::replay::<true, ID, A::Wire, A::Input, (), _>(
-                        source,
-                        &mut recv,
-                        call.writer.pending,
-                        value,
-                        driver,
-                    )
-                }
-                event::Completion::Cancelled(value) => {
-                    controls::replay::<false, ID, A::Wire, A::Input, (), _>(
-                        source,
-                        &mut recv,
-                        call.writer.pending,
-                        value,
-                        driver,
-                    )
-                }
-                event::Completion::Exhausted(value) => {
-                    controls::replay::<false, ID, A::Wire, A::Input, (), _>(
-                        source,
-                        &mut recv,
-                        call.writer.pending,
-                        value,
-                        driver,
-                    )
-                }
-                event::Completion::Starved(value) => {
-                    controls::replay::<false, ID, A::Wire, A::Input, (), _>(
-                        source,
-                        &mut recv,
-                        call.writer.pending,
-                        value,
-                        driver,
-                    )
-                }
-                event::Completion::Failed(value) => {
-                    controls::replay::<false, ID, A::Wire, A::Input, (), _>(
-                        source,
-                        &mut recv,
-                        call.writer.pending,
-                        value,
-                        driver,
-                    )
-                }
+                event::Completion::Control(value) => controls::replay::<ID, A::Wire, A::Input, ()>(
+                    source,
+                    &mut recv,
+                    call.writer.pending,
+                    value,
+                    driver,
+                ),
             };
             if let Some(next) = next {
                 let _ =
@@ -304,27 +264,27 @@ pub(in crate::network::listener) fn done<
     A: handler::Application<'w, 'd, ID>,
     E: env::Spec<Wire = A::Wire>,
 {
-    let value = member.into_slot();
+    let (token, flow, value) = member.into_slot().into_inner().into_batch();
     let this = listener.project();
     let keys = *this.owner.pool.keys;
     let (slab, egress, mut call) = listener::Dispatch::parts(this, turn);
-    let token = value.token();
-    let flow = value.flow();
     if let Ok(key) = keys.parse(token)
         && let Ok((mut resident, mut recv)) = slab.try_entry(key.connection())
     {
         if let Some(next) = controls::control::<true, EOF, ID, A::Wire, A::Input, (), T>(
-            &mut resident.get_mut().control,
-            &mut recv,
-            call.writer.pending,
-            value,
+            (
+                &mut resident.get_mut().control,
+                &mut recv,
+                call.writer.pending,
+            ),
+            (token, flow, value),
             driver,
         ) {
             let _ = writer::received::<ID, A>(resident, recv, Err(next), &mut call, egress, driver);
         }
         return;
     }
-    driver.received(token, flow, T::result(value.data()));
+    driver.received(token, flow, value.result());
 }
 
 fn deliver<

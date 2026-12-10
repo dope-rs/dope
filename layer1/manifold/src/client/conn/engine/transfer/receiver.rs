@@ -12,6 +12,7 @@ use crate::{
         Destination,
         app::{self, resume::Mode},
         attempt,
+        close::Reason,
         conn::{
             self, claim,
             engine::{
@@ -27,7 +28,10 @@ use crate::{
     network::{
         conn::{
             event,
-            pool::recv::{delivery, storage::queue::Ops as _},
+            pool::{
+                self,
+                recv::{delivery, storage::queue::Ops as _},
+            },
         },
         wire::{
             self,
@@ -42,7 +46,7 @@ use dope_core::driver::{
     schedule::{self, ready},
 };
 use o3::mem::slot;
-use std::ops::ControlFlow;
+use std::{mem::MaybeUninit, ops::ControlFlow};
 
 type Delivery<'bytes, 'w, 'd, ID, N, W> = (
     slot::Occupied<'bytes, crate::Received<'d>>,
@@ -88,12 +92,12 @@ pub(in crate::client::conn::engine) fn read<
     F::Sink: end::Sink<'w, 'd, E::Wire, ID>,
 {
     let key = recv.rearm.key();
-    let paused = resident.get().control.engine.recv.is_paused();
-    let cancel = resident.get().control.engine.recv.has_cancel();
+    let flow = &resident.get().control.engine.recv;
+    let paused = flow.is_paused();
+    let cancel = flow.has_cancel();
     let done = 'receive: {
-        let parked;
         if let ControlFlow::Break(place) = recv.storage.park::<false>(paused, FRESH) {
-            parked = match place {
+            let parked = match place {
                 Ok(vacant) => {
                     vacant.append(event::Completion::Data(event::Data::new(
                         bytes.into_inner(),
@@ -110,84 +114,97 @@ pub(in crate::client::conn::engine) fn read<
                     event::ParkRecv::Failed(error)
                 }
             };
-        } else {
-            let control = &mut resident.get_mut().control;
-            let (input, receipt) = match delivery::read_native::<
-                ID,
-                E::Wire,
-                Owned,
-                <<E::Wire as wire::Spec>::Receive as Policy<E::Wire>>::Credit,
-                _,
-            >(
-                control, &mut recv, bytes, receipt, arm, io.runtime
-            ) {
-                Ok(delivery) => delivery,
-                Err(cause) => break 'receive Err(cause),
-            };
-            let queued = recv.storage.has_queued();
-            let conn = &mut **resident.get_mut();
-            conn.state.record_recv(driver.driver_ref().clock().now());
-            if matches!(
+            break 'receive Err(event::Disposition::Parked(parked));
+        }
+        let conn = &mut **resident.get_mut();
+        let mut output = MaybeUninit::uninit();
+        let (input, receipt) = match delivery::read_native::<
+            ID,
+            E::Wire,
+            Owned,
+            <<E::Wire as wire::Spec>::Receive as Policy<E::Wire>>::Credit,
+            _,
+        >(
+            &mut conn.control,
+            &mut recv,
+            bytes,
+            receipt,
+            arm,
+            io.runtime,
+            slot::raw::Vacant::new(&mut output),
+        ) {
+            Ok((input, receipt)) => (input.into_inner(), receipt),
+            Err(cause) => break 'receive Err(cause),
+        };
+        conn.state.record_recv(driver.driver_ref().clock().now());
+        let Some(active) = conn.state.phase.as_mut().filter(|_phase| {
+            !matches!(
                 conn.state.closing.state.get(),
                 Some(packed) if matches!(
                     packed.phase, conn::ClosePhase::Finalized | conn::ClosePhase::Claimed,
                 ),
-            ) {
-                drop(input);
-                drop(receipt);
-                break 'receive Ok(receive::Outcome::CloseAfter);
-            }
-            let id = conn::Id::from_key(key);
-            let ready = conn.control.io().wake_target();
-            let Some(active) = &mut conn.state.phase else {
-                drop(input);
-                drop(receipt);
-                break 'receive Ok(receive::Outcome::CloseAfter);
+            )
+        }) else {
+            drop(input);
+            drop(receipt);
+            break 'receive Ok(receive::Outcome::CloseAfter);
+        };
+        let queued = recv.storage.has_queued();
+        let id = conn::Id::from_key(key);
+        let ready = conn.control.io().wake_target();
+        let receipt =
+            match <<E::Wire as wire::Spec>::Receive as Policy<E::Wire>>::Publication::OBSERVE {
+                Some(observe) => observe.publish(receipt),
+                None => {
+                    drop(receipt);
+                    <N::Continuation as Mode<'w, 'd, E::Wire, N, ID>>::Observation::receipt(
+                        &state.app,
+                        id,
+                        &active.conn.conn_state,
+                        driver.context().region_token(),
+                    )
+                }
             };
-            let receipt =
-                match <<E::Wire as wire::Spec>::Receive as Policy<E::Wire>>::Publication::OBSERVE {
-                    Some(observe) => observe.publish(receipt),
-                    None => {
-                        drop(receipt);
-                        <N::Continuation as Mode<'w, 'd, E::Wire, N, ID>>::Observation::receipt(
-                            &state.app,
-                            id,
-                            &active.conn.conn_state,
-                            driver.context().region_token(),
-                        )
-                    }
-                };
-            let result = <N::Continuation as Mode<'w, 'd, E::Wire, N, ID>>::receive(
-                (&mut state.app, &state.ingress, &mut active.conn),
-                (
-                    &mut conn.control,
-                    &mut conn.state.closing,
-                    &mut conn.state.work,
-                    &mut recv.rearm,
-                    io.pending.bound(key),
-                    queued,
-                ),
-                input,
-                receipt,
-                turn.reborrow().app(),
-                Destination {
-                    id,
-                    ready,
-                    pool: &io.egress.lanes.pool,
-                },
-                driver.context(),
-            );
-            let done = match result {
-                Err(error) => receive::Outcome::Failed(error),
-                Ok(()) if conn.state.closing.is_closing() => receive::Outcome::CloseAfter,
-                Ok(()) => receive::Outcome::Continue,
-            };
-            let urgency = gate::take_urgency(&mut conn.control, &mut conn.state.closing);
-            let Some(pair) = after_app(
+        let result = <N::Continuation as Mode<'w, 'd, E::Wire, N, ID>>::receive::<FRESH>(
+            (&mut state.app, &state.ingress, &mut active.conn),
+            (
+                &mut conn.control,
+                &mut conn.state.closing,
+                &mut conn.state.work,
+                &mut recv.rearm,
+                io.pending.bound(key),
+                queued,
+            ),
+            input,
+            receipt,
+            turn.reborrow().app(),
+            Destination {
+                id,
+                ready,
+                pool: &io.egress.lanes.pool,
+            },
+            driver.context(),
+        );
+        let done = match result {
+            Err(error) => receive::Outcome::Failed(error),
+            Ok(()) if conn.state.closing.is_closing() => receive::Outcome::CloseAfter,
+            Ok(()) => receive::Outcome::Continue,
+        };
+        let urgency = gate::take_urgency(&mut conn.control, &mut conn.state.closing);
+        if let Some(reason) = after_app(
+            state,
+            target,
+            (conn, key),
+            (urgency, &done, queued),
+            io.reborrow(),
+            turn.reborrow(),
+            driver,
+        ) {
+            let Some(pair) = close_entry::<true, _, _, _, _, _, _>(
                 state,
                 target,
                 (resident, recv),
-                (urgency, &done, queued),
+                reason,
                 io.reborrow(),
                 turn.reborrow(),
                 driver,
@@ -195,22 +212,21 @@ pub(in crate::client::conn::engine) fn read<
                 return;
             };
             (resident, recv) = pair;
-            break 'receive Ok(done);
         }
-        Err(event::Disposition::Parked(parked))
+        Ok(done)
     };
     let _ = finish(state, target, (resident, recv), done, io, turn, driver);
 }
 
-pub(in crate::client::conn::engine) fn after_app<'a, 'w, 'd: 'w, ID, N, S, E, X, F>(
+pub(in crate::client::conn::engine) fn after_app<'w, 'd: 'w, ID, N, S, E, X, F>(
     state: &mut engine::State<'w, 'd, ID, N, S, E, X, F>,
     target: ready::Target<'d>,
-    (mut resident, recv): engine::Selected<'a, 'w, 'd, ID, N, E::Wire>,
+    (conn, key): (&mut engine::Slot<'w, 'd, ID, N, E::Wire>, pool::Key<'d, ID>),
     (urgency, outcome, queued): (claim::Urgency, &receive::Outcome, bool),
     io: engine::Io<'_, 'w, 'd, ID, N::Send, E::Wire>,
     turn: schedule::Turn<'_, 'd>,
     driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-) -> Option<engine::Selected<'a, 'w, 'd, ID, N, E::Wire>>
+) -> Option<Reason>
 where
     ID: Identity + 'd,
     E: env::Spec,
@@ -227,11 +243,11 @@ where
     if matches!(urgency, claim::Urgency::Deferred)
         && !matches!(outcome, receive::Outcome::Failed(_))
     {
-        let key = recv.rearm.key();
         let (lane, queue) = io.egress.lanes.bind_mut(key);
+        let core = driver.context();
         send::submit(
             state,
-            resident.get_mut(),
+            conn,
             (
                 io.pending.bound(key),
                 lane,
@@ -242,19 +258,9 @@ where
             target,
             queued,
             turn.reborrow(),
-            driver.context(),
+            core,
         );
-        if let Some(reason) = gate::ready(&state.app, &**resident.get(), driver.context()) {
-            return close_entry::<true, _, _, _, _, _, _>(
-                state,
-                target,
-                (resident, recv),
-                reason,
-                io,
-                turn,
-                driver,
-            );
-        }
+        return gate::ready(&state.app, conn, core);
     }
-    Some((resident, recv))
+    None
 }

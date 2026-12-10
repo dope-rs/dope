@@ -1,18 +1,14 @@
-use dope_test::harness::Executor;
+use dope_test::{fibers::Harness, harness::Executor};
 use std::{cell::Cell, mem::MaybeUninit, pin::Pin, rc::Rc};
 
-use dope::core::driver::{
-    route::{KeyTag, indices::SlotIndex},
-    schedule::ready::Readiness,
-    settings::Config,
-};
+use dope::core::driver::{schedule::ready::Readiness, settings::Config};
 use dope::core::executor::task::{
     Ready,
     context::{Context, wake::RootWaker},
 };
 use dope::manifold::timing::Throughput;
 use dope_test::{alloc, alloc::Tracker};
-use o3::{base::num::Epoch, depot::array::Len, mem::slot::raw::Vacant};
+use o3::{depot::array::Len, mem::slot::raw::Vacant};
 
 pub mod common;
 
@@ -32,12 +28,7 @@ fn self_wake_waits_for_turn() {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
-            let core = driver.driver_ref();
-            let targets = core.targets::<KeyTag<0>>();
-            let root = core
-                .ready()
-                .make_slot(targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch());
-            let root = (root).expect("ready slot");
+            let root = Harness::try_root(driver.driver_ref()).expect("ready slot");
             let target = root.target();
             let polls = Rc::new(Cell::new(0));
             let mut storage = MaybeUninit::uninit();
@@ -82,12 +73,7 @@ fn polls_ready_members() {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
-            let core = driver.driver_ref();
-            let targets = core.targets::<KeyTag<0>>();
-            let root = core
-                .ready()
-                .make_slot(targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch());
-            let root = (root).expect("ready slot");
+            let root = Harness::try_root(driver.driver_ref()).expect("ready slot");
             let target = root.target();
             let parent = RootWaker::from(target);
             let polls1 = Rc::new(Cell::new(0));
@@ -96,9 +82,10 @@ fn polls_ready_members() {
             let wake2 = Rc::new(Cell::new(None));
             let mut storage = MaybeUninit::uninit();
             let group = Group::<WakeProbe<'_>, 2>::try_new(Vacant::new(&mut storage), parent);
-            let group = (group).expect("group allocation");
-            group.with_pin(|mut group| {
-                let (allocs, bytes) = Tracker::during(|| {
+            let mut group = (group).expect("group allocation");
+            let mut group = Pin::new(group.get_mut());
+            {
+                Tracker::no_alloc(|| {
                     for (polls, wake) in [(&polls1, &wake1), (&polls2, &wake2)] {
                         group
                             .as_mut()
@@ -110,7 +97,6 @@ fn polls_ready_members() {
                             });
                     }
                 });
-                assert_eq!((allocs, bytes), (0, 0));
                 assert_eq!((polls1.get(), polls2.get()), (0, 0));
                 assert!(matches!(root.take(), Readiness::Ready));
 
@@ -139,7 +125,7 @@ fn polls_ready_members() {
                     drop(report);
                     assert_eq!((polls1.get(), polls2.get()), (2, 1));
                 };
-            });
+            }
         })
         .expect("native lifecycle");
 }
@@ -151,12 +137,7 @@ fn stale_wake_misses_reuse() {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
-            let core = driver.driver_ref();
-            let targets = core.targets::<KeyTag<0>>();
-            let root = core
-                .ready()
-                .make_slot(targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch());
-            let root = (root).expect("ready slot");
+            let root = Harness::try_root(driver.driver_ref()).expect("ready slot");
             let target = root.target();
             let parent = RootWaker::from(target);
             let stale = Rc::new(Cell::new(None));
@@ -261,12 +242,7 @@ fn hot_path_allocates_none() {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
-            let core = driver.driver_ref();
-            let targets = core.targets::<KeyTag<0>>();
-            let root = core
-                .ready()
-                .make_slot(targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch());
-            let root = (root).expect("ready slot");
+            let root = Harness::try_root(driver.driver_ref()).expect("ready slot");
             let target = root.target();
             let parent = RootWaker::from(target);
             let mut storage = MaybeUninit::uninit();

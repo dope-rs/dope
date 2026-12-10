@@ -1,9 +1,29 @@
-use dope_core::driver::settings;
+use dope_core::driver::{
+    route::Identity,
+    settings::{self, claim, errors},
+};
 use o3::base::time::Positive;
+use std::marker::PhantomData;
 
 pub mod interval;
 pub(crate) mod timer;
 pub mod watchdog;
+
+/// Startup resources for a timer route.
+pub struct TimerLayout<ID: Identity>(PhantomData<fn() -> ID>);
+
+impl<ID: Identity> TimerLayout<ID> {
+    pub const NEW: Self = Self(PhantomData);
+}
+
+impl<ID: Identity> settings::Resource for TimerLayout<ID> {
+    fn include_in(&self, needs: claim::Needs) -> Result<claim::Needs, errors::Claim> {
+        needs.include(
+            claim::Claim::new(settings::Routes::singleton::<ID>())
+                .schedule(settings::Schedule::fixed::<1, 1>()),
+        )
+    }
+}
 
 pub trait Policy {
     const CONNECT_DEADLINE: Positive;

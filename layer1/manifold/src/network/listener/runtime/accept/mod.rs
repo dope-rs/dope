@@ -1,144 +1,140 @@
-use dope_core::dope_sys::io::reactor::event::{Report, kind};
-use std::pin;
+use std::{net::IpAddr, ops::ControlFlow, pin::Pin, task::Poll};
 
-use crate::network::conn::pool;
 use dope_core::{
-    Backend,
-    dope_sys::io::socket::accept::Source,
+    dope_sys::io::{reactor::event::Report, socket::addr},
     driver::{
+        self,
         life::{self, finish},
+        result::SubmitError,
         retained::flight,
-        route::{self, Identity, indices, table},
-        schedule::{self, clock},
+        route::{self, Identity, indices::Edge, table::conn::Capacity},
+        schedule::clock,
     },
-    io::{fd::handles, socket::option},
+    io::socket::pending::Cause,
 };
 use dope_runtime::random;
-use o3::{alloc, base::time::Positive};
-type Route<ID> = <ID as route::Materialize<kind::Accept>>::With;
-type Binding<'n, 'd, ID> = (Accept<'n, 'd, ID, ()>, flight::Need<Route<ID>>);
-
-use sealed::peers::{Full, Peers};
-use table::conn::Capacity;
+use o3::{
+    alloc,
+    base::{num::Epoch, time::Positive},
+    depot::capacity::Count,
+};
 
 use crate::{
-    app::{creation, env::quota::PerIp},
-    network::listener::{AcceptError, Watch, handler::Application},
+    app::{
+        creation,
+        env::{self, quota::PerIp},
+    },
+    network::{
+        conn::pool,
+        listener::{self, AcceptError, Watch, handler, native},
+    },
 };
+use sealed::peers::Peers;
 
 pub(in crate::network::listener) mod mode;
 pub(in crate::network::listener) mod open;
+pub(in crate::network::listener) mod raw;
 pub(in crate::network::listener) mod sealed;
+
+type Offered<S, E> = Result<(S, Result<Option<IpAddr>, addr::Error>), E>;
+type Tuned<C, B> = Result<(C, Poll<Result<(), Cause>>), (B, dope_core::Errno)>;
+
+type Slots<'d, ID, N> = flight::raw::Slots<'d, <N as raw::Source>::Route<ID>>;
+type Binding<'n, 'd, ID, N> = (
+    Accept<'n, 'd, ID, N, ()>,
+    flight::Need<<N as raw::Source>::Route<ID>>,
+);
 
 #[repr(transparent)]
 pub(in crate::network::listener) struct Admission<'d, ID: Identity>(pool::Physical<'d, ID>);
 
-enum Rejection<E> {
-    Unavailable,
-    IdentityExhausted,
-    Peer(Full),
-    Application(E),
-}
-
-const MAX_ONESHOT_LANES: usize = {
-    let native = <Backend as Source>::MAX_IN_FLIGHT.get();
-    if native < schedule::LIMIT {
-        native
-    } else {
-        schedule::LIMIT
-    }
-};
 const RETRY_DELAY: Positive = Positive::from_millis::<10>();
-const _: () = assert!(MAX_ONESHOT_LANES <= u16::MAX as usize);
-#[pin_project::pin_project(!Unpin)]
+
+#[pin_project::pin_project(!Unpin, project = Fields)]
 pub(in crate::network::listener) struct Accept<
     'n,
     'd,
     ID: Identity,
-    F = flight::raw::Slots<'d, Route<ID>>,
+    N: native::Policy,
+    F = Slots<'d, ID, N>,
 > {
-    #[pin]
-    pub(in crate::network::listener) fd: Option<handles::Descriptor<'d>>,
-    pub(in crate::network::listener) flights: F,
-    pub(in crate::network::listener) mode: mode::Mode<'d, ID>,
+    fd: Option<N::Listener<'d, ID>>,
+    flights: F,
+    mode: N::State<'d, ID>,
     capacity: Capacity,
-    options: option::Set,
     quota: Option<Peers<'d, ID>>,
     pub(in crate::network::listener) watch: &'n Watch<'d>,
     pub(in crate::network::listener) retry: Option<clock::Deadline<'d>>,
 }
 
-pub(in crate::network::listener) struct Prepared<'d, ID: Identity> {
+pub(in crate::network::listener) struct Prepared<'d, ID: Identity, N: native::Policy> {
     capacity: Capacity,
+    pub(in crate::network::listener) permit: N::Reservation<'d, ID>,
+    peer_address: bool,
     quota: Option<Peers<'d, ID>>,
 }
 
-impl<'d, ID: Identity> Prepared<'d, ID> {
+impl<'d, ID: Identity, N: native::Policy> Prepared<'d, ID, N> {
     pub(in crate::network::listener) fn try_new(
         capacity: Capacity,
         policy: PerIp,
         hash: random::HashState<'d>,
+        driver: driver::Reference<'d>,
     ) -> Result<Self, creation::Error> {
+        let (permit, maximum) = N::reserve::<ID>(driver)?;
+        let actual = capacity.entries().get();
+        if actual > maximum {
+            return Err(creation::Error::Config(
+                crate::ConfigError::ListenerAcceptCapacity { actual, maximum },
+            ));
+        }
+        let limit = policy.limit();
         Ok(Self {
             capacity,
-            quota: match policy.limit() {
-                Some(limit) => Some(Peers::try_new(capacity.into(), limit, hash)?),
-                None => None,
+            permit,
+            peer_address: limit.is_some(),
+            quota: match limit {
+                Some(limit) if limit < capacity.count() => Some(
+                    Peers::try_new(capacity, limit, hash).map_err(creation::Error::Allocation)?,
+                ),
+                _ => None,
             },
         })
     }
 
-    pub(in crate::network::listener) fn bind<'n, 'w, A>(
+    pub(in crate::network::listener) fn bind<'n>(
         self,
-        fd: handles::Descriptor<'d>,
-        opts: option::Set,
+        fd: N::Listener<'d, ID>,
+        peer: bool,
         watch: &'n Watch<'d>,
-    ) -> Result<Binding<'n, 'd, ID>, alloc::Error>
-    where
-        'd: 'w,
-        A: Application<'w, 'd, ID>,
-    {
-        let Prepared { capacity, quota } = self;
-        let total = table::Capacity::from(capacity);
-        let edge = indices::Edge::from(capacity);
-        let routes = fd.driver().targets::<Route<ID>>();
-        let (flights, mode) = if A::PEER_ADDRESS || quota.is_some() {
-            let cap = total.count().get().min(MAX_ONESHOT_LANES) as u16;
-            let flights = flight::Need::new(flight::Capacity::capped::<MAX_ONESHOT_LANES>(total));
-            (flights, mode::Mode::try_oneshot(routes, edge, cap)?)
-        } else {
-            (
-                flight::Need::new(flight::Capacity::fixed::<1>()),
-                mode::Mode::multishot(routes, edge),
-            )
-        };
+        driver: driver::Reference<'d>,
+    ) -> Result<Binding<'n, 'd, ID, N>, alloc::Error> {
+        let (mode, need) = N::prepare::<ID>(driver, self.capacity, peer || self.peer_address)?;
         Ok((
             Accept {
                 fd: Some(fd),
                 flights: (),
                 mode,
-                capacity,
-                options: opts,
-                quota,
+                capacity: self.capacity,
+                quota: self.quota,
                 watch,
                 retry: None,
             },
-            flights,
+            need,
         ))
     }
 }
 
-impl<'n, 'd, ID: Identity> Accept<'n, 'd, ID, ()> {
+impl<'n, 'd, ID: Identity, N: native::Policy> Accept<'n, 'd, ID, N, ()> {
     pub(in crate::network::listener) fn commit(
         self,
-        flights: flight::raw::Slots<'d, Route<ID>>,
-    ) -> Accept<'n, 'd, ID> {
+        flights: Slots<'d, ID, N>,
+    ) -> Accept<'n, 'd, ID, N> {
         let Self {
             fd,
             flights: (),
             mode,
             capacity,
-            options,
             quota,
             watch,
             retry,
@@ -148,7 +144,6 @@ impl<'n, 'd, ID: Identity> Accept<'n, 'd, ID, ()> {
             flights,
             mode,
             capacity,
-            options,
             quota,
             watch,
             retry,
@@ -156,71 +151,122 @@ impl<'n, 'd, ID: Identity> Accept<'n, 'd, ID, ()> {
     }
 }
 
-impl<'d, ID: Identity> Accept<'_, 'd, ID> {
-    pub(in crate::network::listener) fn failed(self: pin::Pin<&mut Self>, error: AcceptError) {
-        self.project().watch.record(error);
-    }
-
-    pub(in crate::network::listener) const fn options(&self) -> option::Set {
-        self.options
+impl<'d, ID: Identity, N: native::Policy> Accept<'_, 'd, ID, N> {
+    pub(in crate::network::listener) fn failed(self: Pin<&mut Self>, error: AcceptError) {
+        self.watch.record(error);
     }
 
     pub(in crate::network::listener) fn stop_accept(
-        mut self: pin::Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) {
         let this = self.as_mut().project();
         *this.retry = None;
-        this.mode.stop(driver);
-        self.retire();
+        raw::Control::stop(this.mode, driver);
+        self.retire(driver);
     }
 
-    pub(in crate::network::listener) fn retire(self: pin::Pin<&mut Self>) {
-        if self.mode.is_stopped() && self.mode.in_flight() == 0 {
-            drop(self.project().fd.get_mut().take());
+    fn retire(
+        self: Pin<&mut Self>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
+    ) {
+        if raw::Control::is_stopped(&self.mode) && !raw::Control::is_active(&self.mode) {
+            let this = self.project();
+            if let Some(fd) = this.fd.take()
+                && let Some(error) = N::close::<ID>(fd)
+            {
+                driver.close_error(edge::<ID>(driver.driver_ref(), *this.capacity), error);
+            }
         }
     }
 
     fn defer(
-        mut self: pin::Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         now: clock::Moment<'d>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) {
-        if self.mode.is_stopped() {
-            return;
+        if !raw::Control::is_stopped(&self.mode) {
+            *self.as_mut().project().retry = Some(now.clamp_add(RETRY_DELAY));
+            self.pause(driver);
         }
-        *self.as_mut().project().retry = Some(now.clamp_add(RETRY_DELAY));
-        self.pause(driver);
     }
 
-    pub(in crate::network::listener) fn pause(
-        self: pin::Pin<&mut Self>,
+    fn pause(
+        self: Pin<&mut Self>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) {
-        if let mode::Mode::Multishot { arm, .. } = self.project().mode {
+        if let Some(arm) = raw::Control::multishot(self.project().mode) {
             arm.stop(driver);
         }
     }
 
     pub(in crate::network::listener) fn is_active(&self) -> bool {
-        self.mode.in_flight() != 0
+        raw::Control::is_active(&self.mode)
     }
 
     pub(in crate::network::listener) fn finish(
-        self: pin::Pin<&mut Self>,
+        self: Pin<&mut Self>,
+        driver: driver::Reference<'d>,
         proof: &mut finish::Finish<'_, 'd, impl Report<Event = crate::Reported>>,
     ) {
         let this = self.project();
         *this.retry = None;
-        this.mode.finish(proof);
+        raw::Control::finish(this.mode, proof);
+        if let Some(fd) = this.fd.take()
+            && let Some(error) = N::close::<ID>(fd)
+        {
+            proof.close_error(edge::<ID>(driver, *this.capacity), error);
+        }
     }
 
-    pub(in crate::network::listener) fn release(
-        self: pin::Pin<&mut Self>,
-        admit: Admission<'d, ID>,
-    ) {
+    pub(in crate::network::listener) fn release(self: Pin<&mut Self>, admit: Admission<'d, ID>) {
         if let Some(peers) = self.project().quota {
             peers.release(admit);
         }
     }
+
+    pub(in crate::network::listener) fn progress(
+        &self,
+        room: Count,
+        driver: driver::Reference<'d>,
+    ) -> ControlFlow<(), bool> {
+        if self.fd.is_none() {
+            return ControlFlow::Continue(false);
+        }
+        raw::Control::progress(&self.mode, room, self.retry.is_some(), driver)
+    }
+
+    fn is_due(self: Pin<&mut Self>, clock: clock::Clock<'_, 'd>) -> bool {
+        let retry = self.project().retry;
+        match *retry {
+            Some(until) if !until.is_due(clock.now()) => false,
+            Some(_) => {
+                *retry = None;
+                true
+            }
+            None => true,
+        }
+    }
+}
+
+fn submit_failed<'w, 'd: 'w, ID, A, E>(
+    mut root: Pin<&mut listener::Listener<'_, 'w, 'd, ID, A, E>>,
+    error: SubmitError,
+    driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
+) where
+    ID: Identity + 'd,
+    A: handler::Application<'w, 'd, ID>,
+    E: env::Spec<Wire = A::Wire>,
+{
+    root.as_mut()
+        .project()
+        .accept
+        .failed(AcceptError::Submit(error));
+    root.seal(driver);
+}
+
+fn edge<'d, ID: Identity>(driver: driver::Reference<'d>, cap: Capacity) -> route::Target<'d, ID> {
+    driver
+        .targets()
+        .bind(Edge::from(cap).slot(), Epoch::INITIAL)
 }

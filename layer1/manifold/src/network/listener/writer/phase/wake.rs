@@ -1,18 +1,17 @@
-use crate::network::listener::handler::events;
+use crate::client::conn::Transmit;
+use crate::network::conn::Cause;
+use crate::network::listener::{Send, handler::events::Sent as _};
 use crate::network::{
     conn::{
         egress::{self, storage},
         event,
-        pool::send,
+        pool::send::sealed,
         slot::transmit::{self, graceful, outcome},
     },
     listener::{
-        self,
-        conn::{self, deadline::Kind},
-        handler,
-        writer::{flow, memory},
+        self, conn, handler,
+        writer::{flow, memory, phase},
     },
-    wire::send::reclaim,
 };
 use dope_core::driver::{self, route::Identity};
 use o3::depot::arena::pool::recycle;
@@ -30,7 +29,7 @@ impl Wake {
         self,
         mut app: pin::Pin<&mut A>,
         app_conn: &mut A::Conn,
-        mut scope: conn::Ctx<'scope, 'w, 'd, ID, A::Wire, A::Egress, A::EgressTag, A::EgressMode>,
+        mut scope: listener::Context<'scope, 'w, 'd, ID, A>,
         slots: &recycle::Store<storage::Entry<'d, { listener::IOV_CAP }>>,
         driver: &mut driver::Local<'d>,
     ) -> Option<flow::Flow>
@@ -38,12 +37,14 @@ impl Wake {
         ID: Identity + 'd,
         A: handler::Application<'w, 'd, ID>,
     {
-        let key = scope.source.key();
+        let key = scope.egress.native.source.key();
         let result = 'send: {
             let flow = match self {
                 Self::Maintenance(flow) => {
-                    if let Some(timer) = scope.schedule.as_deref_mut() {
-                        timer.ensure_send(scope.source, driver.driver_ref().clock().now());
+                    if !matches!(flow, flow::Flow::Inflight | flow::Flow::Done)
+                        && let Some(timer) = scope.schedule.as_deref_mut()
+                    {
+                        timer.ensure_send(scope.egress.native.source, driver.driver_ref());
                     };
                     flow
                 }
@@ -51,148 +52,152 @@ impl Wake {
                     if matches!(self, Self::Progress)
                         && let Some(timer) = scope.schedule.as_deref_mut()
                     {
-                        timer.progress(scope.source, driver.driver_ref().clock().now());
+                        timer.progress(
+                            scope.egress.native.source,
+                            driver.driver_ref().clock().now(),
+                        );
                     }
-                    if scope.source.io().is_closing() {
-                        break 'send Ok(flow::Flow::Clear);
+                    if scope.egress.native.source.io().is_closing() {
+                        break 'send Ok(None);
                     }
                     flow::current(
-                        &scope.source.send_status(),
-                        &scope.state.send,
-                        scope.queue.pending(),
+                        &scope.egress.native.source.send_status(),
+                        &scope.egress.native.state.send,
+                        scope.egress.queue.pending(),
                     )
                     .retry()
                 }
             };
-            match flow {
-                flow::Flow::Inflight => Ok(flow::Flow::Inflight),
-                flow::Flow::Done => Ok(flow::Flow::Done),
-                flow::Flow::Plain => match memory::raw::advance_send(
-                    scope.source,
-                    &mut scope.state.send,
-                    scope.slots,
-                    scope.pending,
-                    driver,
-                ) {
-                    outcome::Progress::Submitted => Ok(flow::Flow::Inflight),
-                    outcome::Progress::Idle
-                    | outcome::Progress::Ended
-                    | outcome::Progress::Discarded
-                    | outcome::Progress::Rejected(_) => Ok(flow::current(
-                        &scope.source.send_status(),
-                        &scope.state.send,
-                        scope.queue.pending(),
-                    )),
-                },
+            let inflight = match flow {
+                flow::Flow::Inflight => return Some(flow),
+                flow::Flow::Done => break 'send Ok(Some(flow)),
+                flow::Flow::Plain => {
+                    memory::raw::DirectSlot::resume(&mut scope.egress.native, driver).is_break()
+                }
                 flow::Flow::Stalled | flow::Flow::Held | flow::Flow::Clear => {
-                    let from = scope.state.send.source();
-                    let progress =
-                        graceful::flush(scope.source, scope.slots, driver, key.target(), from);
-                    scope
-                        .pending
-                        .wait_send(scope.source.send_status().is_waiting());
+                    let from = scope.egress.native.state.send.source();
+                    let progress = graceful::flush::<false, _, _>(
+                        scope.egress.native.source,
+                        scope.egress.native.slots,
+                        driver,
+                        key.target(),
+                        from,
+                    );
+                    scope.egress.native.pending.wait_send::<A::Wire>(
+                        scope.egress.native.source.send_status().is_waiting(),
+                    );
                     match progress {
-                        outcome::Progress::Submitted => Ok(flow::Flow::Inflight),
-                        outcome::Progress::Idle
-                        | outcome::Progress::Ended
-                        | outcome::Progress::Discarded => Ok(flow::current(
-                            &scope.source.send_status(),
-                            &scope.state.send,
-                            scope.queue.pending(),
-                        )),
                         outcome::Progress::Rejected(error) => {
-                            scope.source.discard();
+                            scope.egress.native.source.discard(Cause::Capacity);
                             let failure = event::SendSource::from(Some(from)).failure(error);
-                            Err(conn::Transmit::Rejected(failure))
+                            break 'send Err(conn::Transmit::Send(Transmit::Rejected(failure)));
                         }
+                        outcome::Progress::Submitted => true,
+                        _ if matches!(flow, flow::Flow::Clear)
+                            && !matches!(self, Self::Maintenance(_)) =>
+                        {
+                            let flow = match scope.egress.native.source.send_status().retention() {
+                                outcome::Retention::Clear => flow::Flow::Clear,
+                                outcome::Retention::Held => flow::Flow::Held,
+                            };
+                            break 'send Ok(Some(flow));
+                        }
+                        _ => false,
                     }
                 }
                 flow::Flow::Deferred => {
-                    let done = match send::raw::submit_queue(
-                        scope.source,
-                        &mut scope.state.send.descriptor,
-                        scope.queue,
+                    let done = match sealed::submit_queue(
+                        scope.egress.native.source,
+                        &mut scope.egress.native.state.send.descriptor,
+                        scope.egress.queue,
                         slots,
-                        scope.slots,
+                        scope.egress.native.slots,
                         driver,
                     ) {
                         ControlFlow::Break(done) => done,
-                        ControlFlow::Continue((advance, head, bytes)) => {
+                        ControlFlow::Continue((head, bytes)) => {
                             listener::raw::acknowledge(
                                 app.as_mut(),
                                 key,
-                                scope.queue,
+                                scope.egress.queue,
                                 (head, bytes),
-                                &scope.writes.headers,
+                                &scope.egress.writes.headers,
                                 driver,
                             );
-                            match advance {
-                                reclaim::Advance::Ready if !scope.queue.is_empty() => {
-                                    transmit::Attempt::Runnable(advance)
-                                }
-                                _ => transmit::Attempt::Quiescent(advance),
-                            }
+                            transmit::Attempt::Reclaimed(scope.egress.queue.pending())
                         }
                     };
+                    let status = scope.egress.native.source.send_status();
                     scope
+                        .egress
+                        .native
                         .pending
-                        .wait_send(scope.source.send_status().is_waiting());
-                    match done {
-                        transmit::Attempt::Runnable(
-                            reclaim::Advance::Idle | reclaim::Advance::Ready,
-                        ) => Ok(flow::Flow::Deferred),
-                        transmit::Attempt::Waiting => {
-                            if scope.source.send_status().is_inflight() {
-                                Ok(flow::Flow::Inflight)
-                            } else {
-                                Ok(flow::Flow::Clear)
-                            }
+                        .wait_send::<A::Wire>(status.is_waiting());
+                    break 'send match done {
+                        transmit::Attempt::Runnable
+                        | transmit::Attempt::Reclaimed(egress::Pending::Present) => {
+                            Ok(Some(flow::Flow::Deferred))
                         }
-                        transmit::Attempt::Quiescent(
-                            reclaim::Advance::Idle | reclaim::Advance::Ready,
-                        ) => Ok(flow::Flow::Clear),
-                        transmit::Attempt::Invalid(error) => Err(conn::Transmit::Invalid(error)),
-                        transmit::Attempt::Rejected(
-                            failure,
-                            reclaim::Advance::Idle | reclaim::Advance::Ready,
-                        ) => Err(conn::Transmit::Rejected(failure)),
-                    }
+                        transmit::Attempt::Waiting => {
+                            Ok(status.is_inflight().then_some(flow::Flow::Inflight))
+                        }
+                        transmit::Attempt::Quiescent
+                        | transmit::Attempt::Reclaimed(egress::Pending::Absent) => Ok(None),
+                        transmit::Attempt::Rejected(failure, _) => {
+                            Err(conn::Transmit::Send(Transmit::Rejected(failure)))
+                        }
+                    };
                 }
-            }
+            };
+            Ok(Some(if inflight {
+                flow::Flow::Inflight
+            } else {
+                flow::current(
+                    &scope.egress.native.source.send_status(),
+                    &scope.egress.native.state.send,
+                    scope.egress.queue.pending(),
+                )
+            }))
         };
         let result = match result {
             Ok(result) => result,
             Err(failure) => {
-                let body = scope.state.send.retire(Some(failure), scope.writes);
-                listener::raw::release_body(app.as_mut(), key, body, handler::Disposition::Closed);
-                flow::Flow::Clear
+                let (kind, body) = scope
+                    .egress
+                    .native
+                    .state
+                    .send
+                    .retire(Some(failure), scope.egress.writes);
+                listener::raw::release_body(app.as_mut(), key, body, kind);
+                None
             }
         };
         if !matches!(self, Self::Maintenance(_))
-            && (matches!(result, flow::Flow::Inflight)
-                || matches!(scope.queue.pending(), egress::Pending::Present))
+            && (matches!(result, Some(flow::Flow::Inflight))
+                || matches!(scope.egress.queue.pending(), egress::Pending::Present))
             && let Some(timer) = scope.schedule.as_deref_mut()
         {
-            timer.ensure_send(scope.source, driver.driver_ref().clock().now());
+            timer.ensure_send(scope.egress.native.source, driver.driver_ref());
         }
         match result {
-            flow::Flow::Done => {
-                if let Some(timer) = scope.schedule.as_deref_mut() {
-                    timer.cancel(scope.source, Kind::Send);
-                };
-                let body = scope.state.send.sent(scope.writes);
-                listener::raw::release_body(app.as_mut(), key, body, handler::Disposition::Sent);
-                if A::NOTIFY {
-                    events::Wake::Sent.dispatch::<ID, A>(app.as_mut(), app_conn, scope, driver);
+            Some(flow::Flow::Done) => {
+                phase::cancel_send(&mut scope.schedule, scope.egress.native.source);
+                let (kind, body) = memory::raw::DirectSlot::release::<_, false>(
+                    &mut scope.egress.native.state.send,
+                    scope.egress.writes,
+                    handler::Disposition::Sent,
+                );
+                listener::raw::release_body(app.as_mut(), key, body, kind);
+                if let Some(work) = Send::<ID, A>::select(app_conn) {
+                    Send::<ID, A>::resume(work, app, app_conn, scope, driver);
                 }
                 None
             }
-            flow::Flow::Plain | flow::Flow::Deferred => {
-                scope.pending.wake();
+            Some(flow::Flow::Plain | flow::Flow::Deferred) => {
+                scope.egress.native.pending.wake();
                 None
             }
-            flow::Flow::Inflight => Some(flow::Flow::Inflight),
-            _ => None,
+            observed => observed,
         }
     }
 }

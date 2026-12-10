@@ -1,9 +1,7 @@
 use crate::reply::{
-    self, layout, recv,
-    retain::{
-        grant::amounts,
-        pool::{self, wake::Wait},
-    },
+    self, layout,
+    recv::Accepted,
+    retain::pool::{self, wake::Wait},
     usage::{self, Acquire},
 };
 use dope::core::driver::schedule::ready;
@@ -11,11 +9,7 @@ use o3::{
     alloc,
     mem::{self, credit::fair},
 };
-use std::{cell, num};
-
-const DATA: fair::Axis<3> = fair::Axis::<3>::ALL[0];
-const VALUES: fair::Axis<3> = fair::Axis::<3>::ALL[1];
-const BYTES: fair::Axis<3> = fair::Axis::<3>::ALL[2];
+use std::cell;
 
 pub(in crate::reply) struct Lanes<'region> {
     pub(in crate::reply) credits: pool::raw::Accounts<'region>,
@@ -28,7 +22,7 @@ impl<'region> Lanes<'region> {
     ) -> Result<Self, alloc::Error> {
         Ok(Self {
             credits: pool::raw::Accounts::try_new(layout)?,
-            next: cell::Cell::new(DATA),
+            next: cell::Cell::new(fair::Axis::ALL[0]),
         })
     }
 
@@ -48,24 +42,21 @@ impl<'region> Lanes<'region> {
         self.credits.wake(lane).waiting.set(None);
     }
 
-    pub(super) fn cancel_entry(&self, lane: reply::raw::LaneIndex, key: reply::raw::Index) {
+    pub(in crate::reply) fn cancel_entry(
+        &self,
+        lane: reply::raw::LaneIndex,
+        key: reply::raw::Index,
+    ) {
         self.credits.wake(lane).cancel(key);
     }
 
     pub(super) fn wait_local(&self, lane: reply::raw::LaneIndex, key: reply::raw::Index) {
-        self.credits
-            .wake(lane)
-            .waiting
-            .set(Some(Wait { key, request: None }));
+        self.credits.wake(lane).waiting.set(Some(Wait::Local(key)));
     }
 
     pub(super) fn wake_local(&self, lane: reply::raw::LaneIndex, key: reply::raw::Index) {
         let wake = self.credits.wake(lane);
-        if wake
-            .waiting
-            .get()
-            .is_some_and(|wait| wait.key == key && wait.request.is_none())
-        {
+        if matches!(wake.waiting.get(), Some(Wait::Local(index)) if index == key) {
             wake.waiting.set(None);
             if let Some(target) = wake.target.get() {
                 target.wake();
@@ -73,66 +64,37 @@ impl<'region> Lanes<'region> {
         }
     }
 
-    pub(super) fn take_waiting<A, const KINDS: usize>(
+    pub(super) fn take_waiting<A: mem::raw::Amount<3, usize>, const KINDS: usize>(
         &self,
         lane: reply::raw::LaneIndex,
         key: reply::raw::Index,
         amount: A,
-        accepted: [Option<recv::Accepted>; KINDS],
-    ) -> Result<(), Acquire>
-    where
-        A: mem::raw::Amount<3, usize> + Into<amounts::Requested>,
-    {
+        accepted: [Option<Accepted>; KINDS],
+    ) -> Result<(), Acquire> {
         let (wake, source) = self.credits.lane(lane);
-        match source.try_acquire(amount) {
-            Ok(()) => {
-                wake.cancel(key);
-                Ok(())
-            }
-            Err(cause) => {
-                let cause = match Acquire::new(cause) {
-                    Acquire::Backpressure(cause)
-                        if KINDS != 0
-                            && !matches!(
-                                accepted[0],
-                                Some(recv::Accepted::Payload | recv::Accepted::Unit)
-                            ) =>
-                    {
-                        Acquire::Capacity(usage::Capacity::Unavailable(cause))
-                    }
-                    cause => cause,
-                };
-                match cause {
-                    Acquire::Capacity(_) => wake.cancel(key),
-                    Acquire::Backpressure(_) => {
-                        let request = amount.into();
-                        wake.waiting.set(Some(Wait {
-                            key,
-                            request: Some(request),
-                        }));
-                        self.queue_need(lane, amount);
-                    }
-                }
-                Err(cause)
-            }
+        let Err(fault) = source.try_acquire(amount) else {
+            wake.cancel(key);
+            return Ok(());
+        };
+        if let fair::Cause::Exhausted { axis, .. } = fault
+            && (KINDS == 0 || matches!(accepted[0], Some(Accepted::Payload | Accepted::Unit)))
+        {
+            wake.waiting.set(Some(Wait::Credit(key, amount.get())));
+            self.queue_need(lane, source.shortages(amount, Some(axis)));
+            return Err(Acquire::new(fault));
         }
+        wake.cancel(key);
+        Err(match Acquire::new(fault) {
+            Acquire::Backpressure(cause) => Acquire::Capacity(usage::Capacity::Unavailable(cause)),
+            cause => cause,
+        })
     }
 
-    fn queue_need<A: mem::raw::Amount<3, usize>>(&self, lane: reply::raw::LaneIndex, amount: A) {
-        let source = self.credits.state(lane);
-        let [data, values, bytes] = amount.get();
-        if data != 0 && !source.can_acquire(amounts::Data) {
-            self.credits.queue(DATA, lane);
-        }
-        if let Some(values) = num::NonZero::<usize>::new(values)
-            && !source.can_acquire(amounts::Units::<false>(values))
-        {
-            self.credits.queue(VALUES, lane);
-        }
-        if let Some(bytes) = num::NonZero::<usize>::new(bytes)
-            && !source.can_acquire(amounts::Units::<true>(bytes))
-        {
-            self.credits.queue(BYTES, lane);
+    fn queue_need(&self, lane: reply::raw::LaneIndex, missing: [bool; 3]) {
+        for (axis, short) in fair::Axis::ALL.into_iter().zip(missing) {
+            if short {
+                self.credits.queue(axis, lane);
+            }
         }
     }
 
@@ -146,28 +108,26 @@ impl<'region> Lanes<'region> {
     /// Examines at most one waiter under the arena's already-consumed permit.
     /// Refunds request a subsequent round without restarting the current one.
     pub(in crate::reply) fn advance(&self) {
+        let mut part = self.next.get();
         for _ in 0..3 {
-            let part = self.next.get();
-            self.next.set(fair::Axis::ALL[(part.index() + 1) % 3]);
-            let Some(lane) = self.credits.advance(part) else {
+            let lane = self.credits.advance(part);
+            let index = part.index() + 1;
+            part = fair::Axis::ALL[if index == 3 { 0 } else { index }];
+            let Some(lane) = lane else {
                 continue;
             };
-            let wake = self.credits.wake(lane);
-            let Some(Wait {
-                request: Some(request),
-                ..
-            }) = wake.waiting.get()
-            else {
+            self.next.set(part);
+            let (wake, source) = self.credits.lane(lane);
+            let Some(Wait::Credit(_, request)) = wake.waiting.get() else {
                 return;
             };
-            if self.credits.state(lane).can_acquire(request)
-                && let Some(target) = wake.target.get()
-            {
+            let missing = source.shortages(request, None);
+            if missing.contains(&true) {
+                self.queue_need(lane, missing);
+            } else if let Some(target) = wake.target.get() {
                 wake.waiting.set(None);
                 target.wake();
-                return;
             }
-            self.queue_need(lane, request);
             return;
         }
     }

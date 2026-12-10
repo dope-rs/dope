@@ -63,9 +63,7 @@ fn shutdown_preserves_write() {
                         let one = first.machine(sess.driver()).expect("first machine");
                         {
                             let two = second.machine(sess.driver()).expect("second machine");
-                            let handle1 = first.handle();
-                            let handle2 = second.handle();
-                            let held = PROPAGATE.run_for(
+                            let held = PROPAGATE.run(
                                 sess,
                                 App {
                                     first: one,
@@ -74,12 +72,12 @@ fn shutdown_preserves_write() {
                                 scenario::TIMEOUT,
                                 |app| {
                                     let first = app
-                                        .drive(handle1.connect(addr))
+                                        .drive((), first.connect(addr))
                                         .expect("first connect progresses")
                                         .ok()
                                         .expect("first connects");
                                     let second = array::from_fn::<_, 3, _>(|_| {
-                                        app.drive(handle2.connect(addr))
+                                        app.drive((), second.connect(addr))
                                             .expect("second connect progresses")
                                             .ok()
                                             .expect("second connects")
@@ -90,15 +88,20 @@ fn shutdown_preserves_write() {
                                     });
                                     let mut writer = Some(Box::pin(Task::new(writer)));
                                     let (writer, poll) = app
-                                        .drive(PollFn::admitted(move |admit| {
-                                            let Some(mut child) = writer.take() else {
-                                                return Poll::Pending;
-                                            };
-                                            let (poll, context) = admit.poll(child.as_mut());
-                                            while let Continue::Permit(_) = context.try_continue() {
-                                            }
-                                            Poll::Ready((child, poll))
-                                        }))
+                                        .drive(
+                                            (),
+                                            PollFn::admitted(move |admit| {
+                                                let Some(mut child) = writer.take() else {
+                                                    return Poll::Pending;
+                                                };
+                                                let (poll, context) = admit.poll(child.as_mut());
+                                                while let Continue::Permit(_) =
+                                                    context.try_continue()
+                                                {
+                                                }
+                                                Poll::Ready((child, poll))
+                                            }),
+                                        )
                                         .expect("write is staged");
                                     assert!(poll.is_pending(), "write remains pending");
                                     (writer, second)
@@ -110,7 +113,7 @@ fn shutdown_preserves_write() {
                             );
                             let (mut writer, _second) = held.ok().expect("shutdown");
                             let wrote = PROPAGATE
-                                .run(sess, (), |app| app.drive(writer.as_mut()))
+                                .run(sess, (), (), |app| app.drive((), writer.as_mut()))
                                 .ok()
                                 .expect("completed application")
                                 .expect("retained write progresses");

@@ -49,7 +49,7 @@ impl<W: wire::Spec> Kind<W> for Borrowed {
 
 impl<W: wire::Spec> Kind<W> for Scoped {
     type Value<'call, 'w, 'd, I: bytes::TryRetain>
-        = scoped::Input<'call, 'w, 'd, W>
+        = Option<scoped::Head<'call, 'w, 'd, W>>
     where
         W: 'w,
         'd: 'w,

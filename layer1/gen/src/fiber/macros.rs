@@ -212,7 +212,7 @@ fn run(
         let execute = quote::quote! { |#app| {
             #declare
             let #future = #ty::call(#app.root_client(), #business);
-            #app.drive(#adapted)
+            #app.drive((), #adapted)
         } };
         (setup, execute)
     } else {
@@ -263,7 +263,7 @@ fn run(
                             ).map_err(|cause| #core::topology::lending::Error::Build(
                                 #core::BranchError::Second(#core::client::provider::Build::Native(cause)),
                             ))?;
-                            #core::executor::session::OBSERVE.run(#context, #native, #execute)
+                            #core::executor::session::OBSERVE.run(#context, #native, (), #execute)
                                 .map_err(#core::topology::lending::Error::Run)
                         },
                         #report,

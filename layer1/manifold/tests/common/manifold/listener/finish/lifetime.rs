@@ -1,6 +1,7 @@
 use dope_manifold::network::conn::egress::exec::Fallible;
+use std::mem::MaybeUninit;
 use std::net::IpAddr;
-use std::{cell::Cell, convert, mem::MaybeUninit, num::NonZero, pin::Pin, rc::Rc, time};
+use std::{cell::Cell, convert, num::NonZero, pin::Pin, rc::Rc, time};
 
 use dope_core::{
     driver::Seed,
@@ -83,15 +84,15 @@ fn write<'d, ID: route::Identity>(
     conn: &mut Ctx<'_, '_, 'd, ID, Identity, Shared<State<'d>>, (), Fallible>,
     driver: &mut Local<'d>,
 ) -> Result<(), Either<Admission, consume::Error>> {
-    let mut slot = MaybeUninit::uninit();
+    let mut backing = MaybeUninit::uninit();
     let mut output =
-        write::raw::Output::try_prefix(conn, driver, &mut slot).map_err(Either::Left)?;
+        write::raw::Turn::try_prefix(conn, driver, &mut backing).map_err(Either::Left)?;
     output
         .get_mut()
         .header()
         .write_byte(b'x')
         .map_err(Either::Right)?;
-    write::raw::Output::finish(output, write::End::Open);
+    drop(write::raw::Turn::finish(output, write::End::Open));
     Ok(())
 }
 
@@ -101,6 +102,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
     type Conn = Connection<'d>;
     type Build = convert::Infallible;
     type Wire = Identity;
+    type Native = crate::common::Fixed;
     type WireFailure = failures::Close;
     type Activity = events::Enabled;
     type Closing = events::Enabled;
@@ -113,6 +115,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
         self: Pin<&Self>,
         _: &Seed,
         _: Option<&IpAddr>,
+        _: &(),
     ) -> Result<Self::Conn, Self::Build> {
         Ok(Connection {
             deadline: None,
@@ -130,7 +133,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
     fn timeout(
         self: Pin<&mut Self>,
         state: &mut Self::Conn,
-        mut conn: Ctx<'_, 'w, 'd, ID, Identity, Shared<State<'d>>, (), Fallible>,
+        mut conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
         driver: &mut Local<'d>,
     ) -> handler::Timeout<'d> {
         let this = self.as_ref().get_ref();
@@ -165,7 +168,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
     fn drain(
         self: Pin<&mut Self>,
         _: &mut Self::Conn,
-        mut conn: Ctx<'_, 'w, 'd, ID, Identity, Shared<State<'d>>, (), Fallible>,
+        mut conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
         driver: &mut Local<'d>,
     ) -> handler::Drain {
         let this = self.as_ref().get_ref();
@@ -182,7 +185,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
     fn accept(
         self: Pin<&mut Self>,
         _: &mut Self::Conn,
-        mut conn: Ctx<'_, 'w, 'd, ID, Identity, Shared<State<'d>>, (), Fallible>,
+        mut conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
     ) -> Outcome {
         let this = self.as_ref().get_ref();
         if matches!(this.expiry, Expiry::Reject) {
@@ -215,7 +218,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         _: &mut Self::Conn,
-        _: Ctx<'_, 'w, 'd, ID, Identity, Shared<State<'d>>, (), Fallible>,
+        _: crate::common::Context<'_, 'w, 'd, ID, Self>,
         _: R,
         _: &mut Local<'d>,
     ) -> Outcome
@@ -232,7 +235,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
     fn wake(
         self: Pin<&mut Self>,
         state: &mut Connection<'d>,
-        mut conn: Ctx<'_, 'w, 'd, ID, Identity, Shared<State<'d>>, (), Fallible>,
+        mut conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
         driver: &mut Local<'d>,
         reason: events::Wake,
     ) {
@@ -313,6 +316,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
     type Conn = ();
     type Build = convert::Infallible;
     type Wire = Identity;
+    type Native = crate::common::Fixed;
     type WireFailure = failures::Close;
     type Activity = events::Enabled;
     type Closing = ();
@@ -322,14 +326,19 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
     type Input = receive::Owned;
     const TIMING: handler::Timing = handler::Timing::Timeout(time::Duration::from_millis(10));
 
-    fn connection(self: Pin<&Self>, _: &Seed, _: Option<&IpAddr>) -> Result<(), Self::Build> {
+    fn connection(
+        self: Pin<&Self>,
+        _: &Seed,
+        _: Option<&IpAddr>,
+        _: &(),
+    ) -> Result<(), Self::Build> {
         Ok(())
     }
 
     fn accept(
         self: Pin<&mut Self>,
         _: &mut (),
-        mut conn: Ctx<'_, 'w, 'd, ID, Identity, Shared<State<'d>>, (), Fallible>,
+        mut conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
     ) -> Outcome {
         let now = conn.work().clock().now();
         (self.observe)(Observation::Deadline(conn.try_ensure(now)));
@@ -345,7 +354,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
     fn timeout(
         self: Pin<&mut Self>,
         _: &mut (),
-        _: Ctx<'_, 'w, 'd, ID, Identity, Shared<State<'d>>, (), Fallible>,
+        _: crate::common::Context<'_, 'w, 'd, ID, Self>,
         _: &mut Local<'d>,
     ) -> handler::Timeout<'d> {
         self.expired.hit();
@@ -358,7 +367,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         _: &mut (),
-        mut conn: Ctx<'_, 'w, 'd, ID, Identity, Shared<State<'d>>, (), Fallible>,
+        mut conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
         _: Chunk<'w, 'd, Identity, Disabled>,
         _: &mut Local<'d>,
     ) -> Outcome
@@ -377,7 +386,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
     fn wake(
         self: Pin<&mut Self>,
         _: &mut (),
-        mut conn: Ctx<'_, 'w, 'd, ID, Identity, Shared<State<'d>>, (), Fallible>,
+        mut conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
         _: &mut Local<'d>,
         reason: events::Wake,
     ) {
@@ -400,6 +409,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
     type Conn = bool;
     type Build = convert::Infallible;
     type Wire = Identity;
+    type Native = crate::common::Fixed;
     type WireFailure = failures::Close;
     type Activity = events::Enabled;
     type Closing = events::Enabled;
@@ -409,14 +419,19 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
     type Input = receive::Borrowed;
     const TIMING: handler::Timing = handler::Timing::Managed;
 
-    fn connection(self: Pin<&Self>, _: &Seed, _: Option<&IpAddr>) -> Result<bool, Self::Build> {
+    fn connection(
+        self: Pin<&Self>,
+        _: &Seed,
+        _: Option<&IpAddr>,
+        _: &(),
+    ) -> Result<bool, Self::Build> {
         Ok(false)
     }
 
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         _: &mut bool,
-        mut conn: Ctx<'_, 'w, 'd, ID, Identity, Shared<State<'d>>, (), Fallible>,
+        mut conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
         _: R,
         driver: &mut Local<'d>,
     ) -> Outcome
@@ -442,15 +457,15 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
     fn wake(
         self: Pin<&mut Self>,
         state: &mut bool,
-        mut conn: Ctx<'_, 'w, 'd, ID, Identity, Shared<State<'d>>, (), Fallible>,
+        mut conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
         driver: &mut Local<'d>,
         reason: events::Wake,
     ) {
         if matches!(reason, events::Wake::Activate) && *state {
             let at = driver.driver_ref().clock().now().into();
             let armed = conn.try_arm(at);
-            let mut output = MaybeUninit::uninit();
-            let written = match write::raw::Output::try_prefix(&mut conn, driver, &mut output) {
+            let mut backing = MaybeUninit::uninit();
+            let written = match write::raw::Turn::try_prefix(&mut conn, driver, &mut backing) {
                 Ok(_) => Ok(()),
                 Err(cause) => Err(cause),
             };

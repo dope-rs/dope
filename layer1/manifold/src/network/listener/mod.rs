@@ -2,6 +2,7 @@ use crate::{
     app::{env, receive},
     network::{
         conn::{
+            Cause,
             egress::{self, credit, exec, metadata, reserve::error, storage::Storage},
             pool::{self, recv::storage, send},
         },
@@ -15,7 +16,10 @@ use dope_core::{
         route::{self, Identity},
         schedule::{
             self,
-            ready::wake::{self, store},
+            ready::{
+                self,
+                wake::{self, store, stream},
+            },
         },
     },
     executor::{self, drive, root, session},
@@ -27,28 +31,35 @@ use egress::IOV_CAP;
 use o3::{
     base::{Either, cell::region},
     depot::capacity,
+    mem::slot,
 };
 use runtime::{Dispatch, Owner};
 use std::{
-    cell::Cell, convert::Infallible, marker::PhantomData, net, ops::ControlFlow, pin, task::Poll,
+    cell::Cell, convert::Infallible, marker::PhantomData, mem::MaybeUninit, net, ops::ControlFlow,
+    pin, task::Poll,
 };
 
-pub use control::Control;
 pub use runtime::install::Install;
 pub use runtime::prepared::Prepared;
 
 pub mod config;
 
 pub mod conn;
-mod control;
 pub mod handler;
+pub mod native;
 pub mod raw;
 mod runtime;
 pub mod topology;
 mod writer;
 
+use handler::{Application, events::Select};
+
+type Send<'w, 'd, ID, A> = <<A as Application<'w, 'd, ID>>::Activity as Select<A>>::Send;
 type Payload<B> = Either<raw::Owned, B>;
+type Body<'a, B, K> = slot::Occupied<'a, (B, MaybeUninit<K>)>;
 type Reserve<M> = <M as exec::Mode>::Reserve<{ memory::WRITE_BUF_CAP }>;
+type Connection<'w, 'd, ID, A> =
+    <<A as Application<'w, 'd, ID>>::Native as native::Policy>::Connection<'d>;
 
 type Connections<'w, 'd, ID, A> = pool::Connections<
     'w,
@@ -66,6 +77,20 @@ type Connections<'w, 'd, ID, A> = pool::Connections<
         <A as handler::Application<'w, 'd, ID>>::Egress,
         <A as handler::Application<'w, 'd, ID>>::EgressTag,
     >,
+    (),
+    Connection<'w, 'd, ID, A>,
+>;
+
+type Context<'a, 'w, 'd, ID, A> = conn::Ctx<
+    'a,
+    'w,
+    'd,
+    ID,
+    <A as handler::Application<'w, 'd, ID>>::Wire,
+    <A as handler::Application<'w, 'd, ID>>::Egress,
+    <A as handler::Application<'w, 'd, ID>>::EgressTag,
+    <A as handler::Application<'w, 'd, ID>>::EgressMode,
+    Connection<'w, 'd, ID, A>,
 >;
 
 type Record<'w, 'd, A, ID> = conn::State<'d, ID, <A as handler::Application<'w, 'd, ID>>::Conn>;
@@ -78,6 +103,7 @@ type Resident<'a, 'w, 'd, ID, A> = crate::network::Slot<
     <A as handler::Application<'w, 'd, ID>>::Wire,
     Record<'w, 'd, A, ID>,
     <A as handler::Application<'w, 'd, ID>>::Input,
+    Connection<'w, 'd, ID, A>,
 >;
 type Receive<'a, 'w, 'd, ID, A> = crate::network::Receive<
     'a,
@@ -119,6 +145,9 @@ pub enum Domain {}
 pub enum AcceptError {
     Submit(result::SubmitError),
     Completion(accept::Failure),
+    Poll(dope_core::Errno),
+    Stream(stream::Error),
+    Ready(ready::Capacity),
     IdentityExhausted,
 }
 
@@ -141,7 +170,7 @@ where
     pub(crate) app: A,
     receive_authority: <A::Input as receive::Resources>::Authority<'d>,
     #[pin]
-    accept: Accept<'watch, 'd, ID>,
+    accept: Accept<'watch, 'd, ID, A::Native>,
     bound_addr: net::SocketAddr,
     schedule: runtime::Schedule,
     env: crate::Family<(E, ID)>,
@@ -178,10 +207,10 @@ where
         ) {
             let (output, queue) = egress.lanes.bind_mut(recv.rearm.key());
             output.fail(conn::Failure::Submit(cause));
-            let _ = raw::settle::<false, ID, A>(
+            let _ = raw::finish::<false, ID, A>(
                 resident,
                 recv,
-                (ControlFlow::Break(true), false),
+                (true, false),
                 &mut call,
                 output,
                 queue,
@@ -253,14 +282,14 @@ where
             lane: lane::Lane::from_slot(key.lane()),
         };
         let geometry = load.geometry();
-        let index = match queue.try_one(region, geometry) {
-            Ok(index) => index,
+        let taken = match queue.try_one(region, geometry) {
+            Ok(taken) => taken,
             Err(cause) => {
                 return Err(send::Rejected::Egress(error::Capacity { load, cause }));
             }
         };
         let body = Either::Right(load.into_inner());
-        queue.commit(region, index, body, (), geometry);
+        queue.commit(region, taken, body, (), geometry);
         pool.pending.bound(key).wake();
         Ok(())
     }
@@ -269,7 +298,7 @@ where
         let pool = &self.owner.pool;
         let key = id.key();
         if let Some(conn) = pool.slab.get(key.parts()) {
-            conn.io().close();
+            conn.io().close(Cause::Handler);
             pool.pending.bound(key).wake();
         }
     }
@@ -346,10 +375,6 @@ impl<'d> Watch<'d> {
 }
 
 impl<'a, 'd> Wait<'a, 'd> {
-    pub const fn watch(&self) -> &'a Watch<'d> {
-        self.0
-    }
-
     pub fn poll(&mut self, wake: wake::Waker<'d>) -> Poll<AcceptError> {
         match self.0.error() {
             Some(cause) => Poll::Ready(cause),
@@ -373,5 +398,73 @@ impl<'d> root::Root<'d> for Wait<'_, 'd> {
 impl Drop for Wait<'_, '_> {
     fn drop(&mut self) {
         self.0.wake.clear();
+    }
+}
+
+use crate::network::{wire, wire::domain};
+#[repr(transparent)]
+pub struct Control<'step, 'watch, 'w, 'd: 'w, ID: Identity, A, E>
+where
+    'd: 'step,
+    A: handler::Application<'w, 'd, ID>,
+    E: env::Spec<Wire = A::Wire>,
+{
+    pub(in crate::network::listener) inner: pin::Pin<&'step mut Listener<'watch, 'w, 'd, ID, A, E>>,
+}
+
+impl<'watch, 'w, 'd, ID: Identity, A, E> Control<'_, 'watch, 'w, 'd, ID, A, E>
+where
+    A: handler::Application<'w, 'd, ID>,
+    E: env::Spec<Wire = A::Wire>,
+{
+    pub fn watch(&self) -> &'watch Watch<'d> {
+        self.inner.watch()
+    }
+
+    pub fn reconfigure(
+        &mut self,
+        config: <<A::Wire as wire::Spec>::Runtime<'w, 'd, ID> as domain::Reconfigure>::Config,
+    ) where
+        <A::Wire as wire::Spec>::Runtime<'w, 'd, ID>: domain::Reconfigure,
+    {
+        let this = self.inner.as_mut().project();
+        domain::Reconfigure::reconfigure(&mut this.owner.pool.runtime, config);
+    }
+
+    pub fn handler_mut(&mut self) -> <A as raw::Control<'d, ID>>::View<'_>
+    where
+        A: raw::Control<'d, ID>,
+    {
+        raw::view(self)
+    }
+
+    pub fn close_after(&mut self, id: conn::Id<'d, ID>) {
+        let this = self.inner.as_mut().project();
+        if let Some(entry) = this.owner.pool.slab.access().get(id.key().parts()) {
+            entry.close_after(Cause::Handler);
+            entry.io().wake_target().wake();
+        }
+    }
+
+    pub fn len(&self) -> capacity::Count {
+        self.inner.len()
+    }
+
+    pub fn conn_mut(&mut self, id: conn::Id<'d, ID>) -> Option<&mut A::Conn> {
+        let this = self.inner.as_mut().project();
+        let entry = this.owner.pool.slab.access().get(id.key().parts())?;
+        Some(&mut entry.state.conn)
+    }
+
+    pub fn wake(&mut self, id: conn::Id<'d, ID>) {
+        let this = self.inner.as_mut().project();
+        let Some(entry) = this.owner.pool.slab.access().get(id.key().parts()) else {
+            return;
+        };
+        entry.io().wake_target().wake();
+    }
+
+    pub fn close(&self, id: conn::Id<'d, ID>) {
+        self.inner.as_ref().get_ref().close(id);
     }
 }

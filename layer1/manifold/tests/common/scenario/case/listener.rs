@@ -20,7 +20,7 @@ use {
         },
         network::{
             conn::pool::change,
-            listener::{self, config, handler, topology::Layout},
+            listener::{self, config, handler, native, topology::Layout},
             wire::domain,
         },
     },
@@ -96,7 +96,8 @@ impl<I> Listener<I> {
         E: env::Spec<Transport = tcp::Tcp>,
         I: receive::Mode<E::Wire> + receive::Resources,
     {
-        Needs::from_tree(&Layout::<ID, I>::new(self.config.connections))?.resolve::<E::Driver>()
+        Needs::from_tree(&Layout::<ID, I, E::Native>::new(self.config.connections))?
+            .resolve::<E::Driver>()
     }
 
     pub fn into_install<'w, ID: Identity, E, W>(
@@ -123,8 +124,9 @@ impl<I> Listener<I> {
         driver: &mut driver::Local<'d>,
     ) -> Result<listener::Listener<'watch, 'd, 'd, ID, A, E>, creation::Error>
     where
-        E: env::Spec<Transport = tcp::Tcp, Wire = A::Wire>,
-        A: handler::Application<'d, 'd, ID, Input = I>,
+        E: env::Spec<Transport = tcp::Tcp>,
+        A: handler::Application<'d, 'd, ID, Input = I, Native = E::Native, Wire = E::Wire>,
+        E::Native: native::Listen<tcp::Tcp>,
         I: receive::Resources + receive::Mode<E::Wire>,
         domain::Local<W, E::Wire>: change::Prepare<'d, 'd, ID, E::Wire>,
     {
@@ -151,7 +153,9 @@ impl<I> Listener<I> {
     ) -> Result<R, Failure<R>>
     where
         E: env::Spec<Transport = tcp::Tcp>,
-        for<'d> A: handler::Application<'d, 'd, KeyTag<0>, Input = I, Wire = E::Wire>,
+        for<'d> A:
+            handler::Application<'d, 'd, KeyTag<0>, Input = I, Wire = E::Wire, Native = E::Native>,
+        E::Native: native::Listen<tcp::Tcp>,
         I: receive::Resources + receive::Mode<E::Wire>,
         for<'d> domain::Local<W, E::Wire>: change::Prepare<'d, 'd, KeyTag<0>, E::Wire>,
         for<'watch, 'd> listener::Listener<'watch, 'd, 'd, KeyTag<0>, A, E>: executor::raw::App<'d>,
@@ -163,7 +167,7 @@ impl<I> Listener<I> {
                 let watch = listener::Watch::new();
                 let native =
                     self.try_build::<KeyTag<0>, _, E, _>(app, wire, &watch, session.driver())?;
-                Ok::<_, creation::Error>(PROPAGATE.run_for(
+                Ok::<_, creation::Error>(PROPAGATE.run(
                     session,
                     native,
                     Duration::from_secs(2),

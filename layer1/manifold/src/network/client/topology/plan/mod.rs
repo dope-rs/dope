@@ -66,11 +66,23 @@ impl<P: staging::Policy> Input for External<P> {
     type Staging = P;
 }
 
+pub trait Mode: Copy {
+    const SIDE_SOCKETS: bool;
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Standard;
 
+impl Mode for Standard {
+    const SIDE_SOCKETS: bool = false;
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Side;
+
+impl Mode for Side {
+    const SIDE_SOCKETS: bool = true;
+}
 
 #[derive(PartialEq, Eq)]
 pub struct Plan<ID: Identity, const MAX: usize, M = Standard, A = Local, B = Spec> {
@@ -94,7 +106,9 @@ impl<ID: Identity, const MAX: usize, M, A> Plan<ID, MAX, M, A> {
     where
         A: Input,
     {
-        let config = self.state.bind(self.layout.capacities(), hash, wire);
+        let config = self
+            .state
+            .bind(self.layout.sockets.capacities(), hash, wire);
         Plan {
             layout: self.layout,
             state: config,
@@ -108,33 +122,37 @@ impl<ID: Identity, const MAX: usize, A: Input> Plan<ID, MAX, Standard, A> {
     }
 }
 
+type Endpoints<I, A, const N: usize> = service::Snapshot<service::Endpoint<I, A>, N>;
+
+pub struct Initial<F, T, const MAX: usize>(Option<T>, marker::PhantomData<fn() -> F>);
+
+impl<T, const MAX: usize> From<T> for Initial<discover::Silent<MAX>, T, MAX> {
+    fn from(set: T) -> Self {
+        Self(Some(set), marker::PhantomData)
+    }
+}
+
+impl<T, const MAX: usize> From<()> for Initial<(), T, MAX> {
+    fn from(_: ()) -> Self {
+        Self(None, marker::PhantomData)
+    }
+}
+
 impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W>
     Plan<ID, MAX, Standard, A, client::Config<'d, W>>
 {
-    pub fn prepare<'w, N, S, H, R, I, E, const ENDPOINTS: usize>(
+    pub fn prepare<'w, N, F, H, R, I, E, const ENDPOINTS: usize>(
         self,
-        limits: ingress::Plan<S>,
+        limits: ingress::Plan<impl Source<'d, Authority = A::Authority>>,
         failure: H,
         app: N,
-        set: service::Snapshot<service::Endpoint<I, <E::Transport as Transport>::Addr>, ENDPOINTS>,
+        initial: impl Into<Initial<F, Endpoints<I, <E::Transport as Transport>::Addr, ENDPOINTS>, MAX>>,
         driver: &mut driver::Local<'d>,
-    ) -> client::Preparation<
-        'w,
-        'd,
-        ID,
-        N,
-        E,
-        R,
-        I,
-        ENDPOINTS,
-        discover::Silent<MAX>,
-        side::Disabled,
-        H,
-    >
+    ) -> client::Preparation<'w, 'd, ID, N, E, R, I, ENDPOINTS, F, side::Disabled, H>
     where
         'd: 'w,
         N: session::Parser<'w, 'd, E::Wire, ID, Codec: codec::Codec<Staging = A::Staging>>,
-        S: Source<'d, Authority = A::Authority>,
+        F: discover::Driver<'d, Feedback: Default> + Default,
         E: env::Spec,
         E::Wire: wire::Spec + 'd,
         I: Eq,
@@ -144,8 +162,8 @@ impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W>
         self.state.prepare(
             limits,
             (failure, app),
-            discover::Silent,
-            Some(set),
+            F::Feedback::default(),
+            initial.into().0,
             side::Disabled,
             driver,
         )
@@ -156,7 +174,7 @@ impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W>
         limits: ingress::Plan<S>,
         failure: H,
         app: N,
-        set: service::Snapshot<service::Endpoint<I, <E::Transport as Transport>::Addr>, ENDPOINTS>,
+        set: Endpoints<I, <E::Transport as Transport>::Addr, ENDPOINTS>,
         demand: D,
         driver: &mut driver::Local<'d>,
     ) -> client::Preparation<
@@ -192,38 +210,11 @@ impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W>
             driver,
         )
     }
-
-    pub fn discover<'w, N, S, H, R, I, E, const ENDPOINTS: usize>(
-        self,
-        limits: ingress::Plan<S>,
-        failure: H,
-        app: N,
-        driver: &mut driver::Local<'d>,
-    ) -> client::Preparation<'w, 'd, ID, N, E, R, I, ENDPOINTS, (), side::Disabled, H>
-    where
-        'd: 'w,
-        N: session::Parser<'w, 'd, E::Wire, ID, Codec: codec::Codec<Staging = A::Staging>>,
-        S: Source<'d, Authority = A::Authority>,
-        E: env::Spec,
-        E::Wire: wire::Spec + 'd,
-        I: Eq,
-        R: sync::Policy,
-        W: change::Prepare<'w, 'd, ID, E::Wire>,
-    {
-        self.state.prepare(
-            limits,
-            (failure, app),
-            discover::Notify::new(),
-            None,
-            side::Disabled,
-            driver,
-        )
-    }
 }
 
 impl<ID: Identity, const MAX: usize, A: Input> Plan<ID, MAX, Side, A> {
     pub fn try_new(count: usize, spec: Spec) -> Result<Self, errors::Claim> {
-        Layout::<ID, MAX, Side, A>::try_new(count).map(|layout| layout.into_plan(spec))
+        Layout::<ID, MAX, Side, A>::new(count).map(|layout| layout.into_plan(spec))
     }
 }
 
@@ -236,7 +227,7 @@ impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W>
         failure: H,
         app: N,
         mode: side::Enabled<G>,
-        set: service::Snapshot<service::Endpoint<I, <E::Transport as Transport>::Addr>, ENDPOINTS>,
+        set: Endpoints<I, <E::Transport as Transport>::Addr, ENDPOINTS>,
         driver: &mut driver::Local<'d>,
     ) -> client::Preparation<
         'd,
@@ -272,10 +263,7 @@ impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W>
     }
 }
 
-impl<ID: Identity, const MAX: usize, M, A, B> settings::Resource for Plan<ID, MAX, M, A, B>
-where
-    Layout<ID, MAX, M, A>: settings::Resource,
-{
+impl<ID: Identity, const MAX: usize, M, A: Input, B> settings::Resource for Plan<ID, MAX, M, A, B> {
     fn include_in(&self, needs: claim::Needs) -> Result<claim::Needs, errors::Claim> {
         self.layout.include_in(needs)
     }

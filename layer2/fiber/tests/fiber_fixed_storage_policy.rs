@@ -49,7 +49,7 @@ where
         region::Token::scope_pinned(slots.as_mut(), |token, source| {
             let mut slots = Scope::new(source, token);
             let mut ids = Vec::with_capacity(count as usize);
-            let activity = Tracker::during(|| {
+            Tracker::no_alloc(|| {
                 assert_eq!(slots.admit().is_some(), count != 0);
                 for _ in 0..count {
                     let (id, member) = slots.admit().expect("physical vacancy").insert(7);
@@ -68,7 +68,6 @@ where
                     assert!(slots.remove(id) == Removal::Removed);
                 }
             });
-            assert_eq!(activity, (0, 0));
         });
     }
 }

@@ -5,7 +5,7 @@ use crate::reply::layout;
 use crate::reply::usage;
 use core::mem;
 use core::num::NonZero;
-use o3::depot::capacity;
+use o3::depot::{arena::slab, capacity};
 use o3::mem::credit::fair;
 /// Exact reason a reply owner could not attach to an arena lane.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -28,6 +28,13 @@ pub enum Error {
 }
 
 impl Error {
+    pub(in crate::reply) fn full<T, Tag>(slots: &slab::Store<T, Tag>) -> Self {
+        Self::Full {
+            len: slots.len(),
+            capacity: layout::Entries::new(slots.capacity()),
+        }
+    }
+
     pub(in crate::reply) fn entries(
         lane: reply::raw::LaneIndex,
         error: fair::Cause<usize>,

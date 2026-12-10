@@ -29,24 +29,6 @@ impl<'d> Queue<'d> {
         })
     }
 
-    pub(in crate::service::pool::members) fn try_promote<I, A>(
-        &mut self,
-        records: &mut Records<I, A>,
-        now: clock::Moment<'d>,
-    ) -> Result<(), Exhausted> {
-        if self.retry_at().is_none_or(|at| at > now) {
-            return Ok(());
-        }
-        // SAFETY: the observed minimum belongs to this initialized heap prefix.
-        let key = unsafe { heap::raw::Source::remove(&mut self.retries, 0) }.0;
-        // SAFETY: this retry retained an occupied, unlinked member in the corresponding set.
-        // The exclusive loans cover removal and promotion without any application call.
-        let (entry, ()) =
-            Unlinked::from_live(unsafe { depot::raw::Proof::new(((records, ()), key)) });
-        Record::try_resume(entry, Ready::Probe)?;
-        Ok(())
-    }
-
     pub(in crate::service::pool::members) fn fail<I, A>(
         &mut self,
         member: Occupied<'_, I, A>,
@@ -109,8 +91,26 @@ impl<'d> Queue<'d> {
         }
     }
 
-    pub(in crate::service::pool::members) fn retry_at(&self) -> Option<clock::Deadline<'d>> {
+    pub(in crate::service::pool) fn retry_at(&self) -> Option<clock::Deadline<'d>> {
         // SAFETY: the joint owner retains the initialized retry prefix.
         Some(unsafe { self.retries.heap_first() }?.1)
+    }
+
+    pub(in crate::service::pool) fn try_promote<I, A>(
+        &mut self,
+        records: &mut Records<I, A>,
+        now: clock::Moment<'d>,
+    ) -> Result<(), Exhausted> {
+        if self.retry_at().is_none_or(|at| at > now) {
+            return Ok(());
+        }
+        // SAFETY: the observed minimum belongs to this initialized heap prefix.
+        let key = unsafe { heap::raw::Source::remove(&mut self.retries, 0) }.0;
+        // SAFETY: this retry retained an occupied, unlinked member in the corresponding set.
+        // The exclusive loans cover removal and promotion without any application call.
+        let (entry, ()) =
+            Unlinked::from_live(unsafe { depot::raw::Proof::new(((records, ()), key)) });
+        Record::try_resume(entry, Ready::Probe)?;
+        Ok(())
     }
 }

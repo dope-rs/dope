@@ -1,3 +1,4 @@
+use std::marker::PhantomData;
 use std::net::IpAddr;
 use {
     dope_core::driver::{self, Seed, route},
@@ -6,8 +7,8 @@ use {
         network::{
             conn::egress::exec::Fallible,
             listener::{
-                conn,
                 handler::{Application, events, failures},
+                native,
             },
             wire::{
                 self, Identity, failure, open,
@@ -16,12 +17,12 @@ use {
             },
         },
     },
-    dope_test::harness::{observe::Trace, signals::Gate},
+    dope_test::harness::signals::Gate,
     o3::{
         alloc,
         buffer::{bytes::TryRetain, resident, storage},
     },
-    std::{cell::Cell, convert, pin::Pin, rc::Rc},
+    std::{cell::Cell, pin::Pin, rc::Rc},
 };
 
 pub struct Open;
@@ -63,96 +64,65 @@ impl wire::Spec for Wire {
     type Receive = receive::Transparent<mode::Disabled>;
 }
 
-pub struct Opening {
-    pub(crate) accepted: Rc<Cell<u32>>,
-    pub(crate) gate: Gate,
-    pub(crate) failed: Gate,
+pub struct Allocation<N> {
+    pub(crate) reject: Rc<Cell<bool>>,
+    pub(crate) open_failed: Gate,
+    pub(crate) build_failed: Gate,
+    pub(crate) built: Gate,
+    pub(crate) accepted: Gate,
+    pub(crate) closed: Gate,
+    pub(crate) retired: Gate,
+    _native: PhantomData<fn() -> N>,
 }
 
-impl<'w, 'd: 'w, ID: route::Identity> failures::Policy<'w, 'd, Opening, ID> for Opening {
+impl<N> Allocation<N> {
+    pub fn new(reject: bool) -> Self {
+        Self {
+            reject: Rc::new(Cell::new(reject)),
+            open_failed: Gate::new(),
+            build_failed: Gate::new(),
+            built: Gate::new(),
+            accepted: Gate::new(),
+            closed: Gate::new(),
+            retired: Gate::new(),
+            _native: Default::default(),
+        }
+    }
+}
+
+impl<'w, 'd: 'w, ID: route::Identity, N: native::Policy> failures::Policy<'w, 'd, Allocation<N>, ID>
+    for Allocation<N>
+{
     fn open_failed(app: Pin<&mut Self>, cause: failures::Open<'w, Wire>) {
         if let failures::Open::Wire(cause) = cause {
             let Open = cause.into_cause();
-            app.get_mut().failed.hit();
+            app.open_failed.hit();
         }
     }
 
     fn wire_failed<'e>(
         _: Pin<&mut Self>,
-        _: &mut (),
-        _: conn::Ctx<'e, 'w, 'd, ID, Wire, storage::Shared<resident::State<'d>>, (), Fallible>,
+        _: &mut Rc<Cell<bool>>,
+        _: crate::common::Context<'e, 'w, 'd, ID, Self>,
         cause: terminal::Error<'w, Wire>,
     ) {
         cause.eliminate()
     }
 }
 
-impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Opening {
-    type Conn = ();
-    type Build = convert::Infallible;
-    type Wire = Wire;
-    type WireFailure = Self;
-    type Activity = ();
-    type Closing = ();
-    type Egress = storage::Shared<resident::State<'d>>;
-    type EgressTag = ();
-    type EgressMode = Fallible;
-    type Input = Borrowed;
-
-    fn connection(
-        self: Pin<&Self>,
-        _: &Seed,
-        _: Option<&IpAddr>,
-    ) -> Result<Self::Conn, Self::Build> {
-        Ok(())
-    }
-
-    fn accept(
-        self: Pin<&mut Self>,
-        _: &mut (),
-        _: conn::Ctx<'_, 'w, 'd, ID, Wire, storage::Shared<resident::State<'d>>, (), Fallible>,
-    ) -> Outcome {
-        let this = self.get_mut();
-        this.accepted.set(this.accepted.get() + 1);
-        this.gate.hit();
-        Outcome::CloseAfter
-    }
-
-    fn receive<'call, R: TryRetain>(
-        self: Pin<&mut Self>,
-        _: &mut (),
-        _: conn::Ctx<'_, 'w, 'd, ID, Wire, storage::Shared<resident::State<'d>>, (), Fallible>,
-        _: R,
-        _: &mut driver::Local<'d>,
-    ) -> Outcome
-    where
-        'w: 'call,
-    {
-        Outcome::Continue
+impl<N> failures::Build<Allocation<N>> for alloc::Error {
+    fn rejected(self, app: Pin<&mut Allocation<N>>) {
+        assert_eq!(self, alloc::Error::Overflow);
+        app.build_failed.hit();
     }
 }
 
-pub struct Allocation {
-    pub(crate) reject: Cell<bool>,
-    pub(crate) accepted: Rc<Cell<u32>>,
-    pub(crate) gate: Gate,
-    pub(crate) failed: Gate,
-    pub(crate) closed: Gate,
-    pub(crate) causes: Rc<Trace<alloc::Error, 1>>,
-}
-
-impl failures::Build<Allocation> for alloc::Error {
-    fn rejected(self, app: Pin<&mut Allocation>) {
-        app.causes.record(self);
-        app.failed.hit();
-    }
-}
-
-impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Allocation {
-    type Conn = ();
+impl<'w, 'd: 'w, ID: route::Identity, N: native::Policy> Application<'w, 'd, ID> for Allocation<N> {
+    type Conn = Rc<Cell<bool>>;
     type Build = alloc::Error;
-    type Wire = Identity;
-    type WireFailure = failures::Close;
+    type Wire = Wire;
+    type Native = N;
+    type WireFailure = Self;
     type Activity = ();
     type Closing = events::Enabled;
     type Egress = storage::Shared<resident::State<'d>>;
@@ -164,29 +134,29 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Allocation {
         self: Pin<&Self>,
         _: &Seed,
         peer: Option<&IpAddr>,
+        _: &(),
     ) -> Result<Self::Conn, Self::Build> {
         assert!(peer.is_none());
+        self.built.hit();
         if self.reject.replace(false) {
             return Err(alloc::Error::Overflow);
         }
-        Ok(())
+        Ok(Rc::clone(&self.reject))
     }
 
     fn accept(
         self: Pin<&mut Self>,
-        _: &mut (),
-        _: conn::Ctx<'_, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
+        _: &mut Self::Conn,
+        _: crate::common::Context<'_, 'w, 'd, ID, Self>,
     ) -> Outcome {
-        let this = self.get_mut();
-        this.accepted.set(this.accepted.get() + 1);
-        this.gate.hit();
+        self.accepted.hit();
         Outcome::CloseAfter
     }
 
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
-        _: &mut (),
-        _: conn::Ctx<'_, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
+        _: &mut Self::Conn,
+        _: crate::common::Context<'_, 'w, 'd, ID, Self>,
         _: R,
         _: &mut driver::Local<'d>,
     ) -> Outcome
@@ -197,10 +167,13 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Allocation {
     }
 }
 
-impl<'w, 'd: 'w, ID: route::Identity> events::Closing<'w, 'd, ID, Self> for Allocation {
-    fn closing(self: Pin<&mut Self>, _: &mut (), end: events::End<'_, 'd, ID>) {
-        if let events::End::Closing(_) = end {
-            self.closed.hit();
+impl<'w, 'd: 'w, ID: route::Identity, N: native::Policy> events::Closing<'w, 'd, ID, Self>
+    for Allocation<N>
+{
+    fn closing(self: Pin<&mut Self>, _: &mut Rc<Cell<bool>>, end: events::End<'_, 'd, ID>) {
+        match end {
+            events::End::Closing(_) => self.closed.hit(),
+            events::End::Retired(_) => self.retired.hit(),
         }
     }
 }

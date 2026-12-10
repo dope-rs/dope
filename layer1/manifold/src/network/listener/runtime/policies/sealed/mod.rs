@@ -4,6 +4,7 @@ use crate::{
         conn::{
             event::{self, ParkError},
             pool::recv::{delivery, input, storage},
+            setup::Native as _,
             slot::types,
         },
         listener::{
@@ -24,7 +25,7 @@ use dope_core::{
 };
 use o3::mem::{self, lease, slot};
 use reserve::{Kind as _, Park as _};
-use std::ops::ControlFlow;
+use std::{mem::MaybeUninit, ops::ControlFlow};
 
 mod scope;
 
@@ -79,6 +80,7 @@ impl<W: wire::Spec, const G: bool> Input<W> for Scoped<G> {
         W: 'w + 'd,
         A: handler::Application<'w, 'd, ID, Wire = W, Input = Self>,
     {
+        let mut output = MaybeUninit::uninit();
         let mut chunk = match delivery::read_native::<ID, W, Self, mode::Disabled, ()>(
             &mut resident.get_mut().control,
             &mut recv,
@@ -86,6 +88,7 @@ impl<W: wire::Spec, const G: bool> Input<W> for Scoped<G> {
             (),
             arm,
             call.runtime,
+            slot::raw::Vacant::new(&mut output),
         ) {
             Ok((chunk, ())) => chunk,
             Err(cause) => {
@@ -102,9 +105,8 @@ impl<W: wire::Spec, const G: bool> Input<W> for Scoped<G> {
                 state,
             } = &mut **conn;
             let mut scope = call.writer.scope(source, output, key, queue);
-            scope::progress(&mut scope, driver.context());
             let result = match scope::receive(
-                &mut chunk,
+                chunk.get_mut(),
                 call.authority,
                 call.app.as_mut(),
                 &mut state.conn,
@@ -117,7 +119,7 @@ impl<W: wire::Spec, const G: bool> Input<W> for Scoped<G> {
                 }
                 Err(_) => {
                     if let Some(vacant) = stored.vacant() {
-                        vacant.insert(chunk);
+                        vacant.insert(chunk.into_inner());
                         break 'done (
                             ControlFlow::Continue(phase::pending(
                                 call.app.as_mut(),
@@ -177,7 +179,6 @@ impl<W: wire::Spec, const G: bool> Input<W> for Scoped<G> {
             state,
         } = &mut **conn;
         let mut scope = call.writer.scope(source, output, key, queue);
-        scope::progress(&mut scope, driver.context());
         match scope::receive(
             chunk.get_mut(),
             call.authority,
@@ -255,6 +256,7 @@ where
         W: 'w + 'd,
         A: handler::Application<'w, 'd, ID, Wire = W, Input = Self>,
     {
+        let mut output = MaybeUninit::uninit();
         let input = match delivery::read_native::<
             ID,
             W,
@@ -268,6 +270,7 @@ where
             (),
             arm,
             call.runtime,
+            slot::raw::Vacant::new(&mut output),
         ) {
             Ok((input, ())) => input,
             Err(cause) => {
@@ -284,19 +287,26 @@ where
                 state,
             } = &mut **conn;
             let mut scope = call.writer.scope(source, output, key, queue);
-            scope::progress(&mut scope, driver.context());
+            let core = driver.context();
+            scope.progress(core);
 
             let done = A::receive::<
                 <<<A::Wire as wire::Spec>::Receive as receive::Policy<A::Wire>>::Batch<'_>
                     as Iterator>::Item,
-            >(call.app.as_mut(), &mut state.conn, scope.reborrow(), input, driver.context());
+            >(
+                call.app.as_mut(),
+                &mut state.conn,
+                scope.reborrow(),
+                input.into_inner(),
+                core,
+            );
             phase::received(
                 Ok(done),
                 call.app.as_mut(),
                 &mut state.conn,
                 scope,
                 &egress.flights,
-                driver.context(),
+                core,
             )
         };
         let _ = listener::raw::settle::<false, ID, A>(
@@ -341,7 +351,7 @@ where
                 send,
                 ..
             } = &mut resident.get_mut().control;
-            let ready = engine.establish.ready_handle();
+            let (ready, wake) = engine.establish.ready();
             let terminal::Admission::Open(end) =
                 terminal.both(engine.is_discarded(), &mut engine.recv, ready, &mut arm)
             else {
@@ -357,7 +367,7 @@ where
                 reserve::Outcome::Ready(loan) => loan,
                 reserve::Outcome::Blocked(block) => {
                     let parked =
-                        block.park(&mut recv.storage, &mut recv.rearm, engine, (bytes, ()));
+                        block.park(&mut recv.storage, &mut recv.rearm, end, wake, (bytes, ()));
                     break 'receive event::Disposition::Parked(parked);
                 }
                 reserve::Outcome::Failed(cause) => {
@@ -401,7 +411,7 @@ where
                     state,
                 } = &mut **conn;
                 let mut scope = call.writer.scope(source, output, key, queue);
-                scope::progress(&mut scope, driver.context());
+                scope.progress(driver.context());
 
                 let done = 'items: {
                     for chunk in &mut input {

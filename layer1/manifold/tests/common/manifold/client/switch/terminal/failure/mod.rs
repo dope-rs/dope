@@ -1,4 +1,5 @@
 use crate::common::scenario::case::attempt::{Settlement, settle};
+use dope_core::driver::receive::Target;
 use dope_manifold::client::app::SendEvents;
 use dope_manifold::network::conn::egress::metadata::Queue;
 use {
@@ -19,7 +20,7 @@ use {
             conn::egress,
             wire::{
                 self, failure, open,
-                receive::{Chunk, Policy, eof, mode::Disabled, publish, reserve},
+                receive::{Chunk, Policy, eof, mode::Disabled, publish},
                 terminal,
             },
         },
@@ -48,7 +49,10 @@ pub struct State {
 }
 
 impl State {
-    fn receive(&mut self, end: terminal::Both<'_, '_, terminal::Error<'_, Fault>>) {
+    fn receive<'d>(
+        &mut self,
+        end: terminal::Both<'_, 'd, terminal::Error<'_, Fault>, impl Target<'d>>,
+    ) {
         if !self.failed {
             self.failed = true;
             end.terminal(terminal::Terminal::Failed(terminal::Error::from_cause(
@@ -71,15 +75,15 @@ impl Policy<Fault> for Ingress {
     where
         'd: 'w;
     type Eof = eof::State;
-    type Reserve = reserve::Borrowed;
+    type Reserve = ();
     type Credit = Disabled;
     type Discard = Disabled;
     type Publication = publish::Raw;
 
     fn process<'a, 'input, 'w, 'd, ID: Identity + 'w>(
-        wire: <Self::Reserve as reserve::Kind<Fault>>::Transaction<'a, 'w, 'd, ID>,
+        wire: &'a mut State,
         bytes: &'input mut [u8],
-        end: terminal::Both<'_, 'd, terminal::Error<'w, Fault>>,
+        end: terminal::Both<'_, 'd, terminal::Error<'w, Fault>, impl Target<'d>>,
     ) -> Self::Batch<'input>
     where
         Fault: 'w,
@@ -92,9 +96,9 @@ impl Policy<Fault> for Ingress {
     }
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
-        wire: <Self::Reserve as reserve::Kind<Fault>>::Transaction<'a, 'w, 'd, ID>,
+        wire: &'a mut State,
         bytes: crate::common::Received<'d>,
-        end: terminal::Both<'_, 'd, terminal::Error<'w, Fault>>,
+        end: terminal::Both<'_, 'd, terminal::Error<'w, Fault>, impl Target<'d>>,
     ) -> Option<Self::Native<'w, 'd>>
     where
         Fault: 'w,
@@ -110,7 +114,7 @@ impl Policy<Fault> for Ingress {
 impl eof::Eof<Fault> for Ingress {
     fn eof<'w, 'd: 'w, ID: Identity + 'w>(
         state: &mut State,
-        end: terminal::Send<'_, 'd, terminal::Error<'w, Fault>>,
+        end: terminal::Send<'_, 'd, terminal::Error<'w, Fault>, impl Target<'d>>,
     ) where
         Fault: 'w,
     {

@@ -1,7 +1,11 @@
 use crate::common::manifold::client::Case;
 use dope_manifold::client::{Destination, app::SendEvents};
 use dope_manifold::network::conn::egress::metadata::Queue;
-use std::{cell::Cell, num::NonZero, ops::ControlFlow, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    num::NonZero,
+    rc::Rc,
+};
 
 use dope_core::{
     driver::{self, route::KeyTag, schedule::ready},
@@ -50,17 +54,8 @@ pub enum Mode {
 #[derive(Clone)]
 pub struct Bytes<'d> {
     pub(crate) suffix: Rc<Cell<*const u8>>,
-    pub(crate) raw: Rc<Cell<Vec<u8>>>,
+    pub(crate) raw: Rc<RefCell<Vec<u8>>>,
     pub(crate) expected: &'d [u8],
-}
-
-impl Bytes<'_> {
-    pub fn snapshot(&self) -> Vec<u8> {
-        let raw = self.raw.take();
-        let bytes = raw.clone();
-        self.raw.set(raw);
-        bytes
-    }
 }
 
 pub struct Gates<'d> {
@@ -92,12 +87,8 @@ impl<'d> app::Prepare<'d, (), Shared> for &mut Case<Barrier<'d>> {
             seen[1] = Some(out.input);
         }
         self.state.gates.input.set(seen);
-        if self.state.attempt.get().is_none() {
-            self.audit.faults.record(Switch(Error::Unregistered));
-        }
-        if !out.queue.is_empty() {
-            self.audit.faults.record(Switch(Error::PendingOutput));
-        }
+        self.audit
+            .prepared(self.state.attempt.get().is_some(), &out.queue);
         if self.state.pending && matches!(self.state.behavior, Mode::Yield | Mode::Blocked) {
             out.close
                 .request(close::Directive::cut_final(close::Reason::Protocol));
@@ -143,14 +134,14 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Case<Barrie
         if self.state.attempt.get().is_none() {
             self.audit.faults.record(Switch(Error::Unregistered));
         }
-        let bytes = self.state.bytes.snapshot();
+        let bytes = self.state.bytes.raw.borrow();
         let settled = self.state.gates.settlements.get();
         if match self.state.behavior {
             Mode::Duplex => bytes.as_slice() != self.state.bytes.expected,
             Mode::Yield | Mode::Blocked => !bytes.is_empty() || settled != 2,
         } {
             self.audit.faults.record(Switch(Error::Retired {
-                bytes,
+                bytes: bytes.clone(),
                 settlements: settled,
             }));
         }
@@ -202,7 +193,7 @@ impl<'d> session::Observation<'d, Self, ()> for Case<Barrier<'d>> {
 }
 
 impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W> for Case<Barrier<'d>> {
-    fn received(
+    fn received<const FRESH: bool>(
         &mut self,
         receipt: u32,
         prefix: bool,
@@ -282,47 +273,32 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W> for Case<Barrier
             let selected = buffer::raw::Input::from(source)
                 .try_prefix::<{ transfer::MAX_BYTES as u32 }>(0, count)
                 .map_err(receive::Failure::Input)?;
-            let mut raw = self.state.bytes.raw.take();
-            raw.extend_from_slice(selected.as_parts().0.as_ref());
-            self.state.bytes.raw.set(raw);
+            self.state
+                .bytes
+                .raw
+                .borrow_mut()
+                .extend_from_slice(selected.as_parts().0.as_ref());
             self.state.gates.duplex.hit();
             selected.commit();
             input.direct();
             return Ok(true);
         }
-        match self.state.decode.decode(storage, state, limit) {
-            ControlFlow::Break(Ok(false)) => {
-                let next = input.wait(None);
-                input.direct();
-                next
-            }
-            ControlFlow::Break(more) => {
-                input.direct();
-                more?;
-                input.preserve()?;
-                Ok(true)
-            }
-            ControlFlow::Continue(Err(cause)) => {
-                self.audit.faults.record(client::Error::Decode(cause));
-                input.direct();
-                close.request(close::Directive::reconnect(close::Reason::Protocol));
-                Ok(false)
-            }
-            ControlFlow::Continue(Ok((head, selected))) => {
-                selected.commit();
-                let target = input.direct();
-                self.state.pending = true;
-                let pending = Pending {
-                    head,
-                    settlements: Rc::clone(&self.state.gates.settlements),
-                };
-                *target = match self.state.behavior {
-                    Mode::Duplex | Mode::Yield => response::raw::Pending::Ready(pending),
-                    Mode::Blocked => response::raw::Pending::Blocked(pending),
-                };
-                Ok(true)
-            }
-        }
+        let (head, selected) = match self.state.decode.decode(storage, state, limit) {
+            Ok(parsed) => parsed,
+            Err(partial) => return partial.resume(input, close, &self.audit),
+        };
+        selected.commit();
+        let target = input.direct();
+        self.state.pending = true;
+        let pending = Pending {
+            head,
+            settlements: Rc::clone(&self.state.gates.settlements),
+        };
+        *target = match self.state.behavior {
+            Mode::Duplex | Mode::Yield => response::raw::Pending::Ready(pending),
+            Mode::Blocked => response::raw::Pending::Blocked(pending),
+        };
+        Ok(true)
     }
 
     fn decode_eof<A: work::Admission>(
@@ -334,17 +310,11 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W> for Case<Barrier
         close: &impl close::Request,
         _: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
-        if input.admit(work).is_pending() {
-            return Ok(false);
-        }
-        if let Err(cause) = self.state.decode.finish(input.parts().1) {
-            self.audit.faults.record(client::Error::Decode(cause));
-            input.clear(&self.state.decode);
-            close.request(close::Directive::reconnect(close::Reason::Protocol));
-            return Ok(true);
-        }
-        input.clear(&self.state.decode);
-        Ok(true)
+        Ok(self
+            .state
+            .decode
+            .finish(input, work, close, &self.audit)
+            .is_ready())
     }
 }
 

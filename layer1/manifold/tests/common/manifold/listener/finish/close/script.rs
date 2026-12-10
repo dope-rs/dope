@@ -1,5 +1,6 @@
+use std::mem::MaybeUninit;
 use std::net::IpAddr;
-use std::{convert, mem::MaybeUninit, pin::Pin};
+use std::{convert, pin::Pin};
 
 use dope_core::{
     driver::Seed,
@@ -56,6 +57,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App<'_> {
     type Conn = u8;
     type Build = convert::Infallible;
     type Wire = Wire;
+    type Native = crate::common::Fixed;
     type WireFailure = failures::Close;
     type Activity = ();
     type Closing = events::Enabled;
@@ -68,6 +70,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App<'_> {
         self: Pin<&Self>,
         _: &Seed,
         _: Option<&IpAddr>,
+        _: &(),
     ) -> Result<Self::Conn, Self::Build> {
         Ok(0)
     }
@@ -75,16 +78,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App<'_> {
     fn timeout(
         self: Pin<&mut Self>,
         _: &mut u8,
-        mut conn: conn::Ctx<
-            '_,
-            'w,
-            'd,
-            ID,
-            Wire,
-            storage::Shared<resident::State<'d>>,
-            (),
-            Fallible,
-        >,
+        mut conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
         driver: &mut driver::Local<'d>,
     ) -> handler::Timeout<'d> {
         let pending = matches!(conn.pending(), egress::Pending::Present);
@@ -98,8 +92,8 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App<'_> {
         let before = conn.work().remaining();
         for _ in 0..2 {
             {
-                let mut slot = MaybeUninit::uninit();
-                let mut output = match write::raw::Output::try_prefix(&mut conn, driver, &mut slot)
+                let mut backing = MaybeUninit::uninit();
+                let mut output = match write::raw::Turn::try_prefix(&mut conn, driver, &mut backing)
                 {
                     Ok(output) => output,
                     Err(cause) => {
@@ -128,7 +122,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App<'_> {
     fn drain<'e>(
         self: Pin<&mut Self>,
         _: &mut u8,
-        _: conn::Ctx<'e, 'w, 'd, ID, Wire, storage::Shared<resident::State<'d>>, (), Fallible>,
+        _: crate::common::Context<'e, 'w, 'd, ID, Self>,
         _: &mut driver::Local<'d>,
     ) -> handler::Drain {
         handler::Drain::Complete
@@ -137,16 +131,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App<'_> {
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         state: &mut u8,
-        mut conn: conn::Ctx<
-            '_,
-            'w,
-            'd,
-            ID,
-            Wire,
-            storage::Shared<resident::State<'d>>,
-            (),
-            Fallible,
-        >,
+        mut conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
         chunk: R,
         driver: &mut driver::Local<'d>,
     ) -> Outcome
@@ -163,8 +148,8 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App<'_> {
         let Some(reply) = self.as_ref().get_ref().payload.as_ref() else {
             return Outcome::Continue;
         };
-        let mut slot = MaybeUninit::uninit();
-        let mut output = match write::raw::Output::try_prefix(&mut conn, driver, &mut slot) {
+        let mut backing = MaybeUninit::uninit();
+        let mut output = match write::raw::Turn::try_prefix(&mut conn, driver, &mut backing) {
             Ok(output) => output,
             Err(cause) => {
                 self.faults.record(Failure::Admission(cause));
@@ -181,7 +166,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App<'_> {
             self.faults.record(Failure::Output(cause));
             return Outcome::CloseAfter;
         }
-        write::raw::Output::finish(output, write::End::Open);
+        drop(write::raw::Turn::finish(output, write::End::Open));
         if self.abandon {
             match conn.try_ensure(driver.driver_ref().clock().now()) {
                 Ok(()) => Outcome::Continue,

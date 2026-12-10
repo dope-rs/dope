@@ -1,5 +1,5 @@
 use dope_core::dope_sys::io::reactor::event::{Entry, Item, Report, Retryable, kind::Recv};
-use std::{marker::PhantomData, ops::ControlFlow, pin, task::Poll};
+use std::{convert::Infallible, marker::PhantomData, ops::ControlFlow, pin, task::Poll};
 
 use dope_core::{
     driver::{
@@ -12,7 +12,7 @@ use dope_core::{
     },
     io::{
         datagram::{Decoded, ReceiveError},
-        event,
+        event::{self, Dispatch, Selected, net::Owned},
         fd::handles,
         transfer::{self, Length as _},
     },
@@ -27,6 +27,16 @@ mod step;
 
 pub use drain::Drain;
 pub use step::Step;
+
+type Member<'event, 'd, ID, T> =
+    event::Member<'event, 'd, Entry<flight::Complete<'d>, Recv, Item<T>>, PhantomData<ID>>;
+
+pub enum Event<'event, 'd, ID: Identity, S = event::Member<'event, 'd, Owned<'d>, PhantomData<ID>>>
+{
+    Receive(Received<'event, 'd>),
+    Send(S),
+    Return(ControlFlow<Dispatch<'event, 'd, PhantomData<ID>>>),
+}
 
 #[pin_project::pin_project]
 pub struct Receive<'d, ID: Identity> {
@@ -43,7 +53,48 @@ pub trait Complete<'event, 'd, ID: Identity>: Sized {
     ) -> Delivery<'event, 'd, ID, Received<'event, 'd>>;
 }
 
+trait Incoming<'event, 'd, ID: Identity>: Sized {
+    fn apply<const EOF: bool, S>(
+        self,
+        receive: pin::Pin<&mut Receive<'d, ID>>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
+    ) -> Event<'event, 'd, ID, S>;
+}
+
+impl<'event, 'd, ID: Identity, T: Incoming<'event, 'd, ID>> Complete<'event, 'd, ID> for T {
+    fn complete<const EOF: bool>(
+        self,
+        receive: pin::Pin<&mut Receive<'d, ID>>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
+    ) -> Delivery<'event, 'd, ID, Received<'event, 'd>> {
+        match self.apply::<EOF, Infallible>(receive, driver) {
+            Event::Receive(packet) => ControlFlow::Continue(Some(packet)),
+            Event::Return(flow) => {
+                flow?;
+                ControlFlow::Continue(None)
+            }
+        }
+    }
+}
+
 impl<'d, ID: Identity> Receive<'d, ID> {
+    pub fn dispatch<'event>(
+        self: pin::Pin<&mut Self>,
+        event: Dispatch<'event, 'd, PhantomData<ID>>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
+    ) -> Event<'event, 'd, ID> {
+        match event.select() {
+            Selected::RecvData(member) => member.apply::<false, _>(self, driver),
+            Selected::RecvEof(member) => member.apply::<true, _>(self, driver),
+            Selected::RecvCancelled(member) => member.apply::<false, _>(self, driver),
+            Selected::RecvExhausted(member) => member.apply::<false, _>(self, driver),
+            Selected::RecvStarved(member) => member.apply::<false, _>(self, driver),
+            Selected::RecvFailed(member) => member.apply::<false, _>(self, driver),
+            Selected::SendOwned(member) => Event::Send(member),
+            other => Event::Return(ControlFlow::Break(other.dispatch())),
+        }
+    }
+
     pub(in crate::network::datagram) fn new(
         target: route::Target<'d, Tag<ID, Recv>>,
         fd: &handles::Datagram<'d>,
@@ -84,7 +135,7 @@ impl<'d, ID: Identity> Receive<'d, ID> {
             }
             arm::Submission::Deferred => Ok(()),
             arm::Submission::Failed(error) => {
-                receive::Registration::clear(this.ready.target());
+                receive::Registration::clear(*this.ready);
                 *this.retry = None;
                 Err(error)
             }
@@ -93,32 +144,29 @@ impl<'d, ID: Identity> Receive<'d, ID> {
         result
     }
 
-    fn control<'event, T>(
+    fn control<'event, T, S>(
         self: pin::Pin<&mut Self>,
-        member: event::Member<
-            'event,
-            'd,
-            Entry<flight::Complete<'d>, Recv, Item<T>>,
-            PhantomData<ID>,
-        >,
+        member: Member<'event, 'd, ID, T>,
         result: Result<transfer::Len, dope_core::Errno>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) -> Delivery<'event, 'd, ID, Received<'event, 'd>> {
+    ) -> Event<'event, 'd, ID, S> {
         let this = self.project();
         let done = member.get();
         let target = done.token();
         let flow = done.flow();
         match this.arm.complete(target, flow) {
-            arm::Disposition::Discard => return ControlFlow::Break(member.dispatch()),
-            arm::Disposition::Probe => Self::settle(this.arm, this.ready.target()),
+            arm::Disposition::Discard => {
+                return Event::Return(ControlFlow::Break(member.dispatch()));
+            }
+            arm::Disposition::Probe => Self::settle(this.arm, *this.ready),
             arm::Disposition::Deliver | arm::Disposition::Retiring => {}
         }
         drop(member);
         driver.received(target, flow, result);
-        ControlFlow::Continue(None)
+        Event::Return(ControlFlow::Continue(()))
     }
 
-    fn settle(arm: &mut arm::State<'d, Tag<ID, Recv>>, target: ready::Target<'d>) {
+    fn settle(arm: &mut arm::State<'d, Tag<ID, Recv>>, target: ready::Handle<'d>) {
         receive::Registration::clear(target);
         arm.settle_probe();
     }
@@ -145,16 +193,14 @@ impl<'d, ID: Identity> Receive<'d, ID> {
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) {
         let this = self.project();
-        let target = this.ready.target();
-        receive::Registration::clear(target);
+        receive::Registration::clear(*this.ready);
         *this.retry = None;
         this.arm.stop(&mut *driver);
     }
 
     pub fn resume(self: pin::Pin<&mut Self>) {
         let this = self.project();
-        let target = this.ready.target();
-        match receive::Registration::try_acquire(target) {
+        match receive::Registration::try_acquire(*this.ready) {
             Ok(reg) => match reg.resume() {
                 Ok(Poll::Ready(retry)) => {
                     if this.retry.is_none() && this.arm.resume() == arm::Resume::Resumed {
@@ -184,85 +230,75 @@ impl<'d, ID: Identity> Receive<'d, ID> {
         proof: &mut finish::Finish<'_, 'd, impl Report<Event = crate::Reported>>,
     ) {
         let this = self.project();
-        let target = this.ready.target();
-        receive::Registration::clear(target);
+        receive::Registration::clear(*this.ready);
         *this.retry = None;
         this.arm.finish(proof);
     }
 }
 
-impl<'event, 'd, ID: Identity> Complete<'event, 'd, ID>
-    for event::Member<
-        'event,
-        'd,
-        Entry<flight::Complete<'d>, Recv, Item<crate::Received<'d>>>,
-        PhantomData<ID>,
-    >
+impl<'event, 'd, ID: Identity> Incoming<'event, 'd, ID>
+    for Member<'event, 'd, ID, crate::Received<'d>>
 {
-    fn complete<const EOF: bool>(
+    fn apply<const EOF: bool, S>(
         self,
         receive: pin::Pin<&mut Receive<'d, ID>>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) -> Delivery<'event, 'd, ID, Received<'event, 'd>> {
+    ) -> Event<'event, 'd, ID, S> {
         let this = receive.project();
         'delivery: {
             let done = self.get();
             match this.arm.complete(done.token(), done.flow()) {
-                arm::Disposition::Discard => return ControlFlow::Break(self.dispatch()),
+                arm::Disposition::Discard => {
+                    return Event::Return(ControlFlow::Break(self.dispatch()));
+                }
                 arm::Disposition::Retiring => break 'delivery,
                 arm::Disposition::Deliver => {}
-                arm::Disposition::Probe => {
-                    let target = this.ready.target();
-                    match receive::Registration::try_acquire(target) {
-                        Ok(reg) => {
-                            if let Err(receive::Stale) = reg.cancel() {
-                                this.arm.settle_probe();
-                                break 'delivery;
-                            }
+                arm::Disposition::Probe => match receive::Registration::try_acquire(*this.ready) {
+                    Ok(reg) => {
+                        if let Err(receive::Stale) = reg.cancel() {
                             this.arm.settle_probe();
+                            break 'delivery;
                         }
-                        Err(receive::Absent) => this.arm.settle_probe(),
+                        this.arm.settle_probe();
                     }
-                }
+                    Err(receive::Absent) => this.arm.settle_probe(),
+                },
             }
             let (_, _, buffer) = self.consume();
-            return ControlFlow::Continue(Some(match Decoded::decode(buffer.into_inner()) {
+            return Event::Receive(match Decoded::decode(buffer.into_inner()) {
                 Decoded::Packet { source, payload } => Ok((source, packet::Packet::new(payload))),
                 Decoded::Address { error, .. } => Err(ReceiveError::Address(error)),
                 Decoded::Rejected(failed) => Err(ReceiveError::Rejected(failed.discard())),
                 Decoded::Truncated(failed) => Err(ReceiveError::Truncated(failed.discard())),
-            }));
+            });
         }
         let (target, flow, buffer) = self.consume();
         let result = Ok(buffer.len());
         drop(buffer);
         driver.received(target, flow, result);
-        ControlFlow::Continue(None)
+        Event::Return(ControlFlow::Continue(()))
     }
 }
 
-impl<'event, 'd, ID: Identity> Complete<'event, 'd, ID>
-    for event::Member<
-        'event,
-        'd,
-        Entry<flight::Complete<'d>, Recv, Item<receive::Exhausted<'d>>>,
-        PhantomData<ID>,
-    >
+impl<'event, 'd, ID: Identity> Incoming<'event, 'd, ID>
+    for Member<'event, 'd, ID, receive::Exhausted<'d>>
 {
-    fn complete<const EOF: bool>(
+    fn apply<const EOF: bool, S>(
         self,
         receive: pin::Pin<&mut Receive<'d, ID>>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) -> Delivery<'event, 'd, ID, Received<'event, 'd>> {
+    ) -> Event<'event, 'd, ID, S> {
         let this = receive.project();
         let pending = 'registration: {
             let done = self.get();
             match this.arm.complete(done.token(), done.flow()) {
-                arm::Disposition::Discard => return ControlFlow::Break(self.dispatch()),
+                arm::Disposition::Discard => {
+                    return Event::Return(ControlFlow::Break(self.dispatch()));
+                }
                 arm::Disposition::Retiring => break 'registration self,
                 arm::Disposition::Deliver | arm::Disposition::Probe => {}
             }
-            let reg = match receive::Registration::try_acquire(this.ready.target()) {
+            let reg = match receive::Registration::try_acquire(*this.ready) {
                 Ok(reg) => reg,
                 Err(receive::Absent) => break 'registration self,
             };
@@ -278,58 +314,51 @@ impl<'event, 'd, ID: Identity> Complete<'event, 'd, ID>
                 }
                 Poll::Pending => this.arm.wait(),
             }
-            return ControlFlow::Continue(None);
+            return Event::Return(ControlFlow::Continue(()));
         };
         let done = pending.get();
         let target = done.token();
         let flow = done.flow();
         drop(pending);
         driver.received(target, flow, Err(dope_core::Errno::NO_BUFFER_SPACE));
-        ControlFlow::Continue(None)
+        Event::Return(ControlFlow::Continue(()))
     }
 }
 
-impl<'event, 'd, ID: Identity> Complete<'event, 'd, ID>
-    for event::Member<
-        'event,
-        'd,
-        Entry<flight::Complete<'d>, Recv, Item<dope_core::Errno>>,
-        PhantomData<ID>,
-    >
+impl<'event, 'd, ID: Identity> Incoming<'event, 'd, ID>
+    for Member<'event, 'd, ID, dope_core::Errno>
 {
-    fn complete<const EOF: bool>(
+    fn apply<const EOF: bool, S>(
         self,
         receive: pin::Pin<&mut Receive<'d, ID>>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) -> Delivery<'event, 'd, ID, Received<'event, 'd>> {
+    ) -> Event<'event, 'd, ID, S> {
         let this = receive.project();
         let done = self.get();
         match this.arm.complete(done.token(), done.flow()) {
-            arm::Disposition::Discard => return ControlFlow::Break(self.dispatch()),
+            arm::Disposition::Discard => return Event::Return(ControlFlow::Break(self.dispatch())),
             arm::Disposition::Retiring => {
                 let target = done.token();
                 let flow = done.flow();
                 let result = Err(*done.data());
                 drop(self);
                 driver.received(target, flow, result);
-                return ControlFlow::Continue(None);
+                return Event::Return(ControlFlow::Continue(()));
             }
-            arm::Disposition::Probe => Receive::<ID>::settle(this.arm, this.ready.target()),
+            arm::Disposition::Probe => Receive::<ID>::settle(this.arm, *this.ready),
             arm::Disposition::Deliver => {}
         }
         let (done, _) = self.take();
-        ControlFlow::Continue(Some(Err(ReceiveError::Socket(done.into_batch().2))))
+        Event::Receive(Err(ReceiveError::Socket(done.into_batch().2)))
     }
 }
 
-impl<'event, 'd, ID: Identity> Complete<'event, 'd, ID>
-    for event::Member<'event, 'd, Entry<flight::Complete<'d>, Recv, Item<()>>, PhantomData<ID>>
-{
-    fn complete<const EOF: bool>(
+impl<'event, 'd, ID: Identity> Incoming<'event, 'd, ID> for Member<'event, 'd, ID, ()> {
+    fn apply<const EOF: bool, S>(
         self,
         receive: pin::Pin<&mut Receive<'d, ID>>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) -> Delivery<'event, 'd, ID, Received<'event, 'd>> {
+    ) -> Event<'event, 'd, ID, S> {
         let result = if EOF {
             Ok(transfer::Len::ZERO)
         } else {
@@ -339,19 +368,12 @@ impl<'event, 'd, ID: Identity> Complete<'event, 'd, ID>
     }
 }
 
-impl<'event, 'd, ID: Identity> Complete<'event, 'd, ID>
-    for event::Member<
-        'event,
-        'd,
-        Entry<flight::Complete<'d>, Recv, Item<Retryable>>,
-        PhantomData<ID>,
-    >
-{
-    fn complete<const EOF: bool>(
+impl<'event, 'd, ID: Identity> Incoming<'event, 'd, ID> for Member<'event, 'd, ID, Retryable> {
+    fn apply<const EOF: bool, S>(
         self,
         receive: pin::Pin<&mut Receive<'d, ID>>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) -> Delivery<'event, 'd, ID, Received<'event, 'd>> {
+    ) -> Event<'event, 'd, ID, S> {
         let result = Err((*self.get().data()).into());
         receive.control(self, result, driver)
     }

@@ -1,15 +1,15 @@
-use dope_fiber::reply;
 use dope_fiber::reply::retain::Reservation;
+use dope_fiber::reply::{self, raw::Receiver};
 use dope_fiber::reply::{input, usage};
 use dope_test::alloc;
 use o3::mem::slot;
-use std::{array, mem::MaybeUninit, ptr};
+use std::{array, mem::MaybeUninit, pin, ptr};
 
 pub mod common;
 
 use dope_fiber::reply::recv;
 use dope_test::alloc::Tracker;
-use o3::base::cell::region;
+use o3::base::cell::brand;
 use std::task::Poll;
 
 use crate::common::storage::replies::support::{self, Counted, Drops, Error};
@@ -21,7 +21,7 @@ static ALLOCATOR: alloc::Tracker = Tracker::new();
 fn register_allocates_none() {
     let mut allocs = None;
 
-    region::Token::scope(|mut token| {
+    brand::Identity::scope_pinned(pin::pin!(()), |_, (mut token, mut issue), _| {
         let layout = support::layout(1, 4, [[4, 1, 4]; 2]).expect("reply layout");
         {
             let arena = Counted::try_arena(layout, token.proof()).expect("reply arena");
@@ -30,7 +30,7 @@ fn register_allocates_none() {
             let measure = Tracker::begin();
             {
                 let replies = array::from_fn::<_, 4, _>(|_| {
-                    Counted::try_receiver(lane, &mut token).expect("reply")
+                    Counted::try_receiver(lane, &mut token, &mut issue).expect("reply")
                 });
                 for reply in replies.into_iter().rev() {
                     reply.retire();
@@ -47,7 +47,7 @@ fn register_allocates_none() {
 fn reject_skips_build() {
     for group in [false, true] {
         let drops = Drops::new();
-        region::Token::scope(|mut token| {
+        brand::Identity::scope_pinned(pin::pin!(()), |_, (mut token, mut issue), _| {
             let layout = support::layout(1, 4, [[4, 1, 4]; 2]).expect("reply layout");
             {
                 let arena = Counted::try_arena(layout, token.proof()).expect("reply arena");
@@ -60,7 +60,7 @@ fn reject_skips_build() {
                     recv::Accepted::Payload
                 };
                 let response =
-                    reply::raw::Receiver::try_new(lane, &mut token, [accepted], ()).expect("reply");
+                    Receiver::try_new(lane, &mut token, &mut issue, [accepted], ()).expect("reply");
                 for index in 0..4 {
                     let value = Counted {
                         failure: None,
@@ -153,8 +153,8 @@ fn retains_first() {
     for failed in [false, true] {
         let drops = Drops::new();
         let failures = Drops::new();
-        region::Token::scope(|mut token| {
-            let layout = layout::Layout::single(layout::Entries::new(1), limit(1, 1, 1))
+        brand::Identity::scope_pinned(pin::pin!(()), |_, (mut token, mut issue), _| {
+            let layout = layout::Layout::new(support::capacity(1, 1, 1, 1, 1), limit(1, 1, 1))
                 .expect("reply layout");
             {
                 let arena = reply::raw::Storage::<_, _>::try_new(layout, token.proof())
@@ -165,7 +165,7 @@ fn retains_first() {
                     .try_lane(reply::raw::LaneIndex::ZERO)
                     .expect("reply lane");
                 let reply =
-                    reply::raw::Receiver::try_new(lane, &mut token, [recv::Accepted::First], ())
+                    Receiver::try_new(lane, &mut token, &mut issue, [recv::Accepted::First], ())
                         .expect("reply reply");
                 let reserve = Reservation::try_new(lane, usage::Usage::new(usage::Bytes::ZERO, 1))
                     .expect("reserve value credit");
@@ -173,7 +173,7 @@ fn retains_first() {
                 let value = slot::raw::Vacant::new(&mut place).insert(Counted::mixed(&drops));
                 let address = ptr::from_ref(&*value);
                 let amount = usage::Footprint::footprint(&*value);
-                let value = match reply::raw::Push::new(lane, &mut token).try_insert(value) {
+                let value = match reply::raw::Push::new(lane, &mut token).try_push(value) {
                     Err(usage::InsertError::Capacity { value, cause }) => {
                         assert!(matches!(cause, usage::Capacity::Unavailable(_)));
                         Some(value)
@@ -192,7 +192,7 @@ fn retains_first() {
                 drop(held);
                 assert!(
                     reply::raw::Push::new(lane, &mut token)
-                        .try_insert(value)
+                        .try_push(value)
                         .is_ok()
                 );
                 assert!(matches!(

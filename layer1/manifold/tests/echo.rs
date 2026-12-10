@@ -10,10 +10,7 @@ fn receive_owner_moves() {
     let ptr = src.as_ref().as_ptr();
     let egress = storage::Shared::<resident::State<'_>>::from(src);
     let bytes = buffer::Residency::resident(&egress);
-    assert_eq!(
-        dope_net::link::egress::Charge::of(&egress).resident().get(),
-        bytes
-    );
+    assert_eq!(egress.extent::<true>().resident().get(), bytes);
 
     let offset = data::Offset::from_len(transfer::Len::fixed::<3>());
     // SAFETY: the fresh position belongs to this unchanged twelve-byte payload.

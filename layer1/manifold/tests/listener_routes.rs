@@ -1,3 +1,4 @@
+use dope_test::fibers::Reach as _;
 use dope_test::harness::Executor;
 use {
     common::{
@@ -32,7 +33,6 @@ use {
     dope_net::tcp::Tcp,
     dope_runtime::random,
     dope_test::{
-        fibers,
         harness::{
             peer::{Error, Peer},
             signals::{Gate, Progress as _},
@@ -112,7 +112,7 @@ fn local_slots_reuse() {
 
                 let b = right.local_addr();
                 PROPAGATE
-                    .run_for(
+                    .run(
                         session,
                         trace::Pair {
                             first: left,
@@ -124,9 +124,7 @@ fn local_slots_reuse() {
                             let extra = burst.then(|| a.connect_n(2).expect("burst peers"));
                             let waiting = burst
                                 .then(|| Peer::at(b).try_connect().expect("queued second peer"));
-                            fibers::TEST
-                                .try_wait(host, &accepted[0], 1)
-                                .expect("first accept");
+                            host.reach(&accepted[0], 1);
                             let peer = waiting
                                 .unwrap_or_else(|| Peer::at(b).try_connect().expect("second peer"));
                             if let Some(extra) = extra {
@@ -135,44 +133,28 @@ fn local_slots_reuse() {
                                 }
                                 Backend::reset::<Error>(peer).expect("second reset");
                                 drop(held);
-                                fibers::TEST
-                                    .try_wait(host, &first.closed, 1)
-                                    .expect("first close");
+                                host.reach(&first.closed, 1);
                                 let want = accepted[1].hits();
                                 if want != 0 {
-                                    fibers::TEST
-                                        .try_wait(host, &second.closed, want)
-                                        .expect("second close");
+                                    host.reach(&second.closed, want);
                                 }
                                 let peer = Peer::at(a).try_connect().expect("first recovery");
                                 peer.write_all(b"first").expect("first data");
-                                fibers::TEST
-                                    .try_wait(host, &first.received, 1)
-                                    .expect("first receive");
+                                host.reach(&first.received, 1);
                                 let peer = Peer::at(b).try_connect().expect("second recovery");
                                 peer.write_all(b"second").expect("second data");
-                                fibers::TEST
-                                    .try_wait(host, &second.received, 1)
-                                    .expect("second receive");
+                                host.reach(&second.received, 1);
                                 return;
                             }
-                            fibers::TEST
-                                .try_wait(host, &accepted[1], 1)
-                                .expect("second accept");
+                            host.reach(&accepted[1], 1);
                             assert_eq!(first.closed.hits(), 0);
                             drop(peer);
-                            fibers::TEST
-                                .try_wait(host, &second.closed, 1)
-                                .expect("second close");
+                            host.reach(&second.closed, 1);
                             let peer = Peer::at(b).try_connect().expect("reused peer");
-                            fibers::TEST
-                                .try_wait(host, &accepted[1], 2)
-                                .expect("reuse accept");
+                            host.reach(&accepted[1], 2);
                             assert_eq!(first.closed.hits(), 0);
                             drop(peer);
-                            fibers::TEST
-                                .try_wait(host, &second.closed, 2)
-                                .expect("reuse close");
+                            host.reach(&second.closed, 2);
                             drop(held);
                         },
                     )
@@ -263,7 +245,7 @@ fn control_keeps_failure() {
                 }
 
                 if !retiring && !timeout && consts::OS != "macos" {
-                    let done = session::OBSERVE.run(session, host, |app| app.drive_until(wait));
+                    let done = session::OBSERVE.run(session, host, (), |app| app.drive_until((), wait));
                     let result = watch.finish(done);
                     assert!(matches!(
                         result,
@@ -271,7 +253,7 @@ fn control_keeps_failure() {
                     ));
                     return Ok::<(), creation::Error>(());
                 }
-                let done = session::OBSERVE.run_for(
+                let done = session::OBSERVE.run(
                     session,
                     host,
                     if timeout && consts::OS != "macos" {
@@ -285,16 +267,16 @@ fn control_keeps_failure() {
                             return Ok(ControlFlow::Continue(()));
                         }
                         if retiring {
-                            app.drive_on(GUARD, Ready::new(()))
+                            app.drive(GUARD, Ready::new(()))
                                 .expect("arm accept before shutdown");
                             assert_eq!(watch.error(), None);
                             Ok(ControlFlow::Continue(()))
                         } else {
                             assert_eq!(
-                                app.drive_on(GUARD, wait).expect("terminal accept"),
+                                app.drive(GUARD, wait).expect("terminal accept"),
                                 expected
                             );
-                            app.drive_on(Duration::ZERO, Ready::new(()))
+                            app.drive(Duration::ZERO, Ready::new(()))
                                 .map(ControlFlow::Continue)
                         }
                     },
@@ -348,21 +330,17 @@ fn burst_recovers() {
                 )
                 .map_err(Failure::Install)?;
             PROPAGATE
-                .run_for(session, native, Duration::from_secs(2), |case| {
+                .run(session, native, Duration::from_secs(2), |case| {
                     let peer = Peer::at(case.inspect().local_addr());
                     let held = peer.try_connect().expect("first peer");
                     let extra = peer.try_connect().expect("burst peer");
-                    fibers::TEST.try_wait(case, &gate, 1).expect("first accept");
+                    case.reach(&gate, 1);
                     Backend::reset::<Error>(extra).expect("surplus reset");
                     drop(held);
-                    fibers::TEST
-                        .try_wait(case, &trace.closed, 1)
-                        .expect("first close");
+                    case.reach(&trace.closed, 1);
                     let recovery = peer.try_connect().expect("recovery peer");
                     recovery.write_all(b"recovered").expect("recovery data");
-                    fibers::TEST
-                        .try_wait(case, &trace.received, 1)
-                        .expect("recovery receive");
+                    case.reach(&trace.received, 1);
                 })
                 .map_err(Failure::Application)
         })

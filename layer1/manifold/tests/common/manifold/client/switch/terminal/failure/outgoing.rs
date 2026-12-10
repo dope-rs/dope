@@ -1,3 +1,4 @@
+use dope_core::driver::receive::Target;
 use {
     crate::common::{Buffer, manifold::client::switch::terminal::failure::Cause},
     dope_core::driver::route::Identity,
@@ -56,20 +57,36 @@ impl<const LATE: bool> wire::Spec for Outgoing<LATE> {
         Poll::Ready(Ok(()))
     }
 
-    fn after_send<'w, ID: Identity + 'w>(
+    fn after_send<'a, 'turn, 'w, 'd, ID: Identity + 'w>(
         wire: &mut Self::Connection<'w, ID>,
-        store: &mut Self::SendStorage<'w>,
-    ) -> (Result<(), terminal::Error<'w, Self>>, send::Availability)
+        done: send::Complete<'a, Self::SendStorage<'w>>,
+        end: terminal::Send<'turn, 'd, terminal::Error<'w, Self>, impl Target<'d>>,
+    ) -> (
+        Option<terminal::Failed<'turn>>,
+        send::Availability,
+        Option<send::raw::Output<'a, Self::SendStorage<'w>>>,
+    )
     where
         Self: 'w,
     {
+        use send::Store as _;
+        let store = Buffer::consume(done);
         assert!(LATE && wire.failed, "complete outgoing close output");
-        let result = if store.bytes.is_empty() {
-            Err(terminal::Error::from_cause(Cause::Completion))
+        let failed = if store.bytes.is_empty() {
+            store.bytes = (*b"?").into();
+            Some(end.fail(Cause::Completion))
         } else {
-            Ok(())
+            None
         };
-        (result, send::Availability::Unchanged)
+        (
+            failed,
+            send::Availability::Unchanged,
+            // SAFETY: this projects the full output of the store from the completion.
+            store
+                .view()
+                .nonempty()
+                .map(|view| unsafe { send::raw::Output::new(view) }),
+        )
     }
 
     fn settle_send<'w, ID: Identity + 'w>(

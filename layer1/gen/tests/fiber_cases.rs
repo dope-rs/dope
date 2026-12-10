@@ -64,19 +64,19 @@ fn nested_await_completes() {
                 assert_eq!(Rc::strong_count(&captured), 2);
                 (value, count, __dope_fiber)
             });
-            let result = PROPAGATE.run_for(session, App { dummy: Dummy }, TIMEOUT, |app| {
+            let result = PROPAGATE.run(session, App { dummy: Dummy }, TIMEOUT, |app| {
                 let order = Cell::new(0);
                 let build =
                     || owners::patterns(1, (Order(&order, 1), Order(&order, 2)), Order(&order, 3));
                 let stopped = app
-                    .drive(TEST.poll_once(build()))
+                    .drive((), TEST.poll_once(build()))
                     .expect("borrowed patterns suspend");
                 assert_eq!(stopped, None);
                 assert_eq!(order.replace(0), 312);
-                let output = app.drive(build()).expect("borrowed patterns complete");
+                let output = app.drive((), build()).expect("borrowed patterns complete");
                 assert_eq!(output, (2, 0));
                 assert_eq!(order.get(), 342);
-                app.drive(fiber)
+                app.drive((), fiber)
             });
             assert_eq!(Rc::strong_count(&retained), 1);
             result.map_err(|cause| format!("{cause:?}"))
@@ -115,8 +115,8 @@ fn std_macros_lower() {
                 (values, formatted, matched)
             });
             PROPAGATE
-                .run_for(session, App { dummy: Dummy }, TIMEOUT, |app| {
-                    app.drive(fiber)
+                .run(session, App { dummy: Dummy }, TIMEOUT, |app| {
+                    app.drive((), fiber)
                 })
                 .map_err(|cause| format!("{cause:?}"))
         },
@@ -148,8 +148,8 @@ fn clone_keeps_local_owned() {
                 }
             });
             PROPAGATE
-                .run_for(session, App { dummy: Dummy }, TIMEOUT, |app| {
-                    app.drive(fiber)
+                .run(session, App { dummy: Dummy }, TIMEOUT, |app| {
+                    app.drive((), fiber)
                 })
                 .map_err(|cause| format!("{cause:?}"))
         },

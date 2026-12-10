@@ -22,7 +22,7 @@ use dope::manifold::timing::Balanced;
 use dope::net::tcp::Tcp;
 use dope::runtime::random::HashState;
 use dope_fiber::net::{
-    error::read::Read,
+    error::read::{Edge, Read},
     read::Lease,
     server::{Config, Listener, Plan},
 };
@@ -84,10 +84,10 @@ fn fiber_listener_roundtrip() {
                     peer.write_wait(Some(GUARD)).expect("client write timeout");
                     peer.write_all(b"abcdefg")
                         .expect("client prefix must be written");
-                    let driven = PROPAGATE.run_for(core, listener, scenario::TIMEOUT, |app| -> Result<(), drive::Error> {
-                            let accepted = app.drive(pool.accept())?;
+                    let driven = PROPAGATE.run(core, listener, scenario::TIMEOUT, |app| -> Result<(), drive::Error> {
+                            let accepted = app.drive((), pool.accept())?;
                             let mut stream = accepted.ok().expect("listener must accept the peer");
-                            app.drive(dope_fiber::fiber!('_ => async move {
+                            app.drive((), dope_fiber::fiber!('_ => async move {
                                 let mut retained: Option<Lease<'_, '_, '_, Identity>> = None;
                                 let mut prefix = Vec::with_capacity(5);
                                 while prefix.len() < 5 {
@@ -155,7 +155,7 @@ fn fiber_listener_roundtrip() {
                                 drop(peer);
                                 assert!(matches!(
                                     stream.read().await,
-                                    Err(Read::Transport(error))
+                                    Err(Read::Edge(Edge::Transport(error)))
                                         if error.is_reset()
                                 ));
                                 assert_eq!(prefix, b"abcde");
@@ -177,7 +177,6 @@ fn cancellation_reuses_slot() {
 
     use dope::manifold::network::conn::event::SendFailure;
     use dope::net::tcp::StreamConfig;
-    use dope_fiber::net::error::read::Transmit;
 
     for early in [false, true] {
         let payload = vec![b'x'; 1 << 20];
@@ -223,7 +222,7 @@ fn cancellation_reuses_slot() {
                             core.driver(),
                         ).expect("listener installation");
                         let handle = listener.handle();
-                        PROPAGATE.run_for(core,
+                        PROPAGATE.run(core,
                             listener,
                             scenario::TIMEOUT,
                             |app| -> Result<(), drive::Error> {
@@ -233,11 +232,11 @@ fn cancellation_reuses_slot() {
                                 peer.write_wait(Some(GUARD)).expect("peer write timeout");
                                 peer.shutdown(Shutdown::Write).expect("peer EOF");
                                 peer.nonblock(true);
-                                let mut old = Some(app.drive(handle.accept())?.ok().expect("first accept"));
-                                assert!(matches!(app.drive(old.as_mut().expect("first owner").read())?, Ok(None)));
+                                let mut old = Some(app.drive((), handle.accept())?.ok().expect("first accept"));
+                                assert!(matches!(app.drive((), old.as_mut().expect("first owner").read())?, Ok(None)));
                                         {
                                             let mut write = pin!(Task::new(old.as_mut().expect("first owner").write_all(payload)));
-                                            assert!(app.drive(fibers::TEST.poll_once(write.as_mut()))?.is_none());
+                                            assert!(app.drive((), fibers::TEST.poll_once(write.as_mut()))?.is_none());
                                             let mut byte = [0];
                                             fibers::TEST.try_run(app, PollFn::new(|context| {
                                                 match peer.read(&mut byte) {
@@ -250,11 +249,11 @@ fn cancellation_reuses_slot() {
                                                 }
                                             })).expect("native send progress").expect("submitted payload");
                                             assert_eq!(byte, [b'x']);
-                                            assert!(app.drive(fibers::TEST.poll_once(write.as_mut()))?.is_none(), "the backend must still own the incomplete send");
+                                            assert!(app.drive((), fibers::TEST.poll_once(write.as_mut()))?.is_none(), "the backend must still own the incomplete send");
                                         }
                                         {
                                             let waiting = old.as_mut().expect("first owner").write_all(b"waiting");
-                                            assert!(app.drive(fibers::TEST.poll_once(waiting))?.is_none(), "the cancelled native send still owns the slot");
+                                            assert!(app.drive((), fibers::TEST.poll_once(waiting))?.is_none(), "the cancelled native send still owns the slot");
                                         }
                                         if early {
                                             drop(old.take());
@@ -265,7 +264,7 @@ fn cancellation_reuses_slot() {
                                             fibers::TEST.try_run(app, dope_fiber::fiber!('_ => async move {
                                                 loop {
                                                     match io.read().await {
-                                                        Err(Read::Transmit(Transmit::Io(SendFailure::Queued(error)))) => {
+                                                        Err(Read::Edge(Edge::Transmit(dope::manifold::network::listener::conn::Transmit::Send(dope::manifold::client::conn::Transmit::Io(SendFailure::Queued(error)))))) => {
                                                             assert!(error.is_pipe() || error.is_reset());
                                                             break;
                                                         }
@@ -279,9 +278,9 @@ fn cancellation_reuses_slot() {
                                 peer.set_nodelay(true).expect("replacement nodelay");
                                 peer.read_wait(Some(GUARD)).expect("replacement read timeout");
                                 peer.write_wait(Some(GUARD)).expect("replacement write timeout");
-                                        let mut io = app.drive(handle.accept())?.ok().expect("capacity one must accept again");
+                                        let mut io = app.drive((), handle.accept())?.ok().expect("capacity one must accept again");
                                         drop(old);
-                                        app.drive(io.write_all(b"ok"))?.ok().expect("replacement write");
+                                        app.drive((), io.write_all(b"ok"))?.ok().expect("replacement write");
                                         drop(io);
                                 let mut response = [0; 2];
                                 peer.read_exact(&mut response).expect("replacement reply");

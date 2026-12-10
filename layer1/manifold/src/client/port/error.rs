@@ -67,3 +67,9 @@ pub enum Write {
     Inactive,
     Rejected(Rejection),
 }
+
+impl From<Rejection> for Write {
+    fn from(cause: Rejection) -> Self {
+        Self::Rejected(cause)
+    }
+}

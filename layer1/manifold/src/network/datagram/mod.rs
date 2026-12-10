@@ -43,6 +43,18 @@ pub enum Source<'g> {
     Adopt(datagram::Lease<'g>),
 }
 
+impl From<net::SocketAddr> for Source<'_> {
+    fn from(address: net::SocketAddr) -> Self {
+        Self::Bind(address)
+    }
+}
+
+impl<'g> From<datagram::Lease<'g>> for Source<'g> {
+    fn from(socket: datagram::Lease<'g>) -> Self {
+        Self::Adopt(socket)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RejectCause {
     Inactive,
@@ -74,10 +86,6 @@ impl<T> Rejected<T> {
 
     pub const fn cause(&self) -> RejectCause {
         *self.0.error()
-    }
-
-    pub const fn value(&self) -> &T {
-        self.0.value()
     }
 
     pub fn into_parts(self) -> (T, RejectCause) {

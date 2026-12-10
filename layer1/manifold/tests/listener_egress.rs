@@ -1,10 +1,11 @@
-use dope_core::executor::session::PROPAGATE;
+use dope_manifold::network::listener::native::Fixed;
 pub mod common;
+use dope_test::fibers::Reach as _;
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
 
-use std::{cell::Cell, rc::Rc, time::Duration};
+use std::{cell::Cell, rc::Rc};
 
 use common::{
     manifold::listener::{
@@ -14,7 +15,7 @@ use common::{
         },
         pipeline::prefix::Admission,
     },
-    scenario::case::{Failure, Listener},
+    scenario::case::Listener,
 };
 use dope_core::driver::route::{FrameworkTag, KeyTag, Tag, kind};
 use dope_manifold::network::{
@@ -34,7 +35,6 @@ use dope_net::{
 use dope_test::harness::Executor;
 use dope_test::{
     alloc::Tracker,
-    fibers,
     harness::{
         observe::Trace,
         peer,
@@ -74,7 +74,8 @@ fn releases_on_send_abort() {
             .egress(queue);
         setup
             .run::<Bundle<Tcp, Identity, Throughput>, _, _, _>(
-                App {
+                App::<Fixed> {
+                    _native: Default::default(),
                     response: RESPONSE,
                     admitted: Gate::new(),
                     closed: closed.clone(),
@@ -88,18 +89,10 @@ fn releases_on_send_abort() {
                 |case| {
                     peer::Peer::at(case.inspect().local_addr())
                         .exchange(b"request".to_vec(), |peer| {
-                            fibers::TEST
-                                .try_wait(case, &closed, 1)
-                                .expect("drive progress");
-                            fibers::TEST
-                                .try_wait(case, &released, 1)
-                                .expect("drive progress");
-                            fibers::TEST
-                                .try_wait(case, &returned, 1)
-                                .expect("drive progress");
-                            fibers::TEST
-                                .try_wait(case, &retired, 1)
-                                .expect("drive progress");
+                            case.reach(&closed, 1);
+                            case.reach(&released, 1);
+                            case.reach(&returned, 1);
+                            case.reach(&retired, 1);
                             let response = peer
                                 .finish()
                                 .expect("finish client peer")
@@ -150,12 +143,8 @@ fn unbounded_uses_fallback() {
             |case| {
                 peer::Peer::at(case.inspect().local_addr())
                     .exchange(b"request".to_vec(), |peer| {
-                        fibers::TEST
-                            .try_wait(case, &closed, 1)
-                            .expect("drive progress");
-                        fibers::TEST
-                            .try_wait(case, &retired, 1)
-                            .expect("drive progress");
+                        case.reach(&closed, 1);
+                        case.reach(&retired, 1);
                         let response = peer
                             .finish()
                             .expect("finish client peer")
@@ -216,12 +205,8 @@ fn bounded_uses_queue() {
             |case| {
                 peer::Peer::at(case.inspect().local_addr())
                     .exchange(b"request".to_vec(), |peer| {
-                        fibers::TEST
-                            .try_wait(case, &closed, 1)
-                            .expect("drive progress");
-                        fibers::TEST
-                            .try_wait(case, &retired, 1)
-                            .expect("drive progress");
+                        case.reach(&closed, 1);
+                        case.reach(&retired, 1);
                         let response = peer
                             .finish()
                             .expect("finish client peer")
@@ -242,12 +227,6 @@ fn bounded_uses_queue() {
 
 #[test]
 fn bounded_needs_egress() {
-    let setup = Listener::<receive::Borrowed>::new::<1>(Default::default())
-        .direct(0)
-        .egress(Config::shared(Credit::fixed::<
-            1,
-            { write::HEADER_CAPACITY as u32 - 1 },
-        >()));
     let entered = Cell::new(false);
     let app = Bounded {
         closed: Gate::new(),
@@ -255,46 +234,16 @@ fn bounded_needs_egress() {
         called: Rc::new(Cell::new(false)),
         observe: |_| entered.set(true),
     };
-    let settings = setup
-        .settings::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>>()
-        .expect("bounded listener resource claim");
-    let mut reports = Reports::new(settings, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-    let result = Executor((), settings)
-        .try_run(&mut reports, |session| {
-            let watch = listener::Watch::new();
-            let native = setup
-                .try_build::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>, _>(
-                    app,
-                    Identity,
-                    &watch,
-                    session.driver(),
-                )
-                .map_err(Failure::Install)?;
-            PROPAGATE
-                .run_for(session, native, Duration::from_secs(2), |_| {
-                    entered.set(true)
-                })
-                .map_err(Failure::Application)
-        })
-        .expect("native lifecycle");
     assert!(matches!(
-        result,
-        Err(Failure::Install(
-            creation::Error::Config(ConfigError::ListenerBoundedEgress { body })
-        )) if body == ResidentSize::ZERO
+        rejected_egress(Credit::fixed::<1, { write::HEADER_CAPACITY as u32 - 1 }>(), app),
+        creation::Error::Config(ConfigError::ListenerBoundedEgress { body })
+            if body == ResidentSize::ZERO
     ));
     assert!(!entered.get());
-    reports.assert_empty();
 }
 
 #[test]
 fn unbounded_needs_direct() {
-    let setup = Listener::<receive::Borrowed>::new::<1>(Default::default())
-        .direct(0)
-        .egress(Config::shared(Credit::fixed::<
-            1,
-            { 2 * write::HEADER_CAPACITY as u32 },
-        >()));
     let entered = Cell::new(false);
     let app = Direct {
         closed: Gate::new(),
@@ -302,36 +251,50 @@ fn unbounded_needs_direct() {
         body: Cell::new(None),
         observe: |_| entered.set(true),
     };
+    assert!(matches!(
+        rejected_egress(
+            Credit::fixed::<1, { 2 * write::HEADER_CAPACITY as u32 }>(),
+            app
+        ),
+        creation::Error::Config(ConfigError::ListenerUnboundedEgress)
+    ));
+    assert!(!entered.get());
+}
+
+fn rejected_egress<A>(credit: Credit, app: A) -> creation::Error
+where
+    for<'d> A: handler::Application<
+            'd,
+            'd,
+            KeyTag<0>,
+            Input = receive::Borrowed,
+            Wire = Identity,
+            Native = Fixed,
+        >,
+{
+    let setup = Listener::<receive::Borrowed>::new::<1>(Default::default())
+        .direct(0)
+        .egress(Config::shared(credit));
     let settings = setup
         .settings::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>>()
-        .expect("unbounded listener resource claim");
+        .expect("listener resource claim");
     let mut reports = Reports::new(settings, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-    let result = Executor((), settings)
+    let cause = Executor((), settings)
         .try_run(&mut reports, |session| {
             let watch = listener::Watch::new();
-            let native = setup
+            setup
                 .try_build::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>, _>(
                     app,
                     Identity,
                     &watch,
                     session.driver(),
                 )
-                .map_err(Failure::Install)?;
-            PROPAGATE
-                .run_for(session, native, Duration::from_secs(2), |_| {
-                    entered.set(true)
-                })
-                .map_err(Failure::Application)
+                .err()
+                .expect("invalid egress geometry")
         })
         .expect("native lifecycle");
-    assert!(matches!(
-        result,
-        Err(Failure::Install(creation::Error::Config(
-            ConfigError::ListenerUnboundedEgress
-        )))
-    ));
-    assert!(!entered.get());
     reports.assert_empty();
+    cause
 }
 
 #[test]
@@ -356,9 +319,7 @@ fn stored_custody() {
             |case| {
                 peer::Peer::at(case.inspect().local_addr())
                     .exchange(b"S".to_vec(), |peer| {
-                        fibers::TEST
-                            .try_wait(case, &retired, 1)
-                            .expect("listener retirement");
+                        case.reach(&retired, 1);
                         assert_eq!(
                             peer.finish().expect("finish peer").expect("peer response"),
                             RESPONSE,

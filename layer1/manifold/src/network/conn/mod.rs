@@ -4,6 +4,7 @@ use std::{
     task::Poll,
 };
 
+use crate::network::Setup;
 use dope_core::{
     driver::{
         self,
@@ -12,7 +13,7 @@ use dope_core::{
         route::{self, Identity},
         schedule::ready,
     },
-    io::{fd::handles, socket::pending, transfer},
+    io::{socket, transfer},
 };
 use o3::mem;
 
@@ -30,16 +31,52 @@ pub mod identity;
 pub mod oneshot;
 pub mod pool;
 use slot::recv::Receive;
-pub(crate) mod setup;
+pub mod setup;
 pub mod slot;
-pub(crate) mod state;
+pub mod state;
 
-type Setup<'d> = setup::Setup<
-    handles::Creation<'d>,
-    handles::Descriptor<'d>,
-    pending::raw::Owner<'d, kind::Tuning>,
-    pending::raw::Owner<'d, kind::Connect, ()>,
->;
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum Cause {
+    PeerEof = 1,
+    PeerReset,
+    Transport,
+    Wire,
+    Handler,
+    Application,
+    Egress,
+    Capacity,
+    Timeout,
+    Protocol,
+    Drain,
+    Setup,
+}
+
+impl Cause {
+    const ALL: [Self; 12] = [
+        Self::PeerEof,
+        Self::PeerReset,
+        Self::Transport,
+        Self::Wire,
+        Self::Handler,
+        Self::Application,
+        Self::Egress,
+        Self::Capacity,
+        Self::Timeout,
+        Self::Protocol,
+        Self::Drain,
+        Self::Setup,
+    ];
+    const IMMEDIATE: u8 = 1 << 7;
+
+    pub(crate) const fn transport(error: dope_core::Errno) -> Self {
+        if error.is_reset() || error.is_pipe() {
+            Self::PeerReset
+        } else {
+            Self::Transport
+        }
+    }
+}
 
 /// Bytes proven to fit in the exact plain view handed to the wire.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -58,15 +95,15 @@ impl Consumed {
 
 const _: () = assert!(size_of::<Consumed>() == size_of::<transfer::Len>());
 
-pub struct Duplex<'d, D: discard::Policy = mode::Disabled> {
+pub struct Duplex<'d, D: discard::Policy = mode::Disabled, N = Setup<'d>> {
     pub(crate) recv: Receive<'d>,
-    pub(crate) lifecycle: state::State,
+    pub(crate) lifecycle: state::Lifecycle,
     pub(crate) active: mem::raw::Storage<Active<'d>>,
     pub(crate) discard: D::State,
-    pub(crate) establish: Setup<'d>,
+    pub(crate) establish: N,
 }
 
-impl<'d, D: discard::Policy> Duplex<'d, D> {
+impl<'d, D: discard::Policy, N: setup::Native<'d>> Duplex<'d, D, N> {
     pub fn is_closing(&self) -> bool {
         self.lifecycle.is_closing()
     }
@@ -82,7 +119,7 @@ impl<'d, D: discard::Policy> Duplex<'d, D> {
     }
 
     pub fn is_connected(&self) -> bool {
-        self.establish.established().is_some()
+        self.establish.is_connected()
     }
 
     pub fn is_discarded(&self) -> bool {
@@ -97,51 +134,48 @@ impl<'d, D: discard::Policy> Duplex<'d, D> {
     /// It retains the driver lifetime and becomes a no-op once its ready slot
     /// is released.
     pub fn wake_target(&self) -> ready::Target<'d> {
-        self.ready_handle().target()
+        self.establish.wake_target()
     }
 
     /// Marks this connection's lifecycle as closing.
-    pub fn close(&self) {
-        self.lifecycle.close();
+    pub fn close(&self, cause: Cause) -> Cause {
+        self.lifecycle.close(cause)
+    }
+
+    pub fn cause(&self) -> Option<Cause> {
+        self.lifecycle.cause()
     }
 
     pub(in crate::network::conn) fn settle_probe(&mut self) -> Result<(), Stale> {
-        match Registration::try_acquire(self.ready_handle().target()) {
-            Ok(reg) => {
-                let result = reg.cancel();
-                self.recv.arm.settled();
-                result
-            }
-            Err(Absent) => {
-                self.recv.arm.cancel();
-                Ok(())
-            }
-        }
+        let result = match Registration::try_acquire(self.receiver()) {
+            Ok(reg) => reg.cancel(),
+            Err(Absent) => Ok(()),
+        };
+        self.recv.arm.settled();
+        result
     }
 
-    pub(in crate::network::conn) fn new(setup: Setup<'d>) -> Self {
+    pub(crate) fn receiver(&self) -> <N::Fd as socket::raw::Endpoint<'d>>::Receiver {
+        self.establish.receiver()
+    }
+}
+
+impl<'d, D: discard::Policy, N> Duplex<'d, D, N> {
+    fn new(setup: N) -> Self {
         Self {
             recv: Receive::new(),
-            lifecycle: state::State::new(),
+            lifecycle: state::Lifecycle::new(),
             active: mem::raw::Storage::new(()),
             discard: D::STATE,
             establish: setup,
         }
-    }
-
-    pub(in crate::network::conn) fn fd(&self) -> Option<&handles::Descriptor<'d>> {
-        self.establish.fd()
-    }
-
-    pub(crate) fn ready_handle(&self) -> ready::Handle<'d> {
-        self.establish.ready_handle()
     }
 }
 
 const _: () = {
     let setup = size_of::<Setup<'_>>();
     let native = size_of::<Receive<'_>>()
-        + size_of::<state::State>()
+        + size_of::<state::Lifecycle>()
         + size_of::<mem::raw::Storage<Active<'_>>>();
     let disabled = native + size_of::<<mode::Disabled as discard::Policy>::State>() + setup;
     let align = align_of::<Duplex<'_>>();
@@ -176,23 +210,12 @@ pub(crate) enum Source {
     Terminal,
 }
 
-pub(crate) struct Data {
-    bytes: transfer::NonZero,
-    source: Source,
-}
-
 pub(crate) enum Inflight {
-    Data(Data),
+    Data {
+        bytes: transfer::NonZero,
+        source: Source,
+    },
     Shutdown,
-}
-
-impl Inflight {
-    pub(in crate::network::conn) fn source(&self) -> Option<Source> {
-        match self {
-            Self::Data(data) => Some(data.source),
-            Self::Shutdown => None,
-        }
-    }
 }
 
 pub(crate) struct Active<'d> {
@@ -201,6 +224,16 @@ pub(crate) struct Active<'d> {
 }
 
 impl<'d> Active<'d> {
+    fn data(submit: socket::raw::Submitted<'d>, source: Source) -> Self {
+        Self {
+            inflight: Inflight::Data {
+                bytes: submit.remaining,
+                source,
+            },
+            flight: submit.flight,
+        }
+    }
+
     pub(crate) fn matches(
         &self,
         target: route::Erased<'d, kind::Send, impl route::Selection>,
@@ -213,81 +246,69 @@ impl<'d> Active<'d> {
     }
 }
 
-struct Submission<'a, 'd, ID: Identity> {
-    active: mem::raw::Vacant<'a, Active<'d>>,
-    state: &'a mut state::State,
-    fd: &'a handles::Descriptor<'d>,
-    slots: &'a flight::raw::Slots<'d, ID>,
-    target: route::Target<'d, ID>,
+fn send_input<'input, 'w, 'd, ID, W, I, F>(
+    entry: (mem::raw::Vacant<'_, Active<'d>>, &mut state::Lifecycle),
+    (fd, slots, target): (&F, &flight::raw::Slots<'d, ID>, route::Target<'d, ID>),
     source: Source,
+    (wire, storage): (&mut W::Connection<'w, ID>, &mut W::SendStorage<'w>),
+    end: terminal::Send<'_, 'd, terminal::Error<'w, W>, F::Receiver>,
+    input: I,
+    driver: &mut driver::Local<'d>,
+) -> Handoff<<W::SendStorage<'w> as Proof>::Credit>
+where
+    'd: 'w + 'input,
+    ID: Identity + 'w,
+    F: socket::raw::Endpoint<'d>,
+    W: wire::Spec + 'w,
+    I: send::Source<'input>,
+{
+    use pool::send::sealed;
+
+    let mut plain = input.input();
+    let result = match W::encode::<ID, I>(wire, storage, &mut plain) {
+        Poll::Pending => {
+            entry.1.wait_send::<W>(true);
+            return Handoff::empty(Progress::Idle);
+        }
+        Poll::Ready(result) => result,
+    };
+    let credit = W::SendStorage::<'w>::consumed(&plain);
+    let direct = W::SendStorage::<'w>::RETAINS_DIRECT_INPUT;
+    let buffered = if direct { None } else { storage.output() };
+    let progress = if let Err(cause) = result {
+        end.terminal(terminal::Terminal::Failed(cause));
+        if direct {
+            sealed::publish::<W, true, ID>(entry, fd, slots, target, source, Some(input), driver)
+        } else {
+            sealed::publish::<W, true, ID>(entry, fd, slots, target, source, buffered, driver)
+        }
+    } else if direct {
+        sealed::publish::<W, false, ID>(entry, fd, slots, target, source, Some(input), driver)
+    } else {
+        sealed::publish::<W, false, ID>(entry, fd, slots, target, source, buffered, driver)
+    };
+    Handoff { progress, credit }
 }
 
-impl<'d, ID: Identity> Submission<'_, 'd, ID> {
-    fn input<'input, 'w, W, I>(
-        self,
-        wire: &mut W::Connection<'w, ID>,
-        storage: &mut W::SendStorage<'w>,
-        end: terminal::Send<'_, 'd, terminal::Error<'w, W>>,
-        input: I,
-        driver: &mut driver::Local<'d>,
-    ) -> Handoff<<W::SendStorage<'w> as Proof>::Credit>
-    where
-        'd: 'w + 'input,
-        ID: 'w,
-        W: wire::Spec + 'w,
-        I: send::Source<'input>,
-    {
-        let mut plain = input.input();
-        let result = match W::encode::<ID, I>(wire, storage, &mut plain) {
-            Poll::Pending => {
-                self.state.wait_send(true);
-                return Handoff::blocked();
-            }
-            Poll::Ready(result) => result,
-        };
-        let credit = W::SendStorage::<'w>::consumed(&plain);
-        let progress = match result {
-            Ok(()) => self.encoded::<W, I, false>(input, storage, driver),
-            Err(cause) => {
-                end.terminal(terminal::Terminal::Failed(cause));
-                self.encoded::<W, I, true>(input, storage, driver)
-            }
-        };
-        Handoff { progress, credit }
-    }
-
-    fn encoded<'input, 'w, W: wire::Spec + 'w, I: send::Source<'input>, const CLOSE: bool>(
-        self,
-        input: I,
-        storage: &W::SendStorage<'w>,
-        driver: &mut driver::Local<'d>,
-    ) -> Progress
-    where
-        'd: 'w + 'input,
-    {
-        use pool::send;
-        if W::SendStorage::<'w>::RETAINS_DIRECT_INPUT {
-            send::raw::publish::<CLOSE, _>(self, input, driver)
-        } else {
-            send::raw::publish::<CLOSE, _>(self, transfer::View::prefix(storage.as_slice()), driver)
-        }
-    }
-
-    fn buffered<'w, W: wire::Spec + 'w, const CLOSE: bool>(
-        self,
-        storage: &W::SendStorage<'w>,
-        driver: &mut driver::Local<'d>,
-    ) -> Progress
-    where
-        'd: 'w,
-    {
-        use pool::send;
-        if W::SendStorage::<'w>::RETAINS_DIRECT_INPUT {
-            self.state.idle::<CLOSE>()
-        } else {
-            send::raw::publish::<CLOSE, _>(self, transfer::View::prefix(storage.as_slice()), driver)
-        }
-    }
+fn send_buffered<'w, 'd, ID: Identity, W: wire::Spec + 'w, const CLOSE: bool>(
+    entry: (mem::raw::Vacant<'_, Active<'d>>, &mut state::Lifecycle),
+    fd: &impl socket::raw::Endpoint<'d>,
+    slots: &flight::raw::Slots<'d, ID>,
+    target: route::Target<'d, ID>,
+    source: Source,
+    storage: &W::SendStorage<'w>,
+    driver: &mut driver::Local<'d>,
+) -> Progress
+where
+    'd: 'w,
+{
+    use pool::send::sealed;
+    let output = if W::SendStorage::<'w>::RETAINS_DIRECT_INPUT {
+        None
+    } else {
+        storage.view().nonempty()
+    };
+    sealed::publish::<W, CLOSE, _>(entry, fd, slots, target, source, output, driver)
 }
 
 const _: () = {

@@ -1,29 +1,6 @@
 use std::{marker::PhantomData, mem::MaybeUninit, ptr::NonNull};
 
-use dope_net::link::egress::lane;
-
 use crate::network::conn::egress::credit::tree::{Index, Node};
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-#[repr(transparent)]
-pub(in crate::network::conn::egress::credit) struct Waiting(
-    pub(in crate::network::conn::egress::credit::tree) Index,
-);
-
-impl Waiting {
-    pub(in crate::network::conn::egress::credit) const fn lane(self) -> lane::Lane {
-        lane::Lane::at(self.0.0)
-    }
-
-    pub(in crate::network::conn::egress::credit) const fn offset(self) -> usize {
-        self.0.offset()
-    }
-
-    /// The record at this index must be waiting in its original tree.
-    pub(in crate::network::conn::egress::credit) const unsafe fn linked(index: Index) -> Self {
-        Self(index)
-    }
-}
 
 pub(in crate::network::conn::egress::credit) struct Nodes<'a> {
     base: NonNull<MaybeUninit<Node>>,

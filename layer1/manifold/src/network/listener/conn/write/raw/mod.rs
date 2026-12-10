@@ -1,476 +1,173 @@
-use crate::network::listener::conn::write::{Deferred, End, HEADER_CAPACITY, error};
+use crate::network::conn::setup::Native;
 use crate::network::{
-    conn::egress::{self, exec, reserve},
-    listener::{self, conn::Ctx, writer::memory},
+    conn::{
+        egress::{
+            self, credit, exec,
+            reserve::{error::Full, exact},
+        },
+        slot::transmit::direct,
+    },
+    listener::{
+        self,
+        conn::{
+            Ctx, Sent, Tagged,
+            write::{self, body},
+        },
+        writer::memory,
+    },
     wire,
 };
-use dope_core::{
-    driver::{self, route::Identity, schedule::app},
-    io::transfer,
-};
-use dope_net::link::egress::{Charge, Geometry, ResidentSize, WireBytes, WireError, data, load};
+use dope_core::driver::{self, route::Identity};
+use dope_net::link::egress::{Entries, data};
 use o3::{
-    base::{Either, num::bounded},
-    buffer::{hold, resident::bound, write},
-    mem::{self, slot},
+    base::Either,
+    buffer::resident::bound,
+    mem::{self, Rejected},
 };
-use std::{
-    mem::{ManuallyDrop, MaybeUninit},
-    ptr,
-};
+use std::{cell::UnsafeCell, task};
 
-mod claim;
+mod place;
+mod staged;
+mod turn;
 mod writer;
-use claim::Claim;
-use writer::Writer;
+use place::{Place, Storage, bind, length, queue_commit, queue_prefix};
+pub use staged::Staged;
+pub use turn::Turn;
+use writer::{cancel_idle, select};
 
-type Slot<
-    'out,
-    'a,
-    'w,
-    'd,
-    ID,
-    W,
-    B,
-    K,
-    M,
-    Q,
-    G,
-    const OWNED: bool = false,
-    const MEASURED: bool = false,
-    S = MaybeUninit<Charge>,
-> = slot::Occupied<'out, Output<'a, 'w, 'd, ID, W, B, K, M, Q, G, OWNED, MEASURED, S>>;
-
-type Measured<'out, T> = (slot::Occupied<'out, T>, usize, hold::Charge);
-
-#[repr(C)]
-pub struct Output<
-    'a,
-    'w,
-    'd: 'a + 'w,
-    ID: Identity,
-    W: wire::Spec + 'w + 'd,
-    B: data::raw::Payload<'d>,
-    K: Copy,
-    M: exec::Mode,
-    Q: reserve::Geometry,
-    G: bound::Bound,
-    const OWNED: bool = false,
-    const MEASURED: bool = false,
-    S = MaybeUninit<Charge>,
-> {
-    writer: Writer<'a, 'w, 'd, ID, W, B, K>,
-    work: app::Lease<'a, 'd>,
-    reservation: ManuallyDrop<Claim<'a, 'd, ID, B, K, M, Q, G>>,
-    written: usize,
-    phase: S,
-}
-
-impl<
-    'w,
-    'd,
-    ID: Identity,
-    W: wire::Spec + 'w + 'd,
-    B: data::raw::Payload<'d>,
-    K: Copy,
-    M: exec::Mode,
-    Q: reserve::Geometry,
-    G: bound::Bound,
-    S,
-    const OWNED: bool,
-    const MEASURED: bool,
-> Drop for Output<'_, 'w, 'd, ID, W, B, K, M, Q, G, OWNED, MEASURED, S>
-{
-    fn drop(&mut self) {
-        if OWNED {
-            // SAFETY: the staged body is initialized in this phase.
-            unsafe { self.reservation.discard(self.writer.driver) };
-        }
-        // SAFETY: Drop exclusively consumes the same unpublished reservation.
-        unsafe { self.reservation.abandon(&mut self.writer) };
-    }
-}
-
-impl<
-    'a,
-    'w,
-    'd,
-    ID: Identity,
-    W: wire::Spec + 'w + 'd,
-    B: data::raw::Payload<'d>,
-    K: Copy,
-    M: exec::Mode,
-> Output<'a, 'w, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, M::Bound>
-{
-    pub fn try_new<'out, 'ctx>(
-        context: &'a mut Ctx<'ctx, 'w, 'd, ID, W, B, K, M>,
-        driver: &'a mut driver::Local<'d>,
-        output: &'out mut MaybeUninit<Self>,
-    ) -> Result<slot::Occupied<'out, Self>, error::Admission>
-    where
-        for<'mode> reserve::Capacity<HEADER_CAPACITY>: TryFrom<&'mode listener::Reserve<M>>,
-    {
-        Self::prepare(context, driver, output, MaybeUninit::uninit())
-    }
-}
-
-impl<
-    'a,
-    'w,
-    'd,
-    ID: Identity,
-    W: wire::Spec + 'w + 'd,
-    B: data::raw::Payload<'d>,
-    K: Copy,
-    M: exec::Mode,
->
-    Output<
+type Placement<'a, 'd, B, K, N, Q, G> = Place<
+    listener::raw::Full<
         'a,
-        'w,
-        'd,
-        ID,
-        W,
-        B,
-        K,
-        M,
-        reserve::Prefix<HEADER_CAPACITY>,
-        bound::AtMost<0>,
-        false,
-        false,
-        (),
-    >
-{
-    pub fn try_prefix<'out, 'ctx>(
-        context: &'a mut Ctx<'ctx, 'w, 'd, ID, W, B, K, M>,
-        driver: &'a mut driver::Local<'d>,
-        output: &'out mut MaybeUninit<Self>,
-    ) -> Result<slot::Occupied<'out, Self>, error::Admission> {
-        Self::prepare(context, driver, output, ())
-    }
-}
+        UnsafeCell<memory::Flight<B, K, <B as data::raw::Payload<'d>>::Position>>,
+        N,
+    >,
+    Storage<'a, 'd, Q, G>,
+>;
 
-impl<
-    'a,
-    'w,
-    'd,
+pub struct Borrowed<'body, T>(&'body mut T);
+
+pub(in crate::network::listener) fn send<'body, 'w, 'd: 'w, ID, W, B, K, M, S, const BRANCH: u8>(
+    ctx: &mut Ctx<'_, 'w, 'd, ID, W, B, K, M, impl Native<'d>>,
+    value: Tagged<'body, S, M::Bound, K>,
+    driver: &mut driver::Local<'d>,
+) -> Sent<Tagged<'body, S, M::Bound, K>>
+where
     ID: Identity,
     W: wire::Spec + 'w + 'd,
     B: data::raw::Payload<'d>,
-    K: Copy,
+    K: Copy + 'd,
     M: exec::Mode,
-    Q: reserve::Geometry,
-    G: bound::Bound,
-    S,
-> Output<'a, 'w, 'd, ID, W, B, K, M, Q, G, false, false, S>
+    S: mem::raw::Convert<B, BRANCH> + 'd,
 {
-    pub fn finish_wake(output: slot::Occupied<'_, Self>, end: End) {
-        let target = output.writer.source.io().wake_target();
-        Self::finish(output, end);
-        target.wake();
-    }
+    use body::Error;
 
-    pub fn finish(output: slot::Occupied<'_, Self>, end: End) {
-        let written = memory::Len::from(output.written());
-        let mut backing = output.into_uninit();
-        // SAFETY: the occupied owner transferred its initialized backing and sole work lease.
-        let this = unsafe { backing.get_mut().assume_init_mut() };
-        let work = unsafe { ptr::read(&this.work) };
-        // SAFETY: this empty-body phase owns the unpublished prefix.
-        unsafe {
-            this.reservation
-                .finish(&mut this.writer, work, written, end)
-        };
-    }
-
-    fn prepare<'out, 'ctx>(
-        context: &'a mut Ctx<'ctx, 'w, 'd, ID, W, B, K, M>,
-        driver: &'a mut driver::Local<'d>,
-        output: &'out mut MaybeUninit<Self>,
-        phase: S,
-    ) -> Result<slot::Occupied<'out, Self>, error::Admission>
-    where
-        for<'mode> Q: TryFrom<&'mode listener::Reserve<M>>,
-    {
-        let Some(work) = context.work.lease() else {
-            context.source.io().wake_target().wake();
-            return Err(error::Admission::Deferred(Deferred::Turn));
-        };
-        let Some(schedule) = context.schedule.as_deref_mut() else {
-            return Err(error::Admission::Closed);
-        };
-        if context.source.send_status().is_closed() {
-            return Err(error::Admission::Closed);
-        }
-        let mut writer = Writer {
-            source: &mut *context.source,
-            send: &mut context.state.send,
-            schedule,
-            writes: &mut *context.writes,
-            pending: context.pending,
-            driver,
-        };
-        let reserved = writer.reserve::<M, Q, G>(context.slots, context.queue)?;
-        Ok(slot::raw::Vacant::new(output).insert(Self {
-            writer,
-            work,
-            reservation: ManuallyDrop::new(reserved),
-            written: 0,
-            phase,
-        }))
-    }
-}
-
-impl<
-    'a,
-    'w,
-    'd,
-    ID: Identity,
-    W: wire::Spec + 'w + 'd,
-    B: data::raw::Payload<'d>,
-    K: Copy,
-    M: exec::Mode,
-    Q: reserve::Geometry,
-    G: bound::Bound,
-    S,
-    const OWNED: bool,
-    const MEASURED: bool,
-> Output<'a, 'w, 'd, ID, W, B, K, M, Q, G, OWNED, MEASURED, S>
-{
-    pub fn written(&self) -> bounded::raw::U32<0, { HEADER_CAPACITY as u32 }> {
-        // SAFETY: only this Output's checked Slice advances its initialized count.
-        unsafe { bounded::raw::U32::from_proven(self.written as u32) }
-    }
-
-    pub fn truncate(&mut self, len: usize) {
-        self.written = self.written.min(len);
-    }
-
-    pub fn header(&mut self) -> write::raw::Slice<'_, &mut usize> {
-        // SAFETY: the exclusive reservation retains the fixed header and its initialized count.
-        unsafe { write::raw::Slice::from_parts(self.reservation.header(), &mut self.written) }
-    }
-
-    unsafe fn transition<'out, const NEXT_OWNED: bool, const NEXT_MEASURED: bool>(
-        mut backing: slot::raw::Vacant<'out, Self>,
-    ) -> Slot<'out, 'a, 'w, 'd, ID, W, B, K, M, Q, G, NEXT_OWNED, NEXT_MEASURED, S> {
-        // SAFETY: the caller has changed custody in place. Both repr(C) types
-        // have the same fields; only the two compile-time phase proofs change.
-        let pointer = backing.get_mut().as_mut_ptr().cast();
-        unsafe { slot::raw::Vacant::new(&mut *pointer).assume_init() }
-    }
-}
-
-impl<
-    'a,
-    'w,
-    'd,
-    ID: Identity,
-    W: wire::Spec + 'w + 'd,
-    B: data::raw::Payload<'d>,
-    K: Copy,
-    M: exec::Mode,
-    G: bound::Bound,
-> Output<'a, 'w, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G>
-{
-    pub fn stage<'out, T: mem::raw::Convert<B>>(
-        output: slot::Occupied<'out, Self>,
-        body: T,
-    ) -> Slot<'out, 'a, 'w, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G, true> {
-        let mut backing = output.into_uninit();
-        let this = unsafe { backing.get_mut().assume_init_mut() };
-        this.reservation.stage(this.writer.driver, body);
-        // SAFETY: the stored payload is now initialized and unmeasured.
-        unsafe { Self::transition(backing) }
-    }
-}
-
-impl<
-    'a,
-    'w,
-    'd,
-    ID: Identity,
-    W: wire::Spec + 'w + 'd,
-    B: data::raw::Payload<'d>,
-    K: Copy,
-    M: exec::Mode,
-    G: bound::Bound,
-> Output<'a, 'w, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G, true>
-{
-    /// # Safety
-    /// Geometry describes the exact immutable body staged in this output.
-    /// Total is its wire length plus the initialized prefix in this output.
-    pub unsafe fn try_commit(
-        output: slot::Occupied<'_, Self>,
-        geometry: Geometry,
-        total: transfer::NonZero,
-        tag: K,
-        end: End,
-    ) -> Result<(), egress::Failure> {
-        let charge = Charge::new(
-            transfer::Len::from_nonzero(geometry.wire()).into(),
-            geometry.resident().into(),
-        );
-        if let bound::Limit::AtMost(maximum, _) = G::LIMIT
-            && charge.resident().get() > maximum
-        {
-            Output::reject(output);
-            return Err(egress::Failure::Bound { charge, maximum });
-        }
-        let written = memory::Len::from(output.written());
-        Claim::publish(output, written, geometry, total, tag, end);
-        Ok(())
-    }
-
-    pub fn measure<'out>(
-        mut output: slot::Occupied<'out, Self>,
-    ) -> Measured<
-        'out,
-        Output<'a, 'w, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G, true, true>,
-    > {
-        use data::raw::Payload;
-
-        let this = output.get_mut();
-        let (wire, observed) = match &mut *this.reservation {
-            Claim::Direct { home, .. } => {
-                let frame = unsafe { &*home.home.as_ref().get() };
-                let body = &unsafe { frame.source.assume_init_ref() }.0;
-                (body.len(), body.charge())
-            }
-            Claim::Queued(queued) => {
-                let (_, slots, queue, _) = G::get_mut(queued);
-                let second = slots.1;
-                let cell = this
-                    .writer
-                    .driver
-                    .region_token()
-                    .borrow_mut(&queue.pool.store.node(second).cell);
-                let body = &unsafe { cell.value.assume_init_ref() }.0;
-                (body.len(), body.charge())
-            }
-        };
-        let charge = Charge::new(
-            WireBytes::new(wire),
-            ResidentSize::new(observed.resident_bytes),
-        );
-        output.get_mut().phase.write(charge);
-        // SAFETY: this same backing retains the staged body and its initialized charge.
-        let measured = unsafe { Self::transition(output.into_uninit()) };
-        (measured, wire, observed)
-    }
-}
-
-impl<
-    'a,
-    'w,
-    'd,
-    ID: Identity,
-    W: wire::Spec + 'w + 'd,
-    B: data::raw::Payload<'d>,
-    K: Copy,
-    M: exec::Mode,
-    G: bound::Bound,
-    const MEASURED: bool,
-> Output<'a, 'w, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G, true, MEASURED>
-{
-    pub fn clear<'out>(
-        output: slot::Occupied<'out, Self>,
-    ) -> Slot<'out, 'a, 'w, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G> {
-        let mut backing = output.into_uninit();
-        let this = unsafe { backing.get_mut().assume_init_mut() };
-        // SAFETY: this phase owns the initialized payload; clearing releases it once.
-        unsafe {
-            this.reservation.discard(this.writer.driver);
-            Self::transition(backing)
-        }
-    }
-
-    fn reject(output: slot::Occupied<'_, Self>) {
-        let mut backing = output.into_uninit();
-        // SAFETY: the occupied owner transferred its initialized backing and sole work lease.
-        let this = unsafe { backing.get_mut().assume_init_mut() };
-        let work = unsafe { ptr::read(&this.work) };
-        let target = match &mut *this.reservation {
-            Claim::Direct { home, .. } => Either::Left(home.home),
-            Claim::Queued(queued) => {
-                let (_, slots, queue, _) = G::get_mut(queued);
-                let pool = queue.pool;
-                Either::Right(&pool.store.node(slots.1).cell)
-            }
-        };
-        // SAFETY: the same Root and Token0 loan excludes reuse after free/credit publication.
-        // Native reservation and Work return precede the rejected payload destructor.
-        unsafe { this.reservation.abandon(&mut this.writer) };
-        drop(work);
-        match target {
-            Either::Left(home) => {
-                let frame = unsafe { &mut *home.as_ref().get() };
-                unsafe { frame.source.assume_init_drop() };
-            }
-            Either::Right(value) => {
-                let cell = this.writer.driver.region_token().borrow_mut(value);
-                unsafe { cell.value.assume_init_drop() };
-            }
-        }
-    }
-
-    pub fn try_publish(
-        mut output: slot::Occupied<'_, Self>,
-        tag: K,
-        end: End,
-    ) -> Result<(), egress::Failure> {
-        use crate::network::conn::egress::{Cause, Failure};
-
-        let charge = if MEASURED {
-            // SAFETY: only measure constructs this initialized phase.
-            unsafe { output.phase.assume_init() }
-        } else {
-            let this = output.get_mut();
-            match &mut *this.reservation {
-                Claim::Direct { home, .. } => {
-                    let frame = unsafe { &*home.home.as_ref().get() };
-                    Charge::of(&unsafe { frame.source.assume_init_ref() }.0)
-                }
-                Claim::Queued(queued) => {
-                    let (_, slots, queue, _) = G::get_mut(queued);
-                    let second = slots.1;
-                    let cell = this
-                        .writer
-                        .driver
-                        .region_token()
-                        .borrow_mut(&queue.pool.store.node(second).cell);
-                    Charge::of(&unsafe { cell.value.assume_init_ref() }.0)
-                }
-            }
-        };
-        if let bound::Limit::AtMost(maximum, _) = G::LIMIT
-            && charge.resident().get() > maximum
-        {
-            Self::reject(output);
-            return Err(Failure::Bound { charge, maximum });
-        }
-        let geometry = match charge.try_geometry() {
-            Ok(geometry) => geometry,
-            Err(load::Error::Empty(_)) => {
-                <Output<'a, 'w, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G>>::finish(
-                    Self::clear(output),
-                    end,
+    let Some(work) = ctx.work.lease() else {
+        ctx.egress.native.source.io().wake_target().wake();
+        return Err(Rejected::new(value, Error::Deferred(write::Deferred::Turn)));
+    };
+    let Some(source) = direct::Open::try_new(ctx.egress.native.source) else {
+        return Err(Rejected::new(value, Error::Closed));
+    };
+    let Some(schedule) = ctx.schedule.as_deref_mut() else {
+        return Err(Rejected::new(value, Error::Closed));
+    };
+    let lane = credit::Lane::new(ctx.egress.queue);
+    match ctx.egress.writes.select::<W, M, 0>(
+        &source,
+        ctx.egress.queue.pending(),
+        &mut ctx.egress.native.state.send,
+    ) {
+        Ok([]) => {
+            lane.cancel(driver.region_token());
+            // SAFETY: the selected slot and open source stay exclusively owned here.
+            unsafe {
+                let total = ctx
+                    .egress
+                    .native
+                    .state
+                    .send
+                    .home
+                    .project_mut()
+                    .write_body::<S, M::Bound, BRANCH>(value);
+                memory::raw::DirectSlot::start(
+                    &mut ctx.egress.native,
+                    ctx.egress.writes,
+                    memory::raw::Lengths::body(total),
+                    driver,
+                    schedule,
+                    work,
+                    (),
                 );
-                return Ok(());
             }
-            Err(cause) => {
-                Self::reject(output);
-                return Err(Failure::Mismatch(Cause::Payload(cause)));
+            return Ok(());
+        }
+        Err((direct, physical, target)) => {
+            let source = source.into_inner();
+            let geometry = value.0.geometry();
+            let amount = credit::Amount::new(Entries::new(1), geometry.resident());
+            if !lane.account().fits(amount) {
+                let cause = match ctx.egress.writes.unqueued::<M>(
+                    direct,
+                    physical,
+                    target,
+                    lane,
+                    driver.region_token(),
+                ) {
+                    Some(cause) => {
+                        schedule.ensure_send(source, driver.driver_ref());
+                        Error::Deferred(cause)
+                    }
+                    None => Error::Rejected(egress::Reject::Geometry(Full::Reserve(
+                        exact::Failure::Lane {
+                            lane: ctx.egress.queue.lane,
+                            geometry,
+                        },
+                    ))),
+                };
+                return Err(Rejected::new(value, cause));
             }
-        };
-        let written = memory::Len::from(output.written());
-        let total = match geometry.wire().checked_add(written.transfer()) {
-            Ok(total) => total,
-            Err(cause) => {
-                Self::reject(output);
-                return Err(Failure::Mismatch(Cause::Wire(WireError::Total(cause))));
-            }
-        };
-        Claim::publish(output, written, geometry, total, tag, end);
-        Ok(())
+            let _ = ctx.egress.writes.cancel_wait::<M>(physical, target);
+            let token = driver.region_token();
+            let taken = match exact::poll(ctx.egress.queue, token, geometry, target) {
+                task::Poll::Pending => {
+                    schedule.ensure_send(source, driver.driver_ref());
+                    return Err(Rejected::new(
+                        value,
+                        Error::Deferred(write::Deferred::Capacity),
+                    ));
+                }
+                task::Poll::Ready(Err(cause)) => {
+                    return Err(Rejected::new(value, Error::Unavailable(cause)));
+                }
+                task::Poll::Ready(Ok(taken)) => taken,
+            };
+            let (value, tag) = value.into_inner();
+            let body = <S as mem::raw::Convert<B, BRANCH>>::into(value.into_inner());
+            ctx.egress
+                .queue
+                .commit(token, taken, Either::Right(body), tag, geometry);
+        }
+    };
+    let _permit = work.commit();
+    ctx.egress.native.pending.wake();
+    Ok(())
+}
+
+impl<'turn, 'a, 'w, 'd, ID, W, B, K, M, G, N, const LAZY: bool> mem::Return
+    for Borrowed<'_, Turn<'turn, 'a, 'w, 'd, ID, W, B, K, M, N, G, LAZY>>
+where
+    N: Native<'d>,
+    ID: Identity,
+    W: wire::Spec + 'w + 'd,
+    B: data::raw::Payload<'d>,
+    K: Copy,
+    M: exec::Mode,
+    G: bound::Bound,
+{
+    type Item = ();
+
+    fn return_item(self, (): ()) {
+        // SAFETY: the private lease constructor initialized the borrowed body.
+        unsafe { self.0.drop_body() };
     }
 }

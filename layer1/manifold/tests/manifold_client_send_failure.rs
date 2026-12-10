@@ -46,6 +46,7 @@ use {
 };
 
 pub mod common;
+use dope_test::fibers::Reach as _;
 
 #[test]
 fn impossible_send() {
@@ -70,31 +71,23 @@ fn impossible_send() {
         .expect("prepare actual client layout");
 
     {
-        let mut reports = Reports::new(settings, [<KeyTag<0> as Tag>::ROUTE]);
-        Executor((), settings)
-            .try_run(&mut reports, |session| {
-                let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Profile<2000>>>(
-                    plan,
-                    catalog,
-                    logic,
-                    session.driver(),
-                )
-                .expect("native preparation");
-                PROPAGATE
-                    .run_for(session, host, Duration::from_secs(2), |case| {
-                        fibers::TEST
-                            .try_wait(case, &closed, 1)
-                            .expect("progress wait");
-                    })
-                    .expect("application lifecycle")
-            })
-            .expect("native lifecycle");
-        reports.assert_empty();
+        Executor::audit(settings, [<KeyTag<0> as Tag>::ROUTE], |session| {
+            let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Profile<2000>>>(
+                plan,
+                catalog,
+                logic,
+                session.driver(),
+            )
+            .expect("native preparation");
+            PROPAGATE
+                .run(session, host, Duration::from_secs(2), |case| {
+                    case.reach(&closed, 1);
+                })
+                .expect("application lifecycle")
+        });
     }
 
-    assert!(matches!(audit.values(),
-        Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
-    ));
+    audit.assert_idle();
     assert_eq!(closed.hits(), 1);
     assert!(matches!(
         reason.get(),
@@ -144,30 +137,24 @@ fn flight_flushes_input() {
                 .expect("prepare actual client layout");
 
             {
-                let mut reports = Reports::new(settings, [<KeyTag<0> as Tag>::ROUTE]);
-                Executor((), settings)
-                    .try_run(&mut reports, |session| {
-                        let host = Connector::build::<
-                            KeyTag<0>,
-                            _,
-                            Bundle<Tcp, Identity, Profile<2000>>,
-                        >(plan, catalog, logic, session.driver())
+                Executor::audit(settings, [<KeyTag<0> as Tag>::ROUTE], |session| {
+                    let host =
+                        Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Profile<2000>>>(
+                            plan,
+                            catalog,
+                            logic,
+                            session.driver(),
+                        )
                         .expect("native preparation");
-                        PROPAGATE
-                            .run_for(session, host, Duration::from_secs(2), |case| {
-                                fibers::TEST
-                                    .try_wait(case, &flushed, 1)
-                                    .expect("input flush wait");
-                                assert_eq!(canceled.hits(), 0);
-                                assert_eq!(closed.hits(), 0);
-                                fibers::TEST
-                                    .try_wait(case, &closed, 1)
-                                    .expect("progress wait")
-                            })
-                            .expect("application lifecycle")
-                    })
-                    .expect("native lifecycle");
-                reports.assert_empty();
+                    PROPAGATE
+                        .run(session, host, Duration::from_secs(2), |case| {
+                            case.reach(&flushed, 1);
+                            assert_eq!(canceled.hits(), 0);
+                            assert_eq!(closed.hits(), 0);
+                            case.reach(&closed, 1)
+                        })
+                        .expect("application lifecycle")
+                });
             }
 
             assert!(matches!(audit.faults.values().as_deref(), Ok([])));
@@ -276,7 +263,7 @@ fn check_retirement(shutdown: bool, fault: Option<Errno>) {
                 )
                 .expect("client installation");
 
-            let result = PROPAGATE.run_for(
+            let result = PROPAGATE.run(
                 runtime,
                 queued::Host {
                     inner: host,
@@ -352,115 +339,108 @@ fn check_transmit<const TAKE: bool, const REPORT: bool>() {
         .expect("client claims")
         .resolve::<Profile<2000>>()
         .expect("client settings");
-    let mut reports = Reports::<_>::new(config, [Id::fixed::<0>()]);
-    Executor((), config)
-        .try_run(&mut reports, |core| {
-            let probe = Probe::default();
-            let hash = HashState::new(core.driver(), health::Domain::DEFAULT);
-            let peers = Snapshot::from_one(Revision::new(1), Endpoint::new(address, address));
-            let native = plan
-                .bind(Identity, hash)
-                .prepare::<_, _, _, sync::Preserve, _, Bundle<Tcp, Identity, Profile<2000>>, 1>(
-                    ingress::Plan::none(),
-                    failures::Root,
-                    Logic::<TAKE, REPORT>::new(
-                        &probe,
-                        Shared::try_copy(b"x").expect("send payload"),
-                    ),
-                    peers,
-                    core.driver(),
-                )
-                .expect("client installation");
-            PROPAGATE
-                .run_for(core, native, scenario::TIMEOUT, |app| {
-                    let ready = fibers::TEST.try_wait(app, &probe, 1);
-                    assert!(
-                        ready.is_ok(),
-                        "connect: {ready:?}; callbacks: {:?}",
-                        probe.errors.values(),
-                    );
-                    let peer = listener
-                        .accept_for(scenario::TIMEOUT)
-                        .expect("accept peer")
-                        .expect("connected peer");
-                    peer.shutdown(net::Shutdown::Write).expect("receive EOF");
-                    let eof = fibers::TEST.try_wait(app, &probe.eof, 1);
-                    assert!(
-                        eof.is_ok(),
-                        "EOF: {eof:?}; callbacks: {:?}",
-                        probe.errors.values(),
-                    );
-                    Backend::reset::<peer::Error>(&peer).expect("reset on close");
-                    drop(peer);
-                    probe.release.hit();
-                    probe
-                        .target
-                        .get()
-                        .expect("connected readiness target")
-                        .wake();
-                    let closed = fibers::TEST.try_wait(app, &probe.closed, 1);
-                    assert!(
-                        closed.is_ok(),
-                        "retirement: {closed:?}; callbacks: {:?}",
-                        probe.errors.values(),
-                    );
-                })
-                .expect("client lifecycle");
-            let errors = probe.errors.values().expect("callback observations");
-            assert!(errors.is_empty(), "{errors:?}");
-            let events = probe.events.values().expect("lifecycle observations");
-            let id = probe.connection.get().expect("connected generation");
-            assert!(matches!(events.first(), Some(Event::Connected(None))));
-            for event in &*events {
-                match event {
-                    Event::Connected(previous) => assert!(previous.is_none()),
-                    Event::Sent(pending) => assert!(*pending == egress::Pending::Absent),
-                    Event::Eof(target) => assert!(target.is_some()),
-                    Event::Quiesce(actual) => assert_eq!(*actual, id),
-                    _ => {}
-                }
+    Executor::audit(config, [Id::fixed::<0>()], |core| {
+        let probe = Probe::default();
+        let hash = HashState::new(core.driver(), health::Domain::DEFAULT);
+        let peers = Snapshot::from_one(Revision::new(1), Endpoint::new(address, address));
+        let native = plan
+            .bind(Identity, hash)
+            .prepare::<_, _, _, sync::Preserve, _, Bundle<Tcp, Identity, Profile<2000>>, 1>(
+                ingress::Plan::none(),
+                failures::Root,
+                Logic::<TAKE, REPORT>::new(&probe, Shared::try_copy(b"x").expect("send payload")),
+                peers,
+                core.driver(),
+            )
+            .expect("client installation");
+        PROPAGATE
+            .run(core, native, scenario::TIMEOUT, |app| {
+                let ready = fibers::TEST.try_wait(app, &probe, 1);
+                assert!(
+                    ready.is_ok(),
+                    "connect: {ready:?}; callbacks: {:?}",
+                    probe.errors.values(),
+                );
+                let peer = listener
+                    .accept_for(scenario::TIMEOUT)
+                    .expect("accept peer")
+                    .expect("connected peer");
+                peer.shutdown(net::Shutdown::Write).expect("receive EOF");
+                let eof = fibers::TEST.try_wait(app, &probe.eof, 1);
+                assert!(
+                    eof.is_ok(),
+                    "EOF: {eof:?}; callbacks: {:?}",
+                    probe.errors.values(),
+                );
+                Backend::reset::<peer::Error>(&peer).expect("reset on close");
+                drop(peer);
+                probe.release.hit();
+                probe
+                    .target
+                    .get()
+                    .expect("connected readiness target")
+                    .wake();
+                let closed = fibers::TEST.try_wait(app, &probe.closed, 1);
+                assert!(
+                    closed.is_ok(),
+                    "retirement: {closed:?}; callbacks: {:?}",
+                    probe.errors.values(),
+                );
+            })
+            .expect("client lifecycle");
+        let errors = probe.errors.values().expect("callback observations");
+        assert!(errors.is_empty(), "{errors:?}");
+        let events = probe.events.values().expect("lifecycle observations");
+        let id = probe.connection.get().expect("connected generation");
+        assert!(matches!(events.first(), Some(Event::Connected(None))));
+        for event in &*events {
+            match event {
+                Event::Connected(previous) => assert!(previous.is_none()),
+                Event::Sent(pending) => assert!(*pending == egress::Pending::Absent),
+                Event::Eof(target) => assert!(target.is_some()),
+                Event::Quiesce(actual) => assert_eq!(*actual, id),
+                _ => {}
             }
-            let failure = events
-                .iter()
-                .find_map(|event| match event {
-                    Event::Offered(_, failure) | Event::Closed(_, _, Some(failure), _) => {
-                        Some(*failure)
-                    }
-                    _ => None,
-                })
-                .expect("exact send failure");
-            assert!(
-                matches!(failure, conn::Transmit::Io(event::SendFailure::Queued(error))
+        }
+        let failure = events
+            .iter()
+            .find_map(|event| match event {
+                Event::Offered(_, failure) | Event::Closed(_, _, Some(failure), _) => {
+                    Some(*failure)
+                }
+                _ => None,
+            })
+            .expect("exact send failure");
+        assert!(
+            matches!(failure, conn::Transmit::Io(event::SendFailure::Queued(error))
                     if error.is_pipe() || error.is_reset()),
-                "unexpected native send failure: {failure:?}",
-            );
-            let expected = [
-                REPORT.then_some(Event::Offered(id, failure)),
-                Some(Event::Quarantine(id, Reason::Transport)),
-                Some(Event::Cleared(id, 0)),
-                Some(Event::Cleared(id, 1)),
-                Some(Event::Cleared(id, 2)),
-                Some(Event::Closed(
-                    id,
-                    Reason::Transport,
-                    (!(REPORT && TAKE)).then_some(failure),
-                    if REPORT { 0 } else { 2 },
-                )),
-            ];
-            assert!(
-                events
-                    .iter()
-                    .filter(|event| matches!(
-                        event,
-                        Event::Offered(..)
-                            | Event::Quarantine(..)
-                            | Event::Cleared(..)
-                            | Event::Closed(..)
-                    ))
-                    .eq(expected.iter().flatten()),
-                "exact close order and diagnostic ownership"
-            );
-        })
-        .expect("native lifecycle");
-    reports.assert_empty();
+            "unexpected native send failure: {failure:?}",
+        );
+        let expected = [
+            REPORT.then_some(Event::Offered(id, failure)),
+            Some(Event::Quarantine(id, Reason::Transport)),
+            Some(Event::Cleared(id, 0)),
+            Some(Event::Cleared(id, 1)),
+            Some(Event::Cleared(id, 2)),
+            Some(Event::Closed(
+                id,
+                Reason::Transport,
+                (!(REPORT && TAKE)).then_some(failure),
+                if REPORT { 0 } else { 2 },
+            )),
+        ];
+        assert!(
+            events
+                .iter()
+                .filter(|event| matches!(
+                    event,
+                    Event::Offered(..)
+                        | Event::Quarantine(..)
+                        | Event::Cleared(..)
+                        | Event::Closed(..)
+                ))
+                .eq(expected.iter().flatten()),
+            "exact close order and diagnostic ownership"
+        );
+    });
 }

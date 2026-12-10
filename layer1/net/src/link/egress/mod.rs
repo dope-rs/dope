@@ -31,14 +31,6 @@ impl WireBytes {
     pub const fn new(bytes: usize) -> Self {
         Self(bytes)
     }
-
-    pub fn try_total(self, prefix: transfer::Len) -> Result<Option<transfer::NonZero>, WireError> {
-        let body = transfer::Len::try_new(self.0).map_err(WireError::Body)?;
-        prefix
-            .checked_add(body)
-            .map(transfer::Len::nonzero)
-            .map_err(WireError::Total)
-    }
 }
 
 impl ResidentSize {
@@ -50,10 +42,6 @@ impl ResidentSize {
 
     pub const fn new(bytes: usize) -> Self {
         Self(bytes)
-    }
-
-    pub const fn is_excess(self, maximum: usize) -> bool {
-        self.0 > maximum
     }
 }
 
@@ -71,7 +59,6 @@ impl From<Resident> for ResidentSize {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WireError {
-    Body(bounded::Overflow<{ transfer::MAX_BYTES as u32 }>),
     Total(bounded::Overflow<{ transfer::MAX_BYTES as u32 }>),
 }
 
@@ -255,11 +242,6 @@ pub enum Rejection {
         charge: Charge,
         cause: Admission,
     },
-    Changed {
-        expected: Charge,
-        actual: Charge,
-    },
-    LaneUnavailable,
 }
 
 const _: () = {

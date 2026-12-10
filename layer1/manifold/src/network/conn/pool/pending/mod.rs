@@ -1,3 +1,4 @@
+use crate::network::Setup;
 use crate::network::{
     conn::pool::{self, recv::input},
     wire,
@@ -5,7 +6,7 @@ use crate::network::{
 use dope_core::driver::{
     route::{
         Identity, KeyTag,
-        table::{self, conn, entries::vacant},
+        table::{self, borrows, conn},
     },
     schedule::maint,
 };
@@ -41,20 +42,19 @@ pub struct Handle<'a, 'd, ID: Identity = KeyTag<0>> {
 }
 
 impl<'d, ID: Identity> Queue<'d, ID> {
-    pub(crate) fn reserve<'a, T>(
+    pub(crate) fn grant<'a, T>(
         &self,
         slab: &'a mut table::Slab<T, ID>,
         capacity: conn::Capacity,
-    ) -> Result<vacant::Entry<'a, T, ID>, slab::Vacancy> {
-        let grant = if let Some(head) = self.claimed.get()
+    ) -> Result<borrows::Grant<'a, T, ID>, slab::Vacancy> {
+        if let Some(head) = self.claimed.get()
             && table::Capacity::from(capacity).contains(head.lane())
             && sealed::current(slab, head).is_none()
         {
             slab.access().try_except(capacity, head.lane())
         } else {
             slab.access().try_head(capacity)
-        }?;
-        Ok(grant.reserve())
+        }
     }
 
     pub(crate) fn try_new(capacity: conn::Capacity) -> Result<Self, alloc::Error> {
@@ -146,7 +146,10 @@ impl<'d, ID: Identity> Queue<'d, ID> {
 
 impl<ID: Identity> Handle<'_, '_, ID> {
     /// Synchronizes this exact generation's shared-send-capacity wait.
-    pub fn wait_send(self, waiting: bool) {
+    pub fn wait_send<W: wire::Spec>(self, waiting: bool) {
+        if !W::SEND_CAN_WAIT {
+            return;
+        }
         if waiting {
             let slot = sealed::entry(self.queue, self.index);
             slot.state().capacity.set(false);
@@ -175,7 +178,7 @@ const _: () = {
     assert!(mem::size_of::<Handle<'static, 'static, KeyTag<0>>>() == 2 * mem::size_of::<usize>());
 };
 
-pub(crate) struct Round<'a, 'w, 'd: 'w, ID, W, S, M, C = ()>
+pub(crate) struct Round<'a, 'w, 'd: 'w, ID, W, S, M, C = (), N = Setup<'d>>
 where
     ID: Identity + 'w,
     W: wire::Spec + 'w + 'd,
@@ -183,11 +186,11 @@ where
 {
     queue: &'a Queue<'d, ID>,
     topology: Option<Chain<'d, ID>>,
-    slab: &'a mut pool::Resident<'w, 'd, ID, W, S, M, C>,
+    slab: &'a mut pool::Resident<'w, 'd, ID, W, S, M, C, N>,
     keys: pool::Keyspace<'d, ID>,
 }
 
-impl<'a, 'w, 'd, ID, W, S, M, C> Round<'a, 'w, 'd, ID, W, S, M, C>
+impl<'a, 'w, 'd, ID, W, S, M, C, N> Round<'a, 'w, 'd, ID, W, S, M, C, N>
 where
     ID: Identity + 'w,
     W: wire::Spec + 'w + 'd,
@@ -195,7 +198,7 @@ where
 {
     pub(crate) fn new(
         queue: &'a Queue<'d, ID>,
-        slab: &'a mut pool::Resident<'w, 'd, ID, W, S, M, C>,
+        slab: &'a mut pool::Resident<'w, 'd, ID, W, S, M, C, N>,
         keys: pool::Keyspace<'d, ID>,
         runtime: &W::Runtime<'w, 'd, ID>,
     ) -> Option<Self> {
@@ -228,13 +231,13 @@ where
     pub(crate) fn next(
         &mut self,
         work: maint::Work<'_, 'd>,
-    ) -> Option<pool::Selected<'_, 'w, 'd, ID, W, S, M, C>> {
+    ) -> Option<pool::Selected<'_, 'w, 'd, ID, W, S, M, C, N>> {
         self.finish_claim();
         sealed::claim(self, work)
     }
 }
 
-impl<'w, 'd, ID, W, S, M, C> Drop for Round<'_, 'w, 'd, ID, W, S, M, C>
+impl<'w, 'd, ID, W, S, M, C, N> Drop for Round<'_, 'w, 'd, ID, W, S, M, C, N>
 where
     ID: Identity + 'w,
     W: wire::Spec + 'w + 'd,

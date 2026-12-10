@@ -1,15 +1,17 @@
+use crate::network::conn::Cause;
+use crate::network::conn::setup::Native;
 use crate::network::wire::receive::mode::Direct;
 use dope_core::dope_sys::io::reactor::event::Report;
 use dope_core::driver::route::table::entries::{occupied, vacant};
 use dope_core::driver::{
     self, life,
-    receive::credit,
-    result::SubmitError,
+    receive::{Absent, Registration, Stale, credit},
+    result::{SubmitCause, SubmitError},
     retained::flight,
     route::{
         self, Identity,
         indices::SlotIndex,
-        table::{self, conn},
+        table::{self, borrows::Grant, conn},
     },
     schedule, settings,
 };
@@ -22,7 +24,8 @@ use o3::{
         queue::{indexed::exact, pool},
     },
 };
-use std::{ops::Deref, ptr};
+use std::mem::MaybeUninit;
+use std::{ops::Deref, ptr, task::Poll};
 
 use crate::network::conn::pool::recv::storage::queue;
 use crate::network::conn::pool::{
@@ -37,14 +40,25 @@ use crate::network::wire::{
         mode::{Disabled, Enabled, Flag, Parking},
     },
 };
-use crate::network::{self, conn::event};
+use crate::network::{
+    self,
+    conn::{Rearm, event, slot::types::Control},
+};
+use dope_core::io::socket;
 use storage::tail;
 
 type Admitted<'a, T, K> = depot::raw::Proof<(&'a mut T, K), Initialized<()>>;
-type Failure<'a, 'w, 'd, ID, W, S, T, P, C> = (
-    storage::Selected<'a, 'd, network::Row<'w, 'd, ID, W, S>, ID, T, P, C>,
-    SubmitError,
+type Published<'a, 'd, T, ID, S, P, R> = (
+    tail::Slot<'a, T, ID, S>,
+    Admitted<'a, recv::State<'d, P, R>, Key<'d, ID>>,
 );
+type Flushed<'a, 'w, 'd, ID, W, S, T, P, C, N> = Result<
+    (),
+    (
+        storage::Selected<'a, 'd, network::Row<'w, 'd, ID, W, S, N>, ID, T, P, C>,
+        SubmitError,
+    ),
+>;
 
 pub(in crate::network::conn::pool::recv) fn entry<'a, ID: Identity>(
     rearm: &'a mut recv::Rearm<'_, '_, ID>,
@@ -241,13 +255,42 @@ impl<E, S, R> Deref for Row<'_, E, S, R> {
     }
 }
 
-impl<'a, T, ID: Identity, S, R> Row<'a, vacant::Entry<'a, T, ID>, S, R> {
-    pub(crate) fn publish(self, value: T) -> Row<'a, occupied::Entry<'a, T, ID>, S, R> {
+impl<'a, T, ID: Identity, S, R> Row<'a, Grant<'a, T, ID>, S, R> {
+    pub(crate) fn reserve<'d>(
+        self,
+        keys: Keyspace<'d, ID>,
+    ) -> Row<'a, (vacant::Entry<'a, T, ID>, Key<'d, ID>), S, R> {
+        let entry = self.entry.reserve();
+        let key = keys.bind_table(entry.key());
         Row {
-            entry: self.entry.stage(value).publish(),
+            entry: (entry, key),
             tail: self.tail,
             storage: self.storage,
         }
+    }
+}
+
+impl<'a, 'd: 'a, T, ID: Identity, S, P: Mode, R: 'a>
+    Row<'a, (vacant::Entry<'a, T, ID>, Key<'d, ID>), S, recv::State<'d, P, R>>
+{
+    pub(crate) fn key(&self) -> Key<'d, ID> {
+        self.entry.1
+    }
+
+    pub(crate) fn uninit(&mut self) -> &mut MaybeUninit<T> {
+        self.entry.0.uninit()
+    }
+
+    /// # Safety
+    /// All fields in this reservation are initialized and their ownership transfers to the row.
+    pub(crate) unsafe fn publish(self) -> Published<'a, 'd, T, ID, S, P, R> {
+        let (entry, key) = self.entry;
+        let slot = tail::Slot {
+            entry: unsafe { depot::raw::Proof::new(entry) }.into(),
+            tail: self.tail,
+        };
+        // SAFETY: reserve bound this exact row's issued key to its paired receive storage.
+        (slot, unsafe { depot::raw::Proof::new((self.storage, key)) })
     }
 }
 
@@ -295,26 +338,20 @@ impl<'a, 'd: 'a, T, ID: Identity, S, P: Mode, R: 'a>
     }
 }
 
-pub(crate) fn flush<'a, 'w: 'a, 'd: 'w, ID, W, S: 'a, T, P: Mode, C: 'a>(
-    table: &'a mut storage::Stored<'d, network::Row<'w, 'd, ID, W, S>, ID, T, P, C>,
+pub(crate) fn flush<'a, 'w: 'a, 'd: 'w, ID, W, S: 'a, T, P: Mode, C: 'a, N: Native<'d> + 'a>(
+    table: &'a mut storage::Stored<'d, network::Row<'w, 'd, ID, W, S, N>, ID, T, P, C>,
     flights: &flight::raw::Slots<'d, ID>,
     runtime: &mut W::Runtime<'w, 'd, ID>,
     turn: schedule::Turn<'_, 'd>,
     driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-) -> Result<(), Failure<'a, 'w, 'd, ID, W, S, T, P, C>>
+) -> Flushed<'a, 'w, 'd, ID, W, S, T, P, C, N>
 where
     ID: Identity + 'd,
     W: wire::Spec + 'd,
 {
     let work = turn.reborrow().maint();
-    if runtime.is_ready() {
-        let Some(lease) = work.lease() else {
-            return Ok(());
-        };
-        if let Some(guard) = runtime.take_ready() {
-            guard.retry();
-            let () = lease.into_parts().1;
-        }
+    if runtime.retry_ready(work).is_break() {
+        return Ok(());
     }
     let passes = table.pending();
     let tail::Table {
@@ -340,7 +377,7 @@ where
             Some(retry) => retry,
             None => {
                 let key = control.key();
-                match control.submit_recv::<true>(key.target(), flights, driver.context()) {
+                match arm::<_, _, true>(control, key.target(), flights, driver.context()) {
                     Ok(retry) => retry,
                     Err(cause) => {
                         let row = Row {
@@ -371,4 +408,72 @@ pub(crate) fn split<'a, 'w, 'd: 'w, T, Tag: route::Tag, W: wire::Spec + 'w>(
         unsafe { depot::raw::Proof::new((slot.tail.chunks.as_mut(), slot.entry.index() as usize)) }
             .into();
     (slot.entry.get_mut(), chunk)
+}
+
+pub(in crate::network::conn::pool::recv) fn arm<
+    'w,
+    'd: 'w,
+    ID: Identity + 'w,
+    W: wire::Spec + 'w,
+    const RETRY: bool,
+>(
+    control: &mut Control<'w, 'd, ID, W, impl Native<'d>>,
+    target: route::Target<'d, ID>,
+    slots: &flight::raw::Slots<'d, ID>,
+    ctx: &mut driver::Local<'d>,
+) -> Result<Rearm, SubmitError> {
+    if RETRY && !control.engine.recv.is_armable(control.is_recv_done()) {
+        return Ok(Rearm::Idle);
+    }
+    if control.engine.recv.is_armed() || (!RETRY && control.is_recv_done()) {
+        return Ok(Rearm::Idle);
+    }
+    let recv = &mut control.engine.recv;
+    if !RETRY && recv.is_paused() {
+        recv.defer();
+        return Ok(Rearm::Idle);
+    }
+    let Some(fd) = control.engine.establish.fd() else {
+        return Ok(Rearm::Idle);
+    };
+    let probe = match recv.arm.resume() {
+        Some(resume) => {
+            match Registration::try_acquire(socket::raw::Endpoint::receiver(fd))
+                .map(Registration::resume)
+            {
+                Ok(Ok(Poll::Ready(probe))) => {
+                    resume.commit();
+                    Some(probe)
+                }
+                Ok(Ok(Poll::Pending)) => {
+                    resume.wait();
+                    return Ok(Rearm::Idle);
+                }
+                Ok(Err(Stale)) | Err(Absent) => {
+                    resume.cancel();
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+    // SAFETY: the connection row retains this socket until the receive retires.
+    let op = match unsafe { socket::raw::Endpoint::submit_recv(fd, ctx, slots, target) } {
+        Ok(op) => op,
+        Err(error) => match error.cause() {
+            SubmitCause::Full => {
+                control.engine.recv.defer();
+                return Ok(Rearm::Needed);
+            }
+            SubmitCause::IdentityExhausted => {
+                control.discard(Cause::Capacity);
+                return Err(error);
+            }
+        },
+    };
+    control.engine.recv.armed(op);
+    if let Some(probe) = probe {
+        probe.commit();
+    }
+    Ok(Rearm::Idle)
 }

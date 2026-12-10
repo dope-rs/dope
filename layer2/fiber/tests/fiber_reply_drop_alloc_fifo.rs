@@ -1,9 +1,9 @@
 use dope::{core::driver::settings::Config, manifold::timing::Throughput};
 use dope_fiber::reply::retain::Reservation;
-use dope_fiber::reply::{self, recv, usage::Bytes};
+use dope_fiber::reply::{self, raw::Receiver, recv, usage::Bytes};
 use dope_test::alloc::{self, Tracker};
-use dope_test::harness::Executor;
 use dope_test::reclaim::Events;
+use dope_test::{fibers::Harness, harness::Executor};
 use o3::{base::num::Epoch, mem::slot};
 use std::{mem, task::Poll};
 
@@ -16,10 +16,7 @@ static ALLOCATOR: alloc::Tracker = Tracker::new();
 
 #[test]
 fn same_reply_wakes() {
-    use dope::core::driver::{
-        route::{KeyTag, indices::SlotIndex},
-        schedule,
-    };
+    use dope::core::driver::schedule;
     use dope::core::executor::task::context::Context;
     use dope_fiber::reply::{Work, layout, usage};
 
@@ -35,12 +32,7 @@ fn same_reply_wakes() {
     Executor((), Config::for_profile::<profile::Tasks>())
         .try_clean(|session| {
             let (_, context, control) = session.split();
-            let core = context.driver_ref();
-            let route = core
-                .targets::<KeyTag<0>>()
-                .bind(SlotIndex::from(0), Epoch::INITIAL)
-                .dispatch();
-            let root = core.ready().make_slot(route).expect("ready slot");
+            let root = Harness::try_root(context.driver_ref()).expect("ready slot");
             let driver = context.context();
             let layout = layout::Layout::new(
                 capacity(1, 2, 4, 4 * SCALAR.len(), 4),
@@ -48,57 +40,41 @@ fn same_reply_wakes() {
             )
             .expect("reply layout");
             {
-                let arena = reply::raw::Storage::<Scalar<'_>, Bytes>::try_new(
-                    layout,
-                    driver.region_token().proof(),
-                )
-                .expect("reply storage")
-                .try_arena::<Counted<'_>, ()>()
-                .expect("reply arena");
+                let (token, issue) = driver.regions_mut();
+                let arena =
+                    reply::raw::Storage::<Scalar<'_>, Bytes>::try_new(layout, token.proof())
+                        .expect("reply storage")
+                        .try_arena::<Counted<'_>, ()>()
+                        .expect("reply arena");
                 let lane = arena
                     .try_lane(reply::raw::LaneIndex::ZERO)
                     .expect("reply lane");
                 lane.bind_retire(root.target());
-                let older = reply::raw::Receiver::try_new(
-                    lane,
-                    driver.region_token(),
-                    [recv::Accepted::Payload],
-                    (),
-                )
-                .expect("older reply");
+                let older = Receiver::try_new(lane, token, issue, [recv::Accepted::Payload], ())
+                    .expect("older reply");
                 assert!(
-                    reply::raw::Push::new(lane, driver.region_token())
+                    reply::raw::Push::new(lane, token)
                         .try_push(Scalar {
                             bytes: SCALAR,
                             drops: &drops
                         })
                         .is_ok()
                 );
-                reply::raw::Push::new(lane, driver.region_token()).complete();
-                let current = reply::raw::Receiver::try_new(
-                    lane,
-                    driver.region_token(),
-                    [recv::Accepted::Payload],
-                    (),
-                )
-                .expect("current reply");
-                let reserve = Reservation::try_new(lane, usage::Usage::new(usage::Bytes::ZERO, 3))
-                    .expect("reserve remaining credit");
-                let value =
-                    match reply::raw::Push::new(lane, driver.region_token()).try_push(Scalar {
-                        bytes: SCALAR,
-                        drops: &drops,
-                    }) {
-                        Err(usage::InsertError::Backpressure { value, .. }) => value,
-                        _ => panic!("global pressure"),
-                    };
+                reply::raw::Push::new(lane, token).complete();
+                let current = Receiver::try_new(lane, token, issue, [recv::Accepted::Payload], ())
+                    .expect("current reply");
+                let usage = usage::Usage::new(usage::Bytes::new(3 * SCALAR.len()), 3);
+                let reserve = Reservation::try_new(lane, usage).expect("reserve remaining credit");
+                let value = match reply::raw::Push::new(lane, token).try_push(Scalar {
+                    bytes: SCALAR,
+                    drops: &drops,
+                }) {
+                    Err(usage::InsertError::Backpressure { value, .. }) => value,
+                    _ => panic!("global pressure"),
+                };
                 drop(reserve);
-                assert!(
-                    reply::raw::Push::new(lane, driver.region_token())
-                        .try_push(value)
-                        .is_ok()
-                );
-                let failure = match reply::raw::Push::new(lane, driver.region_token())
+                assert!(reply::raw::Push::new(lane, token).try_push(value).is_ok());
+                let failure = match reply::raw::Push::new(lane, token)
                     .try_failure()
                     .expect("attached front")
                     .try_fail(Counted::data(&drops))
@@ -111,17 +87,17 @@ fn same_reply_wakes() {
                 };
                 assert_eq!(drops.count(), 0);
                 let _ = root.take();
-                let turn = control.begin();
-                {
+                for expected in [Work::Pending, Work::Idle] {
+                    let turn = control.begin();
                     let work = turn.turn().app();
                     let _share = work.share::<{ schedule::LIMIT }>();
-                    arena.maintain(work, driver.region_token());
+                    arena.maintain(work, token);
+                    assert!(arena.work() == expected);
                 }
                 assert!(
                     matches!(root.take(), schedule::ready::Readiness::Idle),
                     "stale global link cannot wake a local wait"
                 );
-                assert!(matches!(arena.work(), Work::Idle));
 
                 let mut held = [None, None];
                 for (index, response) in [&older, &current].into_iter().enumerate() {
@@ -181,7 +157,7 @@ fn wakes_each_waiter() {
                     .dispatch()
             });
             let roots = routes.map(|route| core.ready().make_slot(route).expect("ready slot"));
-            let driver = context.context();
+            let (token, issue) = context.context().regions_mut();
             let layout = layout::Layout::new(
                 layout::Capacity::new(
                     layout::Lanes::new(3),
@@ -194,36 +170,31 @@ fn wakes_each_waiter() {
             )
             .expect("reply layout");
             {
-                let arena =
-                    Counted::try_arena(layout, driver.region_token().proof()).expect("reply arena");
+                let arena = Counted::try_arena(layout, token.proof()).expect("reply arena");
                 let lanes = [
                     reply::raw::LaneIndex::ZERO,
                     reply::raw::LaneIndex::new::<1>(),
                     reply::raw::LaneIndex::new::<2>(),
                 ]
                 .map(|index| arena.try_lane(index).expect("reply lane"));
-                let source = reply::raw::Receiver::try_new(
-                    lanes[0],
-                    driver.region_token(),
-                    [recv::Accepted::Payload],
-                    (),
-                )
-                .expect("reply registration");
+                let source =
+                    Receiver::try_new(lanes[0], token, issue, [recv::Accepted::Payload], ())
+                        .expect("reply registration");
                 let value = Counted {
                     failure: None,
                     bytes: 400,
                     drops: &drops,
                 };
                 assert!(
-                    reply::raw::Push::new(lanes[0], driver.region_token())
+                    reply::raw::Push::new(lanes[0], token)
                         .try_push(value)
                         .is_ok()
                 );
-                reply::raw::Push::new(lanes[0], driver.region_token()).complete();
+                reply::raw::Push::new(lanes[0], token).complete();
                 let retained = {
                     let mut place = mem::MaybeUninit::uninit();
                     let Poll::Ready(Ok(Some(value))) = source.poll_held::<support::Error>(
-                        driver.region_token(),
+                        token,
                         None,
                         slot::raw::Vacant::new(&mut place),
                     ) else {
@@ -239,9 +210,8 @@ fn wakes_each_waiter() {
                     let retained = retained.into_parts();
                     retained.1
                 };
-                let replies = [lanes[1], lanes[2]].map(|lane| {
-                    Counted::try_receiver(lane, driver.region_token()).expect("waiter")
-                });
+                let replies = [lanes[1], lanes[2]]
+                    .map(|lane| Counted::try_receiver(lane, token, issue).expect("waiter"));
                 let values;
                 let measure = {
                     let (bytes, retained) = held.into_parts();
@@ -256,7 +226,7 @@ fn wakes_each_waiter() {
                             drops: &drops,
                         };
                         assert!(matches!(
-                            reply::raw::Push::new(lane, driver.region_token()).try_push(value),
+                            reply::raw::Push::new(lane, token).try_push(value),
                             Err(usage::InsertError::Backpressure { .. })
                         ));
                     }
@@ -280,7 +250,7 @@ fn wakes_each_waiter() {
                         let _share = work.share::<{ schedule::LIMIT }>();
                         assert_eq!(work.remaining(), 1);
                         for _ in 0..3 {
-                            arena.maintain(work, driver.region_token());
+                            arena.maintain(work, token);
                         }
                         assert_eq!(work.remaining(), 0);
                     }
@@ -295,7 +265,7 @@ fn wakes_each_waiter() {
                             drops: &drops,
                         };
                         assert!(
-                            reply::raw::Push::new(lanes[index], driver.region_token())
+                            reply::raw::Push::new(lanes[index], token)
                                 .try_push(value)
                                 .is_ok()
                         );
@@ -338,12 +308,11 @@ fn cancels_round_frontier() {
                     .dispatch()
             });
             let roots = routes.map(|route| core.ready().make_slot(route).expect("ready slot"));
-            let driver = context.context();
+            let (token, issue) = context.context().regions_mut();
             let layout = layout::Layout::new(capacity(4, 4, 8, 800, 8), limit(1, 500, 1))
                 .expect("reply layout");
             {
-                let arena =
-                    Counted::try_arena(layout, driver.region_token().proof()).expect("reply arena");
+                let arena = Counted::try_arena(layout, token.proof()).expect("reply arena");
                 let lanes = [
                     reply::raw::LaneIndex::ZERO,
                     reply::raw::LaneIndex::new::<1>(),
@@ -352,18 +321,17 @@ fn cancels_round_frontier() {
                 ]
                 .map(|index| arena.try_lane(index).expect("reply lane"));
                 let [first, second, third, fourth] = lanes.map(|lane| {
-                    Counted::try_receiver(lane, driver.region_token()).expect("reply registration")
+                    Counted::try_receiver(lane, token, issue).expect("reply registration")
                 });
                 for (lane, root) in lanes[2..].iter().zip(&roots) {
                     lane.bind_retire(root.target());
                 }
                 for (index, bytes) in [400, 200, 300, 300].into_iter().enumerate() {
-                    let result = reply::raw::Push::new(lanes[index], driver.region_token())
-                        .try_push(Counted {
-                            failure: None,
-                            bytes,
-                            drops: &drops,
-                        });
+                    let result = reply::raw::Push::new(lanes[index], token).try_push(Counted {
+                        failure: None,
+                        bytes,
+                        drops: &drops,
+                    });
                     assert_eq!(result.is_ok(), index < 2);
                 }
                 for root in &roots {
@@ -371,25 +339,25 @@ fn cancels_round_frontier() {
                 }
 
                 second.retire();
-                reply::raw::Push::new(lanes[1], driver.region_token()).complete();
+                reply::raw::Push::new(lanes[1], token).complete();
                 for _ in 0..2 {
                     let turn = control.begin();
                     {
                         let work = turn.turn().app();
                         let _share = work.share::<{ schedule::LIMIT }>();
-                        arena.maintain(work, driver.region_token());
+                        arena.maintain(work, token);
                     }
                     for root in &roots {
                         assert!(matches!(root.take(), schedule::ready::Readiness::Idle));
                     }
                 }
-                lanes[3].deactivate(driver.region_token());
+                lanes[3].deactivate(token);
                 for _ in 0..8 {
                     let turn = control.begin();
                     {
                         let work = turn.turn().app();
                         let _share = work.share::<{ schedule::LIMIT }>();
-                        arena.maintain(work, driver.region_token());
+                        arena.maintain(work, token);
                     }
                     for root in &roots {
                         assert!(matches!(root.take(), schedule::ready::Readiness::Idle));
@@ -398,14 +366,14 @@ fn cancels_round_frontier() {
                 assert!(matches!(arena.work(), Work::Idle));
 
                 first.retire();
-                reply::raw::Push::new(lanes[0], driver.region_token()).complete();
+                reply::raw::Push::new(lanes[0], token).complete();
                 let mut woken = [0; 2];
                 for _ in 0..8 {
                     let turn = control.begin();
                     {
                         let work = turn.turn().app();
                         let _share = work.share::<{ schedule::LIMIT }>();
-                        arena.maintain(work, driver.region_token());
+                        arena.maintain(work, token);
                     }
                     for (root, count) in roots.iter().zip(&mut woken) {
                         if matches!(root.take(), schedule::ready::Readiness::Ready) {
@@ -437,9 +405,9 @@ fn keeps_release_order() {
                 let right =
                     (arena.try_lane(reply::raw::LaneIndex::new::<1>())).expect("right lane exists");
                 let [left_rx, right_rx] = [left, right].map(|lane| {
-                    let driver = session.driver();
-                    let region = driver.region_token();
-                    let reply = Counted::try_receiver(lane, region).expect("reply registration");
+                    let (region, issue) = session.driver().regions_mut();
+                    let reply =
+                        Counted::try_receiver(lane, region, issue).expect("reply registration");
                     assert!(
                         reply::raw::Push::new(lane, region)
                             .try_push(Counted::data(&drops))
@@ -448,7 +416,7 @@ fn keeps_release_order() {
                     reply::raw::Push::new(lane, region).complete();
                     reply
                 });
-                let mut drain = Maintenance::new(&arena, &drops);
+                let mut drain = Maintenance::new(&arena);
                 let measure = {
                     let credit;
                     let measure = {

@@ -9,36 +9,17 @@ use dope_core::{
             self,
             clock::{self, watchdog},
         },
-        settings::{self, claim, errors},
+        settings,
     },
     executor,
 };
 use o3::base::time::Positive;
-use std::{convert::Infallible, marker, mem, ops::ControlFlow, pin, task};
+use std::{convert::Infallible, mem, ops::ControlFlow, pin};
 
 #[derive(Clone, Copy)]
 pub struct Config {
     period: Positive,
     deadline: Positive,
-}
-
-/// Exact startup-only driver layout for one watchdog timer route.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Layout<ID: Identity>(marker::PhantomData<fn() -> ID>);
-
-impl<ID: Identity> Default for Layout<ID> {
-    fn default() -> Self {
-        Self(marker::PhantomData)
-    }
-}
-
-impl<ID: Identity> settings::Resource for Layout<ID> {
-    fn include_in(&self, needs: claim::Needs) -> Result<claim::Needs, errors::Claim> {
-        needs.include(
-            claim::Claim::new(settings::Routes::singleton::<ID>())
-                .schedule(settings::Schedule::fixed::<1, 1>()),
-        )
-    }
 }
 
 impl Config {
@@ -164,11 +145,10 @@ unsafe impl<'d, ID: Identity> executor::raw::App<'d> for Watchdog<'d, ID> {
             return ControlFlow::Break(());
         };
         let now = driver.context().driver_ref().clock().now();
-        if this.route.as_ref().poll(now) == task::Poll::Ready(()) {
-            this.kernel.refresh();
-        } else if this.route.as_ref().is_armed() {
+        if this.route.as_ref().poll(now).is_pending() {
             return ControlFlow::Break(());
         }
+        this.kernel.refresh();
         let next = now.clamp_add(*this.period);
         if next <= now {
             *this.next = None;

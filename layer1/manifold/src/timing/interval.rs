@@ -4,37 +4,16 @@ use dope_core::{
     dope_sys::io::reactor::event::Report,
     driver::{
         self, life,
-        route::{self, Identity, KeyTag, kind},
+        route::{self, Identity, kind},
         schedule::{self, clock},
-        settings::{self, claim, errors},
+        settings,
     },
     executor,
     topology::lending,
 };
-use std::{convert::Infallible, marker, mem, ops::ControlFlow, pin, task, time};
+use std::{convert::Infallible, mem, ops::ControlFlow, pin, time};
 
 const PERIOD: time::Duration = time::Duration::from_secs(1);
-
-pub struct Component<ID: Identity> {
-    route: marker::PhantomData<fn() -> ID>,
-}
-
-impl<ID: Identity> Component<ID> {
-    pub const fn every_second() -> Self {
-        Self {
-            route: marker::PhantomData,
-        }
-    }
-}
-
-impl<ID: Identity> settings::Resource for Component<ID> {
-    fn include_in(&self, needs: claim::Needs) -> Result<claim::Needs, errors::Claim> {
-        needs.include(
-            claim::Claim::new(settings::Routes::singleton::<ID>())
-                .schedule(settings::Schedule::fixed::<1, 1>()),
-        )
-    }
-}
 
 /// A generation-safe, cadence-preserving one-second timer route.
 #[pin_project::pin_project]
@@ -49,6 +28,7 @@ pub struct Interval<'d, ID: Identity> {
 enum Cadence<'d> {
     Starting,
     Next(clock::Deadline<'d>),
+    Waiting(clock::Deadline<'d>),
     Stopped,
 }
 
@@ -96,10 +76,7 @@ impl<'d, ID: Identity> Interval<'d, ID> {
     }
 }
 
-const _: () = {
-    assert!(mem::size_of::<Component<KeyTag<0>>>() == 0);
-    assert!(mem::size_of::<Tick>() == 1);
-};
+const _: () = assert!(mem::size_of::<Tick>() == 1);
 
 // SAFETY: Control only consumes a coalesced tick and keeps the owner pinned.
 unsafe impl<'d, ID: Identity> control::raw::Project<'d> for Interval<'d, ID> {
@@ -137,9 +114,6 @@ unsafe impl<'d, ID: Identity> executor::raw::App<'d> for Interval<'d, ID> {
         'd: 'driver + 'turn,
     {
         let this = app.project();
-        if this.route.as_ref().is_armed() {
-            return;
-        }
         let deadline = match *this.cadence {
             Cadence::Next(deadline) => deadline,
             Cadence::Starting => {
@@ -149,12 +123,12 @@ unsafe impl<'d, ID: Identity> executor::raw::App<'d> for Interval<'d, ID> {
                     *this.cadence = Cadence::Stopped;
                     return;
                 }
-                *this.cadence = Cadence::Next(deadline);
                 deadline
             }
-            Cadence::Stopped => return,
+            Cadence::Waiting(_) | Cadence::Stopped => return,
         };
         this.route.as_ref().arm(deadline);
+        *this.cadence = Cadence::Waiting(deadline);
     }
 
     fn shutdown(
@@ -174,7 +148,7 @@ unsafe impl<'d, ID: Identity> executor::raw::App<'d> for Interval<'d, ID> {
         state: Option<&mut schedule::Waits<'d>>,
     ) -> ControlFlow<()> {
         if let Some(waits) = state
-            && let Cadence::Next(deadline) = *app.project_ref().cadence
+            && let Cadence::Next(deadline) | Cadence::Waiting(deadline) = *app.project_ref().cadence
         {
             waits.until(deadline);
         }
@@ -191,11 +165,11 @@ unsafe impl<'d, ID: Identity> executor::raw::App<'d> for Interval<'d, ID> {
         'd: 'driver + 'turn,
     {
         let this = app.project();
-        let Cadence::Next(previous) = *this.cadence else {
+        let Cadence::Waiting(previous) = *this.cadence else {
             return ControlFlow::Break(());
         };
         let now = driver.context().driver_ref().clock().now();
-        if this.route.as_ref().poll(now) == task::Poll::Ready(()) {
+        if this.route.as_ref().poll(now).is_ready() {
             *this.tick = Tick::Ready;
             *this.cadence = Self::next(previous, now).map_or(Cadence::Stopped, Cadence::Next);
         }

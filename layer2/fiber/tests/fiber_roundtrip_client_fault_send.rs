@@ -1,5 +1,8 @@
 use dope::core::executor::session::PROPAGATE;
-use dope_fiber::net::error::{Write, read::Read};
+use dope_fiber::net::error::{
+    Write,
+    read::{Edge, Read},
+};
 use dope_test::harness::{peer::TcpScript, scenario};
 
 pub mod common;
@@ -41,48 +44,47 @@ fn submits_before_error() {
                         let port = store
                             .machine(core.driver())
                             .expect("the send-failure connector must build from its storage");
-                        let conn = store.handle();
                         let driven = PROPAGATE
-                            .run_for(
+                            .run(
                                 core,
                                 port,
                                 scenario::TIMEOUT,
                                 |app| -> Result<(), drive::Error> {
-                                    let opened = app.drive(conn.connect(addr))?;
+                                    let opened = app.drive((), store.connect(addr))?;
                                     let mut io =
                                         opened.ok().expect("the send-failure connection must open");
                                     {
-                                        let eof = app.drive(io.read())?;
+                                        let eof = app.drive((), io.read())?;
                                         assert!(matches!(eof, Ok(None)));
                                     }
-                                    let write = app.drive(io.write_all(b"x"))?;
+                                    let write = app.drive((), io.write_all(b"x"))?;
                                     assert!(matches!(
                                         write,
                                         Err(Write::ConnectionFailed { payload: None })
                                     ));
                                     {
-                                        let read = app.drive(io.read())?;
+                                        let read = app.drive((), io.read())?;
                                         assert!(matches!(read,
-                                            Err(Read::Wire(error))
+                                            Err(Read::Edge(Edge::Wire(error)))
                                                 if matches!(error.causes(), (Error::Protocol(
                                                     "domain-borrowed terminal failure"
                                                 ), None))
                                         ));
                                     }
                                     {
-                                        let closed = app.drive(io.read())?;
+                                        let closed = app.drive((), io.read())?;
                                         assert!(
                                             matches!(closed, Ok(None)),
                                             "the send failure must be emitted only once"
                                         );
                                     }
-                                    let first = app.drive(io.write_all(b"first"))?;
+                                    let first = app.drive((), io.write_all(b"first"))?;
                                     assert!(matches!(first,
                                         Err(Write::ConnectionClosed {
                                             payload: Some(payload)
                                         }) if payload.as_ref() == b"first"
                                     ));
-                                    let second = app.drive(io.write_all(b"second"))?;
+                                    let second = app.drive((), io.write_all(b"second"))?;
                                     assert!(matches!(second,
                                         Err(Write::ConnectionClosed {
                                             payload: Some(payload)

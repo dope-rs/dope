@@ -1,22 +1,17 @@
-use std::{cell, task};
-
-use dope_core::driver::{
-    self,
-    schedule::{maint, ready},
-};
-use dope_net::link::egress::{self, create, data::position, lane::Capacity};
+use dope_core::driver::{self, schedule::maint};
+use dope_net::link::egress::{self, create};
 use o3::base::cell::region;
 
 use crate::network::conn::egress::{
     metadata::{self, arena},
-    reserve::{Entries, demand::Mode},
+    reserve::Entries,
 };
 
 pub(crate) use amount::Amount;
 pub(crate) use sealed::account::Account;
 pub use sealed::lane::Access;
 pub(crate) use sealed::lane::Lane;
-use sealed::queue::{Queue, Resume};
+pub use sealed::queue::{Charged, Ready};
 
 mod amount;
 mod demand;
@@ -29,25 +24,20 @@ pub(crate) struct Pool<'d, M = metadata::Local> {
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-pub(crate) struct Queued {
-    entries: Entries,
-    resident: egress::Resident,
-}
+#[repr(transparent)]
+pub(crate) struct Queued(Amount);
 
 impl Queued {
     pub(crate) const fn new(entries: Entries, resident: egress::Resident) -> Self {
-        Self { entries, resident }
+        Self(Amount::new(entries.into_credit(), resident))
     }
 
     pub(crate) const fn one(resident: egress::Resident) -> Self {
-        Self {
-            entries: Entries::One,
-            resident,
-        }
+        Self::new(Entries::One, resident)
     }
 
     pub(crate) const fn amount(self) -> Amount {
-        Amount::new(self.entries.into_credit(), self.resident)
+        self.0
     }
 }
 
@@ -74,46 +64,6 @@ impl<'d> Pool<'d, Ready<'d>> {
             let Some(_permit) = work.permit() else { return };
             let wait = token.borrow_mut(&self.mode.wait);
             wait.activate(self);
-        }
-    }
-}
-
-pub struct Ready<'d> {
-    owner: driver::Reference<'d>,
-    wait: region::Value<region::Identity<'d>, Queue<'d>>,
-    pending: cell::Cell<bool>,
-}
-
-impl<'d> Ready<'d> {
-    fn try_new(
-        token: &region::Token<region::Identity<'d>>,
-        owner: driver::Reference<'d>,
-        lanes: Capacity,
-    ) -> Result<Self, create::Error> {
-        Ok(Self {
-            owner,
-            wait: token.bind(Queue::try_new(lanes)?),
-            pending: cell::Cell::new(false),
-        })
-    }
-
-    pub(crate) fn poll<T, K: Copy, D: Mode, P: position::State>(
-        &self,
-        token: &mut region::Token<region::Identity<'d>>,
-        queue: metadata::Queue<'_, 'd, T, K, Self, D, P>,
-        queued: Queued,
-        target: ready::Target<'d>,
-    ) -> task::Poll<Result<(), egress::Tickets>> {
-        let lane = Lane::new(queue);
-        let key = target.key();
-        let wait = token.borrow_mut(&self.wait);
-        let state = wait.resume(lane, key, queued);
-        if !matches!(state, Ok(Resume::Waiting)) {
-            self.pending.set(wait.has_waiting());
-        }
-        match state? {
-            Resume::Waiting | Resume::Queued => task::Poll::Pending,
-            Resume::Granted => task::Poll::Ready(Ok(())),
         }
     }
 }

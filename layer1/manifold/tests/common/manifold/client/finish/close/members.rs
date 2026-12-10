@@ -64,7 +64,9 @@ impl<'d, const N: usize> discover::RefreshAt<'d> for Source<N> {
     }
 }
 
-impl<'d, const N: usize> discover::PollAt<'d, u32, SocketAddr, N> for Source<N> {
+impl<'d, const N: usize> discover::PollAt<'d> for Source<N> {
+    type Snapshot = service::Published<u32, SocketAddr, N>;
+
     fn is_ready(&self, _: &region::Token<region::Identity<'d, 1>>) -> bool {
         let pending = self.pending.take();
         let ready = pending.is_some();
@@ -72,14 +74,15 @@ impl<'d, const N: usize> discover::PollAt<'d, u32, SocketAddr, N> for Source<N> 
         ready
     }
 
-    fn poll_at(
+    fn poll_at<'out>(
         &mut self,
         _: &mut region::Token<region::Identity<'d, 1>>,
         _: clock::Moment<'d>,
-    ) -> discover::Action<'d, u32, SocketAddr, (), Infallible, N> {
+        slot: &'out mut Option<Self::Snapshot>,
+    ) -> discover::Action<'d, &'out mut Self::Snapshot, (), Infallible> {
         match self.pending.take() {
             Some(snapshot) => Action::Published {
-                snapshot,
+                snapshot: slot.insert(snapshot.into()),
                 metadata: (),
                 poll_at: None,
             },

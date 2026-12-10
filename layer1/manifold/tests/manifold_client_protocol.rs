@@ -1,10 +1,7 @@
-use dope_core::executor::Build as _;
-use dope_core::{
-    driver::{life::creation, schedule::clock::Deadline},
-    executor::session::PROPAGATE,
-};
+use dope_core::{driver::schedule::clock::Deadline, executor::session::PROPAGATE};
 use std::convert::Infallible;
 pub mod common;
+use dope_test::fibers::Reach as _;
 
 use std::{
     cell::Cell,
@@ -26,7 +23,6 @@ use dope_net::tcp::Tcp;
 use dope_runtime::random;
 use dope_test::harness::Executor;
 use dope_test::{
-    fibers,
     harness::{
         GUARD, peer,
         signals::{Gate, Progress as _},
@@ -41,10 +37,7 @@ use crate::common::{
         client::{
             Configure as _, Report,
             finish::{
-                close::{
-                    observe::{self, Events},
-                    run::{Exhausted, Run},
-                },
+                close::observe::{self, Events},
                 half::{AFTER_EOF, Action, Half, Progress, RESPONSE},
             },
             switch::terminal::clean::Clean,
@@ -56,32 +49,19 @@ use crate::common::{
 
 #[test]
 fn parser_error_redials() {
-    run(
-        Run {
-            codec: codec::Outbound,
-            error: Some(errors::Inbound),
-            reason: Reason::Protocol,
-        },
-        |native| native.expect("native lifecycle"),
-    );
+    run(codec::Outbound, Some(errors::Inbound), Reason::Protocol);
 }
 
 #[test]
 fn capacity_is_typed() {
     run(
-        Run {
-            codec: Exhausted,
-            error: None::<Infallible>,
-            reason: Reason::Ingress(receive::Failure::ParseCapacity),
-        },
-        |native| native.expect("native lifecycle"),
+        codec::Pending::<1>,
+        None::<Infallible>,
+        Reason::Ingress(receive::Failure::ParseCapacity),
     );
 }
 
-fn run<C: observe::Input<E>, E: PartialEq>(
-    case: Run<C, E>,
-    finish: impl for<'error> FnOnce(Result<(), creation::Cause<'error, &'error Infallible>>),
-) {
+fn run<C: observe::Input<E>, E: PartialEq>(codec: C, error: Option<E>, reason: Reason) {
     let listener = peer::TcpAcceptor::bind((Ipv4Addr::LOCALHOST, 0).into()).expect("listener");
     let addr = listener.local_addr().expect("listener address");
     let plan = (plan::Plan::<KeyTag<0>, 1, plan::Standard, plan::Local<C::Staging>>::new(
@@ -91,70 +71,58 @@ fn run<C: observe::Input<E>, E: PartialEq>(
     ))
     .expect("connector capacity");
     let config = (plan.configured()).expect("configure executor");
-    let mut reclaim1 = Reports::<_>::new(config, [Id::fixed::<0>()]);
+    Executor::stored(config, (), [Id::fixed::<0>()], |_, runtime| {
+        let target = observe::Session::<C, E>::new(codec);
+        let events = target.events.clone();
+        let errors = target.errors.clone();
+        let audit = target.audit.clone();
+        let gate = target.gate.clone();
+        let backoff = random::HashState::new(runtime.driver(), health::Domain::DEFAULT);
+        let set = Snapshot::from_one(Revision::new(1), Endpoint::new(addr, addr));
+        {
+            let host = plan
+                .bind(Identity, backoff)
+                .prepare::<_, _, _, sync::Preserve, _, Bundle<Tcp, Identity, Balanced>, 16>(
+                    ingress::Plan::none(),
+                    failures::Root,
+                    target,
+                    set,
+                    runtime.driver(),
+                )
+                .expect("create connector");
 
-    ().run(
-        config,
-        (),
-        (),
-        &mut reclaim1,
-        |(), _, runtime| {
-            let target = observe::Session::<C, E>::new(case.codec);
-            let events = target.events.clone();
-            let errors = target.errors.clone();
-            let audit = target.audit.clone();
-            let gate = target.gate.clone();
-            let backoff = random::HashState::new(runtime.driver(), health::Domain::DEFAULT);
-            let set = Snapshot::from_one(Revision::new(1), Endpoint::new(addr, addr));
-            {
-                let host = plan
-                    .bind(Identity, backoff)
-                    .prepare::<_, _, _, sync::Preserve, _, Bundle<Tcp, Identity, Balanced>, 16>(
-                        ingress::Plan::none(),
-                        failures::Root,
-                        target,
-                        set,
-                        runtime.driver(),
-                    )
-                    .expect("create connector");
-
-                let result = PROPAGATE.run_for(runtime, host, Duration::from_secs(2), |app| {
-                    fibers::TEST.try_wait(app, &gate, 1).expect("connect");
-                    let first = listener
-                        .accept_for(GUARD)
-                        .expect("accept")
-                        .expect("connected peer");
-                    first.set_nodelay(true).expect("TCP_NODELAY");
-                    first.write_wait(Some(GUARD)).expect("write deadline");
-                    first.write_all(&[0xff]).expect("protocol-error byte");
-                    fibers::TEST.try_wait(app, &gate, 2).expect("driver wait");
-                    let events = Events::snapshot(&events);
-                    assert_eq!(events.closed.len(), 1);
-                    assert!((events.closed[0].1) == (case.reason));
-                    let old = events.conn[0];
-                    let new = events.conn[1];
-                    assert!((old.index()) == (new.index()));
-                    assert!(old != new);
-                    assert_eq!(events.replies, Some(0));
-                });
-                assert!(result.is_ok(), "application teardown");
-            }
-            assert!(matches!(audit.values(),
-                Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
-            ));
-            assert!(&*errors.values().expect("codec observations") == case.error.as_slice());
-            let observed = Events::snapshot(&events);
-            assert_eq!(gate.hits() as usize, observed.conn.len());
-            assert!(observed.replies.is_some(), "reply count overflowed");
-            assert!(
-                observed.is_ordered(),
-                "{:?}",
-                (&observed.conn, &observed.closed, &observed.quarantined)
-            );
-        },
-        finish,
-    );
-    reclaim1.assert_empty();
+            let result = PROPAGATE.run(runtime, host, Duration::from_secs(2), |app| {
+                app.reach(&gate, 1);
+                let first = listener
+                    .accept_for(GUARD)
+                    .expect("accept")
+                    .expect("connected peer");
+                first.set_nodelay(true).expect("TCP_NODELAY");
+                first.write_wait(Some(GUARD)).expect("write deadline");
+                first.write_all(&[0xff]).expect("protocol-error byte");
+                app.reach(&gate, 2);
+                let events = Events::snapshot(&events);
+                assert_eq!(events.closed.len(), 1);
+                assert!((events.closed[0].1) == (reason));
+                let old = events.conn[0];
+                let new = events.conn[1];
+                assert!((old.index()) == (new.index()));
+                assert!(old != new);
+                assert_eq!(events.replies, Some(0));
+            });
+            assert!(result.is_ok(), "application teardown");
+        }
+        audit.assert_idle();
+        assert!(&*errors.values().expect("codec observations") == error.as_slice());
+        let observed = Events::snapshot(&events);
+        assert_eq!(gate.hits() as usize, observed.conn.len());
+        assert!(observed.replies.is_some(), "reply count overflowed");
+        assert!(
+            observed.is_ordered(),
+            "{:?}",
+            (&observed.conn, &observed.closed, &observed.quarantined)
+        );
+    });
 }
 
 #[test]
@@ -206,35 +174,25 @@ fn retained_eof_send_close() {
                     .expect("prepare actual client layout");
 
                 {
-                    let mut reports = Reports::new(config, [<KeyTag<0> as route::Tag>::ROUTE]);
-                    Executor((), config)
-                        .try_run(&mut reports, |session| {
-                            let host = Connector::build::<
-                                KeyTag<0>,
-                                _,
-                                Bundle<Tcp, Identity, Throughput>,
-                            >(
-                                layout, catalog, handler, session.driver()
-                            )
-                            .expect("native preparation");
-                            PROPAGATE
-                                .run_for(session, host, Duration::from_secs(2), |case| {
-                                    fibers::TEST
-                                        .try_wait(case, &conn, 1)
-                                        .expect("progress wait");
-                                    fibers::TEST
-                                        .try_wait(case, &parked, 2)
-                                        .expect("progress wait");
-                                    assert_eq!(closed.hits(), 0);
-                                    release.hit();
-                                    fibers::TEST
-                                        .try_wait(case, &closed, 1)
-                                        .expect("progress wait");
-                                })
-                                .expect("application lifecycle")
-                        })
-                        .expect("native lifecycle");
-                    reports.assert_empty();
+                    Executor::audit(config, [<KeyTag<0> as route::Tag>::ROUTE], |session| {
+                        let host = Connector::build::<
+                            KeyTag<0>,
+                            _,
+                            Bundle<Tcp, Identity, Throughput>,
+                        >(
+                            layout, catalog, handler, session.driver()
+                        )
+                        .expect("native preparation");
+                        PROPAGATE
+                            .run(session, host, Duration::from_secs(2), |case| {
+                                case.reach(&conn, 1);
+                                case.reach(&parked, 2);
+                                assert_eq!(closed.hits(), 0);
+                                release.hit();
+                                case.reach(&closed, 1);
+                            })
+                            .expect("application lifecycle")
+                    });
                 }
 
                 assert_eq!(received.take().as_slice(), RESPONSE);
@@ -314,12 +272,12 @@ runtime.driver(),
 ).expect("install EOF connector");
 
                             let now = runtime.driver().driver_ref().clock().now();
-                            let result = PROPAGATE.run_at(runtime,
+                            let result = PROPAGATE.run(runtime,
                                 host,
-                                now.into(),
-                                Duration::from_secs(2),
+                                (now.into(),
+                                Duration::from_secs(2)),
                                 |app| {
-                                    let progress = app.drive_on((Deadline::from(now), Duration::from_secs(2)),
+                                    let progress = app.drive((Deadline::from(now), Duration::from_secs(2)),
                                         Until(|| held.hits() != 0),
                                     )
                                     ;
@@ -329,7 +287,7 @@ runtime.driver(),
                                         [conn.hits(), held.hits(), closed.hits()],
                                     );
                                     assert_eq!(closed.hits(), 0);
-                                    app.drive_on((now.clamp_add(lifetime.get()), Duration::from_secs(2)),
+                                    app.drive((now.clamp_add(lifetime.get()), Duration::from_secs(2)),
                                         Until(|| closed.hits() == 1),
                                     )
                                     .expect("timeout retires held EOF");
@@ -343,9 +301,7 @@ runtime.driver(),
             reclaim.assert_empty();
             assert_eq!([conn.hits(), closed.hits()], [1; 2]);
             assert_eq!(input.take(), b"x");
-            assert!(matches!(audit.values(),
-                Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
-            ));
+            audit.assert_idle();
             assert!(
                 peer.finish()
                     .expect("peer finish")

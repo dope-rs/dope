@@ -1,7 +1,7 @@
 use dope::manifold::network::conn::pool::recv::storage;
 use std::{cell::Cell, convert::Infallible, option};
 
-use dope::core::driver::receive::credit;
+use dope::core::driver::receive::{Target, credit};
 use dope::core::driver::route::Identity;
 use dope::core::driver::route::table::conn::Capacity;
 use dope::manifold::network::wire;
@@ -121,7 +121,7 @@ impl receive::Policy<Wire> for Receive {
     fn process<'a, 'input, 'w, 'd, ID: Identity + 'w>(
         txn: Transaction<'a, 'w>,
         bytes: &'input mut [u8],
-        _: terminal::Both<'_, 'd, terminal::Error<'w, Wire>>,
+        _: terminal::Both<'_, 'd, terminal::Error<'w, Wire>, impl Target<'d>>,
     ) -> Self::Batch<'input>
     where
         'd: 'w,
@@ -134,7 +134,7 @@ impl receive::Policy<Wire> for Receive {
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
         txn: Transaction<'a, 'w>,
         bytes: crate::common::Received<'d>,
-        _: terminal::Both<'_, 'd, terminal::Error<'w, Wire>>,
+        _: terminal::Both<'_, 'd, terminal::Error<'w, Wire>, impl Target<'d>>,
     ) -> Option<Self::Native<'w, 'd>>
     where
         'd: 'w,

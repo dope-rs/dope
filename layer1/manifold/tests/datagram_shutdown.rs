@@ -7,12 +7,11 @@ use {
     },
     dope_core::{
         dope_sys::io::reactor::{complete::flags::Flow, event::Reclaimed},
-        driver::route::{FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table::Parts},
+        driver::route::{FrameworkTag, KeyTag, Tag, kind},
         executor::{drive, session::PROPAGATE},
     },
     dope_manifold::network::datagram::plan::{self, Config},
     dope_test::{fibers, harness::signals::Gate, reclaim::Reports},
-    o3::base::num::Epoch,
     std::{cell::Cell, net, num::NonZero, rc::Rc, time::Duration},
 };
 
@@ -61,7 +60,7 @@ fn settles_queue_and_flight() {
                     Mode::Queue => Duration::from_secs(2),
                     Mode::Flight => Duration::ZERO,
                 };
-                let result = PROPAGATE.run_for(session, endpoint, timeout, |app| {
+                let result = PROPAGATE.run(session, endpoint, timeout, |app| {
                     let progress = fibers::TEST.try_wait(app, &queued, 1);
                     assert_eq!(errors.take(), []);
                     progress.expect("progress wait");
@@ -78,14 +77,7 @@ fn settles_queue_and_flight() {
             })
             .expect("native lifecycle");
         match mode {
-            Mode::Queue => assert!(
-                reports
-                    .matches_one(&Receive::<KeyTag<0>>(Parts::new(
-                        SlotIndex::ZERO,
-                        Epoch::INITIAL,
-                    )))
-                    .expect("reclaim validation")
-            ),
+            Mode::Queue => Receive::<KeyTag<0>>::expect_one(&reports),
             Mode::Flight => {
                 let events = reports.events().expect("reclaim validation");
                 assert_eq!(events.len(), 2, "one send and one receive remain native");

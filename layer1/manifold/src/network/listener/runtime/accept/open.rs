@@ -1,11 +1,9 @@
+use crate::network::conn::Cause;
 use crate::{
     app::{env, receive},
     network::{
-        conn::{
-            setup,
-            slot::types::{self, Readiness},
-        },
-        listener::{self, conn, handler, writer::phase},
+        conn::{setup, slot::types},
+        listener::{self, conn, handler, native},
     },
 };
 use dope_core::{
@@ -40,7 +38,7 @@ pub(in crate::network::listener) fn tune<
 ) -> Result<(), Tuning<'event, 'd, K>>
 where
     ID: Identity + 'd,
-    A: handler::Application<'w, 'd, ID>,
+    A: handler::Application<'w, 'd, ID, Native = native::Fixed>,
     E: env::Spec<Wire = A::Wire>,
 {
     let done = member.get();
@@ -62,18 +60,26 @@ where
         return Err(member);
     }
     let (resident, recv) = row.select(keys);
+    let key = recv.rearm.key();
+    let (output, queue) = egress.lanes.bind_mut(key);
     if matches!(done, setup::Completion::Ready) {
-        finish(resident, recv, &mut call, egress, driver);
+        resident
+            .get()
+            .control
+            .engine
+            .establish
+            .ready_handle()
+            .set_target(key.target().dispatch());
+        finish(resident, recv, &mut call, output, queue, driver);
         return Ok(());
     }
-    let (output, queue) = egress.lanes.bind_mut(recv.rearm.key());
     if let setup::Completion::Failed(error) = done {
         output.fail(conn::Failure::Tuning(error));
     }
-    let _ = listener::raw::settle::<false, ID, A>(
+    let _ = listener::raw::finish::<false, ID, A>(
         resident,
         recv,
-        (ControlFlow::Break(true), false),
+        (true, false),
         &mut call,
         output,
         queue,
@@ -86,20 +92,16 @@ pub(super) fn finish<'a, 'watch, 'w, 'd: 'w, ID, A>(
     mut resident: listener::Resident<'a, 'w, 'd, ID, A>,
     mut recv: listener::Receive<'a, 'w, 'd, ID, A>,
     call: &mut listener::Dispatch<'_, 'watch, 'w, 'd, ID, A>,
-    egress: &mut listener::Egress<'w, 'd, ID, A>,
+    output: &mut conn::Control<'d, A::Egress, A::EgressTag>,
+    queue: listener::Queue<'_, 'd, A::Egress, A::EgressTag, A::EgressMode>,
     driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
 ) where
     ID: Identity + 'd,
     A: handler::Application<'w, 'd, ID>,
 {
     let key = recv.rearm.key();
-    let (output, queue) = egress.lanes.bind_mut(key);
-    let close = {
+    let step = 'accept: {
         let conn = &mut **resident.get_mut();
-        conn.control
-            .engine
-            .ready_handle()
-            .set_target(key.target().dispatch());
         let now = driver.driver_ref().clock().now();
         call.writer.timers.open(&conn.control, now);
         let types::Entry {
@@ -108,54 +110,44 @@ pub(super) fn finish<'a, 'watch, 'w, 'd: 'w, ID, A>(
         } = conn;
         let conn::State { conn: app_conn, .. } = state;
         let scope = conn::Ctx {
-            source: &mut *source,
-            state: &mut *output,
             schedule: Some(&mut *call.writer.timers),
-            writes: call.writer.writes,
-            slots: call.writer.flights,
-            pending: call.writer.pending.bound(key),
-            queue,
+            egress: conn::Egress {
+                native: conn::NativeEgress {
+                    source: &mut *source,
+                    state: &mut *output,
+                    slots: call.writer.flights,
+                    pending: call.writer.pending.bound(key),
+                },
+                writes: call.writer.writes,
+                queue,
+            },
             work: call.writer.turn.app(),
         };
         match A::accept(call.app.as_mut(), app_conn, scope) {
             receive::Outcome::CloseAfter => {
-                source.close_after();
-                false
+                source.close_after(Cause::Handler);
             }
             receive::Outcome::Failed(cause) => {
                 output.fail(conn::Failure::Application(cause));
-                true
+                break 'accept ControlFlow::Break(true);
             }
-            receive::Outcome::Continue => false,
+            receive::Outcome::Continue => {}
+        }
+        match recv
+            .rearm
+            .submit(conn, call.writer.flights, driver.context())
+        {
+            Ok(()) => ControlFlow::Continue(None),
+            Err(failure) => {
+                output.fail(conn::Failure::Submit(failure));
+                ControlFlow::Break(true)
+            }
         }
     };
-    if !close {
-        match recv.rearm.submit(
-            &mut **resident.get_mut(),
-            call.writer.flights,
-            driver.context(),
-        ) {
-            Err(failure) => output.fail(conn::Failure::Submit(failure)),
-            Ok(()) => {
-                if phase::current(
-                    &mut resident,
-                    &mut recv,
-                    call.app.as_ref(),
-                    &output.send,
-                    queue,
-                    call.writer.pending.bound(key),
-                    None,
-                ) != Readiness::Due
-                {
-                    return;
-                }
-            }
-        }
-    }
     let _ = listener::raw::settle::<false, ID, A>(
         resident,
         recv,
-        (ControlFlow::Break(true), false),
+        (step, false),
         call,
         output,
         queue,

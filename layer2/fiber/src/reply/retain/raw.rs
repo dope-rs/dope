@@ -7,14 +7,12 @@ use o3::base::marker::ThreadBound;
 use o3::depot::arena::linked;
 use o3::mem::credit::fair;
 use o3::mem::{self, rc};
-use std::cell;
-use std::marker;
-use std::marker::PhantomData;
 use std::mem::size_of;
+use std::{array, cell, marker::PhantomData};
 pub(in crate::reply) struct Pools {
     shared: Counts,
     reserve: [usize; 3],
-    thread: marker::PhantomData<ThreadBound>,
+    thread: PhantomData<ThreadBound>,
 }
 
 pub(in crate::reply::retain) struct Counts {
@@ -28,6 +26,10 @@ impl Counts {
             capacity: cell::Cell::new(capacity),
             payload: cell::Cell::new(payload),
         }
+    }
+
+    pub(super) fn has_reserve(&self) -> bool {
+        self.capacity.get()[0] < grant::Plan::<1>::RESERVE[0]
     }
 }
 
@@ -46,7 +48,7 @@ impl Pools {
         Self {
             shared: Counts::new(capacity.shared, payload.shared),
             reserve: payload.reserve,
-            thread: marker::PhantomData,
+            thread: PhantomData,
         }
     }
     pub(in crate::reply::retain) fn state<'a>(&'a self, held: &'a Counts) -> State<'a> {
@@ -55,14 +57,6 @@ impl Pools {
 }
 
 impl State<'_> {
-    pub(in crate::reply) fn has_reserve(&self) -> bool {
-        self.held.capacity.get()[0] < grant::Plan::<1>::RESERVE[0]
-    }
-
-    pub(in crate::reply) fn is_reserved(&self) -> bool {
-        self.held.capacity.get() == grant::Plan::<1>::RESERVE
-    }
-
     pub(in crate::reply) fn can_admit(&self) -> bool {
         self.entries::<false, 0>(entries::Group::VALUE).is_ok()
     }
@@ -94,25 +88,32 @@ impl State<'_> {
 
     /// # Safety
     /// The consuming Payload owns this state's original entry admission.
-    pub(in crate::reply) unsafe fn give_entries<const N: usize>(&self, amount: entries::Group<N>) {
+    pub(super) unsafe fn give_entries<const N: usize>(&self, amount: entries::Group<N>) -> usize {
         unsafe {
-            mem::raw::Amount::release(
-                [amount.get()],
-                &self.held.capacity,
-                &self.pools.shared.capacity,
-                &grant::Plan::<1>::RESERVE,
+            <[usize; 1] as mem::raw::Amount<1, usize>>::refund_axis(
+                amount.get(),
+                &self.held.capacity.as_array_of_cells()[0],
+                &self.pools.shared.capacity.as_array_of_cells()[0],
+                grant::Plan::<1>::RESERVE[0],
             )
-        };
+        }
     }
 
-    pub(in crate::reply) fn can_acquire<A: mem::raw::Amount<3, usize>>(&self, amount: A) -> bool {
-        amount
-            .try_acquire::<false>(
-                &self.held.payload,
-                &self.pools.shared.payload,
-                &self.pools.reserve,
-            )
-            .is_ok()
+    pub(in crate::reply) fn shortages<A: mem::raw::Amount<3, usize>>(
+        &self,
+        amount: A,
+        first: Option<fair::Axis<3>>,
+    ) -> [bool; 3] {
+        let units = amount.get();
+        let held = self.held.payload.as_array_of_cells();
+        let shared = self.pools.shared.payload.as_array_of_cells();
+        array::from_fn(|axis| match first {
+            Some(part) if axis <= part.index() => axis == part.index(),
+            _ => {
+                A::shared_need(held[axis].get(), self.pools.reserve[axis], units[axis])
+                    > shared[axis].get()
+            }
+        })
     }
 
     pub(in crate::reply) fn try_acquire<A: mem::raw::Amount<3, usize>>(
@@ -181,9 +182,7 @@ impl<'arena, 'region, D, A: amount::Amount> Node<'arena, 'region, D, A, Held<'ar
         let Self { value, _claim, .. } = self;
         (value.into_inner().0, _claim)
     }
-}
 
-impl<'arena, 'region, D, A: amount::Amount> Node<'arena, 'region, D, A, Held<'arena, 'region>> {
     /// # Safety
     /// All value ownership has been consumed; no value loans or pin obligations remain.
     pub unsafe fn recycle(self) -> Held<'arena, 'region> {

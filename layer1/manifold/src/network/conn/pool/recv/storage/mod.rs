@@ -1,4 +1,4 @@
-use dope_core::driver::route::table::entries::{occupied, vacant};
+use dope_core::driver::route::table::{borrows, entries::occupied};
 use dope_core::driver::{
     receive::credit,
     route::{SLOT_MASK, table::conn},
@@ -20,8 +20,8 @@ type Selected<'a, 'd, T, ID, S, P, R> = (tail::Slot<'a, T, ID, S>, recv::Borrow<
 type Stored<'d, T, ID, S, P, R> = tail::Table<T, ID, S, recv::State<'d, P, R>>;
 type Current<'a, 'd, T, ID, S, P, R> =
     raw::Row<'a, occupied::Entry<'a, T, ID>, S, recv::State<'d, P, R>>;
-type Vacant<'a, 'd, T, ID, S, P, R> =
-    raw::Row<'a, vacant::Entry<'a, T, ID>, S, recv::State<'d, P, R>>;
+type Grant<'a, 'd, T, ID, S, P, R> =
+    raw::Row<'a, borrows::Grant<'a, T, ID>, S, recv::State<'d, P, R>>;
 
 pub struct Parking<'d, R = ()> {
     pub(crate) events: pool::Lanes<event::Completion<'d, R>>,

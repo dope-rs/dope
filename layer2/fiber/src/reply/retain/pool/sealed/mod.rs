@@ -6,11 +6,11 @@ use crate::reply::{
         grant::amounts,
         pool::{self, Lanes, LeaseEdge},
     },
-    usage::amount,
+    usage::{self, amount},
 };
 use o3::{
     alloc::{self, tail},
-    depot,
+    depot::{self, index::Initialized},
     mem::{self, rc},
 };
 use std::{cell, marker::PhantomData, mem::size_of, num::NonZero, ops::ControlFlow};
@@ -43,21 +43,17 @@ impl<'region> Storage<'region> {
     }
 
     pub(in crate::reply) unsafe fn key(&self, index: reply::raw::Index) -> Key<'_, 'region> {
-        Key {
-            resident: unsafe {
-                tail::raw::Resident::new(tail::raw::View::new(&self.storage), index.get() as u32)
-            },
-        }
+        unsafe { Key::new(tail::raw::View::new(&self.storage), index) }
     }
 
-    pub(in crate::reply) fn pop_released(&self) -> Option<Released<'_>> {
+    pub(in crate::reply) fn pop_released(
+        &self,
+    ) -> Option<depot::raw::Proof<(reply::raw::Index, Key<'_, 'region>), Initialized<Released>>>
+    {
         let view = tail::raw::View::new(&self.storage);
-        let (index, entry) = view.header().released.pop(view.as_slice())?;
-        entry.settle();
-        Some(Released {
-            index,
-            owner: PhantomData,
-        })
+        let entry = unsafe { view.header().released.pop(view) }?;
+        entry.1.state().settle();
+        Some(unsafe { depot::raw::Proof::new(entry) })
     }
 
     pub(in crate::reply) fn defer(&self, retired: reply::raw::Retired) {
@@ -67,10 +63,13 @@ impl<'region> Storage<'region> {
             .push_retired(view.as_slice(), retired);
     }
 
-    pub(in crate::reply) fn pop_retired(&self) -> Option<reply::raw::Retired> {
+    pub(in crate::reply) fn pop_retired(
+        &self,
+    ) -> Option<
+        depot::raw::Proof<(reply::raw::Index, Key<'_, 'region>), Initialized<reply::raw::Retired>>,
+    > {
         let view = tail::raw::View::new(&self.storage);
-        let (index, _) = view.header().retiring.pop(view.as_slice())?;
-        Some(reply::raw::Retired::new(index))
+        Some(unsafe { depot::raw::Proof::new(view.header().retiring.pop(view)?) })
     }
 
     pub(in crate::reply) fn has_work(&self) -> bool {
@@ -98,18 +97,18 @@ pub(in crate::reply::retain) struct Active<'arena, 'region> {
     key: Key<'arena, 'region>,
 }
 
-pub(in crate::reply) struct Released<'arena> {
-    index: reply::raw::Index,
-    owner: PhantomData<&'arena Resident>,
-}
-
-impl Released<'_> {
-    pub(in crate::reply) const fn index(&self) -> reply::raw::Index {
-        self.index
-    }
-}
+pub(in crate::reply) enum Released {}
 
 impl<'arena, 'region> Key<'arena, 'region> {
+    pub(super) unsafe fn new(
+        view: tail::raw::View<'arena, Core<'region>, Resident, NonZero<u32>>,
+        index: reply::raw::Index,
+    ) -> Self {
+        Self {
+            resident: unsafe { tail::raw::Resident::new(view, index.get() as u32) },
+        }
+    }
+
     pub(in crate::reply) fn bind(self, lane: reply::raw::LaneIndex) {
         self.state().lane.set(lane);
     }
@@ -118,8 +117,13 @@ impl<'arena, 'region> Key<'arena, 'region> {
         self.resident.get()
     }
 
-    fn activate(self) -> Active<'arena, 'region> {
-        self.state().activate();
+    /// # Safety
+    /// FIRST requires a vacant resident.
+    unsafe fn activate<const FIRST: bool>(self) -> Active<'arena, 'region> {
+        let state = self.state();
+        if FIRST || state.is_vacant() {
+            state.life.set(Life::Active);
+        }
         Active { key: self }
     }
 
@@ -156,7 +160,7 @@ impl<'arena, 'region> Key<'arena, 'region> {
             view.header()
                 .lanes
                 .credits
-                .refund(self.state().lane(), amount)
+                .refund::<_, 0, true, false>(self.state().lane(), amount)
         };
         view
     }
@@ -167,27 +171,26 @@ impl<'arena, 'region> Active<'arena, 'region> {
         self.key.state()
     }
 
-    fn try_hold<A: amount::Amount>(
+    unsafe fn try_hold<const FIRST: bool>(
         self,
-        amount: amounts::Failure<A>,
+        usage: usage::Usage,
     ) -> Result<retain::Held<'arena, 'region>, rc::Error> {
-        let (values, bytes) = amount.split();
         let state = self.state();
-        let values = if let Some(units) = values {
-            state.values.try_hold()?;
-            Some((retain::Values::new(self), units))
+        let values = if let Some(units) = NonZero::new(usage.values()) {
+            unsafe { state.values.try_hold::<FIRST>() }?;
+            Some((retain::Values::new(self), amounts::Units(units)))
         } else {
             None
         };
-        let bytes = if let Some(units) = bytes {
-            state.bytes.try_hold()?;
-            state.bytes.add(units);
+        let bytes = if let Some(units) = NonZero::new(usage.bytes().get()) {
+            unsafe { state.bytes.try_hold::<FIRST>() }?;
+            state.bytes.add::<FIRST>(amounts::Units(units));
             Some(retain::Bytes::new(self))
         } else {
             None
         };
         let values = values.map(|(owner, units)| {
-            state.values.add(units);
+            state.values.add::<FIRST>(units);
             owner
         });
         Ok(retain::Held { values, bytes })
@@ -234,7 +237,6 @@ const _: [(); size_of::<Storage<'_>>()] = [(); size_of::<usize>()];
 const _: [(); size_of::<Key<'_, '_>>()] = [(); size_of::<usize>()];
 const _: [(); size_of::<Option<Key<'_, '_>>>()] = [(); size_of::<usize>()];
 const _: [(); size_of::<Active<'_, '_>>()] = [(); size_of::<usize>()];
-const _: [(); size_of::<Released<'_>>()] = [(); size_of::<reply::raw::Index>()];
 const _: [(); size_of::<LeaseEdge<'_, '_, amounts::Failure>>()] = [(); size_of::<usize>()];
 const _: [(); size_of::<Claim<'_, '_, amounts::Failure>>()] = [(); 3 * size_of::<usize>()];
 
@@ -257,8 +259,8 @@ impl<'arena, 'region> Key<'arena, 'region> {
         &self,
         amount: A,
     ) -> Result<Claim<'arena, 'region, A>, rc::Error> {
-        let active = self.activate();
-        active.state().leases.try_hold()?;
+        let active = unsafe { self.activate::<false>() };
+        unsafe { active.state().leases.try_hold::<false>() }?;
         Ok(mem::Lease::open(
             LeaseEdge {
                 active,
@@ -268,14 +270,20 @@ impl<'arena, 'region> Key<'arena, 'region> {
         ))
     }
 
-    pub(in crate::reply) fn try_hold(
+    /// # Safety
+    /// FIRST requires the first and only payload extracted from this live entry.
+    pub(in crate::reply) unsafe fn try_hold<const FIRST: bool, A: amount::Amount>(
         self,
-        amount: amounts::Failure,
+        amount: amounts::Failure<A>,
     ) -> Result<retain::Held<'arena, 'region>, rc::Error> {
-        if amount == amounts::Failure::empty() {
-            return Ok(retain::Held::empty());
+        let usage = amount.usage();
+        if usage == usage::Usage::ZERO {
+            return Ok(retain::Held {
+                bytes: None,
+                values: None,
+            });
         }
-        self.activate().try_hold(amount)
+        unsafe { self.activate::<FIRST>().try_hold::<FIRST>(usage) }
     }
 }
 
@@ -313,12 +321,6 @@ impl Resident {
 
     fn is_held(&self) -> bool {
         self.values.is_active() || self.bytes.is_active() || self.leases.is_active()
-    }
-
-    fn activate(&self) {
-        if self.is_vacant() {
-            self.life.set(Life::Active);
-        }
     }
 
     pub(in crate::reply) fn is_vacant(&self) -> bool {

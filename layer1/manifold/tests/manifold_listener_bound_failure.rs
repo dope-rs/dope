@@ -1,6 +1,6 @@
 use {
     dope_manifold::network::conn::egress::{Failure, NonEmpty},
-    dope_net::link::egress::Charge,
+    dope_net::link::egress::data::raw::Payload as _,
     o3::{
         base::cell::region,
         buffer::{
@@ -24,7 +24,7 @@ fn releases_bound_owner() {
         buffer::raw::Store::restrict(
             buffer::raw::Input::try_select(&mut owner, 0..0).expect("empty owner range"),
         );
-        let expected = Charge::of(&owner);
+        let expected = owner.extent::<true>();
         let rejected = NonEmpty::<_, bound::AtMost<0>>::try_bound(owner)
             .err()
             .expect("retained owner exceeds zero bound");

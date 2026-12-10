@@ -1,3 +1,4 @@
+use crate::client::AttemptError;
 use std::{cell::Cell, mem::ManuallyDrop, num::NonZero};
 
 use dope_core::driver::route::Identity;
@@ -13,7 +14,7 @@ use crate::{
         queue::{
             Held,
             storage::{
-                self, Error, Resident,
+                self, Resident,
                 sealed::{Node, Pending, Phase},
             },
         },
@@ -50,14 +51,8 @@ impl<'d, T: dope_net::Transport, ID: Identity> Table<'d, T, ID> {
     pub(in crate::client::attempt::queue) fn try_slot(
         &self,
         key: attempt::Id<'d, ID>,
-    ) -> Result<Resident<'_, 'd, T, ID>, Error<attempt::Tag<'d, ID>>> {
-        slab::raw::Occupied::try_from((&self.nodes, key.handle.handle())).map_err(|cause| {
-            let (_, observed) = cause.into_parts();
-            Error {
-                key: key.handle,
-                observed,
-            }
-        })
+    ) -> Result<Resident<'_, 'd, T, ID>, AttemptError<'d, ID>> {
+        slab::raw::Occupied::try_from((&self.nodes, key.handle))
     }
 
     pub(in crate::client::attempt::queue) fn cancelled(

@@ -1,19 +1,18 @@
 use crate::reply;
-use crate::reply::retain::grant::amounts;
 use crate::reply::retain::pool;
 use dope::core::driver::schedule::ready;
 use std::cell;
 use std::mem;
 #[derive(Clone, Copy)]
-pub(super) struct Wait {
-    pub(super) key: reply::raw::Index,
-    pub(super) request: Option<amounts::Requested>,
+pub(super) enum Wait {
+    Local(reply::raw::Index),
+    Credit(reply::raw::Index, [usize; 3]),
 }
 
 pub(super) struct Wake<'region> {
     pub(super) target: cell::Cell<Option<ready::Target<'region>>>,
     pub(super) waiting: cell::Cell<Option<Wait>>,
-    pub(super) links: [pool::raw::Link<reply::raw::LaneIndex>; 3],
+    pub(super) links: [pool::raw::Link; 3],
 }
 
 impl Wake<'_> {
@@ -26,7 +25,8 @@ impl Wake<'_> {
     }
 
     pub(super) fn cancel(&self, key: reply::raw::Index) {
-        if self.waiting.get().is_some_and(|wait| wait.key == key) {
+        if matches!(self.waiting.get(), Some(Wait::Local(index) | Wait::Credit(index, _)) if index == key)
+        {
             self.waiting.set(None);
         }
     }

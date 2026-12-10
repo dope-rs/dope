@@ -7,7 +7,7 @@ use crate::{
             Machine, Peers, RecvStore,
             ops::{close, fail, opens},
             shutdown::{self, state},
-            transfer::{sealed::complete, send},
+            transfer::{complete, send},
         },
         side::complete::Complete,
     },

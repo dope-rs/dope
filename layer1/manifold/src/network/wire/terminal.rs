@@ -2,7 +2,7 @@ use std::convert::Infallible;
 use std::{marker, mem};
 
 use crate::network::conn::slot::recv;
-use dope_core::driver::{receive::Registration, schedule::ready};
+use dope_core::driver::{receive::Target, schedule::ready};
 use o3::base::marker::ThreadBound;
 
 use crate::network::wire::{self, failure};
@@ -97,17 +97,21 @@ enum Phase<E> {
 pub struct State<E>(Phase<E>);
 
 /// Affine permission to commit the first send-side terminal value.
-pub struct Send<'a, 'd, E> {
+pub struct Send<'a, 'd, E, R = ready::Handle<'d>> {
     state: &'a mut State<E>,
     recv: &'a mut recv::Receive<'d>,
-    ready: ready::Handle<'d>,
+    ready: R,
 }
 
+/// Proof that a send-side failure was committed.
+#[must_use]
+pub struct Failed<'a>(marker::PhantomData<&'a mut ()>);
+
 /// Affine permission to end input or commit the first bidirectional terminal value.
-pub struct Both<'a, 'd, E> {
+pub struct Both<'a, 'd, E, R = ready::Handle<'d>> {
     state: &'a mut State<E>,
-    recv: &'a mut recv::Receive<'d>,
-    ready: ready::Handle<'d>,
+    pub(super) recv: &'a mut recv::Receive<'d>,
+    ready: R,
     arm: &'a mut bool,
 }
 
@@ -144,7 +148,7 @@ pub enum Receive<E> {
     Failed(E),
 }
 
-impl<E> Send<'_, '_, E> {
+impl<'d, E, R: Target<'d>> Send<'_, 'd, E, R> {
     pub fn terminal(self, end: Terminal<E>) {
         self.state.0 = match end {
             Terminal::Clean => Phase::SendClean,
@@ -155,11 +159,17 @@ impl<E> Send<'_, '_, E> {
     }
 }
 
-impl<E> Both<'_, '_, E> {
+impl<'a, 'w, 'd, W: wire::Spec + 'w, R: Target<'d>> Send<'a, 'd, Error<'w, W>, R> {
+    pub fn fail(self, cause: Cause<'w, W>) -> Failed<'a> {
+        self.terminal(Terminal::Failed(Error::from_cause(cause)));
+        Failed(marker::PhantomData)
+    }
+}
+
+impl<'d, E, R: Target<'d>> Both<'_, 'd, E, R> {
     pub fn eof(self) {
         self.state.0 = Phase::Eof;
-        Registration::clear(self.ready.target());
-        self.recv.arm.cancel();
+        self.recv.arm.clear(self.ready);
         self.recv.pause();
         self.ready.activate();
         *self.arm |= self.recv.has_cancel();
@@ -192,11 +202,11 @@ impl<E> State<E> {
         Self(Phase::Open)
     }
 
-    pub(crate) fn send<'a, 'd>(
+    pub(crate) fn send<'a, 'd, R: Target<'d>>(
         &'a mut self,
         recv: &'a mut recv::Receive<'d>,
-        ready: ready::Handle<'d>,
-    ) -> Admission<Send<'a, 'd, E>> {
+        ready: R,
+    ) -> Admission<Send<'a, 'd, E, R>> {
         if matches!(&self.0, Phase::Open | Phase::Eof | Phase::ReadClosed) {
             Admission::Open(Send {
                 state: self,
@@ -208,13 +218,13 @@ impl<E> State<E> {
         }
     }
 
-    pub(crate) fn both<'a, 'd>(
+    pub(crate) fn both<'a, 'd, R: Target<'d>>(
         &'a mut self,
         discard: bool,
         recv: &'a mut recv::Receive<'d>,
-        ready: ready::Handle<'d>,
+        ready: R,
         arm: &'a mut bool,
-    ) -> Admission<Both<'a, 'd, E>> {
+    ) -> Admission<Both<'a, 'd, E, R>> {
         if !discard && self.is_open() {
             Admission::Open(Both {
                 state: self,

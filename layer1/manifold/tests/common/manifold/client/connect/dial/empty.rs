@@ -1,15 +1,14 @@
-use crate::common::scenario::case::attempt::settle;
+use crate::common::{Source, scenario::case::attempt::settle};
 use dope_manifold::client::app::SendEvents;
 use dope_manifold::network::conn::egress::metadata::Queue;
-use std::{cell::Cell, rc::Rc};
+use std::cell::Cell;
 
 use dope_core::driver::{self, route::KeyTag, schedule::app::Work};
 use dope_manifold::{
     app::receive::{self, limits::Retention},
     client::{
         app::{self, Application, connect, failure::Observed, request, resume},
-        attempt::{self, queue::mailbox},
-        close,
+        attempt, close,
         conn::{self, open},
     },
     network::{
@@ -17,19 +16,14 @@ use dope_manifold::{
         wire::{self, receive::Chunk},
     },
 };
-use dope_net::tcp::Tcp;
 use dope_test::harness::observe;
 use o3::{base::cell::region, buffer::storage::Shared, mem::slot};
 
 use crate::common::manifold::client::{self, Report};
 
-pub struct Empty {
-    pub(crate) audit: Rc<Report>,
-    pub(crate) trace: Rc<Trace>,
-}
-
 #[derive(Default)]
 pub struct Trace {
+    pub(crate) audit: Report,
     pub(crate) admitted: Cell<usize>,
     pub(crate) connected: Cell<usize>,
     pub(crate) failed: observe::Trace<attempt::ConnectFault, 16>,
@@ -39,13 +33,13 @@ pub struct Trace {
     pub(crate) reason: Cell<Option<close::Reason>>,
 }
 
-impl<'d> app::Prepare<'d, (), Shared> for &mut Empty {
+impl<'d> app::Prepare<'d, (), Shared> for &Trace {
     fn prepare(self, _: app::Output<'_, 'd, (), Shared>) {
-        self.trace.prepared.set(self.trace.prepared.get() + 1);
+        self.prepared.set(self.prepared.get() + 1);
     }
 }
 
-impl<'w, 'd: 'w> Application<'w, 'd, wire::Identity, KeyTag<0>> for Empty {
+impl<'w, 'd: 'w> Application<'w, 'd, wire::Identity, KeyTag<0>> for &Trace {
     type ConnState = ();
     type Continuation = resume::Complete;
     type Connect = connect::Full;
@@ -54,7 +48,7 @@ impl<'w, 'd: 'w> Application<'w, 'd, wire::Identity, KeyTag<0>> for Empty {
     type Requests = request::Disabled;
 
     fn output(&mut self) -> Option<impl app::Prepare<'d, Self::ConnState, Self::Send>> {
-        Some(self)
+        Some(*self)
     }
 
     fn send_events(&mut self) -> Option<impl SendEvents<'d, Self::Send>> {
@@ -79,9 +73,9 @@ impl<'w, 'd: 'w> Application<'w, 'd, wire::Identity, KeyTag<0>> for Empty {
         _: Work<'_, 'd>,
         _: &mut driver::Local<'d>,
     ) -> egress::Cleared {
-        self.trace.closed.set(self.trace.closed.get() + 1);
-        if self.trace.reason.get().is_none() {
-            self.trace.reason.set(Some(reason));
+        self.closed.set(self.closed.get() + 1);
+        if self.reason.get().is_none() {
+            self.reason.set(Some(reason));
         }
         egress::Cleared::Done
     }
@@ -94,11 +88,11 @@ impl<'w, 'd: 'w> Application<'w, 'd, wire::Identity, KeyTag<0>> for Empty {
         _: &mut Option<conn::Transmit>,
         _: &mut driver::Local<'d>,
     ) {
-        self.trace.drained.set(self.trace.drained.get() + 1);
+        self.drained.set(self.drained.get() + 1);
     }
 }
 
-impl<'w, 'd: 'w> app::Owned<'w, 'd, wire::Identity, KeyTag<0>> for Empty {
+impl<'w, 'd: 'w> app::Owned<'w, 'd, wire::Identity, KeyTag<0>> for &Trace {
     const RETENTION: Retention = Retention::NONE;
 
     fn chunk(
@@ -112,31 +106,20 @@ impl<'w, 'd: 'w> app::Owned<'w, 'd, wire::Identity, KeyTag<0>> for Empty {
     }
 }
 
-impl<'source, 'w, 'd: 'w>
-    app::Connected<
-        'w,
-        'd,
-        wire::Identity,
-        KeyTag<0>,
-        &'source mailbox::Domain<'d, Tcp, (), (), KeyTag<0>>,
-    > for Empty
+impl<'source, 'w, 'd: 'w> app::Connected<'w, 'd, wire::Identity, KeyTag<0>, Source<'source, 'd, ()>>
+    for &Trace
 {
     fn register(
         &self,
-        _: &conn::Activation<'_, 'd, KeyTag<0>, &'source mailbox::Domain<'d, Tcp, (), ()>>,
+        _: &conn::Activation<'_, 'd, KeyTag<0>, Source<'source, 'd, ()>>,
     ) -> app::Admission {
-        self.trace.admitted.set(self.trace.admitted.get() + 1);
+        self.admitted.set(self.admitted.get() + 1);
         app::Admission::Attached
     }
 
     fn connect(
         &mut self,
-        opened: conn::Activation<
-            '_,
-            'd,
-            KeyTag<0>,
-            &'source mailbox::Domain<'d, Tcp, (), (), KeyTag<0>>,
-        >,
+        opened: conn::Activation<'_, 'd, KeyTag<0>, Source<'source, 'd, ()>>,
         _: &mut (),
         _: &conn::Closing,
         _: Queue<'_, 'd, Shared>,
@@ -144,27 +127,16 @@ impl<'source, 'w, 'd: 'w>
     ) {
         let (key, _, _, _) = opened.into_parts();
         settle(key, &self.audit.faults);
-        self.trace.connected.set(self.trace.connected.get() + 1);
+        self.connected.set(self.connected.get() + 1);
     }
 }
 
-impl<'source, 'w, 'd: 'w>
-    app::Exhausted<
-        'w,
-        'd,
-        wire::Identity,
-        KeyTag<0>,
-        &'source mailbox::Domain<'d, Tcp, (), (), KeyTag<0>>,
-    > for Empty
+impl<'source, 'w, 'd: 'w> app::Exhausted<'w, 'd, wire::Identity, KeyTag<0>, Source<'source, 'd, ()>>
+    for &Trace
 {
     fn exhaust(
         &mut self,
-        key: attempt::Completion<
-            '_,
-            'd,
-            KeyTag<0>,
-            &'source mailbox::Domain<'d, Tcp, (), (), KeyTag<0>>,
-        >,
+        key: attempt::Completion<'_, 'd, KeyTag<0>, Source<'source, 'd, ()>>,
         cause: open::Exhaustion,
         _: &mut driver::Local<'d>,
     ) {
@@ -173,27 +145,16 @@ impl<'source, 'w, 'd: 'w>
     }
 }
 
-impl<'source, 'w, 'd: 'w>
-    app::Failed<
-        'w,
-        'd,
-        wire::Identity,
-        KeyTag<0>,
-        &'source mailbox::Domain<'d, Tcp, (), (), KeyTag<0>>,
-    > for Empty
+impl<'source, 'w, 'd: 'w> app::Failed<'w, 'd, wire::Identity, KeyTag<0>, Source<'source, 'd, ()>>
+    for &Trace
 {
     fn failed(
         &mut self,
-        key: attempt::Completion<
-            '_,
-            'd,
-            KeyTag<0>,
-            &'source mailbox::Domain<'d, Tcp, (), (), KeyTag<0>>,
-        >,
+        key: attempt::Completion<'_, 'd, KeyTag<0>, Source<'source, 'd, ()>>,
         cause: attempt::ConnectFault,
         _: &mut driver::Local<'d>,
     ) {
         settle(key, &self.audit.faults);
-        self.trace.failed.record(cause);
+        self.failed.record(cause);
     }
 }

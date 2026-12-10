@@ -1,8 +1,6 @@
-use dope_core::{
-    driver::schedule::clock::Deadline,
-    executor::{Build as _, session::PROPAGATE},
-};
+use dope_core::{driver::schedule::clock::Deadline, executor::session::PROPAGATE};
 pub mod common;
+use dope_test::fibers::Reach as _;
 
 use std::{cell::Cell, net, rc::Rc, time::Duration};
 
@@ -77,21 +75,15 @@ fn retained_input_progress() {
             )
             .expect("native preparation");
             PROPAGATE
-                .run_for(core, host, Duration::from_secs(2), |app| {
-                    fibers::TEST
-                        .try_wait(app, &conn, 1)
-                        .expect("client connected");
+                .run(core, host, Duration::from_secs(2), |app| {
+                    app.reach(&conn, 1);
                     let stream = peer
                         .accept_for(GUARD)
                         .expect("accept")
                         .expect("connected peer");
                     stream.write_all(b"x").expect("retained input");
-                    fibers::TEST
-                        .try_wait(app, &burst.resumed.handle(), 1)
-                        .expect("input resume");
-                    fibers::TEST
-                        .try_wait(app, &burst.drained.handle(), 1)
-                        .expect("remaining requests");
+                    app.reach(&burst.resumed.handle(), 1);
+                    app.reach(&burst.drained.handle(), 1);
                     stream
                 })
                 .expect("application lifecycle")
@@ -150,18 +142,16 @@ fn exhaustion_keeps_timeout() {
     let layout = plan::Layout::<KeyTag<0>, { schedule::LIMIT + 1 }>::new(schedule::LIMIT + 1)
         .expect("client layout");
     let runtime = Runtime::try_for_plan::<Throughput, _>(&layout).expect("client resources");
-    let mut reports = Reports::<_>::new(runtime.config(), [Id::fixed::<0>()]);
     let audit = Rc::new(Report::default());
     let live = LocalGate::new();
     let expired = Gate::new();
     let redial = Cell::new(None);
 
-    ().run(
+    Executor::stored(
         runtime.config(),
         Mailbox::<()>::new(capacity::Count::new((schedule::LIMIT + 1) as u32)),
-        (),
-        &mut reports,
-        |(), storage, core| {
+        [Id::fixed::<0>()],
+        |storage, core| {
             let source = storage.pinned().get_ref();
             let target = || StreamTarget::new(&addr, Default::default());
             let primary = source
@@ -215,48 +205,45 @@ fn exhaustion_keeps_timeout() {
                     )
                     .expect("connector installation");
                 let now = core.driver().driver_ref().clock().now();
-                PROPAGATE.run_at(core, engine, now.into(), Duration::from_secs(2), |app| {
-                    app.drive_on(
-                        (Deadline::from(now), Duration::from_secs(1)),
-                        Until(|| live.handle().hits() == 1),
-                    )
-                    .expect("primary connected");
-                    refill();
-                    ready.get().expect("connection wake").wake();
-                    let result = app.drive_on(
-                        (
-                            now.clamp_add(Duration::from_millis(20)),
-                            Duration::from_millis(150),
-                        ),
-                        Until(|| {
-                            if expired.hits() != 1 {
-                                return false;
-                            }
-                            running.set(false);
-                            drop(hot.take());
-                            true
-                        }),
-                    );
-                    running.set(false);
-                    drop(hot.take());
-                    assert!(refills.get() >= schedule::LIMIT);
-                    assert_eq!(
-                        expired.hits(),
-                        1,
-                        "zero-budget activations preserve the pending liveness phase"
-                    );
-                    assert!(result.is_ok(), "inbound timeout progresses");
-                })
-                .expect("application teardown");
+                PROPAGATE
+                    .run(core, engine, (now.into(), Duration::from_secs(2)), |app| {
+                        app.drive(
+                            (Deadline::from(now), Duration::from_secs(1)),
+                            Until(|| live.handle().hits() == 1),
+                        )
+                        .expect("primary connected");
+                        refill();
+                        ready.get().expect("connection wake").wake();
+                        let result = app.drive(
+                            (
+                                now.clamp_add(Duration::from_millis(20)),
+                                Duration::from_millis(150),
+                            ),
+                            Until(|| {
+                                if expired.hits() != 1 {
+                                    return false;
+                                }
+                                running.set(false);
+                                drop(hot.take());
+                                true
+                            }),
+                        );
+                        running.set(false);
+                        drop(hot.take());
+                        assert!(refills.get() >= schedule::LIMIT);
+                        assert_eq!(
+                            expired.hits(),
+                            1,
+                            "zero-budget activations preserve the pending liveness phase"
+                        );
+                        assert!(result.is_ok(), "inbound timeout progresses");
+                    })
+                    .expect("application teardown");
             }
             let _ = primary.cancel();
         },
-        |native| native.expect("native lifecycle"),
     );
-    reports.assert_empty();
-    assert!(matches!(audit.values(),
-        Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
-    ));
+    audit.assert_idle();
     let stream = server
         .accept_for(GUARD)
         .expect("accept held peer")
@@ -300,46 +287,40 @@ fn exhaustion_waits() {
         let (config, layout, catalog) = setup
             .prepare::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>>()
             .expect("prepare two live connections");
-        let mut reports = Reports::new(config, [<KeyTag<0> as route::Tag>::ROUTE]);
-        Executor((), config)
-            .try_run(&mut reports, |session| {
-                let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>>(
-                    layout,
-                    catalog,
-                    handler,
-                    session.driver(),
-                )
-                .expect("native preparation");
-                PROPAGATE
-                    .run_for(session, host, Duration::from_secs(2), |case| {
-                        let mut held = [const { None }; 2];
-                        for (index, slot) in held.iter_mut().enumerate() {
-                            fibers::TEST
-                                .try_wait(case, &conn, index as u32 + 1)
-                                .expect("progress");
-                            *slot = Some(
-                                listener
-                                    .accept_for(GUARD)
-                                    .expect("accept")
-                                    .expect("connected peer"),
-                            );
-                        }
-                        fibers::TEST.try_wait(case, &closed, 1).expect("progress");
-                        fibers::TEST
-                            .try_pause(case, BACKOFF.saturating_mul(4))
-                            .expect("retain the healthy connection");
-                        assert_eq!((conn.hits(), closed.hits(), notice.hits()), (2, 1, 0));
+        Executor::audit(config, [<KeyTag<0> as route::Tag>::ROUTE], |session| {
+            let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>>(
+                layout,
+                catalog,
+                handler,
+                session.driver(),
+            )
+            .expect("native preparation");
+            PROPAGATE
+                .run(session, host, Duration::from_secs(2), |case| {
+                    let mut held = [const { None }; 2];
+                    for (index, slot) in held.iter_mut().enumerate() {
+                        case.reach(&conn, index as u32 + 1);
+                        *slot = Some(
+                            listener
+                                .accept_for(GUARD)
+                                .expect("accept")
+                                .expect("connected peer"),
+                        );
+                    }
+                    case.reach(&closed, 1);
+                    fibers::TEST
+                        .try_pause(case, BACKOFF.saturating_mul(4))
+                        .expect("retain the healthy connection");
+                    assert_eq!((conn.hits(), closed.hits(), notice.hits()), (2, 1, 0));
 
-                        drop(held);
-                        fibers::TEST.try_wait(case, &notice, 1).expect("progress");
-                        fibers::TEST
-                            .try_pause(case, BACKOFF.saturating_mul(4))
-                            .expect("observe terminal admission");
-                    })
-                    .expect("application lifecycle")
-            })
-            .expect("native lifecycle");
-        reports.assert_empty();
+                    drop(held);
+                    case.reach(&notice, 1);
+                    fibers::TEST
+                        .try_pause(case, BACKOFF.saturating_mul(4))
+                        .expect("observe terminal admission");
+                })
+                .expect("application lifecycle")
+        });
         assert!(matches!(audit.faults.values().as_deref(), Ok([])));
         assert_eq!((conn.hits(), closed.hits(), notice.hits()), (2, 2, 1));
         assert_eq!(
@@ -380,51 +361,45 @@ fn close_controls_redial() {
             .prepare::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>>()
             .expect("prepare actual client layout");
 
-        let mut reports = Reports::new(config, [<KeyTag<0> as route::Tag>::ROUTE]);
-        Executor((), config)
-            .try_run(&mut reports, |session| {
-                let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>>(
-                    layout,
-                    catalog,
-                    handler,
-                    session.driver(),
-                )
-                .expect("native preparation");
-                PROPAGATE
-                    .run_for(session, host, Duration::from_secs(2), |case| {
-                        fibers::TEST.try_wait(case, &conn, 1).expect("progress");
-                        held[0] = Some(
+        Executor::audit(config, [<KeyTag<0> as route::Tag>::ROUTE], |session| {
+            let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>>(
+                layout,
+                catalog,
+                handler,
+                session.driver(),
+            )
+            .expect("native preparation");
+            PROPAGATE
+                .run(session, host, Duration::from_secs(2), |case| {
+                    case.reach(&conn, 1);
+                    held[0] = Some(
+                        listener
+                            .accept_for(GUARD)
+                            .expect("accept")
+                            .expect("connected peer"),
+                    );
+                    case.reach(&closed, 1);
+                    if matches!(kind, Mode::Reconnect) {
+                        case.reach(&conn, 2);
+                        held[1] = Some(
                             listener
                                 .accept_for(GUARD)
                                 .expect("accept")
                                 .expect("connected peer"),
                         );
-                        fibers::TEST.try_wait(case, &closed, 1).expect("progress");
-                        if matches!(kind, Mode::Reconnect) {
-                            fibers::TEST.try_wait(case, &conn, 2).expect("progress");
-                            held[1] = Some(
-                                listener
-                                    .accept_for(GUARD)
-                                    .expect("accept")
-                                    .expect("connected peer"),
-                            );
-                        } else {
-                            fibers::TEST
-                                .try_pause(case, BACKOFF.saturating_mul(4))
-                                .expect("runtime pause");
-                        }
-                    })
-                    .expect("application lifecycle")
-            })
-            .expect("native lifecycle");
-        reports.assert_empty();
+                    } else {
+                        fibers::TEST
+                            .try_pause(case, BACKOFF.saturating_mul(4))
+                            .expect("runtime pause");
+                    }
+                })
+                .expect("application lifecycle")
+        });
 
         let expected = usize::from(matches!(kind, Mode::Reconnect)) + 1;
         let accepts = held.iter().flatten().count();
         assert!(listener.try_accept().expect("accept check").is_none());
-        assert!(matches!(audit.values(),
-            Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
-        ));
+        audit.assert_idle();
         assert_eq!(conn.hits(), expected as u32);
         assert_eq!(steps.hits(), begun.hits() + 1);
         assert_eq!(closed.hits(), expected as u32);
@@ -439,14 +414,11 @@ fn close_controls_redial() {
 #[test]
 fn quiesce_before_retire() {
     use dope_core::driver::{route::table::conn::Capacity, settings};
-    use dope_manifold::{
-        client::{attempt, conn::engine, side},
-        service::bindings::failures,
-    };
+    use dope_manifold::client::attempt::StreamTarget;
     use dope_net::Transport as _;
     use o3::depot::capacity;
 
-    use crate::common::scenario::case::attempt::Mailbox;
+    use crate::common::scenario::case::attempt::{self, Mailbox};
 
     let server = peer::TcpAcceptor::bind((net::Ipv4Addr::LOCALHOST, 0).into()).expect("bind peer");
     let addr = server.local_addr().expect("peer address");
@@ -456,15 +428,13 @@ fn quiesce_before_retire() {
     let checks = Rc::new(Cell::new(0));
     let audit = Rc::new(Report::default());
     let config = settings::Config::for_profile::<Throughput>();
-    let mut reports = Reports::new(config, [Id::fixed::<0>()]);
-    ().run(
+    Executor::stored(
         config,
         Mailbox::<()>::new(capacity::Count::new(1)),
-        (),
-        &mut reports,
-        |(), storage, core| {
+        [Id::fixed::<0>()],
+        |storage, core| {
             let source = storage.pinned().get_ref();
-            let target = attempt::StreamTarget::new(
+            let target = StreamTarget::new(
                 &addr,
                 Tcp::options(StreamConfig {
                     no_delay: Some(option::Switch::On),
@@ -472,44 +442,27 @@ fn quiesce_before_retire() {
                 }),
             );
             let attempt = source.try_reserve().expect("attempt slot").start(0, target);
-            let app = Yielding {
-                audit: Rc::clone(&audit),
+            let app = audit.case(Yielding {
                 conn: conn.clone(),
                 quiesced: quiesced.clone(),
                 retired: retired.clone(),
                 pending: Cell::new(false),
                 checks: Rc::clone(&checks),
-            };
-            let engine =
-                engine::Machine::<_, _, _, Bundle<Tcp, Identity, Throughput>, _, _>::prepare(
-                    Identity,
-                    ((), failures::Root, app),
-                    source,
-                    side::Disabled,
-                    (
-                        side::Capacities::standard(Capacity::fixed::<1>()),
-                        Default::default(),
-                        None,
-                    ),
-                    core.driver(),
-                )
+            });
+            let engine = attempt::prepare(source, app, Capacity::fixed::<1>(), core.driver())
                 .expect("connector installation");
-            let output = PROPAGATE.run_for(core, engine, Duration::from_secs(2), |app| {
-                fibers::TEST.try_wait(app, &conn, 1).expect("progress");
-                fibers::TEST.try_wait(app, &quiesced, 1).expect("progress");
-                fibers::TEST.try_wait(app, &retired, 1).expect("progress");
+            let output = PROPAGATE.run(core, engine, Duration::from_secs(2), |app| {
+                app.reach(&conn, 1);
+                app.reach(&quiesced, 1);
+                app.reach(&retired, 1);
             });
             let held = !source.has_room();
             let _ = attempt.cancel();
             assert!(held, "terminal attempt lease");
             output.expect("application lifecycle");
         },
-        |native| native.expect("native lifecycle"),
     );
-    reports.assert_empty();
-    assert!(matches!(audit.values(),
-        Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
-    ));
+    audit.assert_idle();
     assert_eq!((conn.hits(), quiesced.hits(), retired.hits()), (1, 1, 1));
     assert_eq!(checks.get(), 2);
     let stream = server

@@ -1,5 +1,6 @@
 use dope_core::executor::session::PROPAGATE;
 pub mod common;
+use dope_test::fibers::Reach as _;
 
 use std::{net::Shutdown, rc::Rc, time::Duration};
 
@@ -46,9 +47,7 @@ fn flushes_after_plaintext() {
             |case| {
                 Peer::at(case.inspect().local_addr())
                     .exchange(b"REQ".to_vec(), |peer| {
-                        fibers::TEST
-                            .try_wait(case, &gate, 1)
-                            .expect("drive progress");
+                        case.reach(&gate, 1);
                         assert_eq!(
                             peer.finish()
                                 .expect("finish client peer")
@@ -79,9 +78,7 @@ fn fence_drains_first() {
                     .with(
                         |stream| peer::Half::try_run(stream, b"REQ"),
                         |peer| {
-                            fibers::TEST
-                                .try_wait(case, &gate, 1)
-                                .expect("drive progress");
+                            case.reach(&gate, 1);
                             let mut expected = REPLY.to_vec();
                             expected.extend_from_slice(BYE);
                             assert_eq!(
@@ -120,9 +117,7 @@ fn write_half_keeps_receive() {
                             Ok(response)
                         },
                         |peer| {
-                            fibers::TEST
-                                .try_wait(case, &gate, 1)
-                                .expect("drive progress");
+                            case.reach(&gate, 1);
                             let mut expected = REPLY.to_vec();
                             expected.extend_from_slice(BYE);
                             let response = peer.finish().expect("peer finish").expect("peer I/O");
@@ -167,9 +162,7 @@ fn drains_reply_and_eof() {
                                 Peer::try_read_all(stream)
                             },
                             |peer| {
-                                fibers::TEST
-                                    .try_wait(case, &gate, 1)
-                                    .expect("drive progress");
+                                case.reach(&gate, 1);
                                 let got = peer
                                     .finish()
                                     .expect("drain peer finish")
@@ -231,7 +224,7 @@ fn quiesces_buffered_send() {
                         )
                         .expect("native preparation");
                     PROPAGATE
-                        .run_for(core, native, Duration::from_secs(2), |app| {
+                        .run(core, native, Duration::from_secs(2), |app| {
                             fibers::TEST.try_wait(app, &chunk, 1)
                         })
                         .expect("application lifecycle")

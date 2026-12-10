@@ -1,4 +1,5 @@
 use crate::client::conn::engine::ops::close::{gate, sealed::close_entry};
+use crate::network::conn::Cause;
 use crate::{
     app::{env, receive},
     client::{
@@ -100,7 +101,7 @@ where
                         ready.wake();
                     }
                     if matches!(urgency, claim::Urgency::Immediate) {
-                        link.control.discard();
+                        link.control.discard(packed.rule.reason().cause());
                     }
                     break 'reason Reason::Transport;
                 }
@@ -127,12 +128,12 @@ where
             if matches!(terminal, Receive::Idle | Receive::Ended(_)) {
                 match &done {
                     Ok(Outcome::Failed(error)) => {
-                        resident.get_mut().control.discard();
+                        resident.get_mut().control.discard(Cause::Application);
                         break 'reason (*error).into();
                     }
                     Err(Disposition::Parked(ParkRecv::Failed(error))) => {
                         let link = &mut **resident.get_mut();
-                        link.control.discard();
+                        link.control.discard(Cause::Capacity);
                         let error = match *error {
                             event::ParkError::Submit(error) => event::ParkError::Submit(
                                 state.controller.rejected(link.state.owner.attempt(), error),
@@ -174,7 +175,7 @@ where
                         ready.wake();
                     }
                     if matches!(urgency, claim::Urgency::Immediate) {
-                        link.control.discard();
+                        link.control.discard(Cause::Wire);
                     }
                     break 'reason Reason::Transport;
                 }
@@ -195,7 +196,7 @@ where
                     match done {
                         Ok(Outcome::Continue) => {}
                         Ok(Outcome::CloseAfter) => {
-                            resident.get_mut().control.close_after();
+                            resident.get_mut().control.close_after(Cause::Handler);
                         }
                         Ok(Outcome::Failed(_)) | Err(Disposition::Parked(ParkRecv::Failed(_))) => {
                             return ControlFlow::Break(());
@@ -242,7 +243,7 @@ where
                 Directive::reconnect(Reason::Remote),
             );
             let reason = packed.rule.reason();
-            link.control.close_after();
+            link.control.close_after(Cause::PeerEof);
             if matches!(packed.phase, ClosePhase::Finalized | ClosePhase::Claimed) {
                 break 'reason reason;
             }

@@ -3,11 +3,11 @@ use std::{cell::Cell, convert::Infallible, option, rc::Rc};
 use dope::core::io::transfer;
 use dope::core::io::transfer::Len;
 use dope::manifold::network::wire;
-use dope::manifold::network::wire::receive::{eof, mode, publish, reserve};
+use dope::manifold::network::wire::receive::{eof, mode, publish};
 use dope::manifold::network::wire::terminal::Terminal;
 use dope::manifold::network::wire::{domain, failure, open, receive, terminal};
 use dope::net;
-use dope_core::driver::route::Identity;
+use dope_core::driver::{receive::Target, route::Identity};
 use dope_test::harness::signals::Gate;
 use o3::{
     buffer,
@@ -44,10 +44,10 @@ impl Endpoint {
     }
 
     pub fn try_retain(&self, bytes: &[u8]) -> Result<Option<storage::Shared>, consume::Error> {
-        let Some(value) = self.pool.try_copy(bytes)? else {
+        let Some(value) = self.pool.try_copy_mut(bytes)? else {
             return Ok(None);
         };
-        let value = value.into_shared();
+        let value = value.freeze().into_shared();
         if bytes == b"H" {
             self.seen.hit();
         }
@@ -132,7 +132,7 @@ pub struct Ingress;
 impl Ingress {
     fn finish<'w, 'd: 'w>(
         chunk: Result<Option<storage::Shared>, consume::Error>,
-        end: terminal::Both<'_, 'd, terminal::Error<'w, PooledWire>>,
+        end: terminal::Both<'_, 'd, terminal::Error<'w, PooledWire>, impl Target<'d>>,
     ) -> Option<storage::Shared> {
         match chunk {
             Ok(chunk) => chunk,
@@ -158,7 +158,7 @@ impl receive::Policy<PooledWire> for Ingress {
     where
         'd: 'w;
     type Eof = eof::Clean;
-    type Reserve = reserve::Borrowed;
+    type Reserve = ();
     type Credit = mode::Disabled;
     type Discard = mode::Disabled;
     type Publication = publish::Raw;
@@ -166,7 +166,7 @@ impl receive::Policy<PooledWire> for Ingress {
     fn process<'a, 'input, 'w, 'd, ID: Identity + 'w>(
         pool: &'a mut &'w Endpoint,
         bytes: &'input mut [u8],
-        end: terminal::Both<'_, 'd, terminal::Error<'w, PooledWire>>,
+        end: terminal::Both<'_, 'd, terminal::Error<'w, PooledWire>, impl Target<'d>>,
     ) -> Self::Batch<'input>
     where
         PooledWire: 'w,
@@ -179,7 +179,7 @@ impl receive::Policy<PooledWire> for Ingress {
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
         pool: &'a mut &'w Endpoint,
         bytes: crate::common::Received<'d>,
-        end: terminal::Both<'_, 'd, terminal::Error<'w, PooledWire>>,
+        end: terminal::Both<'_, 'd, terminal::Error<'w, PooledWire>, impl Target<'d>>,
     ) -> Option<Self::Native<'w, 'd>>
     where
         PooledWire: 'w,

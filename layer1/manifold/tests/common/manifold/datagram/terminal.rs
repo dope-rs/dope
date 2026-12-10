@@ -238,14 +238,18 @@ unsafe impl<'d> executor::raw::App<'d> for Observed<'_, 'd> {
                         }
                     };
                     assert_eq!(ptr::from_ref(member.get()), original);
-                    let flight =
-                        match this
-                            .flights
-                            .shutdown(driver.context(), this.socket, (&target).into())
-                        {
-                            Ok(flight) => flight,
-                            Err(error) => break 'prepare error,
-                        };
+                    // SAFETY: the installed endpoint owns the socket through shutdown completion.
+                    let flight = match unsafe {
+                        socket::raw::Endpoint::shutdown(
+                            &**this.socket,
+                            driver.context(),
+                            this.flights,
+                            (&target).into(),
+                        )
+                    } {
+                        Ok(flight) => flight,
+                        Err(error) => break 'prepare error,
+                    };
                     let (saved, _) = member.dispatch().retain();
                     *this.stage = Stage::Shutdown { flight, saved };
                     return ControlFlow::Continue(());

@@ -20,12 +20,15 @@ use {
         Backend, Errno,
         dope_sys::io::{
             reactor::{complete::flags::Flow, event::Reclaimed},
-            socket::{accept::Source, option::Source as _},
+            socket::{
+                accept::{Batch as _, Source},
+                option::Source as _,
+            },
         },
         driver::{
             route::{FrameworkTag, KeyTag, Tag, kind, table::conn::Capacity},
             schedule,
-            settings::Receive,
+            settings::{Receive, claim::Needs},
         },
         executor::{
             drive,
@@ -37,9 +40,12 @@ use {
         },
     },
     dope_manifold::{
-        app::env::Bundle,
+        app::{
+            env::{Bundle, quota::Standard},
+            receive::Borrowed,
+        },
         network::{
-            listener::{self, Domain, config, handler},
+            listener::{self, Domain, config, handler, native, topology::Layout},
             wire::Identity,
         },
         timing::Throughput,
@@ -50,7 +56,6 @@ use {
     },
     dope_runtime::random,
     dope_test::{
-        fibers,
         harness::{
             GUARD,
             observe::Trace,
@@ -63,9 +68,21 @@ use {
 };
 
 pub mod common;
+use dope_test::fibers::Reach as _;
 
 #[test]
 fn forced_releases_owner() {
+    forced_owner::<native::Fixed>();
+}
+
+#[test]
+fn ordinary_finish() {
+    if Backend::batch().is_some() {
+        forced_owner::<native::Ordinary>();
+    }
+}
+
+fn forced_owner<N: native::Listen<Tcp>>() {
     let cfg = config::Prepared::<Tcp> {
         connections: Capacity::fixed::<4>(),
         per_ip: None,
@@ -79,7 +96,9 @@ fn forced_releases_owner() {
         transport: Default::default(),
         egress: Config::shared(Credit::fixed::<0, 0>()),
     };
-    let driver = Teardown::try_config(cfg.connections()).expect("listener settings");
+    let driver = Needs::from_tree(&Layout::<KeyTag<0>, Borrowed, N>::new(cfg.connections()))
+        .and_then(|needs| needs.resolve::<Throughput>())
+        .expect("listener settings");
     let admitted = Gate::new();
     let released = Gate::new();
     let returned = Gate::new();
@@ -89,11 +108,13 @@ fn forced_releases_owner() {
         .try_run(&mut reports, |session| {
             let hash = random::HashState::new(session.driver(), Domain::DEFAULT);
             {
-                let install =
-                    listener::Install::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>, _>::new(
-                        cfg, Identity,
-                    );
-                let app = egress::App {
+                let install = listener::Install::<
+                    KeyTag<0>,
+                    Bundle<Tcp, Identity, Throughput, Throughput, Standard, N>,
+                    _,
+                >::new(cfg, Identity);
+                let app = egress::App::<N> {
+                    _native: Default::default(),
                     response: &QUEUED_BODY,
                     admitted: admitted.clone(),
                     closed: Gate::new(),
@@ -115,10 +136,8 @@ fn forced_releases_owner() {
                     .try_connect()
                     .expect("connect peer");
                 peer.write_all(b"request").expect("write request");
-                let result = PROPAGATE.run_for(session, listener, Duration::ZERO, |app| {
-                    fibers::TEST
-                        .try_wait(app, &admitted, 1)
-                        .expect("drive progress");
+                let result = PROPAGATE.run(session, listener, Duration::ZERO, |app| {
+                    app.reach(&admitted, 1);
                     assert_eq!((returned.hits(), released.hits()), (0, 0));
                 });
                 assert!(matches!(
@@ -129,6 +148,12 @@ fn forced_releases_owner() {
                         disarm: None,
                     })
                 ));
+                if N::ORDINARY {
+                    peer.read_wait(Some(GUARD)).expect("close timeout");
+                    let received = Peer::try_read_all(&peer).expect("socket reached EOF");
+                    assert!(QUEUED_BODY.starts_with(&received));
+                    assert!(!received.is_empty() && received.len() < QUEUED_BODY.len());
+                }
                 drop(peer);
             };
         })
@@ -140,6 +165,9 @@ fn forced_releases_owner() {
             .iter()
             .all(|report| match report {
                 Reclaimed::Send { result: Ok(_), .. } => true,
+                Reclaimed::Poll {
+                    result: Err(error), ..
+                } => N::ORDINARY && error.is_canceled(),
                 Reclaimed::Send {
                     result: Err(error), ..
                 }
@@ -213,10 +241,8 @@ fn forced_detaches_credit() {
                 peer.write_wait(Some(GUARD)).expect("peer write timeout");
                 peer.write_all(b"held receive credit")
                     .expect("write retained-credit request");
-                let result = PROPAGATE.run_for(session, listener, Duration::ZERO, |app| {
-                    fibers::TEST
-                        .try_wait(app, &retained, 1)
-                        .expect("drive progress");
+                let result = PROPAGATE.run(session, listener, Duration::ZERO, |app| {
+                    app.reach(&retained, 1);
                     Ok::<(), drive::Error>(())
                 });
                 assert!(
@@ -231,7 +257,7 @@ fn forced_detaches_credit() {
                     "quiescence must preserve completed shutdown and its timeout: {result:?}"
                 );
                 PROPAGATE
-                    .run_for(session, Empty {}, Duration::from_secs(2), |_| {})
+                    .run(session, Empty {}, Duration::from_secs(2), |_| {})
                     .expect("drain retained-credit executor");
                 drop(peer);
             }
@@ -295,9 +321,7 @@ fn reply_drains_first() {
             |case| {
                 Peer::at(case.inspect().local_addr())
                     .exchange(b"GET\n".to_vec(), |peer| {
-                        fibers::TEST
-                            .try_wait(case, &gate, 1)
-                            .expect("drive progress");
+                        case.reach(&gate, 1);
                         let got = peer
                             .finish()
                             .expect("finish client peer")
@@ -315,9 +339,10 @@ fn reply_drains_first() {
 #[test]
 fn control_closes_idle() {
     let config = One::driver().expect("settings");
-    let mut reports = Reports::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-    Executor((), config)
-        .try_run(&mut reports, |session| {
+    Executor::audit(
+        config,
+        [<FrameworkTag<kind::Any> as Tag>::ROUTE],
+        |session| {
             let closed = Gate::new();
             let id = Rc::new(Cell::new(None));
             let hash = random::HashState::new(session.driver(), listener::Domain::DEFAULT);
@@ -343,7 +368,7 @@ fn control_closes_idle() {
 
                 let addr = listener.local_addr();
                 PROPAGATE
-                    .run_for(
+                    .run(
                         session,
                         host::Host {
                             listener,
@@ -353,25 +378,23 @@ fn control_closes_idle() {
                         Duration::from_secs(2),
                         |app| {
                             let peer = Peer::at(addr).try_connect().expect("connect");
-                            fibers::TEST
-                                .try_wait(app, &closed, 1)
-                                .expect("drive progress");
+                            app.reach(&closed, 1);
                             drop(peer);
                         },
                     )
                     .expect("close idle peer");
             }
-        })
-        .expect("native lifecycle");
-    reports.assert_empty();
+        },
+    );
 }
 
 #[test]
 fn reinstall_rejects_stale() {
     let config = One::driver().expect("settings");
-    let mut reports = Reports::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-    Executor((), config)
-        .try_run(&mut reports, |session| {
+    Executor::audit(
+        config,
+        [<FrameworkTag<kind::Any> as Tag>::ROUTE],
+        |session| {
             let mut previous = None;
             for _ in 0..2 {
                 let accepted = Gate::new();
@@ -404,7 +427,7 @@ fn reinstall_rejects_stale() {
 
                     let addr = listener.local_addr();
                     PROPAGATE
-                        .run_for(
+                        .run(
                             session,
                             host::Host {
                                 listener,
@@ -414,26 +437,20 @@ fn reinstall_rejects_stale() {
                             Duration::from_secs(2),
                             |app| {
                                 let peer = Peer::at(addr).try_connect().expect("connect");
-                                fibers::TEST.try_wait(app, &accepted, 1).expect("accept");
+                                app.reach(&accepted, 1);
                                 let current = observed.get().expect("accepted id");
                                 if let Some(old) = previous {
                                     wanted.set(Some(old));
-                                    fibers::TEST
-                                        .try_wait(app, &checked, 1)
-                                        .expect("query old id");
+                                    app.reach(&checked, 1);
                                     assert!(
                                         !matched.get(),
                                         "previous installation id accessed new connection"
                                     );
                                     peer.write_all(b"x").expect("write after stale close");
-                                    fibers::TEST
-                                        .try_wait(app, &received, 1)
-                                        .expect("receive after stale close");
+                                    app.reach(&received, 1);
                                     assert_eq!(closed.hits(), 0, "old id closed new connection");
                                     wanted.set(Some(current));
-                                    fibers::TEST
-                                        .try_wait(app, &closed, 1)
-                                        .expect("close current id");
+                                    app.reach(&closed, 1);
                                     assert!(matched.get(), "current id must select its connection");
                                 } else {
                                     previous = Some(current);
@@ -444,9 +461,8 @@ fn reinstall_rejects_stale() {
                         .expect("retire listener");
                 };
             }
-        })
-        .expect("native lifecycle");
-    reports.assert_empty();
+        },
+    );
 }
 
 #[test]
@@ -492,25 +508,19 @@ fn buffers_resume_peer() {
                 .expect("build listener");
             let address = listener.local_addr();
             PROPAGATE
-                .run_for(session, listener, GUARD, |app| {
+                .run(session, listener, GUARD, |app| {
                     let holder = Peer::at(address).try_connect().expect("holding peer");
                     for count in 1..=2 {
                         holder.write_all(b"H").expect("hold native buffer");
-                        fibers::TEST
-                            .try_wait(app, &received, count)
-                            .expect("drive progress");
+                        app.reach(&received, count);
                     }
                     let idle = Peer::at(address).try_connect().expect("idle peer");
-                    fibers::TEST
-                        .try_wait(app, &accepted, 2)
-                        .expect("drive progress");
+                    app.reach(&accepted, 2);
                     let waiting = Peer::at(address).try_connect().expect("waiting peer");
                     waiting
                         .write_all(b"N")
                         .expect("input with both buffers held");
-                    fibers::TEST
-                        .try_wait(app, &accepted, 3)
-                        .expect("drive progress");
+                    app.reach(&accepted, 3);
                     assert_eq!(received.hits(), 2);
                     {
                         let listener = app.inspect();
@@ -522,9 +532,7 @@ fn buffers_resume_peer() {
                         held.set([None, second]);
                         drop(first);
                     }
-                    fibers::TEST
-                        .try_wait(app, &received, 3)
-                        .expect("drive progress");
+                    app.reach(&received, 3);
                     {
                         let listener = app.inspect();
                         assert_eq!(listener.len().get(), 3);

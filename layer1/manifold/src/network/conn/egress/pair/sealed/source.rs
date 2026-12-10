@@ -32,11 +32,13 @@ impl<C> Source<C> {
         C: data::raw::Payload<'d>,
     {
         let left = transfer::Len::try_new(prefix.len()).map_err(Error::Prefix)?;
-        let right = transfer::Len::try_new(body.len()).map_err(Error::Body)?;
+        let body = body.extent::<true>();
+        let right = transfer::Len::try_new(body.bytes().get()).map_err(Error::Body)?;
         let wire = left.checked_add(right).map_err(Error::Wire)?;
         let wire = transfer::NonZero::try_from(wire).map_err(Error::Empty)?;
         let left = egress::Resident::try_from(prefix.resident()).map_err(Error::PrefixResident)?;
-        let right = egress::Resident::try_from(body.retained()).map_err(Error::BodyResident)?;
+        let right =
+            egress::Resident::try_from(body.resident().get()).map_err(Error::BodyResident)?;
         let resident = left.checked_add(right).map_err(Error::Resident)?;
         Ok(egress::Geometry::new(wire, resident))
     }
@@ -104,17 +106,28 @@ unsafe impl<'d, C: data::raw::Payload<'d>> data::raw::Payload<'d> for Source<C> 
         self.prefix.len() + self.body.len()
     }
 
-    fn charge(&self) -> hold::Charge {
-        let body = self.body.charge();
-        hold::Charge::from_commit(
-            self.prefix.len() + body.logical_bytes,
+    fn measure<const WIRE: bool>(&self) -> (usize, hold::Charge) {
+        let prefix = self.prefix.len();
+        let (wire, body) = self.body.measure::<WIRE>();
+        let charge = hold::Charge::from_commit(
+            prefix + body.logical_bytes,
             self.prefix.resident() + body.resident_bytes,
             1 + body.owners,
-        )
+        );
+        (if WIRE { prefix + wire } else { 0 }, charge)
     }
 
-    fn retained(&self) -> usize {
-        self.prefix.resident() + self.body.retained()
+    fn extent<const WIRE: bool>(&self) -> egress::Charge {
+        let body = self.body.extent::<WIRE>();
+        let wire = if WIRE {
+            self.prefix.len() + body.bytes().get()
+        } else {
+            0
+        };
+        egress::Charge::new(
+            egress::WireBytes::new(wire),
+            egress::ResidentSize::new(self.prefix.resident() + body.resident().get()),
+        )
     }
 
     unsafe fn resume(

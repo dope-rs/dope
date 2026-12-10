@@ -40,10 +40,9 @@ pub(super) struct Entry<'d, I: identity::Identity> {
 struct Generation(u64);
 
 #[derive(Clone, Copy)]
-#[repr(u8)]
 pub(super) enum Signal {
-    Shutdown,
     Clear,
+    Shutdown,
 }
 
 #[derive(Clone, Copy)]
@@ -73,7 +72,7 @@ pub(super) struct Publication<'d, I: identity::Identity> {
     pub(super) ready: ready::Target<'d>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum State {
     Idle,
     Active,
@@ -83,10 +82,52 @@ pub(super) enum State {
     Retired,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(super) struct Transaction<I: identity::Identity> {
-    connection: I,
+#[derive(Clone, Copy)]
+pub(super) struct Transaction<'a, 'd, I: identity::Identity> {
+    entry: &'a Entry<'d, I>,
     generation: Generation,
+}
+
+impl<I: identity::Identity> Transaction<'_, '_, I> {
+    fn is_active(self) -> bool {
+        self.entry.generation.get() == self.generation && self.entry.state.get() == State::Active
+    }
+
+    pub(super) fn is_paused(self) -> bool {
+        self.entry.state.get() == State::Suspended
+    }
+
+    pub(super) fn can_write(self) -> bool {
+        self.is_active() && self.entry.write.get().is_open()
+    }
+
+    pub(super) fn begin(self) -> task::Poll<()> {
+        if !self.can_write() {
+            return task::Poll::Pending;
+        }
+        self.entry.state.set(State::Publishing);
+        task::Poll::Ready(())
+    }
+
+    pub(super) fn restore(self, empty: bool) -> Signal {
+        match self.entry.state.get() {
+            State::Suspended => self.entry.state.set(State::Active),
+            State::Active if self.entry.generation.get() == self.generation => {}
+            _ => return Signal::Clear,
+        }
+        if empty && self.entry.is_shutdown() {
+            self.entry.write.set(WriteState::Sealed);
+            return Signal::Shutdown;
+        }
+        Signal::Clear
+    }
+
+    pub(super) fn mark_ready(self) {
+        if self.is_active() {
+            // SAFETY: a new publication requires a fresh, nonwrapping generation.
+            unsafe { self.entry.publication() }.ready.wake();
+        }
+    }
 }
 
 impl<I: identity::Identity> Default for Entry<'_, I> {
@@ -107,7 +148,7 @@ impl<'d, I: identity::Identity> Entry<'d, I> {
         unsafe { (&*self.publication.as_ptr()).assume_init_ref() }
     }
 
-    pub(super) fn transaction(&self, conn: I) -> Option<Transaction<I>> {
+    pub(super) fn transaction(&self, conn: I) -> Option<Transaction<'_, 'd, I>> {
         if !matches!(self.state.get(), State::Active) {
             return None;
         }
@@ -117,60 +158,23 @@ impl<'d, I: identity::Identity> Entry<'d, I> {
             return None;
         }
         Some(Transaction {
-            connection: conn,
+            entry: self,
             generation: self.generation.get(),
         })
     }
 
-    pub(super) fn writable(&self, conn: I) -> Option<Transaction<I>> {
+    pub(super) fn writable(&self, conn: I) -> Option<Transaction<'_, 'd, I>> {
         let proof = self.transaction(conn)?;
         self.write.get().is_open().then_some(proof)
     }
 
-    pub(super) fn begin(&self, proof: Transaction<I>) -> task::Poll<()> {
-        if self.generation.get() != proof.generation || !self.write.get().is_open() {
-            return task::Poll::Pending;
-        }
-        if !matches!(self.state.get(), State::Active) {
-            return task::Poll::Pending;
-        }
-        // SAFETY: Active retains the initialized publication; this borrow ends here.
-        let live = unsafe { self.publication() }.connection;
-        if live != proof.connection {
-            return task::Poll::Pending;
-        }
-        self.state.set(State::Publishing);
-        task::Poll::Ready(())
-    }
-
-    pub(super) fn can_write(&self, proof: Transaction<I>) -> bool {
-        self.transaction(proof.connection) == Some(proof) && self.write.get().is_open()
-    }
-
-    pub(super) fn is_suspended(&self, proof: Transaction<I>) -> bool {
-        if self.generation.get() != proof.generation
-            || !matches!(self.state.get(), State::Suspended)
-        {
-            return false;
-        }
-        // SAFETY: Suspended retains the same activation's publication.
-        let live = unsafe { self.publication() }.connection;
-        live == proof.connection
-    }
-
-    pub(super) fn suspend(&self, conn: I) -> Option<Transaction<I>> {
+    pub(super) fn suspend(&self, conn: I) -> Option<Transaction<'_, 'd, I>> {
         let proof = self.transaction(conn)?;
         if matches!(self.write.get(), WriteState::Close(_)) {
             return None;
         }
         self.state.set(State::Suspended);
         Some(proof)
-    }
-
-    pub(super) fn restore(&self, proof: Transaction<I>) {
-        if self.is_suspended(proof) {
-            self.state.set(State::Active);
-        }
     }
 
     pub(super) fn retire(&self, conn: I) -> ControlFlow<egress::Cleared> {
@@ -299,33 +303,8 @@ impl<'d, I: identity::Identity> Entry<'d, I> {
         Ok(())
     }
 
-    pub(super) fn take_signal(&self, proof: Transaction<I>) -> Signal {
-        if self.transaction(proof.connection) != Some(proof) {
-            return Signal::Clear;
-        }
-        let signal = self.signal();
-        if matches!(signal, Signal::Shutdown) {
-            self.write.set(WriteState::Sealed);
-        }
-        signal
-    }
-
-    pub(super) fn signal(&self) -> Signal {
-        match self.write.get() {
-            WriteState::Shutdown => Signal::Shutdown,
-            WriteState::Open | WriteState::Sealed | WriteState::Close(_) => Signal::Clear,
-        }
-    }
-
-    pub(super) fn mark_ready(&self, proof: Transaction<I>) {
-        if self.generation.get() != proof.generation || !matches!(self.state.get(), State::Active) {
-            return;
-        }
-        // SAFETY: Active retains the initialized publication.
-        let live = *unsafe { self.publication() };
-        if live.connection == proof.connection {
-            live.ready.wake();
-        }
+    pub(super) fn is_shutdown(&self) -> bool {
+        matches!(self.write.get(), WriteState::Shutdown)
     }
 }
 
@@ -341,8 +320,8 @@ impl Generation {
 
 const _: () = assert!(mem::size_of::<Signal>() == mem::size_of::<bool>());
 const _: () = assert!(
-    mem::size_of::<Transaction<conn::Id<'static, KeyTag<0>>>>()
-        == mem::size_of::<conn::Id<'static, KeyTag<0>>>() + mem::size_of::<Generation>()
+    mem::size_of::<Transaction<'static, 'static, conn::Id<'static, KeyTag<0>>>>()
+        == mem::size_of::<usize>() + mem::size_of::<Generation>()
 );
 
 const _: () = assert!(

@@ -2,6 +2,7 @@ use dope_core::driver::settings;
 use dope_manifold::timing;
 use o3::base::time::Positive;
 
+pub mod blocked;
 pub mod preamble;
 pub mod script;
 

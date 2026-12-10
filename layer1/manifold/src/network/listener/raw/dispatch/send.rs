@@ -1,7 +1,7 @@
-use crate::network::conn::slot::types::Readiness;
+use crate::client::conn::Transmit;
 use crate::network::listener::conn::deadline::Kind;
-use crate::network::listener::handler::events;
 use crate::network::listener::writer::phase::wake::Wake;
+use crate::network::listener::{Send, handler::events::Sent as _};
 use crate::network::wire::receive::Policy;
 use crate::network::wire::receive::reserve::Kind as _;
 use dope_core::dope_sys::io::reactor::event::{Report, kind};
@@ -20,8 +20,15 @@ use dope_core::{
 use crate::{
     app::env,
     network::{
-        conn::{event::SendOutcome, pool::send, slot::types},
-        listener::{self, conn, handler, writer::phase},
+        conn::{
+            event::SendOutcome,
+            pool::send::{done::Done, sealed},
+            slot::types,
+        },
+        listener::{
+            self, conn, handler,
+            writer::{flow, phase},
+        },
         wire::{self, send::Availability},
     },
 };
@@ -43,40 +50,23 @@ pub(super) fn pump_send<'w, 'd: 'w, ID: Identity + 'd, A, E>(
         Ok(parsed) => parsed.connection(),
         Err(_) => return,
     };
-    let (mut resident, mut recv) = match slab.try_entry(key) {
+    let (mut resident, recv) = match slab.try_entry(key) {
         Ok(pair) => pair,
         Err(_) => return,
     };
+    let Some(done) = Done::select(&mut resident.get_mut().control, token) else {
+        return;
+    };
     let (output, queue) = egress.lanes.bind_mut(key);
-    let close = {
-        let (outcome, space) = {
-            let conn = &mut **resident.get_mut();
-            let control = &mut conn.control;
-            let Some(active) = control.engine.active.occupied() else {
-                return;
-            };
-            if !active.get().matches(token) {
-                return;
-            }
-            let (active, vacant) = active.take();
-            drop(vacant);
-            // SAFETY: this resident still owns the exact slot just taken, with
-            // no intervening action that can install another native flight.
-            unsafe {
-                send::raw::complete(
-                    control,
-                    call.writer.flights,
-                    &mut output.send.descriptor,
-                    active.retire(),
-                    result,
-                    driver.context(),
-                )
-            }
-        };
-        if matches!(outcome, SendOutcome::Queued)
-            && let Some(lease) = output.send.descriptor.take()
-        {
-            let prefix = lease.release();
+    let step = 'complete: {
+        let (outcome, space) = sealed::complete(
+            done,
+            call.writer.flights,
+            &mut output.send.descriptor,
+            result,
+            driver.context(),
+        );
+        if let SendOutcome::Queued(prefix) = outcome {
             listener::raw::acknowledge(
                 call.app.as_mut(),
                 key,
@@ -86,10 +76,8 @@ pub(super) fn pump_send<'w, 'd: 'w, ID: Identity + 'd, A, E>(
                 driver.context(),
             );
         }
-        call.writer
-            .pending
-            .bound(key)
-            .wait_send(resident.get().send_status().is_waiting());
+        let pending = call.writer.pending.bound(key);
+        pending.wait_send::<A::Wire>(resident.get().send_status().is_waiting());
         <<A::Wire as wire::Spec>::Receive as Policy<A::Wire>>::Reserve::release::<ID>(
             space,
             call.runtime,
@@ -97,132 +85,113 @@ pub(super) fn pump_send<'w, 'd: 'w, ID: Identity + 'd, A, E>(
         if space == Availability::Released {
             call.writer.pending.release_send();
         }
-        'complete: {
-            let observed = 'observe: {
-                'advance: {
-                    let types::Entry {
-                        control: source,
-                        state,
-                    } = &mut **resident.get_mut();
-                    let conn::State {
-                        conn: app_conn,
-                        admission: _,
-                    } = state;
-                    let mut scope = call.writer.scope(source, output, key, queue);
-                    let (kind, body) = 'retire: {
-                        let failure = match outcome {
-                            SendOutcome::Pending => return,
-                            SendOutcome::Deferred => {
-                                scope.pending.wake();
-                                return;
-                            }
-                            SendOutcome::Direct { consumed } => {
-                                match scope.state.send.complete(consumed) {
-                                    Some(handler::Disposition::Sent) => {
-                                        break 'retire (
-                                            handler::Disposition::Sent,
-                                            scope.state.send.sent(scope.writes),
-                                        );
-                                    }
-                                    Some(handler::Disposition::Closed) => None,
-                                    None => {
-                                        if let Some(timer) = scope.schedule.as_deref_mut() {
-                                            timer.cancel(scope.source, Kind::Send);
-                                        };
-                                        break 'advance;
-                                    }
-                                }
-                            }
-                            SendOutcome::Queued | SendOutcome::WriteShutdown => {
-                                if let Some(timer) = scope.schedule.as_deref_mut() {
-                                    timer.cancel(scope.source, Kind::Send);
-                                };
-                                if A::NOTIFY {
-                                    events::Wake::Sent.dispatch::<ID, A>(
-                                        call.app.as_mut(),
-                                        app_conn,
-                                        scope,
-                                        driver.context(),
-                                    );
-                                }
-                                break 'advance;
-                            }
-                            SendOutcome::Terminal => {
-                                if let Some(timer) = scope.schedule.as_deref_mut() {
-                                    timer.cancel(scope.source, Kind::Send);
-                                };
-                                phase::commit_end(call.app.as_mut(), scope, driver.context());
-                                break 'observe None;
-                            }
-                            SendOutcome::DirectClosed => None,
-                            SendOutcome::Rejected { failure } => {
-                                Some(conn::Transmit::Rejected(failure))
-                            }
-                            SendOutcome::Failed { failure } => Some(conn::Transmit::Io(failure)),
-                            SendOutcome::Invalid { error } => Some(conn::Transmit::Invalid(error)),
-                            SendOutcome::Close => {
-                                break 'retire (handler::Disposition::Closed, None);
-                            }
-                        };
-                        (
-                            handler::Disposition::Closed,
-                            scope.state.send.retire(failure, scope.writes),
-                        )
-                    };
-                    if let Some(schedule) = scope.schedule.as_deref_mut() {
-                        schedule.cancel(scope.source, Kind::Send);
+        let types::Entry {
+            control: source,
+            state,
+        } = &mut **resident.get_mut();
+        let app_conn = &mut state.conn;
+        let scope = 'advance: {
+            let ((kind, body), failed) = 'retire: {
+                let failure = match outcome {
+                    SendOutcome::Pending => return,
+                    SendOutcome::Deferred => {
+                        pending.wake();
+                        return;
                     }
-                    listener::raw::release_body(call.app.as_mut(), key, body, kind);
-                    if kind == handler::Disposition::Closed {
-                        break 'complete true;
+                    SendOutcome::Direct { completed: credit } => {
+                        use crate::network::listener::writer::memory::raw::complete;
+
+                        // SAFETY: Done selected the native flight for this generation and
+                        // key, which also selected its exclusively borrowed output lane.
+                        // Plain submission offered only a prefix of this cursor and kept it
+                        // unchanged until completion. Buffered completion grants no input credit.
+                        if let Some(done) = unsafe {
+                            complete::<ID, A::Wire, _, _>(
+                                &mut output.send,
+                                credit,
+                                call.writer.writes,
+                            )
+                        } {
+                            break 'retire (done, false);
+                        }
+                        let mut scope = call.writer.scope(source, output, key, queue);
+                        phase::cancel_send(&mut scope.schedule, scope.egress.native.source);
+                        break 'advance scope;
                     }
-                    if A::NOTIFY {
-                        events::Wake::Sent.dispatch::<ID, A>(
-                            call.app.as_mut(),
-                            app_conn,
-                            scope,
-                            driver.context(),
-                        );
+                    SendOutcome::Queued(_) | SendOutcome::Settled => {
+                        let mut scope = call.writer.scope(source, output, key, queue);
+                        phase::cancel_send(&mut scope.schedule, scope.egress.native.source);
+                        if let Some(work) = Send::<ID, A>::select(app_conn) {
+                            Send::<ID, A>::resume(
+                                work,
+                                call.app.as_mut(),
+                                app_conn,
+                                scope,
+                                driver.context(),
+                            );
+                            scope = call.writer.scope(source, output, key, queue);
+                        }
+                        break 'advance scope;
                     }
-                    break 'observe None;
-                }
-                let types::Entry {
-                    control: source,
-                    state,
-                } = &mut **resident.get_mut();
-                let conn::State {
-                    conn: app_conn,
-                    admission: _,
-                } = state;
-                let scope = call.writer.scope(source, output, key, queue);
-                Wake::Io.advance(
+                    SendOutcome::Terminal => {
+                        let mut scope = call.writer.scope(source, output, key, queue);
+                        phase::cancel_send(&mut scope.schedule, scope.egress.native.source);
+                        phase::commit_end(call.app.as_mut(), scope, driver.context());
+                        break 'complete ControlFlow::Continue(None);
+                    }
+                    SendOutcome::DirectClosed => None,
+                    SendOutcome::Rejected { failure } => {
+                        Some(conn::Transmit::Send(Transmit::Rejected(failure)))
+                    }
+                    SendOutcome::Failed { failure } => {
+                        Some(conn::Transmit::Send(Transmit::Io(failure)))
+                    }
+                    SendOutcome::Invalid { error } => {
+                        Some(conn::Transmit::Send(Transmit::Invalid(error)))
+                    }
+                    SendOutcome::Close => {
+                        break 'retire ((handler::Disposition::Closed, None), true);
+                    }
+                };
+                (output.send.retire(failure, call.writer.writes), true)
+            };
+            let owned = source.io().has_owner();
+            if owned {
+                call.writer.timers.cancel(source, Kind::Send);
+            }
+            listener::raw::release_body(call.app.as_mut(), key, body, kind);
+            if failed || kind == handler::Disposition::Closed {
+                break 'complete ControlFlow::Break(true);
+            }
+            let observed = if let Some(work) = Send::<ID, A>::select(app_conn) {
+                Send::<ID, A>::resume(
+                    work,
                     call.app.as_mut(),
                     app_conn,
-                    scope,
-                    &egress.flights,
+                    call.writer.scope_owned(source, output, key, queue, owned),
                     driver.context(),
-                )
+                );
+                None
+            } else {
+                Some(flow::idle(&source.send_status(), queue.pending()))
             };
-            phase::current(
-                &mut resident,
-                &mut recv,
-                call.app.as_ref(),
-                &output.send,
-                queue,
-                call.writer.pending.bound(key),
-                observed,
-            ) == Readiness::Due
-        }
+            break 'complete ControlFlow::Continue(observed);
+        };
+        ControlFlow::Continue(Wake::Io.advance(
+            call.app.as_mut(),
+            app_conn,
+            scope,
+            &egress.flights,
+            driver.context(),
+        ))
     };
-    if close {
-        let _ = listener::raw::settle::<false, ID, A>(
-            resident,
-            recv,
-            (ControlFlow::Break(true), false),
-            &mut call,
-            output,
-            queue,
-            driver,
-        );
-    }
+    let _ = listener::raw::settle::<false, ID, A>(
+        resident,
+        recv,
+        (step, false),
+        &mut call,
+        output,
+        queue,
+        driver,
+    );
 }

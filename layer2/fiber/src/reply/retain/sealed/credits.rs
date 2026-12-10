@@ -1,11 +1,8 @@
 use crate::reply::{
-    self, Item,
-    retain::{self, Bytes, Output, Retained, Values, grant::amounts, pool},
+    self,
+    retain::{Bytes, Values, grant::amounts, pool},
     usage::{self, Acquire, amount},
 };
-
-use o3::{depot::arena::linked, mem::slot};
-use std::{marker, mem::MaybeUninit, ptr};
 
 /// Payload credits held separately from arriving rows until the owner is dropped.
 /// The caller owns the matching byte storage and protocol-value records.
@@ -46,7 +43,7 @@ impl<'arena, 'region> Reservation<'arena, 'region> {
         index: reply::raw::LaneIndex,
         amount: amounts::Failure,
     ) {
-        unsafe { lanes.credits.refund(index, amount) };
+        unsafe { lanes.credits.refund::<_, 0, true, false>(index, amount) };
         if lanes.has_pending() {
             lanes.wake(index);
         }
@@ -71,13 +68,6 @@ pub struct Held<'arena, 'region> {
 }
 
 impl<'arena, 'region> Held<'arena, 'region> {
-    pub(in crate::reply::retain) const fn empty() -> Self {
-        Self {
-            bytes: None,
-            values: None,
-        }
-    }
-
     pub fn into_parts(
         self,
     ) -> (
@@ -85,49 +75,5 @@ impl<'arena, 'region> Held<'arena, 'region> {
         Option<Values<'arena, 'region>>,
     ) {
         (self.bytes, self.values)
-    }
-}
-
-impl<'out, 'arena: 'out, 'region: 'arena, D: 'out, A: amount::Amount>
-    Output<'out, 'arena, D, A, false> for Held<'arena, 'region>
-{
-    type Place = slot::raw::Vacant<'out, Retained<'arena, 'region, D>>;
-    type Value = slot::Occupied<'out, Retained<'arena, 'region, D>>;
-
-    fn store(
-        self,
-        mut place: Self::Place,
-        item: linked::raw::Live<Item<D, A>, linked::raw::Borrow<'arena, Item<D, A>, false>>,
-    ) -> Self::Value {
-        let target = place.get_mut().as_mut_ptr();
-        // SAFETY: this exclusive vacant destination has disjoint value and held fields.
-        // The live source is a distinct slot and take_into initializes value before recycling.
-        unsafe {
-            ptr::addr_of_mut!((*target).held).write(self);
-            let value = &mut *ptr::addr_of_mut!((*target).value).cast::<MaybeUninit<D>>();
-            item.take_into(value);
-            place.assume_init()
-        }
-    }
-}
-
-impl<'out, 'arena, 'region: 'arena, D, A> Output<'out, 'arena, D, A, true> for Held<'arena, 'region>
-where
-    D: 'arena,
-    A: usage::ValueAmount + 'arena,
-{
-    type Place = ();
-    type Value = retain::raw::Node<'arena, 'region, D, A, Held<'arena, 'region>>;
-
-    fn store(
-        self,
-        _: (),
-        value: linked::raw::Live<Item<D, A>, linked::raw::Borrow<'arena, Item<D, A>, false>>,
-    ) -> Self::Value {
-        retain::raw::Node {
-            value,
-            _claim: self,
-            _region: marker::PhantomData,
-        }
     }
 }

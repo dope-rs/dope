@@ -7,7 +7,7 @@ use output::{control::Control, runtime};
 pub(super) use owner::Owner;
 pub(super) use state::State;
 
-use crate::manifold::Brand;
+use crate::{Failure, manifold::Brand};
 
 pub(crate) struct Spec {
     name: syn::Ident,
@@ -20,25 +20,20 @@ pub(crate) struct Spec {
     core: proc_macro2::TokenStream,
 }
 
-impl Spec {
-    pub(crate) fn expand(input: syn::DeriveInput) -> proc_macro::TokenStream {
-        let spec = match parser::parse(input) {
-            Ok(spec) => spec,
-            Err(failure) => return failure.emit(),
+pub(crate) fn try_expand(
+    input: syn::DeriveInput,
+    source: proc_macro2::TokenStream,
+) -> Result<proc_macro::TokenStream, Failure> {
+    let spec = parser::parse(input, source)?;
+    let control = Control::new(&spec);
+    let (fields, view) = control.fields()?;
+    let runtime = runtime::generate(&spec, &control);
+    Ok(quote::quote! {
+        #fields
+        const _: () = {
+            #view
+            #runtime
         };
-        let control = Control::new(&spec);
-        let (fields, view) = match control.fields() {
-            Ok(fields) => fields,
-            Err(failure) => return failure.emit(),
-        };
-        let runtime = runtime::generate(&spec, &control);
-        quote::quote! {
-            #fields
-            const _: () = {
-                #view
-                #runtime
-            };
-        }
-        .into()
     }
+    .into())
 }

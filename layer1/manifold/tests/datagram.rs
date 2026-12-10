@@ -1,5 +1,4 @@
 use dope_core::executor::session::PROPAGATE;
-use o3::base::num::Epoch;
 pub mod common;
 
 use std::{cell::Cell, net, num::NonZero, time::Duration};
@@ -11,7 +10,7 @@ use common::{
     },
     scenario::Runtime,
 };
-use dope_core::driver::route::{FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table};
+use dope_core::driver::route::{FrameworkTag, KeyTag, Tag, kind, table};
 use dope_manifold::{
     ConfigError,
     network::datagram::plan::{Config, Plan},
@@ -85,11 +84,11 @@ fn shares_one_credit() {
             .expect("endpoint bind");
             let address = endpoint.local_addr();
             assert_eq!(peer.send_to(&[9], address).expect("initial packet"), 1);
-            let result = PROPAGATE.run_for(scope, endpoint, Duration::from_secs(2), |app| {
+            let result = PROPAGATE.run(scope, endpoint, Duration::from_secs(2), |app| {
                 let ((), allocs) = Tracker::usage(|| {
                     let mut bytes = [0; 2];
                     for expected in [1, 2, 3] {
-                        let result = app.drive_on(
+                        let result = app.drive(
                             Duration::from_secs(2),
                             group::Read {
                                 socket: &peer,
@@ -118,12 +117,5 @@ fn shares_one_credit() {
         })
         .expect("native lifecycle");
     assert_eq!(settled.hits(), 3);
-    assert!(
-        reports
-            .matches_one(&Receive::<KeyTag<0>>(table::Parts::new(
-                SlotIndex::ZERO,
-                Epoch::INITIAL,
-            )))
-            .expect("reclaim validation")
-    );
+    Receive::<KeyTag<0>>::expect_one(&reports);
 }

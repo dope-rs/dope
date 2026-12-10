@@ -5,8 +5,8 @@ use std::{cell::Cell, thread, time::Duration};
 
 use dope_core::dope_sys::thread::timer;
 use dope_manifold::{ConfigError, app::creation, timing::watchdog};
+use dope_test::fibers;
 use dope_test::harness::Executor;
-use dope_test::{fibers, reclaim::Events};
 use o3::base::time::Positive;
 
 use crate::common::{
@@ -16,10 +16,8 @@ use crate::common::{
 
 #[test]
 fn admission_and_lifecycle() {
-    let mut reports = Events(Vec::new());
-
     Executor((), Runtime::throughput().config())
-        .try_run(&mut reports, |session| {
+        .try_clean(|session| {
             let config = Host::config::<20, 200>().expect("watchdog config");
             match watchdog::Watchdog::new(config, session.driver()) {
                 Err(creation::Error::Watchdog(timer::Error::Unsupported { deadline })) => {
@@ -27,16 +25,12 @@ fn admission_and_lifecycle() {
                 }
                 Err(error) => panic!("watchdog admission: {error:?}"),
                 Ok(watchdog) => {
-                    let result = PROPAGATE.run_for(
-                        session,
-                        Host { watchdog },
-                        Duration::from_secs(2),
-                        |app| {
+                    let result =
+                        PROPAGATE.run(session, Host { watchdog }, Duration::from_secs(2), |app| {
                             fibers::TEST
                                 .try_pause(app, Duration::from_millis(500))
                                 .expect("watchdog progress");
-                        },
-                    );
+                        });
                     assert!(result.is_ok(), "application teardown");
                     thread::sleep(Duration::from_millis(250));
 
@@ -44,14 +38,13 @@ fn admission_and_lifecycle() {
                     let last = start.clamp_add(Duration::MAX);
                     let watchdog =
                         watchdog::Watchdog::new(config, session.driver()).expect("fresh watchdog");
-                    let result = PROPAGATE.run_at(
+                    let result = PROPAGATE.run(
                         session,
                         Host { watchdog },
-                        start.into(),
-                        Duration::from_secs(2),
+                        (start.into(), Duration::from_secs(2)),
                         |app| {
                             let polls = Cell::new(0);
-                            app.drive_on((last, Duration::from_millis(100)), Root(&polls))
+                            app.drive((last, Duration::from_millis(100)), Root(&polls))
                         },
                     );
                     let driven = result.expect("application teardown");
@@ -63,11 +56,6 @@ fn admission_and_lifecycle() {
             }
         })
         .expect("native lifecycle");
-    assert!(
-        reports.0.is_empty(),
-        "unexpected reclaimed operations: {:?}",
-        reports.0
-    );
 }
 
 #[test]

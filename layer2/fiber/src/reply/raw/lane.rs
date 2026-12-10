@@ -21,6 +21,9 @@ use o3::{
 
 use std::num::NonZero;
 
+type Reservation<'a, 'd, A, const N: usize> =
+    Result<groups::raw::Reserved<'a, 'd, A, N>, attach::Error>;
+
 pub struct Lane<
     's,
     'd,
@@ -71,23 +74,22 @@ impl<'s, 'd, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
     }
 
     /// # Safety
-    /// The cutoff was observed in this original arena; its generation may have retired.
-    pub unsafe fn contains(
+    /// The cutoff came from this arena, and from this exact lane if `SAME_LANE`.
+    pub unsafe fn live_cutoff<const SAME_LANE: bool>(
         self,
         cutoff: order::Cutoff,
         _token: &region::Token<region::Identity<'d>>,
-    ) -> bool {
-        let Some(end) = cutoff.key() else {
-            return false;
-        };
-        let Ok(entry) = self.arena.slots.try_get_ptr(end.raw()) else {
-            return false;
-        };
-        (unsafe { (*entry).member.tag.is_some() })
-            && unsafe { self.arena.backing.resources.key(end.index()) }
-                .state()
-                .lane()
-                == self.index
+    ) -> order::Cutoff {
+        order::Cutoff::new(cutoff.key().filter(|end| {
+            let Ok(entry) = self.arena.slots.try_get_ptr(end.raw()) else {
+                return false;
+            };
+            (unsafe { (*entry).member.tag.is_some() })
+                && (SAME_LANE || {
+                    let key = unsafe { self.arena.backing.resources.key(end.index()) };
+                    key.state().lane() == self.index
+                })
+        }))
     }
 
     pub fn fail_one<C>(
@@ -122,27 +124,37 @@ impl<'s, 'd, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
                     Progress::Pending(depth)
                 };
             };
-            if reply::raw::Push::new(self, token).fail(cause).is_none() {
+            if reply::raw::Push::new(self, token)
+                .fail::<_, order::Depth>(cause)
+                .is_none()
+            {
                 return Progress::Complete(order::Depth::ZERO);
             }
             drop(lease.commit());
         }
     }
 
-    pub fn activate(self, token: &mut region::Token<region::Identity<'d>>) {
-        let order = token.borrow_mut(&self.arena.order);
-        if order.insert::<0>(self.index).is_break() {
-            return;
-        }
-        let credit = pool::Lane::new(self);
-        if credit.has_reserve() {
-            let _ = order.insert::<1>(self.index);
-        }
+    pub fn activate(self) {
+        self.arena
+            .backing
+            .resources
+            .lanes()
+            .credits
+            .activate(self.index);
     }
 
-    pub fn deactivate(self, token: &mut region::Token<region::Identity<'d>>) {
+    pub fn suspend(self) {
+        self.arena
+            .backing
+            .resources
+            .lanes()
+            .credits
+            .deactivate(self.index);
+    }
+
+    pub fn deactivate(self, _token: &mut region::Token<region::Identity<'d>>) {
         pool::Lane::new(self).cancel();
-        token.borrow_mut(&self.arena.order).deactivate(self.index);
+        self.suspend();
     }
 
     pub fn front_tag<'a>(self, token: &'a region::Token<region::Identity<'d>>) -> Option<&'a K>
@@ -164,24 +176,12 @@ impl<'s, 'd, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
         unsafe { (*entry).member.tag.as_ref() }
     }
 
-    pub fn admission<'loan>(
-        self,
-        token: &'loan mut region::Token<region::Identity<'d>>,
-    ) -> Result<
-        groups::raw::Admitted<Self, &'loan mut region::Token<region::Identity<'d>>>,
-        slab::Vacancy,
-    > {
-        if self.arena.slots.is_full() {
-            return Err(if self.arena.is_exhausted() {
-                slab::Vacancy::IdentityExhausted
-            } else {
-                slab::Vacancy::Full
-            });
-        }
-        if !pool::Lane::new(self).can_admit() {
-            return Err(slab::Vacancy::Full);
-        }
-        Ok(groups::raw::Admitted { lane: self, token })
+    pub fn admission(self) -> Result<(), slab::Vacancy> {
+        self.arena.slots.try_ready()?;
+        pool::Lane::new(self)
+            .can_admit()
+            .then_some(())
+            .ok_or(slab::Vacancy::Full)
     }
 }
 
@@ -200,9 +200,9 @@ impl<'s, 'd, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
 {
     pub fn reserve<'a, const N: usize>(
         self,
-        token: &'a mut region::Token<region::Identity<'d>>,
-    ) -> Result<groups::raw::Reserved<'a, 's, 'd, D, A, E, K, ONE, KINDS, N>, attach::Error> {
-        self.group::<N>()?.reserve(token)
+        issue: &'a mut region::Token<region::Identity<'d, 1>>,
+    ) -> Reservation<'a, 'd, &'s reply::raw::Arena<'d, D, A, E, K, ONE, KINDS>, N> {
+        self.group::<N>()?.reserve(issue)
     }
 
     pub fn group<const N: usize>(self) -> Result<reply::raw::Group<Self, N>, attach::Error> {
@@ -225,39 +225,9 @@ impl<'s, 'd, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize, co
 {
     pub fn reserve<'a>(
         &self,
-        token: &'a mut region::Token<region::Identity<'d>>,
-    ) -> Result<groups::raw::Reserved<'a, 's, 'd, D, A, E, K, ONE, KINDS, N>, attach::Error> {
-        let lane = self.0;
-        let slots = &lane.arena.slots;
-        let full = || attach::Error::Full {
-            len: slots.len(),
-            capacity: layout::Entries::new(slots.capacity()),
-        };
-        let terminal = if N == 0 {
-            unsafe { slab::raw::Vacant::try_reserve(slots) }.map_err(|cause| match cause {
-                slab::Vacancy::IdentityExhausted => attach::Error::IdentityExhausted,
-                slab::Vacancy::Full => full(),
-            })?
-        } else {
-            let needed = entries::Group::<N>::VALUE.get();
-            let usable = slots.remaining().get();
-            if needed > usable {
-                return Err(attach::Error::IdentityExhausted);
-            }
-            if needed > usable - lane.arena.inflight().get() {
-                return Err(full());
-            }
-            // SAFETY: usable excludes retired positions, inflight covers live and reserved slots,
-            // and the exclusive token preserves the admitted N+1 vacancies.
-            unsafe { slab::raw::Vacant::claim(slots) }
-        };
-        let accounts = &lane.arena.backing.resources.lanes().credits;
-        accounts
-            .state(lane.index)
-            .entries::<true, N>(entries::Group::VALUE)
-            .map_err(|cause| attach::Error::entries(lane.index, cause))?;
-        // SAFETY: the charged group and every required vacancy belong to this exclusive lane loan.
-        Ok(unsafe { groups::raw::Reserved::charged(lane, token, terminal) })
+        issue: &'a mut region::Token<region::Identity<'d, 1>>,
+    ) -> Reservation<'a, 'd, &'s reply::raw::Arena<'d, D, A, E, K, ONE, KINDS>, N> {
+        groups::raw::Reserved::try_new(self, groups::raw::Issuer::new(issue))
     }
 }
 
@@ -271,12 +241,7 @@ impl<'d, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
         last: reply::raw::EntryKey,
         count: entries::Group<N>,
     ) {
-        let order = token.borrow_mut(&self.arena.order);
-        let capacity = pool::Lane::new(self);
-        if !capacity.has_reserve() {
-            order.remove::<1>(self.index);
-        }
-        let lane = order.route(self.index);
+        let lane = token.borrow_mut(&self.arena.order).route(self.index);
         let prior = lane.ends.back();
         if let Some(prior) = prior {
             let live = unsafe {

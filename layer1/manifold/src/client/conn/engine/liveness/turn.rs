@@ -80,64 +80,42 @@ fn expire_book<'w, 'd: 'w, ID, N, S, E, X, F>(
         let Some(permit) = turn.reborrow().maint().lease() else {
             return;
         };
-        let close = {
-            let pool = &mut peers.links.pool;
-            let liveness = &mut peers.state.liveness;
-            let Some(item) = liveness.book.pop_expired(now) else {
-                return;
-            };
-            let key = item.key();
-            match pool.slab.get(key.parts()) {
-                None => {
-                    item.clear();
-                    None
-                }
-                Some(slot) => match item.kind() {
-                    deadline::Kind::Inbound => {
-                        if let Some(active) = &slot.state.phase {
-                            match <N::Continuation as Mode<'w, 'd, E::Wire, N, ID>>::Observation::inbound(
-                                &peers.state.app,
-                                conn::Id::from_key(key),
-                                &active.conn.conn_state,
-                                <E::Timing as timing::Policy>::IDLE_WINDOW,
-                                driver.context().region_token(),
-                            ) {
-                                app::Inbound::Quiescent => {
-                                    item.cancel_recv();
-                                    None
-                                }
-                                app::Inbound::Awaiting(window) => {
-                                    match item.rearm_recv(now, Some(active.last_recv), window) {
-                                        book::Rearm::Future => None,
-                                        book::Rearm::Expired => {
-                                            Some((key, deadline::Kind::Inbound))
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            item.cancel_recv();
-                            None
-                        }
-                    }
-                    kind => {
-                        item.clear();
-                        Some((key, kind))
-                    }
-                },
-            }
+        let Some(item) = peers.state.liveness.book.pop_expired(now) else {
+            return;
         };
         let _ = permit.into_parts();
-        let Some((key, kind)) = close else {
-            continue;
-        };
-        let rule = Directive::cut_retry(Reason::Timeout(kind));
-        let pool = &mut *peers.links.pool;
+        let key = item.key();
+        let kind = item.kind();
+        let pool = &mut peers.links.pool;
+        let keys = *pool.keys;
         let (slab, io) = pool.parts();
-        let Ok((mut resident, recv)) = slab.try_entry(key) else {
+        let Ok(mut row) = slab.try_row(key) else {
+            item.clear();
             continue;
         };
-        let slot = &mut **resident.get_mut();
+        if kind == deadline::Kind::Inbound {
+            if let Some(active) = &row.get().state.phase
+                && let app::Inbound::Awaiting(window) =
+                    <N::Continuation as Mode<'w, 'd, E::Wire, N, ID>>::Observation::inbound(
+                        &peers.state.app,
+                        conn::Id::from_key(key),
+                        &active.conn.conn_state,
+                        <E::Timing as timing::Policy>::IDLE_WINDOW,
+                        driver.context().region_token(),
+                    )
+            {
+                if item.rearm_recv(now, Some(active.last_recv), window) == book::Rearm::Future {
+                    continue;
+                }
+            } else {
+                item.cancel_recv();
+                continue;
+            }
+        } else {
+            item.clear();
+        }
+        let rule = Directive::cut_retry(Reason::Timeout(kind));
+        let slot = &mut **row.get_mut();
         let (claimed, _) = gate::apply(&mut slot.control, &mut slot.state.closing, rule);
         if claimed {
             continue;
@@ -145,7 +123,7 @@ fn expire_book<'w, 'd: 'w, ID, N, S, E, X, F>(
         drop(close_entry::<true, _, _, _, _, _, _>(
             &mut peers.state,
             target,
-            (resident, recv),
+            row.select(keys),
             rule.reason(),
             io,
             turn.reborrow(),

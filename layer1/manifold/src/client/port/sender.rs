@@ -1,54 +1,20 @@
 use crate::network::conn::egress::metadata;
-use crate::network::conn::egress::metadata::{arena, batch};
-use crate::network::conn::egress::reserve::demand;
+use crate::network::conn::egress::metadata::batch;
 use dope_core::driver::route::{Identity, KeyTag};
 use dope_net::link::egress::data;
 use o3::base::cell::region;
 
-use crate::client::{
-    conn,
-    port::{self, batch::Error},
-};
+use crate::client::port::{self, batch::Error};
 
-pub struct Sender<'a, 'd, B, ID: Identity = KeyTag<0>> {
-    slot: arena::Slot<
-        'a,
-        'd,
-        B,
-        (),
-        port::raw::Entry<'d, conn::Id<'d, ID>>,
-        metadata::Local,
-        demand::Fallible,
-        (),
-    >,
-    transaction: port::raw::Transaction<conn::Id<'d, ID>>,
-}
+pub struct Sender<'a, 'd, B, ID: Identity = KeyTag<0>>(pub(super) port::Bound<'a, 'd, B, (), ID>);
 
 impl<'a, 'd, B: data::raw::Payload<'d>, ID: Identity> Sender<'a, 'd, B, ID> {
-    pub(super) const fn new(
-        slot: arena::Slot<
-            'a,
-            'd,
-            B,
-            (),
-            port::raw::Entry<'d, conn::Id<'d, ID>>,
-            metadata::Local,
-            demand::Fallible,
-            (),
-        >,
-        txn: port::raw::Transaction<conn::Id<'d, ID>>,
-    ) -> Self {
-        Self {
-            slot,
-            transaction: txn,
-        }
-    }
-
     /// Read-only admission preflight for an exact atomic batch. This does not
     /// debit credits; callers must perform the actual transaction without
     /// yielding.
     pub fn can_admit(&self, plan: batch::Plan) -> bool {
-        self.slot.state().can_write(self.transaction) && self.slot.queue().can_acquire(plan)
+        let (queue, proof) = self.0;
+        proof.can_write() && queue.can_acquire(plan)
     }
 
     pub fn try_batch<'token>(
@@ -56,13 +22,15 @@ impl<'a, 'd, B: data::raw::Payload<'d>, ID: Identity> Sender<'a, 'd, B, ID> {
         token: &'token mut region::Token<region::Identity<'d>>,
         plan: batch::Plan,
     ) -> Result<batch::Draft<'a, 'token, 'd, B, metadata::Local>, Error> {
-        if !self.slot.state().can_write(self.transaction) {
+        let (queue, proof) = self.0;
+        if !proof.can_write() {
             return Err(Error::Inactive);
         }
-        batch::Draft::try_new(self.slot.queue(), token, plan).map_err(Error::Admission)
+        batch::Draft::try_new(queue, token, plan).map_err(Error::Admission)
     }
 
     pub fn mark_ready(&self) {
-        self.slot.state().mark_ready(self.transaction);
+        let (_, proof) = self.0;
+        proof.mark_ready();
     }
 }

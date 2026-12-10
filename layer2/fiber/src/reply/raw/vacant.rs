@@ -1,11 +1,14 @@
 use crate::reply::{
-    self, Item, input, order, recv,
-    retain::{grant::amounts, pool},
+    self, Item, order, recv,
+    retain::{
+        grant::amounts,
+        pool::{self, owner::Owner},
+    },
     usage::{self, amount},
 };
 use o3::{
     depot::{self, arena::linked},
-    mem::{Lease, lease},
+    mem::{self, Lease, lease},
 };
 use std::{mem::MaybeUninit, ptr};
 
@@ -27,7 +30,7 @@ pub struct Vacant<
 impl<'a, 's, 'd, C, A: amount::Amount, S, const KINDS: usize> Vacant<'a, 's, 'd, C, A, S, KINDS> {
     pub(in crate::reply) fn reserve(
         items: &'s depot::raw::Arena<Item<C, A>, (), false>,
-        owner: &'a mut pool::Owner<KINDS>,
+        owner: &'a mut Owner<KINDS>,
         key: pool::Key<'s, 'd>,
         amount: A,
         accepted: [Option<recv::Accepted>; KINDS],
@@ -48,26 +51,30 @@ impl<'a, 's, 'd, C, A: amount::Amount, S, const KINDS: usize> Vacant<'a, 's, 'd,
         unsafe { &mut *ptr::addr_of_mut!((*item).0).cast::<MaybeUninit<C>>() }
     }
 
-    pub(in crate::reply) fn insert<V: input::Source<C>>(self, value: V) -> S {
-        let (refund, amount) = self.lease.into_parts();
-        let claim = self.entry.insert(value.into_item(amount));
+    pub(in crate::reply) fn insert<V: mem::raw::Convert<C>>(
+        admitted: Result<Self, usage::Acquire>,
+        value: V,
+    ) -> Result<S, usage::InsertError<V>> {
+        let slot = match admitted {
+            Ok(slot) => slot,
+            Err(cause) => return Err(cause.insert(value)),
+        };
+        let (refund, amount) = slot.lease.into_parts();
+        let claim = slot.entry.insert((mem::raw::Convert::into(value), amount));
         Self::append(refund.owner, claim);
-        self.signal
+        Ok(slot.signal)
     }
 
     unsafe fn publish(self) -> S {
         let (refund, amount) = self.lease.into_parts();
-        let mut entry = self.entry;
         // SAFETY: the caller initialized value; the original lease owns amount.
-        unsafe { ptr::addr_of_mut!((*entry.get_mut().as_mut_ptr()).1).write(amount) };
-        // SAFETY: both fields are initialized in this same exclusive vacant Item.
-        let claim = unsafe { entry.assume_init() };
+        let claim = unsafe { self.entry.init_tail(amount) };
         Self::append(refund.owner, claim);
         self.signal
     }
 
     fn append(
-        owner: &mut pool::Owner<KINDS>,
+        owner: &mut Owner<KINDS>,
         claim: linked::raw::Live<Item<C, A>, linked::raw::Borrow<'s, Item<C, A>, false>>,
     ) {
         for accepted in &mut owner.acceptance {
@@ -96,5 +103,15 @@ impl<C, A: amount::Amount, const KINDS: usize> Vacant<'_, '_, '_, C, A, (), KIND
     pub unsafe fn assume_init(self) {
         // SAFETY: the caller initialized this reservation's unchanged value field.
         unsafe { self.publish() };
+    }
+}
+
+impl<'a, 'd, D, A: amount::Amount, E, K>
+    Vacant<'a, '_, 'd, D, A, order::raw::Slot<'a, 'd, E, K>, 0>
+{
+    /// # Safety
+    /// The value has been initialized with the reserved charge, and the cutoff is from this lane.
+    pub unsafe fn complete(self, cutoff: Option<order::Cutoff>) -> (order::Depth, bool) {
+        unsafe { self.publish() }.complete::<false>(cutoff)
     }
 }

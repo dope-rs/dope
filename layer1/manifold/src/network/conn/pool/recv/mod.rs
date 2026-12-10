@@ -1,3 +1,4 @@
+use crate::network::conn::setup::Native;
 use std::mem;
 
 use dope_core::driver::{
@@ -78,7 +79,7 @@ impl<'d, ID: Identity> Rearm<'_, 'd, ID> {
 
     pub(crate) fn submit<'w, W: wire::Spec + 'w, S>(
         &mut self,
-        slot: &mut types::Entry<'w, 'd, ID, W, S>,
+        slot: &mut types::Entry<'w, 'd, ID, W, S, impl Native<'d>>,
         flights: &flight::raw::Slots<'d, ID>,
         driver: &mut driver::Local<'d>,
     ) -> Result<(), result::SubmitError>
@@ -86,13 +87,14 @@ impl<'d, ID: Identity> Rearm<'_, 'd, ID> {
         'd: 'w,
         ID: 'w,
     {
-        let submit = match slot.submit_recv::<false>(self.key.target(), flights, driver) {
-            Ok(submit) => submit,
-            Err(cause) => {
-                self.remove();
-                return Err(cause);
-            }
-        };
+        let submit =
+            match storage::raw::arm::<_, _, false>(slot, self.key.target(), flights, driver) {
+                Ok(submit) => submit,
+                Err(cause) => {
+                    self.remove();
+                    return Err(cause);
+                }
+            };
         if submit.is_needed() {
             self.queue();
         }

@@ -68,7 +68,7 @@ where
         capacity: Capacity,
     ) -> Result<(domain::Retained, domain::Resident), creation::Error>;
 
-    fn receive<'turn>(
+    fn receive<'turn, const FRESH: bool>(
         active: Active<'_, 'w, 'd, ID, N, W>,
         ingress: Ingress<'_, '_, 'w, 'd, ID, W>,
         chunk: Chunk<'w, 'd, W>,
@@ -164,7 +164,7 @@ where
         Ok((retained, domain::Resident::ZERO))
     }
 
-    fn receive<'turn>(
+    fn receive<'turn, const FRESH: bool>(
         (app, _, _): Active<'_, 'w, 'd, ID, N, W>,
         _: Ingress<'_, '_, 'w, 'd, ID, W>,
         chunk: Chunk<'w, 'd, W>,

@@ -1,12 +1,13 @@
 use dope_core::driver::{route::Identity, schedule::app};
+use dope_net::link::egress::data;
 use o3::{
     base::cell::region,
     mem::{quota, slot::Occupied},
 };
-use std::ops::ControlFlow;
 
-use crate::client::port;
+use crate::client::{conn, port};
 use crate::network::conn::egress;
+use std::ops::ControlFlow;
 
 pub struct Drain<'entry, 'token, 'turn, 'd, B, ID: Identity, K: Copy = ()> {
     pub(in crate::client::port) slot: port::Lane<'entry, 'd, B, K, ID>,
@@ -14,12 +15,23 @@ pub struct Drain<'entry, 'token, 'turn, 'd, B, ID: Identity, K: Copy = ()> {
     pub(in crate::client::port) work: app::Work<'turn, 'd>,
 }
 
-impl<B, ID: Identity, K: Copy> Drain<'_, '_, '_, '_, B, ID, K> {
-    pub fn discard(state: ControlFlow<egress::Cleared, Self>) -> egress::Cleared {
-        match state {
-            ControlFlow::Break(cleared) => cleared,
-            ControlFlow::Continue(drain) => port::raw::discard(drain),
-        }
+impl<'entry, 'token, 'turn, 'd, B, ID: Identity, K: Copy>
+    Drain<'entry, 'token, 'turn, 'd, B, ID, K>
+{
+    pub fn start(
+        port: &'entry port::Port<'d, B, ID, K>,
+        conn: conn::Id<'d, ID>,
+        work: app::Work<'turn, 'd>,
+        token: &'token mut region::Token<region::Identity<'d>>,
+    ) -> ControlFlow<egress::Cleared, Self>
+    where
+        B: data::raw::Payload<'d>,
+    {
+        let Some(slot) = port.slot(conn) else {
+            return ControlFlow::Break(egress::Cleared::Done);
+        };
+        slot.state().retire(conn)?;
+        ControlFlow::Continue(Self { slot, token, work })
     }
 
     pub fn take(&mut self) -> quota::Admission<Occupied<'_, B>> {

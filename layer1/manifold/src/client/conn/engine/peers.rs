@@ -117,8 +117,7 @@ where
         N::Failure: fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>,
         S::Mode: close::Finalize<'w, 'd, E::Wire, ID, N, S, E::Transport>,
     {
-        let token = member.get().token();
-        let flow = member.get().flow();
+        let (token, flow, value) = member.into_slot().into_inner().into_batch();
         let keys = *self.links.pool.keys;
         let (slab, io) = self.links.pool.parts();
         let entry = keys
@@ -126,15 +125,12 @@ where
             .ok()
             .and_then(|parsed| slab.try_entry(parsed.connection()).ok());
         let Some((mut resident, mut recv)) = entry else {
-            driver.received(token, flow, T::result(member.get().data()));
-            drop(member.into_slot());
+            driver.received(token, flow, value.result());
             return;
         };
         if let Some(next) = controls::control::<true, EOF, ID, E::Wire, Owned, _, T>(
-            &mut resident.get_mut().control,
-            &mut recv,
-            io.pending,
-            member.into_slot(),
+            (&mut resident.get_mut().control, &mut recv, io.pending),
+            (token, flow, value),
             driver,
         ) {
             let _ = finish(
@@ -236,13 +232,11 @@ where
             let Ok((mut resident, mut recv)) = slab.try_entry(key) else {
                 break;
             };
-            let control = &resident.get().control;
-            if !control.terminal.has_eof()
-                && !(control.engine.recv.is_paused() && !control.terminal.is_read_done())
+            if resident.get().control.can_replay()
                 && let Some(front) = recv.storage.prepare_pop()
             {
                 if !first && turn.app().permit().is_none() {
-                    driver.driver_ref().ready().activate(ready);
+                    ready.wake();
                     break;
                 }
                 let item = front.pop();
@@ -273,51 +267,13 @@ where
                         );
                         continue;
                     }
-                    event::Completion::Eof(value) => {
-                        controls::replay::<true, ID, E::Wire, Owned, _, _>(
-                            &mut resident.get_mut().control,
-                            &mut recv,
-                            io.pending,
-                            value,
-                            driver,
-                        )
-                    }
-                    event::Completion::Cancelled(value) => {
-                        controls::replay::<false, ID, E::Wire, Owned, _, _>(
-                            &mut resident.get_mut().control,
-                            &mut recv,
-                            io.pending,
-                            value,
-                            driver,
-                        )
-                    }
-                    event::Completion::Failed(value) => {
-                        controls::replay::<false, ID, E::Wire, Owned, _, _>(
-                            &mut resident.get_mut().control,
-                            &mut recv,
-                            io.pending,
-                            value,
-                            driver,
-                        )
-                    }
-                    event::Completion::Starved(value) => {
-                        controls::replay::<false, ID, E::Wire, Owned, _, _>(
-                            &mut resident.get_mut().control,
-                            &mut recv,
-                            io.pending,
-                            value,
-                            driver,
-                        )
-                    }
-                    event::Completion::Exhausted(value) => {
-                        controls::replay::<false, ID, E::Wire, Owned, _, _>(
-                            &mut resident.get_mut().control,
-                            &mut recv,
-                            io.pending,
-                            value,
-                            driver,
-                        )
-                    }
+                    event::Completion::Control(value) => controls::replay::<ID, E::Wire, Owned, _>(
+                        &mut resident.get_mut().control,
+                        &mut recv,
+                        io.pending,
+                        value,
+                        driver,
+                    ),
                 };
                 if let Some(next) = next {
                     let _ = finish(state, wake, (resident, recv), Err(next), io, turn, driver);

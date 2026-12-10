@@ -6,31 +6,31 @@ use dope_core::driver::{
     settings::{self, claim, demands, errors},
 };
 
-use crate::app::receive;
+use crate::{app::receive, network::listener::native};
 
 /// Startup-only driver-resource layout for one listener route.
-pub struct Layout<ID: Identity, I> {
+pub struct Layout<ID: Identity, I, N = native::Fixed> {
     connections: conn::Capacity,
-    input: crate::Family<(I, ID)>,
+    input: crate::Family<(I, ID, N)>,
 }
 
-impl<ID: Identity, I> Clone for Layout<ID, I> {
+impl<ID: Identity, I, N> Clone for Layout<ID, I, N> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<ID: Identity, I> Copy for Layout<ID, I> {}
+impl<ID: Identity, I, N> Copy for Layout<ID, I, N> {}
 
-impl<ID: Identity, I> PartialEq for Layout<ID, I> {
+impl<ID: Identity, I, N> PartialEq for Layout<ID, I, N> {
     fn eq(&self, other: &Self) -> bool {
         self.connections == other.connections
     }
 }
 
-impl<ID: Identity, I> Eq for Layout<ID, I> {}
+impl<ID: Identity, I, N> Eq for Layout<ID, I, N> {}
 
-impl<ID: Identity, I> Layout<ID, I>
+impl<ID: Identity, I, N> Layout<ID, I, N>
 where
     I: receive::Resources,
 {
@@ -42,19 +42,22 @@ where
     }
 }
 
-impl<ID: Identity, I> settings::Resource for Layout<ID, I>
+impl<ID: Identity, I, N: native::Policy> settings::Resource for Layout<ID, I, N>
 where
     I: receive::Resources,
 {
     fn include_in(&self, needs: claim::Needs) -> Result<claim::Needs, errors::Claim> {
         let slots = slots::Slots::from(self.connections);
-        let accept = demands::Accept::from(self.connections);
-        needs.include(
-            claim::Claim::new(settings::Routes::singleton::<ID>())
-                .files(demands::Files::accept(accept))
-                .domains(I::RESIDENT_DOMAINS)
-                .schedule(settings::Schedule::new(slots, slots)),
-        )
+        let claim = claim::Claim::new(settings::Routes::singleton::<ID>())
+            .domains(I::RESIDENT_DOMAINS)
+            .schedule(settings::Schedule::new(slots, slots));
+        needs.include(if N::ORDINARY {
+            claim.streams(slots)
+        } else {
+            claim.files(demands::Files::accept(demands::Accept::from(
+                self.connections,
+            )))
+        })
     }
 }
 

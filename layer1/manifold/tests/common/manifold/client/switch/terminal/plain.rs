@@ -93,6 +93,7 @@ pub enum Event {
         len: usize,
     },
     Head(u8),
+    Eof(usize),
     Settled {
         byte: u8,
         closing: bool,
@@ -164,7 +165,7 @@ impl<'d, T> SendEvents<'d, T> for &Burst {
 
 pub struct Plaintext<B = Mode> {
     pub(crate) mode: B,
-    pub(crate) events: Rc<Trace<Event, 8>>,
+    pub(crate) events: Rc<Trace<Event, 10>>,
     pub(crate) conn: Gate,
     pub(crate) parsed: Option<Gate>,
     pub(crate) closed: Gate,
@@ -238,6 +239,8 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, B: Behavior<'d>> session::Parser<'w, 'd, W>
     type Codec = Decode;
     type Pending = u8;
 
+    const DRIVER_ADMISSION: bool = true;
+
     fn codec(&self) -> &Decode {
         &Decode
     }
@@ -247,13 +250,10 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, B: Behavior<'d>> session::Parser<'w, 'd, W>
         input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, W>,
         Destination { ready, .. }: Destination<'_, 'd, Self::Send>,
         _: &resident::Budget<'d>,
-        work: &mut A,
+        _: &mut A,
         close: &conn::Closing,
         _: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
-        if !input.next(work, false)? {
-            return Ok(false);
-        }
         let (source, _, _, _) = input.parts();
         if let Some(parsed) = &self.parsed {
             self.events.record(Event::Parse {
@@ -261,6 +261,9 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, B: Behavior<'d>> session::Parser<'w, 'd, W>
                 len: source.as_ref().len(),
             });
             parsed.hit();
+        }
+        if matches!(source.as_ref(), [b'Q'] | [b'Q', _]) {
+            return input.wait(Some(3));
         }
         match Decode::select(source) {
             Ok(None) => {
@@ -310,12 +313,13 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, B: Behavior<'d>> session::Parser<'w, 'd, W>
         input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, W>,
         _: Destination<'_, 'd, Self::Send>,
         _: &resident::Budget<'d>,
-        work: &mut A,
+        _: &mut A,
         _: &impl close::Request,
         _: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
-        if input.admit(work).is_pending() {
-            return Ok(false);
+        if self.parsed.is_some() {
+            self.events
+                .record(Event::Eof(input.parts().0.as_ref().len()));
         }
         input.clear(&Decode);
         Ok(true)

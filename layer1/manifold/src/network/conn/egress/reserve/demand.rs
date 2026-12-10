@@ -2,17 +2,16 @@ use std::{mem, num::NonZero};
 
 use dope_core::{driver::route::table::conn, io::transfer};
 use o3::buffer::resident::bound;
-pub use prefix::Prefix;
 
 use dope_net::link::egress::{self, lane};
 
 use crate::network::conn::egress::reserve::{Capacity, Geometry as _};
 
-mod prefix;
-
 /// Reserve policy carried by one retained egress storage.
 pub trait Mode: Sized {
     type Bound: bound::Bound;
+    /// Whether this mode can return queued provision.
+    const MAY_QUEUE: bool = true;
     /// Classifies the exact retained storage as queued or direct-only.
     fn provision(config: egress::Config, routes: conn::Capacity) -> Provision<Self>;
 }
@@ -65,6 +64,8 @@ impl Fallible {
 
 impl Mode for Fallible {
     type Bound = bound::Unbounded;
+    const MAY_QUEUE: bool = false;
+
     fn provision(config: egress::Config, routes: conn::Capacity) -> Provision<Self> {
         Provision::Direct(Self::prepare(config, routes))
     }
@@ -72,6 +73,8 @@ impl Mode for Fallible {
 
 impl<G: bound::Bound, const PREFIX: usize> Mode for Guaranteed<G, PREFIX> {
     type Bound = G;
+    const MAY_QUEUE: bool = Capacity::<PREFIX>::for_bound::<G>().is_some();
+
     fn provision(config: egress::Config, routes: conn::Capacity) -> Provision<Self> {
         let mut setup = Setup {
             config,

@@ -15,12 +15,12 @@ pub enum Reason {
 }
 
 /// One bounded discovery state-machine transition.
-pub enum Action<'d, I, A, M, E, const N: usize> {
+pub enum Action<'d, S, M, E> {
     Pending {
         poll_at: Option<clock::Deadline<'d>>,
     },
     Published {
-        snapshot: service::Snapshot<service::Endpoint<I, A>, N>,
+        snapshot: S,
         metadata: M,
         poll_at: Option<clock::Deadline<'d>>,
     },
@@ -71,23 +71,28 @@ pub trait RefreshAt<'d> {
     fn refresh_at(&mut self, now: clock::Moment<'d>, reason: Reason);
 }
 
-pub trait PollAt<'d, I, A, const N: usize>: Output {
+pub trait PollAt<'d>: Output {
+    type Snapshot;
+
     /// Reports externally completed work before the scheduled deadline.
     /// Polling consumes or advances the ready work.
     fn is_ready(&self, _: &region::Token<region::Identity<'d, 1>>) -> bool {
         false
     }
 
-    fn poll_at(
+    /// Publishes into the caller's slot and lends it for this transition.
+    fn poll_at<'out>(
         &mut self,
         token: &mut region::Token<region::Identity<'d, 1>>,
         now: clock::Moment<'d>,
-    ) -> Action<'d, I, A, Self::Metadata<'d>, Self::Error, N>;
+        slot: &'out mut Option<Self::Snapshot>,
+    ) -> Action<'d, &'out mut Self::Snapshot, Self::Metadata<'d>, Self::Error>;
 }
 
 #[derive(Default)]
 pub struct Silent<const MAX: usize>;
 
+#[derive(Default)]
 pub struct Notify {
     pub(crate) cause: Option<health::Cause>,
 }
@@ -137,10 +142,6 @@ pub(crate) trait Feedback: Access {
 }
 
 impl Notify {
-    pub(crate) const fn new() -> Self {
-        Self { cause: None }
-    }
-
     pub(crate) fn take(&mut self) -> Option<health::Cause> {
         self.cause.take()
     }

@@ -1,4 +1,4 @@
-use std::{mem, ops, pin};
+use std::{mem, ops, pin, ptr};
 
 use dope_core::{
     control,
@@ -21,9 +21,11 @@ use crate::file::read::{Error, FREE, MetadataError, Port, Reader, WORK};
 #[derive(Clone, Copy)]
 pub enum Kind {
     Open,
+    Inspect,
     Read,
     Watch,
     Metadata,
+    Stat,
 }
 
 mod entry;
@@ -179,11 +181,14 @@ unsafe impl<'d, ID: Identity, R: Return<Item: buffer::raw::Target>> executor::ra
                         let (done, _) = member.take();
                         drop(flight);
                         let result = done.into_parts().1.map(fs::File::from);
-                        // SAFETY: both exact Open request kinds use this result member.
-                        unsafe {
-                            (*entry.result.get()).write(Results {
-                                open: mem::ManuallyDrop::new(result.map_err(Error::System)),
-                            });
+                        // SAFETY: this matching completion ended access to the open input.
+                        if unsafe {
+                            entry.opened(result.map_err(Error::System), port.accepting.get())
+                        }
+                        .is_continue()
+                        {
+                            slot.push::<WORK>(());
+                            return ops::ControlFlow::Continue(());
                         }
                         slot
                     }
@@ -208,24 +213,38 @@ unsafe impl<'d, ID: Identity, R: Return<Item: buffer::raw::Target>> executor::ra
                     } if flight.matches(member.get().token()) => {
                         let (done, _) = member.take();
                         drop(flight);
-                        let result = match done.outcome() {
-                            Ok(()) => {
-                                // SAFETY: this matching CQ initialized the original scratch.
-                                unsafe { scratch.output.try_result() }
-                                    .map(|(kind, length, identity)| {
-                                        (kind, fs::Len::from(length), identity)
-                                    })
-                                    .map_err(MetadataError::Value)
-                            }
-                            Err(cause) => Err(MetadataError::Operation(Error::System(cause))),
-                        };
-                        Scratch::release(&mut this.free, scratch);
-                        // SAFETY: this result belongs to the admitted metadata input.
+                        let result = done
+                            .outcome()
+                            .map_err(|cause| MetadataError::Operation(Error::System(cause)));
+                        // SAFETY: this native completion belongs to the slot's metadata phase.
+                        // Success initialized scratch and ended access. The phase fixes the result member.
                         unsafe {
-                            (*entry.result.get()).write(Results {
-                                metadata: mem::ManuallyDrop::new(result),
-                            });
+                            let output = (*entry.result.get()).as_mut_ptr();
+                            if entry.is_inspect() {
+                                let result = result.and_then(|()| {
+                                    scratch
+                                        .output
+                                        .try_kind_len()
+                                        .map(|(kind, length)| (kind, fs::Len::from(length)))
+                                        .map_err(MetadataError::Value)
+                                });
+                                ptr::addr_of_mut!((*output).stat)
+                                    .write(mem::ManuallyDrop::new(result));
+                            } else {
+                                let result = result.and_then(|()| {
+                                    scratch
+                                        .output
+                                        .try_result()
+                                        .map(|(kind, length, identity)| {
+                                            (kind, fs::Len::from(length), identity)
+                                        })
+                                        .map_err(MetadataError::Value)
+                                });
+                                ptr::addr_of_mut!((*output).metadata)
+                                    .write(mem::ManuallyDrop::new(result));
+                            }
                         }
+                        Scratch::release(&mut this.free, scratch);
                         slot
                     }
                     phase => {

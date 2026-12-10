@@ -39,18 +39,18 @@ fn main() {
                     |(), _, scope| {
                         if round == 0 && phase != 0 {
                             PROPAGATE
-                                .run(scope, (), |app| {
+                                .run(scope, (), (), |app| {
                                     terminate();
                                     if phase == 1 {
                                         let _request = app.run(()).expect("ordinary shutdown");
                                     } else if phase == 3 {
-                                        app.drive(Ready::new(())).expect("completed root");
+                                        app.drive((), Ready::new(())).expect("completed root");
                                     }
                                 })
                                 .expect("earlier application");
                         }
                         PROPAGATE
-                            .run(scope, (), |app| {
+                            .run(scope, (), (), |app| {
                                 signal::App::with(app, |mut app, mut signal| {
                                     let root = dope_fiber::fiber!('_ => async move {
                                         if round == 0 && phase == 0 {
@@ -81,7 +81,7 @@ fn main() {
                                         }).await;
                                         42
                                     });
-                                    app.drive(root).expect("cleanup drive")
+                                    app.drive((), root).expect("cleanup drive")
                                 })
                             })
                             .map(|value| assert_eq!(value, 42))

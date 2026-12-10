@@ -11,14 +11,16 @@ pub mod demand;
 pub mod error;
 pub mod exact;
 mod geometry;
+mod reserved;
 
 pub use geometry::Geometry;
+use geometry::sealed;
+pub use reserved::Reserved;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 #[repr(u32)]
 pub enum Entries {
-    Zero,
-    One,
+    One = 1,
     Two,
 }
 
@@ -54,35 +56,37 @@ impl<const BYTES: usize> Geometry for Prefix<BYTES> {
     }
 }
 
-impl<const BYTES: usize> geometry::raw::Slots for Prefix<BYTES> {
-    type Slots<'d> = Index<'d>;
+impl<const BYTES: usize> sealed::Slots for Prefix<BYTES> {
+    type Slots<'d> = Reserved<Index<'d>>;
 
     fn last<'d>(slots: &Self::Slots<'d>) -> Index<'d> {
-        *slots
+        slots.0
     }
 
-    unsafe fn take<'queue, 'd, T, K: Copy, D: demand::Mode, P: position::State>(
+    fn take<'queue, 'd, T, K: Copy, D: demand::Mode, P: position::State>(
         self,
         queue: metadata::Queue<'queue, 'd, T, K, credit::Ready<'d>, D, P>,
         token: &mut region::Token<region::Identity<'d>>,
+        _: credit::Charged<'d>,
     ) -> Result<Self::Slots<'d>, egress::Entries> {
         queue
             .pool
             .store
             .take_one(token)
+            .map(|slot| Reserved(slot.into_parts().0))
             .ok_or(egress::Entries::new(0))
     }
 
-    unsafe fn rollback<'queue, 'd, T, K: Copy, D: demand::Mode, P: position::State>(
-        first: Self::Slots<'d>,
+    fn rollback<'queue, 'd, T, K: Copy, D: demand::Mode, P: position::State>(
+        Reserved(first): Self::Slots<'d>,
         queue: metadata::Queue<'queue, 'd, T, K, credit::Ready<'d>, D, P>,
         token: &mut region::Token<region::Identity<'d>>,
     ) {
         queue.rollback_one(token, first, Resident::new(BYTES as u32));
     }
 
-    unsafe fn prefix<'queue, 'd, T, K: Copy, D: demand::Mode, P: position::State>(
-        first: Self::Slots<'d>,
+    fn prefix<'queue, 'd, T, K: Copy, D: demand::Mode, P: position::State>(
+        Reserved(first): Self::Slots<'d>,
         _: metadata::Queue<'queue, 'd, T, K, credit::Ready<'d>, D, P>,
         _: &mut region::Token<region::Identity<'d>>,
     ) -> Index<'d> {
@@ -128,24 +132,25 @@ impl<const BYTES: usize> Geometry for Capacity<BYTES> {
     }
 }
 
-impl<const BYTES: usize> geometry::raw::Slots for Capacity<BYTES> {
-    type Slots<'d> = (Index<'d>, Index<'d>, Self);
+impl<const BYTES: usize> sealed::Slots for Capacity<BYTES> {
+    type Slots<'d> = Reserved<(Index<'d>, Index<'d>, Self)>;
 
     fn last<'d>(slots: &Self::Slots<'d>) -> Index<'d> {
-        slots.1
+        slots.0.1
     }
 
-    unsafe fn take<'queue, 'd, T, K: Copy, D: demand::Mode, P: position::State>(
+    fn take<'queue, 'd, T, K: Copy, D: demand::Mode, P: position::State>(
         self,
         queue: metadata::Queue<'queue, 'd, T, K, credit::Ready<'d>, D, P>,
         token: &mut region::Token<region::Identity<'d>>,
+        _: credit::Charged<'d>,
     ) -> Result<Self::Slots<'d>, egress::Entries> {
         let (first, second) = queue.pool.store.take_pair(token)?;
-        Ok((first, second, self))
+        Ok(Reserved((first, second, self)))
     }
 
-    unsafe fn rollback<'queue, 'd, T, K: Copy, D: demand::Mode, P: position::State>(
-        (first, second, capacity): Self::Slots<'d>,
+    fn rollback<'queue, 'd, T, K: Copy, D: demand::Mode, P: position::State>(
+        Reserved((first, second, capacity)): Self::Slots<'d>,
         queue: metadata::Queue<'queue, 'd, T, K, credit::Ready<'d>, D, P>,
         token: &mut region::Token<region::Identity<'d>>,
     ) {
@@ -160,8 +165,8 @@ impl<const BYTES: usize> geometry::raw::Slots for Capacity<BYTES> {
         );
     }
 
-    unsafe fn prefix<'queue, 'd, T, K: Copy, D: demand::Mode, P: position::State>(
-        (first, second, capacity): Self::Slots<'d>,
+    fn prefix<'queue, 'd, T, K: Copy, D: demand::Mode, P: position::State>(
+        Reserved((first, second, capacity)): Self::Slots<'d>,
         queue: metadata::Queue<'queue, 'd, T, K, credit::Ready<'d>, D, P>,
         token: &mut region::Token<region::Identity<'d>>,
     ) -> Index<'d> {

@@ -34,15 +34,18 @@ fn compile_alone() {
             let domain = storage.pinned().get_ref();
             assert_eq!((domain.0.0, domain.1), ("renamed", 7));
             PROPAGATE
-                .run_for(session, App { dummy: Dummy }, TIMEOUT, |app| {
-                    let value = app.drive(fiber!('_ => async move {
-                        mod dope {
-                        pub(super) use engine::core::executor::task::Ready;
-                        }
-                        dope::Ready::new(7).await
-                    }))?;
+                .run(session, App { dummy: Dummy }, TIMEOUT, |app| {
+                    let value = app.drive(
+                        (),
+                        fiber!('_ => async move {
+                            mod dope {
+                            pub(super) use engine::core::executor::task::Ready;
+                            }
+                            dope::Ready::new(7).await
+                        }),
+                    )?;
                     assert_eq!(value, 7);
-                    app.drive(renames::attributed())
+                    app.drive((), renames::attributed())
                 })
                 .map_err(|cause| format!("{cause:?}"))
         },

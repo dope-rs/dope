@@ -1,3 +1,4 @@
+use crate::client::AttemptError;
 use std::convert;
 
 use dope_core::{driver, driver::route::Identity};
@@ -33,8 +34,7 @@ impl<'w, 'd: 'w, W, ID: Identity, A, R> Report<'w, 'd, W, ID, A, R> for convert:
     }
 }
 
-impl<'w, 'd: 'w, W, ID: Identity + 'd, A, R> Report<'w, 'd, W, ID, A, R>
-    for storage::Error<attempt::Tag<'d, ID>>
+impl<'w, 'd: 'w, W, ID: Identity + 'd, A, R> Report<'w, 'd, W, ID, A, R> for AttemptError<'d, ID>
 where
     W: wire::Spec + 'd,
     A: app::Failed<'w, 'd, W, ID, R>,
@@ -45,7 +45,7 @@ where
         app: &mut A,
         driver: &mut driver::Local<'d>,
     ) {
-        let (id, cause) = self.into_event();
+        let (id, cause) = storage::into_event(self);
         let key = attempt::Completion { key: id, ..key };
         app.failed(key, attempt::ConnectFault::Attempt(cause), driver);
     }
@@ -56,7 +56,7 @@ where
         app: &mut A,
         driver: &mut driver::Local<'d>,
     ) {
-        if !self.is_stale() {
+        if !storage::is_stale(&self) {
             <Self as Report<'w, 'd, W, ID, A, R>>::report(self, key, app, driver);
         }
     }

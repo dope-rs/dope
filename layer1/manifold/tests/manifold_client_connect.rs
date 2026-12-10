@@ -1,6 +1,7 @@
 use crate::common::manifold::client::Report;
-use dope_core::executor::{Build as _, session::PROPAGATE};
+use dope_core::executor::session::PROPAGATE;
 pub mod common;
+use dope_test::fibers::Reach as _;
 
 use std::{cell::Cell, net::SocketAddr, rc::Rc, time::Duration};
 
@@ -56,38 +57,32 @@ fn reject_skips_callbacks() {
     let scoped = Rc::new(Cell::new(0));
     let audit = Rc::new(Report::default());
     let config = settings::Config::for_profile::<Throughput>();
-    let mut reports = Reports::new(config, [Id::fixed::<3>()]);
-
-    ().run(
+    Executor::stored(
         config,
         Mailbox::<(), (), KeyTag<3>>::new(capacity::Count::new(1)),
-        (),
-        &mut reports,
-        |(), storage, core| {
+        [Id::fixed::<3>()],
+        |storage, core| {
             let source = storage.pinned().get_ref();
             let (engine, attempt) = Attempt::new(addr)
                 .build::<KeyTag<3>, _, Bundle<Tcp, Identity, Throughput>, _>(
-                    Rejected {
-                        audit: Rc::clone(&audit),
+                    audit.case(Rejected {
                         gate: gate.clone(),
                         scoped: Rc::clone(&scoped),
-                    },
+                    }),
                     source,
                     Identity,
                     core.driver(),
                 )
                 .expect("attempt admission");
-            let output = PROPAGATE.run_for(core, engine, Duration::from_secs(2), |case| {
-                fibers::TEST.try_wait(case, &gate, 1).expect("progress")
+            let output = PROPAGATE.run(core, engine, Duration::from_secs(2), |case| {
+                case.reach(&gate, 1)
             });
             let held = !source.has_room();
             assert!(matches!(attempt.cancel(), Cancellation::Pending));
             assert!(held, "terminal attempt lease: {output:?}");
             output.expect("application lifecycle");
         },
-        |native| native.expect("native lifecycle"),
     );
-    reports.assert_empty();
     assert_eq!(scoped.get(), 0);
     assert!(matches!(audit.faults.values().as_deref(), Ok([])));
 }
@@ -96,18 +91,16 @@ fn reject_skips_callbacks() {
 fn fatal_opens_report_once() {
     for count in [1, 16] {
         let runtime = settings::Config::for_profile::<Throughput>();
-        let mut reports = Reports::<_>::new(runtime, [Id::fixed::<0>()]);
         let signal = LocalGate::new();
         let gate = signal.handle();
         let audit = Report::default();
         let counts = Failed::default();
 
-        ().run(
+        Executor::stored(
             runtime,
             Mailbox::<(), (), KeyTag<0>>::new(capacity::Count::new(count)),
-            (),
-            &mut reports,
-            |(), storage, session| {
+            [Id::fixed::<0>()],
+            |storage, session| {
                 let source = storage.pinned().get_ref();
                 let attempts = (0..count)
                     .map(|_| {
@@ -145,7 +138,7 @@ fn fatal_opens_report_once() {
                         .expect("connector installation");
 
                     PROPAGATE
-                        .run_for(session, engine, Duration::from_secs(2), |app| {
+                        .run(session, engine, Duration::from_secs(2), |app| {
                             assert!(matches!(
                                 app.run(Duration::from_millis(100)),
                                 Err(drive::Error::Timeout)
@@ -159,9 +152,7 @@ fn fatal_opens_report_once() {
                     assert!(matches!(attempt.cancel(), Cancellation::Settled(())));
                 }
             },
-            |native| native.expect("native lifecycle"),
         );
-        reports.assert_empty();
         assert_eq!(gate.hits(), count, "each failed open reports once");
         assert_eq!(
             [
@@ -173,9 +164,7 @@ fn fatal_opens_report_once() {
             ],
             [0; 5],
         );
-        assert!(matches!(audit.values(),
-            Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
-        ));
+        audit.assert_idle();
     }
 }
 
@@ -183,17 +172,15 @@ fn fatal_opens_report_once() {
 fn fresh_open_after_idle() {
     let counts = Failed::default();
     let runtime = settings::Config::for_profile::<Throughput>();
-    let mut reports = Reports::<_>::new(runtime, [Id::fixed::<0>()]);
     let signal = LocalGate::new();
     let gate = signal.handle();
     let audit = Report::default();
 
-    ().run(
+    Executor::stored(
         runtime,
         Mailbox::<(), (), KeyTag<0>>::new(capacity::Count::new(1)),
-        (),
-        &mut reports,
-        |(), storage, session| {
+        [Id::fixed::<0>()],
+        |storage, session| {
             let source = storage.pinned().get_ref();
             {
                 let engine = engine::Machine::<_, _, _, Bundle<Tcp, Wire, Throughput>>::prepare(
@@ -219,7 +206,7 @@ fn fresh_open_after_idle() {
                 .expect("connector installation");
 
                 PROPAGATE
-                    .run_for(session, engine, Duration::from_secs(2), |app| {
+                    .run(session, engine, Duration::from_secs(2), |app| {
                         fibers::TEST
                             .try_pause(app, Duration::from_millis(100))
                             .expect("quiet empty engine");
@@ -240,12 +227,8 @@ fn fresh_open_after_idle() {
                     .expect("application teardown");
             };
         },
-        |native| native.expect("native lifecycle"),
     );
-    reports.assert_empty();
-    assert!(matches!(audit.values(),
-        Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
-    ));
+    audit.assert_idle();
 }
 
 #[test]
@@ -256,14 +239,11 @@ fn deferred_open_retries() {
     let gate = signal.handle();
     let audit = Report::default();
     let config = settings::Config::for_profile::<Throughput>();
-    let mut reports = Reports::new(config, [Id::fixed::<1>()]);
-
-    ().run(
+    Executor::stored(
         config,
         Mailbox::<(), (), KeyTag<1>>::new(capacity::Count::new(1)),
-        (),
-        &mut reports,
-        |(), storage, core| {
+        [Id::fixed::<1>()],
+        |storage, core| {
             let source = storage.pinned().get_ref();
             let (engine, attempt) = Attempt::new(addr)
                 .build::<KeyTag<1>, _, Bundle<Tcp, DeferredWire, Throughput>, _>(
@@ -277,21 +257,17 @@ fn deferred_open_retries() {
                     core.driver(),
                 )
                 .expect("attempt admission");
-            let output = PROPAGATE.run_for(core, engine, Duration::from_secs(2), |case| {
-                fibers::TEST.try_wait(case, &gate, 1).expect("progress")
+            let output = PROPAGATE.run(core, engine, Duration::from_secs(2), |case| {
+                case.reach(&gate, 1)
             });
             let held = !source.has_room();
             let _ = attempt.cancel();
             assert!(held, "terminal attempt lease: {output:?}");
             output.expect("application lifecycle");
         },
-        |native| native.expect("native lifecycle"),
     );
-    reports.assert_empty();
     assert_eq!(gate.hits(), 1);
-    assert!(matches!(audit.values(),
-        Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
-    ));
+    audit.assert_idle();
 }
 
 #[test]
@@ -312,14 +288,11 @@ fn rejected_credit_closes() {
             let audit = Rc::new(Report::default());
             let dropped = Rc::new(Cell::new(0));
             let config = settings::Config::for_profile::<Throughput>();
-            let mut reports = Reports::new(config, [Id::fixed::<2>()]);
-
-            ().run(
+            Executor::stored(
                 config,
                 Mailbox::<(), (), KeyTag<2>>::new(capacity::Count::new(1)),
-                (),
-                &mut reports,
-                |(), storage, core| {
+                [Id::fixed::<2>()],
+                |storage, core| {
                     let source = storage.pinned().get_ref();
                     let (engine, attempt) = Attempt::new(addr)
                         .build::<KeyTag<2>, _, Bundle<Tcp, parked::Wire, Throughput>, _>(
@@ -336,24 +309,20 @@ fn rejected_credit_closes() {
                             core.driver(),
                         )
                         .expect("attempt admission");
-                    let output = PROPAGATE.run_for(core, engine, Duration::from_secs(2), |case| {
-                        fibers::TEST.try_wait(case, &closed, 1).expect("progress")
+                    let output = PROPAGATE.run(core, engine, Duration::from_secs(2), |case| {
+                        case.reach(&closed, 1)
                     });
                     let held = !source.has_room();
                     let _ = attempt.cancel();
                     assert!(held, "terminal attempt lease: {output:?}");
                     output.expect("application lifecycle");
                 },
-                |native| native.expect("native lifecycle"),
             );
-            reports.assert_empty();
             let finish = server.finish();
             assert!(finish.is_ok(), "finish receive peer");
             assert_eq!(closed.hits(), 1);
             assert_eq!(dropped.get(), 1);
-            assert!(matches!(audit.values(),
-                Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
-            ));
+            audit.assert_idle();
         },
     )
     .expect("spawn receive peer");
@@ -411,7 +380,7 @@ fn owned_plan_reused() {
                 )
                 .expect("native preparation");
             PROPAGATE
-                .run_for(session, native, Duration::from_secs(2), |app| {
+                .run(session, native, Duration::from_secs(2), |app| {
                     fibers::TEST.try_wait(app, &ready, 1)
                 })
                 .expect("service connector application teardown")
@@ -420,9 +389,7 @@ fn owned_plan_reused() {
     result.expect("service connector progress");
     reclaim1.assert_empty();
 
-    assert!(matches!(audit.values(),
-        Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
-    ));
+    audit.assert_idle();
     assert_eq!(ready.hits(), 1);
     assert_eq!(wire.opens(), 2);
     assert_eq!(resolves.get(), 1);

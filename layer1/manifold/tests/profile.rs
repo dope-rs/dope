@@ -1,3 +1,4 @@
+use std::num::NonZero;
 pub mod common;
 
 use crate::common::manifold::profile::DriverOnly;
@@ -46,9 +47,12 @@ fn datagram_domains() {
     let send = plan::Config::new(1, 1, 1).expect("one send slot");
     for (config, domain) in [
         (recv, Domain::ZERO),
-        (recv.retain_recv(1), Domain::ONE),
+        (recv.retain_slots(NonZero::<usize>::MIN), Domain::ONE),
         (send, Domain::ONE),
-        (send.retain_recv(1), Domain::fixed::<2>()),
+        (
+            send.retain_slots(NonZero::<usize>::MIN),
+            Domain::fixed::<2>(),
+        ),
     ] {
         let config = Needs::new()
             .include(plan::Plan::<KeyTag<0>>::new(config).claim())

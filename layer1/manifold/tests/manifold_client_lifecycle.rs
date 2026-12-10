@@ -48,6 +48,7 @@ use {
 };
 
 pub mod common;
+use dope_test::fibers::Reach as _;
 
 #[test]
 fn age_timeout_is_typed() {
@@ -73,31 +74,23 @@ fn age_timeout_is_typed() {
         .expect("prepare actual client layout");
 
     {
-        let mut reports = Reports::new(config, [<KeyTag<0> as route::Tag>::ROUTE]);
-        Executor((), config)
-            .try_run(&mut reports, |session| {
-                let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Profile>>(
-                    layout,
-                    catalog,
-                    handler,
-                    session.driver(),
-                )
-                .expect("native preparation");
-                session::PROPAGATE
-                    .run_for(session, host, Duration::from_secs(2), |case| {
-                        fibers::TEST
-                            .try_wait(case, &ready, 2)
-                            .expect("progress wait")
-                    })
-                    .expect("application lifecycle")
-            })
-            .expect("native lifecycle");
-        reports.assert_empty();
+        Executor::audit(config, [<KeyTag<0> as route::Tag>::ROUTE], |session| {
+            let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Profile>>(
+                layout,
+                catalog,
+                handler,
+                session.driver(),
+            )
+            .expect("native preparation");
+            session::PROPAGATE
+                .run(session, host, Duration::from_secs(2), |case| {
+                    case.reach(&ready, 2)
+                })
+                .expect("application lifecycle")
+        });
     }
 
-    assert!(matches!(audit.values(),
-        Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
-    ));
+    audit.assert_idle();
     assert_eq!(ready.hits(), 2);
     let events = events.values().expect("lifetime lifecycle observations");
     assert!(
@@ -133,41 +126,33 @@ fn drains_over_turn_limit() {
         .expect("prepare actual client layout");
 
     {
-        let mut reports = Reports::new(config, [<KeyTag<0> as route::Tag>::ROUTE]);
-        Executor((), config)
-            .try_run(&mut reports, |session| {
-                let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Balanced>>(
-                    layout,
-                    catalog,
-                    handler,
-                    session.driver(),
-                )
-                .expect("native preparation");
-                session::PROPAGATE
-                    .run_for(session, host, Duration::from_secs(2), |case| {
-                        for (index, slot) in held.iter_mut().enumerate() {
-                            fibers::TEST
-                                .try_wait(case, &ready, index as u32 + 1)
-                                .expect("connect");
-                            *slot = Some(
-                                listener
-                                    .accept_for(GUARD)
-                                    .expect("accept")
-                                    .expect("connected peer"),
-                            );
-                        }
-                    })
-                    .expect("application lifecycle")
-            })
-            .expect("native lifecycle");
-        reports.assert_empty();
+        Executor::audit(config, [<KeyTag<0> as route::Tag>::ROUTE], |session| {
+            let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Balanced>>(
+                layout,
+                catalog,
+                handler,
+                session.driver(),
+            )
+            .expect("native preparation");
+            session::PROPAGATE
+                .run(session, host, Duration::from_secs(2), |case| {
+                    for (index, slot) in held.iter_mut().enumerate() {
+                        case.reach(&ready, index as u32 + 1);
+                        *slot = Some(
+                            listener
+                                .accept_for(GUARD)
+                                .expect("accept")
+                                .expect("connected peer"),
+                        );
+                    }
+                })
+                .expect("application lifecycle")
+        });
     }
 
     assert_eq!(closed.hits(), CONNECTIONS as u32);
     assert_eq!(ready.hits(), CONNECTIONS as u32);
-    assert!(matches!(audit.values(),
-        Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
-    ));
+    audit.assert_idle();
     drop(held);
 }
 
@@ -212,10 +197,11 @@ fn shutdown_skips_discovery() {
             let watch = Watch(Rc::new(Trace::new()));
             let at = runtime.driver().driver_ref().clock().now();
             let pool = plan
-                .discover::<_, _, _, Replace, _, Bundle<Tcp, Identity, Balanced>, 1>(
+                .prepare::<_, _, _, Replace, _, Bundle<Tcp, Identity, Balanced>, 1>(
                     ingress::Plan::none(),
                     failures::Root,
                     setup,
+                    (),
                     runtime.driver(),
                 )
                 .expect("install discovery connector");
@@ -223,11 +209,10 @@ fn shutdown_skips_discovery() {
             let now = runtime.driver().driver_ref().clock().now();
             let snapshot = Snapshot::<Endpoint<u32, net::SocketAddr>, 1>::empty(Revision::new(1));
             session::PROPAGATE
-                .run_at(
+                .run(
                     runtime,
                     Limited { inner: pool },
-                    now.into(),
-                    Duration::from_secs(2),
+                    (now.into(), Duration::from_secs(2)),
                     |_| pending.set(Some(snapshot)),
                 )
                 .expect("shutdown completes with ready discovery");
@@ -276,7 +261,7 @@ fn idle_timeout_redials() {
                     )
                     .expect("native preparation");
                     session::PROPAGATE
-                        .run_for(session, host, Duration::from_secs(2), |case| {
+                        .run(session, host, Duration::from_secs(2), |case| {
                             fibers::TEST.try_wait(case, &gate, 2)
                         })
                         .expect("application lifecycle")
@@ -286,9 +271,7 @@ fn idle_timeout_redials() {
             output
         };
 
-        assert!(matches!(audit.values(),
-            Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
-        ));
+        audit.assert_idle();
         if let Some(timeout) = timeout {
             waited.expect("wait for liveness scenario");
             assert_eq!(gate.hits(), 2);

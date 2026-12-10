@@ -1,5 +1,6 @@
 use dope_core::executor::Build as _;
 use dope_core::{driver::life::creation, executor::session};
+use dope_test::fibers::Reach as _;
 use o3::alloc;
 pub mod common;
 
@@ -35,6 +36,7 @@ use dope_test::{
 };
 use o3::buffer::storage::Shared;
 
+use crate::common::contract::codec::errors::Truncated;
 use crate::common::manifold::client::{
     Report,
     finish::lifetime::{self, Lifetime},
@@ -148,9 +150,7 @@ fn startup_hides_target() {
         },
 |result| result.expect("native creation and retirement"),
 );
-    assert!(matches!(audit.values(),
-        Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
-    ));
+    audit.assert_idle();
     assert!(events.values().expect("startup observations").is_empty());
     reports.assert_empty();
 }
@@ -201,7 +201,7 @@ fn empty_keeps_quota() {
                 let plan = plan.bind(wire::Identity, hash);
                 {
                     let pool = plan.prepare::<_, _, _, _, sync::Preserve, _, env::Bundle<tcp::Tcp, wire::Identity, Balanced>, 16>(ingress::Plan::none(), failures::Root, setup, mode, snapshot, stage.driver()).expect("install side connector");
-                    session::PROPAGATE.run_for(stage, Limited { inner: pool }, Duration::from_secs(2), |app| {
+                    session::PROPAGATE.run(stage, Limited { inner: pool }, Duration::from_secs(2), |app| {
                         let progress = fibers::TEST.try_wait(app, &ready.handle(), 2);
                         for _ in 0..2 {
                             server
@@ -228,9 +228,7 @@ fn empty_keeps_quota() {
             ))
     );
     reports.assert_empty();
-    assert!(matches!(audit.values(),
-        Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
-    ));
+    audit.assert_idle();
 }
 
 #[test]
@@ -272,7 +270,7 @@ fn finish_settles_queue() {
 
             {
                 let events = Rc::new(Cell::new(Events::default()));
-                let setup = Session {
+                let setup = Session::<_, Truncated> {
                     audit: Rc::clone(&audit),
                     codec: codec::Pending::<1>,
                     errors: Rc::new(Trace::new()),
@@ -289,10 +287,8 @@ fn finish_settles_queue() {
                     random::HashState::new(stage.driver(), health::Domain::for_id(0));
                 let result = {
                     let pool = plan.bind(wire::Identity, hash).prepare::<_, _, _, _, sync::Preserve, _, env::Bundle<tcp::Tcp, wire::Identity, Balanced>, 16>(ingress::Plan::none(), failures::Root, setup, Enabled::new(registry), snapshot, stage.driver()).expect("install side client");
-                    session::PROPAGATE.run_for(stage, Limited { inner: pool }, Duration::ZERO, |app| {
-                        fibers::TEST
-                                .try_wait(app, &joined, 2)
-                                .expect("primary connections");
+                    session::PROPAGATE.run(stage, Limited { inner: pool }, Duration::ZERO, |app| {
+                        app.reach(&joined, 2);
                         let observed = Events::snapshot(&events);
                         let [first, second] = observed.conn.as_slice() else {
                             panic!("two primary targets");
@@ -338,9 +334,7 @@ fn finish_settles_queue() {
 |result| result.expect("native creation and retirement"),
 );
     reports.events().expect("valid reclaim observations");
-    assert!(matches!(audit.values(),
-        Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
-    ));
+    audit.assert_idle();
     for _ in 0..2 {
         server
             .accept_for(GUARD)
@@ -397,7 +391,7 @@ fn cancel_bounds_retry() {
             let result = {
                 let events = Rc::new(Cell::new(Events::default()));
                 let errors = Rc::new(Trace::new());
-                let setup = Session {
+                let setup = Session::<_, Truncated> {
                     audit: Rc::clone(&audit),
                     codec: codec::Pending::<1>,
                     errors: Rc::clone(&errors),
@@ -414,7 +408,7 @@ fn cancel_bounds_retry() {
                     random::HashState::new(stage.driver(), health::Domain::for_id(0));
                 let result = {
                     let pool = plan.bind(wire::Identity, hash).prepare::<_, _, _, _, sync::Preserve, _, env::Bundle<tcp::Tcp, wire::Identity, Balanced>, 16>(ingress::Plan::none(), failures::Root, setup, Enabled::new(registry), snapshot, stage.driver()).expect("install side connector");
-                    session::PROPAGATE.run_for(stage,
+                    session::PROPAGATE.run(stage,
                         Retry::new(pool, registry, &events, done.handle(), &audit),
                         Duration::from_secs(2),
                         |app| fibers::TEST.try_wait(app, &done.handle(), 4),
@@ -430,9 +424,7 @@ fn cancel_bounds_retry() {
 |result| result.expect("native creation and retirement"),
 );
     reports.assert_empty();
-    assert!(matches!(audit.values(),
-        Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
-    ));
+    audit.assert_idle();
     for _ in 0..2 {
         server
             .accept_for(GUARD)
@@ -512,13 +504,9 @@ fn run<const EAGER: bool>(
                 let plan = plan.bind(wire, hash);
                 {
                     let pool = plan.prepare::<_, _, _, _, sync::Preserve, _, env::Bundle<tcp::Tcp, wire::Identity, Balanced>, 16>(ingress::Plan::none(), failures::Root, setup, mode, snapshot, stage.driver()).expect("install side connector");
-                    session::PROPAGATE.run_for(stage, pool, Duration::from_secs(2), |app| {
-                        fibers::TEST
-                                .try_wait(app, &conn, 1)
-                                .expect("primary connection");
-                        fibers::TEST
-                                .try_wait(app, &done, 1)
-                                .expect("side request");
+                    session::PROPAGATE.run(stage, pool, Duration::from_secs(2), |app| {
+                        app.reach(&conn, 1);
+                        app.reach(&done, 1);
                     })
                 }
             };
@@ -528,8 +516,6 @@ fn run<const EAGER: bool>(
     );
     reclaim1.assert_empty();
 
-    assert!(matches!(audit.values(),
-        Ok((faults, [Some(0), Some(0)])) if faults.is_empty()
-    ));
+    audit.assert_idle();
     assert_eq!((conn.hits(), done.hits(), closed.hits()), (1, 1, 1));
 }

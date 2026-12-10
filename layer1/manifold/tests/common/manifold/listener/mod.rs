@@ -154,6 +154,14 @@ where
         let mut this = owner.project();
         let accept = matches!(done.as_ref(), Kind::Accept(_));
         let tuning = matches!(done.as_ref(), Kind::Tuning(_));
+        let pending = match (&*this.at, done.as_ref()) {
+            (CancelAt::Tuning, Kind::Accept(event)) => event
+                .data()
+                .as_ref()
+                .ok()
+                .map(|fd| fd.ready_handle().target().key()),
+            _ => None,
+        };
         let cancel = match this.at {
             CancelAt::Tuning => tuning,
             CancelAt::Send => matches!(done.as_ref(), Kind::Send(_)),
@@ -185,6 +193,12 @@ where
             turn.reborrow(),
             &mut *driver,
         );
+        if let Some(key) = pending {
+            assert_eq!(
+                driver.driver_ref().ready().try_activate(key),
+                Err(schedule::ready::Stale)
+            );
+        }
         if accept
             && matches!(result, ControlFlow::Continue(()))
             && this.listener.as_ref().get_ref().len() > before
@@ -267,8 +281,9 @@ impl dope_net::Listen for Native {
         addr: &SocketAddr,
         cap: socket::Backlog,
         config: &Self::ListenerConfig,
+        options: &mut Set,
     ) -> Result<(Descriptor<'d>, SocketAddr), dope_net::BindingError> {
-        <Tcp as dope_net::Listen>::bind(driver, addr, cap, config)
+        <Tcp as dope_net::Listen>::bind(driver, addr, cap, config, options)
     }
 
     fn adopt<'d>(

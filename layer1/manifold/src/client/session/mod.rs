@@ -99,7 +99,10 @@ where
     type Codec: codec::Codec;
     type Pending: response::Resume<'d, Self, Self::ConnState, ID>;
 
-    fn received(
+    /// Admit framed input after staging and admit remote EOF before decoding it.
+    const DRIVER_ADMISSION: bool = false;
+
+    fn received<const FRESH: bool>(
         &mut self,
         receipt: <Self::Observation as Observation<'d, Self, Self::ConnState, ID>>::Receipt,
         _: bool,
@@ -244,6 +247,15 @@ where
         work: &mut A,
         duplex: bool,
     ) -> Result<bool, Failure> {
+        const { assert!(!N::DRIVER_ADMISSION) };
+        self.prepare(work, duplex)
+    }
+
+    pub(in crate::client) fn prepare(
+        &mut self,
+        work: &mut impl work::Admission,
+        duplex: bool,
+    ) -> Result<bool, Failure> {
         let source = self.input.0.edit().0;
         if duplex && let codec::Received::Staged { target, .. } = &mut source.received {
             *target = None;
@@ -262,9 +274,8 @@ where
         grant
     }
 
-    pub fn preserve(&mut self) -> Result<(), Failure> {
-        self.input.0.edit().0.preserve(None)?;
-        Ok(())
+    pub fn preserve(&mut self) -> Result<bool, Failure> {
+        self.input.0.edit().0.preserve(None)
     }
 
     pub fn wait(&mut self, target: Option<usize>) -> Result<bool, Failure> {

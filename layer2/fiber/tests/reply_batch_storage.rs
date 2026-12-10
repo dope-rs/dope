@@ -1,16 +1,14 @@
-use dope::core::driver::route::{KeyTag, indices::SlotIndex};
 use dope::core::driver::schedule::{clock, ready::Readiness};
 use dope::core::driver::settings::Config;
 use dope::core::executor::Build as _;
 use dope::core::executor::task::context::Context;
 use dope::manifold::timing::Throughput;
-use dope_fiber::reply;
 use dope_fiber::reply::retain::Reservation;
+use dope_fiber::reply::{self, raw::Receiver};
 use dope_fiber::reply::{Work, layout, recv::Accepted, usage};
-use dope_test::reclaim::Events;
-use o3::base::cell::region;
-use o3::base::num::Epoch;
-use std::{num::NonZero, task::Poll, time::Instant};
+use dope_test::{fibers::Harness, reclaim::Events};
+use o3::base::cell::brand;
+use std::{num::NonZero, pin, task::Poll, time::Instant};
 
 pub mod common;
 use common::storage::replies::{
@@ -22,7 +20,7 @@ use common::storage::replies::{
 fn refunds_unpublished() {
     use dope_fiber::reply::input::Target;
     let bytes = b"sample";
-    region::Token::scope(|mut token| {
+    brand::Identity::scope_pinned(pin::pin!(()), |_, (mut token, mut issue), _| {
         let layout =
             layout::Layout::bounded(capacity(1, 1, 1, bytes.len(), 2)).expect("reply layout");
         let arena = reply::raw::Storage::<Span<'_>, usage::Counted>::try_new(layout, token.proof())
@@ -33,7 +31,7 @@ fn refunds_unpublished() {
             .try_lane(reply::raw::LaneIndex::ZERO)
             .expect("reply lane");
         let mut batch = {
-            let reply = reply::raw::Receiver::try_new(lane, &mut token, [Accepted::Complete], ())
+            let reply = Receiver::try_new(lane, &mut token, &mut issue, [Accepted::Complete], ())
                 .expect("reply");
             let mut selected = reply::raw::Push::new(lane, &mut token);
             let Ok(Target::Collected(input)) = selected.input() else {
@@ -88,12 +86,7 @@ fn retains_terminal() {
             let (_, context, control) = core.split();
             let turn = control.begin_at(clock::Sample::new(Instant::now()));
             let driver = context.context();
-            let site = driver.driver_ref();
-            let target = site
-                .targets::<KeyTag<0>>()
-                .bind(SlotIndex::ZERO, Epoch::INITIAL)
-                .dispatch();
-            let ready = site.ready().make_slot(target).expect("reply wake slot");
+            let ready = Harness::try_root(driver.driver_ref()).expect("reply wake slot");
             let layout = layout::Layout::bounded(capacity(1, 4, 3, 3 * SCALAR.len(), 3))
                 .expect("reply layout");
             let arena = reply::raw::Storage::try_new(layout, driver.region_token().proof())
@@ -104,13 +97,9 @@ fn retains_terminal() {
                 .try_lane(reply::raw::LaneIndex::ZERO)
                 .expect("reply lane");
             let batch = {
-                let response = reply::raw::Receiver::try_new(
-                    lane,
-                    driver.region_token(),
-                    [Accepted::Complete],
-                    (),
-                )
-                .expect("reply attachment");
+                let (token, issue) = driver.regions_mut();
+                let response = Receiver::try_new(lane, token, issue, [Accepted::Complete], ())
+                    .expect("reply attachment");
                 {
                     let mut cx = Context::new(ready.target(), turn.turn().app(), &mut *driver);
                     let wake = cx.completion();
@@ -144,28 +133,19 @@ fn retains_terminal() {
 
             assert!(matches!(arena.work(), Work::Idle));
             assert_eq!(batch.iter().next().expect("retained row").bytes, SCALAR);
+            let (token, issue) = driver.regions_mut();
             {
-                let empty = reply::raw::Receiver::try_new(
-                    lane,
-                    driver.region_token(),
-                    [Accepted::Complete],
-                    (),
-                )
-                .expect("empty");
-                reply::raw::Push::new(lane, driver.region_token()).complete();
+                let empty =
+                    Receiver::try_new(lane, token, issue, [Accepted::Complete], ()).expect("empty");
+                reply::raw::Push::new(lane, token).complete();
                 assert!(matches!(
-                    unsafe { empty.poll_all(driver.region_token(), None) },
+                    unsafe { empty.poll_all(token, None) },
                     Poll::Ready(Ok(batch)) if batch.len().get() == 0
                 ));
             }
             let error = {
-                let failed = reply::raw::Receiver::try_new(
-                    lane,
-                    driver.region_token(),
-                    [Accepted::Complete],
-                    (),
-                )
-                .expect("failed");
+                let failed = Receiver::try_new(lane, token, issue, [Accepted::Complete], ())
+                    .expect("failed");
                 {
                     let mut cx = Context::new(ready.target(), turn.turn().app(), &mut *driver);
                     let wake = cx.completion();
@@ -195,13 +175,9 @@ fn retains_terminal() {
             drop(error);
             assert_eq!(values.count(), 0);
             drop(batch);
-            let ordinary = reply::raw::Receiver::try_new(
-                lane,
-                driver.region_token(),
-                [Accepted::Collected],
-                (),
-            )
-            .expect("ordinary");
+            let (token, issue) = driver.regions_mut();
+            let ordinary =
+                Receiver::try_new(lane, token, issue, [Accepted::Collected], ()).expect("ordinary");
             {
                 let mut cx = Context::new(ready.target(), turn.turn().app(), &mut *driver);
                 let wake = cx.completion();
@@ -234,7 +210,7 @@ fn retains_terminal() {
 fn drains_visited() {
     for stop in [2, 4] {
         let source = Drops::new();
-        region::Token::scope(|mut token| {
+        brand::Identity::scope_pinned(pin::pin!(()), |_, (mut token, mut issue), _| {
             let layout = layout::Layout::bounded(capacity(1, 1, 4, 4, 4)).expect("reply layout");
             let arena = reply::raw::Storage::try_new(layout, token.proof())
                 .expect("reply storage")
@@ -245,7 +221,7 @@ fn drains_visited() {
                 .expect("reply lane");
             let mut batch = {
                 let reply =
-                    reply::raw::Receiver::try_new(lane, &mut token, [Accepted::Complete], ())
+                    Receiver::try_new(lane, &mut token, &mut issue, [Accepted::Complete], ())
                         .expect("reply");
                 for _ in 0..4 {
                     assert!(

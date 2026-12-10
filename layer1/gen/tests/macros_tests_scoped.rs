@@ -12,34 +12,19 @@ use engine::core::executor::task::Ready;
 use crate::common::{fibers::Scoped, macros};
 
 #[test]
-fn repeated_awaits() {
+fn scoped_fibers_complete() {
     ().run(
         native::CONFIG,
         (),
         (),
         &mut native::Report,
         |_, _, sess| {
-            let result = PROPAGATE.run_for(sess, macros::Dispatcher::default(), TIMEOUT, |app| {
-                let output = app.drive(sum_repeated()).expect("repeated fiber stalled");
-                assert_eq!(output, 10)
-            });
-            assert!(result.is_ok(), "application teardown");
-        },
-        |result| {
-            assert!(result.is_ok(), "{result:?}");
-        },
-    );
-}
+            let result = PROPAGATE.run(sess, macros::Dispatcher::default(), TIMEOUT, |app| {
+                let output = app
+                    .drive((), sum_repeated())
+                    .expect("repeated fiber stalled");
+                assert_eq!(output, 10);
 
-#[test]
-fn impl_lifetime() {
-    ().run(
-        native::CONFIG,
-        (),
-        (),
-        &mut native::Report,
-        |_, _, sess| {
-            let result = PROPAGATE.run_for(sess, macros::Dispatcher::default(), TIMEOUT, |app| {
                 let value = String::from("application-scope");
                 let scoped = Scoped {
                     value: &value,
@@ -47,7 +32,7 @@ fn impl_lifetime() {
                 };
                 let fiber = scoped.ready();
                 {
-                    let output = app.drive(fiber).expect("scoped fiber stalled");
+                    let output = app.drive((), fiber).expect("scoped fiber stalled");
                     assert_eq!(output, value)
                 }
             });

@@ -1,3 +1,4 @@
+use std::mem::MaybeUninit;
 use std::net::IpAddr;
 use {
     dope_core::driver::{self, Seed, route},
@@ -6,7 +7,7 @@ use {
         network::{
             conn::egress::exec::Fallible,
             listener::{
-                conn::{self, write},
+                conn::write,
                 handler::{Application, events, failures},
             },
             wire::Identity,
@@ -14,7 +15,7 @@ use {
     },
     dope_test::harness::signals::Gate,
     o3::buffer::{bytes::TryRetain, resident, storage, write::Sink as _},
-    std::{convert, mem::MaybeUninit, pin::Pin},
+    std::{convert, pin::Pin},
 };
 
 pub struct Drain {
@@ -26,6 +27,7 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Drain {
     type Build = convert::Infallible;
     type Conn = ();
     type Wire = Identity;
+    type Native = crate::common::Fixed;
     type WireFailure = failures::Close;
     type Activity = ();
     type Closing = events::Enabled;
@@ -38,6 +40,7 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Drain {
         self: Pin<&Self>,
         _: &Seed,
         _: Option<&IpAddr>,
+        _: &(),
     ) -> Result<Self::Conn, Self::Build> {
         Ok(())
     }
@@ -45,16 +48,7 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Drain {
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         _: &mut (),
-        mut conn: conn::Ctx<
-            '_,
-            'w,
-            'd,
-            ID,
-            Identity,
-            storage::Shared<resident::State<'d>>,
-            (),
-            Fallible,
-        >,
+        mut conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
         chunk: R,
         driver: &mut driver::Local<'d>,
     ) -> Outcome
@@ -63,12 +57,12 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Drain {
     {
         assert!(!chunk.as_ref().is_empty());
         let payload = &self.as_ref().get_ref().payload;
-        let mut slot = MaybeUninit::uninit();
+        let mut backing = MaybeUninit::uninit();
         assert!(
-            match write::raw::Output::try_prefix(&mut conn, driver, &mut slot) {
+            match write::raw::Turn::try_prefix(&mut conn, driver, &mut backing) {
                 Ok(mut output) => {
                     assert!(output.get_mut().header().write_slice(payload).is_ok());
-                    write::raw::Output::finish(output, write::End::Close);
+                    drop(write::raw::Turn::finish(output, write::End::Close));
                     true
                 }
                 Err(_) => false,

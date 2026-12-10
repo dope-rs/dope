@@ -15,24 +15,24 @@ pub struct Buffer<const CAP: usize> {
 }
 
 impl<const CAP: usize> send::Store for Buffer<CAP> {
-    fn as_slice(&self) -> &[u8] {
-        self.bytes.as_ref()
+    fn view(&self) -> transfer::View<'_> {
+        transfer::View::prefix(self.bytes.as_ref())
     }
 
     fn release(_: slot::Occupied<'_, Self>) -> send::Availability {
         send::Availability::Unchanged
     }
-}
-
-impl<const CAP: usize> send::Consume for Buffer<CAP> {
-    fn consume_max(&mut self, max: transfer::Len) {
-        let amount = transfer::Len::prefix(self.bytes.len(), max);
-        let used = amount.into_raw();
-        let len = self.bytes.len();
-        self.bytes.backing_mut().copy_within(used..len, 0);
-        self.bytes.truncate(len - used);
+    fn consume(done: send::Complete<'_, Self>) -> &mut Self {
+        let (store, sent, left) = done.into_parts();
+        let used = sent.into_raw();
+        let left = left.map_or(0, |len| len.widen().get());
+        store.bytes.backing_mut().copy_within(used..used + left, 0);
+        store.bytes.truncate(left);
+        store
     }
 }
+
+impl<const CAP: usize> send::Consume for Buffer<CAP> {}
 
 impl<const CAP: usize> Buffer<CAP> {
     pub(crate) fn prepare<'a, I: send::Source<'a>>(&mut self, input: &mut progress::Input<'a, I>) {

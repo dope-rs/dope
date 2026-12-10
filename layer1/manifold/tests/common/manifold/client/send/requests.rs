@@ -1,4 +1,4 @@
-use crate::common::scenario::case::attempt::settle;
+use crate::common::{Source, scenario::case::attempt::settle};
 use dope_manifold::client::app::SendEvents;
 use dope_manifold::network::conn::egress::metadata::Queue;
 use std::{cell::Cell, net::SocketAddr, rc::Rc};
@@ -8,21 +8,18 @@ use dope_manifold::{
     app::receive::{self, limits::Retention},
     client::{
         app::{self, Application, connect::Full, failure::Observed, request, resume},
-        attempt::{self, queue::mailbox},
         close::{self, Reason},
-        conn::{self, open::Exhaustion},
-        session,
+        conn, session,
     },
     network::{
         conn::egress,
         wire::{Identity, receive::Chunk},
     },
 };
-use dope_net::tcp::Tcp;
 use dope_test::harness::{observe::Trace, signals::Gate};
 use o3::{base::cell::region, buffer::storage::Shared, depot::queue::pool::fair, mem::slot};
 
-use crate::common::manifold::client::{self, Error::Send, Report, send::Error};
+use crate::common::manifold::client::{self, Case, Error::Send, send::Error};
 
 pub struct Requests<'d> {
     pub(crate) pending: fair::Lanes<'d, egress::NonEmpty<Shared>, usize>,
@@ -34,7 +31,6 @@ pub struct Requests<'d> {
 }
 
 pub struct Lane<'d> {
-    pub(crate) audit: Rc<Report>,
     pub(crate) requests: Requests<'d>,
     pub(crate) conn: Gate,
     pub(crate) moved: Gate,
@@ -45,7 +41,7 @@ impl Lane<'_> {
     const REQUESTS: [usize; 4] = [5, 5, 8, 5];
 }
 
-impl<'d> SendEvents<'d, Shared, KeyTag<0>> for &mut Lane<'d> {
+impl<'d> SendEvents<'d, Shared, KeyTag<0>> for &mut Case<Lane<'d>> {
     fn sent(
         self,
         _: conn::Id<'d, KeyTag<0>>,
@@ -53,7 +49,7 @@ impl<'d> SendEvents<'d, Shared, KeyTag<0>> for &mut Lane<'d> {
         _: &mut region::Token<region::Identity<'d, 1>>,
     ) {
         match pending {
-            egress::Pending::Absent => self.sent.hit(),
+            egress::Pending::Absent => self.state.sent.hit(),
             egress::Pending::Present => {}
         }
     }
@@ -68,7 +64,7 @@ impl<'d> SendEvents<'d, Shared, KeyTag<0>> for &mut Lane<'d> {
     }
 }
 
-impl<'w, 'd: 'w> Application<'w, 'd, Identity> for Lane<'d> {
+impl<'w, 'd: 'w> Application<'w, 'd, Identity> for Case<Lane<'d>> {
     type Connect = Full;
     type ConnState = ();
     type Continuation = resume::Complete;
@@ -100,15 +96,15 @@ impl<'w, 'd: 'w> Application<'w, 'd, Identity> for Lane<'d> {
         driver: &mut driver::Local<'d>,
     ) {
         let index = proof.connection().index().into_usize();
-        if !self.requests.assigned[index].get() {
+        if !self.state.requests.assigned[index].get() {
             self.audit.faults.record(Send(Error::Unassigned(index)));
         }
-        let Some(lane) = self.requests.pending.bind(index) else {
+        let Some(lane) = self.state.requests.pending.bind(index) else {
             self.audit.faults.record(Send(Error::Lane(index)));
             return;
         };
         let view = lane.view(&driver.regions().0);
-        if let Some(value) = view.front() {
+        if let Some(value) = view.iter().next() {
             self.audit.faults.record(Send(Error::Pending {
                 index,
                 bytes: value.as_inner().len(),
@@ -118,7 +114,7 @@ impl<'w, 'd: 'w> Application<'w, 'd, Identity> for Lane<'d> {
     }
 }
 
-impl<'w, 'd: 'w> app::Owned<'w, 'd, Identity> for Lane<'d> {
+impl<'w, 'd: 'w> app::Owned<'w, 'd, Identity> for Case<Lane<'d>> {
     const RETENTION: Retention = Retention::NONE;
 
     fn chunk(
@@ -132,7 +128,7 @@ impl<'w, 'd: 'w> app::Owned<'w, 'd, Identity> for Lane<'d> {
     }
 }
 
-impl<'w, 'd: 'w> app::Requests<'w, 'd, Identity> for Lane<'d> {
+impl<'w, 'd: 'w> app::Requests<'w, 'd, Identity> for Case<Lane<'d>> {
     fn drain(
         &self,
         _: &mut session::Connection<'w, 'd, KeyTag<0>, Self, Identity>,
@@ -140,13 +136,13 @@ impl<'w, 'd: 'w> app::Requests<'w, 'd, Identity> for Lane<'d> {
         _: &mut region::Token<region::Identity<'d, 1>>,
     ) {
         let index = requests.connection().index().into_usize();
-        let assigned = &self.requests.assigned[index];
-        let Some(lane) = self.requests.pending.bind(index) else {
+        let assigned = &self.state.requests.assigned[index];
+        let Some(lane) = self.state.requests.pending.bind(index) else {
             self.audit.faults.record(Send(Error::Lane(index)));
             return;
         };
         if !assigned.get() {
-            let position = self.requests.next.get();
+            let position = self.state.requests.next.get();
             let length = Lane::REQUESTS[position];
             let marker = b'0' + index as u8;
             let value = match Shared::try_from(&mut vec![marker; length]) {
@@ -172,14 +168,14 @@ impl<'w, 'd: 'w> app::Requests<'w, 'd, Identity> for Lane<'d> {
                     return;
                 }
             };
-            self.requests.next.set(position + 1);
+            self.state.requests.next.set(position + 1);
             *permit.state_mut(requests.region()) = length;
             permit.insert::<false, 0>(requests.region(), value);
             assigned.set(true);
         }
         let (length, weight) = {
             let view = lane.view(requests.region());
-            let Some(value) = view.front() else {
+            let Some(value) = view.iter().next() else {
                 return;
             };
             (value.as_inner().len(), *view.state().value())
@@ -189,26 +185,29 @@ impl<'w, 'd: 'w> app::Requests<'w, 'd, Identity> for Lane<'d> {
             self.audit.faults.record(client::Error::Admit(cause));
             return;
         }
+        assert!(matches!(result, Ok(progress) if progress.is_ready() == released));
         if released {
             assert_eq!(weight, length);
-            self.requests.order.record(length);
-            let Some((_, addr)) = self.requests.peers[index] else {
+            self.state.requests.order.record(length);
+            let Some((_, addr)) = self.state.requests.peers[index] else {
                 self.audit.faults.record(Send(Error::Endpoint(index)));
                 return;
             };
-            self.requests.admitted.record((addr, b'0' + index as u8));
-            self.moved.hit();
+            self.state
+                .requests
+                .admitted
+                .record((addr, b'0' + index as u8));
+            self.state.moved.hit();
         }
     }
 }
 
-impl<'source, 'w, 'd: 'w>
-    app::Connected<'w, 'd, Identity, KeyTag<0>, &'source mailbox::Domain<'d, Tcp, u64, ()>>
-    for Lane<'d>
+impl<'source, 'w, 'd: 'w> app::Connected<'w, 'd, Identity, KeyTag<0>, Source<'source, 'd, u64>>
+    for Case<Lane<'d>>
 {
     fn connect(
         &mut self,
-        opened: conn::Activation<'_, 'd, KeyTag<0>, &'source mailbox::Domain<'d, Tcp, u64, ()>>,
+        opened: conn::Activation<'_, 'd, KeyTag<0>, Source<'source, 'd, u64>>,
         _: &mut (),
         _: &conn::Closing,
         _: Queue<'_, 'd, Shared>,
@@ -224,37 +223,7 @@ impl<'source, 'w, 'd: 'w>
                 return;
             }
         };
-        self.requests.peers[conn.index().into_usize()] = Some((conn, addr));
-        self.conn.hit();
-    }
-}
-
-impl<'source, 'w, 'd: 'w>
-    app::Failed<'w, 'd, Identity, KeyTag<0>, &'source mailbox::Domain<'d, Tcp, u64, ()>>
-    for Lane<'d>
-{
-    fn failed(
-        &mut self,
-        done: attempt::Completion<'_, 'd, KeyTag<0>, &'source mailbox::Domain<'d, Tcp, u64, ()>>,
-        cause: attempt::ConnectFault,
-        _: &mut driver::Local<'d>,
-    ) {
-        settle(done, &self.audit.faults);
-        self.audit.faults.record(client::Error::Connect(cause));
-    }
-}
-
-impl<'source, 'w, 'd: 'w>
-    app::Exhausted<'w, 'd, Identity, KeyTag<0>, &'source mailbox::Domain<'d, Tcp, u64, ()>>
-    for Lane<'d>
-{
-    fn exhaust(
-        &mut self,
-        done: attempt::Completion<'_, 'd, KeyTag<0>, &'source mailbox::Domain<'d, Tcp, u64, ()>>,
-        cause: Exhaustion,
-        _: &mut driver::Local<'d>,
-    ) {
-        settle(done, &self.audit.faults);
-        self.audit.faults.record(client::Error::Open(cause));
+        self.state.requests.peers[conn.index().into_usize()] = Some((conn, addr));
+        self.state.conn.hit();
     }
 }

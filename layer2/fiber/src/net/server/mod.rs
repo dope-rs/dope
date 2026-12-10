@@ -5,10 +5,10 @@ use crate::{
             creation, env,
             receive::{self, Failure},
         },
-        network::listener::{self, conn, handler},
+        network::listener::{self, conn, handler, native},
         timing,
     },
-    net::port::{active::Activation, table::Table},
+    net::port::{Activation, table::Table},
     wait,
 };
 use dope::{
@@ -128,6 +128,7 @@ where
             'd,
             ID,
             Wire = W,
+            Native = native::Fixed,
             Egress = storage::Shared<resident::State<'d>>,
             EgressTag = (),
             EgressMode = Fallible,

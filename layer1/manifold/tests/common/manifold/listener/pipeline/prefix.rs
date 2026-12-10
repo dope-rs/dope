@@ -7,10 +7,7 @@ use {
         network::{
             conn::egress::{self, exec, reserve::exact},
             listener::{
-                conn::{
-                    self,
-                    write::{self, body, error},
-                },
+                conn::write::{self, body, error},
                 handler::{self, events, failures},
             },
             wire::Identity,
@@ -82,6 +79,7 @@ impl<'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for Prefi
     type Conn = State;
     type Build = Infallible;
     type Wire = Identity;
+    type Native = crate::common::Fixed;
     type WireFailure = failures::Close;
     type Activity = events::Enabled;
     type Closing = events::Enabled;
@@ -94,6 +92,7 @@ impl<'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for Prefi
         self: Pin<&Self>,
         _: &Seed,
         _: Option<&IpAddr>,
+        _: &(),
     ) -> Result<Self::Conn, Self::Build> {
         Ok(State::Fresh)
     }
@@ -101,16 +100,7 @@ impl<'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for Prefi
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         state: &mut State,
-        mut conn: conn::Ctx<
-            '_,
-            'w,
-            'd,
-            ID,
-            Identity,
-            storage::Shared<resident::State<'d>>,
-            (),
-            exec::Guaranteed<bound::AtMost<0>>,
-        >,
+        mut conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
         chunk: R,
         driver: &mut driver::Local<'d>,
     ) -> receive::Outcome
@@ -144,16 +134,7 @@ impl<'w, 'd: 'w, ID: route::Identity> events::Activity<'w, 'd, ID, Self> for Pre
     fn wake(
         self: Pin<&mut Self>,
         state: &mut State,
-        mut conn: conn::Ctx<
-            '_,
-            'w,
-            'd,
-            ID,
-            Identity,
-            storage::Shared<resident::State<'d>>,
-            (),
-            exec::Guaranteed<bound::AtMost<0>>,
-        >,
+        mut conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
         driver: &mut driver::Local<'d>,
         reason: events::Wake,
     ) {
@@ -162,9 +143,10 @@ impl<'w, 'd: 'w, ID: route::Identity> events::Activity<'w, 'd, ID, Self> for Pre
                 return;
             }
             let measure = Tracker::begin();
-            let mut slot = MaybeUninit::uninit();
             let cancel = conn.id().index().into_usize() == 1;
-            let result = match write::raw::Output::try_new(&mut conn, driver, &mut slot) {
+            let mut backing = MaybeUninit::uninit();
+            let result = match write::raw::Turn::try_admit::<false>(&mut conn, driver, &mut backing)
+            {
                 Ok(mut output) => {
                     assert!(output.get_mut().header().write_byte(b'B').is_ok());
                     *state = State::Done;
@@ -172,13 +154,13 @@ impl<'w, 'd: 'w, ID: route::Identity> events::Activity<'w, 'd, ID, Self> for Pre
                         drop(output);
                     } else {
                         assert!(
-                            write::raw::Output::try_publish(
-                                write::raw::Output::stage(
+                            write::raw::Staged::try_publish(
+                                write::raw::Turn::stage(
                                     output,
                                     storage::Shared::<resident::State<'_>>::from(&b"C"[..])
                                 ),
                                 (),
-                                write::End::Close,
+                                write::End::Close
                             )
                             .is_ok()
                         );

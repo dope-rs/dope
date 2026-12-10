@@ -10,7 +10,7 @@ use {
         executor::session::PROPAGATE,
         io::{fd::outbound::Reserved, socket::option},
     },
-    dope_test::reclaim::{Events, Reports},
+    dope_test::reclaim::Reports,
     o3::{buffer::storage::Shared, mem::slot},
     std::{cell::Cell, mem::MaybeUninit, net::SocketAddr, ptr, time::Duration},
 };
@@ -104,7 +104,7 @@ fn retries_creation_cancel() {
             assert!(pool.has_retries(), "full cancellation remains queued");
             let mut released = 0;
             assert!(matches!(
-                PROPAGATE.run_for(
+                PROPAGATE.run(
                     core,
                     common::oneshot::Owner {
                         pool: &mut pool,
@@ -206,7 +206,8 @@ fn oneshot_option_failure() {
                     pool: &mut pool,
                     observed: &observed,
                 },
-                |app| app.drive_on(Duration::from_secs(5), Until(|| observed.get().is_some())),
+                (),
+                |app| app.drive(Duration::from_secs(5), Until(|| observed.get().is_some())),
             );
             assert!(
                 matches!(result, Ok(Ok(()))),
@@ -235,77 +236,66 @@ fn oneshot_rejects_outside() {
     use dope_manifold::network::conn::oneshot::{Progress, Rejection};
     use o3::base::time::Positive;
 
-    {
-        let mut reports = Events(Vec::new());
-        Executor((), settings::Config::for_profile::<Profile>())
-            .try_run(&mut reports, |core| {
-                let (_, driver, _) = core.split();
-                let cap = settings::FileSlots::fixed::<0, 1>().outbound();
-                let held = Reserved::<Route>::try_new(driver.context(), cap)
-                    .expect("oneshot descriptor reservation");
-                let mut pool =
-                    oneshot::raw::Pool::<Route, Box<u32>, socket::Inet, Shared>::prepare(
-                        Edge::from(conn::Capacity::fixed::<1>()),
-                        cap,
-                        driver.context(),
-                    )
-                    .expect("oneshot storage");
-                let outside = SlotIndex::from(1_u16);
-                let cause = cap.excludes(outside).expect("excluded local position");
-                assert_eq!(pool.try_cancel(outside, &mut *driver).err(), Some(cause));
-                assert!(matches!(
-                    pool.try_cancel(SlotIndex::ZERO, &mut *driver),
-                    Ok(Progress::Idle)
-                ));
-                let mut cursor = u32::MAX;
-                assert!(pool.cancel_next(&mut cursor, &mut *driver).is_none());
-                assert_eq!(cursor, u32::MAX);
+    Executor((), settings::Config::for_profile::<Profile>())
+        .try_clean(|core| {
+            let (_, driver, _) = core.split();
+            let cap = settings::FileSlots::fixed::<0, 1>().outbound();
+            let held = Reserved::<Route>::try_new(driver.context(), cap)
+                .expect("oneshot descriptor reservation");
+            let mut pool = oneshot::raw::Pool::<Route, Box<u32>, socket::Inet, Shared>::prepare(
+                Edge::from(conn::Capacity::fixed::<1>()),
+                cap,
+                driver.context(),
+            )
+            .expect("oneshot storage");
+            let outside = SlotIndex::from(1_u16);
+            let cause = cap.excludes(outside).expect("excluded local position");
+            assert_eq!(pool.try_cancel(outside, &mut *driver).err(), Some(cause));
+            assert!(matches!(
+                pool.try_cancel(SlotIndex::ZERO, &mut *driver),
+                Ok(Progress::Idle)
+            ));
+            let mut cursor = u32::MAX;
+            assert!(pool.cancel_next(&mut cursor, &mut *driver).is_none());
+            assert_eq!(cursor, u32::MAX);
 
-                let addr = SocketAddr::from(([127, 0, 0, 1], 32123));
-                let payload = Shared::try_copy(b"original-request-payload").expect("payload");
-                let bytes = payload.as_ref().as_ptr();
-                let owner = Box::new(73);
-                let original = ptr::from_ref(&*owner);
-                let window = Positive::from_secs::<7>();
-                let until = driver.driver_ref().clock().now().clamp_add(window);
-                let mut request = MaybeUninit::uninit();
-                let request = slot::raw::Vacant::new(&mut request).insert(oneshot::Request {
-                    address: socket::Inet::from(&addr),
-                    options: option::Set::EMPTY,
-                    authority: owner,
-                    payload,
-                    connect_deadline: until,
-                    send_window: window,
-                });
-                let result = pool.try_send(&held, outside, request, driver.context());
-                let (request, actual) = match result {
-                    Err((request, Rejection::Outside(cause))) => {
-                        Some((request.into_inner(), cause))
-                    }
-                    _ => None,
-                }
-                .expect("outside request must fail before submission");
-                assert_eq!(actual, cause);
-                assert_eq!(ptr::from_ref(&*request.authority), original);
-                assert_eq!(*request.authority, 73);
-                assert_eq!(request.payload.as_ref().as_ptr(), bytes);
-                assert_eq!(request.payload.as_ref(), b"original-request-payload");
-                assert_eq!(
-                    socket::Prepared::view(&request.address).into_std().ok(),
-                    Some(addr)
-                );
-                assert_eq!(request.connect_deadline.into_raw(), until.into_raw());
-                assert_eq!(request.send_window, window);
-                assert!(!pool.has_io());
-                assert!(pool.earliest().is_none());
-            })
-            .expect("native lifecycle");
-        assert!(
-            reports.0.is_empty(),
-            "unexpected reclaimed operations: {:?}",
-            reports.0
-        );
-    };
+            let addr = SocketAddr::from(([127, 0, 0, 1], 32123));
+            let payload = Shared::try_copy(b"original-request-payload").expect("payload");
+            let bytes = payload.as_ref().as_ptr();
+            let owner = Box::new(73);
+            let original = ptr::from_ref(&*owner);
+            let window = Positive::from_secs::<7>();
+            let until = driver.driver_ref().clock().now().clamp_add(window);
+            let mut request = MaybeUninit::uninit();
+            let request = slot::raw::Vacant::new(&mut request).insert(oneshot::Request {
+                address: socket::Inet::from(&addr),
+                options: option::Set::EMPTY,
+                authority: owner,
+                payload,
+                connect_deadline: until,
+                send_window: window,
+            });
+            let result = pool.try_send(&held, outside, request, driver.context());
+            let (request, actual) = match result {
+                Err((request, Rejection::Outside(cause))) => Some((request.into_inner(), cause)),
+                _ => None,
+            }
+            .expect("outside request must fail before submission");
+            assert_eq!(actual, cause);
+            assert_eq!(ptr::from_ref(&*request.authority), original);
+            assert_eq!(*request.authority, 73);
+            assert_eq!(request.payload.as_ref().as_ptr(), bytes);
+            assert_eq!(request.payload.as_ref(), b"original-request-payload");
+            assert_eq!(
+                socket::Prepared::view(&request.address).into_std().ok(),
+                Some(addr)
+            );
+            assert_eq!(request.connect_deadline.into_raw(), until.into_raw());
+            assert_eq!(request.send_window, window);
+            assert!(!pool.has_io());
+            assert!(pool.earliest().is_none());
+        })
+        .expect("native lifecycle");
 }
 
 struct Profile;

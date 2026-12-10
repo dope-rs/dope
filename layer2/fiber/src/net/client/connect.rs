@@ -24,14 +24,14 @@ enum Stage<'scope, 'w, 'd: 'w, T: net::Transport, W: wire::Spec, ID: Identity> {
 /// A connect operation that owns any waker admission made for its dial ticket.
 #[must_use = "a fiber does nothing unless it is driven"]
 pub struct Connect<'scope, 'w, 'd: 'w, T: net::Transport, W: wire::Spec, ID: Identity = KeyTag<0>> {
-    host: client::Handle<'scope, 'w, 'd, T, W, ID>,
+    host: &'scope client::Port<'w, 'd, T, W, ID>,
     stage: Stage<'scope, 'w, 'd, T, W, ID>,
 }
 
 impl<'scope, 'w, 'd, T: net::Transport, W: wire::Spec, ID: Identity>
     Connect<'scope, 'w, 'd, T, W, ID>
 {
-    pub(super) fn new(host: client::Handle<'scope, 'w, 'd, T, W, ID>, addr: T::Addr) -> Self {
+    pub(super) fn new(host: &'scope client::Port<'w, 'd, T, W, ID>, addr: T::Addr) -> Self {
         Self {
             host,
             stage: Stage::Init(addr),
@@ -47,7 +47,7 @@ impl<T: net::Transport, W: wire::Spec, ID: Identity> Drop for Connect<'_, '_, '_
             && let Some(lease) = slot.take()
             && let mailbox::Cancellation::Settled(outcome) = lease.cancel()
         {
-            self.host.port.reclaim(outcome);
+            self.host.reclaim(outcome);
         }
     }
 }
@@ -64,7 +64,7 @@ impl<'scope, 'w, 'd, T: net::Transport, W: wire::Spec, ID: Identity> Fiber<'d>
         let (this, admit) = call.into_admit();
         let this = this.get_mut();
         if let Stage::Init(addr) = &this.stage {
-            let vacant = match this.host.port.pending.try_reserve() {
+            let vacant = match this.host.pending.try_reserve() {
                 Ok(vacant) => vacant,
                 Err(error) => {
                     let error = client::ConnectError::Mailbox(error);
@@ -84,7 +84,7 @@ impl<'scope, 'w, 'd, T: net::Transport, W: wire::Spec, ID: Identity> Fiber<'d>
         };
         let error = match outcome {
             client::Outcome::Connected(conn) => {
-                let io = Io::new(&this.host.port.conns, conn);
+                let io = Io::new(&this.host.conns, conn);
                 lease.commit();
                 return task::Poll::Ready(Ok(io));
             }

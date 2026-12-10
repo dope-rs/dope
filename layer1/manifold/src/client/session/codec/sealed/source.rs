@@ -42,49 +42,57 @@ impl<'d, B: Buffer<'d>, C: buffer::raw::Consume> Source<'d, B, C> {
     }
 
     pub(in crate::client::session) fn prepare(&mut self) -> Result<bool, Failure> {
+        self.direct();
         match &mut self.received {
-            Received::Chunk { active, .. } => *active = true,
+            Received::Vacant(_) => Ok(false),
+            Received::Chunk { active, .. } => {
+                *active = true;
+                Ok(true)
+            }
             Received::Staged {
                 proof,
                 pending,
                 target,
             } => {
                 let stage = self.stage.staged_mut(proof);
-                if stage.as_ref().is_empty()
-                    && let Some(chunk) = pending.take()
+                let end = target.map(|exact| exact.count().get() as usize);
+                let required = end.unwrap_or(1);
+                let mut len = stage.remaining();
+                if len == 0
+                    && let Some(chunk) = pending.take_if(|chunk| chunk.as_ref().len() >= required)
                 {
                     self.received = Received::Chunk {
                         chunk,
                         active: true,
                     };
-                } else if let Some(chunk) = pending {
-                    let limit = match target {
-                        Some(target) => target.count().get() as usize,
-                        None => usize::MAX,
-                    };
-                    while let Some(count) = NonZero::new(
-                        stage
-                            .spare()
-                            .min(limit - stage.remaining())
-                            .min(chunk.as_ref().len()),
-                    ) {
-                        let input = buffer::raw::Input::from(&mut *chunk)
-                            .try_prefix::<{ transfer::MAX_BYTES as u32 }>(0, count)
-                            .map_err(Failure::Input)?;
-                        stage
-                            .write_slice(input.view().as_slice())
-                            .map_err(Failure::Staging)?;
-                        input.commit();
-                    }
-                    if chunk.as_ref().is_empty() {
+                    return Ok(true);
+                }
+                while let Some(chunk) = pending {
+                    let bytes = chunk.as_ref().len();
+                    if bytes == 0 {
                         *pending = None;
+                        break;
+                    }
+                    let room = end.map_or_else(|| stage.spare(), |end| end - len);
+                    let Some(count) = NonZero::new(room.min(bytes)) else {
+                        break;
+                    };
+                    let input = buffer::raw::Input::from(&mut *chunk)
+                        .try_prefix::<{ transfer::MAX_BYTES as u32 }>(0, count)
+                        .map_err(Failure::Input)?;
+                    stage
+                        .write_slice(input.view().as_slice())
+                        .map_err(Failure::Staging)?;
+                    input.commit();
+                    len += count.get();
+                    if count.get() == bytes {
+                        *pending = None;
+                        break;
                     }
                 }
+                Ok(len >= required)
             }
-            Received::Vacant(_) => {}
         }
-        self.direct();
-        Ok(!self.as_ref().is_empty())
     }
 
     pub(in crate::client::session) fn preserve(
@@ -99,32 +107,27 @@ impl<'d, B: Buffer<'d>, C: buffer::raw::Consume> Source<'d, B, C> {
                     NonZero::<usize>::MIN.saturating_add(exact.count().get() as usize - 1)
                 }))
                 .map_err(Failure::Staging)?;
-            let result = if let Received::Chunk { chunk, .. } = &mut self.received {
+            let mut result = Ok(());
+            if let Received::Chunk { chunk, .. } = &mut self.received {
                 let stage = self.stage.staged_mut(&proof);
                 stage
                     .write_slice(chunk.as_ref())
                     .map_err(Failure::Staging)?;
-                match NonZero::new(len) {
-                    None => Ok(()),
-                    Some(count) => {
-                        match buffer::raw::Input::from(&mut *chunk)
-                            .try_prefix::<{ transfer::MAX_BYTES as u32 }>(0, count)
-                        {
-                            Ok(input) => {
-                                input.commit();
-                                Ok(())
-                            }
-                            Err(error) => Err(Failure::Input(error)),
+                if let Some(count) = NonZero::new(len) {
+                    match buffer::raw::Input::from(&mut *chunk)
+                        .try_prefix::<{ transfer::MAX_BYTES as u32 }>(0, count)
+                    {
+                        Ok(input) => {
+                            input.commit();
                         }
+                        Err(error) => result = Err(Failure::Input(error)),
                     }
                 }
-            } else {
-                Ok(())
-            };
+            }
             self.received = Received::Staged {
                 proof,
                 pending: match mem::replace(&mut self.received, Received::Vacant(&[])) {
-                    Received::Chunk { chunk, .. } => (!chunk.as_ref().is_empty()).then_some(chunk),
+                    Received::Chunk { chunk, .. } => result.is_err().then_some(chunk),
                     Received::Staged { pending, .. } => pending,
                     Received::Vacant(_) => None,
                 },

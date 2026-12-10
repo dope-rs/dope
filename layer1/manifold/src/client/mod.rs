@@ -19,6 +19,12 @@ use dope_core::driver::{
 };
 use dope_net::link::egress::{data, lane::Lane};
 
+use o3::{base::num::bounded, depot::arena::slab::key, mem::Rejected};
+
+type AttemptKey<'d, ID> =
+    key::Handle<attempt::Tag<'d, ID>, { u32::MAX }, bounded::raw::U32<0, { u32::MAX - 1 }>>;
+type AttemptError<'d, ID> = Rejected<AttemptKey<'d, ID>, key::Observation>;
+
 pub struct Destination<'a, 'd, B: data::raw::Payload<'d>, ID: Identity = KeyTag<0>> {
     id: conn::Id<'d, ID>,
     pub ready: ready::Target<'d>,

@@ -8,6 +8,7 @@ use crate::client::conn::engine::{
         send::{self, Deadline, Policy as _},
     },
 };
+use crate::network::conn::Cause;
 use crate::{
     app::{env, receive},
     client::{
@@ -172,18 +173,28 @@ where
                             ),
                             session::Input::Yield | session::Input::Blocked,
                         );
-                    let Some(pair) = receiver::after_app(
+                    if let Some(reason) = receiver::after_app(
                         self,
                         target,
-                        (resident, recv),
+                        (conn, key),
                         (urgency, &outcome, queued),
                         io.reborrow(),
                         turn.reborrow(),
                         driver,
-                    ) else {
-                        continue 'round;
-                    };
-                    (resident, recv) = pair;
+                    ) {
+                        let Some(pair) = close_entry::<true, _, _, _, _, _, _>(
+                            self,
+                            target,
+                            (resident, recv),
+                            reason,
+                            io.reborrow(),
+                            turn.reborrow(),
+                            driver,
+                        ) else {
+                            continue 'round;
+                        };
+                        (resident, recv) = pair;
+                    }
                     if paused {
                         break 'resume;
                     }
@@ -199,7 +210,7 @@ where
                             if claimed { None } else { Some(rule.reason()) }
                         }
                         receive::Outcome::CloseAfter => {
-                            resident.get_mut().close_after();
+                            resident.get_mut().close_after(Cause::Handler);
                             gate::ready(&self.app, &**resident.get(), driver.context())
                         }
                     };
@@ -324,7 +335,7 @@ where
     ) {
         let _ = gate::request(&self.app, &mut slot.control, &mut slot.state.closing);
         let done = transmit::finish(&mut slot.control, flights, driver);
-        handle.wait_send(slot.send_status().is_waiting());
+        handle.wait_send::<E::Wire>(slot.send_status().is_waiting());
         let update = match done {
             transmit::Finalize::Armed(()) => Deadline::Ensure,
             transmit::Finalize::Settled | transmit::Finalize::Abandoned => Deadline::Cancel,

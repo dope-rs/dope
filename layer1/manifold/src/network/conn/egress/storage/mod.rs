@@ -4,11 +4,10 @@ use crate::network::conn::egress::{
     reserve::demand,
 };
 use dope_core::{
-    dope_sys::io::socket::msg::{Header, Iovec},
     driver::{self, route::Identity},
     io::{socket::msg, transfer},
 };
-use dope_net::link::egress::{Invalid, create, data};
+use dope_net::link::egress::{create, data};
 use o3::depot::arena::pool::{self, recycle};
 use std::{
     marker,
@@ -60,8 +59,7 @@ impl<'d, ID: Identity, B: data::raw::Payload<'d>, K: Copy, const IOV: usize, D: 
 
 /// Pinned descriptor storage for one in-flight vectored send.
 pub(crate) struct Entry<'d, const IOV: usize> {
-    pub(in crate::network::conn) iovecs: [MaybeUninit<Iovec>; IOV],
-    pub(in crate::network::conn) header: MaybeUninit<Header>,
+    pub(in crate::network::conn) message: msg::raw::Storage<IOV>,
     completion: MaybeUninit<(Index<'d>, transfer::Len)>,
     _pin: marker::PhantomPinned,
 }
@@ -69,8 +67,7 @@ pub(crate) struct Entry<'d, const IOV: usize> {
 impl<const IOV: usize> Default for Entry<'_, IOV> {
     fn default() -> Self {
         Self {
-            iovecs: [MaybeUninit::uninit(); IOV],
-            header: MaybeUninit::uninit(),
+            message: msg::raw::Storage::default(),
             completion: MaybeUninit::uninit(),
             _pin: marker::PhantomPinned,
         }
@@ -84,24 +81,6 @@ pub(crate) struct Lease<'d, const IOV: usize> {
 impl<const IOV: usize> Drop for Lease<'_, IOV> {
     fn drop(&mut self) {
         raw::recycle(self);
-    }
-}
-
-impl<'d, const IOV: usize> Lease<'d, IOV> {
-    pub(crate) fn prefix(&mut self, actual: transfer::Len) -> Result<(), Invalid> {
-        let (_, maximum) = raw::completion(self);
-        if actual > *maximum {
-            return Err(Invalid::Excess {
-                actual,
-                maximum: *maximum,
-            });
-        }
-        *maximum = actual;
-        Ok(())
-    }
-
-    pub(crate) fn release(mut self) -> (Index<'d>, transfer::Len) {
-        *raw::completion(&mut self)
     }
 }
 

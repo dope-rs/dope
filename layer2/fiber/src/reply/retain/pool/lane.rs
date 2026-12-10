@@ -34,10 +34,6 @@ impl<'arena, 'region> Lane<'arena, 'region> {
         self.pool.lanes().credits.state(self.index).can_admit()
     }
 
-    pub(in crate::reply) fn has_reserve(self) -> bool {
-        self.pool.lanes().credits.state(self.index).has_reserve()
-    }
-
     pub(in crate::reply) fn defer(self, retired: reply::raw::Retired) {
         self.pool.defer(retired);
         self.wake();

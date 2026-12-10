@@ -1,3 +1,4 @@
+use dope_core::driver::schedule::ready::wake::stream;
 use dope_core::{
     dope_sys::{io::socket::msg::source, thread::timer},
     driver::{
@@ -5,7 +6,7 @@ use dope_core::{
         schedule::{clock::timer::Exhausted, ready, sequence},
         storage,
     },
-    io::fd::outbound,
+    io::{fd::outbound, socket},
 };
 use dope_net::link::egress::create;
 use o3::{
@@ -48,6 +49,8 @@ pub enum Error {
     Descriptor(outbound::Error),
     Network(dope_net::ConfigError),
     Binding(dope_net::BindingError),
+    OrdinaryListener(socket::raw::BindError),
+    Stream(stream::Error),
     DatagramSource(source::Error),
     BufferLayout(dope_net::BufferLayout),
     BufferPool(GrowingError),

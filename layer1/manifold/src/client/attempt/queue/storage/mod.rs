@@ -1,13 +1,10 @@
 use dope_core::driver::route::Identity;
 use o3::depot::arena::slab::{self, entries, key::Observation};
 
-use crate::client::attempt;
+use crate::client::{AttemptError, attempt};
 
-mod key;
 pub(super) mod raw;
 pub(super) mod sealed;
-
-pub use key::Key;
 
 type Resident<'a, 'd, T, ID> = slab::raw::Occupied<
     'a,
@@ -17,25 +14,19 @@ type Resident<'a, 'd, T, ID> = slab::raw::Occupied<
     entries::Interior,
 >;
 
-/// The bounded request and complete physical lookup observation.
-#[derive(Debug)]
-pub struct Error<Tag, const MAX: u32 = { u32::MAX }> {
-    pub key: Key<Tag, MAX>,
-    pub observed: Observation<MAX>,
+pub(in crate::client) fn is_stale<ID: Identity>(error: &AttemptError<'_, ID>) -> bool {
+    match error.error() {
+        Observation::Free { .. } | Observation::Generation { .. } | Observation::Retired { .. } => {
+            true
+        }
+        Observation::Reserved { actual } => *actual != error.value().generation(),
+        _ => false,
+    }
 }
 
-impl<'d, ID: Identity> Error<attempt::Tag<'d, ID>> {
-    pub(in crate::client) fn is_stale(&self) -> bool {
-        match self.observed {
-            Observation::Free { .. }
-            | Observation::Generation { .. }
-            | Observation::Retired { .. } => true,
-            Observation::Reserved { actual } => actual != self.key.generation(),
-            _ => false,
-        }
-    }
-
-    pub(in crate::client) fn into_event(self) -> (attempt::Id<'d, ID>, Observation) {
-        (attempt::Id { handle: self.key }, self.observed)
-    }
+pub(in crate::client) fn into_event<'d, ID: Identity>(
+    error: AttemptError<'d, ID>,
+) -> (attempt::Id<'d, ID>, Observation) {
+    let (handle, observed) = error.into_parts();
+    (attempt::Id { handle }, observed)
 }

@@ -1,3 +1,4 @@
+use dope_core::driver::receive::Target;
 use {
     crate::common::Buffer,
     dope_core::{
@@ -8,7 +9,7 @@ use {
         app::receive::Failure,
         network::wire::{
             self, failure, open,
-            receive::{self, eof, mode, publish, reserve},
+            receive::{self, eof, mode, publish},
             send::{self, progress},
             terminal,
         },
@@ -148,8 +149,10 @@ impl Wire {
         }
     }
 
-    fn receive<'w, 'd: 'w>(&mut self, end: terminal::Both<'_, 'd, terminal::Error<'w, Self>>)
-    where
+    fn receive<'w, 'd: 'w>(
+        &mut self,
+        end: terminal::Both<'_, 'd, terminal::Error<'w, Self>, impl Target<'d>>,
+    ) where
         Self: 'w,
     {
         match self.probe.mode {
@@ -184,15 +187,15 @@ impl receive::Policy<Wire> for Ingress {
     where
         'd: 'w;
     type Eof = eof::State;
-    type Reserve = reserve::Borrowed;
+    type Reserve = ();
     type Credit = mode::Disabled;
     type Discard = mode::Disabled;
     type Publication = publish::Raw;
 
     fn process<'a, 'input, 'w, 'd, ID: Identity + 'w>(
-        wire: <Self::Reserve as reserve::Kind<Wire>>::Transaction<'a, 'w, 'd, ID>,
+        wire: &'a mut Wire,
         bytes: &'input mut [u8],
-        end: terminal::Both<'_, 'd, terminal::Error<'w, Wire>>,
+        end: terminal::Both<'_, 'd, terminal::Error<'w, Wire>, impl Target<'d>>,
     ) -> Self::Batch<'input>
     where
         'd: 'w,
@@ -203,9 +206,9 @@ impl receive::Policy<Wire> for Ingress {
     }
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
-        wire: <Self::Reserve as reserve::Kind<Wire>>::Transaction<'a, 'w, 'd, ID>,
+        wire: &'a mut Wire,
         bytes: crate::common::Received<'d>,
-        end: terminal::Both<'_, 'd, terminal::Error<'w, Wire>>,
+        end: terminal::Both<'_, 'd, terminal::Error<'w, Wire>, impl Target<'d>>,
     ) -> Option<Self::Native<'w, 'd>>
     where
         'd: 'w,
@@ -220,7 +223,7 @@ impl receive::Policy<Wire> for Ingress {
 impl eof::Eof<Wire> for Ingress {
     fn eof<'w, 'd: 'w, ID: Identity + 'w>(
         wire: &mut Wire,
-        end: terminal::Send<'_, 'd, terminal::Error<'w, Wire>>,
+        end: terminal::Send<'_, 'd, terminal::Error<'w, Wire>, impl Target<'d>>,
     ) {
         wire.probe.observe_eof();
         wire.terminal_control = wire.probe.mode.control() != Control::None;
@@ -282,15 +285,30 @@ impl wire::Spec for Wire {
         Poll::Ready(Ok(()))
     }
 
-    fn after_send<'w, ID: Identity + 'w>(
+    fn after_send<'a, 'turn, 'w, 'd, ID: Identity + 'w>(
         wire: &mut Self::Connection<'w, ID>,
-        store: &mut Self::SendStorage<'w>,
-    ) -> (Result<(), terminal::Error<'w, Self>>, send::Availability)
+        done: send::Complete<'a, Self::SendStorage<'w>>,
+        _: terminal::Send<'turn, 'd, terminal::Error<'w, Self>, impl Target<'d>>,
+    ) -> (
+        Option<terminal::Failed<'turn>>,
+        send::Availability,
+        Option<send::raw::Output<'a, Self::SendStorage<'w>>>,
+    )
     where
         Self: 'w,
     {
+        use send::Store as _;
+        let store = Buffer::consume(done);
         wire.sent(store);
-        (Ok(()), send::Availability::Unchanged)
+        (
+            None,
+            send::Availability::Unchanged,
+            // SAFETY: this projects the full output of the store from the completion.
+            store
+                .view()
+                .nonempty()
+                .map(|view| unsafe { send::raw::Output::new(view) }),
+        )
     }
 
     fn settle_send<'w, ID: Identity + 'w>(

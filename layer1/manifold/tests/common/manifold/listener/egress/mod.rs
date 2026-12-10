@@ -1,3 +1,4 @@
+use std::marker::PhantomData;
 use std::net::IpAddr;
 use std::{convert, mem::MaybeUninit, pin::Pin, rc::Rc};
 
@@ -9,6 +10,7 @@ use dope_manifold::{
         listener::{
             conn::{self, write::error},
             handler::{self, events, failures},
+            native,
         },
         wire::Identity,
     },
@@ -54,7 +56,7 @@ impl<B> Drop for Release<B> {
     }
 }
 
-pub struct App<'body> {
+pub struct App<'body, N> {
     pub(crate) response: &'body [u8],
     pub(crate) admitted: Gate,
     pub(crate) closed: Gate,
@@ -63,6 +65,7 @@ pub struct App<'body> {
     pub(crate) retired: Gate,
     pub(crate) abort: bool,
     pub(crate) events: Rc<Trace<Event, 16>>,
+    pub(crate) _native: PhantomData<fn() -> N>,
 }
 
 pub enum Event {
@@ -90,10 +93,13 @@ pub enum Event {
     },
 }
 
-impl<'body: 'd, 'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for App<'body> {
+impl<'body: 'd, 'w, 'd: 'w, ID: route::Identity, N: native::Policy> handler::Application<'w, 'd, ID>
+    for App<'body, N>
+{
     type Conn = ();
     type Build = convert::Infallible;
     type Wire = Identity;
+    type Native = N;
     type WireFailure = failures::Close;
     type Activity = ();
     type Closing = events::Enabled;
@@ -124,6 +130,7 @@ impl<'body: 'd, 'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID
         self: Pin<&Self>,
         _: &Seed,
         _: Option<&IpAddr>,
+        _: &(),
     ) -> Result<Self::Conn, Self::Build> {
         Ok(())
     }
@@ -131,7 +138,7 @@ impl<'body: 'd, 'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         _: &mut (),
-        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, Self::Egress, (), Fallible>,
+        mut conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
         chunk: R,
         driver: &mut driver::Local<'d>,
     ) -> Outcome
@@ -177,7 +184,9 @@ impl<'body: 'd, 'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID
     }
 }
 
-impl<'body: 'd, 'w, 'd: 'w, ID: route::Identity> events::Closing<'w, 'd, ID, Self> for App<'body> {
+impl<'body: 'd, 'w, 'd: 'w, ID: route::Identity, N: native::Policy>
+    events::Closing<'w, 'd, ID, Self> for App<'body, N>
+{
     fn closing(self: Pin<&mut Self>, _: &mut (), end: events::End<'_, 'd, ID>) {
         match end {
             events::End::Closing(_) => {

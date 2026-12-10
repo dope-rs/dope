@@ -8,6 +8,7 @@ mod terminal;
 mod vacant;
 
 pub use arena::Arena;
+use arena::State;
 pub use failure::Failure;
 pub use lane::Lane;
 pub use push::Push;
@@ -17,8 +18,12 @@ pub(in crate::reply) use terminal::Terminal;
 pub use vacant::Vacant;
 
 use crate::reply::{
-    self, Work, layout, order,
-    retain::{self, grant::amounts, pool},
+    self, Item, layout, order,
+    retain::{
+        self,
+        grant::amounts,
+        pool::{self, owner},
+    },
     usage::{self, amount},
 };
 use dope::{
@@ -27,128 +32,195 @@ use dope::{
 };
 use o3::{
     alloc,
-    base::num::bounded,
-    depot::{
-        self,
-        arena::{linked, slab::key},
-        queue::links,
-    },
-    mem::rc,
+    base::{cell::region, num::bounded},
+    depot::{self, arena::slab::key, queue::links},
+    mem::{rc, slot},
 };
 use std::{
-    cell::Cell,
     marker,
-    mem::{MaybeUninit, align_of, size_of},
+    mem::{align_of, size_of},
     num::NonZero,
     ops::ControlFlow,
-    ptr, task,
+    ptr,
+    task::{self, ready},
 };
 
 /// A lane with capacity for N commands and one terminal reply.
-pub struct Group<L, const N: usize>(L);
+pub struct Group<L, const N: usize>(pub(in crate::reply) L);
+
+pub struct Cursor<'a, R, const N: usize> {
+    lane: (R, LaneIndex),
+    slots: &'a (Index, [Index; N]),
+    position: usize,
+}
+
+pub struct Current<'p, 'a, R, const N: usize> {
+    cursor: &'p mut Cursor<'a, R, N>,
+    index: &'a Index,
+}
+
+impl<'a, R: Copy, const N: usize> Cursor<'a, R, N> {
+    pub fn new(group: slot::Occupied<'a, Receiver<R, N>>) -> Self {
+        let group = group.detach();
+        Self {
+            lane: (group.arena, group.lane),
+            slots: &group.slots,
+            position: 0,
+        }
+    }
+
+    pub fn current(&mut self) -> Option<(usize, Current<'_, 'a, R, N>)> {
+        let (terminal, commands) = self.slots;
+        let index = match commands.get(self.position) {
+            Some(index) => index,
+            None if self.position == N => terminal,
+            None => return None,
+        };
+        Some((
+            self.position,
+            Current {
+                cursor: self,
+                index,
+            },
+        ))
+    }
+}
+
+impl<'s, 'd, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize, const N: usize>
+    Cursor<'_, &'s Arena<'d, D, A, E, K, ONE, KINDS>, N>
+{
+    pub fn retire(&mut self) {
+        let (terminal, commands) = self.slots;
+        if let Some(commands) = commands.get(self.position..) {
+            let (arena, index) = self.lane;
+            receiver::retire_tail(Lane { arena, index }, commands, *terminal);
+            self.position = N + 1;
+        }
+    }
+}
+
+impl<R: Copy, const N: usize> Current<'_, '_, R, N> {
+    pub fn take(self) -> Receiver<R> {
+        self.cursor.position += 1;
+        self.receiver()
+    }
+
+    fn receiver(&self) -> Receiver<R> {
+        let (arena, lane) = self.cursor.lane;
+        Receiver {
+            arena,
+            lane,
+            slots: (*self.index, []),
+        }
+    }
+}
+
+type HeldNode<'s, 'd, D, A> = retain::raw::Node<'s, 'd, D, A, retain::Held<'s, 'd>>;
+type Read<'s, 'd, D, A, E> = Result<Option<HeldNode<'s, 'd, D, A>>, E>;
+type Taken<'p, 's, 'd, D, A, E> =
+    task::Poll<ControlFlow<(), slot::Occupied<'p, Read<'s, 'd, D, A, E>>>>;
+
+/// A completed receiver's first item, borrowed in its original slot.
+pub struct Front<'a, 's, 'd, D, A: amount::Amount, const ONE: bool> {
+    item: depot::raw::Front<'a, 's, Item<D, A>, false>,
+    sum: &'a mut owner::raw::Sum,
+    storage: &'s pool::Storage<'d>,
+    index: Index,
+}
+
+impl<'a, 's: 'a, 'd, D, A: amount::Amount, const ONE: bool> Front<'a, 's, 'd, D, A, ONE> {
+    fn new<const KINDS: usize>(
+        owner: &'a mut owner::Owner<KINDS>,
+        backing: &'s Backing<'d, D, A>,
+        index: Index,
+    ) -> Option<Self> {
+        let item = unsafe { backing.items.fifo_front(&mut owner.data) }?;
+        Some(Self {
+            item,
+            sum: &mut owner.sum,
+            storage: &backing.resources,
+            index,
+        })
+    }
+
+    pub fn retain(self) -> Result<HeldNode<'s, 'd, D, A>, rc::Error> {
+        let amount = self.item.get().1;
+        let key = unsafe { self.storage.key(self.index) };
+        // SAFETY: ONE admits at most one item, taken only after completion.
+        let held = unsafe { key.try_hold::<ONE, _>(amount.retained()) }?;
+        let value = self.item.detach();
+        unsafe { self.sum.detach::<false, _>(key, amount) };
+        Ok(HeldNode {
+            value,
+            _claim: held,
+            _region: marker::PhantomData,
+        })
+    }
+}
+
+impl<'s, 'd, D, A: amount::Amount> Front<'_, 's, 'd, D, A, true> {
+    /// Reclaim an acknowledgement or take the sole stored reply after completion.
+    pub fn poll_take<'p, E, K, F: From<E> + From<rc::Error>, const KINDS: usize, const N: usize>(
+        current: Current<'_, '_, &'s Arena<'d, D, A, E, K, true, KINDS>, N>,
+        token: &mut region::Token<region::Identity<'d>>,
+        wake: Waker<'d>,
+        place: slot::raw::Vacant<'p, Read<'s, 'd, D, A, F>>,
+    ) -> Taken<'p, 's, 'd, D, A, F> {
+        let receiver = current.receiver();
+        let mut slot = Arena::slot(token, &receiver);
+        let outcome = ready!(slot.end(Some(wake)));
+        current.cursor.position += 1;
+        if matches!(outcome, Ok(ControlFlow::Break(()))) {
+            // SAFETY: the unlinked acknowledgement owns this unchanged lane charge.
+            let _release = unsafe { receiver.arena.discard::<true>(receiver.lane, slot.entry) };
+            return task::Poll::Ready(ControlFlow::Break(()));
+        }
+        let value = outcome.map_err(F::from).and_then(|_end| {
+            slot.front::<true>()
+                .map(Front::retain)
+                .transpose()
+                .map_err(F::from)
+        });
+        receiver.retire();
+        task::Poll::Ready(ControlFlow::Continue(place.insert(value)))
+    }
+
+    pub fn poll_node<E, K, F: From<E> + From<rc::Error>, const KINDS: usize>(
+        receiver: &Receiver<&'s Arena<'d, D, A, E, K, true, KINDS>>,
+        token: &mut region::Token<region::Identity<'d>>,
+        wake: Option<Waker<'d>>,
+    ) -> task::Poll<Read<'s, 'd, D, A, F>> {
+        let mut slot = Arena::slot(token, receiver);
+        let _ = ready!(slot.end(wake))?;
+        task::Poll::Ready(
+            slot.front::<true>()
+                .map(Front::retain)
+                .transpose()
+                .map_err(F::from),
+        )
+    }
+}
 
 pub struct Failed<C> {
     pub(in crate::reply) value: C,
     pub(in crate::reply) amount: amounts::Failure,
 }
 
-pub(crate) struct State<E, const KINDS: usize = 1> {
-    pub(in crate::reply) end: End<E>,
-    pub(in crate::reply) owner: pool::Owner<KINDS>,
-}
-
-pub struct Slot<'a, 's, 'd, D, A: amount::Amount, E = D, const KINDS: usize = 1> {
-    pub(in crate::reply) state: &'a mut State<E, KINDS>,
-    pub(in crate::reply) signal: &'a mut Signal<'d>,
-    pub(in crate::reply) backing: &'s Backing<'d, D, A>,
-    pub(in crate::reply) index: Index,
-}
-
-impl<'d, D, A: amount::Amount, E, const KINDS: usize> Slot<'_, '_, 'd, D, A, E, KINDS> {
-    pub(super) fn end<const DRAINING: bool, F: From<E>>(
-        &mut self,
-        wake: Option<Waker<'d>>,
-    ) -> task::Poll<Result<(), F>> {
-        let end = ptr::from_mut(&mut self.state.end);
-        let failure = match unsafe { &mut *end } {
-            End::Complete => return task::Poll::Ready(Ok(())),
-            End::Failed(failure) => unsafe {
-                End::take_failed::<false>(end, ptr::from_mut(failure))
-            },
-            End::DrainingFailed(failure) if DRAINING => unsafe {
-                End::take_failed::<true>(end, ptr::from_mut(failure))
-            },
-            _ => {
-                if let Some(wake) = wake {
-                    self.signal.register(wake);
-                }
-                return task::Poll::Pending;
-            }
+impl<E> Failed<E> {
+    #[cold]
+    fn refund<const N: usize>(
+        self,
+        owner: &mut owner::Owner<N>,
+        storage: &pool::Storage<'_>,
+        index: Index,
+    ) -> E {
+        // SAFETY: the taken failure owns this entry's unchanged charge.
+        unsafe {
+            owner
+                .sum
+                .refund::<false, _>(storage.key(index), self.amount)
         };
-        task::Poll::Ready(Err(F::from(self.release(failure))))
-    }
-
-    pub(in crate::reply) fn release(&mut self, Failed { value, amount }: Failed<E>) -> E {
-        let key = unsafe { self.backing.resources.key(self.index) };
-        unsafe { self.state.owner.sum.refund::<true, _>(key, amount) };
-        value
-    }
-}
-
-impl<'s, 'd, D, A: usage::ValueAmount, E, const KINDS: usize> Slot<'_, 's, 'd, D, A, E, KINDS> {
-    fn try_first(&mut self) -> Result<Option<retain::raw::Node<'s, 'd, D, A>>, rc::Error> {
-        let output = Cell::new(MaybeUninit::uninit());
-        // SAFETY: continuation proves try_node initialized this exact output.
-        Ok(self
-            .try_node(&output)?
-            .continue_value()
-            .map(|()| unsafe { output.into_inner().assume_init() }))
-    }
-
-    fn try_node<V: From<retain::raw::Node<'s, 'd, D, A>>>(
-        &mut self,
-        output: &Cell<MaybeUninit<V>>,
-    ) -> Result<ControlFlow<()>, rc::Error> {
-        let owner = &mut self.state.owner;
-        let Some((index, front)) = (unsafe { self.backing.items.fifo_front(&owner.data) }) else {
-            return Ok(ControlFlow::Break(()));
-        };
-        let key = unsafe { self.backing.resources.key(self.index) };
-        let claim = unsafe { owner.sum.try_node(key, front.1) }?;
-        let value = depot::raw::Arena::fifo_detach(unsafe {
-            depot::raw::Proof::new(((&self.backing.items, &mut owner.data), index))
-        });
-        output.set(MaybeUninit::new(V::from(retain::raw::Node {
-            value,
-            _claim: claim,
-            _region: marker::PhantomData,
-        })));
-        Ok(ControlFlow::Continue(()))
-    }
-}
-
-impl<E, const KINDS: usize> State<E, KINDS> {
-    pub(in crate::reply) fn drain<'d, D, A: amount::Amount>(
-        &mut self,
-        backing: &Backing<'d, D, A>,
-        key: pool::Key<'_, 'd>,
-    ) -> Work {
-        if let Some(head) = self.owner.data.head() {
-            // SAFETY: the retiring slot owns this live FIFO and this exact resource key.
-            unsafe { backing.retire_head(&mut self.owner, key, head) };
-            return if !self.owner.data.is_empty()
-                || matches!(self.end, End::Failed(_) | End::DrainingFailed(_))
-            {
-                Work::Pending
-            } else {
-                Work::Idle
-            };
-        }
-        if let Some(Failed { value, amount }) = self.end.take_failure() {
-            drop(value);
-            unsafe { self.owner.sum.refund::<false, _>(key, amount) };
-        }
-        Work::Idle
+        self.value
     }
 }
 
@@ -158,58 +230,18 @@ const _: [(); size_of::<Failed<u64>>()] = [(); size_of::<(u64, usage::Usage)>()]
 pub enum End<E> {
     Open,
     Complete,
+    Acknowledged,
     Failed(Failed<E>),
-    Draining,
-    DrainingFailed(Failed<E>),
     Drained,
 }
 
 impl<E> End<E> {
-    pub(in crate::reply) unsafe fn take_failed<const DRAINING: bool>(
-        end: *mut Self,
-        failure: *mut Failed<E>,
-    ) -> Failed<E> {
+    /// # Safety
+    /// The failure is the active payload of this exclusively loaned end.
+    unsafe fn take_failed(end: *mut Self, failure: &mut Failed<E>) -> Failed<E> {
         let value = unsafe { ptr::read(failure) };
-        unsafe {
-            ptr::write(
-                end,
-                if DRAINING {
-                    Self::Draining
-                } else {
-                    Self::Complete
-                },
-            );
-        }
+        unsafe { ptr::write(end, Self::Complete) };
         value
-    }
-    pub(in crate::reply) fn take_failure(&mut self) -> Option<Failed<E>> {
-        let end = ptr::from_mut(self);
-        match unsafe { &mut *end } {
-            Self::Failed(failure) => {
-                Some(unsafe { Self::take_failed::<false>(end, ptr::from_mut(failure)) })
-            }
-            Self::DrainingFailed(failure) => {
-                Some(unsafe { Self::take_failed::<true>(end, ptr::from_mut(failure)) })
-            }
-            _ => None,
-        }
-    }
-}
-
-impl<E> End<E> {
-    /// # Safety
-    /// This is the selected Open end; value owns this same admitted amount.
-    pub unsafe fn fail(&mut self, value: E, amount: amounts::Failure) {
-        *self = Self::Failed(Failed { value, amount });
-    }
-
-    /// # Safety
-    /// This is the selected Open end; conversion creates a zero-resource failure.
-    pub unsafe fn fail_zero<'cause, C>(&mut self, cause: &'cause C)
-    where
-        E: From<&'cause C>,
-    {
-        unsafe { self.fail(E::from(cause), amounts::Failure::empty()) };
     }
 }
 
@@ -227,8 +259,8 @@ pub struct Signal<'region> {
 }
 
 impl<'region> Signal<'region> {
-    pub(in crate::reply) const fn new() -> Self {
-        Self { wake: None }
+    pub(in crate::reply) const fn new(wake: Option<Waker<'region>>) -> Self {
+        Self { wake }
     }
 
     pub fn notify(&mut self) {
@@ -297,6 +329,7 @@ unsafe impl depot::raw::Compact for Index {
 
 const _: [(); size_of::<EntryKey>()] = [(); size_of::<u64>()];
 const _: [(); size_of::<Index>()] = [(); size_of::<u32>()];
+
 // SAFETY: both conversions preserve the same bounded lane value unchanged.
 unsafe impl depot::raw::Compact for LaneIndex {
     const MAX: u32 = u32::MAX - 2;
@@ -408,36 +441,12 @@ enum Retirement {
     Entry,
 }
 
-impl Retirement {
-    const fn next(self) -> Self {
-        match self {
-            Self::Released => Self::Entry,
-            Self::Entry => Self::Released,
-        }
-    }
-}
 pub(in crate::reply) struct Backing<'region, D, A: amount::Amount> {
     pub(in crate::reply) items: depot::raw::Arena<reply::Item<D, A>, (), false>,
     pub(in crate::reply) resources: pool::Storage<'region>,
 }
 
 impl<'region, D, A: amount::Amount> Backing<'region, D, A> {
-    /// # Safety
-    /// The head belongs to this owner's FIFO in this backing and is charged to its key.
-    pub(in crate::reply) unsafe fn retire_head<const KINDS: usize>(
-        &self,
-        owner: &mut pool::Owner<KINDS>,
-        key: pool::Key<'_, 'region>,
-        head: linked::raw::Index,
-    ) {
-        let node = depot::raw::Arena::fifo_detach(unsafe {
-            depot::raw::Proof::new(((&self.items, &mut owner.data), head))
-        });
-        let amount = node.get().1;
-        drop(node);
-        unsafe { owner.sum.refund::<false, _>(key, amount) };
-    }
-
     pub(in crate::reply) fn try_new<const ONE: bool>(
         layout: layout::Layout<ONE>,
     ) -> Result<Self, alloc::Error> {

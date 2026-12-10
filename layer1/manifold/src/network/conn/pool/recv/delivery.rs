@@ -1,3 +1,4 @@
+use crate::network::conn::setup::Native;
 use crate::network::{
     conn::{
         Receive, event,
@@ -22,14 +23,15 @@ use o3::mem::slot;
 
 use reserve::{Kind as _, Park as _};
 
-pub(crate) fn read_native<'bytes, 'storage, 'w, 'd, ID, W, M, C, R>(
-    control: &mut types::Control<'w, 'd, ID, W>,
+pub(crate) fn read_native<'out, 'bytes, 'storage, 'w, 'd, ID, W, M, C, R>(
+    control: &mut types::Control<'w, 'd, ID, W, impl Native<'d>>,
     recv: &mut pool::Receive<'storage, 'd, ID, W, M, R>,
     mut bytes: slot::Occupied<'bytes, crate::Received<'d>>,
     receipt: R,
     mut arm: bool,
     runtime: &mut W::Runtime<'w, 'd, ID>,
-) -> Result<(Chunk<'w, 'd, W, C>, R), event::Disposition>
+    output: slot::raw::Vacant<'out, Chunk<'w, 'd, W, C>>,
+) -> Result<(slot::Occupied<'out, Chunk<'w, 'd, W, C>>, R), event::Disposition>
 where
     'd: 'w + 'bytes + 'storage,
     ID: Identity + 'w,
@@ -45,7 +47,7 @@ where
         send,
         ..
     } = control;
-    let ready = engine.establish.ready_handle();
+    let (ready, wake) = engine.establish.ready();
     let result = 'convert: {
         let terminal::Admission::Open(end) =
             terminal.both(engine.is_discarded(), &mut engine.recv, ready, &mut arm)
@@ -59,8 +61,13 @@ where
         ) {
             reserve::Outcome::Ready(txn) => txn,
             reserve::Outcome::Blocked(block) => {
-                let parked =
-                    block.park(&mut recv.storage, &mut recv.rearm, engine, (bytes, receipt));
+                let parked = block.park(
+                    &mut recv.storage,
+                    &mut recv.rearm,
+                    end,
+                    wake,
+                    (bytes, receipt),
+                );
                 return Err(event::Disposition::Parked(parked));
             }
             reserve::Outcome::Failed(cause) => {
@@ -75,7 +82,7 @@ where
             drop(txn);
             break 'convert Err(event::ControlRecv::Discarded { finished });
         }
-        let credit = match C::arm::<ID, R>(&recv.storage, &recv.rearm, ready) {
+        let credit = match C::arm::<ID, R>(&recv.storage, &recv.rearm, wake) {
             Ok(credit) => credit,
             Err(cause) => {
                 drop(bytes);
@@ -84,7 +91,7 @@ where
             }
         };
         let item = W::Receive::read_lease::<ID>(txn, bytes.into_inner(), end);
-        C::finish::<ID>(credit, item, &mut engine.recv, &mut arm)
+        C::finish::<ID>(credit, item, &mut engine.recv, &mut arm, output)
     };
     recv.rearm.queue_if(arm);
     match result {
@@ -101,15 +108,16 @@ pub(crate) trait Ownership<W: wire::Spec, M: storage::raw::Mode>:
     fn arm<'s, 'd: 's, ID: Identity, R: 's>(
         storage: &M::Bound<'s, 'd, R>,
         rearm: &recv::Rearm<'_, 'd, ID>,
-        ready: ready::Handle<'d>,
+        ready: ready::Target<'d>,
     ) -> Result<Self::Pending<'d, ID>, Arm>;
 
-    fn finish<'w, 'd: 'w, ID: Identity>(
+    fn finish<'out, 'w, 'd: 'w, ID: Identity>(
         credit: Self::Pending<'d, ID>,
         item: Option<<W::Receive as Policy<W>>::Native<'w, 'd>>,
         recv: &mut Receive<'d>,
         arm: &mut bool,
-    ) -> Result<Chunk<'w, 'd, W, Self>, event::ControlRecv>
+        output: slot::raw::Vacant<'out, Chunk<'w, 'd, W, Self>>,
+    ) -> Result<slot::Occupied<'out, Chunk<'w, 'd, W, Self>>, event::ControlRecv>
     where
         W: 'w + 'd;
 }
@@ -120,21 +128,22 @@ impl<W: wire::Spec, M: storage::raw::Mode> Ownership<W, M> for mode::Disabled {
     fn arm<'s, 'd: 's, ID: Identity, R: 's>(
         _: &M::Bound<'s, 'd, R>,
         _: &recv::Rearm<'_, 'd, ID>,
-        _: ready::Handle<'d>,
+        _: ready::Target<'d>,
     ) -> Result<(), Arm> {
         Ok(())
     }
 
-    fn finish<'w, 'd: 'w, ID: Identity>(
+    fn finish<'out, 'w, 'd: 'w, ID: Identity>(
         _: (),
         item: Option<<W::Receive as Policy<W>>::Native<'w, 'd>>,
         _: &mut Receive<'d>,
         _: &mut bool,
-    ) -> Result<Chunk<'w, 'd, W, Self>, event::ControlRecv>
+        output: slot::raw::Vacant<'out, Chunk<'w, 'd, W, Self>>,
+    ) -> Result<slot::Occupied<'out, Chunk<'w, 'd, W, Self>>, event::ControlRecv>
     where
         W: 'w + 'd,
     {
-        item.map(Into::into).ok_or(event::ControlRecv::NoChunk)
+        Ok(output.insert(item.ok_or(event::ControlRecv::NoChunk)?.into()))
     }
 }
 
@@ -148,19 +157,18 @@ where
     fn arm<'s, 'd: 's, ID: Identity, R: 's>(
         storage: &storage::Loan<'s, 'd, R>,
         rearm: &recv::Rearm<'_, 'd, ID>,
-        ready: ready::Handle<'d>,
+        ready: ready::Target<'d>,
     ) -> Result<credit::Pending<'d, ID>, Arm> {
-        storage
-            .get()
-            .arm(rearm.key().target().dispatch(), ready.target())
+        storage.get().arm(rearm.key().target().dispatch(), ready)
     }
 
-    fn finish<'w, 'd: 'w, ID: Identity>(
+    fn finish<'out, 'w, 'd: 'w, ID: Identity>(
         credit: credit::Pending<'d, ID>,
         item: Option<<W::Receive as Policy<W>>::Native<'w, 'd>>,
         recv: &mut Receive<'d>,
         arm: &mut bool,
-    ) -> Result<Chunk<'w, 'd, W, Self>, event::ControlRecv>
+        output: slot::raw::Vacant<'out, Chunk<'w, 'd, W, Self>>,
+    ) -> Result<slot::Occupied<'out, Chunk<'w, 'd, W, Self>>, event::ControlRecv>
     where
         W: 'w + 'd,
     {
@@ -168,8 +176,7 @@ where
             Some(cursor) => {
                 recv.pause();
                 *arm |= recv.has_cancel();
-                let chunk = Chunk::retain(cursor.into(), credit.claim().into_return());
-                Ok(chunk)
+                Ok(output.insert(Chunk::retain(cursor.into(), credit.claim().into_return())))
             }
             None => {
                 credit.cancel();

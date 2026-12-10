@@ -24,6 +24,7 @@ use {
             listener::{
                 config, conn,
                 handler::{Application, events, failures},
+                native,
             },
             wire::Identity,
         },
@@ -73,6 +74,7 @@ impl<'w, 'd: 'w, ID: route::Identity, const SLOT_ZERO: bool> Application<'w, 'd,
     type Build = convert::Infallible;
     type Conn = Connection<'d, ID>;
     type Wire = Identity;
+    type Native = crate::common::Fixed;
     type WireFailure = failures::Close;
     type Activity = ();
     type Closing = events::Enabled;
@@ -85,6 +87,7 @@ impl<'w, 'd: 'w, ID: route::Identity, const SLOT_ZERO: bool> Application<'w, 'd,
         self: Pin<&Self>,
         _: &Seed,
         _: Option<&IpAddr>,
+        _: &(),
     ) -> Result<Self::Conn, Self::Build> {
         Ok(Connection::Opening)
     }
@@ -92,16 +95,7 @@ impl<'w, 'd: 'w, ID: route::Identity, const SLOT_ZERO: bool> Application<'w, 'd,
     fn accept(
         self: Pin<&mut Self>,
         state: &mut Self::Conn,
-        conn: conn::Ctx<
-            '_,
-            'w,
-            'd,
-            ID,
-            Identity,
-            storage::Shared<resident::State<'d>>,
-            (),
-            Fallible,
-        >,
+        conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
     ) -> Outcome {
         assert!(matches!(state, Connection::Opening));
         *state = Connection::Accepted(conn.id());
@@ -114,16 +108,7 @@ impl<'w, 'd: 'w, ID: route::Identity, const SLOT_ZERO: bool> Application<'w, 'd,
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         state: &mut Self::Conn,
-        conn: conn::Ctx<
-            '_,
-            'w,
-            'd,
-            ID,
-            Identity,
-            storage::Shared<resident::State<'d>>,
-            (),
-            Fallible,
-        >,
+        conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
         _: R,
         _: &mut driver::Local<'d>,
     ) -> Outcome
@@ -212,15 +197,16 @@ impl<'d> Fiber<'d> for Turns {
     }
 }
 
-pub struct Active {
-    pub(crate) hits: Rc<Cell<usize>>,
+pub struct Active<N> {
+    pub(crate) _native: N,
     pub(crate) gate: Gate,
 }
 
-impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Active {
+impl<'w, 'd: 'w, ID: route::Identity, N: native::Policy> Application<'w, 'd, ID> for Active<N> {
     type Build = convert::Infallible;
     type Conn = ();
     type Wire = Identity;
+    type Native = N;
     type WireFailure = failures::Close;
     type Activity = events::Enabled;
     type Closing = ();
@@ -234,6 +220,7 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Active {
         self: Pin<&Self>,
         _: &Seed,
         peer: Option<&IpAddr>,
+        _: &(),
     ) -> Result<Self::Conn, Self::Build> {
         assert_eq!(peer.copied(), Some(Ipv4Addr::LOCALHOST.into()));
         Ok(())
@@ -242,16 +229,7 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Active {
     fn accept(
         self: Pin<&mut Self>,
         _: &mut (),
-        conn: conn::Ctx<
-            '_,
-            'w,
-            'd,
-            ID,
-            Identity,
-            storage::Shared<resident::State<'d>>,
-            (),
-            Fallible,
-        >,
+        conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
     ) -> Outcome {
         conn.control().wake_target().wake();
         Outcome::Continue
@@ -260,7 +238,7 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Active {
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         _: &mut (),
-        _: conn::Ctx<'_, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
+        _: crate::common::Context<'_, 'w, 'd, ID, Self>,
         _: R,
         _: &mut driver::Local<'d>,
     ) -> Outcome
@@ -271,18 +249,18 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Active {
     }
 }
 
-impl<'w, 'd: 'w, ID: route::Identity> events::Activity<'w, 'd, ID, Self> for Active {
+impl<'w, 'd: 'w, ID: route::Identity, N: native::Policy> events::Activity<'w, 'd, ID, Self>
+    for Active<N>
+{
     fn wake(
         self: Pin<&mut Self>,
         _: &mut (),
-        _: conn::Ctx<'_, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
+        _: crate::common::Context<'_, 'w, 'd, ID, Self>,
         _: &mut driver::Local<'d>,
         reason: events::Wake,
     ) {
         if let events::Wake::Activate = reason {
-            let this = self.as_ref().get_ref();
-            this.hits.set(this.hits.get() + 1);
-            this.gate.hit();
+            self.gate.hit();
         }
     }
 }

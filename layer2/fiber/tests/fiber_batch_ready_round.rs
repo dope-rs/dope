@@ -52,8 +52,8 @@ fn preserves_ready_round() {
                 });
                 let (outputs, (allocs, bytes)) = Tracker::usage(|| {
                     PROPAGATE
-                        .run_for(session, (), scenario::TIMEOUT, |app| {
-                            app.drive_on(
+                        .run(session, (), scenario::TIMEOUT, |app| {
+                            app.drive(
                                 scenario::TIMEOUT,
                                 dope_fiber::fiber!('_ => async move {
                                     let mut domain = Pool::<WIDTH>::acquire().await?;
@@ -73,11 +73,7 @@ fn preserves_ready_round() {
         },
         |result| result.expect("executor completion"),
     );
-    assert!(
-        reports.0.is_empty(),
-        "unexpected reclaimed operations: {:?}",
-        reports.0
-    );
+    reports.assert_empty();
 }
 
 #[test]
@@ -111,12 +107,15 @@ fn preserves_parked_child() {
                 },
             ];
 
-            let outputs = PROPAGATE.run_for(session, (), scenario::TIMEOUT, |app| {
-                app.drive(dope_fiber::fiber!('_ => async move {
-                    let mut domain = Pool::<2>::acquire().await?;
-                    Join::from_array(&mut domain, fibers)
-                        .await
-                }))
+            let outputs = PROPAGATE.run(session, (), scenario::TIMEOUT, |app| {
+                app.drive(
+                    (),
+                    dope_fiber::fiber!('_ => async move {
+                        let mut domain = Pool::<2>::acquire().await?;
+                        Join::from_array(&mut domain, fibers)
+                            .await
+                    }),
+                )
             });
             assert!(
                 outputs.is_ok(),
@@ -139,9 +138,5 @@ fn preserves_parked_child() {
         },
         |result| result.expect("executor completion"),
     );
-    assert!(
-        reports.0.is_empty(),
-        "unexpected reclaimed operations: {:?}",
-        reports.0
-    );
+    reports.assert_empty();
 }

@@ -24,6 +24,7 @@ use {
     std::{
         io::{self, Read as _},
         net::TcpStream,
+        ops::ControlFlow,
         time::Duration,
     },
 };
@@ -93,13 +94,13 @@ fn drains_existing() {
                         },
                         |peer| {
                             PROPAGATE
-                                .run_for(
+                                .run(
                                     core,
                                     seal::Host { listener },
                                     Duration::from_secs(2),
                                     |app| {
-                                        let report = app
-                                            .run_drain(Positive::from_secs::<5>())
+                                        let ControlFlow::Continue(report) = app
+                                            .drive_drain((), Positive::from_secs::<5>(), seal::Idle)
                                             .expect("cooperative drain");
                                         assert!(
                                             report.outcome() == drain::Outcome::Quiesced,

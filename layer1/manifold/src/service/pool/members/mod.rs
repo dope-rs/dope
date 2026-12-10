@@ -3,7 +3,7 @@ use std::{marker::PhantomData, mem, ops::ControlFlow};
 use crate::service::discover;
 use dope_core::driver::{route::Identity, schedule::clock};
 use o3::base::cell::region;
-use o3::depot::{capacity, queue::round::set};
+use o3::depot::{array, capacity, queue::round::set};
 use sync::State as _;
 
 use crate::{
@@ -25,14 +25,6 @@ pub(super) enum Update {
     Missing,
 }
 
-pub(super) enum Selection<'a, 'd, A> {
-    Ready { target: Target, addr: &'a A },
-    Idle,
-    Backoff(clock::Deadline<'d>),
-    Exhausted,
-}
-
-const _: [(); mem::size_of::<Selection<'_, '_, ()>>()] = [(); 32];
 const _: [(); mem::size_of::<Update>()] = [(); 1];
 
 mod entries;
@@ -110,9 +102,9 @@ impl<'d, I, A, R: sync::Policy> Set<'d, I, A, R> {
         source: &D,
         token: &region::Token<region::Identity<'d, 1>>,
     ) -> bool {
-        for record in self.records.values() {
-            if record.is_desired()
-                && record.health.demand != Some(Demand::current(source, &record.id, token))
+        for record in self.records.values().take(self.records.len().get()) {
+            if let Some(previous) = record.health.demand
+                && previous != Demand::current(source, &record.id, token)
             {
                 return true;
             }
@@ -125,22 +117,22 @@ impl<'d, I, A, R: sync::Policy> Set<'d, I, A, R> {
         source: &D,
         token: &region::Token<region::Identity<'d, 1>>,
     ) -> ControlFlow<()> {
-        let mut changed = false;
-        for entry in self.records.entries() {
-            if let set::Entry::Occupied(mut entry) = entry {
-                let Some(previous) = entry.get().health.demand else {
-                    continue;
-                };
-                let next = Demand::current(source, &entry.get().id, token);
-                changed |= previous.is_retained() && !next.is_retained();
-                entry.get_mut().health.demand = Some(next);
+        let count = self.records.len().get();
+        let rows = self.records.entries().filter_map(|entry| match entry {
+            set::Entry::Occupied(slot) => Some(slot.into_mut()),
+            set::Entry::Vacant(_) => None,
+        });
+        let mut scan = ControlFlow::Continue(());
+        for record in rows.take(count) {
+            if let Some(previous) = record.health.demand {
+                let next = Demand::current(source, &record.id, token);
+                if previous.is_retained() && !next.is_retained() {
+                    scan = ControlFlow::Break(());
+                }
+                record.health.demand = Some(next);
             }
         }
-        if changed {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
+        scan
     }
 
     pub(in crate::service::pool) fn reconcile<F: discover::Eligibility<'d, I>>(
@@ -258,73 +250,49 @@ impl<'d, I, A, R: sync::Policy> Set<'d, I, A, R> {
         self.queue.fail(entry, target, backoff, now)
     }
 
-    pub(in crate::service::pool) fn choose<F: discover::Eligibility<'d, I>>(
-        &mut self,
-        now: clock::Moment<'d>,
+    pub(in crate::service::pool) fn choose<'a, F: discover::Eligibility<'d, I>>(
+        turn: set::Occupied<'a, Record<I, A>, Member, set::Ready<true>>,
         feedback: &F,
         token: &region::Token<region::Identity<'d, 1>>,
-    ) -> Selection<'_, 'd, A> {
-        if let Err(self::Exhausted) = self.queue.try_promote(&mut self.records, now) {
-            return Selection::Exhausted;
-        }
-        let mut left = self.desired;
-        while F::WATCHED && left != 0 {
-            let Some(turn) = self.records.turn() else {
-                left = 0;
-                break;
-            };
-            if feedback.is_eligible(&turn.get().id, token) {
-                break;
-            }
+    ) -> Option<(Target, &'a A)> {
+        if F::WATCHED && !feedback.is_eligible(&turn.get().id, token) {
             turn.advance();
-            left -= 1;
+            return None;
         }
-        if (!F::WATCHED || left != 0)
-            && let Some(turn) = self.records.turn()
-        {
-            let member = MemberKey(turn.key());
-            let target = turn.get().health.target(member);
-            let record = if turn.get().health.phase == Phase::Dial(Ready::Probe) {
-                turn.remove().into_mut()
-            } else {
-                turn.advance()
-            };
-            if !<R::State>::AUTHORITATIVE {
-                record.health.owners += 1;
-            }
-            return Selection::Ready {
-                target,
-                addr: &record.addr,
-            };
+        let member = MemberKey(turn.key());
+        let target = turn.get().health.target(member);
+        let record = if turn.get().health.phase == Phase::Dial(Ready::Probe) {
+            turn.remove().into_mut()
+        } else {
+            turn.advance()
+        };
+        if !<R::State>::AUTHORITATIVE {
+            record.health.owners += 1;
         }
-        match self.queue.retry_at() {
-            Some(at) => Selection::Backoff(at),
-            None => Selection::Idle,
-        }
+        Some((target, &record.addr))
     }
 
-    fn prune(&mut self, current: &[Option<MemberKey>]) {
-        for entry in self.records.entries() {
-            let set::Entry::Occupied(entry) = entry else {
+    fn prune(&mut self, retired: &[MemberKey]) {
+        for &member in retired {
+            let Some(entry) = sealed::entry(&mut self.records, member) else {
                 continue;
             };
-            if entry.get().is_desired() && !current.contains(&Some(MemberKey(entry.key()))) {
-                let mut entry = self.queue.remove(entry);
-                if !<R::State>::AUTHORITATIVE && entry.get().health.owners != 0 {
-                    entry.get_mut().health.demand = None;
-                } else {
-                    entry.discard();
-                }
+            let mut entry = self.queue.remove(entry);
+            if !<R::State>::AUTHORITATIVE && entry.get().health.owners != 0 {
+                entry.get_mut().health.demand = None;
+            } else {
+                entry.discard();
             }
         }
     }
 }
 
 impl<I: Eq, A, R: sync::Policy> Set<'_, I, A, R> {
-    pub(in crate::service::pool) fn try_apply<const N: usize>(
+    pub(in crate::service::pool) fn try_apply<const N: usize, const UNIQUE: bool>(
         &mut self,
-        snapshot: service::Snapshot<service::Endpoint<I, A>, N>,
+        incoming: &mut service::Published<I, A, N, UNIQUE>,
     ) -> Result<service::Change, service::Reconcile> {
+        let snapshot = &incoming.0;
         let revision = snapshot.revision();
         if revision <= self.revision {
             return Err(service::Reconcile::Stale {
@@ -332,27 +300,32 @@ impl<I: Eq, A, R: sync::Policy> Set<'_, I, A, R> {
                 incoming: revision,
             });
         }
-        for (index, item) in snapshot.endpoints().iter().enumerate() {
-            if let Some(first) = snapshot.endpoints()[..index]
-                .iter()
-                .position(|seen| seen.id() == item.id())
-            {
-                return Err(service::Reconcile::Duplicate {
-                    first,
-                    duplicate: index,
-                });
+        if !UNIQUE {
+            for (index, item) in snapshot.endpoints().iter().enumerate() {
+                if let Some(first) = snapshot.endpoints()[..index]
+                    .iter()
+                    .position(|seen| seen.id() == item.id())
+                {
+                    return Err(service::Reconcile::Duplicate {
+                        first,
+                        duplicate: index,
+                    });
+                }
             }
         }
         let actual = snapshot.endpoints().len();
         let prior = self.desired as usize;
-        let (keys, retained) = entries::try_apply(
+        let mut retired = array::Vec::new();
+        let retained = entries::try_apply(
             &mut self.records,
-            snapshot,
+            incoming,
+            prior,
             !<R::State>::AUTHORITATIVE,
             &mut self.queue,
+            &mut retired,
         )?;
-        if retained != prior {
-            self.prune(&keys);
+        if !retired.is_empty() {
+            self.prune(&retired);
         }
         self.revision = revision;
         self.desired = actual as u32;

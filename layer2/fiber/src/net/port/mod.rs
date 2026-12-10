@@ -8,13 +8,18 @@ use o3::{base::cell::region, depot::arena::linked::fifo};
 use std::cell::Cell;
 use std::mem::size_of;
 use std::num;
-pub(crate) mod active;
 pub(in crate::net) mod entry;
 pub(crate) mod result;
 mod state;
 pub(crate) mod table;
 
 pub(crate) use state::Push;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum Activation {
+    Active,
+    Rejected,
+}
 
 const BYTES: num::NonZero<u32> = num::NonZero::<u32>::MIN.saturating_add((1 << 20) - 1);
 const SLOTS: u32 = 4;

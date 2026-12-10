@@ -1,17 +1,16 @@
+use crate::network::conn::Cause;
+use crate::network::conn::setup::Native;
 use dope_core::dope_sys::engine::admit;
 use dope_core::dope_sys::io::reactor::event::Report;
 use std::task::Poll;
 
-use crate::network::conn::event::Completion;
+use crate::network::conn::event::{Buffered, Completion, Deferred};
 use crate::network::wire;
 use crate::network::wire::receive::{Policy, reserve::Kind as _};
 use dope_core::driver::{
     life::{self, finish},
-    receive::{
-        Absent, Registration,
-        credit::{Id, Slot, Take},
-    },
-    route::Identity,
+    receive::credit::{Id, Slot, Take},
+    route::{Identity, indices::SlotIndex},
 };
 use dope_core::{Errno, io::transfer::Len};
 
@@ -27,13 +26,8 @@ use crate::network::conn::{
     slot::{recv::Capture, types},
 };
 
-pub(crate) enum Kind {
-    Opening,
-    Connected,
-}
-
 pub(crate) fn prepare<'a, 'w, 'd: 'w, ID, W, M, C: 'a>(
-    control: &mut types::Control<'w, 'd, ID, W>,
+    control: &mut types::Control<'w, 'd, ID, W, impl Native<'d>>,
     tail: <pool::Tail<'w, 'd, W, M> as tail::Store>::Borrow<'_>,
     recv: &mut pool::Receive<'a, 'd, ID, W, M, C>,
     runtime: &mut W::Runtime<'w, 'd, ID>,
@@ -48,12 +42,12 @@ where
     let key = recv.rearm.key();
     let retry = 'prepare: {
         {
-            control.engine.lifecycle.close();
+            control.engine.lifecycle.close(Cause::Handler);
             if control.terminal.is_pending() {
                 break 'prepare None;
             }
-            Registration::clear(control.engine.ready_handle().target());
-            control.engine.recv.arm.cancel();
+            let receiver = control.engine.establish.receiver();
+            control.engine.recv.arm.clear(receiver);
         }
         <<W as wire::Spec>::Receive as Policy<W>>::Reserve::cancel::<ID, C, M::Storage>(
             &recv.storage,
@@ -95,22 +89,22 @@ where
             Some(Take::Idle) | None => {}
         }
         if let Some(front) = recv.storage.prepare_pop() {
-            match front.pop() {
-                Completion::Data(..) | Completion::Cancelled(_) => {}
-                Completion::Eof(_) => {
-                    if !control.terminal.is_done() && !control.terminal.is_read_done() {
-                        <<W::Receive as Policy<W>>::Eof as Capture<W>>::capture(control);
+            if let Completion::Control(Buffered(token, flow, kind)) = front.pop() {
+                match kind {
+                    Deferred::Cancelled => {}
+                    Deferred::Eof => {
+                        if !control.terminal.is_done() && !control.terminal.is_read_done() {
+                            <<W::Receive as Policy<W>>::Eof as Capture<W>>::capture(control);
+                        }
                     }
-                }
-                Completion::Exhausted(done) => {
-                    driver.received(done.token(), done.flow(), Err(Errno::NO_BUFFER_SPACE))
-                }
-                Completion::Starved(done) => {
-                    driver.received(done.token(), done.flow(), Err((*done.data()).into()))
-                }
-                Completion::Failed(done) => {
-                    control.discard();
-                    return Err(*done.data());
+                    Deferred::Exhausted(_) => {
+                        driver.received(token, flow, Err(Errno::NO_BUFFER_SPACE))
+                    }
+                    Deferred::Starved(cause) => driver.received(token, flow, Err(cause.into())),
+                    Deferred::Failed(cause) => {
+                        control.discard(Cause::transport(cause));
+                        return Err(cause);
+                    }
                 }
             }
             break 'prepare Some(control.io().wake_target());
@@ -140,7 +134,7 @@ where
         return Ok(Poll::Ready(()));
     };
     if !control.send_status().is_waiting() {
-        pending.bound(key).wait_send(false);
+        pending.bound(key).wait_send::<W>(false);
     }
     release_send::<ID, W>(pending, runtime);
     if let Some(retry) = retry {
@@ -156,21 +150,24 @@ pub(crate) fn release_send<'w, 'd: 'w, ID, W>(
     ID: Identity + 'w,
     W: wire::Spec + 'w + 'd,
 {
-    if pending.has_waiting() && W::has_capacity(runtime) {
+    if W::SEND_CAN_WAIT && pending.has_waiting() && W::has_capacity(runtime) {
         pending.release_send();
     }
 }
 
-pub(crate) fn finish_recv<'a, 'w, 'd: 'w, ID, W, S, M, C: 'a>(
-    resident: &mut pool::Slot<'a, 'w, 'd, ID, W, S, M>,
-    recv: &mut pool::Receive<'a, 'd, ID, W, M, C>,
+pub(crate) fn finish_recv<'a, 'w, 'd: 'w, ID, W, S, M, C: 'a, N: Native<'d>>(
+    slab: &'a mut pool::Resident<'w, 'd, ID, W, S, M, C, N>,
+    keys: pool::Keyspace<'d, ID>,
+    index: SlotIndex,
     runtime: &mut W::Runtime<'w, 'd, ID>,
     finish: &mut finish::Finish<'_, 'd, impl Report<Event = crate::Reported>>,
-) where
+) -> Option<pool::Selected<'a, 'w, 'd, ID, W, S, M, C, N>>
+where
     ID: Identity + 'w,
     W: wire::Spec + 'w + 'd,
     M: input::Mode<W>,
 {
+    let (mut resident, mut recv) = tail::Slot::at(slab, keys, index)?;
     let key = recv.rearm.key();
     let target = Id::new(key.target().dispatch());
     <<W as wire::Spec>::Receive as Policy<W>>::Reserve::cancel::<ID, C, M::Storage>(
@@ -179,31 +176,23 @@ pub(crate) fn finish_recv<'a, 'w, 'd: 'w, ID, W, S, M, C: 'a>(
         target,
     );
     while let Some(front) = recv.storage.prepare_pop() {
-        match front.pop() {
-            Completion::Data(..) => {}
-            Completion::Eof(done) => finish.received(done.token(), done.flow(), Ok(Len::ZERO)),
-            Completion::Cancelled(done) => {
-                finish.received(done.token(), done.flow(), Err(Errno::CANCELED))
-            }
-            Completion::Exhausted(done) => {
-                finish.received(done.token(), done.flow(), Err(Errno::NO_BUFFER_SPACE))
-            }
-            Completion::Starved(done) => {
-                finish.received(done.token(), done.flow(), Err((*done.data()).into()))
-            }
-            Completion::Failed(done) => {
-                finish.received(done.token(), done.flow(), Err(*done.data()))
-            }
+        if let Completion::Control(Buffered(token, flow, kind)) = front.pop() {
+            let result = match kind {
+                Deferred::Eof => Ok(Len::ZERO),
+                Deferred::Cancelled => Err(Errno::CANCELED),
+                Deferred::Exhausted(_) => Err(Errno::NO_BUFFER_SPACE),
+                Deferred::Starved(cause) => Err(cause.into()),
+                Deferred::Failed(cause) => Err(cause),
+            };
+            finish.received(token, flow, result);
         }
     }
-    let (conn, tail) = tail::Store::bind(resident);
+    let (conn, tail) = tail::Store::bind(&mut resident);
     if let Some(tail) = tail.into_iter().next() {
         tail.clear();
     }
     let conn = &mut **conn;
-    let target = conn.control.engine.ready_handle().target();
-    match Registration::try_acquire(target) {
-        Ok(entry) => entry.retire(),
-        Err(Absent) => conn.control.engine.recv.arm.cancel(),
-    }
+    let engine = &mut conn.control.engine;
+    engine.recv.arm.clear(engine.establish.receiver());
+    Some((resident, recv))
 }

@@ -158,8 +158,8 @@ impl<'d, R, E, I: identity::Identity> Channel<'_, 'd, R, E, I> {
             None => match bound.state.terminal.receive() {
                 state::Terminal::Open | state::Terminal::Closing => Recv::Pending,
                 state::Terminal::ReadClosed | state::Terminal::Closed => Recv::Closed,
-                state::Terminal::LocalFailed(error) => Recv::Failed(error.into()),
-                state::Terminal::EdgeFailed(error) => Recv::Failed(error.into()),
+                state::Terminal::LocalFailed(error) => Recv::Failed(read::Read::Local(error)),
+                state::Terminal::EdgeFailed(error) => Recv::Failed(read::Read::Edge(error)),
                 state::Terminal::LocalThenEdge { local, edge } => {
                     Recv::Failed(read::Read::LocalThenEdge { local, edge })
                 }

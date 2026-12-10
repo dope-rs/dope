@@ -1,37 +1,11 @@
 use o3::buffer::segments::scatter;
 use o3::buffer::storage;
-use std::ops::ControlFlow;
-use std::{cell::UnsafeCell, mem, pin, ptr};
+use std::{mem, pin};
 
-use crate::network::{
-    conn::{
-        egress::{credit, exec, reserve::demand},
-        pool::Physical,
-    },
-    listener::{
-        self,
-        writer::{flow, state},
-    },
-};
-use dope_core::{
-    dope_sys::io::socket::msg,
-    driver::{
-        self,
-        route::{Identity, table},
-        schedule::ready,
-    },
-    io::transfer,
-};
-use dope_net::link::egress::data::{self, position};
-use o3::{
-    alloc::{self, array},
-    base::{cell::region, num::bounded},
-    buffer::resident,
-    depot::{
-        arena::pool::{self, recycle},
-        capacity,
-    },
-};
+use crate::network::listener;
+use dope_core::io::{socket::msg, transfer};
+use dope_net::link::egress::data::position;
+use o3::{base::num::bounded, buffer::resident};
 
 pub(in crate::network::listener) mod geometry;
 pub(in crate::network::listener) mod raw;
@@ -95,13 +69,12 @@ impl Header {
 
 /// Pinned retention for one active direct send.
 #[pin_project::pin_project(!Unpin)]
-pub(in crate::network::listener) struct Flight<B, K, P: position::State> {
+pub(crate) struct Flight<B, K, P: position::State> {
     #[pin]
     pub(in crate::network::listener) header: Header,
     pub(in crate::network::listener) source: mem::MaybeUninit<(B, mem::MaybeUninit<K>)>,
     pub(in crate::network::listener) position: mem::MaybeUninit<P>,
-    pub(in crate::network::listener) iovecs: [mem::MaybeUninit<msg::Iovec>; listener::IOV_CAP],
-    pub(in crate::network::listener) message: mem::MaybeUninit<msg::Header>,
+    pub(in crate::network::listener) message: msg::raw::Storage<{ listener::IOV_CAP }>,
 }
 
 impl<B, K, P: position::State> Default for Flight<B, K, P> {
@@ -110,124 +83,7 @@ impl<B, K, P: position::State> Default for Flight<B, K, P> {
             header: Header::default(),
             source: mem::MaybeUninit::uninit(),
             position: mem::MaybeUninit::uninit(),
-            iovecs: [mem::MaybeUninit::uninit(); listener::IOV_CAP],
-            message: mem::MaybeUninit::uninit(),
-        }
-    }
-}
-
-enum Supply<T, G> {
-    Fixed(array::raw::Block<UnsafeCell<T>, capacity::Count>),
-    Shared(G),
-}
-
-type DirectSupply<'d, ID, T> = Supply<T, listener::raw::Gate<'d, UnsafeCell<T>, ID>>;
-pub(in crate::network::listener) struct Arena<'d, ID: Identity, B: data::raw::Payload<'d>, K: Copy>
-{
-    direct: DirectSupply<'d, ID, Flight<B, K, B::Position>>,
-    pub(in crate::network::listener) headers: listener::raw::Gate<'d, Header, ID>,
-}
-
-impl<'d, ID: Identity, B: data::raw::Payload<'d>, K: Copy> Arena<'d, ID, B, K> {
-    pub(in crate::network::listener) fn try_new<M: exec::Mode>(
-        shape: geometry::Geometry<M>,
-        lanes: table::Capacity,
-        driver: driver::Reference<'d>,
-    ) -> Result<(Self, demand::Setup<listener::Reserve<M>>), alloc::Error> {
-        let (setup, direct, headers) = shape.into_parts();
-        let store = match direct {
-            Some(count) if count.get() == lanes.count().raw() => Supply::Fixed(
-                array::raw::Block::try_new(lanes.count(), ())?.repeat_with(UnsafeCell::default),
-            ),
-            count => Supply::Shared(recycle::Store::try_new(capacity::Count::new(
-                count.map_or(0, |count| count.get()),
-            ))?),
-        };
-        let (count, h_lanes) = match headers {
-            Some(count) => (count.get(), Some(lanes)),
-            None => (0, None),
-        };
-        let headers = recycle::Store::try_new(capacity::Count::new(count))?;
-        let direct = match store {
-            Supply::Fixed(cells) => Supply::Fixed(cells),
-            Supply::Shared(store) => Supply::Shared(listener::raw::Gate::try_new(
-                store,
-                driver,
-                direct.and(Some(lanes)),
-            )?),
-        };
-        let headers = listener::raw::Gate::try_new(headers, driver, h_lanes)?;
-        Ok((Self { direct, headers }, setup))
-    }
-}
-
-impl<'d, ID: Identity, B: data::raw::Payload<'d>, K: Copy> Arena<'d, ID, B, K> {
-    pub(in crate::network::listener) fn try_claim(
-        &self,
-        current: flow::Flow,
-        send: &state::Send<'d, B, K>,
-        lane: credit::Lane<'_, 'd, credit::Ready<'d>>,
-        physical: Physical<'d, ID>,
-        target: ready::Target<'d>,
-        token: &mut region::Token<region::Identity<'d>>,
-    ) -> Result<DirectSlot<'d, B, K>, Deferred> {
-        if !matches!(current, flow::Flow::Clear) {
-            return Err(Deferred::Busy);
-        }
-        let home = if let Some(home) = send.home() {
-            let _ = self.headers.cancel(physical, target);
-            home
-        } else {
-            let Supply::Shared(gate) = &self.direct else {
-                return Err(Deferred::Absent);
-            };
-            let Some(member) = gate.member(physical) else {
-                return Err(Deferred::Absent);
-            };
-            let _ = self.headers.cancel(physical, target);
-            let lease = member.claim(target).ok_or(Deferred::Capacity)?;
-            DirectSlot {
-                home: lease.into_raw().cast(),
-            }
-        };
-        lane.cancel(token);
-        Ok(home)
-    }
-
-    pub(in crate::network::listener) fn cancel_body(
-        &self,
-        lane: Physical<'d, ID>,
-        target: ready::Target<'d>,
-    ) -> ControlFlow<()> {
-        let Supply::Shared(gate) = &self.direct else {
-            return ControlFlow::Continue(());
-        };
-        gate.cancel(lane, target)
-    }
-
-    pub(in crate::network::listener) fn cancel_wait(
-        &self,
-        lane: Physical<'d, ID>,
-        target: ready::Target<'d>,
-    ) -> ControlFlow<()> {
-        let direct = self.cancel_body(lane, target);
-        let _ = self.headers.cancel(lane, target);
-        direct
-    }
-
-    pub(in crate::network::listener) fn release(
-        &self,
-        slot: DirectSlot<'d, B, K>,
-    ) -> Option<DirectSlot<'d, B, K>> {
-        match &self.direct {
-            Supply::Fixed(_) => Some(slot),
-            Supply::Shared(gate) => {
-                let entry = slot
-                    .home
-                    .cast::<pool::raw::Entry<UnsafeCell<Flight<B, K, B::Position>>>>();
-                gate.wake(listener::raw::Lease { entry });
-                None
-            }
+            message: msg::raw::Storage::default(),
         }
     }
 }
@@ -249,13 +105,3 @@ const _: () = {
     assert!(mem::size_of::<listener::raw::Owned>() == 2 * mem::size_of::<usize>());
     assert!(mem::size_of::<Option<listener::raw::Owned>>() == 2 * mem::size_of::<usize>());
 };
-
-pub(in crate::network::listener) struct DirectSlot<'d, B: data::raw::Payload<'d>, K: Copy> {
-    pub(in crate::network::listener) home: ptr::NonNull<UnsafeCell<Flight<B, K, B::Position>>>,
-}
-
-pub(in crate::network::listener) enum Deferred {
-    Absent,
-    Busy,
-    Capacity,
-}

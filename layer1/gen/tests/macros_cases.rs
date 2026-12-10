@@ -34,8 +34,9 @@ fn block_ticks_every_field() {
                 Rc::clone(&app.b.calls.tick),
                 Rc::clone(&app.c.calls.tick),
             ];
-            let result = PROPAGATE.run_for(sess, app, TIMEOUT, |app| {
-                app.drive(Ready::new(())).expect("dispatcher fiber stalled");
+            let result = PROPAGATE.run(sess, app, TIMEOUT, |app| {
+                app.drive((), Ready::new(()))
+                    .expect("dispatcher fiber stalled");
             });
             assert!(result.is_ok(), "application teardown");
             assert!(ticks.into_iter().all(|ticks| ticks.get() >= 1));
@@ -70,7 +71,7 @@ fn lifecycle_counts() {
                 Rc::clone(&app.b.calls.finish),
                 Rc::clone(&app.c.calls.finish),
             ];
-            let result = PROPAGATE.run_for(session, app, TIMEOUT, |_app| {});
+            let result = PROPAGATE.run(session, app, TIMEOUT, |_app| {});
             assert!(result.is_ok(), "dispatcher teardown");
             assert!(install.into_iter().all(|calls| calls.get() == 1));
             assert!(shutdown.into_iter().all(|calls| calls.get() == 1));
@@ -80,7 +81,7 @@ fn lifecycle_counts() {
             let install = Rc::clone(&forward.calls.install);
             let shutdown = Rc::clone(&forward.calls.shutdown);
             let finish = Rc::clone(&forward.calls.finish);
-            let result = PROPAGATE.run_for(
+            let result = PROPAGATE.run(
                 session,
                 Nested {
                     inner: Forward { inner: forward },
@@ -129,8 +130,9 @@ fn shared_budgets() {
                     _pinned: PhantomPinned,
                 },
             };
-            let result = PROPAGATE.run_for(sess, app, TIMEOUT, |app| {
-                app.drive(Ready::new(())).expect("priority fiber stalled");
+            let result = PROPAGATE.run(sess, app, TIMEOUT, |app| {
+                app.drive((), Ready::new(()))
+                    .expect("priority fiber stalled");
             });
             assert!(result.is_ok(), "application teardown");
             assert_eq!(
@@ -172,14 +174,14 @@ fn routes_active_owners() {
             absent.activate();
             ready.activate();
             PROPAGATE
-                .run_for(
+                .run(
                     session,
                     Branch {
                         first: Optional { optional: None },
                         second: nested,
                     },
                     TIMEOUT,
-                    |app| app.drive(Ready::new(())).expect("wake turn"),
+                    |app| app.drive((), Ready::new(())).expect("wake turn"),
                 )
                 .expect("application teardown");
             assert_eq!(calls.map(|count| count.get()), [1, 1, 0]);
@@ -191,7 +193,7 @@ fn routes_active_owners() {
                 Rc::clone(&repeated.calls.finish),
                 Rc::clone(&repeated.calls.tick),
             ];
-            let rejected: Result<(), session::Error<()>> = PROPAGATE.run_for(
+            let rejected: Result<(), session::Error<()>> = PROPAGATE.run(
                 session,
                 Branch {
                     first: Optional {

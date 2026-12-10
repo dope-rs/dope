@@ -1,3 +1,4 @@
+use std::mem::MaybeUninit;
 use std::net::IpAddr;
 use {
     dope_core::driver::{self, Seed, route::Identity},
@@ -25,7 +26,7 @@ use {
         storage,
         write::Sink as _,
     },
-    std::{convert, mem::MaybeUninit, pin::Pin},
+    std::{convert, pin::Pin},
 };
 
 pub const BODY_LEN: usize = 1024 * 1024;
@@ -59,17 +60,17 @@ impl App {
         }
         let body = storage::Shared::<resident::State<'_>>::from(&BODY[..]);
         let measure = Tracker::begin();
-        let mut slot = MaybeUninit::uninit();
-        let result = match write::raw::Output::try_new(&mut conn, driver, &mut slot) {
+        let mut backing = MaybeUninit::uninit();
+        let result = match write::raw::Turn::try_admit::<false>(&mut conn, driver, &mut backing) {
             Ok(mut output) => {
                 let mut prefix = output.get_mut().header();
                 *state = State::Done;
                 assert!(prefix.write_byte(b'R').is_ok());
                 assert!(
-                    write::raw::Output::try_publish(
-                        write::raw::Output::stage(output, body),
+                    write::raw::Staged::try_publish(
+                        write::raw::Turn::stage(output, body),
                         (),
-                        write::End::Close,
+                        write::End::Close
                     )
                     .is_ok()
                 );
@@ -95,6 +96,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App {
     type Conn = State;
     type Build = convert::Infallible;
     type Wire = wire::Identity;
+    type Native = crate::common::Fixed;
     type WireFailure = failures::Close;
     type Activity = events::Enabled;
     type Closing = events::Enabled;
@@ -107,6 +109,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App {
         self: Pin<&Self>,
         _: &Seed,
         _: Option<&IpAddr>,
+        _: &(),
     ) -> Result<Self::Conn, Self::Build> {
         Ok(State::Fresh)
     }
@@ -114,7 +117,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App {
     fn accept(
         self: Pin<&mut Self>,
         _: &mut State,
-        conn: conn::Ctx<'_, 'w, 'd, ID, wire::Identity, Output<'d>, (), Mode>,
+        conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
     ) -> Outcome {
         conn.control().wake_target().wake();
         Outcome::Continue
@@ -134,7 +137,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App {
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         _: &mut State,
-        _: conn::Ctx<'_, 'w, 'd, ID, wire::Identity, Output<'d>, (), Mode>,
+        _: crate::common::Context<'_, 'w, 'd, ID, Self>,
         chunk: R,
         _: &mut driver::Local<'d>,
     ) -> Outcome
@@ -150,7 +153,7 @@ impl<'w, 'd: 'w, ID: Identity> events::Activity<'w, 'd, ID, Self> for App {
     fn wake(
         self: Pin<&mut Self>,
         state: &mut State,
-        conn: conn::Ctx<'_, 'w, 'd, ID, wire::Identity, Output<'d>, (), Mode>,
+        conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
         driver: &mut driver::Local<'d>,
         reason: events::Wake,
     ) {

@@ -1,3 +1,4 @@
+use dope_core::driver::receive::Target;
 use std::net::IpAddr;
 use {
     crate::common::{Buffer, contract::Pair},
@@ -6,13 +7,10 @@ use {
         app::receive::{Borrowed, Outcome},
         network::{
             conn::egress::exec::Fallible,
-            listener::{
-                conn,
-                handler::{Application, events, failures},
-            },
+            listener::handler::{Application, events, failures},
             wire::{
                 self, failure, open,
-                receive::{self, mode, publish},
+                receive::{self, eof, mode, publish},
                 send::{self, progress},
                 terminal,
             },
@@ -21,7 +19,6 @@ use {
     dope_test::harness::{observe::Trace, signals::Gate},
     o3::buffer::{bytes::TryRetain, resident, storage, write::Sink as _},
     std::{convert, mem, pin::Pin, rc::Rc, task::Poll},
-    wire::receive::{eof, reserve},
 };
 
 pub const OUTPUT: &[u8] = b"<<CONTROL>>";
@@ -63,15 +60,15 @@ impl receive::Policy<Control> for Recv {
         Control: 'w,
         'd: 'w;
     type Eof = eof::Clean;
-    type Reserve = reserve::Borrowed;
+    type Reserve = ();
     type Credit = mode::Disabled;
     type Discard = mode::Disabled;
     type Publication = publish::Raw;
 
     fn process<'a, 'input, 'w, 'd, ID: Identity + 'w>(
-        wire: <Self::Reserve as reserve::Kind<Control>>::Transaction<'a, 'w, 'd, ID>,
+        wire: &'a mut Control,
         bytes: &'input mut [u8],
-        _: terminal::Both<'_, 'd, terminal::Error<'w, Control>>,
+        _: terminal::Both<'_, 'd, terminal::Error<'w, Control>, impl Target<'d>>,
     ) -> Self::Batch<'input>
     where
         Control: 'w,
@@ -85,9 +82,9 @@ impl receive::Policy<Control> for Recv {
     }
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
-        wire: <Self::Reserve as reserve::Kind<Control>>::Transaction<'a, 'w, 'd, ID>,
+        wire: &'a mut Control,
         bytes: crate::common::Received<'d>,
-        _: terminal::Both<'_, 'd, terminal::Error<'w, Control>>,
+        _: terminal::Both<'_, 'd, terminal::Error<'w, Control>, impl Target<'d>>,
     ) -> Option<Self::Native<'w, 'd>>
     where
         Control: 'w,
@@ -185,6 +182,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App {
     type Conn = State<'d>;
     type Build = convert::Infallible;
     type Wire = Control;
+    type Native = crate::common::Fixed;
     type WireFailure = failures::Close;
     type Activity = events::Enabled;
     type Closing = events::Enabled;
@@ -198,6 +196,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App {
         self: Pin<&Self>,
         _: &Seed,
         _: Option<&IpAddr>,
+        _: &(),
     ) -> Result<Self::Conn, Self::Build> {
         Ok(State::Fresh)
     }
@@ -205,7 +204,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App {
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         state: &mut State<'d>,
-        _: conn::Ctx<'_, 'w, 'd, ID, Control, storage::Shared<resident::State<'d>>, (), Fallible>,
+        _: crate::common::Context<'_, 'w, 'd, ID, Self>,
         chunk: R,
         driver: &mut driver::Local<'d>,
     ) -> Outcome
@@ -224,16 +223,7 @@ impl<'w, 'd: 'w, ID: Identity> events::Activity<'w, 'd, ID, Self> for App {
     fn wake(
         self: Pin<&mut Self>,
         state: &mut State<'d>,
-        mut conn: conn::Ctx<
-            '_,
-            'w,
-            'd,
-            ID,
-            Control,
-            storage::Shared<resident::State<'d>>,
-            (),
-            Fallible,
-        >,
+        mut conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
         driver: &mut driver::Local<'d>,
         reason: events::Wake,
     ) {

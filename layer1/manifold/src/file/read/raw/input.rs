@@ -1,7 +1,10 @@
-use dope_core::io::{fs, fs::path, transfer};
+use dope_core::{
+    dope_sys::io::file::Kind,
+    io::{fs, fs::path, transfer},
+};
 use o3::mem::{Rejected, Return};
 
-use crate::file::read::{self, Batch, Error, Meta, Metadata, MetadataError, Read, Watch};
+use crate::file::read::{self, Batch, Error, Inspect, Meta, Metadata, MetadataError, Read, Watch};
 
 pub trait Input<R: Return>: Sized {
     type Output;
@@ -22,13 +25,13 @@ impl<R: Return> Input<R> for fs::raw::OpenRequest {
     }
 }
 
-impl<R: Return> Input<R> for fs::raw::OpenRequest<()> {
-    type Output = Self::Result;
+impl<R: Return> Input<R> for Inspect {
+    type Output = (fs::raw::OpenRequest, Self::Result);
     type Result = Result<fs::File, Error>;
-    const KIND: read::raw::Kind = read::raw::Kind::Open;
+    const KIND: read::raw::Kind = read::raw::Kind::Inspect;
 
     unsafe fn complete(self, result: Self::Result) -> Self::Output {
-        result
+        (self.0, result)
     }
 }
 
@@ -76,6 +79,19 @@ impl<R: Return> Input<R> for Metadata {
     type Output = (fs::File, Self::Result);
     type Result = Result<Meta, MetadataError>;
     const KIND: read::raw::Kind = read::raw::Kind::Metadata;
+
+    unsafe fn complete(self, result: Self::Result) -> Self::Output {
+        (self.0, result)
+    }
+}
+
+#[repr(transparent)]
+pub(super) struct Stat(pub(super) fs::File);
+
+impl<R: Return> Input<R> for Stat {
+    type Output = (fs::File, Self::Result);
+    type Result = Result<(Kind, fs::Len), MetadataError>;
+    const KIND: read::raw::Kind = read::raw::Kind::Stat;
 
     unsafe fn complete(self, result: Self::Result) -> Self::Output {
         (self.0, result)

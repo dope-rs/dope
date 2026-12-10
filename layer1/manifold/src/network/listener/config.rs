@@ -1,6 +1,7 @@
+use dope_core::io::socket::option::Switch;
 use dope_core::{driver::route::table::conn, io::socket};
-use dope_net;
-use dope_net::link::egress;
+use dope_net::{link::egress, tcp};
+use std::net::SocketAddr;
 
 use crate::{ConfigError, app::env::quota};
 
@@ -75,6 +76,25 @@ impl<T: dope_net::Listen> Config<T> {
 impl<T: dope_net::Listen> Prepared<T> {
     pub const fn connections(&self) -> conn::Capacity {
         self.connections
+    }
+}
+
+impl Prepared<tcp::Tcp> {
+    /// Uses the environment's peer quota, one direct send per connection, and TCP_NODELAY.
+    pub fn tcp(bind: SocketAddr, capacity: conn::Capacity) -> Self {
+        Self {
+            bind,
+            connections: capacity,
+            per_ip: None,
+            direct_flights: Flights::PerConnection,
+            backlog: socket::Backlog::fixed::<1024>(),
+            stream: tcp::StreamConfig {
+                no_delay: Some(Switch::On),
+                ..Default::default()
+            },
+            transport: socket::Config::for_tcp(Some(socket::Reuse::Port), None),
+            egress: Default::default(),
+        }
     }
 }
 
