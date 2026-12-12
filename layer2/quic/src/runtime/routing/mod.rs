@@ -15,8 +15,11 @@ use crate::wire::packet::{self, cid};
 
 mod parts;
 mod sealed;
+mod spread;
 pub(crate) use parts::Parts;
 pub(crate) use sealed::Sealed;
+pub use spread::Spread;
+pub(crate) use spread::{Placed, Turn};
 
 /// Unmodified entropy carried by both plain and routed connection IDs.
 pub const ENTROPY_LEN: usize = 8;
@@ -144,6 +147,11 @@ pub trait LocalRoute: Sealed {
     fn format(&self) -> Self::Format;
 
     fn prefix(&self) -> Option<PrefixPlan> {
+        None
+    }
+
+    #[doc(hidden)]
+    fn spread(&self) -> Option<(Spread, (Count, Shard))> {
         None
     }
 }
@@ -315,16 +323,37 @@ impl LocalRoute for SingleRoute {
     }
 }
 
-/// Local endpoint auth recovered only by consuming its affine binding.
-#[derive(Eq, PartialEq)]
-pub struct Routed {
-    shard: Shard,
-    prefix: Option<PrefixPlan>,
+#[doc(hidden)]
+pub trait Placement: Sealed + Clone {
+    #[doc(hidden)]
+    fn spread(&self) -> Option<Spread> {
+        None
+    }
 }
 
-impl Sealed for Routed {}
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+pub struct Direct;
 
-impl LocalRoute for Routed {
+impl Sealed for Direct {}
+impl Placement for Direct {}
+
+impl Placement for Spread {
+    fn spread(&self) -> Option<Spread> {
+        Some(self.clone())
+    }
+}
+
+/// Local endpoint auth recovered only by consuming its affine binding.
+pub struct Routed<P = Spread> {
+    shard: Shard,
+    count: Count,
+    prefix: Option<PrefixPlan>,
+    place: P,
+}
+
+impl<P> Sealed for Routed<P> {}
+
+impl<P: Placement> LocalRoute for Routed<P> {
     type Native<'g> = datagram::Lease<'g>;
     type Format = Shard;
 
@@ -335,20 +364,26 @@ impl LocalRoute for Routed {
     fn prefix(&self) -> Option<PrefixPlan> {
         self.prefix
     }
+
+    fn spread(&self) -> Option<(Spread, (Count, Shard))> {
+        self.place
+            .spread()
+            .map(|spread| (spread, (self.count, self.shard)))
+    }
 }
 
 /// One affine socket paired with the only QUIC shard that its selector admits.
-pub struct Binding<'g> {
+pub struct Binding<'g, P = Spread> {
     socket: datagram::Lease<'g>,
-    route: Routed,
+    route: Routed<P>,
 }
 
-impl Sealed for Binding<'_> {}
+impl<P> Sealed for Binding<'_, P> {}
 
-impl Socket for Binding<'_> {
-    type Route = Routed;
+impl<P: Placement> Socket for Binding<'_, P> {
+    type Route = Routed<P>;
 
-    fn route(&self) -> &Routed {
+    fn route(&self) -> &Routed<P> {
         &self.route
     }
 
@@ -356,7 +391,7 @@ impl Socket for Binding<'_> {
         self.socket.local_addr()
     }
 
-    fn into_parts<'g>(self) -> Parts<'g, Routed>
+    fn into_parts<'g>(self) -> Parts<'g, Routed<P>>
     where
         Self: 'g,
     {
@@ -365,37 +400,51 @@ impl Socket for Binding<'_> {
 }
 
 /// A completely installed QUIC routing group.
-pub struct Group {
+pub struct Group<P = Spread> {
     native: datagram::Group,
+    count: Count,
     prefix: Option<PrefixPlan>,
+    place: P,
 }
 
-impl Group {
-    pub fn bind(addr: net::SocketAddr, count: Count) -> Result<Self, datagram::Error> {
-        Self::install(addr, Plan::new(count.0, SELECTOR))
+impl<P: Placement> Group<P> {
+    pub fn bind(addr: net::SocketAddr, count: Count, place: P) -> Result<Self, datagram::Error> {
+        Self::install(addr, count, Plan::new(count.0, SELECTOR), place)
     }
 
-    /// Admits both direct QUIC packets and packets carrying one return ticket.
-    pub fn bind_relay(addr: net::SocketAddr, count: Count) -> Result<Self, datagram::Error> {
-        Self::install(addr, Plan::new(count.0, SELECTOR).with_prefix(PREFIX))
-    }
-
-    fn install(addr: net::SocketAddr, plan: Plan) -> Result<Self, datagram::Error> {
+    fn install(
+        addr: net::SocketAddr,
+        count: Count,
+        plan: Plan,
+        place: P,
+    ) -> Result<Self, datagram::Error> {
         Ok(Self {
             native: datagram::Group::bind::<true>(addr, plan.with_boot(BOOTSTRAP))?,
+            count,
             prefix: plan.prefix(),
+            place,
         })
     }
 
-    pub fn split(&mut self) -> impl ExactSizeIterator<Item = Binding<'_>> {
-        let prefix = self.prefix;
+    pub fn split(&mut self) -> impl ExactSizeIterator<Item = Binding<'_, P>> {
+        let (count, prefix, place) = (self.count, self.prefix, &self.place);
         self.native.entries().map(move |(index, socket)| Binding {
             socket,
             route: Routed {
                 shard: Shard::from(index),
+                count,
                 prefix,
+                place: place.clone(),
             },
         })
+    }
+}
+
+impl Group<Direct> {
+    /// Admits both direct QUIC packets and packets carrying one return ticket.
+    pub fn bind_relay(addr: net::SocketAddr, count: Count) -> Result<Self, datagram::Error> {
+        let plan = Plan::new(count.0, SELECTOR).with_prefix(PREFIX);
+        Self::install(addr, count, plan, Direct)
     }
 }
 
@@ -408,10 +457,12 @@ const _: () = {
     assert!(mem::size_of::<Plain>() == 0);
     assert!(mem::size_of::<SingleRoute>() == 0);
     assert!(!mem::needs_drop::<SingleRoute>());
-    assert!(mem::size_of::<Routed>() == mem::size_of::<(Shard, Option<PrefixPlan>)>());
-    assert!(!mem::needs_drop::<Routed>());
     assert!(
-        mem::size_of::<Binding<'static>>()
-            == mem::size_of::<(datagram::Lease<'static>, Shard, Option<PrefixPlan>)>()
+        mem::size_of::<Routed<Direct>>() == mem::size_of::<(Shard, Count, Option<PrefixPlan>)>()
+    );
+    assert!(!mem::needs_drop::<Routed<Direct>>());
+    assert!(
+        mem::size_of::<Binding<'static, Direct>>()
+            == mem::size_of::<(datagram::Lease<'static>, Shard, Count, Option<PrefixPlan>)>()
     );
 };

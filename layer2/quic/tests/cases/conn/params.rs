@@ -229,14 +229,16 @@ fn preferred_server_only() {
     let socket = Socket::bind(BIND).expect("client socket");
     socket.nonblock(true);
     Teardown::new([Id::fixed::<0>()])
-        .try_drive(settings, |core, stop| {
+        .try_drive(settings, |core, stop, [d0], seeds| {
             let deadline = core
                 .driver_ref()
                 .clock()
                 .now()
                 .try_add(Duration::from_secs(2))
                 .expect("deadline");
-            let endpoint = plan.bind(Auth::default(), core.driver()).expect("endpoint");
+            let endpoint = plan
+                .bind(Auth::default(), core.driver(), seeds.0, d0)
+                .expect("endpoint");
             let remote = endpoint.local_addr();
             session::PROPAGATE
                 .run(core, endpoint, TIMEOUT, |app| {

@@ -23,7 +23,7 @@ use crate::{
 };
 use ingress::events;
 use o3::{
-    base::cell::region::Identity,
+    base::cell::region,
     buffer,
     depot::{self, capacity, queue::links},
     mem,
@@ -203,7 +203,7 @@ where
         else {
             return router::Step::Idle;
         };
-        Identity::scope_mut(slot, |brand, slot| slot.notify(handler, brand, handle, at));
+        region::Seed::scope(slot, |seed, slot| slot.notify(handler, handle, at, seed));
         self.settle(binding, index, at.into(), None);
         router::Step::Driven
     }
@@ -213,8 +213,8 @@ where
         index: links::Index,
         handle: id::Handle<A::Identity, DOMAIN>,
         mut handler: pin::Pin<&mut H>,
-        brand: Identity<'_>,
         now: time::Instant,
+        seed: region::Seed<'_>,
     ) where
         H: handler::Handler<'d, DOMAIN, B, A::Identity, Connection = C>,
         for<'h> pin::Pin<&'h mut H>: release::Sink<id::Handle<A::Identity, DOMAIN>>,
@@ -231,7 +231,7 @@ where
         if let Some(app) = app {
             H::close(
                 handler.as_mut(),
-                handler::Close::new(brand, now),
+                handler::Close::new(now, seed),
                 app,
                 handle,
             );
@@ -394,8 +394,8 @@ where
         let closed = slot.conn.protocol.egress.lifecycle.state == conn::State::Closed;
         self.settle(binding, index, now, None);
         if closed {
-            Identity::scope_mut(self, |brand, root| {
-                root.retire(index, handle, handler.as_mut(), brand, now);
+            region::Seed::scope(self, |seed, root| {
+                root.retire(index, handle, handler.as_mut(), now, seed);
             });
         }
         result.map_err(|cause| errors::Transmit::new(handle, cause))?;

@@ -79,7 +79,7 @@ fn authenticate(kind: Kind, corrupt: bool) {
     let socket = Socket::bind(BIND).expect("certificate peer socket");
     socket.nonblock(true);
     recovery::Teardown::new([Id::fixed::<0>()])
-        .try_drive(settings, |core, stop| {
+        .try_drive(settings, |core, stop, [d0], seeds| {
             let (endpoint, timeout) = {
                 let driver = core.driver();
                 let timeout = driver
@@ -89,7 +89,7 @@ fn authenticate(kind: Kind, corrupt: bool) {
                     .try_add(Duration::from_secs(2))
                     .expect("certificate deadline");
                 (
-                    plan.bind(Auth::default(), driver)
+                    plan.bind(Auth::default(), driver, seeds.0, d0)
                         .expect("certificate endpoint"),
                     timeout,
                 )
@@ -201,7 +201,7 @@ fn schedules_initial_close() {
     let socket = Socket::bind(BIND).expect("ALPN peer socket");
     socket.nonblock(true);
     recovery::Teardown::new([Id::fixed::<0>()])
-        .try_drive(settings, |core, stop| {
+        .try_drive(settings, |core, stop, [d0], seeds| {
             let (endpoint, timeout) = {
                 let driver = core.driver();
                 let timeout = driver
@@ -211,7 +211,8 @@ fn schedules_initial_close() {
                     .try_add(Duration::from_secs(2))
                     .expect("ALPN deadline");
                 (
-                    plan.bind(Auth::default(), driver).expect("ALPN endpoint"),
+                    plan.bind(Auth::default(), driver, seeds.0, d0)
+                        .expect("ALPN endpoint"),
                     timeout,
                 )
             };

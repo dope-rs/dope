@@ -1,6 +1,6 @@
-use std::time::Instant;
+use std::{net, time::Instant};
 
-use dope::core::driver::schedule::clock;
+use dope::{core::driver::schedule::clock, manifold::service::address::Set};
 use o3::base::time::{Nanos, Unix};
 
 use crate::{
@@ -15,7 +15,8 @@ pub(in crate::storage::queries) struct Query<'s, const N: usize> {
     pub(in crate::storage::queries) started_unix_ns: Unix<Nanos>,
     pub(in crate::storage::queries) started_at: Instant,
     pub(in crate::storage::queries) hard_deadline: Instant,
-    branches: [state::Row<'s, N>; family::Version::COUNT],
+    pub(in crate::storage::queries) four: state::Row<'s, net::Ipv4Addr, N>,
+    pub(in crate::storage::queries) six: state::Row<'s, net::Ipv6Addr, N>,
 }
 
 impl<'s, const N: usize> Query<'s, N> {
@@ -38,22 +39,13 @@ impl<'s, const N: usize> Query<'s, N> {
             started_unix_ns: unix,
             started_at: start.into_raw(),
             hard_deadline: hard,
-            branches: [
-                state::Row::new(four, state::Request::new(name.clone(), end, server)),
-                state::Row::new(six, state::Request::new(name.clone(), end, server)),
-            ],
+            four: state::Row::new(four, state::Request::new(name.clone(), end, server)),
+            six: state::Row::new(six, state::Request::new(name.clone(), end, server)),
         }
     }
 
     pub(in crate::storage::queries) fn entries(&self) -> [Entry<'s>; 2] {
-        self.branches.each_ref().map(state::Row::entry)
-    }
-
-    pub(in crate::storage::queries) const fn branch_mut(
-        &mut self,
-        family: family::Version,
-    ) -> &mut state::Row<'s, N> {
-        &mut self.branches[family.index()]
+        [self.four.entry(), self.six.entry()]
     }
 
     pub(in crate::storage::queries) fn complete(
@@ -62,17 +54,17 @@ impl<'s, const N: usize> Query<'s, N> {
     ) -> Option<Result<state::Answer<N>, error::Kind>> {
         use state::Branch::{Active, Done, Empty, Failed};
 
-        let [four, six] = &self.branches;
-        let (head, tail, until) = match (&four.value, &six.value) {
+        let (four, six, until) = match (&self.four.value, &self.six.value) {
             (Active(_), _) | (_, Active(_)) => return None,
             (Failed(a), Failed(b)) if b.is_terminal() && !a.is_terminal() => return Some(Err(*b)),
             (Failed(kind), _) | (_, Failed(kind)) => return Some(Err(*kind)),
             (Empty, Empty) => return Some(Err(error::Kind::Empty)),
-            (Done(addrs, until), Empty) | (Empty, Done(addrs, until)) => (addrs, None, *until),
-            (Done(addrs, first), Done(tail, last)) => (addrs, Some(tail), (*first).min(*last)),
+            (Done(four, until), Empty) => (Some(four), None, *until),
+            (Empty, Done(six, until)) => (None, Some(six), *until),
+            (Done(four, first), Done(six, last)) => (Some(four), Some(six), (*first).min(*last)),
         };
         Some(
-            head.try_concat(tail)
+            Set::try_join(four, six)
                 .map(|addrs| state::Answer {
                     addresses: addrs,
                     started_at: self.started_at,
@@ -87,13 +79,29 @@ impl<'s, const N: usize> Query<'s, N> {
     }
 
     pub(in crate::storage::queries) fn deadline(&self) -> Option<Instant> {
-        self.branches
-            .iter()
-            .filter_map(|row| row.value.deadline())
+        [self.four.value.deadline(), self.six.value.deadline()]
+            .into_iter()
+            .flatten()
             .min()
     }
 
     pub(in crate::storage::queries) fn has_stream(&self) -> bool {
-        self.branches.iter().any(|row| row.value.is_stream())
+        self.four.value.is_stream() || self.six.value.is_stream()
+    }
+}
+
+pub(in crate::storage::queries) trait Select: family::Address {
+    fn row<'q, 's, const N: usize>(query: &'q mut Query<'s, N>) -> &'q mut state::Row<'s, Self, N>;
+}
+
+impl Select for net::Ipv4Addr {
+    fn row<'q, 's, const N: usize>(query: &'q mut Query<'s, N>) -> &'q mut state::Row<'s, Self, N> {
+        &mut query.four
+    }
+}
+
+impl Select for net::Ipv6Addr {
+    fn row<'q, 's, const N: usize>(query: &'q mut Query<'s, N>) -> &'q mut state::Row<'s, Self, N> {
+        &mut query.six
     }
 }

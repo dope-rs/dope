@@ -128,7 +128,7 @@ fn run_handshake(reject: Option<Rejection>) {
     socket.nonblock(true);
     let proxy = socket.local_addr().expect("relay address");
     recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()])
-        .try_drive(settings, |core, stop| {
+        .try_drive(settings, |core, stop, [d0, d1], seeds| {
             let srv_obs = Capture::default();
             let srv_log = Rc::clone(&srv_obs.events);
             let cli_obs = Capture::default();
@@ -136,8 +136,12 @@ fn run_handshake(reject: Option<Rejection>) {
             let (server, client) = {
                 let driver = core.driver();
                 (
-                    server.bind(srv_obs, driver).expect("server endpoint"),
-                    client.bind(cli_obs, driver).expect("client endpoint"),
+                    server
+                        .bind(srv_obs, driver, seeds.0, d0)
+                        .expect("server endpoint"),
+                    client
+                        .bind(cli_obs, driver, seeds.1, d1)
+                        .expect("client endpoint"),
                 )
             };
             let srv_addr = server.local_addr();

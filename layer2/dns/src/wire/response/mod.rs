@@ -12,9 +12,9 @@ const HEADER_BYTES: Offset = Offset::new(12);
 const BAD_COOKIE: u16 = 23;
 const TRANSACTION_BYTES: usize = 2;
 
-pub(crate) enum Datagram<'packet, const N: usize> {
+pub(crate) enum Datagram<'packet, F, const N: usize> {
     Authenticated {
-        reply: reply::Reply<'packet, N>,
+        reply: reply::Reply<'packet, F, N>,
         server_cookie: cookies::Server,
     },
     BadCookie {
@@ -23,8 +23,8 @@ pub(crate) enum Datagram<'packet, const N: usize> {
     StreamRequired,
 }
 
-struct Envelope<'packet, const N: usize> {
-    reply: reply::Reply<'packet, N>,
+struct Envelope<'packet, F, const N: usize> {
+    reply: reply::Reply<'packet, F, N>,
     response_code: u16,
     server_cookie: Option<cookies::Server>,
 }
@@ -55,21 +55,19 @@ impl<'packet> Decoder<'packet> {
         self.transaction
     }
 
-    pub(crate) fn decode<const N: usize>(
+    pub(crate) fn decode<F: family::Address, const N: usize>(
         self,
         name: &crate::host::Name,
-        family: family::Version,
-    ) -> Result<reply::Reply<'packet, N>, error::Malformed> {
-        self.body::<N>(name, family, None).map(|body| body.reply)
+    ) -> Result<reply::Reply<'packet, F, N>, error::Malformed> {
+        self.body::<F, N>(name, None).map(|body| body.reply)
     }
 
-    pub(crate) fn udp<const N: usize>(
+    pub(crate) fn udp<F: family::Address, const N: usize>(
         self,
         name: &crate::host::Name,
-        family: family::Version,
         seed: cookies::Client,
-    ) -> Result<Datagram<'packet, N>, error::Malformed> {
-        let body = self.body::<N>(name, family, Some(seed))?;
+    ) -> Result<Datagram<'packet, F, N>, error::Malformed> {
+        let body = self.body::<F, N>(name, Some(seed))?;
         Ok(match body.server_cookie {
             Some(cookie) if body.response_code == BAD_COOKIE => Datagram::BadCookie {
                 server_cookie: cookie,
@@ -82,22 +80,19 @@ impl<'packet> Decoder<'packet> {
         })
     }
 
-    fn body<const N: usize>(
+    fn body<F: family::Address, const N: usize>(
         self,
         name: &crate::host::Name,
-        family: family::Version,
         seed: Option<cookies::Client>,
-    ) -> Result<Envelope<'packet, N>, error::Malformed> {
-        self.packet
-            .scope(|packet| Self::read(packet, name, family, seed))
+    ) -> Result<Envelope<'packet, F, N>, error::Malformed> {
+        self.packet.scope(|packet| Self::read(packet, name, seed))
     }
 
-    fn read<const N: usize>(
+    fn read<F: family::Address, const N: usize>(
         packet: packet::Bound<'packet, '_>,
         name: &crate::host::Name,
-        family: family::Version,
         seed: Option<cookies::Client>,
-    ) -> Result<Envelope<'packet, N>, error::Malformed> {
+    ) -> Result<Envelope<'packet, F, N>, error::Malformed> {
         let bytes = packet.bytes();
         let mut header = packet.cursor(Offset::new(2));
         let flags = header.u16().map_err(error::Malformed::Packet)?;
@@ -125,10 +120,10 @@ impl<'packet> Decoder<'packet> {
         {
             return Err(error::Malformed::QuestionName(mismatch));
         }
-        if qkind != family.kind() {
+        if qkind != F::VERSION.kind() {
             return Err(error::Malformed::QuestionKind {
                 actual: qkind.wire(),
-                expected: family.kind().wire(),
+                expected: F::VERSION.kind().wire(),
             });
         }
         if class != records::Class::IN {
@@ -185,7 +180,7 @@ impl<'packet> Decoder<'packet> {
         } else {
             match (chain, code) {
                 (Err(actual), _) => reply::Reply::Malformed(aliases::overflow(actual)),
-                (Ok(chain), 0) => chain.resolve(packet, answers, (qname, name), family)?,
+                (Ok(chain), 0) => chain.resolve(packet, answers, (qname, name))?,
                 (_, 3) => reply::Reply::NameError,
                 (_, 5) => reply::Reply::Refused,
                 (_, code) => reply::Reply::Server { code },

@@ -4,7 +4,10 @@ pub use bridge::Bridge;
 use control::Control;
 pub use dialer::Dialer;
 use dope::core::driver::schedule::clock;
-use o3::base::{cell::region::Identity, num::bounded};
+use o3::base::{
+    cell::region::{self, Identity},
+    num::bounded,
+};
 
 use crate::conn::{
     id,
@@ -78,6 +81,10 @@ impl<'scope> SlotScope<'scope> {
             attempt,
             _brand: brand,
         }
+    }
+
+    pub(in crate::client) fn mint(attempt: AttemptId, seed: region::Seed<'scope>) -> Self {
+        Self::new(seed.token().proof(), attempt)
     }
 
     pub fn id(&self) -> SlotId {
@@ -171,10 +178,10 @@ pub struct RetryScope<'scope> {
 
 impl<'scope> RetryScope<'scope> {
     fn new(
-        brand: Identity<'scope>,
         previous: AttemptId,
         ordinal: num::NonZero<u32>,
         restart: bool,
+        seed: region::Seed<'scope>,
     ) -> Result<Self, Exhausted> {
         let prior = bounded::raw::NonZeroU32::new(previous.generation.get())
             .ok_or(Exhausted::Generation)?;
@@ -189,7 +196,7 @@ impl<'scope> RetryScope<'scope> {
             prior,
             previous_ordinal: ordinal,
             next_ordinal: next,
-            _brand: brand,
+            _brand: seed.token().proof(),
         })
     }
 

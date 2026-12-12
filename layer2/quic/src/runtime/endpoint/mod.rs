@@ -13,7 +13,7 @@ use dope::manifold::{
     network::datagram::{Source, plan, socket},
 };
 use dope_sys::io::socket::route::selector::PrefixPlan;
-use o3::{buffer, mem::quota};
+use o3::{base::num::Epoch, buffer, mem::quota};
 use std::{
     convert, marker,
     mem::{align_of, size_of},
@@ -53,6 +53,8 @@ pub mod server;
 pub mod udp;
 pub use control::{Control, sender::Sender};
 pub use native::{Native, idle::Idle, run::Run};
+
+use crate::{Domains, Seed};
 
 type Interest<'d, H, const ID: u8, B> =
     <H as handler::Handler<'d, ID, B, id::Driver<'d>>>::Writable;
@@ -273,6 +275,8 @@ impl<const ID: u8, R: receive::Policy> Plan<ID, R> {
         pool: &'tls servers::Pool<ID>,
         events: H,
         driver: &mut driver::Local<'d>,
+        seed: Seed<'d, ID>,
+        domains: &'d mut Domains,
     ) -> Bound<'d, ID, H, R, Idle, owner::Pooled<'tls, S::Route>, Sealed<'pool>>
     where
         S: routing::Socket + 'd,
@@ -296,12 +300,60 @@ impl<const ID: u8, R: receive::Policy> Plan<ID, R> {
             driver,
             route,
             Some(server),
+            (seed, domains),
         )?;
         Ok(Endpoint::new(socket, events, Idle::new()))
+    }
+
+    fn open<'d, 'g: 'd, H, M, Q, U: udp::Protocol>(
+        self,
+        source: impl Into<Source<'g>>,
+        udp: U,
+        driver: &mut driver::Local<'d>,
+        route: <M::Mode as auth::Mode<'d, ID>>::LocalRoute,
+        server: Option<<M::Mode as auth::Mode<'d, ID>>::Server>,
+        (seed, domains): (Seed<'d, ID>, &'d mut Domains),
+    ) -> Prepared<'d, ID, H, R, M, Q, U>
+    where
+        H: handler::Handler<'d, ID, R::Buffer<'d>, id::Driver<'d>>,
+        M: owner::Binding<'d, ID>,
+        M::Mode: auth::Mode<'d, ID, Random = <id::Driver<'d> as issuer::Binding>::Authority>,
+        Q: buffer::Residency + buffer::raw::Source,
+    {
+        let (state, retry) =
+            router::State::<'d, M::Mode, H::Connection, ID, R::Buffer<'d>>::try_new(
+                self.capacity,
+                driver,
+                route,
+                server.as_ref(),
+            )
+            .map_err(BindError::Mux)?;
+        let rotation;
+        Ok(owner::Socket {
+            udp,
+            state,
+            server,
+            retry,
+            datagram: {
+                let datagram = self
+                    .datagram
+                    .prepare(driver, seed, Epoch::INITIAL, domains)
+                    .map_err(BindError::Datagram)?;
+                let now = driver.driver_ref().clock().now().into_raw();
+                rotation = self.cid_rotation.schedule_at(now);
+                datagram
+                    .bind::<true>(source, driver)
+                    .map_err(BindError::Datagram)?
+            },
+            rotation,
+            packet: self.packet,
+        })
     }
 }
 
 impl<const ID: u8, R: receive::Policy> settings::Resource for Plan<ID, R> {
+    type Domains = Domains;
+
     fn include_in(&self, needs: claim::Needs) -> Result<claim::Needs, Claim> {
         let slots = self.capacity.owners().into();
         let claim = self
@@ -422,49 +474,6 @@ where
 {
     type Scope = T::Scope;
     type ParkPlan = ();
-}
-
-impl<const ID: u8, R: receive::Policy> Plan<ID, R> {
-    fn open<'d, 'g: 'd, H, M, Q, U: udp::Protocol>(
-        self,
-        source: impl Into<Source<'g>>,
-        udp: U,
-        driver: &mut driver::Local<'d>,
-        route: <M::Mode as auth::Mode<'d, ID>>::LocalRoute,
-        server: Option<<M::Mode as auth::Mode<'d, ID>>::Server>,
-    ) -> Prepared<'d, ID, H, R, M, Q, U>
-    where
-        H: handler::Handler<'d, ID, R::Buffer<'d>, id::Driver<'d>>,
-        M: owner::Binding<'d, ID>,
-        M::Mode: auth::Mode<'d, ID, Random = <id::Driver<'d> as issuer::Binding>::Authority>,
-        Q: buffer::Residency + buffer::raw::Source,
-    {
-        let (state, retry) =
-            router::State::<'d, M::Mode, H::Connection, ID, R::Buffer<'d>>::try_new(
-                self.capacity,
-                driver,
-                route,
-                server.as_ref(),
-            )
-            .map_err(BindError::Mux)?;
-        let rotation;
-        Ok(owner::Socket {
-            udp,
-            state,
-            server,
-            retry,
-            datagram: {
-                let datagram = self.datagram.prepare(driver).map_err(BindError::Datagram)?;
-                let now = driver.driver_ref().clock().now().into_raw();
-                rotation = self.cid_rotation.schedule_at(now);
-                datagram
-                    .bind::<true>(source, driver)
-                    .map_err(BindError::Datagram)?
-            },
-            rotation,
-            packet: self.packet,
-        })
-    }
 }
 
 impl<'d, const ID: u8> Transport<'d, ID> for () {

@@ -1,4 +1,4 @@
-use std::{mem::MaybeUninit, ptr};
+use std::ptr;
 
 use o3::{
     buffer::{Residency, hold::evidence},
@@ -81,8 +81,10 @@ impl<M: Mode> Batch<M> {
                 send::Buffer::Retained(source) => {
                     let resident = source.resident();
                     let segments = source.count().get() as usize;
-                    let place: &mut MaybeUninit<_> = &mut *ptr::from_mut(source).cast();
-                    M::retained(&mut self.proof, slot::raw::Vacant::new(place).assume_init());
+                    M::retained(
+                        &mut self.proof,
+                        slot::raw::Adopt::occupied(ptr::from_mut(source)),
+                    );
                     (resident, segments)
                 }
             }

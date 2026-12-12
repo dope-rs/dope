@@ -73,15 +73,15 @@ fn pin_keeps_address() {
     )
     .expect("native resources");
     recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()])
-        .try_drive(settings, |core, stop| {
+        .try_drive(settings, |core, stop, [d0, d1], seeds| {
             let (server, client) = {
                 let driver = core.driver();
                 (
                     server
-                        .bind(Capture::new(&peer), driver)
+                        .bind(Capture::new(&peer), driver, seeds.0, d0)
                         .expect("borrowed server handler"),
                     client
-                        .bind(Capture::new(&local), driver)
+                        .bind(Capture::new(&local), driver, seeds.1, d1)
                         .expect("borrowed client handler"),
                 )
             };

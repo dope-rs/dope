@@ -63,15 +63,17 @@ where
                 capacity: slots,
                 error,
             })?,
-            cids: array::raw::Block::try_new(
-                (slots.get() * 2).next_power_of_two(),
-                binding.issuer.hash_seed::<{ CID_HASH_LANE }>(),
+            cids: array::raw::Fill::new(
+                array::raw::Block::try_new(
+                    (slots.get() * 2).next_power_of_two(),
+                    binding.issuer.hash_seed::<{ CID_HASH_LANE }>(),
+                )
+                .map_err(|error| router::Error::Cids {
+                    capacity: slots,
+                    error,
+                })?,
             )
-            .map_err(|error| router::Error::Cids {
-                capacity: slots,
-                error,
-            })?
-            .repeat_with(links::raw::List::new),
+            .blank(),
             active: 0,
             retained: 0,
         })
@@ -133,7 +135,7 @@ where
         }
         // SAFETY: this due root owns a live row outside the REAP queue.
         unsafe {
-            let (index, _) = heap::raw::Source::remove(&mut self.timers.heap, 0);
+            let (index, _) = heap::raw::View::new(&mut self.timers.heap).remove(0);
             depot::raw::Hooks::<{ mux::REAP_QUEUE }>::chain_push(
                 self,
                 &self.entries.state()[mux::REAP_QUEUE],

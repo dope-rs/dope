@@ -32,7 +32,7 @@ fn rejects_foreign_attempt() {
     let attempts = [Cell::new(None), Cell::new(None)];
     let settings = Events::settings(16, (first.as_ref(), second.as_ref())).expect("driver claims");
     recovery::Teardown::new([Id::fixed::<1>(), Id::fixed::<2>()])
-        .try_drive(settings, |core, stop| {
+        .try_drive(settings, |core, stop, [d1, d2], seeds| {
             let mut first_rx = failure::Events::new(writable::Off, []);
             let mut next_rx = failure::Events::new(writable::Off, []);
             let (first, second, timeout, bound) = {
@@ -58,7 +58,7 @@ fn rejects_foreign_attempt() {
                     Immediate::default(),
                     config,
                 )
-                .bind(first, driver)
+                .bind(first, driver, seeds.1, d1)
                 .expect("first dialer");
                 let second = build::Builder::flat(
                     vec![client::EndpointSpec {
@@ -70,7 +70,7 @@ fn rejects_foreign_attempt() {
                     Immediate::default(),
                     config,
                 )
-                .bind(second, driver)
+                .bind(second, driver, seeds.2, d2)
                 .expect("second dialer");
                 (first, second, timeout, bound)
             };

@@ -9,7 +9,7 @@ use crate::{
     proto::datagram::Size,
     runtime::{
         mux::{self, app::BATCH_QUANTUM, auth, handler, output::Flight},
-        routing::{LocalRoute as _, PeerRoute, Plain},
+        routing::{Count, LocalRoute as _, PeerRoute, Plain, Shard, Spread},
     },
     stream::{self, release},
     wire::packet::{cid, long::retry},
@@ -24,7 +24,7 @@ use dope::core::{
 };
 use o3::{
     alloc,
-    base::{cell::region::Identity, time::Positive},
+    base::{cell::region, time::Positive},
     depot::{capacity, heap},
     mem::quota,
 };
@@ -41,7 +41,14 @@ mod sealed;
 
 use crate::runtime::mux::router::{routing::issuer::Source as _, sealed::phase::Phase};
 pub use owned::Owned;
+pub(in crate::runtime) use sealed::reply::Queued;
 pub use sealed::{set::Set, state::State};
+
+pub(in crate::runtime) enum Gate {
+    Open,
+    Token(retry::Key),
+    Spread(retry::Key, Box<Spread>, (Count, Shard)),
+}
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum Step {
@@ -125,7 +132,7 @@ pub struct Router<
 {
     pub(crate) state: State<'d, A, H::Connection, DOMAIN, B>,
     pub(in crate::runtime) server: Option<A::Server>,
-    pub(in crate::runtime) retry: Option<retry::Key>,
+    pub(in crate::runtime) retry: Gate,
     #[pin]
     pub(crate) handler: H,
 }
@@ -299,8 +306,8 @@ impl<
                     observer.observe(SocketEvent::Transmit(error));
                 }
                 if let Some((index, _)) = turn.state.lookup(handle) {
-                    Identity::scope_mut(&mut turn.state.table, |brand, table| {
-                        table.retire(index, handle, turn.handler.as_mut(), brand, now.into_raw());
+                    region::Seed::scope(&mut turn.state.table, |seed, table| {
+                        table.retire(index, handle, turn.handler.as_mut(), now.into_raw(), seed);
                     });
                 }
             }
@@ -336,8 +343,8 @@ impl<
         let mut this = self.project();
         if let Some(row) = this.state.retiring() {
             if let Some((index, handle)) = row {
-                Identity::scope_mut(&mut this.state.table, |brand, table| {
-                    table.retire(index, handle, this.handler.as_mut(), brand, now);
+                region::Seed::scope(&mut this.state.table, |seed, table| {
+                    table.retire(index, handle, this.handler.as_mut(), now, seed);
                 });
             }
             return Step::Driven;

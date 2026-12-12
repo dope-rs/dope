@@ -54,6 +54,13 @@ impl<'scope> Observed<'scope> {
             _brand: self.brand,
         })
     }
+
+    pub(crate) fn renew(&self, value: time::Unix<time::Nanos>) -> Option<TokenExpiry<'scope>> {
+        (self.unix_seconds() < value.floor_secs().ticks()).then_some(TokenExpiry {
+            value,
+            _brand: self.brand,
+        })
+    }
 }
 
 /// A checked expiry derived from an observation in the same admission scope.
@@ -67,6 +74,10 @@ pub(crate) struct TokenExpiry<'scope> {
 impl TokenExpiry<'_> {
     pub(crate) const fn unix_seconds(&self) -> u64 {
         self.value.floor_secs().ticks()
+    }
+
+    pub(crate) const fn instant(&self) -> time::Unix<time::Nanos> {
+        self.value
     }
 }
 

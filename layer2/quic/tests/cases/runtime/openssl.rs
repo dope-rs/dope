@@ -51,8 +51,12 @@ fn verified_handshake() {
         .expect("OpenSSL program");
     let program = path::absolute(program).expect("OpenSSL executable path");
     let cleanup = Cell::new(None);
-    let root = file::Directory::try_new("quic-openssl", |result| cleanup.set(Some(result)))
-        .expect("temporary path");
+    let root = file::Directory::try_with(
+        path::Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "quic-openssl",
+        |result| cleanup.set(Some(result)),
+    )
+    .expect("temporary path");
     fs::write(root.path().join("cert.der"), CERT.as_ref()).expect("peer trust anchor");
     let mut tls = ServerConfig::try_tls13()
         .expect("TLS13 server builder")
@@ -67,10 +71,10 @@ fn verified_handshake() {
         .apply_to(Config::driver(settings::Datagram::fixed::<2, 65_535>()))
         .expect("original receive extent");
     recovery::Teardown::new([Id::fixed::<0>()])
-        .try_drive(settings, |core, stop| {
+        .try_drive(settings, |core, stop, [d0], seeds| {
             let mut events = Events::default();
             let endpoint = plan
-                .bind(&mut events, core.driver())
+                .bind(&mut events, core.driver(), seeds.0, d0)
                 .expect("QUIC endpoint");
             let mut peer = Command::new(program)
                 .args([

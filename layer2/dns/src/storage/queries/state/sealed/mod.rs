@@ -8,13 +8,13 @@ use crate::{
     storage::queries::{Entry, ledger, state, tx},
 };
 
-pub(in crate::storage::queries) struct Row<'s, const N: usize> {
-    pub(in crate::storage::queries) value: state::Branch<state::Request<'s>, N>,
+pub(in crate::storage::queries) struct Row<'s, F, const N: usize> {
+    pub(in crate::storage::queries) value: state::Branch<state::Request<'s>, F, N>,
     entry: Entry<'s>,
     transaction: Option<tx::Lease<'s>>,
 }
 
-impl<'s, const N: usize> Row<'s, N> {
+impl<'s, F, const N: usize> Row<'s, F, N> {
     pub(in crate::storage::queries::state) fn entry(&self) -> Entry<'s> {
         self.entry
     }
@@ -43,6 +43,17 @@ impl<'s, const N: usize> Row<'s, N> {
             }
         }
         self.value = state::Branch::Empty;
+    }
+
+    pub(in crate::storage::queries) fn fail_stream(
+        &mut self,
+        cause: error::Kind,
+        reg: &mut ledger::Registry<'s>,
+    ) {
+        if self.value.is_stream() {
+            self.retire(reg);
+            self.value = state::Branch::Failed(cause);
+        }
     }
 
     pub(in crate::storage::queries) fn expire(

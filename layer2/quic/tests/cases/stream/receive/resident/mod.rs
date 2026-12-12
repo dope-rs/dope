@@ -2,7 +2,7 @@ use crate::common::peer::udp::{self, recv};
 use crate::common::suite::drive::WAIT;
 use crate::common::suite::peers::packet::recv_open;
 use crate::common::{
-    peer, recovery, retry,
+    peer, recovery, retry, routes,
     runtime::{self, loopback},
     suite::{
         owners::{Capture, Events, Pair},
@@ -13,7 +13,6 @@ use dope::{
     core::{
         driver::route,
         executor::{
-            Build as _,
             drive::{
                 self,
                 clock::{Bound, Span},
@@ -72,16 +71,17 @@ fn reused_slot_is_clear() {
     let mut releases = Vec::new();
     let mut events = Events(None);
     let mut driven = Ok(());
-    source.run(
-        settings,
-        (),
-        &mut releases,
-        &mut teardown,
-        |releases, _, core| {
+    Executor(source, settings)
+        .try_run(&mut teardown, |core, [d0, d1]: &mut [_; 2], seed| {
+            let seeds = routes(seed);
             let (server, client) = {
                 let driver = core.driver();
-                let server = server.bind(&mut events, driver).expect("server");
-                let client = client.bind(Capture(releases), driver).expect("client");
+                let server = server
+                    .bind(&mut events, driver, seeds.0, d0)
+                    .expect("server");
+                let client = client
+                    .bind(Capture(&mut releases), driver, seeds.1, d1)
+                    .expect("client");
                 (server, client)
             };
             let remote = server.local_addr();
@@ -112,9 +112,8 @@ fn reused_slot_is_clear() {
                     app.run(bound).map(|_| ()).map_err(runtime::Error::Drive)
                 })
                 .expect("session completion");
-        },
-        |native| native.expect("driver retirement"),
-    );
+        })
+        .expect("driver retirement");
     teardown
         .verify()
         .expect("both endpoint receives retire exactly once");
@@ -157,9 +156,9 @@ fn releases_final_size_hold() {
     let mut events = Events(None);
     let mut driven = Ok(());
     Executor((), settings)
-        .try_run(&mut teardown, |core| {
+        .try_run(&mut teardown, |core, domains, seed| {
             let server = plan
-                .bind(&mut events, core.driver())
+                .bind(&mut events, core.driver(), routes(seed).0, domains)
                 .expect("receiver endpoint");
             let remote = server.local_addr();
             driven = PROPAGATE

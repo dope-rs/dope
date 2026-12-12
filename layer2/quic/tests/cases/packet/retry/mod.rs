@@ -54,11 +54,11 @@ fn reuses_completed_backing() {
                 .expect("authenticated Initial")
         };
         recovery::Teardown::new([Id::fixed::<0>()])
-            .try_drive(settings, |core, stop| {
+            .try_drive(settings, |core, stop, [d0], seeds| {
                 let mut events = relay::Events::default();
                 let bound: Bound<Span> = Duration::from_secs(2).into();
                 let endpoint = plan
-                    .bind(&mut events, core.driver())
+                    .bind(&mut events, core.driver(), seeds.0, d0)
                     .expect("server endpoint");
                 let remote = endpoint.local_addr();
                 session::PROPAGATE

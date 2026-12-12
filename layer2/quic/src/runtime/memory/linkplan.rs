@@ -1,6 +1,9 @@
 use crate::runtime::mux::output;
 use dope::core::driver::settings::{self, claim, errors::Claim};
-use o3::{alloc, buffer::storage::provided};
+use o3::{
+    alloc,
+    buffer::{resident, storage::provided},
+};
 use std::{net, num};
 
 #[derive(Clone, Copy)]
@@ -23,7 +26,9 @@ impl<const FROM: u8, const TO: u8> LinkPlan<FROM, TO> {
 }
 
 impl<const FROM: u8, const TO: u8> settings::Resource for LinkPlan<FROM, TO> {
+    type Domains = resident::Domain;
+
     fn include_in(&self, needs: claim::Needs) -> Result<claim::Needs, Claim> {
-        needs.include(claim::Claim::new(settings::Routes::EMPTY).domains(settings::Domain::ONE))
+        needs.include(claim::Claim::new(settings::Routes::EMPTY))
     }
 }

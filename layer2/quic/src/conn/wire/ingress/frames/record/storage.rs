@@ -1,5 +1,6 @@
 use o3::{
     alloc,
+    base::cell::region,
     depot::{array::init, capacity},
 };
 use std::{iter, mem};
@@ -48,29 +49,20 @@ impl Storage {
             Records<'_, '_, 'slots, 'wire, '_, 'recv, '_, 'send>,
         ) -> R,
     ) -> R {
-        init::Prefix::<FrameRecord<'wire>, { conn::MAX_FRAMES_PER_PACKET }>::with(
-            &mut self.frames,
-            |frames| {
-                init::Prefix::<capacity::Key<'_, u8>, { conn::MAX_FRAMES_PER_PACKET }>::with(
-                    &mut self.receives,
-                    |receives| {
-                        init::Prefix::<capacity::Key<'_, u8>, { conn::MAX_FRAMES_PER_PACKET }>::with(
-                            &mut self.sends,
-                            |sends| {
-                                run(Records {
-                                    body,
-                                    payloads: Default::default(),
-                                    close: None,
-                                    frames,
-                                    receives,
-                                    sends,
-                                })
-                            },
-                        )
-                    },
-                )
-            },
-        )
+        region::Seed::scope(&mut *self.frames, |slots, frames| {
+            region::Seed::scope(&mut self.receives, |recv, receives| {
+                region::Seed::scope(&mut self.sends, |send, sends| {
+                    run(Records {
+                        body,
+                        payloads: Default::default(),
+                        close: None,
+                        frames: &mut init::Prefix::new(slots, frames),
+                        receives: &mut init::Prefix::new(recv, receives),
+                        sends: &mut init::Prefix::new(send, sends),
+                    })
+                })
+            })
+        })
     }
 }
 

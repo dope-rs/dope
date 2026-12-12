@@ -25,3 +25,6 @@ zeroize = { version = "1.9.1", default-features = false }
 [dev-dependencies]
 clap = { version = "4.6.10", default-features = false, features = ["std", "env"] }
 dope-test.workspace = true
+
+[lints]
+workspace = true

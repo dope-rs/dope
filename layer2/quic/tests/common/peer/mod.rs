@@ -26,9 +26,10 @@ use o3::{
     buffer::write::{Sink, consume},
 };
 
+use aws_lc_rs::hmac;
 use packet::cid;
 use std::{
-    net::Ipv4Addr,
+    net::{Ipv4Addr, SocketAddr},
     time::{Duration, Instant},
 };
 
@@ -36,6 +37,29 @@ pub(crate) fn raw(seed: u8) -> Result<(keys::Identity, [u8; 32]), dope_tls::Erro
     let identity = keys::Identity::from_seed(&[seed; 32])?;
     let pin = identity.public_key();
     Ok((identity, pin))
+}
+
+pub(crate) fn address_token(
+    secret: &[u8; 32],
+    from: SocketAddr,
+    expiry: u64,
+    nonce: &[u8],
+) -> Vec<u8> {
+    let SocketAddr::V4(from) = from else {
+        panic!("the token fixtures bind IPv4");
+    };
+    let mut auth = b"qnewtoken\x04".to_vec();
+    auth.extend_from_slice(&from.ip().octets());
+    auth.extend_from_slice(&[0; 12]);
+    auth.extend_from_slice(&from.port().to_be_bytes());
+    auth.extend_from_slice(&[0; 8]);
+    auth.extend_from_slice(&expiry.to_be_bytes());
+    auth.extend_from_slice(nonce);
+    let signed = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, secret), &auth);
+    let mut token = expiry.to_be_bytes().to_vec();
+    token.extend_from_slice(nonce);
+    token.extend_from_slice(&signed.as_ref()[..16]);
+    token
 }
 
 pub struct Config {

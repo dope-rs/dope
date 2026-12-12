@@ -66,7 +66,7 @@ fn connects_before_stream() {
     let settings = Events::settings(16, plan.as_ref()).expect("driver claims");
     let mut protocol: Pull = Default::default();
     recovery::Teardown::new([Id::fixed::<1>()])
-        .try_drive(settings, |core, stop| {
+        .try_drive(settings, |core, stop, [d1], seeds| {
             let (client, timeout) = {
                 let driver = core.driver();
                 let timeout = driver
@@ -92,7 +92,7 @@ fn connects_before_stream() {
                     },
                 )
                 .expect("dense client topology")
-                .bind(plan, driver)
+                .bind(plan, driver, seeds.1, d1)
                 .expect("bound client");
                 (client, timeout)
             };

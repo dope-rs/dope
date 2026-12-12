@@ -1,4 +1,4 @@
-use std::{pin, time};
+use std::{net, pin, time};
 
 use dope::{
     core::{driver::route::Identity, io::datagram::source::Source},
@@ -10,7 +10,7 @@ use dope::{
         },
     },
 };
-use o3::buffer::pool;
+use o3::{base::Either, buffer::pool};
 
 use crate::{
     config,
@@ -40,13 +40,12 @@ struct Candidate<'ledger, 's, const N: usize> {
     now: time::Instant,
 }
 
-struct Ready<'ledger, 's, const N: usize> {
+struct Ready<'ledger, 's, F, const N: usize> {
     claim: ledger::Claim<'ledger, 's>,
-    active: state::Active<'ledger, 's, N>,
+    active: state::Active<'ledger, 's, F, N>,
     live: &'ledger mut stream::Live,
     ids: &'ledger mut tx::Table<'s>,
     lane: Index,
-    family: family::Version,
 }
 
 impl<'ledger, 's, const N: usize> Udp<'ledger, 's, N> {
@@ -66,13 +65,28 @@ impl<'ledger, 's, const N: usize> Udp<'ledger, 's, N> {
         self,
         random: &mut entropy::Datagram<'_>,
         buffer: pool::Cursor<pool::Width<{ frames::MAX_QUERY_BYTES }>>,
+        socket: pin::Pin<&mut socket::raw::State<'d, ID, frames::Datagram, send::Sourced>>,
+        sources: &[Source; config::MAX_SERVERS],
+    ) -> Finish<Submission> {
+        match self.inner.family() {
+            family::Version::Four => {
+                self.send::<net::Ipv4Addr, ID>(random, buffer, socket, sources)
+            }
+            family::Version::Six => self.send::<net::Ipv6Addr, ID>(random, buffer, socket, sources),
+        }
+    }
+
+    fn send<'d, F: state::Select + 'ledger, ID: Identity>(
+        self,
+        random: &mut entropy::Datagram<'_>,
+        buffer: pool::Cursor<pool::Width<{ frames::MAX_QUERY_BYTES }>>,
         mut socket: pin::Pin<&mut socket::raw::State<'d, ID, frames::Datagram, send::Sourced>>,
         sources: &[Source; config::MAX_SERVERS],
     ) -> Finish<Submission> {
-        let Some(ready) = self.inner.take() else {
+        let Some(ready) = self.inner.take::<F>() else {
             return Finish::Done(Submission::Deferred);
         };
-        let branch = index::Branch::new(ready.lane, ready.family);
+        let branch = index::Branch::new(ready.lane, F::VERSION);
         let req = &*ready.active.request;
         let server = req.server();
         let name = req.name();
@@ -90,7 +104,7 @@ impl<'ledger, 's, const N: usize> Udp<'ledger, 's, N> {
         let cookie = ready.ids.cookies(server);
         let id = Id::from_ordinal(lease.removed.index());
         let datagram =
-            frames::Builder::new(id, name, ready.family).udp(buffer, lease.epoch(), client, cookie);
+            frames::Builder::new(id, name, F::VERSION).udp(buffer, lease.epoch(), client, cookie);
         let status = match socket.as_mut().queue(datagram, *server.get(sources)) {
             Ok(()) => Submission::Committed,
             Err(rejected) => match rejected.cause() {
@@ -147,10 +161,21 @@ impl<'ledger, 's, const N: usize> Tcp<'ledger, 's, N> {
         requests: &mut request::Requests<'_, '_, 'd, stream::Frame, ID>,
         blocked: &mut bool,
     ) -> Finish<stream::Submission> {
-        let Some(ready) = self.inner.take() else {
+        match self.inner.family() {
+            family::Version::Four => self.send::<net::Ipv4Addr, ID>(requests, blocked),
+            family::Version::Six => self.send::<net::Ipv6Addr, ID>(requests, blocked),
+        }
+    }
+
+    fn send<'d, F: state::Select + 'ledger, ID: Identity>(
+        self,
+        requests: &mut request::Requests<'_, '_, 'd, stream::Frame, ID>,
+        blocked: &mut bool,
+    ) -> Finish<stream::Submission> {
+        let Some(ready) = self.inner.take::<F>() else {
             return Finish::Done(stream::Submission::Deferred);
         };
-        let branch = index::Branch::new(ready.lane, ready.family);
+        let branch = index::Branch::new(ready.lane, F::VERSION);
         let lease = match ready.ids.try_tcp(branch, self.id) {
             Ok(lease) => lease,
             Err(cause) => {
@@ -161,7 +186,7 @@ impl<'ledger, 's, const N: usize> Tcp<'ledger, 's, N> {
             }
         };
         let req = &*ready.active.request;
-        let value = frames::Builder::new(self.id, req.name(), ready.family).tcp();
+        let value = frames::Builder::new(self.id, req.name(), F::VERSION).tcp();
         let frame = match egress::NonEmpty::try_new(stream::Frame::new(value, self.id)) {
             Ok(frame) => frame,
             Err(rejected) => {
@@ -218,7 +243,11 @@ impl<'ledger, 's, const N: usize> Candidate<'ledger, 's, N> {
         }
     }
 
-    fn take(self) -> Option<Ready<'ledger, 's, N>> {
+    fn family(&self) -> family::Version {
+        index::Branch::from_ordinal(self.claim.index()).family()
+    }
+
+    fn take<F: state::Select + 'ledger>(self) -> Option<Ready<'ledger, 's, F, N>> {
         let Self {
             claim,
             slots,
@@ -226,15 +255,12 @@ impl<'ledger, 's, const N: usize> Candidate<'ledger, 's, N> {
             ids,
             now,
         } = self;
-        let branch = index::Branch::from_ordinal(claim.index());
-        let family = branch.family();
-        let lane = branch.lane();
-        let Some(ledger::Slot::Query(query)) = slots.get_mut(usize::from(lane.raw())) else {
+        let lane = index::Branch::from_ordinal(claim.index()).lane();
+        let Some(Either::Right(query)) = slots.get_mut(usize::from(lane.raw())) else {
             claim.commit();
             return None;
         };
-        let slot = query.branch_mut(family);
-        let Some(active) = state::Active::pending(slot) else {
+        let Some(active) = state::Active::pending(F::row(query)) else {
             claim.commit();
             return None;
         };
@@ -247,12 +273,11 @@ impl<'ledger, 's, const N: usize> Candidate<'ledger, 's, N> {
             live,
             ids,
             lane,
-            family,
         })
     }
 }
 
-impl<'s, const N: usize> Ready<'_, 's, N> {
+impl<'s, F, const N: usize> Ready<'_, 's, F, N> {
     fn commit(self, lease: tx::Lease<'s>) {
         self.active.bind(lease);
         self.claim.commit();

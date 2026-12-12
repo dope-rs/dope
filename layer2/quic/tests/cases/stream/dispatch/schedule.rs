@@ -84,7 +84,7 @@ fn packed_loss() -> Result<(), peer::Setup> {
 fn packed<const LOST: bool>() -> Result<(), peer::Setup> {
     use dope::core::driver::{life::domain, settings, storage::Roots};
     use dope_test::{alloc::Tracker, reclaim::Events};
-    use o3::buffer::storage::provided::raw::Arena;
+    use o3::buffer::storage::provided;
     use std::num::NonZeroU32;
     use zeroize::Zeroizing;
 
@@ -94,22 +94,18 @@ fn packed<const LOST: bool>() -> Result<(), peer::Setup> {
     let capacity = owner.capacity();
     let upload = [0u8];
     let upload = upload.as_slice();
-    let mut arena = Arena::try_allocate(NonZeroU32::MIN)
+    let mut arena = provided::raw::Arena::try_allocate(NonZeroU32::MIN)
         .expect("application slot")
         .initialize(());
     let mut place = domain::Place::default();
-    let settings = settings::Config::default().with_domains(settings::Domain::fixed::<1>());
+    let settings = settings::Config::default();
     domain::Generation::try_new(settings, &mut place)
         .unwrap_or_else(|error| panic!("driver: {:?}", error.kind()))
         .scope(
             &mut arena,
-            |Roots(root), core| {
-                let budget = core
-                    .driver()
-                    .storage()
-                    .allocator()
-                    .try_budget(capacity)
-                    .expect("resident domain");
+            (),
+            |(), Roots(root), _, domain: &mut resident::Domain, seed| {
+                let budget = domain.try_budget(capacity, seed).expect("resident domain");
                 let mut config = Config::new(64, 4_096, 0, 17);
                 config.local = Some([0, 17]);
                 let params = config.try_build()?;
@@ -129,8 +125,9 @@ fn packed<const LOST: bool>() -> Result<(), peer::Setup> {
                                 .map_err(|error| error.discard())
                                 .expect("original owner");
                             let account = loan
+                                .bill::<provided::raw::Paid<_>>()
                                 .into_shared()
-                                .try_account(&budget)
+                                .try_account(budget)
                                 .expect("resident charge");
                             assert_eq!(account.as_ref().as_ptr(), pointer);
                             [upload.into(), account.into()].map(|owner| {

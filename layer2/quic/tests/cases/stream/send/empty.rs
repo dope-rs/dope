@@ -65,7 +65,7 @@ fn empty_owners() {
     let socket = Socket::bind(retry::BIND).expect("peer socket");
     socket.nonblock(true);
     recovery::Teardown::new([Id::fixed::<0>()])
-        .try_drive(settings, |core, stop| {
+        .try_drive(settings, |core, stop, [d0], seeds| {
             let (endpoint, timeout) = {
                 let driver = core.driver();
                 let timeout = driver
@@ -75,7 +75,7 @@ fn empty_owners() {
                     .try_add(TIMEOUT)
                     .expect("native deadline");
                 (
-                    plan.bind(ReplyEvents::default(), driver)
+                    plan.bind(ReplyEvents::default(), driver, seeds.0, d0)
                         .expect("native endpoint"),
                     timeout,
                 )

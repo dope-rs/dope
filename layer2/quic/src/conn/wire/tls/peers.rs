@@ -1,9 +1,6 @@
 use std::net;
 
-use o3::{
-    buffer::write::{Reserved, Sink as _},
-    mem::rc,
-};
+use o3::{alloc, buffer::storage::NonEmpty, mem::rc};
 
 use crate::{
     conn::life::{self, tls::clients},
@@ -47,30 +44,17 @@ impl State<()> {
 }
 
 impl State {
-    pub(in crate::conn) fn store_token(&mut self, token: &[u8], peer: Option<net::SocketAddr>) {
-        let (Some(_), Some(peer)) = (&self.address_token_authority, peer) else {
-            return;
-        };
-        if token.is_empty() || token.len() > MAX_ADDRESS_TOKEN_BYTES {
-            return;
+    pub(in crate::conn) fn try_store(
+        &mut self,
+        token: &NonEmpty<&[u8]>,
+        peer: Option<net::SocketAddr>,
+    ) -> Result<(), alloc::Exhausted> {
+        if let (Some(_), Some(peer)) = (&self.address_token_authority, peer)
+            && token.len().get() <= MAX_ADDRESS_TOKEN_BYTES
+        {
+            life::Token::try_store(&mut self.address_token, token, peer)?;
         }
-        let mut wire = match self.address_token.take() {
-            Some((previous, _)) => {
-                let mut wire = previous.into_wire();
-                wire.clear();
-                wire
-            }
-            None => Vec::new(),
-        };
-        let Ok(reserved) = Reserved::try_exact(&mut wire, token.len()) else {
-            return;
-        };
-        let mut staged = reserved.into_staged();
-        if staged.write_slice(token).is_err() {
-            return;
-        }
-        staged.commit();
-        self.address_token = Some((life::Token::new(wire), peer));
+        Ok(())
     }
 
     pub(in crate::conn) fn try_saved(

@@ -1,15 +1,17 @@
 use std::time;
 
-use crate::{lookup::error, query::answer::addr, storage::queries::state};
+use dope::manifold::service::address::Set;
 
-pub(in crate::storage::queries) enum Branch<A, const N: usize> {
+use crate::{lookup::error, storage::queries::state};
+
+pub(in crate::storage::queries) enum Branch<A, F, const N: usize> {
     Active(A),
-    Done(addr::Addresses<N>, time::Instant),
+    Done(Set<F, N>, time::Instant),
     Empty,
     Failed(error::Kind),
 }
 
-impl<const N: usize> Branch<state::Request<'_>, N> {
+impl<F, const N: usize> Branch<state::Request<'_>, F, N> {
     pub(in crate::storage::queries) fn is_stream(&self) -> bool {
         match self {
             Self::Active(request) => request.stream().is_some(),

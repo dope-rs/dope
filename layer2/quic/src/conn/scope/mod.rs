@@ -7,7 +7,10 @@ pub use registry::Registry;
 pub use sender::Sender;
 
 use dope::core::driver::schedule::clock;
-use o3::{base::cell::region::Identity, mem::rc};
+use o3::{
+    base::cell::region::{self, Identity},
+    mem::rc,
+};
 use std::{mem, time};
 
 use crate::{
@@ -29,9 +32,12 @@ impl<'conn, 'd, const DOMAIN: u8, B: Recv, const TRACKED: usize>
 {
     pub(crate) fn new(
         machine: &'conn mut conn::Machine<'d, DOMAIN, B, TRACKED>,
-        brand: Identity<'conn>,
+        seed: region::Seed<'conn>,
     ) -> Self {
-        Self { machine, brand }
+        Self {
+            machine,
+            brand: seed.token().proof(),
+        }
     }
 
     pub(crate) const fn brand(&self) -> Identity<'conn> {

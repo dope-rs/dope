@@ -1,8 +1,9 @@
-use crate::common::runtime;
+use crate::common::{Domains, Routes, routes, runtime};
 use dope::core::dope_sys::io::reactor::{
     complete::flags::Flow,
     event::{Reclaimed, Report},
 };
+use dope::core::driver::life::creation::Cause;
 use dope::core::{
     Errno,
     driver::{life::Core, route, settings::Config},
@@ -37,13 +38,20 @@ impl<const N: usize> Teardown<N> {
         body: impl for<'env, 'd> FnOnce(
             &mut Core<'env, 'd, shutdown::Source, Self>,
             shutdown::Trigger,
+            &'d mut [Domains; N],
+            Routes<'d>,
         ) -> R,
-    ) -> Result<R, runtime::Error> {
+    ) -> Result<R, runtime::Error>
+    where
+        [Domains; N]: Default,
+    {
         let (source, stop) = shutdown::Pair::new()
             .map_err(runtime::Error::Shutdown)?
             .split();
-        self.try_run(Executor(source, config), |core| body(core, stop))?
-            .map_err(runtime::Error::Retire)
+        self.try_run(Executor(source, config), |core, domains, seeds| {
+            body(core, stop, domains, seeds)
+        })?
+        .map_err(runtime::Error::Retire)
     }
 
     pub(crate) fn try_finish<'d, D: executor::raw::App<'d>>(
@@ -57,16 +65,26 @@ impl<const N: usize> Teardown<N> {
     pub fn try_run<B: Build, R>(
         mut self,
         Executor(source, config): Executor<B>,
-        body: impl for<'env, 'd> FnOnce(&mut Core<'env, 'd, B::Shutdown, Self>) -> R,
-    ) -> Result<Result<R, Error>, runtime::Error> {
-        let output = source.run(
-            config,
-            (),
-            body,
-            &mut self,
-            |body, _, core| body(core),
-            |result| result.map_err(runtime::Error::from),
-        )?;
+        body: impl for<'env, 'd> FnOnce(
+            &mut Core<'env, 'd, B::Shutdown, Self>,
+            &'d mut [Domains; N],
+            Routes<'d>,
+        ) -> R,
+    ) -> Result<Result<R, Error>, runtime::Error>
+    where
+        [Domains; N]: Default,
+    {
+        let mut place = Default::default();
+        let output = source
+            .try_build(config, &mut place)
+            .map_err(|error| runtime::Error::from(Cause::Create(error.kind())))?
+            .run(
+                (),
+                body,
+                |body, _, core, domains, seed| body(core, domains, routes(seed)),
+                &mut self,
+            )
+            .map_err(|error| runtime::Error::from(Cause::Domain(error.cause())))?;
         Ok(self.verify().map(|()| output))
     }
 

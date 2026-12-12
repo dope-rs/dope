@@ -86,6 +86,19 @@ impl<R: roles::Protocol, ID: route::Identity, P> Sessions<R, ID, P> {
             _bound: ThreadBound::NEW,
         }
     }
+
+    pub(super) fn publish(&self, init: Pools<P>) -> Result<&Pools<P>, net::BindingError> {
+        let mut won = false;
+        let bound = self.buffers.get_or_init(|| {
+            won = true;
+            init
+        });
+        if won {
+            Ok(bound)
+        } else {
+            Err(net::BindingError::AlreadyBound)
+        }
+    }
 }
 
 pub struct Bound<

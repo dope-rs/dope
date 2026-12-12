@@ -65,7 +65,7 @@ fn validates_ticket_change() {
     let spare = [0x65; 8];
 
     recovery::Teardown::new([Id::fixed::<0>()])
-        .try_drive(settings, |core, stop| {
+        .try_drive(settings, |core, stop, [d0], seeds| {
             let mut events = relay::Events::default();
             let timeout = core
                 .driver_ref()
@@ -74,7 +74,7 @@ fn validates_ticket_change() {
                 .try_add(Duration::from_secs(2))
                 .expect("deadline");
             let server = plan
-                .bind(bind, &pool, &mut events, core.driver())
+                .bind(bind, &pool, &mut events, core.driver(), seeds.0, d0)
                 .expect("relay endpoint");
             let remote = server.local_addr();
             relay::send(

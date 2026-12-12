@@ -41,11 +41,11 @@ impl<'d, const DOMAIN: u8> Endpoint<'d, DOMAIN> {
     pub(super) fn reservation<'a>(
         table: &'a mut Table<'d, DOMAIN>,
         due: &Attempt,
-    ) -> Option<(usize, &'a mut Self)> {
+    ) -> Option<(u32, &'a mut Self)> {
         let position = *table.rows.tail().get(due.index.get())?;
         // SAFETY: the reverse and resident planes have the same admitted length.
         let row = unsafe { table.rows.resident_mut(due.index) };
-        row.is_due(due).then_some((position as usize, row))
+        row.is_due(due).then_some((position, row))
     }
 
     fn live(&self) -> Option<(Live, id::Handle<id::Driver<'d>, DOMAIN>)> {

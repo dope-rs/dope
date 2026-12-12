@@ -279,7 +279,7 @@ fn retains_receive_owners() {
     )
     .expect("native resources");
     recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()])
-        .try_drive(settings, |core, stop| {
+        .try_drive(settings, |core, stop, [d0, d1], seeds| {
             let (server, client, timeout) = {
                 let driver = core.driver();
                 let timeout = driver
@@ -289,10 +289,10 @@ fn retains_receive_owners() {
                     .try_add(Duration::from_secs(2))
                     .expect("original receive deadline");
                 let server = server
-                    .bind(Events::default(), driver)
+                    .bind(Events::default(), driver, seeds.0, d0)
                     .expect("installed server");
                 let client = client
-                    .bind(Events::default(), driver)
+                    .bind(Events::default(), driver, seeds.1, d1)
                     .expect("installed client");
                 (server, client, timeout)
             };
@@ -437,7 +437,7 @@ fn reuses_pooled_tls() {
         )
         .expect("native resources");
         recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()])
-            .try_drive(settings, |core, stop| {
+            .try_drive(settings, |core, stop, [d0, d1], seeds| {
                 let (server, client, timeout) = {
                     let driver = core.driver();
                     let timeout = driver
@@ -447,10 +447,10 @@ fn reuses_pooled_tls() {
                         .try_add(Duration::from_secs(2))
                         .expect("original pooled deadline");
                     let server = server
-                        .bind(bind, &srv_pool, Events::default(), driver)
+                        .bind(bind, &srv_pool, Events::default(), driver, seeds.0, d0)
                         .expect("installed pooled server");
                     let client = client
-                        .bind(Events::default(), driver)
+                        .bind(Events::default(), driver, seeds.1, d1)
                         .expect("installed pooled client");
                     (server, client, timeout)
                 };

@@ -49,4 +49,4 @@ impl State {
     }
 }
 
-const _: () = assert!(mem::size_of::<setup::Tokens>() == 32);
+const _: () = assert!(mem::size_of::<setup::Tokens>() == 40);

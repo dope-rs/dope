@@ -6,14 +6,16 @@ use dope::{
         Errno,
         dope_sys::table::closed::File,
         driver::{
+            self,
             route::{self, KeyTag, kind::Kind},
             settings::{self, claim, errors},
         },
         io::datagram::ReceiveError,
     },
-    manifold::timing::Balanced,
+    manifold::{app::creation, timing::Balanced},
 };
 use dope_dns::{config, storage, topology};
+use o3::base::cell::region;
 use topology::Plan;
 
 pub struct Received<'a>(&'a mut Vec<ReceiveError>);
@@ -24,11 +26,31 @@ impl dope_dns::Report for Received<'_> {
     }
 }
 
-type Prepared<'a, const O: usize, const L: usize, const A: usize> = (
-    storage::Plan<L, A>,
-    Plan<KeyTag<0>, KeyTag<1>, O, L, A, Received<'a>>,
-    settings::Config,
-);
+type Resolver<'a, const O: usize, const L: usize, const A: usize> =
+    Plan<KeyTag<0>, KeyTag<1>, O, L, A, Received<'a>>;
+
+type Prepared<'a, const O: usize, const L: usize, const A: usize> =
+    (storage::Plan<L, A>, Resolver<'a, O, L, A>, settings::Config);
+
+pub(crate) fn bind<'a, 'life, 's: 'life, 'd: 's, const O: usize, const L: usize, const A: usize>(
+    plan: Resolver<'a, O, L, A>,
+    storage: &'life storage::State<'s, 'd, L, A>,
+    driver: &mut driver::Local<'d>,
+    domains: &'d mut <Resolver<'a, O, L, A> as settings::Resource>::Domains,
+    seed: region::Seed<'d, ((), ())>,
+) -> Result<
+    dope_dns::Resolver<'life, 's, 'd, KeyTag<0>, KeyTag<1>, L, A, Received<'a>>,
+    creation::Error,
+> {
+    let (routes, udp) = seed.split().1.split();
+    plan.bind(
+        storage,
+        driver,
+        udp.rank::<0>(),
+        routes.split().1.rank::<1>(),
+        domains,
+    )
+}
 
 #[derive(Debug)]
 pub enum Prepare {

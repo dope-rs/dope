@@ -56,14 +56,16 @@ fn retains_datagram_sources() {
     let retry = Immediate::default();
     let mut received = Vec::<(client::AttemptId, Vec<u8>)>::new();
     recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()])
-        .try_drive(settings, |core, stop| {
+        .try_drive(settings, |core, stop, [d0, d1], seeds| {
             let mut srv_obs = Server::default();
             let mut protocol = Pull::<usize>::default();
 
             let (server, client, bound) = {
                 let driver = core.driver();
                 let bound: Bound<Span> = Duration::from_secs(2).into();
-                let server = serve.bind(&mut srv_obs, driver).expect("server");
+                let server = serve
+                    .bind(&mut srv_obs, driver, seeds.0, d0)
+                    .expect("server");
                 let address = server.local_addr();
                 let auth = tls::client(public).expect("client TLS");
                 let ends = (0..3)
@@ -82,7 +84,7 @@ fn retains_datagram_sources() {
                         retry_budget: 8,
                     },
                 )
-                .bind(dial, driver)
+                .bind(dial, driver, seeds.1, d1)
                 .expect("client");
                 (server, client, bound)
             };

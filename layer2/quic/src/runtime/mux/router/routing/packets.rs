@@ -1,5 +1,5 @@
 use crate::runtime::routing::{LocalRoute, PeerRoute};
-use crate::wire::packet::{self, long};
+use crate::wire::packet;
 
 pub(in crate::runtime::mux) struct Header<'wire> {
     wire: &'wire [u8],
@@ -10,12 +10,10 @@ impl<'wire> Header<'wire> {
         Self { wire }
     }
 
-    pub(in crate::runtime::mux) fn is_initial(&self) -> bool {
-        long::has_initial_form(self.wire)
-            && self
-                .wire
-                .first()
-                .is_some_and(|first| first & packet::FIXED_BIT != 0)
+    pub(in crate::runtime::mux) fn is_opening(&self) -> bool {
+        self.wire
+            .first()
+            .is_some_and(|first| packet::OPENING.contains(first))
     }
 
     pub(in crate::runtime::mux) fn is_short(&self) -> bool {

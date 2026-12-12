@@ -10,6 +10,7 @@ use o3::{
     mem::rc,
 };
 use std::collections::TryReserveError;
+use std::num::NonZero;
 use storage::range;
 
 use crate::{
@@ -180,8 +181,15 @@ pub enum Diagnostic {
     Preparation(Preparation),
     Datagram(Unavailable),
     Streams(Streams),
-    Send { id: Id, error: Error },
+    Send {
+        id: Id,
+        error: Error,
+    },
     Peer(capacity::Reason),
+    AddressToken {
+        length: NonZero<usize>,
+        error: alloc::Exhausted,
+    },
 }
 
 #[derive(Clone, Debug)]

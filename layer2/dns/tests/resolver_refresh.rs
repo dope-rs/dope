@@ -1,4 +1,5 @@
 pub mod common;
+use dope::core::driver::life::domain;
 
 use std::{cell::Cell, time::Duration};
 
@@ -6,7 +7,7 @@ use dope::{
     core::{
         driver::schedule::clock::Deadline,
         executor::{
-            Build as _, drive,
+            drive,
             session::{PROPAGATE, Session},
         },
     },
@@ -47,48 +48,53 @@ fn stops_pending_datagram() {
     >(config, &mut received)
     .expect("datagram fixture plan");
     let mut reports = Events::default();
-    ().run(
-        layout,
-        storage,
-        plan,
-        &mut reports,
-        |plan, storage, core| {
-            let target = Target::parse("pending.example:443").expect("DNS target");
-            let owner = plan
-                .bind(storage.pinned().get_ref(), core.driver())
+    domain::Generation::try_new(layout, &mut Default::default())
+        .unwrap_or_else(|error| panic!("DNS driver: {:?}", error.kind()))
+        .try_run(
+            storage,
+            plan,
+            |plan, storage, core, domains, seed| {
+                let target = Target::parse("pending.example:443").expect("DNS target");
+                let owner = fixture::bind(
+                    plan,
+                    storage.pinned().get_ref(),
+                    core.driver(),
+                    domains,
+                    seed,
+                )
                 .expect("DNS install");
-            let (result, ()) = PROPAGATE.lend(core, owner, |core, head| {
-                let resolver = head.root_client();
-                let mut session = match Session::admit(core, head, scenario::TIMEOUT) {
-                    Ok(session) => session,
-                    Err(done) => return (done, ()),
-                };
-                let now = session.driver().driver_ref().clock().now();
-                let mut query =
-                    match resolver.discovery::<Transport>(session.driver().state_token(), target) {
+                let (result, ()) = PROPAGATE.lend(core, owner, |core, head| {
+                    let resolver = head.root_client();
+                    let mut session = match Session::admit(core, head, scenario::TIMEOUT) {
+                        Ok(session) => session,
+                        Err(done) => return (done, ()),
+                    };
+                    let now = session.driver().driver_ref().clock().now();
+                    let mut query = match resolver
+                        .discovery::<Transport>(session.driver().state_token(), target)
+                    {
                         Ok(query) => query,
                         Err(error) => return (session.reject(error), ()),
                     };
-                query.refresh_at(now, discover::Reason::Startup);
-                assert!(matches!(
-                    query.poll_at(session.driver().state_token(), now, &mut None),
-                    discover::Action::Pending { .. }
-                ));
-                let next = Cell::new(Some(now.into()));
-                let app = refresh::Resolution {
-                    discovery: query,
-                    run: &run,
-                    next: &next,
-                };
-                let done = session.with_app::<_, _, _, drive::Error>(app, |_| ());
-                (done, ())
-            });
-            result.expect("pending DNS shutdown");
-        },
-        |result| {
-            result.expect("DNS scope");
-        },
-    );
+                    query.refresh_at(now, discover::Reason::Startup);
+                    assert!(matches!(
+                        query.poll_at(session.driver().state_token(), now, &mut None),
+                        discover::Action::Pending { .. }
+                    ));
+                    let next = Cell::new(Some(now.into()));
+                    let app = refresh::Resolution {
+                        discovery: query,
+                        run: &run,
+                        next: &next,
+                    };
+                    let done = session.with_app::<_, _, _, drive::Error>(app, |_| ());
+                    (done, ())
+                });
+                result.expect("pending DNS shutdown");
+            },
+            &mut reports,
+        )
+        .unwrap_or_else(|error| panic!("DNS scope: {:?}", error.cause().map_storage(|e| &e.cause)));
     for report in reports.0 {
         fixture::reclaim(report).expect("DNS reclaim");
     }
@@ -170,71 +176,83 @@ fn refresh_cases() {
             fixture::prepare::<OUTBOUND, LANES, ADDRESSES>(config, &mut received)
                 .expect("refresh fixture plan");
         let mut reports = Events::default();
-        let outcome = ().run(
-            layout,
-            storage,
-            plan,
-            &mut reports,
-            |plan, storage, core| {
-                let owner = plan
-                    .bind(storage.pinned().get_ref(), core.driver())
+        let outcome = domain::Generation::try_new(layout, &mut Default::default())
+            .unwrap_or_else(|error| panic!("DNS driver: {:?}", error.kind()))
+            .try_run(
+                storage,
+                plan,
+                |plan, storage, core, domains, seed| {
+                    let owner = fixture::bind(
+                        plan,
+                        storage.pinned().get_ref(),
+                        core.driver(),
+                        domains,
+                        seed,
+                    )
                     .map_err(refresh::Setup::Install)?;
-                let target =
-                    Target::parse("service.example:443").map_err(refresh::Setup::Target)?;
-                let now = core.driver().driver_ref().clock().now();
-                let (result, ()) = PROPAGATE.lend(core, owner, |core, head| {
-                    let resolver = head.root_client();
-                    let mut session =
-                        match Session::admit(core, head, (now.into(), scenario::TIMEOUT)) {
-                            Ok(session) => session,
-                            Err(done) => return (done, ()),
+                    let target =
+                        Target::parse("service.example:443").map_err(refresh::Setup::Target)?;
+                    let now = core.driver().driver_ref().clock().now();
+                    let (result, ()) = PROPAGATE.lend(core, owner, |core, head| {
+                        let resolver = head.root_client();
+                        let mut session =
+                            match Session::admit(core, head, (now.into(), scenario::TIMEOUT)) {
+                                Ok(session) => session,
+                                Err(done) => return (done, ()),
+                            };
+                        let mut query = match resolver
+                            .discovery::<Transport>(session.driver().state_token(), target)
+                        {
+                            Ok(query) => query,
+                            Err(error) => return (session.reject(error), ()),
                         };
-                    let mut query = match resolver
-                        .discovery::<Transport>(session.driver().state_token(), target)
-                    {
-                        Ok(query) => query,
-                        Err(error) => return (session.reject(error), ()),
-                    };
-                    query.refresh_at(now, discover::Reason::Startup);
-                    let next = Cell::new(Some(now.into()));
-                    let app = Resolution {
-                        discovery: query,
-                        run: &run,
-                        next: &next,
-                    };
-                    let done = session.with_app(app, |app| {
-                        let mut server = server;
-                        let mut delay = delay;
-                        let mut now = Deadline::from(now);
-                        while run.resolved.len() < run.stop_after {
-                            let fixed = app
-                                .drive((now, scenario::TIMEOUT), run.until(&mut server))
-                                .map_err(Advance::Drive)?;
-                            if let Some(error) = run.fault.get() {
-                                return Err(Advance::Observed(error));
-                            }
-                            if let Some((reply, peer)) = fixed.map_err(Advance::Signal)? {
-                                let delay = delay.take().ok_or(Advance::Signal(Failure::Alias))?;
-                                now = now.try_add(delay).map_err(Advance::Clock)?;
-                                server.send(&reply, peer).map_err(Advance::Signal)?;
-                                continue;
-                            }
-                            if run.resolved.len() < run.stop_after {
-                                let due = next.get().ok_or(Advance::Deadline)?;
-                                if due <= now {
-                                    return Err(Advance::Deadline);
+                        query.refresh_at(now, discover::Reason::Startup);
+                        let next = Cell::new(Some(now.into()));
+                        let app = Resolution {
+                            discovery: query,
+                            run: &run,
+                            next: &next,
+                        };
+                        let done = session.with_app(app, |app| {
+                            let mut server = server;
+                            let mut delay = delay;
+                            let mut now = Deadline::from(now);
+                            while run.resolved.len() < run.stop_after {
+                                let fixed = app
+                                    .drive((now, scenario::TIMEOUT), run.until(&mut server))
+                                    .map_err(Advance::Drive)?;
+                                if let Some(error) = run.fault.get() {
+                                    return Err(Advance::Observed(error));
                                 }
-                                now = due;
+                                if let Some((reply, peer)) = fixed.map_err(Advance::Signal)? {
+                                    let delay =
+                                        delay.take().ok_or(Advance::Signal(Failure::Alias))?;
+                                    now = now.try_add(delay).map_err(Advance::Clock)?;
+                                    server.send(&reply, peer).map_err(Advance::Signal)?;
+                                    continue;
+                                }
+                                if run.resolved.len() < run.stop_after {
+                                    let due = next.get().ok_or(Advance::Deadline)?;
+                                    if due <= now {
+                                        return Err(Advance::Deadline);
+                                    }
+                                    now = due;
+                                }
                             }
-                        }
-                        Ok(())
+                            Ok(())
+                        });
+                        (done, ())
                     });
-                    (done, ())
-                });
-                Ok::<_, refresh::Setup>(result)
-            },
-            |result| result.expect("refresh scope"),
-        );
+                    Ok::<_, refresh::Setup>(result)
+                },
+                &mut reports,
+            )
+            .unwrap_or_else(|error| {
+                panic!(
+                    "refresh scope: {:?}",
+                    error.cause().map_storage(|e| &e.cause)
+                )
+            });
         for report in reports.0 {
             fixture::reclaim(report).expect("refresh reclaim");
         }

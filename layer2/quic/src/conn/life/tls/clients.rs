@@ -37,11 +37,11 @@ impl Authority {
     }
 
     pub(crate) fn matches(&self, other: &Self) -> bool {
-        ptr::eq(self.policy.get(), other.policy.get())
+        ptr::eq(&*self.policy, &*other.policy)
     }
 
     pub(in crate::conn) fn target(&self) -> &client::Plan {
-        self.policy.get()
+        &self.policy
     }
 }
 

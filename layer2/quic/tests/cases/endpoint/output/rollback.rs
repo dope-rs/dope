@@ -83,7 +83,7 @@ fn journal_keeps_prefix() {
         let settings = retry::Events::settings(32, (serve.as_ref(), dial.as_ref()))
             .expect("native endpoint claims");
         recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()])
-            .try_drive(settings, |core, stop| {
+            .try_drive(settings, |core, stop, [d0, d1], seeds| {
                 let mut srv_log = Events {
                     accepted: Vec::with_capacity(64),
                     settled: Vec::with_capacity(64),
@@ -99,8 +99,12 @@ fn journal_keeps_prefix() {
                 let (server, client, bound) = {
                     let driver = core.driver();
                     let bound: Bound<Span> = TIMEOUT.into();
-                    let server = serve.bind(&mut srv_log, driver).expect("server endpoint");
-                    let client = dial.bind(&mut cli_log, driver).expect("client endpoint");
+                    let server = serve
+                        .bind(&mut srv_log, driver, seeds.0, d0)
+                        .expect("server endpoint");
+                    let client = dial
+                        .bind(&mut cli_log, driver, seeds.1, d1)
+                        .expect("client endpoint");
                     (server, client, bound)
                 };
                 let remote = server.local_addr();

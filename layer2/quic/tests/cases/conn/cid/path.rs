@@ -78,7 +78,7 @@ fn retain_cid_path_owners() {
         let address = active.local_addr().expect("active address");
         let target = probe.local_addr().expect("candidate address");
         Teardown::new([Id::fixed::<0>()])
-            .try_drive(settings, |core, stop| {
+            .try_drive(settings, |core, stop, [d0], seeds| {
                 let deadline = core
                     .driver_ref()
                     .clock()
@@ -86,7 +86,7 @@ fn retain_cid_path_owners() {
                     .try_add(Duration::from_secs(2))
                     .expect("deadline");
                 let endpoint = plan
-                    .bind(Auth::<0>::default(), core.driver())
+                    .bind(Auth::<0>::default(), core.driver(), seeds.0, d0)
                     .expect("bind");
                 let remote = endpoint.local_addr();
                 session::PROPAGATE

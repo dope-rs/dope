@@ -12,7 +12,7 @@ use dope::core::{
     io::datagram::ReceiveError,
 };
 use dope::manifold::network::datagram::{
-    self, packet, send,
+    self, send,
     socket::{self, Event, Step},
 };
 use dope_quic::runtime::endpoint::Payload;
@@ -43,10 +43,8 @@ pub enum Returned {
 }
 
 impl Sender {
-    fn packet(&self, packet: Result<(SocketAddr, packet::Packet<'_, '_>), ReceiveError>) {
-        self.observed
-            .received
-            .push(packet.map(|(addr, packet)| (addr, packet.len())));
+    fn packet(&self, packet: Result<(SocketAddr, usize), ReceiveError>) {
+        self.observed.received.push(packet);
         self.settled.hit();
     }
 
@@ -100,7 +98,9 @@ unsafe impl<'d> executor::raw::App<'d> for App<'d> {
     ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let mut this = owner.project();
         match this.socket.as_mut().receive().dispatch(event, driver) {
-            Event::Receive(packet) => this.sender.packet(packet),
+            Event::Receive(packet) => this
+                .sender
+                .packet(packet.map(|(addr, packet)| (addr, packet.len()))),
             Event::Send(member) => {
                 if let Some((outcome, payload)) = this.socket.settle(member)? {
                     this.sender.settle(outcome, payload);

@@ -74,9 +74,11 @@ fn immediate_reuses_slot() {
     let observed = Observed::default();
     let mut stale = false;
     recovery::Teardown::new([Id::fixed::<SERVER_ROUTE>(), Id::fixed::<CLIENT_ROUTE>()])
-        .try_drive(settings, |core, stop| {
+        .try_drive(settings, |core, stop, [d0, d1], seeds| {
             let driver = core.driver();
-            let server = serve.bind(Close(&observed), driver).expect("server");
+            let server = serve
+                .bind(Close(&observed), driver, seeds.0, d0)
+                .expect("server");
             let client = build::Builder::flat(
                 vec![EndpointSpec {
                     addr: server.local_addr(),
@@ -90,7 +92,7 @@ fn immediate_reuses_slot() {
                 traces::Backoff(&history, Duration::ZERO),
                 LIVE,
             )
-            .bind(dial, driver)
+            .bind(dial, driver, seeds.1, d1)
             .expect("owned client");
             let slot = SlotId::from_index(0);
             assert!(client.path_stats(slot).is_none());
@@ -173,7 +175,7 @@ fn borrowed_attempt_context() {
     let history = traces::History::default();
     let observed = Observed::default();
     recovery::Teardown::new([Id::fixed::<CLIENT_ROUTE>()])
-        .try_drive(settings, |core, stop| {
+        .try_drive(settings, |core, stop, [d1], seeds| {
             let client = build::Builder::flat(
                 vec![EndpointSpec {
                     addr: ([127, 0, 0, 1], 9).into(),
@@ -190,7 +192,7 @@ fn borrowed_attempt_context() {
                     retry_budget: 8,
                 },
             )
-            .bind(dial, core.driver())
+            .bind(dial, core.driver(), seeds.1, d1)
             .expect("client");
             session::PROPAGATE
                 .run(core, client, TIMEOUT, |app| {
@@ -230,10 +232,10 @@ fn pool_recycles() {
     let settings = Events::settings(64, (serve.as_ref(), dial.as_ref())).expect("endpoint claims");
     let observed = Observed::default();
     let backoff = traces::Immediate::default();
-    recovery::Teardown::new([Id::fixed::<SERVER_ROUTE>(), Id::fixed::<CLIENT_ROUTE>()]).try_drive(settings, |core, stop| {
+    recovery::Teardown::new([Id::fixed::<SERVER_ROUTE>(), Id::fixed::<CLIENT_ROUTE>()]).try_drive(settings, |core, stop, [d0, d1], seeds| {
         let driver = core.driver();
         let server = serve
-            .bind(Close::<false>(&observed), driver)
+            .bind(Close::<false>(&observed), driver, seeds.0, d0)
             .expect("server");
         let client = build::Builder::flat(
             vec![EndpointSpec {
@@ -245,7 +247,7 @@ fn pool_recycles() {
             backoff.clone(),
             LIVE,
         )
-        .bind(dial, driver)
+        .bind(dial, driver, seeds.1, d1)
         .expect("pooled client");
         let bound: Bound<Span> = REOPEN_TIMEOUT.into();
         let result: Result<(), drive::Error> = session::PROPAGATE.run(core, Pooled { server, client }, TIMEOUT, |app| {
@@ -306,7 +308,7 @@ fn keeps_issuing_shard() {
         .expect("two slots");
         let settings = Events::settings(32, dial.as_ref()).expect("endpoint claim");
         recovery::Teardown::new([Id::fixed::<CLIENT_ROUTE>()])
-            .try_drive(settings, |core, stop| {
+            .try_drive(settings, |core, stop, [d1], seeds| {
                 let mut events = Pull::<PhantomData<receive::Copied>>::default();
                 let client = build::Builder::dense(
                     vec![peer],
@@ -318,7 +320,7 @@ fn keeps_issuing_shard() {
                     LIVE,
                 )
                 .expect("routed path")
-                .bind(dial, core.driver())
+                .bind(dial, core.driver(), seeds.1, d1)
                 .expect("routed client");
                 let remote = client.local_addr();
                 let bound: Bound<Span> = TIMEOUT.into();

@@ -1,12 +1,12 @@
 use dope::{
     core::driver::storage,
+    manifold::service,
     runtime::civil::{self, Source as _},
 };
 use o3::depot::index::set;
 
 use crate::{
     config,
-    query::answer::addr,
     storage::{
         Error, State, Store,
         queries::{self, index, ledger},
@@ -20,8 +20,16 @@ pub struct Plan<const LANES: usize, const ADDRESSES: usize> {
 }
 
 impl<const LANES: usize, const ADDRESSES: usize> Plan<LANES, ADDRESSES> {
+    const VALID: () = {
+        assert!(ADDRESSES != 0, "DNS address capacity must be nonzero");
+        assert!(
+            ADDRESSES <= service::MAX_ENDPOINTS,
+            "DNS address capacity exceeds the service endpoint ceiling"
+        );
+    };
+
     pub fn new(config: config::Config) -> Result<Self, Error> {
-        let () = addr::Addresses::<ADDRESSES>::VALID;
+        let () = Self::VALID;
         let config = config::Validated::try_new(config).map_err(Error::Config)?;
         let layout = index::Layout::new(LANES)?;
         Ok(Self { layout, config })

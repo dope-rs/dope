@@ -15,6 +15,7 @@ use dope::{
 };
 use o3::{
     base::{
+        Either,
         cell::region,
         time::{Nanos, Positive, Unix},
     },
@@ -27,7 +28,11 @@ use crate::{
     config, lookup,
     lookup::error,
     net::entropy,
-    storage::queries::{ledger::sealed, state::poll},
+    query::family,
+    storage::queries::{
+        ledger::{sealed, slot},
+        state::poll,
+    },
     wire::{Id, frames},
 };
 
@@ -313,15 +318,13 @@ impl<'s, 'd, const LANES: usize, const N: usize> Queries<'s, 'd, LANES, N> {
         if self.is_cancelled(lane) {
             return;
         }
-        let Some(wait) = inner.claim(
-            lane,
-            branch.family(),
-            ledger::Filter::Datagram { id, epoch, server },
-        ) else {
-            return;
-        };
-        wait.failed(retry, now, cause);
-        inner.complete(lane, now);
+        let filter = ledger::Filter::Datagram { id, epoch, server };
+        match branch.family() {
+            family::Version::Four => {
+                inner.fail::<net::Ipv4Addr>(lane, filter, retry, now, cause);
+            }
+            family::Version::Six => inner.fail::<net::Ipv6Addr>(lane, filter, retry, now, cause),
+        }
     }
 
     pub(crate) fn undo_stream(&self, token: &mut region::Token<region::Identity<'d, 1>>, id: Id) {
@@ -332,7 +335,10 @@ impl<'s, 'd, const LANES: usize, const N: usize> Queries<'s, 'd, LANES, N> {
         if self.is_cancelled(branch.lane()) {
             return;
         }
-        inner.rollback(branch.lane(), branch.family(), id);
+        match branch.family() {
+            family::Version::Four => inner.rollback::<net::Ipv4Addr>(branch.lane(), id),
+            family::Version::Six => inner.rollback::<net::Ipv6Addr>(branch.lane(), id),
+        }
     }
 
     pub(crate) fn retire(
@@ -363,19 +369,14 @@ impl<'s, 'd, const LANES: usize, const N: usize> Queries<'s, 'd, LANES, N> {
             if self.is_cancelled(lane) {
                 continue;
             }
-            let family = branch.family();
-            let Some(wait) = inner.claim(lane, family, ledger::Filter::Stream(server)) else {
-                continue;
-            };
-            match end {
-                Retirement::Resume => wait.rollback(),
-                Retirement::Expired if wait.deadline() <= now => {
-                    wait.failed(retry, now, error::Kind::Timeout)
+            match branch.family() {
+                family::Version::Four => {
+                    inner.retire::<net::Ipv4Addr>(lane, server, end, retry, now);
                 }
-                Retirement::Expired => wait.rollback(),
-                Retirement::Fail(error) => wait.failed(retry, now, error),
+                family::Version::Six => {
+                    inner.retire::<net::Ipv6Addr>(lane, server, end, retry, now);
+                }
             }
-            inner.complete(lane, now);
         }
     }
 }
@@ -418,14 +419,14 @@ impl<'d, const LANES: usize, const N: usize> Lane<'_, '_, 'd, LANES, N> {
         let config = lane.queries.config;
         let hard = now.try_add(config.query.total_timeout)?;
         let (slot, _) = sealed::write(lane, token);
-        *slot = ledger::Slot::Query(state::Query::new(
+        *slot = Either::Right(state::Query::new(
             reason,
             unix,
             now,
             hard,
             name,
             config,
-            slot.entries(),
+            slot::entries(slot),
         ));
         Ok(())
     }
@@ -438,7 +439,7 @@ impl<'d, const LANES: usize, const N: usize> Lane<'_, '_, 'd, LANES, N> {
         let lane = self.0.sink();
         let retry = state::Retry::from_config(lane.queries.config);
         let (slot, reg) = sealed::write(lane, token);
-        slot.poll(now, retry, reg)
+        slot::poll(slot, now, retry, reg)
     }
 
     pub(crate) fn is_ready(&self, token: &region::Token<region::Identity<'d, 1>>) -> bool {

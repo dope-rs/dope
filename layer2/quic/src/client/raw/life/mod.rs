@@ -7,7 +7,7 @@ use crate::conn::{id, life};
 use crate::runtime::mux;
 use o3::{
     alloc::{self, BoxSliceExt as _},
-    base::cell::region::Identity,
+    base::cell::region::{self, Identity},
     depot::{self, capacity, heap, queue::links},
 };
 use std::{
@@ -98,14 +98,12 @@ impl<'d, const DOMAIN: u8> Store<'d, DOMAIN> {
         match due.retry(backoff, false, seen) {
             Ok((next, at)) => {
                 row.attempt = next;
-                unsafe {
-                    heap::raw::Source::replace::<true>(&mut self.table.rows, position, (index, at))
-                };
+                unsafe { heap::raw::View::new(&mut self.table.rows).replace(position, (index, at)) };
             }
             Err(failure) => {
                 row.reconnect = None;
                 row.phase = Phase::Dormant;
-                unsafe { heap::raw::Source::remove(&mut self.table.rows, position) };
+                unsafe { heap::raw::View::new(&mut self.table.rows).remove(position) };
                 self.fail(failure);
             }
         }
@@ -129,7 +127,7 @@ impl<'d, const DOMAIN: u8> Store<'d, DOMAIN> {
         row.payload.write(Payload { handle });
         row.phase = Phase::Live(Live::Handshaking);
         // SAFETY: the admitted generation occupied this position immediately before binding.
-        unsafe { heap::raw::Source::remove(&mut self.table.rows, position) };
+        unsafe { heap::raw::View::new(&mut self.table.rows).remove(position) };
         *reverse = Some(index);
     }
 
@@ -208,7 +206,7 @@ impl<'d, const DOMAIN: u8> Store<'d, DOMAIN> {
                 Ok((next, at)) => {
                     row.attempt = next;
                     // SAFETY: the retired native row owns one free position and has no heap entry.
-                    unsafe { heap::raw::Source::append(&mut self.table.rows, (index, at)) };
+                    unsafe { heap::raw::View::new(&mut self.table.rows).append((index, at)) };
                     None
                 }
                 Err(error) => Some(error),
@@ -236,7 +234,7 @@ impl<'d, const DOMAIN: u8> Store<'d, DOMAIN> {
 
     pub(in crate::client) fn closed<'s>(
         &mut self,
-        scope: Identity<'s>,
+        seed: region::Seed<'s>,
     ) -> Option<client::SlotScope<'s>> {
         let index = self.control.first()?;
         // SAFETY: retire commits an initialized terminal attempt and links this exact control row.
@@ -249,12 +247,12 @@ impl<'d, const DOMAIN: u8> Store<'d, DOMAIN> {
             row.reconnect = None;
             Phase::Dormant
         };
-        Some(client::SlotScope::new(scope, attempt))
+        Some(client::SlotScope::mint(attempt, seed))
     }
 
     pub(in crate::client) fn ready<'s>(
         &mut self,
-        scope: Identity<'s>,
+        seed: region::Seed<'s>,
     ) -> Option<(client::SlotScope<'s>, id::Handle<id::Driver<'d>, DOMAIN>)> {
         let index = self.data.first()?;
         // SAFETY: establish commits one data row with its native handle until this pop.
@@ -267,7 +265,7 @@ impl<'d, const DOMAIN: u8> Store<'d, DOMAIN> {
             handle.domain().identity(),
             client::SlotId::from_index(index.raw()),
         );
-        Some((client::SlotScope::new(scope, attempt), handle))
+        Some((client::SlotScope::mint(attempt, seed), handle))
     }
 
     pub(in crate::client) fn next_due(

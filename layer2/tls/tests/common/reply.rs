@@ -2,7 +2,6 @@ use dope::manifold::network::listener::native::Fixed;
 use o3::buffer::write::Sink as _;
 use rustls::ServerConnection;
 use std::mem::MaybeUninit;
-use std::net::IpAddr;
 use std::{
     cell::Cell,
     convert,
@@ -21,7 +20,8 @@ use dope::core::{
     },
 };
 use dope::manifold::app::env::Bundle;
-use dope::manifold::app::receive::{Borrowed, Outcome};
+use dope::manifold::app::receive::{Borrowed, Delivery, Outcome};
+use dope::manifold::network::conn::Stated;
 use dope::manifold::network::conn::egress::{self, exec};
 use dope::manifold::network::listener::handler::{Application, events, failures};
 use dope::manifold::network::listener::{Listener, conn, handler};
@@ -49,8 +49,12 @@ use crate::common::{
 };
 
 type Wire = Tls<ServerConnection>;
-type Ctx<'a, 'w, 'd, ID, G> =
-    conn::Ctx<'a, 'w, 'd, ID, Wire, storage::Shared<resident::State<'d>>, (), exec::Guaranteed<G>>;
+type Ctx<'a, 'w, 'd, ID, G> = conn::Ctx<
+    'a,
+    'w,
+    'd,
+    conn::Bundle<'d, ID, Wire, storage::Shared<resident::State<'d>>, (), exec::Guaranteed<G>>,
+>;
 
 pub const LEN: usize = 50_000;
 pub const CAPACITY_BODY: &[u8] = b"direct reply after ciphertext release";
@@ -95,7 +99,7 @@ impl Reply<'_> {
             Ok(bytes) => bytes,
             Err(cause) => {
                 (self.observe)(Event::Copy(cause));
-                conn.close_after();
+                conn.close_after(Stated::Handler);
                 return;
             }
         };
@@ -144,14 +148,10 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for Reply<'_> {
     type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = exec::Guaranteed<bound::AtMost<LEN>>;
-    type Input = Borrowed;
+    type Input = Delivery<Borrowed, false, false>;
+    type Peer = ();
 
-    fn connection(
-        self: Pin<&Self>,
-        _: &Seed,
-        _: Option<&IpAddr>,
-        _: &(),
-    ) -> Result<Self::Conn, Self::Build> {
+    fn connection(self: Pin<&Self>, _: &Seed, (): (), _: &()) -> Result<Self::Conn, Self::Build> {
         Ok(false)
     }
 
@@ -206,7 +206,7 @@ impl<'w, 'd: 'w, ID: Identity> events::Activity<'w, 'd, ID, Self> for Reply<'_> 
 
 impl<'w, 'd: 'w, ID: Identity> events::Closing<'w, 'd, ID, Self> for Reply<'_> {
     fn closing(self: Pin<&mut Self>, _: &mut bool, end: events::End<'_, 'd, ID>) {
-        if let events::End::Closing(_) = end {
+        if let events::End::Closing { .. } = end {
             self.get_mut().closes.hit();
         }
     }
@@ -261,7 +261,8 @@ impl<'w, 'd: 'w> Application<'w, 'd, KeyTag<0>> for Capacity<'_, 'd> {
     type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = exec::Guaranteed<bound::AtMost<{ CAPACITY_BODY.len() }>>;
-    type Input = Borrowed;
+    type Input = Delivery<Borrowed, false, false>;
+    type Peer = ();
 
     fn released(
         self: Pin<&mut Self>,
@@ -278,12 +279,7 @@ impl<'w, 'd: 'w> Application<'w, 'd, KeyTag<0>> for Capacity<'_, 'd> {
         });
     }
 
-    fn connection(
-        self: Pin<&Self>,
-        _: &Seed,
-        _: Option<&IpAddr>,
-        _: &(),
-    ) -> Result<Self::Conn, Self::Build> {
+    fn connection(self: Pin<&Self>, _: &Seed, (): (), _: &()) -> Result<Self::Conn, Self::Build> {
         Ok(false)
     }
 
@@ -331,7 +327,7 @@ impl<'w, 'd: 'w> events::Activity<'w, 'd, KeyTag<0>, Self> for Capacity<'_, 'd> 
                     },
                     None => (this.reply.observe)(Event::Missing(index)),
                 }
-                conn.close_after();
+                conn.close_after(Stated::Handler);
             }
         }
     }
@@ -339,7 +335,7 @@ impl<'w, 'd: 'w> events::Activity<'w, 'd, KeyTag<0>, Self> for Capacity<'_, 'd> 
 
 impl<'w, 'd: 'w> events::Closing<'w, 'd, KeyTag<0>, Self> for Capacity<'_, 'd> {
     fn closing(self: Pin<&mut Self>, _: &mut bool, end: events::End<'_, 'd, KeyTag<0>>) {
-        if let events::End::Closing(_) = end {
+        if let events::End::Closing { .. } = end {
             self.get_mut().reply.closes.hit();
         }
     }

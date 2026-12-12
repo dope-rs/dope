@@ -35,7 +35,7 @@ fn retains_retry_failure() {
         let plan = Plan::<1>::new(BIND, ENDPOINT).expect("client endpoint");
         let settings = Events::settings(8, plan.as_ref()).expect("driver claims");
         recovery::Teardown::new([Id::fixed::<1>()])
-            .try_drive(settings, |core, stop| {
+            .try_drive(settings, |core, stop, [d1], seeds| {
                 let (client, timeout, bound) = {
                     let timeout = core
                         .driver_ref()
@@ -61,7 +61,7 @@ fn retains_retry_failure() {
                             retry_budget: 1,
                         },
                     )
-                    .bind(plan, driver)
+                    .bind(plan, driver, seeds.1, d1)
                     .expect("bound client");
                     (client, timeout, bound)
                 };

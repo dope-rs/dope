@@ -54,7 +54,6 @@ impl Config {
             settings::Schedule::DEFAULT,
             settings::FileSlots::fixed::<0, 16>(),
             receive.receive(),
-            settings::Domain::ONE,
             settings::Progress::Prompt,
         )
     }

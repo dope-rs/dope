@@ -43,7 +43,7 @@ fn ack_recycles_cids() {
     let active = Socket::bind(BIND).expect("peer");
     active.nonblock(true);
     Teardown::new([Id::fixed::<0>()])
-        .try_drive(settings, |core, stop| {
+        .try_drive(settings, |core, stop, [d0], seeds| {
             let deadline = core
                 .driver_ref()
                 .clock()
@@ -51,7 +51,7 @@ fn ack_recycles_cids() {
                 .try_add(Duration::from_secs(2))
                 .expect("deadline");
             let endpoint = plan
-                .bind(ReplyEvents::default(), core.driver())
+                .bind(ReplyEvents::default(), core.driver(), seeds.0, d0)
                 .expect("bind");
             let remote = endpoint.local_addr();
             session::PROPAGATE
@@ -152,7 +152,7 @@ fn challenge_owns_cid() {
     }
     let target = probe.local_addr().expect("candidate address");
     let other = third.local_addr().expect("third address");
-    Teardown::new([Id::fixed::<0>()]).try_drive(settings, |core, stop| {
+    Teardown::new([Id::fixed::<0>()]).try_drive(settings, |core, stop, [d0], seeds| {
         let deadline = core
             .driver_ref()
             .clock()
@@ -160,7 +160,7 @@ fn challenge_owns_cid() {
             .try_add(Duration::from_secs(2))
             .expect("deadline");
         let endpoint = plan
-            .bind(ReplyEvents::default(), core.driver())
+            .bind(ReplyEvents::default(), core.driver(), seeds.0, d0)
             .expect("bind");
         let remote = endpoint.local_addr();
         session::PROPAGATE.run(core, endpoint, TIMEOUT, |app| {
@@ -241,7 +241,7 @@ fn accepts_opaque_peer_cids() {
     let active = Socket::bind(BIND).expect("peer");
     active.nonblock(true);
     Teardown::new([Id::fixed::<0>()])
-        .try_drive(settings, |core, stop| {
+        .try_drive(settings, |core, stop, [d0], seeds| {
             let deadline = core
                 .driver_ref()
                 .clock()
@@ -249,7 +249,7 @@ fn accepts_opaque_peer_cids() {
                 .try_add(TIMEOUT)
                 .expect("deadline");
             let endpoint = plan
-                .bind(ReplyEvents::default(), core.driver())
+                .bind(ReplyEvents::default(), core.driver(), seeds.0, d0)
                 .expect("bind");
             let remote = endpoint.local_addr();
             session::PROPAGATE

@@ -4,7 +4,7 @@ use dope::core::{
     driver::{route, schedule::clock},
     executor,
 };
-use o3::base::cell::region::Identity;
+use o3::base::cell::region;
 
 use crate::client::{self, Endpoint, auth::Auth, build, life::topology, protocol};
 use crate::conn::{
@@ -120,8 +120,8 @@ where
 
     pub(super) fn try_due(
         self: pin::Pin<&mut Self>,
-        scope: Identity<'_>,
         now: clock::Moment<'d>,
+        seed: region::Seed<'_>,
     ) -> Option<bool>
     where
         A: Auth<'d, ID>,
@@ -136,8 +136,8 @@ where
             return None;
         }
         let this = self.project();
-        let Some(mut config) = Identity::scope_mut(this.config, |scope, config| {
-            config.config(due.scope(scope, now))
+        let Some(mut config) = region::Seed::scope(this.config, |seed, config| {
+            config.config(due.scope(now, seed))
         }) else {
             let bridge = this.endpoint.project().mux.handler_mut();
             bridge.defer(due, raw);
@@ -182,7 +182,7 @@ where
                     .as_mut()
                     .split()
                     .0
-                    .failed(due.scope(scope, now), error);
+                    .failed(due.scope(now, seed), error);
                 bridge.defer(due, raw);
                 Some(false)
             }

@@ -6,15 +6,15 @@ use crate::{
     storage::queries::{ledger, state, stream, tx},
 };
 
-pub(in crate::storage::queries) struct Active<'a, 's, const N: usize, P = ()> {
-    row: *mut state::Row<'s, N>,
+pub(in crate::storage::queries) struct Active<'a, 's, F, const N: usize, P = ()> {
+    row: *mut state::Row<'s, F, N>,
     pub(in crate::storage::queries) request: &'a mut state::Request<'s>,
     phase: P,
 }
 
-impl<'a, 's, const N: usize> Active<'a, 's, N> {
+impl<'a, 's, F, const N: usize> Active<'a, 's, F, N> {
     pub(super) fn select(
-        owner: &'a mut state::Row<'s, N>,
+        owner: &'a mut state::Row<'s, F, N>,
     ) -> Option<(Self, &'a mut Option<tx::Lease<'s>>)> {
         let row = ptr::from_mut(&mut *owner);
         let state::Branch::Active(request) = &mut owner.value else {
@@ -30,14 +30,18 @@ impl<'a, 's, const N: usize> Active<'a, 's, N> {
         ))
     }
 
-    pub(in crate::storage::queries) fn pending(owner: &'a mut state::Row<'s, N>) -> Option<Self> {
+    pub(in crate::storage::queries) fn pending(
+        owner: &'a mut state::Row<'s, F, N>,
+    ) -> Option<Self> {
         let (active, lease) = Self::select(owner)?;
         lease.is_none().then_some(active)
     }
 }
 
-impl<'a, 's, const N: usize> Active<'a, 's, N, &'a mut tx::Lease<'s>> {
-    pub(in crate::storage::queries) fn waiting(owner: &'a mut state::Row<'s, N>) -> Option<Self> {
+impl<'a, 's, F, const N: usize> Active<'a, 's, F, N, &'a mut tx::Lease<'s>> {
+    pub(in crate::storage::queries) fn waiting(
+        owner: &'a mut state::Row<'s, F, N>,
+    ) -> Option<Self> {
         let (Active { row, request, .. }, lease) = Active::select(owner)?;
         Some(Self {
             row,
@@ -50,7 +54,10 @@ impl<'a, 's, const N: usize> Active<'a, 's, N, &'a mut tx::Lease<'s>> {
         self.phase
     }
 
-    pub(in crate::storage::queries) fn release(self, ids: &mut tx::Table<'s>) -> Active<'a, 's, N> {
+    pub(in crate::storage::queries) fn release(
+        self,
+        ids: &mut tx::Table<'s>,
+    ) -> Active<'a, 's, F, N> {
         let Self {
             row,
             request,
@@ -72,7 +79,7 @@ impl<'a, 's, const N: usize> Active<'a, 's, N, &'a mut tx::Lease<'s>> {
     }
 }
 
-impl<'s, const N: usize> Active<'_, 's, N> {
+impl<'s, F, const N: usize> Active<'_, 's, F, N> {
     pub(in crate::storage::queries) fn bind(self, lease: tx::Lease<'s>) {
         // SAFETY: pending retained this row with no installed transaction;
         // the borrowed request and transaction occupy disjoint fields.
@@ -88,7 +95,7 @@ impl<'s, const N: usize> Active<'_, 's, N> {
     pub(in crate::storage::queries) fn finish(
         self,
         live: &mut stream::Live,
-        next: state::Branch<Infallible, N>,
+        next: state::Branch<Infallible, F, N>,
     ) {
         self.request.release(live);
         // SAFETY: the request borrow has ended and the separate transaction is absent.
@@ -104,10 +111,10 @@ impl<'s, const N: usize> Active<'_, 's, N> {
     }
 }
 
-impl<'s, const N: usize> Active<'_, 's, N> {
+impl<'s, F, const N: usize> Active<'_, 's, F, N> {
     pub(in crate::storage::queries) fn apply(
         self,
-        reply: reply::Reply<'_, N>,
+        reply: reply::Reply<'_, F, N>,
         retry: state::Retry,
         hard: time::Instant,
         now: time::Instant,

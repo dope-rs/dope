@@ -1,6 +1,6 @@
 use dope::core::dope_sys::{io::reactor::event, table::token::host};
 use dope::core::driver::retained::flight::Arena;
-use std::{marker::PhantomData, net, ops::ControlFlow, pin};
+use std::{marker::PhantomData, ops::ControlFlow, pin};
 
 use dope::{
     core::{
@@ -27,8 +27,9 @@ use dope::{
     },
 };
 use o3::{
-    base::cell::region,
+    base::{cell::region, num::Epoch},
     buffer::pool::{Pool, Width, owners::Plain, state::Uninit},
+    buffer::resident,
     mem::quota,
 };
 
@@ -67,14 +68,15 @@ impl<'life, 's, 'd, ID: Identity, const LANES: usize, const ADDRESSES: usize, R:
     Udp<'life, 's, 'd, ID, LANES, ADDRESSES, R>
 {
     pub(crate) fn bind(
-        plan: plan::Plan<ID, send::Sourced>,
+        plan: plan::Plan<ID, send::Sourced, ()>,
         pool: Pool<Uninit, Plain<Width<{ frames::MAX_QUERY_BYTES }>>>,
         db: &'life storage::State<'s, 'd, LANES, ADDRESSES>,
-        addr: net::SocketAddr,
         rng: entropy::Datagram<'d>,
         report: R,
         ctx: &mut driver::Local<'d>,
+        (seed, domains): (region::Seed<'d, ID::Path>, &'d mut resident::Domain),
     ) -> Result<Self, creation::Error> {
+        let addr = db.queries.config.bind;
         let servers = &db.queries.config.servers;
         let first = Source::try_new(addr, servers.first().address())
             .map_err(creation::Error::DatagramSource)?;
@@ -83,7 +85,9 @@ impl<'life, 's, 'd, ID: Identity, const LANES: usize, const ADDRESSES: usize, R:
             *server.get_mut(&mut sources) =
                 Source::try_new(addr, peer).map_err(creation::Error::DatagramSource)?;
         }
-        let socket = plan.prepare(ctx)?.bind::<false>(addr, ctx)?;
+        let socket = plan
+            .prepare(ctx, seed, Epoch::INITIAL, domains)?
+            .bind::<false>(addr, ctx)?;
         db.queries.bind_udp(ctx.state_token());
         Ok(Self {
             socket,

@@ -1,6 +1,6 @@
 use crate::conn::output::control;
 use crate::conn::output::transmit;
-use o3::base::cell::region::Identity;
+use o3::base::cell::region;
 use std::{collections, ops::ControlFlow, time};
 
 pub(super) mod packets;
@@ -256,8 +256,8 @@ impl<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize> Machine<'d, DO
         with: T,
         run: impl for<'conn> FnOnce(Access<'conn, 'd, DOMAIN, B, TRACKED>, &'conn mut T) -> R,
     ) -> R {
-        Identity::scope_mut(&mut (self, with), |brand, (machine, with)| {
-            run(Access::new(machine, brand), with)
+        region::Seed::scope(&mut (self, with), |seed, (machine, with)| {
+            run(Access::new(machine, seed), with)
         })
     }
 }

@@ -100,79 +100,83 @@ fn run() -> Result<(), ExitCode> {
         .to_vec();
     let (source, stop) = shutdown::Pair::new().map_err(fail)?.split();
     let mut retired = peers::Retirement(Ok(()));
-    let result = source.run(
-        settings,
-        (),
-        packet,
-        &mut retired,
-        |packet, _loan, core| {
-            let server = server
-                .bind(peers::Peer::default(), core.driver())
-                .map_err(fail)?;
-            let client = client
-                .bind(peers::Peer::default(), core.driver())
-                .map_err(fail)?;
-            let remote = server.local_addr();
-            session::PROPAGATE
-                .run(core, peers::Peers { server, client }, TIMEOUT, |app| {
-                    let bound: clock::Bound<clock::Span> = TIMEOUT.into();
-                    let handle = loop {
-                        let mut turn = app.turn(bound).map_err(fail)?;
-                        if let Some((mut peers, step)) = turn.step() {
-                            let handle = peers
-                                .client
-                                .connect(step.now(), remote, &auth, options, dcid)
-                                .map_err(fail)?;
-                            turn.finish().map_err(fail)?;
-                            break handle;
-                        }
-                        turn.wait(bound, TIMEOUT).map_err(fail)?;
-                    };
-                    let mut pending = Some(packet);
-                    loop {
-                        let mut turn = app.turn(bound).map_err(fail)?;
-                        if let Some((mut peers, step)) = turn.step() {
-                            let client = peers.client.handler();
-                            let server = peers.server.handler();
-                            if let Some(error) = client.error.or(server.error) {
-                                return Err(error);
+    let mut place = Default::default();
+    let result = source
+        .try_build(settings, &mut place)
+        .map_err(|error| fail(error.kind()))?
+        .run(
+            (),
+            packet,
+            |packet, _loan, core, [srv, cli]: &mut [_; 2], seed| {
+                let (routes, one) = seed.split().1.split();
+                let (_, two) = routes.split();
+                let server = server
+                    .bind(peers::Peer::default(), core.driver(), one.rank::<0>(), srv)
+                    .map_err(fail)?;
+                let client = client
+                    .bind(peers::Peer::default(), core.driver(), two.rank::<1>(), cli)
+                    .map_err(fail)?;
+                let remote = server.local_addr();
+                session::PROPAGATE
+                    .run(core, peers::Peers { server, client }, TIMEOUT, |app| {
+                        let bound: clock::Bound<clock::Span> = TIMEOUT.into();
+                        let handle = loop {
+                            let mut turn = app.turn(bound).map_err(fail)?;
+                            if let Some((mut peers, step)) = turn.step() {
+                                let handle = peers
+                                    .client
+                                    .connect(step.now(), remote, &auth, options, dcid)
+                                    .map_err(fail)?;
+                                turn.finish().map_err(fail)?;
+                                break handle;
                             }
-                            if client.ready
-                                && let Some(packet) = pending.take()
-                            {
-                                match peers.client.try_pooled(step.now(), handle, packet) {
-                                    Ok(()) => {}
-                                    Err(SendFailure::Full(packet)) => pending = Some(packet),
-                                    Err(SendFailure::Admission(_, cause)) => {
-                                        return Err(fail(cause));
-                                    }
-                                    Err(SendFailure::Crypto(cause)) => return Err(fail(cause)),
-                                    Err(SendFailure::Closed(_)) => {
-                                        return Err(fail("connection closed"));
-                                    }
-                                    Err(SendFailure::Unsupported(_)) => {
-                                        return Err(fail("DATAGRAM unsupported"));
-                                    }
-                                    Err(SendFailure::TooLarge(_)) => {
-                                        return Err(fail(TOO_LARGE));
+                            turn.wait(bound, TIMEOUT).map_err(fail)?;
+                        };
+                        let mut pending = Some(packet);
+                        loop {
+                            let mut turn = app.turn(bound).map_err(fail)?;
+                            if let Some((mut peers, step)) = turn.step() {
+                                let client = peers.client.handler();
+                                let server = peers.server.handler();
+                                if let Some(error) = client.error.or(server.error) {
+                                    return Err(error);
+                                }
+                                if client.ready
+                                    && let Some(packet) = pending.take()
+                                {
+                                    match peers.client.try_pooled(step.now(), handle, packet) {
+                                        Ok(()) => {}
+                                        Err(SendFailure::Full(packet)) => pending = Some(packet),
+                                        Err(SendFailure::Admission(_, cause)) => {
+                                            return Err(fail(cause));
+                                        }
+                                        Err(SendFailure::Crypto(cause)) => return Err(fail(cause)),
+                                        Err(SendFailure::Closed(_)) => {
+                                            return Err(fail("connection closed"));
+                                        }
+                                        Err(SendFailure::Unsupported(_)) => {
+                                            return Err(fail("DATAGRAM unsupported"));
+                                        }
+                                        Err(SendFailure::TooLarge(_)) => {
+                                            return Err(fail(TOO_LARGE));
+                                        }
                                     }
                                 }
+                                if server.received && arena.available() == 1 {
+                                    turn.finish().map_err(fail)?;
+                                    break;
+                                }
                             }
-                            if server.received && arena.available() == 1 {
-                                turn.finish().map_err(fail)?;
-                                break;
-                            }
+                            turn.wait(bound, TIMEOUT).map_err(fail)?;
                         }
-                        turn.wait(bound, TIMEOUT).map_err(fail)?;
-                    }
-                    stop.fire().map_err(fail)?;
-                    app.run(bound).map(drop).map_err(fail)
-                })
-                .map_err(fail)?
-        },
-        |native| native.map_err(fail),
-    );
-    result??;
+                        stop.fire().map_err(fail)?;
+                        app.run(bound).map(drop).map_err(fail)
+                    })
+                    .map_err(fail)?
+            },
+            &mut retired,
+        );
+    result.map_err(|error| fail(error.cause()))??;
     retired.0
 }
 

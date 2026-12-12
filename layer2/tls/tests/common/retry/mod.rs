@@ -2,17 +2,18 @@ use crate::common::{Reported, fiber::Peer, native, state};
 use dope::core::{
     dope_sys::io::reactor::{complete::flags::Flow, event::Reclaimed},
     driver::{
+        life::{creation::Cause, domain},
         result::SubmitError,
         retained::flight,
         route::{self, KeyTag, indices::SlotIndex, kind::Class},
         schedule::ready,
         settings::{self, claim::Needs, errors},
-        storage::{Exhausted, Resident, Value},
+        storage::Value,
     },
     executor::{self, Build as _, drive, session},
     io::{
         fd::handles::Descriptor,
-        socket::{self, install},
+        socket::{self, install, option},
     },
 };
 use dope::manifold::{
@@ -30,7 +31,11 @@ use dope::manifold::{
     },
     timing,
 };
-use dope::net::{self, link::egress, tcp::Tcp};
+use dope::net::{
+    self,
+    link::egress,
+    tcp::{StreamConfig, Tcp},
+};
 use dope::runtime::random;
 use dope_test::{
     fibers::{self, TEST},
@@ -58,6 +63,7 @@ use std::marker;
 use std::{
     cell::{Cell, RefCell},
     convert::Infallible,
+    io::{self, Read as _},
     net::Shutdown,
     num::NonZero,
     sync::Arc,
@@ -69,7 +75,9 @@ mod server;
 type Route = KeyTag<0>;
 type Wire<P> = Tls<ServerConnection, P>;
 type Body<'d> = storage::Shared<resident::State<'d>>;
-const PARTIAL_BYTES: usize = 128 * 1024;
+const PARTIAL_BYTES: usize = 512 * 1024;
+const PRESSED_BYTES: usize = 300_000;
+const FLIGHT_BYTES: usize = 4 * (5 + (1 << 14) + 256);
 const FIRST: &[u8] = &[b's'; 512];
 const SIBLING: &[u8] = b"provided";
 const AFTER: &[u8] = b"after";
@@ -84,6 +92,19 @@ pub enum Case {
     Close,
     Full,
     Scoped,
+    Flights(usize),
+    Pressed,
+}
+
+impl Case {
+    fn pattern(self) -> Option<Vec<u8>> {
+        let bytes = match self {
+            Case::Flights(bytes) => bytes,
+            Case::Pressed => PRESSED_BYTES,
+            _ => return None,
+        };
+        Some((0..bytes).map(|at| (at % 251) as u8).collect())
+    }
 }
 
 #[derive(Debug)]
@@ -100,7 +121,7 @@ pub enum Error {
     Native(native::Error),
     Config(manifold::ConfigError),
     Claim(errors::Claim),
-    Resident(Exhausted),
+    Resident(resident::Reuse),
     Charge(credit::Error),
     Buffer(storage::AllocError),
     Bind(install::Error),
@@ -134,11 +155,13 @@ pub enum Error {
 struct Activity {
     ready: LocalGate,
     bytes: Cell<usize>,
+    ends: RefCell<Vec<usize>>,
 }
 
 impl Activity {
     fn record(&self, bytes: usize) {
         self.bytes.set(self.bytes.get() + bytes);
+        self.ends.borrow_mut().push(self.bytes.get());
         self.ready.handle().hit();
     }
 
@@ -274,27 +297,28 @@ impl<'d> Seen<'d> {
             return Ok(());
         }
         accepted?;
+        let mut consumed = [0; 2];
         for (index, peer) in peers.iter_mut().enumerate() {
             let link = &self.links[index];
             let sent = &link.output.count;
-            let mut received = 0;
+            let received = &mut consumed[index];
             for _ in 0..64 {
                 native::write(&mut peer.tls, peer.socket)?;
                 if !peer.tls.is_handshaking() {
                     break;
                 }
-                if sent.bytes.get() == received {
+                if sent.bytes.get() == *received {
                     let want = sent.ready.handle().hits() + 1;
                     TEST.try_wait(running, &sent.ready.handle(), want)?;
                 }
-                let ready = sent.bytes.get() - received;
+                let ready = sent.bytes.get() - *received;
                 if ready == 0 {
                     return Err(Error::Send);
                 }
                 let mut input = vec![0; ready];
                 peer.socket.read_exact(&mut input)?;
                 native::input(&mut peer.tls, &input)?;
-                received += ready;
+                *received += ready;
             }
             if peer.tls.is_handshaking() {
                 return Err(Error::Native(native::Error::Handshake));
@@ -320,6 +344,11 @@ impl<'d> Seen<'d> {
         }
         let [primary, sibling] = &self.links;
         match case {
+            Case::Flights(_) | Case::Pressed => {
+                self.arm(0)?;
+                self.flights(running, &mut peers[0], consumed[0])?;
+                self.arm(1)?;
+            }
             Case::Updates => {
                 if self.delayed.held.handle().hits() != 1
                     || primary.output.applied.handle().hits() != 0
@@ -478,6 +507,65 @@ impl<'d> Seen<'d> {
         Ok(())
     }
 
+    fn flights(
+        &self,
+        running: &mut session::App<'_, '_, 'd, impl executor::raw::App<'d>, Reports<1>>,
+        peer: &mut Peer<'_>,
+        base: usize,
+    ) -> Result<(), Error> {
+        let sent = &self.links[0].output.count;
+        let want = self.case.pattern().ok_or(Error::Response(0))?;
+        let mut wire = Vec::new();
+        let mut plain = Vec::new();
+        while plain.len() < want.len() {
+            if sent.bytes.get() == base + wire.len() {
+                let next = sent.ready.handle().hits() + 1;
+                TEST.try_wait(running, &sent.ready.handle(), next)?;
+            }
+            let mut input = vec![0; sent.bytes.get() - base - wire.len()];
+            peer.socket.read_exact(&mut input)?;
+            wire.extend_from_slice(&input);
+            let mut rest = input.as_slice();
+            while !rest.is_empty() {
+                if peer.tls.read_tls(&mut rest).map_err(native::Error::Io)? == 0 {
+                    return Err(Error::Receive);
+                }
+                peer.tls.process_new_packets().map_err(Error::Protocol)?;
+                match peer.tls.reader().read_to_end(&mut plain) {
+                    Err(cause) if cause.kind() != io::ErrorKind::WouldBlock => {
+                        return Err(Error::Native(native::Error::Io(cause)));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if plain != want {
+            return Err(Error::Response(0));
+        }
+        let mut edges = vec![base];
+        let mut at = 0;
+        while let Some(&[_, _, _, high, low]) = wire.get(at..at + 5) {
+            at += 5 + usize::from(u16::from_be_bytes([high, low]));
+            edges.push(base + at);
+        }
+        let ends = sent.ends.borrow();
+        let ends = ends.iter().filter(|&&end| end > base);
+        let mut last = base;
+        let mut split = 0;
+        for &end in ends {
+            if end - last > FLIGHT_BYTES {
+                return Err(Error::Send);
+            }
+            split += usize::from(!edges.contains(&end));
+            last = end;
+        }
+        match (self.case, split) {
+            (Case::Pressed, 0) => Err(Error::Staging),
+            (Case::Pressed, _) | (_, 0) => Ok(()),
+            _ => Err(Error::Staging),
+        }
+    }
+
     fn index<C: Class>(&self, target: route::Erased<'d, C>) -> Option<usize> {
         self.links.iter().position(|link| {
             link.id
@@ -584,7 +672,14 @@ impl Case {
             direct_flights: 0.into(),
             bind: ([127, 0, 0, 1], 0).into(),
             backlog: socket::Backlog::fixed::<2>(),
-            stream: Default::default(),
+            stream: StreamConfig {
+                send_buffer_size: if case == Case::Pressed {
+                    option::Buffer::try_from(1024_usize).ok()
+                } else {
+                    None
+                },
+                ..Default::default()
+            },
             transport: Default::default(),
             egress: if case == Case::Partial {
                 egress::Config::shared(egress::Credit::fixed::<1, { PARTIAL_BYTES as u32 }>())
@@ -594,29 +689,38 @@ impl Case {
         }
         .try_prepare()
         .map_err(Error::Config)?;
-        let layout = Layout::<Route, receive::Scoped<true>>::new(net.connections());
+        let layout =
+            Layout::<Route, receive::Delivery<receive::Scoped, true, true>>::new(net.connections());
         let config = Needs::from_tree(&layout)
             .and_then(|needs| needs.resolve::<timing::Throughput>())
             .map_err(Error::Claim)?;
         let mut reports = Reports::new(config, [<Route as route::Tag>::ROUTE]);
         let config = config
             .with_queues(state::QUEUES)
-            .with_receive(settings::Receive::fixed::<8, 4096>())
-            .with_domains(settings::Domain::fixed::<2>());
+            .with_receive(settings::Receive::fixed::<8, 4096>());
         let owner = Owner::<Wire<P>, Route>::try_new(net.connections()).map_err(Error::Resource)?;
+        let mut place = domain::Place::default();
         let result = ()
+            .try_build(config, &mut place)
+            .map_err(|error| {
+                Error::Startup(format!("{:?}", Cause::<Infallible>::Create(error.kind())))
+            })?
             .run(
-                config,
                 Value::new(owner),
                 wire,
-                &mut reports,
-                |wire, storage, session| {
+                |wire,
+                 storage,
+                 session,
+                 domains: &mut (resident::Domain, resident::Domain),
+                 seed| {
+                    let (seed, routes) = seed.split();
+                    let route = routes.split().1.rank::<0>();
                     let seen = Seen::new(case);
-                    let budget = session
-                        .driver()
-                        .storage()
-                        .budget(Resident::bytes(PARTIAL_BYTES))
-                        .map_err(Error::Resident)?;
+                    let budget = domains
+                        .0
+                        .try_budget(PARTIAL_BYTES, seed.split().1)
+                        .map_err(Error::Resident)?
+                        .any();
                     let first = if case == Case::Partial {
                         let charge = budget.try_charge(PARTIAL_BYTES).map_err(Error::Charge)?;
                         let mut body = storage::Owned::try_charge(charge).map_err(Error::Buffer)?;
@@ -624,6 +728,8 @@ impl Case {
                         spare.fill(b'x');
                         write::Commit::commit(spare);
                         storage::Shared::<resident::State<'_>>::from(body)
+                    } else if let Some(pattern) = case.pattern() {
+                        Body::from(storage::Shared::try_copy(&pattern).map_err(Error::Buffer)?)
                     } else {
                         Body::from(b"first reply".as_slice())
                     };
@@ -663,7 +769,7 @@ impl Case {
                         Bundle<Tcp, Wire<P>, timing::Throughput>,
                         _,
                     >::new(net, endpoint)
-                    .prepare::<_, _, _>(hash, session.driver())
+                    .prepare::<_, _, _>(hash, session.driver(), route)
                     .map_err(Error::Creation)?;
                     let listener = prepared
                         .build(
@@ -676,6 +782,7 @@ impl Case {
                             },
                             &watch,
                             session.driver(),
+                            &mut domains.1,
                         )
                         .map_err(Error::Creation)?;
                     let address = peer::Peer::at(listener.local_addr());
@@ -738,14 +845,16 @@ impl Case {
                                 }
                                 continue;
                             }
-                            let expected: &[u8] =
-                                if index == 1 && matches!(case, Case::Close | Case::Full) {
-                                    &[]
-                                } else if index == 0 {
-                                    b"first reply"
-                                } else {
-                                    b"second reply"
-                                };
+                            let closed = index == 1 && matches!(case, Case::Close | Case::Full);
+                            let expected: &[u8] = if closed
+                                || index == 0 && matches!(case, Case::Flights(_) | Case::Pressed)
+                            {
+                                &[]
+                            } else if index == 0 {
+                                b"first reply"
+                            } else {
+                                b"second reply"
+                            };
                             let mut bytes = Vec::new();
                             loop {
                                 match peer.try_recv() {
@@ -757,8 +866,7 @@ impl Case {
                             if bytes != expected {
                                 return Err(Error::Response(index));
                             }
-                            if index == 1
-                                && matches!(case, Case::Close | Case::Full)
+                            if closed
                                 && !peer
                                     .tls
                                     .process_new_packets()
@@ -777,9 +885,9 @@ impl Case {
                     }
                     Ok(())
                 },
-                |outcome| outcome.map_err(|cause| format!("{cause:?}")),
+                &mut reports,
             )
-            .map_err(Error::Startup)?;
+            .map_err(|error| Error::Startup(format!("{:?}", Cause::Domain(error.cause()))))?;
         for event in reports.into_events().map_err(Error::Reclaim)? {
             if case == Case::Partial {
                 match &event {

@@ -10,7 +10,7 @@ use crate::{
         stream::Initiator,
     },
 };
-use o3::{base::cell::region::Identity, mem};
+use o3::{base::cell::region, mem};
 use std::{num::NonZero, pin, time};
 
 pub(crate) struct Slot<'d, C, const DOMAIN: u8, B: stream::Recv, T> {
@@ -94,9 +94,9 @@ impl<'d, C, const DOMAIN: u8, B: stream::Recv, T> Slot<'d, C, DOMAIN, B, T> {
     pub(super) fn notify<I, H>(
         &mut self,
         mut handler: pin::Pin<&mut H>,
-        brand: Identity<'_>,
         handle: id::Handle<I, DOMAIN>,
         at: I::Observation,
+        seed: region::Seed<'_>,
     ) where
         I: id::Temporal,
         H: handler::Handler<'d, DOMAIN, B, I, Connection = C>,
@@ -104,7 +104,7 @@ impl<'d, C, const DOMAIN: u8, B: stream::Recv, T> Slot<'d, C, DOMAIN, B, T> {
     {
         if self.conn.protocol.egress.lifecycle.state.is_closing() {
             if let Some(app) = self.take_app(handler.as_mut(), handle) {
-                H::close(handler, handler::Close::new(brand, at.into()), app, handle);
+                H::close(handler, handler::Close::new(at.into(), seed), app, handle);
             }
             return;
         }

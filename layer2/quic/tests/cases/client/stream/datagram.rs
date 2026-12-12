@@ -66,7 +66,7 @@ fn retains_mixed_pull() {
         .expect("driver claims");
     let retry = Immediate::default();
     recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<2>(), Id::fixed::<1>()])
-        .try_drive(settings, |core, stop| {
+        .try_drive(settings, |core, stop, [d0, d2, d1], seeds| {
             let mut first_rx = Server::default();
             let mut secondrx = Server::default();
             let mut protocol = Pull::default();
@@ -74,8 +74,12 @@ fn retains_mixed_pull() {
             let (first, second, client, bound) = {
                 let driver = core.driver();
                 let bound: Bound<Span> = Duration::from_secs(2).into();
-                let first = first.bind(&mut first_rx, driver).expect("first server");
-                let second = second.bind(&mut secondrx, driver).expect("second server");
+                let first = first
+                    .bind(&mut first_rx, driver, seeds.0, d0)
+                    .expect("first server");
+                let second = second
+                    .bind(&mut secondrx, driver, seeds.2, d2)
+                    .expect("second server");
                 let auth = tls::client(public).expect("client TLS");
                 let ends = [first.local_addr(), second.local_addr()]
                     .into_iter()
@@ -94,7 +98,7 @@ fn retains_mixed_pull() {
                         retry_budget: 1,
                     },
                 )
-                .bind(plan, driver)
+                .bind(plan, driver, seeds.1, d1)
                 .expect("client endpoint");
                 (first, second, client, bound)
             };

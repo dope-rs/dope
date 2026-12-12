@@ -7,6 +7,7 @@ use dope::manifold;
 use dope::manifold::timing::Balanced;
 use dope::net::link::egress;
 use dope_dns::{config, topology};
+use o3::buffer::resident::Domain;
 
 #[test]
 fn rejects_invalid_bounds() {
@@ -67,7 +68,11 @@ fn claims_resident_domains() {
     let layout = needs
         .resolve::<Balanced>()
         .expect("test DNS install plan must construct");
-    assert!(layout.domains() == settings::Domain::fixed::<3>());
+    type Plan = topology::Plan<KeyTag<0>, KeyTag<1>, 1, 1, 4, ()>;
+    assert_eq!(
+        size_of::<<Plan as settings::Resource>::Domains>(),
+        3 * size_of::<Domain>()
+    );
     assert!(layout.receive() == settings::Config::for_profile::<Balanced>().receive());
 }
 

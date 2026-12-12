@@ -1,4 +1,4 @@
-use dope::core::executor::{Build as _, session::PROPAGATE};
+use dope::core::executor::session::PROPAGATE;
 use rustls::ClientConnection;
 use std::{io::Write as _, process::Termination, sync::Arc};
 
@@ -18,6 +18,7 @@ use dope::net::tcp::Tcp;
 use dope_fiber::net::{client, error::read};
 use dope_test::{
     harness::{
+        Executor,
         peer::{self, AcceptScript},
         scenario::TIMEOUT,
     },
@@ -98,14 +99,13 @@ impl<const N: usize> Case<N> {
                     Err(cause) => return Ok(Err(cause)),
                 };
                 let mut reports = Reports::<1>::new(config, [Id::fixed::<0>()]);
-                ().run(
-                    config.with_queues(state::QUEUES), (), (),
-                    &mut reports,
-                    |(), _, core| {
+                let native = Executor((),config.with_queues(state::QUEUES))
+                    .try_run(&mut reports, |core, _: &mut (), seed| {
+                        let route = seed.split().1.split().1.rank::<0>();
                         let Ok(wire) = plan.wire_domain().bind(end);
                         let store = plan.try_build(core.driver().storage())?;
                         let handle = &store;
-                        let machine = store.machine_in(wire, core.driver())?;
+                        let machine = store.machine_in(wire, core.driver(), route.split().1)?;
                         Ok::<_, Error>(PROPAGATE.run(core, machine, TIMEOUT, |app| {
                             app.drive((), dope_fiber::fiber!('_ => async move {
                                 let mut stream = handle.connect(addr).await
@@ -131,15 +131,12 @@ impl<const N: usize> Case<N> {
                                 Ok::<_, Either<String, consume::Error>>((received, None))
                             }))
                         }))
-                    },
-                    |native| {
+                    });
                         assert!(
                             matches!(&native, Ok(Ok(Ok(Ok(Ok((bytes, rejected))))))
                                 if rejected.unwrap_or(bytes.as_slice() == b"x")),
                             "TLS session: {native:?}"
                         );
-                    },
-                );
                 Ok::<_, Error>(Ok(reports.into_events()))
             });
                 (reports, server.finish())

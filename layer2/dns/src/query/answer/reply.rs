@@ -1,6 +1,8 @@
-use std::mem;
+use std::{mem, net};
 
-use crate::{lookup::error, query::answer::addr, wire::packet};
+use dope::manifold::service::address::Set;
+
+use crate::{lookup::error, wire::packet};
 
 pub(crate) const MAX_ALIAS_HOPS: usize = 16;
 const _: () = assert!(MAX_ALIAS_HOPS <= u8::MAX as usize);
@@ -29,9 +31,9 @@ impl Hops {
     }
 }
 
-pub(crate) enum Reply<'packet, const N: usize> {
+pub(crate) enum Reply<'packet, F, const N: usize> {
     Addresses {
-        values: addr::Addresses<N>,
+        values: Set<F, N>,
         ttl: u32,
         alias_hops: Hops,
     },
@@ -53,4 +55,4 @@ pub(crate) enum Reply<'packet, const N: usize> {
     Malformed(error::Malformed),
 }
 
-const _: () = assert!(!mem::needs_drop::<Reply<'static, 1>>());
+const _: () = assert!(!mem::needs_drop::<Reply<'static, net::Ipv4Addr, 1>>());

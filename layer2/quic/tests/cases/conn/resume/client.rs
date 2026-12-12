@@ -411,12 +411,12 @@ fn early_credit_and_output() {
                 let socket = Socket::bind(BIND).expect("server socket");
                 socket.nonblock(true);
                 let peer = socket.local_addr().expect("server address");
-                recovery::Teardown::new([Id::fixed::<0>()]).try_drive(settings, |core, stop| {
+                recovery::Teardown::new([Id::fixed::<0>()]).try_drive(settings, |core, stop, [d0], seeds| {
                     let (endpoint, bound) = {
                         let driver = core.driver();
                         let bound: Bound<Span> = Duration::from_secs(2).into();
                         (
-                            plan.bind::<_, owner::Owned>(Auth::default(), driver)
+                            plan.bind::<_, owner::Owned>(Auth::default(), driver, seeds.0, d0)
                                 .expect("client endpoint"),
                             bound,
                         )

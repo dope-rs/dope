@@ -18,7 +18,9 @@ use dope::net::{link::egress, tcp};
 use dope::runtime::random;
 use o3::{
     alloc,
+    base::cell::region,
     buffer::pool::{self, Pool, Width, owners::Plain, state::Uninit},
+    buffer::resident,
 };
 use session::ingress;
 
@@ -56,7 +58,7 @@ pub struct Plan<
 > {
     report: R,
     packets: Pool<Uninit, Plain<Width<{ frames::MAX_QUERY_BYTES }>>>,
-    datagram: plan::Plan<DatagramTag, send::Sourced>,
+    datagram: plan::Plan<DatagramTag, send::Sourced, ()>,
     stream: Layout<StreamTag, 1>,
     egress: egress::Config,
 }
@@ -108,6 +110,9 @@ impl<
         self,
         storage: &'life storage::State<'s, 'd, LANES, ADDRESSES>,
         driver: &mut driver::Local<'d>,
+        packet: region::Seed<'d, DatagramTag::Path>,
+        client: region::Seed<'d, StreamTag::Path>,
+        domains: &'d mut <Self as settings::Resource>::Domains,
     ) -> Result<
         crate::Resolver<'life, 's, 'd, DatagramTag, StreamTag, LANES, ADDRESSES, R>,
         creation::Error,
@@ -129,10 +134,10 @@ impl<
             self.datagram,
             self.packets,
             storage,
-            config.bind,
             udp_rng,
             self.report,
             driver,
+            (packet, &mut domains.0),
         )?;
         let tcp_rng = entropy::Stream::new(
             random::Root::try_acquire(driver).map_err(creation::Error::RootExhausted)?,
@@ -142,7 +147,8 @@ impl<
         let peers = stream::Set::new(storage);
         let set = peers.snapshot();
         let hash = random::HashState::new(driver, health::Domain::for_id(StreamTag::ID.raw()));
-        let stream = stream.bind(wire::Identity, hash);
+        let (origin, leaf) = client.split();
+        let stream = stream.bind(wire::Identity, hash, origin, leaf, &mut domains.1);
         let stream = stream.watch::<
             _, _, _, _, sync::Replace, index::Server,
             env::Bundle<tcp::Tcp, wire::Identity, timing::Balanced>,
@@ -161,6 +167,11 @@ impl<
     R,
 > settings::Resource for Plan<DatagramTag, StreamTag, OUTBOUND, LANES, ADDRESSES, R>
 {
+    type Domains = (
+        resident::Domain,
+        <Layout<StreamTag, 1> as settings::Resource>::Domains,
+    );
+
     fn include_in(&self, needs: claim::Needs) -> Result<claim::Needs, errors::Claim> {
         let needs = needs.include(
             self.datagram.claim().receive(
@@ -178,7 +189,7 @@ const _: () = {
         mem::size_of::<Plan<KeyTag<0>, KeyTag<1>, 1, 1, 1, fn(ReceiveError)>>()
             == mem::size_of::<(
                 Pool<Uninit, Plain<Width<{ frames::MAX_QUERY_BYTES }>>>,
-                plan::Plan<KeyTag<0>, send::Sourced>,
+                plan::Plan<KeyTag<0>, send::Sourced, ()>,
                 Layout<KeyTag<1>, 1>,
                 egress::Config,
                 fn(ReceiveError)

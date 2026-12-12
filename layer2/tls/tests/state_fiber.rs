@@ -3,13 +3,13 @@ use dope_tls::tls::Tls;
 use rustls::ServerConnection;
 type Wire = Tls<ServerConnection>;
 use dope::core::driver::settings::claim::Needs;
-use dope::core::executor::{Build as _, session::PROPAGATE};
+use dope::core::executor::session::PROPAGATE;
 use dope_test::harness::scenario::TIMEOUT;
 use std::iter;
 pub mod common;
 
+use dope::core::driver::route::table::conn::Capacity;
 use dope::core::driver::route::{FrameworkTag, Tag, kind};
-use dope::core::driver::{route::table::conn::Capacity, storage};
 use dope::core::io::transfer::Length as _;
 use dope::manifold::network::listener;
 use dope::manifold::network::wire::terminal;
@@ -17,7 +17,7 @@ use dope::manifold::timing::Balanced;
 use dope::net::tcp::Tcp;
 use dope::runtime::random::HashState;
 use dope_fiber::net::server::{Listener, Plan};
-use dope_test::harness::peer;
+use dope_test::harness::{Executor, peer};
 use dope_test::reclaim::Reports;
 
 use crate::common::state;
@@ -50,9 +50,9 @@ fn records_share_cursors() {
             .and_then(|needs| needs.resolve::<Balanced>())
             .expect("listener configuration");
         let mut reports = Reports::<1>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-        ().run(config.with_queues(state::QUEUES), storage::Value::new(plan), (), &mut reports, move |(), loan, core| {
+        Executor((),config.with_queues(state::QUEUES)).try_run(&mut reports, |core, domains, seed| {
+                let route = seed.split().1.split().1.rank::<0>();
                 let hash = HashState::new(core.driver(), listener::Domain::DEFAULT);
-                let plan = loan.pinned().get_ref();
                 let store = plan.try_build(core.driver().storage()).expect("listener port must initialize");
                 let Ok(wire) = plan.wire_domain().bind(end);
                 let config = Peer::config(bound, MAX_CONNECTIONS, wire);
@@ -63,7 +63,7 @@ fn records_share_cursors() {
                     &store,
                     config,
                     |cause| rejected.push(cause),
-                    hash, &watch, core.driver()).expect("TLS listener must be adopted");
+                    hash, &watch, core.driver(),(route,domains)).expect("TLS listener must be adopted");
                     {
                         let accept = pool.handle();
                         peer::Peer::at(addr).with(move |socket| run_client(socket, pubkey), |client| {
@@ -105,7 +105,7 @@ fn records_share_cursors() {
                         }).expect("spawn TLS client");
                     }
                 assert!(rejected.is_empty(), "TLS open failed");
-            }, |native| native.expect("listener port storage"));
+            }).expect("listener port storage");
         reports.assert_empty();
     }
 }

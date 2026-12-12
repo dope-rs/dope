@@ -12,7 +12,7 @@ use crate::common::{
 use dope::{
     core::{
         driver::{route::Id, schedule::clock::Deadline},
-        executor::{Build as _, session},
+        executor::session,
     },
     runtime::shutdown,
 };
@@ -23,8 +23,11 @@ use dope_quic::{
         receive,
     },
 };
-use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
-use std::{net::SocketAddr, time::Duration};
+use dope_test::harness::{
+    peer::{Error::Syscall, udp::Socket},
+    scenario::TIMEOUT,
+};
+use std::{io, net::SocketAddr, time::Duration};
 
 pub struct Link<'d> {
     pub handle: id::Handle<id::Driver<'d>, 0>,
@@ -108,49 +111,59 @@ impl<'d> Link<'d> {
             .map_err(Error::Plan)?;
         let settings = Events::settings(32, plan.as_ref()).map_err(Error::Claim)?;
         let active = Socket::bind(BIND).map_err(Error::Socket)?;
-        let alt = Socket::bind(SocketAddr::from(([127, 0, 0, 2], 0))).map_err(Error::Socket)?;
+        let alt = match Socket::bind(SocketAddr::from(([127, 0, 0, 2], 0))) {
+            Err(Syscall(error))
+                if io::Error::from_raw_os_error(error.code().get()).kind()
+                    == io::ErrorKind::AddrNotAvailable =>
+            {
+                Socket::bind(BIND)
+            }
+            bound => bound,
+        }
+        .map_err(Error::Socket)?;
         active.nonblock(true);
         alt.nonblock(true);
         let (source, stop) = shutdown::Pair::new().map_err(Error::Shutdown)?.split();
         let mut teardown = Teardown::new([Id::fixed::<0>()]);
-        source.run(
-            settings,
-            (),
-            (),
-            &mut teardown,
-            |(), _, core| {
-                let deadline = core
-                    .driver_ref()
-                    .clock()
-                    .now()
-                    .try_add(Duration::from_secs(2))
-                    .map_err(Error::Timer)?;
-                let endpoint = plan
-                    .bind(ReplyEvents::default(), core.driver())
-                    .map_err(Error::Bind)?;
-                let remote = endpoint.local_addr();
-                Ok(session::PROPAGATE.run(core, endpoint, TIMEOUT, |app| {
-                    let mut numbers =
-                        cid::handshake(app, &mut peer, &active, remote, &initial, deadline)?;
-                    let handle =
-                        cid::establish(app, &mut peer, &active, remote, deadline, &mut numbers)?;
-                    test(
-                        app,
-                        Link {
-                            handle,
-                            deadline,
-                            remote,
-                            session: peer,
-                        },
-                        &active,
-                        &alt,
-                        numbers,
-                    );
-                    Teardown::try_finish(app, stop)
-                }))
-            },
-            crate::assert_session,
-        )?;
+        use crate::common::routes;
+        use dope_test::harness::Executor;
+        let native = Executor(source, settings).try_run(&mut teardown, |core, domains, seed| {
+            let deadline = core
+                .driver_ref()
+                .clock()
+                .now()
+                .try_add(Duration::from_secs(2))
+                .map_err(Error::Timer)?;
+            let endpoint = plan
+                .bind(
+                    ReplyEvents::default(),
+                    core.driver(),
+                    routes(seed).0,
+                    domains,
+                )
+                .map_err(Error::Bind)?;
+            let remote = endpoint.local_addr();
+            Ok(session::PROPAGATE.run(core, endpoint, TIMEOUT, |app| {
+                let mut numbers =
+                    cid::handshake(app, &mut peer, &active, remote, &initial, deadline)?;
+                let handle =
+                    cid::establish(app, &mut peer, &active, remote, deadline, &mut numbers)?;
+                test(
+                    app,
+                    Link {
+                        handle,
+                        deadline,
+                        remote,
+                        session: peer,
+                    },
+                    &active,
+                    &alt,
+                    numbers,
+                );
+                Teardown::try_finish(app, stop)
+            }))
+        });
+        crate::assert_session(native)?;
         teardown.verify().map_err(Error::Retire)
     }
 }

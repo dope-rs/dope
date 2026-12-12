@@ -8,7 +8,7 @@ use o3::alloc::array;
 use o3::base::Either;
 use o3::depot::{array::init, capacity};
 use sources::Payload;
-use std::{collections::VecDeque, mem, slice};
+use std::{collections::VecDeque, mem, ops, slice};
 
 pub(in crate::conn::wire::ingress::frames::record) fn datagrams<'q, B: Recv>(
     records: &Records<'_, '_, '_, '_, '_, '_, '_, '_>,
@@ -38,10 +38,18 @@ pub(in crate::conn::wire::ingress::frames::record) fn datagrams<'q, B: Recv>(
                         error,
                         requested: count,
                     })?;
-                // SAFETY: read increments datagrams exactly when assigning a payload to a row.
-                // This same immutable table supplies the entries and the allocation extent.
-                // try_fill drops every initialized element on failure.
-                Either::Right(unsafe { block.try_fill(values) }?.into_vec().into_iter())
+                let mut fill = array::raw::Fill::new(block);
+                let values = loop {
+                    let vacant = match fill.next() {
+                        ops::ControlFlow::Continue(vacant) => vacant,
+                        ops::ControlFlow::Break(block) => break block.into_vec(),
+                    };
+                    fill = match values.next() {
+                        Some(value) => vacant.insert(value?),
+                        None => break vacant.into_vec(),
+                    };
+                };
+                Either::Right(values.into_iter())
             }
         }
     };

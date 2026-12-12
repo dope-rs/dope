@@ -92,10 +92,10 @@ impl<'packet> Packet<'packet> {
     }
 
     pub(in crate::wire) fn scope<R>(self, f: impl for<'id> FnOnce(Bound<'packet, 'id>) -> R) -> R {
-        region::Token::scope(|token| {
+        region::Seed::scope(&mut (), |seed, ()| {
             f(Bound {
                 packet: self,
-                proof: token.proof(),
+                proof: seed.token().proof(),
             })
         })
     }

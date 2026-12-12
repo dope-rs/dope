@@ -141,6 +141,8 @@ impl<const ID: u8> Plan<ID> {
 }
 
 impl<const ID: u8> settings::Resource for Plan<ID> {
+    type Domains = ();
+
     fn include_in(&self, needs: claim::Needs) -> Result<claim::Needs, Claim> {
         let conns = self.mux.owners();
         let tasks = Capacity::new(conns.count().saturating_add(1));

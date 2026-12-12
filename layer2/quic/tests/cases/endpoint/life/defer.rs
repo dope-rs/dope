@@ -77,11 +77,11 @@ fn parks_until_established() {
         let socket = Socket::bind(BIND).expect("client socket");
         socket.nonblock(true);
         recovery::Teardown::new([Id::fixed::<0>()])
-            .try_drive(settings, |core, stop| {
+            .try_drive(settings, |core, stop, [d0], seeds| {
                 let defer = Defer::default();
                 let events = Rc::clone(&defer.state);
                 let endpoint = plan
-                    .bind(BIND, &pool, defer, core.driver())
+                    .bind(BIND, &pool, defer, core.driver(), seeds.0, d0)
                     .expect("same pooled authority");
                 let remote = endpoint.local_addr();
                 let result = session::PROPAGATE.run(core, endpoint, TIMEOUT, |app| {

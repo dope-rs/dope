@@ -3,7 +3,7 @@ use dope_tls::tls::Tls;
 use rustls::ServerConnection;
 type Wire = Tls<ServerConnection>;
 use dope::core::driver::settings::claim::Needs;
-use dope::core::executor::{Build as _, session::PROPAGATE};
+use dope::core::executor::session::PROPAGATE;
 use dope_test::harness::scenario::TIMEOUT;
 pub mod common;
 
@@ -12,7 +12,7 @@ use dope_test::reclaim::Reports;
 use std::io;
 use std::net::Shutdown;
 
-use dope::core::driver::{route::table::conn::Capacity, storage};
+use dope::core::driver::route::table::conn::Capacity;
 use dope::core::io::transfer::Length as _;
 use dope::manifold::network::listener;
 use dope::manifold::network::wire::terminal;
@@ -23,7 +23,7 @@ use dope_fiber::net::{
     error::read,
     server::{Listener, Plan},
 };
-use dope_test::harness::peer;
+use dope_test::harness::{Executor, peer};
 use dope_tls::Error;
 use o3::buffer::write::consume::Consume as _;
 
@@ -51,14 +51,10 @@ fn assert_end(input: Input) {
             .and_then(|needs| needs.resolve::<Balanced>())
             .expect("listener configuration");
         let mut reports = Reports::<1>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-        ().run(
-            config.with_queues(state::QUEUES),
-            storage::Value::new(plan),
-            (),
-            &mut reports,
-            move |(), loan, core| {
+        Executor((), config.with_queues(state::QUEUES))
+            .try_run(&mut reports, |core, domains, seed| {
+                let route = seed.split().1.split().1.rank::<0>();
                 let hash = HashState::new(core.driver(), listener::Domain::DEFAULT);
-                let plan = loan.pinned().get_ref();
                 let store = plan
                     .try_build(core.driver().storage())
                     .expect("listener port must initialize");
@@ -74,6 +70,7 @@ fn assert_end(input: Input) {
                     hash,
                     &watch,
                     core.driver(),
+                    (route, domains),
                 )
                 .expect("TLS listener must be adopted");
                 {
@@ -226,9 +223,8 @@ fn assert_end(input: Input) {
                         .expect("spawn TLS client");
                 }
                 assert!(rejected.is_empty(), "TLS open failed");
-            },
-            |native| native.expect("listener port storage"),
-        );
+            })
+            .expect("listener port storage");
         reports.assert_empty();
     }
 }

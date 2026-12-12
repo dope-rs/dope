@@ -11,7 +11,7 @@ use crate::conn::{
 };
 use crate::errors::detail::Diagnostic;
 use crate::proto::{path::Peer, recovery::RttTracker};
-use crate::wire::{frame::body, stream::Direction};
+use crate::wire::stream::Direction;
 use crate::{conn, stream};
 use o3::{alloc, depot::capacity};
 use record::{Kind, check, records::sealed::datagrams, sources, spaces, streams};
@@ -36,7 +36,6 @@ pub(super) fn packet<
 ) -> Result<frames::Disposition, conn::Error> {
     let epoch = meta.epoch();
     let now = meta.now;
-    let body = records.body();
     let conn::Machine {
         protocol,
         streams,
@@ -203,12 +202,16 @@ pub(super) fn packet<
                         break 'apply Err(error.into());
                     }
                 }
-                Kind::NewToken { token, .. } => {
-                    let Ok(token) = body::resolve(body, token.clone()) else {
-                        break 'apply Ok(frames::Disposition::Drop);
-                    };
-                    hs.peer
-                        .store_token(token, path.ingress().peer().map(Peer::addr));
+                Kind::NewToken(token) => {
+                    if let Err(error) = hs
+                        .peer
+                        .try_store(token, path.ingress().peer().map(Peer::addr))
+                    {
+                        observer.diagnostic(&Diagnostic::AddressToken {
+                            length: token.len(),
+                            error,
+                        });
+                    }
                 }
                 Kind::ConnectionClose { .. } => {
                     break 'apply Ok(frames::Disposition::Drop);

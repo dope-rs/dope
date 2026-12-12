@@ -100,7 +100,7 @@ fn retires_client_reset() {
         socket.nonblock(true);
         let address = socket.local_addr().expect("server address");
         recovery::Teardown::new([Id::fixed::<0>()])
-            .try_drive(settings, |core, stop| {
+            .try_drive(settings, |core, stop, [d0], seeds| {
                 let mut events = relay::Events::default();
                 let deadline = core
                     .driver_ref()
@@ -109,7 +109,7 @@ fn retires_client_reset() {
                     .try_add(TIMEOUT)
                     .expect("deadline");
                 let endpoint = plan
-                    .bind::<_, owner::Owned>(&mut events, core.driver())
+                    .bind::<_, owner::Owned>(&mut events, core.driver(), seeds.0, d0)
                     .expect("install");
                 let remote = endpoint.local_addr();
                 session::PROPAGATE
@@ -405,7 +405,7 @@ fn checks_reset_tails() {
         let settings = Events::settings(32, plan.as_ref()).expect("endpoint settings");
         let socket = Socket::bind(BIND).expect("peer socket");
         socket.nonblock(true);
-        recovery::Teardown::new([Id::fixed::<0>()]).try_drive(settings, |core, stop| {
+        recovery::Teardown::new([Id::fixed::<0>()]).try_drive(settings, |core, stop, [d0], seeds| {
             let mut events = relay::Events::default();
             let deadline = core
                 .driver_ref()
@@ -413,7 +413,7 @@ fn checks_reset_tails() {
                 .now()
                 .try_add(TIMEOUT)
                 .expect("deadline");
-            let endpoint = plan.bind(&mut events, core.driver()).expect("install");
+            let endpoint = plan.bind(&mut events, core.driver(), seeds.0, d0).expect("install");
             let remote = endpoint.local_addr();
             session::PROPAGATE.run(core, endpoint, TIMEOUT, |app| {
                     assert!(

@@ -7,7 +7,7 @@ use dope::core::{
     },
     io::datagram::{ReceiveError, Residency},
 };
-use dope::manifold::network::datagram::{RejectCause, packet, send};
+use dope::manifold::network::datagram::{RejectCause, send};
 use o3::{
     base::Either,
     buffer,
@@ -118,7 +118,7 @@ where
     pub(super) fn packet<'turn, M>(
         &mut self,
         mut mux: pin::Pin<&mut router::Router<'d, H, ID, B, M>>,
-        received: Result<(net::SocketAddr, packet::Packet<'turn, 'd>), ReceiveError>,
+        received: Result<(net::SocketAddr, crate::Inbound<'turn, 'd, ID>), ReceiveError>,
         socket: pin::Pin<&mut endpoint::SocketState<'d, ID, Q, U>>,
         clock: clock::Clock<'_, 'd>,
     ) where
@@ -145,9 +145,9 @@ where
         if self.udp.receive(addr, packet.as_ref()).is_break() {
             return;
         }
-        let keep = socket.as_ref().retainer();
         let len = packet.len();
-        if let Err(error) = B::receive(mux.as_mut(), addr, packet, keep, clock.now().into_raw()) {
+        if let Err(error) = B::receive(mux.as_mut(), addr, packet, &socket, clock.now().into_raw())
+        {
             H::packet_error(mux.handler_mut(), addr, error, len);
         }
     }

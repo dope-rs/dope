@@ -1,5 +1,5 @@
 use crate::runtime::mux::{Disposition, handler::Change};
-use o3::base::cell::region::Identity;
+use o3::base::cell::region;
 
 use std::pin;
 
@@ -142,10 +142,10 @@ impl<'d, const DOMAIN: u8, P: protocol::Protocol<'d>, B: client::Backoff> Bridge
         let mut left = budget;
         while left != 0 {
             let this = self.as_mut().project();
-            let closed = Identity::scope_mut(
+            let closed = region::Seed::scope(
                 &mut (this.protocol, this.table),
-                |scope, (protocol, table)| {
-                    let slot = table.closed(scope)?;
+                |seed, (protocol, table)| {
+                    let slot = table.closed(seed)?;
                     protocol::Protocol::close(protocol.as_mut(), slot);
                     Some(())
                 },
@@ -160,10 +160,10 @@ impl<'d, const DOMAIN: u8, P: protocol::Protocol<'d>, B: client::Backoff> Bridge
 
     pub(super) fn connect(self: pin::Pin<&mut Self>) -> Option<id::Handle<id::Driver<'d>, DOMAIN>> {
         let this = self.project();
-        Identity::scope_mut(
+        region::Seed::scope(
             &mut (this.protocol, this.table),
-            |scope, (protocol, table)| {
-                let (slot, handle) = table.ready(scope)?;
+            |seed, (protocol, table)| {
+                let (slot, handle) = table.ready(seed)?;
                 protocol::Protocol::connect(protocol.as_mut(), slot);
                 Some(handle)
             },
@@ -216,8 +216,8 @@ where
                 if let Some(attempt) = this.table.reconnect(handle, again)
                     && P::CLOSING
                 {
-                    Identity::scope_mut(&mut conn, |brand, conn| {
-                        let slot = client::SlotScope::new(brand, attempt);
+                    region::Seed::scope(&mut conn, |seed, conn| {
+                        let slot = client::SlotScope::mint(attempt, seed);
                         this.protocol
                             .notice(protocol::Notice::Closing(slot, conn.view()));
                     });

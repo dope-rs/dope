@@ -129,7 +129,7 @@ fn classifies_packets() {
         let settings = retry::Events::settings(32, plan.as_ref()).expect("actual receiver claims");
         let socket = Socket::bind(retry::BIND).expect("original wire peer socket");
         socket.nonblock(true);
-        recovery::Teardown::new([Id::fixed::<0>()]).try_drive(settings, |core, stop| {
+        recovery::Teardown::new([Id::fixed::<0>()]).try_drive(settings, |core, stop, [d0], seeds| {
             let mut peer = peer;
             let socket = socket;
             let (server, timeout) = {
@@ -141,7 +141,7 @@ fn classifies_packets() {
                     .try_add(Duration::from_secs(2))
                     .expect("case deadline");
                 let server = plan
-                    .bind(Protocol::default(), driver)
+                    .bind(Protocol::default(), driver, seeds.0, d0)
                     .expect("installed receiver");
                 (server, timeout)
             };

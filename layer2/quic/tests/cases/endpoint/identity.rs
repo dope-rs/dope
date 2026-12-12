@@ -1,3 +1,4 @@
+use crate::common::routes;
 use crate::common::suite::drive::{Step, WAIT, wait_for};
 use crate::common::{
     peer::{raw, udp},
@@ -5,6 +6,7 @@ use crate::common::{
     retry::{BIND, Events},
     suite::{mux::install::Counter, peers::packet},
 };
+use dope::core::driver::Local;
 use dope::core::{
     Errno,
     dope_sys::io::reactor::{complete::flags::Flow, event::Reclaimed},
@@ -40,27 +42,31 @@ use dope_test::{
 use dope_tls::config::keys::Identity;
 use std::{sync::Arc, time::Duration};
 
-#[test]
-fn drop_retires_router() {
+fn retired<'d>(driver: &mut Local<'d>) -> id::Handle<id::Driver<'d>, 0> {
     use crate::common::suite::peers::tls;
     use dope_quic::runtime::mux::builder;
     use std::pin::pin;
 
     let auth = tls::client([0x42; 32]).expect("client authority");
+    let mut calls = Counter::<0>::default();
+    let handle = {
+        let now = driver.driver_ref().clock().now();
+        let plan = builder::Plan::try_new(1, 4, 16 << 10).expect("router capacity");
+        let owner = plan.bind(&mut calls, None, driver).expect("router");
+        let peer = ([127, 0, 0, 1], 4433).into();
+        pin!(owner)
+            .connect(now, peer, &auth, Options::default(), &[0x41; 8])
+            .expect("admitted connection")
+    };
+    assert_eq!(calls.closed, [handle]);
+    handle
+}
+
+#[test]
+fn drop_retires_router() {
     Executor((), settings::Config::default())
-        .try_clean(|core| {
-            let mut calls = Counter::<0>::default();
-            let handle = {
-                let driver = core.driver();
-                let now = driver.driver_ref().clock().now();
-                let plan = builder::Plan::try_new(1, 4, 16 << 10).expect("router capacity");
-                let owner = plan.bind(&mut calls, None, driver).expect("router");
-                let peer = ([127, 0, 0, 1], 4433).into();
-                pin!(owner)
-                    .connect(now, peer, &auth, Options::default(), &[0x41; 8])
-                    .expect("admitted connection")
-            };
-            assert_eq!(calls.closed, [handle]);
+        .try_clean::<()>(|core, (), _| {
+            retired(core.driver());
         })
         .expect("driver");
 }
@@ -76,10 +82,7 @@ fn alias_and_handle_owners() {
     });
     let settings = Needs::from_tree(plans[0].as_ref())
         .expect("claim")
-        .apply_exact(
-            Config::driver(settings::Datagram::fixed::<32, 2048>())
-                .with_domains(settings::Domain::fixed::<2>()),
-        )
+        .apply_exact(Config::driver(settings::Datagram::fixed::<32, 2048>()))
         .expect("settings");
     let dcid = cid::Id::try_from([1, 1, 2, 3, 4, 5, 6, 7]).expect("destination CID");
     let scid = cid::Id::try_from([0x91; 8]).expect("source CID");
@@ -89,13 +92,16 @@ fn alias_and_handle_owners() {
         .encode(&mut params)
         .expect("client parameters");
     let route = route::Id::fixed::<0>();
-    let mut reports = Reports::new(settings, [route]);
     let mut pending = plans.len();
-    let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-    Executor(source, settings)
-        .try_run(&mut reports, |core| {
-            let mut prior: Option<id::Handle<id::Driver<'_>, 0>> = None;
-            for (plan, shutdown) in plans.into_iter().zip([None, Some(stop)]) {
+    let mut prior = None;
+    let mut stopped = false;
+    for (index, plan) in plans.into_iter().enumerate() {
+        let mut reports = Reports::new(settings, [route]);
+        let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
+        let shutdown = (index == 1).then_some(stop);
+        Executor(source, settings)
+            .try_run(&mut reports, |core, domains, seed| {
+                let foreign = prior.map(|_| retired(core.driver()));
                 let socket = Socket::bind(BIND).expect("peer socket");
                 socket.nonblock(true);
                 let mut peer =
@@ -104,7 +110,9 @@ fn alias_and_handle_owners() {
                 let initial = peer.initial().expect("Initial");
                 let mut buffer = [0; 2048];
                 let mut events = Counter::default();
-                let endpoint = plan.bind(&mut events, core.driver()).expect("install");
+                let endpoint = plan
+                    .bind(&mut events, core.driver(), routes(seed).0, domains)
+                    .expect("install");
                 let remote = endpoint.local_addr();
                 let first = PROPAGATE
                     .run(core, endpoint, TIMEOUT, |app| {
@@ -129,9 +137,13 @@ fn alias_and_handle_owners() {
                                         view.output().activity.amplification_received
                                     };
                                     assert_eq!(endpoint.handler().created, row + 1);
-                                    if let Some(foreign) = prior
+                                    if let Some((domain, position, epoch)) = prior
                                         && row == 0
                                     {
+                                        assert_ne!(domain, handle.domain().identity());
+                                        assert_eq!(position, handle.position());
+                                        assert_eq!(epoch, handle.generation());
+                                        let foreign = foreign.expect("foreign router");
                                         assert_eq!(foreign.position(), handle.position());
                                         assert_eq!(foreign.generation(), handle.generation());
                                         assert_ne!(foreign.domain(), handle.domain());
@@ -211,31 +223,35 @@ fn alias_and_handle_owners() {
                     .expect("native retirement");
                 assert!(events.received.is_none(), "{:?}", events.received);
                 assert_eq!(events.certificates, 0);
-                prior = Some(first);
+                prior = Some((
+                    first.domain().identity(),
+                    first.position(),
+                    first.generation(),
+                ));
+            })
+            .expect("driver retirement");
+        for event in reports.into_events().expect("native retirement") {
+            let Reclaimed::RecvRoute {
+                target,
+                result,
+                flow,
+            } = event
+            else {
+                assert!(
+                    !stopped && matches!(event, Reclaimed::Shutdown),
+                    "{event:?}"
+                );
+                stopped = true;
+                continue;
+            };
+            assert_eq!(target.route(), route.into());
+            assert!(pending > 0, "receive after both sockets retired");
+            if let Err(cause) = result {
+                assert_eq!((cause, flow), (Errno::CANCELED, Flow::Last));
             }
-        })
-        .expect("driver retirement");
-    let mut stopped = false;
-    for event in reports.into_events().expect("native retirement") {
-        let Reclaimed::RecvRoute {
-            target,
-            result,
-            flow,
-        } = event
-        else {
-            assert!(
-                !stopped && matches!(event, Reclaimed::Shutdown),
-                "{event:?}"
-            );
-            stopped = true;
-            continue;
-        };
-        assert_eq!(target.route(), route.into());
-        assert!(pending > 0, "receive after both sockets retired");
-        if let Err(cause) = result {
-            assert_eq!((cause, flow), (Errno::CANCELED, Flow::Last));
+            pending -= usize::from(flow == Flow::Last);
         }
-        pending -= usize::from(flow == Flow::Last);
+        assert_eq!(pending, 1 - index);
     }
     assert_eq!(pending, 0, "one final receive per installed endpoint");
 }
@@ -268,9 +284,11 @@ fn shares_server_cid() {
     let socket = Socket::bind(BIND).expect("peer socket");
     socket.nonblock(true);
     recovery::Teardown::new([route::Id::fixed::<0>()])
-        .try_drive(settings, |core, stop| {
+        .try_drive(settings, |core, stop, [d0], seeds| {
             let mut events = Counter::default();
-            let endpoint = plan.bind(&mut events, core.driver()).expect("install");
+            let endpoint = plan
+                .bind(&mut events, core.driver(), seeds.0, d0)
+                .expect("install");
             let remote = endpoint.local_addr();
             PROPAGATE
                 .run(core, endpoint, TIMEOUT, |app| {

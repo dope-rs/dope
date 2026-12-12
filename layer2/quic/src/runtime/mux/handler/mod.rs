@@ -1,4 +1,4 @@
-use o3::base::cell::region::Identity;
+use o3::base::cell::region::{self, Identity};
 
 use std::{convert::Infallible, net::SocketAddr, num::NonZero, pin::Pin, time};
 
@@ -20,8 +20,11 @@ pub struct Close<'scope> {
 }
 
 impl<'scope> Close<'scope> {
-    pub(crate) fn new(brand: Identity<'scope>, at: time::Instant) -> Self {
-        Self { at, _brand: brand }
+    pub(crate) fn new(at: time::Instant, seed: region::Seed<'scope>) -> Self {
+        Self {
+            at,
+            _brand: seed.token().proof(),
+        }
     }
 
     pub(crate) fn at(&self) -> time::Instant {

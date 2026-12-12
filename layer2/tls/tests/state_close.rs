@@ -1,4 +1,4 @@
-use dope::core::executor::{Build as _, session::PROPAGATE};
+use dope::core::executor::session::PROPAGATE;
 use rustls::ServerConnection;
 pub mod common;
 
@@ -12,7 +12,7 @@ use dope::core::driver::route::{FrameworkTag, KeyTag, Tag, kind};
 use dope::core::driver::settings::claim::Needs;
 use dope::core::io::socket;
 use dope::manifold::app::env::Bundle;
-use dope::manifold::app::receive::Borrowed;
+use dope::manifold::app::receive::{Borrowed, Delivery};
 use dope::manifold::network::listener;
 use dope::manifold::network::listener::config::Config;
 use dope::manifold::network::listener::topology::Layout;
@@ -23,7 +23,7 @@ use dope::runtime::random;
 use dope_test::{
     fibers,
     harness::{
-        peer,
+        Executor, peer,
         scenario::TIMEOUT,
         signals::{Gate, Progress as _},
     },
@@ -105,18 +105,15 @@ fn run(mode: Mode, body: Vec<u8>, direct: usize) -> (Vec<u8>, Records) {
         egress: Default::default(),
     };
     let net = net.try_prepare().expect("listener capacity");
-    let layout = Layout::<KeyTag<0>, Borrowed>::new(net.connections());
+    let layout = Layout::<KeyTag<0>, Delivery<Borrowed, false, false>>::new(net.connections());
     let drive = Needs::from_tree(&layout)
         .and_then(|needs| needs.resolve::<timing::Throughput>())
         .expect("driver configuration");
     let owner = Owner::<Wire, KeyTag<0>>::try_new(net.connections()).expect("TLS storage");
     let mut reports = Reports::<1>::new(drive, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-    let (driven, reply) = ().run(
-        drive.with_queues(QUEUES),
-        (),
-        owner,
-        &mut reports,
-        |owner, _, sess| {
+    let (driven, reply) = Executor((), drive.with_queues(QUEUES))
+        .try_run(&mut reports, |sess, domains, seed| {
+            let route = seed.split().1.split().1.rank::<0>();
             let wire = endpoint::Config::from(Arc::new(key.server().expect("server policy")));
             let Ok(endpoint) = owner.bind(wire);
             let init =
@@ -126,7 +123,7 @@ fn run(mode: Mode, body: Vec<u8>, direct: usize) -> (Vec<u8>, Records) {
             let hash = random::HashState::new(sess.driver(), listener::Domain::for_listener(0));
             let watch = listener::Watch::new();
             let prepared = init
-                .prepare(hash, sess.driver())
+                .prepare(hash, sess.driver(), route)
                 .expect("native preparation");
             let listen = prepared
                 .build(
@@ -138,6 +135,7 @@ fn run(mode: Mode, body: Vec<u8>, direct: usize) -> (Vec<u8>, Records) {
                     },
                     &watch,
                     sess.driver(),
+                    domains,
                 )
                 .expect("listener installation");
             peer::Peer::at(listen.local_addr())
@@ -153,9 +151,8 @@ fn run(mode: Mode, body: Vec<u8>, direct: usize) -> (Vec<u8>, Records) {
                     },
                 )
                 .expect("spawn TLS peer")
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     reports.assert_empty();
     let fault = fault.into_inner();
     assert!(fault.is_none(), "unexpected TLS event");

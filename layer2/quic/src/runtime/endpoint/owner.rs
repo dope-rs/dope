@@ -1,5 +1,4 @@
 use crate::runtime::endpoint::{SocketState, udp};
-use crate::wire::packet::long::retry;
 
 use std::{marker, mem};
 
@@ -58,5 +57,5 @@ where
     pub(super) packet: Size,
     pub(super) state: router::State<'d, M::Mode, H::Connection, ID, B>,
     pub(super) server: Option<<M::Mode as auth::Mode<'d, ID>>::Server>,
-    pub(super) retry: Option<retry::Key>,
+    pub(super) retry: router::Gate,
 }

@@ -54,11 +54,11 @@ pub(in crate::conn) struct Half(u64);
 
 impl Half {
     fn new(number: Number, kind: Kind) -> Self {
-        Self(number.get() << 2 | u64::from(kind.code()))
+        Self(number.get() << stream::Kind::BITS | u64::from(kind.code()))
     }
 
     pub(super) const fn number(self) -> Number {
-        Number(self.0 >> 2)
+        Number(self.0 >> stream::Kind::BITS)
     }
 
     pub(super) const fn kind(self) -> Kind {

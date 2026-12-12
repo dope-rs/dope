@@ -1,5 +1,5 @@
 use dope::manifold::network::datagram::packet;
-use o3::buffer::{self, storage::provided};
+use o3::buffer::{self, resident, storage::provided};
 
 use std::{mem, ops, time};
 
@@ -109,9 +109,14 @@ where
         P: 'a;
 }
 
-impl<'turn, 'd, T: provided::Mutable<'d, Account: retain::Retain<'d>>, const ADAPTIVE: bool>
-    Policy<packet::Packet<'turn, 'd, T>, stream::RecvBuffer<'d, ADAPTIVE>>
-    for packet::Retainer<'d>
+impl<
+    'turn,
+    'd,
+    Y: resident::Payer,
+    T: provided::Mutable<'d, Payer = Y, Account: retain::Retain<'d>>,
+    const ADAPTIVE: bool,
+> Policy<packet::Packet<'turn, 'd, T>, stream::RecvBuffer<'d, ADAPTIVE>>
+    for packet::Retainer<'d, Y>
 {
     type Prefix<'a>
         = Self
@@ -158,10 +163,11 @@ impl<P: long::Buffer, B: stream::Recv> Commit<P, B> for () {
     }
 }
 
-impl<'d, const ADAPTIVE: bool, P: long::Buffer + buffer::raw::Freeze>
-    Commit<P, stream::RecvBuffer<'d, ADAPTIVE>> for packet::Retainer<'d>
+impl<'d, const ADAPTIVE: bool, Y: resident::Payer, P: long::Buffer + buffer::raw::Freeze>
+    Commit<P, stream::RecvBuffer<'d, ADAPTIVE>> for packet::Retainer<'d, Y>
 where
-    P::Output: packet::Backing<Storage: provided::Frozen<'d, Account: retain::Retain<'d>>>,
+    P::Output:
+        packet::Backing<Storage: provided::Frozen<'d, Payer = Y, Account: retain::Retain<'d>>>,
 {
     fn try_process<
         'source,

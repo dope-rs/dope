@@ -4,7 +4,7 @@ use crate::{
     runtime::mux::{self, auth, router::State},
     stream,
 };
-use o3::{base::cell::region::Identity, depot};
+use o3::{base::cell::region, depot};
 use std::time;
 
 pub struct Set<'a, 'd, A: auth::Mode<'d, DOMAIN>, C, const DOMAIN: u8, B: stream::Recv> {
@@ -29,11 +29,11 @@ where
 
     fn application<'view>(
         slot: &'view mut routes::Slot<'d, C, DOMAIN, B, A::Session>,
-        brand: Identity<'view>,
+        seed: region::Seed<'view>,
     ) -> (&'view mut C, scope::Access<'view, 'd, DOMAIN, B>) {
         // SAFETY: admission rejected closing rows; only closing or retirement takes the application.
         let app = unsafe { &mut *slot.connection.as_mut_slice().as_mut_ptr() };
-        (app, scope::Access::new(&mut slot.conn, brand))
+        (app, scope::Access::new(&mut slot.conn, seed))
     }
 
     pub fn run<R>(
@@ -47,8 +47,7 @@ where
             Ok(row) => row,
             Err(error) => return op(Err(error)),
         };
-        let result =
-            Identity::scope_mut(slot, |brand, slot| op(Ok(Self::application(slot, brand))));
+        let result = region::Seed::scope(slot, |seed, slot| op(Ok(Self::application(slot, seed))));
         self.root
             .table
             .settle(&mut self.root.binding, index, self.now, None);
@@ -142,8 +141,8 @@ where
                 .value
                 .project_mut()
         };
-        let result = Identity::scope_mut(slot, |brand, slot| {
-            let (app, conn) = Self::application(slot, brand);
+        let result = region::Seed::scope(slot, |seed, slot| {
+            let (app, conn) = Self::application(slot, seed);
             op(handle, app, conn)
         });
         self.root

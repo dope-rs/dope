@@ -99,7 +99,7 @@ fn loan_limits() {
     assert!(!send.view().as_slice().is_empty());
     assert!(matches!(run.try_open(), Ok(None)));
     assert!(matches!(
-        Storage::release(slot::raw::Vacant::new(&mut MaybeUninit::uninit()).insert(send)),
+        Storage::release(slot::Vacant::new(&mut MaybeUninit::uninit()).insert(send)),
         Availability::Released
     ));
     let second = run
@@ -161,7 +161,7 @@ fn pool_return() {
 #[test]
 fn cancelled_waiter() {
     Executor((), settings::Config::default())
-        .try_clean(|core| {
+        .try_clean::<()>(|core, (), _| {
             let (_, driver, schedule) = core.split();
             let site = driver.driver_ref();
             let active = schedule.begin();
@@ -183,9 +183,8 @@ fn cancelled_waiter() {
                     .try_open()
                     .unwrap_or_default()
                     .expect("handshaking client");
-                let space = Storage::release(
-                    slot::raw::Vacant::new(&mut MaybeUninit::uninit()).insert(send),
-                );
+                let space =
+                    Storage::release(slot::Vacant::new(&mut MaybeUninit::uninit()).insert(send));
                 Tls::<ClientConnection>::release::<KeyTag<0>>(space, &mut run);
                 (wire, Storage::default())
             });
@@ -240,7 +239,7 @@ fn cancelled_waiter() {
                 "occupied send capacity must not spin"
             );
             assert!(matches!(
-                Storage::release(slot::raw::Vacant::new(&mut MaybeUninit::uninit()).insert(send)),
+                Storage::release(slot::Vacant::new(&mut MaybeUninit::uninit()).insert(send)),
                 Availability::Released
             ));
             Tls::<ClientConnection>::release::<KeyTag<0>>(Availability::Released, &mut run);

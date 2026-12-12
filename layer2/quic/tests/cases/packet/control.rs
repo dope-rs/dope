@@ -267,15 +267,15 @@ fn recycles_control_credit() {
     let settings = retry::Events::settings(64, (server.as_ref(), client.as_ref()))
         .expect("both endpoint claims");
     recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()])
-        .try_drive(settings, |core, stop| {
+        .try_drive(settings, |core, stop, [d0, d1], seeds| {
             let (server, client) = {
                 let driver = core.driver();
                 (
                     server
-                        .bind(Events { handle: None }, driver)
+                        .bind(Events { handle: None }, driver, seeds.0, d0)
                         .expect("server"),
                     client
-                        .bind(Events { handle: None }, driver)
+                        .bind(Events { handle: None }, driver, seeds.1, d1)
                         .expect("client"),
                 )
             };

@@ -3,7 +3,7 @@ use crate::{
     conn::{self, id},
 };
 use dope::core::driver::schedule::clock;
-use o3::{base::cell::region::Identity, depot::queue::links};
+use o3::{base::cell::region, depot::queue::links};
 use std::time;
 
 /// One configured slot and its current attempt.
@@ -27,8 +27,8 @@ impl Attempt {
         seen: time::Instant,
     ) -> Result<(client::AttemptState, time::Instant), Failure> {
         let attempt = self.id();
-        let (next, delay) = Identity::scope_mut(&mut backoff, |scope, backoff| {
-            client::RetryScope::new(scope, attempt, self.attempt.ordinal, restart)
+        let (next, delay) = region::Seed::scope(&mut backoff, |seed, backoff| {
+            client::RetryScope::new(attempt, self.attempt.ordinal, restart, seed)
                 .map(|retry| (retry.next_state(), backoff.retry_after(retry)))
         })
         .map_err(|cause| Failure::Exhausted { attempt, cause })?;
@@ -39,14 +39,14 @@ impl Attempt {
 
     pub(in crate::client) fn scope<'scope, 'd>(
         &self,
-        brand: Identity<'scope>,
         started: clock::Moment<'d>,
+        seed: region::Seed<'scope>,
     ) -> client::AttemptScope<'scope, 'd> {
         client::AttemptScope {
             id: self.id(),
             ordinal: self.attempt.ordinal,
             started_at: started,
-            _brand: brand,
+            _brand: seed.token().proof(),
         }
     }
 }

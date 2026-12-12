@@ -246,7 +246,7 @@ fn authenticates_peer_keys() {
             clients::Authority::try_new((cli_tls, Ipv4Addr::LOCALHOST)).expect("client authority");
         let settings = retry::Events::settings(64, (server.as_ref(), client.as_ref()))
             .expect("both endpoint claims");
-        recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]).try_drive(settings, |core, stop| {
+        recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]).try_drive(settings, |core, stop, [d0, d1], seeds| {
             let (server, client, timeout) = {
                 let timeout = core
                     .driver_ref()
@@ -256,10 +256,10 @@ fn authenticates_peer_keys() {
                     .expect("authentication deadline");
                 let driver = core.driver();
                 let server = server
-                    .bind(Auth::default(), driver)
+                    .bind(Auth::default(), driver, seeds.0, d0)
                     .expect("installed server");
                 let client = client
-                    .bind(Auth::default(), driver)
+                    .bind(Auth::default(), driver, seeds.1, d1)
                     .expect("installed client");
                 (server, client, timeout)
             };

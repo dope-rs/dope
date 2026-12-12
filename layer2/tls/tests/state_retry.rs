@@ -7,16 +7,15 @@ use std::{
 use dope::core::driver::{
     route::{Id, table::conn::Capacity},
     settings::claim::Needs,
-    storage,
 };
-use dope::core::executor::{Build as _, session::PROPAGATE};
+use dope::core::executor::session::PROPAGATE;
 use dope::core::io::transfer::Length as _;
 use dope::manifold::network::wire::{open, terminal};
 use dope::manifold::timing::Balanced;
 use dope::net::tcp::Tcp;
 use dope_fiber::net::{client::Plan, error::read};
 use dope_test::{
-    harness::{peer::AcceptScript, scenario::TIMEOUT},
+    harness::{Executor, peer::AcceptScript, scenario::TIMEOUT},
     reclaim::Reports,
 };
 use dope_tls::{
@@ -91,12 +90,12 @@ fn reconnects() {
                 let needs = Needs::from_tree(&plan).expect("client requirements");
                 let driver = needs.resolve::<Balanced>().expect("driver configuration");
                 let mut reports = Reports::<1>::new(driver, [Id::fixed::<0>()]);
-                ().run(driver.with_queues(state::QUEUES), storage::Value::new(plan), (), &mut reports, |(), loan, core| {
-                        let plan = loan.pinned().get_ref();
+                Executor((),driver.with_queues(state::QUEUES)).try_run(&mut reports, |core, _: &mut (), seed| {
+                        let route = seed.split().1.split().1.rank::<0>();
                         let Ok(wire) = plan.wire_domain().bind(config);
                         let store = plan.try_build(core.driver().storage()).expect("client port storage");
                         let handle = &store;
-                        let machine = store.machine_in(wire, core.driver()).expect("TLS machine");
+                        let machine = store.machine_in(wire, core.driver(), route.split().1).expect("TLS machine");
                         let result = PROPAGATE.run(core, machine, TIMEOUT, |app| {
                                 for _ in 0..2 {
                                     let stream = app.drive((), dope_fiber::fiber!('_ => async move {
@@ -137,7 +136,7 @@ fn reconnects() {
                                 }
                         });
                         assert!(result.is_ok(), "client machine and shutdown");
-                    }, |native| native.expect("client route"));
+                    }).expect("client route");
                     reports.assert_empty();
                 server.finish().expect("join native TLS peer").expect("native TLS peer");
             },

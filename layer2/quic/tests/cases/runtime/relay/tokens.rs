@@ -99,7 +99,7 @@ fn binds_token_routes() {
         let auth = tls::client(public).expect("client authority");
 
         recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>(), Id::fixed::<2>()])
-            .try_drive(settings, |core, stop| {
+            .try_drive(settings, |core, stop, [d0, d1, d2], seeds| {
                 let mut events = relay::Events::default();
                 let mut first = Client::default();
                 let mut renewed = Client::default();
@@ -112,13 +112,13 @@ fn binds_token_routes() {
                         .expect("deadline");
                     let driver = core.driver();
                     let server = plan
-                        .bind(bind, &pool, &mut events, driver)
+                        .bind(bind, &pool, &mut events, driver, seeds.0, d0)
                         .expect("single relay endpoint");
                     let client = client
-                        .bind(&mut first, driver)
+                        .bind(&mut first, driver, seeds.1, d1)
                         .expect("first native client");
                     let renew = renew
-                        .bind(&mut renewed, driver)
+                        .bind(&mut renewed, driver, seeds.2, d2)
                         .expect("reconnect native client");
                     (server, client, renew, timeout)
                 };
@@ -193,7 +193,7 @@ fn binds_token_routes() {
                                                     header.data(length).expect("native token");
                                                 assert_eq!(
                                                     token.len(),
-                                                    24,
+                                                    32,
                                                     "NEW_TOKEN reaches reconnect Initial"
                                                 );
                                                 accepted = Initial::new(&[0x91; 8], &[0xa1; 8], 0)

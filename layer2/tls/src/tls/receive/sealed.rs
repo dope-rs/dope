@@ -1,6 +1,7 @@
 use crate::{Pooled, error};
 use o3::base::num::bounded::Usize;
-use std::mem::{self, MaybeUninit};
+use o3::mem::{Rejected, slot};
+use std::{mem, ops::ControlFlow};
 
 use dope::core::io::transfer;
 use dope::manifold::network::wire::receive;
@@ -8,24 +9,42 @@ use o3::buffer::write::consume::scope;
 use o3::buffer::{
     self,
     bytes::bounded,
-    hold, resident, storage,
+    hold,
+    hold::limits,
+    resident,
+    storage::{self, provided},
     write::consume::{self, Consume},
 };
 
 /// Authenticated plaintext in its original pooled and provided owners.
-pub struct Retained<'w, 'd> {
+pub struct Retained<'w, 'd, A: provided::raw::Bill = provided::raw::Open> {
     staged: Option<bounded::Value<Pooled<'w>>>,
-    plain: Option<crate::Shared<'d>>,
+    plain: Option<crate::Shared<'d, A>>,
     remaining: transfer::Len,
 }
 
-impl transfer::Length for Retained<'_, '_> {
+impl<'w, 'd: 'w> receive::Source<'w, 'd> for Retained<'w, 'd> {
+    type Billed<A: provided::raw::Bill + 'w> = Retained<'w, 'd, A>;
+
+    fn bill<A: provided::raw::Bill + 'w, G>(self, guard: G) -> (Self::Billed<A>, G) {
+        (
+            Retained {
+                staged: self.staged,
+                plain: self.plain.map(<crate::Shared<'d>>::bill),
+                remaining: self.remaining,
+            },
+            guard,
+        )
+    }
+}
+
+impl<A: provided::raw::Bill> transfer::Length for Retained<'_, '_, A> {
     fn len(&self) -> transfer::Len {
         self.remaining
     }
 }
 
-impl AsRef<[u8]> for Retained<'_, '_> {
+impl<A: provided::raw::Bill> AsRef<[u8]> for Retained<'_, '_, A> {
     fn as_ref(&self) -> &[u8] {
         if let Some(staged) = &self.staged {
             staged.as_ref()
@@ -36,7 +55,7 @@ impl AsRef<[u8]> for Retained<'_, '_> {
 }
 
 // SAFETY: staged then plain expose their admitted heads; consumption keeps the same suffix.
-unsafe impl<'d> receive::raw::Cursor<'d> for Retained<'_, 'd> {
+unsafe impl<'d, A: provided::raw::Bill> receive::raw::Cursor<'d> for Retained<'_, 'd, A> {
     fn head_len(&self) -> Result<Option<transfer::NonZero>, scope::Error> {
         Ok(self
             .staged
@@ -99,7 +118,9 @@ impl<'w, 'd> Retained<'w, 'd> {
             remaining: transfer::Len::from_count(total),
         })
     }
+}
 
+impl<A: provided::raw::Bill> Retained<'_, '_, A> {
     /// `used` is the exact byte count consumed from this cursor's head.
     unsafe fn advance(&mut self, used: usize) {
         use o3::base::num::bounded;
@@ -117,7 +138,7 @@ impl<'w, 'd> Retained<'w, 'd> {
     }
 }
 
-impl Consume for Retained<'_, '_> {
+impl<A: provided::raw::Bill> Consume for Retained<'_, '_, A> {
     fn remaining(&self) -> usize {
         self.as_ref().len()
     }
@@ -150,7 +171,7 @@ impl Consume for Retained<'_, '_> {
 }
 
 // SAFETY: the admitted prefix, view and slice select the same exclusive head.
-unsafe impl buffer::raw::Consume for Retained<'_, '_> {
+unsafe impl<A: provided::raw::Bill> buffer::raw::Consume for Retained<'_, '_, A> {
     fn consume<const MAX: u32>(prefix: buffer::raw::Input<&mut Self, scope::Prefix<MAX>>) {
         let (cursor, end) = prefix.into_parts();
         let used = end.count().get() as usize;
@@ -168,63 +189,71 @@ unsafe impl buffer::raw::Consume for Retained<'_, '_> {
 }
 
 // SAFETY: each view exposes only the unchanged authenticated current head.
-unsafe impl<'w, 'd> hold::raw::Retain<'d> for Retained<'w, 'd> {
-    fn try_copy<T: From<storage::Owned<resident::Budget<'d>>>>(
+unsafe impl<'w, 'd, A: provided::raw::Bill> hold::raw::Retain<'d> for Retained<'w, 'd, A> {
+    type Payer = A::Payer;
+
+    fn try_copy<'p, T: From<storage::Owned<resident::Budget<'d>>>, B>(
         view: buffer::View<'_, Self>,
-        budget: &resident::Budget<'d>,
-        place: &mut MaybeUninit<T>,
-    ) -> Result<(), hold::Error> {
-        // SAFETY: every selection is a subset of the head admitted in try_new.
+        budget: resident::Budget<'d, A::Payer>,
+        out: slot::Vacant<'p, T, B>,
+    ) -> Result<slot::Occupied<'p, T, B>, hold::Error> {
         let selected =
             bounded::Value::from_raw(unsafe { bounded::raw::Input::new(view.as_slice()) });
-        Ok(storage::Owned::try_copy(&selected, budget, place)?)
+        Ok(storage::Owned::try_copy(&selected, budget.any(), out)?)
     }
 
     fn try_retain<
+        'p,
         T: From<storage::Shared<hold::Owner<'d>>> + From<storage::Owned<resident::Budget<'d>>>,
+        B,
     >(
         view: buffer::View<'_, Self>,
-        budget: &resident::Budget<'d>,
-        place: &mut MaybeUninit<T>,
-    ) -> Result<(), hold::Error> {
+        budget: resident::Budget<'d, A::Payer>,
+        out: slot::Vacant<'p, T, B>,
+    ) -> Result<slot::Occupied<'p, T, B>, hold::Error> {
         let source = view.source();
         if let Some(staged) = &source.staged {
-            // SAFETY: the selected range belongs to this same staged head.
             let view = unsafe { <_ as hold::raw::Retain<'d>>::project(view, staged) };
-            <bounded::Value<Pooled<'w>> as hold::raw::Retain<'d>>::try_retain(view, budget, place)
+            <bounded::Value<Pooled<'w>> as hold::raw::Retain<'d>>::try_retain(
+                view,
+                budget.any(),
+                out,
+            )
         } else if let Some(plain) = &source.plain {
-            // SAFETY: the cursor's authenticated range is within this same backing.
             let view = unsafe { <_ as hold::raw::Retain<'d>>::project(view, plain) };
-            <crate::Shared<'d> as hold::raw::Retain<'d>>::try_retain(view, budget, place)
+            <crate::Shared<'d, A> as hold::raw::Retain<'d>>::try_retain(view, budget, out)
         } else {
-            place.write(T::from(storage::Shared::<hold::Owner<'_>>::EMPTY));
-            Ok(())
+            Ok(out.insert(T::from(storage::Shared::<hold::Owner<'_>>::EMPTY)))
         }
     }
 
-    fn try_share<T: From<storage::Shared<hold::Owner<'d>>>>(
+    fn try_share<'p, T: From<storage::Shared<hold::Owner<'d>>>, B>(
         view: buffer::View<'_, Self>,
-        budget: &resident::Budget<'d>,
-        limit: usize,
-        place: &mut MaybeUninit<T>,
-    ) -> Result<bool, hold::Error> {
+        budget: resident::Budget<'d, A::Payer>,
+        limit: limits::Bound,
+        out: slot::Vacant<'p, T, B>,
+    ) -> Result<
+        ControlFlow<slot::Vacant<'p, T, B>, slot::Occupied<'p, T, B>>,
+        Rejected<slot::Vacant<'p, T, B>, hold::Error>,
+    > {
         let source = view.source();
         if let Some(staged) = &source.staged {
-            // SAFETY: the selected range belongs to this same staged head.
             let view = unsafe { <_ as hold::raw::Retain<'d>>::project(view, staged) };
             <bounded::Value<Pooled<'w>> as hold::raw::Retain<'d>>::try_share(
-                view, budget, limit, place,
+                view,
+                budget.any(),
+                limit,
+                out,
             )
         } else if let Some(plain) = &source.plain {
-            // SAFETY: the cursor's authenticated range is within this same backing.
             let view = unsafe { <_ as hold::raw::Retain<'d>>::project(view, plain) };
-            <crate::Shared<'d> as hold::raw::Retain<'d>>::try_share(view, budget, limit, place)
+            <crate::Shared<'d, A> as hold::raw::Retain<'d>>::try_share(view, budget, limit, out)
         } else {
-            Ok(false)
+            Ok(ControlFlow::Break(out))
         }
     }
 }
-impl buffer::Residency for Retained<'_, '_> {
+impl<A: provided::raw::Bill> buffer::Residency for Retained<'_, '_, A> {
     fn resident(&self) -> usize {
         if let Some(staged) = &self.staged {
             buffer::Residency::resident(staged)

@@ -1,4 +1,5 @@
 use crate::common::peer::udp;
+use crate::common::routes;
 use crate::common::suite::drive::{Step, WAIT, until};
 use dope::core::dope_sys::io::reactor::event::{Reclaimed, Report as _};
 use std::num::NonZero;
@@ -70,8 +71,8 @@ fn bind_precedes_app() {
         let mut report = Reports::new(settings, [Id::fixed::<0>()]);
         let mut calls = 0;
         let result = Executor(source, settings)
-            .try_run(&mut report, |core| {
-                let result = match plan.bind(Capture, core.driver()) {
+            .try_run(&mut report, |core, domains, seed| {
+                let result = match plan.bind(Capture, core.driver(), routes(seed).0, domains) {
                     Err(error) => Err(error),
                     Ok(endpoint) => {
                         calls += 1;
@@ -200,32 +201,45 @@ fn bind_rejects_framing() {
     .expect("owned relay plan");
     let settings = Events::layout::<true>(2, payload::Len::fixed::<1200>(), owned.as_ref())
         .expect("driver configuration");
-    let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-    let mut report = Reports::new(settings, [Id::fixed::<0>()]);
-    Executor(source, settings)
-        .try_run(&mut report, |core| {
-            let driver = core.driver();
+    Executor((), settings)
+        .try_clean(|core, domains, seed| {
+            let route = routes(seed).0;
             assert!(matches!(
-                direct.bind(bind, &pool, Capture, driver),
+                direct.bind(bind, &pool, Capture, core.driver(),route,domains),
                 Err(endpoint::BindError::Framing { plan: None, socket: Some((prefix, _)) })
                     if usize::from(prefix.extent().get()) == Ticket::LEN,
             ));
+        })
+        .expect("direct retirement");
+    Executor((), settings)
+        .try_clean(|core, domains, seed| {
+            let route = routes(seed).0;
             assert!(matches!(
-                relay.bind(address, &pool, Capture, driver),
+                relay.bind(address, &pool, Capture, core.driver(),route,domains),
                 Err(endpoint::BindError::Framing { plan: Some((prefix, _)), socket: None })
                     if usize::from(prefix.extent().get()) == Ticket::LEN,
             ));
+        })
+        .expect("relay retirement");
+    Executor((),settings)
+        .try_clean(|core, domains, seed| {
+            let route = routes(seed).0;
             let ipv6 = routing::Single::new("[::1]:0".parse().expect("IPv6 address"));
             let plan_v6 =
                 endpoint::Plan::<0, receive::Copied>::for_socket(CONFIG, &ipv6).expect("IPv6 plan");
             assert!(matches!(
-                plan_v6.bind(routing::Single::new(address), &pool, Capture, driver),
+                plan_v6.bind(routing::Single::new(address), &pool, Capture, core.driver(),route,domains),
                 Err(endpoint::BindError::Framing {
                     plan: Some((_, expected)), socket: Some((_, actual)),
                 }) if expected.get() == 65_527 && actual.get() == 65_507,
             ));
+        }).expect("IPv6 retirement");
+    let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
+    let mut report = Reports::new(settings, [Id::fixed::<0>()]);
+    Executor(source, settings)
+        .try_run(&mut report, |core, domains, seed| {
             let endpoint = owned
-                .bind(Capture, driver)
+                .bind(Capture, core.driver(), routes(seed).0, domains)
                 .expect("owned unsharded native UDP binding");
             assert!(endpoint.local_addr().port() != 0);
             assert_eq!(endpoint.len(), 0);
@@ -249,7 +263,7 @@ fn owned_routes_start_app() {
         let mut group = if relay {
             routing::Group::bind_relay(address, count)
         } else {
-            routing::Group::bind(address, count)
+            routing::Group::bind(address, count, routing::Direct)
         }
         .expect("routing group");
         let mut bindings = group.split().inspect(|binding| {
@@ -292,13 +306,16 @@ fn owned_routes_start_app() {
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         let mut report = Reports::new(settings, [Id::fixed::<0>(), Id::fixed::<1>()]);
         let received = Executor(source, settings)
-            .try_run(&mut report, |core| {
+            .try_run(&mut report, |core, [d0, d1]: &mut [_; 2], seed| {
+                let seeds = routes(seed);
                 let (first, second) = {
                     let driver = core.driver();
                     let first = first
-                        .bind(Capture, driver)
+                        .bind(Capture, driver, seeds.0, d0)
                         .expect("owned routed application");
-                    let second = second.bind(Capture, driver).expect("owned routed idle");
+                    let second = second
+                        .bind(Capture, driver, seeds.1, d1)
+                        .expect("owned routed idle");
                     (first, second)
                 };
                 assert_eq!(first.local_addr(), second.local_addr());

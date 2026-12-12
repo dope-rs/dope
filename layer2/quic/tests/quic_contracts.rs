@@ -8,10 +8,10 @@ mod cases;
 pub mod common;
 
 use common::runtime::Error;
-use dope::core::{driver::life::creation::Cause, executor::session};
+use dope::core::executor::session;
 use dope_test::alloc::Tracker;
 use dope_test::harness::Executor;
-use std::{convert::Infallible, fmt::Debug};
+use std::fmt::Debug;
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
@@ -28,13 +28,35 @@ fn assert_live<'d, A: auth::Mode<'d, ID>, C, const ID: u8, B: Recv, T>(
 
 type EndpointSession<T> = Result<Result<T, session::Error<T>>, Error>;
 
-fn assert_session<'a, T: Debug>(
-    native: Result<EndpointSession<T>, Cause<'a, &'a Infallible>>,
-) -> T {
+fn assert_session<T: Debug>(native: Result<EndpointSession<T>, String>) -> T {
     native
         .expect("QUIC driver creation and retirement")
         .expect("QUIC endpoint setup")
         .expect("QUIC session retirement")
+}
+
+#[test]
+fn initial_after_handshake() {
+    use common::peer::Initial;
+    use dope_quic::wire::{packet::long::Admission, varint::VarInt};
+
+    let dcid = [7; 8];
+    let mut wire = vec![0xe0, 0, 0, 0, 1, 8];
+    wire.extend_from_slice(&dcid);
+    wire.push(0);
+    let length = 1200 - wire.len() - 2;
+    wire.extend_from_slice(VarInt::from_usize(length).expect("length").pack().as_ref());
+    wire.resize(1200, 0);
+    assert!(Admission::try_new(wire.as_slice()).is_err());
+    let initial = Initial::new(&dcid, &[3; 8], 0)
+        .token(b"next")
+        .seal(&[0])
+        .expect("Initial");
+    wire.extend_from_slice(&initial);
+    let selected = Admission::try_new(wire.as_slice()).expect("coalesced Initial");
+    assert_eq!(selected.token(), b"next");
+    assert_eq!(selected.scid().into_slice(), &[3; 8]);
+    assert_eq!(selected.into_inner().len(), wire.len());
 }
 
 #[test]
@@ -96,7 +118,7 @@ fn probes_while_streaming() {
         .expect("driver resources");
     let results = ring::Pool::try_new(Count::new(32)).expect("completion storage");
     recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>(), Id::fixed::<2>()])
-        .try_run(Executor((), settings), |core| {
+        .try_run(Executor((), settings), |core, [a, b, c], seeds| {
             let driver = core.driver();
             let deadline = driver
                 .driver_ref()
@@ -105,15 +127,15 @@ fn probes_while_streaming() {
                 .try_add(TIMEOUT)
                 .expect("deadline");
             let first = first
-                .bind(tls::Auth::default(), driver)
+                .bind(tls::Auth::default(), driver, seeds.0, a)
                 .expect("first server");
             let second = second
                 .with_udp(Discovery::new(&results))
-                .bind(tls::Auth::default(), driver)
+                .bind(tls::Auth::default(), driver, seeds.2, c)
                 .expect("second server");
             let client = client
                 .with_udp(Discovery::new(&results))
-                .bind(tls::Auth::default(), driver)
+                .bind(tls::Auth::default(), driver, seeds.1, b)
                 .expect("client");
             let local = client.local_addr();
             let serving = first.local_addr();
@@ -198,7 +220,7 @@ fn probes_while_streaming() {
                                                 let (packet, _) = rejected.into_parts();
                                                 assert_eq!(packet.buffer.as_ptr(), address);
                                                 assert_eq!(packet.receipt.key, key);
-                                                packet.receipt.slot.release();
+                                                drop(packet.receipt.slot);
                                                 break;
                                             }
                                         }
@@ -236,7 +258,7 @@ fn probes_while_streaming() {
                                     answered = true;
                                 }
                                 while let Some(((key, result), lease)) = results.take_front() {
-                                    lease.release();
+                                    drop(lease);
                                     assert_ne!(admitted & (1 << key), 0);
                                     assert_eq!(settled & (1 << key), 0);
                                     if key == 0 {

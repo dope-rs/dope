@@ -61,7 +61,7 @@ fn resumes_buffered_owners() {
     let retry = Immediate::default();
     let mut received = StreamPush::default();
     recovery::Teardown::new([Id::fixed::<1>()])
-        .try_drive(settings, |core, stop| {
+        .try_drive(settings, |core, stop, [d1], seeds| {
             let (client, bound) = {
                 let driver = core.driver();
                 let bound: Bound<Span> = Duration::from_secs(5).into();
@@ -78,7 +78,7 @@ fn resumes_buffered_owners() {
                         retry_budget: 8,
                     },
                 )
-                .bind(dial, driver)
+                .bind(dial, driver, seeds.1, d1)
                 .expect("client endpoint");
                 (client, bound)
             };

@@ -1,120 +1,97 @@
 use std::{mem, time};
 
-use o3::depot::index::bitmap;
+use crate::storage::queries::ledger::{Registry, Slot};
+use o3::{base::Either, depot::index::bitmap};
 
 use crate::{
     query::family,
     storage::{
         self,
         queries::{
-            Entry, Index, index, ledger,
+            Entry, Index, index,
             state::{self, poll},
         },
     },
 };
 
-pub(in crate::storage::queries) enum Slot<'s, const N: usize> {
-    Idle {
-        entries: [Entry<'s>; 2],
-        completion: Option<poll::Ready<N>>,
-    },
-    Query(state::Query<'s, N>),
+pub(super) fn try_new<'s, const N: usize>(
+    store: &'s storage::Store,
+    lane: Index,
+) -> Result<Slot<'s, N>, bitmap::Error> {
+    let four = store
+        .pending
+        .try_entry(index::Branch::new(lane, family::Version::Four).ordinal())?;
+    let six = store
+        .pending
+        .try_entry(index::Branch::new(lane, family::Version::Six).ordinal())?;
+    Ok(Either::Left(([four, six], None)))
 }
 
-impl<'s, const N: usize> Slot<'s, N> {
-    pub(in crate::storage::queries::ledger) fn try_new(
-        store: &'s storage::Store,
-        lane: Index,
-    ) -> Result<Self, bitmap::Error> {
-        let four = store
-            .pending
-            .try_entry(index::Branch::new(lane, family::Version::Four).ordinal())?;
-        let six = store
-            .pending
-            .try_entry(index::Branch::new(lane, family::Version::Six).ordinal())?;
-        Ok(Self::Idle {
-            entries: [four, six],
-            completion: None,
-        })
+pub(in crate::storage::queries) fn entries<'s, const N: usize>(
+    slot: &Slot<'s, N>,
+) -> [Entry<'s>; 2] {
+    match slot {
+        Either::Left((entries, _)) => *entries,
+        Either::Right(query) => query.entries(),
     }
+}
 
-    pub(in crate::storage::queries) fn entries(&self) -> [Entry<'s>; 2] {
-        match self {
-            Self::Idle { entries, .. } => *entries,
-            Self::Query(query) => query.entries(),
-        }
+fn ready<const N: usize>(
+    query: &state::Query<'_, N>,
+    now: time::Instant,
+) -> Option<poll::Ready<N>> {
+    Some(poll::Ready {
+        result: query.complete(now)?,
+        reason: query.reason,
+        started_unix_ns: query.started_unix_ns,
+        completed_at: now,
+    })
+}
+
+pub(super) fn complete<const N: usize>(slot: &mut Slot<'_, N>, now: time::Instant) {
+    if let Either::Right(query) = slot
+        && let Some(done) = ready(query, now)
+    {
+        *slot = Either::Left((query.entries(), Some(done)));
     }
+}
 
-    pub(in crate::storage::queries) fn complete(&mut self, now: time::Instant) {
-        let Self::Query(query) = self else {
-            return;
-        };
-        let Some(result) = query.complete(now) else {
-            return;
-        };
-        *self = Self::Idle {
-            entries: query.entries(),
-            completion: Some(poll::Ready {
-                reason: query.reason,
-                started_unix_ns: query.started_unix_ns,
-                completed_at: now,
-                result,
-            }),
-        };
+/// Prioritizes stream failure over a timeout of the same attempt.
+pub(in crate::storage::queries) fn poll<'s, const N: usize>(
+    slot: &mut Slot<'s, N>,
+    now: time::Instant,
+    retry: state::Retry,
+    reg: &mut Registry<'s>,
+) -> poll::State<N> {
+    use poll::State;
+    let query = match slot {
+        Either::Left((_, done)) => return done.take().map_or(State::Idle, State::Complete),
+        Either::Right(query) => query,
+    };
+    if let Some(cause) = reg.stream_failure {
+        query.four.fail_stream(cause, reg);
+        query.six.fail_stream(cause, reg);
     }
+    let hard = query.hard_deadline;
+    query.four.expire(now, hard, retry, reg);
+    query.six.expire(now, hard, retry, reg);
+    let Some(done) = ready(query, now) else {
+        return State::Pending(query.deadline());
+    };
+    *slot = Either::Left((query.entries(), None));
+    State::Complete(done)
+}
 
-    /// Prioritizes stream failure over a timeout of the same attempt.
-    pub(in crate::storage::queries) fn poll(
-        &mut self,
-        now: time::Instant,
-        retry: state::Retry,
-        reg: &mut ledger::Registry<'s>,
-    ) -> poll::State<N> {
-        use poll::State;
-
-        if let Self::Query(query) = self {
-            if let Some(cause) = reg.stream_failure {
-                for family in family::Version::ALL {
-                    let row = query.branch_mut(family);
-                    if row.value.is_stream() {
-                        row.retire(reg);
-                        row.value = state::Branch::Failed(cause);
-                    }
-                }
-            }
-            for family in family::Version::ALL {
-                let hard = query.hard_deadline;
-                query.branch_mut(family).expire(now, hard, retry, reg);
-            }
-            self.complete(now);
-        }
-        match self {
-            Self::Query(query) => State::Pending(query.deadline()),
-            Self::Idle {
-                completion: done, ..
-            } => match done.take() {
-                Some(done) => State::Complete(done),
-                None => State::Idle,
-            },
-        }
+pub(super) fn is_ready<const N: usize>(slot: &Slot<'_, N>, stopped: bool) -> bool {
+    match slot {
+        Either::Left((_, done)) => done.is_some(),
+        Either::Right(query) => stopped && query.has_stream(),
     }
+}
 
-    pub(in crate::storage::queries) fn is_ready(&self, stopped: bool) -> bool {
-        match self {
-            Self::Idle {
-                completion: done, ..
-            } => done.is_some(),
-            Self::Query(query) => stopped && query.has_stream(),
-        }
-    }
-
-    pub(in crate::storage::queries::ledger) fn retire(&mut self, reg: &mut ledger::Registry<'s>) {
-        if let Self::Query(query) = self {
-            for family in family::Version::ALL {
-                query.branch_mut(family).retire(reg);
-            }
-        }
-    }
+pub(super) fn retire<'s, const N: usize>(query: &mut state::Query<'s, N>, reg: &mut Registry<'s>) {
+    query.four.retire(reg);
+    query.six.retire(reg);
 }
 
 const _: () = {

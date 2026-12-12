@@ -53,10 +53,10 @@ fn routes_initial_dcids() {
         let socket = Socket::bind(BIND).expect("client socket");
         socket.nonblock(true);
         recovery::Teardown::new([Id::fixed::<0>()])
-            .try_drive(settings, |core, stop| {
+            .try_drive(settings, |core, stop, [d0], seeds| {
                 let mut events = Counter::default();
                 let endpoint = plan
-                    .bind(&mut events, core.driver())
+                    .bind(&mut events, core.driver(), seeds.0, d0)
                     .expect("server endpoint");
                 let remote = endpoint.local_addr();
                 session::PROPAGATE

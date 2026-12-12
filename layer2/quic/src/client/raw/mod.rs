@@ -19,7 +19,7 @@ use dope::core::{
     executor,
     io::event::Dispatch,
 };
-use o3::base::cell::region::Identity;
+use o3::base::cell::region;
 use std::{marker::PhantomData, ops::ControlFlow, pin, time};
 
 mod life;
@@ -130,7 +130,9 @@ where
         let mut changed = false;
         let mut left = owner.as_ref().get_ref().limits.retries.get();
         while left != 0 {
-            let Some(did) = Identity::scope(|scope| owner.as_mut().try_due(scope, now)) else {
+            let Some(did) =
+                region::Seed::scope(&mut (), |seed, ()| owner.as_mut().try_due(now, seed))
+            else {
                 break;
             };
             left -= 1;

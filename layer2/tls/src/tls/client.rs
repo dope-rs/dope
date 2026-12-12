@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{ops, sync::Arc};
 
 use o3::{
     alloc::{self, BoxSliceExt as _, array},
@@ -26,9 +26,16 @@ impl<C: Into<Arc<ClientConfig>>, N: Into<ServerName<'static>>> From<(C, N)> for 
 
 impl Plan {
     pub fn try_alpn(&self) -> Result<Vec<Vec<u8>>, alloc::Exhausted> {
-        array::raw::Block::try_clone(&self.config.alpn_protocols, |protocol| {
-            Ok(Box::<[u8]>::try_copy(protocol)?.into_vec())
-        })
-        .map(array::raw::Block::into_vec)
+        let source = self.config.alpn_protocols.as_slice();
+        let mut fill = array::raw::Fill::new(array::Plan::from_slice(source).try_allocate(())?);
+        loop {
+            fill = match fill.next() {
+                ops::ControlFlow::Continue(vacant) => {
+                    let protocol = Box::<[u8]>::try_copy(&source[vacant.index()])?;
+                    vacant.insert(protocol.into_vec())
+                }
+                ops::ControlFlow::Break(block) => return Ok(block.into_vec()),
+            };
+        }
     }
 }

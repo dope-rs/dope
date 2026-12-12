@@ -65,7 +65,7 @@ fn rejects_initial_pool() {
     .expect("native receive capacity");
     let socket = Socket::bind(BIND).expect("client socket");
     recovery::Teardown::new([Id::fixed::<0>()])
-        .try_run(Executor((), settings), |core| {
+        .try_run(Executor((), settings), |core, [d0], seeds| {
             let mut relaylog = relay::Events::default();
             let (endpoint, timeout) = {
                 let driver = core.driver();
@@ -76,7 +76,7 @@ fn rejects_initial_pool() {
                     .try_add(Duration::from_secs(5))
                     .expect("Initial deadline");
                 let endpoint = plan
-                    .bind(BIND, &servers, &mut relaylog, driver)
+                    .bind(BIND, &servers, &mut relaylog, driver, seeds.0, d0)
                     .expect("pooled server endpoint");
                 (endpoint, timeout)
             };
@@ -182,7 +182,7 @@ fn returns_client_lease() {
     socket.nonblock(true);
     let peer = socket.local_addr().expect("server address");
     recovery::Teardown::new([Id::fixed::<0>()])
-        .try_run(Executor((), settings), |core| {
+        .try_run(Executor((), settings), |core, [d0], seeds| {
             let (endpoint, timeout) = {
                 let driver = core.driver();
                 let timeout = driver
@@ -192,7 +192,7 @@ fn returns_client_lease() {
                     .try_add(Duration::from_secs(30))
                     .expect("idle deadline");
                 let endpoint = plan
-                    .bind::<_, owner::Pooled<'_>>(Auth::default(), driver)
+                    .bind::<_, owner::Pooled<'_>>(Auth::default(), driver, seeds.0, d0)
                     .expect("pooled client endpoint");
                 (endpoint, timeout)
             };
@@ -317,7 +317,7 @@ fn returns_server_lease() {
     let settings = Events::settings(32, &plan).expect("endpoint claim");
     let socket = Socket::bind(BIND).expect("client socket");
     recovery::Teardown::new([Id::fixed::<0>()])
-        .try_run(Executor((), settings), |core| {
+        .try_run(Executor((), settings), |core, [d0], seeds| {
             let mut relaylog = relay::Events::default();
             let (endpoint, timeout, started) = {
                 let driver = core.driver();
@@ -326,7 +326,7 @@ fn returns_server_lease() {
                     .try_add(Duration::from_secs(30))
                     .expect("idle deadline");
                 let endpoint = plan
-                    .bind(BIND, &servers, &mut relaylog, driver)
+                    .bind(BIND, &servers, &mut relaylog, driver, seeds.0, d0)
                     .expect("pooled server endpoint");
                 (endpoint, timeout, started.into_raw())
             };

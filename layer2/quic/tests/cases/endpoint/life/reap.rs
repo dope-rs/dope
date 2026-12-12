@@ -58,14 +58,18 @@ fn reap_precedes_reuse() {
         let settings =
             Events::settings(16, (serve.as_ref(), dial.as_ref())).expect("native claims");
         let failures = recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()])
-            .try_drive(settings, |core, stop| {
+            .try_drive(settings, |core, stop, [d0, d1], seeds| {
                 let mut srv_log = reap::Events::default();
                 let mut cli_log = reap::Events::default();
                 let (server, client, bound) = {
                     let driver = core.driver();
                     let bound: Bound<Span> = Duration::from_secs(5).into();
-                    let server = serve.bind(&mut srv_log, driver).expect("server endpoint");
-                    let client = dial.bind(&mut cli_log, driver).expect("client endpoint");
+                    let server = serve
+                        .bind(&mut srv_log, driver, seeds.0, d0)
+                        .expect("server endpoint");
+                    let client = dial
+                        .bind(&mut cli_log, driver, seeds.1, d1)
+                        .expect("client endpoint");
                     (server, client, bound)
                 };
                 let remote = server.local_addr();

@@ -1,3 +1,4 @@
+use aws_lc_rs::constant_time;
 use o3::{alloc, base::time::Positive, buffer::write};
 use std::net;
 use write::Sink as _;
@@ -14,6 +15,7 @@ use crate::{
 pub(crate) const RETRY_TOKEN_TTL: Positive = Positive::from_secs::<10>();
 pub(crate) const ADDRESS_TOKEN_TTL: Positive = Positive::from_secs::<{ 7 * 24 * 60 * 60 }>();
 pub(super) const TOKEN_TAG_LEN: usize = 16;
+const TOKEN_NONCE_LEN: usize = 8;
 
 pub(crate) const SOCKET_ADDR_LEN: usize = 1 + 16 + 2 + 4 + 4;
 
@@ -109,7 +111,26 @@ impl Retry {
         ])
     }
 
-    pub(crate) fn validate(
+    pub(crate) fn present(
+        &self,
+        address: Option<&Self>,
+        peer: &path::Peer,
+        token: &[u8],
+        dcid: cid::Ref<'_>,
+        now: &epoch::Observed<'_>,
+    ) -> Result<Option<Proof>, Foreign> {
+        if let Some(odcid) = self.validate(peer, token, dcid, now) {
+            return Ok(Some(Proof::Retry(Returned(odcid))));
+        }
+        if let Some(proof) =
+            address.and_then(|secret| Address(&secret.0).validate(peer, token, now))
+        {
+            return Ok(Some(Proof::Address(proof)));
+        }
+        Address::admit(token).map(|()| None)
+    }
+
+    fn validate(
         &self,
         peer: &path::Peer,
         token: &[u8],
@@ -130,10 +151,14 @@ impl Retry {
         let odcid = cid::Ref::new(&token[9..9 + len]).ok()?;
         let tag = &token[9 + len..];
         let expected = self.tag(peer, odcid, dcid, expiry);
-        if !bool::from(tag.ct_eq(&expected[..])) {
-            return None;
-        }
+        constant_time::verify_slices_are_equal(tag, &expected).ok()?;
         Some(odcid.into_owned())
+    }
+
+    pub(crate) fn attempt(&self, peer: &path::Peer, odcid: cid::Ref<'_>) -> u64 {
+        let mut ctx = address(&self.0, b"qspread", b"qspread-relay", peer, 0);
+        ctx.update(odcid.into_slice());
+        u64::from_ne_bytes(ctx.finish())
     }
 
     fn tag(
@@ -157,42 +182,73 @@ impl Retry {
 /// capabilities stay distinct when an operator rotates one shared secret.
 pub(crate) struct Address<'secret>(pub(crate) &'secret [u8; 32]);
 
+pub(crate) struct Validated(());
+
+pub(crate) struct Returned(cid::Id);
+
+pub(crate) enum Proof {
+    Retry(Returned),
+    Address(Validated),
+}
+
+impl Proof {
+    pub(crate) fn original(self) -> Option<cid::Id> {
+        match self {
+            Self::Retry(Returned(odcid)) => Some(odcid),
+            Self::Address(Validated(())) => None,
+        }
+    }
+}
+
+pub(crate) struct Foreign;
+
 impl Address<'_> {
-    pub(crate) const WIRE_LEN: usize = 8 + TOKEN_TAG_LEN;
+    pub(crate) fn admit(token: &[u8]) -> Result<(), Foreign> {
+        if matches!(token.len(), 0 | Self::PLAIN_LEN | Self::WIRE_LEN) {
+            Ok(())
+        } else {
+            Err(Foreign)
+        }
+    }
+
+    const PLAIN_LEN: usize = 8 + TOKEN_TAG_LEN;
+
+    pub(crate) const WIRE_LEN: usize = Self::PLAIN_LEN + TOKEN_NONCE_LEN;
 
     pub(crate) fn issue(
         &self,
         peer: &path::Peer,
         expiry: epoch::TokenExpiry<'_>,
+        nonce: [u8; TOKEN_NONCE_LEN],
     ) -> [u8; Address::WIRE_LEN] {
         let expiry = expiry.unix_seconds();
-        let tag = self.tag(peer, expiry);
+        let tag = self.tag(peer, expiry, &nonce);
         let mut wire = [0; Address::WIRE_LEN];
         wire[..8].copy_from_slice(&expiry.to_be_bytes());
-        wire[8..].copy_from_slice(&tag);
+        wire[8..16].copy_from_slice(&nonce);
+        wire[16..].copy_from_slice(&tag);
         wire
     }
 
-    pub(crate) fn is_valid(
+    fn validate(
         &self,
         peer: &path::Peer,
         wire: &[u8],
         now: &epoch::Observed<'_>,
-    ) -> bool {
-        if wire.len() != Self::WIRE_LEN {
-            return false;
+    ) -> Option<Validated> {
+        let (expiry, rest) = wire.split_first_chunk::<8>()?;
+        let (nonce, tag) = rest.split_last_chunk::<TOKEN_TAG_LEN>()?;
+        let expiry = u64::from_be_bytes(*expiry);
+        if !matches!(nonce.len(), 0 | TOKEN_NONCE_LEN) || now.unix_seconds() >= expiry {
+            return None;
         }
-        let Some(expiry) = wire[..8].try_into().ok().map(u64::from_be_bytes) else {
-            return false;
-        };
-        if now.unix_seconds() >= expiry {
-            return false;
-        }
-        let expected = self.tag(peer, expiry);
-        bool::from(wire[8..].ct_eq(&expected))
+        let expected = self.tag(peer, expiry, nonce);
+        bool::from(tag.ct_eq(&expected)).then_some(Validated(()))
     }
 
-    fn tag(&self, peer: &path::Peer, expiry: u64) -> [u8; TOKEN_TAG_LEN] {
-        address(self.0, b"qnewtoken", b"qnewtoken-relay", peer, expiry).finish()
+    fn tag(&self, peer: &path::Peer, expiry: u64, nonce: &[u8]) -> [u8; TOKEN_TAG_LEN] {
+        let mut ctx = address(self.0, b"qnewtoken", b"qnewtoken-relay", peer, expiry);
+        ctx.update(nonce);
+        ctx.finish()
     }
 }

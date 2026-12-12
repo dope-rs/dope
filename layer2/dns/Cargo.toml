@@ -19,3 +19,6 @@ pin-project.workspace = true
 libc.workspace = true
 dope-test.workspace = true
 dope-fiber = { path = "../fiber" }
+
+[lints]
+workspace = true

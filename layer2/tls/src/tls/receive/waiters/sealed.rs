@@ -57,7 +57,7 @@ unsafe fn unlink_front<'a, 'd, ID: route::Identity>(
     unsafe {
         let node = queue.waiters.get_unchecked(index.get());
         node.hook.unlink_front(&queue.waiters, endpoint, index);
-        slot::raw::Vacant::new(&mut *node.value.get()).assume_init()
+        slot::raw::Adopt::occupied(node.value.get().cast())
     }
 }
 
@@ -77,6 +77,6 @@ pub(super) fn remove<'a, 'd, ID: route::Identity>(
             return None;
         }
         node.hook.unlink(&queue.waiters, index);
-        Some(slot::raw::Vacant::new(&mut *node.value.get()).assume_init())
+        Some(slot::raw::Adopt::occupied(node.value.get().cast()))
     }
 }

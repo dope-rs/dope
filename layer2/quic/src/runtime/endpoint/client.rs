@@ -52,15 +52,22 @@ impl<const ID: u8, R: receive::Policy, U: udp::Protocol> Plan<ID, R, U> {
         self,
         events: H,
         driver: &mut driver::Local<'d>,
+        seed: endpoint::Seed<'d, ID>,
+        domains: &'d mut endpoint::Domains,
     ) -> endpoint::Bound<'d, ID, H, R, endpoint::Idle, M, datagram::Sealed<'pool>, U>
     where
         H: handler::Handler<'d, ID, R::Buffer<'d>, id::Driver<'d>>,
         M: owner::Binding<'d, ID>,
         M::Mode: auth::Mode<'d, ID, LocalRoute = routing::Plain, Random = <auth::Owned<routing::Plain, id::Driver<'d>> as auth::Mode<'d, ID>>::Random>,
 {
-        let socket =
-            self.endpoint
-                .open::<H, M, _, _>(self.bind, self.udp, driver, routing::Plain, None)?;
+        let socket = self.endpoint.open::<H, M, _, _>(
+            self.bind,
+            self.udp,
+            driver,
+            routing::Plain,
+            None,
+            (seed, domains),
+        )?;
         Ok(endpoint::Endpoint::new(
             socket,
             events,
@@ -73,6 +80,8 @@ impl<const ID: u8, R: receive::Policy, U: udp::Protocol> Plan<ID, R, U> {
         events: H,
         app: A,
         driver: &mut driver::Local<'d>,
+        seed: endpoint::Seed<'d, ID>,
+        domains: &'d mut endpoint::Domains,
     ) -> endpoint::Bound<'d, ID, H, R, endpoint::Run<A>, owner::Owned, datagram::Sealed<'pool>, U>
     where
         H: handler::Handler<'d, ID, R::Buffer<'d>, id::Driver<'d>>,
@@ -84,6 +93,7 @@ impl<const ID: u8, R: receive::Policy, U: udp::Protocol> Plan<ID, R, U> {
             driver,
             routing::Plain,
             None,
+            (seed, domains),
         )?;
         Ok(endpoint::Endpoint::new(
             socket,

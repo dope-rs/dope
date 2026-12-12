@@ -17,14 +17,14 @@ struct Input<'a> {
     len: usize,
 }
 
-type Control<'a> = Result<slot::raw::Vacant<'a, error::Error>, slot::Occupied<'a, error::Error>>;
+type Control<'a> = Result<slot::Vacant<'a, error::Error>, slot::Occupied<'a, error::Error>>;
 
 /// Publishes the authenticated prefix in its original input or pool owner.
 pub(crate) fn read<'out, 'd, B, R: roles::Protocol + 'd, ID: route::Identity + 'd>(
     state: &mut Connection<'d, R, ID>,
     bytes: &mut B,
     recv: buffers::Reserve<'d>,
-    error: slot::raw::Vacant<'out, error::Error>,
+    error: slot::Vacant<'out, error::Error>,
 ) -> (Option<Pooled<'d>>, Control<'out>)
 where
     B: buffer::raw::Mutable + buffer::raw::Store,

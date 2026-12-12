@@ -74,9 +74,10 @@ fn releases_queued_payloads() {
     let mut events = QueuedClose(Ok(()));
     let mut driven = Ok(());
     Executor((), settings)
-        .try_run(&mut teardown, |core| {
+        .try_run(&mut teardown, |core, d0, seed| {
+            use crate::common::routes;
             let server = plan
-                .bind(&mut events, core.driver())
+                .bind(&mut events, core.driver(), routes(seed).0, d0)
                 .expect("installed queue receiver");
             let remote = server.local_addr();
             driven = PROPAGATE
@@ -308,9 +309,9 @@ fn initial_close_floor() {
     let plan = client::Plan::<0>::new(retry::BIND, retry::ENDPOINT).expect("native client plan");
     let settings = retry::Events::settings(32, plan.as_ref()).expect("client claims");
     recovery::Teardown::new([Id::fixed::<0>()])
-        .try_run(Executor((), settings), |core| {
+        .try_run(Executor((), settings), |core, [d0], seeds| {
             let client = plan
-                .bind::<_, owner::Owned>(Initial, core.driver())
+                .bind::<_, owner::Owned>(Initial, core.driver(), seeds.0, d0)
                 .expect("native client");
             PROPAGATE
                 .run(core, client, TIMEOUT, |app| {
@@ -413,7 +414,7 @@ fn retains_first_cause() {
         let socket = Socket::bind(retry::BIND).expect("original wire peer");
         socket.nonblock(true);
         recovery::Teardown::new([Id::fixed::<0>()])
-            .try_run(Executor((), settings), |core| {
+            .try_run(Executor((), settings), |core, [d0], seeds| {
                 let server = plan
                     .bind(
                         PeerClosing {
@@ -422,6 +423,8 @@ fn retains_first_cause() {
                             errors: Vec::new(),
                         },
                         core.driver(),
+                        seeds.0,
+                        d0,
                     )
                     .expect("installed close receiver");
                 let remote = server.local_addr();

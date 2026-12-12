@@ -60,7 +60,7 @@ fn configs_stay_alive() {
     drop(client);
     assert!(retained.upgrade().is_none());
     assert!(matches!(
-        Storage::release(slot::raw::Vacant::new(&mut MaybeUninit::uninit()).insert(send)),
+        Storage::release(slot::Vacant::new(&mut MaybeUninit::uninit()).insert(send)),
         Availability::Released
     ));
 

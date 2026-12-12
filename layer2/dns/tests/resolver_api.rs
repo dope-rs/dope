@@ -1,12 +1,10 @@
 pub mod common;
+use dope::core::driver::life::domain;
 
 use std::{net, num::IntErrorKind, time};
 
 use dope::{
-    core::{
-        driver::settings,
-        executor::{Build as _, session::PROPAGATE},
-    },
+    core::{driver::settings, executor::session::PROPAGATE},
     manifold::{service, timing::Throughput},
 };
 use dope_dns::{
@@ -285,7 +283,6 @@ fn endpoint_ceiling_fits() {
 
 #[test]
 fn rejects_foreign_extent() {
-    use dope::core::driver::life::{creation, domain};
     use dope_dns::storage::{Error, Plan};
     use o3::depot::index::bitmap;
     let servers = config::Servers::try_new([fixture::SERVER]).expect("fixture servers");
@@ -293,24 +290,27 @@ fn rejects_foreign_extent() {
     let source = Plan::new(config).expect("source plan");
     let target = Plan::new(config).expect("target plan");
     let mut reports = Events::default();
-    ().run(
+    let result = domain::Generation::try_new(
         settings::Config::for_profile::<Throughput>(),
+        &mut Default::default(),
+    )
+    .unwrap_or_else(|error| panic!("DNS driver: {:?}", error.kind()))
+    .try_run(
         common::Extent { source, target },
         (),
+        |(), _, _, _: &mut (), _| (),
         &mut reports,
-        |(), _, _| (),
-        |result| {
-            assert!(matches!(
-                result,
-                Err(creation::Cause::Domain(domain::Cause::Storage(
-                    Error::Entries(bitmap::Error {
-                        index: 2,
-                        capacity: 2
-                    })
-                )))
-            ))
-        },
     );
+    assert!(matches!(
+        result,
+        Err(domain::Error::Storage(domain::Rejected {
+            cause: Error::Entries(bitmap::Error {
+                index: 2,
+                capacity: 2
+            }),
+            ..
+        }))
+    ));
     for report in reports.0 {
         fixture::shutdown(report).expect("DNS shutdown");
     }
@@ -332,12 +332,11 @@ fn literal_uses_clock() {
     let target = Target::try_from(address).expect("literal target must construct");
 
     let mut reports = Events::default();
-    ().run(
-        settings::Config::for_profile::<Throughput>(),
+    domain::Generation::try_new(settings::Config::for_profile::<Throughput>(), &mut Default::default())
+    .unwrap_or_else(|error| panic!("DNS driver: {:?}",error.kind())).try_run(
         storage,
         target,
-        &mut reports,
-        |target, storage, core| {
+        |target, storage, core, _: &mut (), _| {
             let storage = storage.pinned().get_ref();
             {
                 let hostname =
@@ -381,8 +380,8 @@ fn literal_uses_clock() {
             }
             assert!(seen);
         },
-        |result| result.expect("DNS scope"),
-    );
+        &mut reports,
+    ).unwrap_or_else(|error| panic!("DNS scope: {:?}",error.cause().map_storage(|e| &e.cause)));
     for report in reports.0 {
         fixture::shutdown(report).expect("DNS shutdown");
     }
@@ -399,12 +398,15 @@ fn stops_on_clock_failure() {
     let storage = literal::Plan::new(refresh).expect("literal storage refresh must validate");
     let target = Target::try_new("::1", 443).expect("literal target must construct");
     let mut reports = Events::default();
-    ().run(
+    domain::Generation::try_new(
         settings::Config::for_profile::<Throughput>(),
+        &mut Default::default(),
+    )
+    .unwrap_or_else(|error| panic!("DNS driver: {:?}", error.kind()))
+    .try_run(
         storage,
         target,
-        &mut reports,
-        |target, storage, core| {
+        |target, storage, core, _: &mut (), _| {
             let now = core.driver_ref().clock().now();
             let range = now.try_add(time::Duration::MAX).err();
             let mut lookup = storage
@@ -433,8 +435,9 @@ fn stops_on_clock_failure() {
                 Action::Pending { poll_at: None }
             ));
         },
-        |result| result.expect("DNS scope"),
-    );
+        &mut reports,
+    )
+    .unwrap_or_else(|error| panic!("DNS scope: {:?}", error.cause().map_storage(|e| &e.cause)));
     for report in reports.0 {
         fixture::shutdown(report).expect("DNS shutdown");
     }
@@ -449,55 +452,63 @@ fn stops_on_query_deadline() {
     let (storage, plan, layout) =
         fixture::prepare::<2, 1, 4>(config, &mut received).expect("query fixture");
     let mut reports = Events::default();
-    ().run(
-        layout,
-        storage,
-        plan,
-        &mut reports,
-        |plan, storage, core| {
-            let resolver = plan
-                .bind(storage.pinned().get_ref(), core.driver())
+    domain::Generation::try_new(layout, &mut Default::default())
+        .unwrap_or_else(|error| panic!("DNS driver: {:?}", error.kind()))
+        .try_run(
+            storage,
+            plan,
+            |plan, storage, core, domains, seed| {
+                let resolver = fixture::bind(
+                    plan,
+                    storage.pinned().get_ref(),
+                    core.driver(),
+                    domains,
+                    seed,
+                )
                 .expect("DNS install");
-            use dope::manifold::service::discover::{self, Action, PollAt as _, RefreshAt as _};
-            use dope_dns::{
-                Target,
-                lookup::{
-                    error::{Error, Kind},
-                    refresh::Transport,
-                },
-            };
-            use dope_test::harness::scenario::TIMEOUT;
-            use o3::base::time::Positive;
+                use dope::manifold::service::discover::{
+                    self, Action, PollAt as _, RefreshAt as _,
+                };
+                use dope_dns::{
+                    Target,
+                    lookup::{
+                        error::{Error, Kind},
+                        refresh::Transport,
+                    },
+                };
+                use dope_test::harness::scenario::TIMEOUT;
+                use o3::base::time::Positive;
 
-            let now = core.driver_ref().clock().now();
-            let range = now
-                .try_add(Positive::try_new(time::Duration::MAX).expect("positive total"))
-                .err();
-            PROPAGATE
-                .run(core, resolver, TIMEOUT, |app| {
-                    let target = Target::parse("api.example:443").expect("named target");
-                    let resolver = app.root_client();
-                    let mut lookup = resolver
-                        .discovery::<Transport>(app.state_token(), target)
-                        .expect("query lane");
-                    lookup.refresh_at(now, discover::Reason::Startup);
-                    assert!(matches!(
-                        lookup.poll_at(app.state_token(), now, &mut None),
-                        Action::Failed {
-                            error: Error::Query { kind: Kind::Deadline(source), .. },
-                            poll_at: None,
-                        } if Some(source) == range
-                    ));
-                    lookup.refresh_at(now, discover::Reason::Startup);
-                    assert!(matches!(
-                        lookup.poll_at(app.state_token(), now, &mut None),
-                        Action::Pending { poll_at: None }
-                    ));
-                })
-                .expect("DNS shutdown");
-        },
-        |result| result.expect("DNS scope"),
-    );
+                let now = core.driver_ref().clock().now();
+                let range = now
+                    .try_add(Positive::try_new(time::Duration::MAX).expect("positive total"))
+                    .err();
+                PROPAGATE
+                    .run(core, resolver, TIMEOUT, |app| {
+                        let target = Target::parse("api.example:443").expect("named target");
+                        let resolver = app.root_client();
+                        let mut lookup = resolver
+                            .discovery::<Transport>(app.state_token(), target)
+                            .expect("query lane");
+                        lookup.refresh_at(now, discover::Reason::Startup);
+                        assert!(matches!(
+                            lookup.poll_at(app.state_token(), now, &mut None),
+                            Action::Failed {
+                                error: Error::Query { kind: Kind::Deadline(source), .. },
+                                poll_at: None,
+                            } if Some(source) == range
+                        ));
+                        lookup.refresh_at(now, discover::Reason::Startup);
+                        assert!(matches!(
+                            lookup.poll_at(app.state_token(), now, &mut None),
+                            Action::Pending { poll_at: None }
+                        ));
+                    })
+                    .expect("DNS shutdown");
+            },
+            &mut reports,
+        )
+        .unwrap_or_else(|error| panic!("DNS scope: {:?}", error.cause().map_storage(|e| &e.cause)));
     for report in reports.0 {
         fixture::reclaim(report).expect("DNS reclaim");
     }

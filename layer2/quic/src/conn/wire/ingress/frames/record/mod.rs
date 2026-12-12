@@ -1,6 +1,6 @@
 use crate::errors::{self, detail};
 use crate::stream::Recv;
-use o3::buffer;
+use o3::buffer::{self, storage::NonEmpty};
 use std::{mem, ops};
 
 use crate::conn::{
@@ -63,9 +63,7 @@ pub(in crate::conn) struct FrameRecord<'wire> {
 enum Kind<'wire> {
     Ping,
     Ack(Ack<'wire>),
-    NewToken {
-        token: ops::Range<usize>,
-    },
+    NewToken(NonEmpty<&'wire [u8]>),
     HandshakeDone,
     ConnectionClose {
         code: close::Code,

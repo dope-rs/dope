@@ -119,7 +119,7 @@ fn recycles_client_leases() {
     let peer = socket.local_addr().expect("server address");
     let sinkaddr = capture.local_addr().expect("ticket capture address");
     recovery::Teardown::new([Id::fixed::<0>()])
-        .try_run(Executor((), settings), |core| {
+        .try_run(Executor((), settings), |core, [d0], seeds| {
             let (endpoint, timeout) = {
                 let driver = core.driver();
                 let timeout = driver
@@ -129,7 +129,7 @@ fn recycles_client_leases() {
                     .try_add(Duration::from_secs(5))
                     .expect("pool deadline");
                 let endpoint = plan
-                    .bind::<_, owner::Pooled<'_>>(Auth::default(), driver)
+                    .bind::<_, owner::Pooled<'_>>(Auth::default(), driver, seeds.0, d0)
                     .expect("pooled client endpoint");
                 (endpoint, timeout)
             };
@@ -440,7 +440,7 @@ fn recycles_server_leases() {
     let socket = Socket::bind(BIND).expect("client socket");
     socket.nonblock(true);
     recovery::Teardown::new([Id::fixed::<0>()])
-        .try_run(Executor((), settings), |core| {
+        .try_run(Executor((), settings), |core, [d0], seeds| {
             let mut relaylog = relay::Events::default();
             let (endpoint, timeout) = {
                 let driver = core.driver();
@@ -451,7 +451,7 @@ fn recycles_server_leases() {
                     .try_add(Duration::from_secs(5))
                     .expect("pool deadline");
                 let endpoint = plan
-                    .bind(BIND, &servers, &mut relaylog, driver)
+                    .bind(BIND, &servers, &mut relaylog, driver, seeds.0, d0)
                     .expect("pooled server endpoint");
                 (endpoint, timeout)
             };

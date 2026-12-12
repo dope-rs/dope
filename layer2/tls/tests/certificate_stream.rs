@@ -6,14 +6,13 @@ use crate::common::state::{self, certs::Kind};
 use dope::core::driver::{
     route::{Id, table::conn::Capacity},
     settings::claim::Needs,
-    storage,
 };
-use dope::core::executor::{Build as _, session::PROPAGATE};
+use dope::core::executor::session::PROPAGATE;
 use dope::manifold::network::wire::{open, terminal};
 use dope::manifold::timing::Balanced;
 use dope::net::tcp::Tcp;
 use dope_fiber::net::{client::Plan, error::read};
-use dope_test::harness::{peer::TcpScript, scenario::TIMEOUT};
+use dope_test::harness::{Executor, peer::TcpScript, scenario::TIMEOUT};
 use dope_tls::tls::{Tls, endpoint};
 use rustls::{AlertDescription, Error};
 use std::sync::Arc;
@@ -29,12 +28,12 @@ fn endpoint_reports_cause() {
             Plan::<Tcp, Tls<ClientConnection>>::try_new(Capacity::fixed::<1>()).expect("client plan");
         let config = Needs::from_tree(&plan).expect("client needs").resolve::<Balanced>().expect("client configuration");
         let mut reports = Reports::<_>::new(config, [Id::fixed::<0>()]);
-        ().run(config.with_queues(state::QUEUES), storage::Value::new(plan), (), &mut reports, |(), loan, core| {
-                let plan = loan.pinned().get_ref();
+        Executor((),config.with_queues(state::QUEUES)).try_run(&mut reports, |core, _: &mut (), seed| {
+                let route = seed.split().1.split().1.rank::<0>();
                 let Ok(wire) = plan.wire_domain().bind(end);
                 let store = plan.try_build(core.driver().storage()).expect("client storage");
                 let handle = &store;
-                let machine = store.machine_in(wire, core.driver()).expect("TLS machine");
+                let machine = store.machine_in(wire, core.driver(),route.split().1).expect("TLS machine");
                 let result = PROPAGATE.run(core, machine, TIMEOUT, |app| {
                         let result = app.drive((), dope_fiber::fiber!('_ => async move {
                             let opened = handle.connect(addr).await;
@@ -50,7 +49,7 @@ fn endpoint_reports_cause() {
                         assert!(result.is_ok(), "TLS failure observation must finish within the bounded driver scope");
                 });
                 assert!(result.is_ok(), "TLS machine must retire all connection owners");
-            }, |native| native.expect("TLS route must finish cleanly"));
+            }).expect("TLS route must finish cleanly");
         reports.assert_empty();
         let cause = server.finish().expect("peer joined").expect("certificate peer");
         let expected = match kind {

@@ -26,7 +26,10 @@ use dope::manifold::{
         receive::{self, limits},
     },
     network::{
-        conn::egress::{NonEmpty, Pending, exec},
+        conn::{
+            Stated,
+            egress::{NonEmpty, Pending, exec},
+        },
         listener::{
             self,
             conn::{
@@ -50,13 +53,13 @@ use o3::{
     },
     mem::slot,
 };
-use std::net::IpAddr;
 use std::{
     convert::Infallible, marker::PhantomData, mem::MaybeUninit, ops::ControlFlow, pin::Pin,
     task::Poll,
 };
 
-type Ctx<'a, 'w, 'd, P> = conn::Ctx<'a, 'w, 'd, Route, Wire<P>, Body<'d>, u8>;
+type Path = <Route as route::Identity>::Path;
+type Ctx<'a, 'w, 'd, P> = conn::Ctx<'a, 'w, 'd, conn::Bundle<'d, Route, Wire<P>, Body<'d>, u8>>;
 const TAGS: [u8; 2] = [17, 23];
 
 pub(super) struct Server<'a, 'd, P> {
@@ -81,13 +84,14 @@ impl<'w, 'd: 'w, P: ReceivePool + 'd> handler::Application<'w, 'd, Route> for Se
     type Egress = Body<'d>;
     type EgressTag = u8;
     type EgressMode = exec::Fallible;
-    type Input = receive::Scoped<true>;
+    type Input = receive::Delivery<receive::Scoped, true, true>;
+    type Peer = ();
 
     fn connection(
         self: Pin<&Self>,
         _: &Seed,
-        _: Option<&IpAddr>,
-        _: &resident::Budget<'d>,
+        (): (),
+        _: &resident::Budget<'d, Path>,
     ) -> Result<bool, Infallible> {
         Ok(false)
     }
@@ -151,7 +155,7 @@ impl<'w, 'd: 'w, P: ReceivePool + 'd> handler::Application<'w, 'd, Route> for Se
         self: Pin<&mut Self>,
         _: &mut bool,
         conn: Ctx<'_, 'w, 'd, P>,
-        mut input: Option<scoped::Head<'s, 'w, 'd, Wire<P>>>,
+        mut input: Option<scoped::Head<'s, 'w, 'd, Wire<P>, Path>>,
         _: &mut driver::Local<'d>,
     ) -> Result<receive::Outcome, scoped::Pending<'s>>
     where
@@ -175,16 +179,17 @@ impl<'w, 'd: 'w, P: ReceivePool + 'd> handler::Application<'w, 'd, Route> for Se
                     seen.fail(Error::Staging);
                 }
                 let mut saved = MaybeUninit::<Body<'d>>::uninit();
-                if let Err(error) = hold::raw::Retain::try_retain(
+                let saved = match hold::raw::Retain::try_retain(
                     buffer::View::new(head.input()),
-                    head.budget(),
-                    &mut saved,
+                    *head.budget(),
+                    slot::Vacant::new(&mut saved),
                 ) {
-                    seen.fail(Error::Retain(error));
-                    return Err(head.defer());
-                }
-                // SAFETY: successful retention initialized this exact output once.
-                let saved = unsafe { saved.assume_init() };
+                    Ok(saved) => saved.into_inner(),
+                    Err(error) => {
+                        seen.fail(Error::Retain(error));
+                        return Err(head.defer());
+                    }
+                };
                 if saved.as_ref().as_ptr() != bytes.as_ptr() {
                     seen.fail(Error::Staging);
                 }
@@ -293,13 +298,13 @@ impl<'w, 'd: 'w, P: ReceivePool + 'd> events::Activity<'w, 'd, Route, Self> for 
                 }
             };
             let mut space = MaybeUninit::uninit();
-            let value = slot::raw::Vacant::new(&mut space).insert((body, TAGS[index]));
+            let value = slot::Vacant::new(&mut space).insert((body, TAGS[index]));
             match conn.try_send(value, driver) {
                 Ok(()) => {
                     *used = true;
                     link.output.started.handle().hit();
                     if this.seen.case != Case::Partial {
-                        conn.close_after();
+                        conn.close_after(Stated::Handler);
                     }
                 }
                 Err(rejected) => {
@@ -324,7 +329,7 @@ impl<'w, 'd: 'w, P: ReceivePool + 'd> events::Activity<'w, 'd, Route, Self> for 
 
 impl<'w, 'd: 'w, P: ReceivePool + 'd> events::Closing<'w, 'd, Route, Self> for Server<'_, 'd, P> {
     fn closing(self: Pin<&mut Self>, _: &mut bool, end: events::End<'_, 'd, Route>) {
-        if let events::End::Closing(id) = end {
+        if let events::End::Closing { id, .. } = end {
             self.seen.links[id.index().into_usize()]
                 .closed
                 .handle()
@@ -393,7 +398,7 @@ impl<'d, P: ReceivePool + 'd> Observed<'_, '_, '_, 'd, P> {
         let this = self.project();
         if let Some(done) = this.pending.take() {
             let mut space = MaybeUninit::uninit();
-            let done = done.dispatch(slot::raw::Vacant::new(&mut space));
+            let done = done.dispatch(slot::Vacant::new(&mut space));
             if executor::raw::App::dispatch(this.listener, done, turn, &mut *driver).is_break() {
                 this.seen.fail(Error::Send);
             }

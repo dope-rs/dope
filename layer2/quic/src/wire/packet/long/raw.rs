@@ -67,7 +67,6 @@ pub(super) fn open<P: buffer::raw::Mutable>(
     mut admit: Admission<P>,
     key: &crypto::Key<kind::Initial, origin::Peer, op::Open>,
 ) -> Result<(Admission<Datagram<P>>, Option<error::Error>), conn::Error> {
-    let ids = admit.route.ids;
     let mut failure = None;
     loop {
         let start = admit.route.start;
@@ -100,10 +99,8 @@ pub(super) fn open<P: buffer::raw::Mutable>(
             Err(error) if error.is_skippable() => error,
             Err(error) => return Err(error.into()),
         };
-        let bytes = admit.packet.as_ref();
-        // SAFETY: decryption does not change the admitted first packet's CID bytes.
-        let original = unsafe { packet::raw::restore(bytes, ids) }.dcid();
-        match Route::next(bytes, len.get(), original) {
+        let original = fields(&admit).0.dcid();
+        match Route::next(admit.packet.as_ref(), len.get(), original) {
             Ok(Some(route)) => {
                 failure.get_or_insert(error);
                 admit.route = route;

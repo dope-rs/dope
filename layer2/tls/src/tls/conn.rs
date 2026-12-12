@@ -109,7 +109,7 @@ impl<'d, R: roles::Protocol + 'd, ID: route::Identity + 'd> Connection<'d, R, ID
         let limit = transfer::Len::fixed::<{ staging::MAX_PLAINTEXT }>();
         loop {
             self.drain(out, self.native.wants_write())?;
-            if !writable || input.is_empty() || out.spare_len() == 0 {
+            if !writable || input.is_empty() || out.spare_len() < staging::MAX_TLS_RECORD {
                 return Ok(());
             }
             writable = match input.write_to(limit, &mut self.native.writer()) {

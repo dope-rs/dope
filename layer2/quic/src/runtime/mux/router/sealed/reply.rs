@@ -16,7 +16,7 @@ use crate::{
     security::{relay::Ticket, secrets},
     stream,
     wire::packet::{
-        QUIC_V1,
+        QUIC_V1, cid,
         long::{self, retry},
         version,
     },
@@ -37,6 +37,8 @@ pub(in crate::runtime::mux::router) struct Reply<'a> {
     slot: endpoint::raw::Reservation<'a>,
     needed: usize,
 }
+
+pub(in crate::runtime) struct Queued(());
 
 impl<'a> Reply<'a> {
     fn try_new(
@@ -163,40 +165,27 @@ impl<'a> Reply<'a> {
         reply.plain(from, reset);
         Ok(false)
     }
-    pub(in crate::runtime::mux::router) fn retry<
-        'd,
-        A: auth::Mode<'d, DOMAIN>,
-        C,
-        const DOMAIN: u8,
-        B: stream::Recv,
-    >(
-        root: &'a mut State<'d, A, C, DOMAIN, B>,
+    pub(in crate::runtime::mux::router) fn retry(
+        outgoing: &'a mut endpoint::raw::Storage,
         from: Peer,
         cfg: &options::Options,
         init: &long::Admission<impl buffer::raw::Source>,
         key: &retry::Key,
         secret: &secrets::Retry,
-        expiry: epoch::TokenExpiry<'_>,
-    ) -> Result<(), errors::Receive> {
+        (new_scid, expiry): (cid::Id, epoch::TokenExpiry<'_>),
+    ) -> Result<Option<Queued>, errors::Receive> {
         let dcid = init.dcid();
-        let Some((new_scid, _)) = root
-            .binding
-            .next_cid(&root.table.registry, Some(dcid.into_slice()))
-        else {
-            return Ok(());
-        };
         let scid = init.scid();
         let length = init.datagram_len();
-        let outgoing = &mut root.outgoing;
         let Some(amp) = length.checked_mul(3) else {
-            return Ok(());
+            return Ok(None);
         };
         let overhead = from.overhead();
         let Some(amp_cap) = length
             .checked_add(overhead)
             .and_then(|bytes| bytes.checked_mul(3))
         else {
-            return Ok(());
+            return Ok(None);
         };
         let limit = cfg.packet_max().min(amp);
         let len = retry::Suffix::prefix_len(scid, new_scid.as_ref_id())
@@ -204,12 +193,12 @@ impl<'a> Reply<'a> {
             + retry::INTEGRITY_TAG_LEN;
         let wire_len = len + overhead;
         if len > limit || wire_len > outgoing.bytes_capacity || wire_len > amp_cap {
-            return Ok(());
+            return Ok(None);
         }
         let prefix = 1 + dcid.len();
         let required = prefix + wire_len;
         let Some((reply, mut storage)) = Self::try_new(outgoing, wire_len, required)? else {
-            return Ok(());
+            return Ok(None);
         };
         if from.is_relayed()
             && let Err(error) = storage.write_slice(&[0; Ticket::LEN])
@@ -256,6 +245,6 @@ impl<'a> Reply<'a> {
         reply
             .slot
             .commit(output::Flight::suffix(from.addr(), storage));
-        Ok(())
+        Ok(Some(Queued(())))
     }
 }

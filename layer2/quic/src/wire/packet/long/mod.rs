@@ -81,11 +81,6 @@ struct Proof {
     pn_offset: NonZero<usize>,
 }
 
-/// Whether a prefix has the routing shape of a QUIC Initial.
-pub(crate) fn has_initial_form(input: &[u8]) -> bool {
-    matches!(input.first(), Some(&first) if first & 0xb0 == super::FORM_LONG)
-}
-
 pub(crate) const fn is_initial_size(len: usize) -> bool {
     len >= conn::MIN_INITIAL_LEN
 }
@@ -152,8 +147,17 @@ impl<P: buffer::raw::Source> Admission<P> {
                     minimum: conn::MIN_INITIAL_LEN,
                 });
             }
-            let prefix = Prefix::decode(input)?.ensure(Type::Initial)?;
-            Route::new(prefix.initial()?.complete()?, 0)
+            let prefix = Prefix::decode(input)?;
+            let first = prefix.first;
+            match prefix.kind {
+                Type::Initial => Route::new(prefix.initial()?.complete()?, 0),
+                Type::ZeroRtt | Type::Handshake => {
+                    let dcid = prefix.ids.dcid();
+                    let next = prefix.plain()?.complete()?.packet_len.get();
+                    Route::next(input, next, dcid)?.ok_or(decode::Error::Type { first })?
+                }
+                Type::Retry => return Err(decode::Error::Type { first }),
+            }
         };
         Ok(Self { packet, route })
     }

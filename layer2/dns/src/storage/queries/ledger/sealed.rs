@@ -1,8 +1,8 @@
-use o3::base::cell::region;
+use o3::base::{Either, cell::region};
 
 use crate::storage::queries::{
     Selected,
-    ledger::{Registry, Slot},
+    ledger::{Registry, Slot, slot},
 };
 
 pub(in crate::storage::queries) fn write<'a, 's, 'd, const LANES: usize, const N: usize>(
@@ -27,7 +27,7 @@ pub(in crate::storage::queries) fn is_ready<'d, const LANES: usize, const N: usi
     let index = usize::from(lane.removed.index().raw());
     // SAFETY: this selection retains the owner of both the set and all LANES slots.
     let slot = unsafe { ledger.slots.get_unchecked(index) };
-    slot.is_ready(ledger.reg.stream_failure.is_some())
+    slot::is_ready(slot, ledger.reg.stream_failure.is_some())
 }
 
 pub(in crate::storage::queries) fn retire<'d, const LANES: usize, const N: usize>(
@@ -35,9 +35,11 @@ pub(in crate::storage::queries) fn retire<'d, const LANES: usize, const N: usize
     token: &mut region::Token<region::Identity<'d, 1>>,
 ) {
     let (slot, reg) = write(lane, token);
-    slot.retire(reg);
-    *slot = Slot::Idle {
-        entries: slot.entries(),
-        completion: None,
-    };
+    match slot {
+        Either::Left((_, done)) => *done = None,
+        Either::Right(query) => {
+            slot::retire(query, reg);
+            *slot = Either::Left((query.entries(), None));
+        }
+    }
 }

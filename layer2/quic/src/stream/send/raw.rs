@@ -48,7 +48,7 @@ pub unsafe trait Batch<'d>: Sized {
 
     fn demand<'out>(
         &self,
-        out: slot::raw::Vacant<'out, Demand<Self::Plan>>,
+        out: slot::Vacant<'out, Demand<Self::Plan>>,
     ) -> Result<Occupied<'out, Demand<Self::Plan>>, Self::Error>;
 
     /// # Safety
@@ -74,7 +74,7 @@ unsafe impl<'d> Batch<'d> for send::Buffer<'d> {
 
     fn demand<'out>(
         &self,
-        out: slot::raw::Vacant<'out, Demand<bool>>,
+        out: slot::Vacant<'out, Demand<bool>>,
     ) -> Result<Occupied<'out, Demand<bool>>, Infallible> {
         let charge = stream::Charge::for_buffer(self);
         let emit = charge.wire_bytes != 0;
@@ -106,7 +106,7 @@ unsafe impl<'d> Batch<'d> for (send::Buffer<'d>, Option<send::Buffer<'d>>, send:
 
     fn demand<'out>(
         &self,
-        out: slot::raw::Vacant<'out, Demand<[bool; 2]>>,
+        out: slot::Vacant<'out, Demand<[bool; 2]>>,
     ) -> Result<Occupied<'out, Demand<[bool; 2]>>, send::Overflow> {
         let head = stream::Charge::for_buffer(&self.0);
         let tail = match &self.1 {
@@ -166,7 +166,7 @@ unsafe impl<'d> Batch<'d> for inline::Bytes {
 
     fn demand<'out>(
         &self,
-        out: slot::raw::Vacant<'out, Demand<bool>>,
+        out: slot::Vacant<'out, Demand<bool>>,
     ) -> Result<Occupied<'out, Demand<bool>>, Infallible> {
         let len = self.len();
         Ok(out.insert(Demand::inline(len, len != 0)))

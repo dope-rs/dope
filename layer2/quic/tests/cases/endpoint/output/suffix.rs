@@ -19,8 +19,9 @@ use dope_test::harness::Executor;
 use dope_test::{fibers, harness::signals::Gate};
 use o3::buffer::write::Sink as _;
 
-use crate::common::recovery;
 use crate::common::runtime::suffix::{App, Observed, Sender};
+use crate::common::{recovery, routes};
+use o3::base::num::Epoch;
 use settings::claim::Needs;
 
 #[test]
@@ -53,10 +54,12 @@ fn returns_allocation() {
     let observed = Rc::new(Observed::default());
     let mut native = recovery::Teardown::new([Id::fixed::<0>()]);
     Executor((), config)
-        .try_run(&mut native, |core| {
+        .try_run(&mut native, |core, domains, seed| {
             let app = {
                 let driver = core.driver();
-                let prepared = plan.prepare(driver).expect("prepare");
+                let prepared = plan
+                    .prepare(driver, routes(seed).0, Epoch::INITIAL, domains)
+                    .expect("prepare");
                 let sender = Sender {
                     addr: receiver.local_addr().expect("address"),
                     pending: Some(Payload::Retry(suffix)),

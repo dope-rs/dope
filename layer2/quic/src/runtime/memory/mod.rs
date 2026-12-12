@@ -18,7 +18,7 @@ use dope::core::driver::{
     life::{Install, Lifecycle, finish::Finish},
     route::{self, kind},
     schedule::{self, app, clock, ready},
-    settings, storage,
+    settings,
 };
 use dope::core::executor;
 use dope::manifold::network::datagram::packet::{Packet, Retainer};
@@ -63,18 +63,19 @@ pub enum BindError {
 
 pub struct Provided<'d, const FROM: u8, const TO: u8> {
     arena: provided::raw::Root<'d, output::Flight, LinkPlan<FROM, TO>>,
-    receive: resident::Budget<'d>,
+    receive: resident::Budget<'d, crate::Path<TO>>,
     flush: Gate,
 }
 
 impl<'d, const FROM: u8, const TO: u8> Provided<'d, FROM, TO> {
     pub fn try_new(
         arena: provided::raw::Root<'d, output::Flight, LinkPlan<FROM, TO>>,
-        driver: &mut driver::Local<'d>,
-    ) -> Result<Self, storage::Exhausted> {
+        seed: crate::Seed<'d, TO>,
+        domains: &'d mut resident::Domain,
+    ) -> Result<Self, resident::Reuse> {
         let limits = arena.context().limits;
         let retained = limits.entries.get() as usize * limits.flight.get() as usize;
-        let receive = driver.storage().allocator().try_budget(retained)?;
+        let receive = domains.try_budget(retained, seed)?;
         Ok(Self {
             arena,
             receive,
@@ -227,7 +228,7 @@ where
             let bytes = flight.byte_len();
             let (flight, restore) = front.take();
             let mut transfer = match vacant.try_insert(flight, resident as u32) {
-                Ok(transfer) => transfer,
+                Ok(transfer) => transfer.bill::<provided::raw::Paid<crate::Path<TO>>>(),
                 Err(rejected) => {
                     let (flight, error) = rejected.into_parts();
                     restore.push_front(flight);

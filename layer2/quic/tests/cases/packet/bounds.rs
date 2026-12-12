@@ -59,7 +59,7 @@ fn crypto_range_bound() {
     let mut write =
         sealer::Raw::initial(&INITIAL_DCID, rustls::Side::Client, 0).expect("client Initial keys");
     recovery::Teardown::new([Id::fixed::<0>()])
-        .try_drive(settings, |core, stop| {
+        .try_drive(settings, |core, stop, [d0], seeds| {
             let (endpoint, timeout) = {
                 let driver = core.driver();
                 let timeout = driver
@@ -69,7 +69,7 @@ fn crypto_range_bound() {
                     .try_add(TIMEOUT)
                     .expect("native deadline");
                 (
-                    plan.bind(ReplyEvents::default(), driver)
+                    plan.bind(ReplyEvents::default(), driver, seeds.0, d0)
                         .expect("native endpoint"),
                     timeout,
                 )
@@ -233,7 +233,7 @@ fn crypto_reassembly() {
             plan.as_ref(),
         )
         .expect("actual native receive capacity");
-        recovery::Teardown::new([Id::fixed::<0>()]).try_drive(settings, |core, stop| {
+        recovery::Teardown::new([Id::fixed::<0>()]).try_drive(settings, |core, stop, [d0], seeds| {
             let (endpoint, timeout) = {
                 let driver = core.driver();
                 let timeout = driver
@@ -243,7 +243,7 @@ fn crypto_reassembly() {
                     .try_add(TIMEOUT)
                     .expect("native deadline");
                 (
-                    plan.bind(ReplyEvents::default(), driver)
+                    plan.bind(ReplyEvents::default(), driver, seeds.0, d0)
                         .expect("native endpoint"),
                     timeout,
                 )

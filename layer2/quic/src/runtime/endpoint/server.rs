@@ -102,12 +102,14 @@ impl<'g, const ID: u8, R: receive::Policy, L: routing::LocalRoute, U: udp::Proto
         self,
         events: H,
         driver: &mut driver::Local<'d>,
+        seed: endpoint::Seed<'d, ID>,
+        domains: &'d mut endpoint::Domains,
     ) -> endpoint::Bound<'d, ID, H, R, endpoint::Idle, owner::Owned<L>, datagram::Sealed<'pool>, U>
     where
         'g: 'd,
         H: handler::Handler<'d, ID, R::Buffer<'d>, id::Driver<'d>>,
     {
-        let socket = self.prepare(driver)?;
+        let socket = self.prepare(driver, seed, domains)?;
         Ok(endpoint::Endpoint::new(
             socket,
             events,
@@ -122,6 +124,8 @@ impl<'g, const ID: u8, R: receive::Policy, L: routing::LocalRoute, U: udp::Proto
     pub fn prepare<'pool, 'd, H>(
         self,
         driver: &mut driver::Local<'d>,
+        seed: endpoint::Seed<'d, ID>,
+        domains: &'d mut endpoint::Domains,
     ) -> endpoint::Prepared<'d, ID, H, R, owner::Owned<L>, datagram::Sealed<'pool>, U>
     where
         'g: 'd,
@@ -130,8 +134,14 @@ impl<'g, const ID: u8, R: receive::Policy, L: routing::LocalRoute, U: udp::Proto
         let auth = accept::Authority::from_parts(self.source, self.connection, self.early)
             .map_err(endpoint::BindError::Connection)?;
         let routing::Parts(source, route) = self.socket;
-        self.endpoint
-            .open::<H, owner::Owned<L>, _, _>(source, self.udp, driver, route, Some(auth))
+        self.endpoint.open::<H, owner::Owned<L>, _, _>(
+            source,
+            self.udp,
+            driver,
+            route,
+            Some(auth),
+            (seed, domains),
+        )
     }
 }
 

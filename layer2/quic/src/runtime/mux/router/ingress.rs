@@ -11,28 +11,29 @@ use crate::{
     proto::{epoch, path::Peer, recovery::pmtud},
     runtime::mux::{
         auth, handler,
-        router::{Opening, Projection, State, routing::packets, sealed::reply::Reply},
+        router::{
+            Gate, Opening, Projection, State,
+            routing::{issuer::Source as _, packets},
+            sealed::reply::Reply,
+        },
     },
-    runtime::routing::LocalRoute as _,
+    runtime::routing::{LocalRoute as _, Placed, Turn},
     security::{qkdf, relay::Ticket, secrets},
     stream,
-    wire::packet::{
-        cid,
-        long::{self, retry},
-        version,
-    },
+    wire::packet::{long, version},
 };
 use dope_sys::io::socket::route::selector;
 use o3::{
-    base::cell::region::Identity,
+    base::cell::region,
     buffer::{self, bytes::scope::Owner},
 };
 use std::{net, pin, time};
 
-enum AddressProof {
-    Unvalidated,
-    Retry { odcid: cid::Id },
-    NewToken,
+struct Admitted<'scope, 'gate> {
+    proof: Option<secrets::Proof>,
+    seen: Option<epoch::Observed<'scope>>,
+    front: routes::raw::Front,
+    turn: Option<Turn<'gate>>,
 }
 
 pub(in crate::runtime) fn receive<'d, A, H, const DOMAIN: u8, B, I, P>(
@@ -60,7 +61,8 @@ where
     let outer = input.as_ref().len();
     let (from, input) = match root.binding.route.prefix() {
         None => (Peer::from(from), input),
-        Some(plan) => Owner::with(input, |owner| {
+        Some(plan) => region::Seed::scope(&mut (), |seed, ()| {
+            let owner = Owner::new(input, seed);
             match plan
                 .try_parse(owner.view())
                 .map_err(errors::Receive::Framing)?
@@ -111,7 +113,7 @@ where
         );
     }
     let short = header.is_short().then_some(bytes);
-    if Reply::reset(root, server, from, input.as_ref(), short, now)? || !header.is_initial() {
+    if Reply::reset(root, server, from, input.as_ref(), short, now)? || !header.is_opening() {
         return Ok(());
     }
     let Some(server) = server else {
@@ -125,11 +127,8 @@ where
         return Ok(());
     }
     let mut handler = this.handler;
-    let retry = this.retry.as_ref();
-    Identity::scope(|scope| {
-        let Some(front) = root.table.registry.entries.front() else {
-            return Ok(());
-        };
+    let retry = this.retry;
+    region::Seed::scope(&mut (), |seed, ()| {
         let cfg = A::config(server).0;
         if init.datagram_len() > pmtud::MAX_PMTU as usize {
             return Err(errors::Receive::Packet(conn::Error::PacketCeiling));
@@ -137,21 +136,26 @@ where
         let alias = (init.dcid().into_owned(), hash);
         let dcid = alias.0;
         let gate = if init.is_single() {
-            let Some(admitted) = admit(root, scope, cfg, from, retry, &init)? else {
+            let Some(admitted) = admit(root, cfg, from, retry, &init, seed)? else {
                 return Ok(());
             };
-            Some(admitted)
+            Ok(admitted)
         } else {
-            None
+            Err((retry, seed))
         };
         let keys = qkdf::Initial::try_new(dcid.as_ref())
             .and_then(qkdf::Pair::try_server)
             .map_err(|error| errors::Receive::Accept(errors::Connect::Protocol(error.into())))?;
         let (init, failure) = init.decrypt(&keys.peer).map_err(errors::Receive::Packet)?;
-        let (proof, seen) = match gate {
-            Some(admitted) => admitted,
-            None => {
-                let Some(admitted) = admit(root, scope, cfg, from, retry, &init)? else {
+        let Admitted {
+            proof,
+            seen,
+            front,
+            turn,
+        } = match gate {
+            Ok(admitted) => admitted,
+            Err((retry, seed)) => {
+                let Some(admitted) = admit(root, cfg, from, retry, &init, seed)? else {
                     return Ok(());
                 };
                 admitted
@@ -169,9 +173,8 @@ where
             .ok_or(errors::Receive::Packet(conn::Error::ConnectionIdLimit))?;
         let cid = local.0;
         let ids = match proof {
-            AddressProof::Retry { odcid } => accept::Ids::retry(dcid, cid, remote, odcid, dcid),
-            AddressProof::NewToken => accept::Ids::validated(dcid, cid, remote),
-            AddressProof::Unvalidated => accept::Ids::initial(dcid, cid, remote),
+            Some(proof) => accept::Ids::validated(dcid, cid, remote, proof),
+            None => accept::Ids::initial(dcid, cid, remote),
         };
         let token = match (&cfg.security.retry_token_secret, seen) {
             (Some(secret), Some(seen)) => Some(
@@ -179,6 +182,10 @@ where
                     &from,
                     seen.expire(secrets::ADDRESS_TOKEN_TTL)
                         .map_err(errors::Receive::Expiry)?,
+                    root.binding
+                        .issuer
+                        .nonce()
+                        .ok_or(errors::Receive::Packet(conn::Error::ConnectionIdLimit))?,
                 ),
             ),
             _ => None,
@@ -191,6 +198,9 @@ where
             errors::Connect::ApplicationRejected => errors::Receive::ApplicationRejected,
             error => errors::Receive::Accept(error),
         })?;
+        if let Some(turn) = turn {
+            turn.spend();
+        }
         let observer = events::Datagram::new(
             &mut handler,
             handle,
@@ -205,46 +215,90 @@ where
     })
 }
 
-fn admit<'scope, 'd, A: auth::Mode<'d, DOMAIN>, C, const DOMAIN: u8, B: stream::Recv>(
+fn admit<'scope, 'gate, 'd, A: auth::Mode<'d, DOMAIN>, C, const DOMAIN: u8, B: stream::Recv>(
     root: &mut State<'d, A, C, DOMAIN, B>,
-    scope: Identity<'scope>,
     cfg: &options::Options,
     from: Peer,
-    retry: Option<&retry::Key>,
+    gate: &'gate mut Gate,
     init: &long::Admission<impl buffer::raw::Source>,
-) -> Result<Option<(AddressProof, Option<epoch::Observed<'scope>>)>, errors::Receive> {
+    seed: region::Seed<'scope>,
+) -> Result<Option<Admitted<'scope, 'gate>>, errors::Receive> {
+    let scope = seed.token().proof();
     let dcid = init.dcid();
     let token = init.token();
-    let admitted = 'gate: {
-        let Some(secret) = cfg.security.retry_token_secret.as_ref() else {
-            if !token.is_empty() && token.len() != secrets::Address::WIRE_LEN {
-                return Ok(None);
+    let address = cfg.security.retry_token_secret.as_ref();
+    let front = root.table.registry.entries.front();
+    let (proof, seen, turn) = 'gate: {
+        let (key, secret, issued, offer) = match gate {
+            Gate::Spread(key, spread, site) => {
+                let seen = epoch::WALL_CLOCK
+                    .observe(scope)
+                    .map_err(errors::Receive::Civil)?;
+                let Ok(proof) = spread.secret().present(address, &from, token, dcid, &seen) else {
+                    return Ok(None);
+                };
+                let (secret, placed) = spread
+                    .place(*site, &from, dcid, &seen, proof, front.is_some())
+                    .map_err(errors::Receive::Expiry)?;
+                match placed {
+                    Placed::Home(proof, turn) => break 'gate (Some(proof), Some(seen), turn),
+                    Placed::Repeat(scid, expiry) => (&*key, secret, (scid, expiry), None),
+                    Placed::Away(shard, expiry, offer) => {
+                        let Some(scid) = root
+                            .binding
+                            .issuer
+                            .cid(shard)
+                            .filter(|cid| cid.as_ref_id() != dcid)
+                        else {
+                            return Ok(None);
+                        };
+                        (&*key, secret, (scid, expiry), offer)
+                    }
+                }
             }
-            if !cfg.security.require_address_validation {
-                break 'gate (AddressProof::Unvalidated, None);
+            Gate::Token(_) | Gate::Open => {
+                let Some(secret) = address else {
+                    if secrets::Address::admit(token).is_err()
+                        || cfg.security.require_address_validation
+                    {
+                        return Ok(None);
+                    }
+                    break 'gate (None, None, None);
+                };
+                let seen = epoch::WALL_CLOCK
+                    .observe(scope)
+                    .map_err(errors::Receive::Civil)?;
+                let Ok(proof) = secret.present(address, &from, token, dcid, &seen) else {
+                    return Ok(None);
+                };
+                let (Gate::Token(key), None) = (&*gate, &proof) else {
+                    break 'gate (proof, Some(seen), None);
+                };
+                let expiry = seen
+                    .expire(secrets::RETRY_TOKEN_TTL)
+                    .map_err(errors::Receive::Expiry)?;
+                let Some((scid, _)) = root
+                    .binding
+                    .next_cid(&root.table.registry, Some(dcid.into_slice()))
+                else {
+                    return Ok(None);
+                };
+                (key, secret, (scid, expiry), None)
             }
-            return Ok(None);
         };
-        let seen = epoch::WALL_CLOCK
-            .observe(scope)
-            .map_err(errors::Receive::Civil)?;
-        if let Some(odcid) = secret.validate(&from, token, dcid, &seen) {
-            break 'gate (AddressProof::Retry { odcid }, Some(seen));
+        let queued = Reply::retry(&mut root.outgoing, from, cfg, init, key, secret, issued)?;
+        if let (Some(offer), Some(queued)) = (offer, queued) {
+            offer.queued(issued.0, issued.1, queued);
         }
-        if secrets::Address(&secret.0).is_valid(&from, token, &seen) {
-            break 'gate (AddressProof::NewToken, Some(seen));
-        }
-        if !token.is_empty() && token.len() != secrets::Address::WIRE_LEN {
-            return Ok(None);
-        }
-        let Some(key) = retry else {
-            break 'gate (AddressProof::Unvalidated, Some(seen));
-        };
-        let expiry = seen
-            .expire(secrets::RETRY_TOKEN_TTL)
-            .map_err(errors::Receive::Expiry)?;
-        Reply::retry(root, from, cfg, init, key, secret, expiry)?;
         return Ok(None);
     };
-    Ok(Some(admitted))
+    let Some(front) = front else {
+        return Ok(None);
+    };
+    Ok(Some(Admitted {
+        proof,
+        seen,
+        front,
+        turn,
+    }))
 }

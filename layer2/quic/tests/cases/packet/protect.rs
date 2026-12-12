@@ -89,10 +89,10 @@ fn protection_failures() {
         socket.nonblock(true);
         let address = socket.local_addr().expect("peer address");
         Teardown::new([Id::fixed::<0>()])
-            .try_drive(settings, |core, stop| {
+            .try_drive(settings, |core, stop, [d0], seeds| {
                 let mut faults = sealer::Faults::default();
                 let endpoint = plan
-                    .bind(&mut faults, core.driver())
+                    .bind(&mut faults, core.driver(), seeds.0, d0)
                     .expect("bound endpoint");
                 let remote = endpoint.local_addr();
                 session::PROPAGATE.run(core, endpoint, TIMEOUT, |app| {

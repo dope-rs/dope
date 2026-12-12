@@ -47,7 +47,7 @@ fn reset_identity_and_reuse() {
         let mut short = [0x40; 30];
         short[1..1 + id.len()].copy_from_slice(id);
         recovery::Teardown::new([Id::fixed::<0>()])
-            .try_drive(settings, |core, stop| {
+            .try_drive(settings, |core, stop, [d0], seeds| {
                 let mut events = relay::Events::default();
                 let deadline = core
                     .driver_ref()
@@ -56,7 +56,7 @@ fn reset_identity_and_reuse() {
                     .try_add(Duration::from_secs(2))
                     .expect("reset deadline");
                 let endpoint = plan
-                    .bind(&mut events, core.driver())
+                    .bind(&mut events, core.driver(), seeds.0, d0)
                     .expect("server endpoint");
                 let remote = endpoint.local_addr();
                 session::PROPAGATE

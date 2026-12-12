@@ -48,7 +48,7 @@ fn reuses_opaque_peer_cid() {
         .expect("client");
         let settings = Events::settings(32, plan.as_ref()).expect("claims");
         Teardown::new([Id::fixed::<0>()])
-            .try_drive(settings, |core, stop| {
+            .try_drive(settings, |core, stop, [d0], seeds| {
                 let deadline = core
                     .driver_ref()
                     .clock()
@@ -56,7 +56,7 @@ fn reuses_opaque_peer_cid() {
                     .try_add(TIMEOUT)
                     .expect("deadline");
                 let endpoint = plan
-                    .bind::<_, owner::Owned>(Auth::default(), core.driver())
+                    .bind::<_, owner::Owned>(Auth::default(), core.driver(), seeds.0, d0)
                     .expect("bind");
                 let remote = endpoint.local_addr();
                 session::PROPAGATE
@@ -153,7 +153,15 @@ fn reuses_opaque_peer_cid() {
                                     &socket,
                                     remote,
                                     &server
-                                        .packet(&[frame::TYPE_NEW_TOKEN, 1, value])
+                                        .packet(&[
+                                            frame::TYPE_NEW_TOKEN,
+                                            2,
+                                            0x31,
+                                            0x32,
+                                            frame::TYPE_NEW_TOKEN,
+                                            1,
+                                            value,
+                                        ])
                                         .expect("token packet"),
                                 )
                                 .expect("send datagram");

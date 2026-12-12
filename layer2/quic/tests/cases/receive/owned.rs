@@ -59,15 +59,18 @@ fn moves_received_owner() {
     let auth = tls::client(key).expect("client authority");
     let settings = Events::settings(32, (serve.as_ref(), dial.as_ref())).expect("native claims");
     recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()])
-        .try_drive(settings, |core, stop| {
+        .try_drive(settings, |core, stop, [d0, d1], seeds| {
             let mut srv_log = Capture::default();
             let mut cli_log = gso::Events::default();
             let bound: Bound<Span> = Duration::from_secs(5).into();
             let (server, client) = {
                 let driver = core.driver();
                 (
-                    serve.bind(&mut srv_log, driver).expect("receiver endpoint"),
-                    dial.bind(&mut cli_log, driver).expect("sender endpoint"),
+                    serve
+                        .bind(&mut srv_log, driver, seeds.0, d0)
+                        .expect("receiver endpoint"),
+                    dial.bind(&mut cli_log, driver, seeds.1, d1)
+                        .expect("sender endpoint"),
                 )
             };
             let remote = server.local_addr();

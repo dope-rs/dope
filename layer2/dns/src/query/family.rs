@@ -1,4 +1,28 @@
+use std::net;
+
 use crate::wire::records;
+
+pub(crate) trait Address: Into<net::IpAddr> {
+    const VERSION: Version;
+
+    fn try_decode(data: &[u8]) -> Result<Self, Error>;
+}
+
+impl Address for net::Ipv4Addr {
+    const VERSION: Version = Version::Four;
+
+    fn try_decode(data: &[u8]) -> Result<Self, Error> {
+        Version::Four.octets::<4>(data).map(Self::from)
+    }
+}
+
+impl Address for net::Ipv6Addr {
+    const VERSION: Version = Version::Six;
+
+    fn try_decode(data: &[u8]) -> Result<Self, Error> {
+        Version::Six.octets::<16>(data).map(Self::from)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -17,10 +41,6 @@ pub struct Error {
 impl Version {
     pub(crate) const ALL: [Self; 2] = [Self::Four, Self::Six];
     pub(crate) const COUNT: usize = Self::ALL.len();
-
-    pub(crate) const fn index(self) -> usize {
-        self as usize
-    }
 
     pub(crate) const fn kind(self) -> records::Kind {
         match self {

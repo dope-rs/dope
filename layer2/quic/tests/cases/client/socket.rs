@@ -35,7 +35,7 @@ fn reports_send_failure() -> Result<(), &'static str> {
     let plan = Plan::<1>::new(BIND, ENDPOINT).expect("IPv4 client endpoint");
     let settings = Events::settings(8, plan.as_ref()).expect("driver claims");
     recovery::Teardown::new([Id::fixed::<1>()])
-        .try_drive(settings, |core, stop| {
+        .try_drive(settings, |core, stop, [d1], seeds| {
             let mut events = failure::Events::new(
                 writable::On,
                 [failure::Send {
@@ -60,7 +60,7 @@ fn reports_send_failure() -> Result<(), &'static str> {
                         retry_budget: 1,
                     },
                 )
-                .bind(plan, driver)
+                .bind(plan, driver, seeds.1, d1)
                 .expect("bound client");
                 (client, bound)
             };

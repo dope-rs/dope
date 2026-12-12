@@ -36,32 +36,22 @@ impl Ids {
         }
     }
 
-    /// Creates IDs for a connection accepted after a validated Retry.
-    pub fn retry(
+    pub(crate) fn validated(
         dcid: cid::Id,
         local: cid::Id,
         peer: cid::Id,
-        orig: cid::Id,
-        scid: cid::Id,
+        proof: secrets::Proof,
     ) -> Self {
+        let (original, returned) = match proof.original() {
+            Some(original) => (original, Some(dcid)),
+            None => (dcid, None),
+        };
         Self {
             initial_dcid: dcid,
             local_cid: local,
             peer_cid: peer,
-            tp_original_dcid: orig,
-            retry_scid: Some(scid),
-            peer_address_validated: true,
-            issued_address_token: None,
-        }
-    }
-
-    pub(crate) fn validated(dcid: cid::Id, local: cid::Id, peer: cid::Id) -> Self {
-        Self {
-            initial_dcid: dcid,
-            local_cid: local,
-            peer_cid: peer,
-            tp_original_dcid: dcid,
-            retry_scid: None,
+            tp_original_dcid: original,
+            retry_scid: returned,
             peer_address_validated: true,
             issued_address_token: None,
         }

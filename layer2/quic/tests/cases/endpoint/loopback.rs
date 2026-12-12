@@ -87,7 +87,9 @@ fn saturated_progress() {
                     Id::fixed::<SERVER_ROUTE>(),
                     Id::fixed::<CLIENT_ROUTE>(),
                 ]);
-                let output = Executor(source, config).try_run(&mut teardown, |core| {
+                let output = Executor(source, config).try_run(&mut teardown, |core, [d0,d1]: &mut [_;2], seed| {
+                    use crate::common::routes;
+                    let seeds = routes(seed);
                     let srv_log = Rc::new(Events::default());
                     let cli_log = Rc::new(Events::default());
                     let elapsed = Rc::new(Cell::new(false));
@@ -101,7 +103,7 @@ fn saturated_progress() {
                             .try_add(Duration::from_secs(2))
                             .expect("fixture deadline range");
                         let socket = srv_plan
-                            .prepare(driver)
+                            .prepare(driver,seeds.0,d0)
                             .expect("server plan must bind its capture and load driver");
                         let server = endpoint::Endpoint::new(
                             socket,
@@ -137,6 +139,7 @@ fn saturated_progress() {
                                     network: cli_net.clone(),
                                 },
                                 driver,
+                                seeds.1,d1,
                             )
                             .expect("client plan must bind its capture");
                         (server, client, timeout)

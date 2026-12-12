@@ -5,7 +5,8 @@ use o3::base::cell::region;
 
 use crate::{
     lookup::error,
-    storage::queries::{Queries, StreamStatus, index, ledger, state, tx},
+    query::family,
+    storage::queries::{Index, Queries, StreamStatus, index, ledger, state, tx},
     wire::response,
 };
 
@@ -30,8 +31,26 @@ pub(crate) fn udp<'d, const LANES: usize, const N: usize>(
     if queries.is_cancelled(lane) {
         return;
     }
-    let family = branch.family();
-    let Some(wait) = inner.claim(lane, family, ledger::Filter::Live { id, now }) else {
+    match branch.family() {
+        family::Version::Four => {
+            datagram::<net::Ipv4Addr, _, _>(inner, lane, msg, source, retry, now)
+        }
+        family::Version::Six => {
+            datagram::<net::Ipv6Addr, _, _>(inner, lane, msg, source, retry, now)
+        }
+    }
+}
+
+fn datagram<F: state::Select, const LANES: usize, const N: usize>(
+    inner: &mut ledger::Ledger<'_, LANES, N>,
+    lane: Index,
+    msg: response::Decoder<'_>,
+    source: net::SocketAddr,
+    retry: state::Retry,
+    now: time::Instant,
+) {
+    let id = msg.transaction();
+    let Some(wait) = inner.claim::<F>(lane, ledger::Filter::Live { id, now }) else {
         return;
     };
     let tx::Lease::Udp { cookie, .. } = wait.transaction() else {
@@ -42,11 +61,34 @@ pub(crate) fn udp<'d, const LANES: usize, const N: usize>(
     if req.stream().is_some() || source != req.address() {
         return;
     }
-    let Ok(data) = msg.udp::<N>(req.name(), family, cookie.client()) else {
+    let Ok(data) = msg.udp::<F, N>(req.name(), cookie.client()) else {
         return;
     };
     let server = req.server();
     wait.udp(data, cookie, server, retry, now);
+    inner.complete(lane, now);
+}
+
+fn stream<F: state::Select, const LANES: usize, const N: usize>(
+    inner: &mut ledger::Ledger<'_, LANES, N>,
+    lane: Index,
+    msg: response::Decoder<'_>,
+    server: index::Server,
+    retry: state::Retry,
+    now: time::Instant,
+) {
+    let id = msg.transaction();
+    let Some(wait) = inner.claim::<F>(lane, ledger::Filter::Live { id, now }) else {
+        return;
+    };
+    let req = wait.request();
+    if !matches!(wait.transaction(), tx::Lease::Tcp { .. }) || req.stream() != Some(server) {
+        return;
+    }
+    match msg.decode::<F, N>(req.name()) {
+        Ok(reply) => wait.apply(reply, retry, now),
+        Err(error) => wait.failed(retry, now, error::Kind::Malformed(error)),
+    }
     inner.complete(lane, now);
 }
 
@@ -67,27 +109,13 @@ pub(crate) fn try_stream<'d, const LANES: usize, const N: usize>(
         if queries.is_cancelled(lane) {
             return Ok(StreamStatus::read(queries, token, server));
         }
-        let family = branch.family();
-        let applied = match inner.claim(lane, family, ledger::Filter::Live { id, now }) {
-            Some(wait) => {
-                let req = wait.request();
-                if !matches!(wait.transaction(), tx::Lease::Tcp { .. })
-                    || req.stream() != Some(server)
-                {
-                    false
-                } else {
-                    let decoded = msg.decode::<N>(req.name(), family);
-                    match decoded {
-                        Ok(reply) => wait.apply(reply, retry, now),
-                        Err(error) => wait.failed(retry, now, error::Kind::Malformed(error)),
-                    }
-                    true
-                }
+        match branch.family() {
+            family::Version::Four => {
+                stream::<net::Ipv4Addr, _, _>(inner, lane, msg, server, retry, now);
             }
-            None => false,
-        };
-        if applied {
-            inner.complete(lane, now);
+            family::Version::Six => {
+                stream::<net::Ipv6Addr, _, _>(inner, lane, msg, server, retry, now);
+            }
         }
     }
     Ok(StreamStatus::read(queries, token, server))

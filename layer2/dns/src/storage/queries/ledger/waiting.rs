@@ -8,15 +8,15 @@ use crate::{
 };
 
 /// Borrows the exact waiting fields until rejection or one consuming transition.
-pub(in crate::storage::queries) struct Waiting<'ledger, 's, const N: usize> {
-    active: state::Active<'ledger, 's, N, &'ledger mut tx::Lease<'s>>,
+pub(in crate::storage::queries) struct Waiting<'ledger, 's, F, const N: usize> {
+    active: state::Active<'ledger, 's, F, N, &'ledger mut tx::Lease<'s>>,
     reg: &'ledger mut ledger::Registry<'s>,
     hard: time::Instant,
 }
 
-impl<'ledger, 's, const N: usize> Waiting<'ledger, 's, N> {
+impl<'ledger, 's, F, const N: usize> Waiting<'ledger, 's, F, N> {
     pub(in crate::storage::queries::ledger) fn try_new(
-        slot: &'ledger mut state::Row<'s, N>,
+        slot: &'ledger mut state::Row<'s, F, N>,
         reg: &'ledger mut ledger::Registry<'s>,
         hard: time::Instant,
         filter: ledger::Filter,
@@ -41,7 +41,7 @@ impl<'ledger, 's, const N: usize> Waiting<'ledger, 's, N> {
 
     pub(in crate::storage::queries) fn apply(
         self,
-        reply: reply::Reply<'_, N>,
+        reply: reply::Reply<'_, F, N>,
         retry: state::Retry,
         now: time::Instant,
     ) {
@@ -69,7 +69,7 @@ impl<'ledger, 's, const N: usize> Waiting<'ledger, 's, N> {
 
     pub(in crate::storage::queries) fn udp(
         self,
-        data: response::Datagram<'_, N>,
+        data: response::Datagram<'_, F, N>,
         cookie: tx::Cookie,
         server: index::Server,
         retry: state::Retry,

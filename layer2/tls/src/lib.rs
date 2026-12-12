@@ -14,7 +14,9 @@ pub mod tls;
 pub use error::Error;
 pub use rustls;
 
-type Received<'d> =
-    bounded::Value<provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, ()>>>;
-type Shared<'d> = bounded::Value<storage::Shared<provided::raw::Owner<'d, ()>>>;
+type Received<'d> = bounded::Value<
+    provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, provided::raw::Open, ()>>,
+>;
+type Shared<'d, A = provided::raw::Open> =
+    bounded::Value<storage::Shared<provided::raw::Owner<'d, A, ()>>>;
 type Pooled<'d> = storage::Shared<Option<owners::Edge<owners::Plain, pool::Borrowed<'d>>>>;

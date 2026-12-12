@@ -3,7 +3,7 @@ use std::{mem, num::NonZero, ops};
 use dope::manifold::network::datagram::packet;
 use o3::buffer::storage::provided;
 use o3::buffer::write::{Sink as _, SpareExt as _};
-use o3::buffer::{self, bytes, hold, storage};
+use o3::buffer::{self, bytes, hold, resident, storage};
 
 use crate::conn::wire::ingress::frames::record;
 use crate::errors::detail;
@@ -77,16 +77,16 @@ impl<B: stream::Recv> Backing<B> for () {
     }
 }
 
-pub(in crate::conn::wire::ingress) struct Retained<'a, 'd, P> {
+pub(in crate::conn::wire::ingress) struct Retained<'a, 'd, P, Y: resident::Payer> {
     packet: &'a P,
-    retainer: packet::Retainer<'d>,
+    retainer: packet::Retainer<'d, Y>,
     base: usize,
 }
 
-impl<'a, 'd, P> Retained<'a, 'd, P> {
+impl<'a, 'd, P, Y: resident::Payer> Retained<'a, 'd, P, Y> {
     pub(in crate::conn::wire::ingress) fn new(
         packet: &'a P,
-        retainer: packet::Retainer<'d>,
+        retainer: packet::Retainer<'d, Y>,
         base: usize,
     ) -> Self {
         Self {
@@ -141,10 +141,10 @@ impl<A> Storage<A> {
     }
 }
 
-impl<'d, P: packet::Backing, const ADAPTIVE: bool> Source<stream::RecvBuffer<'d, ADAPTIVE>>
-    for Retained<'_, 'd, P>
+impl<'d, P: packet::Backing, Y: resident::Payer, const ADAPTIVE: bool>
+    Source<stream::RecvBuffer<'d, ADAPTIVE>> for Retained<'_, 'd, P, Y>
 where
-    P::Storage: provided::Frozen<'d>,
+    P::Storage: provided::Frozen<'d, Payer = Y>,
     <P::Storage as provided::Frozen<'d>>::Account: retain::Retain<'d>,
 {
     type Backing = Storage<<P::Storage as provided::Frozen<'d>>::Account>;

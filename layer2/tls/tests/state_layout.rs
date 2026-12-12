@@ -11,7 +11,7 @@ use dope_tls::tls::endpoint::layout;
 const CONNECTIONS: usize = 1_024;
 const RETAINED: usize = 4_096;
 const MAX_PLAIN: usize = 16_384;
-const STAGING: usize = 24_837;
+const STAGING: usize = 66_580;
 
 fn server_config() -> Arc<rustls::ServerConfig> {
     let config = Identity::from_seed(&[3; 32])

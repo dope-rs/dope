@@ -10,6 +10,7 @@ use crate::wire::{
 };
 use frame::{body, close, decode, decode::error::Fault};
 use o3::base::Either;
+use o3::buffer::storage::NonEmpty;
 use o3::depot::{array::init, capacity};
 use o3::mem::slice::Ext as _;
 use record::{FrameRecord, Kind, Spaces, Status, spaces};
@@ -296,13 +297,10 @@ impl<'slots, 'wire, 'r, 'recv> Records<'_, '_, 'slots, 'wire, 'r, 'recv, '_, '_>
                     }
                     frame::TYPE_NEW_TOKEN => {
                         let len = cursor.varint()?;
-                        let bytes = cursor.data(len)?;
-                        if len.get() == 0 {
+                        let Ok(token) = NonEmpty::try_new(cursor.data(len)?) else {
                             return Err(conn::Error::Frame(Fault::InvalidToken { length: 0 }));
-                        }
-                        Kind::NewToken {
-                            token: body::locate(body, bytes),
-                        }
+                        };
+                        Kind::NewToken(token)
                     }
                     frame::TYPE_DATAGRAM | frame::TYPE_DATAGRAM_LEN => {
                         let bytes = if kind == frame::TYPE_DATAGRAM_LEN {

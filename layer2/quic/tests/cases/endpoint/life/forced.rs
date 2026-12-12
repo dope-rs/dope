@@ -55,10 +55,14 @@ fn forced_finish_reclaims() {
     let settings = Events::settings(64, (server.as_ref(), client.as_ref())).expect("driver claims");
     let mut teardown = reclaim::Events::default();
     let timeout = Executor(source, settings)
-        .try_run(&mut teardown, |core| {
+        .try_run(&mut teardown, |core, [d0, d1]: &mut [_; 2], seed| {
+            use crate::common::routes;
+            let seeds = routes(seed);
             let (server, client) = {
                 let driver = core.driver();
-                let server = server.bind(Server(&observed), driver).expect("server");
+                let server = server
+                    .bind(Server(&observed), driver, seeds.0, d0)
+                    .expect("server");
                 let client = build::Builder::flat(
                     vec![EndpointSpec {
                         addr: server.local_addr(),
@@ -72,7 +76,7 @@ fn forced_finish_reclaims() {
                         retry_budget: 1,
                     },
                 )
-                .bind(client, driver)
+                .bind(client, driver, seeds.1, d1)
                 .expect("client");
                 (server, client)
             };

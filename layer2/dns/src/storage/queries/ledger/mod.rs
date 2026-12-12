@@ -2,26 +2,28 @@ use std::{mem, net, ops, time};
 
 use o3::{
     alloc::VecExt as _,
+    base::Either,
     depot::{self, index::set},
     mem::{Lease, Return, lease::Open},
 };
 
 use crate::{
     config,
-    query::family,
+    lookup::error,
     storage,
-    storage::queries::{Index, index, state, stream, tx},
+    storage::queries::{Entry, Index, Retirement, index, state, state::poll, stream, tx},
     wire::Id,
 };
 
 mod registry;
 pub(super) mod sealed;
-mod slot;
+pub(super) mod slot;
 pub(in crate::storage::queries) mod starts;
 pub(in crate::storage::queries) mod waiting;
 
 pub(in crate::storage::queries) use registry::Registry;
-pub(in crate::storage::queries) use slot::Slot;
+type Slot<'s, const N: usize> =
+    Either<([Entry<'s>; 2], Option<poll::Ready<N>>), state::Query<'s, N>>;
 
 pub(in crate::storage::queries) enum Filter {
     Id(Id),
@@ -69,7 +71,9 @@ pub(in crate::storage) struct Ledger<'s, const LANES: usize, const N: usize> {
 impl<const LANES: usize, const N: usize> Drop for Ledger<'_, LANES, N> {
     fn drop(&mut self) {
         for slot in &mut self.slots {
-            slot.retire(&mut self.reg);
+            if let Either::Right(query) = slot {
+                slot::retire(query, &mut self.reg);
+            }
         }
     }
 }
@@ -81,7 +85,7 @@ impl<'s, const LANES: usize, const N: usize> Ledger<'s, LANES, N> {
         let mut slots = Vec::try_new(LANES).map_err(storage::Error::Allocation)?;
         for lane in 0..LANES {
             slots.push(
-                Slot::try_new(store, Index::new(lane as u16)).map_err(storage::Error::Entries)?,
+                slot::try_new(store, Index::new(lane as u16)).map_err(storage::Error::Entries)?,
             );
         }
         Ok(Self {
@@ -132,34 +136,64 @@ impl<'s, const LANES: usize, const N: usize> Ledger<'s, LANES, N> {
         ))
     }
 
-    pub(in crate::storage::queries) fn claim(
-        &mut self,
+    pub(in crate::storage::queries) fn claim<'ledger, F: state::Select + 'ledger>(
+        &'ledger mut self,
         lane: Index,
-        family: family::Version,
         filter: Filter,
-    ) -> Option<waiting::Waiting<'_, 's, N>> {
+    ) -> Option<waiting::Waiting<'ledger, 's, F, N>> {
         let Self { slots, reg, .. } = self;
-        let Slot::Query(query) = slots.get_mut(usize::from(lane.raw()))? else {
+        let Either::Right(query) = slots.get_mut(usize::from(lane.raw()))? else {
             return None;
         };
         let hard = query.hard_deadline;
-        waiting::Waiting::try_new(query.branch_mut(family), reg, hard, filter)
+        waiting::Waiting::try_new(F::row(query), reg, hard, filter)
     }
 
-    pub(in crate::storage::queries) fn rollback(
-        &mut self,
-        lane: Index,
-        family: family::Version,
-        id: Id,
-    ) {
-        if let Some(wait) = self.claim(lane, family, Filter::Id(id)) {
+    pub(in crate::storage::queries) fn rollback<F: state::Select>(&mut self, lane: Index, id: Id) {
+        if let Some(wait) = self.claim::<F>(lane, Filter::Id(id)) {
             wait.rollback();
         }
     }
 
+    pub(in crate::storage::queries) fn fail<F: state::Select>(
+        &mut self,
+        lane: Index,
+        filter: Filter,
+        retry: state::Retry,
+        now: time::Instant,
+        cause: error::Kind,
+    ) {
+        if let Some(wait) = self.claim::<F>(lane, filter) {
+            wait.failed(retry, now, cause);
+            self.complete(lane, now);
+        }
+    }
+
+    pub(in crate::storage::queries) fn retire<F: state::Select>(
+        &mut self,
+        lane: Index,
+        server: index::Server,
+        end: Retirement,
+        retry: state::Retry,
+        now: time::Instant,
+    ) {
+        let Some(wait) = self.claim::<F>(lane, Filter::Stream(server)) else {
+            return;
+        };
+        match end {
+            Retirement::Resume => wait.rollback(),
+            Retirement::Expired if wait.deadline() <= now => {
+                wait.failed(retry, now, error::Kind::Timeout)
+            }
+            Retirement::Expired => wait.rollback(),
+            Retirement::Fail(error) => wait.failed(retry, now, error),
+        }
+        self.complete(lane, now);
+    }
+
     pub(in crate::storage::queries) fn complete(&mut self, lane: Index, now: time::Instant) {
         if let Some(slot) = self.slots.get_mut(usize::from(lane.raw())) {
-            slot.complete(now);
+            slot::complete(slot, now);
         }
     }
 }

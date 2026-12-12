@@ -84,7 +84,7 @@ where
             if state.closed.is_send_done(id, local) {
                 break 'admit (admit::Cause::PeerRetired, None);
             }
-            demand = match owner.demand(slot::raw::Vacant::new(&mut storage)) {
+            demand = match owner.demand(slot::Vacant::new(&mut storage)) {
                 Ok(demand) => demand,
                 Err(error) => break 'failed Some(Error::Demand(error.into()).into()),
             };

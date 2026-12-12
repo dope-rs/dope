@@ -58,10 +58,10 @@ fn retains_local_reset() {
     socket.nonblock(true);
     let settings = retry::Events::settings(32, plan.as_ref()).expect("native claims");
     recovery::Teardown::new([route::Id::fixed::<0>()])
-        .try_run(Executor((), settings), |core| {
+        .try_run(Executor((), settings), |core, [d0], seeds| {
             let mut events = Events::default();
             let endpoint = plan
-                .bind(&mut events, core.driver())
+                .bind(&mut events, core.driver(), seeds.0, d0)
                 .expect("server endpoint");
             let remote = endpoint.local_addr();
             session::PROPAGATE

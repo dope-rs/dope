@@ -120,7 +120,7 @@ fn validates_retry() {
         .expect("server plan");
         let settings = Events::settings(32, plan.as_ref()).expect("endpoint resources");
         recovery::Teardown::new([Id::fixed::<0>()])
-            .try_drive(settings, |core, stop| {
+            .try_drive(settings, |core, stop, [d0], seeds| {
                 let mut events = relay::Events::default();
                 let deadline = core
                     .driver_ref()
@@ -129,7 +129,7 @@ fn validates_retry() {
                     .try_add(Duration::from_secs(2))
                     .expect("Retry deadline");
                 let endpoint = plan
-                    .bind(&mut events, core.driver())
+                    .bind(&mut events, core.driver(), seeds.0, d0)
                     .expect("server endpoint");
                 let remote = endpoint.local_addr();
                 let socket = Socket::bind(BIND).expect("client socket");
@@ -265,7 +265,7 @@ fn retry_identity_and_limit() {
         socket.nonblock(true);
         let address = socket.local_addr().expect("server address");
         recovery::Teardown::new([Id::fixed::<0>()])
-            .try_drive(settings, |core, stop| {
+            .try_drive(settings, |core, stop, [d0], seeds| {
                 let mut events = relay::Events::default();
                 let deadline = core
                     .driver_ref()
@@ -274,7 +274,7 @@ fn retry_identity_and_limit() {
                     .try_add(Duration::from_secs(2))
                     .expect("client deadline");
                 let endpoint = plan
-                    .bind::<_, owner::Owned>(&mut events, core.driver())
+                    .bind::<_, owner::Owned>(&mut events, core.driver(), seeds.0, d0)
                     .expect("client endpoint");
                 let remote = endpoint.local_addr();
                 PROPAGATE
@@ -491,7 +491,7 @@ fn retry_binds_full_route() {
     let framed = relay::frame(Some(ticket), &initial).expect("ticket framing");
     assert_eq!(framed.len(), 1231);
     recovery::Teardown::new([Id::fixed::<0>()])
-        .try_drive(settings, |core, stop| {
+        .try_drive(settings, |core, stop, [d0], seeds| {
             let mut events = relay::Events::default();
             let deadline = core
                 .driver_ref()
@@ -500,7 +500,7 @@ fn retry_binds_full_route() {
                 .try_add(Duration::from_secs(2))
                 .expect("relay deadline");
             let endpoint = plan
-                .bind(bind, &pool, &mut events, core.driver())
+                .bind(bind, &pool, &mut events, core.driver(), seeds.0, d0)
                 .expect("relay endpoint");
             let remote = endpoint.local_addr();
             udp::send(&first, remote, &framed).expect("send datagram");

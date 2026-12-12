@@ -105,24 +105,23 @@ impl Timers {
         due: Option<time::Instant>,
         mode: conn::DeadlineMode,
     ) {
-        let heap = &mut self.heap;
+        let rows = &mut self.heap;
         match (pos, due) {
             (u32::MAX, Some(due)) => {
                 // SAFETY: the absent row retains its one reserved heap position.
-                unsafe { heap::raw::Source::append(heap, (index, due)) };
+                unsafe { heap::raw::View::new(rows).append((index, due)) };
             }
             (u32::MAX, None) => {}
             (pos, Some(due)) => {
-                let old = unsafe { heap.heap_value(pos as usize) }.1;
                 if match mode {
-                    conn::DeadlineMode::Earlier => due < old,
-                    conn::DeadlineMode::Exact => due != old,
+                    conn::DeadlineMode::Earlier => due < unsafe { rows.heap_value(pos as usize) }.1,
+                    conn::DeadlineMode::Exact => true,
                 } {
-                    unsafe { heap::raw::Source::replace::<true>(heap, pos as usize, (index, due)) };
+                    unsafe { heap::raw::View::new(rows).replace(pos, (index, due)) };
                 }
             }
             (pos, None) if matches!(mode, conn::DeadlineMode::Exact) => {
-                unsafe { heap::raw::Source::remove(heap, pos as usize) };
+                unsafe { heap::raw::View::new(rows).remove(pos) };
             }
             _ => {}
         }

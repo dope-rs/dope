@@ -138,6 +138,8 @@ impl<P, A, B, C, R: routing::PeerRoute> Builder<P, A, B, C, R> {
         self,
         endpoint: Plan<ID, impl receive::Policy<Buffer<'d> = P::Receive>>,
         driver: &mut driver::Local<'d>,
+        seed: crate::Seed<'d, ID>,
+        domains: &'d mut crate::Domains,
     ) -> Result<client::Dialer<'pool, 'd, ID, P, B, A, C, R>, Error>
     where
         P: protocol::Protocol<'d>,
@@ -164,7 +166,7 @@ impl<P, A, B, C, R: routing::PeerRoute> Builder<P, A, B, C, R> {
         let state = client::raw::Store::try_new(capacity, now)?;
         let bridge = client::Bridge::new(self.protocol, state, self.backoff);
         let endpoint = endpoint
-            .bind::<_, A>(bridge, driver)
+            .bind::<_, A>(bridge, driver, seed, domains)
             .map_err(Error::Endpoint)?;
         Ok(client::Dialer {
             endpoint,

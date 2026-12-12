@@ -15,7 +15,7 @@ use dope::manifold::network::wire::{
 };
 use dope::net;
 use o3::{
-    buffer::{pool, pool::owners::Plain, pool::state::Uninit},
+    buffer::{pool, pool::owners::Plain, pool::state::Uninit, storage::provided},
     mem::{Lease, lease, quota, slot},
 };
 use reserve::{Resource, Resources as _};
@@ -81,15 +81,9 @@ impl<R: roles::Protocol, P: ReceivePool> domain::Bootstrap<Tls<R, P>> for Tls<R,
         };
         let waiters =
             waiters::Queue::try_new(limits.connections()).map_err(net::Resource::Queue)?;
-        if storage.buffers.set(init).is_err() {
-            return Err(net::Resource::Binding(net::BindingError::AlreadyBound));
-        }
-        let Some(pools) = storage.buffers.get() else {
-            unreachable!("pool");
-        };
         Ok(Runtime {
             pending: None,
-            buffers: pools,
+            buffers: storage.publish(init).map_err(net::Resource::Binding)?,
             waiters,
             role: config.role,
         })
@@ -186,7 +180,7 @@ impl<R: roles::Protocol, P: ReceivePool> Policy<Tls<R, P>> for Tls<R, P> {
         Self: 'w,
         'd: 'w;
     type Native<'w, 'd>
-        = Chunk<'w, 'd, Tls<R, P>, mode::Disabled>
+        = Chunk<'w, 'd, Tls<R, P>, provided::raw::Open, mode::Disabled>
     where
         Self: 'w,
         'd: 'w;
@@ -213,8 +207,7 @@ impl<R: roles::Protocol, P: ReceivePool> Policy<Tls<R, P>> for Tls<R, P> {
             recv,
         } = txn;
         let mut cause = MaybeUninit::uninit();
-        let (chunk, result) =
-            sealed::read(wire, &mut bytes, recv, slot::raw::Vacant::new(&mut cause));
+        let (chunk, result) = sealed::read(wire, &mut bytes, recv, slot::Vacant::new(&mut cause));
         let released = chunk.is_none();
         let output = Batch {
             owned: chunk,
@@ -242,7 +235,7 @@ impl<R: roles::Protocol, P: ReceivePool> Policy<Tls<R, P>> for Tls<R, P> {
         } = txn;
         let mut cause = MaybeUninit::uninit();
         let (chunk, mut result) =
-            sealed::read(wire, &mut bytes, recv, slot::raw::Vacant::new(&mut cause));
+            sealed::read(wire, &mut bytes, recv, slot::Vacant::new(&mut cause));
         let plain = bytes.into();
         let (output, released) = match chunk {
             None => (Retained::from_plain(plain), true),

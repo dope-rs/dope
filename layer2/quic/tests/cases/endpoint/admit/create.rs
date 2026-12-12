@@ -64,7 +64,7 @@ fn reject_reuses_slot() {
             .seal(&[0_u8; 1200])
             .expect("Initial");
         recovery::Teardown::new([Id::fixed::<0>()])
-            .try_drive(settings, |core, stop| {
+            .try_drive(settings, |core, stop, [d0], seeds| {
                 let endpoint = plan
                     .bind(
                         Reject {
@@ -73,6 +73,8 @@ fn reject_reuses_slot() {
                             certificates: 0,
                         },
                         core.driver(),
+                        seeds.0,
+                        d0,
                     )
                     .expect("rejecting endpoint");
                 let remote = endpoint.local_addr();

@@ -10,8 +10,9 @@ use crate::{
         endpoint,
         mux::{
             self, auth, builder, manage,
-            router::{Binding, routing::issuer, sealed::phase::PhaseGraph},
+            router::{Binding, Gate, routing::issuer, sealed::phase::PhaseGraph},
         },
+        routing::LocalRoute as _,
     },
     stream,
     wire::packet::long::retry,
@@ -218,7 +219,7 @@ where
         driver: &mut driver::Local<'d>,
         route: A::LocalRoute,
         server: Option<&A::Server>,
-    ) -> Result<(Self, Option<retry::Key>), builder::Failure>
+    ) -> Result<(Self, Gate), builder::Failure>
     where
         A: auth::Mode<
                 'd,
@@ -244,14 +245,19 @@ where
             opening_lifetime: limits.opening_lifetime,
         };
         let table = routes::Table::try_new(slots, &binding).map_err(Failure::Storage)?;
-        let retry = match server.map(A::config) {
-            Some(config)
+        let gate = match (server.map(A::config), binding.route.spread()) {
+            (Some(_), Some((spread, site))) => Gate::Spread(
+                retry::Key::try_new().map_err(Failure::Retry)?,
+                Box::new(spread),
+                site,
+            ),
+            (Some(config), None)
                 if config.0.security.require_address_validation
                     && config.0.security.retry_token_secret.is_some() =>
             {
-                Some(retry::Key::try_new().map_err(Failure::Retry)?)
+                Gate::Token(retry::Key::try_new().map_err(Failure::Retry)?)
             }
-            _ => None,
+            (Some(_), None) | (None, _) => Gate::Open,
         };
         let mut state = Self {
             binding,
@@ -269,6 +275,6 @@ where
             lifecycle: manage::State::default(),
         };
         state.outgoing.cache.gso = limits.gso;
-        Ok((state, retry))
+        Ok((state, gate))
     }
 }

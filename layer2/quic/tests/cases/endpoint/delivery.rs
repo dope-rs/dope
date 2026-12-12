@@ -49,7 +49,7 @@ fn deferred_reset() {
     let socket = Socket::bind(BIND).expect("peer socket");
     socket.nonblock(true);
     recovery::Teardown::new([Id::fixed::<0>()])
-        .try_drive(settings, |core, stop| {
+        .try_drive(settings, |core, stop, [d0], seeds| {
             let deadline = core
                 .driver_ref()
                 .clock()
@@ -58,7 +58,9 @@ fn deferred_reset() {
                 .expect("deadline");
             let defer = Defer::default();
             let state = Rc::clone(&defer.state);
-            let endpoint = plan.bind(defer, core.driver()).expect("install");
+            let endpoint = plan
+                .bind(defer, core.driver(), seeds.0, d0)
+                .expect("install");
             let remote = endpoint.local_addr();
             PROPAGATE
                 .run(core, endpoint, TIMEOUT, |app| {
@@ -235,7 +237,7 @@ fn batched_events() {
     let socket = Socket::bind(BIND).expect("peer socket");
     socket.nonblock(true);
     recovery::Teardown::new([Id::fixed::<0>()])
-        .try_drive(settings, |core, stop| {
+        .try_drive(settings, |core, stop, [d0], seeds| {
             let deadline = core
                 .driver_ref()
                 .clock()
@@ -244,7 +246,9 @@ fn batched_events() {
                 .expect("deadline");
             let defer = Defer::default();
             let state = Rc::clone(&defer.state);
-            let endpoint = plan.bind(defer, core.driver()).expect("install");
+            let endpoint = plan
+                .bind(defer, core.driver(), seeds.0, d0)
+                .expect("install");
             let remote = endpoint.local_addr();
             PROPAGATE
                 .run(core, endpoint, TIMEOUT, |app| {

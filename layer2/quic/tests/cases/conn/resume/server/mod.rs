@@ -339,7 +339,7 @@ fn early_replay_and_tickets() {
                     Vec::new()
                 };
                 recovery::Teardown::new([route::Id::fixed::<0>()])
-                    .try_drive(settings, |core, stop| {
+                    .try_drive(settings, |core, stop, [d0], seeds| {
                         let mut relaylog = relay::Events::default();
                         let exhaust = (resumed && limit == Some(4)) || close;
                         let (endpoint, bound) = {
@@ -352,7 +352,7 @@ fn early_replay_and_tickets() {
                                 &pool
                             };
                             let endpoint = plan
-                                .bind(BIND, target, &mut relaylog, driver)
+                                .bind(BIND, target, &mut relaylog, driver, seeds.0, d0)
                                 .expect("same native server authority");
                             (endpoint, bound)
                         };

@@ -46,7 +46,7 @@ impl Id {
     }
 
     pub const fn number(self) -> u64 {
-        self.get() >> 2
+        self.get() >> stream::Kind::BITS
     }
 
     pub const fn kind(self) -> stream::Kind {

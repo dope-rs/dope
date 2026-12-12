@@ -37,7 +37,7 @@ impl Prefix {
 
 impl Codec for Prefix {
     type Staging = staging::Buffered;
-    type State<'d> = ();
+    type State<'d, P: resident::Payer> = ();
     type Storage<S> = S;
 
     fn staging(&self) -> <Self::Staging as staging::Policy>::Spec {
@@ -45,7 +45,7 @@ impl Codec for Prefix {
         Plan::new(MAX_FRAME.min(WARM), MAX_FRAME)
     }
 
-    fn input<'d, S>(&self, source: S, _: resident::Budget<'d>) -> (S, ()) {
+    fn input<'d, S, P: resident::Payer>(&self, source: S, _: resident::Budget<'d, P>) -> (S, ()) {
         (source, ())
     }
 }

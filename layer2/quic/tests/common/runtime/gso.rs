@@ -1,9 +1,9 @@
+use crate::common::routes;
 use crate::common::suite::drive::{Step, WAIT};
 use crate::common::{PooledClient, recovery, retry, runtime::Error, suite::peers::tls};
 use dope::core::{
     driver::{route, schedule::clock},
     executor::{
-        Build as _,
         drive::clock::{Bound, Span},
         session::{self, PROPAGATE},
     },
@@ -31,7 +31,7 @@ use dope_quic::{
     },
     stream::release,
 };
-use dope_test::harness::scenario::TIMEOUT;
+use dope_test::harness::{Executor, scenario::TIMEOUT};
 use o3::buffer::hold::evidence;
 use std::{net::SocketAddr, pin::Pin, time::Duration};
 
@@ -286,19 +286,19 @@ impl Pair<'_, '_, '_> {
             retry::Events::settings(32, (serve.as_ref(), dial.as_ref())).map_err(Error::Claim)?;
         let mut teardown =
             recovery::Teardown::new([route::Id::fixed::<0>(), route::Id::fixed::<1>()]);
-        let output = ().run(
-            settings,
-            (),
-            (),
-            &mut teardown,
-            |(), _, core| {
+        let native =
+            Executor((), settings).try_run(&mut teardown, |core, [d0, d1]: &mut [_; 2], seed| {
+                let seeds = routes(seed);
                 let mut srv_log = Events::default();
                 let mut cli_log = Events::default();
                 let (server, client) = {
                     let driver = core.driver();
                     (
-                        serve.bind(&mut srv_log, driver).map_err(Error::Bind)?,
-                        dial.bind(&mut cli_log, driver).map_err(Error::Bind)?,
+                        serve
+                            .bind(&mut srv_log, driver, seeds.0, d0)
+                            .map_err(Error::Bind)?,
+                        dial.bind(&mut cli_log, driver, seeds.1, d1)
+                            .map_err(Error::Bind)?,
                     )
                 };
                 let bound: Bound<Span> = budget.into();
@@ -356,9 +356,8 @@ impl Pair<'_, '_, '_> {
                     }),
                     Err(error) => Err(error),
                 })
-            },
-            crate::assert_session,
-        );
+            });
+        let output = crate::assert_session(native);
         teardown.verify().map_err(Error::Retire)?;
         output
     }

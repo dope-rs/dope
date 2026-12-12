@@ -58,7 +58,7 @@ impl<B: buffer::Residency, R> buffer::Residency for Packet<B, R> {
 
 pub struct Receipt<'r, K> {
     pub key: K,
-    pub slot: ring::Lease<'r, (K, send::Outcome)>,
+    pub slot: ring::Permit<'r, (K, send::Outcome)>,
 }
 
 impl<K> Observe<send::Outcome> for Receipt<'_, K> {

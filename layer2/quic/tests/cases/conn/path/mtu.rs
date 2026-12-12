@@ -131,7 +131,7 @@ fn connect(case: Case) {
     socket.nonblock(true);
     let address = socket.local_addr().expect("server address");
     Teardown::new([route::Id::fixed::<0>()])
-        .try_drive(settings, |core, stop| {
+        .try_drive(settings, |core, stop, [d0], seeds| {
             let deadline = core
                 .driver_ref()
                 .clock()
@@ -139,7 +139,7 @@ fn connect(case: Case) {
                 .try_add(TIMEOUT)
                 .expect("connection deadline");
             let endpoint = plan
-                .bind::<_, owner::Owned>(Auth::default(), core.driver())
+                .bind::<_, owner::Owned>(Auth::default(), core.driver(), seeds.0, d0)
                 .expect("client endpoint");
             let remote = endpoint.local_addr();
             session::PROPAGATE

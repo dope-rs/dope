@@ -94,7 +94,7 @@ fn routes_bounded_cids() {
     let settings =
         Events::settings(32, (serve.as_ref(), dial.as_ref())).expect("actual endpoint claims");
     Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()])
-        .try_drive(settings, |core, stop| {
+        .try_drive(settings, |core, stop, [d0, d1], seeds| {
             let capture = Capture::default();
             let incoming = Rc::clone(&capture.events);
             let outlog = Capture::<1>::default();
@@ -103,8 +103,11 @@ fn routes_bounded_cids() {
             let (server, client) = {
                 let driver = core.driver();
                 (
-                    serve.bind(capture, driver).expect("native server"),
-                    dial.bind(outlog, driver).expect("native client"),
+                    serve
+                        .bind(capture, driver, seeds.0, d0)
+                        .expect("native server"),
+                    dial.bind(outlog, driver, seeds.1, d1)
+                        .expect("native client"),
                 )
             };
             let peer = server.local_addr();

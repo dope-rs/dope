@@ -91,9 +91,11 @@ fn check(widths: &[usize], targets: usize, lengths: &[usize], lost: usize) {
         server::Plan::<0, receive::Copied>::new(BIND, server, options, limits).expect("server");
     let settings = retry::Events::settings(32, plan.as_ref()).expect("native claims");
     recovery::Teardown::new([Id::fixed::<0>()])
-        .try_drive(settings, |core, stop| {
+        .try_drive(settings, |core, stop, [d0], seeds| {
             let mut events = Events::default();
-            let server = plan.bind(&mut events, core.driver()).expect("bound server");
+            let server = plan
+                .bind(&mut events, core.driver(), seeds.0, d0)
+                .expect("bound server");
             session::PROPAGATE
                 .run(core, server, TIMEOUT, |app| {
                     let remote = app.inspect().get_ref().local_addr();

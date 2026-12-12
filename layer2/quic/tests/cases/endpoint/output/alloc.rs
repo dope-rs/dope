@@ -32,21 +32,24 @@ fn retains_output_failure() {
         let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
         let mut report = Reports::new(settings, [Id::fixed::<1>()]);
         let result = Executor(source, settings)
-            .try_run(&mut report, |core| {
+            .try_run(&mut report, |core, domains, seed| {
+                use crate::common::routes;
+                let route = routes(seed).1;
                 let mut events = Events::default();
                 let result: Result<
                     endpoint::Endpoint<'_, 1, &mut Events<'_, 1>>,
                     endpoint::BindError,
                 > = match budget {
                     None => {
-                        let (result, allocs) =
-                            Tracker::count(|| plan.bind(&mut events, core.driver()));
+                        let (result, allocs) = Tracker::count(|| {
+                            plan.bind(&mut events, core.driver(), route, domains)
+                        });
                         count = allocs;
                         result
                     }
-                    Some(budget) => {
-                        Tracker::fail_after(budget, || plan.bind(&mut events, core.driver()))
-                    }
+                    Some(budget) => Tracker::fail_after(budget, || {
+                        plan.bind(&mut events, core.driver(), route, domains)
+                    }),
                 };
                 let result = result.map(drop);
                 assert!(events.error.is_none(), "{:?}", events.error);

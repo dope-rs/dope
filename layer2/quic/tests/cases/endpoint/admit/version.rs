@@ -84,10 +84,10 @@ fn server_negotiates() {
         let socket = Socket::bind(BIND).expect("peer socket");
         socket.nonblock(true);
         recovery::Teardown::new([Id::fixed::<0>()])
-            .try_drive(settings, |core, stop| {
+            .try_drive(settings, |core, stop, [d0], seeds| {
                 let mut events = relay::Events::default();
                 let endpoint = plan
-                    .bind(&mut events, core.driver())
+                    .bind(&mut events, core.driver(), seeds.0, d0)
                     .expect("server endpoint");
                 let remote = endpoint.local_addr();
                 session::PROPAGATE
@@ -271,10 +271,10 @@ fn negotiates_retry() {
         socket.nonblock(true);
         let peer = socket.local_addr().expect("server address");
         recovery::Teardown::new([Id::fixed::<0>()])
-            .try_drive(settings, |core, stop| {
+            .try_drive(settings, |core, stop, [d0], seeds| {
                 let mut events = Counter::default();
                 let endpoint = plan
-                    .bind::<_, owner::Owned>(&mut events, core.driver())
+                    .bind::<_, owner::Owned>(&mut events, core.driver(), seeds.0, d0)
                     .expect("client endpoint");
                 let remote = endpoint.local_addr();
                 session::PROPAGATE

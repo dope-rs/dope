@@ -114,12 +114,12 @@ impl Sink<1> for Vec<retry::Suffix> {
         outer: u32,
         _extra: usize,
     ) -> Result<Option<Self::Packet<'_>>, Admission> {
-        self.try_grow(1).map_err(|error| Admission::Packets {
-            error,
-            requested: 1,
-        })?;
-        // SAFETY: successful growth admitted this slot; its exclusive loan persists.
-        let slot = unsafe { alloc::raw::Vacant::new(self) };
+        let slot = self
+            .try_vacant::<false>()
+            .map_err(|error| Admission::Packets {
+                error,
+                requested: 1,
+            })?;
         let bytes = Vec::try_new(outer as usize).map_err(|error| Admission::Payload {
             error,
             requested: outer as usize,
@@ -166,12 +166,13 @@ impl Sink<1> for (&mut Vec<u8>, &mut Vec<Range<u16>>) {
         outer: u32,
         _extra: usize,
     ) -> Result<Option<Self::Packet<'_>>, Admission> {
-        self.1.try_grow(1).map_err(|error| Admission::Segments {
-            error,
-            requested: 1,
-        })?;
-        // SAFETY: the original segment Vec admitted one slot and stays borrowed.
-        let slot = unsafe { alloc::raw::Vacant::new(&mut *self.1) };
+        let slot = self
+            .1
+            .try_vacant::<false>()
+            .map_err(|error| Admission::Segments {
+                error,
+                requested: 1,
+            })?;
         self.0
             .try_grow(outer as usize)
             .map_err(|error| Admission::Payload {
@@ -194,8 +195,7 @@ impl Sink<1> for (&mut Vec<u8>, &mut Vec<Range<u16>>) {
         let suffix = unsafe {
             slice::from_raw_parts_mut(bytes.spare_capacity_mut().as_mut_ptr(), outer as usize)
         };
-        // SAFETY: written starts at zero and counts only this admitted u16 packet extent.
-        unsafe { write::raw::Spare::from_parts(suffix, written) }
+        write::raw::Spare::from_parts(suffix, written)
     }
 
     unsafe fn publish<'storage>(packet: Self::Packet<'storage>, _: &(), [start]: [usize; 1])

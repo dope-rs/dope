@@ -1,13 +1,11 @@
 use std::{mem, num::NonZero, ops::ControlFlow};
 
+use dope::manifold::service::address::Set;
 use o3::depot::array::init;
 
 use crate::{
     lookup::error,
-    query::{
-        answer::{addr, reply},
-        family,
-    },
+    query::{answer::reply, family},
     wire::{packet, records},
 };
 
@@ -77,13 +75,11 @@ impl<'storage, 'id> Chain<'storage, 'id> {
         Some((bit, edge))
     }
 
-    pub(super) fn resolve<'packet, const N: usize>(
+    fn follow(
         &self,
-        packet: packet::Bound<'packet, 'id>,
-        answers: packet::raw::Answers<'id>,
+        packet: packet::Bound<'_, 'id>,
         question: (packet::Name<'id>, &crate::host::Name),
-        family: family::Version,
-    ) -> Result<reply::Reply<'packet, N>, error::Malformed> {
+    ) -> Result<Result<(Current<'id>, u32, reply::Hops), usize>, error::Malformed> {
         let (qname, name) = question;
         let mut owner = Current::Expected(qname);
         let mut ttl = u32::MAX;
@@ -130,24 +126,38 @@ impl<'storage, 'id> Chain<'storage, 'id> {
                 owner = Current::Wire(edge.target);
             };
             if let Some(actual) = exceeded {
+                return Ok(Err(actual));
+            }
+        }
+        Ok(Ok((owner, ttl, hops)))
+    }
+
+    pub(super) fn resolve<'packet, F: family::Address, const N: usize>(
+        &self,
+        packet: packet::Bound<'packet, 'id>,
+        answers: packet::raw::Answers<'id>,
+        question: (packet::Name<'id>, &crate::host::Name),
+    ) -> Result<reply::Reply<'packet, F, N>, error::Malformed> {
+        let (owner, ttl, hops) = match self.follow(packet, question)? {
+            Ok(end) => end,
+            Err(actual) => {
                 return Ok(reply::Reply::Malformed(error::Malformed::AliasHops {
                     actual,
                     maximum: reply::MAX_ALIAS_HOPS,
                 }));
             }
-        }
-
-        let mut values = addr::Addresses::new(family);
+        };
+        let (_, name) = question;
+        let mut values = Set::<F, N>::default();
         let mut min = ttl;
         for record in answers.records(packet) {
-            if record.is_in(family.kind()) {
+            if record.is_in(F::VERSION.kind()) {
                 if !owner.matches(packet, record.owner(), name)? {
                     continue;
                 }
-                if let Err(err) = values
-                    .try_insert(record.data.slice(packet))
-                    .map_err(error::Malformed::Address)?
-                {
+                let address =
+                    F::try_decode(record.data.slice(packet)).map_err(error::Malformed::Address)?;
+                if let Err(err) = values.try_insert(address) {
                     return Ok(reply::Reply::Capacity { actual: err.actual });
                 }
                 min = min.min(record.ttl());
@@ -155,7 +165,7 @@ impl<'storage, 'id> Chain<'storage, 'id> {
                 owner.matches(packet, record.owner(), name)?;
             }
         }
-        if !values.is_empty() {
+        if !values.as_slice().is_empty() {
             return Ok(reply::Reply::Addresses {
                 values,
                 ttl: min,

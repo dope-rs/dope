@@ -48,7 +48,7 @@ fn retains_scalar_failure() {
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let stop = Rc::new(Cell::new(Some(stop)));
     recovery::Teardown::new([Id::fixed::<SERVER_ROUTE>(), Id::fixed::<CLIENT_ROUTE>()])
-        .try_run(Executor(source, config), |core| {
+        .try_run(Executor(source, config), |core, [d0, d1], seeds| {
             let srv = Rc::new(Events::default());
             let cli = Rc::new(Events::default());
             let srv_net = Observed::default();
@@ -64,7 +64,7 @@ fn retains_scalar_failure() {
                     .now()
                     .try_add(Duration::from_secs(2))
                     .expect("fixture deadline");
-                let socket = server.prepare(driver).expect("bound server");
+                let socket = server.prepare(driver, seeds.0, d0).expect("bound server");
                 let server = endpoint::Endpoint::new(
                     socket,
                     Capture {
@@ -98,6 +98,8 @@ fn retains_scalar_failure() {
                             network: cli_net.clone(),
                         },
                         driver,
+                        seeds.1,
+                        d1,
                     )
                     .expect("bound client");
                 (server, client, timeout)

@@ -10,6 +10,7 @@ const ROOT_DOMAIN: Domain = Namespace::new(*b"quic\0mux").fixed();
 const CID_LANE: u64 = u64::from_be_bytes(*b"quic-cid");
 const PATH_LANE: u64 = u64::from_be_bytes(*b"quic-pth");
 const RESET_LANE: u64 = u64::from_be_bytes(*b"resetpkt");
+const TOKEN_LANE: u64 = u64::from_be_bytes(*b"quic-tok");
 
 pub struct Quic;
 
@@ -45,6 +46,7 @@ pub trait Source {
     fn hash_seed<const LANE: u64>(&self) -> random::HashSeed;
     fn cid<T: routing::PeerRoute>(&mut self, route: T) -> Option<cid::Id>;
     fn challenge(&mut self) -> Option<[u8; 8]>;
+    fn nonce(&mut self) -> Option<[u8; 8]>;
     fn reset(&mut self, output: &mut [u8]) -> Result<(), Exhausted>;
 }
 
@@ -101,6 +103,11 @@ impl<R: random::Entropy<Quic>> Source for Issuer<R> {
     fn challenge(&mut self) -> Option<[u8; 8]> {
         let input = self.take()?;
         Some(self.root.permute::<PATH_LANE>(input).into_bytes())
+    }
+
+    fn nonce(&mut self) -> Option<[u8; 8]> {
+        let input = self.take()?;
+        Some(self.root.permute::<TOKEN_LANE>(input).into_bytes())
     }
 
     fn reset(&mut self, output: &mut [u8]) -> Result<(), Exhausted> {

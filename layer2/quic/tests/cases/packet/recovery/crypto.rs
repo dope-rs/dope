@@ -132,10 +132,10 @@ fn recovers_key_phases() {
         socket.nonblock(true);
         let address = socket.local_addr().expect("peer address");
         Teardown::new([Id::fixed::<0>()])
-            .try_drive(settings, |core, stop| {
+            .try_drive(settings, |core, stop, [d0], seeds| {
                 let bound: Bound<Span> = Duration::from_secs(30).into();
                 let endpoint = plan
-                    .bind(Auth::default(), core.driver())
+                    .bind(Auth::default(), core.driver(), seeds.0, d0)
                     .expect("bound endpoint");
                 let remote = endpoint.local_addr();
                 session::PROPAGATE
