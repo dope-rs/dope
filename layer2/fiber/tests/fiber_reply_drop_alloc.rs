@@ -7,11 +7,14 @@ use dope_test::{alloc, reclaim::Events};
 
 pub mod common;
 
-use std::{array, hint, mem, pin, ptr, task::Poll};
+use std::{array, hint, mem, ptr, task::Poll};
 
 use dope_fiber::reply::recv;
 use dope_test::alloc::Tracker;
-use o3::{base::cell::brand, mem::slot::raw::Vacant};
+use o3::{
+    base::cell::{brand, region},
+    mem::slot::Vacant,
+};
 use support::{Counted, Drops, Maintenance};
 
 use crate::common::storage::replies::*;
@@ -24,7 +27,8 @@ fn drop_allocates_none() {
     let drops = Drops::new();
     let mut measure = None;
 
-    brand::Identity::scope_pinned(pin::pin!(()), |_, (mut token, mut issue), _| {
+    region::Seed::scope(&mut (), |seed, ()| {
+        let (_, (mut token, mut issue)) = brand::Identity::claim(seed);
         let layout = support::layout(1, 4, [[4, 1, 4]; 2]).expect("reply layout");
         {
             let arena = Counted::try_arena(layout, token.proof()).expect("reply arena");
@@ -60,7 +64,7 @@ fn mixed_lanes_release() {
     let mut reports = Events(Vec::with_capacity(1));
 
     Executor((), Config::for_profile::<Throughput>())
-        .try_run(&mut reports, |session| {
+        .try_run(&mut reports, |session, _: &mut (), _| {
             let (token, issue) = session.driver().regions_mut();
             let proof = token.proof();
             let layout = support::layout(2, 2, [[6; 3], [3; 3]]).expect("reply layout");
@@ -173,7 +177,7 @@ fn owner_holds_credits() {
         let mut reports = Events(Vec::with_capacity(1));
 
         Executor((), Config::for_profile::<Throughput>())
-            .try_run(&mut reports, |session| {
+            .try_run(&mut reports, |session, _: &mut (), _| {
                 let (token, issue) = session.driver().regions_mut();
                 let proof = token.proof();
                 let layout = support::layout(1, if forget { 1 } else { 4 }, [[4, 1, 4]; 2])
@@ -258,7 +262,8 @@ fn batch_drops_before_pool() {
         let drops = Drops::new();
         let mut measure = None;
 
-        brand::Identity::scope_pinned(pin::pin!(()), |_, (mut token, mut issue), _| {
+        region::Seed::scope(&mut (), |seed, ()| {
+            let (_, (mut token, mut issue)) = brand::Identity::claim(seed);
             let layout = support::layout(1, 4, [[4, 1, 4]; 2]).expect("reply layout");
             {
                 let arena = Counted::try_arena(layout, token.proof()).expect("reply arena");
@@ -314,7 +319,8 @@ fn scalar_nodes_return_data() {
     let bytes = hint::black_box(SCALAR);
     let layout = Layout::new(support::capacity(1, 3, 1, 96, 2), support::limit(1, 96, 2))
         .expect("reply layout");
-    brand::Identity::scope_pinned(pin::pin!(()), |_, (mut token, mut issue), _| {
+    region::Seed::scope(&mut (), |seed, ()| {
+        let (_, (mut token, mut issue)) = brand::Identity::claim(seed);
         {
             let arena = reply::raw::Storage::<Scalar<'_>, Bytes>::try_new(layout, token.proof())
                 .expect("reply storage")

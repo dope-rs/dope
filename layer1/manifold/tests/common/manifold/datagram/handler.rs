@@ -1,13 +1,13 @@
 use {
     crate::common::manifold::datagram::{
-        Error,
+        Error, Packet,
         budget::{
             self,
             capacity::{Capacity, Stage},
             shutdown,
         },
         expected,
-        owners::{Event, FailingSend, Reinstall},
+        owners::{Event, FailingSend, Sequence},
     },
     dope_core::{
         dope_sys::io::reactor::event::Report,
@@ -28,8 +28,7 @@ use {
     dope_manifold::{
         app::creation,
         network::datagram::{
-            GSO_LIMITS, Prepared, RejectCause,
-            packet::{self, Packet},
+            GSO_LIMITS, Prepared, RejectCause, packet,
             plan::{Config, Plan},
             send::{self, Outcome, Payload},
             socket::{self, Step},
@@ -40,7 +39,8 @@ use {
         signals::{Gate, Progress as _},
     },
     o3::{
-        buffer::{Residency as _, storage::provided::account},
+        base::{cell::region, num::Epoch},
+        buffer::{Residency as _, resident::Domain, storage::provided::account},
         mem::{Rejected, slot},
     },
     std::{
@@ -59,37 +59,39 @@ pub struct Busy {
     pub rejected: Gate,
 }
 
-pub enum State<'a, 'd> {
+pub enum State<'a, 'd, const ID: u8 = 0> {
     Idle(Gate),
     Expected(expected::Expected<'a>),
-    Exhaustion(expected::Exhaustion<'d>),
+    Exhaustion(expected::Exhaustion<'d, ID>),
     Busy(Busy),
     Capacity(Capacity),
-    Retained(budget::Receive<'d>),
-    Backlog(budget::Backlog<'a, 'd>),
+    Retained(budget::Receive<'d, ID>),
+    Backlog(budget::Backlog<'a, 'd, ID>),
     Shutdown(shutdown::State),
-    Failing(FailingSend<'d>),
-    Reinstallation(Reinstall<'a, 'd>),
+    Failing(FailingSend<'d, ID>),
+    Sequence(Sequence<'a, 'd, ID>),
 }
 
 #[pin_project::pin_project]
-pub struct Handler<'a, 'd> {
+pub struct Handler<'a, 'd, const ID: u8 = 0> {
     #[pin]
-    socket: socket::raw::State<'d, KeyTag<0>, Vec<u8>>,
-    state: State<'a, 'd>,
+    socket: socket::raw::State<'d, KeyTag<ID>, Vec<u8>>,
+    state: State<'a, 'd, ID>,
     errors: &'a Cell<Vec<Error>>,
 }
 
-impl<'a, 'd> Handler<'a, 'd> {
+impl<'a, 'd, const ID: u8> Handler<'a, 'd, ID> {
     pub fn idle(
         gate: Gate,
         addr: SocketAddr,
         errors: &'a Cell<Vec<Error>>,
         driver: &mut driver::Local<'d>,
+        seed: region::Seed<'d, crate::common::Path<ID>>,
+        domains: &'d mut (Domain, Domain),
     ) -> Result<Self, creation::Error> {
         let config = Config::new(1, 0, 1).map_err(creation::Error::Config)?;
         Self::bind(
-            Plan::<KeyTag<0>>::new(config).prepare(driver)?,
+            Plan::<KeyTag<ID>>::new(config).prepare(driver, seed, Epoch::INITIAL, domains)?,
             addr,
             State::Idle(gate),
             errors,
@@ -98,9 +100,9 @@ impl<'a, 'd> Handler<'a, 'd> {
     }
 
     pub fn bind(
-        prepared: Prepared<'d, KeyTag<0>, Vec<u8>>,
+        prepared: Prepared<'d, KeyTag<ID>, Vec<u8>>,
         address: SocketAddr,
-        state: State<'a, 'd>,
+        state: State<'a, 'd, ID>,
         errors: &'a Cell<Vec<Error>>,
         driver: &mut driver::Local<'d>,
     ) -> Result<Self, creation::Error> {
@@ -116,17 +118,17 @@ impl<'a, 'd> Handler<'a, 'd> {
     }
 }
 
-impl<'d> executor::raw::Layout<'d> for Handler<'_, 'd> {
-    type Scope = PhantomData<KeyTag<0>>;
+impl<'d, const ID: u8> executor::raw::Layout<'d> for Handler<'_, 'd, ID> {
+    type Scope = PhantomData<KeyTag<ID>>;
     type ParkPlan = ();
 }
 
 // SAFETY: the socket remains pinned until terminal completion or native quiescence.
-unsafe impl<'d> lending::raw::Resume<'d> for Handler<'_, 'd> {}
+unsafe impl<'d, const ID: u8> lending::raw::Resume<'d> for Handler<'_, 'd, ID> {}
 
 // SAFETY: this root owns the exact socket and its submitted storage through finish.
-unsafe impl<'d> executor::raw::App<'d> for Handler<'_, 'd> {
-    const ROUTES: settings::Routes = settings::Routes::singleton::<KeyTag<0>>();
+unsafe impl<'d, const ID: u8> executor::raw::App<'d> for Handler<'_, 'd, ID> {
+    const ROUTES: settings::Routes = settings::Routes::singleton::<KeyTag<ID>>();
     const WAKE_ROUTES: settings::Routes = Self::ROUTES;
     const PARK: bool = true;
 
@@ -240,7 +242,7 @@ unsafe impl<'d> executor::raw::App<'d> for Handler<'_, 'd> {
     where
         'd: 'driver + 'turn,
     {
-        if target.route() != <KeyTag<0> as Tag>::ROUTE {
+        if target.route() != <KeyTag<ID> as Tag>::ROUTE {
             return ControlFlow::Continue(());
         }
         owner.project().socket.receive().resume();
@@ -285,11 +287,11 @@ unsafe impl<'d> executor::raw::App<'d> for Handler<'_, 'd> {
     }
 }
 
-impl<'d> State<'_, 'd> {
+impl<'d, const ID: u8> State<'_, 'd, ID> {
     fn packet<'turn>(
         &mut self,
-        received: Result<(SocketAddr, Packet<'turn, 'd>), ReceiveError>,
-        socket: Pin<&mut socket::raw::State<'d, KeyTag<0>, Vec<u8>>>,
+        received: Result<(SocketAddr, Packet<'turn, 'd, ID>), ReceiveError>,
+        socket: Pin<&mut socket::raw::State<'d, KeyTag<ID>, Vec<u8>>>,
     ) -> Result<(), Error> {
         use o3::buffer::raw::Freeze as _;
 
@@ -298,7 +300,7 @@ impl<'d> State<'_, 'd> {
             Err(error) => {
                 match self {
                     Self::Expected(this) => assert_eq!(Some(error), this.failure.take()),
-                    Self::Reinstallation(this) => this.received.push(Err(error)),
+                    Self::Sequence(this) => this.received.push(Err(error)),
                     _ => return Err(Error::Receive(error)),
                 }
                 return Ok(());
@@ -391,7 +393,7 @@ impl<'d> State<'_, 'd> {
                 drop(packet);
                 this.hit();
             }
-            Self::Reinstallation(this) => {
+            Self::Sequence(this) => {
                 drop(packet);
                 this.received.push(Ok(source));
             }
@@ -401,7 +403,7 @@ impl<'d> State<'_, 'd> {
 
     fn produce(
         &mut self,
-        mut socket: Pin<&mut socket::raw::State<'d, KeyTag<0>, Vec<u8>>>,
+        mut socket: Pin<&mut socket::raw::State<'d, KeyTag<ID>, Vec<u8>>>,
         now: clock::Moment<'d>,
         work: app::Work<'_, 'd>,
     ) -> Result<(), Error> {
@@ -530,15 +532,30 @@ impl<'d> State<'_, 'd> {
                 assert!(this.active.queued.replace(owner).is_none());
                 assert!(this.prior.queued.replace(owner) != Some(owner));
             }
-            Self::Reinstallation(this)
-                if this.current.queued.is_none() && this.current.flight.is_none() =>
-            {
-                let owner = socket
-                    .queue_to(vec![3], this.addr)
-                    .map_err(|error| Error::Rejected(error.cause()))?;
-                assert!(!this.queued.contains(&owner), "queued identity reused");
-                this.queued.push(owner);
-                this.current.queued = Some(owner);
+            Self::Sequence(this) if this.is_ready() => {
+                let empty = this.last && this.settled.hits() == 1;
+                if !empty {
+                    let first = socket.as_mut().queue_to(vec![1], this.addr);
+                    assert!(first.is_ok(), "last identity must remain usable");
+                    let owner = first.map_err(|error| Error::Rejected(error.cause()))?;
+                    assert!(!this.queued.contains(&owner), "queued identity reused");
+                    this.queued.push(owner);
+                    this.current.queued = Some(owner);
+                }
+                if this.last {
+                    for _ in 0..=usize::from(empty) {
+                        assert!(matches!(
+                            socket
+                                .as_mut()
+                                .queue_to(vec![2], this.addr)
+                                .map_err(|error| error.into_parts().1),
+                            Err(RejectCause::IdentityExhausted)
+                        ));
+                    }
+                    if empty {
+                        this.settled.hit();
+                    }
+                }
             }
             _ => {}
         }
@@ -547,7 +564,7 @@ impl<'d> State<'_, 'd> {
 
     fn settle(
         &mut self,
-        owner: send::Owner<'d, KeyTag<0>>,
+        owner: send::Owner<'d, KeyTag<ID>>,
         outcome: Outcome,
         payload: slot::Occupied<'_, Payload<Vec<u8>>>,
         at: clock::Moment<'d>,
@@ -587,8 +604,8 @@ impl<'d> State<'_, 'd> {
                 });
                 this.settled.hit();
             }
-            Self::Reinstallation(this) => {
-                let expected = this.current.flight.ok_or(Error::Flight)?;
+            Self::Sequence(this) => {
+                let expected = this.current.flight.take().ok_or(Error::Flight)?;
                 assert!(owner == send::Owner::Flight(expected));
                 assert!(matches!(outcome, Outcome::Sent(_)));
                 this.settled.hit();
@@ -598,14 +615,14 @@ impl<'d> State<'_, 'd> {
         Ok(())
     }
 
-    fn transfer(&mut self, transfer: send::Transfer<'d, KeyTag<0>>) {
+    fn transfer(&mut self, transfer: send::Transfer<'d, KeyTag<ID>>) {
         match self {
             Self::Failing(this) => {
                 assert!(this.active.queued.take() == Some(transfer.queued()));
                 assert!(this.active.flight.replace(transfer.flight()).is_none());
                 assert!(this.prior.flight.replace(transfer.flight()) != Some(transfer.flight()));
             }
-            Self::Reinstallation(this) => {
+            Self::Sequence(this) => {
                 assert!(this.current.queued.take() == Some(transfer.queued()));
                 let owner = transfer.flight();
                 assert!(!this.flights.contains(&owner), "flight identity reused");
@@ -637,9 +654,7 @@ impl<'d> State<'_, 'd> {
                     && this.active.queued.is_none()
                     && this.active.flight.is_none()
             }
-            Self::Reinstallation(this) => {
-                this.current.queued.is_none() && this.current.flight.is_none()
-            }
+            Self::Sequence(this) => this.is_ready(),
             _ => false,
         }
     }

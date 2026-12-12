@@ -38,7 +38,7 @@ pub(in crate::client::conn::engine) fn poll<'w, 'd: 'w, ID, N, S, E, X, F>(
     ID: Identity + 'd,
     N: app::Application<'w, 'd, E::Wire, ID>,
     N::Failure: fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>,
-    S: attempt::Control<'d, E::Transport, ID>,
+    S: attempt::Retire<'d, E::Transport, ID>,
     S::Error: attempt::Report<'w, 'd, E::Wire, ID, N, S::Receipt>,
     S::Mode: Finalize<'w, 'd, E::Wire, ID, N, S, E::Transport>,
     E: env::Spec,
@@ -69,7 +69,7 @@ fn expire_book<'w, 'd: 'w, ID, N, S, E, X, F>(
     ID: Identity + 'd,
     N: app::Application<'w, 'd, E::Wire, ID>,
     N::Failure: fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>,
-    S: attempt::Control<'d, E::Transport, ID>,
+    S: attempt::Retire<'d, E::Transport, ID>,
     S::Error: attempt::Report<'w, 'd, E::Wire, ID, N, S::Receipt>,
     S::Mode: Finalize<'w, 'd, E::Wire, ID, N, S, E::Transport>,
     E: env::Spec,
@@ -87,7 +87,7 @@ fn expire_book<'w, 'd: 'w, ID, N, S, E, X, F>(
         let key = item.key();
         let kind = item.kind();
         let pool = &mut peers.links.pool;
-        let keys = *pool.keys;
+        let keys = pool.keys;
         let (slab, io) = pool.parts();
         let Ok(mut row) = slab.try_row(key) else {
             item.clear();

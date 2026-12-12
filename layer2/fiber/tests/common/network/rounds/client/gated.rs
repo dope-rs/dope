@@ -13,6 +13,7 @@ use o3::{
     buffer,
     buffer::{
         hold,
+        storage::provided,
         write::{
             consume,
             consume::{Consume, scope},
@@ -40,53 +41,71 @@ impl Drop for Wire {
     }
 }
 
-pub struct Cursor<'d> {
-    pub(crate) view: crate::common::Received<'d>,
-    pub(crate) probe: Rc<Probe>,
+pub struct Cursor<'d, A: provided::raw::Bill = provided::raw::Open> {
+    probe: Release,
+    view: Received<'d, A>,
 }
 
-impl Drop for Cursor<'_> {
+struct Release(Rc<Probe>);
+
+impl Drop for Release {
     fn drop(&mut self) {
-        self.probe.released.set(self.probe.released.get() + 1);
+        self.0.released.set(self.0.released.get() + 1);
+    }
+}
+
+impl<'w, 'd: 'w> receive::Source<'w, 'd> for Cursor<'d> {
+    type Billed<A: provided::raw::Bill + 'w> = Cursor<'d, A>;
+
+    fn bill<A: provided::raw::Bill + 'w, G>(self, guard: G) -> (Cursor<'d, A>, G) {
+        (
+            Cursor {
+                probe: self.probe,
+                view: self.view.bill(),
+            },
+            guard,
+        )
     }
 }
 
 // SAFETY: the default admits the Lease slice; consumption preserves its exact suffix.
-unsafe impl<'d> receive::raw::Cursor<'d> for Cursor<'d> {}
+unsafe impl<'d, A: provided::raw::Bill> receive::raw::Cursor<'d> for Cursor<'d, A> {}
 
-impl transfer::Length for Cursor<'_> {
+impl<A: provided::raw::Bill> transfer::Length for Cursor<'_, A> {
     fn len(&self) -> transfer::Len {
         Length::len(&self.view)
     }
 }
 
-impl buffer::Residency for Cursor<'_> {
+impl<A: provided::raw::Bill> buffer::Residency for Cursor<'_, A> {
     fn resident(&self) -> usize {
         0
     }
 }
 
 // SAFETY: the cursor exposes the same borrowed slice; default retention only copies it.
-unsafe impl<'d> hold::raw::Retain<'d> for Cursor<'d> {}
+unsafe impl<'d, A: provided::raw::Bill> hold::raw::Retain<'d> for Cursor<'d, A> {
+    type Payer = A::Payer;
+}
 
-impl AsRef<[u8]> for Cursor<'_> {
+impl<A: provided::raw::Bill> AsRef<[u8]> for Cursor<'_, A> {
     fn as_ref(&self) -> &[u8] {
         self.view.as_ref()
     }
 }
 
 // SAFETY: all cursor views expose this same driver's exclusive receive range.
-unsafe impl buffer::raw::Consume for Cursor<'_> {
+unsafe impl<A: provided::raw::Bill> buffer::raw::Consume for Cursor<'_, A> {
     fn consume<const MAX: u32>(prefix: buffer::raw::Input<&mut Self, scope::Prefix<MAX>>) {
         let (owner, end) = prefix.into_parts();
         // SAFETY: projection preserves the exact admitted owner, range and end.
-        <Received<'_> as buffer::raw::Consume>::consume(unsafe {
+        <Received<'_, A> as buffer::raw::Consume>::consume(unsafe {
             buffer::raw::Input::from_parts(&mut owner.view, end)
         });
     }
 }
 
-impl consume::Consume for Cursor<'_> {
+impl<A: provided::raw::Bill> consume::Consume for Cursor<'_, A> {
     fn remaining(&self) -> usize {
         Consume::remaining(&self.view)
     }
@@ -112,7 +131,7 @@ impl receive::Policy<Wire> for Recv {
     where
         'd: 'w;
     type Native<'w, 'd>
-        = receive::Chunk<'w, 'd, Wire, mode::Disabled>
+        = receive::Chunk<'w, 'd, Wire, provided::raw::Open, mode::Disabled>
     where
         'd: 'w;
     type Eof = eof::State;
@@ -157,7 +176,7 @@ impl receive::Policy<Wire> for Recv {
         }
         let held = Cursor {
             view: bytes,
-            probe: Rc::clone(&wire.probe),
+            probe: Release(Rc::clone(&wire.probe)),
         };
         wire.probe.retained.hit();
         Some(receive::Chunk::from_raw(held))

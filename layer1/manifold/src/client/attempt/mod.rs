@@ -9,6 +9,7 @@ use crate::network::{
     conn::{pool, slot::types},
     wire,
 };
+use crate::service::{self, discover, sync};
 pub(crate) use contract::Contract;
 use dope_core::{
     driver::{
@@ -128,6 +129,32 @@ pub trait Control<'d, T: dope_net::Transport, ID: Identity = KeyTag<0>>: Contrac
 
     fn capacity(&self) -> capacity::Count;
     fn is_pending(&self) -> bool;
+}
+
+pub(crate) trait Issue<'d, ID: Identity>: Contract<'d, ID> {
+    fn reported(&self, key: Id<'d, ID>) -> Completion<'_, 'd, ID, Self::Receipt>;
+}
+
+impl<'d, T, R, I, const N: usize, F, ID: Identity> Issue<'d, ID>
+    for service::Pool<'d, ID, T, R, I, N, F>
+where
+    T: dope_net::Transport,
+    R: sync::Policy,
+    I: Eq,
+    F: discover::Driver<'d>,
+{
+    fn reported(&self, key: Id<'d, ID>) -> Completion<'_, 'd, ID> {
+        Completion {
+            key,
+            source: (),
+            owner: marker::PhantomData,
+        }
+    }
+}
+
+pub(crate) trait Retire<'d, T: dope_net::Transport, ID: Identity>:
+    Control<'d, T, ID> + Issue<'d, ID>
+{
     /// Records terminal admission for a live owner and returns its exact error.
     /// The owner remains active until its actual retirement.
     fn rejected(&mut self, key: Id<'d, ID>, error: result::SubmitError) -> result::SubmitError;
@@ -136,7 +163,7 @@ pub trait Control<'d, T: dope_net::Transport, ID: Identity = KeyTag<0>>: Contrac
 }
 
 /// Admits a completed native connection against the current driver-owned state.
-pub(crate) trait Connected<'d, T, ID, M>: Control<'d, T, ID>
+pub(crate) trait Connected<'d, T, ID, M>: Retire<'d, T, ID>
 where
     T: dope_net::Transport,
     ID: Identity,

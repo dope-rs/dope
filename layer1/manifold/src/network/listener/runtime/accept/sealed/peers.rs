@@ -2,19 +2,29 @@ use crate::network::{conn::pool, listener::runtime::accept::Admission};
 use dope_core::driver::route::{Identity, KeyTag, table::conn::Capacity};
 use dope_runtime::random;
 use o3::{
-    alloc::{self, BoxSliceExt as _},
-    depot::{self, map},
+    alloc,
+    base::cell::region,
+    depot::map::{
+        self,
+        keyed::{self, linked},
+    },
 };
-use std::{hash::BuildHasher as _, marker, mem, net, num};
+use std::{hash::BuildHasher as _, mem, net, num};
 
-pub(in crate::network::listener::runtime::accept) struct Full;
+pub struct Full;
 
-pub(in crate::network::listener::runtime::accept) struct Peers<'d, ID: Identity> {
+pub enum Absent {}
+
+pub trait Book<'d, ID: Identity> {
+    fn release(&mut self, admit: Admission<'d, ID>);
+}
+
+type Table<B> = linked::Table<keyed::Slab<Peer, (), 1, true>, Box<[Option<linked::Link>]>, B>;
+
+pub struct Peers<'d, ID: Identity> {
     limit: num::NonZero<u32>,
-    table: map::raw::Flat<Peer, Capacity>,
-    peers: Box<[mem::MaybeUninit<net::IpAddr>]>,
+    table: Table<crate::Lane<'d, ID>>,
     hash: random::HashState<'d>,
-    owner: marker::PhantomData<fn(pool::Key<'d, ID>) -> pool::Key<'d, ID>>,
 }
 
 impl<'d, ID: Identity> Peers<'d, ID> {
@@ -22,72 +32,40 @@ impl<'d, ID: Identity> Peers<'d, ID> {
         capacity: Capacity,
         limit: num::NonZero<u32>,
         hash: random::HashState<'d>,
+        lane: region::Token<crate::Lane<'d, ID>>,
     ) -> Result<Self, alloc::Error> {
         Ok(Self {
             limit,
-            table: map::raw::Flat::try_new(capacity)?,
-            peers: Box::try_uninit(capacity.entries().get())?,
+            table: linked::Table::try_new(map::Plan::from_bounded(capacity.bounded()))?.brand(lane),
             hash,
-            owner: marker::PhantomData,
         })
-    }
-
-    pub(in crate::network::listener::runtime::accept) fn release(
-        &mut self,
-        admit: Admission<'d, ID>,
-    ) {
-        use depot::raw::Compact as _;
-
-        // SAFETY: this affine admission owns the initialized lane until release.
-        let ip = unsafe {
-            self.peers
-                .get_unchecked(admit.0.into_raw() as usize)
-                .assume_init_read()
-        };
-        let hash = self.hash.hash_one(ip);
-        // SAFETY: each admission holds a count in this table for this IP, and
-        // its immutable hash state reproduces the insertion hash until release.
-        let found = unsafe {
-            depot::raw::Proof::new((&mut self.table, admit, hash, |peer: &Peer| peer.ip == ip))
-        };
-        let (mut entry, _) = found.member();
-        match num::NonZero::new(entry.get().connections.get() - 1) {
-            Some(count) => entry.get_mut().connections = count,
-            None => entry.discard(),
-        }
     }
 
     pub(in crate::network::listener::runtime::accept) fn acquire(
         &mut self,
-        key: pool::Key<'d, ID>,
         ip: net::IpAddr,
     ) -> Result<Admission<'d, ID>, Full> {
-        use depot::raw::Compact as _;
-        use map::Entry;
-
-        let hash = self.hash.hash_one(ip);
-        let Some(entry) = self.table.try_entry(hash, |peer| peer.ip == ip) else {
-            return Err(Full);
+        let key = ByIp {
+            hash: self.hash.hash_one(ip),
+            ip,
         };
-        match entry {
-            Entry::Occupied(mut entry) => {
-                let peer = entry.get_mut();
-                if peer.connections >= self.limit {
-                    return Err(Full);
-                }
-                peer.connections = peer.connections.saturating_add(1);
-            }
-            Entry::Vacant(entry) => {
-                entry.insert(Peer {
-                    ip,
-                    connections: num::NonZero::<u32>::MIN,
-                });
-            }
+        match self.table.entry(key) {
+            Ok(map::Entry::Occupied(mut row)) => row.seat(self.limit).map(Admission).ok_or(Full),
+            Ok(map::Entry::Vacant(row)) => Ok(Admission(row.seat(()))),
+            Err(keyed::Full) => Err(Full),
         }
-        let key = pool::Physical::bind(key);
-        // SAFETY: this pool reservation and the peer lanes share the prepared capacity.
-        unsafe { self.peers.get_unchecked_mut(key.into_raw() as usize) }.write(ip);
-        Ok(Admission(key))
+    }
+}
+
+impl<'d, ID: Identity> Book<'d, ID> for Absent {
+    fn release(&mut self, _: Admission<'d, ID>) {
+        match *self {}
+    }
+}
+
+impl<'d, ID: Identity> Book<'d, ID> for Peers<'d, ID> {
+    fn release(&mut self, admit: Admission<'d, ID>) {
+        self.table.leave(admit.0);
     }
 }
 
@@ -97,6 +75,47 @@ const _: () = assert!(
 );
 
 struct Peer {
+    hash: u64,
     ip: net::IpAddr,
-    connections: num::NonZero<u32>,
+    seats: linked::Seats,
+}
+
+impl keyed::Cell for Peer {
+    fn home(&self) -> u64 {
+        self.hash
+    }
+}
+
+impl AsMut<linked::Seats> for Peer {
+    fn as_mut(&mut self) -> &mut linked::Seats {
+        &mut self.seats
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ByIp {
+    hash: u64,
+    ip: net::IpAddr,
+}
+
+impl keyed::Probe<Peer> for ByIp {
+    fn hash(self) -> u64 {
+        self.hash
+    }
+
+    fn same(self, item: &Peer) -> Option<&Peer> {
+        (item.ip == self.ip).then_some(item)
+    }
+}
+
+impl keyed::Key<Peer> for ByIp {
+    type Rest = ();
+
+    fn make(self, (): ()) -> Peer {
+        Peer {
+            hash: self.hash,
+            ip: self.ip,
+            seats: linked::Seats::default(),
+        }
+    }
 }

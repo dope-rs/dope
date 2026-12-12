@@ -376,7 +376,7 @@ fn retained_honors_deadline() {
 
         let mut reports = Reports::<_>::new(settings, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-        Executor((), settings).try_run(&mut reports, |session| {
+        Executor((), settings).try_run(&mut reports, |session, domains, seed| {
             let target = Rc::new(Cell::new(None));
             let hash = random::HashState::new(session.driver(), listener::Domain::DEFAULT);
             let install = listener::Install::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>, _>::new(
@@ -395,10 +395,10 @@ fn retained_honors_deadline() {
             };
             let watch = listener::Watch::new();
             let prepared = install
-                .prepare::<_, _, _>(hash, session.driver())
+                .prepare::<_, _, _>(hash, session.driver(), common::route(seed))
                 .expect("listener installation");
             let listener = prepared
-                .build(logic, &watch, session.driver())
+                .build(logic, &watch, session.driver(), domains)
                 .expect("listener installation");
             let addr = listener.local_addr();
             let start = session.driver().driver_ref().clock().now().into();

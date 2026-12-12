@@ -30,7 +30,6 @@ impl Runtime {
                 settings::Schedule::DEFAULT,
                 settings::FileSlots::fixed::<0, 16>(),
                 settings::Datagram::fixed::<SLOTS, BYTES>().receive(),
-                settings::Domain::fixed::<2>(),
                 settings::Progress::Prompt,
             ),
         }

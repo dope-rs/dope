@@ -1,6 +1,5 @@
 use dope_manifold::network::conn::egress::exec::Fallible;
 use std::mem::MaybeUninit;
-use std::net::IpAddr;
 use std::{cell::Cell, convert, num::NonZero, pin::Pin, rc::Rc, time};
 
 use dope_core::{
@@ -81,7 +80,7 @@ pub struct Connection<'d> {
 }
 
 fn write<'d, ID: route::Identity>(
-    conn: &mut Ctx<'_, '_, 'd, ID, Identity, Shared<State<'d>>, (), Fallible>,
+    conn: &mut Ctx<'_, '_, 'd, conn::Bundle<'d, ID, Identity, Shared<State<'d>>>>,
     driver: &mut Local<'d>,
 ) -> Result<(), Either<Admission, consume::Error>> {
     let mut backing = MaybeUninit::uninit();
@@ -109,14 +108,10 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
     type Egress = Shared<State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
-    type Input = receive::Borrowed;
+    type Input = receive::Delivery<receive::Borrowed, false, false>;
+    type Peer = ();
 
-    fn connection(
-        self: Pin<&Self>,
-        _: &Seed,
-        _: Option<&IpAddr>,
-        _: &(),
-    ) -> Result<Self::Conn, Self::Build> {
+    fn connection(self: Pin<&Self>, _: &Seed, (): (), _: &()) -> Result<Self::Conn, Self::Build> {
         Ok(Connection {
             deadline: None,
             remaining: match &self.expiry {
@@ -277,7 +272,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
 {
     fn closing(self: Pin<&mut Self>, state: &mut Connection<'d>, end: events::End<'_, 'd, ID>) {
         match end {
-            events::End::Closing(id) => {
+            events::End::Closing { id, .. } => {
                 let this = self.as_ref().get_ref();
                 if let Expiry::Rearm { events, .. } = &this.expiry {
                     events.record(Event::Close(id.index().into_usize()));
@@ -323,15 +318,11 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
     type Egress = Shared<State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
-    type Input = receive::Owned;
+    type Input = receive::Delivery<receive::Retained, false, false>;
+    type Peer = ();
     const TIMING: handler::Timing = handler::Timing::Timeout(time::Duration::from_millis(10));
 
-    fn connection(
-        self: Pin<&Self>,
-        _: &Seed,
-        _: Option<&IpAddr>,
-        _: &(),
-    ) -> Result<(), Self::Build> {
+    fn connection(self: Pin<&Self>, _: &Seed, (): (), _: &()) -> Result<(), Self::Build> {
         Ok(())
     }
 
@@ -368,7 +359,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
         self: Pin<&mut Self>,
         _: &mut (),
         mut conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
-        _: Chunk<'w, 'd, Identity, Disabled>,
+        _: Chunk<'w, 'd, Identity, crate::common::Open, Disabled>,
         _: &mut Local<'d>,
     ) -> Outcome
     where
@@ -416,15 +407,11 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
     type Egress = Shared<State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
-    type Input = receive::Borrowed;
+    type Input = receive::Delivery<receive::Borrowed, false, false>;
+    type Peer = ();
     const TIMING: handler::Timing = handler::Timing::Managed;
 
-    fn connection(
-        self: Pin<&Self>,
-        _: &Seed,
-        _: Option<&IpAddr>,
-        _: &(),
-    ) -> Result<bool, Self::Build> {
+    fn connection(self: Pin<&Self>, _: &Seed, (): (), _: &()) -> Result<bool, Self::Build> {
         Ok(false)
     }
 
@@ -480,11 +467,12 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Observation<'a>)>
 {
     fn closing(self: Pin<&mut Self>, state: &mut bool, end: events::End<'_, 'd, ID>) {
         match end {
-            events::End::Closing(_) => {
+            events::End::Closing { .. } => {
                 (self.observe)(Observation::Closed(*state));
                 *state = true;
             }
             events::End::Retired(conn) => {
+                assert!(conn.failure().map(conn::Failure::cause) == Some(conn.cause()));
                 (self.observe)(Observation::Failure(conn.failure()));
                 self.retired.hit();
             }

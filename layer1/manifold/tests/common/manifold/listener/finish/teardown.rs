@@ -1,7 +1,6 @@
 //! Listener teardown and retained-credit integration coverage.
 
 use dope_core::driver::receive::Target;
-use std::net::IpAddr;
 use {
     dope_core::driver::{
         self, Seed,
@@ -14,7 +13,7 @@ use {
         },
     },
     dope_manifold::{
-        app::receive::{Outcome, Owned, limits},
+        app::receive::{Delivery, Outcome, Retained, limits},
         network::{
             conn::egress::exec,
             listener::handler::{Application, failures},
@@ -46,7 +45,7 @@ impl receive::Policy<Teardown> for Recv {
         Teardown: 'w,
         'd: 'w;
     type Native<'w, 'd>
-        = Chunk<'w, 'd, Teardown, mode::Disabled>
+        = Chunk<'w, 'd, Teardown, crate::common::Open, mode::Disabled>
     where
         Teardown: 'w,
         'd: 'w;
@@ -116,7 +115,7 @@ impl wire::Spec for Teardown {
 }
 
 pub struct App<'w, 'd: 'w, W: wire::Spec + 'w = Teardown> {
-    pub(crate) held: Cell<[Option<Chunk<'w, 'd, W>>; 2]>,
+    pub(crate) held: Cell<[Option<Chunk<'w, 'd, W, crate::common::Open>>; 2]>,
     pub(crate) accepted: LocalGateRef<'w>,
     pub(crate) observed: LocalGateRef<'w>,
 }
@@ -138,14 +137,10 @@ impl<
     type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = exec::Fallible;
-    type Input = Owned;
+    type Input = Delivery<Retained, false, false>;
+    type Peer = ();
 
-    fn connection(
-        self: Pin<&Self>,
-        _: &Seed,
-        _: Option<&IpAddr>,
-        _: &(),
-    ) -> Result<Self::Conn, Self::Build> {
+    fn connection(self: Pin<&Self>, _: &Seed, (): (), _: &()) -> Result<Self::Conn, Self::Build> {
         Ok(())
     }
 
@@ -164,7 +159,7 @@ impl<
         self: Pin<&mut Self>,
         _: &mut Self::Conn,
         _: crate::common::Context<'_, 'w, 'd, ID, Self>,
-        chunk: Chunk<'w, 'd, W>,
+        chunk: Chunk<'w, 'd, W, crate::common::Open>,
         _: &mut driver::Local<'d>,
     ) -> Outcome
     where

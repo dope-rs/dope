@@ -13,7 +13,7 @@ use dope_core::driver::{
 };
 use dope_manifold::{client::session::codec::staging, network::client::topology::plan};
 
-use crate::common::manifold::Topology;
+use crate::common::manifold::{Topology, profile::domains};
 #[test]
 fn connector_claims_shape() {
     let node = plan::Plan::<KeyTag<7>, 3>::new(
@@ -32,19 +32,17 @@ fn connector_claims_shape() {
         Err(errors::Claim::DuplicateRoute(id)) if id == route::Id::fixed::<7>()
     ));
     assert_eq!(layout.file_slots().outbound().count().get(), 3);
-    assert!((layout.domains()) == (settings::Domain::fixed::<2>()));
+    assert!(domains(&node) == 2);
     assert_eq!(layout.schedule().ready().count().get(), 1);
     assert_eq!(layout.schedule().timers().count().get(), 3);
 }
 
 #[test]
 fn inputs_claim_domains() {
-    assert!(Topology::try_domains::<plan::Local>() == Ok(settings::Domain::fixed::<2>()));
-    assert!(Topology::try_domains::<plan::Local<staging::Direct>>() == Ok(settings::Domain::ONE));
-    assert!(Topology::try_domains::<plan::External>() == Ok(settings::Domain::ONE));
-    assert!(
-        Topology::try_domains::<plan::External<staging::Direct>>() == Ok(settings::Domain::ZERO)
-    );
+    assert!(Topology::try_domains::<plan::Local>() == Ok(2));
+    assert!(Topology::try_domains::<plan::Local<staging::Direct>>() == Ok(1));
+    assert!(Topology::try_domains::<plan::External>() == Ok(1));
+    assert!(Topology::try_domains::<plan::External<staging::Direct>>() == Ok(0));
 }
 
 #[test]

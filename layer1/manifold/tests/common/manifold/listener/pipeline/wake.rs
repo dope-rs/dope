@@ -1,4 +1,3 @@
-use std::net::IpAddr;
 use {
     crate::common::manifold::listener::coupled::QUEUED_BODY,
     dope_core::{
@@ -8,7 +7,10 @@ use {
     dope_manifold::{
         app::receive::{self, Outcome},
         network::{
-            conn::egress::{self, exec, reserve::error::Full},
+            conn::{
+                Stated,
+                egress::{self, exec, reserve::error::Full},
+            },
             listener::{
                 conn::{
                     self,
@@ -58,11 +60,7 @@ impl Wake {
             '_,
             '_,
             'd,
-            ID,
-            Identity,
-            storage::Shared<resident::State<'d>>,
-            (),
-            exec::Fallible,
+            conn::Bundle<'d, ID, Identity, storage::Shared<resident::State<'d>>>,
         >,
         driver: &mut driver::Local<'d>,
     ) {
@@ -71,14 +69,14 @@ impl Wake {
             let mut callback = None;
             let result = if self.changed.replace(false) {
                 let mut place = MaybeUninit::uninit();
-                let value = slot::raw::Vacant::new(&mut place)
-                    .insert((egress::NonEmpty::from_array(b"C"), ()));
+                let value =
+                    slot::Vacant::new(&mut place).insert((egress::NonEmpty::from_array(b"C"), ()));
                 match conn.try_send(value, driver) {
                     Ok(()) => {
                         callback = Some(*state);
                         *state += 1;
                         commits.set(commits.get() + 1);
-                        conn.close_after();
+                        conn.close_after(Stated::Handler);
                         Ok(())
                     }
                     Err(rejected) => match rejected.into_parts().1 {
@@ -109,7 +107,7 @@ impl Wake {
                 self.defers.set(self.defers.get() + 1);
                 self.changed.set(true);
             } else if !ready {
-                conn.close_after();
+                conn.close_after(Stated::Handler);
             }
             let event = Event::Write(callback, result);
             self.events.push(event);
@@ -131,14 +129,10 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Wake {
     type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = exec::Fallible;
-    type Input = receive::Borrowed;
+    type Input = receive::Delivery<receive::Borrowed, false, false>;
+    type Peer = ();
 
-    fn connection(
-        self: Pin<&Self>,
-        _: &Seed,
-        _: Option<&IpAddr>,
-        _: &(),
-    ) -> Result<Self::Conn, Self::Build> {
+    fn connection(self: Pin<&Self>, _: &Seed, (): (), _: &()) -> Result<Self::Conn, Self::Build> {
         Ok(0)
     }
 
@@ -177,7 +171,7 @@ impl<'w, 'd: 'w, ID: route::Identity> events::Activity<'w, 'd, ID, Self> for Wak
 
 impl<'w, 'd: 'w, ID: route::Identity> events::Closing<'w, 'd, ID, Self> for Wake {
     fn closing(self: Pin<&mut Self>, _: &mut u8, end: events::End<'_, 'd, ID>) {
-        if let events::End::Closing(_) = end {
+        if let events::End::Closing { .. } = end {
             self.get_mut().gate.hit();
         }
     }
@@ -276,14 +270,10 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Zero {
     type Egress = segments::raw::Data<'d>;
     type EgressTag = ();
     type EgressMode = exec::Guaranteed<bound::AtMost<0>>;
-    type Input = receive::Borrowed;
+    type Input = receive::Delivery<receive::Borrowed, false, false>;
+    type Peer = ();
 
-    fn connection(
-        self: Pin<&Self>,
-        _: &Seed,
-        _: Option<&IpAddr>,
-        _: &(),
-    ) -> Result<Self::Conn, Self::Build> {
+    fn connection(self: Pin<&Self>, _: &Seed, (): (), _: &()) -> Result<Self::Conn, Self::Build> {
         Ok(())
     }
 
@@ -310,7 +300,7 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Zero {
 
 impl<'w, 'd: 'w, ID: route::Identity> events::Closing<'w, 'd, ID, Self> for Zero {
     fn closing(self: Pin<&mut Self>, _: &mut (), end: events::End<'_, 'd, ID>) {
-        if let events::End::Closing(_) = end {
+        if let events::End::Closing { .. } = end {
             self.get_mut().gate.hit();
         }
     }

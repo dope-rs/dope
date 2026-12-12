@@ -5,7 +5,7 @@ use dope::core::{
         route::{Id, table::conn::Capacity},
         settings::Config,
     },
-    executor::{Build as _, session::PROPAGATE},
+    executor::session::PROPAGATE,
 };
 use dope::manifold::{
     client::attempt::ConnectFault,
@@ -14,24 +14,27 @@ use dope::manifold::{
 };
 use dope::net::tcp::Tcp;
 use dope_fiber::net::client::{self, ConnectError};
-use dope_test::{harness::scenario, reclaim::Reports};
+use dope_test::{
+    harness::{Executor, scenario},
+    reclaim::Reports,
+};
 
 pub mod common;
+use common::First;
 
 #[test]
 fn failed_dial_reuses_slot() {
     let setup = Config::for_profile::<Balanced>();
     let mut reports = Reports::<_>::new(setup, [Id::fixed::<0>()]);
-    ().run(
-        setup,
-        (),
-        client::Plan::<Tcp, Identity>::new(Capacity::fixed::<1>(), Identity),
-        &mut reports,
-        |plan, _, core| {
+    let plan = client::Plan::<Tcp, Identity>::new(Capacity::fixed::<1>(), Identity);
+    Executor((), setup)
+        .try_run(&mut reports, |core, _: &mut (), seed| {
             let storage = plan
                 .try_build(core.driver().storage())
                 .expect("client port storage");
-            let conn = storage.machine(core.driver()).expect("client machine");
+            let conn = storage
+                .machine(core.driver(), First::key(seed))
+                .expect("client machine");
             PROPAGATE
                 .run(core, conn, scenario::TIMEOUT, |app| {
                     for _ in 0..2 {
@@ -50,8 +53,7 @@ fn failed_dial_reuses_slot() {
                     }
                 })
                 .expect("client machine or teardown failed");
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     reports.assert_empty();
 }

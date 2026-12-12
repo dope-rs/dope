@@ -1,14 +1,14 @@
 use dope::core::driver::schedule::{clock, ready::Readiness};
 use dope::core::driver::settings::Config;
-use dope::core::executor::Build as _;
 use dope::core::executor::task::context::Context;
 use dope::manifold::timing::Throughput;
 use dope_fiber::reply::retain::Reservation;
 use dope_fiber::reply::{self, raw::Receiver};
 use dope_fiber::reply::{Work, layout, recv::Accepted, usage};
+use dope_test::harness::Executor;
 use dope_test::{fibers::Harness, reclaim::Events};
-use o3::base::cell::brand;
-use std::{num::NonZero, pin, task::Poll, time::Instant};
+use o3::base::cell::{brand, region};
+use std::{num::NonZero, task::Poll, time::Instant};
 
 pub mod common;
 use common::storage::replies::{
@@ -20,7 +20,8 @@ use common::storage::replies::{
 fn refunds_unpublished() {
     use dope_fiber::reply::input::Target;
     let bytes = b"sample";
-    brand::Identity::scope_pinned(pin::pin!(()), |_, (mut token, mut issue), _| {
+    region::Seed::scope(&mut (), |seed, ()| {
+        let (_, (mut token, mut issue)) = brand::Identity::claim(seed);
         let layout =
             layout::Layout::bounded(capacity(1, 1, 1, bytes.len(), 2)).expect("reply layout");
         let arena = reply::raw::Storage::<Span<'_>, usage::Counted>::try_new(layout, token.proof())
@@ -77,12 +78,9 @@ fn retains_terminal() {
     let mut reports = Events::default();
     let values = Drops::new();
     let failures = Drops::new();
-    ().run(
-        Config::for_profile::<Throughput>(),
-        (),
-        (&values, &failures),
-        &mut reports,
-        |(values, failures), _, core| {
+    Executor((), Config::for_profile::<Throughput>())
+        .try_run(&mut reports, |core, _: &mut (), _| {
+            let (values, failures) = (&values, &failures);
             let (_, context, control) = core.split();
             let turn = control.begin_at(clock::Sample::new(Instant::now()));
             let driver = context.context();
@@ -197,11 +195,8 @@ fn retains_terminal() {
             );
             assert!(matches!(ready.take(), Readiness::Ready));
             ordinary.retire();
-        },
-        |result| {
-            result.expect("driver lifecycle");
-        },
-    );
+        })
+        .expect("driver lifecycle");
     reports.assert_empty();
     assert_eq!((values.count(), failures.count()), (3, 1));
 }
@@ -210,7 +205,8 @@ fn retains_terminal() {
 fn drains_visited() {
     for stop in [2, 4] {
         let source = Drops::new();
-        brand::Identity::scope_pinned(pin::pin!(()), |_, (mut token, mut issue), _| {
+        region::Seed::scope(&mut (), |seed, ()| {
+            let (_, (mut token, mut issue)) = brand::Identity::claim(seed);
             let layout = layout::Layout::bounded(capacity(1, 1, 4, 4, 4)).expect("reply layout");
             let arena = reply::raw::Storage::try_new(layout, token.proof())
                 .expect("reply storage")

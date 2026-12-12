@@ -1,6 +1,7 @@
 use dope::core::dope_sys::io::reactor::event::Reclaimed;
 use dope::core::{driver::settings::claim::Needs, executor::session::PROPAGATE};
 pub mod common;
+use common::First;
 
 use std::{
     cell::Cell,
@@ -11,6 +12,7 @@ use std::{
         fd::{AsFd as _, AsRawFd as _},
         unix::fs::symlink,
     },
+    path::Path,
     pin::Pin,
     task::Poll,
     time::Duration,
@@ -19,7 +21,7 @@ use std::{
 use dope::{
     core::{
         Errno,
-        driver::{route::KeyTag, storage::Resident},
+        driver::route::KeyTag,
         executor::task::{PollFn, Task},
         io::{
             fs::{
@@ -41,17 +43,22 @@ use dope_test::{
 use o3::{
     buffer::{
         pool::{Pool, state::Initialized},
+        resident,
         storage::Owned,
     },
     mem::{Lease, Rejected},
 };
 
-use common::file::{Capture, Observed, Profile};
+use common::file::{Capture, Completion, Observed, Profile};
 
 #[test]
 fn relative_pooled_read() -> io::Result<()> {
-    let dir = Directory::try_new("fiber_file_pool", |result| result.expect("remove fixture"))
-        .expect("file fixture");
+    let dir = Directory::try_with(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "fiber_file_pool",
+        |result| result.expect("remove fixture"),
+    )
+    .expect("file fixture");
     let assets = dir.path().join("assets");
     create_dir(&assets)?;
     write(assets.join("data.br"), b"abc")?;
@@ -61,7 +68,7 @@ fn relative_pooled_read() -> io::Result<()> {
     let root = Dir::open(dir.path()).expect("directory owner");
     let suffix = Component::parse_bytes(b".br").expect("suffix");
     let pool = Pool::<Initialized>::try_new(1, 8).expect("file pool");
-    let layout = read::Layout::<KeyTag<41>>::try_new(NonZero::<u32>::MIN).expect("one request");
+    let layout = read::Layout::<KeyTag<0>>::try_new(NonZero::<u32>::MIN).expect("one request");
 
     Executor(
         (),
@@ -69,15 +76,15 @@ fn relative_pooled_read() -> io::Result<()> {
             .and_then(|needs| needs.resolve::<Profile>())
             .expect("file layout"),
     )
-    .try_clean(|core| {
+    .try_clean::<()>(|core, (), seed| {
             let output =
                 Lease::open(read::Release::default(), pool.acquire().expect("file slot"));
             let address = output.item().as_ref().as_ptr();
-            let port = layout.try_port().expect("request slots");
-            let reader = read::Reader::<KeyTag<41>, _>::try_new(&port, core.driver())
+            let storage = layout.try_storage().expect("request slots");
+            let (reader, _) = read::Reader::try_new(&storage, core.driver(), First::key(seed))
                 .expect("installed reader");
+            let port = storage.port();
             let done = PROPAGATE.run(core, reader, scenario::TIMEOUT, |app| {
-                let port = &port;
                 fibers::TEST
                 .try_run(
                     app,
@@ -138,8 +145,12 @@ fn relative_pooled_read() -> io::Result<()> {
 
 #[test]
 fn returns_charged_owner() -> io::Result<()> {
-    let dir = Directory::try_new("fiber_file_read", |result| result.expect("remove fixture"))
-        .expect("file fixture");
+    let dir = Directory::try_with(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "fiber_file_read",
+        |result| result.expect("remove fixture"),
+    )
+    .expect("file fixture");
     write(dir.path().join("data"), b"abc")?;
     let bundle = dir.path().join("bundle");
     let retired = dir.path().join("retired");
@@ -149,27 +160,23 @@ fn returns_charged_owner() -> io::Result<()> {
     let data = Component::parse_os("data".as_ref()).expect("file name");
     let name = Component::parse_os("bundle".as_ref()).expect("bundle name");
     let request = fs::raw::OpenRequest::directory(root.confine_name(name).expect("bundle path"));
-    let layout =
-        read::Layout::<KeyTag<41>>::try_new(NonZero::<u32>::MIN).expect("request capacity");
+    let layout = read::Layout::<KeyTag<0>>::try_new(NonZero::<u32>::MIN).expect("request capacity");
 
     Executor((), Needs::from_tree(&layout)
             .and_then(|needs| needs.resolve::<Profile>())
-            .expect("file layout")).try_clean(|core| {
-            let port = layout.try_port().expect("request slots");
-            let reader = read::Reader::<KeyTag<41>>::try_new(&port, core.driver())
+            .expect("file layout")).try_clean(|core, domain: &mut resident::Domain, seed| {
+            let (payer, key) = First::route(seed).split();
+            let storage = layout.try_storage().expect("request slots");
+            let (reader, _) = read::Reader::try_new(&storage, core.driver(), key)
                 .expect("installed reader");
-            let budget = core
-                .driver()
-                .storage()
-                .budget(Resident::bytes(8))
-                .expect("resident budget");
+            let port = storage.port();
+            let budget = domain.try_budget(8,payer).expect("resident budget").any();
             let output = Lease::open(
                 read::Release::default(),
-                Owned::try_allocate(&budget, 8).expect("charged output"),
+                Owned::try_allocate(budget,8).expect("charged output"),
             );
             let address = output.item().as_ref().as_ptr();
             let done = PROPAGATE.run(core, reader, scenario::TIMEOUT, |app| {
-                let port = &port;
                 fibers::TEST.try_run(app, dope_fiber::fiber!('_ => async move {
                             let (path, result) =
                                 Operation::new(port, request)
@@ -275,13 +282,15 @@ fn returns_charged_owner() -> io::Result<()> {
 
 #[test]
 fn cancel_preserves_owners() -> io::Result<()> {
-    let dir = Directory::try_new("fiber_file_cancel", |result| {
-        result.expect("remove fixture")
-    })
+    let dir = Directory::try_with(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "fiber_file_cancel",
+        |result| result.expect("remove fixture"),
+    )
     .expect("file fixture");
     write(dir.path().join("data"), b"abc")?;
     let path = dir.path().join("data");
-    let layout = read::Layout::<KeyTag<42>>::try_new(NonZero::<u32>::MIN).expect("one request");
+    let layout = read::Layout::<KeyTag<0>>::try_new(NonZero::<u32>::MIN).expect("one request");
     for active in [false, true] {
         let mut reports = Events::default();
         Executor(
@@ -290,21 +299,18 @@ fn cancel_preserves_owners() -> io::Result<()> {
                 .and_then(|needs| needs.resolve::<Profile>())
                 .expect("file layout"),
         )
-        .try_run(&mut reports, |core| {
+        .try_run(&mut reports, |core, domain: &mut resident::Domain, seed| {
             let returned = Cell::new(None);
-            let port = layout.try_port().expect("request slots");
-            let reader =
-                read::Reader::<KeyTag<42>, _>::try_new(&port, core.driver()).expect("reader");
-            let budget = core
-                .driver()
-                .storage()
-                .budget(Resident::bytes(8))
-                .expect("resident budget");
+            let (payer, key) = First::route(seed).split();
+            let storage = layout.try_storage().expect("request slots");
+            let (reader, _) = read::Reader::try_new(&storage, core.driver(), key).expect("reader");
+            let port = storage.port();
+            let budget = domain.try_budget(8, payer).expect("resident budget").any();
             let request = read::Read::try_new(
                 File::open(&path).expect("file").into(),
                 Lease::open(
                     Capture(&returned),
-                    Owned::try_allocate(&budget, 8).expect("charged output"),
+                    Owned::try_allocate(budget, 8).expect("charged output"),
                 ),
                 Offset::fixed::<0>(),
             )
@@ -312,14 +318,10 @@ fn cancel_preserves_owners() -> io::Result<()> {
             .expect("nonempty read");
             let sent = Cell::new(false);
             let finished = Cell::new(false);
-            let observe = || {
-                finished.set(true);
-                false
-            };
             let observed = Observed {
                 reader,
                 submitted: &sent,
-                on_completion: Some(&observe),
+                completion: Completion::Read(&finished),
             };
             let timeout = if active {
                 Duration::ZERO
@@ -328,7 +330,7 @@ fn cancel_preserves_owners() -> io::Result<()> {
             };
             let done = PROPAGATE.run(core, observed, timeout, |app| {
                 if active {
-                    let mut op = Task::new(Operation::new(&port, request));
+                    let mut op = Task::new(Operation::new(port, request));
                     assert!(
                         fibers::TEST
                             .try_run(app, fibers::TEST.poll_once(Pin::new(&mut op)))
@@ -410,13 +412,15 @@ fn cancel_preserves_owners() -> io::Result<()> {
 
 #[test]
 fn cancel_returns_request() -> io::Result<()> {
-    let dir = Directory::try_new("fiber_file_retained_cancel", |result| {
-        result.expect("remove fixture")
-    })
+    let dir = Directory::try_with(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "fiber_file_retained_cancel",
+        |result| result.expect("remove fixture"),
+    )
     .expect("file fixture");
     write(dir.path().join("data"), b"abc")?;
     let path = dir.path().join("data");
-    let layout = read::Layout::<KeyTag<42>>::try_new(NonZero::<u32>::MIN).expect("one request");
+    let layout = read::Layout::<KeyTag<0>>::try_new(NonZero::<u32>::MIN).expect("one request");
     for active in [false, true] {
         Executor(
             (),
@@ -424,19 +428,16 @@ fn cancel_returns_request() -> io::Result<()> {
                 .and_then(|needs| needs.resolve::<Profile>())
                 .expect("file layout"),
         )
-        .try_clean(|core| {
+        .try_clean(|core, domain: &mut resident::Domain, seed| {
             let returned = Cell::new(None);
-            let port = layout.try_port().expect("request slots");
-            let reader =
-                read::Reader::<KeyTag<42>, _>::try_new(&port, core.driver()).expect("reader");
-            let budget = core
-                .driver()
-                .storage()
-                .budget(Resident::bytes(8))
-                .expect("resident budget");
+            let (payer, key) = First::route(seed).split();
+            let storage = layout.try_storage().expect("request slots");
+            let (reader, _) = read::Reader::try_new(&storage, core.driver(), key).expect("reader");
+            let port = storage.port();
+            let budget = domain.try_budget(8, payer).expect("resident budget").any();
             let file = File::open(&path).expect("file");
             let fd = file.as_raw_fd();
-            let output = Owned::try_allocate(&budget, 8).expect("charged output");
+            let output = Owned::try_allocate(budget, 8).expect("charged output");
             let address = output.as_ref().as_ptr();
             let request = read::Read::try_new(
                 file.into(),
@@ -449,7 +450,7 @@ fn cancel_returns_request() -> io::Result<()> {
             let observed = Observed {
                 reader,
                 submitted: &sent,
-                on_completion: None,
+                completion: Completion::None,
             };
             PROPAGATE
                 .run(core, observed, scenario::TIMEOUT, |app| {
@@ -522,14 +523,16 @@ fn cancel_returns_request() -> io::Result<()> {
 
 #[test]
 fn cancel_reclaims_open() -> io::Result<()> {
-    let dir = Directory::try_new("fiber_file_late_open", |result| {
-        result.expect("remove fixture")
-    })
+    let dir = Directory::try_with(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "fiber_file_late_open",
+        |result| result.expect("remove fixture"),
+    )
     .expect("file fixture");
     write(dir.path().join("data"), b"abc")?;
     let root = Dir::open(dir.path()).expect("directory owner");
     let data = Component::parse_os("data".as_ref()).expect("file name");
-    let layout = read::Layout::<KeyTag<44>>::try_new(NonZero::<u32>::MIN).expect("one request");
+    let layout = read::Layout::<KeyTag<0>>::try_new(NonZero::<u32>::MIN).expect("one request");
 
     Executor(
         (),
@@ -537,25 +540,18 @@ fn cancel_reclaims_open() -> io::Result<()> {
             .and_then(|needs| needs.resolve::<Profile>())
             .expect("file layout"),
     )
-    .try_clean(|core| {
-        let port = layout.try_port().expect("request slots");
-        let reader = read::Reader::<KeyTag<44>>::try_new(&port, core.driver()).expect("reader");
+    .try_clean::<()>(|core, (), seed| {
+        let storage = layout.try_storage().expect("request slots");
+        let (reader, _) =
+            read::Reader::try_new(&storage, core.driver(), First::key(seed)).expect("reader");
+        let port = storage.port();
         let sent = Cell::new(false);
         let ticket = Cell::new(None);
         let stopped = Cell::new(false);
-        let cancel = || {
-            if let Some(ticket) = ticket.take() {
-                drop(ticket);
-                stopped.set(true);
-                true
-            } else {
-                false
-            }
-        };
         let observed = Observed {
             reader,
             submitted: &sent,
-            on_completion: Some(&cancel),
+            completion: Completion::Open(&ticket, &stopped),
         };
         let done = PROPAGATE.run(core, observed, scenario::TIMEOUT, |app| {
             let open = fs::raw::OpenRequest::new(

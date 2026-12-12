@@ -78,6 +78,32 @@ impl Cause {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum Stated {
+    Handler = Cause::Handler as u8,
+    Application = Cause::Application as u8,
+    Egress = Cause::Egress as u8,
+    Capacity = Cause::Capacity as u8,
+    Timeout = Cause::Timeout as u8,
+    Protocol = Cause::Protocol as u8,
+    Drain = Cause::Drain as u8,
+}
+
+impl From<Stated> for Cause {
+    fn from(stated: Stated) -> Self {
+        match stated {
+            Stated::Handler => Self::Handler,
+            Stated::Application => Self::Application,
+            Stated::Egress => Self::Egress,
+            Stated::Capacity => Self::Capacity,
+            Stated::Timeout => Self::Timeout,
+            Stated::Protocol => Self::Protocol,
+            Stated::Drain => Self::Drain,
+        }
+    }
+}
+
 /// Bytes proven to fit in the exact plain view handed to the wire.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
@@ -187,13 +213,13 @@ const _: () = {
 };
 
 #[derive(Clone, Copy)]
-pub(crate) enum Rearm {
+pub enum Rearm {
     Idle,
     Needed,
 }
 
 impl Rearm {
-    const fn from_needed(needed: bool) -> Self {
+    pub(in crate::network) const fn from_needed(needed: bool) -> Self {
         if needed { Self::Needed } else { Self::Idle }
     }
 

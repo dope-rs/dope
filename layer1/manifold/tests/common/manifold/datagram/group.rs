@@ -1,4 +1,4 @@
-use crate::common::manifold::datagram::Error;
+use crate::common::manifold::datagram::{Error, Packet};
 use dope_core::dope_sys::io::reactor::event::{self, Reclaimed};
 use dope_core::io::event::Dispatch;
 use std::{
@@ -18,7 +18,7 @@ use dope_core::{
 };
 use dope_manifold::{
     app::creation,
-    network::datagram::{RejectCause, group, packet::Packet, send::Outcome},
+    network::datagram::{RejectCause, group, send::Outcome},
 };
 use dope_test::{
     harness::{
@@ -28,7 +28,10 @@ use dope_test::{
     },
     reclaim::Reports,
 };
-use o3::buffer::{pool, write::Sink as _};
+use o3::{
+    base::cell::region,
+    buffer::{pool, resident::Domain, write::Sink as _},
+};
 
 pub struct State<'a> {
     pub client: net::SocketAddr,
@@ -117,10 +120,12 @@ impl<'a, 'd> Handler<'a, 'd> {
         sent: Gate,
         dropped: Gate,
         driver: &mut driver::Local<'d>,
+        seed: region::Seed<'d, crate::common::Path>,
+        domains: &'d mut (Domain, Domain),
     ) -> Result<Self, creation::Error> {
         let bind = (net::Ipv4Addr::LOCALHOST, 0).into();
         Ok(Self {
-            sockets: plan.bind(bind, bind, driver)?,
+            sockets: plan.bind(bind, bind, driver, seed, domains)?,
             state,
             case,
             sent,

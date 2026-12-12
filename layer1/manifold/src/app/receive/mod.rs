@@ -1,10 +1,14 @@
-use crate::network::conn::pool::recv::input;
+use crate::network::conn::pool::recv::{input, storage::tail};
 use crate::network::wire::{
     self,
-    receive::{self, mode},
+    receive::{self, mode, scoped},
 };
-use dope_core::driver::{self, route::table::conn::Capacity, settings::Domain, storage};
-use o3::buffer::resident;
+use dope_core::driver::route::table::conn::Capacity;
+use o3::{
+    base::cell::region,
+    buffer::{bytes, resident, storage::provided},
+};
+use std::marker::PhantomData;
 use wire::domain;
 
 use crate::app::creation;
@@ -26,61 +30,102 @@ mod policy;
 pub use failure::Failure;
 pub(crate) use policy::Policy;
 
+pub struct Delivery<K, const G: bool, const C: bool>(PhantomData<K>);
 pub struct Borrowed;
-pub struct Coupled<const GATED: bool = false>;
-pub struct Scoped<const GATED: bool = false>;
-pub struct Owned;
+pub struct Scoped;
+pub struct Retained;
 
-pub(crate) trait Batch: Policy + Resources {}
-trait Plain {}
-
-impl Batch for Borrowed {}
-impl<const GATED: bool> Batch for Coupled<GATED> {}
-impl Plain for Borrowed {}
-impl<const GATED: bool> Plain for Coupled<GATED> {}
-impl Plain for Owned {}
-
-/// Driver resident-domain demand and its exact receive authority.
-pub trait Resources: Sized {
-    const RESIDENT_DOMAINS: Domain;
-
-    /// Modes which cannot mint resident owners carry `()`.
-    type Authority<'d>;
-
-    fn provision<'d>(
-        cap: domain::Resident,
-        driver: &mut driver::Local<'d>,
-    ) -> Result<Self::Authority<'d>, creation::Error>;
+impl<W: wire::Spec> input::Kind<W> for Borrowed {
+    type Value<'call, 'w, 'd, P: resident::Payer + 'w, I: bytes::TryRetain>
+        = I
+    where
+        W: 'w,
+        'd: 'w,
+        'w: 'call;
+    type Completion<'call> = Outcome;
+    type Tail<'w, 'd, P: resident::Payer + 'w>
+        = ()
+    where
+        W: 'w,
+        'd: 'w;
 }
 
-impl<I: Plain> Resources for I {
-    const RESIDENT_DOMAINS: Domain = Domain::ZERO;
-    type Authority<'d> = ();
+impl<W: wire::Spec> input::Kind<W> for Scoped {
+    type Value<'call, 'w, 'd, P: resident::Payer + 'w, I: bytes::TryRetain>
+        = Option<scoped::Head<'call, 'w, 'd, W, P>>
+    where
+        W: 'w,
+        'd: 'w,
+        'w: 'call;
+    type Completion<'call> = Result<Outcome, scoped::Pending<'call>>;
+    type Tail<'w, 'd, P: resident::Payer + 'w>
+        = tail::Queued<'w, 'd, W, P>
+    where
+        W: 'w,
+        'd: 'w;
+}
 
-    fn provision<'d>(
+impl<W: wire::Spec> input::Kind<W> for Retained {
+    type Value<'call, 'w, 'd, P: resident::Payer + 'w, I: bytes::TryRetain>
+        = receive::Chunk<'w, 'd, W, provided::raw::Open>
+    where
+        W: 'w,
+        'd: 'w,
+        'w: 'call;
+    type Completion<'call> = Outcome;
+    type Tail<'w, 'd, P: resident::Payer + 'w>
+        = ()
+    where
+        W: 'w,
+        'd: 'w;
+}
+
+/// Driver resident-domain demand and its exact receive authority.
+pub trait Resources: Policy + Sized {
+    type Domains: Default;
+
+    /// Modes which cannot mint resident owners carry `()`.
+    type Authority<'d, P: resident::Payer>;
+
+    fn provision<'d, P: resident::Payer, N>(
+        cap: domain::Resident,
+        payer: region::Seed<'d, P, N>,
+        domains: &'d mut Self::Domains,
+    ) -> Result<Self::Authority<'d, P>, creation::Error>;
+}
+
+impl<K: input::Marker<Domains = ()>, const G: bool, const C: bool> Resources for Delivery<K, G, C>
+where
+    Self: Policy,
+{
+    type Domains = ();
+    type Authority<'d, P: resident::Payer> = ();
+
+    fn provision<'d, P: resident::Payer, N>(
         _: domain::Resident,
-        _: &mut driver::Local<'d>,
+        _: region::Seed<'d, P, N>,
+        _: &'d mut (),
     ) -> Result<(), creation::Error> {
         Ok(())
     }
 }
 
-impl<const GATED: bool> Resources for Scoped<GATED> {
-    const RESIDENT_DOMAINS: Domain = Domain::ONE;
-    type Authority<'d> = resident::Budget<'d>;
+impl<const G: bool> Resources for Delivery<Scoped, G, G> {
+    type Domains = resident::Domain;
+    type Authority<'d, P: resident::Payer> = resident::Budget<'d, P>;
 
-    fn provision<'d>(
+    fn provision<'d, P: resident::Payer, N>(
         cap: domain::Resident,
-        driver: &mut driver::Local<'d>,
-    ) -> Result<resident::Budget<'d>, creation::Error> {
-        driver
-            .storage()
-            .budget(storage::Resident::bytes(cap.into_raw()))
+        payer: region::Seed<'d, P, N>,
+        domains: &'d mut resident::Domain,
+    ) -> Result<resident::Budget<'d, P>, creation::Error> {
+        domains
+            .try_budget(cap.into_raw(), payer)
             .map_err(creation::Error::Resident)
     }
 }
 
-pub trait Mode<W: wire::Spec>: input::Mode<W> + Policy + Resources + Sized {
+pub trait Mode<W: wire::Spec>: input::Mode<W> + Resources {
     type Limit;
     const NONE: Self::Limit;
 
@@ -90,41 +135,39 @@ pub trait Mode<W: wire::Spec>: input::Mode<W> + Policy + Resources + Sized {
     ) -> Result<(domain::Retained, domain::Resident), crate::ConfigError>;
 }
 
-impl Policy for Borrowed {}
-impl<const GATED: bool> Policy for Coupled<GATED> {
+impl Policy for Delivery<Borrowed, false, false> {
+    type Store<W: wire::Spec> = mode::Disabled;
+}
+
+impl<const G: bool> Policy for Delivery<Borrowed, G, true> {
+    type Store<W: wire::Spec> = mode::Parking;
     const EGRESS_COUPLED: bool = true;
-    const APPLICATION_GATED: bool = GATED;
-}
-impl<const GATED: bool> Policy for Scoped<GATED> {
-    const EGRESS_COUPLED: bool = GATED;
-    const APPLICATION_GATED: bool = GATED;
-}
-impl Policy for Owned {}
-
-impl<W: wire::Spec> input::Mode<W> for Borrowed {
-    type Kind = input::Borrowed;
-    type Storage = mode::Disabled;
+    const APPLICATION_GATED: bool = G;
 }
 
-impl<W: wire::Spec, const GATED: bool> input::Mode<W> for Coupled<GATED> {
-    type Kind = input::Borrowed;
-    type Storage = mode::Parking;
+impl<const G: bool> Policy for Delivery<Scoped, G, G> {
+    type Store<W: wire::Spec> = mode::Parking;
+    const EGRESS_COUPLED: bool = G;
+    const APPLICATION_GATED: bool = G;
 }
 
-impl<W: wire::Spec, const GATED: bool> input::Mode<W> for Scoped<GATED> {
-    type Kind = input::Scoped;
-    type Storage = mode::Parking;
+impl Policy for Delivery<Retained, false, false> {
+    type Store<W: wire::Spec> =
+        <<W::Receive as receive::Policy<W>>::Credit as mode::Flag>::WithParking;
 }
 
-impl<W: wire::Spec> input::Mode<W> for Owned {
-    type Kind = input::Retained;
-    type Storage = <<W::Receive as receive::Policy<W>>::Credit as mode::Flag>::WithParking;
-}
-
-impl<W, I> Mode<W> for I
+impl<W: wire::Spec, K: input::Kind<W>, const G: bool, const C: bool> input::Mode<W>
+    for Delivery<K, G, C>
 where
-    W: wire::Spec,
-    I: Batch + input::Mode<W>,
+    Self: Policy,
+{
+    type Kind = K;
+    type Storage = <Self as Policy>::Store<W>;
+}
+
+impl<W: wire::Spec, const G: bool, const C: bool> Mode<W> for Delivery<Borrowed, G, C>
+where
+    Self: Policy,
 {
     type Limit = ();
     const NONE: () = ();
@@ -137,7 +180,7 @@ where
     }
 }
 
-impl<W: wire::Spec, const GATED: bool> Mode<W> for Scoped<GATED> {
+impl<W: wire::Spec, const G: bool> Mode<W> for Delivery<Scoped, G, G> {
     type Limit = limits::Budget;
     const NONE: limits::Budget = limits::Budget::NONE;
 
@@ -149,7 +192,7 @@ impl<W: wire::Spec, const GATED: bool> Mode<W> for Scoped<GATED> {
     }
 }
 
-impl<W: wire::Spec> Mode<W> for Owned {
+impl<W: wire::Spec> Mode<W> for Delivery<Retained, false, false> {
     type Limit = limits::Retention;
     const NONE: limits::Retention = limits::Retention::NONE;
 

@@ -32,7 +32,7 @@ static ALLOCATOR: alloc::Tracker = Tracker::new();
 #[test]
 fn indexed_construction() {
     Executor((), Config::for_profile::<Throughput>())
-        .try_clean(|session| {
+        .try_clean::<()>(|session, (), _| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -88,7 +88,7 @@ fn indexed_construction() {
 #[test]
 fn construction_has_ceiling() {
     Executor((), Config::for_profile::<Throughput>())
-        .try_clean(|session| {
+        .try_clean::<()>(|session, (), _| {
             let driver = session.driver();
             let root = Harness::try_root(driver.driver_ref()).expect("ready slot");
             let parent = RootWaker::from(root.target());
@@ -130,7 +130,7 @@ fn construction_has_ceiling() {
 #[test]
 fn batches_share_ceiling() {
     Executor((), Config::for_profile::<Throughput>())
-        .try_clean(|session| {
+        .try_clean::<()>(|session, (), _| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -181,7 +181,7 @@ fn batches_share_ceiling() {
 #[test]
 fn idle_retargets_root() {
     Executor((), Config::for_profile::<Throughput>())
-        .try_clean(|session| {
+        .try_clean::<()>(|session, (), _| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -242,7 +242,7 @@ fn idle_retargets_root() {
 #[test]
 fn nested_wake_reaches_root() {
     Executor((), Config::for_profile::<Throughput>())
-        .try_clean(|session| {
+        .try_clean::<()>(|session, (), _| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -309,7 +309,7 @@ fn rejects_foreign_wake() {
     use std::{mem, pin::Pin};
 
     Executor((), Config::for_profile::<Throughput>())
-        .try_clean(|session| {
+        .try_clean::<()>(|session, (), _| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -361,7 +361,7 @@ fn changed_root_reclaims() {
     use dope::core::executor::task::batch::{Error, RootError};
 
     Executor((), Config::for_profile::<Throughput>())
-        .try_clean(|session| {
+        .try_clean::<()>(|session, (), _| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();

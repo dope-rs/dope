@@ -1,6 +1,6 @@
 use crate::client::conn::engine::ops::close::{gate, sealed::close_entry};
 use crate::client::conn::engine::{
-    Queue, Slot, Storage, liveness,
+    Input, Queue, Slot, Storage, liveness,
     ops::{close, fail},
     shutdown::state,
     transfer::{
@@ -65,7 +65,7 @@ where
     E: env::Spec,
     E::Wire: wire::Spec + 'd,
     N: app::Application<'w, 'd, E::Wire, ID>,
-    S: attempt::Control<'d, E::Transport, ID>,
+    S: attempt::Retire<'d, E::Transport, ID>,
     X: liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
 {
     pub(in crate::client) fn flush(
@@ -81,11 +81,11 @@ where
         S::Mode: close::Finalize<'w, 'd, E::Wire, ID, N, S, E::Transport>,
     {
         let pool = &mut *links.pool;
-        let keys = *pool.keys;
+        let keys = pool.keys;
         let (slab, mut io) = pool.parts();
-        let Some(mut round) = pending::Round::<ID, E::Wire, _, receive::Owned, _>::new(
-            io.pending, slab, keys, io.runtime,
-        ) else {
+        let Some(mut round) =
+            pending::Round::<ID, E::Wire, _, Input, _>::new(io.pending, slab, keys, io.runtime)
+        else {
             return;
         };
         'round: while let Some((mut resident, mut recv)) = round.next(turn.reborrow().maint()) {

@@ -8,10 +8,10 @@ pub mod common;
 
 use dope_fiber::reply::recv;
 use o3::{
-    base::cell::brand,
+    base::cell::{brand, region},
     mem::{credit::fair, slot},
 };
-use std::{mem::MaybeUninit, pin, task::Poll};
+use std::{mem::MaybeUninit, task::Poll};
 
 use crate::common::storage::replies::support::{self, Cause, Counted, Drops, Maintenance};
 
@@ -22,7 +22,8 @@ fn deferral_holds_credit() {
 
     let failures = Drops::new();
     let values = Drops::new();
-    brand::Identity::scope_pinned(pin::pin!(()), |_, (mut token, mut issue), _| {
+    region::Seed::scope(&mut (), |seed, ()| {
+        let (_, (mut token, mut issue)) = brand::Identity::claim(seed);
         let layout = layout::Layout::new(support::capacity(1, 2, 1, 1, 1), limit(1, 1, 1))
             .expect("reply layout");
         let arena = Counted::try_arena(layout, token.proof()).expect("reply arena");
@@ -65,7 +66,8 @@ fn deferral_holds_credit() {
 
 #[test]
 fn attach_credit() {
-    brand::Identity::scope_pinned(pin::pin!(()), |_, (mut token, mut issue), _| {
+    region::Seed::scope(&mut (), |seed, ()| {
+        let (_, (mut token, mut issue)) = brand::Identity::claim(seed);
         let layout = support::layout(2, 2, [[2; 3], [1; 3]]).expect("reply layout");
         {
             let arena = Counted::try_arena(layout, token.proof()).expect("reply arena");
@@ -98,7 +100,7 @@ fn terminal_follows_values() {
     let mut reports = Events(Vec::with_capacity(1));
 
     Executor((), Config::for_profile::<Throughput>())
-        .try_run(&mut reports, |session| {
+        .try_run(&mut reports, |session, _: &mut (), _| {
             let (token, issue) = session.driver().regions_mut();
             let proof = token.proof();
             let layout =
@@ -186,7 +188,7 @@ fn reuse_waits_for_owner() {
     let mut reports = Events(Vec::with_capacity(1));
 
     Executor((), Config::for_profile::<Throughput>())
-        .try_run(&mut reports, |session| {
+        .try_run(&mut reports, |session, _: &mut (), _| {
             let (token, issue) = session.driver().regions_mut();
             let proof = token.proof();
             let layout = support::layout(1, 1, [[4, 1, 4]; 2]).expect("reply layout");
@@ -208,7 +210,7 @@ fn reuse_waits_for_owner() {
                     let Poll::Ready(Ok(Some(retained))) = response.poll_held::<support::Error>(
                         token,
                         None,
-                        slot::raw::Vacant::new(&mut place),
+                        slot::Vacant::new(&mut place),
                     ) else {
                         panic!("retained reply")
                     };
@@ -260,7 +262,7 @@ fn releases_stay_distinct() {
     let mut reports = Events(Vec::with_capacity(1));
 
     Executor((), Config::for_profile::<Throughput>())
-        .try_run(&mut reports, |session| {
+        .try_run(&mut reports, |session, _: &mut (), _| {
             let (token, issue) = session.driver().regions_mut();
             let proof = token.proof();
             let layout = support::layout(2, 2, [[2; 3], [1; 3]]).expect("reply layout");

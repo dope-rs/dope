@@ -16,7 +16,11 @@ use dope_core::{dope_sys::io::reactor::event::Report, driver::life, io::socket::
 use dope_net::link::egress::data;
 use o3::{
     alloc,
-    depot::{array, map::direct, queue::indexed::lanes},
+    depot::{
+        array,
+        map::{self, keyed::exact},
+        queue::indexed::lanes,
+    },
     mem::quota,
 };
 
@@ -65,7 +69,7 @@ const _: () = {
 #[derive(Debug, Eq, PartialEq)]
 pub enum Cause<'d, ID: Identity = KeyTag<0>> {
     Stale,
-    Slot(direct::Error<pool::Key<'d, ID>>),
+    Slot(exact::Refusal<pool::Key<'d, ID>>),
 }
 
 #[must_use]
@@ -94,7 +98,9 @@ pub struct Table<'d, B: data::raw::StableOwner<'d> + 'd, ID: Identity = KeyTag<0
 impl<'d, B: data::raw::StableOwner<'d> + 'd, ID: Identity> Table<'d, B, ID> {
     pub fn try_new(capacity: Capacity) -> Result<Self, alloc::Error> {
         Ok(Self {
-            slots: UnsafeCell::new(lanes::Table::try_new(capacity.entries())?),
+            slots: UnsafeCell::new(lanes::Table::try_new(map::Plan::from_bounded(
+                capacity.bounded(),
+            ))?),
             ready: Cell::new(None),
         })
     }
@@ -174,7 +180,7 @@ impl<'d, B: data::raw::StableOwner<'d> + 'd, ID: Identity> Table<'d, B, ID> {
     ) -> task::Poll<Result<(), side::Error>> {
         // SAFETY: this private loan neither calls user code nor destroys a payload.
         let table = unsafe { &mut *self.slots.get() };
-        let Some(mut entry) = table.entry(target.key()) else {
+        let Some(mut entry) = table.occupied(target.key()) else {
             return task::Poll::Ready(Err(side::Error::Stale));
         };
         let result = match entry.get_mut() {
@@ -185,14 +191,14 @@ impl<'d, B: data::raw::StableOwner<'d> + 'd, ID: Identity> Table<'d, B, ID> {
             State::Settled(result) => *result,
             State::Abandoned => return task::Poll::Ready(Err(side::Error::Stale)),
         };
-        entry.unlink::<true>();
+        entry.retire();
         task::Poll::Ready(result)
     }
 
     pub fn abandon(&self, target: conn::Id<'d, ID>) {
         // SAFETY: consume the table entry before destroying a user payload.
         let table = unsafe { &mut *self.slots.get() };
-        let Some(mut entry) = table.entry(target.key()) else {
+        let Some(mut entry) = table.occupied(target.key()) else {
             return;
         };
         match entry.get_mut() {
@@ -235,7 +241,7 @@ impl<'d, B: data::raw::StableOwner<'d> + 'd, ID: Identity> Table<'d, B, ID> {
         let waiter = {
             // SAFETY: no payload is present in either consumed state.
             let table = unsafe { &mut *self.slots.get() };
-            let Some(mut entry) = table.entry(ticket.target().key()) else {
+            let Some(mut entry) = table.occupied(ticket.target().key()) else {
                 return;
             };
             let state = entry.get_mut();
@@ -246,7 +252,7 @@ impl<'d, B: data::raw::StableOwner<'d> + 'd, ID: Identity> Table<'d, B, ID> {
                     waiter
                 }
                 State::Abandoned => {
-                    entry.unlink::<true>();
+                    entry.retire();
                     return;
                 }
                 State::Queued { .. } | State::Settled(_) => return,
@@ -264,11 +270,11 @@ impl<'d, B: data::raw::StableOwner<'d> + 'd, ID: Identity> Table<'d, B, ID> {
         };
         // SAFETY: abandoned entries contain no user payload.
         let table = unsafe { &mut *self.slots.get() };
-        let Some(front) = table.front(ABANDONED) else {
+        let Some(mut front) = table.front(ABANDONED) else {
             return quota::Admission::Empty;
         };
         let target = conn::Id::from_key(front.key());
-        front.unlink::<false>();
+        front.idle();
         let () = lease.into_parts().1;
         quota::Admission::Item(side::Cancellation { target })
     }
@@ -281,11 +287,11 @@ impl<'d, B: data::raw::StableOwner<'d> + 'd, ID: Identity> Table<'d, B, ID> {
         let target = cancel.target();
         // SAFETY: only the payload-free abandoned state is consumed here.
         let table = unsafe { &mut *self.slots.get() };
-        if let Some(mut entry) = table.entry(target.key())
+        if let Some(mut entry) = table.occupied(target.key())
             && let state @ State::Abandoned = entry.get_mut()
         {
             match &done {
-                Ok(_) => entry.unlink::<true>(),
+                Ok(_) => entry.retire(),
                 Err(cause) => *state = State::Settled(Err(side::Error::Route(*cause))),
             }
         }
@@ -315,7 +321,7 @@ impl<'d, B: data::raw::StableOwner<'d> + 'd, ID: Identity> Table<'d, B, ID> {
             };
             let waiter = *waiter;
             let queued = mem::replace(state, State::Settled(Err(side::Error::IntakeClosed)));
-            front.unlink::<false>();
+            front.idle();
             (queued, waiter)
         };
         drop(queued);
@@ -377,7 +383,7 @@ impl<'d, B: data::raw::StableOwner<'d> + 'd, ID: Identity> Table<'d, B, ID> {
             Ok(params) => params,
             Err(cause) => {
                 let queued = mem::replace(slot, State::InFlight(waiter));
-                front.unlink::<false>();
+                front.idle();
                 drop(queued);
                 self.complete(side::Ticket { target }, Err(cause));
                 return quota::Admission::Item(Ok(()));
@@ -405,7 +411,7 @@ impl<'d, B: data::raw::StableOwner<'d> + 'd, ID: Identity> Table<'d, B, ID> {
             Ok(()) => {
                 // SAFETY: the native owner now holds the payload. Do not drop it here.
                 unsafe { front.as_mut_ptr().write(State::InFlight(waiter)) };
-                front.unlink::<false>();
+                front.idle();
                 liveness.sync(before, backoff);
                 return quota::Admission::Item(Ok(()));
             }
@@ -420,7 +426,7 @@ impl<'d, B: data::raw::StableOwner<'d> + 'd, ID: Identity> Table<'d, B, ID> {
             Err(oneshot::Rejection::Outside(cause)) => side::Error::Route(cause),
         };
         let queued = mem::replace(slot, State::Settled(Err(cause)));
-        front.unlink::<false>();
+        front.idle();
         waiter.wake();
         drop(queued);
         quota::Admission::Item(Ok(()))

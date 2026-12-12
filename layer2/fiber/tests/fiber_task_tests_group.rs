@@ -8,7 +8,7 @@ use dope::core::executor::task::{
 };
 use dope::manifold::timing::Throughput;
 use dope_test::{alloc, alloc::Tracker};
-use o3::{depot::array::Len, mem::slot::raw::Vacant};
+use o3::{depot::array::Len, mem::slot::Vacant};
 
 pub mod common;
 
@@ -24,7 +24,7 @@ static ALLOCATOR: alloc::Tracker = Tracker::new();
 #[test]
 fn self_wake_waits_for_turn() {
     Executor((), Config::for_profile::<Throughput>())
-        .try_clean(|session| {
+        .try_clean::<()>(|session, (), _| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -69,7 +69,7 @@ fn self_wake_waits_for_turn() {
 #[test]
 fn polls_ready_members() {
     Executor((), Config::for_profile::<Throughput>())
-        .try_clean(|session| {
+        .try_clean::<()>(|session, (), _| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -133,7 +133,7 @@ fn polls_ready_members() {
 #[test]
 fn stale_wake_misses_reuse() {
     Executor((), Config::for_profile::<Throughput>())
-        .try_clean(|session| {
+        .try_clean::<()>(|session, (), _| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -238,7 +238,7 @@ fn stale_wake_misses_reuse() {
 #[test]
 fn hot_path_allocates_none() {
     Executor((), Config::for_profile::<Throughput>())
-        .try_clean(|session| {
+        .try_clean::<()>(|session, (), _| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();

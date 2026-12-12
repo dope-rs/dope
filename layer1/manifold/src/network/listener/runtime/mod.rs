@@ -1,4 +1,4 @@
-use self::accept::Accept;
+use self::accept::{Accept, capture::Capture};
 use crate::app::{env, receive::Resources};
 use crate::network::conn::egress::exec;
 use crate::{
@@ -93,10 +93,11 @@ pub(super) struct Dispatch<
     'd: 'w,
     ID: Identity + 'd,
     A: handler::Application<'w, 'd, ID>,
+    C: Capture,
 > {
     pub(super) app: Pin<&'a mut A>,
-    pub(super) accept: Pin<&'a mut Accept<'watch, 'd, ID, A::Native>>,
-    pub(super) authority: &'a <A::Input as Resources>::Authority<'d>,
+    pub(super) accept: Pin<&'a mut Accept<'watch, 'd, ID, A::Native, C>>,
+    pub(super) authority: &'a <A::Input as Resources>::Authority<'d, ID::Path>,
     pub(super) runtime: &'a mut <A::Wire as wire::Spec>::Runtime<'w, 'd, ID>,
     pub(super) writer:
         Writer<'a, 'd, ID, A::Egress, A::EgressTag, listener::Connection<'w, 'd, ID, A>>,
@@ -119,7 +120,7 @@ impl<'d, ID: Identity + 'd, B: data::raw::Payload<'d>, K: Copy, N: Native<'d>>
         state: &'a mut conn::Control<'d, B, K>,
         key: pool::Key<'d, ID>,
         queue: listener::Queue<'a, 'd, B, K, M>,
-    ) -> conn::Ctx<'a, 'w, 'd, ID, W, B, K, M, N>
+    ) -> conn::Ctx<'a, 'w, 'd, conn::Bundle<'d, ID, W, B, K, M, N>>
     where
         'd: 'w,
         W: wire::Spec + 'w + 'd,
@@ -136,7 +137,7 @@ impl<'d, ID: Identity + 'd, B: data::raw::Payload<'d>, K: Copy, N: Native<'d>>
         key: pool::Key<'d, ID>,
         queue: listener::Queue<'a, 'd, B, K, M>,
         owned: bool,
-    ) -> conn::Ctx<'a, 'w, 'd, ID, W, B, K, M, N>
+    ) -> conn::Ctx<'a, 'w, 'd, conn::Bundle<'d, ID, W, B, K, M, N>>
     where
         'd: 'w,
         W: wire::Spec + 'w + 'd,
@@ -161,7 +162,7 @@ impl<'d, ID: Identity + 'd, B: data::raw::Payload<'d>, K: Copy, N: Native<'d>>
     }
 }
 
-type Parts<'a, 'watch, 'w, 'd, ID, A> = (
+type Parts<'a, 'watch, 'w, 'd, ID, A, C> = (
     &'a mut crate::network::Resident<
         'w,
         'd,
@@ -173,18 +174,22 @@ type Parts<'a, 'watch, 'w, 'd, ID, A> = (
         listener::Connection<'w, 'd, ID, A>,
     >,
     &'a mut listener::Egress<'w, 'd, ID, A>,
-    Dispatch<'a, 'watch, 'w, 'd, ID, A>,
+    Dispatch<'a, 'watch, 'w, 'd, ID, A, C>,
 );
 
-impl<'a, 'watch, 'w, 'd, ID, A> Dispatch<'a, 'watch, 'w, 'd, ID, A>
+impl<'a, 'watch, 'w, 'd, ID, A, C> Dispatch<'a, 'watch, 'w, 'd, ID, A, C>
 where
     ID: Identity + 'd,
     A: handler::Application<'w, 'd, ID>,
+    C: Capture,
 {
     pub(super) fn parts<E: env::Spec<Wire = A::Wire>>(
         fields: listener::Fields<'a, 'watch, 'w, 'd, ID, A, E>,
         turn: Turn<'a, 'd>,
-    ) -> Parts<'a, 'watch, 'w, 'd, ID, A> {
+    ) -> Parts<'a, 'watch, 'w, 'd, ID, A, C>
+    where
+        A::Peer: handler::For<listener::Socket<E>, Capture = C>,
+    {
         let (slab, io) = fields.owner.pool.parts();
         (
             slab,

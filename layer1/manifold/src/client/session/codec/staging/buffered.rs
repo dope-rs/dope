@@ -1,6 +1,8 @@
 use std::num;
 
-use dope_core::driver::{route::table::conn, settings::Domain, storage};
+use crate::app::creation;
+use dope_core::driver::route::table::conn;
+use o3::base::cell::region;
 use o3::buffer::resident::{self, staging};
 
 use crate::client::session::{
@@ -13,11 +15,11 @@ use crate::client::session::{
 pub struct Buffered;
 
 impl Seal for Buffered {
-    const DOMAINS: Domain = Domain::ONE;
+    type Domains = resident::Domain;
 
     type Layout = staging::Layout;
-    type Pool<'d> = staging::Pool<'d>;
-    type Buf<'d> = staging::Buf<'d>;
+    type Pool<'d, P: resident::Payer> = staging::Pool<'d, P>;
+    type Buf<'d, P: resident::Payer> = staging::Buf<'d, P>;
 
     fn layout(
         plan: staging::Plan,
@@ -33,24 +35,26 @@ impl Seal for Buffered {
         )
     }
 
-    fn resident(layout: Self::Layout) -> Option<storage::Resident> {
-        Some(storage::Resident::bytes(layout.resident().get()))
-    }
-
     fn warm(plan: staging::Plan) -> Option<num::NonZero<u32>> {
         Some(plan.warm())
     }
 
-    fn pool<'d>(
-        budget: &resident::Budget<'d>,
+    fn pool<'d, P: resident::Payer, Q, N>(
         layout: Self::Layout,
         track: bool,
-    ) -> Result<Self::Pool<'d>, resident::AllocError> {
+        stage: region::Seed<'d, Q, N>,
+        domain: &'d mut resident::Domain,
+    ) -> Result<Self::Pool<'d, P>, creation::Error> {
+        let budget = domain
+            .try_budget(layout.resident().get(), stage)
+            .map_err(creation::Error::Resident)?
+            .any();
         if track {
             staging::Pool::try_account(budget, layout)
         } else {
             staging::Pool::try_new(budget, layout)
         }
+        .map_err(creation::Error::IngressStorage)
     }
 }
 

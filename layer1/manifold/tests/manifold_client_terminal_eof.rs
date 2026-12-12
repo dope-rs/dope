@@ -86,66 +86,77 @@ fn eof_retry_and_cancel() {
                 let (config, plan, catalog) = setup
                     .prepare::<KeyTag<0>, Bundle<Tcp, wire::Identity, Balanced>>()
                     .expect("prepare EOF client");
-                Executor::audit(config, [<KeyTag<0> as Tag>::ROUTE], |session| {
-                    let app = audit.case(eof::Eof {
-                        target: Cell::new(None),
-                        decode: decode::Decode {
-                            parses: parses.clone(),
-                            finishes: finishes.clone(),
-                        },
-                        phase: phase.clone(),
-                        stages: Stages {
-                            blocked: blocked.clone(),
-                            commit: commit.clone(),
-                            settled: settled.clone(),
-                            closed: closed.clone(),
-                        },
-                        deferred: deferred.clone(),
-                    });
-                    let host = Connector::build::<
-                        KeyTag<0>,
-                        _,
-                        Bundle<Tcp, wire::Identity, Balanced>,
-                    >(plan, catalog, app, session.driver())
-                    .expect("native preparation");
-                    if let Some(wait) = &deferred {
-                        let now = session.driver().driver_ref().clock().now();
-                        PROPAGATE
-                            .run(session, host, (now.into(), Duration::from_secs(2)), |app| {
-                                app.drive(
-                                    (Deadline::from(now), GUARD),
-                                    Until(|| blocked.hits() >= 1),
-                                )
-                                .expect("blocked EOF reaches a fixed point");
-                                assert_eq!(
-                                    wait.waiting.hits(),
-                                    1,
-                                    "blocked connection became idle"
-                                );
-                                assert_eq!(finishes.get(), 1);
-                                assert_eq!(closed.hits(), 0);
-                                if cancel != Some(Reason::Local(LocalOrigin::RuntimeShutdown)) {
-                                    let at = if cancel.is_none() {
-                                        wait.release.hit();
-                                        now.into()
-                                    } else {
-                                        now.clamp_add(lifetime.get())
-                                    };
-                                    app.drive((at, GUARD), Until(|| closed.hits() >= 1))
-                                        .expect("blocked EOF connection closed");
-                                }
-                            })
-                            .expect("application lifecycle");
-                    } else {
-                        PROPAGATE
-                            .run(session, host, Duration::from_secs(2), |case| {
-                                for gate in [&blocked, &commit, &settled, &closed] {
-                                    case.reach(gate, 1);
-                                }
-                            })
-                            .expect("application lifecycle");
-                    }
-                });
+                Executor::audit(
+                    config,
+                    [<KeyTag<0> as Tag>::ROUTE],
+                    |session, domains, seed| {
+                        let app = audit.case(eof::Eof {
+                            target: Cell::new(None),
+                            decode: decode::Decode {
+                                parses: parses.clone(),
+                                finishes: finishes.clone(),
+                            },
+                            phase: phase.clone(),
+                            stages: Stages {
+                                blocked: blocked.clone(),
+                                commit: commit.clone(),
+                                settled: settled.clone(),
+                                closed: closed.clone(),
+                            },
+                            deferred: deferred.clone(),
+                        });
+                        let host = Connector::build::<
+                            KeyTag<0>,
+                            _,
+                            Bundle<Tcp, wire::Identity, Balanced>,
+                        >(
+                            plan,
+                            catalog,
+                            app,
+                            session.driver(),
+                            common::route(seed),
+                            domains,
+                        )
+                        .expect("native preparation");
+                        if let Some(wait) = &deferred {
+                            let now = session.driver().driver_ref().clock().now();
+                            PROPAGATE
+                                .run(session, host, (now.into(), Duration::from_secs(2)), |app| {
+                                    app.drive(
+                                        (Deadline::from(now), GUARD),
+                                        Until(|| blocked.hits() >= 1),
+                                    )
+                                    .expect("blocked EOF reaches a fixed point");
+                                    assert_eq!(
+                                        wait.waiting.hits(),
+                                        1,
+                                        "blocked connection became idle"
+                                    );
+                                    assert_eq!(finishes.get(), 1);
+                                    assert_eq!(closed.hits(), 0);
+                                    if cancel != Some(Reason::Local(LocalOrigin::RuntimeShutdown)) {
+                                        let at = if cancel.is_none() {
+                                            wait.release.hit();
+                                            now.into()
+                                        } else {
+                                            now.clamp_add(lifetime.get())
+                                        };
+                                        app.drive((at, GUARD), Until(|| closed.hits() >= 1))
+                                            .expect("blocked EOF connection closed");
+                                    }
+                                })
+                                .expect("application lifecycle");
+                        } else {
+                            PROPAGATE
+                                .run(session, host, Duration::from_secs(2), |case| {
+                                    for gate in [&blocked, &commit, &settled, &closed] {
+                                        case.reach(gate, 1);
+                                    }
+                                })
+                                .expect("application lifecycle");
+                        }
+                    },
+                );
                 audit.assert_idle();
                 assert_eq!(closed.hits(), 1);
                 assert_eq!(finishes.get(), if cancel.is_none() { 2 } else { 1 });
@@ -191,13 +202,17 @@ fn eof_commits_then_settles() {
         let stream = {
             let mut reports = Reports::new(config, [<KeyTag<0> as Tag>::ROUTE]);
             let output = Executor((), config)
-                .try_run(&mut reports, |session| {
-                    let host = Connector::build::<
-                        KeyTag<0>,
-                        _,
-                        Bundle<Tcp, wire::Identity, Balanced>,
-                    >(plan, catalog, app, session.driver())
-                    .expect("native preparation");
+                .try_run(&mut reports, |session, domains, seed| {
+                    let host =
+                        Connector::build::<KeyTag<0>, _, Bundle<Tcp, wire::Identity, Balanced>>(
+                            plan,
+                            catalog,
+                            app,
+                            session.driver(),
+                            common::route(seed),
+                            domains,
+                        )
+                        .expect("native preparation");
                     PROPAGATE
                         .run(session, host, Duration::from_secs(2), |case| {
                             case.reach(&conn, 1);

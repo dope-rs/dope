@@ -1,12 +1,11 @@
 use std::mem::MaybeUninit;
-use std::net::IpAddr;
 use {
     crate::common::manifold::listener::finish::close::wire::Wire,
     dope_core::driver::{self, Seed, route::Identity, schedule::clock},
     dope_manifold::{
         app::receive::{self, Outcome},
         network::{
-            conn::{egress::exec::Fallible, slot::types::CloseGate},
+            conn::{Stated, egress::exec::Fallible, slot::types::CloseGate},
             listener::{
                 conn::{
                     self,
@@ -45,15 +44,11 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for Fence {
     type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
-    type Input = receive::Borrowed;
+    type Input = receive::Delivery<receive::Borrowed, false, false>;
+    type Peer = ();
     const NOTIFY: bool = true;
 
-    fn connection(
-        self: Pin<&Self>,
-        _: &Seed,
-        _: Option<&IpAddr>,
-        _: &(),
-    ) -> Result<Self::Conn, Self::Build> {
+    fn connection(self: Pin<&Self>, _: &Seed, (): (), _: &()) -> Result<Self::Conn, Self::Build> {
         Ok(Phase::Fresh)
     }
 
@@ -133,7 +128,7 @@ impl<'w, 'd: 'w, ID: Identity> events::Activity<'w, 'd, ID, Self> for Fence {
 
 impl<'w, 'd: 'w, ID: Identity> events::Closing<'w, 'd, ID, Self> for Fence {
     fn closing(self: Pin<&mut Self>, state: &mut Phase<'d>, end: events::End<'_, 'd, ID>) {
-        if let events::End::Closing(_) = end {
+        if let events::End::Closing { .. } = end {
             assert!(matches!(state, Phase::Seen(_)));
             self.as_ref().get_ref().close.hit();
         }
@@ -169,14 +164,10 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for Duplex {
     type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
-    type Input = receive::Borrowed;
+    type Input = receive::Delivery<receive::Borrowed, false, false>;
+    type Peer = ();
 
-    fn connection(
-        self: Pin<&Self>,
-        _: &Seed,
-        _: Option<&IpAddr>,
-        _: &(),
-    ) -> Result<Self::Conn, Self::Build> {
+    fn connection(self: Pin<&Self>, _: &Seed, (): (), _: &()) -> Result<Self::Conn, Self::Build> {
         Ok(Stage::Fresh)
     }
 
@@ -213,7 +204,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for Duplex {
                     Err(error::Admission::Closed)
                 ));
             }
-            Stage::Seen => conn.close_after(),
+            Stage::Seen => conn.close_after(Stated::Handler),
         }
         Outcome::Continue
     }
@@ -221,7 +212,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for Duplex {
 
 impl<'w, 'd: 'w, ID: Identity> events::Closing<'w, 'd, ID, Self> for Duplex {
     fn closing(self: Pin<&mut Self>, state: &mut Stage, end: events::End<'_, 'd, ID>) {
-        if let events::End::Closing(_) = end {
+        if let events::End::Closing { .. } = end {
             assert!(matches!(state, Stage::Seen));
             self.as_ref().get_ref().close.hit();
         }

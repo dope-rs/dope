@@ -3,7 +3,7 @@ use std::{convert::Infallible, marker::PhantomData, pin::Pin};
 use dope_core::driver::{self, route::Identity};
 
 use crate::network::listener::{Context, handler::Application};
-use crate::network::{listener::conn, wire::terminal};
+use crate::network::{conn::Cause, listener::conn, wire::terminal};
 
 pub trait Select<A> {
     type Target;
@@ -93,7 +93,7 @@ impl<'w, 'd: 'w, ID: Identity, A: Application<'w, 'd, ID>> Activity<'w, 'd, ID, 
 }
 
 pub enum End<'a, 'd, ID: Identity> {
-    Closing(conn::Id<'d, ID>),
+    Closing { id: conn::Id<'d, ID>, cause: Cause },
     Retired(conn::Retired<'a, 'd, ID>),
 }
 

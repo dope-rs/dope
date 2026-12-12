@@ -1,9 +1,8 @@
-use crate::network::{Setup, conn::setup::Native};
 use std::mem::MaybeUninit;
 use std::{ops::ControlFlow, ptr};
 
-use dope_core::driver::{self, route::Identity, schedule::app};
-use dope_net::link::egress::{Charge, data};
+use dope_core::driver::{self, schedule::app};
+use dope_net::link::egress::Charge;
 use o3::{
     base::{Either, num::bounded},
     buffer::{resident::bound, write},
@@ -11,25 +10,25 @@ use o3::{
 };
 
 use crate::network::{
-    conn::egress::{credit, exec, metadata::pool::store::index::Index, reserve},
+    conn::egress::{credit, metadata::pool::store::index::Index, reserve},
     listener::{
         self, Queue,
         conn::{
-            Ctx, NativeEgress,
+            Ctx, Lane, Spec,
             deadline::Kind,
             write::{Deferred, End, HEADER_CAPACITY, error},
         },
         writer::{memory, timers},
     },
-    wire,
 };
 
 type Capacity = reserve::Capacity<HEADER_CAPACITY>;
 type Prefix = reserve::Prefix<HEADER_CAPACITY>;
 
-type Output<'turn, 'a, 'w, 'd, ID, W, B, K, M, N, const LAZY: bool> =
-    Turn<'turn, 'a, 'w, 'd, ID, W, B, K, M, N, <M as exec::Mode>::Bound, LAZY>;
+type Output<'turn, 'a, 'w, 'd, X, const LAZY: bool> =
+    Turn<'turn, 'a, 'w, 'd, X, super::Limit<'d, X>, LAZY>;
 type Admission<'out, T> = Result<slot::Occupied<'out, T>, error::Admission>;
+type Queued<B, K> = MaybeUninit<(listener::Payload<B>, MaybeUninit<K>)>;
 
 #[repr(C)]
 pub struct Turn<
@@ -37,38 +36,24 @@ pub struct Turn<
     'a,
     'w,
     'd: 'a + 'w + 'turn,
-    ID: Identity,
-    W: wire::Spec + 'w + 'd,
-    B: data::raw::Payload<'d>,
-    K: Copy,
-    M: exec::Mode,
-    N: Native<'d> = Setup<'d>,
-    G: bound::Bound = <M as exec::Mode>::Bound,
+    X: Spec<'d>,
+    G: bound::Bound = super::Limit<'d, X>,
     const LAZY: bool = false,
     Q: reserve::Geometry = Capacity,
     S = MaybeUninit<Charge>,
 > {
-    pub(super) native: &'a mut NativeEgress<'turn, 'w, 'd, ID, W, B, K, N>,
-    pub(super) arena: &'a listener::raw::Arena<'d, ID, B, K, N>,
-    pub(super) queue: &'a Queue<'turn, 'd, B, K, M>,
-    pub(super) schedule: &'a mut timers::Schedule<'d, ID>,
+    pub(super) native: &'a mut Lane<'turn, 'w, 'd, X>,
+    pub(super) arena: &'a listener::raw::Arena<'d, X::Id, X::Body, X::Tag, X::Native>,
+    pub(super) queue: &'a Queue<'turn, 'd, X::Body, X::Tag, X::Mode>,
+    pub(super) schedule: &'a mut timers::Schedule<'d, X::Id>,
     pub(super) driver: &'a mut driver::Local<'d>,
     pub(super) work: app::Lease<'turn, 'd>,
-    pub(super) reservation: super::Placement<'a, 'd, B, K, N, Q, G>,
+    pub(super) reservation: super::Reserved<'a, 'd, X, Q, G>,
     pub(super) charge: S,
 }
 
-impl<'w, 'd, ID, W, B, K, M, Q, G, N, S, const LAZY: bool> Drop
-    for Turn<'_, '_, 'w, 'd, ID, W, B, K, M, N, G, LAZY, Q, S>
-where
-    N: Native<'d>,
-    ID: Identity,
-    W: wire::Spec + 'w + 'd,
-    B: data::raw::Payload<'d>,
-    K: Copy,
-    M: exec::Mode,
-    Q: reserve::Geometry,
-    G: bound::Bound,
+impl<'d, X: Spec<'d>, G: bound::Bound, Q: reserve::Geometry, S, const LAZY: bool> Drop
+    for Turn<'_, '_, '_, 'd, X, G, LAZY, Q, S>
 {
     fn drop(&mut self) {
         // SAFETY: this destructor owns the unpublished prefix.
@@ -76,39 +61,24 @@ where
     }
 }
 
-impl<'turn, 'a, 'w, 'd, ID, W, B, K, M, N> Turn<'turn, 'a, 'w, 'd, ID, W, B, K, M, N>
-where
-    N: Native<'d>,
-    ID: Identity,
-    W: wire::Spec + 'w + 'd,
-    B: data::raw::Payload<'d>,
-    K: Copy,
-    M: exec::Mode,
-{
+impl<'turn, 'a, 'w, 'd, X: Spec<'d>> Turn<'turn, 'a, 'w, 'd, X> {
     pub fn try_admit<'out, const LAZY: bool>(
-        context: &'a mut Ctx<'turn, 'w, 'd, ID, W, B, K, M, N>,
+        context: &'a mut Ctx<'turn, 'w, 'd, X>,
         driver: &'a mut driver::Local<'d>,
-        turn: &'out mut MaybeUninit<Output<'turn, 'a, 'w, 'd, ID, W, B, K, M, N, LAZY>>,
-    ) -> Admission<'out, Output<'turn, 'a, 'w, 'd, ID, W, B, K, M, N, LAZY>>
+        turn: &'out mut MaybeUninit<Output<'turn, 'a, 'w, 'd, X, LAZY>>,
+    ) -> Admission<'out, Output<'turn, 'a, 'w, 'd, X, LAZY>>
     where
-        for<'mode> Capacity: TryFrom<&'mode listener::Reserve<M>>,
+        for<'mode> Capacity: TryFrom<&'mode listener::Reserve<X::Mode>>,
     {
         Turn::prepare(context, driver, turn, MaybeUninit::uninit())
     }
 }
 
-impl<'turn, 'a, 'w, 'd, ID, W, B, K, M, N>
-    Turn<'turn, 'a, 'w, 'd, ID, W, B, K, M, N, bound::AtMost<0>, false, Prefix, ()>
-where
-    N: Native<'d>,
-    ID: Identity,
-    W: wire::Spec + 'w + 'd,
-    B: data::raw::Payload<'d>,
-    K: Copy,
-    M: exec::Mode,
+impl<'turn, 'a, 'w, 'd, X: Spec<'d>>
+    Turn<'turn, 'a, 'w, 'd, X, bound::AtMost<0>, false, Prefix, ()>
 {
     pub fn try_prefix<'out>(
-        context: &'a mut Ctx<'turn, 'w, 'd, ID, W, B, K, M, N>,
+        context: &'a mut Ctx<'turn, 'w, 'd, X>,
         driver: &'a mut driver::Local<'d>,
         output: &'out mut MaybeUninit<Self>,
     ) -> Admission<'out, Self> {
@@ -116,26 +86,17 @@ where
     }
 }
 
-impl<'turn, 'a, 'w, 'd, ID, W, B, K, M, Q, G, N, S, const LAZY: bool>
-    Turn<'turn, 'a, 'w, 'd, ID, W, B, K, M, N, G, LAZY, Q, S>
-where
-    N: Native<'d>,
-    ID: Identity,
-    W: wire::Spec + 'w + 'd,
-    B: data::raw::Payload<'d>,
-    K: Copy,
-    M: exec::Mode,
-    Q: reserve::Geometry,
-    G: bound::Bound,
+impl<'turn, 'a, 'w, 'd, X: Spec<'d>, G: bound::Bound, Q: reserve::Geometry, S, const LAZY: bool>
+    Turn<'turn, 'a, 'w, 'd, X, G, LAZY, Q, S>
 {
     fn prepare<'out>(
-        context: &'a mut Ctx<'turn, 'w, 'd, ID, W, B, K, M, N>,
+        context: &'a mut Ctx<'turn, 'w, 'd, X>,
         driver: &'a mut driver::Local<'d>,
         output: &'out mut MaybeUninit<Self>,
         charge: S,
     ) -> Admission<'out, Self>
     where
-        for<'mode> Q: TryFrom<&'mode listener::Reserve<M>>,
+        for<'mode> Q: TryFrom<&'mode listener::Reserve<X::Mode>>,
     {
         let Some(work) = context.work.lease() else {
             context.egress.native.source.io().wake_target().wake();
@@ -151,7 +112,7 @@ where
         let grant = unsafe { &mut *(&raw mut (*place).reservation).cast() };
         let egress = &mut context.egress;
         let arena = &*egress.writes;
-        super::select::<_, _, _, _, M, _, Q, G, LAZY>(
+        super::select::<X, Q, G, LAZY>(
             &mut egress.native,
             arena,
             egress.queue,
@@ -168,7 +129,7 @@ where
             (&raw mut (*place).driver).write(driver);
             (&raw mut (*place).work).write(work);
             (&raw mut (*place).charge).write(charge);
-            Ok(slot::raw::Vacant::new(output).assume_init())
+            Ok(slot::raw::Init::assume_init(slot::Vacant::new(output)))
         }
     }
 
@@ -218,7 +179,7 @@ where
                         return None;
                     }
                     unsafe { self.arena.release(&mut native.state.send.home) };
-                } else if N::RECYCLED {
+                } else if <X::Native as listener::raw::Backing>::RECYCLED {
                     // SAFETY: the clear lane may only retain a forgotten unpublished lease.
                     unsafe { self.arena.detach(&mut native.state.send.home) };
                 }
@@ -236,7 +197,9 @@ where
                 let token = driver.region_token();
                 if let Some(len) = prefix {
                     let first = Q::prefix(slots, queue, token);
-                    unsafe { super::queue_prefix::<Q, _, _, M>(token, queue, first, header, len) };
+                    unsafe {
+                        super::queue_prefix::<Q, _, _, X::Mode>(token, queue, first, header, len)
+                    };
                     super::queue_commit(native, unsafe { ptr::read(&self.work) }, end);
                     return None;
                 }
@@ -310,27 +273,19 @@ where
     }
 }
 
-impl<'turn, 'a, 'w, 'd, ID, W, B, K, M, G, N, const LAZY: bool>
-    Turn<'turn, 'a, 'w, 'd, ID, W, B, K, M, N, G, LAZY>
-where
-    N: Native<'d>,
-    ID: Identity,
-    W: wire::Spec + 'w + 'd,
-    B: data::raw::Payload<'d>,
-    K: Copy,
-    M: exec::Mode,
-    G: bound::Bound,
+impl<'turn, 'a, 'w, 'd, X: Spec<'d>, G: bound::Bound, const LAZY: bool>
+    Turn<'turn, 'a, 'w, 'd, X, G, LAZY>
 {
-    pub fn stage<'out, T: mem::raw::Convert<B>>(
+    pub fn stage<'out, T: mem::raw::Convert<X::Body>>(
         mut output: slot::Occupied<'out, Self>,
         body: T,
-    ) -> slot::Occupied<'out, super::Staged<'turn, 'a, 'w, 'd, ID, W, B, K, M, G, N>> {
+    ) -> slot::Occupied<'out, super::Staged<'turn, 'a, 'w, 'd, X, G>> {
         output.get_mut().install_body(body);
         // SAFETY: stage installed the body in this output.
         unsafe { super::Staged::take_body(output) }
     }
 
-    pub fn stage_body<T: mem::raw::Convert<B>>(
+    pub fn stage_body<T: mem::raw::Convert<X::Body>>(
         &mut self,
         body: T,
     ) -> mem::Lease<super::Borrowed<'_, Self>, lease::Open> {
@@ -338,7 +293,7 @@ where
         mem::Lease::open(super::Borrowed(self), ())
     }
 
-    fn install_body<T: mem::raw::Convert<B>>(&mut self, body: T) {
+    fn install_body<T: mem::raw::Convert<X::Body>>(&mut self, body: T) {
         // SAFETY: eager admission initialized the cell. Lazy admission is resolved once here.
         let frame = match unsafe { self.reservation.entry::<LAZY>() } {
             ControlFlow::Break((storage, _)) => match storage {
@@ -365,10 +320,7 @@ where
             .write((mem::raw::Convert::into(body), MaybeUninit::uninit()));
     }
 
-    pub(super) fn queued_body(
-        &mut self,
-        last: Index<'d>,
-    ) -> &mut MaybeUninit<(listener::Payload<B>, MaybeUninit<K>)> {
+    pub(super) fn queued_body(&mut self, last: Index<'d>) -> &mut Queued<X::Body, X::Tag> {
         let cell = &self.queue.pool.store.node(last).cell;
         &mut self.driver.region_token().borrow_mut(cell).value
     }

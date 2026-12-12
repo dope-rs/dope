@@ -1,12 +1,11 @@
 use std::mem::MaybeUninit;
-use std::net::IpAddr;
 use std::{cell::Cell, convert, mem, pin::Pin, rc::Rc};
 
 use dope_core::driver::{self, Seed, route};
 use dope_manifold::{
     app::{receive, receive::Outcome},
     network::{
-        conn::egress::exec,
+        conn::{Stated, egress::exec},
         listener::{
             conn::write,
             handler::{self, events, failures},
@@ -29,7 +28,7 @@ use o3::buffer::{
     write::Sink as _,
 };
 
-use crate::common::manifold::listener::egress::{Event, RESPONSE, Release};
+use crate::common::manifold::listener::egress::{Event, RESPONSE, Release, header};
 
 pub struct State<'d> {
     pub(crate) body: Option<storage::Shared<resident::State<'d>>>,
@@ -53,14 +52,10 @@ impl<'w, 'd: 'w, ID: route::Identity, F: Fn(Event)> handler::Application<'w, 'd,
     type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = exec::Guaranteed<bound::Unbounded>;
-    type Input = receive::Borrowed;
+    type Input = receive::Delivery<receive::Borrowed, false, false>;
+    type Peer = ();
 
-    fn connection(
-        self: Pin<&Self>,
-        _: &Seed,
-        _: Option<&IpAddr>,
-        _: &(),
-    ) -> Result<Self::Conn, Self::Build> {
+    fn connection(self: Pin<&Self>, _: &Seed, (): (), _: &()) -> Result<Self::Conn, Self::Build> {
         Ok(State {
             body: self
                 .body
@@ -100,17 +95,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: Fn(Event)> handler::Application<'w, 'd,
                     Ok(output) => output,
                     Err(cause) => break 'write Err(Event::Output(cause)),
                 };
-            let mut prefix = output.get_mut().header();
-            {
-                let mut staged = match prefix.try_split(1, 2) {
-                    Ok(staged) => staged,
-                    Err(cause) => break 'write Err(Event::Header(cause)),
-                };
-                if let Err(cause) = staged.body().write_slice(b"xx") {
-                    break 'write Err(Event::Header(cause));
-                }
-            }
-            if let Err(cause) = prefix.write_byte(0xa5) {
+            if let Err(cause) = header(output.get_mut().header(), 0xa5) {
                 break 'write Err(Event::Header(cause));
             }
             let body = state.body.take();
@@ -151,7 +136,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: Fn(Event)> events::Closing<'w, 'd, ID, 
 {
     fn closing(self: Pin<&mut Self>, _: &mut State<'d>, end: events::End<'_, 'd, ID>) {
         let gate = match end {
-            events::End::Closing(_) => &self.closed,
+            events::End::Closing { .. } => &self.closed,
             events::End::Retired(_) => &self.retired,
         };
         gate.hit();
@@ -178,14 +163,10 @@ impl<'w, 'd: 'w, ID: route::Identity, F: Fn(Event)> handler::Application<'w, 'd,
     type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = exec::Guaranteed<bound::AtMost<0>>;
-    type Input = receive::Borrowed;
+    type Input = receive::Delivery<receive::Borrowed, false, false>;
+    type Peer = ();
 
-    fn connection(
-        self: Pin<&Self>,
-        _: &Seed,
-        _: Option<&IpAddr>,
-        _: &(),
-    ) -> Result<Self::Conn, Self::Build> {
+    fn connection(self: Pin<&Self>, _: &Seed, (): (), _: &()) -> Result<Self::Conn, Self::Build> {
         Ok(State {
             body: Some(storage::Shared::<resident::State<'_>>::from(RESPONSE)),
         })
@@ -216,8 +197,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: Fn(Event)> handler::Application<'w, 'd,
                     Ok(output) => output,
                     Err(cause) => break 'write Err(Event::Output(cause)),
                 };
-            let mut prefix = output.get_mut().header();
-            if let Err(cause) = prefix.write_byte(0xb5) {
+            if let Err(cause) = header(output.get_mut().header(), 0xb5) {
                 break 'write Err(Event::Header(cause));
             }
             let body = state.body.take();
@@ -307,7 +287,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: Fn(Event)> events::Activity<'w, 'd, ID,
                 }
             };
             if matches!(&event, Event::Header(_)) {
-                conn.close_after();
+                conn.close_after(Stated::Handler);
             }
             (this.observe)(event);
         }
@@ -319,7 +299,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: Fn(Event)> events::Closing<'w, 'd, ID, 
 {
     fn closing(self: Pin<&mut Self>, _: &mut State<'d>, end: events::End<'_, 'd, ID>) {
         let gate = match end {
-            events::End::Closing(_) => &self.closed,
+            events::End::Closing { .. } => &self.closed,
             events::End::Retired(_) => &self.retired,
         };
         gate.hit();
@@ -364,14 +344,10 @@ impl<'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for Store
     type Egress = Release<storage::Shared<resident::State<'d>>>;
     type EgressTag = ();
     type EgressMode = exec::Guaranteed<Boxed>;
-    type Input = receive::Borrowed;
+    type Input = receive::Delivery<receive::Borrowed, false, false>;
+    type Peer = ();
 
-    fn connection(
-        self: Pin<&Self>,
-        _: &Seed,
-        _: Option<&IpAddr>,
-        _: &(),
-    ) -> Result<Self::Conn, Self::Build> {
+    fn connection(self: Pin<&Self>, _: &Seed, (): (), _: &()) -> Result<Self::Conn, Self::Build> {
         Ok(())
     }
 

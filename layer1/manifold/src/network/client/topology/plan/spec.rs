@@ -1,17 +1,15 @@
 use dope_net::link::egress;
-use std::marker;
 use std::time;
 
-use dope_runtime::random;
 use o3::base::time::Positive;
 
-use crate::{client::side, network::client, service::health};
+use crate::service::health;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Spec {
-    retry: health::Plan,
-    egress: egress::Config,
-    connection_lifetime: Option<Positive>,
+    pub(super) retry: health::Plan,
+    pub(super) egress: egress::Config,
+    pub(super) ttl: Option<Positive>,
 }
 
 impl Spec {
@@ -19,7 +17,7 @@ impl Spec {
         Ok(Self {
             retry: health::Plan::new(base, max)?,
             egress: egress::Config::DEFAULT,
-            connection_lifetime: None,
+            ttl: None,
         })
     }
 
@@ -32,23 +30,7 @@ impl Spec {
     /// Opts this connector service into a maximum connection age.
     #[must_use]
     pub const fn with_ttl(mut self, ttl: Positive) -> Self {
-        self.connection_lifetime = Some(ttl);
+        self.ttl = Some(ttl);
         self
-    }
-
-    pub(super) fn bind<'d, W>(
-        self,
-        caps: side::Capacities,
-        hash: random::HashState<'d>,
-        wire: W,
-    ) -> client::Config<'d, W> {
-        client::Config {
-            caps,
-            backoff: self.retry.bind(hash),
-            wire,
-            egress: self.egress,
-            connection_lifetime: self.connection_lifetime,
-            _domain: marker::PhantomData,
-        }
     }
 }

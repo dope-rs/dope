@@ -1,16 +1,18 @@
 use crate::network::wire::{
     self,
-    receive::{Chunk, Policy, mode},
+    receive::{Billed, Chunk, mode},
 };
 use dope_core::io::transfer;
 use o3::buffer::{
     self, hold,
+    hold::limits,
     resident::Budget,
-    storage::{Owned, Shared},
+    storage::{Owned, Shared, provided},
     write::consume::{self, scope},
 };
-use std::mem::MaybeUninit;
+use o3::mem::{Rejected, slot};
 use std::num::NonZero;
+use std::ops::ControlFlow;
 use std::{num, option};
 
 /// # Safety
@@ -48,7 +50,7 @@ pub unsafe trait Cursor<'d>:
 }
 
 // SAFETY: native Length and prefix consumption describe the same current Shared slice.
-unsafe impl<'d> Cursor<'d> for crate::Shared<'d> {
+unsafe impl<'d, A: provided::raw::Bill> Cursor<'d> for crate::Shared<'d, A> {
     fn head_len(&self) -> Result<Option<transfer::NonZero>, scope::Error> {
         Ok(transfer::Length::len(self).nonzero())
     }
@@ -58,7 +60,9 @@ unsafe impl<'d> Cursor<'d> for crate::Shared<'d> {
 unsafe impl<'d> Cursor<'d> for crate::Received<'d> {}
 
 // SAFETY: the inner cursor owns the complete head and every prefix operation.
-unsafe impl<'w, 'd: 'w, W: wire::Spec + 'w> Cursor<'d> for Chunk<'w, 'd, W, mode::Disabled> {
+unsafe impl<'w, 'd: 'w, W: wire::Spec + 'w, A: provided::raw::Bill + 'w> Cursor<'d>
+    for Chunk<'w, 'd, W, A, mode::Disabled>
+{
     fn head_len(&self) -> Result<Option<transfer::NonZero>, scope::Error> {
         self.inner.0.head_len()
     }
@@ -68,46 +72,51 @@ unsafe impl<'w, 'd: 'w, W: wire::Spec + 'w> Cursor<'d> for Chunk<'w, 'd, W, mode
     }
 }
 
-fn cursor<'a, 'w, 'd: 'w, W: wire::Spec + 'w, C: mode::Credit>(
-    view: buffer::View<'a, Chunk<'w, 'd, W, C>>,
-) -> buffer::View<'a, <W::Receive as Policy<W>>::Cursor<'w, 'd>> {
+fn cursor<'a, 'w, 'd: 'w, W: wire::Spec + 'w, A: provided::raw::Bill + 'w, C: mode::Credit>(
+    view: buffer::View<'a, Chunk<'w, 'd, W, A, C>>,
+) -> buffer::View<'a, Billed<'w, 'd, W, A>> {
     // SAFETY: Chunk borrows all its bytes from this cursor. The range and its loan are unchanged.
     unsafe { hold::raw::Retain::project(view, &view.source().inner.0) }
 }
 
 // SAFETY: each operation delegates the selected range and output place to the original cursor.
-unsafe impl<'w, 'd: 'w, W: wire::Spec + 'w, C: mode::Credit> hold::raw::Retain<'d>
-    for Chunk<'w, 'd, W, C>
+unsafe impl<'w, 'd: 'w, W: wire::Spec + 'w, A: provided::raw::Bill + 'w, C: mode::Credit>
+    hold::raw::Retain<'d> for Chunk<'w, 'd, W, A, C>
 {
-    fn try_copy<T: From<Owned<Budget<'d>>>>(
+    type Payer = A::Payer;
+
+    fn try_copy<'p, T: From<Owned<Budget<'d>>>, B>(
         view: buffer::View<'_, Self>,
-        budget: &Budget<'d>,
-        place: &mut MaybeUninit<T>,
-    ) -> Result<(), hold::Error> {
-        hold::raw::Retain::try_copy(cursor(view), budget, place)
+        budget: Budget<'d, Self::Payer>,
+        out: slot::Vacant<'p, T, B>,
+    ) -> Result<slot::Occupied<'p, T, B>, hold::Error> {
+        hold::raw::Retain::try_copy(cursor(view), budget, out)
     }
 
-    fn try_retain<T: From<Shared<hold::Owner<'d>>> + From<Owned<Budget<'d>>>>(
+    fn try_retain<'p, T: From<Shared<hold::Owner<'d>>> + From<Owned<Budget<'d>>>, B>(
         view: buffer::View<'_, Self>,
-        budget: &Budget<'d>,
-        place: &mut MaybeUninit<T>,
-    ) -> Result<(), hold::Error> {
-        hold::raw::Retain::try_retain(cursor(view), budget, place)
+        budget: Budget<'d, Self::Payer>,
+        out: slot::Vacant<'p, T, B>,
+    ) -> Result<slot::Occupied<'p, T, B>, hold::Error> {
+        hold::raw::Retain::try_retain(cursor(view), budget, out)
     }
 
-    fn try_share<T: From<Shared<hold::Owner<'d>>>>(
+    fn try_share<'p, T: From<Shared<hold::Owner<'d>>>, B>(
         view: buffer::View<'_, Self>,
-        budget: &Budget<'d>,
-        limit: usize,
-        place: &mut MaybeUninit<T>,
-    ) -> Result<bool, hold::Error> {
-        hold::raw::Retain::try_share(cursor(view), budget, limit, place)
+        budget: Budget<'d, Self::Payer>,
+        limit: limits::Bound,
+        out: slot::Vacant<'p, T, B>,
+    ) -> Result<
+        ControlFlow<slot::Vacant<'p, T, B>, slot::Occupied<'p, T, B>>,
+        Rejected<slot::Vacant<'p, T, B>, hold::Error>,
+    > {
+        hold::raw::Retain::try_share(cursor(view), budget, limit, out)
     }
 }
 
 // SAFETY: the exclusive loan covers the same cursor and its already admitted prefix.
-unsafe impl<'w, 'd: 'w, W: wire::Spec + 'w, C: mode::Credit> buffer::raw::Consume
-    for Chunk<'w, 'd, W, C>
+unsafe impl<'w, 'd: 'w, W: wire::Spec + 'w, A: provided::raw::Bill + 'w, C: mode::Credit>
+    buffer::raw::Consume for Chunk<'w, 'd, W, A, C>
 {
     fn consume<const MAX: u32>(prefix: buffer::raw::Input<&mut Self, scope::Prefix<MAX>>) {
         let (chunk, end) = prefix.into_parts();

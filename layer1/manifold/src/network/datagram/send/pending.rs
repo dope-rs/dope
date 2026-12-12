@@ -51,12 +51,13 @@ struct Series(Option<Epoch>);
 impl<'d, ID: Identity, B, M: send::Mode> Pending<'d, ID, B, M> {
     pub(in crate::network::datagram) fn try_new(
         capacity: table::Capacity,
+        first: Epoch,
         budget: Option<Budget<'d>>,
     ) -> Result<Self, alloc::Error> {
         Ok(Self {
             queue: ring::Fifo::try_new(capacity.count())?,
             budget,
-            series: Series(Some(Epoch::INITIAL)),
+            series: Series(Some(first)),
             route: marker::PhantomData,
         })
     }
@@ -90,18 +91,6 @@ impl<'d, ID: Identity, B, M: send::Mode> Pending<'d, ID, B, M> {
 
     pub(in crate::network::datagram) fn is_empty(&self) -> bool {
         self.queue.is_empty()
-    }
-
-    pub(in crate::network::datagram) fn advance_to(&mut self, floor: Option<Epoch>) {
-        self.series.0 = self
-            .series
-            .0
-            .zip(floor)
-            .map(|(current, floor)| current.max(floor));
-    }
-
-    pub(in crate::network::datagram) fn generation(&self) -> Option<Epoch> {
-        self.series.after(self.queue.count().raw())
     }
 }
 

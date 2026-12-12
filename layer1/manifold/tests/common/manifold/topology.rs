@@ -1,3 +1,4 @@
+use crate::common::manifold::profile;
 use dope_core::driver::{
     route::KeyTag,
     settings,
@@ -8,9 +9,10 @@ use dope_manifold::network::client::topology::plan;
 pub struct Topology;
 
 impl Topology {
-    pub fn try_domains<A: plan::Input>() -> Result<settings::Domain, errors::Claim> {
+    pub fn try_domains<A: plan::Input>() -> Result<usize, errors::Claim> {
         let layout = plan::Layout::<KeyTag<7>, 1, plan::Standard, A>::new(1)?;
-        Ok(Needs::from_tree(&layout)?.resolve::<Self>()?.domains())
+        Needs::from_tree(&layout)?.resolve::<Self>()?;
+        Ok(profile::domains(&layout))
     }
 }
 

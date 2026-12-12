@@ -46,7 +46,7 @@ fn retries_creation_cancel() {
     let mut reports = Reports::new(config, [Route::ROUTE]);
     let mut count = 0;
     Executor((), config)
-        .try_run(&mut reports, |core| {
+        .try_run(&mut reports, |core, _: &mut (), _| {
             let (_, driver, _) = core.split();
             let cap = conn::Capacity::fixed::<128>().into();
             let held = Reserved::<Route>::try_new(
@@ -64,7 +64,7 @@ fn retries_creation_cancel() {
             let until = driver.driver_ref().clock().now().clamp_add(window);
             for index in 0_u16..128 {
                 let mut request = MaybeUninit::uninit();
-                let request = slot::raw::Vacant::new(&mut request).insert(oneshot::Request {
+                let request = slot::Vacant::new(&mut request).insert(oneshot::Request {
                     address: socket::Inet::from(&SocketAddr::from(([127, 0, 0, 1], 32123))),
                     options: option::Set::EMPTY,
                     authority: index,
@@ -165,7 +165,7 @@ fn oneshot_option_failure() {
     let mut reports = Reports::new(config, [Route::ROUTE]);
     let observed = Cell::new(None);
     Executor((), config)
-        .try_run(&mut reports, |core| {
+        .try_run(&mut reports, |core, _: &mut (), _| {
             let (_held, mut pool) = {
                 let driver = core.driver();
                 let cap = settings::FileSlots::fixed::<0, 1>().outbound();
@@ -183,7 +183,7 @@ fn oneshot_option_failure() {
                 let window = Positive::from_secs::<5>();
                 let until = driver.driver_ref().clock().now().clamp_add(window);
                 let mut request = MaybeUninit::uninit();
-                let request = slot::raw::Vacant::new(&mut request).insert(oneshot::Request {
+                let request = slot::Vacant::new(&mut request).insert(oneshot::Request {
                     address: socket::Inet::from(&SocketAddr::from(([127, 0, 0, 1], 0))),
                     options,
                     authority: (),
@@ -237,7 +237,7 @@ fn oneshot_rejects_outside() {
     use o3::base::time::Positive;
 
     Executor((), settings::Config::for_profile::<Profile>())
-        .try_clean(|core| {
+        .try_clean::<()>(|core, (), _| {
             let (_, driver, _) = core.split();
             let cap = settings::FileSlots::fixed::<0, 1>().outbound();
             let held = Reserved::<Route>::try_new(driver.context(), cap)
@@ -267,7 +267,7 @@ fn oneshot_rejects_outside() {
             let window = Positive::from_secs::<7>();
             let until = driver.driver_ref().clock().now().clamp_add(window);
             let mut request = MaybeUninit::uninit();
-            let request = slot::raw::Vacant::new(&mut request).insert(oneshot::Request {
+            let request = slot::Vacant::new(&mut request).insert(oneshot::Request {
                 address: socket::Inet::from(&addr),
                 options: option::Set::EMPTY,
                 authority: owner,

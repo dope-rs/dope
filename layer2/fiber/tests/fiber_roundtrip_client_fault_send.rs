@@ -6,6 +6,7 @@ use dope_fiber::net::error::{
 use dope_test::harness::{peer::TcpScript, scenario};
 
 pub mod common;
+use common::First;
 
 use std::net::Shutdown;
 
@@ -36,13 +37,13 @@ fn submits_before_error() {
             let plan = Plan::<Tcp, Wire>::new(Capacity::fixed::<1>(), ());
             let Runtime(executor, mut reports) = Runtime::try_new(&plan).expect("client runtime");
             executor
-                .try_run(&mut reports, move |core| {
+                .try_run(&mut reports, move |core, _: &mut (), seed| {
                     let store = plan
                         .try_build(core.driver().storage())
                         .expect("client port storage");
                     {
                         let port = store
-                            .machine(core.driver())
+                            .machine(core.driver(), First::key(seed))
                             .expect("the send-failure connector must build from its storage");
                         let driven = PROPAGATE
                             .run(

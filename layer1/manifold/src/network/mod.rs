@@ -11,6 +11,7 @@ use conn::{
 };
 use dope_core::{
     dope_sys::io::reactor::event::kind,
+    driver::route::Identity,
     io::{fd::handles, socket::pending},
 };
 use std::mem::ManuallyDrop;
@@ -26,11 +27,16 @@ type Setup<'d> = setup::Setup<
 type Store<W, M> = <<<W as wire::Spec>::Receive as Policy<W>>::Reserve as Kind<W>>::Store<
     <M as input::Mode<W>>::Storage,
 >;
-type Tail<'w, 'd, W, M> = <<M as input::Mode<W>>::Kind as input::Kind<W>>::Tail<'w, 'd>;
+type Tail<'w, 'd, ID, W, M> =
+    <<M as input::Mode<W>>::Kind as input::Kind<W>>::Tail<'w, 'd, <ID as Identity>::Path>;
 type Row<'w, 'd, ID, W, S, N = Setup<'d>> = ManuallyDrop<Entry<'w, 'd, ID, W, S, N>>;
 
-type Resident<'w, 'd, ID, W, S, M, C = (), N = Setup<'d>> =
-    tail::Table<Row<'w, 'd, ID, W, S, N>, ID, Tail<'w, 'd, W, M>, recv::State<'d, Store<W, M>, C>>;
+type Resident<'w, 'd, ID, W, S, M, C = (), N = Setup<'d>> = tail::Table<
+    Row<'w, 'd, ID, W, S, N>,
+    ID,
+    Tail<'w, 'd, ID, W, M>,
+    recv::State<'d, Store<W, M>, C>,
+>;
 type Slot<'a, 'w, 'd, ID, W, S, M, N = Setup<'d>> =
-    tail::Slot<'a, Row<'w, 'd, ID, W, S, N>, ID, Tail<'w, 'd, W, M>>;
+    tail::Slot<'a, Row<'w, 'd, ID, W, S, N>, ID, Tail<'w, 'd, ID, W, M>>;
 type Receive<'a, 'd, ID, W, M, C = ()> = recv::Borrow<'a, 'd, ID, Store<W, M>, C>;

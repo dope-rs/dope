@@ -5,7 +5,6 @@ use o3::buffer::write::{
     Sink as _,
     consume::{self, scope},
 };
-use std::net::IpAddr;
 pub mod eof;
 pub mod wire;
 
@@ -108,14 +107,10 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const GAT
     type Egress = Shared;
     type EgressTag = ();
     type EgressMode = Fallible;
-    type Input = receive::Coupled<GATED>;
+    type Input = receive::Delivery<receive::Borrowed, GATED, true>;
+    type Peer = ();
 
-    fn connection(
-        self: Pin<&Self>,
-        _: &Seed,
-        _: Option<&IpAddr>,
-        _: &(),
-    ) -> Result<Self::Conn, Self::Build> {
+    fn connection(self: Pin<&Self>, _: &Seed, (): (), _: &()) -> Result<Self::Conn, Self::Build> {
         Ok(())
     }
 
@@ -262,7 +257,7 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const GAT
                     return Outcome::Failed(receive::Failure::Contract);
                 };
                 let mut place = MaybeUninit::uninit();
-                let body = slot::raw::Vacant::new(&mut place).insert((body, ()));
+                let body = slot::Vacant::new(&mut place).insert((body, ()));
                 let sent = conn.try_send(body, driver);
                 (this.observe)(Observation::Owned(
                     sent.as_ref().map_err(Rejected::error).copied(),
@@ -304,7 +299,7 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const GAT
 {
     fn closing(self: Pin<&mut Self>, _: &mut (), end: events::End<'_, 'd, ID>) {
         match end {
-            events::End::Closing(_) => {
+            events::End::Closing { .. } => {
                 let this = self.get_mut();
                 this.events.push(Event::Close);
                 this.close.hit();
@@ -315,6 +310,7 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const GAT
                     this.events.push(Event::Application(*cause));
                 }
                 if matches!(this.ingress, Ingress::Rejected(_)) {
+                    assert!(conn.failure().map(conn::Failure::cause) == Some(conn.cause()));
                     (this.observe)(Observation::Failure(conn.failure()));
                 }
                 this.events.push(Event::Retired);
@@ -369,13 +365,14 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin> Applicati
     type Egress = Shared;
     type EgressTag = ();
     type EgressMode = Fallible;
-    type Input = receive::Scoped;
+    type Input = receive::Delivery<receive::Scoped, false, false>;
+    type Peer = ();
 
     fn connection(
         self: Pin<&Self>,
         _: &Seed,
-        _: Option<&IpAddr>,
-        _: &resident::Budget<'d>,
+        (): (),
+        _: &resident::Budget<'d, ID::Path>,
     ) -> Result<Self::Conn, Self::Build> {
         Ok(Scope::First)
     }
@@ -388,7 +385,7 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin> Applicati
         self: Pin<&mut Self>,
         state: &mut Scope,
         _: crate::common::Context<'_, 'w, 'd, ID, Self>,
-        chunk: Option<scoped::Head<'s, 'w, 'd, Wire>>,
+        chunk: Option<scoped::Head<'s, 'w, 'd, Wire, ID::Path>>,
         _: &mut driver::Local<'d>,
     ) -> Result<Outcome, scoped::Pending<'s>>
     where
@@ -427,7 +424,7 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin>
 {
     fn closing(self: Pin<&mut Self>, _: &mut Scope, end: events::End<'_, 'd, ID>) {
         match end {
-            events::End::Closing(_) => {
+            events::End::Closing { .. } => {
                 let this = self.get_mut();
                 this.events.push(Event::Close);
                 this.close.hit();

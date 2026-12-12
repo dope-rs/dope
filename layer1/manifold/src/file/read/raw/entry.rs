@@ -12,7 +12,12 @@ use dope_core::{
     driver::{self, retained::flight, route::Identity, schedule::ready::wake},
     io::{fs, transfer},
 };
-use o3::{alloc::BoxExt, base::num::Epoch, buffer, depot, mem::Return};
+use o3::{
+    alloc::{self, BoxExt},
+    base::num::Epoch,
+    buffer, depot,
+    mem::Return,
+};
 
 use crate::file::read::{
     self, Error, FREE, Inspect, Meta, Metadata, MetadataError, OpenError, Read, Request, Slot,
@@ -108,17 +113,15 @@ pub(in crate::file::read) struct Entry<'d, R: Return> {
     pub(super) result: cell::UnsafeCell<mem::MaybeUninit<Results>>,
 }
 
-impl<R: Return> Default for Entry<'_, R> {
-    fn default() -> Self {
-        Self {
-            phase: cell::Cell::new(Phase::Queued),
-            waiter: cell::Cell::new(None),
-            reply: cell::Cell::new(Reply::Detached),
-            kind: cell::Cell::new(read::raw::Kind::Open),
-            input: cell::UnsafeCell::new(mem::MaybeUninit::uninit()),
-            result: cell::UnsafeCell::new(mem::MaybeUninit::uninit()),
-        }
-    }
+impl<R: Return> alloc::Blank for Entry<'_, R> {
+    const BLANK: Self = Self {
+        phase: cell::Cell::new(Phase::Queued),
+        waiter: cell::Cell::new(None),
+        reply: cell::Cell::new(Reply::Detached),
+        kind: cell::Cell::new(read::raw::Kind::Open),
+        input: cell::UnsafeCell::new(mem::MaybeUninit::uninit()),
+        result: cell::UnsafeCell::new(mem::MaybeUninit::uninit()),
+    };
 }
 
 impl<'d, R: Return> Entry<'d, R> {

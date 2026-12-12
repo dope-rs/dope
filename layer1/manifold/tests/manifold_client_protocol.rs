@@ -71,58 +71,64 @@ fn run<C: observe::Input<E>, E: PartialEq>(codec: C, error: Option<E>, reason: R
     ))
     .expect("connector capacity");
     let config = (plan.configured()).expect("configure executor");
-    Executor::stored(config, (), [Id::fixed::<0>()], |_, runtime| {
-        let target = observe::Session::<C, E>::new(codec);
-        let events = target.events.clone();
-        let errors = target.errors.clone();
-        let audit = target.audit.clone();
-        let gate = target.gate.clone();
-        let backoff = random::HashState::new(runtime.driver(), health::Domain::DEFAULT);
-        let set = Snapshot::from_one(Revision::new(1), Endpoint::new(addr, addr));
-        {
-            let host = plan
-                .bind(Identity, backoff)
-                .prepare::<_, _, _, sync::Preserve, _, Bundle<Tcp, Identity, Balanced>, 16>(
-                    ingress::Plan::none(),
-                    failures::Root,
-                    target,
-                    set,
-                    runtime.driver(),
-                )
-                .expect("create connector");
+    Executor::stored(
+        config,
+        (),
+        [Id::fixed::<0>()],
+        |_, runtime, domains, seed| {
+            let (origin, leaf) = common::route(seed).split();
+            let target = observe::Session::<C, E>::new(codec);
+            let events = target.events.clone();
+            let errors = target.errors.clone();
+            let audit = target.audit.clone();
+            let gate = target.gate.clone();
+            let backoff = random::HashState::new(runtime.driver(), health::Domain::DEFAULT);
+            let set = Snapshot::from_one(Revision::new(1), Endpoint::new(addr, addr));
+            {
+                let host = plan
+                    .bind(Identity, backoff, origin, leaf, domains)
+                    .prepare::<_, _, _, sync::Preserve, _, Bundle<Tcp, Identity, Balanced>, 16>(
+                        ingress::Plan::none(),
+                        failures::Root,
+                        target,
+                        set,
+                        runtime.driver(),
+                    )
+                    .expect("create connector");
 
-            let result = PROPAGATE.run(runtime, host, Duration::from_secs(2), |app| {
-                app.reach(&gate, 1);
-                let first = listener
-                    .accept_for(GUARD)
-                    .expect("accept")
-                    .expect("connected peer");
-                first.set_nodelay(true).expect("TCP_NODELAY");
-                first.write_wait(Some(GUARD)).expect("write deadline");
-                first.write_all(&[0xff]).expect("protocol-error byte");
-                app.reach(&gate, 2);
-                let events = Events::snapshot(&events);
-                assert_eq!(events.closed.len(), 1);
-                assert!((events.closed[0].1) == (reason));
-                let old = events.conn[0];
-                let new = events.conn[1];
-                assert!((old.index()) == (new.index()));
-                assert!(old != new);
-                assert_eq!(events.replies, Some(0));
-            });
-            assert!(result.is_ok(), "application teardown");
-        }
-        audit.assert_idle();
-        assert!(&*errors.values().expect("codec observations") == error.as_slice());
-        let observed = Events::snapshot(&events);
-        assert_eq!(gate.hits() as usize, observed.conn.len());
-        assert!(observed.replies.is_some(), "reply count overflowed");
-        assert!(
-            observed.is_ordered(),
-            "{:?}",
-            (&observed.conn, &observed.closed, &observed.quarantined)
-        );
-    });
+                let result = PROPAGATE.run(runtime, host, Duration::from_secs(2), |app| {
+                    app.reach(&gate, 1);
+                    let first = listener
+                        .accept_for(GUARD)
+                        .expect("accept")
+                        .expect("connected peer");
+                    first.set_nodelay(true).expect("TCP_NODELAY");
+                    first.write_wait(Some(GUARD)).expect("write deadline");
+                    first.write_all(&[0xff]).expect("protocol-error byte");
+                    app.reach(&gate, 2);
+                    let events = Events::snapshot(&events);
+                    assert_eq!(events.closed.len(), 1);
+                    assert!((events.closed[0].1) == (reason));
+                    let old = events.conn[0];
+                    let new = events.conn[1];
+                    assert!((old.index()) == (new.index()));
+                    assert!(old != new);
+                    assert_eq!(events.replies, Some(0));
+                });
+                assert!(result.is_ok(), "application teardown");
+            }
+            audit.assert_idle();
+            assert!(&*errors.values().expect("codec observations") == error.as_slice());
+            let observed = Events::snapshot(&events);
+            assert_eq!(gate.hits() as usize, observed.conn.len());
+            assert!(observed.replies.is_some(), "reply count overflowed");
+            assert!(
+                observed.is_ordered(),
+                "{:?}",
+                (&observed.conn, &observed.closed, &observed.quarantined)
+            );
+        },
+    );
 }
 
 #[test]
@@ -174,25 +180,34 @@ fn retained_eof_send_close() {
                     .expect("prepare actual client layout");
 
                 {
-                    Executor::audit(config, [<KeyTag<0> as route::Tag>::ROUTE], |session| {
-                        let host = Connector::build::<
-                            KeyTag<0>,
-                            _,
-                            Bundle<Tcp, Identity, Throughput>,
-                        >(
-                            layout, catalog, handler, session.driver()
-                        )
-                        .expect("native preparation");
-                        PROPAGATE
-                            .run(session, host, Duration::from_secs(2), |case| {
-                                case.reach(&conn, 1);
-                                case.reach(&parked, 2);
-                                assert_eq!(closed.hits(), 0);
-                                release.hit();
-                                case.reach(&closed, 1);
-                            })
-                            .expect("application lifecycle")
-                    });
+                    Executor::audit(
+                        config,
+                        [<KeyTag<0> as route::Tag>::ROUTE],
+                        |session, domains, seed| {
+                            let host = Connector::build::<
+                                KeyTag<0>,
+                                _,
+                                Bundle<Tcp, Identity, Throughput>,
+                            >(
+                                layout,
+                                catalog,
+                                handler,
+                                session.driver(),
+                                common::route(seed),
+                                domains,
+                            )
+                            .expect("native preparation");
+                            PROPAGATE
+                                .run(session, host, Duration::from_secs(2), |case| {
+                                    case.reach(&conn, 1);
+                                    case.reach(&parked, 2);
+                                    assert_eq!(closed.hits(), 0);
+                                    release.hit();
+                                    case.reach(&closed, 1);
+                                })
+                                .expect("application lifecycle")
+                        },
+                    );
                 }
 
                 assert_eq!(received.take().as_slice(), RESPONSE);
@@ -245,7 +260,8 @@ fn held_eof_timeout_closes() {
 
             Executor((), config).try_run(
 &mut reclaim,
-|runtime| {
+|runtime, domains, seed| {
+let (origin, leaf) = common::route(seed).split();
                     let setup = audit.case(Half {
                             action: Action::Timeout,
                             progress: Progress {
@@ -263,7 +279,7 @@ fn held_eof_timeout_closes() {
                     let backoff = random::HashState::new(runtime.driver(), health::Domain::DEFAULT);
                     let set = Snapshot::from_one(Revision::new(1), Endpoint::new(address, address));
                     {
-let host = plan.bind(Clean::<true>, backoff).prepare::<_, _, _, sync::Preserve, _, Bundle<Tcp, Clean<true>, Throughput>, 1>(
+let host = plan.bind(Clean::<true>, backoff, origin, leaf, domains).prepare::<_, _, _, sync::Preserve, _, Bundle<Tcp, Clean<true>, Throughput>, 1>(
 ingress::Plan::none(),
 failures::Root,
 setup,

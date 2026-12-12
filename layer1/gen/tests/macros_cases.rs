@@ -1,5 +1,5 @@
-use dope_test::harness::scenario::TIMEOUT;
-use engine::core::executor::{Build as _, InstallError, session::PROPAGATE};
+use dope_test::harness::{Executor, scenario::TIMEOUT};
+use engine::core::executor::{InstallError, session::PROPAGATE};
 use engine::core::o3::base::num::Epoch;
 
 use crate::common::native;
@@ -22,12 +22,8 @@ use crate::common::macros::{fairness::tree::Branch, *};
 
 #[test]
 fn block_ticks_every_field() {
-    ().run(
-        native::CONFIG,
-        (),
-        (),
-        &mut native::Report,
-        |_, _, sess| {
+    let result =
+        Executor((), native::CONFIG).try_run(&mut native::Report, |sess, _: &mut (), _| {
             let app = Dispatcher::default();
             let ticks = [
                 Rc::clone(&app.a.calls.tick),
@@ -40,21 +36,14 @@ fn block_ticks_every_field() {
             });
             assert!(result.is_ok(), "application teardown");
             assert!(ticks.into_iter().all(|ticks| ticks.get() >= 1));
-        },
-        |result| {
-            assert!(result.is_ok(), "{result:?}");
-        },
-    );
+        });
+    assert!(result.is_ok(), "{result:?}");
 }
 
 #[test]
 fn lifecycle_counts() {
-    ().run(
-        native::CONFIG,
-        (),
-        (),
-        &mut native::Report,
-        |_, _, session| {
+    let result =
+        Executor((), native::CONFIG).try_run(&mut native::Report, |session, _: &mut (), _| {
             let app = Dispatcher::default();
             let shutdown = [
                 Rc::clone(&app.a.calls.shutdown),
@@ -93,21 +82,14 @@ fn lifecycle_counts() {
             assert_eq!(install.get(), 1);
             assert_eq!(shutdown.get(), 1);
             assert_eq!(finish.get(), 1);
-        },
-        |result| {
-            assert!(result.is_ok(), "{result:?}");
-        },
-    );
+        });
+    assert!(result.is_ok(), "{result:?}");
 }
 
 #[test]
 fn shared_budgets() {
-    ().run(
-        native::CONFIG,
-        (),
-        (),
-        &mut native::Report,
-        |_, _, sess| {
+    let result =
+        Executor((), native::CONFIG).try_run(&mut native::Report, |sess, _: &mut (), _| {
             let first = [
                 Rc::new(Cell::new(None)),
                 Rc::new(Cell::new(None)),
@@ -139,21 +121,14 @@ fn shared_budgets() {
                 first.map(|value| value.get()),
                 [Some((254, 253)), Some((1, 1)), Some((1, 1))]
             );
-        },
-        |result| {
-            assert!(result.is_ok(), "{result:?}");
-        },
-    );
+        });
+    assert!(result.is_ok(), "{result:?}");
 }
 
 #[test]
 fn routes_active_owners() {
-    ().run(
-        native::CONFIG,
-        (),
-        (),
-        &mut native::Report,
-        |_, _, session| {
+    let result =
+        Executor((), native::CONFIG).try_run(&mut native::Report, |session, _: &mut (), _| {
             let driver = session.driver().driver_ref();
             let target = driver
                 .targets::<route::KeyTag<3>>()
@@ -214,9 +189,6 @@ fn routes_active_owners() {
                 }) if id == route::Id::fixed::<3>()
             ));
             assert_eq!(phases.map(|count| count.get()), [1, 1, 1, 0]);
-        },
-        |result| {
-            assert!(result.is_ok(), "{result:?}");
-        },
-    );
+        });
+    assert!(result.is_ok(), "{result:?}");
 }

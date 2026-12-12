@@ -1,12 +1,15 @@
+mod arms;
 mod fields;
+pub(super) use arms::{Arm, Complete, Completed};
 pub(super) use fields::Fields;
 mod readable;
+pub(super) use readable::{Chosen, NoPeer, ReadIp, Scratch};
 use crate::{
     app::{creation, env},
     network::listener::{
         self, handler,
         native::{self, Fixed, Ordinary},
-        runtime::accept::{self, mode, open, sealed},
+        runtime::accept::{self, capture::Capture, open, sealed},
     },
 };
 use dope_core::{
@@ -37,7 +40,7 @@ use dope_core::{
 use o3::{
     alloc,
     base::num::Epoch,
-    depot::capacity::{self, Count},
+    depot::capacity::Count,
 };
 use std::{marker::PhantomData, ops::ControlFlow, pin::Pin};
 
@@ -62,17 +65,17 @@ pub trait Source: Sized {
     type Reservation<'d, ID: Identity>: Copy;
     type Listener<'d, ID: Identity>;
     type Route<ID: Identity>: route::Tag;
-    type State<'d, ID: Identity>: Control<'d, Self::Route<ID>>;
+    type State<'d, ID: Identity, C: Capture>: Control<'d, Self::Route<ID>>;
 
     fn reserve<'d, ID: Identity>(
         driver: driver::Reference<'d>,
     ) -> Result<(Self::Reservation<'d, ID>, usize), creation::Error>;
 
-    fn prepare<'d, ID: Identity>(
+    fn prepare<'d, ID: Identity, C: Capture>(
         driver: driver::Reference<'d>,
         capacity: Capacity,
-        peer: bool,
-    ) -> Prepared<Self::State<'d, ID>, Self::Route<ID>>;
+        select: C::Select,
+    ) -> Prepared<Self::State<'d, ID, C>, Self::Route<ID>>;
 
     /// # Safety
     /// The installed listener and its lanes remain pinned through native retirement.
@@ -84,7 +87,8 @@ pub trait Source: Sized {
         ID: Identity + 'd,
         Self: native::Policy,
         A: handler::Application<'w, 'd, ID, Native = Self>,
-        E: env::Spec<Wire = A::Wire>;
+        E: env::Spec<Wire = A::Wire>,
+        A::Peer: handler::For<listener::Socket<E>>;
 
     fn event<'e, 'w, 'd: 'w, ID, A, E>(
         root: Pin<&mut listener::Listener<'_, 'w, 'd, ID, A, E>>,
@@ -96,7 +100,8 @@ pub trait Source: Sized {
         ID: Identity + 'd,
         Self: native::Policy,
         A: handler::Application<'w, 'd, ID, Native = Self>,
-        E: env::Spec<Wire = A::Wire>;
+        E: env::Spec<Wire = A::Wire>,
+        A::Peer: handler::For<listener::Socket<E>>;
 
     fn close<'d, ID: Identity>(listener: Self::Listener<'d, ID>) -> Option<dope_core::Errno>;
 }
@@ -115,7 +120,7 @@ impl Source for Fixed {
     type Reservation<'d, ID: Identity> = ();
     type Listener<'d, ID: Identity> = Bound<'d>;
     type Route<ID: Identity> = <ID as route::Materialize<kind::Accept>>::With;
-    type State<'d, ID: Identity> = mode::Mode<'d, ID>;
+    type State<'d, ID: Identity, C: Capture> = C::Fixed<'d, ID>;
 
     fn reserve<'d, ID: Identity>(
         driver: driver::Reference<'d>,
@@ -123,26 +128,17 @@ impl Source for Fixed {
         Ok(((), driver.accept_cap().count().get()))
     }
 
-    fn prepare<'d, ID: Identity>(
+    fn prepare<'d, ID: Identity, C: Capture>(
         driver: driver::Reference<'d>,
         capacity: Capacity,
-        peer: bool,
-    ) -> Prepared<Self::State<'d, ID>, Self::Route<ID>> {
-        let total = table::Capacity::from(capacity);
-        let edge = indices::Edge::from(capacity);
-        let routes = driver.targets::<Self::Route<ID>>();
-        if peer {
-            let cap = total.count().get().min(MAX_ONESHOT_LANES) as u16;
-            Ok((
-                mode::Mode::try_oneshot(routes, edge, cap)?,
-                flight::Need::new(flight::Capacity::capped::<MAX_ONESHOT_LANES>(total)),
-            ))
-        } else {
-            Ok((
-                mode::Mode::multishot(routes, edge),
-                flight::Need::new(flight::Capacity::fixed::<1>()),
-            ))
-        }
+        select: C::Select,
+    ) -> Prepared<Self::State<'d, ID, C>, Self::Route<ID>> {
+        <C::Fixed<'d, ID> as Arm<'d, ID>>::prepare(
+            driver.targets::<Self::Route<ID>>(),
+            indices::Edge::from(capacity),
+            table::Capacity::from(capacity),
+            select,
+        )
     }
 
     unsafe fn park<'w, 'd: 'w, ID, A, E>(
@@ -153,16 +149,15 @@ impl Source for Fixed {
         ID: Identity + 'd,
         A: handler::Application<'w, 'd, ID, Native = Self>,
         E: env::Spec<Wire = A::Wire>,
+        A::Peer: handler::For<listener::Socket<E>>,
     {
         let work = turn.reborrow().maint();
         let sent = 'accept: {
             let mut fields = this.as_mut().project();
             if fields.accept.mode.is_stopped() {
-                let runnable = match &fields.accept.as_ref().get_ref().mode {
-                    mode::Mode::Multishot { arm, .. } => arm.progress().is_break(),
-                    mode::Mode::Oneshot(lanes) => lanes.entries.progress().is_break(),
-                };
-                if runnable && let Some(_permit) = work.permit() {
+                if fields.accept.mode.retiring().is_break()
+                    && let Some(_permit) = work.permit()
+                {
                     fields.accept.stop_accept(driver);
                 }
                 break 'accept Ok(());
@@ -172,73 +167,13 @@ impl Source for Fixed {
             let Some((fd, _)) = this.fd.as_ref() else {
                 break 'accept Ok(());
             };
-            match this.mode {
-                mode::Mode::Multishot { arm, .. } => {
-                    if arm.is_live() {
-                        if arm.progress().is_break()
-                            && let Some(_permit) = work.permit()
-                        {
-                            arm.stop(driver);
-                        }
-                        break 'accept Ok(());
-                    }
-                    if !ready || fields.owner.pool.slab.available() == capacity::Count::EMPTY {
-                        break 'accept Ok(());
-                    }
-                    let Some(work) = work.lease() else {
-                        break 'accept Ok(());
-                    };
-                    arm.restart();
-                    let Some(arming) = arm.begin() else {
-                        break 'accept Ok(());
-                    };
-                    let sent = arming.accept(driver.context(), this.flights, fd);
-                    let _ = work.into_parts();
-                    if let arm::Submission::Failed(error) = sent {
-                        break 'accept Err(error);
-                    }
-                }
-                mode::Mode::Oneshot(lanes) => {
-                    if !ready {
-                        break 'accept Ok(());
-                    }
-                    let mut left = lanes.demand(fields.owner.pool.slab.available());
-                    for _ in 0..lanes.entries.capacity() {
-                        if left == 0 || work.remaining() == 0 {
-                            break;
-                        }
-                        let Some(mode::Turn {
-                            ordinal,
-                            lane,
-                            cursor,
-                        }) = lanes.next()
-                        else {
-                            break;
-                        };
-                        let Some(work) = work.lease() else {
-                            break;
-                        };
-                        let Some(arming) = lane.begin() else {
-                            continue;
-                        };
-                        // SAFETY: the installed listener owner retains this exact
-                        // pinned lane through terminal completion or quiescence.
-                        let admitted = unsafe { arming.submit(driver.context(), this.flights, fd) };
-                        let _ = work.into_parts();
-                        match admitted {
-                            arm::Submission::Armed => left -= 1,
-                            arm::Submission::Deferred => {
-                                *cursor = ordinal;
-                                break;
-                            }
-                            arm::Submission::Failed(error) => {
-                                break 'accept Err(error);
-                            }
-                        };
-                    }
-                }
+            let room = fields.owner.pool.slab.available();
+            // SAFETY: the installed listener owner retains this exact
+            // pinned lane through terminal completion or quiescence.
+            unsafe {
+                this.mode
+                    .submit(ready, room, fd, this.flights, work, driver)
             }
-            Ok(())
         };
         if let Err(error) = sent {
             accept::submit_failed(this, error, driver);
@@ -255,6 +190,7 @@ impl Source for Fixed {
         ID: Identity + 'd,
         A: handler::Application<'w, 'd, ID, Native = Self>,
         E: env::Spec<Wire = A::Wire>,
+        A::Peer: handler::For<listener::Socket<E>>,
     {
         match event {
             Selected::Accept(member) => sealed::accept(this, member.into_slot(), turn, driver),
@@ -278,7 +214,7 @@ impl Source for Ordinary {
     type Reservation<'d, ID: Identity> = stream::Range<'d, ID>;
     type Listener<'d, ID: Identity> = socket::raw::Listener<'d, ID>;
     type Route<ID: Identity> = <ID as route::Materialize<kind::Poll>>::With;
-    type State<'d, ID: Identity> = readable::State<'d, ID>;
+    type State<'d, ID: Identity, C: Capture> = readable::State<'d, ID, C::Select>;
 
     fn reserve<'d, ID: Identity>(
         driver: driver::Reference<'d>,
@@ -286,11 +222,11 @@ impl Source for Ordinary {
         let range = stream::Range::get(driver).map_err(creation::Error::Stream)?;
         Ok((range, range.count()))
     }
-    fn prepare<'d, ID: Identity>(
+    fn prepare<'d, ID: Identity, C: Capture>(
         driver: driver::Reference<'d>,
         capacity: Capacity,
-        peer: bool,
-    ) -> Prepared<Self::State<'d, ID>, Self::Route<ID>> {
+        peer: C::Select,
+    ) -> Prepared<Self::State<'d, ID, C>, Self::Route<ID>> {
         let target = driver
             .targets()
             .bind(indices::Edge::from(capacity).slot(), Epoch::INITIAL);
@@ -311,6 +247,7 @@ impl Source for Ordinary {
         ID: Identity + 'd,
         A: handler::Application<'w, 'd, ID, Native = Self>,
         E: env::Spec<Wire = A::Wire>,
+        A::Peer: handler::For<listener::Socket<E>>,
     {
         let mut fields = root.as_mut().project();
         if fields.accept.mode.is_stopped() {
@@ -328,7 +265,7 @@ impl Source for Ordinary {
         }
         let this = fields.accept.project();
         if matches!(this.mode.phase, readable::Phase::Readable) {
-            readable::drain(root, turn, driver);
+            readable::batch(root, turn, driver);
         } else if let Some(source) = this.fd.as_ref()
             && let Some(work) = turn.reborrow().maint().lease()
             && let Some(poll) = this.mode.poll.begin()
@@ -351,6 +288,7 @@ impl Source for Ordinary {
         ID: Identity + 'd,
         A: handler::Application<'w, 'd, ID, Native = Self>,
         E: env::Spec<Wire = A::Wire>,
+        A::Peer: handler::For<listener::Socket<E>>,
     {
         let Selected::Poll(member) = event else {
             return ControlFlow::Break(event.dispatch());
@@ -375,7 +313,7 @@ impl Source for Ordinary {
             }
             (_, Ok(_)) => {
                 this.mode.phase = readable::Phase::Readable;
-                readable::drain(root, turn, driver);
+                readable::batch(root, turn, driver);
             }
         }
         ControlFlow::Continue(())

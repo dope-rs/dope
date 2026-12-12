@@ -42,7 +42,7 @@ use {
     dope_manifold::{
         app::{
             env::{Bundle, quota::Standard},
-            receive::Borrowed,
+            receive::{Borrowed, Delivery},
         },
         network::{
             listener::{self, Domain, config, handler, native, topology::Layout},
@@ -96,16 +96,18 @@ fn forced_owner<N: native::Listen<Tcp>>() {
         transport: Default::default(),
         egress: Config::shared(Credit::fixed::<0, 0>()),
     };
-    let driver = Needs::from_tree(&Layout::<KeyTag<0>, Borrowed, N>::new(cfg.connections()))
-        .and_then(|needs| needs.resolve::<Throughput>())
-        .expect("listener settings");
+    let driver = Needs::from_tree(
+        &Layout::<KeyTag<0>, Delivery<Borrowed, false, false>, N>::new(cfg.connections()),
+    )
+    .and_then(|needs| needs.resolve::<Throughput>())
+    .expect("listener settings");
     let admitted = Gate::new();
     let released = Gate::new();
     let returned = Gate::new();
     let events = Rc::new(Trace::new());
     let mut reports = Reports::new(driver, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
     Executor((), driver)
-        .try_run(&mut reports, |session| {
+        .try_run(&mut reports, |session, domains, seed| {
             let hash = random::HashState::new(session.driver(), Domain::DEFAULT);
             {
                 let install = listener::Install::<
@@ -126,10 +128,10 @@ fn forced_owner<N: native::Listen<Tcp>>() {
                 };
                 let watch = listener::Watch::new();
                 let prepared = install
-                    .prepare::<_, _, _>(hash, session.driver())
+                    .prepare::<_, _, _>(hash, session.driver(), common::route(seed))
                     .expect("install listener");
                 let listener = prepared
-                    .build(app, &watch, session.driver())
+                    .build(app, &watch, session.driver(), domains)
                     .expect("install listener");
 
                 let peer = Peer::at(listener.local_addr())
@@ -215,7 +217,7 @@ fn forced_detaches_credit() {
     let retained = retained.handle();
     let mut reports = Reports::<_>::new(driver, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
     Executor((), driver)
-        .try_run(&mut reports, |session| {
+        .try_run(&mut reports, |session, domains, seed| {
             let hash = random::HashState::new(session.driver(), Domain::DEFAULT);
             {
                 let install =
@@ -229,10 +231,10 @@ fn forced_detaches_credit() {
                 };
                 let watch = listener::Watch::new();
                 let prepared = install
-                    .prepare::<_, _, _>(hash, session.driver())
+                    .prepare::<_, _, _>(hash, session.driver(), common::route(seed))
                     .expect("install retained-credit listener");
                 let listener = prepared
-                    .build(app, &watch, session.driver())
+                    .build(app, &watch, session.driver(), domains)
                     .expect("install retained-credit listener");
 
                 let peer = Peer::at(listener.local_addr())
@@ -342,7 +344,7 @@ fn control_closes_idle() {
     Executor::audit(
         config,
         [<FrameworkTag<kind::Any> as Tag>::ROUTE],
-        |session| {
+        |session, domains, seed| {
             let closed = Gate::new();
             let id = Rc::new(Cell::new(None));
             let hash = random::HashState::new(session.driver(), listener::Domain::DEFAULT);
@@ -360,10 +362,10 @@ fn control_closes_idle() {
                 };
                 let watch = listener::Watch::new();
                 let prepared = install
-                    .prepare::<_, _, _>(hash, session.driver())
+                    .prepare::<_, _, _>(hash, session.driver(), common::route(seed))
                     .expect("install listener");
                 let listener = prepared
-                    .build(app, &watch, session.driver())
+                    .build(app, &watch, session.driver(), domains)
                     .expect("install listener");
 
                 let addr = listener.local_addr();
@@ -389,78 +391,75 @@ fn control_closes_idle() {
 }
 
 #[test]
-fn reinstall_rejects_stale() {
+fn reuse_rejects_stale() {
     let config = One::driver().expect("settings");
     Executor::audit(
         config,
         [<FrameworkTag<kind::Any> as Tag>::ROUTE],
-        |session| {
-            let mut previous = None;
-            for _ in 0..2 {
-                let accepted = Gate::new();
-                let received = Gate::new();
-                let closed = Gate::new();
-                let observed = Rc::new(Cell::new(None));
-                let wanted = Rc::new(Cell::new(None));
-                let matched = Rc::new(Cell::new(false));
-                let checked = Gate::new();
-                let hash = random::HashState::new(session.driver(), listener::Domain::DEFAULT);
-                {
-                    let install = listener::Install::<
-                        KeyTag<0>,
-                        Bundle<Tcp, Identity, Throughput>,
-                        _,
-                    >::new(One::config(), Identity);
-                    let app = host::App {
-                        id: Rc::clone(&observed),
-                        accepted: accepted.clone(),
-                        received: received.clone(),
-                        closed: closed.clone(),
-                    };
-                    let watch = listener::Watch::new();
-                    let prepared = install
-                        .prepare::<_, _, _>(hash, session.driver())
-                        .expect("install same route");
-                    let listener = prepared
-                        .build(app, &watch, session.driver())
-                        .expect("install same route");
-
-                    let addr = listener.local_addr();
-                    PROPAGATE
-                        .run(
-                            session,
-                            host::Host {
-                                listener,
-                                id: Rc::clone(&wanted),
-                                checked: Some((Rc::clone(&matched), checked.clone())),
-                            },
-                            Duration::from_secs(2),
-                            |app| {
-                                let peer = Peer::at(addr).try_connect().expect("connect");
-                                app.reach(&accepted, 1);
-                                let current = observed.get().expect("accepted id");
-                                if let Some(old) = previous {
-                                    wanted.set(Some(old));
-                                    app.reach(&checked, 1);
-                                    assert!(
-                                        !matched.get(),
-                                        "previous installation id accessed new connection"
-                                    );
-                                    peer.write_all(b"x").expect("write after stale close");
-                                    app.reach(&received, 1);
-                                    assert_eq!(closed.hits(), 0, "old id closed new connection");
-                                    wanted.set(Some(current));
-                                    app.reach(&closed, 1);
-                                    assert!(matched.get(), "current id must select its connection");
-                                } else {
-                                    previous = Some(current);
-                                }
-                                Backend::reset::<Error>(peer).expect("reset peer");
-                            },
-                        )
-                        .expect("retire listener");
+        |session, domains, seed| {
+            let accepted = Gate::new();
+            let received = Gate::new();
+            let closed = Gate::new();
+            let observed = Rc::new(Cell::new(None));
+            let wanted = Rc::new(Cell::new(None));
+            let matched = Rc::new(Cell::new(false));
+            let checked = Gate::new();
+            let hash = random::HashState::new(session.driver(), listener::Domain::DEFAULT);
+            {
+                let install =
+                    listener::Install::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>, _>::new(
+                        One::config(),
+                        Identity,
+                    );
+                let app = host::App {
+                    id: Rc::clone(&observed),
+                    accepted: accepted.clone(),
+                    received: received.clone(),
+                    closed: closed.clone(),
                 };
-            }
+                let watch = listener::Watch::new();
+                let prepared = install
+                    .prepare::<_, _, _>(hash, session.driver(), common::route(seed))
+                    .expect("prepare listener");
+                let listener = prepared
+                    .build(app, &watch, session.driver(), domains)
+                    .expect("install listener");
+
+                let addr = listener.local_addr();
+                PROPAGATE
+                    .run(
+                        session,
+                        host::Host {
+                            listener,
+                            id: Rc::clone(&wanted),
+                            checked: Some((Rc::clone(&matched), checked.clone())),
+                        },
+                        Duration::from_secs(2),
+                        |app| {
+                            let peer = Peer::at(addr).try_connect().expect("connect");
+                            app.reach(&accepted, 1);
+                            let old = observed.get().expect("first id");
+                            Backend::reset::<Error>(peer).expect("reset peer");
+                            app.reach(&closed, 1);
+                            let peer = Peer::at(addr).try_connect().expect("reconnect");
+                            app.reach(&accepted, 2);
+                            let current = observed.get().expect("second id");
+                            assert_eq!(old.index(), current.index());
+                            wanted.set(Some(old));
+                            app.reach(&checked, 1);
+                            assert!(!matched.get(), "stale id accessed new connection");
+                            peer.write_all(b"x").expect("write after stale close");
+                            app.reach(&received, 1);
+                            assert_eq!(closed.hits(), 1, "old id closed new connection");
+                            wanted.set(Some(current));
+                            app.reach(&closed, 2);
+                            assert!(matched.get(), "current id must select its connection");
+                            Backend::reset::<Error>(peer).expect("reset peer");
+                        },
+                    )
+                    .expect("retire listener");
+            };
+            assert_eq!(closed.hits(), 2);
         },
     );
 }
@@ -486,14 +485,14 @@ fn buffers_resume_peer() {
     let received = received.handle();
     let mut reports = Reports::new(driver, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
     Executor((), driver)
-        .try_run(&mut reports, |session| {
+        .try_run(&mut reports, |session, domains, seed| {
             let hash = random::HashState::new(session.driver(), Domain::DEFAULT);
             let install = listener::Install::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>, _>::new(
                 cfg, Identity,
             );
             let watch = listener::Watch::new();
             let prepared = install
-                .prepare::<_, _, _>(hash, session.driver())
+                .prepare::<_, _, _>(hash, session.driver(), common::route(seed))
                 .expect("prepare listener");
             let listener = prepared
                 .build(
@@ -504,6 +503,7 @@ fn buffers_resume_peer() {
                     },
                     &watch,
                     session.driver(),
+                    domains,
                 )
                 .expect("build listener");
             let address = listener.local_addr();

@@ -27,7 +27,10 @@ use dope_manifold::{
 };
 use dope_net::{link::egress::Config, tcp};
 use dope_runtime::random;
-use o3::base::time::Positive;
+use o3::{
+    base::{cell::region, time::Positive},
+    buffer::resident,
+};
 
 pub mod attempt;
 mod listener;
@@ -115,6 +118,8 @@ impl<const MAX: usize> Connector<MAX> {
         catalog: Catalog,
         app: N,
         driver: &mut driver::Local<'d>,
+        seed: region::Seed<'d, ID::Path>,
+        domains: &'d mut (resident::Domain, resident::Domain),
     ) -> Result<Machine<'d, 'd, ID, N, Pool<'d, ID, MAX>, E>, creation::Error>
     where
         N: session::Parser<'d, 'd, E::Wire, ID, Codec: Codec<Staging = Buffered>>,
@@ -124,7 +129,8 @@ impl<const MAX: usize> Connector<MAX> {
     {
         let wire: <E::Wire as wire::Spec>::Runtime<'d, 'd, ID> = Default::default();
         let hash = random::HashState::new(driver, health::Domain::for_id(ID::ID.raw()));
-        plan.bind(Local::new(wire), hash)
+        let (origin, leaf) = seed.split();
+        plan.bind(Local::new(wire), hash, origin, leaf, domains)
             .prepare::<_, _, _, sync::Preserve, _, E, 1>(
                 ingress::Plan::none(),
                 failures::Root,

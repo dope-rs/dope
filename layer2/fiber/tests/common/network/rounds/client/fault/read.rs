@@ -5,6 +5,7 @@ use dope::manifold::network::wire::receive::{eof, mode, publish};
 use dope::manifold::network::wire::terminal::Terminal;
 use dope::manifold::network::wire::{failure, open, receive, terminal};
 use dope_core::driver::{receive::Target, route::Identity};
+use o3::buffer::storage::provided;
 
 use crate::common::network::rounds::client::fault::{self, Error};
 
@@ -64,7 +65,7 @@ impl<S: Observe> receive::Policy<Wire<S>> for Recv {
         Wire<S>: 'w,
         'd: 'w;
     type Native<'w, 'd>
-        = receive::Chunk<'w, 'd, Wire<S>, mode::Disabled>
+        = receive::Chunk<'w, 'd, Wire<S>, provided::raw::Open, mode::Disabled>
     where
         Wire<S>: 'w,
         'd: 'w;

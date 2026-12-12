@@ -23,6 +23,8 @@ pub struct Plan<W: wire::Spec, ID: Identity = KeyTag<0>> {
 }
 
 impl<W: wire::Spec, ID: Identity> settings::Resource for Plan<W, ID> {
+    type Domains = ();
+
     fn include_in(&self, needs: Needs) -> Result<Needs, errors::Claim> {
         let accept = demands::Accept::from(self.layout.connections());
         needs.include(Claim::new(settings::Routes::EMPTY).files(demands::Files::accept(accept)))

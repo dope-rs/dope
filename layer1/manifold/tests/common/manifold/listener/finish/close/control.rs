@@ -1,12 +1,11 @@
 use dope_core::driver::receive::Target;
-use std::net::IpAddr;
 use {
     crate::common::{Buffer, contract::Pair},
     dope_core::driver::{self, Seed, route::Identity, schedule::clock},
     dope_manifold::{
-        app::receive::{Borrowed, Outcome},
+        app::receive::{Borrowed, Delivery, Outcome},
         network::{
-            conn::egress::exec::Fallible,
+            conn::{Stated, egress::exec::Fallible},
             listener::handler::{Application, events, failures},
             wire::{
                 self, failure, open,
@@ -55,7 +54,7 @@ impl receive::Policy<Control> for Recv {
         Control: 'w,
         'd: 'w;
     type Native<'w, 'd>
-        = receive::Chunk<'w, 'd, Control, mode::Disabled>
+        = receive::Chunk<'w, 'd, Control, crate::common::Open, mode::Disabled>
     where
         Control: 'w,
         'd: 'w;
@@ -189,15 +188,11 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App {
     type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
-    type Input = Borrowed;
+    type Input = Delivery<Borrowed, false, false>;
+    type Peer = ();
     const NOTIFY: bool = true;
 
-    fn connection(
-        self: Pin<&Self>,
-        _: &Seed,
-        _: Option<&IpAddr>,
-        _: &(),
-    ) -> Result<Self::Conn, Self::Build> {
+    fn connection(self: Pin<&Self>, _: &Seed, (): (), _: &()) -> Result<Self::Conn, Self::Build> {
         Ok(State::Fresh)
     }
 
@@ -231,14 +226,14 @@ impl<'w, 'd: 'w, ID: Identity> events::Activity<'w, 'd, ID, Self> for App {
             assert!(
                 matches!(state, State::Seen(input) if *input <= driver.driver_ref().clock().now())
             );
-            conn.close_after();
+            conn.close_after(Stated::Handler);
         }
     }
 }
 
 impl<'w, 'd: 'w, ID: Identity> events::Closing<'w, 'd, ID, Self> for App {
     fn closing(self: Pin<&mut Self>, state: &mut State<'d>, end: events::End<'_, 'd, ID>) {
-        if let events::End::Closing(_) = end {
+        if let events::End::Closing { .. } = end {
             let this = self.get_mut();
             assert!(matches!(state, State::Seen(_)));
             this.close.hit();

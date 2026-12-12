@@ -9,12 +9,16 @@ use o3::depot::queue::pool;
 pub(in crate::network::conn::pool::recv) use seal::Seal;
 
 use crate::network::conn::{event, pool::recv};
+use crate::network::wire::receive::{Chunk, mode::Disabled};
+use o3::buffer::storage::provided;
 
 mod loan;
 pub mod queue;
 pub mod raw;
 mod seal;
 pub mod tail;
+
+type Stash<'w, 'd, W, P> = Chunk<'w, 'd, W, provided::raw::Paid<P>, Disabled>;
 
 type Selected<'a, 'd, T, ID, S, P, R> = (tail::Slot<'a, T, ID, S>, recv::Borrow<'a, 'd, ID, P, R>);
 type Stored<'d, T, ID, S, P, R> = tail::Table<T, ID, S, recv::State<'d, P, R>>;

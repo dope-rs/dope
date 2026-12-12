@@ -27,6 +27,13 @@ pub(in crate::reply) struct Lane {
     pub(in crate::reply) depth: order::Depth,
 }
 
+impl alloc::Blank for Lane {
+    const BLANK: Self = Self {
+        ends: ends::Cell::empty(),
+        depth: order::Depth::ZERO,
+    };
+}
+
 pub struct Queues {
     lanes: array::raw::Block<Lane, capacity::Count>,
 }
@@ -183,10 +190,7 @@ impl Queues {
         layout: layout::Layout<ONE>,
     ) -> Result<Self, alloc::Error> {
         let count = capacity::Count::new(layout.lane_count().get());
-        let lanes = array::raw::Block::try_new(count, ())?.repeat_with(|| Lane {
-            ends: ends::Cell::empty(),
-            depth: order::Depth::ZERO,
-        });
+        let lanes = array::raw::Fill::new(array::raw::Block::try_new(count, ())?).blank();
         Ok(Self { lanes })
     }
 

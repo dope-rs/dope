@@ -3,7 +3,7 @@ use std::{marker::PhantomData, num::NonZero};
 use dope_core::io::transfer;
 use o3::{
     base::num::bounded,
-    buffer::{self, resident, write::consume::scope::Error},
+    buffer::{self, resident, storage::provided, write::consume::scope::Error},
 };
 
 use crate::network::wire::{
@@ -12,17 +12,17 @@ use crate::network::wire::{
 };
 
 /// An exclusive loan of one admitted, contiguous head.
-pub struct Head<'s, 'w, 'd: 'w, W: wire::Spec + 'w> {
-    chunk: &'s mut Chunk<'w, 'd, W, Disabled>,
+pub struct Head<'s, 'w, 'd: 'w, W: wire::Spec + 'w, P: resident::Payer + 'w> {
+    chunk: &'s mut Chunk<'w, 'd, W, provided::raw::Paid<P>, Disabled>,
     len: transfer::NonZero,
-    budget: &'s resident::Budget<'d>,
+    budget: &'s resident::Budget<'d, P>,
     pending: Pending<'s>,
 }
 
-impl<'s, 'w, 'd, W: wire::Spec + 'w> Head<'s, 'w, 'd, W> {
+impl<'s, 'w, 'd, W: wire::Spec + 'w, P: resident::Payer + 'w> Head<'s, 'w, 'd, W, P> {
     pub fn try_new(
-        chunk: &'s mut Chunk<'w, 'd, W, Disabled>,
-        budget: &'s resident::Budget<'d>,
+        chunk: &'s mut Chunk<'w, 'd, W, provided::raw::Paid<P>, Disabled>,
+        budget: &'s resident::Budget<'d, P>,
     ) -> Result<Option<Self>, Error> {
         use receive::raw::Cursor as _;
         Ok(chunk.head_len()?.map(|len| Self {
@@ -33,11 +33,11 @@ impl<'s, 'w, 'd, W: wire::Spec + 'w> Head<'s, 'w, 'd, W> {
         }))
     }
 
-    pub fn input(&self) -> &Chunk<'w, 'd, W, Disabled> {
+    pub fn input(&self) -> &Chunk<'w, 'd, W, provided::raw::Paid<P>, Disabled> {
         self.chunk
     }
 
-    pub const fn budget(&self) -> &'s resident::Budget<'d> {
+    pub const fn budget(&self) -> &'s resident::Budget<'d, P> {
         self.budget
     }
 

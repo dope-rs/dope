@@ -26,6 +26,7 @@ use {
     std::{cell::Cell, net, rc::Rc, time::Duration},
 };
 
+use o3::base::num::Epoch;
 pub mod common;
 
 #[test]
@@ -49,12 +50,12 @@ fn settles_exact_owner() {
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
     Executor((), config)
-        .try_run(&mut reports, |core| {
+        .try_run(&mut reports, |core, domains, seed| {
             let config = Config::new(1, 4096, 1).expect("single-slot send bounds rejected");
             let endpoint = {
                 let driver = core.driver();
                 let plan = plan::Plan::<KeyTag<0>>::new(config)
-                    .prepare(driver)
+                    .prepare(driver, common::route(seed), Epoch::INITIAL, domains)
                     .expect("IPv4 sender preparation failed");
 
                 handler::Handler::bind(

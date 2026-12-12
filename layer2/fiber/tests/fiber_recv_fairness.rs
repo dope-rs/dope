@@ -1,13 +1,14 @@
 use dope::{
     core::driver::settings::Receive,
-    core::executor::{Build as _, session::PROPAGATE},
+    core::executor::session::PROPAGATE,
     manifold::network::listener::{Domain, Watch},
     runtime::random::HashState,
 };
 use dope_core::driver::route::KeyTag;
 use dope_test::fibers::Reach as _;
-use dope_test::harness::{GUARD, scenario};
+use dope_test::harness::{Executor, GUARD, scenario};
 pub mod common;
+use common::First;
 
 use std::rc::Rc;
 
@@ -15,7 +16,6 @@ use dope::core::driver::route::table::conn::Capacity;
 use dope::core::driver::route::{FrameworkTag, SLOT_MASK, Tag, kind};
 use dope::core::driver::settings;
 use dope::core::driver::settings::claim::Needs;
-use dope::core::driver::storage::Value;
 use dope::core::executor::drive;
 use dope::core::io::socket;
 use dope::core::io::socket::Backlog;
@@ -61,14 +61,9 @@ fn hoarder_yields_to_peer() {
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
     {
-        ().run(
-            config.with_receive(Receive::fixed::<1024, 1>()),
-            Value::new(plan),
-            (),
-            &mut reports,
-            move |(), loan, core| {
+        Executor((), config.with_receive(Receive::fixed::<1024, 1>()))
+            .try_run(&mut reports, |core, domains, seed| {
                 let hash = HashState::new(core.driver(), Domain::DEFAULT);
-                let plan = loan.pinned().get_ref();
                 let store = plan.try_build(core.driver().storage())
                     .expect("listener port must initialize");
                 let end = match plan.wire_domain().bind(()) {
@@ -93,6 +88,7 @@ fn hoarder_yields_to_peer() {
                         hash,
                         &watch,
                         core.driver(),
+                        (First::route(seed), domains),
                     )
                     .expect("listener must bind");
                     let pool = server.handle();
@@ -136,9 +132,7 @@ fn hoarder_yields_to_peer() {
                     let result = result.expect("application teardown must succeed");
                     result.expect("fairness fiber stalled");
                 }
-            },
-            |result| result.expect("listener port storage must initialize"),
-        );
+            }).expect("listener port storage must initialize");
         reports.assert_empty();
     };
     let limits = limits.get().expect("wire bootstrap limits observed");

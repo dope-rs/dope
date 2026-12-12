@@ -1,5 +1,5 @@
-use dope_test::harness::scenario::TIMEOUT;
-use engine::core::executor::{Build as _, session::PROPAGATE};
+use dope_test::harness::{Executor, scenario::TIMEOUT};
+use engine::core::executor::session::PROPAGATE;
 
 use crate::common::native;
 use fibers::{dope, fiber_fn};
@@ -13,12 +13,8 @@ use crate::common::{fibers::Scoped, macros};
 
 #[test]
 fn scoped_fibers_complete() {
-    ().run(
-        native::CONFIG,
-        (),
-        (),
-        &mut native::Report,
-        |_, _, sess| {
+    let result =
+        Executor((), native::CONFIG).try_run(&mut native::Report, |sess, _: &mut (), _| {
             let result = PROPAGATE.run(sess, macros::Dispatcher::default(), TIMEOUT, |app| {
                 let output = app
                     .drive((), sum_repeated())
@@ -37,11 +33,8 @@ fn scoped_fibers_complete() {
                 }
             });
             assert!(result.is_ok(), "application teardown");
-        },
-        |result| {
-            assert!(result.is_ok(), "{result:?}");
-        },
-    );
+        });
+    assert!(result.is_ok(), "{result:?}");
 }
 
 #[fiber_fn('d)]

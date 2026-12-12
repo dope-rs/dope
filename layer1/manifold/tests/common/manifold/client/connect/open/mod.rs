@@ -314,7 +314,7 @@ impl<'w, 'd: 'w, ID: Identity + 'd, W: wire::Spec + 'd, S: State<Wire = W>>
     fn chunk(
         &mut self,
         _: conn::Id<'d, ID>,
-        chunk: Chunk<'w, 'd, W>,
+        chunk: Chunk<'w, 'd, W, crate::common::Open>,
         _: &mut region::Token<region::Identity<'d>>,
     ) -> Result<(), receive::Failure> {
         S::received(self);

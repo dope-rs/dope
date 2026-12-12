@@ -13,12 +13,14 @@ use {
 
 #[test]
 fn releases_bound_owner() {
-    region::Token::scope_pinned(pin::pin!(resident::Domain::new()), |token, domain| {
+    let mut domain = pin::pin!(resident::Domain::new());
+    region::Seed::scope(&mut domain, |seed, domain| {
+        let domain = domain.as_mut();
         let budget = domain
             .get_mut()
-            .try_budget(64, token.proof())
+            .try_budget(64, seed)
             .expect("resident budget");
-        let mut owner = resident::Exact::try_copy(&budget, b"bound")
+        let mut owner = resident::Exact::try_copy(budget.any(), b"bound")
             .expect("resident owner")
             .into_shared();
         buffer::raw::Store::restrict(

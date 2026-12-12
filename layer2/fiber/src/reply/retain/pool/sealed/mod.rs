@@ -26,16 +26,21 @@ impl<'region> Storage<'region> {
         lanes: Lanes<'region>,
     ) -> Result<Self, alloc::Error> {
         let memory = tail::Plan::try_new(layout.entries())?.try_allocate()?;
-        let storage = memory.fill(
-            Core {
-                lanes,
-                retiring: pool::raw::Queue::new(),
-                released: pool::raw::Queue::new(),
-                limit: layout.limit(),
-            },
-            Resident::new,
-        );
-        Ok(Self { storage })
+        let mut fill = memory.fill(Core {
+            lanes,
+            retiring: pool::raw::Queue::new(),
+            released: pool::raw::Queue::new(),
+            limit: layout.limit(),
+        });
+        loop {
+            fill = match fill.next() {
+                ControlFlow::Continue(vacant) => {
+                    let entry = Resident::new(vacant.ordinal());
+                    vacant.insert(entry)
+                }
+                ControlFlow::Break(storage) => return Ok(Self { storage }),
+            };
+        }
     }
 
     pub(in crate::reply) fn lanes(&self) -> &Lanes<'region> {
@@ -298,7 +303,7 @@ pub(in crate::reply) struct Resident {
 }
 
 impl Resident {
-    fn new(_header: &Core<'_>, ordinal: u32) -> Self {
+    fn new(ordinal: u32) -> Self {
         Self {
             // SAFETY: Storage initializes these exact ordinals from its admitted layout extent.
             index: unsafe { depot::raw::Compact::from_raw(ordinal) },

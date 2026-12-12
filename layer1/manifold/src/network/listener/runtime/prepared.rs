@@ -6,13 +6,18 @@ use dope_core::driver::{
     schedule::ready::task::owner,
 };
 use dope_net::{Listen, link::egress::data};
+use o3::base::cell::region;
 
 use crate::{
-    app::{creation, env, receive},
+    app::{
+        creation,
+        env::{self, quota},
+        receive,
+    },
     network::{
         conn::{egress::exec, pool::change},
         listener::{
-            self, IOV_CAP, config, conn, handler, native,
+            self, IOV_CAP, conn, handler, native,
             runtime::{self, accept},
         },
     },
@@ -21,17 +26,16 @@ use crate::{
 pub struct Prepared<'w, 'd: 'w, ID: Identity, E, R, B, K, M>
 where
     E: env::Spec,
-    E::Transport: Listen,
+    E::Transport: Listen<Prepared: quota::Family>,
     B: data::raw::Payload<'d> + 'd,
     K: Copy + 'd,
     M: exec::Mode,
 {
-    pub(super) config: config::Prepared<E::Transport>,
-    pub(super) wire: R,
-    pub(super) bound: Option<<E::Transport as Listen>::BoundListener>,
-    pub(super) lifetime: Option<handler::Lifetime>,
-    pub(super) application: Option<handler::Timing>,
-    pub(super) accept: accept::Prepared<'d, ID, E::Native>,
+    pub(super) install: listener::Install<'w, ID, E, R>,
+    pub(super) payer: region::Seed<'d, ID::Path, ((),)>,
+    pub(super) route: lease::Claim<'d, ID>,
+    pub(super) accept:
+        accept::Prepared<'d, ID, E::Native, <listener::Socket<E> as quota::Family>::Quota<'d, ID>>,
     pub(super) writes:
         listener::raw::Arena<'d, ID, B, K, <E::Native as native::Policy>::Connection<'d>>,
     pub(super) pool: change::raw::Storage<
@@ -43,13 +47,12 @@ where
         listener::Reserve<M>,
         conn::Control<'d, B, K>,
     >,
-    pub(super) owner: marker::PhantomData<fn(&'w ()) -> &'w ()>,
 }
 
 impl<'w, 'd, ID: Identity + 'd, E, R, B, K, M> Prepared<'w, 'd, ID, E, R, B, K, M>
 where
     E: env::Spec,
-    E::Transport: Listen,
+    E::Transport: Listen<Prepared: quota::Family>,
     E::Wire: 'd,
     B: data::raw::Payload<'d> + 'd,
     K: Copy + 'd,
@@ -57,7 +60,7 @@ where
     R: change::Prepare<'w, 'd, ID, E::Wire>,
 {
     pub fn binding(&self, driver: driver::Reference<'d>) -> driver::Binding<'d> {
-        let capacity = owner::Capacity::from(self.config.connections());
+        let capacity = owner::Capacity::from(self.install.config.connections());
         driver::Binding::new(driver.timer(), capacity)
     }
 
@@ -66,6 +69,7 @@ where
         app: A,
         watch: &'watch listener::Watch<'d>,
         driver: &mut driver::Local<'d>,
+        domains: &'d mut <A::Input as receive::Resources>::Domains,
     ) -> Result<listener::Listener<'watch, 'w, 'd, ID, A, E>, creation::Error>
     where
         E::Native: native::Listen<E::Transport>,
@@ -79,50 +83,51 @@ where
                 EgressTag = K,
                 EgressMode = M,
             >,
+        A::Peer: handler::For<listener::Socket<E>>,
     {
-        use lease::Owner;
-
         let Self {
-            config,
-            wire,
-            bound,
-            lifetime,
-            application: timing,
+            install:
+                listener::Install {
+                    config,
+                    wire,
+                    bound,
+                    lifetime,
+                    application: timing,
+                    ..
+                },
+            payer,
+            route,
             accept,
             writes,
             pool,
-            owner: _,
         } = self;
         let conns = config.connections();
         let (retain, bytes) =
             <A::Input as receive::Mode<A::Wire>>::capacity(A::retention(&app), conns)
                 .map_err(creation::Error::Config)?;
-        let recv = <A::Input as receive::Resources>::provision(bytes, driver)?;
+        let recv = <A::Input as receive::Resources>::provision(bytes, payer, domains)?;
         let pool = pool.prepare::<E::Wire, conn::State<'d, ID, A::Conn>, A::Input, R, (), <E::Native as native::Policy>::Connection<'d>>(
             retain, bytes, wire, driver,
         )?;
         let base = lifetime.unwrap_or_else(handler::Lifetime::persistent);
         let times = timing.unwrap_or_default().combine(A::TIMING);
         let sched = runtime::Schedule::new();
-        let mut route = Owner::try_reserve(driver).map_err(creation::Error::Route)?;
         let (fd, addr) = <E::Native as native::Listen<E::Transport>>::bind::<ID>(
-            route.driver(),
+            driver,
             &config,
             bound,
             accept.permit,
         )?;
         let (accept, acc_req) = accept
-            .bind(fd, A::PEER_ADDRESS, watch, route.driver().driver_ref())
+            .bind::<listener::Socket<E>, A::Peer>(fd, watch, driver.driver_ref())
             .map_err(creation::Error::Allocation)?;
         let (pool, pool_req) = pool;
-        let flights = route
-            .driver()
+        let flights = driver
             .storage()
             .try_flights(pool_req.pair(acc_req))
             .map_err(creation::Error::Allocation)?;
         let (pool_ops, acc_ops) = flights.slots();
         let accept = accept.commit(acc_ops);
-        let route = route.into_claim();
         // SAFETY: this route owns the committed native reservations. The listener
         // owns the pool through terminal completion before releasing its storage.
         let pool = pool.bind(route, pool_ops);

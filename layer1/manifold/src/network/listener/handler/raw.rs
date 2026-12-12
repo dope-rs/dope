@@ -14,7 +14,7 @@ use crate::{
         conn::{pool, slot::types},
         listener::{
             self,
-            handler::Application,
+            handler::{self, Application},
             runtime::{control, ingress, policies},
             writer::phase,
         },
@@ -32,6 +32,7 @@ pub(in crate::network::listener) unsafe fn activate<'turn, 'w, 'd: 'w, ID: Ident
     A: Application<'w, 'd, ID>,
     A::Input: policies::Input<A::Wire>,
     E: env::Spec<Wire = A::Wire>,
+    A::Peer: handler::For<listener::Socket<E>>,
 {
     ingress::resume(listener.as_mut(), target, turn.reborrow(), driver);
     if let Some(now) = control::due(listener.as_ref(), driver.context())

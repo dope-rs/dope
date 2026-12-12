@@ -43,6 +43,7 @@ use {
 pub struct Trace {
     pub(crate) accepted: Cell<usize>,
     pub(crate) closed: Gate,
+    pub(crate) retired: Gate,
     pub(crate) received: Gate,
 }
 
@@ -81,14 +82,10 @@ impl<'w, 'd: 'w, ID: route::Identity, const SLOT_ZERO: bool> Application<'w, 'd,
     type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
-    type Input = receive::Borrowed;
+    type Input = receive::Delivery<receive::Borrowed, false, false>;
+    type Peer = ();
 
-    fn connection(
-        self: Pin<&Self>,
-        _: &Seed,
-        _: Option<&IpAddr>,
-        _: &(),
-    ) -> Result<Self::Conn, Self::Build> {
+    fn connection(self: Pin<&Self>, _: &Seed, (): (), _: &()) -> Result<Self::Conn, Self::Build> {
         Ok(Connection::Opening)
     }
 
@@ -130,12 +127,16 @@ impl<'w, 'd: 'w, ID: route::Identity, const SLOT_ZERO: bool> events::Closing<'w,
     for App<SLOT_ZERO>
 {
     fn closing(self: Pin<&mut Self>, state: &mut Connection<'d, ID>, end: events::End<'_, 'd, ID>) {
-        if let events::End::Closing(id) = end {
-            assert!(matches!(state, Connection::Accepted(key) if *key == id));
-            if SLOT_ZERO {
-                assert_eq!(id.index().into_usize(), 0);
+        let trace = &self.as_ref().get_ref().trace;
+        match end {
+            events::End::Closing { id, .. } => {
+                assert!(matches!(state, Connection::Accepted(key) if *key == id));
+                if SLOT_ZERO {
+                    assert_eq!(id.index().into_usize(), 0);
+                }
+                trace.closed.hit();
             }
-            self.as_ref().get_ref().trace.closed.hit();
+            events::End::Retired(_) => trace.retired.hit(),
         }
     }
 }
@@ -213,16 +214,16 @@ impl<'w, 'd: 'w, ID: route::Identity, N: native::Policy> Application<'w, 'd, ID>
     type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
-    type Input = receive::Borrowed;
-    const PEER_ADDRESS: bool = true;
+    type Input = receive::Delivery<receive::Borrowed, false, false>;
+    type Peer = IpAddr;
 
     fn connection(
         self: Pin<&Self>,
         _: &Seed,
-        peer: Option<&IpAddr>,
+        peer: &IpAddr,
         _: &(),
     ) -> Result<Self::Conn, Self::Build> {
-        assert_eq!(peer.copied(), Some(Ipv4Addr::LOCALHOST.into()));
+        assert_eq!(*peer, IpAddr::from(Ipv4Addr::LOCALHOST));
         Ok(())
     }
 

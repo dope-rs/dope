@@ -17,6 +17,8 @@ impl<ID: Identity> TimerLayout<ID> {
 }
 
 impl<ID: Identity> settings::Resource for TimerLayout<ID> {
+    type Domains = ();
+
     fn include_in(&self, needs: claim::Needs) -> Result<claim::Needs, errors::Claim> {
         needs.include(
             claim::Claim::new(settings::Routes::singleton::<ID>())

@@ -312,7 +312,7 @@ where
         let position = unsafe { self.deadlines.position(self.local.index()) };
         if position != u32::MAX {
             // SAFETY: the reverse map identifies this exact initialized member.
-            unsafe { heap::raw::Source::remove(self.deadlines, position as usize) };
+            unsafe { heap::raw::View::new(self.deadlines).remove(position) };
         }
     }
 

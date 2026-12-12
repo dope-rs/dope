@@ -41,6 +41,7 @@ where
     A: handler::Application<'w, 'd, ID>,
     A::Input: policies::Input<A::Wire>,
     E: env::Spec<Wire = A::Wire>,
+    A::Peer: handler::For<listener::Socket<E>>,
 {
     const ROUTES: settings::Routes = settings::Routes::singleton::<ID>();
     const WAKE_ROUTES: settings::Routes = Self::ROUTES;
@@ -126,10 +127,9 @@ where
         if !retained && this.schedule.is_sealing() {
             return ControlFlow::Break(());
         }
-        let io = this.accept.progress(
-            this.owner.pool.slab.available(),
-            this.owner.pool.keys.driver(),
-        )?;
+        let io = this
+            .accept
+            .progress(this.owner.pool.slab.available(), this.owner.pool.driver)?;
         let retry = this.accept.retry.as_ref();
         if let Some(waits) = state {
             if let Some(until) = this.owner.deadlines.earliest() {
@@ -210,7 +210,7 @@ where
         finish: &mut Finish<'_, 'd, impl Report<Event = crate::Reported>>,
     ) {
         let mut this = app.project();
-        this.accept.finish(this.owner.pool.keys.driver(), finish);
+        this.accept.finish(this.owner.pool.driver, finish);
         let listener::Owner { pool, writes, .. } = this.owner;
         let Some(cap) = pool.slab.finish(finish.credit()) else {
             return;
@@ -218,7 +218,7 @@ where
         for index in cap {
             let Some((resident, mut recv)) = close::finish_recv::<ID, A::Wire, _, A::Input, (), _>(
                 &mut pool.slab,
-                *pool.keys,
+                pool.keys,
                 index,
                 &mut pool.runtime,
                 finish,

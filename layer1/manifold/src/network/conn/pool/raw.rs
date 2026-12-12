@@ -2,6 +2,7 @@ use crate::network::conn::setup::Native;
 use std::{
     marker,
     mem::{self, MaybeUninit},
+    num::NonZero,
     ptr::NonNull,
 };
 
@@ -14,11 +15,12 @@ use dope_core::{
 };
 use o3::{
     alloc::{self, array},
+    base::{marker::ThreadBound, num::Epoch},
     depot::{
         self, capacity,
         heap::{self, keyed},
         index::Stored,
-        map::Entry,
+        map::{Entry, keyed::exact},
     },
 };
 
@@ -114,7 +116,7 @@ impl<'d, ID: Identity, K: Copy + Ord, L: Copy> TimerSlot<'_, 'd, ID, K, L> {
     }
 
     pub(crate) fn replace(self, value: Priority<'d, K>) {
-        self.0.replace::<true>(value);
+        self.0.replace(value);
     }
 
     pub(crate) fn remove(self) {
@@ -122,7 +124,7 @@ impl<'d, ID: Identity, K: Copy + Ord, L: Copy> TimerSlot<'_, 'd, ID, K, L> {
     }
 
     pub(crate) fn commit(self, next: Option<Priority<'d, K>>) {
-        self.0.commit::<true>(next);
+        self.0.commit(next);
     }
 }
 
@@ -167,6 +169,28 @@ unsafe impl<'d, ID: Identity> depot::raw::Key for pool::Key<'d, ID> {
     fn from_raw(stored: Stored<Self>) -> Self {
         // SAFETY: the depot stored this occupied encoding in this exact key domain.
         Self::from_target(unsafe { stored.into_raw().target() })
+    }
+}
+
+impl<'d, ID: Identity> exact::Index for pool::Key<'d, ID> {
+    fn index(self) -> usize {
+        self.lane().index().into_usize()
+    }
+
+    fn word(self) -> NonZero<u64> {
+        self.epoch().get()
+    }
+
+    fn key(stored: exact::Stored<Self>) -> Self {
+        use o3::depot::raw::Compact;
+        let epoch = Epoch::new(stored.get(), ThreadBound::NEW);
+        // SAFETY: the table stored this key's epoch at this key's slot; a target is its parts.
+        Self::from_target(unsafe {
+            let slot = <indices::SlotIndex as Compact>::from_raw(stored.index() as u32);
+            mem::transmute::<table::Parts<ID>, route::Target<'d, ID>>(table::Parts::new(
+                slot, epoch,
+            ))
+        })
     }
 }
 

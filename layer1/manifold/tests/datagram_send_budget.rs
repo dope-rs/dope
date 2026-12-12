@@ -25,6 +25,7 @@ use {
     std::{cell::Cell, net, num::NonZero, time::Duration},
 };
 
+use o3::base::num::Epoch;
 pub mod common;
 
 #[test]
@@ -39,7 +40,7 @@ fn charges_complete_slot() {
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
     Executor((), config)
-        .try_run(&mut reports, |session| {
+        .try_run(&mut reports, |session, domains, seed| {
             let config = Config::new(1, bytes.into_nonzero().get() as usize - 1, 1)
                 .expect("valid send bounds rejected");
             let sender =
@@ -63,6 +64,8 @@ fn charges_complete_slot() {
                     sent.clone(),
                     Gate::new(),
                     driver,
+                    common::route(seed),
+                    domains,
                 )
                 .expect("endpoint bind failed")
             };
@@ -103,12 +106,12 @@ fn completion_releases() {
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
     Executor((), config)
-        .try_run(&mut reports, |session| {
+        .try_run(&mut reports, |session, domains, seed| {
             let config = Config::new(2, bytes, 2).expect("send bounds must be valid");
             let endpoint = {
                 let driver = session.driver();
                 let plan = plan::Plan::<KeyTag<0>>::new(config)
-                    .prepare(driver)
+                    .prepare(driver, common::route(seed), Epoch::INITIAL, domains)
                     .expect("endpoint preparation failed");
                 handler::Handler::bind(
                     plan,

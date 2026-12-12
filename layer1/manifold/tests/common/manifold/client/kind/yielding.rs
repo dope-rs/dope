@@ -94,7 +94,7 @@ impl<'w, 'd: 'w, ID: route::Identity + 'd> app::Owned<'w, 'd, Identity, ID> for 
     fn chunk(
         &mut self,
         _: conn::Id<'d, ID>,
-        chunk: Chunk<'w, 'd, Identity>,
+        chunk: Chunk<'w, 'd, Identity, crate::common::Open>,
         _: &mut region::Token<region::Identity<'d>>,
     ) -> Result<(), receive::Failure> {
         self.audit.faults.record(Kind(Error::Received));

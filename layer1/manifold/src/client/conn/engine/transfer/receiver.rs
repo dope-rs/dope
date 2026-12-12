@@ -4,10 +4,7 @@ use crate::client::session::Observation as _;
 use dope_core::dope_sys::io::reactor::event::Report;
 
 use crate::{
-    app::{
-        env,
-        receive::{self, Owned},
-    },
+    app::{env, receive},
     client::{
         Destination,
         app::{self, resume::Mode},
@@ -83,7 +80,7 @@ pub(in crate::client::conn::engine) fn read<
         delivery::Ownership<E::Wire, engine::RecvStore<E::Wire>>,
     N::Requests: send::Policy<'w, 'd, E::Wire, ID, N>,
     N::Failure: fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>,
-    S: attempt::Control<'d, E::Transport, ID>,
+    S: attempt::Retire<'d, E::Transport, ID>,
     S::Error: attempt::Report<'w, 'd, E::Wire, ID, N, S::Receipt>,
     S::Mode: close::Finalize<'w, 'd, E::Wire, ID, N, S, E::Transport>,
     X: mode::Mode<'d, ID>
@@ -121,7 +118,8 @@ pub(in crate::client::conn::engine) fn read<
         let (input, receipt) = match delivery::read_native::<
             ID,
             E::Wire,
-            Owned,
+            engine::Input,
+            <N::Continuation as Mode<'w, 'd, E::Wire, N, ID>>::Bill,
             <<E::Wire as wire::Spec>::Receive as Policy<E::Wire>>::Credit,
             _,
         >(
@@ -131,7 +129,7 @@ pub(in crate::client::conn::engine) fn read<
             receipt,
             arm,
             io.runtime,
-            slot::raw::Vacant::new(&mut output),
+            slot::Vacant::new(&mut output),
         ) {
             Ok((input, receipt)) => (input.into_inner(), receipt),
             Err(cause) => break 'receive Err(cause),
@@ -234,7 +232,7 @@ where
     N: app::Application<'w, 'd, E::Wire, ID>,
     N::Requests: send::Policy<'w, 'd, E::Wire, ID, N>,
     N::Failure: fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>,
-    S: attempt::Control<'d, E::Transport, ID>,
+    S: attempt::Retire<'d, E::Transport, ID>,
     S::Error: attempt::Report<'w, 'd, E::Wire, ID, N, S::Receipt>,
     S::Mode: close::Finalize<'w, 'd, E::Wire, ID, N, S, E::Transport>,
     X: mode::Mode<'d, ID>

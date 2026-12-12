@@ -12,8 +12,9 @@ use o3::{
 
 pub mod link;
 pub mod tcp;
+pub mod unix;
 
-use std::{net, result};
+use std::result;
 
 use dope_core::{
     driver::{
@@ -115,10 +116,12 @@ pub trait Listen: Transport {
         cap: socket::Backlog,
         config: &Self::ListenerConfig,
         options: &mut option::Set,
-    ) -> result::Result<(handles::Descriptor<'d>, net::SocketAddr), BindingError>;
+    ) -> result::Result<(handles::Descriptor<'d>, Local<Self>), BindingError>;
 
     fn adopt<'d>(
         driver: &mut driver::Local<'d>,
         bound: Self::BoundListener,
-    ) -> result::Result<(handles::Descriptor<'d>, net::SocketAddr), BindingError>;
+    ) -> result::Result<(handles::Descriptor<'d>, Local<Self>), BindingError>;
 }
+
+type Local<T> = <<T as Transport>::Prepared as socket::Prepared>::Local;

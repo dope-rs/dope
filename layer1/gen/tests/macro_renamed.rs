@@ -11,7 +11,10 @@ use common::{
 use dope_test::harness::scenario::TIMEOUT;
 use engine::{
     core::{
-        driver::settings::claim,
+        driver::{
+            route::{KeyTag, lease},
+            settings::claim,
+        },
         executor::{Build as _, session::PROPAGATE},
     },
     manifold::timing,
@@ -25,35 +28,55 @@ fn compile_alone() {
     let config = needs
         .resolve::<timing::Throughput>()
         .expect("resolve renamed storage layout");
-    ().run(
-        config,
-        plan,
-        (),
-        &mut native::Report,
-        |_, storage, session| {
-            let domain = storage.pinned().get_ref();
-            assert_eq!((domain.0.0, domain.1), ("renamed", 7));
-            PROPAGATE
-                .run(session, App { dummy: Dummy }, TIMEOUT, |app| {
-                    let value = app.drive(
-                        (),
-                        fiber!('_ => async move {
-                            mod dope {
-                            pub(super) use engine::core::executor::task::Ready;
-                            }
-                            dope::Ready::new(7).await
-                        }),
-                    )?;
-                    assert_eq!(value, 7);
-                    app.drive((), renames::attributed())
-                })
-                .map_err(|cause| format!("{cause:?}"))
-        },
-        |result| {
-            result
-                .expect("renamed native lifecycle")
-                .expect("renamed fiber runtime completed")
-                .expect("renamed fibers completed")
-        },
-    );
+    let mut place = Default::default();
+    let native =
+        ().try_build(config, &mut place)
+            .unwrap_or_else(|error| panic!("{:?}", error.kind()));
+    native
+        .try_run(
+            plan,
+            (),
+            |(), storage, session, _: &mut (), seed| {
+                let (_, routes) = seed.split();
+                let (routes, _) = routes.split();
+                let (routes, _) = routes.split();
+                let (routes, _) = routes.split();
+                let (routes, _) = routes.split();
+                let (routes, _) = routes.split();
+                let (routes, _) = routes.split();
+                let (routes, _) = routes.split();
+                let (routes, _) = routes.split();
+                let (routes, _) = routes.split();
+                let (routes, _) = routes.split();
+                let (routes, _) = routes.split();
+                let (_, route) = routes.split();
+                let (_claim, _) = lease::Claim::<KeyTag<11>>::new(route.rank::<11>().split().1);
+                let domain = storage.pinned().get_ref();
+                assert_eq!(*domain, ("renamed", 7));
+                PROPAGATE
+                    .run(session, App { dummy: Dummy }, TIMEOUT, |app| {
+                        let value = app.drive(
+                            (),
+                            fiber!('_ => async move {
+                                mod dope {
+                                pub(super) use engine::core::executor::task::Ready;
+                                }
+                                dope::Ready::new(7).await
+                            }),
+                        )?;
+                        assert_eq!(value, 7);
+                        app.drive((), renames::attributed())
+                    })
+                    .map_err(|cause| format!("{cause:?}"))
+            },
+            &mut native::Report,
+        )
+        .unwrap_or_else(|error| {
+            panic!(
+                "renamed native lifecycle: {:?}",
+                error.cause().map_storage(|e| &e.cause)
+            )
+        })
+        .expect("renamed fiber runtime completed")
+        .expect("renamed fibers completed");
 }

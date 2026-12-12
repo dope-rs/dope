@@ -94,14 +94,15 @@ fn deferred_epochs() {
         .expect("one connection");
         let config = plan.configured().expect("deferred connector resources");
         let mut reports = Reports::<_>::new(config, [Id::fixed::<0>()]);
-        Executor((), config).try_run(&mut reports, |core| {
+        Executor((), config).try_run(&mut reports, |core, domains, seed| {
+let (origin, leaf) = common::route(seed).split();
             let state = audit.case(State {
                 ready: ready.handle(),
                 peers: &peers,
             });
             let hash = HashState::new(core.driver(), Domain::DEFAULT);
             let prepared = plan
-                .bind(wire.clone(), hash)
+                .bind(wire.clone(), hash, origin, leaf, domains)
                 .prepare::<_, _, _, R, _, Bundle<Tcp, DeferredWire, Balanced>, 4>(
                     ingress::Plan::none(),
                     failures::Root,
@@ -211,7 +212,8 @@ fn replacement_retires_all() {
         )
         .expect("two connections");
         let config = plan.configured().expect("discovery resources");
-        Executor::audit(config, [Id::fixed::<0>()], |runtime| {
+        Executor::audit(config, [Id::fixed::<0>()], |runtime, domains, seed| {
+            let (origin, leaf) = common::route(seed).split();
             let target = Session::<codec::Outbound> {
                 wait_reply: Some(Gate::new()),
                 ..Session::default()
@@ -224,7 +226,7 @@ fn replacement_retires_all() {
             let setup = target;
             let hash = HashState::new(runtime.driver(), Domain::DEFAULT);
             {
-                let plan = plan.bind(Identity, hash);
+                let plan = plan.bind(Identity, hash, origin, leaf, domains);
                 let lookup = Source {
                     pending: pending.clone(),
                     failures: Gate::new(),
@@ -344,7 +346,8 @@ fn withdrawal_releases_slot() {
         }
         let plan = Plan::<KeyTag<0>, 1>::new(1, spec).expect("one connection");
         let config = plan.configured().expect("watched connector resources");
-        Executor::audit(config, [Id::fixed::<0>()], |runtime| {
+        Executor::audit(config, [Id::fixed::<0>()], |runtime, domains, seed| {
+            let (origin, leaf) = common::route(seed).split();
             let mut target = Session::<_, scope::Error>::new(Decode);
             let removed = Gate::new();
             target.wait_reply = waiting.then(|| removed.clone());
@@ -367,7 +370,7 @@ fn withdrawal_releases_slot() {
             let hash = HashState::new(runtime.driver(), Domain::DEFAULT);
             {
                 let host = plan
-                    .bind(Identity, hash)
+                    .bind(Identity, hash, origin, leaf, domains)
                     .watch::<_, _, _, _, Replace, _, Bundle<Net, Identity, Balanced>, 2>(
                         ingress::Plan::none(),
                         failures::Root,
@@ -464,7 +467,8 @@ fn renewal_keeps_epochs() {
     )
     .expect("one connection");
     let config = plan.configured().expect("watched connector resources");
-    Executor::audit(config, [Id::fixed::<0>()], |runtime| {
+    Executor::audit(config, [Id::fixed::<0>()], |runtime, domains, seed| {
+        let (origin, leaf) = common::route(seed).split();
         let target = Session::<codec::Outbound>::default();
         let events = target.events.clone();
         let audit = target.audit.clone();
@@ -484,7 +488,7 @@ fn renewal_keeps_epochs() {
         let hash = HashState::new(runtime.driver(), Domain::DEFAULT);
         {
             let host = plan
-                .bind(Identity, hash)
+                .bind(Identity, hash, origin, leaf, domains)
                 .watch::<_, _, _, _, Replace, _, Bundle<Net, Identity, Balanced>, 1>(
                     ingress::Plan::none(),
                     failures::Root,
@@ -559,7 +563,8 @@ fn renewal_sees_withdrawal() {
         )
         .expect("one connection");
         let config = plan.configured().expect("watched connector resources");
-        Executor::audit(config, [Id::fixed::<0>()], |runtime| {
+        Executor::audit(config, [Id::fixed::<0>()], |runtime, domains, seed| {
+            let (origin, leaf) = common::route(seed).split();
             let target = Session::<codec::Outbound>::default();
             let events = target.events.clone();
             let audit = target.audit.clone();
@@ -570,7 +575,7 @@ fn renewal_sees_withdrawal() {
             let hash = HashState::new(runtime.driver(), Domain::DEFAULT);
             {
                 let host = plan
-                    .bind(Identity, hash)
+                    .bind(Identity, hash, origin, leaf, domains)
                     .watch::<_, _, _, _, Replace, _, Bundle<Tcp, Identity, Balanced>, 1>(
                         ingress::Plan::none(),
                         failures::Root,
@@ -642,7 +647,8 @@ fn renewal_resumes_dial() {
     )
     .expect("two connections");
     let config = plan.configured().expect("watched connector resources");
-    Executor::audit(config, [Id::fixed::<0>()], |runtime| {
+    Executor::audit(config, [Id::fixed::<0>()], |runtime, domains, seed| {
+        let (origin, leaf) = common::route(seed).split();
         let target = Session::<codec::Outbound>::default();
         let events = target.events.clone();
         let audit = target.audit.clone();
@@ -662,7 +668,7 @@ fn renewal_resumes_dial() {
         let hash = HashState::new(runtime.driver(), Domain::DEFAULT);
         {
             let host = plan
-                .bind(Identity, hash)
+                .bind(Identity, hash, origin, leaf, domains)
                 .watch::<_, _, _, _, Replace, _, Bundle<Net, Identity, Balanced>, 1>(
                     ingress::Plan::none(),
                     failures::Root,
@@ -739,7 +745,8 @@ fn retired_retries() {
     )
     .expect("single connection");
     let config = plan.configured().expect("discovery resources");
-    Executor::audit(config, [Id::fixed::<0>()], |runtime| {
+    Executor::audit(config, [Id::fixed::<0>()], |runtime, domains, seed| {
+        let (origin, leaf) = common::route(seed).split();
         let target = Session::<codec::Outbound>::default();
         let events = target.events.clone();
         let errors = target.errors.clone();
@@ -747,7 +754,7 @@ fn retired_retries() {
         let opened = target.gate.clone();
         let hash = HashState::new(runtime.driver(), Domain::DEFAULT);
         {
-            let plan = plan.bind(Identity, hash);
+            let plan = plan.bind(Identity, hash, origin, leaf, domains);
             let setup = target;
             let lookup = Source {
                 pending: pending.clone(),

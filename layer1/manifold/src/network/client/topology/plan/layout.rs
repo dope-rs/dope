@@ -41,14 +41,6 @@ impl<ID: Identity, const MAX: usize, M, A: Input> Layout<ID, MAX, M, A> {
         )?))
     }
 
-    pub fn claim(&self) -> Result<claim::Claim, errors::Claim> {
-        let files = demands::Outbound::new(self.sockets.total().entries());
-        Ok(claim::Claim::new(settings::Routes::singleton::<ID>())
-            .files(demands::Files::only_out(files))
-            .domains(A::DOMAINS.map_err(errors::Claim::ResidentDomainsOverflow)?)
-            .schedule(settings::Schedule::fixed::<1, 3>()))
-    }
-
     pub const fn connections(&self) -> conn::Capacity {
         self.sockets.primary()
     }
@@ -71,7 +63,14 @@ impl<ID: Identity, const MAX: usize, M, A: Input> From<side::Capacity<M>>
 }
 
 impl<ID: Identity, const MAX: usize, M, A: Input> settings::Resource for Layout<ID, MAX, M, A> {
+    type Domains = super::Domains<A>;
+
     fn include_in(&self, needs: claim::Needs) -> Result<claim::Needs, errors::Claim> {
-        needs.include(self.claim()?)
+        let files = demands::Outbound::new(self.sockets.total().entries());
+        needs.include(
+            claim::Claim::new(settings::Routes::singleton::<ID>())
+                .files(demands::Files::only_out(files))
+                .schedule(settings::Schedule::fixed::<1, 3>()),
+        )
     }
 }

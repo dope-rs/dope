@@ -22,7 +22,7 @@ use {
         app::{
             creation,
             env::{Bundle, quota::PerIp},
-            receive::Borrowed,
+            receive::{Borrowed, Delivery},
         },
         network::{
             listener::{self, config, topology::Layout},
@@ -54,8 +54,10 @@ fn local_slots_reuse() {
         let first = Rc::new(trace::Trace::default());
         let second = Rc::new(trace::Trace::default());
         let accepted = [Gate::new(), Gate::new()];
-        let left = Layout::<KeyTag<0>, Borrowed>::new(Capacity::fixed::<1>());
-        let right = Layout::<KeyTag<1>, Borrowed>::new(Capacity::fixed::<1>());
+        let left =
+            Layout::<KeyTag<0>, Delivery<Borrowed, false, false>>::new(Capacity::fixed::<1>());
+        let right =
+            Layout::<KeyTag<1>, Delivery<Borrowed, false, false>>::new(Capacity::fixed::<1>());
         let needs = left.include_in(Needs::new()).expect("first route");
         let settings = right
             .include_in(needs)
@@ -65,101 +67,108 @@ fn local_slots_reuse() {
         let runtime = settings;
         let mut reports = Reports::<_>::new(settings, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
         Executor((), runtime)
-            .try_run(&mut reports, |session| {
-                let mut config = One::config();
-                config.per_ip = Some(per_ip);
-                if burst {
-                    config.backlog = Backlog::fixed::<4>();
-                }
-                let hash =
-                    random::HashState::new(session.driver(), listener::Domain::for_listener(0));
-                let watch_a = listener::Watch::new();
-                let prepared =
-                    listener::Install::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>, _>::new(
-                        config, Identity,
-                    )
-                    .prepare::<_, _, _>(hash, session.driver())
-                    .expect("first listener");
-                let left = prepared
-                    .build(
-                        App::<true> {
-                            trace: first.clone(),
-                            gate: accepted[0].clone(),
-                        },
-                        &watch_a,
-                        session.driver(),
-                    )
-                    .expect("bind prepared first listener");
-                let a = left.local_addr();
-                let hash =
-                    random::HashState::new(session.driver(), listener::Domain::for_listener(1));
-                let mut config = One::config();
-                config.per_ip = Some(per_ip);
-                let app = App::<true> {
-                    trace: second.clone(),
-                    gate: accepted[1].clone(),
-                };
-                let watch_b = listener::Watch::new();
-                let prepared =
-                    listener::Install::<KeyTag<1>, Bundle<Tcp, Identity, Throughput>, _>::new(
-                        config, Identity,
-                    )
-                    .prepare::<_, _, _>(hash, session.driver())
-                    .expect("second listener");
-                let right = prepared
-                    .build(app, &watch_b, session.driver())
-                    .expect("second listener");
+            .try_run(
+                &mut reports,
+                |session, (left, right): &mut ((), ()), seed| {
+                    let (rest, key) = seed.split().1.split();
+                    let mut config = One::config();
+                    config.per_ip = Some(per_ip);
+                    if burst {
+                        config.backlog = Backlog::fixed::<4>();
+                    }
+                    let hash =
+                        random::HashState::new(session.driver(), listener::Domain::for_listener(0));
+                    let watch_a = listener::Watch::new();
+                    let prepared =
+                        listener::Install::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>, _>::new(
+                            config, Identity,
+                        )
+                        .prepare::<_, _, _>(hash, session.driver(), key.rank::<0>())
+                        .expect("first listener");
+                    let left = prepared
+                        .build(
+                            App::<true> {
+                                trace: first.clone(),
+                                gate: accepted[0].clone(),
+                            },
+                            &watch_a,
+                            session.driver(),
+                            left,
+                        )
+                        .expect("bind prepared first listener");
+                    let a = left.local_addr();
+                    let hash =
+                        random::HashState::new(session.driver(), listener::Domain::for_listener(1));
+                    let mut config = One::config();
+                    config.per_ip = Some(per_ip);
+                    let app = App::<true> {
+                        trace: second.clone(),
+                        gate: accepted[1].clone(),
+                    };
+                    let watch_b = listener::Watch::new();
+                    let prepared =
+                        listener::Install::<KeyTag<1>, Bundle<Tcp, Identity, Throughput>, _>::new(
+                            config, Identity,
+                        )
+                        .prepare::<_, _, _>(hash, session.driver(), rest.split().1.rank::<1>())
+                        .expect("second listener");
+                    let right = prepared
+                        .build(app, &watch_b, session.driver(), right)
+                        .expect("second listener");
 
-                let b = right.local_addr();
-                PROPAGATE
-                    .run(
-                        session,
-                        trace::Pair {
-                            first: left,
-                            second: right,
-                        },
-                        Duration::from_secs(2),
-                        |host| {
-                            let held = Peer::at(a).try_connect().expect("first peer");
-                            let extra = burst.then(|| a.connect_n(2).expect("burst peers"));
-                            let waiting = burst
-                                .then(|| Peer::at(b).try_connect().expect("queued second peer"));
-                            host.reach(&accepted[0], 1);
-                            let peer = waiting
-                                .unwrap_or_else(|| Peer::at(b).try_connect().expect("second peer"));
-                            if let Some(extra) = extra {
-                                for peer in extra {
-                                    Backend::reset::<Error>(peer).expect("surplus reset");
+                    let b = right.local_addr();
+                    PROPAGATE
+                        .run(
+                            session,
+                            trace::Pair {
+                                first: left,
+                                second: right,
+                            },
+                            Duration::from_secs(2),
+                            |host| {
+                                let held = Peer::at(a).try_connect().expect("first peer");
+                                let extra = burst.then(|| a.connect_n(2).expect("burst peers"));
+                                let waiting = burst.then(|| {
+                                    Peer::at(b).try_connect().expect("queued second peer")
+                                });
+                                host.reach(&accepted[0], 1);
+                                let peer = waiting.unwrap_or_else(|| {
+                                    Peer::at(b).try_connect().expect("second peer")
+                                });
+                                if let Some(extra) = extra {
+                                    for peer in extra {
+                                        Backend::reset::<Error>(peer).expect("surplus reset");
+                                    }
+                                    Backend::reset::<Error>(peer).expect("second reset");
+                                    drop(held);
+                                    host.reach(&first.closed, 1);
+                                    let want = accepted[1].hits();
+                                    if want != 0 {
+                                        host.reach(&second.closed, want);
+                                    }
+                                    let peer = Peer::at(a).try_connect().expect("first recovery");
+                                    peer.write_all(b"first").expect("first data");
+                                    host.reach(&first.received, 1);
+                                    let peer = Peer::at(b).try_connect().expect("second recovery");
+                                    peer.write_all(b"second").expect("second data");
+                                    host.reach(&second.received, 1);
+                                    return;
                                 }
-                                Backend::reset::<Error>(peer).expect("second reset");
+                                host.reach(&accepted[1], 1);
+                                assert_eq!(first.closed.hits(), 0);
+                                drop(peer);
+                                host.reach(&second.closed, 1);
+                                let peer = Peer::at(b).try_connect().expect("reused peer");
+                                host.reach(&accepted[1], 2);
+                                assert_eq!(first.closed.hits(), 0);
+                                drop(peer);
+                                host.reach(&second.closed, 2);
                                 drop(held);
-                                host.reach(&first.closed, 1);
-                                let want = accepted[1].hits();
-                                if want != 0 {
-                                    host.reach(&second.closed, want);
-                                }
-                                let peer = Peer::at(a).try_connect().expect("first recovery");
-                                peer.write_all(b"first").expect("first data");
-                                host.reach(&first.received, 1);
-                                let peer = Peer::at(b).try_connect().expect("second recovery");
-                                peer.write_all(b"second").expect("second data");
-                                host.reach(&second.received, 1);
-                                return;
-                            }
-                            host.reach(&accepted[1], 1);
-                            assert_eq!(first.closed.hits(), 0);
-                            drop(peer);
-                            host.reach(&second.closed, 1);
-                            let peer = Peer::at(b).try_connect().expect("reused peer");
-                            host.reach(&accepted[1], 2);
-                            assert_eq!(first.closed.hits(), 0);
-                            drop(peer);
-                            host.reach(&second.closed, 2);
-                            drop(held);
-                        },
-                    )
-                    .expect("both listeners retire");
-            })
+                            },
+                        )
+                        .expect("both listeners retire");
+                },
+            )
             .expect("native lifecycle");
         if burst {
             assert!(reports.events().expect("reclamation").iter().all(|event| {
@@ -216,13 +225,15 @@ fn control_keeps_failure() {
             trace: Rc::new(trace::Trace::default()),
             gate: Gate::new(),
         };
-        let runtime = Needs::from_tree(&Layout::<KeyTag<0>, Borrowed>::new(config.connections()))
-            .expect("listener resources")
-            .resolve::<Throughput>()
-            .expect("listener resources");
+        let runtime = Needs::from_tree(
+            &Layout::<KeyTag<0>, Delivery<Borrowed, false, false>>::new(config.connections()),
+        )
+        .expect("listener resources")
+        .resolve::<Throughput>()
+        .expect("listener resources");
         let mut reports = Events::default();
         let result = Executor((), runtime)
-            .try_run(&mut reports, |session| {
+            .try_run(&mut reports, |session, domains, seed| {
                 let install =
                     listener::Install::<KeyTag<0>, Bundle<Native, Identity, Throughput>, _>::new(
                         config, Identity,
@@ -231,9 +242,9 @@ fn control_keeps_failure() {
                 let hash =
                     random::HashState::new(session.driver(), listener::Domain::for_listener(0));
                 let mut watched = listener::Watch::new();
-                let prepared = install.prepare::<_, _, _>(hash, session.driver())?;
+                let prepared = install.prepare::<_, _, _>(hash, session.driver(), common::route(seed))?;
                 let (watch, wait) = watched.split();
-                let host = prepared.build(app, watch, session.driver())?;
+                let host = prepared.build(app, watch, session.driver(), domains)?;
                 let shutdown = Backend::shutdown::<Errno>(fault.as_fd(), How::READ);
                 if consts::OS == "macos" {
                     assert_eq!(
@@ -309,7 +320,8 @@ fn control_keeps_failure() {
 fn burst_recovers() {
     let trace = Rc::new(trace::Trace::default());
     let gate = Gate::new();
-    let setup = Listener::<Borrowed>::new::<1>(Default::default()).per_ip(PerIp::UNLIMITED);
+    let setup = Listener::<Delivery<Borrowed, false, false>>::new::<1>(Default::default())
+        .per_ip(PerIp::UNLIMITED);
     let app = App::<true> {
         trace: trace.clone(),
         gate: gate.clone(),
@@ -319,7 +331,7 @@ fn burst_recovers() {
         .expect("listener layout");
     let mut reports = Reports::new(settings, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
     Executor((), settings)
-        .try_run(&mut reports, |session| {
+        .try_run(&mut reports, |session, domains, seed| {
             let watch = listener::Watch::new();
             let native = setup
                 .try_build::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>, _>(
@@ -327,6 +339,8 @@ fn burst_recovers() {
                     Identity,
                     &watch,
                     session.driver(),
+                    common::route(seed),
+                    domains,
                 )
                 .map_err(Failure::Install)?;
             PROPAGATE
@@ -338,6 +352,9 @@ fn burst_recovers() {
                     Backend::reset::<Error>(extra).expect("surplus reset");
                     drop(held);
                     case.reach(&trace.closed, 1);
+                    case.reach(&trace.retired, gate.hits());
+                    assert_eq!(watch.error(), None);
+                    assert_eq!(case.inspect().len().get(), 0);
                     let recovery = peer.try_connect().expect("recovery peer");
                     recovery.write_all(b"recovered").expect("recovery data");
                     case.reach(&trace.received, 1);

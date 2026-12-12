@@ -17,7 +17,7 @@ use crate::common::{
 #[test]
 fn admission_and_lifecycle() {
     Executor((), Runtime::throughput().config())
-        .try_clean(|session| {
+        .try_clean::<()>(|session, (), _| {
             let config = Host::config::<20, 200>().expect("watchdog config");
             match watchdog::Watchdog::new(config, session.driver()) {
                 Err(creation::Error::Watchdog(timer::Error::Unsupported { deadline })) => {

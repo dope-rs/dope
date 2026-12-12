@@ -66,7 +66,7 @@ fn replay_preserves_wake() {
     let mut reports = Reports::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
     Executor((), config)
-        .try_run(&mut reports, |scope| {
+        .try_run(&mut reports, |scope, domains, seed| {
             let hash = random::HashState::new(scope.driver(), listener::Domain::DEFAULT);
             let install = listener::Install::<KeyTag<0>, Bundle<Tcp, Control, Throughput>, _>::new(
                 One::config(),
@@ -75,10 +75,10 @@ fn replay_preserves_wake() {
             let logic = App(Rc::clone(&state));
             let watch = listener::Watch::new();
             let prepared = install
-                .prepare::<_, _, _>(hash, scope.driver())
+                .prepare::<_, _, _>(hash, scope.driver(), common::route(seed))
                 .expect("install listener");
             let listener = prepared
-                .build(logic, &watch, scope.driver())
+                .build(logic, &watch, scope.driver(), domains)
                 .expect("install listener");
             let addr = listener.local_addr();
             let result = PROPAGATE.run(

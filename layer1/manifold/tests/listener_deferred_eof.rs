@@ -49,7 +49,9 @@ fn shutdown_keeps_close() {
         Mode::CleanOnEof { control: true },
     ));
     let server = One::config();
-    let layout = Layout::<KeyTag<0>, receive::Coupled>::new(server.connections);
+    let layout = Layout::<KeyTag<0>, receive::Delivery<receive::Borrowed, false, true>>::new(
+        server.connections,
+    );
     let config = Needs::from_tree(&layout)
         .expect("listener requirements")
         .resolve::<Throughput>()
@@ -57,7 +59,7 @@ fn shutdown_keeps_close() {
 
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
     Executor((), config)
-        .try_run(&mut reports, |session| {
+        .try_run(&mut reports, |session, domains, seed| {
             let hash = random::HashState::new(session.driver(), listener::Domain::DEFAULT);
             let install = listener::Install::<KeyTag<0>, Bundle<Tcp, Wire, Throughput>, _>::new(
                 server,
@@ -74,10 +76,10 @@ fn shutdown_keeps_close() {
             };
             let watch = listener::Watch::new();
             let prepared = install
-                .prepare::<_, _, _>(hash, session.driver())
+                .prepare::<_, _, _>(hash, session.driver(), common::route(seed))
                 .expect("install listener");
             let listener = prepared
-                .build(logic, &watch, session.driver())
+                .build(logic, &watch, session.driver(), domains)
                 .expect("install listener");
             let addr = listener.local_addr();
             let result = PROPAGATE.run(
@@ -146,7 +148,8 @@ fn half_close_before_gate() {
         Rc::clone(&events),
         Mode::CleanOnEof { control: true },
     ));
-    let mut setup = Listener::<receive::Coupled>::new::<1>(Default::default());
+    let mut setup =
+        Listener::<receive::Delivery<receive::Borrowed, false, true>>::new::<1>(Default::default());
     setup.timing = Timing::Timeout(Duration::from_millis(100));
     setup
         .run::<Bundle<Tcp, Wire, Throughput>, _, _, _>(
@@ -209,7 +212,8 @@ fn eof_waits_for_release() {
         Rc::clone(&events),
         Mode::CleanOnEof { control: false },
     ));
-    let mut setup = Listener::<receive::Coupled>::new::<1>(Default::default());
+    let mut setup =
+        Listener::<receive::Delivery<receive::Borrowed, false, true>>::new::<1>(Default::default());
     setup.timing = Timing::Timeout(Duration::from_millis(100));
     setup
         .run::<Bundle<Tcp, Wire, Throughput>, _, _, _>(
@@ -262,7 +266,8 @@ fn publishes_eof() {
     let done = Gate::new();
     let events = Rc::new(Cell::new(Vec::new()));
     let wire = Rc::new(wire::Probe::new(Rc::clone(&events), Mode::FailOnEof));
-    let mut setup = Listener::<receive::Coupled<true>>::new::<4>(Default::default());
+    let mut setup =
+        Listener::<receive::Delivery<receive::Borrowed, true, true>>::new::<4>(Default::default());
     setup.timing = Timing::Timeout(Duration::from_millis(100));
     setup
         .run::<Bundle<Tcp, Wire, Throughput>, _, _, _>(

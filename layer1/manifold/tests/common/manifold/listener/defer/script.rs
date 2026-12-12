@@ -1,5 +1,4 @@
 use std::mem::MaybeUninit;
-use std::net::IpAddr;
 use {
     dope_core::driver::{self, Seed, route::Identity},
     dope_manifold::{
@@ -51,7 +50,7 @@ impl App {
     pub(crate) fn attempt<'w, 'd: 'w, ID: Identity>(
         &self,
         state: &mut State,
-        mut conn: conn::Ctx<'_, 'w, 'd, ID, wire::Identity, Output<'d>, (), Mode>,
+        mut conn: conn::Ctx<'_, 'w, 'd, conn::Bundle<'d, ID, wire::Identity, Output<'d>, (), Mode>>,
         driver: &mut driver::Local<'d>,
     ) {
         match state {
@@ -103,14 +102,10 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App {
     type Egress = Output<'d>;
     type EgressTag = ();
     type EgressMode = Mode;
-    type Input = receive::Borrowed;
+    type Input = receive::Delivery<receive::Borrowed, false, false>;
+    type Peer = ();
 
-    fn connection(
-        self: Pin<&Self>,
-        _: &Seed,
-        _: Option<&IpAddr>,
-        _: &(),
-    ) -> Result<Self::Conn, Self::Build> {
+    fn connection(self: Pin<&Self>, _: &Seed, (): (), _: &()) -> Result<Self::Conn, Self::Build> {
         Ok(State::Fresh)
     }
 
@@ -165,7 +160,7 @@ impl<'w, 'd: 'w, ID: Identity> events::Activity<'w, 'd, ID, Self> for App {
 
 impl<'w, 'd: 'w, ID: Identity> events::Closing<'w, 'd, ID, Self> for App {
     fn closing(self: Pin<&mut Self>, state: &mut State, end: events::End<'_, 'd, ID>) {
-        if let events::End::Closing(id) = end {
+        if let events::End::Closing { id, .. } = end {
             let index = id.index().into_usize();
             let done = self.done.hits();
             let deferred = self.deferred.hits();

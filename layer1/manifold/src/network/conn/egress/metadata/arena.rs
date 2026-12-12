@@ -4,8 +4,11 @@ use dope_net::link::egress::{
     data::position,
     lane::{Capacity, Count, Lane},
 };
-use o3::{alloc, base::cell::region};
-use std::{array, cell, num};
+use o3::{
+    alloc::{self, array},
+    base::cell::region,
+};
+use std::{array::from_fn, cell, num, ops};
 
 use crate::network::conn::{
     egress::{
@@ -168,11 +171,18 @@ impl Store<'_> {
         let count = lanes.position().get();
         let reserve = reserved.map(|amount| amount / count);
         let extra = reserved.map(|amount| amount % count);
-        let states = alloc::BoxSliceExt::try_from_fn(count as usize, |index| {
-            let reserve =
-                array::from_fn(|axis| reserve[axis] + u32::from((index as u32) < extra[axis]));
-            lane::Lane::new(reserve)
-        })?;
+        let mut fill = array::raw::Fill::new(array::raw::Block::try_new(count as usize, ())?);
+        let states = loop {
+            fill = match fill.next() {
+                ops::ControlFlow::Continue(vacant) => {
+                    let index = vacant.index();
+                    let reserve =
+                        from_fn(|axis| reserve[axis] + u32::from((index as u32) < extra[axis]));
+                    vacant.insert(lane::Lane::new(reserve))
+                }
+                ops::ControlFlow::Break(block) => break block.into_boxed(),
+            };
+        };
         Ok(Self {
             shared: cell::Cell::new(config.shared_limit()),
             config,

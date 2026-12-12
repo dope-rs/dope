@@ -50,7 +50,7 @@ pub(in crate::client) fn complete<'w, 'd: 'w, ID: Identity + 'd, N, S, E, X, F>(
     E: env::Spec,
     E::Wire: wire::Spec + 'd,
     N: app::Application<'w, 'd, E::Wire, ID>,
-    S: attempt::Control<'d, E::Transport, ID>,
+    S: attempt::Retire<'d, E::Transport, ID>,
     N::Requests: send::Policy<'w, 'd, E::Wire, ID, N>,
     N::Failure: fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>,
     S::Error: attempt::Report<'w, 'd, E::Wire, ID, N, S::Receipt>,

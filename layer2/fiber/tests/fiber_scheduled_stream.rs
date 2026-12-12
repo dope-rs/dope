@@ -39,7 +39,7 @@ static ALLOCATOR: Tracker = Tracker::new();
 #[test]
 fn resumes_held_items() {
     Executor((), Config::for_profile::<profile::Tasks>())
-        .try_clean(|core| {
+        .try_clean::<()>(|core, (), _| {
             let (_, context, schedule) = core.split();
             let turn = schedule.begin_at(Sample::new(Instant::now()));
             let driver = context.context();
@@ -53,7 +53,9 @@ fn resumes_held_items() {
             )
             .expect("mixed storage");
             let mut plane = pin::pin!(pool);
-            region::Token::scope_pinned(plane.as_mut(), |token, source| {
+            region::Seed::scope(&mut plane, |seed, source| {
+                let token = seed.token();
+                let source = source.as_mut();
                 let mut plane = Scope::new(source, token);
                 let owner = Owner::from(owner::Stamp(
                     Lane::from(SlotIndex::ZERO),
@@ -238,7 +240,7 @@ fn resumes_held_items() {
 #[test]
 fn retains_stream_owner() {
     Executor((), Config::for_profile::<profile::Tasks>())
-        .try_clean(|core| {
+        .try_clean::<()>(|core, (), _| {
             let (_, context, schedule) = core.split();
             let turn = schedule.begin_at(Sample::new(Instant::now()));
             let driver = context.context();
@@ -253,7 +255,9 @@ fn retains_stream_owner() {
             let mut plane = pin::pin!(plane);
             let owners = [0, 1]
                 .map(|lane| Owner::from(owner::Stamp::try_new(lane, 0).expect("owner identity")));
-            region::Token::scope_pinned(plane.as_mut(), |token, source| {
+            region::Seed::scope(&mut plane, |seed, source| {
+                let token = seed.token();
+                let source = source.as_mut();
                 let mut plane = Scope::new(source, token);
                 Tracker::no_alloc(|| {
                     let [first, second] = [0, 1].map(|index| {

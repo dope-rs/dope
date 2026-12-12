@@ -56,7 +56,7 @@ unsafe fn complete<'d, K: kind::Flight, P: Copy, V: Copy, E: Copy>(
     closing: bool,
 ) -> setup::Completion<E> {
     // SAFETY: the caller selected this initialized owner and its enclosing tag.
-    let pending = unsafe { occupied(owner) };
+    let pending = unsafe { slot::raw::Adopt::occupied(ptr::from_mut(owner)) };
     let (fd, outcome) = match pending::raw::Owner::complete(pending, done) {
         Ok(ready) => ready,
         Err(stale) => {
@@ -101,7 +101,11 @@ pub(crate) unsafe fn created<
     };
     let cell = ptr::from_mut(owner);
     // SAFETY: the matched Creation owns this aligned extent and the original destruction right.
-    let fd = match handles::CreatedSlot::join(made, unsafe { occupied(&mut *cell) }, token) {
+    let fd = match handles::CreatedSlot::join(
+        made,
+        unsafe { slot::raw::Adopt::occupied(cell) },
+        token,
+    ) {
         Ok(fd) => fd,
         Err(stale) => {
             stale.into_uninit();
@@ -134,7 +138,7 @@ pub trait Release<'d>: Sized {
 }
 
 pub(crate) fn try_install<'p, 'd: 'p, ID: Identity>(
-    mut place: slot::raw::Vacant<'p, setup::Owned<'d>>,
+    mut place: slot::Vacant<'p, setup::Owned<'d>>,
     listener: &socket::raw::Listener<'d, ID>,
     socket: socket::raw::Accepted,
     target: route::Operation<'d, ID>,
@@ -156,13 +160,13 @@ pub(crate) fn try_install<'p, 'd: 'p, ID: Identity>(
     }
     stream.into_uninit();
     // SAFETY: both fields are initialized in place, and the stream transfers its destructor.
-    Ok(unsafe { place.assume_init() })
+    Ok(unsafe { slot::raw::Init::assume_init(place) })
 }
 
 pub(crate) fn close(owner: slot::Occupied<'_, setup::Owned<'_>>) -> Result<(), dope_core::Errno> {
     let place = owner.into_uninit().get_mut().as_mut_ptr();
     // SAFETY: the occupied owner transferred its stream's sole destructor; root is Copy.
-    socket::raw::Stream::retire(unsafe { occupied(&mut (*place).stream) })
+    socket::raw::Stream::retire(unsafe { slot::raw::Adopt::occupied(&raw mut (*place).stream) })
 }
 
 impl<'d> Release<'d> for setup::Owned<'d> {
@@ -171,7 +175,7 @@ impl<'d> Release<'d> for setup::Owned<'d> {
         _: route::Operation<'d, Tag>,
     ) -> Result<(), dope_core::Errno> {
         // SAFETY: this withdrawn row owns the quiescent stream and its sole destruction right.
-        close(unsafe { occupied(&mut *owner) })
+        close(unsafe { slot::raw::Adopt::occupied(owner) })
     }
 }
 
@@ -190,23 +194,19 @@ impl<'d> Release<'d> for conn::Setup<'d> {
             setup::Setup::Creating(owner) => {
                 owner.ready_handle().set_target(target);
                 // SAFETY: the withdrawn row transfers this creation's destruction right.
-                handles::Creation::detach(unsafe { occupied(owner) });
+                handles::Creation::detach(unsafe {
+                    slot::raw::Adopt::occupied(ptr::from_mut(owner))
+                });
             }
             setup::Setup::Idle(fd) | setup::Setup::Connected(fd) => {
                 fd.ready_handle().set_target(target);
                 // SAFETY: the withdrawn row transfers this descriptor's destruction right.
-                drop(unsafe { occupied(fd) });
+                drop(unsafe { slot::raw::Adopt::occupied(ptr::from_mut(fd)) });
             }
             setup::Setup::Tuning(_) | setup::Setup::Connecting(_) => unreachable!("pending"),
         }
         Ok(())
     }
-}
-
-unsafe fn occupied<T>(value: &mut T) -> slot::Occupied<'_, T> {
-    let place = ptr::from_mut(value).cast::<MaybeUninit<T>>();
-    // SAFETY: the caller transfers this initialized field's sole destruction right for this loan.
-    unsafe { slot::raw::Vacant::new(&mut *place).assume_init() }
 }
 
 const _: () = {

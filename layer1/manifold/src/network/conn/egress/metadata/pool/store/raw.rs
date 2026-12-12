@@ -1,11 +1,17 @@
-use std::{cell, mem::MaybeUninit, num};
+use std::{cell, mem::MaybeUninit, num, ops};
 
 use dope_core::io::transfer;
 use dope_net::link::egress::{
     Entries, Geometry,
     data::{self, position},
 };
-use o3::{alloc, base::cell::region, depot, depot::arena::linked::fifo::ends, mem::slot};
+use o3::{
+    alloc::{self, array},
+    base::cell::region,
+    depot,
+    depot::arena::linked::fifo::ends,
+    mem::slot,
+};
 
 use crate::network::conn::egress::{
     credit, metadata,
@@ -142,7 +148,7 @@ impl<'d, T, K: Copy, P: position::State> Node<'d, T, K, P> {
         unsafe { depot::raw::EndsPop::advance(&account.state().links, next) };
         self.release(queue, index, account, token);
         let cell = token.borrow_mut(&self.cell);
-        let body = unsafe { slot::raw::Vacant::new(&mut cell.value).assume_init() };
+        let body = unsafe { slot::raw::Init::assume_init(slot::Vacant::new(&mut cell.value)) };
         (next, body)
     }
 }
@@ -162,16 +168,24 @@ impl<'d, T, K: Copy, P: position::State> Slab<'d, T, K, P> {
         len: Entries,
     ) -> Result<Self, alloc::Error> {
         let raw = len.raw();
+        let mut fill = array::raw::Fill::new(array::raw::Block::try_new(raw as usize, ())?);
+        let nodes = loop {
+            fill = match fill.next() {
+                ops::ControlFlow::Continue(vacant) => {
+                    let index = vacant.index();
+                    let next = index as u32 + 1;
+                    let link = if next < raw {
+                        Some(Index::new(num::NonZero::<u32>::MIN.saturating_add(next)))
+                    } else {
+                        None
+                    };
+                    vacant.insert(Node::vacant(token, link))
+                }
+                ops::ControlFlow::Break(block) => break block.into_boxed(),
+            };
+        };
         Ok(Self {
-            nodes: alloc::BoxSliceExt::try_from_fn(raw as usize, |index| {
-                let next = index as u32 + 1;
-                let link = if next < raw {
-                    Some(Index::new(num::NonZero::<u32>::MIN.saturating_add(next)))
-                } else {
-                    None
-                };
-                Node::vacant(token, link)
-            })?,
+            nodes,
             free: cell::Cell::new((raw != 0).then_some(Index::new(num::NonZero::<u32>::MIN))),
         })
     }

@@ -187,16 +187,14 @@ fn run(
     let core = quote::quote!(dope::core);
     let source = quote::quote!(#provider #business);
     let setup = [
-        "__dope_provider",
-        "__dope_finish",
-        "__dope_place",
-        "__dope_report",
-        "__dope_native",
-        "__dope_storage",
-        "__dope_port",
-        "__dope_pending",
+        "__node",
+        "__native",
+        "__storage",
+        "__port",
+        "__pending",
         "__dope_core",
-        "__dope_admitted",
+        "__domains",
+        "__seed",
     ];
     let (setup, execute) = if business.asyncness.is_some() {
         let (setup, [future, app, brand, id, ty]) = tokens::idents(
@@ -221,57 +219,24 @@ fn run(
             quote::quote!(#business),
         )
     };
-    let [
-        node,
-        finish,
-        place,
-        report,
-        native,
-        storage,
-        port,
-        pending,
-        context,
-        admitted,
-    ] = setup;
+    let [node, native, storage, port, pending, context, domains, seed] = setup;
     Ok(quote::quote!({
-            let (#node, #report, #finish) = #provider;
-            let mut #place = #core::driver::life::domain::Place::default();
-            match #core::client::provider::Setup::config(&#node) {
-                Err(cause) => {
-                    ::core::mem::drop(#node);
-                    #finish(#report, Err(#core::client::provider::Diagnostic::build(
-                        &#core::BranchError::First(cause),
-                    )))
-                }
-                Ok(#admitted) => match #core::executor::Build::try_build((), #admitted, &mut #place) {
-                    Err(cause) => {
-                        ::core::mem::drop(#node);
-                        #finish(#report, Err(#core::client::provider::Diagnostic::create(&cause)))
-                    }
-                    Ok(generation) => generation.observe(
-                        (),
-                        #node,
-                        |#node, _, #context| {
-                            let mut #storage = ::core::default::Default::default();
-                            let (#port, #pending) = #core::client::provider::Setup::prepare(
-                                #node, &mut #storage, &mut #context.driver(),
-                            ).map_err(|cause| #core::topology::lending::Error::Build(
-                                #core::BranchError::Second(#core::client::provider::Build::Prepare(cause)),
-                            ))?;
-                            let #native = #core::client::provider::Bind::bind(
-                                &#port, #pending, &mut #context.driver(),
-                            ).map_err(|cause| #core::topology::lending::Error::Build(
-                                #core::BranchError::Second(#core::client::provider::Build::Native(cause)),
-                            ))?;
-                            #core::executor::session::OBSERVE.run(#context, #native, (), #execute)
-                                .map_err(#core::topology::lending::Error::Run)
-                        },
-                        #report,
-                        move |report, result| #core::client::provider::Diagnostic::finish(report, result, #finish),
-                    ),
-                },
-            }
-        }).into())
+        let (#node, #context, (#domains, #seed)) = #provider;
+        let mut #storage = ::core::default::Default::default();
+        let (#port, #pending) = #core::client::provider::Setup::prepare(
+            #node, &mut #storage, #context.driver(),
+        ).map_err(|cause| #core::topology::lending::Error::Build(
+            #core::BranchError::Second(#core::client::provider::Build::Prepare(cause)),
+        ))?;
+        let #native = #core::client::provider::Bind::bind(
+            &#port, (#pending, #domains, #seed), #context.driver(),
+        ).map_err(|cause| #core::topology::lending::Error::Build(
+            #core::BranchError::Second(#core::client::provider::Build::Native(cause)),
+        ))?;
+        #core::executor::session::OBSERVE.run(#context, #native, (), #execute)
+            .map_err(#core::topology::lending::Error::Run)
+    })
+    .into())
 }
 
 /// Moves complete arguments into the fiber before applying their patterns.

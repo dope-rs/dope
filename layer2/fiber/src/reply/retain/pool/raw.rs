@@ -16,6 +16,7 @@ use o3::mem::{self, credit::fair, rc};
 use std::cell;
 use std::mem::size_of;
 use std::num::NonZero;
+use std::ops;
 const END: Slot = Slot(u32::MAX - 1);
 const VACANT: u32 = u32::MAX;
 
@@ -37,15 +38,24 @@ impl<'region> Accounts<'region> {
         layout: layout::Layout<ONE>,
     ) -> Result<Self, alloc::Error> {
         let pools = retain::raw::Pools::new(layout.admission(), layout.payload());
-        Ok(Self {
-            slots: array::raw::Block::try_new(layout.lane_count(), pools)?.init(|position| {
-                let index = NonZero::<u32>::MIN.saturating_add(position as u32).into();
-                Row {
-                    wake: Wake::new(),
-                    held: retain::raw::Counts::new([0], [0; 3]),
-                    hooks: [index; 2].map(links::Hook::new),
+        let mut fill =
+            array::raw::Fill::new(array::raw::Block::try_new(layout.lane_count(), pools)?);
+        let slots = loop {
+            fill = match fill.next() {
+                ops::ControlFlow::Continue(vacant) => {
+                    let position = vacant.index();
+                    let index = NonZero::<u32>::MIN.saturating_add(position as u32).into();
+                    vacant.insert(Row {
+                        wake: Wake::new(),
+                        held: retain::raw::Counts::new([0], [0; 3]),
+                        hooks: [index; 2].map(links::Hook::new),
+                    })
                 }
-            }),
+                ops::ControlFlow::Break(block) => break block,
+            };
+        };
+        Ok(Self {
+            slots,
             heads: [const { links::raw::Cycle::new() }; 2],
             entries: cell::Cell::new(0),
             chains: [const { Round::new() }; 3],
@@ -339,7 +349,7 @@ unsafe impl depot::raw::Link for Slot {
         Some(unsafe { depot::raw::Compact::from_raw(self.0) })
     }
 
-    unsafe fn some(item: Self::Item) -> Self {
+    fn some(item: Self::Item) -> Self {
         Self::from(item)
     }
 }

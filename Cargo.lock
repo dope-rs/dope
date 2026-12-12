@@ -254,7 +254,6 @@ name = "dope-manifold"
 version = "0.77.0"
 dependencies = [
  "dope-core",
- "dope-fiber",
  "dope-gen",
  "dope-net",
  "dope-runtime",

@@ -37,7 +37,7 @@ static ALLOCATOR: alloc::Tracker = Tracker::new();
 #[test]
 fn restores_task_vacancy() {
     Executor((), Config::for_profile::<Tasks>())
-        .try_clean(|core| {
+        .try_clean::<()>(|core, (), _| {
             let ready = Harness::try_root(core.driver().driver_ref()).expect("ready slot");
             let parent = RootWaker::from(ready.target());
             let plane = Pool::<'_, Ready<()>, (), u8, owner::Tasks>::try_owned(
@@ -46,7 +46,9 @@ fn restores_task_vacancy() {
             )
             .expect("owned plane");
             let mut plane = pin::pin!(plane);
-            region::Token::scope_pinned(plane.as_mut(), |token, source| {
+            region::Seed::scope(&mut plane, |seed, source| {
+                let token = seed.token();
+                let source = source.as_mut();
                 let mut plane = Scope::new(source, token);
                 let owner =
                     Owner::from(Stamp(Lane::from(SlotIndex::ZERO), Generation::from_u32(0)));

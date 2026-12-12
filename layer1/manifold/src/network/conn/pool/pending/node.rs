@@ -1,6 +1,7 @@
 use std::{cell, mem};
 
 use dope_core::driver::route::{Identity, KeyTag};
+use o3::alloc;
 
 use crate::network::conn::pool;
 
@@ -18,14 +19,12 @@ pub(in crate::network::conn::pool::pending) enum State {
     Awakened,
 }
 
-impl<ID: Identity> Default for Node<'_, ID> {
-    fn default() -> Self {
-        Self {
-            next: cell::Cell::new(None),
-            state: cell::Cell::new(State::Idle),
-            capacity: cell::Cell::new(false),
-        }
-    }
+impl<ID: Identity> alloc::Blank for Node<'_, ID> {
+    const BLANK: Self = Self {
+        next: cell::Cell::new(None),
+        state: cell::Cell::new(State::Idle),
+        capacity: cell::Cell::new(false),
+    };
 }
 
 const _: () = {

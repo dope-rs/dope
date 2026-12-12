@@ -50,15 +50,15 @@ fn payload_modes() {
             }
         ),
     };
-    run::<receive::Borrowed, _>(observe);
-    run::<receive::Owned, _>(observe);
+    run::<receive::Delivery<receive::Borrowed, false, false>, _>(observe);
+    run::<receive::Delivery<receive::Retained, false, false>, _>(observe);
 }
 
 fn run<I, F: for<'a> Fn(Event<'a>)>(observe: F)
 where
     I: receive::Mode<Identity>,
     for<'d> Payload<I, F>:
-        Application<'d, 'd, KeyTag<0>, Wire = Identity, Input = I, Native = Fixed>,
+        Application<'d, 'd, KeyTag<0>, Wire = Identity, Input = I, Native = Fixed, Peer = ()>,
     for<'watch, 'd> listener::Listener<'watch, 'd, 'd, KeyTag<0>, Payload<I, F>, Bundle<Tcp, Identity, Throughput>>:
         executor::raw::App<'d>,
 {
@@ -109,7 +109,9 @@ fn partial_prefix_finishes() {
         let dropped = Cell::new(0);
         let closed = Gate::new();
         let retired = Gate::new();
-        let mut setup = Listener::<receive::Coupled>::new::<4>(Default::default());
+        let mut setup = Listener::<receive::Delivery<receive::Borrowed, false, true>>::new::<4>(
+            Default::default(),
+        );
         setup.timing = if timeout {
             Timing::Timeout(Duration::from_millis(100))
         } else {

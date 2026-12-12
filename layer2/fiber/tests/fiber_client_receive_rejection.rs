@@ -1,7 +1,7 @@
 use dope::core::driver::route::Id;
 use dope::core::driver::route::table::conn::Capacity;
 use dope::core::driver::settings::claim::Needs;
-use dope::core::executor::{Build as _, drive, session::PROPAGATE};
+use dope::core::executor::{drive, session::PROPAGATE};
 use dope::manifold::network::conn::event::ParkError;
 use dope::manifold::network::wire::domain;
 use dope::manifold::timing::Balanced;
@@ -12,12 +12,13 @@ use dope_fiber::net::{
 };
 use dope_test::fibers::Reach as _;
 use dope_test::{
-    harness::{peer::TcpAcceptor, scenario, signals::Progress as _},
+    harness::{Executor, peer::TcpAcceptor, scenario, signals::Progress as _},
     reclaim::Reports,
 };
 use o3::depot::queue::tagged::entry;
 
 pub mod common;
+use common::First;
 
 use common::network::rounds::client::fault::park::{State, Wire};
 
@@ -31,16 +32,12 @@ fn keeps_receive_rejection() {
         .and_then(|needs| needs.resolve::<Balanced>())
         .expect("driver configuration");
     let mut reports = Reports::new(setup, [Id::fixed::<0>()]);
-    ().run(
-        setup,
-        (),
-        plan,
-        &mut reports,
-        |plan, _, core| {
+    Executor((), setup)
+        .try_run(&mut reports, |core, _: &mut (), seed| {
             let port = plan.try_build(core.driver().storage()).expect("port");
             {
                 let machine = port
-                    .machine_in(domain::Local::new(&state), core.driver())
+                    .machine_in(domain::Local::new(&state), core.driver(), First::key(seed))
                     .expect("machine construction");
                 let peer = PROPAGATE
                     .run(core, machine, scenario::TIMEOUT, |app| {
@@ -78,9 +75,8 @@ fn keeps_receive_rejection() {
                     .expect("fiber completion");
                 assert_eq!(peer.read(&mut [0]).expect("closed peer"), 0);
             }
-        },
-        |result| result.expect("driver lifecycle"),
-    );
+        })
+        .expect("driver lifecycle");
     reports.assert_empty();
     assert_eq!(
         state.released.handle().hits(),

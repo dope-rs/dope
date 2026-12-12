@@ -1,5 +1,5 @@
 use crate::{
-    app::receive::Owned,
+    app::receive,
     client::{
         self,
         app::{self, resume},
@@ -47,8 +47,9 @@ type Receipt<'w, 'd, ID, N, W> =
             'd, N, <N as app::Application<'w, 'd, W, ID>>::ConnState, ID,
         >>::Receipt,
     >;
+type Input = receive::Delivery<receive::Retained, false, false>;
 type RecvStore<W> = <<<W as wire::Spec>::Receive as Policy<W>>::Reserve as Kind<W>>::Store<
-    <Owned as input::Mode<W>>::Storage,
+    <Input as input::Mode<W>>::Storage,
 >;
 type Egress<'d, ID, T> = storage::Storage<
     'd,

@@ -37,7 +37,7 @@ static ALLOCATOR: alloc::Tracker = Tracker::new();
 #[test]
 fn scope_keeps_foreign() {
     Executor((), Config::for_profile::<profile::Tasks>())
-        .try_clean(|core| {
+        .try_clean::<()>(|core, (), _| {
             let (_, context, schedule) = core.split();
             let turn = schedule.begin_at(Sample::new(Instant::now()));
             let driver = context.context();
@@ -50,7 +50,9 @@ fn scope_keeps_foreign() {
             );
             let plane = plane.expect("owner queue allocation failed");
             let mut plane = pin::pin!(plane);
-            region::Token::scope_pinned(plane.as_mut(), |token, source| {
+            region::Seed::scope(&mut plane, |seed, source| {
+                let token = seed.token();
+                let source = source.as_mut();
                 let mut plane = Scope::new(source, token);
                 let first = Owner::from(Stamp::try_new(0, 0).expect("first owner"));
                 let second = Owner::from(Stamp::try_new(1, 0).expect("second owner"));
@@ -138,7 +140,7 @@ fn scope_keeps_foreign() {
 #[test]
 fn phase_defers_self_wakes() {
     Executor((), Config::for_profile::<profile::Tasks>())
-        .try_clean(|core| {
+        .try_clean::<()>(|core, (), _| {
             let (_, context, schedule) = core.split();
             let turn = schedule.begin_at(Sample::new(Instant::now()));
             let driver = context.context();
@@ -151,7 +153,9 @@ fn phase_defers_self_wakes() {
             )
             .expect("owner queue allocation failed");
             let mut plane = pin::pin!(plane);
-            region::Token::scope_pinned(plane.as_mut(), |token, source| {
+            region::Seed::scope(&mut plane, |seed, source| {
+                let token = seed.token();
+                let source = source.as_mut();
                 let mut plane = Scope::new(source, token);
                 let owner = Owner::from(Stamp::try_new(0, 0).expect("owner identity"));
                 assert!(
@@ -200,7 +204,7 @@ fn ingress_uses_work() {
     use dope::core::driver::schedule;
 
     Executor((), Config::for_profile::<profile::Tasks>())
-        .try_clean(|core| {
+        .try_clean::<()>(|core, (), _| {
             let (_, context, schedule) = core.split();
             let turn = schedule.begin_at(Sample::new(Instant::now()));
             let driver = context.context();
@@ -215,7 +219,9 @@ fn ingress_uses_work() {
             let wakes = [0, 1, 2].map(|_| Rc::new(Cell::new(None)));
             let owners =
                 [0, 1, 2].map(|lane| Owner::from(Stamp::try_new(lane, 0).expect("owner identity")));
-            region::Token::scope_pinned(plane.as_mut(), |token, source| {
+            region::Seed::scope(&mut plane, |seed, source| {
+                let token = seed.token();
+                let source = source.as_mut();
                 let mut plane = Scope::new(source, token);
                 let ids = [0, 1, 2].map(|index| {
                     assert!(

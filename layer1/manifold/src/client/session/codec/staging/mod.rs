@@ -1,12 +1,16 @@
 //! Statically dispatched connector ingress storage policies.
 
-use dope_core::driver::{self, route::table::conn::Capacity};
-use o3::buffer::resident;
+use dope_core::driver::route::{Identity, table::conn::Capacity};
+use o3::{base::cell::region, buffer::resident};
 
 use crate::{
     app::creation,
-    client::session::{codec, ingress},
+    client::session::{
+        codec,
+        ingress::{self, origin},
+    },
 };
+use origin::Policy as _;
 
 mod buffer;
 mod buffered;
@@ -25,37 +29,31 @@ pub use limit::Limit;
 pub use policy::Policy;
 pub(crate) use seal::Seal;
 
-pub struct Storage<'d, C: codec::Codec> {
-    pub(in crate::client) budget: resident::Budget<'d>,
-    pub(in crate::client) pool: <C::Staging as Seal>::Pool<'d>,
+pub struct Storage<'d, C: codec::Codec, P: resident::Payer> {
+    pub(in crate::client) budget: resident::Budget<'d, P>,
+    pub(in crate::client) pool: <C::Staging as Seal>::Pool<'d, P>,
 }
 
-impl<'d, C: codec::Codec> Storage<'d, C> {
-    pub fn try_new<S: ingress::Source<'d>>(
+impl<'d, C: codec::Codec, P: resident::Payer> Storage<'d, C, P> {
+    pub fn try_new<ID: Identity<Path = P>, S: ingress::Source<'d, ID>, Q, N>(
         codec: &C,
         limits: ingress::Plan<S>,
         limit: Capacity,
-        driver: &mut driver::Local<'d>,
+        origin: <S::Authority as origin::Policy>::Seed<'d, P>,
+        stage: region::Seed<'d, Q, N>,
+        domains: &'d mut (
+            <S::Authority as origin::Policy>::Domains,
+            <C::Staging as Seal>::Domains,
+        ),
     ) -> Result<Self, creation::Error> {
         let spec = C::staging(codec);
         let plan = C::Staging::plan(spec).map_err(creation::Error::Ingress)?;
-        let warm = C::Staging::warm(plan);
-        let shared = warm.map_or(ingress::Buffers::EMPTY, |warm| limits.shared(warm));
-        let reserve = limits.reserve();
+        let (reserve, shared, input) = limits.prepare::<ID>(C::Staging::warm(plan));
         let layout =
             C::Staging::layout(plan, limit, shared, reserve).map_err(creation::Error::Ingress)?;
-        let budget = limits
-            .acquire(reserve, driver.storage().allocator())
+        let budget = S::Authority::acquire::<P>(reserve, input, origin, &mut domains.0)
             .map_err(creation::Error::Resident)?;
-        let stage = match C::Staging::resident(layout) {
-            Some(resident) => driver
-                .storage()
-                .budget(resident)
-                .map_err(creation::Error::Resident)?,
-            None => budget,
-        };
-        let pool = C::Staging::pool(&stage, layout, limits.is_accounted())
-            .map_err(creation::Error::IngressStorage)?;
+        let pool = C::Staging::pool::<P, Q, N>(layout, S::TRACK, stage, &mut domains.1)?;
         Ok(Self { budget, pool })
     }
 }

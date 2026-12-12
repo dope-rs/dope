@@ -7,7 +7,7 @@ use dope_core::{
     driver::{
         self,
         retained::flight,
-        route::{self, Identity, indices::SlotIndex, lease, table},
+        route::{self, Identity, indices::SlotIndex, table},
         settings::{self, claim, demands},
     },
     io::{
@@ -17,14 +17,14 @@ use dope_core::{
 };
 use o3::{
     alloc::VecExt as _,
-    base::num::bounded,
-    buffer::pool,
+    base::{cell::region, num::bounded},
+    buffer::{pool, resident},
     depot::{capacity, queue::indexed::fifo},
 };
 
 use crate::app::creation;
 use crate::network::datagram::{
-    plan, send,
+    Billed, plan, send,
     socket::{self, Receive},
 };
 
@@ -58,7 +58,6 @@ impl<ID: Identity> Plan<ID> {
             .files(demands::Files::only_out(demands::Outbound::new(
                 capacity::Count::new(self.sockets.get()),
             )))
-            .domains(self.config.domains())
             .schedule(settings::Schedule::fixed::<1, 1>())
     }
 
@@ -68,11 +67,19 @@ impl<ID: Identity> Plan<ID> {
         first: net::SocketAddr,
         mut members: net::SocketAddr,
         driver: &mut driver::Local<'d>,
+        seed: region::Seed<'d, ID::Path>,
+        domains: &'d mut (resident::Domain, resident::Domain),
     ) -> Result<raw::State<'d, ID>, creation::Error> {
         members.set_port(0);
         let slots = table::Capacity::from(self.sockets);
         let prepared = plan::Plan::<ID, send::Routed>::new(self.config)
-            .prepare_for::<Payload<'d>>(flight::Capacity::table(slots), driver)?;
+            .prepare_for::<Payload<'d, ID::Path>>(
+                flight::Capacity::table(slots),
+                driver,
+                seed,
+                Epoch::INITIAL,
+                domains,
+            )?;
         let flights = driver
             .storage()
             .try_flights(prepared.flights)
@@ -81,7 +88,6 @@ impl<ID: Identity> Plan<ID> {
         let ready = fifo::List::try_with(self.sockets.nonzero(), SlotIndex::ZERO)
             .map_err(creation::Error::Allocation)?;
         let mut storage = Vec::try_new(self.capacity()).map_err(creation::Error::Allocation)?;
-        let mut owner = lease::Owner::<ID>::try_reserve(driver).map_err(creation::Error::Route)?;
         for slot in slots {
             let addr = if slot == SlotIndex::ZERO {
                 first
@@ -91,15 +97,13 @@ impl<ID: Identity> Plan<ID> {
             let config = Config::<false>::for_datagram(
                 (slot == SlotIndex::ZERO && addr.port() != 0).then_some(Reuse::Port),
             );
-            let (fd, addr) = Install::bind_udp(owner.driver(), addr, config)
+            let (fd, addr) = Install::bind_udp(driver, addr, config)
                 .map_err(dope_net::BindingError::Bootstrap)
                 .map_err(creation::Error::Binding)?;
             let target = fd.driver().targets().bind(slot, Epoch::INITIAL);
             let receive = Receive::new(target, &fd);
             storage.push(Member { receive, fd, addr });
         }
-        let claim = owner.into_claim();
-        let floor = claim.next_epoch();
         Ok(raw::State {
             members: storage.into_boxed_slice(),
             sender: socket::raw::Sender::new(
@@ -108,10 +112,9 @@ impl<ID: Identity> Plan<ID> {
                 prepared.bytes,
                 prepared.space,
                 send,
-                floor,
+                prepared.route,
             ),
             flights,
-            owner: claim.into_owner(),
             ready,
             deferred: false,
             send_first: false,
@@ -119,12 +122,12 @@ impl<ID: Identity> Plan<ID> {
     }
 }
 
-pub enum Payload<'d> {
+pub enum Payload<'d, P: resident::Payer> {
     Pooled(pool::Cursor),
-    Packet(crate::Received<'d>),
+    Packet(Billed<'d, P>),
 }
 
-impl AsRef<[u8]> for Payload<'_> {
+impl<P: resident::Payer> AsRef<[u8]> for Payload<'_, P> {
     fn as_ref(&self) -> &[u8] {
         match self {
             Self::Pooled(value) => value.as_ref(),

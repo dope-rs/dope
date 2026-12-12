@@ -35,6 +35,7 @@ use dope_test::{
 use o3::depot::capacity::Count;
 
 pub mod common;
+use common::First;
 use common::network::rounds::{
     CopyTo as _,
     client::{
@@ -101,6 +102,26 @@ fn rejects_duplicate_route() {
 
 #[test]
 fn reuses_cancelled_slot() {
+    let plan = Plan::<Tcp, Identity>::new(Capacity::fixed::<1>(), Identity);
+    let Runtime(executor, mut reports) = Runtime::try_new(&plan).expect("client runtime");
+    executor
+        .try_run(&mut reports, |core, _: &mut (), seed| {
+            let store = plan
+                .try_build(core.driver().storage())
+                .expect("client port storage");
+            let _slot = outbound::Reserved::<KeyTag<0>>::try_new(
+                core.driver(),
+                Capacity::fixed::<1>().into(),
+            )
+            .expect("outbound slot");
+            assert!(matches!(
+                store.machine(core.driver(), First::key(seed)),
+                Err(Error::Descriptor(outbound::Error::Occupied))
+            ));
+        })
+        .expect("driver lifecycle");
+    reports.assert_empty();
+
     let reply: &[u8] = b"PONG-after-cancel";
     AcceptScript::with(
         |peer| -> Result<(), peer::Error> {
@@ -120,18 +141,14 @@ fn reuses_cancelled_slot() {
             let plan = Plan::<Tcp, Identity>::new(Capacity::fixed::<1>(), Identity);
             let Runtime(executor, mut reports) = Runtime::try_new(&plan).expect("client runtime");
             executor
-                .try_run(&mut reports, move |core| {
+                .try_run(&mut reports, move |core, _: &mut (), seed| {
                     let store = plan
                         .try_build(core.driver().storage())
                         .expect("client port storage");
                     {
                         let port = store
-                            .machine(core.driver())
+                            .machine(core.driver(), First::key(seed))
                             .expect("the cancelled-slot connector must build from its storage");
-                        assert!(matches!(
-                            store.machine(core.driver()),
-                            Err(Error::Descriptor(outbound::Error::Occupied))
-                        ));
                         let driven = PROPAGATE
                             .run(core, port, scenario::TIMEOUT, |app| {
                                 let output =
@@ -190,13 +207,17 @@ fn reuses_settled_slot() {
             let plan = Plan::<Tcp, Wire>::new(Capacity::fixed::<1>(), ());
             let Runtime(executor, mut reports) = Runtime::try_new(&plan).expect("client runtime");
             executor
-                .try_run(&mut reports, move |core| {
+                .try_run(&mut reports, move |core, _: &mut (), seed| {
                     let store = plan
                         .try_build(core.driver().storage())
                         .expect("client port storage");
                     {
                         let port = store
-                            .machine_in(Local::new(Rc::clone(&probe)), core.driver())
+                            .machine_in(
+                                Local::new(Rc::clone(&probe)),
+                                core.driver(),
+                                First::key(seed),
+                            )
                             .expect("the settled-cancel connector must build from its storage");
                         let driven = PROPAGATE
                             .run(core, port, scenario::TIMEOUT, |app| {
@@ -214,6 +235,7 @@ fn reuses_settled_slot() {
                                 let next = (opened).ok().expect(
                                     "the replacement connection must open after retirement",
                                 );
+                                app.reach(&probe.established, 2);
                                 try_ping(app, next).map(|result| {
                                     assert_eq!(
                                         result.ok().expect("complete ping roundtrip"),

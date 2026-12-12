@@ -38,8 +38,8 @@ fn drains_existing() {
         let settings = Teardown::try_config(config.connections).expect("listener settings");
         let mut reports = Reports::new(settings, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
         let (source, trigger) = shutdown::Pair::new().expect("shutdown pair").split();
-        Executor(source, settings)
-            .try_run(&mut reports, |core| {
+        let (addr, mut fresh) = Executor(source, settings)
+            .try_run(&mut reports, |core, domains, seed| {
                 let hash = HashState::new(core.driver(), listener::Domain::DEFAULT);
                 let install =
                     listener::Install::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>, _>::new(
@@ -49,12 +49,13 @@ fn drains_existing() {
                 let app = seal::App::new(&writes);
                 let watch = listener::Watch::new();
                 let prepared = install
-                    .prepare::<_, _, _>(hash, core.driver())
+                    .prepare::<_, _, _>(hash, core.driver(), common::route(seed))
                     .expect("install listener");
                 let listener = prepared
-                    .build(app, &watch, core.driver())
+                    .build(app, &watch, core.driver(), domains)
                     .expect("install listener");
                 let addr = listener.local_addr();
+                let mut queued = None;
                 Peer::at(addr)
                     .with(
                         move |peer| {
@@ -65,27 +66,6 @@ fn drains_existing() {
                             trigger.fire().expect("begin drain");
                             peer.read_exact(&mut byte).expect("seal notice");
                             assert_eq!(byte, *b"s");
-                            match TcpStream::connect_timeout(&addr, Duration::from_secs(2)) {
-                                Ok(mut fresh) => {
-                                    fresh
-                                        .set_read_timeout(Some(Duration::from_secs(2)))
-                                        .expect("fresh read timeout");
-                                    let result = fresh.read(&mut byte);
-                                    assert!(
-                                        matches!(&result, Ok(0))
-                                            || matches!(&result, Err(error)
-                                                    if matches!(error.kind(),
-                                                        io::ErrorKind::ConnectionReset
-                                                            | io::ErrorKind::ConnectionAborted)),
-                                        "sealed backlog must close: {result:?}"
-                                    );
-                                }
-                                Err(error) => assert_eq!(
-                                    error.kind(),
-                                    io::ErrorKind::ConnectionRefused,
-                                    "sealed listener connect"
-                                ),
-                            }
                             peer.write_all(b"b").expect("after seal");
                             peer.read_exact(&mut byte)
                                 .expect("retained connection reply");
@@ -96,7 +76,10 @@ fn drains_existing() {
                             PROPAGATE
                                 .run(
                                     core,
-                                    seal::Host { listener },
+                                    seal::Host {
+                                        listener,
+                                        queued: &mut queued,
+                                    },
                                     Duration::from_secs(2),
                                     |app| {
                                         let ControlFlow::Continue(report) = app
@@ -118,8 +101,29 @@ fn drains_existing() {
                         },
                     )
                     .expect("peer script");
+                let (fresh, ready) = queued.expect("drain began").expect("queue before seal");
+                ready.expect("fresh read timeout");
+                (addr, fresh)
             })
             .expect("finish executor");
         reports.assert_empty();
+        let mut byte = [0];
+        let result = fresh.read(&mut byte);
+        assert!(
+            matches!(&result, Ok(0))
+                || matches!(&result, Err(error)
+                        if matches!(error.kind(),
+                            io::ErrorKind::ConnectionReset
+                                | io::ErrorKind::ConnectionAborted)),
+            "sealed backlog must close: {result:?}"
+        );
+        let error = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+            .err()
+            .expect("retired listener");
+        assert_eq!(
+            error.kind(),
+            io::ErrorKind::ConnectionRefused,
+            "sealed listener connect"
+        );
     }
 }

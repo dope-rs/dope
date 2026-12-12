@@ -71,7 +71,7 @@ impl Policy<Fault> for Ingress {
     where
         'd: 'w;
     type Native<'w, 'd>
-        = Chunk<'w, 'd, Fault, Disabled>
+        = Chunk<'w, 'd, Fault, crate::common::Open, Disabled>
     where
         'd: 'w;
     type Eof = eof::State;
@@ -260,7 +260,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Owned<'w, 'd, W> for Failure {
     fn chunk(
         &mut self,
         _: conn::Id<'d, KeyTag<0>>,
-        chunk: Chunk<'w, 'd, W>,
+        chunk: Chunk<'w, 'd, W, crate::common::Open>,
         _: &mut region::Token<region::Identity<'d>>,
     ) -> Result<(), receive::Failure> {
         drop(chunk);

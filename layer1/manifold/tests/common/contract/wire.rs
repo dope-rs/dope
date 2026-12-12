@@ -1,11 +1,13 @@
-use std::net::IpAddr;
 use {
     crate::common::Buffer,
     dope_core::driver::{self, Seed, route::Identity},
     dope_manifold::{
-        app::receive::{Borrowed, Outcome},
+        app::receive::{Borrowed, Delivery, Outcome},
         network::{
-            conn::egress::{NonEmpty, exec::Fallible},
+            conn::{
+                Stated,
+                egress::{NonEmpty, exec::Fallible},
+            },
             listener::{
                 conn,
                 handler::{self, events, failures},
@@ -121,14 +123,10 @@ impl<'body: 'd, 'w, 'd: 'w, ID: Identity, const N: usize, const COPY: bool, cons
     type Egress = &'body [u8];
     type EgressTag = usize;
     type EgressMode = Fallible;
-    type Input = Borrowed;
+    type Input = Delivery<Borrowed, false, false>;
+    type Peer = ();
 
-    fn connection(
-        self: Pin<&Self>,
-        _: &Seed,
-        _: Option<&IpAddr>,
-        _: &(),
-    ) -> Result<(), Infallible> {
+    fn connection(self: Pin<&Self>, _: &Seed, (): (), _: &()) -> Result<(), Infallible> {
         Ok(())
     }
 
@@ -145,11 +143,11 @@ impl<'body: 'd, 'w, 'd: 'w, ID: Identity, const N: usize, const COPY: bool, cons
         assert_eq!(input.as_ref(), b"x");
         for (index, body) in self.get_mut().inputs.by_ref() {
             let mut place = MaybeUninit::uninit();
-            let value = slot::raw::Vacant::new(&mut place).insert((body, index));
+            let value = slot::Vacant::new(&mut place).insert((body, index));
             assert!(conn.try_send(value, driver).is_ok());
         }
         if COPY && !REJECT {
-            conn.close_after();
+            conn.close_after(Stated::Handler);
         }
         Outcome::Continue
     }

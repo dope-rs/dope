@@ -21,7 +21,8 @@ static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
 fn reservation_returns_all() {
-    region::Token::scope(|mut token| {
+    region::Seed::scope(&mut (), |seed, ()| {
+        let mut token = seed.token();
         let bufs = pool::Pool::try_new(2, D.len()).expect("buffer fixture");
         let stored = Store::try_new(
             egress::Config::shared(egress::Credit::fixed::<1, { D.len() as u32 }>()),

@@ -1,3 +1,4 @@
+use o3::base::cell::region;
 use {
     crate::common::scenario::case::Failure,
     dope_core::{
@@ -24,7 +25,7 @@ use {
             wire::domain,
         },
     },
-    dope_net::{link::egress, tcp},
+    dope_net::{link::egress, tcp, unix},
     dope_runtime::random,
     dope_test::{harness::Executor, reclaim::Reports},
     std::{marker, net, time::Duration},
@@ -32,9 +33,12 @@ use {
 
 const DEFAULT_DIRECT_FLIGHTS: usize = 256;
 
-pub struct Listener<I = receive::Borrowed> {
-    config: config::Prepared<tcp::Tcp>,
-    pub(crate) bound: Option<socket::Listener>,
+pub struct Listener<
+    I = receive::Delivery<receive::Borrowed, false, false>,
+    T: dope_net::Listen<Prepared: quota::Family> = tcp::Tcp,
+> {
+    config: config::Prepared<T>,
+    pub(crate) bound: Option<T::BoundListener>,
     connection_lifetime: Option<handler::Lifetime>,
     pub(crate) timing: handler::Timing,
     input: marker::PhantomData<fn() -> I>,
@@ -70,7 +74,31 @@ impl<I> Listener<I> {
         self.config.stream = stream;
         self
     }
+}
 
+impl<I> Listener<I, unix::Unix> {
+    pub fn unix<const COUNT: usize>(bind: socket::Unix) -> Self {
+        let conns = conn::Capacity::fixed::<COUNT>();
+        Self {
+            config: config::Prepared {
+                connections: conns,
+                direct_flights: conns.entries().get().min(DEFAULT_DIRECT_FLIGHTS).into(),
+                bind,
+                backlog: socket::Backlog::fixed::<128>(),
+                stream: Default::default(),
+                per_ip: (),
+                transport: (),
+                egress: egress::Config::DEFAULT,
+            },
+            bound: None,
+            connection_lifetime: None,
+            timing: handler::Timing::Disabled,
+            input: marker::PhantomData,
+        }
+    }
+}
+
+impl<I, T: dope_net::Listen<Prepared: quota::Family>> Listener<I, T> {
     pub fn direct(mut self, count: usize) -> Self {
         self.config.direct_flights = count.into();
         self
@@ -93,7 +121,7 @@ impl<I> Listener<I> {
 
     pub fn settings<ID: Identity, E>(&self) -> Result<settings::Config, errors::Claim>
     where
-        E: env::Spec<Transport = tcp::Tcp>,
+        E: env::Spec<Transport = T>,
         I: receive::Mode<E::Wire> + receive::Resources,
     {
         Needs::from_tree(&Layout::<ID, I, E::Native>::new(self.config.connections))?
@@ -105,7 +133,7 @@ impl<I> Listener<I> {
         wire: W,
     ) -> listener::Install<'w, ID, E, domain::Local<W, E::Wire>>
     where
-        E: env::Spec<Transport = tcp::Tcp>,
+        E: env::Spec<Transport = T>,
     {
         let mut install = listener::Install::new(self.config, domain::Local::new(wire))
             .with_bound(self.bound)
@@ -122,19 +150,22 @@ impl<I> Listener<I> {
         wire: W,
         watch: &'watch listener::Watch<'d>,
         driver: &mut driver::Local<'d>,
+        seed: region::Seed<'d, ID::Path>,
+        domains: &'d mut I::Domains,
     ) -> Result<listener::Listener<'watch, 'd, 'd, ID, A, E>, creation::Error>
     where
-        E: env::Spec<Transport = tcp::Tcp>,
+        E: env::Spec<Transport = T>,
         A: handler::Application<'d, 'd, ID, Input = I, Native = E::Native, Wire = E::Wire>,
-        E::Native: native::Listen<tcp::Tcp>,
+        A::Peer: handler::For<T::Prepared>,
+        E::Native: native::Listen<T>,
         I: receive::Resources + receive::Mode<E::Wire>,
         domain::Local<W, E::Wire>: change::Prepare<'d, 'd, ID, E::Wire>,
     {
         let install = self.into_install::<ID, E, _>(wire);
         let hash = random::HashState::new(driver, listener::Domain::for_listener(ID::ID.raw()));
         install
-            .prepare::<_, _, _>(hash, driver)?
-            .build(app, watch, driver)
+            .prepare::<_, _, _>(hash, driver, seed)?
+            .build(app, watch, driver, domains)
     }
 
     pub fn run<E, A, W, R>(
@@ -152,10 +183,11 @@ impl<I> Listener<I> {
         ) -> R,
     ) -> Result<R, Failure<R>>
     where
-        E: env::Spec<Transport = tcp::Tcp>,
+        E: env::Spec<Transport = T>,
         for<'d> A:
             handler::Application<'d, 'd, KeyTag<0>, Input = I, Wire = E::Wire, Native = E::Native>,
-        E::Native: native::Listen<tcp::Tcp>,
+        for<'d> <A as handler::Application<'d, 'd, KeyTag<0>>>::Peer: handler::For<T::Prepared>,
+        E::Native: native::Listen<T>,
         I: receive::Resources + receive::Mode<E::Wire>,
         for<'d> domain::Local<W, E::Wire>: change::Prepare<'d, 'd, KeyTag<0>, E::Wire>,
         for<'watch, 'd> listener::Listener<'watch, 'd, 'd, KeyTag<0>, A, E>: executor::raw::App<'d>,
@@ -163,10 +195,16 @@ impl<I> Listener<I> {
         let config = self.settings::<KeyTag<0>, E>().map_err(Failure::Layout)?;
         let mut reports = Reports::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
         let output = Executor((), config)
-            .try_run(&mut reports, |session| {
+            .try_run(&mut reports, |session, domains, seed| {
                 let watch = listener::Watch::new();
-                let native =
-                    self.try_build::<KeyTag<0>, _, E, _>(app, wire, &watch, session.driver())?;
+                let native = self.try_build::<KeyTag<0>, _, E, _>(
+                    app,
+                    wire,
+                    &watch,
+                    session.driver(),
+                    crate::common::route(seed),
+                    domains,
+                )?;
                 Ok::<_, creation::Error>(PROPAGATE.run(
                     session,
                     native,

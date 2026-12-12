@@ -1,4 +1,5 @@
 use dope_core::executor::session::PROPAGATE;
+use o3::base::num::Epoch;
 pub mod common;
 
 use std::{
@@ -102,11 +103,11 @@ fn run_case<M: send::Segmented>(
     let timeout = Duration::from_secs(2);
     let runtime = Runtime::quic::<4096, 2048>();
     Executor((), runtime.config())
-        .try_run(&mut Events::default(), |session| {
+        .try_run(&mut Events::default(), |session, domains, seed| {
             let config = Config::new(1, total, 1).expect("GSO send bounds");
             let driver = session.driver();
             let plan = plan::Plan::<KeyTag<0>, M>::new(config)
-                .prepare(driver)
+                .prepare(driver, common::route(seed), Epoch::INITIAL, domains)
                 .expect("sender preparation");
             let sender = senders::App::bind(
                 plan,

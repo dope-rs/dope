@@ -2,7 +2,8 @@ use crate::{
     core::driver::{self, schedule::app},
     manifold::{
         app::{
-            creation, env,
+            creation,
+            env::{self, quota},
             receive::{self, Failure},
         },
         network::listener::{self, conn, handler, native},
@@ -24,7 +25,8 @@ use dope::{
     runtime::random,
 };
 use o3::{
-    buffer::{resident, storage},
+    base::cell::region,
+    buffer::{resident, storage, storage::provided},
     depot::queue::indexed::fifo::store,
 };
 use std::ops;
@@ -47,7 +49,8 @@ type Inner<'watch, 'scope, 'w, 'd, ID, T, W, F> = listener::Listener<
 >;
 
 pub struct ListenerPort<'w, 'd: 'w, W: wire::Spec + 'w, ID: Identity = KeyTag<0>> {
-    connections: Table<'d, Chunk<'w, 'd, W>, terminal::Error<'w, W>, conn::Id<'d, ID>>,
+    connections:
+        Table<'d, Chunk<'w, 'd, W, provided::raw::Open>, terminal::Error<'w, W>, conn::Id<'d, ID>>,
     accepts: store::Store<conn::Id<'d, ID>, (), 1, ()>,
     waiters: wait::Queue<'d>,
 }
@@ -107,7 +110,9 @@ pub struct Listener<
     T: net::Transport,
     W: wire::Spec + 'd,
     F: FnMut(open::Error<'w, W>),
-> {
+> where
+    (): handler::For<T::Prepared>,
+{
     #[pin]
     inner: Inner<'watch, 'scope, 'w, 'd, ID, T, W, F>,
 }
@@ -123,15 +128,18 @@ impl<
     F: FnMut(open::Error<'w, W>),
 > Listener<'watch, 'scope, 'w, 'd, ID, T, W, F>
 where
+    (): handler::For<T::Prepared>,
     Queue<'scope, 'w, 'd, W, F, ID>: handler::Application<
             'w,
             'd,
             ID,
             Wire = W,
+            Peer = (),
             Native = native::Fixed,
             Egress = storage::Shared<resident::State<'d>>,
             EgressTag = (),
             EgressMode = Fallible,
+            Input = receive::Delivery<receive::Retained, false, false>,
         >,
 {
     pub fn adopt<R>(
@@ -141,15 +149,16 @@ where
         hash: random::HashState<'d>,
         watch: &'watch listener::Watch<'d>,
         driver: &mut driver::Local<'d>,
+        (seed, domains): (region::Seed<'d, ID::Path>, &'d mut ()),
     ) -> Result<Self, creation::Error>
     where
-        T: net::Listen,
+        T: net::Listen<Prepared: quota::Family>,
         R: change::Prepare<'w, 'd, ID, W>,
     {
         let prepared = config
             .prepare::<W, ID>(port.connections.capacity())
-            .prepare(hash, driver)?;
-        let inner = prepared.build(Queue::<W, F, ID> { port, failed }, watch, driver)?;
+            .prepare(hash, driver, seed)?;
+        let inner = prepared.build(Queue::<W, F, ID> { port, failed }, watch, driver, domains)?;
         Ok(Self { inner })
     }
 
@@ -175,6 +184,8 @@ impl<
     W: wire::Spec + 'd,
     F: FnMut(open::Error<'w, W>),
 > executor::raw::Layout<'d> for Listener<'watch, 'scope, 'w, 'd, ID, T, W, F>
+where
+    (): handler::For<T::Prepared>,
 {
     type Scope = <Inner<'watch, 'scope, 'w, 'd, ID, T, W, F> as executor::raw::Layout<'d>>::Scope;
     type ParkPlan = ();

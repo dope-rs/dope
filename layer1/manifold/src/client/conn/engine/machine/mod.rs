@@ -1,6 +1,6 @@
 use crate::{
     Pooled,
-    app::{creation, env, receive::Owned},
+    app::{creation, env},
     client::{
         self,
         app::{Application, resume},
@@ -8,7 +8,7 @@ use crate::{
         conn::{
             Id,
             engine::{
-                Drive, Peers, Receipt, Record, State, Storage,
+                Drive, Input, Peers, Receipt, Record, State, Storage,
                 liveness::{self, Links},
                 shutdown::state,
             },
@@ -28,7 +28,7 @@ use crate::{
 use dope_core::{
     driver::{
         self,
-        route::{Identity, indices},
+        route::{Identity, indices, lease},
         schedule::clock,
     },
     executor,
@@ -69,6 +69,7 @@ where
         ctl: S,
         aux: X,
         (caps, egress, ttl): (side::Capacities, Config, Option<Positive>),
+        route: lease::Claim<'d, ID>,
         driver: &mut driver::Local<'d>,
     ) -> Result<Self, creation::Error>
     where
@@ -80,7 +81,8 @@ where
             aux.prepare::<<E::Transport as dope_net::Transport>::Prepared>(caps, driver)?;
         let main = caps.primary();
         let count = total.entries().get();
-        let capacity = driver.driver_ref().outbound_cap().count().get();
+        let handle = driver.driver_ref();
+        let capacity = handle.outbound_cap().count().get();
         if count > capacity {
             return Err(creation::Error::Config(
                 crate::ConfigError::ConnectorOutboundCapacity {
@@ -110,12 +112,10 @@ where
             _,
             Option<Lease<'d, { client::IOV_CAP }>>,
         >::try_new(setup, driver)?
-        .prepare::<E::Wire, Record<'w, 'd, ID, N, E::Wire>, Owned, _, Receipt<'w, 'd, ID, N, E::Wire>, _>(
+        .prepare::<E::Wire, Record<'w, 'd, ID, N, E::Wire>, Input, _, Receipt<'w, 'd, ID, N, E::Wire>, _>(
             retain, bytes, wire, driver,
         )?;
-        let timer = driver.driver_ref().timer();
-
-        let handle = driver.driver_ref();
+        let timer = handle.timer();
         let target = handle.targets::<ID>().bind(edge.slot(), Epoch::INITIAL);
         let ready = handle
             .ready()
@@ -123,7 +123,6 @@ where
             .map_err(creation::Error::Ready)?;
         let drive = Drive::new(timer, ready).map_err(creation::Error::Timer)?;
         let bound = base.try_outbound(flights, total.into(), driver)?;
-        let route = ctl.claim(&mut driver.storage())?;
         let links = Links::bind(bound, route, main);
         let liveness = liveness::State::try_new(main.into(), io, timer)?;
         let side = aux.start(drive.target());

@@ -13,21 +13,21 @@ pub mod storage;
 
 pub trait Codec {
     type Staging: staging::Policy;
-    type State<'d>;
+    type State<'d, P: resident::Payer>;
     type Storage<S>: storage::Access<S>;
 
     fn staging(&self) -> <Self::Staging as staging::Policy>::Spec;
 
-    fn input<'d, S>(
+    fn input<'d, S, P: resident::Payer>(
         &self,
         source: S,
-        budget: resident::Budget<'d>,
-    ) -> (Self::Storage<S>, Self::State<'d>);
+        budget: resident::Budget<'d, P>,
+    ) -> (Self::Storage<S>, Self::State<'d, P>);
 
-    fn restart<'a, 'd, S>(
+    fn restart<'a, 'd, S, P: resident::Payer>(
         &self,
         storage: &'a mut Self::Storage<S>,
-        _: &Self::State<'d>,
+        _: &Self::State<'d, P>,
     ) -> storage::Edit<'a, S> {
         storage.edit()
     }

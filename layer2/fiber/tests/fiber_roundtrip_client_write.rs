@@ -15,6 +15,7 @@ use dope_test::{
 };
 
 pub mod common;
+use common::First;
 use common::network::rounds::{
     CopyTo as _,
     client::{MAX_CONN, Runtime},
@@ -40,13 +41,13 @@ fn keeps_following_writes() {
             let plan = Plan::<Tcp, Identity>::new(Capacity::fixed::<MAX_CONN>(), Identity);
             let Runtime(executor, mut reports) = Runtime::try_new(&plan).expect("client runtime");
             executor
-                .try_run(&mut reports, move |core| {
+                .try_run(&mut reports, move |core, _: &mut (), seed| {
                     let store = plan
                         .try_build(core.driver().storage())
                         .expect("client port storage");
                     {
                         let port = store
-                            .machine(core.driver())
+                            .machine(core.driver(), First::key(seed))
                             .expect("connector machine must be constructed");
                         let driven = PROPAGATE
                             .run(core, port, scenario::TIMEOUT, |app| {
@@ -94,12 +95,12 @@ fn writes_after_receive_eof() {
         let plan = Plan::<Tcp, Identity>::new(Capacity::fixed::<MAX_CONN>(), Identity);
         let Runtime(executor, mut reports) = Runtime::try_new(&plan).expect("client runtime");
         executor
-            .try_run(&mut reports, move |core| {
+            .try_run(&mut reports, move |core, _: &mut (), seed| {
                 let store = plan
                     .try_build(core.driver().storage())
                     .expect("client port storage");
                 {
-                    let port = store.machine(core.driver())
+                    let port = store.machine(core.driver(), First::key(seed))
                         .expect("connector machine must be constructed");
                     let driven = PROPAGATE.run(core, port, scenario::TIMEOUT, |app| {
                         let opened = app.drive((), store.connect(addr))?;

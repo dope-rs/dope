@@ -1,4 +1,4 @@
-use dope_core::executor::{Build as _, session::PROPAGATE};
+use dope_core::executor::session::PROPAGATE;
 use dope_test::fibers::Reach as _;
 pub mod common;
 use dope_test::harness::Executor;
@@ -9,7 +9,11 @@ use dope_core::driver::{
     route::{KeyTag, Tag},
     settings::Config,
 };
-use dope_manifold::{app::env::Bundle, client::close, timing::Balanced};
+use dope_manifold::{
+    app::env::Bundle,
+    client::{attempt::queue::mailbox::Domain, close},
+    timing::Balanced,
+};
 use dope_net::tcp::Tcp;
 use dope_test::{
     fibers,
@@ -39,13 +43,10 @@ fn wire_failure_wins() {
     let closed = signals::Gate::new();
     let config = Config::for_profile::<Balanced>();
     let mut reports = Reports::new(config, [<KeyTag<0> as Tag>::ROUTE]);
-    let stream = ().run(
-        config,
-        Mailbox::<(), ()>::new(capacity::Count::new(1)),
-        (),
+    let stream = Executor((), config).try_run(
         &mut reports,
-        |(), storage, core| {
-            let source = storage.pinned().get_ref();
+        |core, _: &mut (), seed| {
+            let source = &Domain::<Tcp, (), ()>::try_new(capacity::Count::new(1)).expect("mailbox");
             let (engine, attempt) =
                 Attempt::new(listener.local_addr().expect("wire-failure peer address"))
                     .build::<KeyTag<0>, _, Bundle<Tcp, Fault, Balanced>, _>(
@@ -58,6 +59,7 @@ fn wire_failure_wins() {
                         source,
                         Fault,
                         core.driver(),
+                        common::route(seed),
                     )
                     .expect("native preparation");
             let result = PROPAGATE.run(core,
@@ -100,8 +102,7 @@ fn wire_failure_wins() {
             let _ = attempt.cancel();
             result.expect("application lifecycle")
         },
-        |native| native.expect("native lifecycle"),
-    );
+    ).expect("native lifecycle");
     reports.assert_empty();
     let events = events.values().expect("terminal observations");
     assert!(
@@ -145,7 +146,7 @@ fn outgoing<const LATE: bool>() {
                 config,
                 Mailbox::<(), ()>::new(capacity::Count::new(1)),
                 [<KeyTag<0> as Tag>::ROUTE],
-                |storage, core| {
+                |storage, core, _: &mut (), seed| {
                     let source = storage.pinned().get_ref();
                     let (engine, attempt) = Attempt::new(peer.addr())
                         .build::<KeyTag<0>, _, Bundle<Tcp, Outgoing<LATE>, Balanced>, _>(
@@ -158,6 +159,7 @@ fn outgoing<const LATE: bool>() {
                             source,
                             Outgoing::<LATE>,
                             core.driver(),
+                            common::route(seed),
                         )
                         .expect("native preparation");
                     let result = PROPAGATE.run(core, engine, Duration::from_secs(2), |case| {

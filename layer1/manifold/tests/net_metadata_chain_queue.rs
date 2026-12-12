@@ -22,7 +22,8 @@ static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
 fn lane_reject_keeps_owner() {
-    region::Token::scope(|mut token| {
+    region::Seed::scope(&mut (), |seed, ()| {
+        let mut token = seed.token();
         let bufs = pool::Pool::try_new(1, D.len()).expect("cursor pool geometry");
         let stored = Store::try_new(
             Config::shared(Credit::fixed::<1, 0>()),
@@ -48,7 +49,8 @@ fn lane_reject_keeps_owner() {
 
 #[test]
 fn branch_keeps_owner() {
-    region::Token::scope(|mut token| {
+    region::Seed::scope(&mut (), |seed, ()| {
+        let mut token = seed.token();
         let stored = Store::try_new(
             Config::shared(Credit::fixed::<1, 0>()),
             NonZero::<usize>::MIN,
@@ -106,7 +108,8 @@ fn branch_keeps_owner() {
 
 #[test]
 fn front_restore_order() {
-    region::Token::scope(|mut token| {
+    region::Seed::scope(&mut (), |seed, ()| {
+        let mut token = seed.token();
         let stored = Store::try_new(
             Config::shared(Credit::fixed::<2, 0>()),
             NonZero::<usize>::MIN,

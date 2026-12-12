@@ -11,14 +11,17 @@ use dope_core::{
     },
     executor,
 };
-use o3::{buffer, mem::Return};
+use o3::{base::cell::region, buffer, mem::Return};
 
-use crate::file::read::{self, Buffer, CreateError, Error, FREE, Port, Release, Slot, WORK};
+use crate::file::read::{
+    self, Buffer, CreateError, Error, FREE, Port, Release, Slot, Storage, WORK,
+};
+
+type Rest<'d, ID> = region::Seed<'d, (<ID as Identity>::Path, ()), ((),)>;
 
 /// The installed owner retains the port and native flight group until Finish.
 pub struct Reader<'p, 'd, ID: Identity, R: Return = Release<Buffer<'d>>> {
     pub(super) port: &'p Port<'d, R>,
-    _route: lease::Owner<'d, ID>,
     flights: flight::raw::Slots<'d, ID>,
     pub(super) closing: Option<indices::SlotIndex>,
     pub(super) free: Option<Box<read::raw::Scratch>>,
@@ -28,29 +31,28 @@ impl<ID: Identity, R: Return> Unpin for Reader<'_, '_, ID, R> {}
 
 impl<'p, 'd, ID: Identity, R: Return<Item: buffer::raw::Target>> Reader<'p, 'd, ID, R> {
     pub fn try_new(
-        port: &'p Port<'d, R>,
+        storage: &'p Storage<'d, ID, R>,
         driver: &mut driver::Local<'d>,
-    ) -> Result<Self, CreateError> {
-        if port.bound.get() {
-            return Err(CreateError::Bound);
-        }
-        let mut route = lease::Owner::try_reserve(driver).map_err(CreateError::Route)?;
-        let flights = route
-            .driver()
+        key: region::Seed<'d, (ID::Path, ())>,
+    ) -> Result<(Self, Rest<'d, ID>), CreateError> {
+        let (_, rest) = lease::Claim::<ID>::new(key);
+        let port = storage.port();
+        let flights = driver
             .storage()
             .try_flights(flight::Need::<ID>::new(flight::Capacity::table(
                 port.capacity,
             )))
             .map_err(CreateError::Allocation)?
             .slots();
-        port.bound.set(true);
-        Ok(Self {
-            port,
-            _route: route.commit(),
-            flights,
-            closing: None,
-            free: None,
-        })
+        Ok((
+            Self {
+                port,
+                flights,
+                closing: None,
+                free: None,
+            },
+            rest,
+        ))
     }
 
     pub(super) fn fail(&mut self, slot: &Slot<'_, 'd, R>, cause: Error) -> ops::ControlFlow<()> {

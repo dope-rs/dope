@@ -64,14 +64,14 @@ impl Eof {
 
 impl codec::Codec for Eof {
     type Staging = Buffered;
-    type State<'d> = bool;
+    type State<'d, P: resident::Payer> = bool;
     type Storage<S> = S;
 
     fn staging(&self) -> Result<staging::Plan, staging::Error> {
         staging::Plan::new(1, 2)
     }
 
-    fn input<'d, S>(&self, source: S, _: resident::Budget<'d>) -> (S, bool) {
+    fn input<'d, S, P: resident::Payer>(&self, source: S, _: resident::Budget<'d, P>) -> (S, bool) {
         (source, false)
     }
 }
@@ -164,7 +164,7 @@ impl<'w, 'd: 'w> session::Parser<'w, 'd, Identity> for &Eof {
         &mut self,
         input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, Identity>,
         _: Destination<'_, 'd, Self::Send>,
-        _: &resident::Budget<'d>,
+        _: &resident::Budget<'d, crate::common::Path>,
         _: &mut A,
         _: &conn::Closing,
         _: &mut driver::Local<'d>,
@@ -183,7 +183,7 @@ impl<'w, 'd: 'w> session::Parser<'w, 'd, Identity> for &Eof {
         &mut self,
         input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, Identity>,
         _: Destination<'_, 'd, Self::Send>,
-        _: &resident::Budget<'d>,
+        _: &resident::Budget<'d, crate::common::Path>,
         _: &mut A,
         close: &impl close::Request,
         _: &mut driver::Local<'d>,

@@ -36,7 +36,7 @@ fn drop_requeues_task() {
     {
         let config = Config::for_profile::<Tasks>();
         Executor((), config)
-            .try_clean(|core| {
+            .try_clean::<()>(|core, (), _| {
                 let (_, context, schedule) = core.split();
                 let turn = schedule.begin_at(Sample::new(Instant::now()));
                 let driver = context.context();
@@ -49,7 +49,9 @@ fn drop_requeues_task() {
                 );
                 let pool = pool.expect("task pool allocation failed");
                 let mut plane = pin::pin!(pool);
-                region::Token::scope_pinned(plane.as_mut(), |token, source| {
+                region::Seed::scope(&mut plane, |seed, source| {
+                    let token = seed.token();
+                    let source = source.as_mut();
                     let mut plane = Scope::new(source, token);
                     let owner =
                         Owner::from(Stamp(Lane::from(SlotIndex::ZERO), Generation::from_u32(0)));
@@ -95,7 +97,7 @@ fn forgotten_keeps_order() {
     {
         let config = Config::for_profile::<Tasks>();
         Executor((), config)
-            .try_clean(|core| {
+            .try_clean::<()>(|core, (), _| {
                 let (_, context, schedule) = core.split();
                 let turn = schedule.begin_at(Sample::new(Instant::now()));
                 let driver = context.context();
@@ -107,7 +109,9 @@ fn forgotten_keeps_order() {
                 )
                 .expect("task pool");
                 let mut plane = pin::pin!(pool);
-                region::Token::scope_pinned(plane.as_mut(), |token, source| {
+                region::Seed::scope(&mut plane, |seed, source| {
+                    let token = seed.token();
+                    let source = source.as_mut();
                     let mut plane = Scope::new(source, token);
                     let owner =
                         Owner::from(Stamp(Lane::from(SlotIndex::ZERO), Generation::from_u32(0)));

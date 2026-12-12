@@ -14,6 +14,7 @@ use dope_fiber::net::{
 use dope_test::harness::{peer::TcpScript, scenario};
 
 pub mod common;
+use common::First;
 use common::network::rounds::{
     CopyTo as _,
     client::{
@@ -43,11 +44,11 @@ fn reports_failure_once() {
                 let Runtime(executor, mut reports) =
                     Runtime::try_new(&plan).expect("client runtime");
                 executor
-                    .try_run(&mut reports, move |core| {
+                    .try_run(&mut reports, move |core, _: &mut (), seed| {
                         let store = plan
                             .try_build(core.driver().storage())
                             .expect("client port storage");
-                        let port = store.machine(core.driver()).expect("client connector");
+                        let port = store.machine(core.driver(), First::key(seed)).expect("client connector");
                         PROPAGATE
                             .run(core, port, scenario::TIMEOUT, |app| {
                                 let mut io =

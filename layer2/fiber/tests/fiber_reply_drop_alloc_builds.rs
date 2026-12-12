@@ -3,13 +3,13 @@ use dope_fiber::reply::{self, raw::Receiver};
 use dope_fiber::reply::{input, usage};
 use dope_test::alloc;
 use o3::mem::slot;
-use std::{array, mem::MaybeUninit, pin, ptr};
+use std::{array, mem::MaybeUninit, ptr};
 
 pub mod common;
 
 use dope_fiber::reply::recv;
 use dope_test::alloc::Tracker;
-use o3::base::cell::brand;
+use o3::base::cell::{brand, region};
 use std::task::Poll;
 
 use crate::common::storage::replies::support::{self, Counted, Drops, Error};
@@ -21,7 +21,8 @@ static ALLOCATOR: alloc::Tracker = Tracker::new();
 fn register_allocates_none() {
     let mut allocs = None;
 
-    brand::Identity::scope_pinned(pin::pin!(()), |_, (mut token, mut issue), _| {
+    region::Seed::scope(&mut (), |seed, ()| {
+        let (_, (mut token, mut issue)) = brand::Identity::claim(seed);
         let layout = support::layout(1, 4, [[4, 1, 4]; 2]).expect("reply layout");
         {
             let arena = Counted::try_arena(layout, token.proof()).expect("reply arena");
@@ -47,7 +48,8 @@ fn register_allocates_none() {
 fn reject_skips_build() {
     for group in [false, true] {
         let drops = Drops::new();
-        brand::Identity::scope_pinned(pin::pin!(()), |_, (mut token, mut issue), _| {
+        region::Seed::scope(&mut (), |seed, ()| {
+            let (_, (mut token, mut issue)) = brand::Identity::claim(seed);
             let layout = support::layout(1, 4, [[4, 1, 4]; 2]).expect("reply layout");
             {
                 let arena = Counted::try_arena(layout, token.proof()).expect("reply arena");
@@ -153,7 +155,8 @@ fn retains_first() {
     for failed in [false, true] {
         let drops = Drops::new();
         let failures = Drops::new();
-        brand::Identity::scope_pinned(pin::pin!(()), |_, (mut token, mut issue), _| {
+        region::Seed::scope(&mut (), |seed, ()| {
+            let (_, (mut token, mut issue)) = brand::Identity::claim(seed);
             let layout = layout::Layout::new(support::capacity(1, 1, 1, 1, 1), limit(1, 1, 1))
                 .expect("reply layout");
             {
@@ -170,7 +173,7 @@ fn retains_first() {
                 let reserve = Reservation::try_new(lane, usage::Usage::new(usage::Bytes::ZERO, 1))
                     .expect("reserve value credit");
                 let mut place = MaybeUninit::uninit();
-                let value = slot::raw::Vacant::new(&mut place).insert(Counted::mixed(&drops));
+                let value = slot::Vacant::new(&mut place).insert(Counted::mixed(&drops));
                 let address = ptr::from_ref(&*value);
                 let amount = usage::Footprint::footprint(&*value);
                 let value = match reply::raw::Push::new(lane, &mut token).try_push(value) {
@@ -212,7 +215,7 @@ fn retains_first() {
                 let mut place = MaybeUninit::uninit();
                 assert!(
                     reply
-                        .poll_held::<Error>(&mut token, None, slot::raw::Vacant::new(&mut place))
+                        .poll_held::<Error>(&mut token, None, slot::Vacant::new(&mut place))
                         .is_pending()
                 );
                 if failed {
@@ -225,7 +228,7 @@ fn retains_first() {
                     reply::raw::Push::new(lane, &mut token).complete();
                 }
                 let Poll::Ready(output) =
-                    reply.poll_held::<Error>(&mut token, None, slot::raw::Vacant::new(&mut place))
+                    reply.poll_held::<Error>(&mut token, None, slot::Vacant::new(&mut place))
                 else {
                     panic!("terminal reply")
                 };

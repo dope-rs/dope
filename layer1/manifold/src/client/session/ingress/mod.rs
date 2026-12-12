@@ -1,6 +1,6 @@
 use std::{mem::size_of, num};
 
-use dope_core::driver::storage::{Exhausted, resident::Alloc};
+use dope_core::driver::route::Identity;
 use hold::limits;
 use o3::{
     buffer::{hold, resident},
@@ -11,9 +11,16 @@ use o3::{
 pub mod origin;
 
 /// Exact external resident authority used by ingress retention.
-#[derive(Clone, Copy)]
 #[repr(transparent)]
-pub struct Admit<'d>(resident::Budget<'d>);
+pub struct Admit<'d, P: resident::Payer>(resident::Budget<'d, P>);
+
+impl<P: resident::Payer> Copy for Admit<'_, P> {}
+
+impl<P: resident::Payer> Clone for Admit<'_, P> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
 
 /// No shared ingress owner.
 #[derive(Clone, Copy)]
@@ -26,10 +33,17 @@ pub struct None;
 pub struct Local(capacity::Count);
 
 /// Externally budgeted shared ingress owners.
-#[derive(Clone, Copy)]
-pub struct In<'d> {
-    admit: Admit<'d>,
-    owners: capacity::Count,
+pub struct In<'d, P: resident::Payer> {
+    admit: Admit<'d, P>,
+    owners: Local,
+}
+
+impl<P: resident::Payer> Copy for In<'_, P> {}
+
+impl<P: resident::Payer> Clone for In<'_, P> {
+    fn clone(&self) -> Self {
+        *self
+    }
 }
 
 /// Byte capacity retained for session ingress output.
@@ -43,24 +57,19 @@ pub struct Bytes(usize);
 pub struct Buffers(capacity::Count);
 
 /// A statically proven ingress retention source.
-pub trait Source<'d>: Copy + origin::Seal {
+pub trait Source<'d, ID: Identity>: Copy + origin::Seal {
     /// Resident authority policy carried by this source.
     type Authority: origin::Policy;
 
-    /// Computes shared retained capacity for the current warm allocation.
-    fn shared(self, retained: Bytes, warm: num::NonZero<u32>) -> Buffers;
-    /// Reserves source-specific retained capacity.
-    fn reserve(self, retained: Bytes) -> Bytes {
-        retained
-    }
-    /// Returns whether retained bytes are charged to external authority.
-    fn is_accounted(self) -> bool {
-        true
-    }
-    /// Acquires exact resident authority for one retained capacity.
-    fn acquire(self, capacity: Bytes, alloc: Alloc<'d>) -> Result<resident::Budget<'d>, Exhausted> {
-        alloc.try_budget(capacity.0)
-    }
+    const TRACK: bool;
+    fn select(
+        self,
+        retained: Bytes,
+    ) -> (
+        Bytes,
+        Local,
+        <Self::Authority as origin::Policy>::Input<'d, ID::Path>,
+    );
 }
 
 /// Retained-output bytes coupled to their statically proven source.
@@ -70,9 +79,9 @@ pub struct Plan<S> {
     source: S,
 }
 
-impl<'d> Admit<'d> {
+impl<'d, P: resident::Payer> Admit<'d, P> {
     /// Wraps externally supplied resident authority.
-    pub const fn new(budget: resident::Budget<'d>) -> Self {
+    pub const fn new(budget: resident::Budget<'d, P>) -> Self {
         Self(budget)
     }
 
@@ -81,15 +90,12 @@ impl<'d> Admit<'d> {
     }
 }
 
-impl<'d> Source<'d> for None {
+impl<'d, ID: Identity> Source<'d, ID> for None {
     type Authority = origin::Local;
+    const TRACK: bool = false;
 
-    fn shared(self, _: Bytes, _: num::NonZero<u32>) -> Buffers {
-        Buffers::EMPTY
-    }
-
-    fn is_accounted(self) -> bool {
-        false
+    fn select(self, retained: Bytes) -> (Bytes, Local, ()) {
+        (retained, Local::new(capacity::Count::EMPTY), ())
     }
 }
 
@@ -99,45 +105,46 @@ impl Local {
     pub const fn new(owners: capacity::Count) -> Self {
         Self(owners)
     }
+
+    pub fn shared(self, retained: Bytes, warm: num::NonZero<u32>) -> Buffers {
+        if self.0.get() == 0 {
+            return Buffers::EMPTY;
+        }
+        let count = retained.0 / warm.get() as usize;
+        Buffers(capacity::Count::new(count.min(self.0.get()) as u32))
+    }
 }
 
-impl<'d> Source<'d> for Local {
+impl<'d, ID: Identity> Source<'d, ID> for Local {
     type Authority = origin::Local;
+    const TRACK: bool = true;
 
-    fn shared(self, retained: Bytes, warm: num::NonZero<u32>) -> Buffers {
-        let count = retained.0 / warm.get() as usize;
-        if count >= self.0.get() {
-            return Buffers(self.0);
-        }
-        Buffers(capacity::Count::new(count as u32))
+    fn select(self, retained: Bytes) -> (Bytes, Local, ()) {
+        (retained, self, ())
     }
 }
 
 impl origin::Seal for Local {}
 
-impl<'d> In<'d> {
-    pub const fn new(admit: Admit<'d>, owners: capacity::Count) -> Self {
-        Self { admit, owners }
+impl<'d, P: resident::Payer> In<'d, P> {
+    pub const fn new(admit: Admit<'d, P>, owners: capacity::Count) -> Self {
+        Self {
+            admit,
+            owners: Local::new(owners),
+        }
     }
 }
 
-impl<'d> Source<'d> for In<'d> {
+impl<'d, ID: Identity> Source<'d, ID> for In<'d, ID::Path> {
     type Authority = origin::External;
+    const TRACK: bool = true;
 
-    fn shared(self, _: Bytes, warm: num::NonZero<u32>) -> Buffers {
-        Local::new(self.owners).shared(self.admit.capacity(), warm)
-    }
-
-    fn reserve(self, _: Bytes) -> Bytes {
-        self.admit.capacity()
-    }
-
-    fn acquire(self, _: Bytes, _: Alloc<'d>) -> Result<resident::Budget<'d>, Exhausted> {
-        Ok(self.admit.0)
+    fn select(self, _: Bytes) -> (Bytes, Local, Admit<'d, ID::Path>) {
+        (self.admit.capacity(), self.owners, self.admit)
     }
 }
 
-impl origin::Seal for In<'_> {}
+impl<P: resident::Payer> origin::Seal for In<'_, P> {}
 
 impl Plan<None> {
     pub const fn none() -> Self {
@@ -157,8 +164,8 @@ impl Plan<Local> {
     }
 }
 
-impl<'d> Plan<In<'d>> {
-    pub const fn external(admit: Admit<'d>, owners: capacity::Count) -> Self {
+impl<'d, P: resident::Payer> Plan<In<'d, P>> {
+    pub const fn external(admit: Admit<'d, P>, owners: capacity::Count) -> Self {
         Self {
             retained: Bytes::EMPTY,
             source: In::new(admit, owners),
@@ -167,36 +174,20 @@ impl<'d> Plan<In<'d>> {
 }
 
 impl<S> Plan<S> {
-    pub(super) fn shared<'d>(self, warm: num::NonZero<u32>) -> Buffers
-    where
-        S: Source<'d>,
-    {
-        self.source.shared(self.retained, warm)
-    }
-
-    pub(super) fn reserve<'d>(self) -> Bytes
-    where
-        S: Source<'d>,
-    {
-        self.source.reserve(self.retained)
-    }
-
-    pub(super) fn is_accounted<'d>(self) -> bool
-    where
-        S: Source<'d>,
-    {
-        self.source.is_accounted()
-    }
-
-    pub(super) fn acquire<'d>(
+    pub(super) fn prepare<'d, ID: Identity>(
         self,
-        capacity: Bytes,
-        alloc: Alloc<'d>,
-    ) -> Result<resident::Budget<'d>, Exhausted>
+        warm: Option<num::NonZero<u32>>,
+    ) -> (
+        Bytes,
+        Buffers,
+        <S::Authority as origin::Policy>::Input<'d, ID::Path>,
+    )
     where
-        S: Source<'d>,
+        S: Source<'d, ID>,
     {
-        self.source.acquire(capacity, alloc)
+        let (bytes, local, input) = self.source.select(self.retained);
+        let buffers = warm.map_or(Buffers::EMPTY, |warm| local.shared(bytes, warm));
+        (bytes, buffers, input)
     }
 }
 
@@ -224,7 +215,8 @@ impl Buffers {
     }
 }
 
-const _: () = assert!(size_of::<Admit<'static>>() == size_of::<resident::Budget<'static>>());
+const _: () =
+    assert!(size_of::<Admit<'static, ()>>() == size_of::<resident::Budget<'static, ()>>());
 const _: () = assert!(size_of::<None>() == 0);
 const _: () = assert!(size_of::<Local>() == size_of::<capacity::Count>());
 const _: () = assert!(size_of::<Plan<None>>() == size_of::<usize>());

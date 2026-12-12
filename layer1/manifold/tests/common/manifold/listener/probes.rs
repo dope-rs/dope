@@ -1,9 +1,8 @@
 use std::marker::PhantomData;
-use std::net::IpAddr;
 use {
     dope_core::driver::{self, Seed, route},
     dope_manifold::{
-        app::receive::{Borrowed, Outcome},
+        app::receive::{Borrowed, Delivery, Outcome},
         network::{
             conn::egress::exec::Fallible,
             listener::{
@@ -128,15 +127,10 @@ impl<'w, 'd: 'w, ID: route::Identity, N: native::Policy> Application<'w, 'd, ID>
     type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
-    type Input = Borrowed;
+    type Input = Delivery<Borrowed, false, false>;
+    type Peer = ();
 
-    fn connection(
-        self: Pin<&Self>,
-        _: &Seed,
-        peer: Option<&IpAddr>,
-        _: &(),
-    ) -> Result<Self::Conn, Self::Build> {
-        assert!(peer.is_none());
+    fn connection(self: Pin<&Self>, _: &Seed, (): (), _: &()) -> Result<Self::Conn, Self::Build> {
         self.built.hit();
         if self.reject.replace(false) {
             return Err(alloc::Error::Overflow);
@@ -172,7 +166,7 @@ impl<'w, 'd: 'w, ID: route::Identity, N: native::Policy> events::Closing<'w, 'd,
 {
     fn closing(self: Pin<&mut Self>, _: &mut Rc<Cell<bool>>, end: events::End<'_, 'd, ID>) {
         match end {
-            events::End::Closing(_) => self.closed.hit(),
+            events::End::Closing { .. } => self.closed.hit(),
             events::End::Retired(_) => self.retired.hit(),
         }
     }

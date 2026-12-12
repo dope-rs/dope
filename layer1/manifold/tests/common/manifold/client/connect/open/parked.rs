@@ -140,7 +140,7 @@ impl Policy<Wire> for Receive {
     where
         'd: 'w;
     type Native<'w, 'd>
-        = Chunk<'w, 'd, Wire, mode::Disabled>
+        = Chunk<'w, 'd, Wire, crate::common::Open, mode::Disabled>
     where
         'd: 'w;
     type Eof = eof::Clean;

@@ -1,8 +1,8 @@
 use dope_fiber::reply::usage::Usage;
 use dope_fiber::reply::{self, raw::Receiver, recv::Accepted};
 use dope_test::alloc::Tracker;
-use o3::base::cell::brand;
-use std::{array, pin};
+use o3::base::cell::{brand, region};
+use std::array;
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
@@ -13,7 +13,8 @@ use crate::common::storage::replies::support::layout;
 #[test]
 fn rotates_without_alloc() {
     let layout = layout(3, 6, [[6; 3], [1; 3]]).expect("reply layout");
-    brand::Identity::scope_pinned(pin::pin!(()), |_, (mut token, mut issue), _| {
+    region::Seed::scope(&mut (), |seed, ()| {
+        let (_, (mut token, mut issue)) = brand::Identity::claim(seed);
         let arena = reply::raw::Storage::<(), Usage>::try_new(layout, token.proof())
             .expect("reply storage")
             .try_arena::<(), u8>()
@@ -67,7 +68,8 @@ fn rotates_without_alloc() {
 #[test]
 fn preserves_peer_reserve() {
     let layout = layout(2, 3, [[3; 3], [1; 3]]).expect("reply layout");
-    brand::Identity::scope_pinned(pin::pin!(()), |_, (mut token, mut issue), _| {
+    region::Seed::scope(&mut (), |seed, ()| {
+        let (_, (mut token, mut issue)) = brand::Identity::claim(seed);
         let arena = reply::raw::Storage::<(), Usage>::try_new(layout, token.proof())
             .expect("reply storage")
             .try_arena::<(), u8>()

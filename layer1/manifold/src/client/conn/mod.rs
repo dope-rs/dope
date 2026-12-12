@@ -68,15 +68,14 @@ pub struct Activation<'a, 'd, ID: Identity, R = ()> {
 }
 
 impl<'a, 'd, ID: Identity, R> Activation<'a, 'd, ID, R> {
-    pub(crate) fn new<C: attempt::Contract<'d, ID, Receipt = R>>(
-        owner: attempt::Id<'d, ID>,
-        source: &'a C,
+    pub(crate) fn new(
+        attempt: attempt::Completion<'a, 'd, ID, R>,
         peer: socket::View<'a>,
         lifetime: Lifetime<'d, ID>,
         ready: ready::Target<'d>,
     ) -> Self {
         Self {
-            attempt: source.reported(owner),
+            attempt,
             peer,
             lifetime,
             ready,

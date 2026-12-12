@@ -1,16 +1,24 @@
-use std::marker::PhantomData;
-
 use crate::network::conn::pool::change;
-use dope_core::{driver, driver::route::Identity};
+use dope_core::driver::{
+    self,
+    route::{Identity, lease},
+};
 use dope_net::{Transport, link::egress};
-use o3::base::time::Positive;
+use o3::{
+    base::{cell::region, time::Positive},
+    buffer::resident,
+};
 
 use crate::{
     Pooled,
     app::{creation, env},
     client::{
         conn::engine::Machine,
-        session::{self, codec::staging, ingress},
+        session::{
+            self,
+            codec::{self, staging},
+            ingress::{self, origin},
+        },
         side,
         side::startup,
     },
@@ -25,17 +33,17 @@ pub(crate) mod work;
 type Preparation<'w, 'd, ID, N, E, R, I, const ENDPOINTS: usize, F, X, H> =
     Result<Pooled<'w, 'd, ID, N, E, R, I, ENDPOINTS, F, X, H>, creation::Error>;
 
-pub struct Config<'d, W> {
+pub struct Config<W, G> {
     caps: side::Capacities,
     backoff: health::Backoff,
     wire: W,
     egress: egress::Config,
-    connection_lifetime: Option<Positive>,
-    _domain: PhantomData<fn(&'d ()) -> &'d ()>,
+    ttl: Option<Positive>,
+    grant: G,
 }
 
-impl<'d, W> Config<'d, W> {
-    fn prepare<'w, N, R, I, E, const ENDPOINTS: usize, F, X, S, H, ID: Identity + 'd>(
+impl<'d, W, O, P: resident::Payer, A, B> Config<W, (O, region::Seed<'d, (P, ())>, &'d mut (A, B))> {
+    fn prepare<'w, N, R, I, E, const ENDPOINTS: usize, F, X, S, H, ID>(
         self,
         limits: ingress::Plan<S>,
         (failure, app): (H, N),
@@ -48,8 +56,11 @@ impl<'d, W> Config<'d, W> {
     ) -> Preparation<'w, 'd, ID, N, E, R, I, ENDPOINTS, F, X, H>
     where
         'd: 'w,
+        ID: Identity<Path = P> + 'd,
         N: session::Parser<'w, 'd, E::Wire, ID>,
-        S: ingress::Source<'d>,
+        <N::Codec as codec::Codec>::Staging: staging::Seal<Domains = B>,
+        S: ingress::Source<'d, ID>,
+        S::Authority: origin::Policy<Domains = A, Seed<'d, P> = O>,
         E: env::Spec,
         E::Wire: wire::Spec + 'd,
         I: Eq,
@@ -63,8 +74,8 @@ impl<'d, W> Config<'d, W> {
             backoff: retry,
             wire,
             egress,
-            connection_lifetime: ttl,
-            _domain: _,
+            ttl,
+            grant: (origin, leaf, domains),
         } = self;
         let cap = caps.primary();
         let opts = <E::Transport as Transport>::options(Default::default());
@@ -74,7 +85,15 @@ impl<'d, W> Config<'d, W> {
             ctl.try_sync(&mut set.into(), cap.into())
                 .map_err(creation::Error::Service)?;
         }
-        let ingress = match staging::Storage::try_new(app.codec(), limits, cap, driver) {
+        let (route, stage) = lease::Claim::new(leaf);
+        let ingress = match staging::Storage::try_new::<ID, S, _, _>(
+            app.codec(),
+            limits,
+            cap,
+            origin,
+            stage,
+            domains,
+        ) {
             Ok(ingress) => ingress,
             Err(cause) => {
                 drop(app);
@@ -88,6 +107,7 @@ impl<'d, W> Config<'d, W> {
             ctl,
             aux,
             (caps, egress, ttl),
+            route,
             driver,
         )
     }

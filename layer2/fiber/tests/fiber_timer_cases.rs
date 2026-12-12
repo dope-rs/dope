@@ -31,7 +31,7 @@ fn rejects_long_sleep() {
             Slots::fixed::<1>(),
         )))
     })
-    .try_clean(|session| {
+    .try_clean::<()>(|session, (), _| {
         let timer = session.driver_ref().timer();
         assert!(
             matches!(
@@ -55,7 +55,7 @@ fn reuses_timer_slot() {
             Slots::fixed::<1>(),
         )))
     })
-    .try_clean(|session| {
+    .try_clean::<()>(|session, (), _| {
         let timer = session.driver_ref().timer();
         let done =
             PROPAGATE.run(session, (), scenario::TIMEOUT, |app| {
@@ -121,7 +121,7 @@ fn checks_bound_first() {
                 config.schedule().ready(),
                 Slots::fixed::<1>(),
             )))
-        }).try_clean(|session| {
+        }).try_clean::<()>(|session, (), _| {
             let timer = session.driver_ref().timer();
             let done = PROPAGATE.run(session, (), scenario::TIMEOUT, |app| {
                 app.drive((), dope_fiber::fiber!('_ => async move {
@@ -187,7 +187,7 @@ fn checks_ready_child_time() {
             Slots::fixed::<1>(),
         )))
     })
-    .try_clean(|session| {
+    .try_clean::<()>(|session, (), _| {
         let done = PROPAGATE.run(session, (), scenario::TIMEOUT, |app| {
             app.drive(
                 (),

@@ -11,29 +11,24 @@ use crate::net::read;
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::receive::Chunk;
 use dope::manifold::network::wire::terminal;
+use o3::buffer::storage::provided;
 use std::task;
 type Received<'a, 'w, 'd, W> =
     Result<Option<read::Lease<'a, 'w, 'd, W>>, Read<terminal::Error<'w, W>>>;
+type Port<'w, 'd, W, I> =
+    Table<'d, Chunk<'w, 'd, W, provided::raw::Open>, terminal::Error<'w, W>, I>;
 
 pub struct Io<'scope, 'w, 'd: 'w, W: wire::Spec + 'w, I: identity::Identity> {
-    port: &'scope Table<'d, Chunk<'w, 'd, W>, terminal::Error<'w, W>, I>,
+    port: &'scope Port<'w, 'd, W, I>,
     id: I,
 }
 
 impl<'scope, 'w, 'd, W: wire::Spec + 'w, I: identity::Identity> Io<'scope, 'w, 'd, W, I> {
-    pub(crate) fn new(
-        port: &'scope Table<'d, Chunk<'w, 'd, W>, terminal::Error<'w, W>, I>,
-        id: I,
-    ) -> Self {
+    pub(crate) fn new(port: &'scope Port<'w, 'd, W, I>, id: I) -> Self {
         Self { port, id }
     }
 
-    pub(crate) fn handle(
-        &self,
-    ) -> (
-        &'scope Table<'d, Chunk<'w, 'd, W>, terminal::Error<'w, W>, I>,
-        I,
-    ) {
+    pub(crate) fn handle(&self) -> (&'scope Port<'w, 'd, W, I>, I) {
         (self.port, self.id)
     }
 
@@ -47,7 +42,10 @@ impl<'scope, 'w, 'd, W: wire::Spec + 'w, I: identity::Identity> Io<'scope, 'w, '
 
     /// Returns one retained wire cursor, or `None` after queued data drains at EOF.
     pub fn read<'io>(&'io mut self) -> impl Fiber<'d, Output = Received<'io, 'w, 'd, W>> + 'io {
-        Registration::new(self)
+        Registration {
+            io: self,
+            bound: false,
+        }
     }
 }
 
@@ -60,14 +58,6 @@ impl<W: wire::Spec, I: identity::Identity> Drop for Io<'_, '_, '_, W, I> {
 struct Registration<'a, 'scope, 'w, 'd: 'w, W: wire::Spec + 'w, I: identity::Identity> {
     io: &'a mut Io<'scope, 'w, 'd, W, I>,
     bound: bool,
-}
-
-impl<'a, 'scope, 'w, 'd, W: wire::Spec + 'w, I: identity::Identity>
-    Registration<'a, 'scope, 'w, 'd, W, I>
-{
-    fn new(io: &'a mut Io<'scope, 'w, 'd, W, I>) -> Self {
-        Self { io, bound: false }
-    }
 }
 
 impl<W: wire::Spec, I: identity::Identity> Drop for Registration<'_, '_, '_, '_, W, I> {

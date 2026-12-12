@@ -1,6 +1,9 @@
 use crate::{
     core::driver::{life, schedule},
-    manifold::network::listener::conn,
+    manifold::network::{
+        conn::Stated,
+        listener::{conn, handler},
+    },
     net::{
         error,
         port::entry,
@@ -44,6 +47,7 @@ unsafe fn apply<
     turn: schedule::Turn<'_, 'd>,
     driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
 ) where
+    (): handler::For<T::Prepared>,
     Inner<'watch, 'scope, 'w, 'd, ID, T, W, F>: executor::raw::App<'d>,
 {
     if let Some(entry) = request {
@@ -68,7 +72,7 @@ unsafe fn apply<
             request => entry.requests.state.set(request),
         }
         if close {
-            inner.as_ref().get_ref().close(conn);
+            inner.as_ref().get_ref().close(conn, Stated::Handler);
         }
     }
     // SAFETY: the caller retains the installed inner owner for this exact target.
@@ -89,6 +93,7 @@ unsafe impl<
     F: FnMut(open::Error<'w, W>),
 > executor::raw::App<'d> for Listener<'watch, 'scope, 'w, 'd, ID, T, W, F>
 where
+    (): handler::For<T::Prepared>,
     Inner<'watch, 'scope, 'w, 'd, ID, T, W, F>: executor::raw::App<'d>,
 {
     const ROUTES: settings::Routes = settings::Routes::singleton::<ID>();

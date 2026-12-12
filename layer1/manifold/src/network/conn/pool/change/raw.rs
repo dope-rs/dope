@@ -97,16 +97,17 @@ impl<'d, ID: Identity, B: data::raw::Payload<'d>, K: Copy, const IOV: usize, D: 
         let slab = tail::Table::<
             ManuallyDrop<types::Entry<'w, 'd, ID, W, S, N>>,
             ID,
-            pool::Tail<'w, 'd, W, M>,
+            pool::Tail<'w, 'd, ID, W, M>,
             _,
         >::try_new(capacity)?;
         let receive = driver.receive();
         let limits = domain::Limits::new(capacity, retain, bytes, receive.buffer_len());
         let runtime = end.try_runtime(limits)?;
-        let slab =
-            slab.try_storage::<pool::Store<W, M>, C>(receive.buffers(), driver.driver_ref())?;
+        let driver = driver.driver_ref();
+        let slab = slab.try_storage::<pool::Store<W, M>, C>(receive.buffers(), driver)?;
         Ok((
             Prepared {
+                driver,
                 slab,
                 egress: self.egress,
                 runtime,
@@ -132,6 +133,7 @@ pub(crate) struct Prepared<
     C,
     N = Setup<'d>,
 > {
+    driver: driver::Reference<'d>,
     slab: pool::Resident<'w, 'd, ID, W, S, M, C, N>,
     egress: storage::Storage<'d, ID, B, K, IOV, D, O>,
     runtime: W::Runtime<'w, 'd, ID>,
@@ -179,20 +181,20 @@ where
     }
 
     pub(crate) fn bind(
-        mut self,
+        self,
         route: lease::Claim<'d, ID>,
         flights: flight::raw::Slots<'d, ID>,
     ) -> pool::Connections<'w, 'd, ID, W, S, M, B, K, IOV, D, O, C, N> {
-        self.slab.access().advance_to(route.next_epoch());
-        let keys = pool::Keyspace::from_claim(&route);
         let Self {
+            driver,
             slab,
             egress,
             runtime,
             pending,
         } = self;
         pool::Connections {
-            keys: route.store(keys),
+            keys: pool::Keyspace::from_claim(route, driver),
+            driver,
             flights,
             slab,
             egress,
@@ -235,7 +237,7 @@ where
     drop(recv.storage);
     <W::Receive as Policy<W>>::Reserve::release::<ID>(send, runtime);
     // SAFETY: only the state remains initialized and the returned loan retains its backing.
-    unsafe { slot::raw::Vacant::new(&mut *(&raw mut (*entry).state).cast()).assume_init() }
+    unsafe { slot::raw::Adopt::occupied(&raw mut (*entry).state) }
 }
 
 /// # Safety
@@ -256,10 +258,7 @@ pub(crate) unsafe fn release<
         if NORMAL {
             close = setup::raw::Release::retire::<true, _>(native, key.target().dispatch());
         }
-        let send = slot::raw::Vacant::new(
-            &mut *ptr::addr_of_mut!((*control).send).cast::<MaybeUninit<W::SendStorage<'w>>>(),
-        )
-        .assume_init();
+        let send = slot::raw::Adopt::occupied(ptr::addr_of_mut!((*control).send));
         let released = <W::SendStorage<'w> as send::Store>::release(send);
         ptr::drop_in_place(&raw mut (*control).engine.recv);
         ptr::drop_in_place(&raw mut (*control).engine.lifecycle);

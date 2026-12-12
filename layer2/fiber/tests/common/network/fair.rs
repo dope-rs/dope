@@ -1,4 +1,4 @@
-use std::{cell::Cell, convert::Infallible, option, rc::Rc};
+use std::{cell::Cell, convert::Infallible, marker::PhantomData, option, rc::Rc};
 
 use dope::core::io::transfer;
 use dope::core::io::transfer::Len;
@@ -15,7 +15,7 @@ use o3::{
         hold, pool,
         pool::state,
         storage,
-        storage::Shared,
+        storage::{Shared, provided},
         write::{consume, consume::Consume, consume::scope},
     },
 };
@@ -76,34 +76,44 @@ impl domain::Bootstrap<PooledWire> for Bootstrap {
 }
 
 #[repr(transparent)]
-pub struct Cursor(pub(crate) storage::Shared);
+pub struct Cursor<A = provided::raw::Open>(pub(crate) storage::Shared, PhantomData<A>);
+
+impl<'w, 'd: 'w> receive::Source<'w, 'd> for Cursor {
+    type Billed<A: provided::raw::Bill + 'w> = Cursor<A>;
+
+    fn bill<A: provided::raw::Bill + 'w, G>(self, guard: G) -> (Cursor<A>, G) {
+        (Cursor(self.0, PhantomData), guard)
+    }
+}
 
 // SAFETY: the default admits the Shared slice; consumption preserves its exact suffix.
-unsafe impl<'d> receive::raw::Cursor<'d> for Cursor {}
+unsafe impl<'d, A> receive::raw::Cursor<'d> for Cursor<A> {}
 
-impl transfer::Length for Cursor {
+impl<A> transfer::Length for Cursor<A> {
     fn len(&self) -> transfer::Len {
         Len::prefix(self.0.len(), Len::MAX)
     }
 }
 
-impl buffer::Residency for Cursor {
+impl<A> buffer::Residency for Cursor<A> {
     fn resident(&self) -> usize {
         0
     }
 }
 
 // SAFETY: the cursor exposes the same borrowed slice; default retention only copies it.
-unsafe impl<'d> hold::raw::Retain<'d> for Cursor {}
+unsafe impl<'d, A: provided::raw::Bill> hold::raw::Retain<'d> for Cursor<A> {
+    type Payer = A::Payer;
+}
 
-impl AsRef<[u8]> for Cursor {
+impl<A> AsRef<[u8]> for Cursor<A> {
     fn as_ref(&self) -> &[u8] {
         self.0.as_ref()
     }
 }
 
 // SAFETY: every source view exposes the inner owner's exact current range.
-unsafe impl buffer::raw::Consume for Cursor {
+unsafe impl<A> buffer::raw::Consume for Cursor<A> {
     fn consume<const MAX: u32>(prefix: buffer::raw::Input<&mut Self, scope::Prefix<MAX>>) {
         let (cursor, end) = prefix.into_parts();
         // SAFETY: this transparent projection preserves the admitted owner and end.
@@ -113,7 +123,7 @@ unsafe impl buffer::raw::Consume for Cursor {
     }
 }
 
-impl Consume for Cursor {
+impl<A> Consume for Cursor<A> {
     fn remaining(&self) -> usize {
         Consume::remaining(&self.0)
     }
@@ -154,7 +164,7 @@ impl receive::Policy<PooledWire> for Ingress {
     where
         'd: 'w;
     type Native<'w, 'd>
-        = receive::Chunk<'w, 'd, PooledWire, mode::Disabled>
+        = receive::Chunk<'w, 'd, PooledWire, provided::raw::Open, mode::Disabled>
     where
         'd: 'w;
     type Eof = eof::Clean;
@@ -191,7 +201,7 @@ impl receive::Policy<PooledWire> for Ingress {
             pool.try_retain(bytes.as_ref())
         };
         Self::finish(chunk, end)
-            .map(Cursor)
+            .map(|value| Cursor(value, PhantomData))
             .map(receive::Chunk::from_raw)
     }
 }

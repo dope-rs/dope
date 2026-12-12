@@ -94,26 +94,30 @@ impl<'d, ID: Identity> Lanes<'d, ID> {
     }
 }
 
+pub struct Multi<'d, ID: Identity> {
+    pub(in crate::network::listener) arm: arm::State<'d, <ID as route::Materialize<Accept>>::With>,
+    pub(in crate::network::listener) accepting: bool,
+}
+
 pub enum Mode<'d, ID: Identity> {
-    Multishot {
-        arm: arm::State<'d, <ID as route::Materialize<Accept>>::With>,
-        accepting: bool,
-    },
+    Multishot(Multi<'d, ID>),
     Oneshot(Lanes<'d, ID>),
 }
 
-impl<'d, ID: Identity> Mode<'d, ID> {
-    pub(super) fn multishot(
+impl<'d, ID: Identity> Multi<'d, ID> {
+    pub(super) fn new(
         routes: route::Space<'d, <ID as route::Materialize<Accept>>::With>,
         edge: indices::Edge,
     ) -> Self {
-        Self::Multishot {
+        Self {
             arm: arm::State::new(routes.bind(edge.slot(), Epoch::INITIAL)),
             accepting: true,
         }
     }
+}
 
-    pub(super) fn try_oneshot(
+impl<'d, ID: Identity> Lanes<'d, ID> {
+    pub(super) fn try_new(
         routes: route::Space<'d, <ID as route::Materialize<Accept>>::With>,
         edge: indices::Edge,
         cap: u16,
@@ -127,11 +131,104 @@ impl<'d, ID: Identity> Mode<'d, ID> {
             }
             Lane::new(routes.bind(edge.slot(), lane.0))
         })?;
-        Ok(Self::Oneshot(Lanes {
+        Ok(Self {
             entries: Slots::new(lanes),
             cursor: LaneId::FIRST,
             accepting: true,
-        }))
+        })
+    }
+}
+
+impl<'d, ID: Identity> accept::raw::Control<'d, <ID as route::Materialize<Accept>>::With>
+    for Multi<'d, ID>
+{
+    fn is_stopped(&self) -> bool {
+        !self.accepting
+    }
+
+    fn is_active(&self) -> bool {
+        self.arm.is_live()
+    }
+
+    fn stop(&mut self, driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>) {
+        self.accepting = false;
+        self.arm.stop(driver);
+    }
+
+    fn finish(&mut self, proof: &mut finish::Finish<'_, 'd, impl Report<Event = crate::Reported>>) {
+        self.arm.finish(proof);
+        self.accepting = false;
+    }
+
+    fn multishot(
+        &mut self,
+    ) -> Option<&mut arm::State<'d, <ID as route::Materialize<Accept>>::With>> {
+        Some(&mut self.arm)
+    }
+
+    fn progress(
+        &self,
+        room: capacity::Count,
+        retry: bool,
+        driver: driver::Reference<'d>,
+    ) -> ControlFlow<(), bool> {
+        if retry {
+            self.arm.progress()?;
+            return ControlFlow::Continue(false);
+        }
+        if self.arm.is_live() {
+            return self.arm.progress();
+        }
+        if !self.accepting || room == capacity::Count::EMPTY {
+            return ControlFlow::Continue(false);
+        }
+        Readiness::from(driver).progress()
+    }
+}
+
+impl<'d, ID: Identity> accept::raw::Control<'d, <ID as route::Materialize<Accept>>::With>
+    for Lanes<'d, ID>
+{
+    fn is_stopped(&self) -> bool {
+        !self.accepting
+    }
+
+    fn is_active(&self) -> bool {
+        self.entries.active() != 0
+    }
+
+    fn stop(&mut self, driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>) {
+        self.accepting = false;
+        self.entries.stop(driver);
+    }
+
+    fn finish(&mut self, proof: &mut finish::Finish<'_, 'd, impl Report<Event = crate::Reported>>) {
+        self.entries.finish(proof);
+        self.accepting = false;
+    }
+
+    fn multishot(
+        &mut self,
+    ) -> Option<&mut arm::State<'d, <ID as route::Materialize<Accept>>::With>> {
+        None
+    }
+
+    fn progress(
+        &self,
+        room: capacity::Count,
+        retry: bool,
+        driver: driver::Reference<'d>,
+    ) -> ControlFlow<(), bool> {
+        if retry {
+            return ControlFlow::Continue(false);
+        }
+        if !self.accepting {
+            return self.entries.progress();
+        }
+        if self.demand(room) == 0 {
+            return ControlFlow::Continue(self.entries.active() != 0);
+        }
+        Readiness::from(driver).progress()
     }
 }
 
@@ -140,93 +237,51 @@ impl<'d, ID: Identity> accept::raw::Control<'d, <ID as route::Materialize<Accept
 {
     fn is_stopped(&self) -> bool {
         match self {
-            Self::Multishot {
-                accepting: accept, ..
-            } => !*accept,
-            Self::Oneshot(lanes) => !lanes.accepting,
+            Self::Multishot(multi) => multi.is_stopped(),
+            Self::Oneshot(lanes) => lanes.is_stopped(),
         }
     }
 
     fn is_active(&self) -> bool {
         match self {
-            Self::Multishot { arm, .. } => arm.is_live(),
-            Self::Oneshot(lanes) => lanes.entries.active() != 0,
+            Self::Multishot(multi) => multi.is_active(),
+            Self::Oneshot(lanes) => lanes.is_active(),
         }
     }
 
     fn stop(&mut self, driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>) {
         match self {
-            Self::Multishot {
-                arm,
-                accepting: accept,
-            } => {
-                *accept = false;
-                arm.stop(driver);
-            }
-            Self::Oneshot(lanes) => {
-                lanes.accepting = false;
-                lanes.entries.stop(driver);
-            }
+            Self::Multishot(multi) => multi.stop(driver),
+            Self::Oneshot(lanes) => lanes.stop(driver),
         }
     }
 
     fn finish(&mut self, proof: &mut finish::Finish<'_, 'd, impl Report<Event = crate::Reported>>) {
         match self {
-            Self::Multishot {
-                arm,
-                accepting: accept,
-            } => {
-                arm.finish(proof);
-                *accept = false;
-            }
-            Self::Oneshot(lanes) => {
-                lanes.entries.finish(proof);
-                lanes.accepting = false;
-            }
+            Self::Multishot(multi) => multi.finish(proof),
+            Self::Oneshot(lanes) => lanes.finish(proof),
         }
     }
+
     fn multishot(
         &mut self,
     ) -> Option<&mut arm::State<'d, <ID as route::Materialize<Accept>>::With>> {
         match self {
-            Self::Multishot { arm, .. } => Some(arm),
-            Self::Oneshot(_) => None,
+            Self::Multishot(multi) => multi.multishot(),
+            Self::Oneshot(lanes) => lanes.multishot(),
         }
     }
+
     fn progress(
         &self,
         room: capacity::Count,
         retry: bool,
         driver: driver::Reference<'d>,
     ) -> ControlFlow<(), bool> {
-        if retry {
-            if let Self::Multishot { arm, .. } = self {
-                arm.progress()?;
-            }
-            return ControlFlow::Continue(false);
-        }
         match self {
-            Self::Multishot {
-                arm,
-                accepting: open,
-            } => {
-                if arm.is_live() {
-                    return arm.progress();
-                }
-                if !*open || room == capacity::Count::EMPTY {
-                    return ControlFlow::Continue(false);
-                }
-            }
-            Self::Oneshot(lanes) => {
-                if !lanes.accepting {
-                    return lanes.entries.progress();
-                }
-                if lanes.demand(room) == 0 {
-                    return ControlFlow::Continue(lanes.entries.active() != 0);
-                }
-            }
+            Self::Multishot(multi) => multi.progress(room, retry, driver),
+            Self::Oneshot(lanes) => lanes.progress(room, retry, driver),
         }
-        Readiness::from(driver).progress()
     }
 }
 

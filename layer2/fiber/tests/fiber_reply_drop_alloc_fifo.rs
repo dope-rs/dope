@@ -30,7 +30,7 @@ fn same_reply_wakes() {
 
     let drops = Drops::new();
     Executor((), Config::for_profile::<profile::Tasks>())
-        .try_clean(|session| {
+        .try_clean::<()>(|session, (), _| {
             let (_, context, control) = session.split();
             let root = Harness::try_root(context.driver_ref()).expect("ready slot");
             let driver = context.context();
@@ -148,7 +148,7 @@ fn wakes_each_waiter() {
 
     let drops = Drops::new();
     Executor((), Config::for_profile::<profile::Tasks>())
-        .try_clean(|session| {
+        .try_clean::<()>(|session, (), _| {
             let (_, context, control) = session.split();
             let core = context.driver_ref();
             let routes = [0, 1, 2].map(|index| {
@@ -196,7 +196,7 @@ fn wakes_each_waiter() {
                     let Poll::Ready(Ok(Some(value))) = source.poll_held::<support::Error>(
                         token,
                         None,
-                        slot::raw::Vacant::new(&mut place),
+                        slot::Vacant::new(&mut place),
                     ) else {
                         panic!("retained reply")
                     };
@@ -299,7 +299,7 @@ fn cancels_round_frontier() {
 
     let drops = Drops::new();
     Executor((), Config::for_profile::<profile::Tasks>())
-        .try_clean(|session| {
+        .try_clean::<()>(|session, (), _| {
             let (_, context, control) = session.split();
             let core = context.driver_ref();
             let routes = [2, 3].map(|index| {
@@ -396,7 +396,7 @@ fn keeps_release_order() {
     let mut reports = Events(Vec::with_capacity(1));
 
     Executor((), Config::for_profile::<Throughput>())
-        .try_run(&mut reports, |session| {
+        .try_run(&mut reports, |session, _: &mut (), _| {
             let proof = session.driver().region_token().proof();
             let layout = support::layout(2, 2, [[2; 3], [1; 3]]).expect("reply layout");
             {
@@ -424,7 +424,7 @@ fn keeps_release_order() {
                         let Poll::Ready(Ok(Some(left))) = left_rx.poll_held::<support::Error>(
                             session.driver().region_token(),
                             None,
-                            slot::raw::Vacant::new(&mut lslot),
+                            slot::Vacant::new(&mut lslot),
                         ) else {
                             panic!("left reply retention")
                         };
@@ -432,7 +432,7 @@ fn keeps_release_order() {
                         let Poll::Ready(Ok(Some(right))) = right_rx.poll_held::<support::Error>(
                             session.driver().region_token(),
                             None,
-                            slot::raw::Vacant::new(&mut rslot),
+                            slot::Vacant::new(&mut rslot),
                         ) else {
                             panic!("right reply retention")
                         };

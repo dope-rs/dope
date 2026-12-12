@@ -98,7 +98,7 @@ impl<'w, 'd: 'w> app::Owned<'w, 'd, wire::Identity, KeyTag<0>> for &Trace {
     fn chunk(
         &mut self,
         _: conn::Id<'d, KeyTag<0>>,
-        chunk: Chunk<'w, 'd, wire::Identity>,
+        chunk: Chunk<'w, 'd, wire::Identity, crate::common::Open>,
         _: &mut region::Token<region::Identity<'d>>,
     ) -> Result<(), receive::Failure> {
         drop(chunk);

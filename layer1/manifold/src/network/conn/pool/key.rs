@@ -7,7 +7,10 @@ use {
     o3::base::num::Epoch,
 };
 
-use dope_core::driver::route::{self, Identity, KeyTag, indices, lease, table};
+use dope_core::driver::{
+    self,
+    route::{self, Identity, KeyTag, indices, lease, table},
+};
 use o3::base::num::bounded;
 
 /// Exact-generation connection authority bound to its driver lifetime and route.
@@ -76,9 +79,12 @@ impl<'d, ID: Identity, C: Class> Key<'d, ID, C> {
 }
 
 impl<'d, ID: Identity> Keyspace<'d, ID> {
-    pub(in crate::network::conn) fn from_claim(route: &lease::Claim<'d, ID>) -> Self {
+    pub(in crate::network::conn) fn from_claim(
+        _: lease::Claim<'d, ID>,
+        driver: driver::Reference<'d>,
+    ) -> Self {
         Self {
-            space: route.driver().targets(),
+            space: driver.targets(),
         }
     }
 
@@ -103,8 +109,8 @@ const _: () =
     assert!(mem::align_of::<Key<'static, KeyTag<0>>>() == mem::align_of::<route::Token>());
 const _: () = assert!(mem::size_of::<Keyspace<'static, KeyTag<0>>>() == 0);
 const _: () = assert!(
-    mem::size_of::<lease::Owner<'static, KeyTag<0>, Keyspace<'static, KeyTag<0>>>>()
-        == mem::size_of::<lease::Owner<'static, KeyTag<0>>>()
+    mem::size_of::<(driver::Reference<'_>, Keyspace<'_, KeyTag<0>>)>()
+        == mem::size_of::<driver::Reference<'_>>()
 );
 
 const _: () = {

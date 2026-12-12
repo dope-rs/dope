@@ -82,7 +82,7 @@ where
 #[test]
 fn awaits_share_ceiling() {
     Executor((), Config::for_profile::<Throughput>())
-        .try_clean(|session| {
+        .try_clean::<()>(|session, (), _| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -117,7 +117,7 @@ fn awaits_share_ceiling() {
 fn returns_keep_admission() {
     for failed in [false, true] {
         Executor((), Config::for_profile::<Throughput>())
-            .try_clean(|session| {
+            .try_clean::<()>(|session, (), _| {
                 let (_, context, control) = session.split();
                 let turn = control.begin();
                 let driver = context.context();
@@ -157,7 +157,7 @@ fn returns_keep_admission() {
 #[test]
 fn lazy_waits_for_admission() {
     Executor((), Config::for_profile::<Throughput>())
-        .try_clean(|session| {
+        .try_clean::<()>(|session, (), _| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -198,7 +198,7 @@ fn lazy_waits_for_admission() {
 fn owned_retains_state() {
     for complete in [false, true] {
         Executor((), Config::for_profile::<Throughput>())
-            .try_clean(|session| {
+            .try_clean::<()>(|session, (), _| {
                 let (_, context, control) = session.split();
                 let turn = control.begin();
                 let driver = context.context();
@@ -248,7 +248,7 @@ fn owned_retains_state() {
 #[test]
 fn pins_preserve_admission() {
     Executor((), Config::for_profile::<Throughput>())
-        .try_clean(|session| {
+        .try_clean::<()>(|session, (), _| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -269,7 +269,7 @@ fn pins_preserve_admission() {
 #[test]
 fn stream_retires_once() {
     Executor((), Config::for_profile::<Throughput>())
-        .try_clean(|session| {
+        .try_clean::<()>(|session, (), _| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -310,7 +310,7 @@ fn stream_retires_once() {
 #[test]
 fn nested_completion() {
     Executor((), Config::for_profile::<Throughput>())
-        .try_clean(|session| {
+        .try_clean::<()>(|session, (), _| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -367,7 +367,7 @@ fn race_restores_left() {
     let right = Rc::new(Cell::new(0));
 
     Executor((), Config::for_profile::<Throughput>())
-        .try_clean(|session| {
+        .try_clean::<()>(|session, (), _| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -391,7 +391,7 @@ fn race_restores_left() {
 #[test]
 fn race_resumes_skipped() {
     Executor((), Config::for_profile::<Throughput>())
-        .try_clean(|scope| {
+        .try_clean::<()>(|scope, (), _| {
             {
                 let (_, context, control) = scope.split();
                 let root = Harness::try_root(context.driver_ref()).expect("ready slot");
@@ -454,7 +454,7 @@ fn nested_race_restores() {
     let ready = Rc::new(Cell::new(false));
 
     Executor((), Config::for_profile::<Throughput>())
-        .try_clean(|session| {
+        .try_clean::<()>(|session, (), _| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -505,7 +505,7 @@ fn join_rotates_first() {
     let right = Rc::new(Cell::new(0));
 
     Executor((), Config::for_profile::<Throughput>())
-        .try_clean(|session| {
+        .try_clean::<()>(|session, (), _| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
@@ -526,7 +526,7 @@ fn join_rotates_first() {
 #[test]
 fn join_retains_completion() {
     Executor((), Config::for_profile::<Throughput>())
-        .try_clean(|session| {
+        .try_clean::<()>(|session, (), _| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();

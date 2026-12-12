@@ -42,9 +42,10 @@ pub(super) fn pump_send<'w, 'd: 'w, ID: Identity + 'd, A, E>(
 ) where
     A: handler::Application<'w, 'd, ID>,
     E: env::Spec<Wire = A::Wire>,
+    A::Peer: handler::For<listener::Socket<E>>,
 {
     let this = listener.project();
-    let keys = *this.owner.pool.keys;
+    let keys = this.owner.pool.keys;
     let (slab, egress, mut call) = listener::Dispatch::parts(this, turn);
     let key = match keys.parse(token) {
         Ok(parsed) => parsed.connection(),

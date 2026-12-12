@@ -2,9 +2,8 @@ use std::{cell::Cell, num::NonZero, pin::pin};
 
 use dope::core::driver::route::table::conn::Capacity;
 use dope::core::driver::route::{Id, KeyTag, indices::SlotIndex};
-use dope::core::driver::{schedule::ready::task::owner, settings::claim::Needs, storage::Value};
+use dope::core::driver::{schedule::ready::task::owner, settings::claim::Needs};
 use dope::core::executor::{
-    Build as _,
     session::PROPAGATE,
     task::storage::{Scope, fixed::schedule::Pool},
 };
@@ -18,12 +17,13 @@ use dope::net::tcp::{StreamConfig, Tcp};
 use dope::runtime::random::HashState;
 use dope_fiber::net::server::{Config, Listener, Plan};
 use dope_test::{
-    harness::{peer::Peer, scenario},
+    harness::{Executor, peer::Peer, scenario},
     reclaim::Reports,
 };
 use o3::{base::cell::region, depot::capacity::Count};
 
 pub mod common;
+use common::First;
 
 use common::{
     network::accept::{App, CancelFirst},
@@ -45,17 +45,12 @@ fn accept_exhaustion() {
             .and_then(|needs| needs.resolve::<Balanced>())
             .expect("driver configuration");
         let mut reports = Reports::new(setup, [Id::fixed::<0>()]);
-        ().run(
-            setup,
-            Value::new(plan),
-            (),
-            &mut reports,
-            |(), loan, core| {
+        Executor((), setup)
+            .try_run(&mut reports, |core, domains, seed| {
                 let seen = Cell::new(0);
                 let failure = Cell::new(None);
                 let accepted = Cell::new(false);
                 let hash = HashState::new(core.driver(), Domain::DEFAULT);
-                let plan = loan.pinned().get_ref();
                 let storage = plan.try_build(core.driver().storage()).expect("port");
                 {
                     let watch = Watch::new();
@@ -78,6 +73,7 @@ fn accept_exhaustion() {
                         hash,
                         &watch,
                         core.driver(),
+                        (First::route(seed), domains),
                     )
                     .expect("install listener");
                     let handle = listener.handle();
@@ -101,9 +97,10 @@ fn accept_exhaustion() {
                                             owner::Generation::from_u32(0),
                                         ));
                                         assert!(tasks.as_ref().owners().register(owner).is_ok());
-                                        let (result, peer) = region::Token::scope_pinned(
-                                            tasks.as_mut(),
-                                            |token, source| {
+                                        let (result, peer) =
+                                            region::Seed::scope(&mut tasks, |seed, source| {
+                                                let token = seed.token();
+                                                let source = source.as_mut();
                                                 let tasks = Scope::new(source, token);
                                                 app.drive(
                                                     scenario::TIMEOUT,
@@ -117,11 +114,10 @@ fn accept_exhaustion() {
                                                         first: None,
                                                     },
                                                 )
-                                            },
-                                        )
-                                        .expect("surviving waiter must wake after cancellation")
-                                        .ok()
-                                        .expect("waiter admission and peer connection");
+                                            })
+                                            .expect("surviving waiter must wake after cancellation")
+                                            .ok()
+                                            .expect("waiter admission and peer connection");
                                         (
                                             result.ok().expect(
                                                 "surviving waiter must accept the connection",
@@ -153,9 +149,8 @@ fn accept_exhaustion() {
                 }
                 assert_eq!(failure.get(), None, "retain exhausted completion");
                 assert_ne!(seen.get() & 1, 0, "accept credit exhausted before dispatch");
-            },
-            |native| native.expect("driver lifecycle"),
-        );
+            })
+            .expect("driver lifecycle");
         reports.assert_empty();
     }
 }
@@ -183,20 +178,15 @@ fn completion_failure() {
     let bound = fault.try_clone().expect("listener fault descriptor");
     let plan = Plan::<Identity>::new(Capacity::fixed::<1>(), Identity);
     let reports = NativeReport::default();
-    ().run(
-        Needs::from_tree(&plan)
-            .and_then(|needs| needs.resolve::<Balanced>())
-            .expect("driver configuration"),
-        Value::new(plan),
-        (),
-        &mut &reports,
-        |(), loan, core| {
+    let setup = Needs::from_tree(&plan)
+        .and_then(|needs| needs.resolve::<Balanced>())
+        .expect("driver configuration");
+    Executor((), setup)
+        .try_run(&mut &reports, |core, domains, seed| {
             let seen = Cell::new(0);
             let failure = Cell::new(None);
             let hash = HashState::new(core.driver(), Domain::DEFAULT);
-            let storage = loan
-                .pinned()
-                .get_ref()
+            let storage = plan
                 .try_build(core.driver().storage())
                 .expect("listener port");
             {
@@ -217,6 +207,7 @@ fn completion_failure() {
                     hash,
                     &watch,
                     core.driver(),
+                    (First::route(seed), domains),
                 )
                 .expect("install listener");
                 let shutdown = Backend::shutdown::<Errno>(fault.as_fd(), How::READ);
@@ -259,9 +250,8 @@ fn completion_failure() {
                     assert_ne!(seen.get() & 1, 0, "native accept completion");
                 }
             }
-        },
-        |native| native.expect("driver lifecycle"),
-    );
+        })
+        .expect("driver lifecycle");
     match reports.cause.get() {
         Some(cause) => {
             assert_eq!(reports.count.get(), 1, "one exact native failure report");

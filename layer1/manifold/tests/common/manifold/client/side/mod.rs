@@ -25,7 +25,7 @@ use {
     o3::{
         alloc,
         buffer::storage::{AllocError, Shared, inline},
-        depot::map::direct,
+        depot::map::keyed::exact,
         mem::slot,
     },
     std::task,
@@ -49,6 +49,8 @@ pub enum Error {
 pub struct Storage(pub(crate) Capacity);
 
 impl settings::Resource for Storage {
+    type Domains = ();
+
     fn include_in(&self, needs: claim::Needs) -> Result<claim::Needs, Claim> {
         Ok(needs)
     }
@@ -238,7 +240,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, const EAGER: bool> app::Connected<'w, 'd, W
                     assert!(repeat, "initial reservation must succeed");
                     assert!(matches!(
                     rejected.cause(),
-                    registry::Cause::Slot(direct::Error::Occupied { key, stored })
+                    registry::Cause::Slot(exact::Refusal::Held { key, stored })
                     if key == stored && key.index() == target.index()
                     ));
                     let (returned, payload, _) = rejected.into_parts();

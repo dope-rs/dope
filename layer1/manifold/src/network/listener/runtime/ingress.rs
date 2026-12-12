@@ -58,6 +58,7 @@ pub(in crate::network::listener) fn data<
 where
     A: handler::Application<'w, 'd, ID>,
     E: env::Spec<Wire = A::Wire>,
+    A::Peer: handler::For<listener::Socket<E>>,
     A::Input: policies::Input<A::Wire>,
 {
     let token = member.get().token();
@@ -132,6 +133,7 @@ pub(in crate::network::listener) fn resume<'watch, 'w, 'd: 'w, ID: Identity + 'd
 ) where
     A: handler::Application<'w, 'd, ID>,
     E: env::Spec<Wire = A::Wire>,
+    A::Peer: handler::For<listener::Socket<E>>,
     A::Input: policies::Input<A::Wire>,
 {
     let Ok(ready) = listener.as_mut().project().owner.pool.resume_recv(target) else {
@@ -189,7 +191,7 @@ pub(in crate::network::listener) fn resume<'watch, 'w, 'd: 'w, ID: Identity + 'd
                     Ok(arm) => {
                         let (bytes, ()) = data.into_parts();
                         let mut backing = MaybeUninit::uninit();
-                        let bytes = slot::raw::Vacant::new(&mut backing).insert(bytes);
+                        let bytes = slot::Vacant::new(&mut backing).insert(bytes);
                         deliver::<false, ID, A>(
                             (resident, recv),
                             bytes,
@@ -263,10 +265,11 @@ pub(in crate::network::listener) fn done<
     T: controls::Control<'d, EOF>,
     A: handler::Application<'w, 'd, ID>,
     E: env::Spec<Wire = A::Wire>,
+    A::Peer: handler::For<listener::Socket<E>>,
 {
     let (token, flow, value) = member.into_slot().into_inner().into_batch();
     let this = listener.project();
-    let keys = *this.owner.pool.keys;
+    let keys = this.owner.pool.keys;
     let (slab, egress, mut call) = listener::Dispatch::parts(this, turn);
     if let Ok(key) = keys.parse(token)
         && let Ok((mut resident, mut recv)) = slab.try_entry(key.connection())
@@ -302,7 +305,7 @@ fn deliver<
     bytes: slot::Occupied<'bytes, crate::Received<'d>>,
     arm: bool,
     work: &mut <A::Input as policies::Input<A::Wire>>::Work<'turn, 'd>,
-    call: &mut listener::Dispatch<'_, 'watch, 'w, 'd, ID, A>,
+    call: &mut listener::Dispatch<'_, 'watch, 'w, 'd, ID, A, impl listener::Capture>,
     egress: &mut listener::Egress<'w, 'd, ID, A>,
     driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
 ) where

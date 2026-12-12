@@ -1,4 +1,5 @@
 use dope_core::executor::session::PROPAGATE;
+use o3::base::num::Epoch;
 pub mod common;
 
 use std::{cell::Cell, net, num::NonZero, time::Duration};
@@ -32,12 +33,12 @@ fn backlog_recycles() {
     let mut reports =
         Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
     Executor((), runtime.config())
-        .try_run(&mut reports, |session| {
+        .try_run(&mut reports, |session, domains, seed| {
             let endpoint = {
                 let driver = session.driver();
                 handler::Handler::bind(
                     plan::Plan::<KeyTag<0>>::new(Config::new(1, 0, 1).expect("send bounds"))
-                        .prepare(driver)
+                        .prepare(driver, common::route(seed), Epoch::INITIAL, domains)
                         .expect("endpoint preparation"),
                     (net::Ipv4Addr::LOCALHOST, 0).into(),
                     handler::State::Backlog(budget::Backlog {
@@ -79,13 +80,13 @@ fn retained_is_bounded() {
         Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
     Executor((), runtime.config())
-        .try_run(&mut reports, |session| {
+        .try_run(&mut reports, |session, domains, seed| {
             let config = Config::new(2, 4096, 2).expect("valid send bounds rejected");
             let config = config.retain_slots(NonZero::<usize>::MIN);
             let endpoint = {
                 let driver = session.driver();
                 let plan = plan::Plan::<KeyTag<0>>::new(config)
-                    .prepare(driver)
+                    .prepare(driver, common::route(seed), Epoch::INITIAL, domains)
                     .expect("endpoint preparation failed");
 
                 handler::Handler::bind(
@@ -124,13 +125,18 @@ fn slots_overflow() {
     let runtime = Runtime::quic::<2, 2048>();
     let mut events = Events(Vec::new());
     Executor((), runtime.config())
-        .try_run(&mut events, |session| {
+        .try_run(&mut events, |session, domains, seed| {
             let config = Config::new(1, 0, 1)
                 .expect("datagram configuration")
                 .retain_slots(NonZero::<usize>::MAX);
             let driver = session.driver();
             let bytes = driver.receive().buffer_len().into_nonzero().get() as usize;
-            let result = plan::Plan::<KeyTag<0>>::new(config).prepare::<pool::Cursor>(driver);
+            let result = plan::Plan::<KeyTag<0>>::new(config).prepare::<pool::Cursor>(
+                driver,
+                common::route(seed),
+                Epoch::INITIAL,
+                domains,
+            );
             assert!(matches!(
                 result,
                 Err(creation::Error::Config(

@@ -1,5 +1,5 @@
 use crate::{
-    app::receive::{Failure, Outcome},
+    app::receive::{Failure, Outcome, Scoped},
     network::{
         conn::pool::recv::input,
         listener::{Context, handler},
@@ -10,12 +10,18 @@ use crate::{
     },
 };
 use dope_core::driver::{self, route::Identity};
-use o3::buffer::resident;
+use o3::buffer::{resident, storage::provided};
 use std::pin;
 
 pub(super) fn receive<'call, 'w: 'call, 'd: 'w, ID: Identity + 'd, A>(
-    chunk: &'call mut receive::Chunk<'w, 'd, A::Wire, mode::Disabled>,
-    auth: &'call resident::Budget<'d>,
+    chunk: &'call mut receive::Chunk<
+        'w,
+        'd,
+        A::Wire,
+        provided::raw::Paid<ID::Path>,
+        mode::Disabled,
+    >,
+    auth: &'call resident::Budget<'d, ID::Path>,
     mut app: pin::Pin<&mut A>,
     state: &mut A::Conn,
     scope: &mut Context<'_, 'w, 'd, ID, A>,
@@ -23,9 +29,8 @@ pub(super) fn receive<'call, 'w: 'call, 'd: 'w, ID: Identity + 'd, A>(
 ) -> Result<Outcome, scoped::Pending<'call>>
 where
     A: handler::Application<'w, 'd, ID>,
-    A::Input: input::Mode<A::Wire, Kind = input::Scoped>,
+    A::Input: input::Mode<A::Wire, Kind = Scoped>,
 {
-    scope.progress(driver);
     match scoped::Head::try_new(chunk, auth) {
         Ok(input) => A::receive::<
             <<<A::Wire as wire::Spec>::Receive as receive::Policy<A::Wire>>::Batch<'_>

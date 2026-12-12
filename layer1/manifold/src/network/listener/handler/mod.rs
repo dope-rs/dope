@@ -3,7 +3,10 @@ use std::{pin, time};
 
 use crate::network::conn::pool::recv::input;
 use crate::network::conn::slot::types::CloseGate;
-use dope_core::driver::{self, Seed, route::Identity, schedule::clock};
+use dope_core::{
+    driver::{self, Seed, route::Identity, schedule::clock},
+    io::socket,
+};
 use dope_net::link::egress::data;
 use o3::{base::time::Positive, buffer::bytes, mem::slot};
 
@@ -12,13 +15,71 @@ use crate::network::{
     wire,
 };
 use crate::{
-    app::receive,
-    network::listener::{Context, conn, native},
+    app::{env::quota, receive},
+    network::listener::{Context, conn, native, runtime::accept::capture},
 };
 
 pub mod events;
 pub mod failures;
 pub(in crate::network::listener) mod raw;
+mod sealed;
+
+pub(crate) use sealed::Sealed;
+
+pub trait Demand: Sealed<()> {
+    type Input<'p>;
+}
+
+impl Demand for () {
+    type Input<'p> = ();
+}
+
+impl Demand for IpAddr {
+    type Input<'p> = &'p IpAddr;
+}
+
+pub trait For<F>: Demand + Sealed<F> {
+    type Capture: capture::Capture<Demand = Self>;
+
+    fn select<'d, ID: Identity + 'd>(
+        quota: <F as quota::Family>::Quota<'d, ID>,
+    ) -> Selected<'d, ID, Self::Capture>
+    where
+        F: quota::Family;
+}
+
+type Selected<'d, ID, C> = (
+    <C as capture::Capture>::Select,
+    Option<<C as capture::Capture>::Book<'d, ID>>,
+);
+
+impl For<socket::Unix> for () {
+    type Capture = capture::Plain;
+
+    fn select<'d, ID: Identity + 'd>((): ()) -> Selected<'d, ID, capture::Plain> {
+        ((), None)
+    }
+}
+
+impl For<socket::Inet> for () {
+    type Capture = capture::Dynamic;
+
+    fn select<'d, ID: Identity + 'd>(
+        quota: capture::Limits<'d, ID>,
+    ) -> Selected<'d, ID, capture::Dynamic> {
+        (quota.capture, quota.peers)
+    }
+}
+
+impl For<socket::Inet> for IpAddr {
+    type Capture = capture::Addressed;
+
+    fn select<'d, ID: Identity + 'd>(
+        quota: capture::Limits<'d, ID>,
+    ) -> Selected<'d, ID, capture::Addressed> {
+        ((), quota.peers)
+    }
+}
 
 /// Listener-owned bounds for one admitted connection generation.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -120,6 +181,9 @@ pub enum Drain {
     Pending,
 }
 
+type Incoming<'call, 'w, 'd, W, M, P, I> =
+    <<M as input::Mode<W>>::Kind as input::Kind<W>>::Value<'call, 'w, 'd, P, I>;
+
 pub trait Application<'w, 'd: 'w, ID: Identity>: Sized {
     type Conn;
     type Build: failures::Build<Self>;
@@ -140,7 +204,7 @@ pub trait Application<'w, 'd: 'w, ID: Identity>: Sized {
     type Input: receive::Mode<Self::Wire>;
     const RETENTION: <Self::Input as receive::Mode<Self::Wire>>::Limit =
         <Self::Input as receive::Mode<Self::Wire>>::NONE;
-    const PEER_ADDRESS: bool = false;
+    type Peer: Demand;
     const NOTIFY: bool = false;
     const TIMING: Timing = Timing::Disabled;
 
@@ -152,12 +216,7 @@ pub trait Application<'w, 'd: 'w, ID: Identity>: Sized {
         self: pin::Pin<&mut Self>,
         state: &mut Self::Conn,
         conn: Context<'_, 'w, 'd, ID, Self>,
-        input: <<Self::Input as input::Mode<Self::Wire>>::Kind as input::Kind<Self::Wire>>::Value<
-            'call,
-            'w,
-            'd,
-            I,
-        >,
+        input: Incoming<'call, 'w, 'd, Self::Wire, Self::Input, ID::Path, I>,
         driver: &mut driver::Local<'d>,
     ) -> <<Self::Input as input::Mode<Self::Wire>>::Kind as input::Kind<Self::Wire>>::Completion<
         'call,
@@ -187,8 +246,8 @@ pub trait Application<'w, 'd: 'w, ID: Identity>: Sized {
     fn connection(
         self: pin::Pin<&Self>,
         seed: &Seed,
-        peer: Option<&IpAddr>,
-        receive: &<Self::Input as receive::Resources>::Authority<'d>,
+        peer: <Self::Peer as Demand>::Input<'_>,
+        receive: &<Self::Input as receive::Resources>::Authority<'d, ID::Path>,
     ) -> Result<Self::Conn, Self::Build>;
 
     fn deadline(self: pin::Pin<&Self>, _: clock::Clock<'_, 'd>) -> Option<clock::Deadline<'d>> {

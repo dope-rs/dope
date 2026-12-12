@@ -47,7 +47,10 @@ fn wait_keeps_deadlines() {
         let release = Gate::new();
         let received = Gate::new();
         let closed = Gate::new();
-        let layout = topology::Layout::<KeyTag<0>, receive::Borrowed>::new(Capacity::fixed::<1>());
+        let layout = topology::Layout::<
+            KeyTag<0>,
+            receive::Delivery<receive::Borrowed, false, false>,
+        >::new(Capacity::fixed::<1>());
         let settings = layout
             .include_in(Needs::new())
             .expect("listener resources")
@@ -56,7 +59,7 @@ fn wait_keeps_deadlines() {
         Executor::audit(
             settings,
             [<FrameworkTag<kind::Any> as Tag>::ROUTE],
-            |core| {
+            |core, domains, seed| {
                 let config = config::Prepared {
                     connections: Capacity::fixed::<1>(),
                     per_ip: None,
@@ -100,10 +103,10 @@ fn wait_keeps_deadlines() {
                     };
                     let watch = listener::Watch::new();
                     let prepared = install
-                        .prepare::<_, _, _>(hash, core.driver())
+                        .prepare::<_, _, _>(hash, core.driver(), common::route(seed))
                         .expect("listener installation");
                     let server = prepared
-                        .build(app, &watch, core.driver())
+                        .build(app, &watch, core.driver(), domains)
                         .expect("listener installation");
 
                     let addr = server.local_addr();
@@ -165,7 +168,10 @@ fn shutdown_keeps_deadline() {
     let received = Gate::new();
     let closed = Gate::new();
     let faults = Trace::new();
-    let setup = Listener::<receive::Borrowed>::new::<1>(Default::default()).direct(1);
+    let setup = Listener::<receive::Delivery<receive::Borrowed, false, false>>::new::<1>(
+        Default::default(),
+    )
+    .direct(1);
     let (logic, wire) = (
         script::App {
             faults: &faults,
@@ -183,7 +189,7 @@ fn shutdown_keeps_deadline() {
     let (result, _reports) = {
         let mut reports = Reports::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
         let result = Executor((), config)
-            .try_run(&mut reports, |session| {
+            .try_run(&mut reports, |session, domains, seed| {
                 let watch = listener::Watch::new();
                 let native = setup
                     .try_build::<KeyTag<0>, _, Bundle<Tcp, Wire, Profile>, _>(
@@ -191,6 +197,8 @@ fn shutdown_keeps_deadline() {
                         wire,
                         &watch,
                         session.driver(),
+                        common::route(seed),
+                        domains,
                     )
                     .map_err(Failure::Install)?;
                 PROPAGATE

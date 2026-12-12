@@ -8,6 +8,7 @@ use dope_test::harness::{
 };
 
 pub mod common;
+use common::First;
 
 use std::{net::Ipv4Addr, rc::Rc, task::Poll};
 
@@ -25,13 +26,17 @@ fn reuses_after_late_error() {
     let plan = Plan::<Tcp, Wire>::new(Capacity::fixed::<1>(), ());
     let Runtime(executor, mut reports) = Runtime::try_new(&plan).expect("client runtime");
     executor
-        .try_run(&mut reports, move |core| {
+        .try_run(&mut reports, move |core, _: &mut (), seed| {
             let store = plan
                 .try_build(core.driver().storage())
                 .expect("client port storage");
             {
                 let port = store
-                    .machine_in(Local::new(Rc::clone(&state)), core.driver())
+                    .machine_in(
+                        Local::new(Rc::clone(&state)),
+                        core.driver(),
+                        First::key(seed),
+                    )
                     .expect("late-error connector must be constructed");
                 let driven = PROPAGATE
                     .run(

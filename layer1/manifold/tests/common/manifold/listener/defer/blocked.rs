@@ -1,5 +1,4 @@
 use dope_core::driver::receive::Target;
-use std::net::IpAddr;
 use {
     crate::common::Buffer,
     dope_core::driver::{
@@ -8,9 +7,9 @@ use {
         route::{Identity, table::conn::Capacity},
     },
     dope_manifold::{
-        app::receive::{Borrowed, Outcome},
+        app::receive::{Borrowed, Delivery, Failure, Outcome},
         network::{
-            conn::{egress::exec::Fallible, pool::recv::storage},
+            conn::{Cause, egress::exec::Fallible, pool::recv::storage},
             listener::handler::{Application, events, failures},
             wire::{
                 self, failure, open,
@@ -42,6 +41,17 @@ pub struct State {
     pub attempts: Gate,
     pub release: Gate,
     pub seen: Cell<Vec<Seen>>,
+    pub truncated: Cell<bool>,
+}
+
+#[derive(Debug)]
+pub struct Truncated;
+
+impl failure::Errors<failure::Terminal> for Wire {
+    type Error<'d>
+        = Truncated
+    where
+        Self: 'd;
 }
 
 pub struct Wire(Rc<State>);
@@ -112,7 +122,7 @@ impl receive::Policy<Wire> for Recv {
     where
         'd: 'w;
     type Native<'w, 'd>
-        = receive::Chunk<'w, 'd, Wire, mode::Disabled>
+        = receive::Chunk<'w, 'd, Wire, crate::common::Open, mode::Disabled>
     where
         'd: 'w;
     type Eof = eof::State;
@@ -154,7 +164,11 @@ impl eof::Eof<Wire> for Recv {
         end: terminal::Send<'_, 'd, terminal::Error<'w, Wire>, impl Target<'d>>,
     ) {
         wire.0.seen.push(Seen::Eof);
-        end.terminal(terminal::Terminal::Clean);
+        end.terminal(if wire.0.truncated.get() {
+            terminal::Terminal::Failed(terminal::Error::from_cause(Truncated))
+        } else {
+            terminal::Terminal::Clean
+        });
     }
 }
 
@@ -184,7 +198,7 @@ impl wire::Spec for Wire {
     where
         Self: 'd;
     type OpenFailure = failure::Never;
-    type TerminalFailure = failure::Never;
+    type TerminalFailure = failure::Possible;
     type Bootstrap = Self;
     type Receive = Recv;
 
@@ -201,8 +215,34 @@ impl wire::Spec for Wire {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum Reply {
+    Continue,
+    Close,
+    Fail,
+}
+
 pub struct App {
     pub(crate) retired: Gate,
+    pub(crate) reply: Reply,
+    pub(crate) causes: Rc<Cell<Vec<Cause>>>,
+}
+
+impl<'w, 'd: 'w, ID: Identity> failures::Policy<'w, 'd, App, ID> for Truncated {
+    fn open_failed(_: Pin<&mut App>, cause: failures::Open<'w, Wire>) {
+        if let failures::Open::Wire(cause) = cause {
+            cause.eliminate()
+        }
+    }
+
+    fn wire_failed(
+        _: Pin<&mut App>,
+        _: &mut (),
+        _: crate::common::Context<'_, 'w, 'd, ID, App>,
+        cause: terminal::Error<'w, Wire>,
+    ) {
+        assert!(matches!(cause.into_parts(), (Truncated, None)));
+    }
 }
 
 impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App {
@@ -210,20 +250,16 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App {
     type Build = convert::Infallible;
     type Wire = Wire;
     type Native = crate::common::Fixed;
-    type WireFailure = failures::Close;
+    type WireFailure = Truncated;
     type Activity = ();
     type Closing = events::Enabled;
     type Egress = Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
-    type Input = Borrowed;
+    type Input = Delivery<Borrowed, false, false>;
+    type Peer = ();
 
-    fn connection(
-        self: Pin<&Self>,
-        _: &Seed,
-        _: Option<&IpAddr>,
-        _: &(),
-    ) -> Result<Self::Conn, Self::Build> {
+    fn connection(self: Pin<&Self>, _: &Seed, (): (), _: &()) -> Result<Self::Conn, Self::Build> {
         Ok(())
     }
 
@@ -238,14 +274,23 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App {
         'w: 'call,
     {
         assert!(!chunk.as_ref().is_empty());
-        Outcome::Continue
+        match self.reply {
+            Reply::Continue => Outcome::Continue,
+            Reply::Close => Outcome::CloseAfter,
+            Reply::Fail => Outcome::Failed(Failure::Contract),
+        }
     }
 }
 
 impl<'w, 'd: 'w, ID: Identity> events::Closing<'w, 'd, ID, Self> for App {
     fn closing(self: Pin<&mut Self>, _: &mut (), end: events::End<'_, 'd, ID>) {
-        if let events::End::Retired(_) = end {
-            self.as_ref().get_ref().retired.hit();
+        let this = self.as_ref().get_ref();
+        match end {
+            events::End::Closing { cause, .. } => this.causes.push(cause),
+            events::End::Retired(conn) => {
+                this.causes.push(conn.cause());
+                this.retired.hit();
+            }
         }
     }
 }

@@ -37,12 +37,9 @@ static ALLOCATOR: Tracker = Tracker::new();
 #[test]
 fn reserves_independently() {
     Executor((), settings::Config::for_profile::<Throughput>())
-        .try_clean(|scope| {
-            let queue = mailbox::Domain::<Tcp, (), ()>::try_new(
-                capacity::Count::new(2),
-                &mut scope.driver().storage(),
-            )
-            .expect("attempt source");
+        .try_clean::<()>(|_, (), _| {
+            let queue = mailbox::Domain::<Tcp, (), ()>::try_new(capacity::Count::new(2))
+                .expect("attempt source");
             Tracker::no_alloc(|| {
                 let second = {
                     let first = queue.try_reserve().expect("first reservation");
@@ -92,13 +89,16 @@ fn idle(trace: &Trace) {
 fn capacity_mismatch() {
     let trace = Trace::default();
     Executor((), settings::Config::for_profile::<Throughput>())
-        .try_clean(|scope| {
-            let source = mailbox::Domain::<Tcp, (), ()>::try_new(
-                capacity::Count::new(1),
-                &mut scope.driver().storage(),
-            )
-            .expect("attempt source");
-            let result = attempt::prepare(&source, &trace, Capacity::fixed::<2>(), scope.driver());
+        .try_clean::<()>(|scope, (), seed| {
+            let source = mailbox::Domain::<Tcp, (), ()>::try_new(capacity::Count::new(1))
+                .expect("attempt source");
+            let result = attempt::prepare(
+                &source,
+                &trace,
+                Capacity::fixed::<2>(),
+                scope.driver(),
+                common::route(seed),
+            );
             let (error,) = match result {
                 Err(creation::Error::Attempt(error)) => Some((error,)),
                 _ => None,
@@ -121,7 +121,7 @@ fn cancel_before_reuse() {
         runtime,
         Mailbox::<(), (), KeyTag<0>>::new(capacity::Count::new(1)),
         [Id::fixed::<0>()],
-        |storage, sess| {
+        |storage, sess, _: &mut (), seed| {
             let source = storage.pinned().get_ref();
             let reserve = (source.try_reserve()).expect("first attempt");
             let lease = reserve.start(
@@ -129,8 +129,14 @@ fn cancel_before_reuse() {
                 StreamTarget::new(&Loopback(0).addr(), Default::default()),
             );
             {
-                let core = attempt::prepare(source, &trace, Capacity::fixed::<1>(), sess.driver())
-                    .expect("connector construction");
+                let core = attempt::prepare(
+                    source,
+                    &trace,
+                    Capacity::fixed::<1>(),
+                    sess.driver(),
+                    common::route(seed),
+                )
+                .expect("connector construction");
 
                 let start = clock::Deadline::from(sess.driver().driver_ref().clock().now());
                 let result = PROPAGATE.run(sess, core, (start, Duration::from_secs(2)), |app| {
@@ -164,16 +170,21 @@ fn cancel_retires_connected() {
         runtime,
         Mailbox::<(), (), KeyTag<0>>::new(capacity::Count::new(1)),
         [Id::fixed::<0>()],
-        |storage, session| {
+        |storage, session, _: &mut (), seed| {
             let source = storage.pinned().get_ref();
             let lease = source
                 .try_reserve()
                 .expect("attempt reservation")
                 .start((), StreamTarget::new(&address, Default::default()));
             let result = {
-                let engine =
-                    attempt::prepare(source, &trace, Capacity::fixed::<1>(), session.driver())
-                        .expect("connector construction");
+                let engine = attempt::prepare(
+                    source,
+                    &trace,
+                    Capacity::fixed::<1>(),
+                    session.driver(),
+                    common::route(seed),
+                )
+                .expect("connector construction");
 
                 PROPAGATE.run(session, engine, Duration::from_secs(2), |app| {
                     fibers::TEST
@@ -224,20 +235,22 @@ fn late_connect_retires() {
         let mut reports = Reports::<_>::new(runtime, [Id::fixed::<0>()]);
 
         Executor((), runtime)
-            .try_run(&mut reports, |session| {
-                let source = mailbox::Domain::<Tcp, (), ()>::try_new(
-                    capacity::Count::new(1),
-                    &mut session.driver().storage(),
-                )
-                .expect("attempt source");
+            .try_run(&mut reports, |session, _: &mut (), seed| {
+                let source = mailbox::Domain::<Tcp, (), ()>::try_new(capacity::Count::new(1))
+                    .expect("attempt source");
                 let lease = source
                     .try_reserve()
                     .expect("attempt reservation")
                     .start((), StreamTarget::new(&target, Default::default()));
                 {
-                    let engine =
-                        attempt::prepare(&source, &trace, Capacity::fixed::<1>(), session.driver())
-                            .expect("client machine");
+                    let engine = attempt::prepare(
+                        &source,
+                        &trace,
+                        Capacity::fixed::<1>(),
+                        session.driver(),
+                        common::route(seed),
+                    )
+                    .expect("client machine");
 
                     let start = clock::Deadline::from(session.driver().driver_ref().clock().now());
                     let due = start

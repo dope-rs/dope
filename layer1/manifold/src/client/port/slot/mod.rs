@@ -36,7 +36,7 @@ impl<'a, 'token, 'd, B, ID: Identity, K: Copy> Slot<'a, 'token, 'd, B, ID, K> {
         conn: conn::Id<'d, ID>,
         body: B,
         tag: K,
-        output: slot::raw::Vacant<'out, Self>,
+        output: slot::Vacant<'out, Self>,
     ) -> Result<Result<slot::Occupied<'out, Self>, B>, Rejected<B, error::Write>>
     where
         B: data::raw::Payload<'d>,

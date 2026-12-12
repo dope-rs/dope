@@ -226,7 +226,7 @@ impl<'a, 's, 'd, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize
             ptr::addr_of_mut!((*place).slots.0).write(last.index());
             ptr::addr_of_mut!((*place).arena).write(arena);
             ptr::addr_of_mut!((*place).lane).write(index);
-            slot::raw::Vacant::new(output).assume_init()
+            slot::raw::Init::assume_init(slot::Vacant::new(output))
         }
     }
 }

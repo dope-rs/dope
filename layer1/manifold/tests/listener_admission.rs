@@ -131,46 +131,50 @@ fn shutdown_cancels_tuning() {
     let config = One::driver();
     let config = config.expect("resolve listener cancellation driver settings");
 
-    Executor::audit(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE], |sess| {
-        let hash = random::HashState::new(sess.driver(), listener::Domain::DEFAULT);
+    Executor::audit(
+        config,
+        [<FrameworkTag<kind::Any> as Tag>::ROUTE],
+        |sess, domains, seed| {
+            let hash = random::HashState::new(sess.driver(), listener::Domain::DEFAULT);
 
-        let mut listener = One::config();
-        listener.stream = StreamConfig {
-            keep_alive: Some(option::Switch::On),
-            ..Default::default()
-        };
-        let install = listener::Install::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>, _>::new(
-            listener, Identity,
-        );
-        let logic = App::<false> {
-            trace: Rc::clone(&app),
-            gate: Gate::new(),
-        };
-        let watch = listener::Watch::new();
-        let prepared = install
-            .prepare::<_, _, _>(hash, sess.driver())
-            .expect("open cancellation listener");
-        let server = prepared
-            .build(logic, &watch, sess.driver())
-            .expect("open cancellation listener");
-        let addr = server.local_addr();
-        let result = PROPAGATE.run(
-            sess,
-            Cancel {
-                listener: server,
-                at: CancelAt::Tuning,
-                trace: Rc::clone(&disp),
-                gate: tuning.clone(),
-            },
-            Duration::from_secs(2),
-            |host| {
-                let peer = TcpStream::connect(addr).expect("connect cancellation peer");
-                host.reach(&tuning, 1);
-                assert!(matches!(peer.peer_addr(), Ok(observed) if observed == addr));
-            },
-        );
-        assert!(result.is_ok(), "run cancellation test application");
-    });
+            let mut listener = One::config();
+            listener.stream = StreamConfig {
+                keep_alive: Some(option::Switch::On),
+                ..Default::default()
+            };
+            let install = listener::Install::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>, _>::new(
+                listener, Identity,
+            );
+            let logic = App::<false> {
+                trace: Rc::clone(&app),
+                gate: Gate::new(),
+            };
+            let watch = listener::Watch::new();
+            let prepared = install
+                .prepare::<_, _, _>(hash, sess.driver(), common::route(seed))
+                .expect("open cancellation listener");
+            let server = prepared
+                .build(logic, &watch, sess.driver(), domains)
+                .expect("open cancellation listener");
+            let addr = server.local_addr();
+            let result = PROPAGATE.run(
+                sess,
+                Cancel {
+                    listener: server,
+                    at: CancelAt::Tuning,
+                    trace: Rc::clone(&disp),
+                    gate: tuning.clone(),
+                },
+                Duration::from_secs(2),
+                |host| {
+                    let peer = TcpStream::connect(addr).expect("connect cancellation peer");
+                    host.reach(&tuning, 1);
+                    assert!(matches!(peer.peer_addr(), Ok(observed) if observed == addr));
+                },
+            );
+            assert!(result.is_ok(), "run cancellation test application");
+        },
+    );
 
     assert_eq!(disp.accepts(), 1);
     assert_eq!(disp.tunings(), 1);
@@ -187,7 +191,9 @@ fn recovers_exhaustion() {
     };
     use dope_manifold::{app::receive, network::listener::topology::Layout};
 
-    let layout = Layout::<KeyTag<0>, receive::Borrowed>::new(Capacity::fixed::<1>());
+    let layout = Layout::<KeyTag<0>, receive::Delivery<receive::Borrowed, false, false>>::new(
+        Capacity::fixed::<1>(),
+    );
     let config = layout
         .include_in(Needs::new())
         .expect("listener resources")
@@ -205,7 +211,7 @@ fn recovers_exhaustion() {
         failures: &failures,
     };
     Executor((), config)
-        .try_run(&mut report, |session| {
+        .try_run(&mut report, |session, domains, seed| {
             let hash = random::HashState::new(session.driver(), listener::Domain::DEFAULT);
             let mut config = One::config();
             config.stream = StreamConfig::default();
@@ -218,10 +224,10 @@ fn recovers_exhaustion() {
             };
             let watch = listener::Watch::new();
             let prepared = install
-                .prepare::<_, _, _>(hash, session.driver())
+                .prepare::<_, _, _>(hash, session.driver(), common::route(seed))
                 .expect("listener installation");
             let server = prepared
-                .build(logic, &watch, session.driver())
+                .build(logic, &watch, session.driver(), domains)
                 .expect("listener installation");
             let addr = server.local_addr();
             let start = session.driver().driver_ref().clock().now().into();

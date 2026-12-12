@@ -30,7 +30,11 @@ use dope_core::driver::{
         clock,
     },
 };
-use o3::{base::marker::ThreadBound, buffer, mem::rc};
+use o3::{
+    base::marker::ThreadBound,
+    buffer::{self, storage::provided},
+    mem::rc,
+};
 
 pub struct Retained;
 
@@ -151,14 +155,15 @@ where
         <N::Codec as codec::Codec>::Storage<
             codec::Source<
                 'd,
-                <<N::Codec as codec::Codec>::Staging as staging::Seal>::Buf<'d>,
-                Chunk<'w, 'd, W>,
+                <<N::Codec as codec::Codec>::Staging as staging::Seal>::Buf<'d, ID::Path>,
+                Chunk<'w, 'd, W, Self::Bill>,
             >,
         >,
-        <N::Codec as codec::Codec>::State<'d>,
+        <N::Codec as codec::Codec>::State<'d, ID::Path>,
     );
     type Pending = response::raw::Pending<N::Pending>;
-    type Storage = staging::Storage<'d, N::Codec>;
+    type Storage = staging::Storage<'d, N::Codec, ID::Path>;
+    type Bill = provided::raw::Paid<ID::Path>;
     const RESUMABLE: bool = true;
 
     fn wake(conn: &mut session::Connection<'w, 'd, ID, N, W>) -> task::Poll<()> {
@@ -186,7 +191,7 @@ where
         now: clock::Moment<'d>,
     ) -> Result<&'phase mut conn::Attached<'d, session::Connection<'w, 'd, ID, N, W>>, rc::Error>
     {
-        let stage: <<N::Codec as codec::Codec>::Staging as staging::Seal>::Buf<'d> =
+        let stage: <<N::Codec as codec::Codec>::Staging as staging::Seal>::Buf<'d, ID::Path> =
             TryFrom::try_from(&storage.pool)?;
         let codec = app.codec();
         let source = codec::Source::new(stage);
@@ -211,14 +216,14 @@ where
             .map_err(creation::Error::Config)?;
         Ok((
             retained,
-            buffer::raw::Policy::available(storage.budget).into(),
+            buffer::raw::Policy::available(storage.budget.any()).into(),
         ))
     }
 
     fn receive<'turn, const FRESH: bool>(
         mut active: super::Active<'_, 'w, 'd, ID, N, W>,
         ingress: super::Ingress<'_, '_, 'w, 'd, ID, W>,
-        chunk: Chunk<'w, 'd, W>,
+        chunk: Chunk<'w, 'd, W, Self::Bill>,
         receipt: <N::Observation as session::Observation<'d, N, N::ConnState, ID>>::Receipt,
         mut work: Work<'turn, 'd>,
         output: Destination<'_, 'd, N::Send, ID>,

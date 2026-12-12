@@ -1,13 +1,12 @@
 use dope_core::driver::receive::Target;
 use std::mem::MaybeUninit;
-use std::net::IpAddr;
 use {
     crate::common::Buffer,
     dope_core::driver::{self, Seed, route::Identity},
     dope_manifold::{
-        app::receive::{Borrowed, Outcome},
+        app::receive::{Borrowed, Delivery, Outcome},
         network::{
-            conn::egress::exec::Fallible,
+            conn::{Stated, egress::exec::Fallible},
             listener::{
                 conn::write::{self, error},
                 handler::{Application, events, failures},
@@ -111,7 +110,7 @@ where
         Preamble<F>: 'w,
         'd: 'w;
     type Native<'w, 'd>
-        = receive::Chunk<'w, 'd, Preamble<F>, mode::Disabled>
+        = receive::Chunk<'w, 'd, Preamble<F>, crate::common::Open, mode::Disabled>
     where
         Preamble<F>: 'w,
         'd: 'w;
@@ -239,15 +238,11 @@ where
     type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
-    type Input = Borrowed;
+    type Input = Delivery<Borrowed, false, false>;
+    type Peer = ();
     const NOTIFY: bool = true;
 
-    fn connection(
-        self: Pin<&Self>,
-        _: &Seed,
-        _: Option<&IpAddr>,
-        _: &(),
-    ) -> Result<Self::Conn, Self::Build> {
+    fn connection(self: Pin<&Self>, _: &Seed, (): (), _: &()) -> Result<Self::Conn, Self::Build> {
         Ok(0)
     }
 
@@ -311,7 +306,7 @@ where
             events::Wake::Sent => {
                 let sent = state;
                 if usize::from(*sent) == self.frames.len() {
-                    conn.close_after();
+                    conn.close_after(Stated::Handler);
                 }
             }
             events::Wake::Eof(end) => {
@@ -327,7 +322,7 @@ where
     F: for<'a> Fn(Event<'a>) + Clone + Unpin + 'd,
 {
     fn closing(self: Pin<&mut Self>, _: &mut u8, end: events::End<'_, 'd, ID>) {
-        if let events::End::Closing(_) = end {
+        if let events::End::Closing { .. } = end {
             self.get_mut().gate.hit();
         }
     }

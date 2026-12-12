@@ -53,7 +53,7 @@ impl<'d> Queue<'d> {
         // SAFETY: this healthy or probing member has no retry. Its absence leaves
         // one slot in the heap allocated for exactly the same domain.
         unsafe {
-            heap::raw::Source::append(&mut self.retries, (key, deadline));
+            heap::raw::View::new(&mut self.retries).append((key, deadline));
         }
         member.get_mut().health.phase = Phase::Backoff;
         Update::Applied
@@ -71,7 +71,7 @@ impl<'d> Queue<'d> {
             let position = unsafe { self.retries.position(key) };
             // SAFETY: the same Backoff proof retains this exact live reverse position.
             unsafe {
-                heap::raw::Source::remove(&mut self.retries, position as usize);
+                heap::raw::View::new(&mut self.retries).remove(position);
             }
             member.get_mut().health.phase = Phase::Exhausted;
         }
@@ -105,7 +105,7 @@ impl<'d> Queue<'d> {
             return Ok(());
         }
         // SAFETY: the observed minimum belongs to this initialized heap prefix.
-        let key = unsafe { heap::raw::Source::remove(&mut self.retries, 0) }.0;
+        let key = unsafe { heap::raw::View::new(&mut self.retries).remove(0) }.0;
         // SAFETY: this retry retained an occupied, unlinked member in the corresponding set.
         // The exclusive loans cover removal and promotion without any application call.
         let (entry, ()) =

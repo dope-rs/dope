@@ -94,7 +94,7 @@ where
             return None;
         }
         // SAFETY: removal consumes this exact minimum and updates the same reverse map.
-        let (index, due) = unsafe { heap::raw::Source::remove(&mut self.deadlines, 0) };
+        let (index, due) = unsafe { heap::raw::View::new(&mut self.deadlines).remove(0) };
         // SAFETY: this exact Pool's heap retained the admitted physical position.
         let access = unsafe { oneshot::raw::Access::new(self, index) };
         Some(match oneshot::raw::Entry::try_new(access, due.epoch()) {
@@ -169,16 +169,13 @@ where
         // SAFETY: only an empty pool slot reaches this point. Prior releases removed
         // its deadline and the paired heap has exactly the slot allocation's capacity.
         unsafe {
-            heap::raw::Source::append(
-                position.deadlines,
-                (
-                    position.index,
-                    routes::Due::Connect {
-                        epoch: local.parts().epoch(),
-                        at: request.connect_deadline,
-                    },
-                ),
-            );
+            heap::raw::View::new(position.deadlines).append((
+                position.index,
+                routes::Due::Connect {
+                    epoch: local.parts().epoch(),
+                    at: request.connect_deadline,
+                },
+            ));
         }
         vacant.insert(oneshot::raw::Cell {
             authority: Some(unsafe { request.authority.as_ptr().read() }),

@@ -7,7 +7,7 @@ use o3::{base::cell::region, buffer::storage::Shared};
 
 use dope_core::driver::{
     self,
-    route::{self, Identity, KeyTag, table::conn::Capacity},
+    route::{self, Identity, KeyTag, lease, table::conn::Capacity},
     settings::{self, claim, errors},
     storage,
 };
@@ -82,6 +82,7 @@ impl Attempt {
         source: &'source mailbox::Domain<'d, tcp::Tcp, (), (), ID>,
         binding: B,
         driver: &mut driver::Local<'d>,
+        seed: region::Seed<'d, ID::Path>,
     ) -> Result<Started<'source, 'w, 'd, ID, N, E>, Failure<'d, ID>>
     where
         E: env::Spec<Transport = tcp::Tcp>,
@@ -102,6 +103,7 @@ impl Attempt {
                 Config::default(),
                 None,
             ),
+            lease::Claim::new(seed.split().1).0,
             driver,
         )
         .map_err(Failure::Engine)?;
@@ -124,6 +126,8 @@ impl<O, C, ID: Identity> Mailbox<O, C, ID> {
 }
 
 impl<O, C, ID: Identity> settings::Resource for Mailbox<O, C, ID> {
+    type Domains = ();
+
     fn include_in(&self, needs: claim::Needs) -> Result<claim::Needs, errors::Claim> {
         needs.include(claim::Claim::new(settings::Routes::singleton::<ID>()))
     }
@@ -142,13 +146,13 @@ impl<O, C, ID: Identity> storage::Create for Mailbox<O, C, ID> {
 
     fn try_build<'p, 'd>(
         self,
-        mut context: storage::Context<'_, 'd>,
+        _: storage::Context<'_, 'd>,
     ) -> Result<Self::Output<'p, 'd>, Self::Error>
     where
         Self: 'd,
         'd: 'p,
     {
-        mailbox::Domain::try_new(self.capacity, &mut context)
+        mailbox::Domain::try_new(self.capacity)
     }
 }
 
@@ -214,6 +218,7 @@ pub(crate) fn prepare<'source: 'w, 'w, 'd: 'w, C, O, N>(
     app: N,
     capacity: Capacity,
     driver: &mut driver::Local<'d>,
+    seed: region::Seed<'d, crate::common::Path>,
 ) -> Result<Client<'source, 'w, 'd, KeyTag<0>, N, C, O>, creation::Error>
 where
     N: app::Owned<'w, 'd, wire::Identity, Continuation = resume::Complete>,
@@ -228,6 +233,7 @@ where
             Config::default(),
             None,
         ),
+        lease::Claim::new(seed.split().1).0,
         driver,
     )
 }
@@ -238,6 +244,7 @@ impl<'test, F> Observe<'test, F> {
         trace: &'test Trace,
         invoke: F,
         driver: &mut driver::Local<'d>,
+        seed: region::Seed<'d, crate::common::Path>,
     ) -> Result<Client<'source, 'w, 'd, KeyTag<0>, Self, C, O>, creation::Error>
     where
         Self: 'w,
@@ -248,6 +255,7 @@ impl<'test, F> Observe<'test, F> {
             Self { invoke, trace },
             Capacity::fixed::<1>(),
             driver,
+            seed,
         )
     }
 }
@@ -292,7 +300,7 @@ impl<'w, 'd: 'w, F> app::Owned<'w, 'd, wire::Identity> for Observe<'_, F> {
     fn chunk(
         &mut self,
         _: conn::Id<'d, KeyTag<0>>,
-        chunk: Chunk<'w, 'd, wire::Identity>,
+        chunk: Chunk<'w, 'd, wire::Identity, crate::common::Open>,
         _: &mut region::Token<region::Identity<'d>>,
     ) -> Result<(), receive::Failure> {
         drop(chunk);

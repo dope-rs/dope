@@ -16,6 +16,7 @@ use crate::net::port::table::channel::Quiescence;
 use dope::core;
 use dope::core::driver::route::Identity;
 use dope::core::driver::route::KeyTag;
+use dope::core::driver::route::lease;
 use dope::core::driver::schedule;
 use dope::core::driver::schedule::app::Work;
 use dope::core::driver::schedule::clock;
@@ -55,6 +56,7 @@ use dope::net;
 use o3::base::cell::region;
 use o3::buffer::resident;
 use o3::buffer::storage;
+use o3::buffer::storage::provided;
 use o3::mem::slot;
 use std::mem;
 use std::ops::ControlFlow;
@@ -97,7 +99,8 @@ type Completion<'a, 'scope, 'w, 'd, T, W, ID> =
     attempt::Completion<'a, 'd, ID, &'scope Attempts<'w, 'd, T, W, ID>>;
 
 pub struct Port<'w, 'd: 'w, T: net::Transport, W: wire::Spec, ID: Identity = KeyTag<0>> {
-    conns: Table<'d, Chunk<'w, 'd, W>, terminal::Error<'w, W>, conn::Id<'d, ID>>,
+    conns:
+        Table<'d, Chunk<'w, 'd, W, provided::raw::Open>, terminal::Error<'w, W>, conn::Id<'d, ID>>,
     pending: Attempts<'w, 'd, T, W, ID>,
 }
 
@@ -109,25 +112,28 @@ impl<'w, 'd, T: net::Transport, W: wire::Spec, ID: Identity> Port<'w, 'd, T, W, 
     pub fn machine<'scope>(
         &'scope self,
         driver: &mut driver::Local<'d>,
+        key: region::Seed<'d, (ID::Path, ())>,
     ) -> Result<Machine<'scope, 'w, 'd, ID, T, W>, creation::Error>
     where
         ID: 'd,
         W: wire::Spec + 'd,
         W::Runtime<'w, 'd, ID>: Default,
     {
-        self.machine_in(domain::Local::new(Default::default()), driver)
+        self.machine_in(domain::Local::new(Default::default()), driver, key)
     }
 
     pub fn machine_in<'scope, R>(
         &'scope self,
         endpoint: R,
         driver: &mut driver::Local<'d>,
+        key: region::Seed<'d, (ID::Path, ())>,
     ) -> Result<Machine<'scope, 'w, 'd, ID, T, W>, creation::Error>
     where
         ID: 'd,
         W: wire::Spec + 'd,
         R: change::Prepare<'w, 'd, ID, W>,
     {
+        let (route, _) = lease::Claim::new(key);
         engine::Machine::prepare(
             endpoint,
             ((), failures::Root, self),
@@ -138,6 +144,7 @@ impl<'w, 'd, T: net::Transport, W: wire::Spec, ID: Identity> Port<'w, 'd, T, W, 
                 Default::default(),
                 None,
             ),
+            route,
             driver,
         )
     }
@@ -348,7 +355,7 @@ impl<'w, 'd: 'w, T: net::Transport, W: wire::Spec + 'd, ID: Identity + 'd> Owned
     fn chunk(
         &mut self,
         id: conn::Id<'d, ID>,
-        chunk: Chunk<'w, 'd, W>,
+        chunk: Chunk<'w, 'd, W, provided::raw::Open>,
         region: &mut region::Token<region::Identity<'d>>,
     ) -> Result<(), receive::Failure> {
         match self.conns.channel().push(id, chunk, region) {

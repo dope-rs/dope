@@ -2,7 +2,7 @@ use crate::{
     app::{env, receive},
     network::{
         conn::{
-            Cause,
+            Stated,
             egress::{self, credit, exec, metadata, reserve::error, storage::Storage},
             pool::{self, recv::storage, send},
         },
@@ -23,9 +23,12 @@ use dope_core::{
         },
     },
     executor::{self, drive, root, session},
-    io::event::net::accept,
+    io::{event::net::accept, socket},
 };
-use dope_net::link::egress::{data, lane};
+use dope_net::{
+    Transport,
+    link::egress::{data, lane},
+};
 use dope_runtime::random;
 use egress::IOV_CAP;
 use o3::{
@@ -35,8 +38,8 @@ use o3::{
 };
 use runtime::{Dispatch, Owner};
 use std::{
-    cell::Cell, convert::Infallible, marker::PhantomData, mem::MaybeUninit, net, ops::ControlFlow,
-    pin, task::Poll,
+    cell::Cell, convert::Infallible, marker::PhantomData, mem::MaybeUninit, ops::ControlFlow, pin,
+    task::Poll,
 };
 
 pub use runtime::install::Install;
@@ -53,8 +56,15 @@ pub mod topology;
 mod writer;
 
 use handler::{Application, events::Select};
+use runtime::accept::capture::Capture;
 
+pub(crate) use runtime::accept::capture::Limits;
+
+type Socket<E> = <<E as env::Spec>::Transport as Transport>::Prepared;
 type Send<'w, 'd, ID, A> = <<A as Application<'w, 'd, ID>>::Activity as Select<A>>::Send;
+type Local<E> = <Socket<E> as socket::Prepared>::Local;
+type Captured<'w, 'd, ID, A, E> =
+    <<A as Application<'w, 'd, ID>>::Peer as handler::For<Socket<E>>>::Capture;
 type Payload<B> = Either<raw::Owned, B>;
 type Body<'a, B, K> = slot::Occupied<'a, (B, MaybeUninit<K>)>;
 type Reserve<M> = <M as exec::Mode>::Reserve<{ memory::WRITE_BUF_CAP }>;
@@ -85,12 +95,15 @@ type Context<'a, 'w, 'd, ID, A> = conn::Ctx<
     'a,
     'w,
     'd,
-    ID,
-    <A as handler::Application<'w, 'd, ID>>::Wire,
-    <A as handler::Application<'w, 'd, ID>>::Egress,
-    <A as handler::Application<'w, 'd, ID>>::EgressTag,
-    <A as handler::Application<'w, 'd, ID>>::EgressMode,
-    Connection<'w, 'd, ID, A>,
+    conn::Bundle<
+        'd,
+        ID,
+        <A as handler::Application<'w, 'd, ID>>::Wire,
+        <A as handler::Application<'w, 'd, ID>>::Egress,
+        <A as handler::Application<'w, 'd, ID>>::EgressTag,
+        <A as handler::Application<'w, 'd, ID>>::EgressMode,
+        Connection<'w, 'd, ID, A>,
+    >,
 >;
 
 type Record<'w, 'd, A, ID> = conn::State<'d, ID, <A as handler::Application<'w, 'd, ID>>::Conn>;
@@ -164,14 +177,15 @@ pub struct Listener<'watch, 'w, 'd: 'w, ID: Identity + 'd, A, E>
 where
     A: handler::Application<'w, 'd, ID>,
     E: env::Spec<Wire = A::Wire>,
+    A::Peer: handler::For<Socket<E>>,
 {
     owner: Owner<'w, 'd, ID, A>,
     #[pin]
     pub(crate) app: A,
-    receive_authority: <A::Input as receive::Resources>::Authority<'d>,
+    receive_authority: <A::Input as receive::Resources>::Authority<'d, ID::Path>,
     #[pin]
-    accept: Accept<'watch, 'd, ID, A::Native>,
-    bound_addr: net::SocketAddr,
+    accept: Accept<'watch, 'd, ID, A::Native, Captured<'w, 'd, ID, A, E>>,
+    bound_addr: Local<E>,
     schedule: runtime::Schedule,
     env: crate::Family<(E, ID)>,
 }
@@ -181,6 +195,7 @@ impl<'w, 'd, ID: Identity, A, E> executor::raw::Layout<'d> for Listener<'_, 'w, 
 where
     A: handler::Application<'w, 'd, ID>,
     E: env::Spec<Wire = A::Wire>,
+    A::Peer: handler::For<Socket<E>>,
 {
     type Scope = PhantomData<ID>;
     type ParkPlan = ();
@@ -190,6 +205,7 @@ impl<'watch, 'w, 'd, ID: Identity, A, E> Listener<'watch, 'w, 'd, ID, A, E>
 where
     A: handler::Application<'w, 'd, ID>,
     E: env::Spec<Wire = A::Wire>,
+    A::Peer: handler::For<Socket<E>>,
 {
     pub(crate) fn flush(
         self: pin::Pin<&mut Self>,
@@ -219,7 +235,7 @@ where
         }
     }
 
-    pub const fn local_addr(&self) -> net::SocketAddr {
+    pub const fn local_addr(&self) -> Local<E> {
         self.bound_addr
     }
 
@@ -294,11 +310,11 @@ where
         Ok(())
     }
 
-    pub fn close(&self, id: conn::Id<'d, ID>) {
+    pub fn close(&self, id: conn::Id<'d, ID>, cause: Stated) {
         let pool = &self.owner.pool;
         let key = id.key();
         if let Some(conn) = pool.slab.get(key.parts()) {
-            conn.io().close(Cause::Handler);
+            conn.io().close(cause.into());
             pool.pending.bound(key).wake();
         }
     }
@@ -408,6 +424,7 @@ where
     'd: 'step,
     A: handler::Application<'w, 'd, ID>,
     E: env::Spec<Wire = A::Wire>,
+    A::Peer: handler::For<Socket<E>>,
 {
     pub(in crate::network::listener) inner: pin::Pin<&'step mut Listener<'watch, 'w, 'd, ID, A, E>>,
 }
@@ -416,6 +433,7 @@ impl<'watch, 'w, 'd, ID: Identity, A, E> Control<'_, 'watch, 'w, 'd, ID, A, E>
 where
     A: handler::Application<'w, 'd, ID>,
     E: env::Spec<Wire = A::Wire>,
+    A::Peer: handler::For<Socket<E>>,
 {
     pub fn watch(&self) -> &'watch Watch<'d> {
         self.inner.watch()
@@ -438,10 +456,10 @@ where
         raw::view(self)
     }
 
-    pub fn close_after(&mut self, id: conn::Id<'d, ID>) {
+    pub fn close_after(&mut self, id: conn::Id<'d, ID>, cause: Stated) {
         let this = self.inner.as_mut().project();
         if let Some(entry) = this.owner.pool.slab.access().get(id.key().parts()) {
-            entry.close_after(Cause::Handler);
+            entry.close_after(cause.into());
             entry.io().wake_target().wake();
         }
     }
@@ -464,7 +482,7 @@ where
         entry.io().wake_target().wake();
     }
 
-    pub fn close(&self, id: conn::Id<'d, ID>) {
-        self.inner.as_ref().get_ref().close(id);
+    pub fn close(&self, id: conn::Id<'d, ID>, cause: Stated) {
+        self.inner.as_ref().get_ref().close(id, cause);
     }
 }

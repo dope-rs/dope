@@ -25,7 +25,9 @@ fn updates_pinned_stream() {
     let updated = Rc::new(Cell::new((0, true)));
     let mut stores = pin!(fixed::Slab::<'_, Pinned, 1, Domain>::new());
     Tracker::no_alloc(|| {
-        region::Token::scope_pinned(stores.as_mut(), |token, source| {
+        region::Seed::scope(&mut stores, |seed, source| {
+            let token = seed.token();
+            let source = source.as_mut();
             let mut stores = Scope::new(source, token);
             let (task, mut member) = stores.admit().expect("stream slot").insert(Pinned {
                 address: Cell::new(None),
@@ -48,7 +50,7 @@ fn deferred_completion() {
     {
         let config = Config::for_profile::<profile::Tasks>();
         Executor((), config)
-            .try_clean(|core| {
+            .try_clean::<()>(|core, (), _| {
                 let (_, context, schedule) = core.split();
                 let turn = schedule.begin_at(Sample::new(Instant::now()));
                 let driver = context.context();
@@ -57,7 +59,9 @@ fn deferred_completion() {
                 let drops = Rc::new(Cell::new(0));
                 let mut slab = pin!(fixed::Slab::<'_, Deferred, 1, Domain>::new());
                 Tracker::no_alloc(|| {
-                    region::Token::scope_pinned(slab.as_mut(), |token, source| {
+                    region::Seed::scope(&mut slab, |seed, source| {
+                        let token = seed.token();
+                        let source = source.as_mut();
                         let mut slab = Scope::new(source, token);
                         for (complete, take) in [(false, false), (true, false), (true, true)] {
                             observed.set((0, true));

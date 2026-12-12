@@ -7,7 +7,7 @@ use dope_core::{
     dope_sys::io::file::{self, metadata},
     driver::{
         result::SubmitError,
-        route::{Identity, lease, table},
+        route::{Identity, table},
         schedule::ready::wake,
         settings::{self, claim, errors},
     },
@@ -94,7 +94,7 @@ impl<'d> Read<Release<Buffer<'d>>> {
         length: transfer::NonZero,
         offset: fs::Offset,
     ) -> Result<Self, storage::AllocError<credit::Error>> {
-        let output = storage::Owned::try_allocate(budget, length.widen().get())?;
+        let output = storage::Owned::try_allocate(*budget, length.widen().get())?;
         Ok(Self {
             file,
             output: Lease::open(Release::default(), output),
@@ -196,8 +196,17 @@ pub enum SizeError {
 pub enum CreateError {
     Capacity(table::Invalid),
     Allocation(alloc::Error),
-    Route(lease::Error),
-    Bound,
+}
+
+pub struct Storage<'d, ID: Identity, R: Return = Release<Buffer<'d>>> {
+    port: Port<'d, R>,
+    route: crate::Family<ID>,
+}
+
+impl<'d, ID: Identity, R: Return> Storage<'d, ID, R> {
+    pub fn port(&self) -> &Port<'d, R> {
+        &self.port
+    }
 }
 
 /// One route and its positive request capacity, shared by planning and storage.
@@ -215,14 +224,19 @@ impl<ID: Identity> Layout<ID> {
         })
     }
 
-    pub fn try_port<'d, R: Return<Item: buffer::raw::Target>>(
+    pub fn try_storage<'d, R: Return<Item: buffer::raw::Target>>(
         &self,
-    ) -> Result<Port<'d, R>, CreateError> {
-        Port::try_new(self.capacity)
+    ) -> Result<Storage<'d, ID, R>, CreateError> {
+        Ok(Storage {
+            port: Port::try_new(self.capacity)?,
+            route: self.route,
+        })
     }
 }
 
 impl<ID: Identity> settings::Resource for Layout<ID> {
+    type Domains = ();
+
     fn include_in(&self, needs: claim::Needs) -> Result<claim::Needs, errors::Claim> {
         needs.include(claim::Claim::new(settings::Routes::singleton::<ID>()))
     }
@@ -237,7 +251,6 @@ type Slot<'a, 'd, R> = store::Entry<'a, (), raw::Entry<'d, R>, 2, ()>;
 pub struct Port<'d, R: Return = Release<Buffer<'d>>> {
     slots: store::Store<(), raw::Entry<'d, R>, 2, ()>,
     capacity: table::Capacity,
-    bound: cell::Cell<bool>,
     accepting: cell::Cell<bool>,
     pending: cell::Cell<usize>,
 }
@@ -252,7 +265,6 @@ impl<'d, R: Return<Item: buffer::raw::Target>> Port<'d, R> {
         Ok(Self {
             slots,
             capacity,
-            bound: cell::Cell::new(false),
             accepting: cell::Cell::new(false),
             pending: cell::Cell::new(0),
         })

@@ -1,6 +1,5 @@
 use dope_core::driver::receive::Target;
 use dope_manifold::network::conn::egress::exec::Fallible;
-use std::net::IpAddr;
 use std::{
     convert::{self, Infallible},
     mem::{self, MaybeUninit},
@@ -10,12 +9,12 @@ use std::{
 };
 
 use dope_core::driver::{self, Seed, route};
-use dope_manifold::network::conn::{egress, pool::recv::storage};
+use dope_manifold::network::conn::{Stated, egress, pool::recv::storage};
 use dope_manifold::network::wire;
 use dope_manifold::network::wire::receive::{self, eof, mode, publish, reserve, scoped};
 use dope_manifold::network::wire::{Identity, failure, open, terminal};
 use dope_manifold::{
-    app::receive::{Borrowed, Coupled, Failure, Outcome, Scoped, limits::Budget},
+    app::receive::{Borrowed, Delivery, Failure, Outcome, Scoped, limits::Budget},
     network::listener::{
         conn,
         handler::{self, Application, events, failures},
@@ -63,14 +62,10 @@ impl<'source: 'd, 'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for A
     type Egress = segments::raw::Data<'source>;
     type EgressTag = ();
     type EgressMode = Fallible;
-    type Input = Coupled;
+    type Input = Delivery<Borrowed, false, true>;
+    type Peer = ();
 
-    fn connection(
-        self: Pin<&Self>,
-        _: &Seed,
-        _: Option<&IpAddr>,
-        _: &(),
-    ) -> Result<Self::Conn, Self::Build> {
+    fn connection(self: Pin<&Self>, _: &Seed, (): (), _: &()) -> Result<Self::Conn, Self::Build> {
         self.opened.hit();
         Ok(())
     }
@@ -91,12 +86,12 @@ impl<'source: 'd, 'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for A
             State::First(body) => {
                 this.state = State::Second;
                 let mut place = MaybeUninit::uninit();
-                let body = slot::raw::Vacant::new(&mut place).insert((body, ()));
+                let body = slot::Vacant::new(&mut place).insert((body, ()));
                 assert!(conn.try_send(body, driver).is_ok());
                 this.first.hit();
             }
             State::Second => {
-                conn.close_after();
+                conn.close_after(Stated::Handler);
                 this.second.hit();
             }
             State::Done => return Outcome::CloseAfter,
@@ -109,7 +104,7 @@ impl<'source: 'd, 'w, 'd: 'w, ID: route::Identity> events::Closing<'w, 'd, ID, S
     for App<'source>
 {
     fn closing(self: Pin<&mut Self>, _: &mut (), end: events::End<'_, 'd, ID>) {
-        if let events::End::Closing(_) = end {
+        if let events::End::Closing { .. } = end {
             self.get_mut().closed.hit();
         }
     }
@@ -165,14 +160,15 @@ impl<'w, 'd: 'w, ID: route::Identity, const DRAIN: bool> Application<'w, 'd, ID>
     type Egress = Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
-    type Input = Scoped<true>;
+    type Input = Delivery<Scoped, true, true>;
+    type Peer = ();
     const NOTIFY: bool = true;
 
     fn connection(
         self: Pin<&Self>,
         _: &Seed,
-        _: Option<&IpAddr>,
-        _: &resident::Budget<'d>,
+        (): (),
+        _: &resident::Budget<'d, ID::Path>,
     ) -> Result<Self::Conn, Self::Build> {
         Ok((DynamicState::default(), self.gated))
     }
@@ -194,7 +190,7 @@ impl<'w, 'd: 'w, ID: route::Identity, const DRAIN: bool> Application<'w, 'd, ID>
         self: Pin<&mut Self>,
         state: &mut Self::Conn,
         mut conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
-        chunk: Option<scoped::Head<'s, 'w, 'd, Identity>>,
+        chunk: Option<scoped::Head<'s, 'w, 'd, Identity, ID::Path>>,
         driver: &mut driver::Local<'d>,
     ) -> Result<Outcome, scoped::Pending<'s>>
     where
@@ -212,7 +208,7 @@ impl<'w, 'd: 'w, ID: route::Identity, const DRAIN: bool> Application<'w, 'd, ID>
                 state.phase = 1;
                 let body = egress::NonEmpty::from_array(&QUEUED_BODY);
                 let mut place = MaybeUninit::uninit();
-                let body = slot::raw::Vacant::new(&mut place).insert((body, ()));
+                let body = slot::Vacant::new(&mut place).insert((body, ()));
                 assert!(conn.try_send(body, driver).is_ok());
                 this.first.hit();
                 if this.gated {
@@ -225,7 +221,7 @@ impl<'w, 'd: 'w, ID: route::Identity, const DRAIN: bool> Application<'w, 'd, ID>
             }
             3 => {
                 state.phase = 4;
-                conn.close_after();
+                conn.close_after(Stated::Handler);
                 this.second.hit();
             }
             _ => return Ok(Outcome::CloseAfter),
@@ -274,7 +270,7 @@ impl<'w, 'd: 'w, ID: route::Identity, const DRAIN: bool> events::Activity<'w, 'd
                 this.drained(state);
                 if !this.gated {
                     state.phase = 4;
-                    conn.close_after();
+                    conn.close_after(Stated::Handler);
                 }
             }
         }
@@ -290,7 +286,7 @@ impl<'w, 'd: 'w, ID: route::Identity, const DRAIN: bool> events::Closing<'w, 'd,
         end: events::End<'_, 'd, ID>,
     ) {
         match end {
-            events::End::Closing(_) => {
+            events::End::Closing { .. } => {
                 assert_eq!(state.0.phase, 4);
             }
             events::End::Retired(conn) => {
@@ -347,7 +343,7 @@ impl receive::Policy<BorrowedWire> for BorrowedWire {
     where
         'd: 'w;
     type Native<'w, 'd>
-        = receive::Chunk<'w, 'd, BorrowedWire, mode::Disabled>
+        = receive::Chunk<'w, 'd, BorrowedWire, crate::common::Open, mode::Disabled>
     where
         'd: 'w;
     type Eof = eof::Clean;
@@ -425,7 +421,8 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for BorrowedApp {
     type Egress = Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
-    type Input = Borrowed;
+    type Input = Delivery<Borrowed, false, false>;
+    type Peer = ();
 
     fn released(
         self: Pin<&mut Self>,
@@ -439,12 +436,7 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for BorrowedApp {
         self.sent.hit();
     }
 
-    fn connection(
-        self: Pin<&Self>,
-        _: &Seed,
-        _: Option<&IpAddr>,
-        _: &(),
-    ) -> Result<Self::Conn, Self::Build> {
+    fn connection(self: Pin<&Self>, _: &Seed, (): (), _: &()) -> Result<Self::Conn, Self::Build> {
         Ok(())
     }
 
@@ -465,7 +457,7 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for BorrowedApp {
             b"A" => {
                 let body = egress::NonEmpty::from_array(&QUEUED_BODY);
                 let mut place = MaybeUninit::uninit();
-                let body = slot::raw::Vacant::new(&mut place).insert((body, ()));
+                let body = slot::Vacant::new(&mut place).insert((body, ()));
                 let done = conn.try_send(body, driver);
                 self.written.record(done.is_ok());
                 self.first.hit();
@@ -479,7 +471,7 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for BorrowedApp {
 
 impl<'w, 'd: 'w, ID: route::Identity> events::Closing<'w, 'd, ID, Self> for BorrowedApp {
     fn closing(self: Pin<&mut Self>, _: &mut (), end: events::End<'_, 'd, ID>) {
-        if let events::End::Closing(_) = end {
+        if let events::End::Closing { .. } = end {
             self.closed.hit();
         }
     }

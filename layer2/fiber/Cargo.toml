@@ -24,3 +24,6 @@ libc.workspace = true
 [[test]]
 name = "signal"
 harness = false
+
+[lints]
+workspace = true

@@ -123,7 +123,7 @@ impl<'d, ID: Identity> Drive<'d, ID> {
         N: app::Application<'w, 'd, E::Wire, ID>,
         N::Requests: send::Policy<'w, 'd, E::Wire, ID, N>,
         N::Failure: fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>,
-        S: attempt::Control<'d, E::Transport, ID>,
+        S: attempt::Retire<'d, E::Transport, ID>,
         S::Error: attempt::Report<'w, 'd, E::Wire, ID, N, S::Receipt>,
         S::Mode: close::Finalize<'w, 'd, E::Wire, ID, N, S, E::Transport>,
         X: Complete<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,

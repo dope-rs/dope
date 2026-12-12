@@ -2,14 +2,14 @@ use dope::core::executor::task::wait::Slot;
 use dope::{
     core::{
         driver::settings::Config,
-        executor::{
-            Build as _,
-            session::{Error, PROPAGATE},
-        },
+        executor::session::{Error, PROPAGATE},
     },
     manifold::timing::Throughput,
 };
-use dope_test::{harness::scenario, reclaim::Events};
+use dope_test::{
+    harness::{Executor, scenario},
+    reclaim::Events,
+};
 
 pub mod common;
 
@@ -33,12 +33,8 @@ fn preserves_ready_round() {
     const WIDTH: usize = 512;
     let mut reports = Events::default();
 
-    ().run(
-        Config::for_profile::<Throughput>(),
-        (),
-        (),
-        &mut reports,
-        |_, _, session| {
+    Executor((), Config::for_profile::<Throughput>())
+        .try_run(&mut reports, |session, _: &mut (), _| {
             for first in [WIDTH / 2 - 1, WIDTH / 2] {
                 let polls = [const { Cell::new(Some(0)) }; WIDTH];
                 let ready = Cell::new(false);
@@ -70,9 +66,8 @@ fn preserves_ready_round() {
                 assert_eq!(outputs, (0..WIDTH).collect::<Vec<_>>());
                 assert!(polls.iter().all(|polls| polls.get() == Some(2)));
             }
-        },
-        |result| result.expect("executor completion"),
-    );
+        })
+        .expect("executor completion");
     reports.assert_empty();
 }
 
@@ -81,12 +76,8 @@ fn preserves_ready_round() {
 fn preserves_parked_child() {
     let mut reports = Events::default();
 
-    ().run(
-        Config::for_profile::<Throughput>(),
-        (),
-        (),
-        &mut reports,
-        |_, _, session| {
+    Executor((), Config::for_profile::<Throughput>())
+        .try_run(&mut reports, |session, _: &mut (), _| {
             let slot = Slot::new();
             let ready = Cell::new(false);
             let polls = [const { Cell::new(Some(0)) }; 2];
@@ -135,8 +126,7 @@ fn preserves_parked_child() {
             assert_eq!(outputs, [0, 1]);
             assert_eq!(polls[0].get(), Some(2));
             assert_eq!(polls[1].get(), Some(1));
-        },
-        |result| result.expect("executor completion"),
-    );
+        })
+        .expect("executor completion");
     reports.assert_empty();
 }

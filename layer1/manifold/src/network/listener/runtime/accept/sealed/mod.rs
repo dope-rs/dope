@@ -10,10 +10,7 @@ use std::pin;
 use dope_core::{
     driver::{
         life,
-        retained::{
-            accept::{Retire, Retired},
-            arm, flight,
-        },
+        retained::flight,
         route::{self, Identity},
         schedule,
     },
@@ -27,7 +24,7 @@ use crate::{
         self,
         handler::{self, failures},
         native::Fixed,
-        runtime::accept::{self, mode},
+        runtime::accept::{self, capture::Capture},
     },
 };
 
@@ -46,109 +43,70 @@ pub(in crate::network::listener) fn accept<'event, 'watch, 'w, 'd: 'w, ID, A, E>
     A: handler::Application<'w, 'd, ID, Native = Fixed>,
     A::WireFailure: failures::Policy<'w, 'd, A, ID>,
     E: env::Spec<Wire = A::Wire>,
+    A::Peer: handler::For<listener::Socket<E>>,
 {
     let accepted = {
         let (token, flow, outcome) = Entry::accepted(done);
         let mut this = root.as_mut().project();
-        let (fd, peer) = match this.accept.as_mut().project().mode {
-            mode::Mode::Multishot { arm, .. } => {
-                match arm.complete(token, flow) {
-                    arm::Disposition::Discard => {
-                        discard(this.accept.as_mut(), outcome, driver);
-                        return;
-                    }
-                    arm::Disposition::Retiring => {
-                        retiring(this.accept.as_mut(), token, flow, outcome, turn, driver);
-                        return;
-                    }
-                    arm::Disposition::Deliver | arm::Disposition::Probe => {}
-                }
-                match outcome {
-                    Ok(fd) => (fd, None),
-                    Err(cause) => {
-                        let defer = cause.can_defer(driver);
-                        failed(
-                            this.accept.as_mut(),
-                            token,
-                            cause,
-                            flow,
-                            defer,
-                            turn,
-                            driver,
-                        );
-                        return;
-                    }
-                }
+        let step = accept::raw::Complete::complete(
+            this.accept.as_mut().project().mode,
+            token,
+            flow,
+            outcome,
+            driver,
+        );
+        let (fd, peer) = match step {
+            accept::raw::Completed::Discard(outcome) => {
+                discard(this.accept.as_mut(), outcome, driver);
+                return;
             }
-            mode::Mode::Oneshot(lanes) => {
-                if matches!(flow, Flow::More) {
-                    discard(this.accept.as_mut(), outcome, driver);
-                    return;
-                }
-                let Some(mode::Turn {
-                    ordinal,
-                    lane,
-                    cursor,
-                }) = lanes.resolve(token.epoch())
-                else {
-                    discard(this.accept.as_mut(), outcome, driver);
-                    return;
-                };
-                let retired = match lane.retire(token) {
-                    Retire::Stale => {
-                        discard(this.accept.as_mut(), outcome, driver);
-                        return;
-                    }
-                    Retire::Done(retired) => retired,
-                };
-                *cursor = ordinal;
-                match (retired, outcome) {
-                    (Retired::Terminal(terminal), Ok(fd)) => match terminal.into_addr() {
-                        Ok(address) => (fd, Some(address.ip())),
-                        Err(cause) => {
-                            this.accept.as_mut().retire(driver);
-                            <A::WireFailure as failures::Policy<'w, 'd, A, ID>>::open_failed(
-                                this.app.as_mut(),
-                                failures::Open::Peer(cause),
-                            );
-                            driver.release(fd);
-                            return;
-                        }
-                    },
-                    (Retired::Terminal(terminal), Err(cause)) => {
-                        let defer = terminal.can_defer(&cause, driver);
-                        failed(
-                            this.accept.as_mut(),
-                            token,
-                            cause,
-                            flow,
-                            defer,
-                            turn,
-                            driver,
-                        );
-                        return;
-                    }
-                    (Retired::Cancelled, outcome) => {
-                        retiring(this.accept.as_mut(), token, flow, outcome, turn, driver);
-                        return;
-                    }
-                }
+            accept::raw::Completed::Retiring(outcome) => {
+                retiring(this.accept.as_mut(), token, flow, outcome, turn, driver);
+                return;
             }
+            accept::raw::Completed::Failed(cause, defer) => {
+                failed(
+                    this.accept.as_mut(),
+                    token,
+                    cause,
+                    flow,
+                    defer,
+                    turn,
+                    driver,
+                );
+                return;
+            }
+            accept::raw::Completed::Invalid(fd, cause) => {
+                this.accept.as_mut().retire(driver);
+                <A::WireFailure as failures::Policy<'w, 'd, A, ID>>::open_failed(
+                    this.app.as_mut(),
+                    failures::Open::Peer(
+                        <listener::Captured<'w, 'd, ID, A, E> as Capture>::invalid(cause),
+                    ),
+                );
+                driver.release(fd);
+                return;
+            }
+            accept::raw::Completed::Offer(fd, peer) => (fd, peer),
         };
         this.accept.as_mut().retire(driver);
         if !this.schedule.is_open() {
             driver.release(fd);
             return;
         }
-        Offered { fd, peer }
+        Offered {
+            fd,
+            peer,
+            invalid: PhantomData,
+        }
     };
     if let Err(never) = installs::install(root, accepted, turn, driver) {
         match never {}
     }
 }
 
-fn discard<'event, 'watch, 'd, ID: Identity>(
-    mut accept: pin::Pin<&mut listener::Accept<'watch, 'd, ID, Fixed>>,
+fn discard<'event, 'watch, 'd, ID: Identity, C: Capture>(
+    mut accept: pin::Pin<&mut listener::Accept<'watch, 'd, ID, Fixed, C>>,
     outcome: Result<slot::Occupied<'event, handles::Descriptor<'d>>, Failure>,
     driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
 ) {
@@ -158,8 +116,8 @@ fn discard<'event, 'watch, 'd, ID: Identity>(
     accept.as_mut().retire(driver);
 }
 
-fn retiring<'event, 'watch, 'd, ID: Identity>(
-    accept: pin::Pin<&mut listener::Accept<'watch, 'd, ID, Fixed>>,
+fn retiring<'event, 'watch, 'd, ID: Identity, C: Capture>(
+    accept: pin::Pin<&mut listener::Accept<'watch, 'd, ID, Fixed, C>>,
     target: route::Erased<'d, kind::Accept>,
     flow: Flow,
     outcome: Result<slot::Occupied<'event, handles::Descriptor<'d>>, Failure>,
@@ -175,8 +133,8 @@ fn retiring<'event, 'watch, 'd, ID: Identity>(
     }
 }
 
-fn failed<'watch, 'd, ID: Identity>(
-    mut accept: pin::Pin<&mut listener::Accept<'watch, 'd, ID, Fixed>>,
+fn failed<'watch, 'd, ID: Identity, C: Capture>(
+    mut accept: pin::Pin<&mut listener::Accept<'watch, 'd, ID, Fixed, C>>,
     target: route::Erased<'d, kind::Accept>,
     cause: Failure,
     flow: Flow,
@@ -211,25 +169,28 @@ use dope_core::{
     driver,
     io::{fd::handles::Descriptor, socket::option},
 };
-use std::{convert::Infallible, net::IpAddr, task::Poll};
-struct Offered<'e, 'd> {
+use std::{convert::Infallible, marker::PhantomData, task::Poll};
+struct Offered<'e, 'd, P, X> {
     fd: slot::Occupied<'e, Descriptor<'d>>,
-    peer: Option<IpAddr>,
+    peer: P,
+    invalid: PhantomData<fn() -> X>,
 }
 
-impl<'e, 'd, ID: Identity> installs::Offer<'d, ID> for Offered<'e, 'd> {
+impl<'e, 'd, ID: Identity, P, X> installs::Offer<'d, ID> for Offered<'e, 'd, P, X> {
     type Native = Fixed;
     type Socket = slot::Occupied<'e, Descriptor<'d>>;
     type Bound<'p>
-        = (Self::Socket, slot::raw::Vacant<'p, Setup<'d>>)
+        = (Self::Socket, slot::Vacant<'p, Setup<'d>>)
     where
         'd: 'p;
     type Error = Infallible;
+    type Peer = P;
+    type Invalid = X;
 
     fn take(
         self,
         _: &<Fixed as accept::raw::Source>::Listener<'d, ID>,
-    ) -> accept::Offered<Self::Socket, Infallible> {
+    ) -> accept::Offered<Self::Socket, P, Infallible, X> {
         Ok((self.fd, Ok(self.peer)))
     }
 
@@ -237,7 +198,7 @@ impl<'e, 'd, ID: Identity> installs::Offer<'d, ID> for Offered<'e, 'd> {
         socket: Self::Socket,
         _: &<Fixed as accept::raw::Source>::Listener<'d, ID>,
         _: route::Target<'d, ID>,
-        place: slot::raw::Vacant<'p, Setup<'d>>,
+        place: slot::Vacant<'p, Setup<'d>>,
         _: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) -> Result<Self::Bound<'p>, listener::AcceptError>
     where

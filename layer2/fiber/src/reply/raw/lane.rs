@@ -81,9 +81,10 @@ impl<'s, 'd, D, A: amount::Amount, E, K, const ONE: bool, const KINDS: usize>
         _token: &region::Token<region::Identity<'d>>,
     ) -> order::Cutoff {
         order::Cutoff::new(cutoff.key().filter(|end| {
-            let Ok(entry) = self.arena.slots.try_get_ptr(end.raw()) else {
+            let Ok(position) = self.arena.slots.try_position(end.raw()) else {
                 return false;
             };
+            let entry: *mut _ = position.into();
             (unsafe { (*entry).member.tag.is_some() })
                 && (SAME_LANE || {
                     let key = unsafe { self.arena.backing.resources.key(end.index()) };

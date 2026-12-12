@@ -6,7 +6,10 @@ use {
             requests::{self, Requests},
         },
     },
-    dope_core::{driver::route::Id, executor::session::PROPAGATE},
+    dope_core::{
+        driver::route::{Id, lease::Claim},
+        executor::session::PROPAGATE,
+    },
     dope_manifold::app::env::Bundle,
     dope_net::{link::egress, tcp::Tcp},
     dope_test::harness::{
@@ -54,7 +57,7 @@ fn credit_grants_source() {
         config,
         Mailbox::<()>::new(capacity::Count::new(4)),
         [Id::fixed::<0>()],
-        |storage, core| {
+        |storage, core, _: &mut (), seed| {
             let source = storage.pinned().get_ref();
             let attempts: [_; 4] = array::from_fn(|index| {
                 let target =
@@ -92,6 +95,7 @@ fn credit_grants_source() {
                         egress::Config::shared(egress::Credit::fixed::<3, 10>()),
                         None,
                     ),
+                    Claim::new(common::route(seed).split().1).0,
                     core.driver(),
                 )
                 .expect("install client");

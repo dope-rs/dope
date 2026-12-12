@@ -9,7 +9,7 @@ use dope_core::{
 };
 use o3::{
     base::num::bounded::Overflow,
-    buffer::{bytes::bounded, resident::Charge},
+    buffer::{bytes::bounded, resident::Charge, storage::provided},
     mem,
 };
 
@@ -24,8 +24,10 @@ use send::flights;
 type Tag<ID, K> = <ID as route::Materialize<K>>::With;
 type Delivery<'event, 'd, ID, T> =
     ControlFlow<event::Dispatch<'event, 'd, PhantomData<ID>>, Option<T>>;
-type Received<'turn, 'd> =
-    Result<(net::SocketAddr, packet::Packet<'turn, 'd>), datagram::ReceiveError>;
+type Billed<'d, P> = crate::Received<'d, provided::raw::Paid<P>>;
+type Native<'turn, 'd, P> = packet::Packet<'turn, 'd, Billed<'d, P>>;
+type Received<'turn, 'd, P> =
+    Result<(net::SocketAddr, Native<'turn, 'd, P>), datagram::ReceiveError>;
 type Queued<'d, B, M> = (
     send::Payload<B>,
     (Option<Charge<'d>>, <M as send::Mode>::Queued),

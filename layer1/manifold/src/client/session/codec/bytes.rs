@@ -6,14 +6,14 @@ pub struct Bytes;
 
 impl Codec for Bytes {
     type Staging = Direct;
-    type State<'d> = ();
+    type State<'d, P: resident::Payer> = ();
     type Storage<S> = S;
 
     fn staging(&self) -> Direct {
         Direct
     }
 
-    fn input<'d, S>(&self, source: S, _: resident::Budget<'d>) -> (S, ()) {
+    fn input<'d, S, P: resident::Payer>(&self, source: S, _: resident::Budget<'d, P>) -> (S, ()) {
         (source, ())
     }
 }

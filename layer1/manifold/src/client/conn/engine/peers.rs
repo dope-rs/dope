@@ -1,6 +1,6 @@
 use crate::client::conn::engine::ops::close::{gate, sealed::close_entry};
 use crate::client::conn::engine::{
-    RecvStore, State,
+    Input, RecvStore, State,
     drive::policy::finish,
     liveness::{self, Links},
     ops::{close, fail},
@@ -8,7 +8,7 @@ use crate::client::conn::engine::{
 };
 use crate::client::session::Observation as _;
 use crate::{
-    app::{env, receive::Owned},
+    app::env,
     client::{
         app::{self, resume::Mode},
         attempt,
@@ -64,7 +64,7 @@ where
     E: env::Spec,
     E::Wire: wire::Spec + 'd,
     N: app::Application<'w, 'd, E::Wire, ID>,
-    S: attempt::Control<'d, E::Transport, ID>,
+    S: attempt::Retire<'d, E::Transport, ID>,
     X: mode::Mode<'d, ID>,
 {
     pub(in crate::client) fn flush_recv(
@@ -96,7 +96,7 @@ where
     E: env::Spec,
     E::Wire: wire::Spec + 'd,
     N: app::Application<'w, 'd, E::Wire, ID>,
-    S: attempt::Control<'d, E::Transport, ID>,
+    S: attempt::Retire<'d, E::Transport, ID>,
     X: mode::Mode<'d, ID>,
     S::Error: attempt::Report<'w, 'd, E::Wire, ID, N, S::Receipt>,
     X: liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
@@ -118,7 +118,7 @@ where
         S::Mode: close::Finalize<'w, 'd, E::Wire, ID, N, S, E::Transport>,
     {
         let (token, flow, value) = member.into_slot().into_inner().into_batch();
-        let keys = *self.links.pool.keys;
+        let keys = self.links.pool.keys;
         let (slab, io) = self.links.pool.parts();
         let entry = keys
             .parse(token)
@@ -128,7 +128,7 @@ where
             driver.received(token, flow, value.result());
             return;
         };
-        if let Some(next) = controls::control::<true, EOF, ID, E::Wire, Owned, _, T>(
+        if let Some(next) = controls::control::<true, EOF, ID, E::Wire, Input, _, T>(
             (&mut resident.get_mut().control, &mut recv, io.pending),
             (token, flow, value),
             driver,
@@ -162,7 +162,7 @@ where
         S::Mode: close::Finalize<'w, 'd, E::Wire, ID, N, S, E::Transport>,
     {
         let (token, flow, bytes) = member.consume();
-        let keys = *self.links.pool.keys;
+        let keys = self.links.pool.keys;
         let (slab, io) = self.links.pool.parts();
         let state = &mut self.state;
         let Ok(key) = keys.parse(token) else {
@@ -255,7 +255,7 @@ where
                         };
                         let (bytes, receipt) = data.into_parts();
                         let mut backing = MaybeUninit::uninit();
-                        let bytes = slot::raw::Vacant::new(&mut backing).insert(bytes);
+                        let bytes = slot::Vacant::new(&mut backing).insert(bytes);
                         receiver::read::<false, ID, N, S, E, X, F>(
                             state,
                             wake,
@@ -267,7 +267,7 @@ where
                         );
                         continue;
                     }
-                    event::Completion::Control(value) => controls::replay::<ID, E::Wire, Owned, _>(
+                    event::Completion::Control(value) => controls::replay::<ID, E::Wire, Input, _>(
                         &mut resident.get_mut().control,
                         &mut recv,
                         io.pending,

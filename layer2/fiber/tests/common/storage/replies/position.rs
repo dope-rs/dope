@@ -17,6 +17,7 @@ use dope_fiber::reply::{
     usage::Usage,
 };
 use dope_test::harness::{observe::Trace, signals::Gate};
+use o3::buffer::storage::provided;
 use o3::{alloc, base::cell::region, buffer::storage::Shared, mem::slot};
 
 use crate::common::storage::replies::support;
@@ -95,7 +96,7 @@ impl<'w, 'd: 'w> app::Owned<'w, 'd, Identity> for Session<'_, 'd> {
     fn chunk(
         &mut self,
         _: conn::Id<'d, KeyTag<0>>,
-        _: Chunk<'w, 'd, Identity>,
+        _: Chunk<'w, 'd, Identity, provided::raw::Open>,
         _: &mut region::Token<region::Identity<'d>>,
     ) -> Result<(), receive::Failure> {
         self.errors.record(Error::Input);

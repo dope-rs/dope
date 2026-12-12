@@ -39,7 +39,7 @@ impl<const EOF: bool> receive::Policy<Clean<EOF>> for Ingress<EOF> {
     where
         'd: 'w;
     type Native<'w, 'd>
-        = receive::Chunk<'w, 'd, Clean<EOF>, mode::Disabled>
+        = receive::Chunk<'w, 'd, Clean<EOF>, crate::common::Open, mode::Disabled>
     where
         'd: 'w;
     type Eof = eof::Clean;

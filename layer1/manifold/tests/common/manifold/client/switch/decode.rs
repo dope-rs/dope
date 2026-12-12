@@ -112,11 +112,15 @@ impl Codec for Decode {
         staging::Plan::new(2, 2)
     }
 
-    type State<'d> = State;
+    type State<'d, P: resident::Payer> = State;
 
     type Storage<S> = Storage<S>;
 
-    fn input<'d, S>(&self, source: S, _: resident::Budget<'d>) -> (Storage<S>, State) {
+    fn input<'d, S, P: resident::Payer>(
+        &self,
+        source: S,
+        _: resident::Budget<'d, P>,
+    ) -> (Storage<S>, State) {
         let state = State { parses: 0 };
         (
             Storage {
@@ -127,7 +131,11 @@ impl Codec for Decode {
         )
     }
 
-    fn restart<'a, 'd, S>(&self, storage: &'a mut Storage<S>, _: &State) -> storage::Edit<'a, S> {
+    fn restart<'a, 'd, S, P: resident::Payer>(
+        &self,
+        storage: &'a mut Storage<S>,
+        _: &State,
+    ) -> storage::Edit<'a, S> {
         storage.partials = 0;
         storage::Access::edit(storage)
     }

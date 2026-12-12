@@ -1,12 +1,14 @@
 use std::marker::PhantomData;
-use std::net::IpAddr;
 use std::{convert, mem::MaybeUninit, pin::Pin, rc::Rc};
 
 use dope_core::driver::{self, Seed, route};
 use dope_manifold::{
     app::receive::{self, Failure, Outcome},
     network::{
-        conn::egress::{self, exec::Fallible},
+        conn::{
+            Stated,
+            egress::{self, exec::Fallible},
+        },
         listener::{
             conn::{self, write::error},
             handler::{self, events, failures},
@@ -24,7 +26,12 @@ use dope_test::{
     },
 };
 use o3::{
-    buffer::{Residency, bytes::TryRetain, storage, write::consume},
+    buffer::{
+        Residency,
+        bytes::TryRetain,
+        storage,
+        write::{self, Sink as _, consume},
+    },
     mem::slot,
 };
 
@@ -33,6 +40,18 @@ use crate::common::manifold::listener::pipeline::prefix::Admission;
 pub mod apps;
 
 pub const RESPONSE: &[u8] = b"associated-egress";
+
+fn header(mut prefix: write::raw::Slice<'_, &mut usize>, byte: u8) -> Result<(), consume::Error> {
+    assert_eq!(prefix.len(), 0);
+    {
+        let mut stage = prefix.try_stage(2)?;
+        stage.body().write_slice(b"xx")?;
+    }
+    assert_eq!(prefix.len(), 0);
+    prefix.write_byte(byte)?;
+    assert_eq!(prefix.len(), 1);
+    Ok(())
+}
 
 pub struct Release<B> {
     bytes: B,
@@ -106,7 +125,8 @@ impl<'body: 'd, 'w, 'd: 'w, ID: route::Identity, N: native::Policy> handler::App
     type Egress = Release<&'body [u8]>;
     type EgressTag = ();
     type EgressMode = Fallible;
-    type Input = receive::Borrowed;
+    type Input = receive::Delivery<receive::Borrowed, false, false>;
+    type Peer = ();
 
     fn released(
         self: Pin<&mut Self>,
@@ -126,12 +146,7 @@ impl<'body: 'd, 'w, 'd: 'w, ID: route::Identity, N: native::Policy> handler::App
         this.returned.hit();
     }
 
-    fn connection(
-        self: Pin<&Self>,
-        _: &Seed,
-        _: Option<&IpAddr>,
-        _: &(),
-    ) -> Result<Self::Conn, Self::Build> {
+    fn connection(self: Pin<&Self>, _: &Seed, (): (), _: &()) -> Result<Self::Conn, Self::Build> {
         Ok(())
     }
 
@@ -152,7 +167,7 @@ impl<'body: 'd, 'w, 'd: 'w, ID: route::Identity, N: native::Policy> handler::App
         let released = self.as_ref().get_ref().released.clone();
         let abort = self.as_ref().get_ref().abort;
         if !abort {
-            conn.close_after();
+            conn.close_after(Stated::Handler);
         }
         let payload = Release {
             bytes: self.response,
@@ -167,7 +182,7 @@ impl<'body: 'd, 'w, 'd: 'w, ID: route::Identity, N: native::Policy> handler::App
             }
         };
         let mut place = MaybeUninit::uninit();
-        let payload = slot::raw::Vacant::new(&mut place).insert((payload, ()));
+        let payload = slot::Vacant::new(&mut place).insert((payload, ()));
         let (admitted, alloc) = Tracker::usage(|| conn.try_send(payload, driver));
         self.events.record(Event::Admitted(
             admitted.into(),
@@ -189,7 +204,7 @@ impl<'body: 'd, 'w, 'd: 'w, ID: route::Identity, N: native::Policy>
 {
     fn closing(self: Pin<&mut Self>, _: &mut (), end: events::End<'_, 'd, ID>) {
         match end {
-            events::End::Closing(_) => {
+            events::End::Closing { .. } => {
                 self.get_mut().closed.hit();
             }
             events::End::Retired(conn) => {

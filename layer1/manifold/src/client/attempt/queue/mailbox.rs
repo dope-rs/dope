@@ -1,15 +1,14 @@
 use crate::client::AttemptError;
-use std::{cell, marker::PhantomData, mem::size_of, task::Poll};
+use std::{marker::PhantomData, mem::size_of, task::Poll};
 
 use dope_core::{
     driver::{
         result,
-        route::{Identity, KeyTag, lease::Claim},
+        route::{Identity, KeyTag},
         schedule::{
             clock::timer,
             ready::{self, wake},
         },
-        storage::Context,
     },
     executor::task::{self, context},
     io::socket,
@@ -107,7 +106,6 @@ where
     T: dope_net::Transport,
 {
     pub(super) table: Table<'d, T, ID>,
-    route: cell::Cell<Option<Claim<'d, ID>>>,
     pub(super) slots: Box<[storage::raw::Slot<'d, C, O>]>,
 }
 
@@ -115,22 +113,10 @@ impl<'d, T, C, O, ID: Identity> Domain<'d, T, C, O, ID>
 where
     T: dope_net::Transport,
 {
-    pub fn try_new(
-        capacity: capacity::Count,
-        store: &mut Context<'_, 'd>,
-    ) -> Result<Self, creation::Error> {
-        let slots = Box::try_init(capacity.get(), storage::raw::Slot::new)
-            .map_err(creation::Error::Allocation)?;
+    pub fn try_new(capacity: capacity::Count) -> Result<Self, creation::Error> {
+        let slots = Box::try_blank(capacity.get()).map_err(creation::Error::Allocation)?;
         let table = Table::try_new(capacity).map_err(creation::Error::Queue)?;
-        let route = store
-            .reborrow()
-            .try_reserve::<ID>()
-            .map_err(creation::Error::Route)?;
-        Ok(Self {
-            table,
-            route: cell::Cell::new(Some(route)),
-            slots,
-        })
+        Ok(Self { table, slots })
     }
 
     pub fn has_room(&self) -> bool {
@@ -290,9 +276,7 @@ const _: () = {
     );
     assert!(
         size_of::<Domain<'static, dope_net::tcp::Tcp, (), ()>>()
-            == size_of::<Table<'static, dope_net::tcp::Tcp, KeyTag<0>>>()
-                + size_of::<cell::Cell<Option<Claim<'static, KeyTag<0>>>>>()
-                + size_of::<[usize; 2]>()
+            == size_of::<Table<'static, dope_net::tcp::Tcp, KeyTag<0>>>() + size_of::<[usize; 2]>()
     );
 };
 
@@ -337,32 +321,24 @@ impl<'a, 'd, T: dope_net::Transport, C, O, ID: Identity> attempt::Contract<'d, I
 {
     type Receipt = &'a Domain<'d, T, C, O, ID>;
 
-    fn reported<'source>(
-        &'source self,
-        key: attempt::Id<'d, ID>,
-    ) -> attempt::Completion<'source, 'd, ID, Self::Receipt> {
-        attempt::Completion {
-            key,
-            source: *self,
-            owner: PhantomData,
-        }
-    }
-
-    fn claim(&self, _: &mut Context<'_, 'd>) -> Result<Claim<'d, ID>, creation::Error>
-    where
-        ID: 'd,
-    {
-        self.route.take().ok_or(creation::Error::Config(
-            crate::ConfigError::ConnectorRouteUnavailable,
-        ))
-    }
-
     fn is_runnable(&self, retry: &timer::Alarm<'d>) -> bool {
         let table = &self.table;
         table.heads[1].first().is_some()
             || (table.deferred.get().is_none()
                 && table.heads[0].first().is_some()
                 && !retry.is_armed())
+    }
+}
+
+impl<'d, T: dope_net::Transport, C, O, ID: Identity> attempt::Issue<'d, ID>
+    for &Domain<'d, T, C, O, ID>
+{
+    fn reported(&self, key: attempt::Id<'d, ID>) -> attempt::Completion<'_, 'd, ID, Self::Receipt> {
+        attempt::Completion {
+            key,
+            source: *self,
+            owner: PhantomData,
+        }
     }
 }
 
@@ -380,7 +356,11 @@ impl<'d, T: dope_net::Transport, C, O, ID: Identity> attempt::Control<'d, T, ID>
     fn is_pending(&self) -> bool {
         self.table.heads[0].first().is_some()
     }
+}
 
+impl<'d, T: dope_net::Transport, C, O, ID: Identity> attempt::Retire<'d, T, ID>
+    for &Domain<'d, T, C, O, ID>
+{
     fn rejected(
         &mut self,
         _: attempt::Id<'d, ID>,
@@ -428,8 +408,7 @@ impl<'d, T: dope_net::Transport, C, O, ID: Identity> attempt::Connected<'d, T, I
         W: wire::Spec + 'w,
     {
         conn::Activation::new(
-            key,
-            self,
+            attempt::Issue::reported(self, key),
             socket::Prepared::view(peers.prepared(control)),
             lifetime,
             ready,

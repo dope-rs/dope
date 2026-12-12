@@ -1,5 +1,5 @@
 use crate::client::AttemptError;
-use crate::client::attempt::Contract as _;
+use crate::client::attempt::Issue as _;
 use dope_core::driver::{self, route::Identity, schedule::clock};
 
 use crate::{

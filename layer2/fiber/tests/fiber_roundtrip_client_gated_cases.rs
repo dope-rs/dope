@@ -11,7 +11,7 @@ use dope::{
             route::{Id, table::conn::Capacity},
             settings::{Receive, claim::Needs},
         },
-        executor::{Build as _, drive, session::PROPAGATE, task::PollFn},
+        executor::{drive, session::PROPAGATE, task::PollFn},
     },
     manifold::{network::wire::domain::Local, timing::Balanced},
     net::tcp::Tcp,
@@ -20,7 +20,7 @@ use dope_fiber::net::client::Plan;
 use dope_test::{
     fibers,
     harness::{
-        GUARD,
+        Executor, GUARD,
         peer::{self, TcpAcceptor},
         scenario,
         signals::Progress as _,
@@ -30,6 +30,7 @@ use dope_test::{
 use o3::buffer::write::consume::Consume as _;
 
 pub mod common;
+use common::First;
 use common::network::rounds::{
     CopyTo as _,
     client::{
@@ -70,17 +71,17 @@ fn retained_receive() {
             config = config.with_receive(receive);
         }
         let mut reports = Reports::new(config, [Id::fixed::<0>()]);
-        ().run(
-            config,
-            (),
-            plan,
-            &mut reports,
-            |plan, _, core| {
+        Executor((), config)
+            .try_run(&mut reports, |core, _: &mut (), seed| {
                 let store = plan
                     .try_build(core.driver().storage())
                     .expect("client port storage");
                 let link = store
-                    .machine_in(Local::new(Rc::clone(&probe)), core.driver())
+                    .machine_in(
+                        Local::new(Rc::clone(&probe)),
+                        core.driver(),
+                        First::key(seed),
+                    )
                     .expect("gated connector");
                 PROPAGATE
                     .run(core, link, scenario::TIMEOUT, |app| {
@@ -195,9 +196,8 @@ fn retained_receive() {
                     })
                     .expect("gated application teardown")
                     .expect("gated application drive");
-            },
-            |result| result.expect("gated executor"),
-        );
+            })
+            .expect("gated executor");
         assert!(
             reports
                 .events()

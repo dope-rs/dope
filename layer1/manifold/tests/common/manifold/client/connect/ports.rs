@@ -83,7 +83,7 @@ impl<'w, 'd: 'w> app::Owned<'w, 'd, Identity> for Case<App> {
     fn chunk(
         &mut self,
         _: conn::Id<'d, KeyTag<0>>,
-        chunk: Chunk<'w, 'd, Identity>,
+        chunk: Chunk<'w, 'd, Identity, crate::common::Open>,
         _: &mut region::Token<region::Identity<'d>>,
     ) -> Result<(), receive::Failure> {
         drop(chunk);

@@ -28,7 +28,7 @@ use dope::core::executor::task::{
 #[test]
 fn exact_moves_to_back() {
     Executor((), Config::for_profile::<profile::Tasks>())
-        .try_clean(|core| {
+        .try_clean::<()>(|core, (), _| {
             let (_, context, schedule) = core.split();
             let turn = schedule.begin_at(Sample::new(Instant::now()));
             let driver = context.context();
@@ -41,7 +41,9 @@ fn exact_moves_to_back() {
             let mut plane = pin::pin!(plane);
             let owners =
                 [0, 1, 2].map(|lane| Owner::from(Stamp::try_new(lane, 0).expect("owner identity")));
-            region::Token::scope_pinned(plane.as_mut(), |token, source| {
+            region::Seed::scope(&mut plane, |seed, source| {
+                let token = seed.token();
+                let source = source.as_mut();
                 let mut plane = storage::Scope::new(source, token);
                 for owner in owners {
                     plane

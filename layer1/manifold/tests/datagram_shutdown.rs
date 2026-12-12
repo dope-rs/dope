@@ -15,6 +15,7 @@ use {
     std::{cell::Cell, net, num::NonZero, rc::Rc, time::Duration},
 };
 
+use o3::base::num::Epoch;
 pub mod common;
 
 #[test]
@@ -34,14 +35,14 @@ fn settles_queue_and_flight() {
         let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
         Executor((), config)
-            .try_run(&mut reports, |session| {
+            .try_run(&mut reports, |session, domains, seed| {
                 let config = Config::new(usize::from(PENDING), bytes, 1)
                     .expect("valid send bounds rejected");
                 let endpoint = {
                     let driver = session.driver();
                     handler::Handler::bind(
                         plan::Plan::<KeyTag<0>>::new(config)
-                            .prepare(driver)
+                            .prepare(driver, common::route(seed), Epoch::INITIAL, domains)
                             .expect("endpoint preparation failed"),
                         (net::Ipv4Addr::LOCALHOST, 0).into(),
                         handler::State::Shutdown(State {

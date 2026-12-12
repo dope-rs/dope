@@ -27,7 +27,7 @@ use {
         service::bindings::failures,
     },
     dope_net::{
-        link::egress::{Config, Credit, Entries, Resident},
+        link::egress::{Config, Credit},
         tcp::Tcp,
     },
     dope_runtime::random,
@@ -41,7 +41,7 @@ use {
         },
         reclaim::Reports,
     },
-    o3::buffer::storage::{self, Shared},
+    o3::buffer::storage::Shared,
     std::{cell::Cell, net, rc::Rc, time::Duration},
 };
 
@@ -71,20 +71,26 @@ fn impossible_send() {
         .expect("prepare actual client layout");
 
     {
-        Executor::audit(settings, [<KeyTag<0> as Tag>::ROUTE], |session| {
-            let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Profile<2000>>>(
-                plan,
-                catalog,
-                logic,
-                session.driver(),
-            )
-            .expect("native preparation");
-            PROPAGATE
-                .run(session, host, Duration::from_secs(2), |case| {
-                    case.reach(&closed, 1);
-                })
-                .expect("application lifecycle")
-        });
+        Executor::audit(
+            settings,
+            [<KeyTag<0> as Tag>::ROUTE],
+            |session, domains, seed| {
+                let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Profile<2000>>>(
+                    plan,
+                    catalog,
+                    logic,
+                    session.driver(),
+                    common::route(seed),
+                    domains,
+                )
+                .expect("native preparation");
+                PROPAGATE
+                    .run(session, host, Duration::from_secs(2), |case| {
+                        case.reach(&closed, 1);
+                    })
+                    .expect("application lifecycle")
+            },
+        );
     }
 
     audit.assert_idle();
@@ -93,6 +99,12 @@ fn impossible_send() {
         reason.get(),
         Some(Reason::Egress(egress::reserve::exact::Failure::Lane { .. }))
     ));
+}
+
+const QUEUED: Config = Config::shared(Credit::fixed::<4, { PAYLOAD_BYTES as u32 }>());
+
+fn payload() -> Shared {
+    Shared::try_from(&mut vec![0; PAYLOAD_BYTES]).expect("owned payload retains its allocation")
 }
 
 #[test]
@@ -116,9 +128,6 @@ fn flight_flushes_input() {
             let input = LocalGate::new();
             let flushed = input.handle();
             let reason = Cell::new(None);
-            let payload = (storage::Shared::try_from(&mut vec![0; PAYLOAD_BYTES]))
-                .expect("owned payload retains its allocation");
-
             let audit = Rc::new(Report::default());
 
             let setup = Connector::<{ wait::MAX }>::new(
@@ -126,35 +135,38 @@ fn flight_flushes_input() {
                 Duration::from_secs(1),
                 Duration::from_secs(1),
             )
-            .egress(Config::shared(Credit::new(
-                Entries::new(4),
-                Resident::new(PAYLOAD_BYTES as u32),
-            )));
+            .egress(QUEUED);
             let logic =
-                audit.case(Flight::new(payload, canceled, closed, &reason).blocked(flushed));
+                audit.case(Flight::new(payload(), canceled, closed, &reason).blocked(flushed));
             let (settings, plan, catalog) = setup
                 .prepare::<KeyTag<0>, Bundle<Tcp, Identity, Profile<2000>>>()
                 .expect("prepare actual client layout");
 
             {
-                Executor::audit(settings, [<KeyTag<0> as Tag>::ROUTE], |session| {
-                    let host =
-                        Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Profile<2000>>>(
-                            plan,
-                            catalog,
-                            logic,
-                            session.driver(),
-                        )
-                        .expect("native preparation");
-                    PROPAGATE
-                        .run(session, host, Duration::from_secs(2), |case| {
-                            case.reach(&flushed, 1);
-                            assert_eq!(canceled.hits(), 0);
-                            assert_eq!(closed.hits(), 0);
-                            case.reach(&closed, 1)
-                        })
-                        .expect("application lifecycle")
-                });
+                Executor::audit(
+                    settings,
+                    [<KeyTag<0> as Tag>::ROUTE],
+                    |session, domains, seed| {
+                        let host =
+                            Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Profile<2000>>>(
+                                plan,
+                                catalog,
+                                logic,
+                                session.driver(),
+                                common::route(seed),
+                                domains,
+                            )
+                            .expect("native preparation");
+                        PROPAGATE
+                            .run(session, host, Duration::from_secs(2), |case| {
+                                case.reach(&flushed, 1);
+                                assert_eq!(canceled.hits(), 0);
+                                assert_eq!(closed.hits(), 0);
+                                case.reach(&closed, 1)
+                            })
+                            .expect("application lifecycle")
+                    },
+                );
             }
 
             assert!(matches!(audit.faults.values().as_deref(), Ok([])));
@@ -244,7 +256,8 @@ fn check_retirement(shutdown: bool, fault: Option<Errno>) {
     }
     .expect("client settings");
     let mut reports = Reports::<_>::new(runtime, [Id::fixed::<0>()]);
-    Executor((), runtime).try_run(&mut reports, |runtime| {
+    Executor((), runtime).try_run(&mut reports, |runtime, domains, seed| {
+let (origin, leaf) = common::route(seed).split();
         let payload = Shared::try_copy(b"x").expect("request payload");
         let app = audit.case(Flight::new(payload, canceled, closed, &reason)
             .closing(ready, isolated, shutdown));
@@ -253,7 +266,7 @@ fn check_retirement(shutdown: bool, fault: Option<Errno>) {
         let peers = Snapshot::from_one(Revision::new(1), Endpoint::new(address, address));
         {
             let host = plan
-                .bind(wire, hash)
+                .bind(wire, hash, origin, leaf, domains)
                 .prepare::<_, _, _, sync::Preserve, _, Bundle<Tcp, wire::Wire, Profile<100>>, 1>(
                     ingress::Plan::none(),
                     failures::Root,
@@ -332,23 +345,26 @@ fn check_transmit<const TAKE: bool, const REPORT: bool>() {
     let address = listener.local_addr().expect("listener address");
     let plan = plan::Plan::<KeyTag<0>, 1>::new(
         1,
-        plan::Spec::new(Duration::from_secs(1), Duration::from_secs(1)).expect("retry bounds"),
+        plan::Spec::new(Duration::from_secs(1), Duration::from_secs(1))
+            .expect("retry bounds")
+            .with_egress(QUEUED),
     )
     .expect("client layout");
     let config = Needs::from_tree(&plan)
         .expect("client claims")
         .resolve::<Profile<2000>>()
         .expect("client settings");
-    Executor::audit(config, [Id::fixed::<0>()], |core| {
+    Executor::audit(config, [Id::fixed::<0>()], |core, domains, seed| {
+        let (origin, leaf) = common::route(seed).split();
         let probe = Probe::default();
         let hash = HashState::new(core.driver(), health::Domain::DEFAULT);
         let peers = Snapshot::from_one(Revision::new(1), Endpoint::new(address, address));
         let native = plan
-            .bind(Identity, hash)
+            .bind(Identity, hash, origin, leaf, domains)
             .prepare::<_, _, _, sync::Preserve, _, Bundle<Tcp, Identity, Profile<2000>>, 1>(
                 ingress::Plan::none(),
                 failures::Root,
-                Logic::<TAKE, REPORT>::new(&probe, Shared::try_copy(b"x").expect("send payload")),
+                Logic::<TAKE, REPORT>::new(&probe, payload()),
                 peers,
                 core.driver(),
             )

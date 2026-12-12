@@ -1,5 +1,5 @@
 use crate::common::manifold::client::Report;
-use dope_core::executor::{Build as _, session::PROPAGATE};
+use dope_core::executor::session::PROPAGATE;
 use dope_test::fibers::Reach as _;
 pub mod common;
 
@@ -8,13 +8,13 @@ use std::{cell::Cell, rc::Rc, time::Duration};
 use dope_core::driver::settings;
 use dope_manifold::{
     app::env::Bundle,
-    client::close::Reason,
+    client::{attempt::queue::mailbox::Domain, close::Reason},
     network::{conn::egress::pair::Source, wire::Identity},
     timing::Throughput,
 };
 use dope_net::tcp::Tcp;
 use dope_test::{
-    harness::{GUARD, peer::TcpAcceptor, signals::Gate},
+    harness::{Executor, GUARD, peer::TcpAcceptor, signals::Gate},
     reclaim::Events,
 };
 use o3::{
@@ -22,10 +22,7 @@ use o3::{
     depot::capacity,
 };
 
-use crate::common::{
-    manifold::client::connect::ports::App,
-    scenario::case::attempt::{Attempt, Mailbox},
-};
+use crate::common::{manifold::client::connect::ports::App, scenario::case::attempt::Attempt};
 
 #[test]
 fn deadline_retires_queue() {
@@ -37,13 +34,9 @@ fn deadline_retires_queue() {
     let closed = Gate::new();
     let reason = Rc::new(Cell::new(None));
 
-    ().run(
-        config,
-        Mailbox::<(), ()>::new(capacity::Count::new(1)),
-        (),
-        &mut reports,
-        |(), storage, core| {
-            let source = storage.pinned().get_ref();
+    Executor((), config)
+        .try_run(&mut reports, |core, _: &mut (), seed| {
+            let source = &Domain::<Tcp, (), ()>::try_new(capacity::Count::new(1)).expect("mailbox");
             let buffers = pool::Pool::try_new(1, 8).expect("payload pool");
             let body = storage::Shared::try_copy(b"payload").expect("body");
             let mut prefix = buffers.cursor().expect("header slot");
@@ -61,6 +54,7 @@ fn deadline_retires_queue() {
                     source,
                     Identity,
                     core.driver(),
+                    common::route(seed),
                 )
                 .expect("attempt admission");
             PROPAGATE
@@ -73,9 +67,8 @@ fn deadline_retires_queue() {
                 })
                 .expect("engine lifecycle");
             let _ = attempt.cancel();
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     assert!(
         reports.0.is_empty(),
         "unexpected native reclaim: {:?}",

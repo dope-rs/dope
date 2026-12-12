@@ -35,13 +35,10 @@ type Dropped<'a> = ports::Dropped<Box<dyn FnOnce() + 'a>>;
 #[test]
 fn pending_drop_pins() {
     Executor((), Config::for_profile::<Throughput>())
-        .try_clean(|core| {
+        .try_clean::<()>(|core, (), seed| {
             let source = Rc::new(
-                Domain::<tcp::Tcp, Dropped<'_>, u8>::try_new(
-                    Count::new(1),
-                    &mut core.driver().storage(),
-                )
-                .expect("mailbox source"),
+                Domain::<tcp::Tcp, Dropped<'_>, u8>::try_new(Count::new(1))
+                    .expect("mailbox source"),
             );
             let drops = Rc::new(Cell::new(0));
             let done = Rc::new(Cell::new(ptr::null::<()>()));
@@ -90,6 +87,7 @@ fn pending_drop_pins() {
                     assert!(source.try_reserve().is_ok());
                 },
                 core.driver(),
+                common::route(seed),
             )
             .expect("actual attempt consumer");
             PROPAGATE
@@ -109,13 +107,10 @@ fn pending_drop_pins() {
 #[test]
 fn rejected_keeps_owner() {
     Executor((), Config::for_profile::<Throughput>())
-        .try_clean(|core| {
+        .try_clean::<()>(|core, (), seed| {
             let source = Rc::new(
-                Domain::<tcp::Tcp, (), Dropped<'_>>::try_new(
-                    Count::new(1),
-                    &mut core.driver().storage(),
-                )
-                .expect("mailbox source"),
+                Domain::<tcp::Tcp, (), Dropped<'_>>::try_new(Count::new(1))
+                    .expect("mailbox source"),
             );
             let lease = Cell::new(Some(
                 source
@@ -181,6 +176,7 @@ fn rejected_keeps_owner() {
                     assert!(source.try_reserve().is_ok());
                 },
                 core.driver(),
+                common::route(seed),
             )
             .expect("actual attempt consumer");
             PROPAGATE
@@ -200,16 +196,13 @@ fn rejected_keeps_owner() {
 #[test]
 fn reclaims_forgotten() {
     Executor((), Config::for_profile::<Throughput>())
-        .try_clean(|core| {
+        .try_clean::<()>(|core, (), seed| {
             let pending = Rc::new(Cell::new(0));
             let context = Rc::new(Cell::new(0));
             let outcome = Rc::new(Cell::new(0));
             {
-                let source = Domain::<tcp::Tcp, Dropped<'_>, Dropped<'_>>::try_new(
-                    Count::new(2),
-                    &mut core.driver().storage(),
-                )
-                .expect("mailbox source");
+                let source = Domain::<tcp::Tcp, Dropped<'_>, Dropped<'_>>::try_new(Count::new(2))
+                    .expect("mailbox source");
                 let lease = Cell::new(Some(
                     source
                         .try_reserve()
@@ -226,6 +219,7 @@ fn reclaims_forgotten() {
                         mem::forget(lease.take().expect("forgotten settled owner"));
                     },
                     core.driver(),
+                    common::route(seed),
                 )
                 .expect("actual attempt consumer");
                 PROPAGATE
@@ -257,12 +251,9 @@ fn reclaims_forgotten() {
 #[test]
 fn retains_rejected_outcome() {
     Executor((), Config::for_profile::<Throughput>())
-        .try_clean(|core| {
-            let source = Domain::<tcp::Tcp, u64, Box<u64>>::try_new(
-                Count::new(1),
-                &mut core.driver().storage(),
-            )
-            .expect("mailbox source");
+        .try_clean::<()>(|core, (), seed| {
+            let source =
+                Domain::<tcp::Tcp, u64, Box<u64>>::try_new(Count::new(1)).expect("mailbox source");
             let first = Cell::new(Some(
                 source
                     .try_reserve()
@@ -330,6 +321,7 @@ fn retains_rejected_outcome() {
                     assert_eq!(*value, 41);
                 },
                 core.driver(),
+                common::route(seed),
             )
             .expect("actual attempt consumer");
             PROPAGATE

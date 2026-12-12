@@ -4,6 +4,7 @@ use dope::manifold::client::conn::open::Failure;
 use dope_test::harness::scenario;
 
 pub mod common;
+use common::First;
 
 use std::net::SocketAddr;
 
@@ -20,13 +21,13 @@ fn keeps_unread_error() {
     let plan = Plan::<Tcp, Wire>::new(Capacity::fixed::<1>(), ());
     let Runtime(executor, mut reports) = Runtime::try_new(&plan).expect("client runtime");
     executor
-        .try_run(&mut reports, move |sess| {
+        .try_run(&mut reports, move |sess, _: &mut (), seed| {
             let store = plan
                 .try_build(sess.driver().storage())
                 .expect("client port storage");
             {
                 let port = store
-                    .machine(sess.driver())
+                    .machine(sess.driver(), First::key(seed))
                     .expect("the open-failure connector must build from its storage");
                 let exchange = PROPAGATE
                     .run(sess, port, scenario::TIMEOUT, |app| {

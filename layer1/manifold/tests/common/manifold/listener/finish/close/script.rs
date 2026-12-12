@@ -1,5 +1,4 @@
 use std::mem::MaybeUninit;
-use std::net::IpAddr;
 use std::{convert, pin::Pin};
 
 use dope_core::{
@@ -64,14 +63,10 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App<'_> {
     type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
-    type Input = receive::Borrowed;
+    type Input = receive::Delivery<receive::Borrowed, false, false>;
+    type Peer = ();
 
-    fn connection(
-        self: Pin<&Self>,
-        _: &Seed,
-        _: Option<&IpAddr>,
-        _: &(),
-    ) -> Result<Self::Conn, Self::Build> {
+    fn connection(self: Pin<&Self>, _: &Seed, (): (), _: &()) -> Result<Self::Conn, Self::Build> {
         Ok(0)
     }
 
@@ -184,7 +179,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App<'_> {
 impl<'w, 'd: 'w, ID: Identity> events::Closing<'w, 'd, ID, Self> for App<'_> {
     fn closing(self: Pin<&mut Self>, state: &mut u8, end: events::End<'_, 'd, ID>) {
         match end {
-            events::End::Closing(_) => {
+            events::End::Closing { .. } => {
                 if *state > 1 {
                     self.faults.record(Failure::Close(*state));
                 }

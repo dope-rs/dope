@@ -1,4 +1,3 @@
-use crate::network::conn::setup::Native;
 use crate::network::{
     conn::{
         egress::{
@@ -10,14 +9,13 @@ use crate::network::{
     listener::{
         self,
         conn::{
-            Ctx, Sent, Tagged,
+            Ctx, Sent, Spec, Tagged,
             write::{self, body},
         },
         writer::memory,
     },
-    wire,
 };
-use dope_core::driver::{self, route::Identity};
+use dope_core::driver;
 use dope_net::link::egress::{Entries, data};
 use o3::{
     base::Either,
@@ -35,6 +33,9 @@ pub use staged::Staged;
 pub use turn::Turn;
 use writer::{cancel_idle, select};
 
+type Limit<'d, X> = <<X as Spec<'d>>::Mode as exec::Mode>::Bound;
+type Reserved<'a, 'd, X, Q, G> =
+    Placement<'a, 'd, <X as Spec<'d>>::Body, <X as Spec<'d>>::Tag, <X as Spec<'d>>::Native, Q, G>;
 type Placement<'a, 'd, B, K, N, Q, G> = Place<
     listener::raw::Full<
         'a,
@@ -46,18 +47,14 @@ type Placement<'a, 'd, B, K, N, Q, G> = Place<
 
 pub struct Borrowed<'body, T>(&'body mut T);
 
-pub(in crate::network::listener) fn send<'body, 'w, 'd: 'w, ID, W, B, K, M, S, const BRANCH: u8>(
-    ctx: &mut Ctx<'_, 'w, 'd, ID, W, B, K, M, impl Native<'d>>,
-    value: Tagged<'body, S, M::Bound, K>,
+pub(in crate::network::listener) fn send<'body, 'w, 'd: 'w, X, S, const BRANCH: u8>(
+    ctx: &mut Ctx<'_, 'w, 'd, X>,
+    value: Tagged<'body, S, Limit<'d, X>, X::Tag>,
     driver: &mut driver::Local<'d>,
-) -> Sent<Tagged<'body, S, M::Bound, K>>
+) -> Sent<Tagged<'body, S, Limit<'d, X>, X::Tag>>
 where
-    ID: Identity,
-    W: wire::Spec + 'w + 'd,
-    B: data::raw::Payload<'d>,
-    K: Copy + 'd,
-    M: exec::Mode,
-    S: mem::raw::Convert<B, BRANCH> + 'd,
+    X: Spec<'d, Tag: 'd>,
+    S: mem::raw::Convert<X::Body, BRANCH> + 'd,
 {
     use body::Error;
 
@@ -72,7 +69,7 @@ where
         return Err(Rejected::new(value, Error::Closed));
     };
     let lane = credit::Lane::new(ctx.egress.queue);
-    match ctx.egress.writes.select::<W, M, 0>(
+    match ctx.egress.writes.select::<X::Wire, X::Mode, 0>(
         &source,
         ctx.egress.queue.pending(),
         &mut ctx.egress.native.state.send,
@@ -88,7 +85,7 @@ where
                     .send
                     .home
                     .project_mut()
-                    .write_body::<S, M::Bound, BRANCH>(value);
+                    .write_body::<S, Limit<'d, X>, BRANCH>(value);
                 memory::raw::DirectSlot::start(
                     &mut ctx.egress.native,
                     ctx.egress.writes,
@@ -106,7 +103,7 @@ where
             let geometry = value.0.geometry();
             let amount = credit::Amount::new(Entries::new(1), geometry.resident());
             if !lane.account().fits(amount) {
-                let cause = match ctx.egress.writes.unqueued::<M>(
+                let cause = match ctx.egress.writes.unqueued::<X::Mode>(
                     direct,
                     physical,
                     target,
@@ -126,7 +123,7 @@ where
                 };
                 return Err(Rejected::new(value, cause));
             }
-            let _ = ctx.egress.writes.cancel_wait::<M>(physical, target);
+            let _ = ctx.egress.writes.cancel_wait::<X::Mode>(physical, target);
             let token = driver.region_token();
             let taken = match exact::poll(ctx.egress.queue, token, geometry, target) {
                 task::Poll::Pending => {
@@ -142,7 +139,7 @@ where
                 task::Poll::Ready(Ok(taken)) => taken,
             };
             let (value, tag) = value.into_inner();
-            let body = <S as mem::raw::Convert<B, BRANCH>>::into(value.into_inner());
+            let body = <S as mem::raw::Convert<X::Body, BRANCH>>::into(value.into_inner());
             ctx.egress
                 .queue
                 .commit(token, taken, Either::Right(body), tag, geometry);
@@ -153,16 +150,8 @@ where
     Ok(())
 }
 
-impl<'turn, 'a, 'w, 'd, ID, W, B, K, M, G, N, const LAZY: bool> mem::Return
-    for Borrowed<'_, Turn<'turn, 'a, 'w, 'd, ID, W, B, K, M, N, G, LAZY>>
-where
-    N: Native<'d>,
-    ID: Identity,
-    W: wire::Spec + 'w + 'd,
-    B: data::raw::Payload<'d>,
-    K: Copy,
-    M: exec::Mode,
-    G: bound::Bound,
+impl<'turn, 'a, 'w, 'd, X: Spec<'d>, G: bound::Bound, const LAZY: bool> mem::Return
+    for Borrowed<'_, Turn<'turn, 'a, 'w, 'd, X, G, LAZY>>
 {
     type Item = ();
 

@@ -1,8 +1,8 @@
 use std::{array, cell::Cell, rc::Rc};
 
-use dope_test::harness::scenario::TIMEOUT;
+use dope_test::harness::{Executor, scenario::TIMEOUT};
 use engine::core::executor::{
-    Build as _, InstallError,
+    InstallError,
     session::{self, PROPAGATE},
 };
 
@@ -21,12 +21,8 @@ use common::{
 
 #[test]
 fn sparse_admitted_turns() {
-    ().run(
-        native::CONFIG,
-        (),
-        (),
-        &mut native::Report,
-        |_, _, session| {
+    let result =
+        Executor((), native::CONFIG).try_run(&mut native::Report, |session, _: &mut (), _| {
             let active = Rc::new(Cell::new(false));
             let counts = array::from_fn::<_, 4, _>(|_| Rc::new(Cell::new(0)));
             let app = Nested {
@@ -63,21 +59,14 @@ fn sparse_admitted_turns() {
                     }
                 })
                 .expect("application teardown");
-        },
-        |result| {
-            assert!(result.is_ok(), "{result:?}");
-        },
-    );
+        });
+    assert!(result.is_ok(), "{result:?}");
 }
 
 #[test]
 fn coordinated_progress() {
-    ().run(
-        native::CONFIG,
-        (),
-        (),
-        &mut native::Report,
-        |_, _, session| {
+    let result =
+        Executor((), native::CONFIG).try_run(&mut native::Report, |session, _: &mut (), _| {
             let active = Rc::new(Cell::new(false));
             let counts = array::from_fn::<_, 2, _>(|_| Rc::new(Cell::new(0)));
             let app = Parent {
@@ -102,21 +91,14 @@ fn coordinated_progress() {
                     );
                 })
                 .expect("application teardown");
-        },
-        |result| {
-            assert!(result.is_ok(), "{result:?}");
-        },
-    );
+        });
+    assert!(result.is_ok(), "{result:?}");
 }
 
 #[test]
 fn refunded_coord_resumes() {
-    ().run(
-        native::CONFIG,
-        (),
-        (),
-        &mut native::Report,
-        |_, _, session| {
+    let result =
+        Executor((), native::CONFIG).try_run(&mut native::Report, |session, _: &mut (), _| {
             let observed = Rc::new(Deferred::default());
             let app = Limited {
                 child: Child {
@@ -133,21 +115,14 @@ fn refunded_coord_resumes() {
                     assert_eq!(calls, COORD_TARGET);
                 })
                 .expect("application teardown");
-        },
-        |result| {
-            assert!(result.is_ok(), "{result:?}");
-        },
-    );
+        });
+    assert!(result.is_ok(), "{result:?}");
 }
 
 #[test]
 fn idle_and_absent_trees() {
-    ().run(
-        native::CONFIG,
-        (),
-        (),
-        &mut native::Report,
-        |_, _, session| {
+    let result =
+        Executor((), native::CONFIG).try_run(&mut native::Report, |session, _: &mut (), _| {
             let active = Rc::new(Cell::new(false));
             let counts = array::from_fn::<_, 130, _>(|_| Rc::new(Cell::new(0)));
             let nodes = array::from_fn(|index| Rc::clone(&counts[index]));
@@ -192,21 +167,14 @@ fn idle_and_absent_trees() {
                     assert_eq!(snapshot, [[1; 129]]);
                 })
                 .expect("application teardown");
-        },
-        |result| {
-            assert!(result.is_ok(), "{result:?}");
-        },
-    );
+        });
+    assert!(result.is_ok(), "{result:?}");
 }
 
 #[test]
 fn reject_live_limit() {
-    ().run(
-        native::CONFIG,
-        (),
-        (),
-        &mut native::Report,
-        |_, _, session| {
+    let result =
+        Executor((), native::CONFIG).try_run(&mut native::Report, |session, _: &mut (), _| {
             let drops = Cell::new(0);
             let entered = Cell::new(false);
             let active = Rc::new(Cell::new(false));
@@ -242,21 +210,14 @@ fn reject_live_limit() {
             ));
             assert!(!entered.get());
             assert_eq!(drops.get(), 1);
-        },
-        |result| {
-            assert!(result.is_ok(), "{result:?}");
-        },
-    );
+        });
+    assert!(result.is_ok(), "{result:?}");
 }
 
 #[test]
 fn unselected_tree() {
-    ().run(
-        native::CONFIG,
-        (),
-        (),
-        &mut native::Report,
-        |_, _, session| {
+    let result =
+        Executor((), native::CONFIG).try_run(&mut native::Report, |session, _: &mut (), _| {
             let start = session.driver().driver_ref().clock().now().into();
             let active = Rc::new(Cell::new(false));
             let counts = array::from_fn::<_, 256, _>(|_| Rc::new(Cell::new(0)));
@@ -280,21 +241,14 @@ fn unselected_tree() {
                     assert_eq!(fixed.expect("remaining application credit"), [[1; 256]]);
                 })
                 .expect("application teardown");
-        },
-        |result| {
-            assert!(result.is_ok(), "{result:?}");
-        },
-    );
+        });
+    assert!(result.is_ok(), "{result:?}");
 }
 
 #[test]
 fn native_coord_share() {
-    ().run(
-        native::CONFIG,
-        (),
-        (),
-        &mut native::Report,
-        |_, _, session| {
+    let result =
+        Executor((), native::CONFIG).try_run(&mut native::Report, |session, _: &mut (), _| {
             let active = Rc::new(Cell::new(false));
             let counts = array::from_fn::<_, 2, _>(|_| Rc::new(Cell::new(0)));
             let app = Mixed {
@@ -322,9 +276,6 @@ fn native_coord_share() {
                 );
             })
             .expect("application teardown");
-        },
-        |result| {
-            assert!(result.is_ok(), "{result:?}");
-        },
-    );
+        });
+    assert!(result.is_ok(), "{result:?}");
 }

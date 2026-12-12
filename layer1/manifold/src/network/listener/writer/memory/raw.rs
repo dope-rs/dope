@@ -252,7 +252,7 @@ impl<'d, B: data::raw::Payload<'d>, K: Copy> DirectSlot<'d, B, K> {
         // SAFETY: there is no value loan while the pool recycles its entry.
         unsafe { arena.release(home) };
         // SAFETY: the exclusive arena loan prevents reuse while the initialized body is returned.
-        source.map(|source| unsafe { slot::raw::Vacant::new(&mut *source).assume_init() })
+        source.map(|source| unsafe { slot::raw::Adopt::occupied(source.cast()) })
     }
 }
 

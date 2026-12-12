@@ -1,6 +1,6 @@
 use crate::network::conn::slot::recv;
 use dope_core::driver::receive::Target;
-use o3::buffer::{self, bytes, hold};
+use o3::buffer::{self, bytes, hold, storage::provided};
 use std::marker;
 use std::option;
 
@@ -20,6 +20,22 @@ pub mod raw;
 pub mod reserve;
 pub mod scoped;
 
+pub trait Source<'w, 'd: 'w> {
+    type Billed<A: provided::raw::Bill + 'w>: raw::Cursor<'d>
+        + hold::raw::Retain<'d, Payer = A::Payer>
+        + 'w;
+
+    fn bill<A: provided::raw::Bill + 'w, G>(self, guard: G) -> (Self::Billed<A>, G);
+}
+
+impl<'w, 'd: 'w> Source<'w, 'd> for crate::Shared<'d, provided::raw::Open> {
+    type Billed<A: provided::raw::Bill + 'w> = crate::Shared<'d, A>;
+
+    fn bill<A: provided::raw::Bill + 'w, G>(self, guard: G) -> (Self::Billed<A>, G) {
+        (self.bill(), guard)
+    }
+}
+
 /// Receive conversion selected by the wire.
 pub trait Policy<W: wire::Spec<Receive = Self>>: Sized {
     /// Native conversion leaves application observations unchanged during direct delivery.
@@ -28,11 +44,13 @@ pub trait Policy<W: wire::Spec<Receive = Self>>: Sized {
     type Batch<'input>: Iterator<Item: bytes::TryRetain + 'input> + raw::Batch
     where
         W: 'input;
-    type Cursor<'w, 'd>: raw::Cursor<'d> + hold::raw::Retain<'d> + 'w
+    type Cursor<'w, 'd>: Source<'w, 'd, Billed<provided::raw::Open> = Self::Cursor<'w, 'd>>
     where
         W: 'w,
         'd: 'w;
-    type Native<'w, 'd>: raw::Cursor<'d> + Into<Chunk<'w, 'd, W, mode::Disabled>> + 'w
+    type Native<'w, 'd>: raw::Cursor<'d>
+        + Into<Chunk<'w, 'd, W, provided::raw::Open, mode::Disabled>>
+        + 'w
     where
         W: 'w,
         'd: 'w;
@@ -78,7 +96,7 @@ where
     where
         W: 'input;
     type Cursor<'w, 'd>
-        = crate::Shared<'d>
+        = crate::Shared<'d, provided::raw::Open>
     where
         W: 'w,
         'd: 'w;
@@ -120,30 +138,39 @@ where
     }
 }
 
+type Billed<'w, 'd, W, A> =
+    <<<W as wire::Spec>::Receive as Policy<W>>::Cursor<'w, 'd> as Source<'w, 'd>>::Billed<A>;
+
 /// A wire cursor and its statically selected receive-credit obligation.
 #[repr(transparent)]
 pub struct Chunk<
     'w,
     'd: 'w,
     W: wire::Spec + 'w,
+    A: provided::raw::Bill + 'w,
     C: mode::Credit = <<W as wire::Spec>::Receive as receive::Policy<W>>::Credit,
 > {
-    inner: (
-        <W::Receive as receive::Policy<W>>::Cursor<'w, 'd>,
-        C::Guard<'d>,
-    ),
+    inner: (Billed<'w, 'd, W, A>, C::Guard<'d>),
 }
 
-impl<'w, 'd, W: wire::Spec + 'w> Chunk<'w, 'd, W, mode::Disabled> {
-    pub fn from_raw(inner: <W::Receive as receive::Policy<W>>::Cursor<'w, 'd>) -> Self {
+impl<'w, 'd, W: wire::Spec + 'w, A: provided::raw::Bill + 'w> Chunk<'w, 'd, W, A, mode::Disabled> {
+    pub fn from_raw(inner: Billed<'w, 'd, W, A>) -> Self {
         Self { inner: (inner, ()) }
     }
 }
 
-impl<'w, 'd, W> From<crate::Received<'d>> for Chunk<'w, 'd, W, mode::Disabled>
+impl<'w, 'd, W: wire::Spec + 'w, C: mode::Credit> Chunk<'w, 'd, W, provided::raw::Open, C> {
+    pub fn bill<A: provided::raw::Bill + 'w>(self) -> Chunk<'w, 'd, W, A, C> {
+        Chunk {
+            inner: self.inner.0.bill::<A, _>(self.inner.1),
+        }
+    }
+}
+
+impl<'w, 'd, W> From<crate::Received<'d>> for Chunk<'w, 'd, W, provided::raw::Open, mode::Disabled>
 where
     W: wire::Spec + 'w,
-    W::Receive: Policy<W, Cursor<'w, 'd> = crate::Shared<'d>>,
+    W::Receive: Policy<W, Cursor<'w, 'd> = crate::Shared<'d, provided::raw::Open>>,
 {
     fn from(lease: crate::Received<'d>) -> Self {
         Self {
@@ -152,30 +179,36 @@ where
     }
 }
 
-impl<'w, 'd, W: wire::Spec + 'w> Chunk<'w, 'd, W, mode::Disabled>
+impl<'w, 'd, W: wire::Spec + 'w, A: provided::raw::Bill + 'w> Chunk<'w, 'd, W, A, mode::Disabled>
 where
     W::Receive: receive::Policy<W, Credit = mode::Enabled>,
 {
-    pub(crate) fn retain(self, credit: credit::Return<'d>) -> Chunk<'w, 'd, W, mode::Enabled> {
+    pub(crate) fn retain(self, credit: credit::Return<'d>) -> Chunk<'w, 'd, W, A, mode::Enabled> {
         Chunk {
             inner: (self.inner.0, credit),
         }
     }
 }
 
-impl<'w, W: wire::Spec + 'w, C: mode::Credit> transfer::Length for Chunk<'w, '_, W, C> {
+impl<'w, W: wire::Spec + 'w, A: provided::raw::Bill + 'w, C: mode::Credit> transfer::Length
+    for Chunk<'w, '_, W, A, C>
+{
     fn len(&self) -> transfer::Len {
         self.inner.0.len()
     }
 }
 
-impl<'w, W: wire::Spec + 'w, C: mode::Credit> AsRef<[u8]> for Chunk<'w, '_, W, C> {
+impl<'w, W: wire::Spec + 'w, A: provided::raw::Bill + 'w, C: mode::Credit> AsRef<[u8]>
+    for Chunk<'w, '_, W, A, C>
+{
     fn as_ref(&self) -> &[u8] {
         self.inner.0.as_ref()
     }
 }
 
-impl<'w, W: wire::Spec + 'w, C: mode::Credit> consume::Consume for Chunk<'w, '_, W, C> {
+impl<'w, W: wire::Spec + 'w, A: provided::raw::Bill + 'w, C: mode::Credit> consume::Consume
+    for Chunk<'w, '_, W, A, C>
+{
     fn remaining(&self) -> usize {
         self.inner.0.as_ref().len()
     }
@@ -193,16 +226,22 @@ const _: () = {
     use std::mem;
 
     assert!(
-        mem::size_of::<Chunk<'static, 'static, wire::Identity>>()
-            == mem::size_of::<crate::Shared<'static>>()
+        mem::size_of::<Chunk<'_, '_, wire::Identity, provided::raw::Open>>()
+            == mem::size_of::<crate::Shared<'_, provided::raw::Open>>()
     );
     assert!(
-        mem::size_of::<Option<Chunk<'static, 'static, wire::Identity>>>()
-            == mem::size_of::<Option<crate::Shared<'static>>>()
+        mem::size_of::<Option<Chunk<'_, '_, wire::Identity, provided::raw::Open>>>()
+            == mem::size_of::<Option<crate::Shared<'_, provided::raw::Open>>>()
+    );
+    assert!(
+        mem::size_of::<Chunk<'_, '_, wire::Identity, provided::raw::Paid<((), ())>>>()
+            == mem::size_of::<crate::Shared<'_, provided::raw::Open>>()
     );
 };
 
-impl<'w, W: wire::Spec + 'w, C: mode::Credit> buffer::Residency for Chunk<'w, '_, W, C> {
+impl<'w, W: wire::Spec + 'w, A: provided::raw::Bill + 'w, C: mode::Credit> buffer::Residency
+    for Chunk<'w, '_, W, A, C>
+{
     fn resident(&self) -> usize {
         buffer::Residency::resident(&self.inner.0)
     }

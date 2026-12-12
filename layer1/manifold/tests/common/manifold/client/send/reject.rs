@@ -11,7 +11,10 @@ use {
             session,
         },
         network::{
-            conn::egress::{self, reserve::exact},
+            conn::{
+                Cause,
+                egress::{self, reserve::exact},
+            },
             wire,
         },
     },
@@ -147,7 +150,9 @@ impl client::Input for Reject<'_> {
     type Observation = ();
 
     fn quarantine(&self, reason: Reason, audit: &client::Report) {
-        if !matches!(reason, Reason::Egress(exact::Failure::Lane { .. })) {
+        if !matches!(reason, Reason::Egress(exact::Failure::Lane { .. }))
+            || reason.cause() != Cause::Egress
+        {
             audit.faults.record(Send(Error::Quarantine(reason)));
         }
     }

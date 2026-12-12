@@ -17,7 +17,7 @@ use dope_core::{
         transfer::{self, Length as _},
     },
 };
-use o3::base::cell::region;
+use o3::{base::cell::region, buffer::storage::provided};
 
 use crate::network::datagram::{Delivery, Received, Tag, packet};
 
@@ -33,7 +33,7 @@ type Member<'event, 'd, ID, T> =
 
 pub enum Event<'event, 'd, ID: Identity, S = event::Member<'event, 'd, Owned<'d>, PhantomData<ID>>>
 {
-    Receive(Received<'event, 'd>),
+    Receive(Received<'event, 'd, ID::Path>),
     Send(S),
     Return(ControlFlow<Dispatch<'event, 'd, PhantomData<ID>>>),
 }
@@ -50,7 +50,7 @@ pub trait Complete<'event, 'd, ID: Identity>: Sized {
         self,
         receive: pin::Pin<&mut Receive<'d, ID>>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) -> Delivery<'event, 'd, ID, Received<'event, 'd>>;
+    ) -> Delivery<'event, 'd, ID, Received<'event, 'd, ID::Path>>;
 }
 
 trait Incoming<'event, 'd, ID: Identity>: Sized {
@@ -66,7 +66,7 @@ impl<'event, 'd, ID: Identity, T: Incoming<'event, 'd, ID>> Complete<'event, 'd,
         self,
         receive: pin::Pin<&mut Receive<'d, ID>>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) -> Delivery<'event, 'd, ID, Received<'event, 'd>> {
+    ) -> Delivery<'event, 'd, ID, Received<'event, 'd, ID::Path>> {
         match self.apply::<EOF, Infallible>(receive, driver) {
             Event::Receive(packet) => ControlFlow::Continue(Some(packet)),
             Event::Return(flow) => {
@@ -266,7 +266,10 @@ impl<'event, 'd, ID: Identity> Incoming<'event, 'd, ID>
             }
             let (_, _, buffer) = self.consume();
             return Event::Receive(match Decoded::decode(buffer.into_inner()) {
-                Decoded::Packet { source, payload } => Ok((source, packet::Packet::new(payload))),
+                Decoded::Packet { source, payload } => Ok((
+                    source,
+                    packet::Packet::new(payload.bill::<provided::raw::Paid<ID::Path>>()),
+                )),
                 Decoded::Address { error, .. } => Err(ReceiveError::Address(error)),
                 Decoded::Rejected(failed) => Err(ReceiveError::Rejected(failed.discard())),
                 Decoded::Truncated(failed) => Err(ReceiveError::Truncated(failed.discard())),

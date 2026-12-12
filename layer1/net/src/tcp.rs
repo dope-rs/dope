@@ -50,7 +50,7 @@ impl crate::Listen for Tcp {
         config: &socket::Config,
         options: &mut option::Set,
     ) -> Result<(handles::Descriptor<'d>, net::SocketAddr), crate::BindingError> {
-        Install::bind_stream(&mut *driver, *addr, cap, config, options)
+        Install::bind_stream(&mut *driver, &socket::Inet::from(addr), cap, config, options)
             .map_err(crate::BindingError::Bootstrap)
     }
 

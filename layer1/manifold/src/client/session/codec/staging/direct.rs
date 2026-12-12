@@ -1,6 +1,8 @@
 use std::num;
 
-use dope_core::driver::{route::table::conn, settings::Domain, storage};
+use crate::app::creation;
+use dope_core::driver::route::table::conn;
+use o3::base::cell::region;
 use o3::buffer::resident::{self, staging};
 
 use crate::client::session::{
@@ -13,11 +15,11 @@ use crate::client::session::{
 pub struct Direct;
 
 impl Seal for Direct {
-    const DOMAINS: Domain = Domain::ZERO;
+    type Domains = ();
 
     type Layout = ();
-    type Pool<'d> = Self;
-    type Buf<'d> = Empty<'d>;
+    type Pool<'d, P: resident::Payer> = Self;
+    type Buf<'d, P: resident::Payer> = Empty<'d, P>;
 
     fn layout(
         _: Self,
@@ -28,15 +30,16 @@ impl Seal for Direct {
         Ok(())
     }
 
-    fn resident(_: ()) -> Option<storage::Resident> {
-        None
-    }
-
     fn warm(_: Self) -> Option<num::NonZero<u32>> {
         None
     }
 
-    fn pool<'d>(_: &resident::Budget<'d>, _: (), _: bool) -> Result<Self, resident::AllocError> {
+    fn pool<'d, P: resident::Payer, Q, N>(
+        _: (),
+        _: bool,
+        _: region::Seed<'d, Q, N>,
+        _: &'d mut (),
+    ) -> Result<Self, creation::Error> {
         Ok(Self)
     }
 }

@@ -1,9 +1,8 @@
 use dope_fiber::reply::{self, raw::Receiver};
 use dope_fiber::reply::{layout, order, recv::Accepted};
-use o3::base::cell::brand;
+use o3::base::cell::{brand, region};
 use o3::mem::slot;
 use std::mem::MaybeUninit;
-use std::pin;
 use std::task::Poll;
 
 pub mod common;
@@ -14,7 +13,8 @@ fn retains_rows_after_tags() {
     let tags = Drops::new();
     let rows = Drops::new();
     let layout = layout::Layout::bounded(capacity(2, 4, 3, 3, 3)).expect("reply layout");
-    brand::Identity::scope_pinned(pin::pin!(()), |_, (mut token, mut issue), _| {
+    region::Seed::scope(&mut (), |seed, ()| {
+        let (_, (mut token, mut issue)) = brand::Identity::claim(seed);
         let arena = reply::raw::Storage::try_new(layout, token.proof())
             .expect("reply storage")
             .try_arena::<Counted<'_>, Counted<'_>>()
@@ -56,7 +56,7 @@ fn retains_rows_after_tags() {
         assert_eq!(tags.count(), 1);
         let mut place = MaybeUninit::uninit();
         let Poll::Ready(Ok(Some(row))) =
-            done.poll_held::<Error>(&mut token, None, slot::raw::Vacant::new(&mut place))
+            done.poll_held::<Error>(&mut token, None, slot::Vacant::new(&mut place))
         else {
             panic!("retained row")
         };

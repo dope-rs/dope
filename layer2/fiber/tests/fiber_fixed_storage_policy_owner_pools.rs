@@ -39,7 +39,7 @@ static ALLOCATOR: Tracker = Tracker::new();
 #[test]
 fn transfer_rearms_parent() {
     Executor((), Config::for_profile::<profile::Tasks>())
-        .try_clean(|session| {
+        .try_clean::<()>(|session, (), _| {
             let view = session.driver().driver_ref();
             let targets = view.targets::<KeyTag<0>>();
             let routes = [0, 1].map(|index| {
@@ -58,7 +58,9 @@ fn transfer_rearms_parent() {
             let mut plane = pin::pin!(plane);
             let polls = [0, 1, 2, 3].map(|_| Rc::new(Cell::new(0)));
             let wakes = [0, 1, 2, 3].map(|_| Rc::new(Cell::new(None)));
-            region::Token::scope_pinned(plane.as_mut(), |token, source| {
+            region::Seed::scope(&mut plane, |seed, source| {
+                let token = seed.token();
+                let source = source.as_mut();
                 let mut plane = Scope::new(source, token);
                 for owner in owners {
                     assert!(

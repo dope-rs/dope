@@ -1,13 +1,12 @@
 use dope::core::{
     driver::settings::claim::Needs,
     executor::{
-        Build as _,
         session::PROPAGATE,
         task::{PollFn, Task, context::Continue},
     },
 };
 use dope_core::driver::route::KeyTag;
-use dope_test::harness::{peer::TcpScript, scenario};
+use dope_test::harness::{Executor, peer::TcpScript, scenario};
 
 pub mod common;
 
@@ -45,12 +44,10 @@ fn shutdown_preserves_write() {
                 .and_then(|needs| needs.resolve::<Balanced>())
                 .expect("runtime configuration");
             let mut reports = Reports::<_>::new(runtime, [Id::fixed::<0>(), Id::fixed::<1>()]);
-            ().run(
-                runtime,
-                (),
-                plans,
-                &mut reports,
-                |plans, _, sess| {
+            Executor((), runtime)
+                .try_run(&mut reports, |sess, _: &mut (), seed| {
+                    let (routes, one) = seed.split().1.split();
+                    let (_, two) = routes.split();
                     let first = plans
                         .0
                         .try_build(sess.driver().storage())
@@ -60,9 +57,13 @@ fn shutdown_preserves_write() {
                         .try_build(sess.driver().storage())
                         .expect("second port");
                     {
-                        let one = first.machine(sess.driver()).expect("first machine");
+                        let one = first
+                            .machine(sess.driver(), one.rank::<0>().split().1)
+                            .expect("first machine");
                         {
-                            let two = second.machine(sess.driver()).expect("second machine");
+                            let two = second
+                                .machine(sess.driver(), two.rank::<1>().split().1)
+                                .expect("second machine");
                             let held = PROPAGATE.run(
                                 sess,
                                 App {
@@ -126,9 +127,8 @@ fn shutdown_preserves_write() {
                         }
                     }
                     server.finish().expect("shutdown peers finish");
-                },
-                |native| native.expect("native lifecycle"),
-            );
+                })
+                .expect("native lifecycle");
             reports.assert_empty();
         },
     )

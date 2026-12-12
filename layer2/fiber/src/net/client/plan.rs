@@ -47,12 +47,12 @@ impl<T: net::Transport, W: wire::Spec, ID: Identity> Plan<T, W, ID> {
 
     pub fn try_build<'w, 'd: 'w>(
         &self,
-        mut ctx: storage::Context<'_, 'd>,
+        ctx: storage::Context<'_, 'd>,
     ) -> Result<client::Port<'w, 'd, T, W, ID>, creation::Error> {
         let slots = self.layout.count();
         let conns = Table::try_new(self.layout, false, ctx.region())
             .map_err(creation::Error::Allocation)?;
-        let pending = mailbox::Domain::try_new(slots, &mut ctx)?;
+        let pending = mailbox::Domain::try_new(slots)?;
         Ok(client::Port { conns, pending })
     }
 
@@ -66,6 +66,8 @@ impl<T: net::Transport, W: wire::Spec, ID: Identity> Plan<T, W, ID> {
 }
 
 impl<T: net::Transport, W: wire::Spec, ID: Identity> settings::Resource for Plan<T, W, ID> {
+    type Domains = ();
+
     fn include_in(&self, needs: Needs) -> Result<Needs, errors::Claim> {
         let outbound = demands::Outbound::scale::<1>(self.layout.connections());
         needs.include(

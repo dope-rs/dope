@@ -51,7 +51,7 @@ fn routes_work_budget() {
             dropped: &dropped,
         };
         Executor((), runtime.config())
-            .try_run(&mut sink, |scope| {
+            .try_run(&mut sink, |scope, domains, seed| {
                 let config = Config::new(4, 16_384, 4).expect("send bounds");
                 let plan =
                     Plan::<KeyTag<0>>::try_new(config, NonZero::<u32>::MIN.saturating_add(1))
@@ -68,6 +68,8 @@ fn routes_work_budget() {
                     sent.clone(),
                     dropped.clone(),
                     scope.driver(),
+                    common::route(seed),
+                    domains,
                 )
                 .expect("group bind");
                 let front = endpoint.local_addr(SlotIndex::ZERO).expect("front socket");
@@ -157,7 +159,7 @@ fn admission_keeps_owner() {
         let runtime = Runtime::quic::<64, 2048>();
         let mut sink = Events::default();
         Executor((), runtime.config())
-            .try_run(&mut sink, |scope| {
+            .try_run(&mut sink, |scope, domains, seed| {
                 let config = Config::new(pending, 16, 1).expect("one resident pool slot");
                 let plan =
                     Plan::<KeyTag<0>>::try_new(config, NonZero::<u32>::MIN.saturating_add(1))
@@ -178,6 +180,8 @@ fn admission_keeps_owner() {
                     sent.clone(),
                     dropped.clone(),
                     scope.driver(),
+                    common::route(seed),
+                    domains,
                 )
                 .expect("group bind");
                 let front = endpoint.local_addr(SlotIndex::ZERO).expect("front socket");
@@ -228,7 +232,7 @@ fn reports_native_failure() {
     let runtime = Runtime::quic::<64, 2048>();
     let mut sink = Events::default();
     Executor((), runtime.config())
-        .try_run(&mut sink, |scope| {
+        .try_run(&mut sink, |scope, domains, seed| {
             let config = Config::new(2, 4096, 2).expect("packet and pooled send slots");
             let plan = Plan::<KeyTag<0>>::try_new(config, NonZero::<u32>::MIN.saturating_add(1))
                 .expect("two socket domain");
@@ -247,6 +251,8 @@ fn reports_native_failure() {
                 sent.clone(),
                 dropped.clone(),
                 scope.driver(),
+                common::route(seed),
+                domains,
             )
             .expect("IPv4 group bind");
             let front = endpoint.local_addr(SlotIndex::ZERO).expect("front socket");
@@ -285,7 +291,7 @@ fn forced_finish_retains() {
         pool: &pool,
     };
     Executor((), runtime.config())
-        .try_run(&mut sink, |scope| {
+        .try_run(&mut sink, |scope, domains, seed| {
             let config = Config::new(2, 4096, 1).expect("send bounds");
             let plan = Plan::<KeyTag<0>>::try_new(config, NonZero::<u32>::MIN.saturating_add(1))
                 .expect("two socket domain");
@@ -301,6 +307,8 @@ fn forced_finish_retains() {
                 sent.clone(),
                 dropped.clone(),
                 scope.driver(),
+                common::route(seed),
+                domains,
             )
             .expect("group bind");
             let front = endpoint.local_addr(SlotIndex::ZERO).expect("front socket");

@@ -22,9 +22,9 @@ use dope::manifold::network::wire::terminal;
 use o3::buffer::bytes;
 use o3::buffer::resident;
 use o3::buffer::storage;
+use o3::buffer::storage::provided;
 use o3::mem::slot;
 use std::convert;
-use std::net::IpAddr;
 use std::pin;
 #[pin_project::pin_project]
 pub struct Queue<'scope, 'w, 'd: 'w, W: wire::Spec, F, ID: Identity> {
@@ -33,7 +33,10 @@ pub struct Queue<'scope, 'w, 'd: 'w, W: wire::Spec, F, ID: Identity> {
 }
 
 impl<'d, W: wire::Spec + 'd, F, ID: Identity> Queue<'_, '_, 'd, W, F, ID> {
-    fn sync_send(&self, conn: &conn::Ctx<'_, '_, 'd, ID, W, storage::Shared<resident::State<'d>>>) {
+    fn sync_send(
+        &self,
+        conn: &conn::Ctx<'_, '_, 'd, conn::Bundle<'d, ID, W, storage::Shared<resident::State<'d>>>>,
+    ) {
         let id = conn.id();
         let pending = conn.pending();
         self.port.connections.channel().sync_send(id, pending);
@@ -55,7 +58,8 @@ where
     type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
-    type Input = receive::Owned;
+    type Input = receive::Delivery<receive::Retained, false, false>;
+    type Peer = ();
     const NOTIFY: bool = true;
 
     fn released(
@@ -75,7 +79,7 @@ where
     fn connection(
         self: pin::Pin<&Self>,
         _: &Seed,
-        _: Option<&IpAddr>,
+        (): (),
         _: &(),
     ) -> Result<Self::Conn, Self::Build> {
         Ok(())
@@ -95,7 +99,7 @@ where
     fn accept(
         self: pin::Pin<&mut Self>,
         _: &mut (),
-        conn: conn::Ctx<'_, 'w, 'd, ID, W, Self::Egress>,
+        conn: conn::Ctx<'_, 'w, 'd, conn::Bundle<'d, ID, W, Self::Egress>>,
     ) -> receive::Outcome {
         let work = conn.work();
         let port = self.get_mut().port;
@@ -111,8 +115,8 @@ where
     fn receive<'call, I: bytes::TryRetain>(
         self: pin::Pin<&mut Self>,
         _: &mut (),
-        conn: conn::Ctx<'_, 'w, 'd, ID, W, Self::Egress>,
-        chunk: Chunk<'w, 'd, W>,
+        conn: conn::Ctx<'_, 'w, 'd, conn::Bundle<'d, ID, W, Self::Egress>>,
+        chunk: Chunk<'w, 'd, W, provided::raw::Open>,
         driver: &mut driver::Local<'d>,
     ) -> receive::Outcome
     where
@@ -141,7 +145,7 @@ where
     fn wake(
         self: pin::Pin<&mut Self>,
         _: &mut (),
-        conn: conn::Ctx<'_, 'w, 'd, ID, W, storage::Shared<resident::State<'d>>>,
+        conn: conn::Ctx<'_, 'w, 'd, conn::Bundle<'d, ID, W, storage::Shared<resident::State<'d>>>>,
         _: &mut driver::Local<'d>,
         reason: events::Wake,
     ) {
@@ -168,7 +172,7 @@ where
 {
     fn closing(self: pin::Pin<&mut Self>, _: &mut (), end: events::End<'_, 'd, ID>) {
         match end {
-            events::End::Closing(conn) => {
+            events::End::Closing { id: conn, .. } => {
                 self.get_mut()
                     .port
                     .connections
@@ -222,7 +226,7 @@ where
     fn wire_failed(
         app: pin::Pin<&mut Self>,
         _: &mut (),
-        conn: conn::Ctx<'_, 'w, 'd, ID, W, storage::Shared<resident::State<'d>>>,
+        conn: conn::Ctx<'_, 'w, 'd, conn::Bundle<'d, ID, W, storage::Shared<resident::State<'d>>>>,
         cause: terminal::Error<'w, W>,
     ) {
         app.get_mut()

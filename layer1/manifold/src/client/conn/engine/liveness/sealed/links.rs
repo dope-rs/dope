@@ -19,7 +19,7 @@ use dope_core::{
 use o3::{depot::arena::slab, mem::slot};
 
 use crate::{
-    app::{env, receive::Owned},
+    app::env,
     client::{
         self, app, attempt,
         close::Reason,
@@ -60,7 +60,7 @@ type Connections<'w, 'd, ID, N, W> = pool::Connections<
     ID,
     W,
     engine::Record<'w, 'd, ID, N, W>,
-    Owned,
+    engine::Input,
     <N as app::Application<'w, 'd, W, ID>>::Send,
     (),
     { client::IOV_CAP },
@@ -74,7 +74,7 @@ type Prepared<'w, 'd, ID, N, W> = change::raw::Prepared<
     ID,
     W,
     engine::Record<'w, 'd, ID, N, W>,
-    Owned,
+    engine::Input,
     <N as app::Application<'w, 'd, W, ID>>::Send,
     (),
     { client::IOV_CAP },
@@ -215,7 +215,7 @@ where
         turn: schedule::Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) where
-        S: attempt::Control<'d, E::Transport, ID>,
+        S: attempt::Retire<'d, E::Transport, ID>,
         N::Failure: fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>,
         S::Error: attempt::Report<'w, 'd, E::Wire, ID, N, S::Receipt>,
         S::Mode: close::Finalize<'w, 'd, E::Wire, ID, N, S, E::Transport>,
@@ -224,7 +224,7 @@ where
         use dope_core::io::event::net::socket::Failure;
 
         let (token, done) = Entry::<_, _, Result<_, _>>::consume(done);
-        let keys = *self.pool.keys;
+        let keys = self.pool.keys;
         let key = match keys.parse(token) {
             Ok(parsed) => parsed.connection(),
             Err(_) => return,
@@ -396,9 +396,9 @@ where
             return;
         };
         for index in cap {
-            let Some((resident, mut recv)) = finish_recv::<ID, E::Wire, _, Owned, _, _>(
+            let Some((resident, mut recv)) = finish_recv::<ID, E::Wire, _, engine::Input, _, _>(
                 &mut pool.slab,
-                *pool.keys,
+                pool.keys,
                 index,
                 &mut pool.runtime,
                 finish,
@@ -419,7 +419,7 @@ where
             let mut backing = resident.into_entry().retire().into_uninit();
             // SAFETY: finish_recv drained the matching receive owner; backing retains the slot.
             drop(unsafe {
-                change::raw::finish::<ID, E::Wire, _, Owned, _, _>(
+                change::raw::finish::<ID, E::Wire, _, engine::Input, _, _>(
                     backing.get_mut(),
                     recv,
                     &pool.pending,
@@ -439,18 +439,16 @@ where
 {
     fn drop(&mut self) {
         let pool::Connections {
-            keys,
             flights,
             slab,
             egress,
             runtime,
             pending,
+            ..
         } = &mut *self.pool;
-        keys.advance_to(slab.next_epoch());
         // SAFETY: the pool is ManuallyDrop. Its disjoint fields and each live entry
         // are destroyed once, with the flight directory released before the residents.
         unsafe {
-            ptr::drop_in_place(keys);
             ptr::drop_in_place(flights);
             for entry in slab.slab.iter_mut() {
                 ManuallyDrop::drop(entry);

@@ -1,7 +1,6 @@
 use dope_core::dope_sys::io::reactor::event::{Kind, Report};
 use dope_manifold::network::conn::egress::{self, exec::Fallible};
 use o3::buffer::storage;
-use std::net::IpAddr;
 use std::{cell::Cell, convert::Infallible, mem::MaybeUninit, ops::ControlFlow, pin::Pin, rc::Rc};
 
 use dope_core::{
@@ -51,14 +50,10 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for App {
     type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
-    type Input = receive::Coupled<true>;
+    type Input = receive::Delivery<receive::Borrowed, true, true>;
+    type Peer = ();
 
-    fn connection(
-        self: Pin<&Self>,
-        _: &Seed,
-        _: Option<&IpAddr>,
-        _: &(),
-    ) -> Result<bool, Infallible> {
+    fn connection(self: Pin<&Self>, _: &Seed, (): (), _: &()) -> Result<bool, Infallible> {
         Ok(true)
     }
 
@@ -181,7 +176,7 @@ where
             && let Some(done) = this.pending.take()
         {
             let mut output = MaybeUninit::uninit();
-            let done = done.dispatch(slot::raw::Vacant::new(&mut output));
+            let done = done.dispatch(slot::Vacant::new(&mut output));
             if let ControlFlow::Break(done) =
                 M::dispatch(this.listener.as_mut(), done, turn.reborrow(), &mut *driver)
             {

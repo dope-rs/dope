@@ -267,20 +267,23 @@ where
             'd,
             'd,
             KeyTag<0>,
-            Input = receive::Borrowed,
+            Input = receive::Delivery<receive::Borrowed, false, false>,
             Wire = Identity,
             Native = Fixed,
+            Peer = (),
         >,
 {
-    let setup = Listener::<receive::Borrowed>::new::<1>(Default::default())
-        .direct(0)
-        .egress(Config::shared(credit));
+    let setup = Listener::<receive::Delivery<receive::Borrowed, false, false>>::new::<1>(
+        Default::default(),
+    )
+    .direct(0)
+    .egress(Config::shared(credit));
     let settings = setup
         .settings::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>>()
         .expect("listener resource claim");
     let mut reports = Reports::new(settings, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
     let cause = Executor((), settings)
-        .try_run(&mut reports, |session| {
+        .try_run(&mut reports, |session, domains, seed| {
             let watch = listener::Watch::new();
             setup
                 .try_build::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>, _>(
@@ -288,6 +291,8 @@ where
                     Identity,
                     &watch,
                     session.driver(),
+                    common::route(seed),
+                    domains,
                 )
                 .err()
                 .expect("invalid egress geometry")

@@ -39,17 +39,19 @@ fn send_replays_receive() {
         let second = Gate::new();
         let closed = Gate::new();
         let seen = Rc::new(Trace::new());
-        let setup = Listener::<receive::Coupled>::new::<4>(Default::default())
-            .direct(direct)
-            .egress(egress::Config::shared(egress::Credit::fixed::<
-                4,
-                { BODY_LEN as u32 },
-            >()))
-            .stream(tcp::StreamConfig {
-                send_buffer_size: Some(setting),
-                no_delay: Some(option::Switch::On),
-                ..Default::default()
-            });
+        let setup = Listener::<receive::Delivery<receive::Borrowed, false, true>>::new::<4>(
+            Default::default(),
+        )
+        .direct(direct)
+        .egress(egress::Config::shared(egress::Credit::fixed::<
+            4,
+            { BODY_LEN as u32 },
+        >()))
+        .stream(tcp::StreamConfig {
+            send_buffer_size: Some(setting),
+            no_delay: Some(option::Switch::On),
+            ..Default::default()
+        });
         setup
             .run::<Bundle<tcp::Tcp, Identity, Throughput>, _, _, _>(
                 App {
@@ -126,13 +128,14 @@ fn receive_gated<const DRAIN: bool>(gate: bool) {
     let second = Gate::new();
     let closed = Gate::new();
     let seen = Rc::new(Trace::new());
-    let setup = Listener::<receive::Scoped<true>>::new::<4>(Default::default())
-        .direct(0)
-        .stream(tcp::StreamConfig {
-            send_buffer_size: Some(setting),
-            no_delay: Some(option::Switch::On),
-            ..Default::default()
-        });
+    let setup =
+        Listener::<receive::Delivery<receive::Scoped, true, true>>::new::<4>(Default::default())
+            .direct(0)
+            .stream(tcp::StreamConfig {
+                send_buffer_size: Some(setting),
+                no_delay: Some(option::Switch::On),
+                ..Default::default()
+            });
     setup
         .run::<Bundle<tcp::Tcp, Identity, Throughput>, _, _, _>(
             DynamicApp::<DRAIN> {
@@ -201,13 +204,15 @@ fn reservation_tracks_send() {
     let written = Rc::new(Trace::new());
     let released = Rc::new(Trace::new());
     let reserves = Rc::new(Trace::new());
-    let setup = Listener::<receive::Borrowed>::new::<4>(Default::default())
-        .direct(0)
-        .stream(tcp::StreamConfig {
-            send_buffer_size: Some(setting),
-            no_delay: Some(option::Switch::On),
-            ..Default::default()
-        });
+    let setup = Listener::<receive::Delivery<receive::Borrowed, false, false>>::new::<4>(
+        Default::default(),
+    )
+    .direct(0)
+    .stream(tcp::StreamConfig {
+        send_buffer_size: Some(setting),
+        no_delay: Some(option::Switch::On),
+        ..Default::default()
+    });
     setup
         .run::<Bundle<tcp::Tcp, BorrowedWire, Throughput>, _, _, _>(
             BorrowedApp {

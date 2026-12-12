@@ -2,7 +2,10 @@ use std::{convert::Infallible, marker, num::NonZero};
 
 use o3::{
     buffer::{
-        resident::staging::{Buf, reserve},
+        resident::{
+            self,
+            staging::{Buf, reserve},
+        },
         write::consume,
     },
     mem::rc,
@@ -11,11 +14,11 @@ use o3::{
 use crate::client::session::codec::staging::{Bound, Buffer, Direct, Limit};
 
 /// Zero-capacity staging buffer for codecs that retain no incremental input.
-pub struct Empty<'d> {
-    brand: marker::PhantomData<*mut &'d ()>,
+pub struct Empty<'d, P> {
+    brand: marker::PhantomData<(*mut &'d (), P)>,
 }
 
-impl TryFrom<&Direct> for Empty<'_> {
+impl<P> TryFrom<&Direct> for Empty<'_, P> {
     /// The direct pool has no capacity to exhaust, so acquisition is total.
     type Error = rc::Error;
 
@@ -26,7 +29,8 @@ impl TryFrom<&Direct> for Empty<'_> {
     }
 }
 
-impl<'d> Buffer<'d> for Empty<'d> {
+impl<'d, P: resident::Payer> Buffer<'d> for Empty<'d, P> {
+    type Payer = P;
     type Staged = Infallible;
 
     fn limit(&self) -> Limit {
@@ -40,15 +44,15 @@ impl<'d> Buffer<'d> for Empty<'d> {
             target.unwrap_or(NonZero::<usize>::MIN),
         )))
     }
-    fn staged(&self, proof: &Infallible) -> &Buf<'d> {
+    fn staged(&self, proof: &Infallible) -> &Buf<'d, P> {
         match *proof {}
     }
-    fn staged_mut(&mut self, proof: &Infallible) -> &mut Buf<'d> {
+    fn staged_mut(&mut self, proof: &Infallible) -> &mut Buf<'d, P> {
         match *proof {}
     }
-    fn buffered(&mut self) -> Option<&mut Buf<'d>> {
+    fn buffered(&mut self) -> Option<&mut Buf<'d, P>> {
         None
     }
 }
 
-const _: () = assert!(size_of::<Empty<'static>>() == 0);
+const _: () = assert!(size_of::<Empty<'static, ()>>() == 0);

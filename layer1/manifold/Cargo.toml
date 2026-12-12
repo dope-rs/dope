@@ -20,5 +20,7 @@ pin-project.workspace = true
 
 [dev-dependencies]
 libc.workspace = true
-dope-fiber = { path = "../../layer2/fiber" }
 dope-test.workspace = true
+
+[lints]
+workspace = true

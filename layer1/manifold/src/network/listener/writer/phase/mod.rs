@@ -198,9 +198,10 @@ pub(in crate::network::listener) fn flush_dirty<'w, 'd: 'w, ID: Identity + 'd, A
 ) where
     A: handler::Application<'w, 'd, ID>,
     E: env::Spec<Wire = A::Wire>,
+    A::Peer: handler::For<listener::Socket<E>>,
 {
     let this = root.project();
-    let keys = *this.owner.pool.keys;
+    let keys = this.owner.pool.keys;
     let (slab, egress, mut call) = listener::Dispatch::parts(this, turn);
     let Some(mut round) = pending::Round::<ID, A::Wire, _, A::Input, (), _>::new(
         call.writer.pending,
@@ -318,7 +319,7 @@ pub(in crate::network::listener) fn commit_end<'scope, 'w, 'd: 'w, ID, A>(
 pub(in crate::network::listener) fn is_due<'resident, 'queue, 'w, 'd: 'w, ID, A>(
     resident: &mut listener::Resident<'resident, 'w, 'd, ID, A>,
     recv: &mut listener::Receive<'resident, 'w, 'd, ID, A>,
-    call: &listener::Dispatch<'_, '_, 'w, 'd, ID, A>,
+    call: &listener::Dispatch<'_, '_, 'w, 'd, ID, A, impl listener::Capture>,
     send: &state::Send<'d, A::Egress, A::EgressTag>,
     queue: listener::Queue<'queue, 'd, A::Egress, A::EgressTag, A::EgressMode>,
     mut observed: Option<flow::Flow>,

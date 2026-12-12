@@ -19,7 +19,7 @@ pub(in crate::network::listener) fn received<'a, 'watch, 'w, 'd: 'w, ID, A>(
     mut resident: Resident<'a, 'w, 'd, ID, A>,
     recv: Receive<'a, 'w, 'd, ID, A>,
     next: Result<Outcome, event::Disposition>,
-    call: &mut listener::Dispatch<'_, 'watch, 'w, 'd, ID, A>,
+    call: &mut listener::Dispatch<'_, 'watch, 'w, 'd, ID, A, impl listener::Capture>,
     egress: &mut listener::Egress<'w, 'd, ID, A>,
     driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
 ) -> ControlFlow<()>

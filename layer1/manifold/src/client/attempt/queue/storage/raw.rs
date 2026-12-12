@@ -8,6 +8,7 @@ use std::{
 
 use dope_core::driver::{route::Identity, schedule::ready::wake::Waker};
 use dope_net::Transport;
+use o3::alloc;
 use o3::base::num::bounded;
 use o3::depot::{
     self,
@@ -163,14 +164,14 @@ union Value<'d, C, O> {
 
 pub(in crate::client::attempt::queue) struct Reservation<'a, 'd, C, O>(&'a Slot<'d, C, O>);
 
-impl<'d, C, O> Slot<'d, C, O> {
-    pub(in crate::client::attempt::queue) const fn new() -> Self {
-        Self {
-            state: Cell::new(State::Vacant),
-            value: UnsafeCell::new(Value { vacant: () }),
-        }
-    }
+impl<C, O> alloc::Blank for Slot<'_, C, O> {
+    const BLANK: Self = Self {
+        state: Cell::new(State::Vacant),
+        value: UnsafeCell::new(Value { vacant: () }),
+    };
+}
 
+impl<'d, C, O> Slot<'d, C, O> {
     pub(in crate::client::attempt::queue) fn try_settle<ID: Identity>(
         &self,
         key: attempt::Id<'d, ID>,

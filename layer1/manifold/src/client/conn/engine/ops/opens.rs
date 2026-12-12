@@ -1,4 +1,4 @@
-use crate::client::attempt::Contract as _;
+use crate::client::attempt::Issue as _;
 use crate::client::conn::open;
 use std::convert::Infallible;
 

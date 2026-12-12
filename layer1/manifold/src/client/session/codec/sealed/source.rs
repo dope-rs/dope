@@ -1,11 +1,9 @@
-use std::{
-    mem::{self, MaybeUninit},
-    num::NonZero,
-};
+use std::{mem, num::NonZero, ops::ControlFlow};
 
 use dope_core::io::transfer;
 use o3::buffer::{
     self, hold,
+    hold::limits,
     resident::{self, staging::Buf},
     storage::{Owned, Shared},
     write::{
@@ -13,6 +11,7 @@ use o3::buffer::{
         consume::{Consume as _, scope},
     },
 };
+use o3::mem::{Rejected, slot};
 
 use crate::{
     app::receive::Failure,
@@ -162,9 +161,11 @@ const _: () = {
     use crate::network::wire::receive::Chunk;
 
     use crate::client::session::codec::staging::Empty;
+    use o3::buffer::storage::provided;
 
-    type Direct<'d> = Source<'d, Empty<'d>, Chunk<'d, 'd, wire::Identity>>;
-    type Buffered<'d> = Source<'d, Buf<'d>, Chunk<'d, 'd, wire::Identity>>;
+    type Item<'d> = Chunk<'d, 'd, wire::Identity, provided::raw::Paid<()>>;
+    type Direct<'d> = Source<'d, Empty<'d, ()>, Item<'d>>;
+    type Buffered<'d> = Source<'d, Buf<'d, ()>, Item<'d>>;
     assert!(size_of::<Direct<'_>>() == 4 * size_of::<usize>());
     assert!(size_of::<Buffered<'_>>() == 9 * size_of::<usize>());
     assert!(size_of::<buffer::View<'_, Direct<'_>>>() == 3 * size_of::<usize>());
@@ -182,70 +183,64 @@ impl<'d, B: Buffer<'d>, C: buffer::Residency> buffer::Residency for Source<'d, B
 }
 
 // SAFETY: each selected view exposes only this branch's unchanged backing.
-unsafe impl<'d, B: Buffer<'d>, C: hold::raw::Retain<'d>> hold::raw::Retain<'d>
+unsafe impl<'d, B: Buffer<'d>, C: hold::raw::Retain<'d, Payer = B::Payer>> hold::raw::Retain<'d>
     for Source<'d, B, C>
 {
-    fn try_copy<T: From<Owned<resident::Budget<'d>>>>(
+    type Payer = B::Payer;
+
+    fn try_copy<'p, T: From<Owned<resident::Budget<'d>>>, P>(
         view: buffer::View<'_, Self>,
-        budget: &resident::Budget<'d>,
-        place: &mut MaybeUninit<T>,
-    ) -> Result<(), hold::Error> {
+        budget: resident::Budget<'d, B::Payer>,
+        out: slot::Vacant<'p, T, P>,
+    ) -> Result<slot::Occupied<'p, T, P>, hold::Error> {
         let source = view.source();
         match &source.received {
-            Received::Vacant(_) => {
-                place.write(T::from(Owned::default()));
-                Ok(())
-            }
+            Received::Vacant(_) => Ok(out.insert(T::from(Owned::default()))),
             Received::Staged { .. } => {
-                Owned::try_slice(budget, view.as_slice(), place).map_err(hold::Error::Resident)
+                Owned::try_slice(budget.any(), view.as_slice(), out).map_err(hold::Error::Resident)
             }
             Received::Chunk { chunk, .. } => {
-                // SAFETY: the admitted range belongs to this direct source.
-                C::try_copy(unsafe { C::project(view, chunk) }, budget, place)
+                C::try_copy(unsafe { C::project(view, chunk) }, budget, out)
             }
         }
     }
 
-    fn try_retain<T: From<Shared<hold::Owner<'d>>> + From<Owned<resident::Budget<'d>>>>(
+    fn try_retain<'p, T: From<Shared<hold::Owner<'d>>> + From<Owned<resident::Budget<'d>>>, P>(
         view: buffer::View<'_, Self>,
-        budget: &resident::Budget<'d>,
-        place: &mut MaybeUninit<T>,
-    ) -> Result<(), hold::Error> {
+        budget: resident::Budget<'d, B::Payer>,
+        out: slot::Vacant<'p, T, P>,
+    ) -> Result<slot::Occupied<'p, T, P>, hold::Error> {
         let source = view.source();
         match &source.received {
-            Received::Vacant(_) => {
-                place.write(T::from(Shared::<hold::Owner<'_>>::EMPTY));
-                Ok(())
-            }
+            Received::Vacant(_) => Ok(out.insert(T::from(Shared::<hold::Owner<'_>>::EMPTY))),
             Received::Staged { proof, .. } => {
-                // SAFETY: the admitted range belongs to this staged source.
                 let view = unsafe { hold::raw::Retain::project(view, source.stage.staged(proof)) };
-                hold::raw::Retain::try_retain(view, budget, place)
+                hold::raw::Retain::try_retain(view, budget, out)
             }
             Received::Chunk { chunk, .. } => {
-                // SAFETY: the admitted range belongs to this direct source.
-                C::try_retain(unsafe { C::project(view, chunk) }, budget, place)
+                C::try_retain(unsafe { C::project(view, chunk) }, budget, out)
             }
         }
     }
 
-    fn try_share<T: From<Shared<hold::Owner<'d>>>>(
+    fn try_share<'p, T: From<Shared<hold::Owner<'d>>>, P>(
         view: buffer::View<'_, Self>,
-        budget: &resident::Budget<'d>,
-        limit: usize,
-        place: &mut MaybeUninit<T>,
-    ) -> Result<bool, hold::Error> {
+        budget: resident::Budget<'d, B::Payer>,
+        limit: limits::Bound,
+        out: slot::Vacant<'p, T, P>,
+    ) -> Result<
+        ControlFlow<slot::Vacant<'p, T, P>, slot::Occupied<'p, T, P>>,
+        Rejected<slot::Vacant<'p, T, P>, hold::Error>,
+    > {
         let source = view.source();
         match &source.received {
-            Received::Vacant(_) => Ok(false),
+            Received::Vacant(_) => Ok(ControlFlow::Break(out)),
             Received::Staged { proof, .. } => {
-                // SAFETY: the admitted range belongs to this staged source.
                 let view = unsafe { hold::raw::Retain::project(view, source.stage.staged(proof)) };
-                hold::raw::Retain::try_share(view, budget, limit, place)
+                hold::raw::Retain::try_share(view, budget, limit, out)
             }
             Received::Chunk { chunk, .. } => {
-                // SAFETY: the admitted range belongs to this direct source.
-                C::try_share(unsafe { C::project(view, chunk) }, budget, limit, place)
+                C::try_share(unsafe { C::project(view, chunk) }, budget, limit, out)
             }
         }
     }
@@ -259,7 +254,7 @@ unsafe impl<'d, B: Buffer<'d>, C: buffer::raw::Consume> buffer::raw::Consume for
             Received::Vacant(_) => {}
             Received::Staged { proof, target, .. } => {
                 // SAFETY: the staged variant exposes exactly the unchanged stage range.
-                <Buf<'d> as buffer::raw::Consume>::consume(unsafe {
+                <Buf<'d, B::Payer> as buffer::raw::Consume>::consume(unsafe {
                     buffer::raw::Input::from_parts(source.stage.staged_mut(proof), end)
                 });
                 *target = None;

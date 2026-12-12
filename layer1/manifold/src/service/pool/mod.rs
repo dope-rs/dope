@@ -359,7 +359,16 @@ where
     fn is_pending(&self) -> bool {
         self.dialer.dials.needs_poll
     }
+}
 
+impl<'d, T, R, I, const N: usize, F, ID: Identity> attempt::Retire<'d, T, ID>
+    for Pool<'d, ID, T, R, I, N, F>
+where
+    T: dope_net::Transport,
+    R: sync::Policy,
+    I: Eq,
+    F: discover::Driver<'d>,
+{
     fn rejected(
         &mut self,
         key: attempt::Id<'d, ID>,
@@ -436,8 +445,7 @@ where
         W: wire::Spec + 'w,
     {
         Activation::new(
-            key,
-            self,
+            attempt::Issue::reported(self, key),
             socket::Prepared::view(addrs.prepared(control)),
             lifetime,
             ready,

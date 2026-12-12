@@ -16,7 +16,7 @@ use dope::{
             route, schedule, settings,
         },
         executor,
-        io::event::Dispatch,
+        io::{event::Dispatch, fs},
     },
     manifold::file::read,
 };
@@ -61,20 +61,27 @@ impl settings::Profile for Profile {
     const QUEUES: settings::QueueLayout = settings::QueueLayout::fixed::<64, 128>();
     const SCHEDULER: settings::Schedule = settings::Schedule::fixed::<16, 1>();
     const RECEIVE: settings::Receive = settings::Receive::fixed::<2, 4096>();
-    const RESIDENT_DOMAINS: settings::Domain = settings::Domain::ONE;
+}
+
+type Ticket<'p, 'd> = read::Ticket<'p, 'd, fs::raw::OpenRequest>;
+
+pub enum Completion<'a, 'p, 'd> {
+    Read(&'a Cell<bool>),
+    Open(&'a Cell<Option<Ticket<'p, 'd>>>, &'a Cell<bool>),
+    None,
 }
 
 /// Observes the actual installed owner after submission, before the next CQ drain.
 #[pin_project::pin_project]
-pub struct Observed<'a, M> {
+pub struct Observed<'a, 'p, 'd, M> {
     #[pin]
     pub reader: M,
     pub submitted: &'a Cell<bool>,
-    pub on_completion: Option<&'a dyn Fn() -> bool>,
+    pub completion: Completion<'a, 'p, 'd>,
 }
 
 impl<'p, 'd, ID: route::Identity, R: Return<Item: buffer::raw::Target>> executor::raw::Layout<'d>
-    for Observed<'_, read::Reader<'p, 'd, ID, R>>
+    for Observed<'_, 'p, 'd, read::Reader<'p, 'd, ID, R>>
 {
     type Scope = <read::Reader<'p, 'd, ID, R> as executor::raw::Layout<'d>>::Scope;
     type ParkPlan = ();
@@ -83,7 +90,7 @@ impl<'p, 'd, ID: route::Identity, R: Return<Item: buffer::raw::Target>> executor
 // SAFETY: every operation preserves the same installed owner and its loans.
 // The observation only reads its existing lifecycle capability.
 unsafe impl<'p, 'd, ID: route::Identity, R: Return<Item: buffer::raw::Target>>
-    executor::raw::App<'d> for Observed<'_, read::Reader<'p, 'd, ID, R>>
+    executor::raw::App<'d> for Observed<'_, 'p, 'd, read::Reader<'p, 'd, ID, R>>
 {
     const ROUTES: settings::Routes =
         <read::Reader<'p, 'd, ID, R> as executor::raw::App<'d>>::ROUTES;
@@ -149,21 +156,21 @@ unsafe impl<'p, 'd, ID: route::Identity, R: Return<Item: buffer::raw::Target>>
     ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let this = owner.project();
         let kind = event.as_ref();
-        let complete = match kind {
-            Kind::Read(done) => done.outcome().is_ok(),
-            Kind::Open(done) => done.value().is_ok(),
-            _ => false,
-        };
-        let detached = complete && this.on_completion.is_some_and(|complete| complete());
-        let retired = if detached
-            && let Kind::Open(done) = kind
-            && let Ok(fd) = done.value()
-        {
-            let fd = fd.as_raw_fd();
-            let before = identity(fd);
-            Some((fd, before))
-        } else {
-            None
+        let retired = match (kind, this.completion) {
+            (Kind::Read(done), Completion::Read(finished)) if done.outcome().is_ok() => {
+                finished.set(true);
+                None
+            }
+            (Kind::Open(done), Completion::Open(ticket, stopped))
+                if let Ok(fd) = done.value()
+                    && let Some(slot) = ticket.take() =>
+            {
+                drop(slot);
+                stopped.set(true);
+                let fd = fd.as_raw_fd();
+                Some((fd, identity(fd)))
+            }
+            _ => None,
         };
         let result = executor::raw::App::dispatch(this.reader, event, turn, driver);
         if let Some((fd, before)) = retired {

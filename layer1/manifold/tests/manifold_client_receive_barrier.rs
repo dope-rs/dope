@@ -1,7 +1,5 @@
 use dope_core::dope_sys::io::reactor::complete::flags::Flow;
-use dope_core::executor::Build as _;
-use dope_core::{driver::life::creation, executor::session::PROPAGATE};
-use std::convert::Infallible;
+use dope_core::executor::session::PROPAGATE;
 pub mod common;
 use dope_test::fibers::Reach as _;
 
@@ -79,7 +77,8 @@ fn owner_survives_barrier() {
         let config = (plan.configured()).expect("configure executor");
         let mut reclaim1 = Reports::<_>::new(config, [Id::fixed::<0>()]);
 
-        Executor((), config).try_run(&mut reclaim1, |runtime| {
+        Executor((), config).try_run(&mut reclaim1, |runtime, domains, seed| {
+            let (origin, leaf) = common::route(seed).split();
             let mode = Rc::new(Cell::new(Some(false)));
             let target = Rc::new(Cell::new(None));
             let bytes = Bytes {
@@ -124,7 +123,7 @@ fn owner_survives_barrier() {
             let backoff = random::HashState::new(runtime.driver(), Domain::DEFAULT);
             let setup = app;
             {
-                let host = plan.bind(wire::Identity, backoff).prepare::<_, _, _, sync::Preserve, _, Bundle<Tcp, wire::Identity, Balanced>, 1>(
+                let host = plan.bind(wire::Identity, backoff, origin, leaf, domains).prepare::<_, _, _, sync::Preserve, _, Bundle<Tcp, wire::Identity, Balanced>, 1>(
 ingress::Plan::none(),
 failures::Root,
 setup,
@@ -259,9 +258,7 @@ runtime.driver(),
 
 #[test]
 fn same_owner_retries() {
-    run::<wire::Identity>(NonZero::<usize>::MIN, false, None, None, false, |native| {
-        native.expect("native lifecycle")
-    });
+    run::<wire::Identity>(NonZero::<usize>::MIN, false, None, None, false);
 }
 
 #[test]
@@ -272,7 +269,6 @@ fn close_discards_retry() {
         Some(signals::Gate::new()),
         None,
         true,
-        |native| native.expect("native lifecycle"),
     );
 }
 
@@ -284,15 +280,12 @@ fn yield_precedes_receive() {
         None,
         None,
         false,
-        |native| native.expect("native lifecycle"),
     );
 }
 
 #[test]
 fn empty_rebind_progress() {
-    run::<wire::Identity>(NonZero::<usize>::MIN, true, None, None, false, |native| {
-        native.expect("native lifecycle")
-    });
+    run::<wire::Identity>(NonZero::<usize>::MIN, true, None, None, false);
 }
 
 #[test]
@@ -303,7 +296,6 @@ fn eof_waits_for_input() {
         Some(signals::Gate::new()),
         None,
         false,
-        |native| native.expect("native lifecycle"),
     );
 }
 
@@ -324,7 +316,6 @@ fn queued_error_follows_eof() {
         Some(signals::Gate::new()),
         Some(Rc::clone(&terminal)),
         false,
-        |native| native.expect("native lifecycle"),
     );
     assert_eq!(terminal.queued.hits(), 1);
     assert_eq!(terminal.cancelled_flow.get(), Some(Flow::Last));
@@ -345,7 +336,6 @@ fn run<W>(
     retired: Option<signals::Gate>,
     terminal: Option<Rc<queued::State>>,
     closing: bool,
-    finish: impl for<'error> FnOnce(Result<(), creation::Cause<'error, &'error Infallible>>),
 ) where
     W: wire::Spec<OpenFailure = failure::Never, TerminalFailure = failure::Never> + 'static,
     W::Receive: receive::Policy<W, Credit = Disabled>,
@@ -366,12 +356,9 @@ fn run<W>(
     let config = (plan.configured()).expect("configure executor");
     let mut reclaim1 = Reports::<_>::new(config, [Id::fixed::<0>()]);
 
-    ().run(
-        config,
-        (),
-        (),
-        &mut reclaim1,
-        |(), _, runtime| {
+    Executor((), config)
+        .try_run(&mut reclaim1, |runtime, domains, seed| {
+            let (origin, leaf) = common::route(seed).split();
             let target = Rc::new(Cell::new(None));
             let suffix = Rc::new(Cell::new(ptr::null()));
             let tries = Rc::new(Cell::new(0));
@@ -408,7 +395,13 @@ fn run<W>(
             let setup = app;
             {
                 let host = plan
-                    .bind(Local::new(Default::default()), backoff)
+                    .bind(
+                        Local::new(Default::default()),
+                        backoff,
+                        origin,
+                        leaf,
+                        domains,
+                    )
                     .prepare::<_, _, _, sync::Preserve, _, Bundle<Tcp, W, Balanced>, 1>(
                         ingress::Plan::none(),
                         failures::Root,
@@ -517,9 +510,8 @@ fn run<W>(
                 assert_eq!(partial.hits(), u32::from(prefix));
                 assert_eq!(growth.hits(), u32::from(prefix));
             }
-        },
-        finish,
-    );
+        })
+        .expect("native lifecycle");
     reclaim1.assert_empty();
 
     assert_eq!(

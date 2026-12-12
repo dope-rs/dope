@@ -338,13 +338,23 @@ impl<'d, T, ID: Identity> Gate<'d, T, ID> {
         lanes: Option<table::Capacity>,
     ) -> Result<Self, alloc::Error> {
         let capacity = lanes.map_or(capacity::Count::new(0), |lanes| lanes.count());
-        let permits = array::raw::Block::try_new(capacity, links::raw::Chain::new())?.init(|i| {
-            let wait = Wait {
-                key: Cell::new(MaybeUninit::uninit()),
-                grant: Cell::new(MaybeUninit::uninit()),
+        let mut fill = array::raw::Fill::new(array::raw::Block::try_new(
+            capacity,
+            links::raw::Chain::new(),
+        )?);
+        let permits = loop {
+            fill = match fill.next() {
+                ControlFlow::Continue(vacant) => {
+                    let i = vacant.index();
+                    let wait = Wait {
+                        key: Cell::new(MaybeUninit::uninit()),
+                        grant: Cell::new(MaybeUninit::uninit()),
+                    };
+                    vacant.insert(depot::raw::Node::vacant(wait, i as u32, u32::MAX))
+                }
+                ControlFlow::Break(block) => break block,
             };
-            depot::raw::Node::vacant(wait, i as u32, u32::MAX)
-        });
+        };
         Ok(Self {
             permits,
             store,

@@ -85,8 +85,8 @@ unsafe impl<'d> lending::raw::Resume<'d> for Observed<'_, 'd> {}
 
 // SAFETY: both installed owners remain fixed; native quiescence precedes reclamation.
 unsafe impl<'d> executor::raw::App<'d> for Observed<'_, 'd> {
-    const ROUTES: settings::Routes = Handler::ROUTES;
-    const WAKE_ROUTES: settings::Routes = Handler::WAKE_ROUTES;
+    const ROUTES: settings::Routes = Handler::<0>::ROUTES;
+    const WAKE_ROUTES: settings::Routes = Handler::<0>::WAKE_ROUTES;
     const PARK: bool = true;
 
     unsafe fn park<'app, 'driver, 'turn>(
@@ -275,7 +275,7 @@ unsafe impl<'d> executor::raw::App<'d> for Observed<'_, 'd> {
         let mut output = MaybeUninit::uninit();
         let result = Handler::dispatch(
             this.endpoint.as_mut(),
-            done.dispatch(slot::raw::Vacant::new(&mut output)),
+            done.dispatch(slot::Vacant::new(&mut output)),
             turn,
             &mut *driver,
         );

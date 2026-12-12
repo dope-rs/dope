@@ -7,6 +7,7 @@ use crate::{
             native::Ordinary,
             runtime::accept::{
                 self,
+                capture::Capture,
                 sealed::installs::{self, Offer},
             },
         },
@@ -31,21 +32,92 @@ use dope_core::{
     io::{event::net::accept::Failure, socket},
 };
 use o3::{depot::capacity::Count, mem::slot};
-use std::{ops::ControlFlow, pin::Pin, task::Poll};
+use std::{marker::PhantomData, net::IpAddr, ops::ControlFlow, pin::Pin, task::Poll};
 pub(super) enum Phase {
     Poll,
     Readable,
     Stopped,
 }
 
-pub struct State<'d, ID: Identity> {
+pub struct State<'d, ID: Identity, S> {
     pub(super) poll: arm::State<'d, <ID as route::Materialize<kind::Poll>>::With>,
     pub(super) phase: Phase,
-    pub(super) peer: bool,
+    pub(in crate::network::listener::runtime::accept) peer: S,
 }
 
-impl<'d, ID: Identity> accept::raw::Control<'d, <ID as route::Materialize<kind::Poll>>::With>
-    for State<'d, ID>
+pub struct NoPeer;
+pub struct ReadIp(addr::Storage);
+
+pub enum Chosen {
+    Skip(NoPeer),
+    Read(ReadIp),
+}
+
+pub trait Scratch<S, P, X> {
+    fn new(select: S) -> Self;
+
+    fn output(&mut self) -> addr::Output<'_>;
+
+    fn decode(&self) -> Result<P, X>;
+}
+
+impl<P: Default, X> Scratch<(), P, X> for NoPeer {
+    fn new((): ()) -> Self {
+        Self
+    }
+
+    fn output(&mut self) -> addr::Output<'_> {
+        addr::Output::NONE
+    }
+
+    fn decode(&self) -> Result<P, X> {
+        Ok(P::default())
+    }
+}
+
+impl<P: From<IpAddr>, X: From<addr::Error>> Scratch<(), P, X> for ReadIp {
+    fn new((): ()) -> Self {
+        Self(addr::Storage::empty())
+    }
+
+    fn output(&mut self) -> addr::Output<'_> {
+        (&mut self.0).into()
+    }
+
+    fn decode(&self) -> Result<P, X> {
+        match self.0.to_std() {
+            Ok(address) => Ok(P::from(address.ip())),
+            Err(cause) => Err(X::from(cause)),
+        }
+    }
+}
+
+impl<P: Default + From<IpAddr>, X: From<addr::Error>> Scratch<bool, P, X> for Chosen {
+    fn new(select: bool) -> Self {
+        if select {
+            Self::Read(<ReadIp as Scratch<(), P, X>>::new(()))
+        } else {
+            Self::Skip(NoPeer)
+        }
+    }
+
+    fn output(&mut self) -> addr::Output<'_> {
+        match self {
+            Self::Skip(skip) => <NoPeer as Scratch<(), P, X>>::output(skip),
+            Self::Read(read) => <ReadIp as Scratch<(), P, X>>::output(read),
+        }
+    }
+
+    fn decode(&self) -> Result<P, X> {
+        match self {
+            Self::Skip(skip) => <NoPeer as Scratch<(), P, X>>::decode(skip),
+            Self::Read(read) => <ReadIp as Scratch<(), P, X>>::decode(read),
+        }
+    }
+}
+
+impl<'d, ID: Identity, S> accept::raw::Control<'d, <ID as route::Materialize<kind::Poll>>::With>
+    for State<'d, ID, S>
 {
     fn is_stopped(&self) -> bool {
         matches!(self.phase, Phase::Stopped)
@@ -88,23 +160,7 @@ impl<'d, ID: Identity> accept::raw::Control<'d, <ID as route::Materialize<kind::
     }
 }
 
-pub(super) fn drain<'w, 'd: 'w, ID, A, E>(
-    root: Pin<&mut listener::Listener<'_, 'w, 'd, ID, A, E>>,
-    turn: schedule::Turn<'_, 'd>,
-    driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-) where
-    ID: Identity + 'd,
-    A: handler::Application<'w, 'd, ID, Native = Ordinary>,
-    E: env::Spec<Wire = A::Wire>,
-{
-    if root.accept.mode.peer {
-        batch::<true, _, _, _>(root, turn, driver);
-    } else {
-        batch::<false, _, _, _>(root, turn, driver);
-    }
-}
-
-fn batch<'w, 'd: 'w, const PEER: bool, ID, A, E>(
+pub(super) fn batch<'w, 'd: 'w, ID, A, E>(
     mut root: Pin<&mut listener::Listener<'_, 'w, 'd, ID, A, E>>,
     turn: schedule::Turn<'_, 'd>,
     driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
@@ -112,12 +168,16 @@ fn batch<'w, 'd: 'w, const PEER: bool, ID, A, E>(
     ID: Identity + 'd,
     A: handler::Application<'w, 'd, ID, Native = Ordinary>,
     E: env::Spec<Wire = A::Wire>,
+    A::Peer: handler::For<listener::Socket<E>>,
 {
-    let mut peer = addr::Storage::empty();
+    let mut peer =
+        <<listener::Captured<'w, 'd, ID, A, E> as Capture>::Scratch as Scratch<_, _, _>>::new(
+            root.accept.mode.peer,
+        );
     while turn.reborrow().maint().permit().is_some() {
         match installs::install(
             root.as_mut(),
-            Readable::<PEER>(&mut peer),
+            Readable(&mut peer, PhantomData),
             turn.reborrow(),
             driver,
         ) {
@@ -153,9 +213,9 @@ fn batch<'w, 'd: 'w, const PEER: bool, ID, A, E>(
     }
 }
 
-struct Readable<'a, const PEER: bool>(&'a mut addr::Storage);
+struct Readable<'a, R, S, P, X>(&'a mut R, PhantomData<fn(S) -> (P, X)>);
 
-impl<'d, const PEER: bool, ID: Identity> Offer<'d, ID> for Readable<'_, PEER> {
+impl<'d, ID: Identity, R: Scratch<S, P, X>, S, P, X> Offer<'d, ID> for Readable<'_, R, S, P, X> {
     type Native = Ordinary;
     type Socket = socket::raw::Accepted;
     type Bound<'p>
@@ -163,20 +223,21 @@ impl<'d, const PEER: bool, ID: Identity> Offer<'d, ID> for Readable<'_, PEER> {
     where
         'd: 'p;
     type Error = Errno;
-    fn take(self, source: &socket::raw::Listener<'d, ID>) -> accept::Offered<Self::Socket, Errno> {
-        if PEER {
-            let fd = source.accept((&mut *self.0).into())?;
-            Ok((fd, self.0.to_std().map(|address| Some(address.ip()))))
-        } else {
-            Ok((source.accept(addr::Output::NONE)?, Ok(None)))
-        }
+    type Peer = P;
+    type Invalid = X;
+    fn take(
+        self,
+        source: &socket::raw::Listener<'d, ID>,
+    ) -> accept::Offered<Self::Socket, P, Errno, X> {
+        let fd = source.accept(self.0.output())?;
+        Ok((fd, self.0.decode()))
     }
 
     fn bind<'p>(
         socket: socket::raw::Accepted,
         source: &socket::raw::Listener<'d, ID>,
         target: route::Target<'d, ID>,
-        place: slot::raw::Vacant<'p, setup::Owned<'d>>,
+        place: slot::Vacant<'p, setup::Owned<'d>>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) -> Result<Self::Bound<'p>, listener::AcceptError>
     where

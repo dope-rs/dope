@@ -22,14 +22,14 @@ fn transfers_one_credit() {
     {
         let config = Config::for_profile::<Throughput>();
         Executor((), config)
-            .try_clean(|core| {
+            .try_clean::<()>(|core, (), _| {
                 let (_, context, schedule) = core.split();
                 let turn = schedule.begin_at(Sample::new(Instant::now()));
                 let driver = context.context();
                 let root = Harness::try_root(driver.driver_ref()).expect("root");
                 let mut storage = MaybeUninit::uninit();
                 let mut group = Group::try_with(
-                    slot::raw::Vacant::new(&mut storage),
+                    slot::Vacant::new(&mut storage),
                     RootWaker::from(root.target()),
                     [Ready::new(()), Ready::new(())],
                 )
@@ -46,7 +46,7 @@ fn transfers_one_credit() {
                         let mut output = MaybeUninit::uninit();
                         let mut drain = group
                             .as_mut()
-                            .drive_admit(admit, slot::raw::Vacant::new(&mut output));
+                            .drive_admit(admit, slot::Vacant::new(&mut output));
                         for () in drain.by_ref() {
                             done += 1;
                         }
@@ -73,7 +73,7 @@ fn seed_failure_drops() {
     {
         let config = Config::for_profile::<Tight>();
         Executor((), config)
-            .try_clean(|core| {
+            .try_clean::<()>(|core, (), _| {
                 let driver = core.driver();
                 let core = driver.driver_ref();
                 let targets = core.targets::<KeyTag<0>>();
@@ -98,7 +98,7 @@ fn seed_failure_drops() {
                         })
                     });
                     let failed = Group::<_, 2>::try_with(
-                        slot::raw::Vacant::new(&mut two),
+                        slot::Vacant::new(&mut two),
                         parent,
                         from_fn(|_| OwnedOnce {
                             polls: &polls,
@@ -117,7 +117,7 @@ fn seed_failure_drops() {
                 }
                 let mut one = MaybeUninit::uninit();
                 let group = Group::try_with(
-                    slot::raw::Vacant::new(&mut one),
+                    slot::Vacant::new(&mut one),
                     parent,
                     [OwnedOnce {
                         polls: &polls,
@@ -144,7 +144,7 @@ fn seed_partial_drop() {
     {
         let config = Config::for_profile::<Throughput>();
         Executor((), config)
-            .try_clean(|core| {
+            .try_clean::<()>(|core, (), _| {
                 let (_, context, schedule) = core.split();
                 let turn = schedule.begin_at(Sample::new(Instant::now()));
                 let driver = context.context();
@@ -155,7 +155,7 @@ fn seed_partial_drop() {
                 let stale = {
                     let mut storage = MaybeUninit::uninit();
                     let mut group = Group::<_, 2>::try_with(
-                        slot::raw::Vacant::new(&mut storage),
+                        slot::Vacant::new(&mut storage),
                         RootWaker::from(root.target()),
                         from_fn(|index| CaptureReady {
                             wake: Rc::clone(&wake),
@@ -173,7 +173,7 @@ fn seed_partial_drop() {
                         let mut output = MaybeUninit::uninit();
                         let mut drain = group
                             .as_mut()
-                            .drive_ready(&mut context, slot::raw::Vacant::new(&mut output));
+                            .drive_ready(&mut context, slot::Vacant::new(&mut output));
                         let value = drain.next().expect("completed output");
                         assert_eq!((value, drops.get()), (0, 1));
                         let retired = wake.take().expect("completed wake");
@@ -206,7 +206,7 @@ fn seed_partial_drop() {
                         let mut output = MaybeUninit::uninit();
                         let mut drain = group
                             .as_mut()
-                            .drive_ready(&mut context, slot::raw::Vacant::new(&mut output));
+                            .drive_ready(&mut context, slot::Vacant::new(&mut output));
                         assert!(drain.next().is_none());
                         let (report, _) = drain.finish();
                         assert!(report.error.is_none());

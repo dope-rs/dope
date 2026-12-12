@@ -4,10 +4,9 @@ use dope_fiber::reply::{
     raw::Receiver,
     recv::{Accepted, attach},
 };
-use o3::base::cell::brand;
+use o3::base::cell::{brand, region};
 use std::array;
 use std::mem::{self, MaybeUninit};
-use std::pin;
 
 pub mod common;
 use common::storage::replies::support::{Counted, Drops, capacity};
@@ -18,7 +17,8 @@ fn admission_is_atomic() {
     const CAPACITY: usize = COMMANDS + 4;
     let layout = layout::Layout::bounded(capacity(3, CAPACITY, CAPACITY, CAPACITY, CAPACITY))
         .expect("reply layout");
-    brand::Identity::scope_pinned(pin::pin!(()), |_, (mut token, mut issue), _| {
+    region::Seed::scope(&mut (), |seed, ()| {
+        let (_, (mut token, mut issue)) = brand::Identity::claim(seed);
         let arena = reply::raw::Storage::<(), Usage>::try_new(layout, token.proof())
             .expect("reply storage")
             .try_arena::<(), usize>()
@@ -95,7 +95,8 @@ fn admission_is_atomic() {
 fn rejection_returns_owners() {
     let drops = Drops::new();
     let layout = layout::Layout::bounded(capacity(1, 4, 4, 4, 4)).expect("reply layout");
-    brand::Identity::scope_pinned(pin::pin!(()), |_, (mut token, mut issue), _| {
+    region::Seed::scope(&mut (), |seed, ()| {
+        let (_, (mut token, mut issue)) = brand::Identity::claim(seed);
         let arena = reply::raw::Storage::<(), Usage>::try_new(layout, token.proof())
             .expect("reply storage")
             .try_arena::<(), Counted<'_>>()
@@ -141,7 +142,8 @@ fn rejection_returns_owners() {
 
 #[test]
 fn reuse_abandoned_credit() {
-    brand::Identity::scope_pinned(pin::pin!(()), |_, (mut token, mut issue), _| {
+    region::Seed::scope(&mut (), |seed, ()| {
+        let (_, (mut token, mut issue)) = brand::Identity::claim(seed);
         let [held, arena] = [1, 3].map(|n| {
             let layout = layout::Layout::bounded(capacity(1, n, n, n, n)).expect("reply layout");
             Counted::try_arena(layout, token.proof()).expect("reply arena")
@@ -177,7 +179,8 @@ fn skip_full_queue() {
     use o3::depot::{queue::pool::fair, raw::Proof};
 
     let layout = layout::Layout::bounded(capacity(3, 3, 3, 3, 3)).expect("reply layout");
-    brand::Identity::scope_pinned(pin::pin!(()), |_, (mut token, mut issue), _| {
+    region::Seed::scope(&mut (), |seed, ()| {
+        let (_, (mut token, mut issue)) = brand::Identity::claim(seed);
         let arena = reply::raw::Storage::<(), Usage>::try_new(layout, token.proof())
             .expect("reply storage")
             .try_arena::<(), usize>()

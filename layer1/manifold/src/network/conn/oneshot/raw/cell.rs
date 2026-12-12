@@ -1,6 +1,6 @@
 use dope_core::dope_sys::io::reactor::event::{Report, kind};
 use std::{
-    mem::{self, ManuallyDrop, MaybeUninit},
+    mem::{self, ManuallyDrop},
     ptr,
 };
 
@@ -114,10 +114,10 @@ impl<'d, A, P: Prepared, B> Cell<'d, A, P, B> {
         // SAFETY: the terminal phase left exactly its descriptor prefix initialized.
         // This final owner consumes payload fields before the retained descriptor.
         unsafe {
-            let fd = (&raw mut (*cell).phase.native.descriptor)
-                .cast::<MaybeUninit<handles::Descriptor<'d>>>();
+            let fd = (&raw mut (*cell).phase.native.descriptor).cast::<handles::Descriptor<'d>>();
             let value = Self::consume::<false>(cell);
-            driver.release(slot::raw::Vacant::new(&mut *fd).assume_init());
+            let fd = slot::raw::Adopt::occupied(fd);
+            driver.release(fd);
             value
         }
     }

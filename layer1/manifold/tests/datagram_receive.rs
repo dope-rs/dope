@@ -1,6 +1,5 @@
-use dope_core::executor::Build as _;
-use dope_core::{driver::life::creation, executor::session::PROPAGATE};
-use std::convert::Infallible;
+use dope_core::executor::session::PROPAGATE;
+use o3::base::num::Epoch;
 use std::num::NonZero;
 pub mod common;
 
@@ -25,19 +24,17 @@ use crate::common::{
 
 #[test]
 fn empty_is_packet() {
-    assert_packet::<1>(&[], None, |native| native.expect("native lifecycle"));
+    assert_packet::<1>(&[], None);
 }
 
 #[test]
 fn byte_fits_slot() {
-    assert_packet::<1>(&[0xA5], None, |native| native.expect("native lifecycle"));
+    assert_packet::<1>(&[0xA5], None);
 }
 
 #[test]
 fn truncation_resumes() {
-    assert_packet::<8>(b"12345678", Some(b"123456789"), |native| {
-        native.expect("native lifecycle")
-    });
+    assert_packet::<8>(b"12345678", Some(b"123456789"));
 }
 
 #[test]
@@ -49,13 +46,13 @@ fn packet_return_resumes() {
         Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
     Executor((), runtime.config())
-        .try_run(&mut reports, |session| {
+        .try_run(&mut reports, |session, domains, seed| {
             let config = Config::new(1, 1, 1).expect("valid datagram bounds rejected");
             let config = config.retain_slots(NonZero::<usize>::MIN.saturating_add(1));
             let receiver = {
                 let driver = session.driver();
                 let plan = Plan::<KeyTag<0>>::new(config)
-                    .prepare(driver)
+                    .prepare(driver, common::route(seed), Epoch::INITIAL, domains)
                     .expect("receiver preparation failed");
                 handler::Handler::bind(
                     plan,
@@ -87,11 +84,7 @@ fn packet_return_resumes() {
     Receive::<KeyTag<0>>::expect_one(&reports);
 }
 
-fn assert_packet<const BYTES: u32>(
-    payload: &'static [u8],
-    excess: Option<&[u8]>,
-    finish: impl for<'error> FnOnce(Result<(), creation::Cause<'error, &'error Infallible>>),
-) {
+fn assert_packet<const BYTES: u32>(payload: &'static [u8], excess: Option<&[u8]>) {
     assert_eq!(payload.len().max(1), BYTES as usize);
     let gate = Gate::new();
     let errors = Cell::new(Vec::new());
@@ -99,17 +92,13 @@ fn assert_packet<const BYTES: u32>(
     let mut reports =
         Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-    ().run(
-        runtime.config(),
-        (),
-        (),
-        &mut reports,
-        |(), _, session| {
+    Executor((), runtime.config())
+        .try_run(&mut reports, |session, domains, seed| {
             let config = Config::new(1, 0, 1).expect("receive-only bounds rejected");
             let receiver = {
                 let driver = session.driver();
                 let plan = Plan::<KeyTag<0>>::new(config)
-                    .prepare(driver)
+                    .prepare(driver, common::route(seed), Epoch::INITIAL, domains)
                     .expect("receiver preparation failed");
                 handler::Handler::bind(
                     plan,
@@ -144,8 +133,7 @@ fn assert_packet<const BYTES: u32>(
             });
             assert_eq!(errors.take(), []);
             assert!(outcome.is_ok(), "application teardown");
-        },
-        finish,
-    );
+        })
+        .expect("native lifecycle");
     Receive::<KeyTag<0>>::expect_one(&reports);
 }

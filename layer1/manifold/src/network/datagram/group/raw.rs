@@ -9,51 +9,42 @@ use dope_core::{
         life::{self, finish},
         result,
         retained::flight,
-        route::{self, Identity, indices::SlotIndex, kind::Any, lease},
+        route::{self, Identity, indices::SlotIndex, kind::Any},
         schedule::{self, app},
     },
     io::event,
 };
 use o3::{
     base::cell::region,
-    buffer::{self, pool},
+    buffer::{self, pool, resident},
     depot::queue::indexed::fifo,
     mem,
 };
 
 use crate::network::datagram::{
-    Delivery, Received, RejectCause, Rejected, Tag,
+    Billed, Delivery, Native, Received, RejectCause, Rejected, Tag,
     group::{Member, Payload},
-    packet, send,
+    send,
     socket::{self, Complete},
 };
 
-#[pin_project::pin_project(!Unpin, PinnedDrop)]
+#[pin_project::pin_project(!Unpin)]
 pub struct State<'d, ID: Identity> {
     pub(super) members: Box<[Member<'d, ID>]>,
-    pub(super) sender: socket::raw::Sender<'d, ID, Payload<'d>, send::Routed>,
+    pub(super) sender: socket::raw::Sender<'d, ID, Payload<'d, ID::Path>, send::Routed>,
     pub(super) flights: flight::raw::Slots<'d, Tag<ID, Recv>>,
-    pub(super) owner: lease::Owner<'d, ID>,
     pub(super) ready: fifo::List<SlotIndex>,
     pub(super) deferred: bool,
     pub(super) send_first: bool,
 }
 
-#[pin_project::pinned_drop]
-impl<ID: Identity> PinnedDrop for State<'_, ID> {
-    fn drop(self: pin::Pin<&mut Self>) {
-        let this = self.as_ref().get_ref();
-        this.owner.advance_to(this.sender.generation());
-    }
-}
-
 impl<'d, ID: Identity> State<'d, ID> {
     pub fn queue_packet<'turn>(
         self: pin::Pin<&mut Self>,
-        packet: packet::Packet<'turn, 'd>,
+        packet: Native<'turn, 'd, ID::Path>,
         slot: SlotIndex,
         address: SocketAddr,
-    ) -> Result<(), Rejected<packet::Packet<'turn, 'd>>> {
+    ) -> Result<(), Rejected<Native<'turn, 'd, ID::Path>>> {
         let this = self.project();
         let Some(member) = this.members.get(slot.index().get() as usize) else {
             return Err(Rejected::new(
@@ -103,7 +94,7 @@ impl<'d, ID: Identity> State<'d, ID> {
             PhantomData<ID>,
         >,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) -> Delivery<'event, 'd, ID, (SlotIndex, Received<'event, 'd>)>
+    ) -> Delivery<'event, 'd, ID, (SlotIndex, Received<'event, 'd, ID::Path>)>
     where
         event::Member<'event, 'd, Entry<flight::Complete<'d>, Recv, Item<T>>, PhantomData<ID>>:
             Complete<'event, 'd, ID>,
@@ -120,13 +111,13 @@ impl<'d, ID: Identity> State<'d, ID> {
         ControlFlow::Continue(received?.map(|packet| (slot, packet)))
     }
 
-    pub fn sender(&self) -> &socket::raw::Sender<'d, ID, Payload<'d>, send::Routed> {
+    pub fn sender(&self) -> &socket::raw::Sender<'d, ID, Payload<'d, ID::Path>, send::Routed> {
         &self.sender
     }
 
     pub fn sender_mut(
         self: pin::Pin<&mut Self>,
-    ) -> &mut socket::raw::Sender<'d, ID, Payload<'d>, send::Routed> {
+    ) -> &mut socket::raw::Sender<'d, ID, Payload<'d, ID::Path>, send::Routed> {
         self.project().sender
     }
 
@@ -281,18 +272,18 @@ fn mark(ready: &mut fifo::List<SlotIndex>, slot: SlotIndex) {
 }
 
 // SAFETY: both variants retain their original stable initialized byte extent.
-unsafe impl buffer::raw::Source for Payload<'_> {}
+unsafe impl<P: resident::Payer> buffer::raw::Source for Payload<'_, P> {}
 
 // SAFETY: this only moves the same pooled owner into its actual send variant.
-unsafe impl<'d> mem::raw::Convert<Payload<'d>> for pool::Cursor {
-    fn into(self) -> Payload<'d> {
+unsafe impl<'d, P: resident::Payer> mem::raw::Convert<Payload<'d, P>> for pool::Cursor {
+    fn into(self) -> Payload<'d, P> {
         Payload::Pooled(self)
     }
 }
 
 // SAFETY: this only moves the admitted native owner without changing its byte extent.
-unsafe impl<'d> mem::raw::Convert<Payload<'d>> for crate::Received<'d> {
-    fn into(self) -> Payload<'d> {
+unsafe impl<'d, P: resident::Payer> mem::raw::Convert<Payload<'d, P>> for Billed<'d, P> {
+    fn into(self) -> Payload<'d, P> {
         Payload::Packet(self)
     }
 }

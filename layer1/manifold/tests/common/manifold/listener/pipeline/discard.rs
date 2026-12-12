@@ -1,11 +1,11 @@
 use dope_manifold::network::conn::{
+    Stated,
     egress::{self, exec::Fallible},
     pool::recv::input::Kind,
 };
 use o3::buffer::storage;
 use o3::buffer::write::{Sink as _, consume};
 use std::mem::MaybeUninit;
-use std::net::IpAddr;
 use std::{cell::Cell, convert, marker, pin::Pin, rc::Rc, time::Instant};
 
 use dope_core::{
@@ -76,14 +76,10 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)> Application<'w, 
     type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
-    type Input = receive::Coupled;
+    type Input = receive::Delivery<receive::Borrowed, false, true>;
+    type Peer = ();
 
-    fn connection(
-        self: Pin<&Self>,
-        _: &Seed,
-        _: Option<&IpAddr>,
-        _: &(),
-    ) -> Result<Self::Conn, Self::Build> {
+    fn connection(self: Pin<&Self>, _: &Seed, (): (), _: &()) -> Result<Self::Conn, Self::Build> {
         Ok(Vec::new())
     }
 
@@ -145,7 +141,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)> Application<'w, 
                 conn.try_ensure(driver.driver_ref().clock().now()),
             ));
         }
-        conn.close_after();
+        conn.close_after(Stated::Handler);
         observe(Event::Discard(conn.try_discard(PREFIX_LENGTH)));
         Outcome::Continue
     }
@@ -172,7 +168,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)> events::Closing<
 {
     fn closing(self: Pin<&mut Self>, _: &mut Vec<u8>, end: events::End<'_, 'd, ID>) {
         match end {
-            events::End::Closing(_) => {
+            events::End::Closing { .. } => {
                 let this = self.as_ref().get_ref();
                 if let Finish::Prefix(closed) | Finish::Eof(closed) = &this.finish {
                     closed.set(Some(Instant::now()));
@@ -189,18 +185,19 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)> events::Closing<
 trait Input:
     receive::Mode<Identity, Kind: for<'call> Kind<Identity, Completion<'call> = Outcome>>
 {
-    type Bytes<'call, 'w: 'call, 'd: 'w, R: TryRetain>: AsRef<[u8]>
-        + From<<Self::Kind as Kind<Identity>>::Value<'call, 'w, 'd, R>>;
+    type Bytes<'call, 'w: 'call, 'd: 'w, P: resident::Payer + 'w, R: TryRetain>: AsRef<[u8]>
+        + From<<Self::Kind as Kind<Identity>>::Value<'call, 'w, 'd, P, R>>;
     const RETENTION: Self::Limit;
 }
 
-impl Input for receive::Borrowed {
-    type Bytes<'call, 'w: 'call, 'd: 'w, R: TryRetain> = R;
+impl Input for receive::Delivery<receive::Borrowed, false, false> {
+    type Bytes<'call, 'w: 'call, 'd: 'w, P: resident::Payer + 'w, R: TryRetain> = R;
     const RETENTION: () = ();
 }
 
-impl Input for receive::Owned {
-    type Bytes<'call, 'w: 'call, 'd: 'w, R: TryRetain> = Chunk<'w, 'd, Identity>;
+impl Input for receive::Delivery<receive::Retained, false, false> {
+    type Bytes<'call, 'w: 'call, 'd: 'w, P: resident::Payer + 'w, R: TryRetain> =
+        Chunk<'w, 'd, Identity, crate::common::Open>;
     const RETENTION: limits::Retention = limits::Retention::new(1, 0);
 }
 
@@ -218,13 +215,14 @@ impl<'w, 'd: 'w, ID: route::Identity, I: Input, F: for<'a> Fn(Event<'a>)> Applic
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = I;
+    type Peer = ();
     const RETENTION: I::Limit = I::RETENTION;
 
     fn connection(
         self: Pin<&Self>,
         _: &Seed,
-        _: Option<&IpAddr>,
-        _: &<I as receive::Resources>::Authority<'d>,
+        (): (),
+        _: &<I as receive::Resources>::Authority<'d, ID::Path>,
     ) -> Result<Self::Conn, Self::Build> {
         Ok(Vec::new())
     }
@@ -242,14 +240,14 @@ impl<'w, 'd: 'w, ID: route::Identity, I: Input, F: for<'a> Fn(Event<'a>)> Applic
         self: Pin<&mut Self>,
         state: &mut Vec<u8>,
         mut conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
-        chunk: <I::Kind as Kind<Identity>>::Value<'call, 'w, 'd, R>,
+        chunk: <I::Kind as Kind<Identity>>::Value<'call, 'w, 'd, ID::Path, R>,
         driver: &mut driver::Local<'d>,
     ) -> Outcome
     where
         'w: 'call,
     {
         let observe = &self.observe;
-        let chunk = I::Bytes::<'call, 'w, 'd, R>::from(chunk);
+        let chunk = I::Bytes::<'call, 'w, 'd, ID::Path, R>::from(chunk);
         state.extend_from_slice(chunk.as_ref());
         observe(Event::Payload(state));
         if state.len() != PAYLOAD.len() {
@@ -279,7 +277,7 @@ impl<'w, 'd: 'w, ID: route::Identity, I: Input, F: for<'a> Fn(Event<'a>)>
 {
     fn closing(self: Pin<&mut Self>, _: &mut Vec<u8>, end: events::End<'_, 'd, ID>) {
         let gate = match end {
-            events::End::Closing(_) => &self.gate,
+            events::End::Closing { .. } => &self.gate,
             events::End::Retired(_) => &self.retired,
         };
         gate.hit();

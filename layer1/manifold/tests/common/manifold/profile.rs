@@ -1,4 +1,5 @@
-use dope_core::driver::settings::{self, Domain, Profile, Resource, claim::Needs, errors};
+use dope_core::driver::settings::{self, Profile, Resource, claim::Needs, errors};
+use o3::buffer::resident::Domain;
 
 pub struct DriverOnly;
 
@@ -7,7 +8,13 @@ impl Profile for DriverOnly {
 }
 
 impl DriverOnly {
-    pub fn try_domains(tree: impl Resource) -> Result<Domain, errors::Claim> {
-        Ok(Needs::from_tree(&tree)?.resolve::<Self>()?.domains())
+    pub fn try_domains(tree: impl Resource) -> Result<usize, errors::Claim> {
+        Needs::from_tree(&tree)?.resolve::<Self>()?;
+        Ok(domains(&tree))
     }
+}
+
+pub(crate) fn domains<R: Resource>(_: &R) -> usize {
+    assert!(size_of::<R::Domains>().is_multiple_of(size_of::<Domain>()));
+    size_of::<R::Domains>() / size_of::<Domain>()
 }

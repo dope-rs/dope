@@ -80,6 +80,7 @@ pub struct Cancel<'watch, 'd, A, E>
 where
     A: handler::Application<'d, 'd, KeyTag<0>>,
     E: env::Spec<Wire = A::Wire>,
+    A::Peer: handler::For<<E::Transport as dope_net::Transport>::Prepared>,
 {
     #[pin]
     pub(crate) listener: listener::Listener<'watch, 'd, 'd, KeyTag<0>, A, E>,
@@ -92,6 +93,7 @@ impl<'watch, 'd, A, E> executor::raw::Layout<'d> for Cancel<'watch, 'd, A, E>
 where
     A: handler::Application<'d, 'd, KeyTag<0>>,
     E: env::Spec<Wire = A::Wire>,
+    A::Peer: handler::For<<E::Transport as dope_net::Transport>::Prepared>,
 {
     type Scope =
         <listener::Listener<'watch, 'd, 'd, KeyTag<0>, A, E> as executor::raw::Layout<'d>>::Scope;
@@ -106,6 +108,7 @@ unsafe impl<'watch, 'd, A, E> executor::raw::App<'d> for Cancel<'watch, 'd, A, E
 where
     A: handler::Application<'d, 'd, KeyTag<0>>,
     E: env::Spec<Wire = A::Wire>,
+    A::Peer: handler::For<<E::Transport as dope_net::Transport>::Prepared>,
     listener::Listener<'watch, 'd, 'd, KeyTag<0>, A, E>: executor::raw::App<'d>,
 {
     const ROUTES: settings::Routes =

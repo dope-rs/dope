@@ -29,24 +29,16 @@ use crate::network::datagram::{
 mod sender;
 pub use sender::Sender;
 
-#[pin_project::pin_project(!Unpin, PinnedDrop)]
+#[pin_project::pin_project(!Unpin)]
 pub struct State<'d, ID: Identity, B = pool::Cursor, M: send::Mode = send::Plain> {
     #[pin]
     pub(in crate::network::datagram) receive: Receive<'d, ID>,
-    pub(in crate::network::datagram) retention: packet::Retainer<'d>,
+    pub(in crate::network::datagram) retention: packet::Retainer<'d, ID::Path>,
     pub(in crate::network::datagram) recv_flights: flight::raw::Slots<'d, Tag<ID, kind::Recv>>,
     pub(in crate::network::datagram) sender: Sender<'d, ID, B, M>,
-    pub(in crate::network::datagram) binding: lease::Owner<'d, ID, handles::Datagram<'d>>,
+    pub(in crate::network::datagram) binding: handles::Datagram<'d>,
     pub(in crate::network::datagram) bound_addr: SocketAddr,
     pub(in crate::network::datagram) priority: Step,
-}
-
-#[pin_project::pinned_drop]
-impl<ID: Identity, B, M: send::Mode> PinnedDrop for State<'_, ID, B, M> {
-    fn drop(self: pin::Pin<&mut Self>) {
-        let this = self.as_ref().get_ref();
-        this.binding.advance_to(this.sender.generation());
-    }
 }
 
 impl<'d, ID: Identity, B: buffer::raw::Source, M: send::Segmented> State<'d, ID, B, M> {
@@ -79,7 +71,7 @@ impl<ID: Identity, B: buffer::Residency + buffer::raw::Source> State<'_, ID, B, 
 }
 
 impl<'d, ID: Identity, B: buffer::raw::Source, M: send::Mode> State<'d, ID, B, M> {
-    pub fn retainer(&self) -> packet::Retainer<'d> {
+    pub fn retainer(&self) -> packet::Retainer<'d, ID::Path> {
         self.retention
     }
 
@@ -194,9 +186,9 @@ impl<'d, ID: Identity, B: buffer::raw::Source, M: send::Mode> State<'d, ID, B, M
 }
 
 const _: () = assert!(
-    size_of::<lease::Owner<'static, route::KeyTag<0>, handles::Datagram<'static>>>()
+    size_of::<handles::Datagram<'static>>()
         == size_of::<(
-            lease::Owner<'static, route::KeyTag<0>>,
+            lease::Claim<'static, route::KeyTag<0>>,
             handles::Datagram<'static>
         )>()
 );

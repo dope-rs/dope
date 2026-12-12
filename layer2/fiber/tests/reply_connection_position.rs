@@ -1,12 +1,13 @@
 use dope::core::{driver::settings::Config, executor::session::PROPAGATE};
 use dope_test::fibers::Reach as _;
 pub mod common;
+use common::First;
 
 use std::{array, cell::Cell};
 
 use common::storage::replies::position;
 use dope::core::driver::route::table::conn::Capacity;
-use dope::core::driver::route::{Id, KeyTag};
+use dope::core::driver::route::{Id, KeyTag, lease};
 use dope::core::io::socket::option;
 use dope::manifold::app::env::Bundle;
 use dope::manifold::client::attempt::{StreamTarget, queue::mailbox::Domain};
@@ -32,19 +33,17 @@ fn connection_selects_lane() {
             let ready = Gate::new();
             let checked = Cell::new(false);
             let setup = Config::for_profile::<Balanced>();
-            Executor::audit(setup, [Id::fixed::<0>()], |session| {
+            Executor::audit(setup, [Id::fixed::<0>()], |session, _: &mut (), seed| {
                 let errors = Trace::new();
-                let source = Domain::<Tcp, (), (), KeyTag<0>>::try_new(
-                    capacity::Count::new(2),
-                    &mut session.driver().storage(),
-                )
-                .expect("attempt source");
+                let source = Domain::<Tcp, (), (), KeyTag<0>>::try_new(capacity::Count::new(2))
+                    .expect("attempt source");
                 let attempts = array::from_fn::<_, 2, _>(|_| {
                     source
                         .try_reserve()
                         .expect("attempt")
                         .start((), StreamTarget::new(&server.addr(), option::Set::EMPTY))
                 });
+                let (route, _) = lease::Claim::new(First::key(seed));
                 let client = engine::Machine::<_, _, _, Bundle<Tcp, Identity, Balanced>>::prepare(
                     Identity,
                     (
@@ -63,6 +62,7 @@ fn connection_selects_lane() {
                         Default::default(),
                         None,
                     ),
+                    route,
                     session.driver(),
                 )
                 .expect("client machine");

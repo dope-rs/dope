@@ -19,7 +19,7 @@ use o3::{
     depot::{arena::slab::external::errors, heap},
     mem::slot,
 };
-use std::{mem::MaybeUninit, ptr};
+use std::ptr;
 
 type Completion<'event, 'd, C, O, K> =
     Member<'event, 'd, event::Entry<flight::Complete<'d>, C, O>, K>;
@@ -71,12 +71,7 @@ where
         // SAFETY: Creating retains the original native field and unchanged Config.
         let socket = unsafe { &mut *cell.phase.native.creating };
         let (token, outcome) = event::Entry::<_, _, Result<_, _>>::consume(done);
-        let socket = unsafe {
-            slot::raw::Vacant::new(
-                &mut *ptr::from_mut(socket).cast::<MaybeUninit<handles::Creation<'d>>>(),
-            )
-            .assume_init()
-        };
+        let socket = unsafe { slot::raw::Adopt::occupied(ptr::from_mut(socket)) };
         let fd = match outcome {
             Ok(made) => match handles::CreatedSlot::join(made, socket, token) {
                 Ok(fd) => fd,
@@ -139,13 +134,7 @@ where
         let pending = unsafe { &mut *cell.phase.native.connecting };
         let window = unsafe { cell.phase.detail.connect.send_window };
         // SAFETY: Current owns this exact initialized native field.
-        let pending = unsafe {
-            slot::raw::Vacant::new(
-                &mut *ptr::from_mut(pending)
-                    .cast::<MaybeUninit<pending::raw::Owner<'d, kind::Connect, ()>>>(),
-            )
-            .assume_init()
-        };
+        let pending = unsafe { slot::raw::Adopt::occupied(ptr::from_mut(pending)) };
         let (fd, outcome) = match pending::raw::Owner::complete(pending, done.get()) {
             Ok(done) => done,
             Err(pending) => {
@@ -183,9 +172,8 @@ where
         // connect deadline. Cancellation or expiry removes it before taking authority.
         let position = unsafe { entry.deadlines.position(entry.local.index()) };
         unsafe {
-            heap::raw::Source::replace::<true>(
-                entry.deadlines,
-                position as usize,
+            heap::raw::View::new(entry.deadlines).replace(
+                position,
                 (entry.local.index(), routes::Due::Send { epoch, at: until }),
             );
         }

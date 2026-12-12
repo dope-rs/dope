@@ -1,16 +1,25 @@
-use std::num::NonZero;
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    num::NonZero,
+    pin::pin,
+};
 pub mod common;
 
 use crate::common::manifold::profile::DriverOnly;
 use dope_core::driver::{
-    route::{KeyTag, table::conn::Capacity},
-    settings::{Config, Domain, Progress, claim::Needs},
+    route::{FrameworkTag, KeyTag, Tag, kind, table::conn::Capacity},
+    settings::{Config, Progress, claim::Needs},
 };
 use dope_manifold::{
-    app::receive,
-    network::{datagram::plan, listener::topology},
+    app::receive::{Borrowed, Delivery, Retained, Scoped},
+    network::{
+        datagram::{RejectCause, plan},
+        listener::topology::Layout,
+    },
     timing::{Balanced, Throughput},
 };
+use dope_test::harness::Executor;
+use o3::base::num::Epoch;
 
 #[test]
 fn completion_progress() {
@@ -24,41 +33,57 @@ fn completion_progress() {
 
 #[test]
 fn receive_domains() {
-    let borrowed = topology::Layout::<KeyTag<0>, receive::Borrowed>::new(Capacity::fixed::<1>());
-    let coupled = topology::Layout::<KeyTag<0>, receive::Coupled>::new(Capacity::fixed::<1>());
-    let gated = topology::Layout::<KeyTag<0>, receive::Coupled<true>>::new(Capacity::fixed::<1>());
-    let owned = topology::Layout::<KeyTag<0>, receive::Owned>::new(Capacity::fixed::<1>());
-    let scoped = topology::Layout::<KeyTag<0>, receive::Scoped>::new(Capacity::fixed::<1>());
-    assert!(DriverOnly::try_domains(borrowed) == Ok(Domain::ZERO));
-    assert!(DriverOnly::try_domains(coupled) == Ok(Domain::ZERO));
-    assert!(DriverOnly::try_domains(gated) == Ok(Domain::ZERO));
-    assert!(DriverOnly::try_domains(owned) == Ok(Domain::ZERO));
-    assert!(DriverOnly::try_domains(scoped) == Ok(Domain::ONE));
+    let cap = Capacity::fixed::<1>();
+    let borrowed = Layout::<KeyTag<0>, Delivery<Borrowed, false, false>>::new(cap);
+    let coupled = Layout::<KeyTag<0>, Delivery<Borrowed, false, true>>::new(cap);
+    let gated = Layout::<KeyTag<0>, Delivery<Borrowed, true, true>>::new(cap);
+    let owned = Layout::<KeyTag<0>, Delivery<Retained, false, false>>::new(cap);
+    let scoped = Layout::<KeyTag<0>, Delivery<Scoped, false, false>>::new(cap);
+    assert!(DriverOnly::try_domains(borrowed) == Ok(0));
+    assert!(DriverOnly::try_domains(coupled) == Ok(0));
+    assert!(DriverOnly::try_domains(gated) == Ok(0));
+    assert!(DriverOnly::try_domains(owned) == Ok(0));
+    assert!(DriverOnly::try_domains(scoped) == Ok(1));
 
-    let first = topology::Layout::<KeyTag<0>, receive::Scoped>::new(Capacity::fixed::<1>());
-    let second = topology::Layout::<KeyTag<1>, receive::Scoped>::new(Capacity::fixed::<1>());
-    let pair = (first, second);
-    assert!(DriverOnly::try_domains(pair) == Ok(Domain::fixed::<2>()));
+    let second = Layout::<KeyTag<1>, Delivery<Scoped, false, false>>::new(cap);
+    assert!(DriverOnly::try_domains((scoped, second)) == Ok(2));
 }
 
 #[test]
 fn datagram_domains() {
     let recv = plan::Config::new(1, 0, 1).expect("one receive slot");
     let send = plan::Config::new(1, 1, 1).expect("one send slot");
-    for (config, domain) in [
-        (recv, Domain::ZERO),
-        (recv.retain_slots(NonZero::<usize>::MIN), Domain::ONE),
-        (send, Domain::ONE),
-        (
-            send.retain_slots(NonZero::<usize>::MIN),
-            Domain::fixed::<2>(),
-        ),
+    for (config, domain, expected) in [
+        (recv, 0, (false, false)),
+        (recv.retain_slots(NonZero::<usize>::MIN), 1, (true, false)),
+        (send, 1, (false, true)),
+        (send.retain_slots(NonZero::<usize>::MIN), 2, (true, true)),
     ] {
+        let plan = plan::Plan::<KeyTag<0>>::new(config);
         let config = Needs::new()
-            .include(plan::Plan::<KeyTag<0>>::new(config).claim())
+            .include(plan.claim())
             .expect("datagram claim")
             .resolve::<DriverOnly>()
             .expect("datagram settings");
-        assert!(config.domains() == domain);
+        Executor::audit(
+            config,
+            [<FrameworkTag<kind::Any> as Tag>::ROUTE],
+            |core, domains, seed| {
+                let driver = core.driver();
+                let socket = plan
+                    .prepare::<Vec<u8>>(driver, common::route(seed), Epoch::INITIAL, domains)
+                    .expect("datagram preparation")
+                    .bind::<false>(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), driver)
+                    .expect("datagram bind");
+                let addr = socket.local_addr();
+                let receive = socket.retainer().residency().is_some();
+                let queued = pin!(socket).queue_to(vec![1], addr);
+                if let Err(rejected) = &queued {
+                    assert_eq!(rejected.cause(), RejectCause::BudgetMissing { required: 1 });
+                }
+                assert!(usize::from(receive) + usize::from(queued.is_ok()) == domain);
+                assert_eq!((receive, queued.is_ok()), expected);
+            },
+        );
     }
 }

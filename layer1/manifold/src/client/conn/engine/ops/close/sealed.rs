@@ -4,12 +4,7 @@ use crate::client::conn::{
 };
 use crate::network::conn::Cause;
 use dope_core::dope_sys::io::reactor::event::Report;
-use std::{
-    cell::Cell,
-    mem::{self, MaybeUninit},
-    ptr,
-    task::Poll,
-};
+use std::{cell::Cell, mem, ptr, task::Poll};
 
 use o3::mem::slot;
 
@@ -23,7 +18,7 @@ use dope_core::driver::{
 use dope_net::Transport;
 
 use crate::{
-    app::{env, receive::Owned},
+    app::env,
     client::{
         Destination,
         app::{self, resume},
@@ -33,7 +28,7 @@ use crate::{
             self, claim,
             engine::{self, liveness, ops::fail},
         },
-        deadline, session,
+        deadline,
         side::mode::Mode,
     },
     network::{
@@ -82,7 +77,7 @@ where
     E::Wire: wire::Spec + 'd,
     N: app::Application<'w, 'd, E::Wire, ID>,
     N::Failure: fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>,
-    S: attempt::Control<'d, E::Transport, ID>,
+    S: attempt::Retire<'d, E::Transport, ID>,
     S::Error: attempt::Report<'w, 'd, E::Wire, ID, N, S::Receipt>,
     S::Mode: Finalize<'w, 'd, E::Wire, ID, N, S, E::Transport>,
     X: Mode<'d, ID> + liveness::Schedule<'d, ID, <E::Transport as Transport>::Prepared>,
@@ -242,9 +237,13 @@ where
     let result = 'retired: {
         'retained: {
             let retry = 'close: {
-                match close::prepare::<ID, E::Wire, Owned, engine::Receipt<'w, 'd, ID, N, E::Wire>>(
-                    control, tail, &mut recv, runtime, pending, driver,
-                ) {
+                match close::prepare::<
+                    ID,
+                    E::Wire,
+                    engine::Input,
+                    engine::Receipt<'w, 'd, ID, N, E::Wire>,
+                >(control, tail, &mut recv, runtime, pending, driver)
+                {
                     Ok(Poll::Pending) => break 'retained,
                     Ok(Poll::Ready(())) => {}
                     Err(error) => {
@@ -392,11 +391,8 @@ where
                 let rule = unsafe { &*rule };
                 if let Some((app_conn, transmit)) = app_conn {
                     // SAFETY: disconnect takes sole destruction of the initialized session in the still-reserved slot.
-                    let (session, transmit) = unsafe {
-                        let place = &mut *app_conn
-                            .cast::<MaybeUninit<session::Connection<'w, 'd, ID, N, E::Wire>>>();
-                        (slot::raw::Vacant::new(place).assume_init(), &mut *transmit)
-                    };
+                    let (session, transmit) =
+                        unsafe { (slot::raw::Adopt::occupied(app_conn), &mut *transmit) };
                     state.app.disconnect(
                         conn::Retired::new(id),
                         session,

@@ -23,7 +23,8 @@ fn retry_keeps_measurement() {
     for batched in [true, false] {
         let lengths = Cell::new(Some(0));
         let charges = Cell::new(Some(0));
-        region::Token::scope(|mut token| {
+        region::Seed::scope(&mut (), |seed, ()| {
+            let mut token = seed.token();
             let store = arena::Store::try_new(
                 egress::Config::shared(egress::Credit::fixed::<1, 0>()),
                 NonZero::<usize>::MIN,

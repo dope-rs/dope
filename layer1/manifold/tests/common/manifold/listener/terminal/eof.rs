@@ -2,7 +2,6 @@ use dope_manifold::network::conn::egress::{self, exec::Fallible};
 use o3::buffer::resident;
 use o3::buffer::write::Sink as _;
 use std::mem::MaybeUninit;
-use std::net::IpAddr;
 use std::{cell::Cell, convert, pin::Pin, rc::Rc, time::Duration};
 
 use dope_core::driver::{self, Seed, route::Identity, schedule::ready::task::owner::Identity as _};
@@ -63,14 +62,15 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CON
     type Egress = Shared;
     type EgressTag = ();
     type EgressMode = Fallible;
-    type Input = receive::Scoped<true>;
+    type Input = receive::Delivery<receive::Scoped, true, true>;
+    type Peer = ();
     const TIMING: handler::Timing = handler::Timing::Timeout(Duration::from_millis(10));
 
     fn connection(
         self: Pin<&Self>,
         _: &Seed,
-        _: Option<&IpAddr>,
-        _: &resident::Budget<'d>,
+        (): (),
+        _: &resident::Budget<'d, ID::Path>,
     ) -> Result<Self::Conn, Self::Build> {
         Ok(State::First)
     }
@@ -121,7 +121,7 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CON
         self: Pin<&mut Self>,
         state: &mut State,
         mut conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
-        chunk: Option<scoped::Head<'s, 'w, 'd, Wire>>,
+        chunk: Option<scoped::Head<'s, 'w, 'd, Wire, ID::Path>>,
         driver: &mut driver::Local<'d>,
     ) -> Result<Outcome, scoped::Pending<'s>>
     where
@@ -219,7 +219,7 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CON
 {
     fn closing(self: Pin<&mut Self>, _: &mut State, end: events::End<'_, 'd, ID>) {
         match end {
-            events::End::Closing(id) => {
+            events::End::Closing { id, .. } => {
                 let this = self.get_mut();
                 let (lane, epoch) = id.parts();
                 this.events.push(Event::Generation(lane, epoch));

@@ -32,8 +32,10 @@ fn arena_keeps_lane_count() {
 
 #[test]
 fn drops_before_reuse() {
-    let drops = pin::pin!(Cell::new(Some(0)));
-    region::Token::scope_pinned(drops, |mut token, drops| {
+    let mut drops = pin::pin!(Cell::new(Some(0)));
+    region::Seed::scope(&mut drops, |seed, drops| {
+        let mut token = seed.token();
+        let drops = drops.as_mut();
         let drops = drops.into_ref().get_ref();
         for pass in 1..=2 {
             {
@@ -62,7 +64,8 @@ fn drops_before_reuse() {
 
 #[test]
 fn holds_forgotten_front() {
-    region::Token::scope(|mut token| {
+    region::Seed::scope(&mut (), |seed, ()| {
+        let mut token = seed.token();
         let store = arena::Store::try_lanes(
             Config::shared(Credit::fixed::<1, 0>()),
             Capacity::fixed::<1>(),

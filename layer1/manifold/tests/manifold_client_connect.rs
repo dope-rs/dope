@@ -8,7 +8,7 @@ use std::{cell::Cell, net::SocketAddr, rc::Rc, time::Duration};
 use dope_core::executor::drive;
 use dope_core::{
     driver::{
-        route::{Id, KeyTag, table::conn::Capacity},
+        route::{Id, KeyTag, lease::Claim, table::conn::Capacity},
         settings::{self, claim},
     },
     io::socket,
@@ -61,7 +61,10 @@ fn reject_skips_callbacks() {
         config,
         Mailbox::<(), (), KeyTag<3>>::new(capacity::Count::new(1)),
         [Id::fixed::<3>()],
-        |storage, core| {
+        |storage, core, _: &mut (), seed| {
+            let (routes, _) = seed.split().1.split();
+            let (routes, _) = routes.split();
+            let (routes, _) = routes.split();
             let source = storage.pinned().get_ref();
             let (engine, attempt) = Attempt::new(addr)
                 .build::<KeyTag<3>, _, Bundle<Tcp, Identity, Throughput>, _>(
@@ -72,6 +75,7 @@ fn reject_skips_callbacks() {
                     source,
                     Identity,
                     core.driver(),
+                    routes.split().1.rank::<3>(),
                 )
                 .expect("attempt admission");
             let output = PROPAGATE.run(core, engine, Duration::from_secs(2), |case| {
@@ -100,7 +104,7 @@ fn fatal_opens_report_once() {
             runtime,
             Mailbox::<(), (), KeyTag<0>>::new(capacity::Count::new(count)),
             [Id::fixed::<0>()],
-            |storage, session| {
+            |storage, session, _: &mut (), seed| {
                 let source = storage.pinned().get_ref();
                 let attempts = (0..count)
                     .map(|_| {
@@ -133,6 +137,7 @@ fn fatal_opens_report_once() {
                                 Default::default(),
                                 None,
                             ),
+                            Claim::new(common::route(seed).split().1).0,
                             session.driver(),
                         )
                         .expect("connector installation");
@@ -180,7 +185,7 @@ fn fresh_open_after_idle() {
         runtime,
         Mailbox::<(), (), KeyTag<0>>::new(capacity::Count::new(1)),
         [Id::fixed::<0>()],
-        |storage, session| {
+        |storage, session, _: &mut (), seed| {
             let source = storage.pinned().get_ref();
             {
                 let engine = engine::Machine::<_, _, _, Bundle<Tcp, Wire, Throughput>>::prepare(
@@ -201,6 +206,7 @@ fn fresh_open_after_idle() {
                         Default::default(),
                         None,
                     ),
+                    Claim::new(common::route(seed).split().1).0,
                     session.driver(),
                 )
                 .expect("connector installation");
@@ -243,7 +249,8 @@ fn deferred_open_retries() {
         config,
         Mailbox::<(), (), KeyTag<1>>::new(capacity::Count::new(1)),
         [Id::fixed::<1>()],
-        |storage, core| {
+        |storage, core, _: &mut (), seed| {
+            let (routes, _) = seed.split().1.split();
             let source = storage.pinned().get_ref();
             let (engine, attempt) = Attempt::new(addr)
                 .build::<KeyTag<1>, _, Bundle<Tcp, DeferredWire, Throughput>, _>(
@@ -255,6 +262,7 @@ fn deferred_open_retries() {
                     source,
                     DeferredWire::default(),
                     core.driver(),
+                    routes.split().1.rank::<1>(),
                 )
                 .expect("attempt admission");
             let output = PROPAGATE.run(core, engine, Duration::from_secs(2), |case| {
@@ -292,7 +300,9 @@ fn rejected_credit_closes() {
                 config,
                 Mailbox::<(), (), KeyTag<2>>::new(capacity::Count::new(1)),
                 [Id::fixed::<2>()],
-                |storage, core| {
+                |storage, core, _: &mut (), seed| {
+                    let (routes, _) = seed.split().1.split();
+                    let (routes, _) = routes.split();
                     let source = storage.pinned().get_ref();
                     let (engine, attempt) = Attempt::new(addr)
                         .build::<KeyTag<2>, _, Bundle<Tcp, parked::Wire, Throughput>, _>(
@@ -307,6 +317,7 @@ fn rejected_credit_closes() {
                                 dropped: Rc::clone(&dropped),
                             },
                             core.driver(),
+                            routes.split().1.rank::<2>(),
                         )
                         .expect("attempt admission");
                     let output = PROPAGATE.run(core, engine, Duration::from_secs(2), |case| {
@@ -366,11 +377,12 @@ fn owned_plan_reused() {
         .expect("prepare service connector layout");
     let mut reclaim1 = Reports::<_>::new(runtime, [Id::fixed::<0>()]);
     let result = Executor((), runtime)
-        .try_run(&mut reclaim1, |session| {
+        .try_run(&mut reclaim1, |session, domains, seed| {
+            let (origin, leaf) = common::route(seed).split();
             let wire = binding;
             let hash = random::HashState::new(session.driver(), health::Domain::for_id(0));
             let native = plan
-                .bind(wire, hash)
+                .bind(wire, hash, origin, leaf, domains)
                 .prepare::<_, _, _, sync::Preserve, _, Bundle<Net, DeferredWire, Throughput>, 1>(
                     ingress::Plan::none(),
                     failures::Root,

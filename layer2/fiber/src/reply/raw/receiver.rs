@@ -278,7 +278,7 @@ impl<'s, 'd, D, A: amount::Amount, E, K, const KINDS: usize>
         &self,
         token: &mut region::Token<region::Identity<'d>>,
         wake: Option<Waker<'d>>,
-        place: slot::raw::Vacant<'out, retain::Retained<'s, 'd, D>>,
+        place: slot::Vacant<'out, retain::Retained<'s, 'd, D>>,
     ) -> PollItem<slot::Occupied<'out, retain::Retained<'s, 'd, D>>, F> {
         let mut slot = reply::raw::Arena::slot(token, self);
         let _ = ready!(slot.end(wake))?;

@@ -36,5 +36,9 @@ pub(super) fn cancel<'a, B, ID: Identity, K: Copy>(
     );
     finish(slot);
     // SAFETY: recycling this slot's node changes its free link; the token still owns its value.
-    unsafe { slot::raw::Vacant::new(&mut slot.token.borrow_mut(&node.cell).value).assume_init() }
+    unsafe {
+        slot::raw::Init::assume_init(slot::Vacant::new(
+            &mut slot.token.borrow_mut(&node.cell).value,
+        ))
+    }
 }

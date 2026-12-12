@@ -8,9 +8,10 @@ use crate::network::{
     wire,
 };
 use dope_core::driver::{
+    self,
     receive::credit::Take,
     retained::flight,
-    route::{self, Identity, indices, lease},
+    route::{self, Identity, indices},
     schedule::ready,
 };
 use dope_net::link::egress::data;
@@ -104,27 +105,13 @@ pub(crate) struct Connections<
     C = (),
     N = Setup<'d>,
 > {
-    pub(crate) keys: lease::Owner<'d, ID, Keyspace<'d, ID>>,
+    pub(crate) keys: Keyspace<'d, ID>,
+    pub(crate) driver: driver::Reference<'d>,
     pub(crate) flights: flight::raw::Slots<'d, ID>,
     pub(crate) slab: Resident<'w, 'd, ID, W, S, M, C, N>,
     pub(crate) egress: Storage<'d, ID, B, K, IOV, D, O>,
     pub(crate) runtime: W::Runtime<'w, 'd, ID>,
     pub(crate) pending: pending::Queue<'d, ID>,
-}
-
-impl<'w, 'd, ID, W, S, M, B, K, const IOV: usize, D, O, C, N> Drop
-    for Connections<'w, 'd, ID, W, S, M, B, K, IOV, D, O, C, N>
-where
-    ID: Identity + 'w,
-    W: wire::Spec + 'w + 'd,
-    M: input::Mode<W>,
-    B: data::raw::Payload<'d>,
-    K: Copy,
-    D: demand::Mode,
-{
-    fn drop(&mut self) {
-        self.keys.advance_to(self.slab.next_epoch());
-    }
 }
 
 impl<'w, 'd, ID, W, S, M, B, K, const IOV: usize, D, O, C, N>

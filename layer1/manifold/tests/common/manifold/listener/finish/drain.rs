@@ -1,5 +1,4 @@
 use std::mem::MaybeUninit;
-use std::net::IpAddr;
 use {
     dope_core::driver::{self, Seed, route},
     dope_manifold::{
@@ -34,14 +33,10 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Drain {
     type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
-    type Input = receive::Borrowed;
+    type Input = receive::Delivery<receive::Borrowed, false, false>;
+    type Peer = ();
 
-    fn connection(
-        self: Pin<&Self>,
-        _: &Seed,
-        _: Option<&IpAddr>,
-        _: &(),
-    ) -> Result<Self::Conn, Self::Build> {
+    fn connection(self: Pin<&Self>, _: &Seed, (): (), _: &()) -> Result<Self::Conn, Self::Build> {
         Ok(())
     }
 
@@ -75,7 +70,7 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Drain {
 
 impl<'w, 'd: 'w, ID: route::Identity> events::Closing<'w, 'd, ID, Self> for Drain {
     fn closing(self: Pin<&mut Self>, _: &mut (), end: events::End<'_, 'd, ID>) {
-        if let events::End::Closing(_) = end {
+        if let events::End::Closing { .. } = end {
             self.as_ref().get_ref().gate.hit();
         }
     }

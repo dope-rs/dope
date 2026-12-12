@@ -20,7 +20,7 @@ use dope_core::driver::{
         clock,
     },
 };
-use o3::{base::marker::ThreadBound, mem::rc};
+use o3::{base::marker::ThreadBound, buffer::storage::provided, mem::rc};
 
 mod retained;
 pub use retained::Retained;
@@ -48,6 +48,7 @@ where
     type Input;
     type Pending;
     type Storage;
+    type Bill: provided::raw::Bill + 'w;
 
     const RESUMABLE: bool;
 
@@ -71,7 +72,7 @@ where
     fn receive<'turn, const FRESH: bool>(
         active: Active<'_, 'w, 'd, ID, N, W>,
         ingress: Ingress<'_, '_, 'w, 'd, ID, W>,
-        chunk: Chunk<'w, 'd, W>,
+        chunk: Chunk<'w, 'd, W, Self::Bill>,
         receipt: <Self::Observation as session::Observation<'d, N, N::ConnState, ID>>::Receipt,
         work: Work<'turn, 'd>,
         output: Destination<'_, 'd, N::Send, ID>,
@@ -124,6 +125,7 @@ where
     type Input = ();
     type Pending = ();
     type Storage = ();
+    type Bill = provided::raw::Open;
     const RESUMABLE: bool = false;
 
     fn wake(_: &mut session::Connection<'w, 'd, ID, N, W>) -> task::Poll<()> {
@@ -167,7 +169,7 @@ where
     fn receive<'turn, const FRESH: bool>(
         (app, _, _): Active<'_, 'w, 'd, ID, N, W>,
         _: Ingress<'_, '_, 'w, 'd, ID, W>,
-        chunk: Chunk<'w, 'd, W>,
+        chunk: Chunk<'w, 'd, W, Self::Bill>,
         _: (),
         _: Work<'turn, 'd>,
         Destination { id, .. }: Destination<'_, 'd, N::Send, ID>,

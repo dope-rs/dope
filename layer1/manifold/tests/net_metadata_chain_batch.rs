@@ -21,7 +21,8 @@ static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
 fn rollback_reuses() {
-    region::Token::scope(|mut token| {
+    region::Seed::scope(&mut (), |seed, ()| {
+        let mut token = seed.token();
         let stored = Store::try_new(
             egress::Config::shared(egress::Credit::fixed::<4, 0>()),
             NonZero::<usize>::MIN,
@@ -85,7 +86,8 @@ fn rollback_reuses() {
 
 #[test]
 fn admission_keeps_queue() {
-    region::Token::scope(|mut token| {
+    region::Seed::scope(&mut (), |seed, ()| {
+        let mut token = seed.token();
         let stored = Store::try_new(
             egress::Config::shared(egress::Credit::fixed::<1, 0>()),
             NonZero::<usize>::MIN,
@@ -107,7 +109,8 @@ fn admission_keeps_queue() {
 
 #[test]
 fn resident_once() {
-    region::Token::scope(|mut token| {
+    region::Seed::scope(&mut (), |seed, ()| {
+        let mut token = seed.token();
         let bufs = pool::Pool::try_new(2, D.len()).expect("two cursor buffers");
         let bytes = 2 * D.len();
         let stored = Store::try_new(

@@ -1,4 +1,4 @@
-use crate::client::attempt::Contract as _;
+use crate::client::attempt::Issue as _;
 use crate::network::{conn::event, wire};
 use app::failure::{self, Controlled, Observed};
 use dope_core::driver::{self, route::Identity};

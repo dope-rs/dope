@@ -118,7 +118,7 @@ impl<'w, 'd: 'w, ID: Identity + 'd> app::Owned<'w, 'd, wire::Identity, ID> for C
     fn chunk(
         &mut self,
         _: conn::Id<'d, ID>,
-        chunk: Chunk<'w, 'd, wire::Identity>,
+        chunk: Chunk<'w, 'd, wire::Identity, crate::common::Open>,
         _: &mut region::Token<region::Identity<'d>>,
     ) -> Result<(), receive::Failure> {
         self.mark();

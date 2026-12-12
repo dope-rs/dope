@@ -3,6 +3,7 @@ use dope_test::fibers::Reach as _;
 use dope_test::harness::{peer::TcpScript, scenario, signals::Gate};
 
 pub mod common;
+use common::First;
 
 use std::num::NonZero;
 
@@ -48,7 +49,7 @@ fn retains_both_failures() {
                 .expect("receive plan");
             let Runtime(executor, mut reports) = Runtime::try_new(&plan).expect("client runtime");
             executor
-                .try_run(&mut reports, move |core| {
+                .try_run(&mut reports, move |core, _: &mut (), seed| {
                     let store = plan
                         .try_build(core.driver().storage())
                         .expect("client port storage");
@@ -60,6 +61,7 @@ fn retains_both_failures() {
                                     binding: seen.clone(),
                                 }),
                                 core.driver(),
+                                First::key(seed),
                             )
                             .expect("capacity connector must be constructed");
                         let driven = PROPAGATE

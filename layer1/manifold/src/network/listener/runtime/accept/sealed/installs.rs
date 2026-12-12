@@ -30,7 +30,9 @@ use dope_core::{
 };
 use o3::depot::{arena::slab, capacity};
 
-use crate::network::listener::runtime::accept::{self, open};
+use crate::network::listener::runtime::accept::{
+    self, capture::Capture, open, sealed::peers::Full,
+};
 
 pub(in crate::network::listener::runtime::accept) trait Offer<'d, ID: Identity>:
     Sized
@@ -41,17 +43,19 @@ pub(in crate::network::listener::runtime::accept) trait Offer<'d, ID: Identity>:
     where
         'd: 'p;
     type Error;
+    type Peer;
+    type Invalid;
 
     fn take(
         self,
         source: &<Self::Native as accept::raw::Source>::Listener<'d, ID>,
-    ) -> accept::Offered<Self::Socket, Self::Error>;
+    ) -> accept::Offered<Self::Socket, Self::Peer, Self::Error, Self::Invalid>;
 
     fn bind<'p>(
         socket: Self::Socket,
         source: &<Self::Native as accept::raw::Source>::Listener<'d, ID>,
         target: route::Target<'d, ID>,
-        place: slot::raw::Vacant<'p, <Self::Native as native::Policy>::Connection<'d>>,
+        place: slot::Vacant<'p, <Self::Native as native::Policy>::Connection<'d>>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) -> Result<Self::Bound<'p>, listener::AcceptError>
     where
@@ -93,11 +97,17 @@ where
     ID: Identity + 'd,
     A: handler::Application<'w, 'd, ID, Native = I::Native>,
     E: env::Spec<Wire = A::Wire>,
-    I: Offer<'d, ID>,
+    A::Peer: handler::For<listener::Socket<E>>,
+    I: Offer<
+            'd,
+            ID,
+            Peer = <listener::Captured<'w, 'd, ID, A, E> as Capture>::Peer,
+            Invalid = <listener::Captured<'w, 'd, ID, A, E> as Capture>::Invalid,
+        >,
 {
     let cause = 'install: {
         let this = root.as_mut().project();
-        let keys = *this.owner.pool.keys;
+        let keys = this.owner.pool.keys;
         let (slab, egress, mut call) = listener::Dispatch::parts(this, turn);
         let grant = {
             let granted = slab.grant(call.writer.pending, call.accept.capacity);
@@ -131,7 +141,12 @@ where
                     accept::edge::<ID>(driver.driver_ref(), *accept.capacity),
                     driver,
                 );
-                A::WireFailure::open_failed(call.app, failures::Open::Peer(cause));
+                A::WireFailure::open_failed(
+                    call.app,
+                    failures::Open::Peer(
+                        <listener::Captured<'w, 'd, ID, A, E> as Capture>::invalid(cause),
+                    ),
+                );
                 return Ok(true);
             }
         };
@@ -155,17 +170,17 @@ where
         };
         let mut lease = grant.reserve(keys);
         let key = lease.key();
-        let admit = match (peer, accept.quota) {
-            (Some(ip), Some(peers)) => match peers.acquire(key, ip) {
-                Ok(admit) => Some(admit),
-                Err(_) => {
-                    fd.discard(key.target(), driver);
-                    drop(lease);
-                    call.runtime.retry(wire, send);
-                    return Ok(true);
-                }
-            },
-            _ => None,
+        let (admit, input) = match <listener::Captured<'w, 'd, ID, A, E> as Capture>::admit::<ID>(
+            accept.quota,
+            &peer,
+        ) {
+            Ok(admitted) => admitted,
+            Err(Full) => {
+                fd.discard(key.target(), driver);
+                drop(lease);
+                call.runtime.retry(wire, send);
+                return Ok(true);
+            }
         };
         let (conn, native, fields) = accept::raw::Fields::split(lease.uninit());
         let fd = match I::bind(fd, source, key.target(), native, driver) {
@@ -178,10 +193,9 @@ where
                 break 'install cause;
             }
         };
-        let peer = if A::PEER_ADDRESS { peer.as_ref() } else { None };
         let app_conn = match call.app.as_ref().connection(
             driver.driver_ref().random_seed(),
-            peer,
+            input,
             call.authority,
         ) {
             Ok(value) => conn.insert(value),
@@ -318,7 +332,7 @@ impl Discard for slot::Occupied<'_, setup::Owned<'_>> {
 impl Discard
     for (
         slot::Occupied<'_, Descriptor<'_>>,
-        slot::raw::Vacant<'_, Setup<'_>>,
+        slot::Vacant<'_, Setup<'_>>,
     )
 {
     fn discard<'d, ID: Identity>(

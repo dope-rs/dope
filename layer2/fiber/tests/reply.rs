@@ -68,14 +68,14 @@ fn rejects_invalid_limits() {
 #[test]
 fn rejects_live_pressure() {
     use dope_fiber::reply::{recv, usage};
-    use o3::base::cell::brand;
-    use std::pin;
+    use o3::base::cell::{brand, region};
 
     use crate::common::storage::replies::support::{Cause, Counted, Drops};
 
     let drops = Drops::new();
     let layout = Layout::bounded(capacity(2, 2, 4, 4, 4)).expect("bounded layout");
-    brand::Identity::scope_pinned(pin::pin!(()), |_, (mut token, mut issue), _| {
+    region::Seed::scope(&mut (), |seed, ()| {
+        let (_, (mut token, mut issue)) = brand::Identity::claim(seed);
         {
             let arena = reply::raw::Storage::<_, usage::Usage>::try_new(layout, token.proof())
                 .expect("reply storage")

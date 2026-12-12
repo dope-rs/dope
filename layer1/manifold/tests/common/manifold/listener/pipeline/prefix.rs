@@ -1,11 +1,13 @@
-use std::net::IpAddr;
 use {
     crate::common::manifold::listener::coupled::QUEUED_BODY,
     dope_core::driver::{self, Seed, route},
     dope_manifold::{
         app::receive,
         network::{
-            conn::egress::{self, exec, reserve::exact},
+            conn::{
+                Stated,
+                egress::{self, exec, reserve::exact},
+            },
             listener::{
                 conn::write::{self, body, error},
                 handler::{self, events, failures},
@@ -86,14 +88,10 @@ impl<'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for Prefi
     type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = exec::Guaranteed<bound::AtMost<0>>;
-    type Input = receive::Borrowed;
+    type Input = receive::Delivery<receive::Borrowed, false, false>;
+    type Peer = ();
 
-    fn connection(
-        self: Pin<&Self>,
-        _: &Seed,
-        _: Option<&IpAddr>,
-        _: &(),
-    ) -> Result<Self::Conn, Self::Build> {
+    fn connection(self: Pin<&Self>, _: &Seed, (): (), _: &()) -> Result<Self::Conn, Self::Build> {
         Ok(State::Fresh)
     }
 
@@ -115,7 +113,7 @@ impl<'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for Prefi
             if conn.id().index().into_usize() == 0 {
                 let body = egress::NonEmpty::<_, bound::AtMost<0>>::from_array(&QUEUED_BODY);
                 let mut place = MaybeUninit::uninit();
-                let body = slot::raw::Vacant::new(&mut place).insert((body, ()));
+                let body = slot::Vacant::new(&mut place).insert((body, ()));
                 let admitted = conn.try_send(body, driver).into();
                 let event = (admitted, conn.pending());
                 let mut seen = self.seen.take();
@@ -170,14 +168,14 @@ impl<'w, 'd: 'w, ID: route::Identity> events::Activity<'w, 'd, ID, Self> for Pre
                 Err(cause) => Err(cause),
             };
             if cancel && result.is_ok() {
-                conn.close_after();
+                conn.close_after(Stated::Handler);
             }
             let activity = measure.finish();
             if !matches!(
                 &result,
                 Ok(()) | Err(error::Admission::Deferred(write::Deferred::Capacity))
             ) {
-                conn.close_after();
+                conn.close_after(Stated::Handler);
             }
             let attempt = Attempt {
                 state: *state,
@@ -193,7 +191,7 @@ impl<'w, 'd: 'w, ID: route::Identity> events::Activity<'w, 'd, ID, Self> for Pre
 
 impl<'w, 'd: 'w, ID: route::Identity> events::Closing<'w, 'd, ID, Self> for Prefix {
     fn closing(self: Pin<&mut Self>, state: &mut State, end: events::End<'_, 'd, ID>) {
-        if let events::End::Closing(_) = end {
+        if let events::End::Closing { .. } = end {
             let state = *state;
             let mut seen = self.seen.take();
             seen.closed = Some(state);

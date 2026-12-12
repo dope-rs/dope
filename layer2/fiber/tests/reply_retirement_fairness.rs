@@ -22,7 +22,7 @@ fn retire_lanes_fairly() {
     let drops = Drops::new();
     let failures = Drops::new();
     Executor((), Config::for_profile::<profile::Tasks>())
-        .try_clean(|scope| {
+        .try_clean::<()>(|scope, (), _| {
             let (_, context, control) = scope.split();
             let (token, issue) = context.context().regions_mut();
             let layout = layout::Layout::new(capacity(2, 2, 10, 10, 10), limit(8, 8, 8))
@@ -97,7 +97,7 @@ fn retire_lanes_fairly() {
 fn retained_order_release() {
     let drops = Drops::new();
     Executor((), Config::for_profile::<profile::Tasks>())
-        .try_clean(|scope| {
+        .try_clean::<()>(|scope, (), _| {
             {
                 let (_, context, control) = scope.split();
                 let (token, issue) = context.context().regions_mut();
@@ -201,7 +201,7 @@ fn retained_order_release() {
                     reply::raw::Push::new(lane, token).complete();
                     let mut place = MaybeUninit::uninit();
                     let Poll::Ready(Ok(Some(row))) =
-                        source.poll_held::<Error>(token, None, slot::raw::Vacant::new(&mut place))
+                        source.poll_held::<Error>(token, None, slot::Vacant::new(&mut place))
                     else {
                         panic!("zero footprint row")
                     };

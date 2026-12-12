@@ -1,6 +1,5 @@
-use dope_manifold::network::conn::egress::exec::Fallible;
+use dope_manifold::network::conn::{Stated, egress::exec::Fallible};
 use o3::buffer::storage;
-use std::net::IpAddr;
 use std::{cell::Cell, convert::Infallible, pin::Pin, rc::Rc};
 
 use dope_core::control;
@@ -39,14 +38,10 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for App<'d> {
     type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
-    type Input = receive::Borrowed;
+    type Input = receive::Delivery<receive::Borrowed, false, false>;
+    type Peer = ();
 
-    fn connection(
-        self: Pin<&Self>,
-        _: &Seed,
-        _: Option<&IpAddr>,
-        _: &(),
-    ) -> Result<(), Infallible> {
+    fn connection(self: Pin<&Self>, _: &Seed, (): (), _: &()) -> Result<(), Infallible> {
         Ok(())
     }
 
@@ -81,7 +76,7 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for App<'d> {
 
 impl<'w, 'd: 'w> events::Closing<'w, 'd, KeyTag<0>, Self> for App<'d> {
     fn closing(self: Pin<&mut Self>, _: &mut (), end: events::End<'_, 'd, KeyTag<0>>) {
-        if let events::End::Closing(_) = end {
+        if let events::End::Closing { .. } = end {
             self.closed.hit();
         }
     }
@@ -109,7 +104,7 @@ impl<'watch, 'd> Host<'watch, 'd> {
                 matched.set(this.listener.conn_mut(id).is_some());
                 checked.hit();
             }
-            this.listener.close_after(id);
+            this.listener.close_after(id, Stated::Handler);
         }
         control::Flow::Idle
     }

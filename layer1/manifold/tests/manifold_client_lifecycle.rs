@@ -32,7 +32,6 @@ use {
     dope_test::{
         fibers,
         harness::{
-            GUARD,
             observe::Trace,
             peer,
             signals::{Gate, LocalGate, Progress as _},
@@ -74,20 +73,26 @@ fn age_timeout_is_typed() {
         .expect("prepare actual client layout");
 
     {
-        Executor::audit(config, [<KeyTag<0> as route::Tag>::ROUTE], |session| {
-            let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Profile>>(
-                layout,
-                catalog,
-                handler,
-                session.driver(),
-            )
-            .expect("native preparation");
-            session::PROPAGATE
-                .run(session, host, Duration::from_secs(2), |case| {
-                    case.reach(&ready, 2)
-                })
-                .expect("application lifecycle")
-        });
+        Executor::audit(
+            config,
+            [<KeyTag<0> as route::Tag>::ROUTE],
+            |session, domains, seed| {
+                let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Profile>>(
+                    layout,
+                    catalog,
+                    handler,
+                    session.driver(),
+                    common::route(seed),
+                    domains,
+                )
+                .expect("native preparation");
+                session::PROPAGATE
+                    .run(session, host, Duration::from_secs(2), |case| {
+                        case.reach(&ready, 2)
+                    })
+                    .expect("application lifecycle")
+            },
+        );
     }
 
     audit.assert_idle();
@@ -108,9 +113,21 @@ fn age_timeout_is_typed() {
 
 #[test]
 fn drains_over_turn_limit() {
-    let listener = peer::TcpAcceptor::bind((net::Ipv4Addr::LOCALHOST, 0).into()).expect("listener");
-    let address = listener.local_addr().expect("listener address");
-    let mut held = [const { None }; CONNECTIONS];
+    peer::TcpScript::with_many::<CONNECTIONS, _>(
+        |held| {
+            for stream in held {
+                assert_eq!(stream.read(&mut [0]).expect("peer shutdown"), 0);
+            }
+        },
+        |peers| {
+            drain_at(peers.addr());
+            peers.finish().expect("all peers closed");
+        },
+    )
+    .expect("listener");
+}
+
+fn drain_at(address: net::SocketAddr) {
     let ready = Gate::new();
     let closed = Gate::new();
     let audit = Rc::new(Report::default());
@@ -126,34 +143,31 @@ fn drains_over_turn_limit() {
         .expect("prepare actual client layout");
 
     {
-        Executor::audit(config, [<KeyTag<0> as route::Tag>::ROUTE], |session| {
-            let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Balanced>>(
-                layout,
-                catalog,
-                handler,
-                session.driver(),
-            )
-            .expect("native preparation");
-            session::PROPAGATE
-                .run(session, host, Duration::from_secs(2), |case| {
-                    for (index, slot) in held.iter_mut().enumerate() {
-                        case.reach(&ready, index as u32 + 1);
-                        *slot = Some(
-                            listener
-                                .accept_for(GUARD)
-                                .expect("accept")
-                                .expect("connected peer"),
-                        );
-                    }
-                })
-                .expect("application lifecycle")
-        });
+        Executor::audit(
+            config,
+            [<KeyTag<0> as route::Tag>::ROUTE],
+            |session, domains, seed| {
+                let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Balanced>>(
+                    layout,
+                    catalog,
+                    handler,
+                    session.driver(),
+                    common::route(seed),
+                    domains,
+                )
+                .expect("native preparation");
+                session::PROPAGATE
+                    .run(session, host, Duration::from_secs(2), |case| {
+                        case.reach(&ready, CONNECTIONS as u32);
+                    })
+                    .expect("application lifecycle")
+            },
+        );
     }
 
     assert_eq!(closed.hits(), CONNECTIONS as u32);
     assert_eq!(ready.hits(), CONNECTIONS as u32);
     audit.assert_idle();
-    drop(held);
 }
 
 #[test]
@@ -186,10 +200,11 @@ fn shutdown_skips_discovery() {
     let mut reports = Reports::<_>::new(config, [Id::fixed::<0>()]);
     let pending = Rc::new(Cell::new(None));
     Executor((), config)
-        .try_run(&mut reports, |runtime| {
+        .try_run(&mut reports, |runtime, domains, seed| {
+            let (origin, leaf) = common::route(seed).split();
             let setup = Session::new(codec::Outbound);
             let hash = random::HashState::new(runtime.driver(), Domain::DEFAULT);
-            let plan = plan.bind(Identity, hash);
+            let plan = plan.bind(Identity, hash, origin, leaf, domains);
             let lookup = Source {
                 pending: pending.clone(),
                 failures: Gate::new(),
@@ -252,12 +267,14 @@ fn idle_timeout_redials() {
         let waited = {
             let mut reports = Reports::new(config, [<KeyTag<0> as route::Tag>::ROUTE]);
             let output = Executor((), config)
-                .try_run(&mut reports, |session| {
+                .try_run(&mut reports, |session, domains, seed| {
                     let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>>(
                         layout,
                         catalog,
                         handler,
                         session.driver(),
+                        common::route(seed),
+                        domains,
                     )
                     .expect("native preparation");
                     session::PROPAGATE

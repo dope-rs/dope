@@ -164,7 +164,7 @@ impl<'s, 'd, D, A: amount::Amount> Front<'_, 's, 'd, D, A, true> {
         current: Current<'_, '_, &'s Arena<'d, D, A, E, K, true, KINDS>, N>,
         token: &mut region::Token<region::Identity<'d>>,
         wake: Waker<'d>,
-        place: slot::raw::Vacant<'p, Read<'s, 'd, D, A, F>>,
+        place: slot::Vacant<'p, Read<'s, 'd, D, A, F>>,
     ) -> Taken<'p, 's, 'd, D, A, F> {
         let receiver = current.receiver();
         let mut slot = Arena::slot(token, &receiver);

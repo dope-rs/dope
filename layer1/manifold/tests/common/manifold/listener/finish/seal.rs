@@ -3,8 +3,9 @@ use dope_manifold::network::conn::egress::exec::Fallible;
 use o3::buffer::storage;
 use o3::buffer::write::Sink as _;
 use std::mem::MaybeUninit;
-use std::net::IpAddr;
-use std::{convert::Infallible, ops::ControlFlow, pin::Pin, task::Poll};
+use std::{
+    convert::Infallible, io, net::TcpStream, ops::ControlFlow, pin::Pin, task::Poll, time::Duration,
+};
 
 use dope_core::executor::{self, root};
 use dope_core::{
@@ -59,11 +60,7 @@ fn write<'w, 'd: 'w>(
         '_,
         'w,
         'd,
-        KeyTag<0>,
-        Identity,
-        storage::Shared<resident::State<'d>>,
-        (),
-        Fallible,
+        conn::Bundle<'d, KeyTag<0>, Identity, storage::Shared<resident::State<'d>>>,
     >,
     driver: &mut driver::Local<'d>,
     byte: u8,
@@ -91,14 +88,10 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for App<'_, 'd> {
     type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
-    type Input = receive::Borrowed;
+    type Input = receive::Delivery<receive::Borrowed, false, false>;
+    type Peer = ();
 
-    fn connection(
-        self: Pin<&Self>,
-        _: &Seed,
-        _: Option<&IpAddr>,
-        _: &(),
-    ) -> Result<bool, Infallible> {
+    fn connection(self: Pin<&Self>, _: &Seed, (): (), _: &()) -> Result<bool, Infallible> {
         Ok(false)
     }
 
@@ -178,6 +171,8 @@ impl<'w, 'd: 'w> events::Activity<'w, 'd, KeyTag<0>, Self> for App<'_, 'd> {
 #[derive(dope_gen::Application)]
 #[dispatcher(core = ::dope_core, driver = 'd)]
 pub struct Host<'watch, 'd: 'watch> {
+    #[dispatcher(state)]
+    pub queued: &'watch mut Option<io::Result<(TcpStream, io::Result<()>)>>,
     #[pin]
     #[app]
     pub listener: listener::Listener<
@@ -198,7 +193,14 @@ unsafe impl<'d> executor::raw::Drain<'d> for Host<'_, 'd> {
         _: schedule::Turn<'_, 'd>,
         driver: &mut Lifecycle<'d, impl Report<Event = Reported>>,
     ) {
-        self.project().listener.seal(driver);
+        let host = self.project();
+        let timeout = Duration::from_secs(2);
+        let queued = TcpStream::connect_timeout(&host.listener.local_addr(), timeout);
+        **host.queued = Some(queued.map(|fresh| {
+            let ready = fresh.set_read_timeout(Some(timeout));
+            (fresh, ready)
+        }));
+        host.listener.seal(driver);
     }
 
     fn progress(

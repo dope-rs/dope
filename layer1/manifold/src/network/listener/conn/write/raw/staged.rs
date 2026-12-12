@@ -1,10 +1,6 @@
-use crate::network::{Setup, conn::setup::Native};
-use std::{
-    mem::{ManuallyDrop, MaybeUninit},
-    ptr,
-};
+use std::{mem::ManuallyDrop, ptr};
 
-use dope_core::{driver::route::Identity, io::transfer};
+use dope_core::io::transfer;
 use dope_net::link::egress::{
     Charge, Entries, Geometry, Resident, ResidentSize, WireBytes, WireError, data, load,
 };
@@ -17,18 +13,20 @@ use crate::network::{
     conn::egress::{
         self,
         credit::{self, Access},
-        exec, reserve,
+        reserve,
     },
     listener::{
-        conn::write::{self, End, HEADER_CAPACITY},
+        conn::{
+            Spec,
+            write::{self, End, HEADER_CAPACITY},
+        },
         writer::memory,
     },
-    wire,
 };
 
 type Capacity = reserve::Capacity<HEADER_CAPACITY>;
-type Measurement<'out, 'turn, 'a, 'w, 'd, ID, W, B, K, M, G, N> = (
-    slot::Occupied<'out, Staged<'turn, 'a, 'w, 'd, ID, W, B, K, M, G, N, true>>,
+type Measurement<'out, 'turn, 'a, 'w, 'd, X, G> = (
+    slot::Occupied<'out, Staged<'turn, 'a, 'w, 'd, X, G, true>>,
     usize,
     hold::Charge,
 );
@@ -39,33 +37,19 @@ pub struct Staged<
     'a,
     'w,
     'd: 'a + 'w + 'turn,
-    ID: Identity,
-    W: wire::Spec + 'w + 'd,
-    B: data::raw::Payload<'d>,
-    K: Copy,
-    M: exec::Mode,
+    X: Spec<'d>,
     G: bound::Bound,
-    N: Native<'d> = Setup<'d>,
     const MEASURED: bool = false,
->(ManuallyDrop<write::raw::Turn<'turn, 'a, 'w, 'd, ID, W, B, K, M, N, G>>);
+>(ManuallyDrop<write::raw::Turn<'turn, 'a, 'w, 'd, X, G>>);
 
 /// # Safety
 /// Both phases have identical layout. The destination owns the initialized fields and their destruction.
 unsafe fn retype<T, U>(output: slot::Occupied<'_, T>) -> slot::Occupied<'_, U> {
-    let place = ptr::from_mut(output.detach()).cast::<MaybeUninit<U>>();
-    unsafe { slot::raw::Vacant::new(&mut *place).assume_init() }
+    unsafe { slot::raw::Adopt::occupied(ptr::from_mut(output.detach()).cast()) }
 }
 
-impl<'w, 'd, ID, W, B, K, M, G, N, const MEASURED: bool> Drop
-    for Staged<'_, '_, 'w, 'd, ID, W, B, K, M, G, N, MEASURED>
-where
-    N: Native<'d>,
-    ID: Identity,
-    W: wire::Spec + 'w + 'd,
-    B: data::raw::Payload<'d>,
-    K: Copy,
-    M: exec::Mode,
-    G: bound::Bound,
+impl<'d, X: Spec<'d>, G: bound::Bound, const MEASURED: bool> Drop
+    for Staged<'_, '_, '_, 'd, X, G, MEASURED>
 {
     fn drop(&mut self) {
         // SAFETY: this guard owns the body. The turn still owns the prefix and work.
@@ -76,24 +60,11 @@ where
     }
 }
 
-impl<'out, 'turn, 'a, 'w, 'd, ID, W, B, K, M, G, N> Staged<'turn, 'a, 'w, 'd, ID, W, B, K, M, G, N>
-where
-    N: Native<'d>,
-    ID: Identity,
-    W: wire::Spec + 'w + 'd,
-    B: data::raw::Payload<'d>,
-    K: Copy,
-    M: exec::Mode,
-    G: bound::Bound,
-    'd: 'out,
-{
+impl<'out, 'turn, 'a, 'w, 'd: 'out, X: Spec<'d>, G: bound::Bound> Staged<'turn, 'a, 'w, 'd, X, G> {
     /// # Safety
     /// The staged guard transferred destruction of the body in this exact reservation.
     pub unsafe fn take_body<const LAZY: bool>(
-        output: slot::Occupied<
-            'out,
-            write::raw::Turn<'turn, 'a, 'w, 'd, ID, W, B, K, M, N, G, LAZY>,
-        >,
+        output: slot::Occupied<'out, write::raw::Turn<'turn, 'a, 'w, 'd, X, G, LAZY>>,
     ) -> slot::Occupied<'out, Self> {
         // SAFETY: both modes have the same layout. The body proves the original turn is bound.
         unsafe { retype(output) }
@@ -101,7 +72,7 @@ where
 
     pub fn measure(
         mut output: slot::Occupied<'out, Self>,
-    ) -> Measurement<'out, 'turn, 'a, 'w, 'd, ID, W, B, K, M, G, N> {
+    ) -> Measurement<'out, 'turn, 'a, 'w, 'd, X, G> {
         let this = output.get_mut();
         // SAFETY: this phase owns the initialized body.
         let (charge, [observed]) = unsafe { this.extent() };
@@ -117,7 +88,7 @@ where
         output: slot::Occupied<'_, Self>,
         geometry: Geometry,
         total: transfer::NonZero,
-        tag: K,
+        tag: X::Tag,
         end: End,
     ) -> Result<(), egress::Failure> {
         let this = output.detach();
@@ -136,20 +107,12 @@ where
     }
 }
 
-impl<'turn, 'a, 'w, 'd, ID, W, B, K, M, G, N, const MEASURED: bool>
-    Staged<'turn, 'a, 'w, 'd, ID, W, B, K, M, G, N, MEASURED>
-where
-    N: Native<'d>,
-    ID: Identity,
-    W: wire::Spec + 'w + 'd,
-    B: data::raw::Payload<'d>,
-    K: Copy,
-    M: exec::Mode,
-    G: bound::Bound,
+impl<'turn, 'a, 'w, 'd, X: Spec<'d>, G: bound::Bound, const MEASURED: bool>
+    Staged<'turn, 'a, 'w, 'd, X, G, MEASURED>
 {
     pub fn clear<'out, const LAZY: bool>(
         mut output: slot::Occupied<'out, Self>,
-    ) -> slot::Occupied<'out, write::raw::Turn<'turn, 'a, 'w, 'd, ID, W, B, K, M, N, G, LAZY>> {
+    ) -> slot::Occupied<'out, write::raw::Turn<'turn, 'a, 'w, 'd, X, G, LAZY>> {
         // SAFETY: the current phase releases the initialized body exactly once.
         unsafe { output.get_mut().0.drop_body() };
         // SAFETY: both modes have the same layout and retain the bound prefix.
@@ -158,7 +121,7 @@ where
 
     pub fn try_publish(
         output: slot::Occupied<'_, Self>,
-        tag: K,
+        tag: X::Tag,
         end: End,
     ) -> Result<(), egress::Failure> {
         use egress::{Cause, Failure};
@@ -230,7 +193,7 @@ where
         written: memory::Len,
         geometry: Geometry,
         total: transfer::NonZero,
-        tag: K,
+        tag: X::Tag,
         end: End,
     ) {
         let turn = &mut *self.0;
@@ -243,7 +206,7 @@ where
                 let flight =
                     unsafe { memory::raw::DirectSlot::flight(&mut native.state.send.home) };
                 unsafe { flight.source.assume_init_mut() }.1.write(tag);
-                flight.position.write(B::Position::default());
+                flight.position.write(Default::default());
                 // SAFETY: the original reservation owns this body and open source.
                 unsafe {
                     memory::raw::DirectSlot::start(
@@ -266,7 +229,7 @@ where
                 let rest = Resident::new(bounds.body() - geometry.resident().raw());
                 match written.nonempty() {
                     Some(len) => unsafe {
-                        write::raw::queue_prefix::<Capacity, _, _, M>(
+                        write::raw::queue_prefix::<Capacity, _, _, X::Mode>(
                             token, queue, first, header, len,
                         )
                     },

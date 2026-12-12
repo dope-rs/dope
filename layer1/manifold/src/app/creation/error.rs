@@ -1,11 +1,7 @@
 use dope_core::driver::schedule::ready::wake::stream;
 use dope_core::{
     dope_sys::{io::socket::msg::source, thread::timer},
-    driver::{
-        route::lease,
-        schedule::{clock::timer::Exhausted, ready, sequence},
-        storage,
-    },
+    driver::schedule::{clock::timer::Exhausted, ready, sequence},
     io::{fd::outbound, socket},
 };
 use dope_net::link::egress::create;
@@ -13,7 +9,7 @@ use o3::{
     alloc,
     buffer::{
         pool::GrowingError,
-        resident::{AllocError, staging},
+        resident::{AllocError, Reuse, staging},
     },
     depot::{
         heap,
@@ -36,7 +32,7 @@ pub enum Error {
     Queue(tagged::Error),
     Heap(heap::Error),
     Exhausted(alloc::Exhausted),
-    Resident(storage::Exhausted),
+    Resident(Reuse),
     Ingress(staging::Error),
     IngressStorage(AllocError),
     Ready(ready::Capacity),
@@ -45,7 +41,6 @@ pub enum Error {
     Timer(Exhausted),
     Credit(alloc::Error),
     Attempt(attempt::ResizeError),
-    Route(lease::Error),
     Descriptor(outbound::Error),
     Network(dope_net::ConfigError),
     Binding(dope_net::BindingError),

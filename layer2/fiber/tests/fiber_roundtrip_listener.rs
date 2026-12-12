@@ -1,25 +1,28 @@
-use dope::{
-    core::driver::storage::Value,
-    manifold::network::listener::{Domain, Watch},
-};
+use dope::manifold::network::listener::{Domain, Watch};
 use dope_core::{Backend, dope_sys::io::socket::option::Source as _};
 use dope_core::{driver::route::KeyTag, executor::session::PROPAGATE};
-use dope_test::harness::scenario;
+use dope_test::harness::{Executor, scenario};
 pub mod common;
+use common::First;
 
-use std::task::Poll;
+use std::{
+    io::{Read as _, Write as _},
+    os::unix::net::UnixStream,
+    path::Path,
+    task::Poll,
+};
 
 use dope::core::driver::route::table::conn::Capacity;
 use dope::core::driver::route::{FrameworkTag, Id, Tag, kind};
 use dope::core::driver::settings::claim::Needs;
+use dope::core::executor::drive;
 use dope::core::executor::task::{PollFn, Task};
-use dope::core::executor::{Build as _, drive};
 use dope::core::io::socket;
 use dope::core::io::socket::Backlog;
 use dope::core::io::transfer::Length as _;
 use dope::manifold::network::wire::Identity;
 use dope::manifold::timing::Balanced;
-use dope::net::tcp::Tcp;
+use dope::net::{tcp::Tcp, unix::Unix};
 use dope::runtime::random::HashState;
 use dope_fiber::net::{
     error::read::{Edge, Read},
@@ -31,6 +34,7 @@ use dope_test::{
     harness::{
         GUARD,
         peer::{self, Peer},
+        support::file::Directory,
     },
     reclaim::Reports,
 };
@@ -47,14 +51,8 @@ fn fiber_listener_roundtrip() {
         .expect("listener driver requirements must resolve");
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-    ().run(
-            config,
-            Value::new(plan),
-            (),
-            &mut reports,
-            |(), loan, core| {
+    Executor((), config).try_run(&mut reports, |core, domains, seed| {
                 let hash = HashState::new(core.driver(), Domain::DEFAULT);
-                let plan = loan.pinned().get_ref();
                 let storage = plan.try_build(core.driver().storage())
                     .expect("listener port must initialize");
                 {
@@ -75,6 +73,7 @@ fn fiber_listener_roundtrip() {
                         hash,
                         &watch,
                         core.driver(),
+                        (First::route(seed), domains),
                     )
                     .expect("listener pool must be adopted");
                     let pool = listener.handle();
@@ -165,10 +164,101 @@ fn fiber_listener_roundtrip() {
                         }).expect("listener test application must finish");
                     driven.expect("listener fiber stalled");
                 }
-            },
-            |native| native.expect("listener driver lifecycle"),
-        );
+            }).expect("listener driver lifecycle");
     reports.assert_empty();
+}
+
+#[test]
+fn unix_listener_roundtrip() {
+    let root = Directory::try_with(Path::new(env!("CARGO_TARGET_TMPDIR")), "fiber", |result| {
+        result.expect("fixture directory cleanup")
+    })
+    .expect("socket directory");
+    let path = root.path().join("listen");
+    let addr = socket::Unix::from_path(&path).expect("Unix address");
+    let held = addr.listen().expect("Unix listener");
+    assert!(held.local_addr() == addr);
+    let plan = Plan::<Identity>::new(Capacity::fixed::<8>(), Identity);
+    let config = (Needs::from_tree(&plan).and_then(|needs| needs.resolve::<Balanced>()))
+        .expect("listener driver requirements must resolve");
+    let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+
+    Executor((), config)
+        .try_run(&mut reports, |core, domains, seed| {
+            let hash = HashState::new(core.driver(), Domain::DEFAULT);
+            let storage = plan
+                .try_build(core.driver().storage())
+                .expect("listener port must initialize");
+            let watch = Watch::new();
+            let listener = Listener::<KeyTag<0>, Unix, Identity, _>::adopt(
+                &storage,
+                Config {
+                    direct_flights: 0.into(),
+                    bind: addr,
+                    backlog: Backlog::fixed::<16>(),
+                    stream: Default::default(),
+                    transport: (),
+                    egress: Default::default(),
+                    bound: held,
+                    wire: Identity,
+                },
+                |cause| cause.eliminate(),
+                hash,
+                &watch,
+                core.driver(),
+                (First::route(seed), domains),
+            )
+            .expect("listener pool must be adopted");
+            let pool = listener.handle();
+            let mut peer = UnixStream::connect(&path).expect("client connect");
+            peer.set_read_timeout(Some(GUARD))
+                .expect("client read timeout");
+            peer.set_write_timeout(Some(GUARD))
+                .expect("client write timeout");
+            peer.write_all(b"ping").expect("client request");
+            let driven = PROPAGATE
+                .run(
+                    core,
+                    listener,
+                    scenario::TIMEOUT,
+                    |app| -> Result<(), drive::Error> {
+                        let accepted = app.drive((), pool.accept())?;
+                        let mut stream = accepted.ok().expect("listener must accept the peer");
+                        app.drive(
+                            (),
+                            dope_fiber::fiber!('_ => async move {
+                                let mut retained: Option<Lease<'_, '_, '_, Identity>> = None;
+                                let mut request = Vec::with_capacity(4);
+                                while request.len() < 4 {
+                                    if retained.as_ref().is_none_or(|lease| lease.is_empty()) {
+                                        drop(retained.take());
+                                        let read = stream.read().await;
+                                        retained = (read).ok().expect("request read must succeed");
+                                    }
+                                    let lease = retained
+                                        .as_mut()
+                                        .expect("request read must retain a lease");
+                                    lease.try_copy_to(&mut request, 4).expect("consume request");
+                                }
+                                drop(retained.take());
+                                assert_eq!(request, b"ping");
+                                let sent = stream.write_all(b"pong").await;
+                                (sent).ok().expect("reply write must succeed");
+                                let mut reply = [0; 4];
+                                peer.read_exact(&mut reply).expect("client reply must be read");
+                                assert_eq!(reply, *b"pong");
+                                drop(peer);
+                                assert!(matches!(stream.read().await, Ok(None)));
+                            }),
+                        )
+                    },
+                )
+                .expect("listener test application must finish");
+            driven.expect("listener fiber stalled");
+        })
+        .expect("listener driver lifecycle");
+    reports.assert_empty();
+    assert!(path.exists());
 }
 
 #[test]
@@ -187,15 +277,9 @@ fn cancellation_reuses_slot() {
             .and_then(|needs| needs.resolve::<Balanced>())
             .expect("driver configuration");
         let mut reports = Reports::new(setup, [Id::fixed::<0>()]);
-        ().run(
-            setup,
-            Value::new((plan, payload.as_slice())),
-            (),
-            &mut reports,
-            |(), loan, core| {
+        Executor((),setup).try_run(&mut reports, |core, domains, seed| {
                     let hash = HashState::new(core.driver(), Domain::DEFAULT);
-                    let (plan, payload) = loan.pinned().get_ref();
-                    let payload = *payload;
+                    let payload = payload.as_slice();
                     let storage = plan
                         .try_build(core.driver().storage())
                         .expect("listener port");
@@ -220,6 +304,7 @@ fn cancellation_reuses_slot() {
                             hash,
                             &watch,
                             core.driver(),
+                            (First::route(seed), domains),
                         ).expect("listener installation");
                         let handle = listener.handle();
                         PROPAGATE.run(core,
@@ -291,9 +376,7 @@ fn cancellation_reuses_slot() {
                         .expect("listener lifecycle")
                         .expect("listener progress");
                     }
-                },
-            |native| native.expect("driver lifecycle"),
-        );
+                }).expect("driver lifecycle");
         reports.assert_empty();
     }
 }

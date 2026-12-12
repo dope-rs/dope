@@ -12,6 +12,7 @@ use dope_core::driver::{
 };
 use o3::{
     alloc::BoxSliceExt,
+    buffer::resident,
     depot::{arena::slab, queue::indexed::fifo},
     mem,
 };
@@ -24,10 +25,7 @@ use crate::network::{
             storage::{self, Seal, Stored},
         },
     },
-    wire::{
-        self,
-        receive::{Chunk, mode::Disabled},
-    },
+    wire,
 };
 
 pub struct Table<T, Tag: route::Tag, S, R> {
@@ -100,6 +98,16 @@ impl<'d, T, ID: Identity, S, P: storage::raw::Mode, R> Table<T, ID, S, recv::Sta
         })
     }
 
+    pub(crate) fn rows(
+        &mut self,
+    ) -> storage::raw::Row<'_, borrows::Access<'_, T, ID>, S, recv::State<'d, P, R>> {
+        storage::raw::Row {
+            entry: self.slab.access(),
+            tail: &mut self.tail,
+            storage: &mut self.storage,
+        }
+    }
+
     pub(crate) fn grant<'a>(
         &'a mut self,
         queue: &pending::Queue<'d, ID>,
@@ -126,6 +134,9 @@ impl<'d, T, ID: Identity, S, P: storage::raw::Mode, R> Table<T, ID, S, recv::Sta
 }
 
 pub trait Store: Seal + Sized {
+    type Stash<'a>
+    where
+        Self: 'a;
     type Value<'a>: 'a
     where
         Self: 'a;
@@ -134,6 +145,9 @@ pub trait Store: Seal + Sized {
         Self: 'a;
 
     fn try_new(cap: conn::Capacity) -> Result<Self, dope_net::Resource>;
+    fn split<'a, T, Tag: route::Tag>(
+        slot: &'a mut Slot<'_, T, Tag, Self>,
+    ) -> (&'a mut T, Self::Stash<'a>);
     fn is_pending<T, Tag: route::Tag>(slot: &mut Slot<'_, T, Tag, Self>) -> bool;
     fn bind<'a, T, Tag: route::Tag>(
         slot: &'a mut Slot<'_, T, Tag, Self>,
@@ -141,6 +155,7 @@ pub trait Store: Seal + Sized {
 }
 
 impl Store for () {
+    type Stash<'a> = ();
     type Value<'a> = Infallible;
     type Borrow<'a> = iter::Empty<mem::raw::Occupied<'a, Infallible>>;
     fn try_new(_: conn::Capacity) -> Result<Self, dope_net::Resource> {
@@ -151,6 +166,12 @@ impl Store for () {
         false
     }
 
+    fn split<'a, T, Tag: route::Tag>(
+        slot: &'a mut Slot<'_, T, Tag, Self>,
+    ) -> (&'a mut T, Self::Stash<'a>) {
+        (slot.get_mut(), ())
+    }
+
     fn bind<'a, T, Tag: route::Tag>(
         slot: &'a mut Slot<'_, T, Tag, Self>,
     ) -> (&'a mut T, Self::Borrow<'a>) {
@@ -158,15 +179,19 @@ impl Store for () {
     }
 }
 
-pub struct Queued<'w, 'd: 'w, W: wire::Spec + 'w> {
-    pub(super) chunks: Box<[mem::raw::Storage<Chunk<'w, 'd, W, Disabled>>]>,
+pub struct Queued<'w, 'd: 'w, W: wire::Spec + 'w, P: resident::Payer + 'w> {
+    pub(super) chunks: Box<[mem::raw::Storage<storage::Stash<'w, 'd, W, P>>]>,
 }
 
-impl<'w, W: wire::Spec + 'w> Seal for Queued<'w, '_, W> {}
+impl<'w, W: wire::Spec + 'w, P: resident::Payer + 'w> Seal for Queued<'w, '_, W, P> {}
 
-impl<'w, 'd, W: wire::Spec + 'w> Store for Queued<'w, 'd, W> {
+impl<'w, 'd, W: wire::Spec + 'w, P: resident::Payer + 'w> Store for Queued<'w, 'd, W, P> {
+    type Stash<'a>
+        = &'a mut mem::raw::Storage<Self::Value<'a>>
+    where
+        Self: 'a;
     type Value<'a>
-        = Chunk<'w, 'd, W, Disabled>
+        = storage::Stash<'w, 'd, W, P>
     where
         Self: 'a;
     type Borrow<'a>
@@ -175,19 +200,25 @@ impl<'w, 'd, W: wire::Spec + 'w> Store for Queued<'w, 'd, W> {
         Self: 'a;
     fn try_new(cap: conn::Capacity) -> Result<Self, dope_net::Resource> {
         Ok(Self {
-            chunks: Box::try_init(cap.entries().get(), || mem::raw::Storage::new(()))
-                .map_err(dope_net::Resource::Allocation)?,
+            chunks: Box::try_blank(cap.entries().get()).map_err(dope_net::Resource::Allocation)?,
         })
     }
 
     fn is_pending<T, Tag: route::Tag>(slot: &mut Slot<'_, T, Tag, Self>) -> bool {
-        storage::raw::split(slot).1.get().is_some()
+        Self::split(slot).1.get().is_some()
+    }
+
+    fn split<'a, T, Tag: route::Tag>(
+        slot: &'a mut Slot<'_, T, Tag, Self>,
+    ) -> (&'a mut T, Self::Stash<'a>) {
+        let (entry, chunk) = storage::raw::split(slot);
+        (entry.get_mut(), chunk)
     }
 
     fn bind<'a, T, Tag: route::Tag>(
         slot: &'a mut Slot<'_, T, Tag, Self>,
     ) -> (&'a mut T, Self::Borrow<'a>) {
-        let (conn, tail) = storage::raw::split(slot);
+        let (conn, tail) = Self::split(slot);
         (conn, tail.occupied())
     }
 }

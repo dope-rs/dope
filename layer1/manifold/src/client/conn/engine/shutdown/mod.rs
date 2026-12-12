@@ -23,7 +23,7 @@ use crate::{
         },
         side::{self, mode::Mode, registry},
     },
-    network::conn::oneshot,
+    network::conn::{oneshot, pool::recv::storage::tail},
     network::wire,
 };
 
@@ -55,7 +55,7 @@ impl<'w, 'd, ID: Identity + 'd, A, S, E, F> Drain<'d>
 where
     A: app::Application<'w, 'd, E::Wire, ID>,
     A::Failure: fail::Fail<'w, 'd, E::Wire, ID, A, S, E::Transport>,
-    S: attempt::Control<'d, E::Transport, ID>,
+    S: attempt::Retire<'d, E::Transport, ID>,
     S::Error: attempt::Report<'w, 'd, E::Wire, ID, A, S::Receipt>,
     S::Mode: Finalize<'w, 'd, E::Wire, ID, A, S, E::Transport>,
     E: env::Spec,
@@ -98,7 +98,7 @@ impl<'w, 'd, ID: Identity + 'd, A, S, E, I, F> Drain<'d>
 where
     A: app::Application<'w, 'd, E::Wire, ID>,
     A::Failure: fail::Fail<'w, 'd, E::Wire, ID, A, S, E::Transport>,
-    S: attempt::Control<'d, E::Transport, ID>,
+    S: attempt::Retire<'d, E::Transport, ID>,
     S::Error: attempt::Report<'w, 'd, E::Wire, ID, A, S::Receipt>,
     S::Mode: Finalize<'w, 'd, E::Wire, ID, A, S, E::Transport>,
     E: env::Spec,
@@ -177,19 +177,16 @@ fn retire<'w, 'd: 'w, ID, N, S, E, X, F>(
     E::Wire: wire::Spec + 'd,
     N: app::Application<'w, 'd, E::Wire, ID>,
     N::Failure: fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>,
-    S: attempt::Control<'d, E::Transport, ID>,
+    S: attempt::Retire<'d, E::Transport, ID>,
     S::Error: attempt::Report<'w, 'd, E::Wire, ID, N, S::Receipt>,
     S::Mode: Finalize<'w, 'd, E::Wire, ID, N, S, E::Transport>,
     X: Mode<'d, ID> + liveness::Schedule<'d, ID, <E::Transport as Transport>::Prepared>,
 {
     let this = machine.project();
     let pool = &mut *this.peers.links.pool;
-    let Some(key) = pool.slab.key_at(lane) else {
-        return;
-    };
-    let key = pool.keys.bind_table(key);
+    let keys = pool.keys;
     let (slab, io) = pool.parts();
-    let Ok((resident, recv)) = slab.try_entry(key) else {
+    let Some((resident, recv)) = tail::Slot::at(slab, keys, lane) else {
         return;
     };
     drop(close_entry::<true, _, _, _, _, _, _>(

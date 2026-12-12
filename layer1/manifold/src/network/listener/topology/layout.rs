@@ -46,10 +46,11 @@ impl<ID: Identity, I, N: native::Policy> settings::Resource for Layout<ID, I, N>
 where
     I: receive::Resources,
 {
+    type Domains = I::Domains;
+
     fn include_in(&self, needs: claim::Needs) -> Result<claim::Needs, errors::Claim> {
         let slots = slots::Slots::from(self.connections);
         let claim = claim::Claim::new(settings::Routes::singleton::<ID>())
-            .domains(I::RESIDENT_DOMAINS)
             .schedule(settings::Schedule::new(slots, slots));
         needs.include(if N::ORDINARY {
             claim.streams(slots)
@@ -62,5 +63,6 @@ where
 }
 
 const _: () = assert!(
-    mem::size_of::<Layout<KeyTag<0>, receive::Borrowed>>() == mem::size_of::<conn::Capacity>()
+    mem::size_of::<Layout<KeyTag<0>, receive::Delivery<receive::Borrowed, false, false>>>()
+        == mem::size_of::<conn::Capacity>()
 );

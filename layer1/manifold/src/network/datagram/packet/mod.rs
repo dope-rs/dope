@@ -1,5 +1,6 @@
 use std::{cell, marker, num::NonZero};
 
+use crate::network::datagram::{Billed, Native};
 use dope_core::io::datagram;
 use o3::{
     base::marker::ThreadBound,
@@ -11,23 +12,16 @@ mod backlog;
 pub use backlog::Backlog;
 
 #[repr(transparent)]
-pub struct Packet<'turn, 'd, T = crate::Received<'d>> {
+pub struct Packet<'turn, 'd, T> {
     pub(super) view: T,
     turn: marker::PhantomData<(cell::Cell<&'turn ()>, &'d (), ThreadBound)>,
 }
 
 /// A removed prefix borrowing the original packet and its turn.
 #[repr(transparent)]
-pub struct Head<
-    'a,
-    'turn,
-    'd,
-    T = bounded::Value<
-        provided::raw::Slice<&'a mut [u8], &'a provided::raw::Owner<'d, cell::Cell<u32>>>,
-    >,
-> {
+pub struct Head<'a, 'turn, 'd, T> {
     view: T,
-    turn: marker::PhantomData<&'a mut Packet<'turn, 'd>>,
+    turn: marker::PhantomData<&'a mut Packet<'turn, 'd, ()>>,
 }
 
 pub trait Backing {
@@ -42,36 +36,32 @@ pub enum Cause {
     Account(account::Cause),
 }
 
-#[derive(Clone, Copy)]
 #[repr(transparent)]
-pub struct Retainer<'d> {
-    budget: Option<resident::Budget<'d>>,
+pub struct Retainer<'d, P: resident::Payer> {
+    budget: Option<resident::Budget<'d, P>>,
 }
 
-impl<'d> Packet<'_, 'd> {
-    pub(super) fn new(view: crate::Received<'d>) -> Self {
+impl<'d, P: resident::Payer> Packet<'_, 'd, Billed<'d, P>> {
+    pub(super) fn new(view: Billed<'d, P>) -> Self {
         Self {
             view,
             turn: marker::PhantomData,
         }
     }
 
-    pub(super) fn into_lease(self) -> crate::Received<'d> {
+    pub(super) fn into_lease(self) -> Billed<'d, P> {
         self.view
     }
 }
 
-impl<'a, 'd>
-    Packet<
-        'a,
-        'd,
-        provided::raw::Slice<&'a mut [u8], &'a provided::raw::Owner<'d, cell::Cell<u32>>>,
-    >
-{
+type Prefix<'a, 'd, P> = provided::raw::Slice<
+    &'a mut [u8],
+    &'a provided::raw::Owner<'d, provided::raw::Paid<P>, cell::Cell<u32>>,
+>;
+
+impl<'a, 'd, P: resident::Payer> Packet<'a, 'd, Prefix<'a, 'd, P>> {
     /// Binds a provided segment to the original owner's borrow and driver.
-    pub fn from_prefix(
-        prefix: provided::raw::Slice<&'a mut [u8], &'a provided::raw::Owner<'d, cell::Cell<u32>>>,
-    ) -> Self {
+    pub fn from_prefix(prefix: Prefix<'a, 'd, P>) -> Self {
         Self {
             view: prefix,
             turn: marker::PhantomData,
@@ -139,36 +129,41 @@ unsafe impl<'a, 'd, T: provided::Mutable<'d>> buffer::raw::Freeze for Packet<'a,
     }
 }
 
-impl<'d> Retainer<'d> {
-    pub(super) const fn new(budget: Option<resident::Budget<'d>>) -> Self {
+impl<P: resident::Payer> Clone for Retainer<'_, P> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<P: resident::Payer> Copy for Retainer<'_, P> {}
+
+impl<'d, P: resident::Payer> Retainer<'d, P> {
+    pub(super) const fn new(budget: Option<resident::Budget<'d, P>>) -> Self {
         Self { budget }
     }
 
     pub fn residency(&self) -> Option<datagram::Residency> {
-        self.budget.as_ref().map(datagram::Residency::from)
+        Some(datagram::Residency::from(&self.budget?.any()))
     }
 
     /// Binds an external packet provider to one driver-branded budget.
-    pub fn from_budget(budget: resident::Budget<'d>) -> Self {
+    pub fn from_budget(budget: resident::Budget<'d, P>) -> Self {
         Self {
             budget: Some(budget),
         }
     }
 
-    pub fn try_retain<P: Backing>(
+    pub fn try_retain<S: Backing>(
         &self,
-        packet: &P,
-    ) -> Result<<P::Storage as provided::Frozen<'d>>::Account, Cause>
+        packet: &S,
+    ) -> Result<<S::Storage as provided::Frozen<'d>>::Account, Cause>
     where
-        P::Storage: provided::Frozen<'d>,
+        S::Storage: provided::Frozen<'d, Payer = P>,
     {
         let Some(budget) = self.budget else {
             return Err(Cause::Disabled);
         };
-        packet
-            .backing()
-            .try_account(&budget)
-            .map_err(Cause::Account)
+        packet.backing().try_account(budget).map_err(Cause::Account)
     }
 }
 
@@ -193,54 +188,22 @@ impl<T: buffer::Residency> Backing for Head<'_, '_, '_, T> {
 }
 
 const _: () = {
+    type Paid = provided::raw::Paid<()>;
+    type Mutable<'a> = Prefix<'a, 'a, ()>;
+    type Frozen<'a> =
+        provided::raw::Slice<&'a [u8], &'a provided::raw::Owner<'a, Paid, cell::Cell<u32>>>;
+    type Cut<'a> = Head<'a, 'a, 'a, bounded::Value<Mutable<'a>>>;
     let word = size_of::<usize>();
-    assert!(size_of::<Packet<'static, 'static>>() == 3 * word);
+    assert!(size_of::<Native<'static, 'static, ()>>() == 3 * word);
+    assert!(size_of::<Packet<'static, 'static, Mutable<'static>>>() == 3 * word);
+    assert!(size_of::<Packet<'static, 'static, crate::Shared<'static, Paid>>>() == 3 * word);
+    assert!(size_of::<Packet<'static, 'static, Frozen<'static>>>() == 3 * word);
+    assert!(size_of::<Cut<'static>>() == 3 * word);
     assert!(
-        size_of::<
-            Packet<
-                'static,
-                'static,
-                provided::raw::Slice<
-                    &'static mut [u8],
-                    &'static provided::raw::Owner<'static, cell::Cell<u32>>,
-                >,
-            >,
-        >() == 3 * word
+        size_of::<Head<'static, 'static, 'static, bounded::Value<Frozen<'static>>>>() == 3 * word
     );
-    assert!(size_of::<Packet<'static, 'static, crate::Shared<'static>>>() == 3 * word);
-    assert!(
-        size_of::<
-            Packet<
-                'static,
-                'static,
-                provided::raw::Slice<
-                    &'static [u8],
-                    &'static provided::raw::Owner<'static, cell::Cell<u32>>,
-                >,
-            >,
-        >() == 3 * word
-    );
-    assert!(size_of::<Head<'static, 'static, 'static>>() == 3 * word);
-    assert!(
-        size_of::<
-            Head<
-                'static,
-                'static,
-                'static,
-                bounded::Value<
-                    provided::raw::Slice<
-                        &'static [u8],
-                        &'static provided::raw::Owner<'static, cell::Cell<u32>>,
-                    >,
-                >,
-            >,
-        >() == 3 * word
-    );
-    assert!(
-        size_of::<Result<Head<'static, 'static, 'static>, consume::Error>>()
-            == size_of::<Head<'static, 'static, 'static>>()
-    );
-    assert!(size_of::<Retainer<'static>>() == word);
+    assert!(size_of::<Result<Cut<'static>, consume::Error>>() == size_of::<Cut<'static>>());
+    assert!(size_of::<Retainer<'static, ()>>() == word);
     assert!(size_of::<Cause>() == 3 * word);
     assert!(size_of::<Option<Cause>>() == size_of::<Cause>());
 };

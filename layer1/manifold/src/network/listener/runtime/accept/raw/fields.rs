@@ -29,16 +29,14 @@ pub(in crate::network::listener::runtime::accept) struct Fields<
 impl<'a, 'w, 'd: 'w, ID: Identity + 'w, W: wire::Spec + 'w, C, N> Fields<'a, 'w, 'd, ID, W, C, N> {
     pub(in crate::network::listener::runtime::accept) fn split(
         slot: &'a mut MaybeUninit<ManuallyDrop<Entry<'w, 'd, ID, W, C, N>>>,
-    ) -> (slot::raw::Vacant<'a, C>, slot::raw::Vacant<'a, N>, Self) {
+    ) -> (slot::Vacant<'a, C>, slot::Vacant<'a, N>, Self) {
         let row = slot.as_mut_ptr().cast::<Entry<'w, 'd, ID, W, C, N>>();
         // SAFETY: ManuallyDrop preserves representation. The two field loans are disjoint and
         // write() exclusively initializes the remaining fields of this same reservation.
         unsafe {
             (
-                slot::raw::Vacant::new(&mut *ptr::addr_of_mut!((*row).state.conn).cast()),
-                slot::raw::Vacant::new(
-                    &mut *ptr::addr_of_mut!((*row).control.engine.establish).cast(),
-                ),
+                slot::raw::Adopt::vacant(ptr::addr_of_mut!((*row).state.conn)),
+                slot::raw::Adopt::vacant(ptr::addr_of_mut!((*row).control.engine.establish)),
                 Self {
                     row,
                     loan: PhantomData,

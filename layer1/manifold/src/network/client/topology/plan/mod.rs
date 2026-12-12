@@ -4,11 +4,11 @@ use crate::network::conn::pool::change;
 use dope_core::driver::{
     self,
     route::{Identity, KeyTag},
-    settings::{self, Domain, DomainSum, claim, errors},
+    settings::{self, claim, errors},
 };
 use dope_net::Transport;
 use dope_runtime::random;
-use o3::base::time::Positive;
+use o3::base::{cell::region, time::Positive};
 use session::{
     codec::{self, staging},
     ingress::{self, Source, origin},
@@ -47,24 +47,30 @@ impl<P> Seal for Local<P> {}
 impl<P> Seal for External<P> {}
 
 pub trait Input: Seal {
-    const DOMAINS: Result<Domain, DomainSum>;
     type Authority: origin::Policy;
     type Staging: staging::Policy;
 }
 
 impl<P: staging::Policy> Input for Local<P> {
-    const DOMAINS: Result<Domain, DomainSum> =
-        <origin::Local as origin::Policy>::DOMAINS.combine(<P as staging::Seal>::DOMAINS);
     type Authority = origin::Local;
     type Staging = P;
 }
 
 impl<P: staging::Policy> Input for External<P> {
-    const DOMAINS: Result<Domain, DomainSum> =
-        <origin::External as origin::Policy>::DOMAINS.combine(<P as staging::Seal>::DOMAINS);
     type Authority = origin::External;
     type Staging = P;
 }
+
+type Domains<A> = (
+    <<A as Input>::Authority as origin::Policy>::Domains,
+    <<A as Input>::Staging as staging::Seal>::Domains,
+);
+
+type Grant<'d, ID, A> = (
+    <<A as Input>::Authority as origin::Policy>::Seed<'d, <ID as Identity>::Path>,
+    region::Seed<'d, (<ID as Identity>::Path, ())>,
+    &'d mut Domains<A>,
+);
 
 pub trait Mode: Copy {
     const SIDE_SOCKETS: bool;
@@ -90,7 +96,7 @@ pub struct Plan<ID: Identity, const MAX: usize, M = Standard, A = Local, B = Spe
     state: B,
 }
 
-impl<ID: Identity, const MAX: usize, M, A> Plan<ID, MAX, M, A> {
+impl<ID: Identity, const MAX: usize, M, A: Input> Plan<ID, MAX, M, A> {
     #[must_use]
     pub const fn with_ttl(mut self, ttl: Positive) -> Self {
         self.state = self.state.with_ttl(ttl);
@@ -102,16 +108,20 @@ impl<ID: Identity, const MAX: usize, M, A> Plan<ID, MAX, M, A> {
         self,
         wire: W,
         hash: random::HashState<'d>,
-    ) -> Plan<ID, MAX, M, A, client::Config<'d, W>>
-    where
-        A: Input,
-    {
-        let config = self
-            .state
-            .bind(self.layout.sockets.capacities(), hash, wire);
+        origin: <A::Authority as origin::Policy>::Seed<'d, ID::Path>,
+        leaf: region::Seed<'d, (ID::Path, ())>,
+        domains: &'d mut Domains<A>,
+    ) -> Plan<ID, MAX, M, A, client::Config<W, Grant<'d, ID, A>>> {
         Plan {
+            state: client::Config {
+                caps: self.layout.sockets.capacities(),
+                backoff: self.state.retry.bind(hash),
+                wire,
+                egress: self.state.egress,
+                ttl: self.state.ttl,
+                grant: (origin, leaf, domains),
+            },
             layout: self.layout,
-            state: config,
         }
     }
 }
@@ -139,11 +149,11 @@ impl<T, const MAX: usize> From<()> for Initial<(), T, MAX> {
 }
 
 impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W>
-    Plan<ID, MAX, Standard, A, client::Config<'d, W>>
+    Plan<ID, MAX, Standard, A, client::Config<W, Grant<'d, ID, A>>>
 {
     pub fn prepare<'w, N, F, H, R, I, E, const ENDPOINTS: usize>(
         self,
-        limits: ingress::Plan<impl Source<'d, Authority = A::Authority>>,
+        limits: ingress::Plan<impl Source<'d, ID, Authority = A::Authority>>,
         failure: H,
         app: N,
         initial: impl Into<Initial<F, Endpoints<I, <E::Transport as Transport>::Addr, ENDPOINTS>, MAX>>,
@@ -193,7 +203,7 @@ impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W>
     where
         'd: 'w,
         N: session::Parser<'w, 'd, E::Wire, ID, Codec: codec::Codec<Staging = A::Staging>>,
-        S: Source<'d, Authority = A::Authority>,
+        S: Source<'d, ID, Authority = A::Authority>,
         E: env::Spec,
         E::Wire: wire::Spec + 'd,
         I: Eq,
@@ -219,7 +229,7 @@ impl<ID: Identity, const MAX: usize, A: Input> Plan<ID, MAX, Side, A> {
 }
 
 impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W>
-    Plan<ID, MAX, Side, A, client::Config<'d, W>>
+    Plan<ID, MAX, Side, A, client::Config<W, Grant<'d, ID, A>>>
 {
     pub fn prepare<N, S, H, G, R, I, E, const ENDPOINTS: usize>(
         self,
@@ -244,7 +254,7 @@ impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W>
     >
     where
         N: session::Parser<'d, 'd, E::Wire, ID, Codec: codec::Codec<Staging = A::Staging>>,
-        S: Source<'d, Authority = A::Authority>,
+        S: Source<'d, ID, Authority = A::Authority>,
         side::Enabled<G>: startup::Startup<'d, ID>,
         E: env::Spec,
         E::Wire: wire::Spec + 'd,
@@ -264,6 +274,8 @@ impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W>
 }
 
 impl<ID: Identity, const MAX: usize, M, A: Input, B> settings::Resource for Plan<ID, MAX, M, A, B> {
+    type Domains = Domains<A>;
+
     fn include_in(&self, needs: claim::Needs) -> Result<claim::Needs, errors::Claim> {
         self.layout.include_in(needs)
     }

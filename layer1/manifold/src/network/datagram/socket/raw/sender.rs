@@ -30,7 +30,7 @@ use o3::{
 use send::{flights, owners, pending};
 
 use crate::network::datagram::{
-    Delivery, Flight, RejectCause, Rejected, Tag, group, packet::Packet, send, socket::Drain,
+    Billed, Delivery, Flight, Native, RejectCause, Rejected, Tag, group, send, socket::Drain,
 };
 
 type Admission<'a, 'd, ID, B, M> = (pending::Back<'a, 'd, ID, B, M>, Option<Charge<'d>>);
@@ -47,28 +47,18 @@ pub struct Sender<'d, ID: Identity, B = pool::Cursor, M: send::Mode = send::Plai
     pub(in crate::network::datagram) phase: send::Phase,
 }
 
-impl<ID: Identity, B, M: send::Mode> Sender<'_, ID, B, M> {
-    pub(in crate::network::datagram) fn generation(&self) -> Option<Epoch> {
-        self.pending
-            .generation()
-            .zip(self.next)
-            .map(|(queued, flight)| queued.max(flight))
-    }
-}
-
 impl<'d, ID: Identity, B: buffer::raw::Source, M: send::Mode> Sender<'d, ID, B, M> {
     pub(in crate::network::datagram) fn new(
-        mut pending: pending::Pending<'d, ID, B, M>,
+        pending: pending::Pending<'d, ID, B, M>,
         capacity: table::Capacity,
         bytes: NonZero<usize>,
         space: route::Space<'d, Tag<ID, Send>>,
         flights: flight::raw::Backing<'d, Tag<ID, Send>, Flight<'d, B, M>>,
-        floor: Option<Epoch>,
+        _: lease::Claim<'d, ID>,
     ) -> Self {
-        pending.advance_to(floor);
         Self {
             pending,
-            next: floor,
+            next: Some(Epoch::INITIAL),
             live: 0,
             capacity,
             receive_slot: bytes,
@@ -217,12 +207,12 @@ impl<'d, ID: Identity, B: buffer::raw::Source, M: send::Mode> Sender<'d, ID, B, 
 
     pub(in crate::network::datagram) fn try_receive<'turn>(
         &mut self,
-        packet: Packet<'turn, 'd>,
+        packet: Native<'turn, 'd, ID::Path>,
         addr: SocketAddr,
         control: M::Queued,
-    ) -> Result<(), Rejected<Packet<'turn, 'd>>>
+    ) -> Result<(), Rejected<Native<'turn, 'd, ID::Path>>>
     where
-        crate::Received<'d>: mem::raw::Convert<B>,
+        Billed<'d, ID::Path>: mem::raw::Convert<B>,
     {
         let size = self.receive_slot;
         let entry = match self.back() {
@@ -338,7 +328,7 @@ pub(in crate::network::datagram) trait Resolve<'d, C> {
     unsafe fn socket(&self, control: &C) -> &handles::Datagram<'d>;
 }
 
-impl<'d, ID: Identity, C> Resolve<'d, C> for lease::Owner<'d, ID, handles::Datagram<'d>> {
+impl<'d, C> Resolve<'d, C> for handles::Datagram<'d> {
     unsafe fn socket(&self, _: &C) -> &handles::Datagram<'d> {
         self
     }

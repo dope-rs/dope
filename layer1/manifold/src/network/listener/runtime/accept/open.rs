@@ -40,10 +40,11 @@ where
     ID: Identity + 'd,
     A: handler::Application<'w, 'd, ID, Native = native::Fixed>,
     E: env::Spec<Wire = A::Wire>,
+    A::Peer: handler::For<listener::Socket<E>>,
 {
     let done = member.get();
     let this = root.project();
-    let keys = *this.owner.pool.keys;
+    let keys = this.owner.pool.keys;
     let parsed = match keys.parse(done.token()) {
         Ok(key) => key,
         Err(_) => return Err(member),
@@ -91,7 +92,7 @@ where
 pub(super) fn finish<'a, 'watch, 'w, 'd: 'w, ID, A>(
     mut resident: listener::Resident<'a, 'w, 'd, ID, A>,
     mut recv: listener::Receive<'a, 'w, 'd, ID, A>,
-    call: &mut listener::Dispatch<'_, 'watch, 'w, 'd, ID, A>,
+    call: &mut listener::Dispatch<'_, 'watch, 'w, 'd, ID, A, impl listener::Capture>,
     output: &mut conn::Control<'d, A::Egress, A::EgressTag>,
     queue: listener::Queue<'_, 'd, A::Egress, A::EgressTag, A::EgressMode>,
     driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,

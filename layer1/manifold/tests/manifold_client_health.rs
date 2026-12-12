@@ -78,7 +78,8 @@ fn due_backoff_progresses() {
         .expect("client layout");
     let mut reports = Reports::<_>::new(runtime, [Id::fixed::<0>()]);
     let result = Executor((), runtime)
-        .try_run(&mut reports, |session| {
+        .try_run(&mut reports, |session, domains, seed| {
+            let (origin, leaf) = common::route(seed).split();
             let mut target = Session::<_, errors::Truncated>::new(codec::Pending::<1>);
             target.audit = audit.clone();
             let events = target.events.clone();
@@ -97,7 +98,7 @@ fn due_backoff_progresses() {
             let hash = random::HashState::new(session.driver(), Domain::DEFAULT);
 
             let pool = plan
-                .bind(Identity, hash)
+                .bind(Identity, hash, origin, leaf, domains)
                 .prepare::<_, _, _, Preserve, _, Bundle<Net, Identity, Balanced>, 1>(
                     ingress::Plan::none(),
                     failures::Root,
@@ -167,12 +168,14 @@ fn stale_epoch_is_ignored() {
     let (_probe, _next) = {
         let mut reports = Reports::new(config, [<KeyTag<0> as route::Tag>::ROUTE]);
         let output = Executor((), config)
-            .try_run(&mut reports, |session| {
+            .try_run(&mut reports, |session, domains, seed| {
                 let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Balanced>>(
                     layout,
                     catalog,
                     handler,
                     session.driver(),
+                    common::route(seed),
+                    domains,
                 )
                 .expect("native preparation");
                 session::PROPAGATE
@@ -230,7 +233,8 @@ fn next_endpoint_connects() {
     .expect("connector capacity");
 
     let config = (plan.configured()).expect("configure executor");
-    Executor::audit(config, [Id::fixed::<0>()], |runtime| {
+    Executor::audit(config, [Id::fixed::<0>()], |runtime, domains, seed| {
+        let (origin, leaf) = common::route(seed).split();
         let target = Session::new(codec::Outbound);
         let events = target.events.clone();
         let errors = target.errors.clone();
@@ -246,7 +250,7 @@ fn next_endpoint_connects() {
         );
         {
             let host = plan
-                .bind(Identity, backoff)
+                .bind(Identity, backoff, origin, leaf, domains)
                 .prepare::<_, _, _, sync::Preserve, _, Bundle<Tcp, Identity, Balanced>, 16>(
                     ingress::Plan::none(),
                     failures::Root,
@@ -304,7 +308,8 @@ fn recovery_keeps_turn() {
     .expect("two connections")
     .with_ttl(Positive::from_millis::<100>());
     let config = plan.configured().expect("round robin resources");
-    Executor::audit(config, [Id::fixed::<0>()], |runtime| {
+    Executor::audit(config, [Id::fixed::<0>()], |runtime, domains, seed| {
+        let (origin, leaf) = common::route(seed).split();
         use dope_manifold::client::session::ingress::Plan;
 
         let target = Session::new(codec::Outbound);
@@ -329,7 +334,7 @@ fn recovery_keeps_turn() {
         let hash = random::HashState::new(runtime.driver(), Domain::DEFAULT);
         {
             let host = plan
-                .bind(Identity, hash)
+                .bind(Identity, hash, origin, leaf, domains)
                 .prepare::<_, _, _, Preserve, _, Bundle<Net, Identity, Balanced>, 2>(
                     Plan::none(),
                     failures::Root,

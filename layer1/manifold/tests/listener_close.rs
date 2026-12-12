@@ -213,7 +213,7 @@ fn quiesces_buffered_send() {
         |join| {
             let mut reports = Reports::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
             let result = Executor((), config)
-                .try_run(&mut reports, |core| {
+                .try_run(&mut reports, |core, domains, seed| {
                     let watch = listener::Watch::new();
                     let native = spec
                         .try_build::<KeyTag<0>, _, Bundle<Tcp, Wire, Throughput>, _>(
@@ -221,6 +221,8 @@ fn quiesces_buffered_send() {
                             wire,
                             &watch,
                             core.driver(),
+                            common::route(seed),
+                            domains,
                         )
                         .expect("native preparation");
                     PROPAGATE

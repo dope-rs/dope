@@ -1,6 +1,5 @@
 use dope_core::driver::receive::Target;
 use dope_manifold::network::conn::pool::recv::storage;
-use std::net::IpAddr;
 use {
     crate::common::contract::Pair,
     dope_core::{
@@ -172,7 +171,7 @@ impl Policy<Wire> for Receive {
     where
         'd: 'w;
     type Native<'w, 'd>
-        = Chunk<'w, 'd, Wire, mode::Disabled>
+        = Chunk<'w, 'd, Wire, crate::common::Open, mode::Disabled>
     where
         'd: 'w;
     type Eof = eof::Clean;
@@ -247,7 +246,9 @@ impl<'a, I> App<'a, I> {
 
 pub struct Failure;
 
-impl<'w, 'd: 'w, ID: Identity> handler::Application<'w, 'd, ID> for App<'_, receive::Borrowed> {
+impl<'w, 'd: 'w, ID: Identity> handler::Application<'w, 'd, ID>
+    for App<'_, receive::Delivery<receive::Borrowed, false, false>>
+{
     type Build = Infallible;
     type Conn = ();
     type Wire = Wire;
@@ -258,14 +259,10 @@ impl<'w, 'd: 'w, ID: Identity> handler::Application<'w, 'd, ID> for App<'_, rece
     type Egress = Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
-    type Input = receive::Borrowed;
+    type Input = receive::Delivery<receive::Borrowed, false, false>;
+    type Peer = ();
 
-    fn connection(
-        self: Pin<&Self>,
-        _: &Seed,
-        _: Option<&IpAddr>,
-        _: &(),
-    ) -> Result<(), Infallible> {
+    fn connection(self: Pin<&Self>, _: &Seed, (): (), _: &()) -> Result<(), Infallible> {
         Ok(())
     }
 
@@ -284,7 +281,9 @@ impl<'w, 'd: 'w, ID: Identity> handler::Application<'w, 'd, ID> for App<'_, rece
     }
 }
 
-impl<'w, 'd: 'w, ID: Identity> handler::Application<'w, 'd, ID> for App<'_, receive::Scoped> {
+impl<'w, 'd: 'w, ID: Identity> handler::Application<'w, 'd, ID>
+    for App<'_, receive::Delivery<receive::Scoped, false, false>>
+{
     type Build = Infallible;
     type Conn = ();
     type Wire = Wire;
@@ -295,13 +294,14 @@ impl<'w, 'd: 'w, ID: Identity> handler::Application<'w, 'd, ID> for App<'_, rece
     type Egress = Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
-    type Input = receive::Scoped;
+    type Input = receive::Delivery<receive::Scoped, false, false>;
+    type Peer = ();
 
     fn connection(
         self: Pin<&Self>,
         _: &Seed,
-        _: Option<&IpAddr>,
-        _: &resident::Budget<'d>,
+        (): (),
+        _: &resident::Budget<'d, ID::Path>,
     ) -> Result<(), Infallible> {
         Ok(())
     }
@@ -314,7 +314,7 @@ impl<'w, 'd: 'w, ID: Identity> handler::Application<'w, 'd, ID> for App<'_, rece
         self: Pin<&mut Self>,
         _: &mut (),
         _: crate::common::Context<'_, 'w, 'd, ID, Self>,
-        _: Option<scoped::Head<'s, 'w, 'd, Wire>>,
+        _: Option<scoped::Head<'s, 'w, 'd, Wire, ID::Path>>,
         _: &mut driver::Local<'d>,
     ) -> Result<receive::Outcome, scoped::Pending<'s>>
     where
@@ -330,7 +330,7 @@ where
     Self: handler::Application<'w, 'd, ID, Conn = ()>,
 {
     fn closing(self: Pin<&mut Self>, _: &mut (), end: events::End<'_, 'd, ID>) {
-        if let events::End::Closing(_) = end {
+        if let events::End::Closing { .. } = end {
             self.state.closed.hit();
         }
     }

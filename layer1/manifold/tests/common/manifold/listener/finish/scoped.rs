@@ -1,4 +1,3 @@
-use std::net::IpAddr;
 use {
     dope_core::driver::{self, Seed, route},
     dope_manifold::{
@@ -39,13 +38,14 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for App {
     type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
-    type Input = receive::Scoped;
+    type Input = receive::Delivery<receive::Scoped, false, false>;
+    type Peer = ();
 
     fn connection(
         self: Pin<&Self>,
         _: &Seed,
-        _: Option<&IpAddr>,
-        _: &resident::Budget<'d>,
+        (): (),
+        _: &resident::Budget<'d, ID::Path>,
     ) -> Result<Self::Conn, Self::Build> {
         Ok(false)
     }
@@ -58,7 +58,7 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for App {
         self: Pin<&mut Self>,
         state: &mut bool,
         _: crate::common::Context<'_, 'w, 'd, ID, Self>,
-        chunk: Option<scoped::Head<'s, 'w, 'd, Identity>>,
+        chunk: Option<scoped::Head<'s, 'w, 'd, Identity, ID::Path>>,
         _: &mut driver::Local<'d>,
     ) -> Result<Outcome, scoped::Pending<'s>>
     where
@@ -90,7 +90,7 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for App {
 impl<'w, 'd: 'w, ID: route::Identity> events::Closing<'w, 'd, ID, Self> for App {
     fn closing(self: Pin<&mut Self>, _: &mut bool, end: events::End<'_, 'd, ID>) {
         let gate = match end {
-            events::End::Closing(_) => &self.closed,
+            events::End::Closing { .. } => &self.closed,
             events::End::Retired(_) => &self.retired,
         };
         gate.hit();

@@ -8,6 +8,7 @@ use dope_core::driver::{
 use dope_net::link::egress::data;
 use o3::{
     base::{cell::region, time::Positive},
+    buffer::storage::provided,
     mem::slot,
 };
 
@@ -316,7 +317,7 @@ where
     fn chunk(
         &mut self,
         id: conn::Id<'d, ID>,
-        chunk: Chunk<'w, 'd, W>,
+        chunk: Chunk<'w, 'd, W, provided::raw::Open>,
         region: &mut region::Token<region::Identity<'d>>,
     ) -> Result<(), receive::Failure>;
 }

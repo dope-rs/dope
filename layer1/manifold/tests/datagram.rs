@@ -13,7 +13,7 @@ use common::{
 use dope_core::driver::route::{FrameworkTag, KeyTag, Tag, kind, table};
 use dope_manifold::{
     ConfigError,
-    network::datagram::plan::{Config, Plan},
+    network::datagram::plan::{self, Plan},
 };
 use dope_test::harness::Executor;
 use dope_test::{
@@ -24,6 +24,9 @@ use dope_test::{
     },
     reclaim::Reports,
 };
+
+use o3::base::num::Epoch;
+type Config = plan::Config;
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
@@ -61,12 +64,12 @@ fn shares_one_credit() {
     let runtime = Runtime::quic::<64, 2048>();
     let mut reports = Reports::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
     Executor((), runtime.config())
-        .try_run(&mut reports, |scope| {
+        .try_run(&mut reports, |scope, domains, seed| {
             let config = Config::new(1, 3, 1).expect("single send slot");
             let driver = scope.driver();
             let endpoint = handler::Handler::bind(
                 Plan::<KeyTag<0>>::new(config)
-                    .prepare(driver)
+                    .prepare(driver, common::route(seed), Epoch::INITIAL, domains)
                     .expect("endpoint preparation"),
                 (net::Ipv4Addr::LOCALHOST, 0).into(),
                 handler::State::Busy(Busy {

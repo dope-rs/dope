@@ -86,7 +86,7 @@ pub(in crate::client::conn::engine) fn submit<'w, 'd: 'w, ID: Identity + 'd, N, 
 ) where
     E: env::Spec<Wire = W>,
     W: wire::Spec + 'd,
-    S: attempt::Control<'d, E::Transport, ID>,
+    S: attempt::Retire<'d, E::Transport, ID>,
     N: app::Application<'w, 'd, W, ID>,
     N::Requests: Policy<'w, 'd, W, ID, N>,
     X: liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,

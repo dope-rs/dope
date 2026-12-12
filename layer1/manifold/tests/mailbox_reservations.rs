@@ -9,7 +9,6 @@ use dope_core::{
         settings::Config,
     },
     executor::{
-        Build as _,
         session::PROPAGATE,
         task::{
             Task,
@@ -18,13 +17,17 @@ use dope_core::{
     },
 };
 use dope_manifold::{
-    client::attempt::queue::mailbox::{Cancellation, Conflict, Error},
+    client::attempt::{
+        Control as _,
+        queue::mailbox::{Cancellation, Conflict, Domain, Error},
+    },
     timing::Throughput,
 };
+use dope_net::tcp::Tcp;
 use dope_test::{
     alloc::Tracker,
     fibers::Harness,
-    harness::{GUARD, observe::Trace},
+    harness::{Executor, GUARD, observe::Trace},
     reclaim::Events,
 };
 use o3::{
@@ -34,10 +37,7 @@ use o3::{
 
 use crate::common::{
     manifold::root::Until,
-    scenario::{
-        case::attempt::{Mailbox, Observe},
-        ports::Loopback,
-    },
+    scenario::{case::attempt::Observe, ports::Loopback},
 };
 
 #[global_allocator]
@@ -46,13 +46,9 @@ static ALLOCATOR: Tracker = Tracker::new();
 #[test]
 fn avoids_allocation() {
     let mut reports = Events::default();
-    ().run(
-        Config::for_profile::<Throughput>(),
-        Mailbox::<u64>::new(Count::new(1)),
-        (),
-        &mut reports,
-        |(), storage, core| {
-            let mailbox = storage.pinned().get_ref();
+    Executor((), Config::for_profile::<Throughput>())
+        .try_run(&mut reports, |core, _: &mut (), _| {
+            let mailbox = Domain::<Tcp, u64, u64>::try_new(Count::new(1)).expect("mailbox");
             let ready = Harness::try_root(core.driver_ref()).expect("ready slot");
             let (_, life, work) = core.split();
             Tracker::no_alloc(|| {
@@ -71,22 +67,17 @@ fn avoids_allocation() {
                 }
             });
             assert!(mailbox.has_room());
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     reports.assert_empty();
 }
 
 #[test]
 fn returns_reservations() {
     let mut reports = Events::default();
-    ().run(
-        Config::for_profile::<Throughput>(),
-        Mailbox::<u64>::new(Count::new(1)),
-        (),
-        &mut reports,
-        |(), storage, core| {
-            let mailbox = storage.pinned().get_ref();
+    Executor((), Config::for_profile::<Throughput>())
+        .try_run(&mut reports, |core, _: &mut (), seed| {
+            let mailbox = &Domain::<Tcp, u64, u64>::try_new(Count::new(1)).expect("mailbox");
             let vacant = mailbox.try_reserve().expect("initial vacancy");
             assert!(!mailbox.has_room());
             assert!(matches!(
@@ -142,6 +133,7 @@ fn returns_reservations() {
                     }
                 },
                 core.driver(),
+                common::route(seed),
             )
             .expect("attempt consumer");
             PROPAGATE
@@ -160,22 +152,18 @@ fn returns_reservations() {
                     .start(8, Loopback(0).target()),
             );
             assert!(mailbox.has_room());
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     reports.assert_empty();
 }
 
 #[test]
 fn wakes_latest() {
     let mut reports = Events::default();
-    ().run(
-        Config::for_profile::<Throughput>(),
-        Mailbox::<u64>::new(Count::new(1)),
-        (),
-        &mut reports,
-        |(), storage, core| {
-            let mailbox = storage.pinned().get_ref();
+    Executor((), Config::for_profile::<Throughput>())
+        .try_run(&mut reports, |core, _: &mut (), seed| {
+            let mailbox = &Domain::<Tcp, u64, u64>::try_new(Count::new(1)).expect("mailbox");
+            let other = &Domain::<Tcp, u64, u64>::try_new(Count::new(1)).expect("second table");
             let driver = core.driver_ref();
             let targets = driver.targets::<KeyTag<0>>();
             let first = targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch();
@@ -188,6 +176,17 @@ fn wakes_latest() {
                 .try_reserve()
                 .expect("attempt vacancy")
                 .start(9, Loopback(0).target());
+            let pending = other
+                .try_reserve()
+                .expect("independent slot")
+                .start(10, Loopback(0).target());
+            for table in [mailbox, other] {
+                assert!(table.is_pending());
+                assert!(matches!(
+                    table.try_reserve(),
+                    Err(Error::Queue(Vacancy::Full))
+                ));
+            }
             let mut task = pin!(Task::new(lease));
             {
                 let (_, life, work) = core.split();
@@ -208,12 +207,19 @@ fn wakes_latest() {
                 mailbox,
                 &attempts,
                 |receipt| {
+                    assert_eq!(
+                        (receipt.id().index().get(), receipt.id().generation().get()),
+                        (0, 1)
+                    );
                     let result = Tracker::no_alloc(|| receipt.try_settle(91));
                     let (context, waiter) = result.expect("settlement");
                     assert_eq!(context, 9);
+                    assert!(!mailbox.is_pending());
+                    assert!(other.is_pending());
                     settled.set(waiter);
                 },
                 core.driver(),
+                common::route(seed),
             )
             .expect("attempt consumer");
             PROPAGATE
@@ -241,8 +247,17 @@ fn wakes_latest() {
                 done.1.cancel();
             });
             assert!(mailbox.has_room());
-        },
-        |native| native.expect("native lifecycle"),
-    );
+            assert!(matches!(pending.cancel(), Cancellation::Pending));
+            for table in [mailbox, other] {
+                assert!(!table.is_pending());
+                let next = table
+                    .try_reserve()
+                    .expect("reuse original table")
+                    .start(11, Loopback(0).target());
+                assert!(matches!(next.cancel(), Cancellation::Pending));
+                assert!(table.has_room());
+            }
+        })
+        .expect("native lifecycle");
     reports.assert_empty();
 }

@@ -46,7 +46,9 @@ where
         });
         assert_eq!(alloc.0, usize::from(count != 0));
         let mut slots = pin::pin!(slots.expect("direct slots"));
-        region::Token::scope_pinned(slots.as_mut(), |token, source| {
+        region::Seed::scope(&mut slots, |seed, source| {
+            let token = seed.token();
+            let source = source.as_mut();
             let mut slots = Scope::new(source, token);
             let mut ids = Vec::with_capacity(count as usize);
             Tracker::no_alloc(|| {

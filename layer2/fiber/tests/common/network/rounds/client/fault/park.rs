@@ -8,6 +8,7 @@ use dope::manifold::network::wire;
 use dope::manifold::network::wire::receive::{eof, mode, publish, reserve};
 use dope::manifold::network::wire::{failure, open, receive, terminal};
 use dope_test::harness::signals::LocalGate;
+use o3::buffer::storage::provided;
 use o3::depot::queue::tagged::entry;
 
 pub struct Wire;
@@ -109,7 +110,7 @@ impl receive::Policy<Wire> for Receive {
     where
         'd: 'w;
     type Native<'w, 'd>
-        = receive::Chunk<'w, 'd, Wire, mode::Disabled>
+        = receive::Chunk<'w, 'd, Wire, provided::raw::Open, mode::Disabled>
     where
         'd: 'w;
     type Eof = eof::Clean;

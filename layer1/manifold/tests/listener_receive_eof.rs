@@ -37,7 +37,8 @@ fn eof_holds_gated_tail() {
         Rc::clone(&events),
         Mode::EofOnData { control: false },
     ));
-    let setup = Listener::<receive::Scoped<true>>::new::<1>(Default::default());
+    let setup =
+        Listener::<receive::Delivery<receive::Scoped, true, true>>::new::<1>(Default::default());
     setup
         .run::<Bundle<Tcp, Wire, Throughput>, _, _, _>(
             eof::Probe::<_, false> {
@@ -147,7 +148,8 @@ fn eof_flushes_control() {
         Rc::clone(&events),
         Mode::EofOnData { control: true },
     ));
-    let setup = Listener::<receive::Scoped<true>>::new::<1>(Default::default());
+    let setup =
+        Listener::<receive::Delivery<receive::Scoped, true, true>>::new::<1>(Default::default());
     setup
         .run::<Bundle<Tcp, Wire, Throughput>, _, _, _>(
             eof::Probe::<_, true> {

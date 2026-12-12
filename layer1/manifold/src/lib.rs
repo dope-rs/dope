@@ -19,7 +19,7 @@ use dope_core::{
 };
 use dope_net::link::egress::ResidentSize;
 use o3::{
-    base::time::Positive,
+    base::{cell::region, time::Positive},
     buffer::{
         bytes::bounded,
         hold::limits,
@@ -27,9 +27,10 @@ use o3::{
     },
 };
 
-type Received<'d> =
-    bounded::Value<provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, ()>>>;
-type Shared<'d> = bounded::Value<storage::Shared<provided::raw::Owner<'d, ()>>>;
+type Received<'d, A = provided::raw::Open> =
+    bounded::Value<provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, A, ()>>>;
+type Shared<'d, A> = bounded::Value<storage::Shared<provided::raw::Owner<'d, A, ()>>>;
+type Lane<'d, ID> = region::Identity<'d, 0, (<ID as route::Identity>::Path, ())>;
 
 type Family<T> = PhantomData<fn() -> T>;
 type Pooled<'w, 'd, ID, N, E, R, I, const ENDPOINTS: usize, F, X, H> = Machine<
@@ -68,7 +69,6 @@ pub enum ConfigError {
         requested: usize,
         available: usize,
     },
-    ConnectorRouteUnavailable,
     DatagramPendingZero,
     DatagramPendingCapacity(table::Invalid),
     DatagramReceiveCapacity {

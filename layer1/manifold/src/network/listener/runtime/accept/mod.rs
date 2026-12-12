@@ -1,7 +1,7 @@
-use std::{net::IpAddr, ops::ControlFlow, pin::Pin, task::Poll};
+use std::{ops::ControlFlow, pin::Pin, task::Poll};
 
 use dope_core::{
-    dope_sys::io::{reactor::event::Report, socket::addr},
+    dope_sys::io::reactor::event::Report,
     driver::{
         self,
         life::{self, finish},
@@ -15,38 +15,36 @@ use dope_core::{
 use dope_runtime::random;
 use o3::{
     alloc,
-    base::{num::Epoch, time::Positive},
-    depot::capacity::Count,
+    base::{cell::region, num::Epoch, time::Positive},
+    depot::{capacity::Count, map::keyed::linked},
 };
 
 use crate::{
     app::{
         creation,
-        env::{self, quota::PerIp},
+        env::{self, quota},
     },
-    network::{
-        conn::pool,
-        listener::{self, AcceptError, Watch, handler, native},
-    },
+    network::listener::{self, AcceptError, Watch, handler, native},
 };
-use sealed::peers::Peers;
+use capture::Capture;
 
+pub(in crate::network::listener) mod capture;
 pub(in crate::network::listener) mod mode;
 pub(in crate::network::listener) mod open;
 pub(in crate::network::listener) mod raw;
 pub(in crate::network::listener) mod sealed;
 
-type Offered<S, E> = Result<(S, Result<Option<IpAddr>, addr::Error>), E>;
+type Offered<S, P, E, X> = Result<(S, Result<P, X>), E>;
 type Tuned<C, B> = Result<(C, Poll<Result<(), Cause>>), (B, dope_core::Errno)>;
 
 type Slots<'d, ID, N> = flight::raw::Slots<'d, <N as raw::Source>::Route<ID>>;
-type Binding<'n, 'd, ID, N> = (
-    Accept<'n, 'd, ID, N, ()>,
+type Binding<'n, 'd, ID, N, C> = (
+    Accept<'n, 'd, ID, N, C, ()>,
     flight::Need<<N as raw::Source>::Route<ID>>,
 );
 
 #[repr(transparent)]
-pub(in crate::network::listener) struct Admission<'d, ID: Identity>(pool::Physical<'d, ID>);
+pub struct Admission<'d, ID: Identity>(linked::Seat<crate::Lane<'d, ID>>);
 
 const RETRY_DELAY: Positive = Positive::from_millis::<10>();
 
@@ -56,31 +54,36 @@ pub(in crate::network::listener) struct Accept<
     'd,
     ID: Identity,
     N: native::Policy,
+    C: Capture,
     F = Slots<'d, ID, N>,
 > {
     fd: Option<N::Listener<'d, ID>>,
     flights: F,
-    mode: N::State<'d, ID>,
+    mode: N::State<'d, ID, C>,
     capacity: Capacity,
-    quota: Option<Peers<'d, ID>>,
+    quota: Option<C::Book<'d, ID>>,
     pub(in crate::network::listener) watch: &'n Watch<'d>,
     pub(in crate::network::listener) retry: Option<clock::Deadline<'d>>,
 }
 
-pub(in crate::network::listener) struct Prepared<'d, ID: Identity, N: native::Policy> {
+pub(in crate::network::listener) struct Prepared<'d, ID: Identity, N: native::Policy, Q> {
     capacity: Capacity,
     pub(in crate::network::listener) permit: N::Reservation<'d, ID>,
-    peer_address: bool,
-    quota: Option<Peers<'d, ID>>,
+    quota: Q,
 }
 
-impl<'d, ID: Identity, N: native::Policy> Prepared<'d, ID, N> {
-    pub(in crate::network::listener) fn try_new(
+impl<'d, ID: Identity + 'd, N: native::Policy, Q> Prepared<'d, ID, N, Q> {
+    pub(in crate::network::listener) fn try_new<F, P>(
         capacity: Capacity,
-        policy: PerIp,
+        per_ip: F::PerIp,
         hash: random::HashState<'d>,
         driver: driver::Reference<'d>,
-    ) -> Result<Self, creation::Error> {
+        lane: region::Token<crate::Lane<'d, ID>>,
+    ) -> Result<Self, creation::Error>
+    where
+        F: quota::Family<Quota<'d, ID> = Q>,
+        P: quota::Policy,
+    {
         let (permit, maximum) = N::reserve::<ID>(driver)?;
         let actual = capacity.entries().get();
         if actual > maximum {
@@ -88,35 +91,33 @@ impl<'d, ID: Identity, N: native::Policy> Prepared<'d, ID, N> {
                 crate::ConfigError::ListenerAcceptCapacity { actual, maximum },
             ));
         }
-        let limit = policy.limit();
         Ok(Self {
             capacity,
             permit,
-            peer_address: limit.is_some(),
-            quota: match limit {
-                Some(limit) if limit < capacity.count() => Some(
-                    Peers::try_new(capacity, limit, hash).map_err(creation::Error::Allocation)?,
-                ),
-                _ => None,
-            },
+            quota: F::quota::<ID, P>(per_ip, capacity, hash, lane)
+                .map_err(creation::Error::Allocation)?,
         })
     }
 
-    pub(in crate::network::listener) fn bind<'n>(
+    pub(in crate::network::listener) fn bind<'n, F, H>(
         self,
         fd: N::Listener<'d, ID>,
-        peer: bool,
         watch: &'n Watch<'d>,
         driver: driver::Reference<'d>,
-    ) -> Result<Binding<'n, 'd, ID, N>, alloc::Error> {
-        let (mode, need) = N::prepare::<ID>(driver, self.capacity, peer || self.peer_address)?;
+    ) -> Result<Binding<'n, 'd, ID, N, H::Capture>, alloc::Error>
+    where
+        F: quota::Family<Quota<'d, ID> = Q>,
+        H: handler::For<F>,
+    {
+        let (select, quota) = H::select::<ID>(self.quota);
+        let (mode, need) = N::prepare::<ID, H::Capture>(driver, self.capacity, select)?;
         Ok((
             Accept {
                 fd: Some(fd),
                 flights: (),
                 mode,
                 capacity: self.capacity,
-                quota: self.quota,
+                quota,
                 watch,
                 retry: None,
             },
@@ -125,11 +126,11 @@ impl<'d, ID: Identity, N: native::Policy> Prepared<'d, ID, N> {
     }
 }
 
-impl<'n, 'd, ID: Identity, N: native::Policy> Accept<'n, 'd, ID, N, ()> {
+impl<'n, 'd, ID: Identity, N: native::Policy, C: Capture> Accept<'n, 'd, ID, N, C, ()> {
     pub(in crate::network::listener) fn commit(
         self,
         flights: Slots<'d, ID, N>,
-    ) -> Accept<'n, 'd, ID, N> {
+    ) -> Accept<'n, 'd, ID, N, C> {
         let Self {
             fd,
             flights: (),
@@ -151,7 +152,7 @@ impl<'n, 'd, ID: Identity, N: native::Policy> Accept<'n, 'd, ID, N, ()> {
     }
 }
 
-impl<'d, ID: Identity, N: native::Policy> Accept<'_, 'd, ID, N> {
+impl<'d, ID: Identity, N: native::Policy, C: Capture> Accept<'_, 'd, ID, N, C> {
     pub(in crate::network::listener) fn failed(self: Pin<&mut Self>, error: AcceptError) {
         self.watch.record(error);
     }
@@ -220,8 +221,10 @@ impl<'d, ID: Identity, N: native::Policy> Accept<'_, 'd, ID, N> {
     }
 
     pub(in crate::network::listener) fn release(self: Pin<&mut Self>, admit: Admission<'d, ID>) {
-        if let Some(peers) = self.project().quota {
-            peers.release(admit);
+        use sealed::peers::Book;
+
+        if let Some(book) = self.project().quota {
+            book.release(admit);
         }
     }
 
@@ -257,6 +260,7 @@ fn submit_failed<'w, 'd: 'w, ID, A, E>(
     ID: Identity + 'd,
     A: handler::Application<'w, 'd, ID>,
     E: env::Spec<Wire = A::Wire>,
+    A::Peer: handler::For<listener::Socket<E>>,
 {
     root.as_mut()
         .project()

@@ -50,13 +50,13 @@ pub struct Decode;
 
 impl Codec for Decode {
     type Staging = Buffered;
-    type State<'d> = ();
+    type State<'d, P: resident::Payer> = ();
     type Storage<S> = S;
 
     fn staging(&self) -> Result<staging::Plan, staging::Error> {
         staging::Plan::new(4, 4)
     }
-    fn input<'d, S>(&self, source: S, _: resident::Budget<'d>) -> (S, ()) {
+    fn input<'d, S, P: resident::Payer>(&self, source: S, _: resident::Budget<'d, P>) -> (S, ()) {
         (source, ())
     }
 }
@@ -249,7 +249,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, B: Behavior<'d>> session::Parser<'w, 'd, W>
         &mut self,
         input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, W>,
         Destination { ready, .. }: Destination<'_, 'd, Self::Send>,
-        _: &resident::Budget<'d>,
+        _: &resident::Budget<'d, crate::common::Path>,
         _: &mut A,
         close: &conn::Closing,
         _: &mut driver::Local<'d>,
@@ -312,7 +312,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, B: Behavior<'d>> session::Parser<'w, 'd, W>
         &mut self,
         input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, W>,
         _: Destination<'_, 'd, Self::Send>,
-        _: &resident::Budget<'d>,
+        _: &resident::Budget<'d, crate::common::Path>,
         _: &mut A,
         _: &impl close::Request,
         _: &mut driver::Local<'d>,

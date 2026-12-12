@@ -26,17 +26,18 @@ use dope_test::{harness::peer::Peer, reclaim::Reports};
 
 #[test]
 fn batched_keeps_cause() {
-    keeps_cause::<receive::Borrowed>();
+    keeps_cause::<receive::Delivery<receive::Borrowed, false, false>>();
 }
 
 #[test]
 fn scoped_keeps_cause() {
-    keeps_cause::<receive::Scoped>();
+    keeps_cause::<receive::Delivery<receive::Scoped, false, false>>();
 }
 
 fn keeps_cause<I: receive::Mode<Wire>>()
 where
-    for<'d> App<'d, I>: Application<'d, 'd, KeyTag<0>, Wire = Wire, Input = I, Native = Fixed>,
+    for<'d> App<'d, I>:
+        Application<'d, 'd, KeyTag<0>, Wire = Wire, Input = I, Native = Fixed, Peer = ()>,
     for<'watch, 'd> listener::Listener<'watch, 'd, 'd, KeyTag<0>, App<'d, I>, Bundle<Tcp, Wire, Throughput>>:
         executor::raw::App<'d>,
 {
@@ -50,7 +51,7 @@ where
         let state = State::new(retry);
         let mut reports = Reports::new(runtime, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
         Executor((), runtime)
-            .try_run(&mut reports, |scope| {
+            .try_run(&mut reports, |scope, domains, seed| {
                 let hash = HashState::new(scope.driver(), listener::Domain::DEFAULT);
                 {
                     let install =
@@ -61,10 +62,10 @@ where
                     let app = App::<I>::new(&state);
                     let watch = listener::Watch::new();
                     let prepared = install
-                        .prepare::<_, _, _>(hash, scope.driver())
+                        .prepare::<_, _, _>(hash, scope.driver(), common::route(seed))
                         .expect("install listener");
                     let listener = prepared
-                        .build(app, &watch, scope.driver())
+                        .build(app, &watch, scope.driver(), domains)
                         .expect("install listener");
 
                     let addr = listener.local_addr();

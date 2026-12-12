@@ -24,11 +24,15 @@ impl Codec for Decode {
         staging::Plan::new(1, 2)
     }
 
-    type State<'d> = ParseState;
+    type State<'d, P: resident::Payer> = ParseState;
 
     type Storage<S> = S;
 
-    fn input<'d, S>(&self, source: S, _: resident::Budget<'d>) -> (S, ParseState) {
+    fn input<'d, S, P: resident::Payer>(
+        &self,
+        source: S,
+        _: resident::Budget<'d, P>,
+    ) -> (S, ParseState) {
         (
             source,
             ParseState {

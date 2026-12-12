@@ -4,12 +4,9 @@ use std::net::Shutdown;
 
 use dope::core::driver::route::table::conn::Capacity;
 use dope::core::driver::route::{Id, KeyTag};
+use dope::core::driver::settings::claim::Needs;
 use dope::core::io::socket;
 use dope::core::io::socket::Backlog;
-use dope::core::{
-    driver::{settings::claim::Needs, storage::Value},
-    executor::Build as _,
-};
 use dope::manifold::network::conn::event::SendFailure;
 use dope::manifold::network::listener::{Domain, Watch};
 use dope::manifold::network::wire::Identity;
@@ -23,11 +20,12 @@ use dope_fiber::net::{
     server::{Config, Listener, Plan},
 };
 use dope_test::{
-    harness::{GUARD, peer::Peer, scenario},
+    harness::{Executor, GUARD, peer::Peer, scenario},
     reclaim::Reports,
 };
 
 pub mod common;
+use common::First;
 
 use common::network::rounds::CopyTo as _;
 use dope::runtime::random::HashState;
@@ -41,16 +39,9 @@ fn writes_after_eof() {
         .and_then(|needs| needs.resolve::<Balanced>())
         .expect("driver configuration");
     let mut reports = Reports::new(setup, [Id::fixed::<0>()]);
-    ().run(
-        setup,
-        Value::new(plan),
-        (),
-        &mut reports,
-        |(), loan, core| {
+    Executor((),setup).try_run(&mut reports, |core, domains, seed| {
             let hash = HashState::new(core.driver(), Domain::DEFAULT);
-            let storage = loan
-                .pinned()
-                .get_ref()
+            let storage = plan
                 .try_build(core.driver().storage())
                 .expect("listener port");
             {
@@ -71,6 +62,7 @@ fn writes_after_eof() {
                     hash,
                     &watch,
                     core.driver(),
+                    (First::route(seed), domains),
                 )
                 .expect("listener installation");
                 let peer = Peer::at(addr).try_read(GUARD).expect("peer connection");
@@ -110,8 +102,6 @@ fn writes_after_eof() {
                     .expect("listener lifecycle")
                     .expect("listener progress");
             }
-        },
-        |native| native.expect("driver lifecycle"),
-    );
+        }).expect("driver lifecycle");
     reports.assert_empty();
 }

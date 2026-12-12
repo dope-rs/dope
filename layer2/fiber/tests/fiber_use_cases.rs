@@ -44,7 +44,7 @@ use crate::common::{
 #[deny(unsafe_code)]
 fn preserves_batch_child() {
     Executor((), Config::for_profile::<Tasks>())
-        .try_clean(|session| {
+        .try_clean::<()>(|session, (), _| {
             let count = (((PROPAGATE.run(session, (), scenario::TIMEOUT, |app| {
                 app.drive(
                     (),
@@ -71,7 +71,7 @@ fn preserves_batch_child() {
 #[deny(unsafe_code)]
 fn binds_exact_waker() {
     Executor((), Config::for_profile::<Tasks>())
-        .try_clean(|sess| {
+        .try_clean::<()>(|sess, (), _| {
             let driver = sess.driver().driver_ref();
             let targets = driver.targets::<KeyTag<0>>();
             let first = (driver
@@ -97,7 +97,7 @@ fn binds_exact_waker() {
 #[test]
 #[deny(unsafe_code)]
 fn admits_one_task() {
-    Executor((), Config::for_profile::<Tasks>()).try_clean(|core| {
+    Executor((), Config::for_profile::<Tasks>()).try_clean::<()>(|core, (), _| {
         let (_, context, schedule) = core.split();
         let turn = schedule.begin_at(Sample::new(Instant::now()));
         let driver = context.context();
@@ -110,7 +110,9 @@ fn admits_one_task() {
             )
             .expect("schedule task pool allocation");
             let mut slab = pin::pin!(pool);
-            region::Token::scope_pinned(slab.as_mut(), |token, source| {
+            region::Seed::scope(&mut slab, |seed, source| {
+                let token = seed.token();
+                let source = source.as_mut();
                 let mut slab = Scope::new(source, token);
                 let owner =
                     Owner::from(Stamp(Lane::from(SlotIndex::ZERO), Generation::from_u32(0)));
@@ -162,7 +164,7 @@ fn admits_one_task() {
 #[deny(unsafe_code)]
 fn revokes_plane_bindings() {
     Executor((), Config::for_profile::<Tasks>())
-        .try_clean(|core| {
+        .try_clean::<()>(|core, (), _| {
             let driver = core.driver();
             let ready = Harness::try_root(driver.driver_ref()).expect("ready slot");
             let parent = RootWaker::from(ready.target());
@@ -174,7 +176,9 @@ fn revokes_plane_bindings() {
                 )
                 .expect("task slots")
             );
-            region::Token::scope_pinned(plane.as_mut(), |token, source| {
+            region::Seed::scope(&mut plane, |seed, source| {
+                let token = seed.token();
+                let source = source.as_mut();
                 let mut plane = Scope::new(source, token);
                 let owner =
                     Owner::from(Stamp(Lane::from(SlotIndex::ZERO), Generation::from_u32(0)));
@@ -195,7 +199,7 @@ fn revokes_plane_bindings() {
 #[deny(unsafe_code)]
 fn consumes_exact_wake() {
     Executor((), Config::for_profile::<WakeProfile>())
-        .try_clean(|session| {
+        .try_clean::<()>(|session, (), _| {
             let wake = Slot::empty();
             let state = Rc::new(WakeState {
                 allowed: Cell::new(false),

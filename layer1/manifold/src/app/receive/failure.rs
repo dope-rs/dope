@@ -1,6 +1,6 @@
 use o3::{
     buffer::{hold, resident::staging::reserve, write::consume::scope},
-    depot::queue::indexed::shared,
+    depot::queue::indexed,
 };
 
 /// Why application ingress could not accept one complete transition.
@@ -9,7 +9,7 @@ pub enum Failure {
     Input(scope::Error),
     Staging(reserve::Error),
     Hold(hold::Error),
-    Accept(shared::Bounds),
+    Accept(indexed::Bounds),
     FinishCapacity,
     ParseCapacity,
     Contract,

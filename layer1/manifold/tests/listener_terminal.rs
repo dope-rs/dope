@@ -31,7 +31,8 @@ fn keeps_write_failure() {
     let retired = Gate::new();
     let events = Rc::new(Cell::new(Vec::new()));
     let wire = Rc::new(wire::Probe::new(Rc::clone(&events), Mode::FailOnEof));
-    let setup = Listener::<receive::Coupled>::new::<1>(Default::default());
+    let setup =
+        Listener::<receive::Delivery<receive::Borrowed, false, true>>::new::<1>(Default::default());
     setup
         .run::<Bundle<Tcp, Wire, Throughput>, _, _, _>(
             Probe::<_> {
@@ -87,7 +88,7 @@ fn exchange<const COUNT: usize>(
     let retired = Gate::new();
     let wire = Rc::new(wire::Probe::new(Rc::default(), mode));
     let fin = matches!(mode, Mode::FailOnEof);
-    Listener::<receive::Coupled>::new::<COUNT>(Default::default())
+    Listener::<receive::Delivery<receive::Borrowed, false, true>>::new::<COUNT>(Default::default())
         .run::<Bundle<Tcp, Wire, Throughput>, _, _, _>(
             Probe::<_> {
                 close: close.clone(),
@@ -153,7 +154,8 @@ fn keeps_accept_failure() {
     let events = Rc::new(Cell::new(Vec::new()));
     let wire = Rc::new(wire::Probe::new(Rc::clone(&events), Mode::CleanOnData));
     let cause = receive::Failure::ParseCapacity;
-    let setup = Listener::<receive::Coupled>::new::<1>(Default::default());
+    let setup =
+        Listener::<receive::Delivery<receive::Borrowed, false, true>>::new::<1>(Default::default());
     setup
         .run::<Bundle<Tcp, Wire, Throughput>, _, _, _>(
             Probe::<_> {
@@ -186,7 +188,8 @@ fn drains_scoped_tail() {
         Rc::clone(&events),
         Mode::FailOnData { closing: false },
     ));
-    let setup = Listener::<receive::Scoped>::new::<4>(Default::default());
+    let setup =
+        Listener::<receive::Delivery<receive::Scoped, false, false>>::new::<4>(Default::default());
     setup
         .run::<Bundle<Tcp, Wire, Throughput>, _, _, _>(
             Scoped {

@@ -1,7 +1,6 @@
-use dope_core::executor::Build as _;
-use dope_core::{driver::life::creation, executor::session};
+use dope_core::{driver::storage::Create as _, executor::session};
 use dope_test::fibers::Reach as _;
-use o3::alloc;
+use dope_test::harness::Executor;
 pub mod common;
 
 use std::{env::consts, net::SocketAddr, rc::Rc, time::Duration};
@@ -47,11 +46,7 @@ use crate::common::manifold::client::{
 fn fresh_uses_peer() {
     let server = TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("bind peer");
     let events = Trace::new();
-    run::<false>(
-        server.local_addr().expect("peer address"),
-        &events,
-        |native| native.expect("native creation and retirement"),
-    );
+    run::<false>(server.local_addr().expect("peer address"), &events);
     assert!(*events.values().expect("recorded observations") == [Ok(())]);
     let [main, aux] = [(); 2].map(|()| {
         server
@@ -73,11 +68,7 @@ fn fresh_uses_peer() {
 fn abandon_drains_lane() {
     let server = TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("bind peer");
     let events = Trace::new();
-    run::<true>(
-        server.local_addr().expect("peer address"),
-        &events,
-        |native| native.expect("native creation and retirement"),
-    );
+    run::<true>(server.local_addr().expect("peer address"), &events);
     assert!(events.values().expect("recorded observations").is_empty());
     server
         .accept_for(GUARD)
@@ -107,13 +98,9 @@ fn startup_hides_target() {
     .apply_to(settings::Config::for_profile::<Balanced>())
     .expect("prepare side connector topology");
     let mut reports = Reports::<_>::new(config, [Id::fixed::<0>()]);
-    ().run(
-        config,
-        layout,
-        (),
-        &mut reports,
-        |(), storage, stage| {
-            let registry = storage.pinned().get_ref();
+    Executor((), config).try_run(&mut reports, |stage, domains, seed| {
+            let registry = &layout.try_build(stage.driver().storage()).expect("side registry");
+            let (origin, leaf) = common::route(seed).split();
 
             {
                 let timer = stage.driver().driver_ref().timer();
@@ -135,7 +122,7 @@ fn startup_hides_target() {
                 let mode = Enabled::new(registry);
                 let hash =
                     random::HashState::new(stage.driver(), health::Domain::for_id(0));
-                let plan = plan.bind(wire::Identity, hash);
+                let plan = plan.bind(wire::Identity, hash, origin, leaf, domains);
                 let addr = SocketAddr::from(([127, 0, 0, 1], 1));
                 let snapshot = service::Snapshot::from_one(
                     service::Revision::new(1),
@@ -148,8 +135,7 @@ fn startup_hides_target() {
                 drop(alarms);
             };
         },
-|result| result.expect("native creation and retirement"),
-);
+).expect("native creation and retirement");
     audit.assert_idle();
     assert!(events.values().expect("startup observations").is_empty());
     reports.assert_empty();
@@ -182,13 +168,9 @@ fn empty_keeps_quota() {
     .apply_to(settings::Config::for_profile::<Balanced>())
     .expect("side connector layout");
     let mut reports = Reports::<_>::new(config, [Id::fixed::<0>()]);
-    ().run(
-        config,
-        layout,
-        (),
-        &mut reports,
-        |(), storage, stage| {
-            let registry = storage.pinned().get_ref();
+    Executor((), config).try_run(&mut reports, |stage, domains, seed| {
+            let registry = &layout.try_build(stage.driver().storage()).expect("side registry");
+            let (origin, leaf) = common::route(seed).split();
 
             let result = {
                 let setup = audit.case(Lifetime {
@@ -198,7 +180,7 @@ fn empty_keeps_quota() {
                 let mode = Enabled::new(registry);
                 let hash =
                     random::HashState::new(stage.driver(), health::Domain::for_id(0));
-                let plan = plan.bind(wire::Identity, hash);
+                let plan = plan.bind(wire::Identity, hash, origin, leaf, domains);
                 {
                     let pool = plan.prepare::<_, _, _, _, sync::Preserve, _, env::Bundle<tcp::Tcp, wire::Identity, Balanced>, 16>(ingress::Plan::none(), failures::Root, setup, mode, snapshot, stage.driver()).expect("install side connector");
                     session::PROPAGATE.run(stage, Limited { inner: pool }, Duration::from_secs(2), |app| {
@@ -215,8 +197,7 @@ fn empty_keeps_quota() {
             };
             result.expect("client teardown").expect("client progress");
         },
-|result| result.expect("native creation and retirement"),
-);
+).expect("native creation and retirement");
     assert!(
         events
             .values()
@@ -260,13 +241,9 @@ fn finish_settles_queue() {
     .apply_to(settings::Config::for_profile::<Balanced>())
     .expect("side shutdown layout");
     let mut reports = Reports::<_>::new(config, [Id::fixed::<0>()]);
-    ().run(
-        config,
-        layout,
-        (),
-        &mut reports,
-        |(), storage, stage| {
-            let registry = storage.pinned().get_ref();
+    Executor((), config).try_run(&mut reports, |stage, domains, seed| {
+            let registry = &layout.try_build(stage.driver().storage()).expect("side registry");
+            let (origin, leaf) = common::route(seed).split();
 
             {
                 let events = Rc::new(Cell::new(Events::default()));
@@ -286,7 +263,7 @@ fn finish_settles_queue() {
                 let hash =
                     random::HashState::new(stage.driver(), health::Domain::for_id(0));
                 let result = {
-                    let pool = plan.bind(wire::Identity, hash).prepare::<_, _, _, _, sync::Preserve, _, env::Bundle<tcp::Tcp, wire::Identity, Balanced>, 16>(ingress::Plan::none(), failures::Root, setup, Enabled::new(registry), snapshot, stage.driver()).expect("install side client");
+                    let pool = plan.bind(wire::Identity, hash, origin, leaf, domains).prepare::<_, _, _, _, sync::Preserve, _, env::Bundle<tcp::Tcp, wire::Identity, Balanced>, 16>(ingress::Plan::none(), failures::Root, setup, Enabled::new(registry), snapshot, stage.driver()).expect("install side client");
                     session::PROPAGATE.run(stage, Limited { inner: pool }, Duration::ZERO, |app| {
                         app.reach(&joined, 2);
                         let observed = Events::snapshot(&events);
@@ -331,8 +308,7 @@ fn finish_settles_queue() {
                 }
             };
         },
-|result| result.expect("native creation and retirement"),
-);
+).expect("native creation and retirement");
     reports.events().expect("valid reclaim observations");
     audit.assert_idle();
     for _ in 0..2 {
@@ -380,13 +356,9 @@ fn cancel_bounds_retry() {
     )
     .expect("side retry layout");
     let mut reports = Reports::<_>::new(config, [Id::fixed::<0>()]);
-    ().run(
-        config,
-        layout,
-        (),
-        &mut reports,
-        |(), storage, stage| {
-            let registry = storage.pinned().get_ref();
+    Executor((), config).try_run(&mut reports, |stage, domains, seed| {
+            let registry = &layout.try_build(stage.driver().storage()).expect("side registry");
+            let (origin, leaf) = common::route(seed).split();
 
             let result = {
                 let events = Rc::new(Cell::new(Events::default()));
@@ -407,7 +379,7 @@ fn cancel_bounds_retry() {
                 let hash =
                     random::HashState::new(stage.driver(), health::Domain::for_id(0));
                 let result = {
-                    let pool = plan.bind(wire::Identity, hash).prepare::<_, _, _, _, sync::Preserve, _, env::Bundle<tcp::Tcp, wire::Identity, Balanced>, 16>(ingress::Plan::none(), failures::Root, setup, Enabled::new(registry), snapshot, stage.driver()).expect("install side connector");
+                    let pool = plan.bind(wire::Identity, hash, origin, leaf, domains).prepare::<_, _, _, _, sync::Preserve, _, env::Bundle<tcp::Tcp, wire::Identity, Balanced>, 16>(ingress::Plan::none(), failures::Root, setup, Enabled::new(registry), snapshot, stage.driver()).expect("install side connector");
                     session::PROPAGATE.run(stage,
                         Retry::new(pool, registry, &events, done.handle(), &audit),
                         Duration::from_secs(2),
@@ -421,8 +393,7 @@ fn cancel_bounds_retry() {
             assert!(faults.is_empty(), "side failures: {faults:?}");
             result.expect("side teardown").expect("side progress");
         },
-|result| result.expect("native creation and retirement"),
-);
+).expect("native creation and retirement");
     reports.assert_empty();
     audit.assert_idle();
     for _ in 0..2 {
@@ -445,11 +416,7 @@ fn cancel_bounds_retry() {
     }
 }
 
-fn run<const EAGER: bool>(
-    addr: SocketAddr,
-    events: &Trace<Result<(), Error>, 4>,
-    finish: impl for<'error> FnOnce(Result<(), creation::Cause<'error, &'error alloc::Error>>),
-) {
+fn run<const EAGER: bool>(addr: SocketAddr, events: &Trace<Result<(), Error>, 4>) {
     let joining = LocalGate::new();
     let conn = joining.handle();
     let sending = LocalGate::new();
@@ -478,13 +445,9 @@ fn run<const EAGER: bool>(
     .expect("prepare side connector topology");
     let mut reclaim1 = Reports::<_>::new(config, [Id::fixed::<0>()]);
 
-    ().run(
-        config,
-        layout,
-        (),
-        &mut reclaim1,
-        |(), storage, stage| {
-            let registry = storage.pinned().get_ref();
+    Executor((), config).try_run(&mut reclaim1, |stage, domains, seed| {
+            let registry = &layout.try_build(stage.driver().storage()).expect("side registry");
+            let (origin, leaf) = common::route(seed).split();
 
             let result = {
                 let source = audit.case(Session::<EAGER> {
@@ -501,7 +464,7 @@ fn run<const EAGER: bool>(
                 let wire = wire::Identity;
                 let hash =
                     random::HashState::new(stage.driver(), health::Domain::for_id(0));
-                let plan = plan.bind(wire, hash);
+                let plan = plan.bind(wire, hash, origin, leaf, domains);
                 {
                     let pool = plan.prepare::<_, _, _, _, sync::Preserve, _, env::Bundle<tcp::Tcp, wire::Identity, Balanced>, 16>(ingress::Plan::none(), failures::Root, setup, mode, snapshot, stage.driver()).expect("install side connector");
                     session::PROPAGATE.run(stage, pool, Duration::from_secs(2), |app| {
@@ -512,8 +475,7 @@ fn run<const EAGER: bool>(
             };
             result.expect("side connector application teardown");
         },
-        finish,
-    );
+    ).expect("native creation and retirement");
     reclaim1.assert_empty();
 
     audit.assert_idle();

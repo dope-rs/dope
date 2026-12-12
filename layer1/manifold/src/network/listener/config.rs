@@ -21,8 +21,8 @@ impl From<usize> for Flights {
 }
 
 #[derive(Clone)]
-pub struct Config<T: dope_net::Listen> {
-    pub per_ip: Option<quota::PerIp>,
+pub struct Config<T: dope_net::Listen<Prepared: quota::Family>> {
+    pub per_ip: <T::Prepared as quota::Family>::PerIp,
     pub max_connections: usize,
     /// Pinned direct-send provisioning. Queued slots are bounded by `egress`.
     pub direct_flights: Flights,
@@ -35,8 +35,8 @@ pub struct Config<T: dope_net::Listen> {
 }
 
 /// Listener configuration carrying its exact connection-capacity proof.
-pub struct Prepared<T: dope_net::Listen> {
-    pub per_ip: Option<quota::PerIp>,
+pub struct Prepared<T: dope_net::Listen<Prepared: quota::Family>> {
+    pub per_ip: <T::Prepared as quota::Family>::PerIp,
     pub connections: conn::Capacity,
     pub direct_flights: Flights,
     pub bind: T::Addr,
@@ -46,7 +46,7 @@ pub struct Prepared<T: dope_net::Listen> {
     pub egress: egress::Config,
 }
 
-impl<T: dope_net::Listen> Config<T> {
+impl<T: dope_net::Listen<Prepared: quota::Family>> Config<T> {
     pub fn try_prepare(self) -> Result<Prepared<T>, ConfigError> {
         let cap = conn::Capacity::try_from(self.max_connections)
             .map_err(ConfigError::ListenerCapacity)?;
@@ -73,7 +73,7 @@ impl<T: dope_net::Listen> Config<T> {
     }
 }
 
-impl<T: dope_net::Listen> Prepared<T> {
+impl<T: dope_net::Listen<Prepared: quota::Family>> Prepared<T> {
     pub const fn connections(&self) -> conn::Capacity {
         self.connections
     }
@@ -98,7 +98,7 @@ impl Prepared<tcp::Tcp> {
     }
 }
 
-impl<T: dope_net::Listen> Clone for Prepared<T>
+impl<T: dope_net::Listen<Prepared: quota::Family>> Clone for Prepared<T>
 where
     T::Addr: Copy,
     T::ListenerConfig: Copy,
@@ -108,7 +108,7 @@ where
     }
 }
 
-impl<T: dope_net::Listen> Copy for Prepared<T>
+impl<T: dope_net::Listen<Prepared: quota::Family>> Copy for Prepared<T>
 where
     T::Addr: Copy,
     T::ListenerConfig: Copy,

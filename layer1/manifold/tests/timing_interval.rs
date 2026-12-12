@@ -19,7 +19,7 @@ use crate::common::{
 #[test]
 fn reuses_route_after_ticks() {
     Executor((), Runtime::throughput().config())
-        .try_clean(|session| {
+        .try_clean::<()>(|session, (), _| {
             let armed = Interval::every_second(session.driver()).expect("interval ready slot");
             let result = PROPAGATE.run(
                 session,
@@ -65,7 +65,7 @@ fn reuses_route_after_ticks() {
 #[test]
 fn observes_manual_time() {
     Executor((), Runtime::throughput().config())
-        .try_clean(|session| {
+        .try_clean::<()>(|session, (), _| {
             let start = session
                 .driver()
                 .driver_ref()

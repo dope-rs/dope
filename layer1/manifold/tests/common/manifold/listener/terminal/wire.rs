@@ -183,7 +183,7 @@ impl receive::Policy<Wire> for Ingress {
     where
         'd: 'w;
     type Native<'w, 'd>
-        = receive::Chunk<'w, 'd, Wire, mode::Disabled>
+        = receive::Chunk<'w, 'd, Wire, crate::common::Open, mode::Disabled>
     where
         'd: 'w;
     type Eof = eof::State;

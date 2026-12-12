@@ -1,7 +1,7 @@
 use std::convert::Infallible;
 use std::{marker, mem};
 
-use crate::network::conn::slot::recv;
+use crate::network::conn::{Rearm, slot::recv};
 use dope_core::driver::{receive::Target, schedule::ready};
 use o3::base::marker::ThreadBound;
 
@@ -175,7 +175,7 @@ impl<'d, E, R: Target<'d>> Both<'_, 'd, E, R> {
         *self.arm |= self.recv.has_cancel();
     }
 
-    pub fn terminal(self, end: Terminal<E>) {
+    pub fn terminal(self, end: Terminal<E>) -> Rearm {
         self.state.0 = match end {
             Terminal::Clean => Phase::BothClean,
             Terminal::Failed(cause) => Phase::BothFailed(cause),
@@ -183,6 +183,7 @@ impl<'d, E, R: Target<'d>> Both<'_, 'd, E, R> {
         self.recv.pause();
         self.ready.activate();
         *self.arm |= self.recv.has_cancel();
+        Rearm::from_needed(*self.arm)
     }
 }
 

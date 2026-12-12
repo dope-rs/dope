@@ -1,13 +1,15 @@
 use dope_test::alloc::Tracker;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
-use std::net::IpAddr;
 use {
     dope_core::driver::{self, Seed, route},
     dope_manifold::{
         app::receive::{self, Outcome},
         network::{
-            conn::egress::{self, exec},
+            conn::{
+                Stated,
+                egress::{self, exec},
+            },
             listener::{
                 conn::write::{self, error},
                 handler::{Application, events, failures},
@@ -79,7 +81,7 @@ impl<N: native::Policy> Body<'_, N> {
             },
             State::Third => (&[], Some(storage::Shared::from(&THIRD[..])), State::Done),
             State::Done => {
-                conn.close_after();
+                conn.close_after(Stated::Handler);
                 return Ok(());
             }
         };
@@ -158,15 +160,11 @@ impl<'w, 'd: 'w, ID: route::Identity, N: native::Policy> Application<'w, 'd, ID>
     type Egress = Payload<'d>;
     type EgressTag = ();
     type EgressMode = Mode;
-    type Input = receive::Borrowed;
+    type Input = receive::Delivery<receive::Borrowed, false, false>;
+    type Peer = ();
     const NOTIFY: bool = true;
 
-    fn connection(
-        self: Pin<&Self>,
-        _: &Seed,
-        _: Option<&IpAddr>,
-        _: &(),
-    ) -> Result<Self::Conn, Self::Build> {
+    fn connection(self: Pin<&Self>, _: &Seed, (): (), _: &()) -> Result<Self::Conn, Self::Build> {
         Ok(State::default())
     }
 
@@ -212,7 +210,7 @@ impl<'w, 'd: 'w, ID: route::Identity, N: native::Policy> events::Activity<'w, 'd
             self.sent.hit();
             if let Err(cause) = self.submit(state, &mut conn, driver) {
                 self.record(cause);
-                conn.close_after();
+                conn.close_after(Stated::Handler);
             }
         }
     }
@@ -222,7 +220,7 @@ impl<'w, 'd: 'w, ID: route::Identity, N: native::Policy> events::Closing<'w, 'd,
     for Body<'_, N>
 {
     fn closing(self: Pin<&mut Self>, state: &mut State, end: events::End<'_, 'd, ID>) {
-        if let events::End::Closing(_) = end {
+        if let events::End::Closing { .. } = end {
             if !self.first_header && self.failure.borrow().is_none() {
                 assert_eq!(*state, State::Done);
             }

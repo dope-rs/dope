@@ -9,11 +9,10 @@ use dope_core::{
         self,
         retained::flight,
         route::{self, Identity, lease, table},
-        storage::Resident,
     },
     io::socket::{Config, Reuse, install::Install},
 };
-use o3::buffer::{self, pool, resident::Budget};
+use o3::buffer::{self, pool};
 
 use crate::{
     app::creation,
@@ -39,7 +38,8 @@ pub struct Prepared<
     pub(in crate::network::datagram) bytes: NonZero<usize>,
     pub(in crate::network::datagram) space: route::Space<'d, Tag<ID, Send>>,
     pub(in crate::network::datagram) flights: flight::Need<Routes<ID>, 2, Flight<'d, B, M>>,
-    pub(in crate::network::datagram) retention: packet::Retainer<'d>,
+    pub(in crate::network::datagram) retention: packet::Retainer<'d, ID::Path>,
+    pub(in crate::network::datagram) route: lease::Claim<'d, ID>,
 }
 
 impl<'d, ID: Identity, B: buffer::raw::Source, M: send::Mode> Prepared<'d, ID, B, M> {
@@ -48,25 +48,21 @@ impl<'d, ID: Identity, B: buffer::raw::Source, M: send::Mode> Prepared<'d, ID, B
         source: impl Into<Source<'g>>,
         driver: &mut driver::Local<'d>,
     ) -> Result<socket::raw::State<'d, ID, B, M>, creation::Error> {
-        let mut route = lease::Owner::try_reserve(driver).map_err(creation::Error::Route)?;
         let bound = match source.into() {
             Source::Bind(addr) => Install::bind_udp(
-                route.driver(),
+                driver,
                 addr,
                 Config::<UNFRAGMENTED>::for_datagram((addr.port() != 0).then_some(Reuse::Port)),
             ),
-            Source::Adopt(lease) => Install::adopt_routed(route.driver(), lease),
+            Source::Adopt(lease) => Install::adopt_routed(driver, lease),
         };
-        let (fixed_fd, addr) = bound
+        let (binding, addr) = bound
             .map_err(dope_net::BindingError::Bootstrap)
             .map_err(creation::Error::Binding)?;
-        let target = fixed_fd
+        let target = binding
             .driver()
             .targets()
             .bind(datagram::RECV_ARM_TAG, Epoch::INITIAL);
-        let claim = route.into_claim();
-        let floor = claim.next_epoch();
-        let binding = claim.store(fixed_fd);
         let flights = driver
             .storage()
             .try_flights(self.flights)
@@ -83,26 +79,11 @@ impl<'d, ID: Identity, B: buffer::raw::Source, M: send::Mode> Prepared<'d, ID, B
                 self.bytes,
                 self.space,
                 send,
-                floor,
+                self.route,
             ),
             binding,
             bound_addr: addr,
             priority: socket::Step::Application,
         })
-    }
-
-    pub(in crate::network::datagram) fn budget(
-        bytes: usize,
-        driver: &mut driver::Local<'d>,
-    ) -> Result<Option<Budget<'d>>, creation::Error> {
-        if bytes == 0 {
-            return Ok(None);
-        }
-        Ok(Some(
-            driver
-                .storage()
-                .budget(Resident::bytes(bytes))
-                .map_err(creation::Error::Resident)?,
-        ))
     }
 }

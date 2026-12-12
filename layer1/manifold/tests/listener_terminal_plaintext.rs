@@ -32,7 +32,9 @@ fn resumes_owned_plaintext() {
         Rc::clone(&events),
         Mode::CleanOnEof { control: false },
     ));
-    let setup = Listener::<receive::Coupled>::new::<1>(Default::default()).direct(0);
+    let setup =
+        Listener::<receive::Delivery<receive::Borrowed, false, true>>::new::<1>(Default::default())
+            .direct(0);
     setup
         .run::<Bundle<Tcp, Wire, Throughput>, _, _, _>(
             Probe {
@@ -91,7 +93,8 @@ fn retires_plaintext() {
     let retired = Gate::new();
     let events = Rc::new(Cell::new(Vec::new()));
     let wire = Rc::new(wire::Probe::new(Rc::clone(&events), Mode::CleanOnData));
-    let setup = Listener::<receive::Coupled>::new::<1>(Default::default());
+    let setup =
+        Listener::<receive::Delivery<receive::Borrowed, false, true>>::new::<1>(Default::default());
     setup
         .run::<Bundle<Tcp, Wire, Throughput>, _, _, _>(
             Probe {

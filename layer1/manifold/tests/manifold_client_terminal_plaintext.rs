@@ -55,12 +55,14 @@ fn plaintext_before_failure() {
         let stream = {
             let mut reports = Reports::new(config, [<KeyTag<0> as Tag>::ROUTE]);
             let output = Executor((), config)
-                .try_run(&mut reports, |session| {
+                .try_run(&mut reports, |session, domains, seed| {
                     let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Fault, Balanced>>(
                         plan,
                         catalog,
                         app,
                         session.driver(),
+                        common::route(seed),
+                        domains,
                     )
                     .expect("native preparation");
                     PROPAGATE
@@ -164,12 +166,14 @@ fn parse_partial_and_retry() {
     let stream = {
         let mut reports = Reports::new(config, [<KeyTag<0> as Tag>::ROUTE]);
         let output = Executor((), config)
-            .try_run(&mut reports, |session| {
+            .try_run(&mut reports, |session, domains, seed| {
                 let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Balanced>>(
                     plan,
                     catalog,
                     app,
                     session.driver(),
+                    common::route(seed),
+                    domains,
                 )
                 .expect("native preparation");
                 PROPAGATE

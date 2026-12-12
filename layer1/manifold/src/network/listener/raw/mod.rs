@@ -80,6 +80,7 @@ where
     ID: Identity,
     A: handler::Application<'w, 'd, ID> + Control<'d, ID>,
     E: env::Spec<Wire = A::Wire>,
+    A::Peer: handler::For<listener::Socket<E>>,
 {
     // SAFETY: only the installed root issues this exclusive control loan. Projecting
     // its pinned application preserves the lifetime and grants only its declared view.
@@ -93,6 +94,7 @@ where
     Self: executor::raw::App<'d>,
     A: handler::Application<'w, 'd, ID>,
     E: env::Spec<Wire = A::Wire>,
+    A::Peer: handler::For<listener::Socket<E>>,
 {
     type View<'step>
         = listener::Control<'step, 'watch, 'w, 'd, ID, A, E>
@@ -112,7 +114,7 @@ pub(in crate::network::listener) fn settle<'a, 'watch, 'w, 'd: 'w, const REPLAY:
     mut resident: Resident<'a, 'w, 'd, ID, A>,
     mut recv: Receive<'a, 'w, 'd, ID, A>,
     (step, ended): (ControlFlow<bool, Option<flow::Flow>>, bool),
-    call: &mut listener::Dispatch<'_, 'watch, 'w, 'd, ID, A>,
+    call: &mut listener::Dispatch<'_, 'watch, 'w, 'd, ID, A, impl listener::Capture>,
     output: &mut conn::Control<'d, A::Egress, A::EgressTag>,
     queue: listener::Queue<'_, 'd, A::Egress, A::EgressTag, A::EgressMode>,
     driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
@@ -150,7 +152,7 @@ pub(in crate::network::listener) fn finish<'a, 'watch, 'w, 'd: 'w, const REPLAY:
     mut resident: Resident<'a, 'w, 'd, ID, A>,
     mut recv: Receive<'a, 'w, 'd, ID, A>,
     (close, ended): (bool, bool),
-    call: &mut listener::Dispatch<'_, 'watch, 'w, 'd, ID, A>,
+    call: &mut listener::Dispatch<'_, 'watch, 'w, 'd, ID, A, impl listener::Capture>,
     output: &mut conn::Control<'d, A::Egress, A::EgressTag>,
     queue: listener::Queue<'_, 'd, A::Egress, A::EgressTag, A::EgressMode>,
     driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
@@ -165,9 +167,9 @@ where
         if !close {
             break 'closing;
         }
-        {
+        let cause = {
             let conn = &mut **resident.get_mut();
-            conn.io().close(
+            let cause = conn.io().close(
                 output
                     .failure
                     .as_ref()
@@ -183,7 +185,8 @@ where
                 .writer
                 .writes
                 .cancel_wait::<A::EgressMode>(pool::Physical::bind(key), conn.io().wake_target());
-        }
+            cause
+        };
         credit::Lane::new(queue).cancel(driver.context().region_token());
         let retry = 'close: {
             let prepared = {
@@ -251,8 +254,11 @@ where
                     }
                     call.writer.timers.clear(&conn.control);
                     if conn.io().is_connected() {
-                        events::End::Closing(conn::Id::from_key(key))
-                            .dispatch::<A>(call.app.as_mut(), &mut conn.state.conn);
+                        events::End::Closing {
+                            id: conn::Id::from_key(key),
+                            cause,
+                        }
+                        .dispatch::<A>(call.app.as_mut(), &mut conn.state.conn);
                     }
                     if let Some(admit) = conn.state.admission.take() {
                         call.accept.as_mut().release(admit);
@@ -328,8 +334,13 @@ where
             release_body(call.app.as_mut(), key, body, kind);
             if opened {
                 let state = unsafe { &mut *ptr::addr_of_mut!((*original).state) };
-                events::End::Retired(conn::Retired::new(key, output.failure.as_ref(), transmit))
-                    .dispatch::<A>(call.app.as_mut(), &mut state.conn);
+                events::End::Retired(conn::Retired::new(
+                    key,
+                    output.failure.as_ref(),
+                    transmit,
+                    cause,
+                ))
+                .dispatch::<A>(call.app.as_mut(), &mut state.conn);
                 unsafe { change::raw::drop_state(original) };
                 output.failure = None;
             }
@@ -427,10 +438,7 @@ fn release_queued<'w, 'd: 'w, ID, A>(
         }
         Either::Right(body) => {
             // SAFETY: the withdrawn queue slot lends the active arm and transfers its destructor.
-            let payload = unsafe {
-                slot::raw::Vacant::new(&mut *ptr::from_mut(body).cast::<MaybeUninit<A::Egress>>())
-                    .assume_init()
-            };
+            let payload = unsafe { slot::raw::Adopt::occupied(ptr::from_mut(body)) };
             released(app, key, payload, tag, cause);
         }
     }

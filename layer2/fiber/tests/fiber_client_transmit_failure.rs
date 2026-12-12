@@ -5,7 +5,7 @@ use std::net::Shutdown;
 use dope::core::driver::route::Id;
 use dope::core::driver::route::table::conn::Capacity;
 use dope::core::driver::settings::claim::Needs;
-use dope::core::executor::{Build as _, drive};
+use dope::core::executor::drive;
 use dope::manifold::network::conn::event::SendFailure;
 use dope::manifold::network::wire::Identity;
 use dope::manifold::timing::Balanced;
@@ -18,11 +18,12 @@ use dope_fiber::net::{
     },
 };
 use dope_test::{
-    harness::{peer::TcpAcceptor, scenario},
+    harness::{Executor, peer::TcpAcceptor, scenario},
     reclaim::Reports,
 };
 
 pub mod common;
+use common::First;
 
 #[test]
 fn reports_send_failure() {
@@ -33,15 +34,10 @@ fn reports_send_failure() {
         .and_then(|needs| needs.resolve::<Balanced>())
         .expect("driver configuration");
     let mut reports = Reports::new(setup, [Id::fixed::<0>()]);
-    ().run(
-        setup,
-        (),
-        plan,
-        &mut reports,
-        |plan, _, core| {
+    Executor((),setup).try_run(&mut reports, |core, _: &mut (), seed| {
             let store = plan.try_build(core.driver().storage()).expect("port");
             {
-                let link = store.machine(core.driver()).expect("client installation");
+                let link = store.machine(core.driver(), First::key(seed)).expect("client installation");
                 PROPAGATE
                     .run(core, link, scenario::TIMEOUT, |app| {
                         let mut stream = app.drive((), store.connect(addr))?.ok().expect("connect");
@@ -67,8 +63,6 @@ fn reports_send_failure() {
                     .expect("client lifecycle")
                     .expect("client progress");
             }
-        },
-        |native| native.expect("driver lifecycle"),
-    );
+        }).expect("driver lifecycle");
     reports.assert_empty();
 }

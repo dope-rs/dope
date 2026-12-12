@@ -17,3 +17,6 @@ o3.workspace = true
 [dev-dependencies]
 dope-test.workspace = true
 libc.workspace = true
+
+[lints]
+workspace = true

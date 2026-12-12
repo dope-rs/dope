@@ -26,17 +26,18 @@ fn main() {
         Source::scope(|source| {
             let mut signal = Signal::new(source);
             for round in 0..2 {
-                executor::Build::try_build(
+                let mut reports = Events::default();
+                let result = executor::Build::try_build(
                     &mut signal,
                     Config::for_profile::<Tasks>(),
                     &mut Place::default(),
                 )
                 .map_err(|error| format!("{:?}", error.kind()))
                 .expect("signal registration")
-                .observe(
+                .run(
                     (),
                     (),
-                    |(), _, scope| {
+                    |(), _, scope, _: &mut (), _| {
                         if round == 0 && phase != 0 {
                             PROPAGATE
                                 .run(scope, (), (), |app| {
@@ -87,14 +88,14 @@ fn main() {
                             .map(|value| assert_eq!(value, 42))
                             .expect("signal application");
                     },
-                    &mut Events::default(),
-                    |reports, result| {
-                        if let Some(event) = reports.0.first() {
-                            panic!("reclaimed: {event:?}");
-                        }
-                        result.expect("generation");
-                    },
+                    &mut reports,
                 );
+                if let Some(event) = reports.0.first() {
+                    panic!("reclaimed: {event:?}");
+                }
+                result
+                    .map_err(|error| format!("{:?}", error.cause()))
+                    .expect("generation");
                 assert!(matches!(signal.result(), Some(Ok(()))));
             }
             Ok::<_, Infallible>(())

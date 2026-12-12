@@ -7,7 +7,7 @@ use std::{cell::Cell, net, rc::Rc, time::Duration};
 use dope_core::{
     driver::{
         result::SubmitError,
-        route::{self, Id, KeyTag},
+        route::{self, Id, KeyTag, lease},
         schedule,
     },
     io::socket::option,
@@ -66,12 +66,14 @@ fn retained_input_progress() {
     };
     let mut reports = Reports::new(config, [<KeyTag<0> as route::Tag>::ROUTE]);
     let stream = Executor((), config)
-        .try_run(&mut reports, |core| {
+        .try_run(&mut reports, |core, domains, seed| {
             let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>>(
                 plan,
                 catalog,
                 client,
                 core.driver(),
+                common::route(seed),
+                domains,
             )
             .expect("native preparation");
             PROPAGATE
@@ -151,7 +153,9 @@ fn exhaustion_keeps_timeout() {
         runtime.config(),
         Mailbox::<()>::new(capacity::Count::new((schedule::LIMIT + 1) as u32)),
         [Id::fixed::<0>()],
-        |storage, core| {
+        |storage, core, domains, seed| {
+            let (origin, leaf) = common::route(seed).split();
+            let (claim, stage) = lease::Claim::<KeyTag<0>>::new(leaf);
             let source = storage.pinned().get_ref();
             let target = || StreamTarget::new(&addr, Default::default());
             let primary = source
@@ -186,11 +190,13 @@ fn exhaustion_keeps_timeout() {
                 rejected: &refill,
                 expired: Some(&expired),
             });
-            let ingress = staging::Storage::try_new(
+            let ingress = staging::Storage::try_new::<KeyTag<0>, _, _, _>(
                 &codec::Pending,
                 ingress::Plan::none(),
                 Capacity::fixed::<{ schedule::LIMIT + 1 }>(),
-                core.driver(),
+                origin,
+                stage,
+                domains,
             )
             .expect("client session");
             {
@@ -201,6 +207,7 @@ fn exhaustion_keeps_timeout() {
                         source,
                         side::Disabled,
                         (side::Capacities::standard(Capacity::fixed::<{ schedule::LIMIT + 1 }>()), Default::default(), None),
+                        claim,
                         core.driver(),
                     )
                     .expect("connector installation");
@@ -287,40 +294,46 @@ fn exhaustion_waits() {
         let (config, layout, catalog) = setup
             .prepare::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>>()
             .expect("prepare two live connections");
-        Executor::audit(config, [<KeyTag<0> as route::Tag>::ROUTE], |session| {
-            let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>>(
-                layout,
-                catalog,
-                handler,
-                session.driver(),
-            )
-            .expect("native preparation");
-            PROPAGATE
-                .run(session, host, Duration::from_secs(2), |case| {
-                    let mut held = [const { None }; 2];
-                    for (index, slot) in held.iter_mut().enumerate() {
-                        case.reach(&conn, index as u32 + 1);
-                        *slot = Some(
-                            listener
-                                .accept_for(GUARD)
-                                .expect("accept")
-                                .expect("connected peer"),
-                        );
-                    }
-                    case.reach(&closed, 1);
-                    fibers::TEST
-                        .try_pause(case, BACKOFF.saturating_mul(4))
-                        .expect("retain the healthy connection");
-                    assert_eq!((conn.hits(), closed.hits(), notice.hits()), (2, 1, 0));
+        Executor::audit(
+            config,
+            [<KeyTag<0> as route::Tag>::ROUTE],
+            |session, domains, seed| {
+                let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>>(
+                    layout,
+                    catalog,
+                    handler,
+                    session.driver(),
+                    common::route(seed),
+                    domains,
+                )
+                .expect("native preparation");
+                PROPAGATE
+                    .run(session, host, Duration::from_secs(2), |case| {
+                        let mut held = [const { None }; 2];
+                        for (index, slot) in held.iter_mut().enumerate() {
+                            case.reach(&conn, index as u32 + 1);
+                            *slot = Some(
+                                listener
+                                    .accept_for(GUARD)
+                                    .expect("accept")
+                                    .expect("connected peer"),
+                            );
+                        }
+                        case.reach(&closed, 1);
+                        fibers::TEST
+                            .try_pause(case, BACKOFF.saturating_mul(4))
+                            .expect("retain the healthy connection");
+                        assert_eq!((conn.hits(), closed.hits(), notice.hits()), (2, 1, 0));
 
-                    drop(held);
-                    case.reach(&notice, 1);
-                    fibers::TEST
-                        .try_pause(case, BACKOFF.saturating_mul(4))
-                        .expect("observe terminal admission");
-                })
-                .expect("application lifecycle")
-        });
+                        drop(held);
+                        case.reach(&notice, 1);
+                        fibers::TEST
+                            .try_pause(case, BACKOFF.saturating_mul(4))
+                            .expect("observe terminal admission");
+                    })
+                    .expect("application lifecycle")
+            },
+        );
         assert!(matches!(audit.faults.values().as_deref(), Ok([])));
         assert_eq!((conn.hits(), closed.hits(), notice.hits()), (2, 2, 1));
         assert_eq!(
@@ -361,40 +374,46 @@ fn close_controls_redial() {
             .prepare::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>>()
             .expect("prepare actual client layout");
 
-        Executor::audit(config, [<KeyTag<0> as route::Tag>::ROUTE], |session| {
-            let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>>(
-                layout,
-                catalog,
-                handler,
-                session.driver(),
-            )
-            .expect("native preparation");
-            PROPAGATE
-                .run(session, host, Duration::from_secs(2), |case| {
-                    case.reach(&conn, 1);
-                    held[0] = Some(
-                        listener
-                            .accept_for(GUARD)
-                            .expect("accept")
-                            .expect("connected peer"),
-                    );
-                    case.reach(&closed, 1);
-                    if matches!(kind, Mode::Reconnect) {
-                        case.reach(&conn, 2);
-                        held[1] = Some(
+        Executor::audit(
+            config,
+            [<KeyTag<0> as route::Tag>::ROUTE],
+            |session, domains, seed| {
+                let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>>(
+                    layout,
+                    catalog,
+                    handler,
+                    session.driver(),
+                    common::route(seed),
+                    domains,
+                )
+                .expect("native preparation");
+                PROPAGATE
+                    .run(session, host, Duration::from_secs(2), |case| {
+                        case.reach(&conn, 1);
+                        held[0] = Some(
                             listener
                                 .accept_for(GUARD)
                                 .expect("accept")
                                 .expect("connected peer"),
                         );
-                    } else {
-                        fibers::TEST
-                            .try_pause(case, BACKOFF.saturating_mul(4))
-                            .expect("runtime pause");
-                    }
-                })
-                .expect("application lifecycle")
-        });
+                        case.reach(&closed, 1);
+                        if matches!(kind, Mode::Reconnect) {
+                            case.reach(&conn, 2);
+                            held[1] = Some(
+                                listener
+                                    .accept_for(GUARD)
+                                    .expect("accept")
+                                    .expect("connected peer"),
+                            );
+                        } else {
+                            fibers::TEST
+                                .try_pause(case, BACKOFF.saturating_mul(4))
+                                .expect("runtime pause");
+                        }
+                    })
+                    .expect("application lifecycle")
+            },
+        );
 
         let expected = usize::from(matches!(kind, Mode::Reconnect)) + 1;
         let accepts = held.iter().flatten().count();
@@ -432,7 +451,7 @@ fn quiesce_before_retire() {
         config,
         Mailbox::<()>::new(capacity::Count::new(1)),
         [Id::fixed::<0>()],
-        |storage, core| {
+        |storage, core, _: &mut (), seed| {
             let source = storage.pinned().get_ref();
             let target = StreamTarget::new(
                 &addr,
@@ -449,8 +468,14 @@ fn quiesce_before_retire() {
                 pending: Cell::new(false),
                 checks: Rc::clone(&checks),
             });
-            let engine = attempt::prepare(source, app, Capacity::fixed::<1>(), core.driver())
-                .expect("connector installation");
+            let engine = attempt::prepare(
+                source,
+                app,
+                Capacity::fixed::<1>(),
+                core.driver(),
+                common::route(seed),
+            )
+            .expect("connector installation");
             let output = PROPAGATE.run(core, engine, Duration::from_secs(2), |app| {
                 app.reach(&conn, 1);
                 app.reach(&quiesced, 1);

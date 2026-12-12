@@ -35,7 +35,7 @@ impl<const N: usize> Pending<N> {
 }
 
 impl<const N: usize> Codec for Pending<N> {
-    type State<'d> = ();
+    type State<'d, P: resident::Payer> = ();
     type Storage<S> = S;
     type Staging = Buffered;
 
@@ -44,7 +44,7 @@ impl<const N: usize> Codec for Pending<N> {
         staging::Plan::new(limit, limit)
     }
 
-    fn input<'d, S>(&self, source: S, _: resident::Budget<'d>) -> (S, ()) {
+    fn input<'d, S, P: resident::Payer>(&self, source: S, _: resident::Budget<'d, P>) -> (S, ()) {
         (source, ())
     }
 }
@@ -54,7 +54,7 @@ impl<const N: usize> Codec for Pending<N> {
 pub struct Outbound;
 
 impl Codec for Outbound {
-    type State<'d> = ();
+    type State<'d, P: resident::Payer> = ();
     type Storage<S> = S;
     type Staging = Buffered;
 
@@ -62,7 +62,7 @@ impl Codec for Outbound {
         staging::Plan::new(1, 1)
     }
 
-    fn input<'d, S>(&self, source: S, _: resident::Budget<'d>) -> (S, ()) {
+    fn input<'d, S, P: resident::Payer>(&self, source: S, _: resident::Budget<'d, P>) -> (S, ()) {
         (source, ())
     }
 }

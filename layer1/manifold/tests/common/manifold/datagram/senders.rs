@@ -2,7 +2,7 @@ use dope_core::dope_sys::io::reactor::event::Report;
 use dope_core::io::event::Dispatch;
 use std::{cell::Cell, marker::PhantomData, net::SocketAddr, ops::ControlFlow, pin::Pin};
 
-use crate::common::manifold::datagram::Error;
+use crate::common::manifold::datagram::{Error, Packet};
 use dope_core::{
     driver::{
         self,
@@ -15,9 +15,7 @@ use dope_core::{
     topology::lending,
 };
 use dope_manifold::network::datagram::{
-    Prepared, RejectCause,
-    packet::Packet,
-    send,
+    Prepared, RejectCause, send,
     socket::{self, Event, Step},
 };
 use dope_test::harness::{observe::VecCellExt, signals::Gate};

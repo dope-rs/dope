@@ -39,6 +39,7 @@ pub(in crate::network::listener) fn sweep<'watch, 'w, 'd: 'w, const SEAL: bool, 
     ID: Identity + 'd,
     A: handler::Application<'w, 'd, ID>,
     E: env::Spec<Wire = A::Wire>,
+    A::Peer: handler::For<listener::Socket<E>>,
 {
     let schedule = root.as_ref().project_ref().schedule;
     let active = if SEAL {
@@ -63,7 +64,7 @@ pub(in crate::network::listener) fn sweep<'watch, 'w, 'd: 'w, const SEAL: bool, 
         let Some(index) = index else {
             break;
         };
-        let keys = *this.owner.pool.keys;
+        let keys = this.owner.pool.keys;
         let (slab, egress, mut call) = listener::Dispatch::parts(this, turn);
         let _ = permit.into_parts();
         let Some((mut resident, mut recv)) = tail::Slot::at::<
@@ -103,6 +104,7 @@ pub(in crate::network::listener) fn expire<'watch, 'w, 'd: 'w, ID, A, E>(
     ID: Identity + 'd,
     A: handler::Application<'w, 'd, ID>,
     E: env::Spec<Wire = A::Wire>,
+    A::Peer: handler::For<listener::Socket<E>>,
 {
     loop {
         let Some(permit) = turn.reborrow().maint().lease() else {
@@ -129,6 +131,7 @@ fn expired<'watch, 'w, 'd: 'w, ID, A, E>(
     ID: Identity + 'd,
     A: handler::Application<'w, 'd, ID>,
     E: env::Spec<Wire = A::Wire>,
+    A::Peer: handler::For<listener::Socket<E>>,
 {
     let this = root.project();
     let (slab, egress, mut call) = listener::Dispatch::parts(this, turn);
@@ -234,6 +237,7 @@ pub(in crate::network::listener) fn due<'watch, 'w, 'd: 'w, ID: Identity + 'd, A
 where
     A: handler::Application<'w, 'd, ID>,
     E: env::Spec<Wire = A::Wire>,
+    A::Peer: handler::For<listener::Socket<E>>,
 {
     let now = driver.driver_ref().clock().now();
     root.project_ref()
@@ -254,6 +258,7 @@ pub(in crate::network::listener) fn admit_deadline<'watch, 'w, 'd: 'w, ID: Ident
 where
     A: handler::Application<'w, 'd, ID>,
     E: env::Spec<Wire = A::Wire>,
+    A::Peer: handler::For<listener::Socket<E>>,
 {
     let Some(target) = target else {
         return ControlFlow::Continue(());

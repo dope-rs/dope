@@ -28,7 +28,7 @@ use crate::network::conn::{
 
 pub(crate) fn prepare<'a, 'w, 'd: 'w, ID, W, M, C: 'a>(
     control: &mut types::Control<'w, 'd, ID, W, impl Native<'d>>,
-    tail: <pool::Tail<'w, 'd, W, M> as tail::Store>::Borrow<'_>,
+    tail: <pool::Tail<'w, 'd, ID, W, M> as tail::Store>::Borrow<'_>,
     recv: &mut pool::Receive<'a, 'd, ID, W, M, C>,
     runtime: &mut W::Runtime<'w, 'd, ID>,
     pending: &pending::Queue<'d, ID>,
