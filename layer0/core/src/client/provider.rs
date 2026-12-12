@@ -1,12 +1,16 @@
 use crate::driver::{
-    settings,
+    life::domain,
+    route, settings,
     settings::{claim, errors},
 };
 use crate::executor::{self, drive, session};
 use crate::{driver, topology::lending};
+use o3::{base::cell::region, mem::slot};
 use std::convert::Infallible;
+use std::mem::MaybeUninit;
 
 pub trait Setup: settings::Resource + Sized {
+    type Key: route::Identity;
     type Profile: settings::Profile;
     type Error;
     type NativeError;
@@ -16,7 +20,13 @@ pub trait Setup: settings::Resource + Sized {
     type Storage<'d>: Default
     where
         Self: 'd;
-    type Port<'storage, 'd>: Bind<'d, Self::Pending<'d>, Error = Self::NativeError> + 'storage
+    type Port<'storage, 'd>: Bind<
+            'd,
+            Self::Pending<'d>,
+            Key = Self::Key,
+            Domains = Self::Domains,
+            Error = Self::NativeError,
+        > + 'storage
     where
         Self: 'd,
         'd: 'storage;
@@ -35,6 +45,8 @@ pub trait Setup: settings::Resource + Sized {
 }
 
 pub trait Bind<'d, Pending: 'd> {
+    type Key: route::Identity;
+    type Domains: Default;
     type Error;
     type Root<'port>: lending::Root<'d> + lending::raw::Resume<'d>
     where
@@ -43,7 +55,11 @@ pub trait Bind<'d, Pending: 'd> {
 
     fn bind<'port>(
         &'port self,
-        pending: Pending,
+        pending: (
+            Pending,
+            &'d mut Self::Domains,
+            region::Seed<'d, <Self::Key as route::Identity>::Path>,
+        ),
         driver: &mut driver::Local<'d>,
     ) -> Result<Self::Root<'port>, Self::Error>
     where
@@ -56,10 +72,23 @@ pub enum Build<E, N> {
     Native(N),
 }
 
-type Observation<'a, R> = Result<R, (crate::Unmap, &'a R)>;
-
 type Run<B, T, E, X> =
     Result<(Result<T, E>, Option<session::Shutdown>), lending::Error<B, Infallible, X>>;
+
+type Close<B, T, E, X, Q> = domain::Error<Infallible, Run<B, T, E, X>, Q>;
+type Outcome<B, T, E, X, Q> = Result<Run<B, T, E, X>, Close<B, T, E, X, Q>>;
+
+pub enum Failure<'p, B, T, E, X, Q> {
+    Build(B),
+    Create(executor::Error<'p>),
+    Output(E),
+    Shutdown {
+        output: Result<T, E>,
+        cause: session::Shutdown,
+    },
+    Session(session::Error<Infallible, X>),
+    Close(slot::Occupied<'p, Close<B, T, E, X, Q>>),
+}
 
 #[derive(Debug)]
 pub enum Cause<'a, B, E, X> {
@@ -78,43 +107,32 @@ pub struct Diagnostic<'a, B, T, E = drive::Error, X = Infallible> {
     pub output: Option<Result<&'a T, &'a E>>,
 }
 
-impl<'a, B, T, E, X> Diagnostic<'a, B, T, E, X> {
-    pub fn build(cause: &'a B) -> Self {
-        Self {
-            cause: Cause::Build(cause),
-            output: None,
+impl<'p, B, T, E, X, Q> Failure<'p, B, T, E, X, Q> {
+    pub fn resolve(
+        result: Outcome<B, T, E, X, Q>,
+        close: &'p mut MaybeUninit<Close<B, T, E, X, Q>>,
+    ) -> Result<T, Self> {
+        match result {
+            Ok(Ok((output, None))) => output.map_err(Self::Output),
+            Ok(Ok((output, Some(cause)))) => Err(Self::Shutdown { output, cause }),
+            Ok(Err(lending::Error::Build(cause))) => Err(Self::Build(cause)),
+            Ok(Err(lending::Error::Run(cause))) => Err(Self::Session(cause)),
+            Err(error) => Err(Self::Close(slot::Vacant::new(close).insert(error))),
         }
     }
 
-    pub fn create(cause: &'a executor::Error<'_>) -> Self {
-        Self {
-            cause: Cause::Create(cause.kind()),
-            output: None,
-        }
-    }
-
-    pub fn finish<Report, R>(
-        report: &mut Report,
-        result: Observation<'_, Run<B, T, E, X>>,
-        finish: impl FnOnce(&mut Report, Result<T, Diagnostic<'_, B, T, E, X>>) -> R,
-    ) -> R {
-        let error = match result {
-            Ok(Ok((Ok(value), None))) => return finish(report, Ok(value)),
-            Ok(Ok((Err(ref cause), None))) => Diagnostic {
-                cause: Cause::Output(cause),
-                output: Some(Err(cause)),
-            },
-            Ok(Ok((ref output, Some(ref shutdown)))) => Diagnostic {
-                cause: Cause::Session(shutdown.cause()),
-                output: Some(output.as_ref()),
-            },
-            Ok(Err(lending::Error::Build(ref cause))) => Diagnostic::build(cause),
-            Ok(Err(lending::Error::Run(ref cause))) => Diagnostic {
-                cause: Cause::Session(cause.cause()),
-                output: None,
-            },
-            Err((failure, run)) => {
-                let (retained, output) = match run {
+    pub fn diagnostic(&self) -> Diagnostic<'_, B, T, E, X> {
+        let (cause, output) = match self {
+            Self::Build(cause) => (Cause::Build(cause), None),
+            Self::Create(cause) => (Cause::Create(cause.kind()), None),
+            Self::Output(cause) => (Cause::Output(cause), Some(Err(cause))),
+            Self::Shutdown { output, cause } => {
+                (Cause::Session(cause.cause()), Some(output.as_ref()))
+            }
+            Self::Session(cause) => (Cause::Session(cause.cause()), None),
+            Self::Close(error) => {
+                let failure = error.failure();
+                let (retained, output) = match error.output() {
                     Ok((output, shutdown)) => {
                         let output = output.as_ref();
                         let retained = match shutdown {
@@ -130,12 +148,9 @@ impl<'a, B, T, E, X> Diagnostic<'a, B, T, E, X> {
                         (Err(crate::BranchError::Second(cause.cause())), None)
                     }
                 };
-                Diagnostic {
-                    cause: Cause::Close { failure, retained },
-                    output,
-                }
+                (Cause::Close { failure, retained }, output)
             }
         };
-        finish(report, Err(error))
+        Diagnostic { cause, output }
     }
 }

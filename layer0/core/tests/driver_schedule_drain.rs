@@ -25,7 +25,7 @@ fn drain_carries_admission() {
         (),
         settings::Config::for_profile::<profile::Datagram<2, 8>>(),
     )
-    .try_run(&mut reported, |core| {
+    .try_run(&mut reported, |core, _: &mut (), _| {
         let driver = core.driver().driver_ref();
         let slot = driver
             .ready()
@@ -116,7 +116,7 @@ fn stream_root_wakes_once() {
     ));
     let mut reported = Reported(false);
     Executor((), config)
-        .try_run(&mut reported, |core| {
+        .try_run(&mut reported, |core, _: &mut (), _| {
             let driver = core.driver().driver_ref();
             let span = Range::<KeyTag<0>>::get(driver).expect("stream range");
             let other = Range::<KeyTag<1>>::get(driver).expect("second stream range");

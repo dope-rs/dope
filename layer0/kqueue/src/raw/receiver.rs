@@ -78,7 +78,7 @@ unsafe impl signal::raw::Receiver for Receiver {
     }
 
     unsafe fn try_new(
-        vacant: slot::raw::Vacant<'_, Self>,
+        vacant: slot::Vacant<'_, Self>,
     ) -> Result<slot::Occupied<'_, Self>, signal::raw::Rejected<'_, Self>> {
         let queue = crate::raw::Queue::new().map_err(|error| match error {
             reactor::Create::Open(error) => Acquire::QueueOpen(error),

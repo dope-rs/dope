@@ -13,8 +13,8 @@ pub struct Admit<'a, 's, 'd, F, D, S: slab::Storage> {
 }
 
 impl<F, D, S: slab::Storage> Admit<'_, '_, '_, F, D, S> {
-    pub fn vacant(&mut self) -> slot::raw::Vacant<'_, F> {
-        slot::raw::Vacant::new(self.slot.uninit())
+    pub fn vacant(&mut self) -> slot::Vacant<'_, F> {
+        slot::Vacant::new(self.slot.uninit())
     }
 }
 

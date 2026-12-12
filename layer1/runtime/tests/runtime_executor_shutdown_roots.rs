@@ -1,5 +1,8 @@
-use dope_core::executor::{Build as _, Requested, session::PROPAGATE};
-use dope_test::{harness::scenario::TIMEOUT, reclaim::Events};
+use dope_core::executor::{Requested, session::PROPAGATE};
+use dope_test::{
+    harness::{Executor, scenario::TIMEOUT},
+    reclaim::Events,
+};
 pub mod common;
 
 use std::{cell::Cell, ops::ControlFlow, rc::Rc, task::Poll, time};
@@ -22,12 +25,8 @@ fn manual_observes_drop() {
     let ordered = Rc::new(Cell::new(true));
     let mut reports = Events::default();
 
-    ().run(
-        QUIC,
-        (),
-        (),
-        &mut reports,
-        |_, _, sess| {
+    Executor((), QUIC)
+        .try_run(&mut reports, |sess, _: &mut (), _| {
             let clock = sess.driver_ref().clock();
             let start = clock
                 .now()
@@ -53,9 +52,8 @@ fn manual_observes_drop() {
                     )
                     .is_ok()
             );
-        },
-        |result| result.expect("executor completion"),
-    );
+        })
+        .expect("executor completion");
     reports.assert_empty();
 
     assert!(root.get());
@@ -78,12 +76,8 @@ fn terminal_drops_root() {
     assert!(trig.fire().is_ok(), "fire shutdown");
     let mut reports = Events::default();
 
-    source.run(
-        QUIC,
-        (),
-        (),
-        &mut reports,
-        |_, _, sess| {
+    Executor(source, QUIC)
+        .try_run(&mut reports, |sess, _: &mut (), _| {
             assert!(
                 PROPAGATE
                     .run(
@@ -110,9 +104,8 @@ fn terminal_drops_root() {
                     )
                     .is_ok()
             );
-        },
-        |result| result.expect("executor completion"),
-    );
+        })
+        .expect("executor completion");
     reports.assert_empty();
 
     assert!(drop.get());
@@ -146,12 +139,8 @@ fn drain_orders_completion() {
             Positive::from_millis::<50>()
         };
         let mut reports = Events::default();
-        source.run(
-            QUIC,
-            (),
-            (),
-            &mut reports,
-            |_, _, sess| {
+        Executor(source, QUIC)
+            .try_run(&mut reports, |sess, _: &mut (), _| {
                 let result = PROPAGATE
                     .run(
                         sess,
@@ -195,9 +184,8 @@ fn drain_orders_completion() {
                     )
                     .expect("application cleanup");
                 assert_eq!(result, if output.is_pending() { Ok(()) } else { Err(19) });
-            },
-            |result| result.expect("executor completion"),
-        );
+            })
+            .expect("executor completion");
         reports.assert_empty();
         assert!(dropped.get(), "root drops before drain begins");
         assert_eq!(polls.get(), Some(1));

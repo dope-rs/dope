@@ -1,6 +1,9 @@
 use dope_core::executor::session;
-use dope_core::executor::{Build as _, session::PROPAGATE};
-use dope_test::{harness::scenario::TIMEOUT, reclaim::Events};
+use dope_core::executor::session::PROPAGATE;
+use dope_test::{
+    harness::{Executor, scenario::TIMEOUT},
+    reclaim::Events,
+};
 pub mod common;
 
 use std::{cell::RefCell, convert::Infallible, hint, mem, time::Duration};
@@ -24,12 +27,8 @@ fn manual_clock_alloc() {
     let mut polls = Some(0);
     let mut reports = Events::default();
 
-    ().run(
-        THROUGHPUT,
-        (),
-        (),
-        &mut reports,
-        |_, _, session| {
+    Executor((), THROUGHPUT)
+        .try_run(&mut reports, |session, _: &mut (), _| {
             let clock = session.driver_ref().clock();
             let start = clock
                 .now()
@@ -71,9 +70,8 @@ fn manual_clock_alloc() {
                     })
                     .is_ok()
             );
-        },
-        |result| result.expect("executor completion"),
-    );
+        })
+        .expect("executor completion");
     reports.assert_empty();
     assert_eq!(polls, Some(ITERATIONS + 2));
 }
@@ -82,12 +80,8 @@ fn manual_clock_alloc() {
 fn rejects_wall_regression() {
     let mut reports = Events::default();
 
-    ().run(
-        THROUGHPUT,
-        (),
-        (),
-        &mut reports,
-        |_, _, session| {
+    Executor((), THROUGHPUT)
+        .try_run(&mut reports, |session, _: &mut (), _| {
             let future = session
                 .driver()
                 .driver_ref()
@@ -112,9 +106,8 @@ fn rejects_wall_regression() {
                     .run(session, App { value: 0 }, (future, TIMEOUT), |_| {})
                     .is_ok()
             );
-        },
-        |result| result.expect("executor completion"),
-    );
+        })
+        .expect("executor completion");
     reports.assert_empty();
 }
 
@@ -124,12 +117,8 @@ fn reject_keeps_clock() {
 
     let (main, worker) = control::Main::try_pair().expect("installation lifecycle");
     let outcome = worker.run(|source| {
-        source.run(
-            THROUGHPUT,
-            (),
-            (),
-            &mut reports,
-            |_, _, session| {
+        Executor(source, THROUGHPUT)
+            .try_run(&mut reports, |session, _: &mut (), _| {
                 let future = session
                     .driver()
                     .driver_ref()
@@ -199,9 +188,8 @@ fn reject_keeps_clock() {
                         if error.current() == future.into_raw()
                 ));
                 assert!(!called);
-            },
-            |result| result.expect("executor completion"),
-        );
+            })
+            .expect("executor completion");
         Ok::<_, Infallible>(())
     });
     assert!(matches!(
@@ -219,12 +207,8 @@ fn issued_is_owned() {
     let mut polls = Some(0);
     let mut reports = Events::default();
 
-    ().run(
-        THROUGHPUT,
-        (),
-        (),
-        &mut reports,
-        |_, _, session| {
+    Executor((), THROUGHPUT)
+        .try_run(&mut reports, |session, _: &mut (), _| {
             assert!(
                 PROPAGATE
                     .run(session, App { value: 7 }, TIMEOUT, |app| {
@@ -237,9 +221,8 @@ fn issued_is_owned() {
                     })
                     .is_ok()
             );
-        },
-        |result| result.expect("executor completion"),
-    );
+        })
+        .expect("executor completion");
     reports.assert_empty();
     assert_eq!(polls, Some(2));
 }
@@ -249,12 +232,8 @@ fn issues_client() {
     let mut polls = Some(0);
     let mut reports = Events::default();
 
-    ().run(
-        THROUGHPUT,
-        (),
-        (),
-        &mut reports,
-        |_, _, session| {
+    Executor((), THROUGHPUT)
+        .try_run(&mut reports, |session, _: &mut (), _| {
             assert!(
                 PROPAGATE
                     .run(
@@ -274,9 +253,8 @@ fn issues_client() {
                     )
                     .is_ok()
             );
-        },
-        |result| result.expect("executor completion"),
-    );
+        })
+        .expect("executor completion");
     reports.assert_empty();
     assert_eq!(polls, Some(2));
 }
@@ -286,12 +264,8 @@ fn immediate_no_alloc() {
     let mut polls = Some(0);
     let mut reports = Events::default();
 
-    ().run(
-        THROUGHPUT,
-        (),
-        (),
-        &mut reports,
-        |_, _, session| {
+    Executor((), THROUGHPUT)
+        .try_run(&mut reports, |session, _: &mut (), _| {
             assert!(
                 PROPAGATE
                     .run(session, App { value: 0 }, TIMEOUT, |app| {
@@ -307,9 +281,8 @@ fn immediate_no_alloc() {
                     })
                     .is_ok()
             );
-        },
-        |result| result.expect("executor completion"),
-    );
+        })
+        .expect("executor completion");
     reports.assert_empty();
     assert_eq!(polls, Some(ITERATIONS + 1));
 }

@@ -1,12 +1,12 @@
 use dope_sys::{
     Errno, kernel, memory, probe,
     probe::{accept, receive, session},
-    ring::create,
+    ring::{cqe::flags::Buffer, create},
 };
 
 use crate::{
     Admission, Setup, Unsupported, Update, error,
-    reactor::cq::{Capacity, Length, flags::Buffer},
+    reactor::cq::{Capacity, Length},
 };
 
 type Inspected<P, O, N, C> = session::Checked<

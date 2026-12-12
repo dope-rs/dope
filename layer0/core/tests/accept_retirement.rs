@@ -81,7 +81,7 @@ fn pending_accept_identity() {
         .with_files(settings::FileSlots::fixed::<1, 16>());
     let mut reports = Reports::new(config, [<KeyTag<0, kind::Accept> as Tag>::ROUTE]);
     Executor((), config)
-        .try_run(&mut reports, |core| {
+        .try_run(&mut reports, |core, _: &mut (), _| {
             let driver = core.split().1;
             let target = driver
                 .driver_ref()
@@ -235,7 +235,7 @@ fn terminal_accept_identity() {
         .with_files(settings::FileSlots::fixed::<1, 16>());
     let mut reports = Reports::new(config, [<KeyTag<0, kind::Accept> as Tag>::ROUTE]);
     Executor((), config)
-        .try_run(&mut reports, |core| {
+        .try_run(&mut reports, |core, _: &mut (), _| {
             let driver = core.driver();
             let target = driver
                 .driver_ref()
@@ -408,7 +408,7 @@ fn installed_owner_retires() {
         .with_files(settings::FileSlots::fixed::<1, 16>());
     let mut reports = Reports::new(config, [<KeyTag<0, kind::Accept> as Tag>::ROUTE]);
     Executor((), config)
-        .try_run(&mut reports, |core| {
+        .try_run(&mut reports, |core, _: &mut (), _| {
             let driver = core.driver();
             let [first, second] = [0_u16, 1].map(|index| {
                 driver

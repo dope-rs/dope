@@ -5,12 +5,15 @@ use dope_sys::{
     io::{Close, reactor::complete},
     memory,
     memory::buffer::provided::Producer as _,
-    ring::enter::{Poll, Progress},
+    ring::{
+        cqe,
+        enter::{Poll, Progress},
+    },
 };
 use o3::base::num::bounded;
 
 use crate::reactor::{
-    buffers, cq, mappings, ring,
+    buffers, mappings, ring,
     ring::enter::{self, Enter, Timeout},
     sq,
 };
@@ -31,7 +34,7 @@ impl<T: complete::raw::Token, L: memory::raw::Receive> Ready<T, L> {
         self.owner.publish();
     }
 
-    pub fn pop(&mut self) -> Option<cq::Entry<T>> {
+    pub fn pop(&mut self) -> Option<cqe::Cqe<T>> {
         self.owner.pop()
     }
 

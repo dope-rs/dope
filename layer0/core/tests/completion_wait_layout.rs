@@ -27,7 +27,7 @@ fn registries_use_backing() {
     const LANE_BYTES: usize = 16;
 
     Executor((), settings::Config::default())
-        .try_clean(|core| {
+        .try_clean(|core, _: &mut (), _| {
             let driver = core.driver();
             let driver = driver.driver_ref();
             let (fanout, alloc) = Tracker::usage(|| Set::try_new(driver, CAPACITY));

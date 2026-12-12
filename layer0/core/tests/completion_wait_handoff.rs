@@ -23,7 +23,7 @@ use dope_test::harness::Executor;
 #[test]
 fn fifo_cancel_and_alloc() {
     Executor((), settings::Config::default())
-        .try_clean(|core| {
+        .try_clean(|core, _: &mut (), _| {
             let driver = core.driver();
 
             let driver = driver.driver_ref();
@@ -81,7 +81,7 @@ fn fifo_cancel_and_alloc() {
 #[test]
 fn foreign_keeps_owner() {
     Executor((), settings::Config::default())
-        .try_clean(|core| {
+        .try_clean(|core, _: &mut (), _| {
             let driver = core.driver();
 
             let driver = driver.driver_ref();
@@ -139,7 +139,7 @@ fn foreign_keeps_owner() {
 #[test]
 fn drain_keeps_grants() {
     Executor((), settings::Config::default())
-        .try_clean(|core| {
+        .try_clean(|core, _: &mut (), _| {
             let (_, life, schedule) = core.split();
             let turn = schedule.begin();
             let driver = life.context();

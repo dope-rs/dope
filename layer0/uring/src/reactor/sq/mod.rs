@@ -9,10 +9,10 @@ pub(crate) use submit::Submit;
 
 mod borrowed;
 mod entry;
-mod fixed;
+pub mod fixed;
 mod flags;
 mod owned;
-pub(crate) mod raw;
+pub mod raw;
 mod source;
 mod submit;
 

@@ -87,7 +87,7 @@ impl Set {
             mode: cell::Cell::new(Mode::IdleA),
             cursors: [const { cell::Cell::new(FIRST) }; 2],
         };
-        let cells = array::raw::Block::try_new(extent, state)?.repeat_with(cell::Cell::default);
+        let cells = array::raw::Fill::new(array::raw::Block::try_new(extent, state)?).blank();
         Ok(Self { cells })
     }
 

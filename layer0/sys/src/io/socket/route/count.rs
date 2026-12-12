@@ -40,6 +40,13 @@ impl Count {
         self.0.get()
     }
 
+    pub const fn after(self, index: Index) -> Index {
+        match self.index(index.0.wrapping_add(1)) {
+            Some(next) => next,
+            None => Index::ZERO,
+        }
+    }
+
     /// Iterates every index proved to belong to this dense domain.
     pub fn indices(self) -> impl ExactSizeIterator<Item = Index> + DoubleEndedIterator {
         (0..self.encode()).map(|index| Index(index as u8))

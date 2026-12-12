@@ -1,4 +1,5 @@
 mod feature;
+pub mod inspect;
 
 pub use feature::Feature;
 

@@ -30,15 +30,11 @@ pub struct Directory<F: FnOnce(Result<(), Error>)> {
 }
 
 impl<F: FnOnce(Result<(), Error>)> Directory<F> {
-    pub fn try_new(tag: &str, report: F) -> Result<Self, Error> {
-        Self::try_with(Path::new("/tmp"), tag, report)
-    }
-
     pub fn try_with(base: &Path, tag: &str, report: F) -> Result<Self, Error> {
         let nonce = time::SystemTime::now()
             .duration_since(time::UNIX_EPOCH)
             .map_err(Error::Time)?
-            .as_nanos();
+            .subsec_nanos();
         let pid = process::id();
         for attempt in 0..CREATE_ATTEMPTS {
             let path = base.join(format!("dt-{tag}-{pid:x}-{nonce:x}-{attempt:x}"));

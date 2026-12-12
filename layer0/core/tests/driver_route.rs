@@ -200,9 +200,7 @@ fn queue_layout_resolves() {
     );
     assert!((settings::Config::default().queue_layout()) == (QueueLayout::fixed::<1024, 2048>()));
     assert!(
-        (settings::Config::for_profile::<profile::Datagram<2, 8>>()
-            .with_domains(settings::Domain::ONE)
-            .queue_layout())
+        (settings::Config::for_profile::<profile::Datagram<2, 8>>().queue_layout())
             == (QueueLayout::fixed::<256, 1024>())
     );
 }
@@ -211,9 +209,7 @@ fn queue_layout_resolves() {
 fn keeps_completion_policy() {
     assert!((settings::Config::default().progress()) == (settings::Progress::Prompt));
     assert!(
-        (settings::Config::for_profile::<profile::Datagram<2, 8>>()
-            .with_domains(settings::Domain::ONE)
-            .progress())
+        (settings::Config::for_profile::<profile::Datagram<2, 8>>().progress())
             == (settings::Progress::Prompt)
     );
     assert!((settings::Config::for_profile::<Prompt>().progress()) == (settings::Progress::Prompt));
@@ -252,23 +248,37 @@ fn keeps_schedule_capacity() {
     assert!((changed.ready()) == (layout.ready()));
     assert!((changed.timers()) == (Slots::ZERO));
     assert!(
-        (settings::Config::for_profile::<profile::Datagram<2, 8>>()
-            .with_domains(settings::Domain::ONE)
-            .schedule())
+        (settings::Config::for_profile::<profile::Datagram<2, 8>>().schedule())
             == (Schedule::DEFAULT)
     );
 }
 
 #[test]
 fn rejects_ready_overflow() {
-    use std::cell::Cell;
+    use std::{cell::Cell, convert::Infallible};
 
     use dope_core::{
-        driver::{life::creation, route::KeyTag, settings::claim},
+        driver::{
+            life::{Core, creation},
+            route::KeyTag,
+            settings::claim,
+            storage::Loan,
+        },
         executor::{Build as _, Kind},
     };
     use dope_test::reclaim::Events;
+    use o3::base::cell::region;
     use slots::Slots;
+
+    fn mark<'d>(
+        called: &Cell<bool>,
+        _: Loan<'_, '_, 'd, ()>,
+        _: &mut Core<'_, 'd, (), Events>,
+        _: &'d mut (),
+        _: region::Seed<'d, ((), ())>,
+    ) {
+        called.set(true);
+    }
 
     let config = claim::Needs::new()
         .include(
@@ -277,8 +287,7 @@ fn rejects_ready_overflow() {
         )
         .expect("stream claim")
         .resolve::<profile::Datagram<2, 8>>()
-        .expect("stream plan")
-        .with_domains(settings::Domain::ONE);
+        .expect("stream plan");
     let ready = Slots::fixed::<{ u32::MAX - 16 - 2 }>();
     let layout = settings::Schedule::new(ready, config.schedule().timers());
     let expected = Config::ReadyCapacity {
@@ -289,11 +298,19 @@ fn rejects_ready_overflow() {
     };
     let config = config.set_schedule(layout);
     let called = Cell::new(false);
-    ().run(config, (), (), &mut Events::default(), |(), _, _| called.set(true), |result| {
-        assert!(matches!(result, Err(creation::Cause::Create(Kind::Refused(Refused::Plan(actual)))) if *actual == expected));
-    });
-    assert!(!called.get());
     let mut place = Place::default();
+    {
+        let built = ()
+            .try_build(config, &mut place)
+            .map(|native| native.run((), &called, mark, &mut Events::default()));
+        let result = built
+            .as_ref()
+            .map_err(|error| creation::Cause::<Infallible>::Create(error.kind()));
+        assert!(
+            matches!(result, Err(creation::Cause::Create(Kind::Refused(Refused::Plan(actual)))) if *actual == expected)
+        );
+    }
+    assert!(!called.get());
     let seed = Seed::acquire().expect("driver seed");
     assert!(matches!(
         Generation::try_seed(config, seed, &mut place),

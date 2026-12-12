@@ -3,6 +3,7 @@ use std::num::NonZero;
 use dope_core::driver::settings;
 use o3::base::num::Epoch;
 use o3::{
+    base::cell::region,
     depot,
     depot::queue::resident::{self, fifo::Scope},
 };
@@ -24,7 +25,7 @@ use crate::common::wake::{ONE_LANE, THREE_LANES, TWO_LANES};
 #[test]
 fn cancel_wakes_successor() {
     Executor((), settings::Config::default())
-        .try_clean(|core| {
+        .try_clean(|core, _: &mut (), _| {
             let driver = core.driver();
 
             let driver = driver.driver_ref();
@@ -41,7 +42,9 @@ fn cancel_wakes_successor() {
                 .ready()
                 .make_slot(target_b)
                 .expect("second ready slot");
-            queue::Queue::try_with(driver, 2, TWO_LANES, (), |_, queue| {
+            region::Seed::scope(&mut (), |seed, ()| {
+                let queue = queue::Queue::try_new(driver, 2, Scope::new(seed, TWO_LANES))
+                    .expect("scoped queue");
                 let lane = queue.try_index(1).expect("second lane");
                 assert!(matches!(
                     queue.try_index(2),
@@ -63,8 +66,7 @@ fn cancel_wakes_successor() {
                 assert!(matches!(queue.cancel(&mut first), wake::Once::Empty));
                 assert!(matches!(queue.cancel(&mut second), wake::Once::Empty));
                 assert!(!driver.ready().has_ready());
-            })
-            .expect("scoped queue");
+            });
         })
         .expect("native retirement");
 }
@@ -72,7 +74,7 @@ fn cancel_wakes_successor() {
 #[test]
 fn lanes_keep_fifo() {
     Executor((), settings::Config::default())
-        .try_clean(|core| {
+        .try_clean(|core, _: &mut (), _| {
             let driver = core.driver();
 
             let driver = driver.driver_ref();
@@ -128,7 +130,7 @@ fn lanes_keep_fifo() {
 #[test]
 fn next_is_round_robin() {
     Executor((), settings::Config::default())
-        .try_clean(|core| {
+        .try_clean(|core, _: &mut (), _| {
             let driver = core.driver();
 
             let driver = driver.driver_ref();
@@ -176,7 +178,7 @@ fn next_is_round_robin() {
 #[test]
 fn wake_reserves_rearm() {
     Executor((), settings::Config::default())
-        .try_clean(|core| {
+        .try_clean(|core, _: &mut (), _| {
             let driver = core.driver();
 
             let driver = driver.driver_ref();
@@ -233,7 +235,7 @@ fn wake_reserves_rearm() {
 #[test]
 fn failed_move_keeps_owner() {
     Executor((), settings::Config::default())
-        .try_clean(|core| {
+        .try_clean(|core, _: &mut (), _| {
             let driver = core.driver();
 
             let driver = driver.driver_ref();
@@ -276,7 +278,7 @@ fn failed_move_keeps_owner() {
 #[test]
 fn hot_path_has_no_alloc() {
     Executor((), settings::Config::default())
-        .try_clean(|core| {
+        .try_clean(|core, _: &mut (), _| {
             let driver = core.driver();
 
             let driver = driver.driver_ref();

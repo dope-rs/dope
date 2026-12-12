@@ -31,7 +31,7 @@ pub(in crate::io::fd::domain) struct Rows {
 impl Rows {
     pub(super) fn try_new(capacity: table::Capacity) -> Result<Self, alloc::Error> {
         Ok(Self {
-            storage: array::raw::Block::try_new(capacity, ())?.repeat_with(Default::default),
+            storage: array::raw::Fill::new(array::raw::Block::try_new(capacity, ())?).blank(),
             thread: ThreadBound::NEW,
         })
     }

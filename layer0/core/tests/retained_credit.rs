@@ -16,7 +16,7 @@ use o3::base::num::Epoch;
 #[test]
 fn take_keeps_ready() {
     Executor((), settings::Config::default())
-        .try_clean(|core| {
+        .try_clean(|core, _: &mut (), _| {
             let driver = core.driver();
             let site = driver.driver_ref();
             let target = site
@@ -74,7 +74,7 @@ fn take_keeps_ready() {
 #[test]
 fn revoke_keeps_ready() {
     Executor((), settings::Config::default())
-        .try_clean(|core| {
+        .try_clean(|core, _: &mut (), _| {
             let driver = core.driver();
             let site = driver.driver_ref();
             let target = site
@@ -118,7 +118,7 @@ fn detach_keeps_ready() {
     use common::contract::credits;
     use dope_core::executor::session;
     Executor((), settings::Config::default())
-        .try_clean(|core| {
+        .try_clean(|core, _: &mut (), _| {
             let site = core.driver().driver_ref();
             let target = site
                 .targets::<KeyTag<0>>()

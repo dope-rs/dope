@@ -1,5 +1,5 @@
 use dope_core::driver::settings::Config;
-use o3::base::num::Epoch;
+use o3::base::{cell::region, num::Epoch};
 use std::{
     cell::Cell,
     env::consts,
@@ -10,9 +10,11 @@ use std::{
 
 use dope_core::{
     driver::{
+        life::{Core, domain::Place},
         retained::flight,
         route::{KeyTag, Tag, indices::SlotIndex},
         settings::FileSlots,
+        storage::Loan,
     },
     executor::{Build as _, session::PROPAGATE},
     io::{datagram, fd::handles::Descriptor, socket::install::Install},
@@ -40,128 +42,129 @@ static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
 fn routes_packets() {
-    let drive = |group: &mut datagram::Group, packets: Vec<Packet>, retire: bool| {
-        let input = (
-            group.local_addr(),
-            group.entries().collect::<Vec<_>>(),
-            packets,
-            retire,
-        );
+    fn routed<'env, 'd>(
+        (group, packets, retire): (&'env mut datagram::Group, Vec<Packet>, bool),
+        _: Loan<'_, '_, 'd, ()>,
+        core: &mut Core<'env, 'd, (), Reports<1>>,
+        _: &'d mut (),
+        _: region::Seed<'d, ((), ())>,
+    ) {
+        let addr = group.local_addr();
+        let (_, context, _) = core.split();
+        let slots = context
+            .context()
+            .storage()
+            .try_flights(flight::Need::<KeyTag<7>>::new(
+                flight::Capacity::fixed::<4>(),
+            ))
+            .expect("receive flights")
+            .slots();
+        let mut sockets = Vec::new();
+        for (index, lease) in group.entries() {
+            let (socket, local) =
+                Install::adopt_routed(context.context(), lease).expect("routed adoption");
+            assert_eq!(local, addr);
+            if retire && index == count::Index::ZERO {
+                context.release(Descriptor::from(socket));
+                continue;
+            }
+            let target = context
+                .driver_ref()
+                .targets::<KeyTag<7>>()
+                .bind(
+                    SlotIndex::try_from(index.into_raw() as u32).expect("route slot"),
+                    Epoch::INITIAL,
+                )
+                .operation();
+            drop(
+                slots
+                    .recv_dgram(context.context(), &socket, target)
+                    .expect("receive admission"),
+            );
+            sockets.push(socket);
+        }
+        let loopback = if addr.is_ipv4() {
+            net::SocketAddr::from(([127, 0, 0, 1], 0))
+        } else {
+            net::SocketAddr::from((net::Ipv6Addr::LOCALHOST, 0))
+        };
+        let senders = [(); 2].map(|()| {
+            let socket = net::UdpSocket::bind(loopback).expect("sender");
+            socket.set_broadcast(true).expect("broadcast sender");
+            socket
+        });
+        let output = Cell::new(None);
+        let seen = Cell::new(0);
+        PROPAGATE
+            .run(
+                core,
+                Received {
+                    sockets,
+                    packet: &output,
+                    seen: &seen,
+                },
+                (),
+                |app| {
+                    for packet in packets {
+                        for sender in &senders {
+                            let mut address = loopback;
+                            if packet.broadcast {
+                                address.set_ip([127, 255, 255, 255].into());
+                            }
+                            address.set_port(addr.port());
+                            sender
+                                .send_to(&packet.bytes, address)
+                                .expect("send datagram");
+                            seen.set(0);
+                            app.drive(
+                                Duration::from_secs(1),
+                                Window {
+                                    seen: &seen,
+                                    deadline: Instant::now() + Duration::from_millis(100),
+                                },
+                            )
+                            .expect("routed receive window");
+                            assert_eq!(
+                                seen.get(),
+                                usize::from(packet.worker.is_some()),
+                                "missing or duplicate packet"
+                            );
+                            if let Some((worker, decoded)) = output.take() {
+                                assert_eq!(packet.worker, Some(worker), "wrong worker");
+                                let (source, payload) = match decoded {
+                                    datagram::Decoded::Packet { source, payload } => {
+                                        Ok((source, payload))
+                                    }
+                                    other => Err(mem::discriminant(&other)),
+                                }
+                                .expect("complete datagram");
+                                assert_eq!(source, sender.local_addr().expect("sender address"));
+                                assert_eq!(payload.as_ref(), packet.bytes);
+                            }
+                        }
+                    }
+                },
+            )
+            .expect("routed owner retirement");
+    }
+
+    fn drive(group: &mut datagram::Group, packets: Vec<Packet>, retire: bool) {
         let config = Config::for_profile::<profile::Datagram<4, 512>>()
             .with_files(FileSlots::fixed::<0, 4>());
         let mut reports = Reports::new(config, [<KeyTag<7> as Tag>::ROUTE]);
-        ().run(
-            config,
-            (),
-            input,
-            &mut reports,
-            |(addr, entries, packets, retire), _, core| {
-                let (_, context, _) = core.split();
-                let slots = context
-                    .context()
-                    .storage()
-                    .try_flights(flight::Need::<KeyTag<7>>::new(
-                        flight::Capacity::fixed::<4>(),
-                    ))
-                    .expect("receive flights")
-                    .slots();
-                let mut sockets = Vec::new();
-                for (index, lease) in entries {
-                    let (socket, local) =
-                        Install::adopt_routed(context.context(), lease).expect("routed adoption");
-                    assert_eq!(local, addr);
-                    if retire && index == count::Index::ZERO {
-                        context.release(Descriptor::from(socket));
-                        continue;
-                    }
-                    let target = context
-                        .driver_ref()
-                        .targets::<KeyTag<7>>()
-                        .bind(
-                            SlotIndex::try_from(index.into_raw() as u32).expect("route slot"),
-                            Epoch::INITIAL,
-                        )
-                        .operation();
-                    drop(
-                        slots
-                            .recv_dgram(context.context(), &socket, target)
-                            .expect("receive admission"),
-                    );
-                    sockets.push(socket);
-                }
-                let loopback = if addr.is_ipv4() {
-                    net::SocketAddr::from(([127, 0, 0, 1], 0))
-                } else {
-                    net::SocketAddr::from((net::Ipv6Addr::LOCALHOST, 0))
-                };
-                let senders = [(); 2].map(|()| {
-                    let socket = net::UdpSocket::bind(loopback).expect("sender");
-                    socket.set_broadcast(true).expect("broadcast sender");
-                    socket
-                });
-                let output = Cell::new(None);
-                let seen = Cell::new(0);
-                PROPAGATE
-                    .run(
-                        core,
-                        Received {
-                            sockets,
-                            packet: &output,
-                            seen: &seen,
-                        },
-                        (),
-                        |app| {
-                            for packet in packets {
-                                for sender in &senders {
-                                    let mut address = loopback;
-                                    if packet.broadcast {
-                                        address.set_ip([127, 255, 255, 255].into());
-                                    }
-                                    address.set_port(addr.port());
-                                    sender
-                                        .send_to(&packet.bytes, address)
-                                        .expect("send datagram");
-                                    seen.set(0);
-                                    app.drive(
-                                        Duration::from_secs(1),
-                                        Window {
-                                            seen: &seen,
-                                            deadline: Instant::now() + Duration::from_millis(100),
-                                        },
-                                    )
-                                    .expect("routed receive window");
-                                    assert_eq!(
-                                        seen.get(),
-                                        usize::from(packet.worker.is_some()),
-                                        "missing or duplicate packet"
-                                    );
-                                    if let Some((worker, decoded)) = output.take() {
-                                        assert_eq!(packet.worker, Some(worker), "wrong worker");
-                                        let (source, payload) = match decoded {
-                                            datagram::Decoded::Packet { source, payload } => {
-                                                Ok((source, payload))
-                                            }
-                                            other => Err(mem::discriminant(&other)),
-                                        }
-                                        .expect("complete datagram");
-                                        assert_eq!(
-                                            source,
-                                            sender.local_addr().expect("sender address")
-                                        );
-                                        assert_eq!(payload.as_ref(), packet.bytes);
-                                    }
-                                }
-                            }
-                        },
-                    )
-                    .expect("routed owner retirement");
-            },
-            |native| native.expect("routed retirement"),
-        );
+        let mut place = Place::default();
+        let native =
+            ().try_build(config, &mut place)
+                .map_err(|error| format!("{:?}", error.kind()))
+                .expect("routed setup");
+        native
+            .run((), (group, packets, retire), routed, &mut reports)
+            .map_err(|error| error.failure())
+            .expect("routed retirement");
         for event in reports.events().expect("valid reclamation") {
             assert!(Canceled.matches(event), "{event:?}");
         }
-    };
+    }
     let count = count::Count::try_from(2).expect("route count");
     let prefix = PrefixPlan::fixed::<31, 0xc0, 0x14, 0x16>();
     for framing in [None, Some(prefix)] {
@@ -251,11 +254,12 @@ fn routes_packets() {
     let mut tail = [0xa5; 20];
     tail[19] = 0xa4;
     for (width, workers, boot) in [
-        (2_u16, [Some(1), Some(1), Some(1), Some(0)], boot),
-        (3, [Some(1), Some(1), Some(2), Some(0)], boot),
+        (2_u16, [Some(0); 4], boot),
+        (3, [Some(0); 4], boot),
+        (4, [Some(0); 4], boot),
         (
             2,
-            [Some(1), None, None, None],
+            [Some(0), None, None, None],
             Bootstrap::fixed::<1, 1, 0xe0, 0xc0, 8, 8>(),
         ),
     ] {
@@ -295,7 +299,7 @@ fn routes_packets() {
                 (0xe0, 1, &cid[..8], None, 0),
                 (0xc0, 1, &cid[..7], None, 0),
                 (0xc0, 1, &cid[..21], None, 0),
-                (0xc0, 1, &cid[..20], None, 2),
+                (0xc0, 1, &cid[..20], workers[2], 2),
                 (0x80, 2, &cid[..0], None, 3),
             ] {
                 let mut packet = [0; 293];

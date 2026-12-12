@@ -71,7 +71,7 @@ impl Dir {
 
 impl fd::AsFd for Dir {
     fn as_fd(&self) -> fd::BorrowedFd<'_> {
-        self.inner.get().as_fd()
+        self.inner.as_fd()
     }
 }
 

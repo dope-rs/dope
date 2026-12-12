@@ -1,7 +1,6 @@
 use std::ops::ControlFlow;
 
-use dope_sys::table::token::{self, Codec, Tuning as _};
-use o3::base::num::bounded;
+use dope_sys::table::token::Codec;
 
 use crate::{driver::Key, reactor::sq};
 
@@ -12,10 +11,4 @@ pub trait Progress<T: Codec> {
     fn has_pending(&self) -> bool;
     fn cancel_all(&mut self);
     fn cancel_at(&mut self, slot: sq::Fixed, target: Option<Key<T>>) -> ControlFlow<()>;
-}
-
-pub(crate) fn token<T: Codec>(slot: sq::Fixed) -> T::Tuning {
-    let index: <T::Context as token::Context>::Slot =
-        bounded::raw::U32::clamp(slot.index() as usize).into();
-    T::Tuning::new(index)
 }

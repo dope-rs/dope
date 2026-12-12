@@ -2,12 +2,16 @@ use std::{mem::MaybeUninit, net, os::fd};
 
 use dope_sys::{
     Errno,
-    io::socket::{Fresh, addr},
+    io::socket::{Domain, Fresh, Prepare, addr, option::Source as _},
 };
 
 use crate::{
     Backend,
-    io::socket::{BindError, Prepared, StreamSpec, addr::prepared},
+    io::socket::{
+        self, Bind, BindError, Config, Prepared, StreamSpec,
+        addr::prepared,
+        install::{Error, Operation},
+    },
 };
 
 #[derive(Clone, Copy)]
@@ -17,35 +21,43 @@ pub struct Inet {
 
 /// An affine TCP listener retaining its established role and local address.
 #[must_use]
-pub struct Listener {
+pub struct Listener<F: Prepared = Inet> {
     fd: Fresh<Backend>,
-    local_addr: net::SocketAddr,
+    local: F::Local,
 }
 
 impl Listener {
     /// Creates a listening TCP socket before it is transferred to a driver.
     pub fn bind(addr: net::SocketAddr) -> Result<Self, BindError> {
-        let address = Inet::from(&addr);
-        let fd = Fresh::open(address.native.domain()).map_err(BindError::Socket)?;
-        fd.bind(address.native.as_addr()).map_err(BindError::Bind)?;
-        fd.listen().map_err(BindError::Listen)?;
+        let fd = Self::open(&Inet::from(&addr))?;
         let local = fd
             .local(&mut addr::Storage::empty())
             .map_err(BindError::LocalAddress)?
             .into_std()
             .map_err(BindError::Address)?;
-        Ok(Self {
-            fd,
-            local_addr: local,
-        })
+        Ok(Self { fd, local })
+    }
+}
+
+impl<F: Prepared> Listener<F> {
+    pub(in crate::io::socket) fn open(address: &F) -> Result<Fresh<Backend>, BindError> {
+        let fd = Fresh::open(address.stream_spec().domain()).map_err(BindError::Socket)?;
+        fd.bind(address.view().native())
+            .map_err(BindError::Bind)?;
+        fd.listen().map_err(BindError::Listen)?;
+        Ok(fd)
     }
 
-    pub const fn local_addr(&self) -> net::SocketAddr {
-        self.local_addr
+    pub(in crate::io::socket) const fn new(fd: Fresh<Backend>, local: F::Local) -> Self {
+        Self { fd, local }
     }
 
-    pub(in crate::io::socket) fn into_parts(self) -> (Fresh<Backend>, net::SocketAddr) {
-        (self.fd, self.local_addr)
+    pub const fn local_addr(&self) -> F::Local {
+        self.local
+    }
+
+    pub(in crate::io::socket) fn into_parts(self) -> (Fresh<Backend>, F::Local) {
+        (self.fd, self.local)
     }
 }
 
@@ -66,9 +78,18 @@ impl From<&net::SocketAddr> for Inet {
     }
 }
 
-impl prepared::Sealed for Inet {}
+impl prepared::Sealed for Inet {
+    fn local(
+        &self,
+        fd: fd::BorrowedFd<'_>,
+    ) -> Result<Result<net::SocketAddr, addr::Error>, addr::Local<Errno>> {
+        Ok(prepared::View::local(fd, &mut addr::Storage::empty())?.into_std())
+    }
+}
 
 impl Prepared for Inet {
+    type Local = net::SocketAddr;
+
     fn view(&self) -> prepared::View<'_> {
         prepared::View(self.native.as_addr())
     }
@@ -77,6 +98,41 @@ impl Prepared for Inet {
         StreamSpec(self.native.domain())
     }
 }
+
+impl<const UNFRAGMENTED: bool> prepared::Open<Config<UNFRAGMENTED>> for Inet {
+    type Tuning = Option<<Backend as Prepare>::Fast>;
+
+    fn admit(config: &Config<UNFRAGMENTED>) -> Result<Self::Tuning, Error> {
+        Backend::fast_open(config.fast_open().map(Into::into))
+            .map_err(|error| Error::FastOpen(error.0))
+    }
+
+    fn tune(
+        &self,
+        fd: fd::BorrowedFd<'_>,
+        config: &Config<UNFRAGMENTED>,
+        fast: Self::Tuning,
+    ) -> Result<(), Error> {
+        socket::try_reuse(fd, config).map_err(Error::reuse)?;
+        if UNFRAGMENTED {
+            Backend::dont_frag(fd, matches!(self.native.domain(), Domain::Inet6))
+                .map_err(|errno| Error::syscall(Operation::DontFragment, errno))?;
+        }
+        hasten(fd, fast)
+    }
+}
+
+fn hasten<F>(fd: fd::BorrowedFd<'_>, fast: Option<F>) -> Result<(), Error>
+where
+    Backend: Prepare<Fast = F>,
+{
+    if let Some(fast) = fast {
+        Backend::set_fast(fd, fast).map_err(|errno| Error::syscall(Operation::FastOpen, errno))?;
+    }
+    Ok(())
+}
+
+impl<const UNFRAGMENTED: bool> Bind<Config<UNFRAGMENTED>> for Inet {}
 
 const _: () = assert!(size_of::<Inet>() <= 32);
 

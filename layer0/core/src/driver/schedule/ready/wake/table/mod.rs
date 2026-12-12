@@ -1,7 +1,7 @@
-use std::{cell::Cell, marker, mem};
+use std::{cell::Cell, marker, mem, ops};
 
 use o3::{
-    alloc::BoxSliceExt,
+    alloc::array,
     base::marker::ThreadBound,
     depot::{
         self, capacity,
@@ -47,9 +47,18 @@ impl<'d> Table<'d> {
         capacity: usize,
     ) -> Result<Self, resident::Error> {
         let count = capacity::Count::try_from(capacity).map_err(resident::Error::Capacity)?;
-        let entries = Box::try_from_fn(count.get(), |index| {
-            Entry::vacant(resident::raw::Entry::default(), index as u32, u32::MAX)
-        })?;
+        let mut fill = array::raw::Fill::new(array::raw::Block::try_new(count.get(), ())?);
+        let entries = loop {
+            fill = match fill.next() {
+                ops::ControlFlow::Continue(vacant) => {
+                    let index = vacant.index();
+                    let entry =
+                        Entry::vacant(resident::raw::Entry::default(), index as u32, u32::MAX);
+                    vacant.insert(entry)
+                }
+                ops::ControlFlow::Break(block) => break block.into_boxed(),
+            };
+        };
         Ok(Self {
             driver,
             entries,

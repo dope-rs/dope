@@ -35,10 +35,9 @@ static ALLOCATOR: Tracker = Tracker::new();
 #[test]
 fn keeps_next_datagram() {
     type Route = KeyTag<7>;
-    let config = settings::Config::for_profile::<profile::Datagram<3, 8>>()
-        .with_domains(settings::Domain::ONE);
+    let config = settings::Config::for_profile::<profile::Datagram<3, 8>>();
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
-    Executor((), config).try_run(&mut reports, |core| {
+    Executor((), config).try_run(&mut reports, |core, _: &mut (), _| {
         let driver = core.driver();
         let (socket, address) =
             Install::bind_udp(&mut *driver, common::LOCALHOST, common::DATAGRAM)
@@ -129,7 +128,7 @@ fn retires_routed() {
     let config = settings::Config::for_profile::<profile::Datagram<2, 8>>();
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
     Executor((), config)
-        .try_run(&mut reports, |core| {
+        .try_run(&mut reports, |core, _: &mut (), _| {
             let driver = core.driver();
             let (socket, _) = Install::bind_udp(&mut *driver, common::LOCALHOST, common::DATAGRAM)
                 .expect("bind receive socket");

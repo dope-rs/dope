@@ -3,9 +3,10 @@ use std::{cell::Cell, marker, ptr::NonNull, rc::Rc};
 use dope_core::driver::storage;
 use dope_manifold::{app::creation, client::attempt::queue::mailbox};
 use dope_net::tcp::Tcp;
+use dope_test::alloc::Tracker;
 use o3::depot::capacity;
 
-pub struct Collision<'a> {
+pub struct Failing<'a> {
     pub capacity: capacity::Count,
     pub borrowed: &'a Cell<usize>,
     pub local: Rc<()>,
@@ -17,7 +18,7 @@ pub struct Failure<'a> {
     pub local: Rc<()>,
 }
 
-impl storage::Plan for Collision<'_> {
+impl storage::Plan for Failing<'_> {
     type Output<'p, 'd>
         = (
         mailbox::Domain<'d, Tcp, (), ()>,
@@ -55,12 +56,12 @@ impl Drop for Pinned<'_> {
     }
 }
 
-impl<'a> storage::Create for Collision<'a> {
+impl<'a> storage::Create for Failing<'a> {
     type Error = Failure<'a>;
 
     fn try_build<'p, 'd>(
         self,
-        mut context: storage::Context<'_, 'd>,
+        _: storage::Context<'_, 'd>,
     ) -> Result<Self::Output<'p, 'd>, Self::Error>
     where
         Self: 'd,
@@ -71,11 +72,10 @@ impl<'a> storage::Create for Collision<'a> {
             borrowed,
             local,
         } = self;
-        let result = (|| {
-            let first = mailbox::Domain::try_new(capacity, &mut context.reborrow())?;
-            let second = mailbox::Domain::try_new(capacity, &mut context)?;
-            Ok((first, second))
-        })();
+        let result = mailbox::Domain::try_new(capacity).and_then(|first| {
+            Tracker::fail_after(0, || mailbox::Domain::try_new(capacity))
+                .map(|second| (first, second))
+        });
         result.map_err(|cause| Failure {
             cause,
             borrowed,

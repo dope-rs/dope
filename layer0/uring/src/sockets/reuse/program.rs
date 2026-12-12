@@ -1,20 +1,12 @@
-use dope_sys::io::socket::route::{Plan, count::Index, selector::Bootstrap};
+use dope_sys::io::socket::route::{Plan, count::Index};
 
 const LD_IMM: u16 = 0x00;
 const LD_BYTE: u16 = 0x50;
 const LD_WORD: u16 = 0x40;
-const LD_MEM: u16 = 0x60;
 const LD_LEN: u16 = 0x80;
 const LDX_IMM: u16 = 0x01;
-const LDX_MEM: u16 = 0x61;
-const ST: u16 = 0x02;
-const STX: u16 = 0x03;
 const SUB_X: u16 = 0x1c;
-const MUL: u16 = 0x24;
 const AND: u16 = 0x54;
-const MOD: u16 = 0x94;
-const XOR: u16 = 0xa4;
-const XOR_X: u16 = 0xac;
 const JA: u16 = 0x05;
 const JEQ: u16 = 0x15;
 const JGT: u16 = 0x25;
@@ -22,9 +14,8 @@ const JGE: u16 = 0x35;
 const JSET: u16 = 0x45;
 const RET: u16 = 0x06;
 const RET_A: u16 = 0x16;
-const TAX: u16 = 0x07;
-const HASH_STEP: usize = 7;
-pub(super) const MAX: usize = 9 + 15 + 18 + Bootstrap::MAX as usize * (HASH_STEP + 2) + 2 + 4;
+const BOOT: usize = 12;
+pub(super) const MAX: usize = 9 + 15 + BOOT + 3;
 pub(super) const EMPTY: libc::sock_filter = step(LD_IMM, 0);
 
 pub(super) fn build(
@@ -51,12 +42,7 @@ pub(super) fn build(
         1
     };
     let boot = shape + 15;
-    let reduce = plan.bootstrap().map_or(boot, |config| {
-        boot + 18
-            + usize::from(config.max().get()) * HASH_STEP
-            + usize::from(config.max().get() - config.min().get()) * 2
-    });
-    let accept = reduce + if plan.bootstrap().is_some() { 2 } else { 0 };
+    let accept = boot + if plan.bootstrap().is_some() { BOOT } else { 0 };
     let drop = accept + if worker.is_some() { 2 } else { 1 };
     let fallback = if plan.bootstrap().is_some() {
         boot
@@ -107,9 +93,9 @@ pub(super) fn build(
         step(JA, link(shape + 14, accept)),
     ]);
     if let Some(config) = plan.bootstrap() {
-        let min = usize::from(config.min().get());
-        let max = usize::from(config.max().get());
-        code[boot..boot + 18].copy_from_slice(&[
+        let min = u32::from(config.min().get());
+        let max = u32::from(config.max().get());
+        code[boot..accept].copy_from_slice(&[
             step(LD_BYTE, u32::from(selector.branch_at())),
             branch(
                 JSET,
@@ -120,45 +106,15 @@ pub(super) fn build(
             ),
             step(LD_WORD, u32::from(config.version_at())),
             branch(JEQ, 0, boot + 3, drop, boot + 4),
-            branch(JEQ, config.version().get(), boot + 4, boot + 7, boot + 5),
-            step(LD_IMM, 0),
-            step(JA, link(boot + 6, accept)),
+            branch(JEQ, config.version().get(), boot + 4, boot + 5, boot + 11),
             step(LD_BYTE, u32::from(selector.branch_at())),
             step(AND, u32::from(config.mask().get())),
-            branch(JEQ, u32::from(config.value()), boot + 9, boot + 10, drop),
+            branch(JEQ, u32::from(config.value()), boot + 7, boot + 8, drop),
             step(LD_BYTE, u32::from(selector.length_at())),
-            branch(JGE, min as u32, boot + 11, boot + 12, drop),
-            branch(JGT, max as u32, boot + 12, drop, boot + 13),
-            step(ST, 0),
-            step(XOR, 0x811c9dc5),
-            step(MUL, 0x01000193),
-            step(ST, 1),
-            step(STX, 2),
+            branch(JGE, min, boot + 9, boot + 10, drop),
+            branch(JGT, max, boot + 10, drop, boot + 11),
+            step(LD_IMM, 0),
         ]);
-        let mut at = boot + 18;
-        for byte in 0..max {
-            code[at..at + HASH_STEP].copy_from_slice(&[
-                step(LD_BYTE, u32::from(selector.set_key()) + byte as u32),
-                step(TAX, 0),
-                step(LD_MEM, 1),
-                step(XOR_X, 0),
-                step(MUL, 0x01000193),
-                step(ST, 1),
-                step(LDX_MEM, 2),
-            ]);
-            at += HASH_STEP;
-            if byte + 1 >= min && byte + 1 < max {
-                code[at] = step(LD_MEM, 0);
-                code[at + 1] = branch(JEQ, byte as u32 + 1, at + 1, reduce, at + 2);
-                at += 2;
-            }
-        }
-        code[reduce] = step(LD_MEM, 1);
-        code[reduce + 1] = if count.is_power_of_two() {
-            step(AND, count - 1)
-        } else {
-            step(MOD, count)
-        };
     }
     match worker {
         None => code[accept] = step(RET_A, 0),

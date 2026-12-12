@@ -32,7 +32,7 @@ pub mod common;
 fn multishot_slot_reuse() {
     let config = Config::for_profile::<profile::Datagram<2, 8>>()
         .with_files(settings::FileSlots::fixed::<1, 2>());
-    Executor::audit(config, [<KeyTag<0, kind::Accept> as Tag>::ROUTE], |core| {
+    Executor::audit(config, [<KeyTag<0, kind::Accept> as Tag>::ROUTE], |core, _: &mut (), _| {
         let driver = core.split().1;
         let target = driver
             .driver_ref()
@@ -149,7 +149,7 @@ fn accepts_owned_fd() {
     type Route = KeyTag<0>;
     let config = Config::for_profile::<profile::Datagram<2, 8>>()
         .with_files(settings::FileSlots::fixed::<0, 1>());
-    Executor::audit(config, [Route::ROUTE], |core| {
+    Executor::audit(config, [Route::ROUTE], |core, _: &mut (), _| {
         let driver = core.split().1;
         let listener = Listener::bind(common::LOCALHOST).expect("listener");
         let (listener, address) =
@@ -291,18 +291,18 @@ fn polls_owned_streams() {
                 .with_files(settings::FileSlots::fixed::<0, 1>()),
         )
         .expect("stream config");
-    Executor::audit(config, [Route::ROUTE], |core| {
+    Executor::audit(config, [Route::ROUTE], |core, _: &mut (), _| {
         let driver = core.split().1;
         let owner = driver.driver_ref();
         let span = Range::<Route>::get(owner).expect("stream range");
-        let listener = match raw::Listener::bind(
+        let (listener, local) = match raw::Listener::bind(
             span,
-            common::LOCALHOST,
+            &socket::Inet::from(&common::LOCALHOST),
             Backlog::fixed::<8>(),
             &socket::Config::default(),
             option::Set::default(),
         ) {
-            Ok(listener) => listener,
+            Ok(bound) => bound,
             Err(raw::BindError::Unsupported) => return,
             Err(error) => panic!("bind: {error:?}"),
         };
@@ -331,7 +331,7 @@ fn polls_owned_streams() {
         ));
         let captured = Cell::new(None);
         let mut peers =
-            [(); 2].map(|()| TcpStream::connect(listener.local_addr()).expect("connect"));
+            [(); 2].map(|()| TcpStream::connect(local).expect("connect"));
         assert!(
             PROPAGATE
                 .run(

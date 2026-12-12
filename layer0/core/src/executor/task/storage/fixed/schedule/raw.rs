@@ -1,6 +1,6 @@
 use std::{
     marker::PhantomData,
-    mem::{ManuallyDrop, MaybeUninit, align_of, size_of},
+    mem::{ManuallyDrop, align_of, size_of},
     pin, ptr,
 };
 
@@ -382,13 +382,12 @@ impl<'plane, 'd, F, T: Copy, Q: Placement<'plane, 'd>> Vacant<'plane, 'd, F, T, 
 
     /// Borrows this original uninitialized backing as one declared final variant.
     /// Its field owner must end before restoration or physical retirement.
-    pub fn borrow<P: Variant<F>>(&mut self) -> slot::raw::Vacant<'_, P::Value> {
+    pub fn borrow<P: Variant<F>>(&mut self) -> slot::Vacant<'_, P::Value> {
         // SAFETY: this vacancy retains the complete original F allocation.
-        let pointer =
-            unsafe { Node::field::<P>(self.parts.0.as_mut_ptr()) }.cast::<MaybeUninit<P::Value>>();
+        let pointer = unsafe { Node::field::<P>(self.parts.0.as_mut_ptr()) };
         // SAFETY: this owner retains the full F extent after the old variant ended.
         // The returned exclusive field loan is bounded by this exact owner borrow.
-        slot::raw::Vacant::new(unsafe { &mut *pointer })
+        unsafe { slot::raw::Adopt::vacant(pointer) }
     }
 
     /// # Safety

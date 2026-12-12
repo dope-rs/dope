@@ -14,7 +14,6 @@ pub struct Config {
     streams: Slots,
     stream_routes: [u32; route::CAPACITY],
     recv: settings::Receive,
-    domains: settings::Domain,
     progress: settings::Progress,
 }
 
@@ -26,7 +25,6 @@ impl Default for Config {
             settings::Schedule::fixed::<{ u16::MAX as u32 - FILES.capacity().raw() }, 65_536>(),
             FILES,
             settings::Receive::fixed::<128, 4096>(),
-            settings::Domain::ZERO,
             settings::Progress::Prompt,
         )
     }
@@ -39,7 +37,6 @@ impl Config {
         schedule: settings::Schedule,
         files: settings::FileSlots,
         recv: settings::Receive,
-        domains: settings::Domain,
         progress: settings::Progress,
     ) -> Self {
         Self {
@@ -49,7 +46,6 @@ impl Config {
             streams: Slots::ZERO,
             stream_routes: [0; route::CAPACITY],
             recv,
-            domains,
             progress,
         }
     }
@@ -125,19 +121,6 @@ impl Config {
         self.recv
     }
 
-    /// Number of stable resident-accounting domains provisioned for one
-    /// generative driver scope.
-    #[must_use]
-    pub const fn domains(&self) -> settings::Domain {
-        self.domains
-    }
-
-    #[must_use]
-    pub const fn with_domains(mut self, domains: settings::Domain) -> Self {
-        self.domains = domains;
-        self
-    }
-
     #[must_use]
     pub const fn with_queues(mut self, queues: settings::QueueLayout) -> Self {
         self.queues = queues;
@@ -159,7 +142,6 @@ impl Config {
                 P::SCHEDULER,
                 P::FILES,
                 P::RECEIVE,
-                P::RESIDENT_DOMAINS,
                 P::COMPLETION_PROGRESS,
             );
             assert!(plan::Plan::try_new(&config).is_ok(), "capacity");

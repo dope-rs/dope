@@ -8,7 +8,7 @@ use dope_runtime::random::Entropy;
 use dope_test::harness::Executor;
 pub mod common;
 
-use dope_core::{driver::Seed, driver::settings};
+use dope_core::driver::Seed;
 use dope_runtime::random;
 
 use crate::common::{
@@ -67,8 +67,8 @@ fn preserves_hash_namespace() {
 
 #[test]
 fn separates_roots() {
-    Executor((), QUIC.with_domains(settings::Domain::ONE))
-        .try_clean(|core| {
+    Executor((), QUIC)
+        .try_clean::<()>(|core, (), _| {
             let local = core.driver();
             let domain = HASH_DOMAIN.instance(0);
             let hash = random::HashState::new(local, domain);

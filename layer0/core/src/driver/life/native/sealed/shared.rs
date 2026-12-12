@@ -1,16 +1,12 @@
-use std::{cell::Cell, num, time};
+use std::{num, time};
 
 use dope_sys::engine;
-use o3::{
-    base::num::Epoch,
-    buffer::{self, storage::provided::native},
-};
+use o3::buffer::{self, storage::provided::native};
 
 use crate::{
     Engine,
     driver::{
         Seed,
-        route::{self, queues},
         schedule::{
             self,
             clock::{timer, timer::heap},
@@ -25,8 +21,6 @@ pub(crate) struct Shared<B = <Engine as engine::Buffer>::Context> {
     pub(in crate::driver) schedule: schedule::State,
     pub(in crate::driver) receive: crate::Permits,
     pub(in crate::driver) buffer: B,
-    pub(in crate::driver) retire: queues::Pending,
-    pub(in crate::driver) generations: [Cell<Option<Epoch>>; route::CAPACITY],
     pub(in crate::driver) sequence: sequence::Owner,
     pub(in crate::driver) timer: heap::raw::Store<time::Instant, slot::Slot, timer::Tag>,
 }

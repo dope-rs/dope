@@ -1,68 +1,77 @@
 mod sealed;
 
-use std::{marker, mem};
-
-use dope_sys::memory::{self, buffer::Pool};
-use o3::buffer::{
-    self,
-    pool::{self, owners, state},
+use crate::Unsupported;
+use dope_sys::memory;
+use o3::{
+    alloc::{self, VecExt as _},
+    base::num::bounded,
+    buffer::{self, bytes::bounded::MAX},
 };
-use sealed::context::Context;
+pub(crate) use sealed::context::Context;
+pub(crate) use sealed::lease::Lease;
 
-#[repr(transparent)]
+type Count = bounded::raw::U32<0, { MAX as u32 }>;
+
 pub struct ReceivePool<L> {
-    inner: pool::Pool<state::Initialized>,
-    layout: marker::PhantomData<fn() -> L>,
+    bytes: Vec<u8>,
+    free: Vec<u16>,
+    layout: L,
 }
 
-impl<L: memory::raw::Layout> Pool for ReceivePool<L> {
-    type Layout = L;
-    type Buffer = Buffer;
-    type Context = Context<L>;
-
-    fn try_new(layout: L) -> Result<(Self, Self::Context), pool::CreateError> {
-        let entries = usize::from(layout.entries().get());
-        let capacity = layout.capacity().get() as usize;
-        let inner = pool::Pool::try_new(entries, capacity)?;
+impl<L: memory::raw::Layout> ReceivePool<L> {
+    pub(crate) fn try_new(layout: L) -> Result<(Self, Context<L>), alloc::Error> {
+        let entries = layout.entries().get();
+        let len = usize::from(entries) * layout.capacity().get() as usize;
+        let mut bytes = Vec::try_new(len)?;
+        bytes.resize(len, 0);
+        let mut free = Vec::try_new(usize::from(entries))?;
+        free.extend((0..entries).rev());
+        let context = Context::new(layout, bytes.as_mut_ptr());
         Ok((
             Self {
-                inner,
-                layout: marker::PhantomData,
+                bytes,
+                free,
+                layout,
             },
-            Context(layout),
+            context,
         ))
     }
 
-    fn take(&self) -> Option<Buffer> {
-        self.inner.acquire().map(Buffer)
+    pub(crate) fn has_free(&self) -> bool {
+        !self.free.is_empty()
+    }
+
+    pub(crate) fn take(&mut self) -> Option<Lease<'_, L>> {
+        let bid = self.free.pop()?;
+        Some(Lease::new(self, bid))
+    }
+
+    pub(crate) fn release(&mut self, buffer: Buffer) {
+        self.free.push(buffer.bid);
     }
 }
 
-/// Initialized storage issued only by an ABI-bounded receive pool.
-#[repr(transparent)]
-pub struct Buffer(pool::Span<owners::Plain, pool::Owned, state::Initialized>);
-
-impl dope_sys::Buffer for Buffer {
+impl dope_sys::Buffer for Unsupported {
     fn output(&mut self) -> buffer::raw::Output<'_> {
-        buffer::raw::Output::from(&mut self.0)
+        match *self {}
     }
 
     fn len(&self) -> usize {
-        self.0.len()
+        match *self {}
     }
 }
 
-const _: () = {
-    assert!(
-        mem::size_of::<Buffer>()
-            == mem::size_of::<pool::Span<owners::Plain, pool::Owned, state::Initialized>>()
-    );
-    assert!(
-        mem::align_of::<Buffer>()
-            == mem::align_of::<pool::Span<owners::Plain, pool::Owned, state::Initialized>>()
-    );
-    assert!(
-        mem::size_of::<Option<Buffer>>()
-            == mem::size_of::<Option<pool::Span<owners::Plain, pool::Owned, state::Initialized>>>()
-    );
-};
+pub struct Buffer {
+    bid: u16,
+    len: Count,
+}
+
+impl Buffer {
+    pub(crate) fn bid(&self) -> u16 {
+        self.bid
+    }
+
+    pub(crate) fn len(&self) -> Count {
+        self.len
+    }
+}

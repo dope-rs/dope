@@ -2,7 +2,7 @@ use std::mem::MaybeUninit;
 
 use dope_sys::thread::{Thread, signal::raw::Receiver as _};
 use dope_uring::Backend;
-use o3::mem::slot::raw::Vacant;
+use o3::mem::slot::Vacant;
 
 #[test]
 fn restores_mask() {

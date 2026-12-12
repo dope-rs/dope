@@ -1,6 +1,5 @@
 use crate::common::{Reported, Shared};
 use dope_core::dope_sys::io::reactor::event::Report;
-use dope_core::driver::storage::{Exhausted, resident::Alloc};
 use dope_core::{
     driver::{life::Lifecycle, route::KeyTag, schedule::Turn, settings::Routes},
     executor,
@@ -10,9 +9,9 @@ use dope_core::{
     },
 };
 use dope_test::harness::observe::Trace;
-use o3::{
-    base::Either,
-    buffer::{resident::Budget, storage::provided::account},
+use o3::buffer::{
+    resident::Budget,
+    storage::provided::{self, account},
 };
 use std::{cell, marker::PhantomData, mem, ops::ControlFlow, pin::Pin};
 
@@ -68,7 +67,8 @@ impl Report for IoReport<'_> {
 pub struct Forgotten<'a, 'd> {
     pub socket: Descriptor<'d>,
     pub count: &'a cell::Cell<usize>,
-    pub account: Option<Result<(Budget<'d>, usize), Either<Exhausted, account::Error>>>,
+    pub budget: Budget<'d, ((), ())>,
+    pub account: Option<Result<usize, account::Error>>,
 }
 
 impl<'d> executor::raw::Layout<'d> for Forgotten<'_, 'd> {
@@ -85,7 +85,7 @@ unsafe impl<'d> executor::raw::App<'d> for Forgotten<'_, 'd> {
         this: Pin<&mut Self>,
         event: Dispatch<'event, 'd, Self::Scope>,
         _: Turn<'_, 'd>,
-        driver: &mut Lifecycle<'d, impl Report<Event = Reported>>,
+        _: &mut Lifecycle<'d, impl Report<Event = Reported>>,
     ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let member = match event.select() {
             Selected::RecvData(member) => member,
@@ -94,8 +94,8 @@ unsafe impl<'d> executor::raw::App<'d> for Forgotten<'_, 'd> {
         let (done, _) = member.take();
         let (_, _, owner) = done.into_batch();
         assert_eq!(owner.as_ref(), b"retained");
-        let result = Self::retain(owner.into(), driver.context().storage().allocator());
         let this = this.get_mut();
+        let result = this.retain(owner.into());
         assert!(this.account.replace(result).is_none());
         this.count.set(this.count.get() + 1);
         ControlFlow::Continue(())
@@ -103,27 +103,25 @@ unsafe impl<'d> executor::raw::App<'d> for Forgotten<'_, 'd> {
 }
 
 impl<'d> Forgotten<'_, 'd> {
-    fn retain(
-        shared: Shared<'d>,
-        alloc: Alloc<'d>,
-    ) -> Result<(Budget<'d>, usize), Either<Exhausted, account::Error>> {
+    fn retain(&self, shared: Shared<'d>) -> Result<usize, account::Error> {
         use dope_core::io::transfer::Length as _;
         use o3::buffer::Residency as _;
 
         let resident = shared.resident();
         assert!(resident >= shared.len().into_raw());
-        let budget = alloc.try_budget(resident).map_err(Either::Left)?;
-        let held = shared.try_get(1..7, &budget).map_err(Either::Right)?;
+        let budget = self.budget;
+        assert_eq!(budget.capacity(), resident);
+        let shared = shared.bill::<provided::raw::Paid<_>>();
+        let held = shared.try_get(1..7, budget)?;
         let alias = held
             .try_clone()
             .map_err(account::Cause::Retain)
-            .map_err(account::Error::Account)
-            .map_err(Either::Right)?;
+            .map_err(account::Error::Account)?;
         assert_eq!(held.resident(), resident);
         assert_eq!(budget.resident(), resident);
         mem::forget(alias);
         mem::forget(held);
         mem::forget(shared);
-        Ok((budget, resident))
+        Ok(resident)
     }
 }

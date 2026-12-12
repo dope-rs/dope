@@ -38,10 +38,12 @@ impl<'event, 'd, T, S: route::Selection> Member<'event, 'd, T, S> {
     pub fn into_slot(self) -> slot::Occupied<'event, T> {
         let event = self.dispatch.event.into_uninit().get_mut().as_mut_ptr();
         // SAFETY: this selected slot transfers its only live payload destructor.
-        unsafe { slot::raw::Vacant::new(&mut (*event.cast::<Payload<T>>()).value).assume_init() }
+        unsafe {
+            slot::raw::Adopt::occupied((&raw mut (*event.cast::<Payload<T>>()).value).cast::<T>())
+        }
     }
 
-    pub fn take(self) -> (T, slot::raw::Vacant<'event, Output<'d>>) {
+    pub fn take(self) -> (T, slot::Vacant<'event, Output<'d>>) {
         let mut vacant = self.dispatch.event.into_uninit();
         let event = vacant.get_mut().as_mut_ptr().cast::<Payload<T>>();
         // SAFETY: the selected value is live and its former owner is disarmed.

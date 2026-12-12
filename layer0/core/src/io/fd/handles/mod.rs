@@ -184,7 +184,7 @@ const _: () = assert!(mem::size_of::<Accepted>() == mem::size_of::<PhysicalSlot>
 const _: () = assert!(
     mem::size_of::<Descriptor<'_>>()
         <= mem::size_of::<
-            Value<provided::raw::Slice<&'static mut [u8], provided::raw::Owner<'static, ()>>>,
+            Value<provided::raw::Slice<&mut [u8], provided::raw::Owner<'_, provided::raw::Open, ()>>>,
         >()
 );
 const _: () =

@@ -1,6 +1,6 @@
 use crate::driver;
 use crate::reactor::op::sockets;
-use dope_sys::engine::ring;
+use dope_sys::{engine::ring, ring::cqe::outcome::Returned};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
 use dope_sys::{
@@ -15,7 +15,7 @@ use dope_sys::{
 use o3::{base::num::Step, buffer::storage::provided::native, depot};
 
 use crate::{
-    Borrowed, Context, Control, Encoded, Engine, Errno, Fifo, Infallible, Observe, Poll, Refused,
+    Borrowed, Control, Encoded, Errno, Fifo, Infallible, Observe, Poll, Refused,
     Released, Removed, Resources, accept, admit, complete, engine, error, fast, file, gso, host,
     kernel, memory, num, option, permit, pipe, record, socket, sq, submit, types,
 };
@@ -94,10 +94,6 @@ impl<C: host::Context, L: memory::raw::Canary, const OPTIONS: usize> ring::Sourc
     };
 }
 
-impl<C: Context> engine::Source<C> for Backend {
-    type Backend = Engine<C>;
-}
-
 impl<C, L> engine::Storage<C, L> for Backend
 where
     C: host::Context,
@@ -119,7 +115,7 @@ impl gso::Source for Backend {
 
 impl kernel::Source for Backend {
     type Install<S: Copy + Eq> = crate::Update;
-    type Returned = error::Returned;
+    type Returned = Returned;
     type Unmap = kernel::Errno<error::Unmap>;
 }
 

@@ -1,15 +1,12 @@
 use crate::{
-    Backend,
+    Backend, Unsupported,
     output::state,
     reactor::{
         Closed, Context, Guard, Key, NativeFault, NativeReport, Owned, Queue, Slot, Slots, State,
         entry::event::Event, input::sealed::registry::Reads, watch,
     },
     sockets::Handle,
-    store::{
-        buffer::{Buffer, ReceivePool},
-        table::Files,
-    },
+    store::{buffer::ReceivePool, table::Files},
 };
 use dope_sys::{
     Errno,
@@ -28,18 +25,16 @@ use dope_sys::{
         request,
         socket::Create,
     },
-    memory::{
-        self,
-        buffer::{Access, Pool as _},
-    },
+    memory::buffer::Access,
     table::{
         self, Files as _, change,
+        closed::{Completed, File},
         reclaim::{self, Item as _, View},
         token::host,
     },
 };
 use o3::{
-    buffer::{self, storage::provided},
+    buffer::storage::provided::native,
     mem::{self, slot},
 };
 use std::{convert::Infallible, mem::MaybeUninit, ops::ControlFlow, task};
@@ -59,7 +54,7 @@ impl<C: ready::Driver> Engine<C> {
         config: config::Build<C>,
     ) -> Result<(Self, Context<C::Receive>), store::Create> {
         let (recv, context) =
-            ReceivePool::try_new(config.receive).map_err(store::Create::Buffer)?;
+            ReceivePool::try_new(config.receive).map_err(store::Create::Allocation)?;
         let reads = Reads::try_new(config.plan).map_err(store::Create::Allocation)?;
         let retries = state::State::try_new(config.plan).map_err(store::Create::Allocation)?;
         let pending = Queue::<C>::try_new(config.capacity).map_err(store::Create::Queue)?;
@@ -88,12 +83,12 @@ impl<C: ready::Driver> Engine<C> {
 
 impl<C: ready::Driver> engine::Buffer for Engine<C> {
     type Layout = C::Receive;
-    type Token = Buffer;
+    type Token = Unsupported;
     type Context = Context<C::Receive>;
-    type Retained = Self::Token;
-    type Arena<T> = provided::raw::Arena<Self::Retained, T, ()>;
+    type Retained = ();
+    type Arena<T> = native::raw::Arena<T>;
     type Root<'d, T>
-        = provided::raw::Root<'d, Self::Retained, T, ()>
+        = native::raw::Root<'d, T>
     where
         T: 'd,
         Self::Retained: 'd;
@@ -118,7 +113,7 @@ where
     C: ready::Driver,
     V: View<Slot = Slot<C>>,
 {
-    type Output = [Closed<C>; 1];
+    type Output = Option<Closed<C>>;
 
     fn retire<'a>(
         &'a mut self,
@@ -134,7 +129,14 @@ where
         };
         let done = self.state.close(slot, &mut self.pending);
         view.commit(pending);
-        task::Poll::Ready([done])
+        task::Poll::Ready(match done {
+            Completed {
+                file: File::Closed(Ok(())),
+                reactor: Ok(()),
+                ..
+            } => None,
+            failed => Some(failed),
+        })
     }
 }
 
@@ -179,12 +181,6 @@ impl<C: ready::Driver> engine::raw::Register for Engine<C> {
             .poll
             .arm_shutdown(source.fd, C::shutdown(source.interest))
             .map_err(register::Error::Register)
-    }
-}
-
-impl<C: ready::Driver> memory::raw::Release<<Self as engine::Buffer>::Token> for Engine<C> {
-    unsafe fn release(&mut self, buffer: <Self as engine::Buffer>::Token) {
-        drop(buffer);
     }
 }
 
@@ -238,8 +234,9 @@ where
                 Physical = Slot<C>,
                 Accepted = <Slots<C> as table::raw::Slots>::Accepted,
             > + AsRef<G>,
-        G: Access<provided::raw::Root<'d, Buffer, B, ()>, F::Exhausted>,
-        B: buffer::raw::Fixed<Buffer> + 'd,
+        G: Access<native::raw::Root<'d, B>, F::Exhausted, Capacity = Limit>,
+        B: native::raw::Context + 'd,
+        Selection: From<native::raw::Index>,
         Creation: From<Create>,
         F::SocketFailure: From<Create>,
         F::Reported: From<Closed<C>>,
@@ -260,18 +257,13 @@ where
         let mut status = ControlFlow::Continue(());
         let mut schedule = sealed::Poll::new(cursor);
         let result = 'turn: loop {
-            let mut before = quota.remaining();
+            let before = quota.remaining();
             if before == 0 {
                 break Ok(());
             }
             let mut step = 0usize;
             while schedule
-                .completions(
-                    &mut sealed::Delivery::borrow(mode),
-                    quota,
-                    &mut step,
-                    &mut before,
-                )
+                .completions(&mut sealed::Delivery::borrow(mode), quota, &mut step)
                 .map_err(Failure::Native)?
             {
                 let start = quota.remaining();
@@ -295,7 +287,7 @@ where
                             take.commit();
                             let keyed = match entry {
                                 complete::Dequeued::Reclaim(done) => {
-                                    if let Err(fault) = delivery.reclaim::<false, B>(done) {
+                                    if let Err(fault) = delivery.reclaim::<false, true, B>(done) {
                                         break 'turn Err(fault);
                                     }
                                     continue 'drain;
@@ -308,10 +300,10 @@ where
                                 }
                             };
                             let Some(flight) = delivery.flight(keyed.ud) else {
-                                delivery.dispose::<false, B>(keyed.ud, keyed.state);
+                                delivery.dispose::<false, true, B>(keyed.ud, keyed.state);
                                 continue 'drain;
                             };
-                            let output = slot::raw::Vacant::new(&mut storage);
+                            let output = slot::Vacant::new(&mut storage);
                             match delivery.resolve::<B>(keyed, flight, output) {
                                 Ok(event) => event,
                                 Err(fault) => break 'turn Err(fault),
@@ -322,7 +314,6 @@ where
                         }
                     }
                 }
-                schedule.resume |= quota.remaining() < start;
             }
             if quota.remaining() == before {
                 break Ok(());
@@ -330,7 +321,7 @@ where
         };
         let backend = sealed::Delivery::borrow(mode).engine;
         let more = !backend.pending.is_empty()
-            || backend.state.reads.can_resume()
+            || backend.state.can_resume()
             || backend.state.has_changes();
         let drain = if more { Drain::Pending } else { Drain::Drained };
         match result {
@@ -378,8 +369,9 @@ where
                 Physical = Slot<C>,
                 Accepted = <Slots<C> as table::raw::Slots>::Accepted,
             > + AsRef<D::Driver<'d>>,
-        D::Driver<'d>: Access<provided::raw::Root<'d, Buffer, B, ()>, F::Exhausted>,
-        B: buffer::raw::Fixed<Buffer> + 'd,
+        D::Driver<'d>: Access<native::raw::Root<'d, B>, F::Exhausted, Capacity = Limit>,
+        B: native::raw::Context + 'd,
+        Selection: From<native::raw::Index>,
         Creation: From<Create>,
         F::SocketFailure: From<Create>,
         F::Reported: From<Closed<C>>,
@@ -387,7 +379,7 @@ where
         PollCause: From<C::PollFailure>,
     {
         let mut delivery = sealed::Delivery::borrow(owner);
-        let reactor = match delivery.engine.state.quiesce() {
+        let reactor = match delivery.engine.state.quiesce::<RESUME>() {
             Ok(()) => None,
             Err(ready::Failures { first, rest }) => {
                 delivery
@@ -402,9 +394,18 @@ where
             }
         };
         let mut done = None;
-        while let Some(entry) = delivery.engine.pending.pop_front() {
-            let (complete::Dequeued::Emit(value) | complete::Dequeued::Reclaim(value)) = entry;
-            if let Err(cause) = delivery.reclaim::<RESUME, B>(value) {
+        loop {
+            let value = match delivery.engine.pending.pop_front() {
+                Some(complete::Dequeued::Emit(value) | complete::Dequeued::Reclaim(value)) => value,
+                None if STOP && !RESUME && reactor.is_none() => {
+                    let Some(value) = delivery.engine.state.cancel() else {
+                        break;
+                    };
+                    value
+                }
+                None => break,
+            };
+            if let Err(cause) = delivery.reclaim::<RESUME, RESUME, B>(value) {
                 done.get_or_insert(cause);
                 delivery.report.report(event::Reclaimed::Fault(cause));
             }

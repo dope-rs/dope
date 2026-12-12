@@ -93,13 +93,13 @@ fn rejects_capacity_early() {
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
 
     Executor((), config)
-        .try_run(&mut reports, |core| {
+        .try_run(&mut reports, |core, _: &mut (), _| {
             let driver = core.driver();
             let config = socket::Config::default();
-            let address = ([127, 0, 0, 1], 0).into();
+            let address = socket::Inet::from(&([127, 0, 0, 1], 0).into());
             let result = Install::bind_stream(
                 &mut *driver,
-                address,
+                &address,
                 socket::Backlog::fixed::<1>(),
                 &config,
                 &mut Default::default(),
@@ -107,7 +107,7 @@ fn rejects_capacity_early() {
             let (listener, bound) = result.expect("bound listener");
             let error = Install::bind_stream(
                 &mut *driver,
-                bound,
+                &socket::Inet::from(&bound),
                 socket::Backlog::fixed::<1>(),
                 &config,
                 &mut Default::default(),
@@ -132,13 +132,13 @@ fn failed_bind_reuses_slots() {
         .with_files(settings::FileSlots::fixed::<0, 1>());
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
     Executor((), config)
-        .try_run(&mut reports, |core| {
+        .try_run(&mut reports, |core, _: &mut (), _| {
             let driver = core.driver();
             for _ in 0..2 {
                 assert!(matches!(
                     Install::bind_stream(
                         &mut *driver,
-                        address,
+                        &socket::Inet::from(&address),
                         socket::Backlog::fixed::<1>(),
                         &socket::Config::default(),
                         &mut Default::default(),
@@ -161,7 +161,7 @@ fn rejects_foreign_creator() {
         [<FrameworkTag<Any> as Tag>::ROUTE, Route::ID.into()],
     );
     Executor((), config)
-        .try_run(&mut reports, |core| {
+        .try_run(&mut reports, |core, _: &mut (), _| {
             let driver = core.driver();
             let flights = driver.try_slots::<Route, 2>().expect("flight fixture");
             let stream = socket::Inet::from(&([127, 0, 0, 1], 9).into()).stream_spec();
@@ -175,7 +175,7 @@ fn rejects_foreign_creator() {
             let _first = handles::Creation::try_new(&mut *driver, &flights, request, stream)
                 .expect("submit first socket creation");
             let mut ready_a = MaybeUninit::uninit();
-            let ready_a = slot::raw::Vacant::new(&mut ready_a).insert(wait_socket(core, own1));
+            let ready_a = slot::Vacant::new(&mut ready_a).insert(wait_socket(core, own1));
 
             let driver = core.driver();
             let own2 = driver
@@ -184,12 +184,12 @@ fn rejects_foreign_creator() {
                 .bind(SlotIndex::from(1_u16), Epoch::INITIAL);
             let request = slots.bind(own2).expect("bind second slot");
             let mut second = MaybeUninit::uninit();
-            let second = slot::raw::Vacant::new(&mut second).insert(
+            let second = slot::Vacant::new(&mut second).insert(
                 handles::Creation::try_new(&mut *driver, &flights, request, stream)
                     .expect("submit second socket creation"),
             );
             let mut ready_b = MaybeUninit::uninit();
-            let ready_b = slot::raw::Vacant::new(&mut ready_b).insert(wait_socket(core, own2));
+            let ready_b = slot::Vacant::new(&mut ready_b).insert(wait_socket(core, own2));
             let (key_a, result_a) = Entry::<_, kind::Socket, Result<_, _>>::consume(ready_a);
             let made_a = result_a.expect("first socket creation");
             let second = handles::CreatedSlot::join(made_a, second, key_a)
@@ -218,7 +218,7 @@ fn drop_waits_for_result() {
         [<FrameworkTag<Any> as Tag>::ROUTE, Route::ID.into()],
     );
     Executor((), config)
-        .try_run(&mut reports, |core| {
+        .try_run(&mut reports, |core, _: &mut (), _| {
             let driver = core.driver();
             let flights = driver.try_slots::<Route, 1>().expect("flight fixture");
             let stream = socket::Inet::from(&([127, 0, 0, 1], 9).into()).stream_spec();
@@ -256,7 +256,7 @@ fn late_owner_joins_close() {
         [<FrameworkTag<Any> as Tag>::ROUTE, Route::ID.into()],
     );
     Executor((), config)
-        .try_run(&mut reports, |core| {
+        .try_run(&mut reports, |core, _: &mut (), _| {
             let driver = core.driver();
             let flights = driver.try_slots::<Route, 1>().expect("flight fixture");
             let stream = socket::Inet::from(&([127, 0, 0, 1], 9).into()).stream_spec();
@@ -289,7 +289,7 @@ fn stale_creator_pins_slot() {
         [<FrameworkTag<Any> as Tag>::ROUTE, Route::ID.into()],
     );
     Executor((), config)
-        .try_run(&mut reports, |core| {
+        .try_run(&mut reports, |core, _: &mut (), _| {
             let driver = core.driver();
             let flights = driver.try_slots::<Route, 1>().expect("flight fixture");
             let stream = socket::Inet::from(&([127, 0, 0, 1], 9).into()).stream_spec();
@@ -333,7 +333,7 @@ fn retiring_waits_close() {
         [<FrameworkTag<Any> as Tag>::ROUTE, Route::ID.into()],
     );
     Executor((), config)
-        .try_run(&mut reports, |core| {
+        .try_run(&mut reports, |core, _: &mut (), _| {
             let driver = core.driver();
             let flights = driver.try_slots::<Route, 1>().expect("flight fixture");
             let stream = socket::Inet::from(&([127, 0, 0, 1], 9).into()).stream_spec();
@@ -347,11 +347,11 @@ fn retiring_waits_close() {
                     .targets::<Route>()
                     .bind(SlotIndex::ZERO, Epoch::INITIAL);
                 let request = slots.bind(owner).expect("bind outbound slot");
-                let creating = slot::raw::Vacant::new(&mut creating).insert(
+                let creating = slot::Vacant::new(&mut creating).insert(
                     handles::Creation::try_new(&mut *driver, &flights, request, stream)
                         .expect("submit socket creation"),
                 );
-                let done = slot::raw::Vacant::new(&mut done).insert(wait_socket(core, owner));
+                let done = slot::Vacant::new(&mut done).insert(wait_socket(core, owner));
                 let (token, outcome) = Entry::<_, kind::Socket, Result<_, _>>::consume(done);
                 let made = outcome.expect("socket creation");
                 handles::CreatedSlot::join(made, creating, token)

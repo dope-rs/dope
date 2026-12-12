@@ -3,12 +3,10 @@ pub mod common;
 use std::{cell, convert::Infallible, iter, rc::Rc, time};
 
 use dope_core::{
-    driver::{
-        life::{creation, domain},
-        result::Refused,
-    },
+    driver::{life::domain, result::Refused},
     platform::affinity::Cpu,
 };
+use dope_manifold::app::creation;
 use dope_runtime::process::{self, control};
 use dope_test::alloc::Tracker;
 use dope_test::harness::Executor;
@@ -18,7 +16,10 @@ use process::failure::{bus, config, create, execute};
 use crate::common::{
     fork::{Owner, Rejected},
     process::{Cancellation, ClosedWatch, Cpus as _, Input, Report, Resources, Watch},
-    runtime::{executor::storage::Collision, topology},
+    runtime::{
+        executor::storage::{Failing, Failure},
+        topology,
+    },
     scenario::{app::Empty, rt::QUIC},
 };
 
@@ -122,25 +123,27 @@ fn reports_startup_failure() {
                 });
             } else {
                 let borrowed = cell::Cell::new(7);
-                let plan = Collision {
+                let plan = Failing {
                     capacity: capacity::Count::new(1),
                     borrowed: &borrowed,
                     local: Rc::new(()),
                 };
                 let mut reported = Report(None);
-                source.run(
-                    topology::PROFILE_CONFIG,
-                    plan,
-                    (),
-                    &mut reported,
-                    |_, _, _| (),
-                    |result| {
-                        assert!(matches!(
-                            result,
-                            Err(creation::Cause::Domain(domain::Cause::Storage(_)))
-                        ))
-                    },
-                );
+                let mut place = domain::Place::default();
+                let native = source
+                    .try_build(topology::PROFILE_CONFIG, &mut place)
+                    .unwrap_or_else(|error| panic!("{:?}", error.kind()));
+                let result = native.try_run(plan, (), |(), _, _, _: &mut (), _| (), &mut reported);
+                assert!(matches!(
+                    result,
+                    Err(domain::Error::Storage(domain::Rejected {
+                        cause: Failure {
+                            cause: creation::Error::Allocation(alloc::Error::Exhausted),
+                            ..
+                        },
+                        ..
+                    }))
+                ));
                 assert!(reported.0.is_none(), "native reclamation: {:?}", reported.0);
             }
             assert!(matches!(
@@ -330,7 +333,7 @@ fn workers_shutdown() {
             |(), context, gate| {
                 let mut reported = Report(None);
                 let request = Executor(context, QUIC)
-                    .try_run(&mut reported, |core| {
+                    .try_run(&mut reported, |core, _: &mut (), _| {
                         for _ in 0..installs {
                             PROPAGATE
                                 .run(core, Empty {}, (), |_| ())
@@ -375,7 +378,7 @@ fn terminal_failure() {
                 }
                 let mut reported = Report(None);
                 let request = Executor(context, QUIC)
-                    .try_run(&mut reported, |core| {
+                    .try_run(&mut reported, |core, _: &mut (), _| {
                         let result = PROPAGATE.run(core, Empty {}, (), |app| {
                             if cpu == failed {
                                 let error = terminal.fail();
@@ -445,7 +448,7 @@ fn cancel_gated_startup() {
                     }
                     let mut reported = Report(None);
                     let request = Executor(context, topology::PROFILE_CONFIG)
-                        .try_run(&mut reported, |core| {
+                        .try_run(&mut reported, |core, _: &mut (), _| {
                             let result = PROPAGATE.run(core, Empty {}, (), |app| {
                                 if matches!(mode, Cancellation::AfterInstall) {
                                     Watch::try_term().expect("installed termination");

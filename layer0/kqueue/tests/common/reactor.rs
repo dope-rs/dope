@@ -93,5 +93,6 @@ unsafe impl<'d> executor::raw::App<'d> for Receiving<'_, 'd> {
     }
 }
 
-type Received<'d> = Value<provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, ()>>>;
+type Received<'d> =
+    Value<provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, provided::raw::Open, ()>>>;
 type Reported<'d> = <flight::Complete<'d> as host::Flight>::Reported;

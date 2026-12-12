@@ -14,10 +14,10 @@ use dope_sys::{
         },
     },
     probe,
-    ring::enter,
+    ring::{cqe::outcome::Outcome, enter},
 };
 use dope_uring::Backend;
-use dope_uring::reactor::{cq::outcome::Outcome, ring, ring::enter::Timeout};
+use dope_uring::reactor::{ring, ring::enter::Timeout};
 use o3::{base::num::bounded, mem::slot};
 
 use crate::common::ring::{BATCH_WIDTH, BATCHES, CAPACITY, Ring as _, Token};
@@ -172,7 +172,7 @@ fn batches_wrap() {
     );
     let mut place = mem::MaybeUninit::uninit();
     let mut ring = ring
-        .try_register(slot::raw::Vacant::new(&mut place))
+        .try_register(slot::Vacant::new(&mut place))
         .expect("ring registration failed");
     assert_eq!(ring.refresh().get(), 0);
 

@@ -34,7 +34,7 @@ fn completed_connect_cancel() {
     let config = Config::for_profile::<profile::Datagram<2, 8>>();
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
     Executor((), config)
-        .try_run(&mut reports, |core| {
+        .try_run(&mut reports, |core, _: &mut (), _| {
             let driver = core.driver();
             let flights = driver
                 .storage()
@@ -55,7 +55,7 @@ fn completed_connect_cancel() {
             // SAFETY: this is the full, correctly aligned repr(C) Owner backing;
             // only its Descriptor prefix is initialized before the flight is installed.
             let prefix = unsafe { &mut *place.as_mut_ptr().cast::<MaybeUninit<Descriptor>>() };
-            let fd = slot::raw::Vacant::new(prefix).insert(Descriptor::from(socket));
+            let fd = slot::Vacant::new(prefix).insert(Descriptor::from(socket));
             // SAFETY: the exact descriptor and fixed address outlive native completion.
             let flight = unsafe { flights.try_connect(driver, target, &fd, &options, &address) }
                 .expect("connect submission");
@@ -116,7 +116,7 @@ fn matches_native_flight() {
     let config = Config::for_profile::<profile::Datagram<2, 8>>();
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
     Executor((), config)
-        .try_run(&mut reports, |core| {
+        .try_run(&mut reports, |core, _: &mut (), _| {
             let driver = core.driver();
             let flights = driver
                 .storage()
@@ -142,7 +142,7 @@ fn matches_native_flight() {
                 // SAFETY: each place is the full, aligned Connection storage and only
                 // its repr(C) descriptor prefix is initialized before installation.
                 let prefix = unsafe { &mut *place.as_mut_ptr().cast::<MaybeUninit<Descriptor>>() };
-                let fd = slot::raw::Vacant::new(prefix).insert(Descriptor::from(socket));
+                let fd = slot::Vacant::new(prefix).insert(Descriptor::from(socket));
                 // SAFETY: the fixed address and original descriptor outlive both completions.
                 let flight =
                     unsafe { flights.try_connect(driver, target, &fd, &options, &address) }

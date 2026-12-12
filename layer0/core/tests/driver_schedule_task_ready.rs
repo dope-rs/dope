@@ -14,13 +14,12 @@ use crate::common::{driver::task::Index, rt::profile};
 
 #[test]
 fn wake_ceiling() {
-    let config = (settings::Config::for_profile::<profile::Datagram<2, 8>>()
-        .with_domains(settings::Domain::ONE))
-    .with_ready(task::MAX_WAKE_HOPS * 2 + 1)
-    .expect("ready capacity");
+    let config = settings::Config::for_profile::<profile::Datagram<2, 8>>()
+        .with_ready(task::MAX_WAKE_HOPS * 2 + 1)
+        .expect("ready capacity");
 
     Executor((), config)
-        .try_clean(|core| {
+        .try_clean(|core, _: &mut (), _| {
             let dref = core.driver().driver_ref();
             let slot = (dref.ready().make_slot(dref.target())).expect("root ready slot");
             let root = task::Parent::from(slot.target());
@@ -67,13 +66,12 @@ fn wake_ceiling() {
 }
 #[test]
 fn stale_wake() {
-    let config = (settings::Config::for_profile::<profile::Datagram<2, 8>>()
-        .with_domains(settings::Domain::ONE))
-    .with_ready(65_536 + 4)
-    .expect("ready capacity");
+    let config = settings::Config::for_profile::<profile::Datagram<2, 8>>()
+        .with_ready(65_536 + 4)
+        .expect("ready capacity");
 
     Executor((), config)
-        .try_clean(|core| {
+        .try_clean(|core, _: &mut (), _| {
             let dref = core.driver().driver_ref();
             let slot = (dref.ready().make_slot(dref.target())).expect("root ready slot");
             let root = task::Parent::from(slot.target());
@@ -124,13 +122,12 @@ fn stale_wake() {
 
 #[test]
 fn drop_reclaims() {
-    let config = (settings::Config::for_profile::<profile::Datagram<2, 8>>()
-        .with_domains(settings::Domain::ONE))
-    .with_ready(3)
-    .expect("ready capacity");
+    let config = settings::Config::for_profile::<profile::Datagram<2, 8>>()
+        .with_ready(3)
+        .expect("ready capacity");
 
     Executor((), config)
-        .try_clean(|core| {
+        .try_clean(|core, _: &mut (), _| {
             let dref = core.driver().driver_ref();
             let slot = (dref.ready().make_slot(dref.target())).expect("root ready slot");
             let root = task::Parent::from(slot.target());
@@ -167,13 +164,12 @@ fn drop_reclaims() {
 
 #[test]
 fn unbind_promotes() {
-    let config = (settings::Config::for_profile::<profile::Datagram<2, 8>>()
-        .with_domains(settings::Domain::ONE))
-    .with_ready(3)
-    .expect("ready capacity");
+    let config = settings::Config::for_profile::<profile::Datagram<2, 8>>()
+        .with_ready(3)
+        .expect("ready capacity");
 
     Executor((), config)
-        .try_clean(|core| {
+        .try_clean(|core, _: &mut (), _| {
             let dref = core.driver().driver_ref();
             let expected = dref.target();
             let slot = (dref.ready().make_slot(expected)).expect("root ready slot");

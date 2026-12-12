@@ -3,12 +3,10 @@ use std::os::fd;
 use dope_sys::{
     Errno,
     io::{file, reactor::complete::Decode},
+    ring::cqe::outcome::{Invalid, Outcome},
 };
 
-use crate::{
-    Backend,
-    reactor::cq::outcome::{Invalid, Outcome},
-};
+use crate::Backend;
 
 // SAFETY: nonnegative native open results uniquely transfer their descriptor;
 // the returned OwnedFd delivers or closes it exactly once.

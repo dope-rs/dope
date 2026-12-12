@@ -49,7 +49,7 @@ fn targets<'d, const N: usize>(
 #[test]
 fn moves_after_admission() {
     executor()
-        .try_clean(|session| {
+        .try_clean(|session, _: &mut (), _| {
             let site = session.driver_ref();
             let keys = targets(site, [0, 1, 2]);
             let [origin, held, next] =
@@ -119,7 +119,7 @@ fn moves_after_admission() {
 #[test]
 fn rearm_retains_position() {
     executor()
-        .try_clean(|session| {
+        .try_clean(|session, _: &mut (), _| {
             let (_, driver, control) = session.split();
             let turn = control.begin();
             let work = turn.turn().app();
@@ -199,7 +199,7 @@ fn rearm_retains_position() {
 #[test]
 fn unlinks_without_credit() {
     executor()
-        .try_clean(|session| {
+        .try_clean(|session, _: &mut (), _| {
             let (_, driver, control) = session.split();
             let turn = control.begin();
             let work = turn.turn().app();
@@ -251,7 +251,7 @@ fn unlinks_without_credit() {
 fn retains_live_waiters() {
     let mut reports = Events::default();
     executor()
-        .try_run(&mut reports, |scope| {
+        .try_run(&mut reports, |scope, _: &mut (), _| {
             let (_, driver, control) = scope.split();
             let turn = control.begin();
             let work = turn.turn().app();

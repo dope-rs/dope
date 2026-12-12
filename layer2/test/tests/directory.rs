@@ -2,16 +2,27 @@ use std::{
     cell::Cell,
     fs, io,
     os::unix::fs::{PermissionsExt as _, symlink},
+    path::Path,
 };
 
 use dope_test::harness::support::file::{Directory, Error};
 
 #[test]
 fn preserves_targets() {
-    let outside = Directory::try_new("directory_target", cleanup).expect("external fixture");
+    let outside = Directory::try_with(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "directory_target",
+        cleanup,
+    )
+    .expect("external fixture");
     let retained = outside.path().join("retained");
     fs::write(&retained, b"retained").expect("external file");
-    let root = Directory::try_new("directory_root", cleanup).expect("removed fixture");
+    let root = Directory::try_with(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "directory_root",
+        cleanup,
+    )
+    .expect("removed fixture");
     let child = root.path().join("child");
     fs::create_dir(&child).expect("nested directory");
     fs::write(child.join("data"), b"removed").expect("nested file");
@@ -49,7 +60,12 @@ fn preserves_targets() {
 
 #[test]
 fn unreadable_parent() {
-    let parent = Directory::try_new("directory_parent", cleanup).expect("parent fixture");
+    let parent = Directory::try_with(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "directory_parent",
+        cleanup,
+    )
+    .expect("parent fixture");
     fs::set_permissions(parent.path(), fs::Permissions::from_mode(0o300))
         .expect("write and search without directory read");
     let child = Directory::try_with(parent.path(), "child", cleanup).expect("known child creation");
@@ -63,10 +79,14 @@ fn unreadable_parent() {
 #[test]
 fn cleans_failed_scope() {
     let calls = Cell::new(0);
-    let root = Directory::try_new("directory_scope", |result| {
-        cleanup(result);
-        calls.set(calls.get() + 1);
-    })
+    let root = Directory::try_with(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "directory_scope",
+        |result| {
+            cleanup(result);
+            calls.set(calls.get() + 1);
+        },
+    )
     .expect("scope fixture");
     let path = root.path().to_owned();
     let result = (|| -> io::Result<()> {
@@ -78,10 +98,14 @@ fn cleans_failed_scope() {
     assert_eq!(calls.get(), 1);
     assert!(!path.try_exists().expect("scope cleanup"));
 
-    let root = Directory::try_new("directory_close", |result| {
-        cleanup(result);
-        calls.set(calls.get() + 1);
-    })
+    let root = Directory::try_with(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "directory_close",
+        |result| {
+            cleanup(result);
+            calls.set(calls.get() + 1);
+        },
+    )
     .expect("explicit fixture");
     let path = root.path().to_owned();
     root.try_close().expect("explicit cleanup");
@@ -90,8 +114,12 @@ fn cleans_failed_scope() {
 
     let mut removed = None;
     {
-        let root = Directory::try_new("directory_missing", |result| removed = Some(result))
-            .expect("missing fixture");
+        let root = Directory::try_with(
+            Path::new(env!("CARGO_TARGET_TMPDIR")),
+            "directory_missing",
+            |result| removed = Some(result),
+        )
+        .expect("missing fixture");
         fs::remove_dir(root.path()).expect("remove fixture before its owner");
     }
     assert!(matches!(
@@ -102,7 +130,12 @@ fn cleans_failed_scope() {
 
 #[test]
 fn keeps_cleanup_owner() {
-    let parent = Directory::try_new("directory_owner", cleanup).expect("parent fixture");
+    let parent = Directory::try_with(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "directory_owner",
+        cleanup,
+    )
+    .expect("parent fixture");
     let path = parent.path().to_owned();
     let calls = Cell::new(0);
     let seen = &calls;

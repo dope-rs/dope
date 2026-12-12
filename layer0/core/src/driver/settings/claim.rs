@@ -10,7 +10,6 @@ pub struct Claim {
     files: demands::Files,
     streams: Slots,
     receive: demands::Receive,
-    resident_domains: settings::Domain,
     schedule: settings::Schedule,
 }
 
@@ -21,7 +20,6 @@ impl Claim {
             files: demands::Files::ZERO,
             streams: Slots::ZERO,
             receive: demands::Receive::ZERO,
-            resident_domains: settings::Domain::ZERO,
             schedule: settings::Schedule::ZERO,
         }
     }
@@ -43,13 +41,6 @@ impl Claim {
     #[must_use]
     pub const fn receive(mut self, receive: demands::Receive) -> Self {
         self.receive = receive;
-        self
-    }
-
-    /// Adds stable resident domains for retained byte budgets.
-    #[must_use]
-    pub const fn domains(mut self, domains: settings::Domain) -> Self {
-        self.resident_domains = domains;
         self
     }
 
@@ -102,7 +93,6 @@ impl Needs {
             .checked_add(next.streams)
             .map_err(errors::Claim::SchedulerStreamsOverflow)?;
         self.claim.receive = self.claim.receive.merge(next.receive)?;
-        self.claim.resident_domains = self.claim.resident_domains.combine(next.resident_domains)?;
         self.claim.schedule = self.claim.schedule.merge(next.schedule)?;
         Ok(self)
     }
@@ -152,13 +142,10 @@ impl Needs {
         let base = baseline.schedule();
         let schedule = base.resolve(self.claim.schedule);
 
-        let domains = baseline.domains().resolve(self.claim.resident_domains);
-
         Ok(baseline
             .with_files(files)
             .add_streams(&self.streams, self.claim.streams)?
             .set_schedule(schedule)
-            .with_receive(receive)
-            .with_domains(domains))
+            .with_receive(receive))
     }
 }

@@ -15,7 +15,8 @@ pub mod fault;
 pub mod kind;
 pub mod raw;
 
-type Received<'d> = Value<provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, ()>>>;
+type Received<'d> =
+    Value<provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, provided::raw::Open, ()>>>;
 type Accepted<F, V, E> = Entry<F, kind::Accept, Item<Result<V, E>>>;
 
 #[repr(C)]

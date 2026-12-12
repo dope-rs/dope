@@ -3,7 +3,7 @@ use dope_core::{driver::route::KeyTag, io::socket::install::Install};
 use dope_test::harness::Executor;
 use o3::buffer::storage::Zero;
 
-use crate::common::rt::profile::{self, Minimal, Receive, StreamOnly};
+use crate::common::rt::profile::{self, Receive, StreamOnly};
 pub mod common;
 
 use std::net::SocketAddr;
@@ -15,7 +15,7 @@ use dope_core::{
             Profile,
             claim::{Claim, Needs},
             demands,
-            demands::{Accept, Entries, Files, Outbound, slots::Slots},
+            demands::{Accept, Entries, Files, slots::Slots},
             errors,
         },
     },
@@ -34,64 +34,6 @@ fn resolves_file_demand() {
     assert_eq!(config.file_slots().outbound().count().get(), 16);
     assert_eq!(config.file_slots().capacity().count().get(), 128);
     assert!((config.receive()) == (Receive::RECEIVE));
-}
-
-#[test]
-fn resident_domains() {
-    assert!(settings::Config::default().domains() == settings::Domain::ZERO);
-    assert!(settings::Config::for_profile::<Receive>().domains() == settings::Domain::ZERO);
-    let claims = (
-        Claim::new(settings::Routes::singleton::<KeyTag<3>>()).domains(settings::Domain::MAX),
-        Claim::new(settings::Routes::singleton::<KeyTag<4>>()).domains(settings::Domain::ONE),
-    );
-    assert!(
-        matches!(
-            Needs::new()
-                .include(claims.0)
-                .and_then(|needs| needs.include(claims.1)),
-            Err(errors::Claim::ResidentDomainsOverflow(_))
-        ),
-        "resident domain sum must retain both demands"
-    );
-}
-
-#[test]
-fn composes_demands() {
-    let [three, four] = [3_usize, 4].map(|count| {
-        Entries::try_from(count).expect("fixture entry counts must fit their representation")
-    });
-
-    let claims = (
-        Claim::new(settings::Routes::singleton::<KeyTag<1>>())
-            .files(Files::new(
-                Accept::from(Slots::fixed::<2>()),
-                Outbound::fixed::<3>(),
-            ))
-            .receive(demands::Receive::new(three, transfer::Len::fixed::<64>()))
-            .domains(settings::Domain::fixed::<2>())
-            .schedule(settings::Schedule::fixed::<3, 5>()),
-        Claim::new(settings::Routes::singleton::<KeyTag<2>>())
-            .files(Files::new(
-                Accept::from(Slots::fixed::<4>()),
-                Outbound::fixed::<5>(),
-            ))
-            .receive(demands::Receive::new(four, transfer::Len::fixed::<32>()))
-            .domains(settings::Domain::fixed::<3>())
-            .schedule(settings::Schedule::fixed::<7, 11>()),
-    );
-    let result = Needs::new()
-        .include(claims.0)
-        .and_then(|needs| needs.include(claims.1))
-        .and_then(|needs| needs.exact::<Minimal>());
-    let config = result.expect("typed demands compose into one valid layout");
-
-    assert!((config.file_slots().accept()) == (settings::FileSlots::fixed::<0, 6>().outbound()));
-    assert!((config.file_slots().outbound()) == (settings::FileSlots::fixed::<0, 8>().outbound()));
-    assert!((config.receive()) == (settings::Receive::fixed::<7, 64>()));
-    assert!((config.queue_layout()) == (settings::QueueLayout::fixed::<8, 8>()));
-    assert!((config.domains()) == (settings::Domain::fixed::<5>()));
-    assert_eq!(config.schedule().ready().count().get(), 10);
-    assert_eq!(config.schedule().timers().count().get(), 16);
 }
 
 #[test]
@@ -147,8 +89,7 @@ fn invalid_receive() {
                 minimum: 1,
             })
     );
-    let udp = settings::Config::for_profile::<profile::Datagram<2, 8>>()
-        .with_domains(settings::Domain::ONE);
+    let udp = settings::Config::for_profile::<profile::Datagram<2, 8>>();
     assert!(
         (udp.receive().buffer_len())
             == (transfer::NonZero::fixed::<{ Receive::MIN_DATAGRAM_SLOT.into_nonzero().get() + 7 }>(
@@ -229,7 +170,7 @@ fn stream_datagram() {
     use dope_core::io::socket::install;
 
     Executor((), settings::Config::for_profile::<StreamOnly>())
-        .try_clean(|core| {
+        .try_clean(|core, _: &mut (), _| {
             let driver = core.driver();
             let address = SocketAddr::from(([127, 0, 0, 1], 0));
             let first = (TcpListener::bind(address)).expect("first adoption input");

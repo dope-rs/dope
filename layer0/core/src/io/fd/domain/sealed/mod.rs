@@ -57,10 +57,19 @@ impl Table {
             mapped: 0,
             allocated: 0,
         });
-        let mapping = array::raw::Block::try_new(layout.outbound(), prefix)?.init(|offset| {
-            // SAFETY: offset < outbound and accept + outbound is the admitted table length.
-            cell::Cell::new(Index(unsafe { SlotIndex::encode(start + offset as u32) }))
-        });
+        let mut fill =
+            array::raw::Fill::new(array::raw::Block::try_new(layout.outbound(), prefix)?);
+        let mapping = loop {
+            fill = match fill.next() {
+                ops::ControlFlow::Continue(vacant) => {
+                    let offset = vacant.index();
+                    // SAFETY: offset < outbound and accept + outbound is the admitted table length.
+                    let slot = unsafe { SlotIndex::encode(start + offset as u32) };
+                    vacant.insert(cell::Cell::new(Index(slot)))
+                }
+                ops::ControlFlow::Break(block) => break block,
+            };
+        };
         Ok(Self {
             mapping,
             routes: [const { cell::Cell::new(None) }; route::CAPACITY],

@@ -126,7 +126,7 @@ where
             interest.delete();
         }
         let slot = owner.remove();
-        fail(slot.key, slot.family(), Errno::CANCELED, vacant);
+        vacant.push(fail(slot.key, slot.family(), Errno::CANCELED));
         Ok(())
     }
 
@@ -224,14 +224,9 @@ where
     }
 }
 
-pub(super) fn fail<E: read::Complete>(
-    key: E::Key,
-    family: Family,
-    errno: Errno,
-    vacant: impl Vacancy<Event = E>,
-) {
+pub(super) fn fail<E: read::Complete>(key: E::Key, family: Family, errno: Errno) -> E {
     match family {
-        Family::Accept => vacant.push(E::rejected(key, accept::Error::Syscall(errno), E::LAST)),
-        Family::Recv => vacant.push(E::control(key, Err(errno), E::LAST)),
+        Family::Accept => E::rejected(key, accept::Error::Syscall(errno), E::LAST),
+        Family::Recv => E::control(key, Err(errno), E::LAST),
     }
 }

@@ -4,6 +4,7 @@ use dope_sys::{
     io::Close,
     memory,
     memory::{buffer, buffer::provided},
+    ring::cqe::flags::Buffer,
 };
 use o3::{
     base::num::bounded,
@@ -15,7 +16,6 @@ use crate::reactor::{
         Selected,
         cleanup::{Cleanup, Create},
     },
-    cq::flags::Buffer,
     mappings,
 };
 
@@ -38,7 +38,7 @@ impl<L: memory::raw::Receive> provided::Context for Context<L> {
 }
 
 impl<L: memory::raw::Receive> Context<L> {
-    pub(crate) fn into_region(self) -> mappings::Region {
+    pub fn into_region(self) -> mappings::Region {
         self.buffers.into_region()
     }
 

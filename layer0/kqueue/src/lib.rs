@@ -24,7 +24,7 @@ use dope_sys::{
     table::{self, change, permit},
     thread::{Thread, affinity},
 };
-use o3::{base::num::Step, depot};
+use o3::{base::num::Step, buffer::storage::provided::native, depot};
 
 use crate::{
     file::Options,
@@ -367,7 +367,7 @@ impl<C: request::Context> request::Source<C> for Backend {
 
 impl admit::Native for Backend {
     type Request<'a> = Unsupported;
-    type Selection = convert::Infallible;
+    type Selection = native::raw::Index;
     type Permit = convert::Infallible;
     type Error<F> = F;
 }

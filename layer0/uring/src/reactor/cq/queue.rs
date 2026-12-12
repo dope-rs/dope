@@ -1,5 +1,6 @@
 use std::marker;
 
+use dope_sys::ring::cqe;
 use o3::base::num::bounded;
 
 use crate::reactor::cq;
@@ -36,7 +37,7 @@ impl<'a, T> Queue<'a, T> {
         self.0.is_empty()
     }
 
-    pub fn pop(&mut self) -> Option<cq::Entry<T>> {
+    pub fn pop(&mut self) -> Option<cqe::Cqe<T>> {
         self.0.pop()
     }
 

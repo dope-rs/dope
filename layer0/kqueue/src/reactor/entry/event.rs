@@ -13,7 +13,10 @@ use dope_sys::{
     },
 };
 
-use crate::reactor::entry::{Accepted, Bytes, Flow, Key, Unit};
+use crate::{
+    Unsupported,
+    reactor::entry::{Accepted, Bytes, Flow, Key, Unit},
+};
 
 #[repr(transparent)]
 pub struct Event<C: entry::Context, B>(pub Option<Keyed<C, B>>);
@@ -95,9 +98,9 @@ impl<C: entry::Context, B> complete::Event for Event<C, B> {
     }
 }
 
-impl<C: entry::Context, B: dope_sys::Buffer> read::Complete for Event<C, B> {
+impl<C: entry::Context, B> read::Complete for Event<C, B> {
     type Accepted = Accepted<C>;
-    type Buffer = B;
+    type Buffer = Unsupported;
     type Flow = Flow<C>;
 
     const LAST: Self::Flow = C::LAST;
@@ -117,8 +120,8 @@ impl<C: entry::Context, B: dope_sys::Buffer> read::Complete for Event<C, B> {
         )
     }
 
-    fn received(ud: Key<C>, buffer: B, flow: Flow<C>) -> Self {
-        Self::new(ud, Native::RecvData { flow, buffer })
+    fn received(_: Key<C>, buffer: Unsupported, _: Flow<C>) -> Self {
+        match buffer {}
     }
 
     fn control(ud: Key<C>, result: Result<(), Errno>, flow: Flow<C>) -> Self {
@@ -132,7 +135,7 @@ impl<C: entry::Context, B: dope_sys::Buffer> read::Complete for Event<C, B> {
     }
 }
 
-impl<C: entry::Context, B: dope_sys::Buffer> retry::Complete<C::Writer> for Event<C, B> {
+impl<C: entry::Context, B> retry::Complete<C::Writer> for Event<C, B> {
     fn sent(ud: Key<C>, result: Bytes<C>) -> Self {
         Self::new(ud, Native::Send { result })
     }
@@ -149,6 +152,10 @@ impl<C: entry::Context, B> entry::Create<C::Outbound, C::Handle> for Event<C, B>
 }
 
 impl<C: entry::Context, B> Event<C, B> {
+    pub(crate) fn selected(ud: Key<C>, buffer: B, flow: Flow<C>) -> Self {
+        Self::new(ud, Native::RecvData { flow, buffer })
+    }
+
     pub(crate) fn opened(ud: Key<C>, result: Result<fd::OwnedFd, Errno>) -> Self {
         Self::new(ud, Native::Open { result })
     }

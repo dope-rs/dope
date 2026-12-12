@@ -15,7 +15,7 @@ use dope_test::harness::Executor;
 #[test]
 fn reuse_is_bounded() {
     Executor((), settings::Config::default())
-        .try_clean(|core| {
+        .try_clean(|core, _: &mut (), _| {
             let (_, life, schedule) = core.split();
             let turn = schedule.begin();
             let driver = life.context();

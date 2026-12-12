@@ -20,7 +20,8 @@ pub use sealed::member::Member;
 use crate::io::event::net::{Owned, accept, socket};
 
 type Output<'d> = event::raw::Completion<'d, Complete<'d>>;
-type Received<'d> = Value<provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, ()>>>;
+type Received<'d> =
+    Value<provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, provided::raw::Open, ()>>>;
 type Arm<'event, 'd, K, V, S> = Member<'event, 'd, Entry<Complete<'d>, K, V>, S>;
 
 #[must_use]
@@ -117,7 +118,7 @@ impl<'event, 'd, S: route::Selection> Dispatch<'event, 'd, S> {
         self.event
     }
 
-    pub fn retain(self) -> (Retained<'d, S>, slot::raw::Vacant<'event, Output<'d>>) {
+    pub fn retain(self) -> (Retained<'d, S>, slot::Vacant<'event, Output<'d>>) {
         let (event, vacant) = self.event.take();
         (
             Retained {
@@ -132,7 +133,7 @@ impl<'event, 'd, S: route::Selection> Dispatch<'event, 'd, S> {
 impl<'d, S: route::Selection> Retained<'d, S> {
     pub fn dispatch<'event>(
         self,
-        vacant: slot::raw::Vacant<'event, Output<'d>>,
+        vacant: slot::Vacant<'event, Output<'d>>,
     ) -> Dispatch<'event, 'd, S> {
         Dispatch {
             event: vacant.insert(self.event),

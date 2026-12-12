@@ -1,4 +1,4 @@
-use std::{array, cell, marker, mem, num};
+use std::{array, cell, marker, mem, num, ops};
 
 pub(in crate::driver::schedule::ready) use layout::Layout;
 use layout::TILE_SLOTS;
@@ -223,7 +223,16 @@ impl Table {
         layout: Layout,
     ) -> Result<Self, alloc::Error> {
         let memory = tail::Plan::try_new(layout.tile_count())?.try_allocate()?;
-        let block = memory.fill(layout, Tile::new);
+        let mut fill = memory.fill(layout);
+        let block = loop {
+            fill = match fill.next() {
+                ops::ControlFlow::Continue(vacant) => {
+                    let tile = Tile::new(vacant.header(), vacant.index());
+                    vacant.insert(tile)
+                }
+                ops::ControlFlow::Break(block) => break block,
+            };
+        };
         let slots = Slots { block };
         let pool = ready::Pool::new(layout);
         Ok(Self { slots, pool })

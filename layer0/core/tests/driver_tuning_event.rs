@@ -40,7 +40,7 @@ fn keeps_unrelated_event() {
         },
         config,
     )
-    .try_run(&mut reports, |core| {
+    .try_run(&mut reports, |core, _: &mut (), _| {
         notify.write_all(&[1]).expect("shutdown signal");
         let (socket, _) = match PROPAGATE.run(core, (), (), |app| {
             app.drive(Duration::from_secs(1), Bind(&observed))
@@ -76,7 +76,7 @@ fn dropped_tuning_reuses() {
         Config::for_profile::<profile::Datagram<2, 8>>().with_files(FileSlots::fixed::<0, 1>());
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
     Executor((), config)
-        .try_run(&mut reports, |core| {
+        .try_run(&mut reports, |core, _: &mut (), _| {
             let driver = core.driver();
             let flights = driver
                 .storage()

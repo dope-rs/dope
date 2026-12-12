@@ -7,15 +7,13 @@ use dope_sys::{
             provided::{Context as _, Open as _, Producer as _},
         },
     },
+    ring::cqe::flags::Buffer,
 };
 
-use crate::reactor::{
-    buffers::{
-        self,
-        cleanup::{Cleanup, Create},
-        probe::Canary,
-    },
-    cq::flags::Buffer,
+use crate::reactor::buffers::{
+    self,
+    cleanup::{Cleanup, Create},
+    probe::Canary,
 };
 
 impl<L: memory::raw::Canary> canary::raw::Storage for Canary<L> {

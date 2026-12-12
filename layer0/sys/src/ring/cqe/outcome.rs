@@ -1,5 +1,8 @@
-use crate::{error::Returned, reactor::cq::Value};
-use dope_sys::io::reactor::complete::Decode;
+use crate::{Errno, io::reactor::complete::Decode, ring::cqe::Value};
+
+const IN: i32 = 0x0001;
+const HUP: i32 = 0x0010;
+const RDHUP: i32 = 0x2000;
 
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
 #[repr(transparent)]
@@ -9,12 +12,37 @@ pub struct Outcome(i32);
 #[repr(transparent)]
 pub struct Invalid(i32);
 
+/// The exact completion result rejected by its operation's contract.
+#[derive(Clone, Copy, Eq, PartialEq, Debug)]
+#[repr(transparent)]
+pub struct Returned(Outcome);
+
+impl From<Outcome> for Returned {
+    fn from(outcome: Outcome) -> Self {
+        Self(outcome)
+    }
+}
+
+impl Returned {
+    pub fn value(value: Value) -> Self {
+        Self(Outcome(value.get() as i32))
+    }
+
+    pub fn error(code: Errno) -> Self {
+        Self(Outcome::from_error(code))
+    }
+
+    pub fn invalid(invalid: Invalid) -> Self {
+        Self(Outcome(invalid.0))
+    }
+}
+
 impl Outcome {
-    pub(crate) const fn new(raw: i32) -> Self {
+    pub const fn new(raw: i32) -> Self {
         Self(raw)
     }
 
-    pub const fn from_error(code: dope_sys::Errno) -> Self {
+    pub const fn from_error(code: Errno) -> Self {
         Self(-code.code().get())
     }
 
@@ -23,7 +51,7 @@ impl Outcome {
         if let Some(value) = Value::new(raw as u32) {
             return Decode::Value(value);
         }
-        match dope_sys::Errno::try_from(raw.wrapping_neg()) {
+        match Errno::try_from(raw.wrapping_neg()) {
             Ok(code) => Decode::Error(code),
             Err(_) => Decode::Invalid(Invalid(raw)),
         }
@@ -45,7 +73,7 @@ impl Outcome {
         }
     }
 
-    pub fn bytes(self) -> Result<Result<Value, dope_sys::Errno>, Returned> {
+    pub fn bytes(self) -> Result<Result<Value, Errno>, Returned> {
         match self.decode() {
             Decode::Value(value) => Ok(Ok(value)),
             Decode::Error(code) => Ok(Err(code)),
@@ -53,7 +81,7 @@ impl Outcome {
         }
     }
 
-    pub fn unit(self) -> Result<Result<(), dope_sys::Errno>, Returned> {
+    pub fn unit(self) -> Result<Result<(), Errno>, Returned> {
         match self.decode() {
             Decode::Value(value) if value.get() == 0 => Ok(Ok(())),
             Decode::Value(value) => Err(Returned::value(value)),
@@ -63,7 +91,7 @@ impl Outcome {
     }
 
     pub fn shutdown(self) -> Result<(), Returned> {
-        if self.0 != 0 && self.0 & !i32::from(libc::POLLIN | libc::POLLHUP | libc::POLLRDHUP) == 0 {
+        if self.0 != 0 && self.0 & !(IN | HUP | RDHUP) == 0 {
             Ok(())
         } else {
             Err(Returned::from(self))
@@ -86,13 +114,10 @@ impl Outcome {
     }
 }
 
-impl Invalid {
-    pub(crate) const fn into_outcome(self) -> Outcome {
-        Outcome(self.0)
-    }
-}
-
 const _: () = {
+    assert!(std::mem::size_of::<Returned>() == std::mem::size_of::<Outcome>());
+    assert!(std::mem::align_of::<Returned>() == std::mem::align_of::<Outcome>());
+    assert!(std::mem::size_of::<Option<Returned>>() == std::mem::size_of::<Option<Outcome>>());
     assert!(std::mem::size_of::<Value>() == std::mem::size_of::<u32>());
     assert!(std::mem::size_of::<Invalid>() == std::mem::size_of::<i32>());
     assert!(std::mem::size_of::<Outcome>() == std::mem::size_of::<i32>());

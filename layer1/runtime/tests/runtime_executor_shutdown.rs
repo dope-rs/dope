@@ -1,8 +1,11 @@
 use dope_core::{
-    executor::{Build as _, Requested, session::PROPAGATE},
+    executor::{Requested, session::PROPAGATE},
     platform::thread,
 };
-use dope_test::{harness::scenario::TIMEOUT, reclaim::Events};
+use dope_test::{
+    harness::{Executor, scenario::TIMEOUT},
+    reclaim::Events,
+};
 use o3::base::{num::Epoch, time::Positive};
 pub mod common;
 
@@ -57,12 +60,8 @@ fn run_stops_once() {
     let (source, trig) = pair.split();
     let mut reports = Events::default();
 
-    source.run(
-        QUIC,
-        (),
-        (),
-        &mut reports,
-        |_, _, sess| {
+    Executor(source, QUIC)
+        .try_run(&mut reports, |sess, _: &mut (), _| {
             assert!(trig.fire().is_ok(), "fire runtime shutdown");
             let request = PROPAGATE.run(
                 sess,
@@ -82,9 +81,8 @@ fn run_stops_once() {
                 .ok()
                 .expect("validated application")
                 .expect("application drive");
-        },
-        |result| result.expect("executor completion"),
-    );
+        })
+        .expect("executor completion");
     reports.assert_empty();
 
     assert_eq!(stops.get(), Some(1));
@@ -99,12 +97,8 @@ fn quiescent_precedes_park() {
     assert!(trig.fire().is_ok(), "pre-install shutdown");
     let mut reports = Events::default();
 
-    source.run(
-        QUIC,
-        (),
-        (),
-        &mut reports,
-        |_, _, sess| {
+    Executor(source, QUIC)
+        .try_run(&mut reports, |sess, _: &mut (), _| {
             PROPAGATE
                 .run(
                     sess,
@@ -116,9 +110,8 @@ fn quiescent_precedes_park() {
                 )
                 .expect("application teardown")
                 .expect("application drive");
-        },
-        |result| result.expect("executor completion"),
-    );
+        })
+        .expect("executor completion");
     reports.assert_empty();
 
     assert_eq!(calls.get(), Some(0));
@@ -132,19 +125,14 @@ fn ready_install_shutdown() {
             worker.run(|source| {
                 let mut reports = Events::default();
 
-                source.run(
-                    QUIC,
-                    (),
-                    (),
-                    &mut reports,
-                    |_, _, sess| {
+                Executor(source, QUIC)
+                    .try_run(&mut reports, |sess, _: &mut (), _| {
                         PROPAGATE
                             .run(sess, Empty {}, TIMEOUT, |app| app.run(()).map(|_| ()))
                             .expect("application teardown")
                             .expect("application drive");
-                    },
-                    |result| result.expect("executor completion"),
-                );
+                    })
+                    .expect("executor completion");
                 reports.assert_empty();
                 Ok::<_, Infallible>(())
             })
@@ -169,12 +157,8 @@ fn ready_is_not_shutdown() {
 
     let (main, worker) = control::Main::try_pair().expect("worker lifecycle");
     let mut reports = Events::default();
-    (&main).run(
-        QUIC,
-        (),
-        (),
-        &mut reports,
-        |_, _, session| {
+    Executor(&main, QUIC)
+        .try_run(&mut reports, |session, _: &mut (), _| {
             PROPAGATE
                 .run(session, Empty {}, (), |app| {
                     assert!(matches!(
@@ -207,9 +191,8 @@ fn ready_is_not_shutdown() {
                     ));
                 })
                 .expect("observer cleanup");
-        },
-        |result| result.expect("observer completion"),
-    );
+        })
+        .expect("observer completion");
     reports.assert_empty();
 }
 
@@ -228,19 +211,14 @@ fn cancelled_ready() {
             .expect("queued shutdown");
         let mut reports = Events::default();
 
-        source.run(
-            QUIC,
-            (),
-            (),
-            &mut reports,
-            |_, _, sess| {
+        Executor(source, QUIC)
+            .try_run(&mut reports, |sess, _: &mut (), _| {
                 PROPAGATE
                     .run(sess, Empty {}, TIMEOUT, |app| app.run(()).map(|_| ()))
                     .expect("application teardown")
                     .expect("application drive");
-            },
-            |result| result.expect("executor completion"),
-        );
+            })
+            .expect("executor completion");
         reports.assert_empty();
         Ok::<_, Infallible>(())
     });
@@ -257,12 +235,8 @@ fn drop_finishes_once() {
     let ends = Rc::new(Cell::new(Some(0)));
     let mut reports = Events::default();
 
-    ().run(
-        QUIC,
-        (),
-        (),
-        &mut reports,
-        |_, _, sess| {
+    Executor((), QUIC)
+        .try_run(&mut reports, |sess, _: &mut (), _| {
             let clock = sess.driver().driver_ref().clock();
             let before = clock.now();
             let result = PROPAGATE
@@ -281,9 +255,8 @@ fn drop_finishes_once() {
                 )
                 .expect("application cleanup");
             assert_eq!(result, Err(19));
-        },
-        |result| result.expect("executor completion"),
-    );
+        })
+        .expect("executor completion");
     reports.assert_empty();
 
     assert_eq!(stops.get(), Some(1));
@@ -296,12 +269,8 @@ fn shutdown_ignores_timers() {
     let ends = Rc::new(Cell::new(Some(0)));
     let mut reports = Events::default();
 
-    ().run(
-        QUIC,
-        (),
-        (),
-        &mut reports,
-        |_, _, sess| {
+    Executor((), QUIC)
+        .try_run(&mut reports, |sess, _: &mut (), _| {
             let driver = sess.driver().driver_ref();
             let target = driver
                 .targets::<route::KeyTag<0>>()
@@ -339,9 +308,8 @@ fn shutdown_ignores_timers() {
 
             assert!(alarm.is_armed());
             alarm.clear();
-        },
-        |result| result.expect("executor completion"),
-    );
+        })
+        .expect("executor completion");
     reports.assert_empty();
 
     assert_eq!(stops.get(), Some(1));
@@ -361,12 +329,8 @@ fn drain(config: Positive, count: usize, outcome: drain::Outcome, deadline: bool
     };
     let mut reports = Events::default();
 
-    source.run(
-        topology::PROFILE_CONFIG,
-        (),
-        (),
-        &mut reports,
-        |_, _, session| {
+    Executor(source, topology::PROFILE_CONFIG)
+        .try_run(&mut reports, |session, _: &mut (), _| {
             let probe = DrainProbe {
                 begun: Rc::clone(&begun),
                 forced: Rc::clone(&forced),
@@ -385,9 +349,8 @@ fn drain(config: Positive, count: usize, outcome: drain::Outcome, deadline: bool
                     assert!(report.outcome() == outcome, "unexpected drain outcome");
                 })
                 .expect("drain finalization");
-        },
-        |result| result.expect("drain worker"),
-    );
+        })
+        .expect("drain worker");
     reports.assert_empty();
 
     assert!(begun.get());

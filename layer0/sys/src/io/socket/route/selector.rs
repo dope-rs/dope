@@ -15,7 +15,6 @@ pub struct Selector {
     set_min: num::NonZero<u8>,
 }
 
-/// Hashes a bounded variable key when the set shape has no direct route.
 /// Zero versions retain strict routing; unmatched nonzero versions select route zero.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Bootstrap {
@@ -122,11 +121,7 @@ impl Selector {
 }
 
 impl Bootstrap {
-    /// Native variable-key capacity, independent of the caller's wire format.
-    pub const MAX: u8 = 20;
-
     /// Matches a network-order version and the selector's masked branch byte.
-    /// Hash input is the declared length followed by bytes at `Selector::set_key`.
     pub const fn fixed<
         const VERSION_AT: u8,
         const VERSION: u32,
@@ -138,7 +133,7 @@ impl Bootstrap {
         const {
             assert!(VERSION > 0);
             assert!(MASK > 0 && VALUE & !MASK == 0);
-            assert!(MIN > 0 && MIN <= MAX && MAX <= Bootstrap::MAX);
+            assert!(MIN > 0 && MIN <= MAX);
         }
         Self {
             version: num::NonZero::<u32>::MIN.saturating_add(VERSION - 1),

@@ -3,12 +3,10 @@ use std::mem;
 use dope_sys::{
     io::reactor::complete::{self, Decode, flags},
     probe::{Check, Failure},
+    ring::cqe::{flags::Meta, outcome},
 };
 
-use crate::{
-    Observed,
-    reactor::cq::{flags::Meta, outcome},
-};
+use crate::Observed;
 use o3::base::num::bounded;
 
 type Value = bounded::raw::U32<0, { i32::MAX as u32 }>;

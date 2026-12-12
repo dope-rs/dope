@@ -4,16 +4,20 @@ use dope_sys::{Errno, io::socket::addr};
 
 mod sealed;
 
-pub(crate) use sealed::Sealed;
+pub(crate) use sealed::{Open, Sealed};
 
 use crate::io::socket::StreamSpec;
 
 /// Validated, byte-stable storage for a retained socket operation.
 pub trait Prepared: Sealed + Copy {
+    type Local: Copy;
+
     fn view(&self) -> View<'_>;
 
     fn stream_spec(&self) -> StreamSpec;
 }
+
+pub trait Bind<P = ()>: Prepared + Open<P> {}
 
 /// A validated address borrowed for one socket operation.
 pub struct View<'a>(pub(crate) addr::Addr<'a>);

@@ -7,7 +7,7 @@ use dope_sys::{
     ring::{create, map},
     table::token,
 };
-use o3::mem::slot::Occupied;
+use o3::mem::slot::{self, Occupied};
 
 use crate::{
     BufferBuild, Fault, Primary,
@@ -67,7 +67,7 @@ impl<T: token::Codec, L: memory::raw::Canary, P: Copy + From<Primary> + From<mem
         match primary {
             Some(primary) => Ok(primary),
             // SAFETY: an incomplete retry restores every live payload in this slot.
-            None => Err(unsafe { slot.assume_init() }),
+            None => Err(unsafe { slot::raw::Init::assume_init(slot) }),
         }
     }
 

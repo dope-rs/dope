@@ -3,9 +3,9 @@ pub mod buffers;
 pub mod cq;
 pub mod mappings;
 pub(crate) mod op;
-pub(crate) mod register;
+pub mod register;
 pub mod ring;
-pub(crate) mod sq;
+pub mod sq;
 pub mod types;
 
 use dope_sys::{
@@ -21,7 +21,7 @@ pub struct Held<O, K> {
 }
 
 impl<O, K> Held<O, K> {
-    pub(crate) const fn new(owner: O, keep: K) -> Self {
+    pub const fn new(owner: O, keep: K) -> Self {
         Self { owner, keep }
     }
 }

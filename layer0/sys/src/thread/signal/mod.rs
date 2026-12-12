@@ -26,7 +26,7 @@ impl<B: Thread> Source<'_, B> {
         use fd::AsFd as _;
 
         let mut storage = mem::MaybeUninit::uninit();
-        let receiver = match raw::acquire::<B::Receiver>(slot::raw::Vacant::new(&mut storage)) {
+        let receiver = match raw::acquire::<B::Receiver>(slot::Vacant::new(&mut storage)) {
             Ok(receiver) => receiver,
             Err(raw::Rejected::Failed(error)) => return Err(Error::Acquire(error)),
             Err(raw::Rejected::Retained {
@@ -124,7 +124,7 @@ pub struct Release<B: Thread> {
 impl<B: Thread> Release<B> {
     pub fn retry(self) -> Result<(), Self> {
         let mut storage = mem::MaybeUninit::uninit();
-        Self::finish(slot::raw::Vacant::new(&mut storage).insert(self.receiver))
+        Self::finish(slot::Vacant::new(&mut storage).insert(self.receiver))
     }
 
     fn finish(receiver: slot::Occupied<'_, B::Receiver>) -> Result<(), Self> {

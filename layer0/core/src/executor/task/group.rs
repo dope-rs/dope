@@ -78,7 +78,7 @@ impl Error {
 impl<'d, F, const N: usize> Group<'d, F, N> {
     /// Reserves the exact driver task domain without allocating group storage.
     pub fn try_new<'a>(
-        target: slot::raw::Vacant<'a, Self>,
+        target: slot::Vacant<'a, Self>,
         parent: wake::RootWaker<'d>,
     ) -> Result<slot::Occupied<'a, Self>, Error> {
         let (bindings, root) = Self::admit(parent)?;
@@ -92,7 +92,7 @@ impl<'d, F, const N: usize> Group<'d, F, N> {
 
     /// Reserves the task domain and schedules every input in array order.
     pub fn try_with<'a>(
-        target: slot::raw::Vacant<'a, Self>,
+        target: slot::Vacant<'a, Self>,
         parent: wake::RootWaker<'d>,
         fibers: [F; N],
     ) -> Result<slot::Occupied<'a, Self>, Error> {
@@ -137,7 +137,7 @@ where
     pub fn drive_ready<'group, 'out, 'call, 'turn>(
         self: pin::Pin<&'group mut Self>,
         context: &'call mut context::Context<'turn, 'd>,
-        output: slot::raw::Vacant<'out, Drive<N>>,
+        output: slot::Vacant<'out, Drive<N>>,
     ) -> Drain<'group, 'out, 'call, 'turn, 'd, F, N>
     where
         'd: 'turn,
@@ -148,7 +148,7 @@ where
     pub fn drive_admit<'group, 'out, 'call, 'turn>(
         self: pin::Pin<&'group mut Self>,
         admit: context::raw::Admission<'call, 'turn, 'd>,
-        output: slot::raw::Vacant<'out, Drive<N>>,
+        output: slot::Vacant<'out, Drive<N>>,
     ) -> Drain<'group, 'out, 'call, 'turn, 'd, F, N>
     where
         'd: 'turn,
@@ -222,7 +222,7 @@ impl<'group, 'out, 'call, 'turn, 'd, F, const N: usize>
     fn new(
         group: pin::Pin<&'group mut Group<'d, F, N>>,
         context: &'call mut context::Context<'turn, 'd>,
-        output: slot::raw::Vacant<'out, Drive<N>>,
+        output: slot::Vacant<'out, Drive<N>>,
         initial: bool,
     ) -> Self {
         let this = group.project();

@@ -7,7 +7,7 @@ use dope_sys::{
         Context as _,
         buffer::{self, provided},
     },
-    ring::ready,
+    ring::{cqe::flags::Buffer, ready},
 };
 use o3::mem::slot;
 
@@ -15,7 +15,6 @@ use crate::{
     error,
     reactor::{
         buffers::{self, Selected, cleanup::Open},
-        cq::flags::Buffer,
         mappings, register,
         register::owned,
         ring,
@@ -180,19 +179,24 @@ type Failure<T, L> = ready::Error<
 >;
 
 impl<L: memory::raw::Receive> Producer<L> {
+    #[doc = "# Safety\nReturn this ring's selected BID exactly once after its last use."]
+    pub unsafe fn release<T>(ring: &mut ring::Ready<T, L>, bid: Buffer) {
+        unsafe { ring.owner.storage_mut().defer(bid) }
+    }
+
     /// # Safety
     /// Keep this exact Context live until the reactor and every returned owner close.
     pub unsafe fn ready<'p, T: complete::raw::Token>(
         ring: ring::Ring<T>,
         context: &buffers::raw::Context<L>,
-        failed: slot::raw::Vacant<'p, Failure<T, L>>,
+        failed: slot::Vacant<'p, Failure<T, L>>,
     ) -> Result<ring::Ready<T, L>, slot::Occupied<'p, Failure<T, L>>> {
         let producer = match <Self as provided::Producer>::new(context) {
             Ok(producer) => producer,
             Err(error) => return Err(failed.insert(ready::Error::Open { ring, error })),
         };
         let mut attempt = mem::MaybeUninit::uninit();
-        let mut ring = match ring.try_register(slot::raw::Vacant::new(&mut attempt)) {
+        let mut ring = match ring.try_register(slot::Vacant::new(&mut attempt)) {
             Ok(ring) => ring,
             Err(attempt) => {
                 let error = attempt.take().0;

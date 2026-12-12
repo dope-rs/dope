@@ -1,5 +1,5 @@
-use dope_core::executor::{Build as _, session::PROPAGATE};
-use dope_test::reclaim::Events;
+use dope_core::executor::session::PROPAGATE;
+use dope_test::{harness::Executor, reclaim::Events};
 pub mod common;
 
 use std::{thread, time};
@@ -10,12 +10,8 @@ use crate::common::{runtime::executor::shutdown::budget::*, scenario::rt::QUIC};
 fn starts_after_call() {
     for manual in [false, true] {
         let mut reports = Events::default();
-        ().run(
-            QUIC,
-            (),
-            (),
-            &mut reports,
-            |_, _, sess| {
+        Executor((), QUIC)
+            .try_run(&mut reports, |sess, _: &mut (), _| {
                 let timeout = time::Duration::from_millis(50);
                 let app = Quiesce::default();
                 let result = if manual {
@@ -34,9 +30,8 @@ fn starts_after_call() {
                     result.is_ok(),
                     "callback time must not consume the quiescence budget; manual={manual}"
                 );
-            },
-            |result| result.expect("executor completion"),
-        );
+            })
+            .expect("executor completion");
         reports.assert_empty();
     }
 }

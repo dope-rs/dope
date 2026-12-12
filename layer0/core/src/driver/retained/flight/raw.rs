@@ -28,7 +28,7 @@ use crate::{
     io::{
         event::{Member, net::Owned},
         fd::handles,
-        socket::{self, msg, option, pending},
+        socket::{self, msg, option, peer, pending},
         transfer,
     },
 };
@@ -300,6 +300,27 @@ impl<'d, Tag: route::Tag> Slots<'d, Tag> {
                 (fd, driver.driver.brand),
                 slot,
                 options.map(option::Plan::cursor),
+                &mut driver.retry,
+            )
+        }
+    }
+
+    pub fn peer(
+        &self,
+        driver: &mut driver::Local<'d>,
+        target: route::Target<'d, Tag>,
+        fd: handles::Descriptor<'d>,
+    ) -> Result<peer::Query<'d>, pending::Rejection<'d>>
+    where
+        Tag: route::Select<kind::Tuning>,
+    {
+        let slot = fd.slot();
+        unsafe {
+            admit::raw::Socket::<Host, _, { option::MAX_STREAM_OPTIONS }>::peer(
+                &mut *driver.backend,
+                (self, target.operation::<kind::Tuning>()),
+                (fd, driver.driver.brand),
+                slot,
                 &mut driver.retry,
             )
         }

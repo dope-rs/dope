@@ -1,4 +1,4 @@
-use std::{marker, num, ptr};
+use std::{marker, num, ops, ptr};
 
 use o3::{alloc, alloc::tail, base::marker::ThreadBound, depot::arena::linked::chain};
 
@@ -65,10 +65,16 @@ impl<T: Copy, S: Copy, C> Owner<T, S, C> {
         }
         let extent = count.checked_next_power_of_two().ok_or(alloc::Overflow)?;
         let memory = tail::Plan::try_new(extent)?.try_allocate()?;
-        let block = memory.fill(
-            chain::Node::new(storage::Group::new(&self.context)),
-            |node, _index| Entry::new(&node.value),
-        );
+        let mut fill = memory.fill(chain::Node::new(storage::Group::new(&self.context)));
+        let block = loop {
+            fill = match fill.next() {
+                ops::ControlFlow::Continue(vacant) => {
+                    let entry = Entry::new(&vacant.header().value);
+                    vacant.insert(entry)
+                }
+                ops::ControlFlow::Break(block) => break block,
+            };
+        };
         Ok(storage::Slots {
             block: self.groups.push(block),
             capacity,

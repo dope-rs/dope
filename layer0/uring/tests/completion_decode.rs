@@ -10,8 +10,8 @@ use dope_sys::{
         message::{Cut, Error, Region},
     },
     probe::receive::{Corrupt, Failure, Receive as _},
+    ring::cqe::flags::Flags,
 };
-use dope_uring::reactor::cq::flags::Flags;
 use o3::base::num::bounded;
 
 use crate::common::{

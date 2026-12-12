@@ -6,7 +6,6 @@ pub const QUIC: settings::Config = settings::Config::new(
     settings::Schedule::DEFAULT,
     settings::FileSlots::fixed::<0, 16>(),
     settings::Datagram::fixed::<2, 8>().receive(),
-    settings::Domain::fixed::<2>(),
     settings::Progress::Prompt,
 );
 

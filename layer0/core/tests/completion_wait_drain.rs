@@ -26,7 +26,7 @@ fn exhaustion_keeps_owner() {
     const COUNT: usize = schedule::LIMIT + 1;
 
     Executor((), settings::Config::default())
-        .try_clean(|core| {
+        .try_clean(|core, _: &mut (), _| {
             let (_, driver, schedule) = core.split();
             let driver = driver.driver_ref();
             let targets = driver.targets::<KeyTag<0>>();
@@ -128,7 +128,7 @@ fn exhaustion_keeps_owner() {
 #[test]
 fn empty_costs_no_budget() {
     Executor((), settings::Config::default())
-        .try_clean(|core| {
+        .try_clean(|core, _: &mut (), _| {
             let (_, life, schedule) = core.split();
             let turn = schedule.begin();
             let driver = life.context();

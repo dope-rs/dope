@@ -1,7 +1,7 @@
 use dope_sys::{
     io::reactor::complete,
     kernel,
-    ring::{map, register},
+    ring::{cqe, map, register},
 };
 use o3::{
     base::{marker::ThreadBound, num::bounded},
@@ -9,7 +9,7 @@ use o3::{
 };
 
 use crate::{Register, Ring, reactor::register::Authority};
-mod closing;
+pub mod closing;
 
 use std::{mem, ops};
 
@@ -18,7 +18,7 @@ use dope_sys::io;
 
 use crate::{
     error,
-    reactor::{cq, ring, ring::enter::Enter, sq},
+    reactor::{ring, ring::enter::Enter, sq},
 };
 
 type Unregister = kernel::Errno<register::Unregister>;
@@ -211,7 +211,7 @@ impl<T> Registered<T> {
     pub fn acquire(&mut self) {
         self.ring.completion().acquire();
     }
-    pub fn pop(&mut self) -> Option<cq::Entry<T>> {
+    pub fn pop(&mut self) -> Option<cqe::Cqe<T>> {
         let entry = self.ring.completion().pop()?;
         self.publication = Publication::Pending;
         Some(entry)

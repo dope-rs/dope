@@ -10,14 +10,15 @@ use dope_sys::io::socket::{
     addr,
     route::selector::{Frame, PrefixError, PrefixPlan},
 };
-use o3::buffer::bytes::scope;
+use o3::{base::cell::region, buffer::bytes::scope};
 
 #[test]
 fn prefix_borrows() {
     let plan = PrefixPlan::fixed::<31, 0xc0, 0x14, 0x16>();
     for first in [0x40, 0x80, 0xc0] {
         let packet = [first];
-        scope::Owner::with(packet.as_slice(), |owner| {
+        region::Seed::scope(&mut (), |seed, ()| {
+            let owner = scope::Owner::new(packet.as_slice(), seed);
             assert!(matches!(plan.try_parse(owner.view()), Ok(Frame::Direct)));
         });
         for tag in plan.tags() {
@@ -25,7 +26,8 @@ fn prefix_borrows() {
             packet[0] = tag;
             packet[31] = first;
             let pointer = packet.as_ptr();
-            let body = scope::Owner::with(packet.as_mut_slice(), |owner| {
+            let body = region::Seed::scope(&mut (), |seed, ()| {
+                let owner = scope::Owner::new(packet.as_mut_slice(), seed);
                 let Frame::Prefixed {
                     prefix,
                     remaining: tail,
@@ -42,7 +44,10 @@ fn prefix_borrows() {
         }
     }
     assert_eq!(
-        scope::Owner::with(&[][..], |owner| plan.try_parse(owner.view()).err()),
+        region::Seed::scope(&mut (), |seed, ()| {
+            let owner = scope::Owner::new(&[][..], seed);
+            plan.try_parse(owner.view()).err()
+        }),
         Some(PrefixError::Truncated {
             actual: 0,
             required: NonZero::<usize>::MIN,
@@ -51,9 +56,10 @@ fn prefix_borrows() {
     for actual in [1, 30, 31] {
         let packet = [0x14; 31];
         assert_eq!(
-            scope::Owner::with(&packet[..actual], |owner| plan
-                .try_parse(owner.view())
-                .err()),
+            region::Seed::scope(&mut (), |seed, ()| {
+                let owner = scope::Owner::new(&packet[..actual], seed);
+                plan.try_parse(owner.view()).err()
+            }),
             Some(PrefixError::Truncated {
                 actual,
                 required: NonZero::new(32).expect("nonzero extent"),
@@ -61,24 +67,29 @@ fn prefix_borrows() {
         );
     }
     assert_eq!(
-        scope::Owner::with(&[0x15][..], |owner| plan.try_parse(owner.view()).err()),
+        region::Seed::scope(&mut (), |seed, ()| {
+            let owner = scope::Owner::new(&[0x15][..], seed);
+            plan.try_parse(owner.view()).err()
+        }),
         Some(PrefixError::Unknown(0x15))
     );
     let mut packet = [0x14; 32];
     for tag in plan.tags() {
         packet[31] = tag;
         assert_eq!(
-            scope::Owner::with(packet.as_slice(), |owner| plan
-                .try_parse(owner.view())
-                .err()),
+            region::Seed::scope(&mut (), |seed, ()| {
+                let owner = scope::Owner::new(packet.as_slice(), seed);
+                plan.try_parse(owner.view()).err()
+            }),
             Some(PrefixError::Nested(tag))
         );
     }
     packet[31] = 0x15;
     assert_eq!(
-        scope::Owner::with(packet.as_slice(), |owner| plan
-            .try_parse(owner.view())
-            .err()),
+        region::Seed::scope(&mut (), |seed, ()| {
+            let owner = scope::Owner::new(packet.as_slice(), seed);
+            plan.try_parse(owner.view()).err()
+        }),
         Some(PrefixError::Inner(0x15))
     );
 }

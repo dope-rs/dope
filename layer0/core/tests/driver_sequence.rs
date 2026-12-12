@@ -13,7 +13,7 @@ fn interleaves_issuance() {
         (),
         settings::Config::for_profile::<profile::Datagram<2, 8>>(),
     )
-    .try_clean(|core| {
+    .try_clean(|core, _: &mut (), _| {
         let driver = core.driver().driver_ref();
         let binding = Binding::new(driver.timer(), owner::Capacity::new(NonZero::<u32>::MIN));
         let mut issued = HashSet::new();

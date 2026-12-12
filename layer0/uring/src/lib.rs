@@ -16,35 +16,31 @@ use dope_sys::{
     },
     kernel, memory, probe,
     probe::{receive, session},
-    ring::{create, enter, inspect, map, prepare, ready},
+    ring::{
+        cqe::{
+            flags::{Buffer, Flags},
+            outcome::Outcome,
+        },
+        create, enter, map, prepare,
+        prepare::inspect,
+        ready,
+    },
     table::{
         permit,
         token::{self, Codec, host},
     },
 };
-use driver::engine::Engine;
 use o3::mem::{Rejected, slot::Occupied};
 use reactor::{
     buffers,
-    ring::{teardown::Resources, wait::Released},
+    ring::{Ready, teardown::Resources, wait::Released},
     sq,
 };
 use reactor::{register::Register, ring::Ring};
 
 use crate::{
     driver::poll::Poll,
-    reactor::{
-        buffers::cleanup::Cleanup,
-        cq::{
-            self,
-            flags::{Buffer, Flags},
-            outcome::Outcome,
-        },
-        op,
-        ring::Session,
-        sq::Borrowed,
-        types,
-    },
+    reactor::{buffers::cleanup::Cleanup, cq, op, ring::Session, sq::Borrowed, types},
     sockets::Control,
     system::Fifo,
 };
@@ -58,7 +54,7 @@ mod system;
 
 mod sockets;
 
-type Observed<T> = complete::Parts<T, Outcome, Flags>;
+pub type Observed<T> = complete::Parts<T, Outcome, Flags>;
 
 const _: () = {
     assert!(mem::size_of::<Observed<u64>>() == 2 * mem::size_of::<u64>());
@@ -90,7 +86,7 @@ type Inspected<T, L> = session::Checked<
     receive::Failure<cq::Capacity, cq::Length>,
 >;
 
-type PollError = enter::Poll<kernel::Errno<error::Enter>, kernel::Errno<error::Register<24>>>;
+pub type PollError = enter::Poll<kernel::Errno<error::Enter>, kernel::Errno<error::Register<24>>>;
 
 type Mapping = map::Map<kernel::Errno<error::Map>>;
 type Unmap = map::Failure<kernel::Errno<error::Unmap>>;
@@ -102,7 +98,7 @@ type Admission = prepare::Rejection<
 >;
 
 type Host<C> = <<C as Context>::Token as token::Codec>::Context;
-type Update = kernel::Errno<error::Register<6>>;
+pub type Update = kernel::Errno<error::Register<6>>;
 type Refused<T, L> = error::Primary<
     Identity<T>,
     Observed<T>,
@@ -111,12 +107,13 @@ type Refused<T, L> = error::Primary<
 >;
 type Cause<C> = Refused<<C as Context>::Token, <C as Context>::Layout>;
 type Removal<C> = Removed<<C as Context>::Token>;
-type Retained<C> = Resources<<C as Context>::Token, <C as Context>::Layout, Cause<C>>;
-type Release<C> = Released<<C as Context>::Token, <C as Context>::Layout, Removal<C>>;
+pub type Retained<C> = Resources<<C as Context>::Token, <C as Context>::Layout, Cause<C>>;
+pub type Release<C> = Released<<C as Context>::Token, <C as Context>::Layout, Removal<C>>;
 type Created<'p, C, F> = engine::Rejected<F, Occupied<'p, Retained<C>>, Occupied<'p, Release<C>>>;
 
 type Built<C, G> = (
-    Engine<C>,
+    Ready<<C as Context>::Token, <C as Context>::Layout>,
+    <C as Context>::Tuning,
     buffers::raw::Context<<C as Context>::Layout>,
     <Backend as permit::Source>::Queue<<C as Config<G>>::Generation, <C as Config<G>>::Index>,
 );

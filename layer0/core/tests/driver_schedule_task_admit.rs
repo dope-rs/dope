@@ -13,13 +13,12 @@ use crate::common::rt::profile;
 
 #[test]
 fn drop_releases() {
-    let config = (settings::Config::for_profile::<profile::Datagram<2, 8>>()
-        .with_domains(settings::Domain::ONE))
-    .with_ready(2)
-    .expect("ready capacity");
+    let config = settings::Config::for_profile::<profile::Datagram<2, 8>>()
+        .with_ready(2)
+        .expect("ready capacity");
 
     Executor((), config)
-        .try_clean(|core| {
+        .try_clean(|core, _: &mut (), _| {
             let dref = core.driver().driver_ref();
             let slot = (dref.ready().make_slot(dref.target())).expect("root ready slot");
             let root = task::Parent::from(slot.target());
@@ -42,13 +41,12 @@ fn drop_releases() {
 
 #[test]
 fn domain_atomic() {
-    let config = (settings::Config::for_profile::<profile::Datagram<2, 8>>()
-        .with_domains(settings::Domain::ONE))
-    .with_ready(65_536 + 3)
-    .expect("ready capacity");
+    let config = settings::Config::for_profile::<profile::Datagram<2, 8>>()
+        .with_ready(65_536 + 3)
+        .expect("ready capacity");
 
     Executor((), config)
-        .try_clean(|core| {
+        .try_clean(|core, _: &mut (), _| {
             let dref = core.driver().driver_ref();
             let slot = (dref.ready().make_slot(dref.target())).expect("root ready slot");
             let root = task::Parent::from(slot.target());
@@ -109,12 +107,11 @@ fn domain_reclaims() {
         context::{Context, PollResult},
     };
 
-    let config = (settings::Config::for_profile::<profile::Datagram<2, 8>>()
-        .with_domains(settings::Domain::ONE))
-    .with_ready(3)
-    .expect("ready capacity");
+    let config = settings::Config::for_profile::<profile::Datagram<2, 8>>()
+        .with_ready(3)
+        .expect("ready capacity");
     Executor((), config)
-        .try_clean(|core| {
+        .try_clean(|core, _: &mut (), _| {
             let (_, context, control) = core.split();
             let turn = control.begin();
             let driver = context.context();
@@ -173,13 +170,12 @@ fn domain_reclaims() {
 
 #[test]
 fn domains_interleave() {
-    let config = (settings::Config::for_profile::<profile::Datagram<2, 8>>()
-        .with_domains(settings::Domain::ONE))
-    .with_ready(4)
-    .expect("ready capacity");
+    let config = settings::Config::for_profile::<profile::Datagram<2, 8>>()
+        .with_ready(4)
+        .expect("ready capacity");
 
     Executor((), config)
-        .try_clean(|core| {
+        .try_clean(|core, _: &mut (), _| {
             let dref = core.driver().driver_ref();
             let slot = (dref.ready().make_slot(dref.target())).expect("root ready slot");
             let root = task::Parent::from(slot.target());

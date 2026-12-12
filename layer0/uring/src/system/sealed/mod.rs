@@ -1,4 +1,4 @@
-use std::{cell::Cell, marker, mem::MaybeUninit};
+use std::{cell::Cell, marker, mem::MaybeUninit, ops};
 
 use dope_sys::table::permit;
 use o3::{
@@ -129,13 +129,24 @@ impl<G: Step, I: depot::raw::Compact> permit::Create for Fifo<G, I> {
         if capacity > u32::MAX as usize || (capacity != 0 && capacity - 1 > I::MAX as usize) {
             return Err(alloc::Error::Overflow);
         }
-        let slots = array::raw::Block::try_new(
+        let mut fill = array::raw::Fill::new(array::raw::Block::try_new(
             capacity::Count::new(capacity as u32),
             links::raw::Chain::new(),
-        )?
-        .init(|index| {
-            depot::raw::Node::vacant(Cell::new(MaybeUninit::uninit()), index as u32, u32::MAX)
-        });
+        )?);
+        let slots = loop {
+            fill = match fill.next() {
+                ops::ControlFlow::Continue(vacant) => {
+                    let index = vacant.index();
+                    let node = depot::raw::Node::vacant(
+                        Cell::new(MaybeUninit::uninit()),
+                        index as u32,
+                        u32::MAX,
+                    );
+                    vacant.insert(node)
+                }
+                ops::ControlFlow::Break(block) => break block,
+            };
+        };
         Ok(Self {
             slots,
             index: marker::PhantomData,

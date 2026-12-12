@@ -1,8 +1,7 @@
-use crate::driver::engine::parts::Parts;
-use crate::{
-    Backend,
-    driver::engine::{Engine, NativeFault, NativeKey, NativeReport, NativeReturned, NativeSlot},
+use crate::ring::{
+    Engine, NativeFault, NativeKey, NativeReport, NativeReturned, NativeSlot, parts::Parts,
 };
+use dope_uring::Backend;
 
 mod owned;
 mod packet;
@@ -23,7 +22,7 @@ use dope_sys::{
         },
     },
     memory::buffer,
-    ring::enter,
+    ring::{cqe::outcome::Returned, enter},
     table::{
         self,
         reclaim::{self, Queue as _},
@@ -65,20 +64,20 @@ impl<'a, 'd, C: ring::Context, D: host::raw::Drain + 'd, A, R> Loan<'a, 'd, C, D
 
 impl<'d, C, D, A, R, F, S, N, J, P, K, M, X, const OPTIONS: usize> Loan<'_, 'd, C, D, A, R>
 where
-    C: ring::Context<Tuning = crate::driver::raw::Table<NativeKey<C>, OPTIONS>>,
+    C: ring::Context<Tuning = dope_uring::driver::raw::Table<NativeKey<C>, OPTIONS>>,
     NativeSlot<C>: TryFrom<u32>,
     F: host::Flight<
             Key = NativeKey<C>,
             Fault = NativeFault<C, F, S, N, A::Capacity, J>,
             Reported = NativeReport<F, P, K, M, A::Physical, A::Reclaimed, X>,
         >,
-    F::Observation: for<'a> From<&'a crate::Observed<C::Token>>,
+    F::Observation: for<'a> From<&'a dope_uring::Observed<C::Token>>,
     F::Fault: Copy,
     F::AcceptFailure: From<Errno>,
     F::SocketFailure: From<socket::Create>,
     S: From<native::raw::Index>,
     X: From<socket::Create>,
-    P: From<crate::PollError>,
+    P: From<dope_uring::PollError>,
     D: host::raw::Drain<Key = NativeKey<C>, Flight<'d> = F, Reported = F::Reported> + 'd,
     A: table::Slots<F, Index = NativeSlot<C>> + AsRef<D::Driver<'d>>,
     A::Retirement: reclaim::Queue<Returned = NativeReturned<C>, Class = J>,
@@ -165,10 +164,8 @@ where
                         return Err(Cause::Tuning);
                     }
                     if let Some(source) = source {
-                        use crate::driver::raw::arm;
-
                         // SAFETY: the same generation retains the source through this idle vacancy.
-                        unsafe { arm(vacancy, source) };
+                        unsafe { vacancy.arm(source) };
                     }
                     return Ok(());
                 }
@@ -209,7 +206,7 @@ where
                 loop {
                     let mut storage = MaybeUninit::uninit();
                     let mut packet = match Packet::<'d, C, B, F>::next(
-                        slot::raw::Vacant::new(&mut storage),
+                        slot::Vacant::new(&mut storage),
                         self.backend,
                     ) {
                         Some(Some(packet)) => packet,
@@ -437,7 +434,7 @@ where
                     Decode::Invalid(invalid) => {
                         return Err(packet.parts.reject_bound(
                             flight,
-                            fault::Violation::Outcome(crate::error::Returned::invalid(invalid)),
+                            fault::Violation::Outcome(Returned::invalid(invalid)),
                         ));
                     }
                 };

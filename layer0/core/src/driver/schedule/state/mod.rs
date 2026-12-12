@@ -191,7 +191,7 @@ impl<'d> Reactor<'_, 'd> {
         let span = (1 + REACTORS - (self.cursor() % REACTORS)) % REACTORS;
         let keep = base + usize::from(span < extra);
         let mut budget = self.budget::<drain::Lane>(total.saturating_sub(keep));
-        drain::Drain::reclaim(ctx, &mut budget);
+        drain::reclaim(ctx, &mut budget);
     }
 
     pub(crate) const fn cursor(&self) -> usize {

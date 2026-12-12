@@ -24,7 +24,6 @@ use dope_core::executor::session;
 #[test]
 fn drains_empty() {
     let config = settings::Config::for_profile::<profile::Datagram<2, 8>>()
-        .with_domains(settings::Domain::ONE)
         .with_files(settings::FileSlots::fixed::<0, 1>());
     let config = config.set_schedule(settings::Schedule::fixed::<0, 0>().resolve(Schedule::new(
         slots::Slots::ZERO,
@@ -32,7 +31,7 @@ fn drains_empty() {
     )));
 
     Executor((), config)
-        .try_clean(|core| {
+        .try_clean(|core, _: &mut (), _| {
             let (_, context, control) = core.split();
             let site = context.driver_ref();
             let key = site
@@ -65,15 +64,13 @@ fn preserves_sparse_rounds() {
         (settings::FileSlots::fixed::<0, 33_024>(), 40_964),
     ] {
         let capacity = slots::Slots::try_from(count + 1).expect("ready and root capacity");
-        let config = settings::Config::for_profile::<profile::Datagram<2, 8>>()
-            .with_domains(settings::Domain::ONE)
-            .with_files(files);
+        let config = settings::Config::for_profile::<profile::Datagram<2, 8>>().with_files(files);
         let config = config.set_schedule(
             settings::Schedule::fixed::<0, 0>()
                 .resolve(Schedule::new(capacity, config.schedule().timers())),
         );
         Executor((), config)
-            .try_clean(|core| {
+            .try_clean(|core, _: &mut (), _| {
                 let site = core.driver().driver_ref();
                 let slots = (0..count)
                     .map(|index| {

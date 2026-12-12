@@ -3,7 +3,7 @@
 use o3::buffer::storage::Zero;
 
 use crate::{
-    driver::{route, route::table, settings, settings::demands::slots},
+    driver::{route, route::table, settings::demands::slots},
     io::datagram::payload,
 };
 
@@ -60,7 +60,6 @@ pub enum Claim {
         current: u32,
         added: u32,
     },
-    ResidentDomainsOverflow(settings::DomainSum),
     QueueSubmissionsPowerOfTwoOverflow {
         requested: u32,
     },
@@ -73,12 +72,6 @@ pub enum Claim {
 impl From<Config> for Claim {
     fn from(source: Config) -> Self {
         Self::Layout(source)
-    }
-}
-
-impl From<settings::DomainSum> for Claim {
-    fn from(source: settings::DomainSum) -> Self {
-        Self::ResidentDomainsOverflow(source)
     }
 }
 

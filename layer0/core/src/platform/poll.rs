@@ -18,7 +18,7 @@ impl<'fd> Set<'fd> {
         let sources = first.chain(second);
         let mut entries = Vec::try_new(sources.size_hint().0)?;
         for source in sources {
-            alloc::VecExt::try_vacant(&mut entries)?.insert(poll::Entry::readable(source));
+            alloc::VecExt::try_vacant::<true>(&mut entries)?.insert(poll::Entry::readable(source));
         }
         if !poll::Entry::is_valid_len(entries.len()) {
             return Err(alloc::Error::Overflow);

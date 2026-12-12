@@ -1,9 +1,9 @@
 //! Fixed-capacity persistent resident subscriptions.
-use std::{cell, marker, mem, ptr};
+use std::{cell, marker, mem, ops, ptr};
 
 pub use lease::Lease;
 use o3::{
-    alloc,
+    alloc::array,
     base::marker::ThreadBound,
     depot,
     depot::{
@@ -50,20 +50,26 @@ pub struct Registry<W> {
 impl<W> Registry<W> {
     pub fn try_new(capacity: usize) -> Result<Self, resident::Error> {
         let capacity = capacity::Count::try_from(capacity).map_err(resident::Error::Capacity)?;
-        let entries = alloc::BoxSliceExt::try_from_fn(capacity.get(), |index| {
-            let index = index as u32;
-            let next = index + 1;
-            let free = if next < capacity.raw() {
-                next
-            } else {
-                u32::MAX
+        let mut fill = array::raw::Fill::new(array::raw::Block::try_new(capacity.get(), ())?);
+        let entries = loop {
+            fill = match fill.next() {
+                ops::ControlFlow::Continue(vacant) => {
+                    let index = vacant.index() as u32;
+                    let next = index + 1;
+                    let free = if next < capacity.raw() {
+                        next
+                    } else {
+                        u32::MAX
+                    };
+                    let entry = Entry {
+                        value: resident::raw::Entry::default(),
+                        delivered: cell::Cell::new(0),
+                    };
+                    vacant.insert(depot::raw::Node::vacant(entry, index, free))
+                }
+                ops::ControlFlow::Break(block) => break block.into_boxed(),
             };
-            let entry = Entry {
-                value: resident::raw::Entry::default(),
-                delivered: cell::Cell::new(0),
-            };
-            depot::raw::Node::vacant(entry, index, free)
-        })?;
+        };
         Ok(Self {
             entries,
             thread: marker::PhantomData,

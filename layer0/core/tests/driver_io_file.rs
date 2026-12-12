@@ -28,7 +28,7 @@ use std::{cell::Cell, env::consts, net::UdpSocket, time::Duration};
 use dope_core::{
     driver::{
         result::poll::Commit,
-        route::{FrameworkTag, KeyTag, Tag, indices::SlotIndex, lease},
+        route::{FrameworkTag, KeyTag, Tag, indices::SlotIndex},
         schedule, settings,
     },
     executor::session,
@@ -41,11 +41,10 @@ use crate::common::{driver::support::ROUTE, rt::profile};
 #[test]
 fn reuses_odd_tail() {
     let config = settings::Config::for_profile::<profile::Datagram<2, 8>>()
-        .with_domains(settings::Domain::ONE)
         .with_files(settings::FileSlots::fixed::<0, 3>());
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
     Executor((), config)
-        .try_run(&mut reports, |core| {
+        .try_run(&mut reports, |core, _: &mut (), _| {
             let (first, _) =
                 Install::bind_udp(core.driver(), LOCALHOST, DATAGRAM).expect("first socket");
             let (second, _) =
@@ -76,7 +75,7 @@ fn stale_ready_is_inert() {
         .with_files(settings::FileSlots::fixed::<0, 1>());
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
     Executor((), config)
-        .try_run(&mut reports, |core| {
+        .try_run(&mut reports, |core, _: &mut (), _| {
             let site = core.driver().driver_ref();
             let old = site.tuned_target::<KeyTag<ROUTE>>(SlotIndex::ZERO);
             let new = site.tuned_target::<KeyTag<ROUTE>>(SlotIndex::from(1_u16));
@@ -133,7 +132,7 @@ fn drop_reclaims_slot() {
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
 
     Executor((), config)
-        .try_run(&mut reports, |core| {
+        .try_run(&mut reports, |core, _: &mut (), _| {
             let slot = {
                 let (first, _) =
                     Install::bind_udp(core.driver(), LOCALHOST, DATAGRAM).expect("first socket");
@@ -157,7 +156,7 @@ fn close_before_fd_reuse() {
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
 
     Executor((), config)
-        .try_run(&mut reports, |core| {
+        .try_run(&mut reports, |core, _: &mut (), _| {
             let (new, new_key, _peer) = {
                 let (_, driver, schedule) = core.split();
                 let before = Open.collect(0..4096);
@@ -248,7 +247,7 @@ fn close_retires_generation() {
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
 
     Executor((), config)
-        .try_run(&mut reports, |core| {
+        .try_run(&mut reports, |core, _: &mut (), _| {
             let address = LOCALHOST;
             let old = Install::bind_udp(core.driver(), address, DATAGRAM);
             let (old, old_addr) = old.expect("old datagram slot");
@@ -327,7 +326,7 @@ fn kqueue_defers_work() {
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
 
     Executor((), config)
-        .try_run(&mut reports, |core| {
+        .try_run(&mut reports, |core, _: &mut (), _| {
             {
                 let (_, driver, ctl) = core.split();
                 let mut sockets = Vec::with_capacity(REGISTRATIONS);
@@ -367,72 +366,6 @@ fn kqueue_defers_work() {
 
                 for socket in sockets {
                     driver.release(Descriptor::from(socket));
-                }
-            };
-        })
-        .expect("native retirement");
-    reports.assert_empty();
-}
-
-#[test]
-fn defers_maintenance() {
-    let config = settings::Config::for_profile::<profile::Datagram<2, 8>>().with_files(
-        settings::FileSlots::fixed::<0, { schedule::LIMIT as u32 + 1 }>(),
-    );
-    let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
-
-    Executor((), config)
-        .try_run(&mut reports, |core| {
-            {
-                let (_, driver, ctl) = core.split();
-                let address = LOCALHOST;
-                {
-                    let sockets = (0..=schedule::LIMIT)
-                        .map(|_| {
-                            Install::bind_udp(driver.context(), address, DATAGRAM)
-                                .map(|(socket, _)| socket)
-                        })
-                        .collect::<Result<Vec<_>, _>>()
-                        .expect("datagram slots");
-                    assert_eq!(sockets.len(), schedule::LIMIT + 1);
-                }
-                drop(
-                    lease::Owner::<KeyTag<17>>::try_reserve(driver.context())
-                        .expect("deferred route")
-                        .into_claim(),
-                );
-
-                {
-                    let mut turn = ctl.begin();
-                    for _ in 0..=schedule::LIMIT {
-                        if turn.is_exhausted() {
-                            break;
-                        }
-                        assert!(
-                            matches!(driver.commit(turn.reactor()), Ok(Commit::Pending)),
-                            "defer maintenance beyond its reactor share"
-                        );
-                    }
-                    assert!(turn.is_exhausted());
-                    drop(
-                        lease::Owner::<KeyTag<17>>::try_reserve(driver.context())
-                            .expect("route retired beside descriptors")
-                            .into_claim(),
-                    );
-                    assert!(matches!(driver.commit(turn.reactor()), Ok(Commit::Pending)));
-                    assert!(matches!(
-                        lease::Owner::<KeyTag<17>>::try_reserve(driver.context()),
-                        Err(lease::Error::Occupied)
-                    ));
-                }
-
-                {
-                    let mut turn = ctl.begin();
-                    assert!(
-                        matches!(driver.commit(turn.reactor()), Ok(Commit::Drained)),
-                        "commit remaining maintenance"
-                    );
-                    assert!(lease::Owner::<KeyTag<17>>::try_reserve(driver.context()).is_ok());
                 }
             };
         })

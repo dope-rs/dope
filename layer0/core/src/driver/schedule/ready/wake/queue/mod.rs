@@ -90,19 +90,6 @@ impl<'d> Queue<'d> {
         one(queue.driver, lane.take_one())
     }
 
-    /// Creates one queue and borrows its source under a fresh invariant scope.
-    pub fn try_with<S, R>(
-        driver: driver::Reference<'d>,
-        capacity: usize,
-        lanes: num::NonZero<usize>,
-        source: S,
-        run: impl for<'scope> FnOnce(&'scope S, Queue<'d, Scope<'scope>>) -> R,
-    ) -> Result<R, resident::Error> {
-        resident::Lanes::try_with(capacity, lanes, source, |source, inner| {
-            run(source, Queue { driver, inner })
-        })
-    }
-
     pub fn try_wake_one(
         &self,
         position: usize,

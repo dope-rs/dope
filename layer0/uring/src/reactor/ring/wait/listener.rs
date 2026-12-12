@@ -76,7 +76,7 @@ where
     pub(in crate::reactor::ring) fn fail<'p, L: memory::raw::Canary, P: Copy>(
         self,
         primary: P,
-        slot: slot::raw::Vacant<'p, Resources<T, L, P>>,
+        slot: slot::Vacant<'p, Resources<T, L, P>>,
     ) -> Stored<'p, T, L, P> {
         Recover::file(self.ring, primary, self.file, slot)
     }

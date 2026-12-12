@@ -9,13 +9,13 @@ use crate::{
     store::buffer::Buffer,
 };
 use dope_sys::{
-    Buffer as _, Errno,
+    Errno,
     engine::{self, register},
     io::{
         fd::Fd as _,
         reactor::{
             complete::{Capture as _, flags::Flow},
-            event::{self, Entry, Item, Kind, fault, kind},
+            event::{self, Entry, Kind, fault, kind},
             ready, retry,
         },
         socket::{Create, Prepare as _},
@@ -23,14 +23,12 @@ use dope_sys::{
     memory::buffer::Access,
     table::{self, Files as _, change, reclaim::Queue as _, token::host},
 };
-use o3::{
-    buffer::{self, bytes::bounded, storage::provided},
-    mem::slot,
-};
+use o3::{buffer::storage::provided::native, mem::slot};
 
 use std::os::fd::OwnedFd;
 
 mod poll;
+mod release;
 mod socket;
 pub(super) use poll::Poll;
 
@@ -120,10 +118,10 @@ where
 
     fn release<B>(&mut self, buffer: Buffer)
     where
-        G: Access<provided::raw::Root<'d, Buffer, B, ()>, F::Exhausted>,
-        B: buffer::raw::Fixed<Buffer> + 'd,
+        G: Access<native::raw::Root<'d, B>, F::Exhausted>,
+        B: 'd,
     {
-        drop(buffer);
+        self.engine.state.recv.release(buffer);
         self.files.as_ref().release();
     }
 
@@ -158,164 +156,197 @@ where
         &mut self,
         keyed: Keyed<C, Buffer>,
         flight: F,
-        output: slot::raw::Vacant<'event, event::raw::Completion<'d, F>>,
+        output: slot::Vacant<'event, event::raw::Completion<'d, F>>,
     ) -> Result<event::raw::Delivery<'event, 'd, F>, Fault<F>>
     where
-        G: Access<provided::raw::Root<'d, Buffer, B, ()>, F::Exhausted>,
-        B: buffer::raw::Fixed<Buffer> + 'd,
+        G: Access<native::raw::Root<'d, B>, F::Exhausted, Capacity = Limit>,
+        B: native::raw::Context + 'd,
+        Selection: From<native::raw::Index>,
     {
         let (observed, route) = flight.routing();
         let Keyed { ud: key, state } = keyed;
-        let event = match (state, kind::Shape::from(observed)) {
-            (Native::AcceptSuccess { accepted, flow }, kind::Shape::Accept(proof)) => {
-                event::raw::Completion::accepted(flight, proof, flow, Ok(accepted), &self.files)
-            }
-            (Native::AcceptFailure { failure, flow }, kind::Shape::Accept(proof)) => {
-                event::raw::Completion::accepted(flight, proof, flow, Err(failure), &self.files)
-            }
-            (Native::RecvData { flow, buffer }, kind::Shape::Recv(proof)) => {
-                let vacant = match self.files.as_ref().owners().try_vacant() {
-                    Ok(vacant) => vacant,
-                    Err(full) => {
-                        let len = buffer.len();
-                        let cause = fault::Fault {
+        let event = 'event: {
+            let settled = match (state, kind::Shape::from(observed)) {
+                (Native::AcceptSuccess { accepted, flow }, kind::Shape::Accept(proof)) => {
+                    event::raw::Completion::accepted(flight, proof, flow, Ok(accepted), &self.files)
+                }
+                (Native::AcceptFailure { failure, flow }, kind::Shape::Accept(proof)) => {
+                    event::raw::Completion::accepted(flight, proof, flow, Err(failure), &self.files)
+                }
+                (Native::RecvData { flow, buffer }, kind::Shape::Recv(proof)) => {
+                    let driver = self.files.as_ref();
+                    let bid = buffer.bid();
+                    let len = buffer.len();
+                    let rejected = |flight: F, cause| -> Fault<F> {
+                        fault::Fault {
                             observation: (&C::Observation::receive(
                                 fault::Echo::new(key),
-                                len,
+                                len.into_usize(),
                                 flow,
                             ))
                                 .into(),
                             subject: fault::Subject::Target(flight.reject(Flow::Last)),
-                            violation: fault::Violation::Provided(full),
-                        };
-                        self.release::<B>(buffer);
-                        return Err(cause);
-                    }
-                };
-                let entry = Entry::new(flight, proof, flow);
-                // SAFETY: this completion and fixed vacancy retain the same original context.
-                let buffer = unsafe { buffer::raw::Fixed::insert(vacant, buffer) };
-                // SAFETY: native completion admitted the unchanged ABI-bounded prefix.
-                let buffer = unsafe { bounded::raw::Input::new(buffer) };
-                let value = bounded::Value::from_raw(buffer);
-                Kind::RecvData(entry.with_value(Item::new(flow, value))).into()
-            }
-            (Native::RecvControl { result, flow }, kind::Shape::Recv(proof)) => {
-                event::raw::Completion::control(flight, proof, flow, result, self.files.as_ref())
-            }
-            (Native::Send { result }, kind::Shape::Send(proof)) => {
-                let entry = Entry::new(flight, proof, Flow::Last);
-                Kind::Send(entry.with_value(result)).into()
-            }
-            (Native::Send { result }, kind::Shape::SendOwned(proof)) => {
-                Kind::SendOwned(flight.owned(proof, result)).into()
-            }
-            (Native::Connect { result }, kind::Shape::Connect(proof)) => {
-                let entry = Entry::new(flight, proof, Flow::Last);
-                Kind::Connect(entry.with_value(result.map_err(event::Connect::Connect))).into()
-            }
-            (Native::Create { slot, result }, kind::Shape::Socket(proof)) => {
-                let entry = Entry::new(flight, proof, Flow::Last);
-                let queued: A::Physical = Into::<A::Physical>::into(slot);
-                let creation = match self.files.creation(entry.token()) {
-                    Some(creation) if Into::<A::Physical>::into(*creation.as_ref()) == queued => {
-                        creation
-                    }
-                    creation => {
-                        let resolved: Option<A::Physical> = creation
-                            .as_ref()
-                            .map(|creation| Into::<A::Physical>::into(*creation.as_ref()));
-                        if let Some(creation) = creation {
-                            self.files.fail_create(creation);
+                            violation: cause,
                         }
-                        let failure = Self::wrong_slot(key, queued, resolved, entry.token());
-                        self.dispose::<true, B>(key, Native::Create { slot, result });
-                        return Err(failure);
+                    };
+                    let pending = match unsafe { driver.owners().select(bid) } {
+                        Ok(pending) => pending,
+                        Err(index) => {
+                            self.release::<B>(buffer);
+                            return Err(rejected(
+                                flight,
+                                fault::Violation::Raw(fault::Raw::BufferIndex(index.into())),
+                            ));
+                        }
+                    };
+                    let actual = F::Length::from(len);
+                    match unsafe {
+                        event::raw::Completion::received(
+                            flight, proof, flow, actual, pending, output,
+                        )
+                    } {
+                        Ok(event) => break 'event event,
+                        Err((flight, _, _)) => {
+                            let capacity = driver.buffer_len();
+                            self.release::<B>(buffer);
+                            return Err(rejected(
+                                flight,
+                                fault::Violation::BufferLength { actual, capacity },
+                            ));
+                        }
                     }
-                };
-                let value = match result {
-                    Ok(handle) => {
-                        if let Err(cause) = self
-                            .engine
-                            .state
-                            .files
-                            .install(Into::<Owned<C>>::into(slot), handle)
+                }
+                (Native::RecvControl { result, flow }, kind::Shape::Recv(proof)) => {
+                    event::raw::Completion::control(
+                        flight,
+                        proof,
+                        flow,
+                        result,
+                        self.files.as_ref(),
+                    )
+                }
+                (Native::Send { result }, kind::Shape::Send(proof)) => {
+                    let entry = Entry::new(flight, proof, Flow::Last);
+                    Kind::Send(entry.with_value(result)).into()
+                }
+                (Native::Send { result }, kind::Shape::SendOwned(proof)) => {
+                    Kind::SendOwned(flight.owned(proof, result)).into()
+                }
+                (Native::Connect { result }, kind::Shape::Connect(proof)) => {
+                    let entry = Entry::new(flight, proof, Flow::Last);
+                    Kind::Connect(entry.with_value(result.map_err(event::Connect::Connect))).into()
+                }
+                (Native::Create { slot, result }, kind::Shape::Socket(proof)) => {
+                    let entry = Entry::new(flight, proof, Flow::Last);
+                    let queued: A::Physical = Into::<A::Physical>::into(slot);
+                    let creation = match self.files.creation(entry.token()) {
+                        Some(creation)
+                            if Into::<A::Physical>::into(*creation.as_ref()) == queued =>
                         {
-                            self.files.fail_create(creation);
-                            self.record(event::Reclaimed::Socket {
-                                echo: fault::Echo::new(key),
-                                slot: queued,
-                                result: Ok(()),
-                                close: None,
-                            });
-                            return Err(fault::Fault {
-                                observation: (&C::Observation::creation(
-                                    fault::Echo::new(key),
-                                    queued,
-                                    Some(queued),
-                                ))
-                                    .into(),
-                                subject: fault::Subject::Target(entry.token().into()),
-                                violation: fault::Violation::Install(cause),
-                            });
+                            creation
                         }
-                        self.files.created(creation)
-                    }
-                    Err(error) => {
-                        self.files.fail_create(creation);
-                        Err(error.into())
-                    }
-                };
-                Kind::Socket(entry.with_value(value)).into()
-            }
-            (Native::Open { result }, kind::Shape::Open(proof)) => {
-                let entry = Entry::new(flight, proof, Flow::Last);
-                Kind::Open(entry.with_value(result)).into()
-            }
-            (Native::Write { result }, kind::Shape::Write(proof)) => {
-                let entry = Entry::new(flight, proof, Flow::Last);
-                Kind::Write(entry.with_value(result)).into()
-            }
-            (Native::Read { result }, kind::Shape::Read(proof)) => {
-                let entry = Entry::new(flight, proof, Flow::Last);
-                Kind::Read(entry.with_value(result)).into()
-            }
-            (Native::Sync { result }, kind::Shape::Sync(proof)) => {
-                let entry = Entry::new(flight, proof, Flow::Last);
-                Kind::Sync(entry.with_value(result)).into()
-            }
-            (state, _) => {
-                let expected = match &state {
-                    Native::AcceptSuccess { .. } | Native::AcceptFailure { .. } => {
-                        kind::Native::Accept
-                    }
-                    Native::RecvData { .. } | Native::RecvControl { .. } => kind::Native::Recv,
-                    Native::Send { .. } => kind::Native::Send,
-                    Native::Connect { .. } => kind::Native::Connect,
-                    Native::Create { .. } => kind::Native::Socket,
-                    Native::Open { .. } => kind::Native::Open,
-                    Native::Write { .. } => kind::Native::Write,
-                    Native::Read { .. } => kind::Native::Read,
-                    Native::Sync { .. } => kind::Native::Sync,
-                };
-                let failure = Self::wrong_kind(key, flight, expected, observed);
-                self.dispose::<true, B>(key, state);
-                return Err(failure);
-            }
+                        creation => {
+                            let resolved: Option<A::Physical> = creation
+                                .as_ref()
+                                .map(|creation| Into::<A::Physical>::into(*creation.as_ref()));
+                            if let Some(creation) = creation {
+                                self.files.fail_create(creation);
+                            }
+                            let failure = Self::wrong_slot(key, queued, resolved, entry.token());
+                            self.dispose::<true, true, B>(key, Native::Create { slot, result });
+                            return Err(failure);
+                        }
+                    };
+                    let value = match result {
+                        Ok(handle) => {
+                            if let Err(cause) = self
+                                .engine
+                                .state
+                                .files
+                                .install(Into::<Owned<C>>::into(slot), handle)
+                            {
+                                self.files.fail_create(creation);
+                                self.record::<true>(event::Reclaimed::Socket {
+                                    echo: fault::Echo::new(key),
+                                    slot: queued,
+                                    result: Ok(()),
+                                    close: None,
+                                });
+                                return Err(fault::Fault {
+                                    observation: (&C::Observation::creation(
+                                        fault::Echo::new(key),
+                                        queued,
+                                        Some(queued),
+                                    ))
+                                        .into(),
+                                    subject: fault::Subject::Target(entry.token().into()),
+                                    violation: fault::Violation::Install(cause),
+                                });
+                            }
+                            self.files.created(creation)
+                        }
+                        Err(error) => {
+                            self.files.fail_create(creation);
+                            Err(error.into())
+                        }
+                    };
+                    Kind::Socket(entry.with_value(value)).into()
+                }
+                (Native::Open { result }, kind::Shape::Open(proof)) => {
+                    let entry = Entry::new(flight, proof, Flow::Last);
+                    Kind::Open(entry.with_value(result)).into()
+                }
+                (Native::Write { result }, kind::Shape::Write(proof)) => {
+                    let entry = Entry::new(flight, proof, Flow::Last);
+                    Kind::Write(entry.with_value(result)).into()
+                }
+                (Native::Read { result }, kind::Shape::Read(proof)) => {
+                    let entry = Entry::new(flight, proof, Flow::Last);
+                    Kind::Read(entry.with_value(result)).into()
+                }
+                (Native::Sync { result }, kind::Shape::Sync(proof)) => {
+                    let entry = Entry::new(flight, proof, Flow::Last);
+                    Kind::Sync(entry.with_value(result)).into()
+                }
+                (state, _) => {
+                    let expected = match &state {
+                        Native::AcceptSuccess { .. } | Native::AcceptFailure { .. } => {
+                            kind::Native::Accept
+                        }
+                        Native::RecvData { .. } | Native::RecvControl { .. } => kind::Native::Recv,
+                        Native::Send { .. } => kind::Native::Send,
+                        Native::Connect { .. } => kind::Native::Connect,
+                        Native::Create { .. } => kind::Native::Socket,
+                        Native::Open { .. } => kind::Native::Open,
+                        Native::Write { .. } => kind::Native::Write,
+                        Native::Read { .. } => kind::Native::Read,
+                        Native::Sync { .. } => kind::Native::Sync,
+                    };
+                    let failure = Self::wrong_kind(key, flight, expected, observed);
+                    self.dispose::<true, true, B>(key, state);
+                    return Err(failure);
+                }
+            };
+            output.insert(settled)
         };
         // SAFETY: each successful arm settled the bound flight that supplied the route.
-        Ok(unsafe { event::raw::Delivery::new(route, output.insert(event)) })
+        Ok(unsafe { event::raw::Delivery::new(route, event) })
     }
 
-    fn record(&mut self, event: F::Reported) {
-        self.retire();
+    fn record<const DRAIN: bool>(&mut self, event: F::Reported) {
+        if DRAIN {
+            self.retire();
+        }
         self.report.report(event);
     }
 
-    pub(super) fn dispose<const REJECTED: bool, B>(&mut self, key: Key<C>, state: Native<C, Buffer>)
-    where
-        G: Access<provided::raw::Root<'d, Buffer, B, ()>, F::Exhausted>,
-        B: buffer::raw::Fixed<Buffer> + 'd,
+    pub(super) fn dispose<const REJECTED: bool, const DRAIN: bool, B>(
+        &mut self,
+        key: Key<C>,
+        state: Native<C, Buffer>,
+    ) where
+        G: Access<native::raw::Root<'d, B>, F::Exhausted>,
+        B: 'd,
     {
         let echo = fault::Echo::new(key);
         let event = match state {
@@ -332,15 +363,15 @@ where
             Native::RecvData { flow, buffer } => {
                 let event = event::Reclaimed::Recv {
                     echo,
-                    result: Ok(buffer.len()),
+                    result: Ok(buffer.len().into_usize()),
                     flow,
                 };
                 if REJECTED {
-                    self.record(event);
+                    self.record::<DRAIN>(event);
                     self.release::<B>(buffer);
                 } else {
                     self.release::<B>(buffer);
-                    self.record(event);
+                    self.record::<DRAIN>(event);
                 }
                 return;
             }
@@ -377,24 +408,24 @@ where
             Native::Read { result } => event::Reclaimed::Read { echo, result },
             Native::Sync { result } => event::Reclaimed::Sync { echo, result },
         };
-        self.record(event);
+        self.record::<DRAIN>(event);
     }
 
-    pub(super) fn reclaim<const RESUME: bool, B>(
+    pub(super) fn reclaim<const RESUME: bool, const DRAIN: bool, B>(
         &mut self,
         done: Event<C, Buffer>,
     ) -> Result<(), Fault<F>>
     where
-        G: Access<provided::raw::Root<'d, Buffer, B, ()>, F::Exhausted>,
-        B: buffer::raw::Fixed<Buffer> + 'd,
+        G: Access<native::raw::Root<'d, B>, F::Exhausted>,
+        B: 'd,
     {
         let Some(Keyed { ud: key, state }) = done.0 else {
-            self.retire();
             let owned = self.source.take().is_some();
             if RESUME && owned {
+                self.retire();
                 *self.deferred = true;
             } else {
-                self.report.report(event::Reclaimed::Shutdown);
+                self.record::<DRAIN>(event::Reclaimed::Shutdown);
             }
             return Ok(());
         };
@@ -443,7 +474,7 @@ where
                 | Native::Sync { .. } => flight.finish(),
             }
         }
-        self.dispose::<false, B>(key, state);
+        self.dispose::<false, DRAIN, B>(key, state);
         result
     }
 

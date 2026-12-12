@@ -1,6 +1,6 @@
+pub mod cqe;
 pub mod create;
 pub mod enter;
-pub mod inspect;
 pub mod layout;
 pub mod map;
 pub mod prepare;

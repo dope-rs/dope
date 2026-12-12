@@ -128,7 +128,7 @@ pub(crate) fn try_wait<'e, 'd, ID: route::Identity, const N: usize, P>(
             (),
             |app| app.drive(Duration::from_secs(1), seen),
         )
-        .map_err(|cause| Failure::Session(slot::raw::Vacant::new(error).insert(cause)))?
+        .map_err(|cause| Failure::Session(slot::Vacant::new(error).insert(cause)))?
         .map_err(Failure::Drive)?;
     Ok((pending, done.map_err(Failure::Unexpected)?))
 }
@@ -151,7 +151,7 @@ impl<'d, ID: route::Identity> Tuned<'_, 'd, ID, 1> {
             Tuning::Applied(fd) => Ok((fd, Ok(()))),
             Tuning::Pending(pending) => {
                 let mut place = MaybeUninit::uninit();
-                let owner = slot::raw::Vacant::new(&mut place).insert(pending);
+                let owner = slot::Vacant::new(&mut place).insert(pending);
                 let (owner, [done]) = try_wait(core, [Some(target)], owner, error)?;
                 let (fd, outcome) = try_complete(owner, done).map_err(Failure::Complete)?;
                 Ok((fd.into_inner(), outcome))

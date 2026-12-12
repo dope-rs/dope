@@ -8,7 +8,7 @@ use dope_sys::{
     io::reactor::complete,
     kernel, memory, probe,
     probe::{Stopped, accept},
-    ring::{create, inspect, prepare},
+    ring::{create, prepare, prepare::inspect},
     table::token::Codec,
 };
 use enter::Enter;
@@ -361,7 +361,7 @@ impl<T> Ring<T> {
     }
     pub fn try_register<'p>(
         self,
-        failed: slot::raw::Vacant<'p, register::Attempt<T>>,
+        failed: slot::Vacant<'p, register::Attempt<T>>,
     ) -> Result<owned::Registered<T>, Occupied<'p, register::Attempt<T>>> {
         let auth = match register::Authority::register(&self.fd) {
             Ok(auth) => auth,

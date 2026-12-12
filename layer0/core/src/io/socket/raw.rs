@@ -1,6 +1,5 @@
 use std::{
     mem::MaybeUninit,
-    net,
     os::fd::{self, AsFd, BorrowedFd, OwnedFd},
     ptr,
 };
@@ -29,7 +28,7 @@ use crate::{
     },
     io::{
         fd::handles,
-        socket::{self, Backlog, Config, install, msg, option},
+        socket::{self, Backlog, install, msg, option},
         transfer,
     },
 };
@@ -88,7 +87,7 @@ impl AsFd for Stream<'_> {
 
 impl<'d> Stream<'d> {
     pub fn close(self) -> Result<(), Errno> {
-        Self::retire(slot::raw::Vacant::new(&mut MaybeUninit::uninit()).insert(self))
+        Self::retire(slot::Vacant::new(&mut MaybeUninit::uninit()).insert(self))
     }
 
     pub fn retire(owner: slot::Occupied<'_, Self>) -> Result<(), Errno> {
@@ -132,7 +131,6 @@ impl<'d> Stream<'d> {
 
 pub struct Listener<'d, Tag: route::App> {
     fd: fd::OwnedFd,
-    addr: net::SocketAddr,
     permit: Permit,
     range: stream::Range<'d, Tag>,
     options: Option<option::Plan>,
@@ -140,37 +138,36 @@ pub struct Listener<'d, Tag: route::App> {
 }
 
 impl<'d, Tag: route::App> Listener<'d, Tag> {
-    pub fn bind(
+    pub fn bind<A: socket::Bind<P>, P>(
         range: stream::Range<'d, Tag>,
-        addr: net::SocketAddr,
+        addr: &A,
         depth: Backlog,
-        config: &Config,
+        policy: &P,
         mut options: option::Set,
-    ) -> Result<Self, BindError> {
+    ) -> Result<(Self, A::Local), BindError> {
         let permit = Backend::batch().ok_or(BindError::Unsupported)?;
-        let handle = install::bind(addr, Kind::Stream, config)?;
+        let handle = install::bound(addr, Kind::Stream, policy)?;
         if install::listen(&handle, depth, &options)? {
             options.clear_delay();
         }
-        let addr = install::local_addr(&handle)?;
+        let local = install::local(addr, &handle)?;
         let fd = Backend::into_fd(handle.into_inner());
-        Self::new(permit, fd, addr, range, options).map_err(BindError::from)
+        Ok((Self::new(permit, fd, range, options)?, local))
     }
 
-    pub fn from_bound(
+    pub fn from_bound<F: socket::Prepared>(
         range: stream::Range<'d, Tag>,
-        listener: socket::Listener,
+        listener: socket::Listener<F>,
         options: option::Set,
-    ) -> Result<Self, BindError> {
+    ) -> Result<(Self, F::Local), BindError> {
         let permit = Backend::batch().ok_or(BindError::Unsupported)?;
-        let (file, addr) = listener.into_parts();
-        Self::new(permit, file.into_fd(), addr, range, options).map_err(BindError::from)
+        let (file, local) = listener.into_parts();
+        Ok((Self::new(permit, file.into_fd(), range, options)?, local))
     }
 
     fn new(
         permit: Permit,
         fd: fd::OwnedFd,
-        addr: net::SocketAddr,
         range: stream::Range<'d, Tag>,
         options: option::Set,
     ) -> Result<Self, install::Error> {
@@ -179,16 +176,11 @@ impl<'d, Tag: route::App> Listener<'d, Tag> {
             .map_err(install::Error::Setup)?;
         Ok(Self {
             fd,
-            addr,
             permit,
             range,
             options: options.prepare(),
             _thread: ThreadBound::NEW,
         })
-    }
-
-    pub const fn local_addr(&self) -> net::SocketAddr {
-        self.addr
     }
 
     /// # Safety
@@ -242,7 +234,7 @@ impl<'d, Tag: route::App> Listener<'d, Tag> {
         place: &'p mut MaybeUninit<Stream<'d>>,
     ) -> Result<slot::Occupied<'p, Stream<'d>>, (stream::Error, Accepted)> {
         match stream::Lease::try_new(self.range, target) {
-            Ok(ready) => Ok(slot::raw::Vacant::new(place).insert(Stream { socket, ready })),
+            Ok(ready) => Ok(slot::Vacant::new(place).insert(Stream { socket, ready })),
             Err(error) => Err((error, socket)),
         }
     }

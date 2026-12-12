@@ -4,7 +4,7 @@ pub mod common;
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
 
-use dope_core::driver::{settings, storage};
+use dope_core::driver::settings;
 use dope_test::alloc::Tracker;
 use o3::buffer::{
     self,
@@ -12,6 +12,7 @@ use o3::buffer::{
     storage::Owned,
     write::{Sink as _, consume::Consume as _},
 };
+use o3::mem::slot;
 use std::mem::MaybeUninit;
 
 use crate::common::rt::profile;
@@ -20,17 +21,16 @@ use crate::common::rt::profile;
 fn layout() {
     Executor(
         (),
-        settings::Config::for_profile::<profile::Datagram<2, 64>>()
-            .with_domains(settings::Domain::ONE),
+        settings::Config::for_profile::<profile::Datagram<2, 64>>(),
     )
-    .try_clean(|core| {
-        let ctx = core.driver();
-        let budget = Tracker::no_alloc(|| ctx.storage().budget(storage::Resident::bytes(64)))
-            .expect("the snapshot driver must reserve 64 resident bytes");
+    .try_clean(|_, domain: &mut resident::Domain, seed| {
+        let budget = Tracker::no_alloc(|| domain.try_budget(64, seed))
+            .expect("the snapshot driver must reserve 64 resident bytes")
+            .any();
         let plan = staging::Plan::new(1, 32);
         let layout = (plan.and_then(|plan| staging::Layout::new(1, plan, 0, 0)))
             .expect("the receive layout must fit");
-        let pool = (staging::Pool::try_new(&budget, layout))
+        let pool = (staging::Pool::<()>::try_new(budget, layout))
             .expect("the driver budget must admit its receive pool");
         let mut owner =
             (staging::Buf::try_from(&pool)).expect("the receive pool must retain its buffer");
@@ -49,11 +49,9 @@ fn layout() {
             let view = buffer::View::new(&owner)
                 .try_get(1..3)
                 .expect("the snapshot range lies within the live source");
-            Owned::try_slice(&budget, view.as_slice(), &mut held)
+            Owned::try_slice(budget, view.as_slice(), slot::Vacant::new(&mut held))
         });
-        result.expect("the snapshot copy must fit the resident budget");
-        // SAFETY: successful initialization wrote the complete owner once.
-        let held = unsafe { held.assume_init() };
+        let held = result.expect("the snapshot copy must fit the resident budget");
         assert_eq!(count, 1);
         assert_eq!(budget.resident(), before + 2);
         assert_eq!(owner.remaining(), 4);

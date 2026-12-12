@@ -70,7 +70,7 @@ impl Entry {
         command.fd = fd;
         self.0 = Fields {
             command,
-            user_data: ring::ffi::encode_token(token),
+            user_data: token.encode(),
             ..Fields::default()
         };
     }
@@ -93,7 +93,7 @@ impl Entry {
                 fd,
                 ..Command::default()
             },
-            user_data: ring::ffi::encode_token(token),
+            user_data: token.encode(),
             ..Fields::default()
         };
     }
@@ -108,11 +108,11 @@ impl Entry {
                 opcode: controls::CANCEL.raw(),
                 flags: Flags::SKIP_SUCCESS.raw(),
                 fd: -1,
-                address: ring::ffi::encode_token(target),
+                address: target.encode(),
                 options: u32::from(ALL),
                 ..Command::default()
             },
-            user_data: ring::ffi::encode_token(complete),
+            user_data: complete.encode(),
             ..Fields::default()
         };
     }
@@ -135,7 +135,7 @@ impl Entry {
     }
 
     pub(super) fn with_token<T: complete::raw::Token>(mut self, token: T) -> Self {
-        self.0.user_data = ring::ffi::encode_token(token);
+        self.0.user_data = token.encode();
         self
     }
 

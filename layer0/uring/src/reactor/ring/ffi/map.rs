@@ -8,6 +8,7 @@ use std::{
 use dope_sys::{
     io::Close,
     ring::{
+        cqe,
         create::Cause,
         layout::{Layout, Region},
     },
@@ -61,7 +62,7 @@ impl Map {
         let sq = Axis::round(Region::Submission, sq_count)?;
         let cq = Axis::round(Region::Completion, cq_count)?;
         let sqe_len = Self::extent::<sq::Entry>(Region::Entries, 0, sq.entries())?;
-        let ring_len = Self::extent::<cq::Entry<()>>(Region::Completion, 320, cq.entries())?;
+        let ring_len = Self::extent::<cqe::Cqe<()>>(Region::Completion, 320, cq.entries())?;
         let sqes = Self::reserve(Region::Entries, sqe_len).map_err(|open| open.recover(None))?;
         let rings = match Self::reserve(Region::Submission, ring_len) {
             Ok(rings) => rings,

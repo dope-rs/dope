@@ -8,29 +8,31 @@ use dope_sys::{
 use o3::{alloc, mem::slot};
 
 use crate::{
-    Backend, Built, Cause, Created, Engine, Host, Primary, Release, Removal, Retained, Ring,
+    Backend, Built, Cause, Created, Host, Primary, Release, Removal, Retained, Ring,
     Session, buffers, config, engine, memory, num, permit, probe,
     reactor::{ring, ring::wait::Range},
     ready, sq,
 };
 
-impl<C, G, F> engine::raw::Create<C, G, F> for Backend
-where
-    C: config::Config<G>,
-    C::Layout: memory::raw::Canary,
-    Host<C>: probe::Context,
-    F: From<alloc::Error> + From<Cause<C>> + From<(Removal<C>, sq::Fixed)>,
-{
-    type Receive = <Self as permit::Source>::Queue<C::Generation, C::Index>;
-    type Cleanup = Retained<C>;
-    type Release = Release<C>;
-
-    unsafe fn try_new<'p>(
+impl Backend {
+    /// # Safety
+    /// Retain the returned buffer context alongside the backend until native
+    /// quiescence and destruction, including every returned partial cleanup owner.
+    pub unsafe fn try_new<'p, C, G, F>(
         config: &G,
         recovery: &'p mut engine::raw::Recovery<Retained<C>, Release<C>>,
-    ) -> Result<Built<C, G>, Created<'p, C, F>> {
+    ) -> Result<Built<C, G>, Created<'p, C, F>>
+    where
+        C: config::Config<G>,
+        C::Layout: memory::raw::Canary,
+        Host<C>: probe::Context,
+        F: From<alloc::Error> + From<Cause<C>> + From<(Removal<C>, sq::Fixed)>,
+    {
         let config = C::config(config);
-        let receive = Self::Receive::try_new(config.receivers as usize)?;
+        let receive =
+            <Self as permit::Source>::Queue::<C::Generation, C::Index>::try_new(
+                config.receivers as usize,
+            )?;
         let count = num::NonZero::<u32>::MIN.saturating_add(config.files.get() - 1);
         let tuning = C::Tuning::try_new(count)?;
         let mut ring: Ring<C::Token> =
@@ -84,9 +86,9 @@ where
         // SAFETY: a successful engine returns this exact context to its owner
         // through quiescence; every registration failure retains it through close.
         let mut failed = mem::MaybeUninit::uninit();
-        let failed = slot::raw::Vacant::new(&mut failed);
+        let failed = slot::Vacant::new(&mut failed);
         let failed = match unsafe { buffers::raw::Producer::ready(ring, &context, failed) } {
-            Ok(ring) => return Ok((Engine::new(ring, tuning), context, receive)),
+            Ok(ring) => return Ok((ring, tuning, context, receive)),
             Err(failed) => match failed.take().0 {
                 ready::Error::Open { ring, error } => Retained::<C>::open(ring, error),
                 ready::Error::Registration { error, producer } => {

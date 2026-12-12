@@ -1,7 +1,4 @@
-use std::{
-    mem::{self, MaybeUninit},
-    ptr,
-};
+use std::{mem, ptr};
 
 use dope_sys::{
     engine::admit::{self, Guard},
@@ -108,10 +105,8 @@ impl<'d> CreatedSlot<'d> {
         unsafe {
             let lease = (&raw const (*value).lease).read().activate();
             ptr::drop_in_place(&raw mut (*value).flight);
-            Ok(
-                slot::raw::Vacant::new(&mut *value.cast::<MaybeUninit<Descriptor<'d>>>())
-                    .insert(Descriptor { lease }),
-            )
+            Ok(slot::raw::Adopt::vacant(value.cast::<Descriptor<'d>>())
+                .insert(Descriptor { lease }))
         }
     }
 }

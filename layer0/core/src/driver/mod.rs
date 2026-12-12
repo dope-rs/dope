@@ -17,7 +17,6 @@ use crate::{
     driver::{
         life::native::{host, sealed::shared::Shared},
         retained::flight,
-        route::lease::Registry,
         schedule::{clock, clock::timer, ready, ready::task::owner, sequence},
     },
     io::{
@@ -72,7 +71,6 @@ pub mod settings;
 pub mod storage;
 
 use result::SubmitError;
-use storage::resident::Alloc;
 
 type ReceiveArena = <Engine as engine::Buffer>::Arena<Shared>;
 type ReceiveRoot<'d> = <Engine as engine::Buffer>::Root<'d, Shared>;
@@ -222,9 +220,7 @@ where
 
 impl engine::Pending for Reference<'_> {
     fn has_deferred(&self) -> bool {
-        self.shared.has_returned()
-            || self.descriptors().retirement().has_pending()
-            || self.shared.context().retire.has_pending()
+        self.shared.has_returned() || self.descriptors().retirement().has_pending()
     }
 }
 
@@ -250,8 +246,6 @@ pub struct Local<'d> {
     pub(crate) backend: Native<'d>,
     pub(crate) retry: bool,
     pub(crate) flights: &'d flight::Arena,
-    pub(in crate::driver) resident: Alloc<'d>,
-    pub(in crate::driver) routes: Registry,
     pub(crate) region: crate::Regions<'d>,
 }
 

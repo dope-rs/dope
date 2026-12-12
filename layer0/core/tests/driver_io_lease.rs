@@ -30,13 +30,15 @@ use dope_core::{
         retained::flight,
         route::{FrameworkTag, KeyTag, Tag, indices::SlotIndex},
         settings,
-        storage::Resident,
     },
     io::event::net::accept,
 };
 use dope_test::harness::Executor;
 use dope_test::reclaim::Reports;
-use o3::buffer::{self, Residency as _, bytes::bounded::Value, storage};
+use o3::buffer::{
+    self, Residency as _, bytes::bounded::Value, resident::Domain, storage,
+    storage::provided::raw::Paid,
+};
 
 use crate::common::rt::profile;
 
@@ -49,7 +51,7 @@ fn receive_binds_lease() {
     let config = settings::Config::for_profile::<profile::Datagram<2, 8>>();
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
     Executor((), config)
-        .try_run(&mut reports, |core| {
+        .try_run(&mut reports, |core, domain: &mut Domain, seed| {
             let driver = core.driver();
             let (socket, address) =
                 Install::bind_udp(&mut *driver, common::LOCALHOST, common::DATAGRAM)
@@ -61,10 +63,7 @@ fn receive_binds_lease() {
             driver
                 .submit_recv(&socket, target)
                 .expect("receive fixture");
-            let budget = driver
-                .storage()
-                .budget(Resident::bytes(3))
-                .expect("copy budget");
+            let budget = domain.try_budget(3, seed).expect("copy budget").any();
             let peer = UdpSocket::bind(common::LOCALHOST).expect("datagram peer");
             let count = Cell::new(0);
             let buffer = Cell::new(None);
@@ -112,7 +111,7 @@ fn account_recycles_owner() {
     let config = settings::Config::for_profile::<profile::Datagram<2, 8>>();
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
     Executor((), config)
-        .try_run(&mut reports, |core| {
+        .try_run(&mut reports, |core, domain: &mut Domain, seed| {
             let driver = core.driver();
             let sockets: [_; 3] = array::from_fn(|index| {
                 let (socket, address) =
@@ -136,7 +135,6 @@ fn account_recycles_owner() {
                 (sock2, addr2, recv2),
                 (sock3, addr3, recv3),
             ] = sockets;
-            let alloc = driver.storage().allocator();
             let peer = UdpSocket::bind(common::LOCALHOST).expect("datagram peer");
             let count = Cell::new(0);
             let buffer = Cell::new(None);
@@ -158,12 +156,14 @@ fn account_recycles_owner() {
                         let first = buffer.take().expect("first payload");
                         assert_eq!(first.as_ref(), b"shared");
                         let ptr = first.as_ref().as_ptr();
-                        let shared = Value::<storage::Shared<_>>::from(first);
+                        let shared = Value::<storage::Shared<_>>::from(first).bill::<Paid<_>>();
                         let bytes = shared.resident();
-                        let budget = alloc.try_budget(bytes).expect("resident budget domain");
+                        let budget = domain
+                            .try_budget(bytes, seed)
+                            .expect("resident budget domain");
                         let held = {
                             let retained = shared
-                                .try_get(1..6, &budget)
+                                .try_get(1..6, budget)
                                 .expect("accounted receive owner");
                             let held = retained
                                 .try_clone()
@@ -223,7 +223,7 @@ fn accept_with_held_receive() {
         .with_files(settings::FileSlots::fixed::<1, 2>());
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
     Executor((), config)
-        .try_run(&mut reports, |core| {
+        .try_run(&mut reports, |core, _: &mut (), _| {
             let driver = core.driver();
             let (socket, address) =
                 Install::bind_udp(&mut *driver, common::LOCALHOST, common::DATAGRAM)
@@ -320,7 +320,7 @@ fn dispatch_retains_blocker() {
     let config = settings::Config::for_profile::<profile::Datagram<2, 8>>();
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
     Executor((), config)
-        .try_run(&mut reports, |core| {
+        .try_run(&mut reports, |core, _: &mut (), _| {
             let driver = core.driver();
             let (socket, address) =
                 Install::bind_udp(&mut *driver, common::LOCALHOST, common::DATAGRAM)

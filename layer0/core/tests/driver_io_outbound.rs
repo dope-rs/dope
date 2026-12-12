@@ -18,7 +18,7 @@ pub mod common;
 
 use dope_core::driver::{
     result::poll::Commit,
-    route::{indices::SlotIndex, lease, lease::Owner, table::Capacity},
+        route::{indices::SlotIndex, table::Capacity},
     settings,
 };
 
@@ -53,7 +53,7 @@ fn reclaims_unused() {
         settings::Config::for_profile::<profile::Datagram<2, 8>>()
             .with_files(settings::FileSlots::fixed::<2, 1>()),
     )
-    .try_clean(|core| {
+    .try_clean(|core, _: &mut (), _| {
         let (_, driver, control) = core.split();
         let mut turn = control.begin();
         {
@@ -95,7 +95,7 @@ fn waits_for_last_fd() {
         settings::Config::for_profile::<profile::Datagram<2, 8>>()
             .with_files(settings::FileSlots::fixed::<2, 3>()),
     )
-    .try_clean(|core| {
+    .try_clean(|core, _: &mut (), _| {
         let (_, driver, control) = core.split();
         let mut turn = control.begin();
         let access = driver.context();
@@ -145,7 +145,7 @@ fn releases_unsubmitted() {
         settings::Config::for_profile::<profile::Datagram<2, 8>>()
             .with_files(settings::FileSlots::fixed::<2, 300>()),
     )
-    .try_clean(|core| {
+    .try_clean(|core, _: &mut (), _| {
         let access = core.driver();
         let held = Reserved::<KeyTag<ROUTE>>::try_new(access, THREE_HUNDRED)
             .expect("outbound reservation");
@@ -182,7 +182,7 @@ fn enforces_slot_authority() {
         settings::Config::for_profile::<profile::Datagram<2, 8>>()
             .with_files(settings::FileSlots::fixed::<2, 1>()),
     )
-    .try_clean(|core| {
+    .try_clean(|core, _: &mut (), _| {
         let access = core.driver();
         let held = Reserved::<KeyTag<ROUTE>>::try_new(access, ONE).expect("outbound reservation");
         let driver = access.driver_ref();
@@ -213,7 +213,7 @@ fn enforces_route_domain() {
         settings::Config::for_profile::<profile::Datagram<2, 8>>()
             .with_files(settings::FileSlots::fixed::<2, 2>()),
     )
-    .try_clean(|core| {
+    .try_clean(|core, _: &mut (), _| {
         let access = core.driver();
         {
             let first = Reserved::<KeyTag<ROUTE>>::try_new(access, ONE).expect("first domain");
@@ -239,7 +239,7 @@ fn reuses_released_groups() {
         settings::Config::for_profile::<profile::Datagram<2, 8>>()
             .with_files(settings::FileSlots::fixed::<2, 8>()),
     )
-    .try_clean(|core| {
+    .try_clean(|core, _: &mut (), _| {
         let access = core.driver();
         let (first, third) = {
             let first = Reserved::<KeyTag<ROUTE>>::try_new(access, THREE).expect("first");
@@ -268,7 +268,7 @@ fn reuses_fragmented_groups() {
         settings::Config::for_profile::<profile::Datagram<2, 8>>()
             .with_files(settings::FileSlots::fixed::<2, 10>()),
     )
-    .try_clean(|core| {
+    .try_clean(|core, _: &mut (), _| {
         let (solo, _) =
             Install::bind_udp(core.driver(), common::LOCALHOST, common::DATAGRAM).expect("socket");
         let physical = solo.index();
@@ -315,7 +315,7 @@ fn collects_free_slots() {
         settings::Config::for_profile::<profile::Datagram<2, 8>>()
             .with_files(settings::FileSlots::fixed::<2, 8>()),
     )
-    .try_clean(|core| {
+    .try_clean(|core, _: &mut (), _| {
         let access = core.driver();
         let (second, third) = {
             let first = Reserved::<KeyTag<ROUTE>>::try_new(access, THREE).expect("first");
@@ -332,34 +332,6 @@ fn collects_free_slots() {
         let held = Reserved::<KeyTag<ROUTE>>::try_new(access, EIGHT).expect("fully reclaimed");
         assert_capacity(&held, access.driver_ref(), EIGHT);
         assert_capacity(&held, access.driver_ref(), EIGHT);
-    })
-    .expect("native retirement");
-}
-
-#[test]
-fn rolls_back_route() {
-    Executor(
-        (),
-        settings::Config::for_profile::<profile::Datagram<2, 8>>(),
-    )
-    .try_clean(|core| {
-        let access = core.driver();
-        assert!(
-            Owner::<KeyTag<ROUTE>>::try_reserve(access).is_ok(),
-            "route transaction"
-        );
-
-        let vacant = Owner::<KeyTag<ROUTE>>::try_reserve(access).expect("rolled-back route");
-        let route = vacant.commit();
-        assert!(matches!(
-            Owner::<KeyTag<ROUTE>>::try_reserve(access),
-            Err(lease::Error::Occupied)
-        ));
-
-        route.release(access);
-        let vacant = Owner::<KeyTag<ROUTE>>::try_reserve(access).expect("released route");
-        let route = vacant.commit();
-        route.release(access);
     })
     .expect("native retirement");
 }

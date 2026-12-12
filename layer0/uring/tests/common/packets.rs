@@ -1,7 +1,7 @@
 use std::mem;
 
-use dope_sys::kernel;
-use dope_uring::{Backend, reactor::cq::outcome::Outcome};
+use dope_sys::{kernel, ring::cqe::outcome::Outcome};
+use dope_uring::Backend;
 
 use crate::common::cleanup::Host;
 use dope_uring::driver::token::Encoded;

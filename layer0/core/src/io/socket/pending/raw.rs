@@ -49,8 +49,7 @@ impl<'d, K: kind::Flight, P> Owner<'d, K, P> {
         unsafe {
             ptr::drop_in_place(&raw mut (*value).flight);
             Ok((
-                slot::raw::Vacant::new(&mut *value.cast::<MaybeUninit<Descriptor<'d>>>())
-                    .assume_init(),
+                slot::raw::Adopt::occupied(value.cast::<Descriptor<'d>>()),
                 result,
             ))
         }
@@ -96,7 +95,7 @@ impl<'d> Owner<'d, kind::Connect, ()> {
         unsafe {
             (&raw mut (*value).flight).write(flight);
             (&raw mut (*value).permit).write(());
-            slot::raw::Vacant::new(slot).assume_init()
+            slot::raw::Init::assume_init(slot::Vacant::new(slot))
         }
     }
 }

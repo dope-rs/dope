@@ -1,19 +1,11 @@
 use std::{convert::Infallible, mem, pin};
 
-use o3::{
-    alloc,
-    base::cell::region,
-    buffer::{
-        hold::limits,
-        resident::{Budget, Reuse},
-    },
-};
+use o3::{alloc, base::cell::region};
 
 use crate::{
     BranchError, driver,
     driver::{
         retained::flight,
-        route::{App, lease, queues},
         schedule::{clock, clock::timer},
         settings,
     },
@@ -21,39 +13,10 @@ use crate::{
 
 pub mod path;
 pub mod raw;
-pub mod resident;
 
 /// Roots of an application arena that outlives this driver generation.
 #[repr(transparent)]
 pub struct Roots<'d, A: raw::Arenas + 'd>(pub A::Roots<'d>);
-
-/// Resident bytes requested for one driver-lifetime accounting domain.
-#[derive(Clone, Copy, Eq, PartialEq)]
-#[repr(transparent)]
-pub struct Resident(usize);
-
-/// Failure to issue one resident domain from a bounded allocator.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Exhausted {
-    Domains { capacity: usize },
-    Retained { index: usize, cause: Reuse },
-}
-
-const _: () = assert!(size_of::<Exhausted>() == size_of::<usize>() * 4);
-
-impl Resident {
-    pub const fn bytes(bytes: usize) -> Self {
-        Self(bytes)
-    }
-
-    pub const fn from_limit(limit: limits::Bound) -> Self {
-        Self(limit.bytes())
-    }
-
-    const fn get(self) -> usize {
-        self.0
-    }
-}
 
 /// Projects one exact leaf from a generative storage build output.
 pub trait Path<Root, Leaf>: Copy
@@ -109,17 +72,6 @@ impl<'a, 'd> Context<'a, 'd> {
         self.0.driver.scheduler().clock()
     }
 
-    /// Copies the resident-domain authority for this exact driver generation.
-    pub fn allocator(&self) -> resident::Alloc<'d> {
-        self.0.resident
-    }
-
-    /// Claims a lifetime-branded resident accounting domain for storage owned
-    /// by the build output.
-    pub fn budget(&self, cap: Resident) -> Result<Budget<'d>, Exhausted> {
-        self.0.resident.try_budget(cap.get())
-    }
-
     /// Lends one affine construction step while retaining this outer authority.
     pub fn reborrow(&mut self) -> Context<'_, 'd> {
         Context(&mut *self.0)
@@ -132,15 +84,6 @@ impl<'a, 'd> Context<'a, 'd> {
     ) -> Result<flight::Prepared<'a, 'd, Tags, GROUPS, B>, alloc::Error> {
         let Self(local) = self;
         flight::raw::prepare(local, need)
-    }
-
-    pub fn try_reserve<B: App>(self) -> Result<lease::Claim<'d, B>, lease::Error> {
-        let Self(local) = self;
-        lease::Claim::try_new(local)
-    }
-
-    pub(in crate::driver) fn release(&mut self, retired: queues::Retired<'d>) {
-        lease::Registry::release(self.0, retired);
     }
 }
 

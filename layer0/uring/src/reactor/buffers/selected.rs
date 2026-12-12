@@ -1,8 +1,6 @@
 use std::marker;
 
-use dope_sys::{memory, memory::buffer};
-
-use crate::reactor::cq::flags::Buffer;
+use dope_sys::{memory, memory::buffer, ring::cqe::flags::Buffer};
 
 #[derive(Debug)]
 pub struct Selected<E: memory::raw::Extent, L> {

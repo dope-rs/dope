@@ -32,7 +32,7 @@ fn startup_timeout_wins() {
                 }
                 let mut reports = Events::default();
                 Executor(source, CONFIG)
-                    .try_run(&mut reports, |core| {
+                    .try_run(&mut reports, |core, _: &mut (), _| {
                         PROPAGATE
                             .run(core, (), TIMEOUT, |app| {
                                 let _request = app.run(()).expect("application shutdown");
@@ -73,7 +73,7 @@ fn watchdogs_are_isolated() {
                         |source| {
                             let mut reports = Events::default();
                             Executor(source, CONFIG)
-                                .try_run(&mut reports, |core| {
+                                .try_run(&mut reports, |core, _: &mut (), _| {
                                     PROPAGATE
                                         .run(core, (), TIMEOUT, |app| {
                                             let _request =

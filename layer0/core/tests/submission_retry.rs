@@ -41,7 +41,7 @@ fn full_queue_retries_once() {
             .with_queues(settings::QueueLayout::fixed::<8, 16>());
         let mut reports = Reports::new(config, [<KeyTag<0> as Tag>::ROUTE]);
         Executor((), config)
-            .try_run(&mut reports, |core| {
+            .try_run(&mut reports, |core, _: &mut (), _| {
                 let events = Cell::new(0);
                 let (owner, expected) = {
                     let (_, driver, schedule) = core.split();
@@ -167,7 +167,7 @@ fn cancel_retries_once() {
         .with_queues(settings::QueueLayout::fixed::<8, 8>());
     let mut reports = Reports::new(config, [<KeyTag<0> as Tag>::ROUTE]);
     Executor((), config)
-        .try_run(&mut reports, |core| {
+        .try_run(&mut reports, |core, _: &mut (), _| {
             let events = Cell::new(0);
             let (owner, expected) = {
                 let (_, driver, schedule) = core.split();
@@ -272,7 +272,7 @@ fn socket_retries_once() {
             [<KeyTag<0> as Tag>::ROUTE, <KeyTag<1> as Tag>::ROUTE],
         );
         Executor((), config)
-            .try_run(&mut reports, |core| {
+            .try_run(&mut reports, |core, _: &mut (), _| {
                 let events = Cell::new(0);
                 let mut places =
                     [const { MaybeUninit::<pending::raw::Owner<'_, kind::Connect, ()>>::uninit() };
@@ -331,7 +331,7 @@ fn socket_retries_once() {
                             let prefix = unsafe {
                                 &mut *place.as_mut_ptr().cast::<MaybeUninit<Descriptor>>()
                             };
-                            let fd = slot::raw::Vacant::new(prefix).insert(fd);
+                            let fd = slot::Vacant::new(prefix).insert(fd);
                             // SAFETY: address and exact descriptor remain retained through
                             // terminal completion or the application's native quiescence.
                             match unsafe {

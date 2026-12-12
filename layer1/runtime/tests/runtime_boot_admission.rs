@@ -33,7 +33,7 @@ fn native_rejects_boot() {
     let config = settings::Config::for_profile::<Profile>();
     let mut reports = Reports::new(config, [Route::ROUTE]);
     Executor((), config)
-        .try_run(&mut reports, |core| {
+        .try_run(&mut reports, |core, _: &mut (), _| {
             let (slots, target, creation) = {
                 let driver = core.driver();
                 let flights = driver
@@ -96,7 +96,7 @@ fn capacity_cancels_boot() {
     let cancel = Cell::new(0);
     let config = settings::Config::for_profile::<Profile>();
     let mut reports = Events::default();
-    Executor((), config).try_run(&mut reports, |core| {
+    Executor((), config).try_run(&mut reports, |core, _: &mut (), _| {
         let driver = core.driver_ref();
         let target = driver
             .targets::<Route>()

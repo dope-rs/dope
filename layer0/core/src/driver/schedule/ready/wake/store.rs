@@ -1,6 +1,6 @@
 use std::{cell, marker, mem};
 
-use o3::base::marker::ThreadBound;
+use o3::{alloc, base::marker::ThreadBound};
 
 use crate::{
     driver,
@@ -29,6 +29,14 @@ pub struct Entry<'d> {
     raw: slot::Slot,
     driver: marker::PhantomData<fn(&'d ()) -> &'d ()>,
     thread: ThreadBound,
+}
+
+impl alloc::Blank for Entry<'_> {
+    const BLANK: Self = Self {
+        raw: alloc::Blank::BLANK,
+        driver: marker::PhantomData,
+        thread: ThreadBound::NEW,
+    };
 }
 
 impl<'d> Store<'d> {

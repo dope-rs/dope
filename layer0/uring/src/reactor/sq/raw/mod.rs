@@ -8,9 +8,12 @@ use std::{
 };
 
 use dope_sys::{
-    engine::admit::{self, Context},
+    engine::{
+        admit::{self, Context},
+        register::Source,
+    },
     io::{
-        reactor::{Full, complete},
+        reactor::{Full, complete, submit::Poll as _},
         request,
         socket::{self, option},
     },
@@ -24,7 +27,7 @@ use o3::{
 };
 
 use crate::{
-    Backend, error,
+    Backend, driver::poll, error,
     reactor::{
         op::{self, files, sockets},
         ring,
@@ -340,6 +343,7 @@ impl State {
 }
 
 impl<T: complete::raw::Token, const N: usize> Reservation<'_, T, N> {
+    #[doc = "# Safety\nMatch the reserved options and keep the slot, token and pinned values valid through all completions."]
     pub unsafe fn submit(
         self,
         values: &mut [libc::c_int; N],
@@ -424,6 +428,14 @@ where
 }
 
 impl<T: Codec> Vacancy<'_, T> {
+    /// # Safety
+    /// The generation retains this descriptor through native quiescence.
+    pub unsafe fn arm(self, source: Source<'_>) {
+        let entry = poll::Poll::new(source, T::shutdown());
+        // SAFETY: the retained source outlives this submission and its completion.
+        unsafe { self.borrow(entry.entry()) }.push();
+    }
+
     fn read(
         self,
         fd: BorrowedFd<'_>,

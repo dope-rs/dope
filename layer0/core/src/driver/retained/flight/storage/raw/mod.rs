@@ -106,10 +106,7 @@ impl<B, const COMPLETE: bool> Retiring<B, COMPLETE> {
         }
         // SAFETY: the same group admitted layout and initialized backing; its
         // sole terminal or pre-submit authority transfers the original cell.
-        unsafe {
-            slot::raw::Vacant::new(&mut *pointer.cast::<mem::MaybeUninit<Self>>().as_ptr())
-                .assume_init()
-        }
+        unsafe { slot::raw::Adopt::occupied(pointer.cast::<Self>().as_ptr()) }
     }
 
     pub fn take<'slot>(owner: slot::Occupied<'slot, Self>) -> slot::Occupied<'slot, B> {
@@ -119,9 +116,9 @@ impl<B, const COMPLETE: bool> Retiring<B, COMPLETE> {
         // native Entry leaves the disjoint backing initialized and exclusively
         // borrowed from the same group until the returned owner ends.
         unsafe {
-            let backing = (&raw mut (*pointer.as_ptr()).backing).cast::<mem::MaybeUninit<B>>();
+            let backing = (&raw mut (*pointer.as_ptr()).backing).cast::<B>();
             Live::reclaim::<COMPLETE>(pointer.cast());
-            slot::raw::Vacant::new(&mut *backing).assume_init()
+            slot::raw::Adopt::occupied(backing)
         }
     }
 

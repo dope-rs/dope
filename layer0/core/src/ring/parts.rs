@@ -7,6 +7,7 @@ use dope_sys::{
         reactor::{complete::flags::Flow, event::fault},
         socket::option::tuning::{Missing, Occupied as _, Table as _},
     },
+    ring::cqe::outcome::Returned,
     table::{
         Slots,
         reclaim::{self, Queue as _},
@@ -18,13 +19,10 @@ use dope_sys::{
     },
 };
 
-use crate::{
-    Observed,
-    driver::engine::{
-        Decoded, NativeControl, NativeFault, NativeKey, NativeReturned, NativeSlot, Subject,
-        Violation,
-    },
+use crate::ring::{
+    Decoded, NativeControl, NativeFault, NativeKey, NativeReturned, NativeSlot, Subject, Violation,
 };
+use dope_uring::Observed;
 
 type Tune<C> = <<C as ring::Context>::Token as token::Codec>::Tuning;
 type Frame<C> = <<C as ring::Context>::Token as token::Codec>::Frame;
@@ -48,7 +46,7 @@ where
     C: ring::Context,
     NativeSlot<C>: TryFrom<u32>,
     F: host::Flight<Key = NativeKey<C>, Fault = NativeFault<C, F, S, N, H, J>>,
-    F::Observation: for<'a> From<&'a crate::Observed<C::Token>>,
+    F::Observation: for<'a> From<&'a Observed<C::Token>>,
 {
     pub(super) fn reject(
         &self,
@@ -109,7 +107,7 @@ where
         match outcome {
             Ok(value) => num::NonZero::new(value.get())
                 .map(Ok)
-                .ok_or_else(|| fault::Violation::Outcome(crate::error::Returned::value(value))),
+                .ok_or_else(|| fault::Violation::Outcome(Returned::value(value))),
             Err(error) => Ok(Err(error)),
         }
     }
@@ -128,13 +126,13 @@ where
 
     pub(super) fn tuning_value<const OPTIONS: usize>(
         &self,
-        state: &crate::driver::raw::Occupied<'_, NativeKey<C>, OPTIONS>,
+        state: &dope_uring::driver::raw::Occupied<'_, NativeKey<C>, OPTIONS>,
         control: NativeControl<C>,
     ) -> Result<Result<u32, Errno>, F::Fault> {
         let (expected, value) = state.output();
         let cause = match self.raw.outcome.bytes() {
             Ok(Ok(actual)) if actual.get() as usize == expected => return Ok(Ok(value)),
-            Ok(Ok(actual)) => crate::error::Returned::value(actual),
+            Ok(Ok(actual)) => Returned::value(actual),
             Ok(Err(error)) => return Ok(Err(error)),
             Err(error) => error,
         };
@@ -146,10 +144,10 @@ where
 
     pub(super) fn advance<'a, const OPTIONS: usize>(
         &mut self,
-        table: &'a mut crate::driver::raw::Table<NativeKey<C>, OPTIONS>,
+        table: &'a mut dope_uring::driver::raw::Table<NativeKey<C>, OPTIONS>,
         tune: Tune<C>,
         control: NativeControl<C>,
-    ) -> Result<Option<crate::driver::raw::Occupied<'a, NativeKey<C>, OPTIONS>>, F::Fault> {
+    ) -> Result<Option<dope_uring::driver::raw::Occupied<'a, NativeKey<C>, OPTIONS>>, F::Fault> {
         let slot: num::NonZero<u32> = tune.slot().into();
         match table.complete(slot.get() - 1, &mut self.raw.outcome) {
             Ok(state) => Ok(state),
@@ -224,7 +222,7 @@ where
 
     pub(super) fn cancel<const OPTIONS: usize>(
         &self,
-        state: &mut crate::driver::raw::Table<NativeKey<C>, OPTIONS>,
+        state: &mut dope_uring::driver::raw::Table<NativeKey<C>, OPTIONS>,
         cancel: host::Cancel<NativeKey<C>, Tune<C>>,
     ) -> Result<(), F::Fault> {
         let subject = match &cancel {

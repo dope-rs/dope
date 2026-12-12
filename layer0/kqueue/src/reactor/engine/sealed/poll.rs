@@ -15,7 +15,6 @@ use std::time::{self, Duration};
 
 pub(in crate::reactor::engine) struct Poll {
     cursor: usize,
-    pub(in crate::reactor::engine) resume: bool,
     kernel: bool,
 }
 
@@ -23,7 +22,6 @@ impl Poll {
     pub(in crate::reactor::engine) fn new(cursor: usize) -> Self {
         Self {
             cursor,
-            resume: true,
             kernel: true,
         }
     }
@@ -33,7 +31,6 @@ impl Poll {
         loan: &mut sealed::Delivery<'_, '_, C, D, A, R>,
         quota: &mem::raw::Shared<'_, Tag>,
         step: &mut usize,
-        before: &mut usize,
     ) -> Result<bool, C::PollFailure>
     where
         C: ready::raw::Decode,
@@ -44,31 +41,20 @@ impl Poll {
             *step += 1;
             let (edits, done) = match lane {
                 0 => {
-                    if self.resume {
-                        let mut budget = quota.lease_up_to::<Tag>(quota.remaining());
-                        loop {
-                            engine.state.poll.check()?;
-                            let blocked = {
-                                let Some(vacant) = engine.pending.vacant() else {
-                                    break;
-                                };
-                                let Some(take) = budget.take() else { break };
-                                let Some(item) = engine.state.reads.pop_resume() else {
-                                    break;
-                                };
-                                take.commit();
-                                match engine.state.poll(Query::Exact(item)) {
-                                    // SAFETY: this loan retains the registered operation and its pool.
-                                    Some(poll) => unsafe { poll.resume(vacant) }.is_break(),
-                                    None => false,
-                                }
-                            };
-                            if blocked {
-                                engine.state.poll.check()?;
-                                self.resume = false;
-                                *before = before.saturating_sub(1);
-                                break;
-                            }
+                    let mut budget = quota.lease_up_to::<Tag>(quota.remaining());
+                    while let Some(take) = budget.take() {
+                        let Some(vacant) = engine.pending.vacant() else {
+                            break;
+                        };
+                        let state = &mut engine.state;
+                        let Some(item) = state.reads.next(state.recv.has_free()) else {
+                            break;
+                        };
+                        take.commit();
+                        if let Some(poll) = state.poll(Query::Exact(item)) {
+                            // SAFETY: this loan retains the registered operation and its pool.
+                            let _ = unsafe { poll.resume(vacant) };
+                            state.poll.check()?;
                         }
                     }
                     continue;
@@ -201,7 +187,7 @@ where
             return self.state.poll.check();
         }
         let cursor = self.state.poll.next_lane();
-        let span = if !self.pending.is_empty() || busy || self.state.reads.can_resume() {
+        let span = if !self.pending.is_empty() || busy || self.state.can_resume() {
             Some(Duration::ZERO)
         } else {
             timeout

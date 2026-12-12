@@ -29,7 +29,7 @@ fn reports_pending() {
             },
             Config::for_profile::<profile::Datagram<2, 8>>(),
         )
-        .try_run(&mut reports, |core| {
+        .try_run(&mut reports, |core, _: &mut (), _| {
             if signal {
                 notify.write_all(&[1]).expect("shutdown signal");
                 {

@@ -41,7 +41,7 @@ impl<T, O, P> Builder<T, O, P> {
     }
 
     pub fn try_push(&mut self, task: T, parent: P) -> Result<(), alloc::Error> {
-        alloc::VecExt::try_vacant(&mut self.slots)?.insert(Slot {
+        alloc::VecExt::try_vacant::<true>(&mut self.slots)?.insert(Slot {
             value: cell::UnsafeCell::new(raw::Value::new(task)),
             thread: cell::Cell::new(mem::MaybeUninit::uninit()),
             parent,

@@ -3,14 +3,13 @@ use std::{cell::Cell, convert::Infallible, pin, ptr};
 use dope_core::{
     client,
     executor::{
-        Build as _,
         drive::clock::Wall,
         session::{Completed, PROPAGATE, Session},
     },
     topology::lending,
 };
 use dope_runtime::shutdown;
-use dope_test::reclaim::Events;
+use dope_test::{harness::Executor, reclaim::Events};
 
 pub mod common;
 
@@ -24,12 +23,8 @@ fn drains_after_client_drop() {
         let mut reports = Events::default();
         let (source, trigger) = shutdown::Pair::new().expect("shutdown source").split();
         trigger.fire().expect("request shutdown");
-        source.run(
-            PROFILE_CONFIG,
-            (),
-            (),
-            &mut reports,
-            |_, _, session| {
+        Executor(source, PROFILE_CONFIG)
+            .try_run(&mut reports, |session, _: &mut (), _| {
                 let _backing = stages::Backing(&events);
                 let owner = stages::Owner {
                     events: &events,
@@ -74,9 +69,8 @@ fn drains_after_client_drop() {
                     });
                     result.expect("child destruction precedes provider drain");
                 }
-            },
-            |result| result.expect("lifecycle domain"),
-        );
+            })
+            .expect("lifecycle domain");
         assert_eq!(events.get(), 0x123456789a);
         assert!(
             reports.0.is_empty(),
@@ -93,12 +87,8 @@ fn lends_two_providers() {
     let mut reports = Events::default();
     let (source, trigger) = shutdown::Pair::new().expect("shutdown source").split();
     trigger.fire().expect("request shutdown");
-    source.run(
-        PROFILE_CONFIG,
-        (),
-        (),
-        &mut reports,
-        |_, _, session| {
+    Executor(source, PROFILE_CONFIG)
+        .try_run(&mut reports, |session, _: &mut (), _| {
             let _first = stages::Backing(&events[0]);
             let _second = stages::Backing(&events[1]);
             let first = stages::Owner {
@@ -127,9 +117,8 @@ fn lends_two_providers() {
                     (complete, ())
                 });
             result.expect("both clients precede provider finalization");
-        },
-        |result| result.expect("paired provider domain"),
-    );
+        })
+        .expect("paired provider domain");
     assert!(events.iter().all(|state| state.get() == 0x123456789a));
     assert_ne!(addrs[0].get(), addrs[1].get());
     assert!(reports.0.is_empty());
@@ -141,12 +130,8 @@ fn rejects_held_provider() {
         let events = Cell::new(0);
         let address = Cell::new(ptr::null());
         let mut reports = Events::default();
-        ().run(
-            PROFILE_CONFIG,
-            (),
-            (),
-            &mut reports,
-            |_, _, session| {
+        Executor((), PROFILE_CONFIG)
+            .try_run(&mut reports, |session, _: &mut (), _| {
                 let _backing = stages::Backing(&events);
                 let owner = stages::Owner {
                     events: &events,
@@ -163,9 +148,8 @@ fn rejects_held_provider() {
                 } else {
                     drop(owner);
                 }
-            },
-            |result| result.expect("uninstalled domain"),
-        );
+            })
+            .expect("uninstalled domain");
         assert_eq!(events.get(), if issued { 0x159a } else { 0x9a });
         assert_eq!(address.get().is_null(), !issued);
         assert!(reports.0.is_empty());

@@ -21,18 +21,6 @@ mod receive;
 mod resource;
 mod routes;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DomainSum {
-    current: Domain,
-    added: Domain,
-}
-
-impl DomainSum {
-    pub const fn parts(&self) -> (&Domain, &Domain) {
-        (&self.current, &self.added)
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
 pub struct Datagram(Receive);
@@ -91,8 +79,6 @@ pub trait Profile {
     /// is composed separately through [`Resource`].
     const FILES: FileSlots = FileSlots::fixed::<0, 256>();
     const RECEIVE: Receive = Receive::DEFAULT;
-    /// Stable resident-accounting domains available to one driver scope.
-    const RESIDENT_DOMAINS: Domain = Domain::ZERO;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -275,49 +261,6 @@ impl FileSlots {
         self.table.into_u32()
     }
 }
-
-/// Representable number of resident-accounting domains in one driver scope.
-///
-#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-#[repr(transparent)]
-pub struct Domain(u32);
-
-impl Domain {
-    pub const ZERO: Self = Self(0);
-    pub const ONE: Self = Self(1);
-    pub const MAX: Self = Self(u32::MAX);
-
-    /// Creates a count across the complete `u32` representation.
-    pub const fn fixed<const COUNT: u32>() -> Self {
-        Self(COUNT)
-    }
-
-    /// Resolves additive resident-domain demand against this baseline.
-    #[must_use]
-    pub const fn resolve(self, need: Self) -> Self {
-        if self.0 >= need.0 { self } else { need }
-    }
-
-    pub const fn combine(self, next: Self) -> Result<Self, DomainSum> {
-        match self.0.checked_add(next.0) {
-            Some(total) => Ok(Self(total)),
-            None => Err(DomainSum {
-                current: self,
-                added: next,
-            }),
-        }
-    }
-
-    #[must_use]
-    pub const fn get(self) -> u32 {
-        self.0
-    }
-}
-
-const _: () = {
-    assert!(std::mem::size_of::<Domain>() == std::mem::size_of::<u32>());
-    assert!(std::mem::align_of::<Domain>() == std::mem::align_of::<u32>());
-};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(transparent)]

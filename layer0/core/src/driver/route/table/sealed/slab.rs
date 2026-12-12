@@ -1,6 +1,6 @@
 use o3::{
     alloc,
-    depot::{self, capacity},
+    depot::{self, arena::slab::external, capacity},
 };
 use table::{borrows, entries::occupied};
 
@@ -46,10 +46,6 @@ impl<T, Tag: route::Tag> Slab<T, Tag> {
         self.inner.iter_mut()
     }
 
-    pub fn next_epoch(&self) -> Option<route::Epoch> {
-        self.inner.next()
-    }
-
     pub fn get(&self, parts: table::Parts<Tag>) -> Option<&T> {
         self.inner.get(parts.external())
     }
@@ -58,23 +54,23 @@ impl<T, Tag: route::Tag> Slab<T, Tag> {
         self.get(parts).is_some()
     }
 
-    pub fn key_at(&self, slot: indices::SlotIndex) -> Option<table::Key<Tag>> {
-        self.inner.key_at(slot.raw()).map(table::Key::new)
-    }
-
-    pub fn current(
-        physical: depot::raw::Proof<(&Self, indices::SlotIndex), capacity::Physical>,
-    ) -> Option<table::Key<Tag>> {
-        let (slab, slot) = physical.into_inner();
-        // SAFETY: the index and the original fixed slab are unchanged.
-        Option::from(unsafe {
-            depot::raw::Proof::<_, capacity::Physical>::new((&slab.inner, slot.raw()))
-        })
-        .map(table::Key::new)
-    }
-
     pub fn access(&mut self) -> borrows::Access<'_, T, Tag> {
         borrows::Access(&mut self.inner)
+    }
+
+    pub fn allocated<'a>(
+        physical: depot::raw::Proof<
+            (borrows::Access<'a, T, Tag>, indices::SlotIndex),
+            capacity::Physical,
+        >,
+    ) -> Result<occupied::Entry<'a, T, Tag>, borrows::Access<'a, T, Tag>> {
+        let (access, slot) = physical.into_inner();
+        // SAFETY: the index and the original fixed slab are unchanged.
+        let physical =
+            unsafe { depot::raw::Proof::<_, capacity::Physical>::new((access.0, slot.raw())) };
+        external::Occupied::allocated(physical)
+            .map(occupied::Entry)
+            .map_err(borrows::Access)
     }
 }
 

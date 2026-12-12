@@ -1,4 +1,4 @@
-use std::{marker::PhantomData, mem::MaybeUninit, ptr};
+use std::{marker::PhantomData, ptr};
 
 use o3::{
     base::num::bounded,
@@ -25,19 +25,13 @@ fn detach<T>(owner: slot::Occupied<'_, T>) -> &mut T {
     unsafe { &mut *ptr }
 }
 
-unsafe fn field<V>(value: &mut V) -> slot::Occupied<'_, V> {
-    let dst = ptr::from_mut(value).cast::<MaybeUninit<V>>();
-    // SAFETY: the caller transfers the detached owner's only remaining destructor at its original address.
-    unsafe { slot::raw::Vacant::new(&mut *dst).assume_init() }
-}
-
 pub(super) fn batch<'e, F: Flight, K: kind::Flight, V>(
     owner: slot::Occupied<'e, Entry<F, K, Item<V>>>,
 ) -> (F::Target<K>, Flow, slot::Occupied<'e, V>) {
     let entry = detach(owner);
     // SAFETY: the target and flow are Copy, only the nested value owns destruction.
     (entry.target, entry.value.flow, unsafe {
-        field(&mut entry.value.value)
+        slot::raw::Adopt::occupied(&raw mut entry.value.value)
     })
 }
 
@@ -66,7 +60,7 @@ pub(super) fn accepted<'e, F: Flight, V, E: Copy>(
 unsafe fn outcome_field<V, E: Copy>(value: &mut Result<V, E>) -> Result<slot::Occupied<'_, V>, E> {
     match value {
         // SAFETY: only the success arm can own destruction.
-        Ok(value) => Ok(unsafe { field(value) }),
+        Ok(value) => Ok(unsafe { slot::raw::Adopt::occupied(ptr::from_mut(value)) }),
         Err(error) => Err(*error),
     }
 }
@@ -160,27 +154,27 @@ impl<'d, F: Flight> Completion<'d, F> {
 }
 impl<'d, F: Flight> Completion<'d, F> {
     /// # Safety
-    /// Retain the same driver flight, original selected BID and initialized native prefix.
+    /// Retain the same driver flight, selected owner and initialized native prefix.
     pub unsafe fn received<'event, C: native::raw::Context>(
         flight: F,
         proof: kind::Witness<kind::Recv>,
         flow: Flow,
         len: F::Length,
         buffer: native::raw::Pending<'d, C>,
-        bid: u16,
-        mut output: slot::raw::Vacant<'event, Self>,
+        mut output: slot::Vacant<'event, Self>,
     ) -> Result<slot::Occupied<'event, Self>, (F, native::raw::Pending<'d, C>, LengthError)> {
         type Output<'d, F> = Payload<Entry<F, kind::Recv, Item<Received<'d>>>>;
         let raw = output.get_mut().as_mut_ptr().cast::<Output<'d, F>>();
         // SAFETY: repr(u8)/C/transparent layouts put the final bounded Slice here.
         let value = unsafe { &raw mut (*raw).value.value.value };
-        let value = value
-            .cast::<MaybeUninit<provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, ()>>>>(
-            );
-        let vacant = unsafe { slot::raw::Vacant::new(&mut *value) };
+        let value = value.cast::<provided::raw::Slice<
+            &'d mut [u8],
+            provided::raw::Owner<'d, provided::raw::Open, ()>,
+        >>();
+        let vacant = unsafe { slot::raw::Adopt::vacant(value) };
         let count: bounded::raw::U32<0, { MAX as u32 }> = len.into();
-        // SAFETY: the caller retains this original BID; the bound fixes the signed extent.
-        match unsafe { buffer.publish(bid, count.get() as usize, vacant) } {
+        // SAFETY: the caller retains the initialized prefix; the bound fixes the signed extent.
+        match unsafe { buffer.publish(count.get() as usize, vacant) } {
             Ok(value) => drop(value.into_uninit()),
             Err((buffer, cause)) => return Err((flight, buffer, cause)),
         }
@@ -191,7 +185,7 @@ impl<'d, F: Flight> Completion<'d, F> {
             (&raw mut (*raw).value.value.flow).write(flow);
             (&raw mut (*raw).value.flight).write(PhantomData);
             (&raw mut (*raw).tag).write(1);
-            Ok(output.assume_init())
+            Ok(slot::raw::Init::assume_init(output))
         }
     }
 }

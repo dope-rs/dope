@@ -33,7 +33,7 @@ pub unsafe trait Receiver: fmt::Debug + fd::AsFd + Sized {
     /// Retain exclusive process SIGTERM/SIGINT authority through restoration, including failed acquisition.
     /// Start workers after acquisition and join them before restoration.
     unsafe fn try_new(
-        vacant: slot::raw::Vacant<'_, Self>,
+        vacant: slot::Vacant<'_, Self>,
     ) -> Result<slot::Occupied<'_, Self>, Rejected<'_, Self>>;
     fn try_wait<B: Thread<Receiver = Self>>(source: &Source<'_, B>) -> Result<(), crate::Errno>;
 
@@ -42,7 +42,7 @@ pub unsafe trait Receiver: fmt::Debug + fd::AsFd + Sized {
 }
 
 pub(super) fn acquire<R: Receiver>(
-    vacant: slot::raw::Vacant<'_, R>,
+    vacant: slot::Vacant<'_, R>,
 ) -> Result<slot::Occupied<'_, R>, Rejected<'_, R>> {
     if !R::is_main() {
         return Err(Acquire::Thread.into());

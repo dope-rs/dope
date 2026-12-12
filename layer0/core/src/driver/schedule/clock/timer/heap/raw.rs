@@ -1,7 +1,7 @@
-use std::{cell, cmp, marker, mem, num::NonZero, ptr};
+use std::{cell, cmp, marker, mem, num::NonZero, ops, ptr};
 
 use o3::{
-    alloc,
+    alloc::{self, plane},
     base::marker::ThreadBound,
     depot::{capacity, heap},
 };
@@ -45,14 +45,25 @@ impl<P: Ord, R, Tag> Store<P, R, Tag> {
             len: 0,
             free: if cap == 0 { FREE } else { 0 },
         };
-        let storage = alloc::raw::Uninit::try_parts(extent, counts, |index| {
-            let next = if index + 1 == cap {
-                FREE
-            } else {
-                (index + 1) as u32
+        let mut fill = alloc::raw::Uninit::try_new(extent)?.fill::<(plane::Extra, plane::Last)>();
+        let storage = loop {
+            fill = match fill.next() {
+                ops::ControlFlow::Continue(mut vacant) => {
+                    let next = if vacant.index() + 1 == cap {
+                        FREE
+                    } else {
+                        (vacant.index() + 1) as u32
+                    };
+                    let (state, resident) = vacant.as_mut_ptr();
+                    unsafe {
+                        state.write(FREE);
+                        (&raw mut (*resident.as_ptr()).next).write(next as usize);
+                        vacant.assume()
+                    }
+                }
+                ops::ControlFlow::Break(memory) => break memory.finish(counts),
             };
-            (FREE, Resident { next })
-        })?;
+        };
         Ok(Self {
             inner: cell::UnsafeCell::new(Core {
                 storage,
@@ -102,7 +113,7 @@ type Storage<P, R> =
     alloc::raw::Block<Capacity<P, R>, Counts, (ptr::NonNull<u32>, ptr::NonNull<Resident<R>>)>;
 
 union Resident<R> {
-    next: u32,
+    next: usize,
     value: mem::ManuallyDrop<R>,
 }
 
@@ -141,7 +152,7 @@ impl<P: Ord, R> Core<P, R> {
         };
         // SAFETY: the live slot contains one initialized value, moved once here.
         let item = unsafe { mem::ManuallyDrop::take(&mut entry.value) };
-        entry.next = free;
+        entry.next = free as usize;
         self.storage.state.free = slot.get();
         self.write_state(slot, FREE);
         (item, priority)
@@ -163,10 +174,26 @@ impl<P: Ord, R> Core<P, R> {
     pub(super) fn set<const REPLACE: bool>(&mut self, slot: Slot, prio: P) {
         match self.phase(slot) {
             State::Armed(position) if REPLACE => {
+                let planes = self.planes(self.storage.state.len);
+                let spot = position.0 as u32;
                 // SAFETY: the armed resident proves this initialized position and unchanged slot identity.
-                let _ = unsafe {
-                    <Self as heap::raw::Source>::replace::<true>(self, position.0, (slot, prio))
+                let old = unsafe {
+                    let old = planes.ranks.add(position.0).read();
+                    let rank = heap::raw::Tied(&prio, &slot);
+                    match prio.cmp(&old) {
+                        cmp::Ordering::Less => {
+                            let at = heap::raw::Source::rise(&planes, spot, rank);
+                            planes.place(at, slot, prio);
+                        }
+                        cmp::Ordering::Equal => planes.ranks.add(position.0).write(prio),
+                        cmp::Ordering::Greater => {
+                            let at = heap::raw::Source::sink(&planes, spot, rank);
+                            planes.place(at, slot, prio);
+                        }
+                    }
+                    old
                 };
+                drop(old);
             }
             State::Idle | State::Fired => self.insert(slot, prio),
             State::Armed(_) => {}
@@ -222,27 +249,100 @@ impl<P: Ord, R> Core<P, R> {
         (self.storage.state.len != 0).then(|| self.priority_at(Position(0)))
     }
 
-    fn slot(&self, pos: Position) -> Slot {
-        // SAFETY: the same initialized heap position proves both slot and
-        // priority planes, whose equal extent is fixed by Capacity.
-        unsafe { self.storage.as_ref().get_unchecked(pos.0).assume_init() }
-    }
-
-    fn cmp(&self, priority: &P, slot: Slot, position: Position) -> cmp::Ordering {
-        match priority.cmp(self.priority_at(position)) {
-            cmp::Ordering::Equal => slot.get().cmp(&self.slot(position).get()),
-            order => order,
+    fn planes(&mut self, len: u32) -> Planes<'_, P> {
+        let states = ptr::NonNull::from(self.storage.extra_mut().0).cast();
+        let (_, slots, ranks) = self.storage.parts_mut();
+        Planes {
+            slots: ptr::NonNull::from(slots).cast(),
+            ranks: ptr::NonNull::from(ranks).cast(),
+            states,
+            len,
+            loan: marker::PhantomData,
         }
     }
 
     pub(super) fn remove_at(&mut self, position: Position) -> (Slot, P) {
+        let end = self.storage.state.len - 1;
+        self.storage.state.len = end;
+        let planes = self.planes(end);
+        let spot = position.0 as u32;
         // SAFETY: the armed resident or minimum proves this initialized position.
-        unsafe { <Self as heap::raw::Source>::remove(self, position.0) }
+        unsafe {
+            let gone = planes.take(spot);
+            if spot != end {
+                let (slot, rank) = planes.take(end);
+                let last = heap::raw::Tied(&rank, &slot);
+                let at = heap::raw::Source::settle(&planes, spot, last);
+                planes.place(at, slot, rank);
+            }
+            gone
+        }
     }
 
     pub(super) fn insert(&mut self, slot: Slot, prio: P) {
+        let spot = self.storage.state.len;
+        self.storage.state.len = spot + 1;
+        let planes = self.planes(spot);
         // SAFETY: the idle/fired leased slot is absent and reserves one spare heap position.
-        unsafe { <Self as heap::raw::Source>::append(self, (slot, prio)) };
+        unsafe {
+            let rank = heap::raw::Tied(&prio, &slot);
+            let at = heap::raw::Source::rise(&planes, spot, rank);
+            planes.place(at, slot, prio);
+        }
+    }
+}
+
+struct Planes<'a, P> {
+    slots: ptr::NonNull<Slot>,
+    ranks: ptr::NonNull<P>,
+    states: ptr::NonNull<u32>,
+    len: u32,
+    loan: marker::PhantomData<&'a mut P>,
+}
+
+impl<P> Planes<'_, P> {
+    unsafe fn take(&self, spot: u32) -> (Slot, P) {
+        unsafe {
+            (
+                self.slots.add(spot as usize).read(),
+                self.ranks.add(spot as usize).read(),
+            )
+        }
+    }
+
+    unsafe fn place(&self, spot: u32, slot: Slot, rank: P) {
+        unsafe {
+            self.slots.add(spot as usize).write(slot);
+            self.ranks.add(spot as usize).write(rank);
+            self.states.add(slot.into_usize()).write(spot);
+        }
+    }
+}
+
+impl<P: Ord> heap::raw::Source for Planes<'_, P> {
+    type Rank<'a>
+        = heap::raw::Tied<'a, P, &'a Slot>
+    where
+        Self: 'a;
+
+    fn len(&self) -> u32 {
+        self.len
+    }
+
+    unsafe fn rank(&self, spot: u32) -> Self::Rank<'_> {
+        unsafe {
+            heap::raw::Tied(
+                self.ranks.add(spot as usize).as_ref(),
+                self.slots.add(spot as usize).as_ref(),
+            )
+        }
+    }
+
+    unsafe fn shift(&self, from: u32, to: u32) {
+        unsafe {
+            let (slot, rank) = self.take(from);
+            self.place(to, slot, rank);
+        }
     }
 }
 
@@ -277,7 +377,7 @@ impl<P: Ord, R> Vacant<'_, P, R> {
         // unchanged free-list head is in capacity and contains its next link.
         let entry = unsafe { core.storage.extra_mut().1.get_unchecked_mut(raw as usize) };
         // SAFETY: the free-list head has not yet been changed to a live value.
-        let next = unsafe { entry.next };
+        let next = unsafe { entry.next } as u32;
         entry.value = mem::ManuallyDrop::new(item);
         core.storage.state.free = next;
         let position = NonZero::<u32>::MIN.saturating_add(raw);
@@ -292,75 +392,11 @@ impl<'a, P: Ord, R> Root<'a, P, R> {
     }
 
     pub(super) fn fire(self) -> &'a R {
-        use heap::raw::Source;
         let core = self.0;
-        // SAFETY: the minimum lends its initialized root exclusively until the hole is closed.
-        let (slot, priority) = unsafe { core.read::<true>(0) };
-        unsafe { core.close_hole(0) };
+        let (slot, priority) = core.remove_at(Position(0));
         core.write_state(slot, FIRED);
         drop(priority);
         core.resident(slot)
-    }
-}
-
-// SAFETY: this owner keeps all four planes and the initialized heap prefix
-// together. The heap kernel uses only positions in that same exclusive loan.
-unsafe impl<P: Ord, R> heap::raw::Source for Core<P, R> {
-    type Value = (Slot, P);
-
-    fn len(&self) -> u32 {
-        self.storage.state.len
-    }
-
-    unsafe fn len_mut(&mut self) -> &mut u32 {
-        &mut self.storage.state.len
-    }
-
-    unsafe fn compare(&self, position: usize, (slot, priority): &Self::Value) -> cmp::Ordering {
-        self.cmp(priority, *slot, Position(position))
-    }
-
-    unsafe fn direction(&self, position: usize, (_, priority): &Self::Value) -> cmp::Ordering {
-        priority.cmp(self.priority_at(Position(position)))
-    }
-
-    unsafe fn compare_at(&self, left: usize, right: usize) -> cmp::Ordering {
-        let left = Position(left);
-        self.cmp(self.priority_at(left), self.slot(left), Position(right))
-    }
-
-    unsafe fn read<const REMOVE: bool>(&mut self, position: usize) -> Self::Value {
-        let slot = self.slot(Position(position));
-        // SAFETY: the heap kernel owns this initialized position and keeps the
-        // exclusive core loan until this moved value is stored.
-        let priority = unsafe {
-            self.storage
-                .tail()
-                .get_unchecked(position)
-                .assume_init_read()
-        };
-        (slot, priority)
-    }
-
-    unsafe fn shift(&mut self, source: usize, target: usize) {
-        // SAFETY: the heap kernel retains this initialized source and vacant destination.
-        let value = unsafe { self.read::<false>(source) };
-        // SAFETY: the exclusive loan and unchanged extent retain the destination hole.
-        unsafe { self.write::<true>(target, value) };
-    }
-
-    unsafe fn write<const PLACE: bool>(&mut self, position: usize, (slot, priority): Self::Value) {
-        let (_, slots, values) = self.storage.parts_mut();
-        // SAFETY: the heap kernel retains this hole in both same-extent planes.
-        unsafe {
-            if PLACE {
-                slots.get_unchecked_mut(position).write(slot);
-            }
-            values.get_unchecked_mut(position).write(priority);
-        }
-        if PLACE {
-            self.write_state(slot, position as u32);
-        }
     }
 }
 

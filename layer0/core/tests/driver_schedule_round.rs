@@ -44,11 +44,10 @@ fn ready_turn_contracts() {
         ),
     ] {
         let config = settings::Config::for_profile::<profile::Datagram<2, 8>>()
-            .with_domains(settings::Domain::ONE)
             .with_ready(size + 1)
             .expect("application and root slots");
         Executor((), config)
-            .try_clean(|core| {
+            .try_clean(|core, _: &mut (), _| {
                 let driver = core.driver().driver_ref();
                 let slots = (0..size)
                     .map(|index| {

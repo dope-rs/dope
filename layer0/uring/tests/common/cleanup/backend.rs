@@ -1,9 +1,10 @@
+use dope::core::ring::Engine;
 use dope_uring::driver;
 use dope_uring::reactor::buffers;
 use std::{cell::Cell, convert::Infallible, iter, mem::MaybeUninit, num, task};
 
 use dope_sys::{
-    engine::{self, admit, ring::Context, shutdown::Shutdown},
+    engine::{admit, ring::Context, shutdown::Shutdown},
     io::{
         request,
         socket::option::tuning::{self, Create as _, Table as _},
@@ -36,7 +37,7 @@ pub enum Error {
     Shutdown(<Owner as Shutdown>::State),
 }
 
-type Owner = <Backend as engine::Source<Inputs>>::Backend;
+type Owner = Engine<Inputs>;
 pub enum Inputs {}
 
 impl Context for Inputs {
@@ -91,7 +92,7 @@ impl Inputs {
         failed: &mut MaybeUninit<Error>,
         run: impl FnOnce(&mut Owner),
     ) -> Result<(), slot::Occupied<'_, Error>> {
-        let failed = slot::raw::Vacant::new(failed);
+        let failed = slot::Vacant::new(failed);
         let table = match Tuning::try_new(num::NonZero::<u32>::MIN.saturating_add(1)) {
             Ok(table) => table,
             Err(error) => return Err(failed.insert(Error::Tuning(error))),
@@ -106,7 +107,7 @@ impl Inputs {
         };
         // SAFETY: storage remains owned until this backend completes native shutdown.
         let mut refused = MaybeUninit::uninit();
-        let refused = slot::raw::Vacant::new(&mut refused);
+        let refused = slot::Vacant::new(&mut refused);
         let ready = match unsafe { buffers::raw::Producer::ready(ring, &storage, refused) } {
             Ok(ready) => ready,
             Err(_) => return Err(failed.insert(Error::Ready(storage))),

@@ -27,7 +27,7 @@ static ALLOCATOR: Tracker = Tracker::new();
 #[test]
 fn one_credit_progress() {
     Executor((), settings::Config::default())
-        .try_clean(|scope| {
+        .try_clean::<()>(|scope, (), _| {
             let (_, context, control) = scope.split();
             let core = context.driver_ref();
             let root = Harness::try_root(core).expect("ready slot");
@@ -90,7 +90,7 @@ fn reports_timer_errors() {
         let schedule = settings::Schedule::fixed::<0, 0>()
             .resolve(settings::Schedule::new(config.schedule().ready(), timers));
         Executor((), config.set_schedule(schedule))
-            .try_clean(|core| {
+            .try_clean::<()>(|core, (), _| {
                 PROPAGATE
                     .run(core, (), (), |app| {
                         let harness = Harness::new(guard);

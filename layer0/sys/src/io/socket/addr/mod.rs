@@ -119,6 +119,14 @@ impl Unix {
     }
 }
 
+impl PartialEq for Unix {
+    fn eq(&self, other: &Self) -> bool {
+        self.len.raw() == other.len.raw() && self.raw.sun_path == other.raw.sun_path
+    }
+}
+
+impl Eq for Unix {}
+
 /// An address length the kernel may overwrite in place.
 #[derive(Clone, Copy, Debug)]
 #[repr(transparent)]

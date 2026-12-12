@@ -3,7 +3,10 @@ use crate::{
     reactor::{
         Closed, Queue, Slot, Slots,
         entry::event::Event,
-        input::{self, sealed, sealed::registry::Reads},
+        input::{
+            self, sealed,
+            sealed::registry::{Reads, cancel},
+        },
         watch::Poll,
     },
     store::{
@@ -55,9 +58,9 @@ impl<C: Layout> State<C> {
         let word = mem::size_of::<usize>();
         assert!(mem::size_of::<Queue<C>>() == 3 * word);
         assert!(mem::size_of::<<Queue<C> as complete::Queue>::Vacancy<'_>>() == word);
-        assert!(mem::size_of::<Event<C, Buffer>>() == 4 * word);
-        assert!(mem::size_of::<complete::Dequeued<Event<C, Buffer>>>() == 5 * word);
-        assert!(mem::size_of::<Option<complete::Dequeued<Event<C, Buffer>>>>() == 5 * word);
+        assert!(mem::size_of::<Event<C, Buffer>>() == 3 * word);
+        assert!(mem::size_of::<complete::Dequeued<Event<C, Buffer>>>() == 4 * word);
+        assert!(mem::size_of::<Option<complete::Dequeued<Event<C, Buffer>>>>() == 4 * word);
         assert!(
             mem::size_of::<State<C>>()
                 == mem::size_of::<(
@@ -89,7 +92,13 @@ impl<C: Layout> State<C> {
         !self.files.changes().is_empty()
     }
 
-    pub(super) fn quiesce(&mut self) -> Result<(), ready::Failures<C::PollFailure>> {
+    pub(super) fn can_resume(&self) -> bool {
+        self.reads.can_resume(self.recv.has_free())
+    }
+
+    pub(super) fn quiesce<const RESUME: bool>(
+        &mut self,
+    ) -> Result<(), ready::Failures<C::PollFailure>> {
         self.poll.check()?;
         if let ops::ControlFlow::Break(()) = self.poll.execute(
             || {
@@ -103,9 +112,15 @@ impl<C: Layout> State<C> {
             return self.poll.check().map_err(ready::Failures::from);
         }
         self.poll.revoke(&mut self.files)?;
-        self.reads.clear();
-        self.retries.clear();
+        if RESUME {
+            self.reads.clear();
+            self.retries.clear();
+        }
         Ok(())
+    }
+
+    pub(super) fn cancel(&mut self) -> Option<Event<C, Buffer>> {
+        cancel(&mut self.reads).or_else(|| self.retries.cancel())
     }
 
     pub(super) fn close(&mut self, slot: Slot<C>, pending: &mut Queue<C>) -> Closed<C> {
@@ -156,6 +171,6 @@ impl<C: Layout> State<C> {
         query: registry::Query<sealed::Slot<C::Reader>>,
     ) -> Option<Read<'_, C>> {
         let arm = input::Arm::new(&mut self.files, &mut self.reads, &mut self.poll);
-        sealed::Poll::new(arm, &self.recv, query)
+        sealed::Poll::new(arm, &mut self.recv, query)
     }
 }

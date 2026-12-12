@@ -1,4 +1,4 @@
-use dope_core::executor::{Build as _, session::PROPAGATE};
+use dope_core::executor::session::PROPAGATE;
 pub mod common;
 
 use std::time::Duration;
@@ -8,18 +8,17 @@ use common::{
     scenario::rt::QUIC,
 };
 use dope_core::executor::drive;
-use dope_test::{harness::scenario::TIMEOUT, reclaim::Events};
+use dope_test::{
+    harness::{Executor, scenario::TIMEOUT},
+    reclaim::Events,
+};
 
 #[test]
 fn deadline_preserves_reuse() {
     let mut polls = Some(0);
     let mut reports = Events::default();
-    ().run(
-        QUIC,
-        (),
-        (),
-        &mut reports,
-        |_, _, session| {
+    Executor((), QUIC)
+        .try_run(&mut reports, |session, _: &mut (), _| {
             let alarm = session
                 .driver()
                 .driver_ref()
@@ -48,9 +47,8 @@ fn deadline_preserves_reuse() {
                     ));
                 })
                 .expect("release timed execution session");
-        },
-        |result| result.expect("executor completion"),
-    );
+        })
+        .expect("executor completion");
     assert_eq!(polls, Some(1));
     reports.assert_empty();
 }

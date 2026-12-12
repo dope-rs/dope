@@ -1,7 +1,5 @@
-use crate::{
-    Backend,
-    driver::{Key, NativeSlot, engine::Engine},
-};
+use crate::ring::{Engine, Key, NativeSlot};
+use dope_uring::Backend;
 use dope_sys::{
     engine::{
         admit::{self, Admit as _, Context},
@@ -26,7 +24,7 @@ unsafe fn submit<C, I, O, const N: usize>(
     retry: &mut bool,
 ) -> Result<C::Output, C::Error>
 where
-    C: ring::Context<Tuning = crate::driver::raw::Table<Key<<C as ring::Context>::Token>, N>>
+    C: ring::Context<Tuning = dope_uring::driver::raw::Table<Key<<C as ring::Context>::Token>, N>>
         + Context<Native = Backend, Key = Key<<C as ring::Context>::Token>>,
     NativeSlot<C>: From<Target<C>>,
     C: admit::raw::Flight<I>,
@@ -45,7 +43,7 @@ where
     )));
     let slot = <Backend as request::Source<C::Inputs>>::target(slot);
     // SAFETY: the caller retains the address through the entire two-stage flight.
-    let terminal = terminal.map(|address| unsafe { crate::raw::Deferred::new(slot, address) });
+    let terminal = terminal.map(|address| unsafe { dope_uring::raw::Deferred::new(slot, address) });
     // SAFETY: the descriptor proves this native table slot remains admitted.
     let state = unsafe { backend.tuning.admitted(slot) };
     // SAFETY: every scalar and deferred address remains pinned through terminal CQ.
@@ -57,7 +55,7 @@ where
 
 impl<C, I, const N: usize> admit::raw::Socket<C, I, N> for Engine<C>
 where
-    C: ring::Context<Tuning = crate::driver::raw::Table<Key<<C as ring::Context>::Token>, N>>
+    C: ring::Context<Tuning = dope_uring::driver::raw::Table<Key<<C as ring::Context>::Token>, N>>
         + Context<Native = Backend, Key = Key<<C as ring::Context>::Token>>
         + admit::raw::Flight<I>,
     NativeSlot<C>: From<Target<C>>,

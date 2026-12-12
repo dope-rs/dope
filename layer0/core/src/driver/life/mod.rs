@@ -9,7 +9,7 @@ use dope_sys::{
     engine::{self, register, shutdown},
     kernel::Fatal,
 };
-use native::{drain, sealed};
+use native::sealed;
 use o3::base::cell::{brand, region};
 
 use crate::{
@@ -18,9 +18,9 @@ use crate::{
         self, Local, Native,
         result::poll,
         retained::flight,
-        route::{self, lease::Registry},
+        route,
         schedule::{clock, state},
-        storage::{self, resident},
+        storage,
     },
     executor::{
         self, boot,
@@ -140,7 +140,6 @@ impl<'d, Report: event::Report<Event = Reported>> Lifecycle<'d, Report> {
 
     fn finish<const STOP: bool, const RESUME: bool>(&mut self) {
         sealed::reclaim(&mut self.local, usize::MAX);
-        drain::routes(&mut self.local);
         if let Err(cause) = Engine::finish(self, shutdown::Mode::<STOP, RESUME>) {
             Fatal::Retirement(format_args!("{cause:?}")).terminate();
         }
@@ -260,25 +259,30 @@ impl<'env, 'd, Q, Report: event::Report<Event = Reported>> Core<'env, 'd, Q, Rep
         self.lifecycle.finish::<false, true>();
     }
 
-    fn run_storage<S, I, F, R, E, Reject>(
-        &mut self,
+    fn run_storage<S, I, F, R, E, D>(
+        mut self,
         plan: S,
-        input: I,
-        body: F,
-        rejected: Reject,
+        op: (I, F),
+        domains: &'d mut D,
+        seed: region::Seed<'d, ((), ())>,
     ) -> (Result<R, E>, epochs::Closed)
     where
         S: storage::Build + 'd,
-        Reject: FnOnce(&Q, S::Error, I, F) -> E,
+        E: domain::Refuse<Q, (I, F), Cause = S::Error>,
         I: 'd,
-        F: for<'life, 'p> FnOnce(I, storage::Loan<'life, 'p, 'd, S>, &mut Self) -> R,
+        F: for<'life, 'p> FnOnce(
+            I,
+            storage::Loan<'life, 'p, 'd, S>,
+            &mut Self,
+            &'d mut D,
+            region::Seed<'d, ((), ())>,
+        ) -> R,
     {
         let (mut backing, owned) = match plan.try_store() {
             Ok(storage) => storage,
             Err(cause) => {
-                let error = rejected(self.source, cause, input, body);
-                let proof = self.retire();
-                return (Err(error), proof);
+                let error = E::reject(self.source, cause, op);
+                return (Err(error), self.retire());
             }
         };
         match plan.try_build(
@@ -288,19 +292,24 @@ impl<'env, 'd, Q, Report: event::Report<Event = Reported>> Core<'env, 'd, Q, Rep
         ) {
             Ok(value) => {
                 let store = pin::pin!(value);
-                let output = body(input, storage::Loan::new(store.as_ref()), self);
-                let proof = self.retire();
-                (Ok(output), proof)
+                let (input, body) = op;
+                let output = body(
+                    input,
+                    storage::Loan::new(store.as_ref()),
+                    &mut self,
+                    domains,
+                    seed,
+                );
+                (Ok(output), self.retire())
             }
             Err(cause) => {
-                let error = rejected(self.source, cause, input, body);
-                let proof = self.retire();
-                (Err(error), proof)
+                let error = E::reject(self.source, cause, op);
+                (Err(error), self.retire())
             }
         }
     }
 
-    fn retire(&mut self) -> epochs::Closed {
+    fn retire(mut self) -> epochs::Closed {
         self.pending = None;
         if mem::take(&mut self.lifecycle.pending) {
             self.lifecycle.report.report(Reclaimed::Shutdown);
@@ -314,7 +323,6 @@ mod epochs;
 
 struct Root<'native, 'env, Q, Report> {
     flights: &'native mut flight::Arena,
-    resident: &'native mut resident::Arena,
     source: &'native domain::raw::Source<Q>,
     report: &'native mut Report,
     environment: marker::PhantomData<&'env mut &'env ()>,
@@ -331,14 +339,11 @@ impl<'env, Q, Report: event::Report<Event = Reported>> Root<'_, 'env, Q, Report>
     where
         'env: 'd,
     {
-        let alloc = self.resident.enter(&regions.0);
         let local = Local {
             driver: driver::Reference::new(shared, regions.0.proof()),
             backend,
             retry: false,
             flights: &*self.flights,
-            resident: alloc,
-            routes: Registry::new(),
             region: regions,
         };
         Core {

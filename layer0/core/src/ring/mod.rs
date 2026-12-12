@@ -1,6 +1,6 @@
-use crate::{
+use dope_uring::{
     Backend,
-    driver::{Identity, Key, NativeSlot, tuning::Progress},
+    driver::tuning::Progress,
     reactor::{Held, buffers, mappings, register::owned, ring::Ready, sq},
 };
 use dope_sys::{
@@ -21,6 +21,7 @@ use dope_sys::{
         socket::{Create, option::tuning},
     },
     memory::buffer::{self, provided},
+    ring::cqe::outcome::Returned,
     table::{
         self, reclaim,
         token::{self, Codec, Tuning, host},
@@ -32,9 +33,13 @@ use o3::{
 };
 use std::{convert::Infallible, mem::MaybeUninit, num, ops::ControlFlow, os::fd, time};
 mod parts;
+mod raw;
 mod retire;
 mod sealed;
 
+type Key<T> = <<T as Codec>::Context as host::Context>::Key;
+type Identity<C> = <<C as ring::Context>::Token as Codec>::Context;
+type NativeSlot<C> = <Identity<C> as token::Context>::Slot;
 type NativeKey<C> = <Identity<C> as host::Context>::Key;
 type NativeControl<C> = <Identity<C> as token::Context>::Control;
 type NativeReturned<C> = <Identity<C> as host::Context>::Returned;
@@ -53,7 +58,7 @@ type Violation<C, F, S, N, H, J> = fault::Violation<
     fault::Echo<NativeKey<C>>,
     <F as host::Flight>::Length,
     N,
-    crate::error::Returned,
+    Returned,
     NativeSlot<C>,
     <NativeSlot<C> as TryFrom<u32>>::Error,
     H,
@@ -79,8 +84,8 @@ type NativeReport<F, P, K, M, T, V, X> = event::Reclaimed<
 
 /// The registered ring keeps every pinned option value alive until teardown.
 pub struct Engine<C: ring::Context> {
-    pub(in crate::driver) ring: Ready<C::Token, C::Layout>,
-    pub(in crate::driver) tuning: C::Tuning,
+    ring: Ready<C::Token, C::Layout>,
+    tuning: C::Tuning,
 }
 
 impl<C: ring::Context> engine::Buffer for Engine<C> {
@@ -101,7 +106,7 @@ where
     C: ring::Context + Context<Native = Backend>,
     O: Into<<C::Inputs as request::Context>::Target>,
 {
-    type Error = crate::Update;
+    type Error = dope_uring::Update;
 
     fn install(&mut self, slot: O, handle: H) -> Result<(), Self::Error> {
         self.ring.install(
@@ -154,8 +159,6 @@ where
         pending: bool,
         slot: Option<&<C::Inputs as request::Context>::Target>,
     ) -> Result<admit::Cancelled, admit::Error<Infallible>> {
-        use crate::driver::tuning;
-
         if !pending {
             return Ok(admit::Cancelled::Completed);
         }
@@ -167,7 +170,7 @@ where
         if let Some(slot) = slot {
             let slot = <Backend as request::Source<C::Inputs>>::target(*slot);
             if self.tuning.cancel_at(slot, Some(key)).is_break() {
-                let control = tuning::token::<C::Token>(slot);
+                let control = slot.tuning::<C::Token>();
                 let target = C::Token::tuning(control);
                 let complete = C::Token::cancel_tune(control);
                 vacant.cancel::<true>(target, complete);
@@ -191,7 +194,7 @@ where
         let target = <C::Token as Codec>::Tuning::new(slot);
         let index: num::NonZero<u32> = target.slot().into();
         let bytes = (index.get() - 1).to_le_bytes();
-        let fixed = sq::Fixed::new([bytes[0], bytes[1], bytes[2]]);
+        let fixed = sq::fixed::Fixed::new([bytes[0], bytes[1], bytes[2]]);
         let _ = self.tuning.cancel_at(fixed, None);
         vacancy.cancel::<true>(C::Token::tuning(target), C::Token::cancel_tune(target));
         Ok(())
@@ -217,14 +220,14 @@ impl<C: ring::Context> Close for Engine<C> {
 }
 
 impl<C: ring::Context> Shutdown for Engine<C> {
-    type State = owned::Closing<mappings::Region, Closing<C>>;
+    type State = owned::closing::Closing<mappings::Region, Closing<C>>;
 
     fn try_shutdown(self, context: <Self as engine::Buffer>::Context) -> Result<(), Self::State> {
         match self.try_close() {
             Ok(()) => context
                 .try_close()
-                .map_err(|state| owned::Closing(Cleanup::Storage(state))),
-            Err(backend) => Err(owned::Closing(Cleanup::Owner((
+                .map_err(|state| owned::closing::Closing(Cleanup::Storage(state))),
+            Err(backend) => Err(owned::closing::Closing(Cleanup::Owner((
                 backend,
                 context.into_region(),
             )))),
@@ -244,7 +247,7 @@ where
     C::Tuning: Progress<C::Token>,
 {
     type Context = C;
-    type Error = crate::PollError;
+    type Error = dope_uring::PollError;
 
     unsafe fn wait<'a, Tag>(
         &'a mut self,
@@ -266,7 +269,7 @@ where
 
 impl<C, const OPTIONS: usize> Engine<C>
 where
-    C: ring::Context<Tuning = crate::driver::raw::Table<NativeKey<C>, OPTIONS>>,
+    C: ring::Context<Tuning = dope_uring::driver::raw::Table<NativeKey<C>, OPTIONS>>,
 {
     pub fn dispatch<'d, 'p, Q, O, M, D, A, B, Tag, F, S, N, H, J>(
         mode: &mut M,
@@ -280,7 +283,7 @@ where
         B: native::raw::Context + 'd,
         NativeSlot<C>: TryFrom<u32>,
         F: host::Flight<Key = NativeKey<C>, Fault = NativeFault<C, F, S, N, H, J>>,
-        F::Observation: for<'a> From<&'a crate::Observed<C::Token>>,
+        F::Observation: for<'a> From<&'a dope_uring::Observed<C::Token>>,
         F::AcceptFailure: From<Errno>,
         F::SocketFailure: From<Create>,
         S: From<native::raw::Index>,
@@ -315,7 +318,7 @@ where
                     take,
                     &mut status,
                     observer,
-                    slot::raw::Vacant::new(&mut output),
+                    slot::Vacant::new(&mut output),
                 ) {
                     Some(Ok(Some(event))) => event,
                     Some(Ok(None)) => continue,
@@ -358,13 +361,13 @@ where
                 Fault = NativeFault<C, F, S, N, A::Capacity, J>,
                 Reported = NativeReport<F, P, K, M, A::Physical, A::Reclaimed, X>,
             >,
-        F::Observation: for<'a> From<&'a crate::Observed<C::Token>>,
+        F::Observation: for<'a> From<&'a dope_uring::Observed<C::Token>>,
         F::Fault: Copy,
         F::AcceptFailure: From<Errno>,
         F::SocketFailure: From<Create>,
         S: From<native::raw::Index>,
         X: From<Create>,
-        P: From<crate::PollError>,
+        P: From<dope_uring::PollError>,
         D: host::raw::Drain<Key = NativeKey<C>, Flight<'d> = F, Reported = F::Reported> + 'd,
         A: table::Slots<F, Index = NativeSlot<C>> + AsRef<D::Driver<'d>>,
         A::Retirement: reclaim::Queue<Returned = NativeReturned<C>, Class = J>,
@@ -401,7 +404,7 @@ where
         owner: &mut O,
         quota: mem::raw::Shared<'_, Tag>,
         retry: bool,
-    ) -> Result<bool, crate::PollError>
+    ) -> Result<bool, dope_uring::PollError>
     where
         O: engine::raw::Owner<'d, Self, D, A>,
         D: host::raw::Drain + 'd,

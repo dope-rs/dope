@@ -33,3 +33,6 @@ harness = false
 [[test]]
 name = "signal_interrupt"
 harness = false
+
+[lints]
+workspace = true

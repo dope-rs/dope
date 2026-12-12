@@ -1,13 +1,8 @@
-use crate::{
-    driver::{
-        engine::{
-            Decoded, Engine, NativeControl, NativeFault, NativeKey, NativeReturned, NativeSlot,
-            Violation, parts::Parts, sealed::owned,
-        },
-        tuning::Progress as _,
-    },
-    reactor::cq::{flags::Flags, outcome::Outcome},
+use crate::ring::{
+    Decoded, Engine, NativeControl, NativeFault, NativeKey, NativeReturned, NativeSlot, Violation,
+    parts::Parts, sealed::owned,
 };
+use dope_uring::driver::tuning::Progress as _;
 use dope_sys::{
     Errno,
     engine::{Mode, ring},
@@ -19,6 +14,10 @@ use dope_sys::{
         socket::{self, option::tuning::Occupied},
     },
     memory::{self, buffer},
+    ring::cqe::{
+        flags::Flags,
+        outcome::{Outcome, Returned},
+    },
     table::{
         Slots, reclaim,
         token::{
@@ -38,29 +37,29 @@ type ByteEntry<F, K> = Entry<F, K, Result<<F as host::Flight>::Length, Errno>>;
 type Delivery<'event, 'd, F> =
     Option<Result<Option<event::raw::Delivery<'event, 'd, F>>, <F as host::Flight>::Fault>>;
 
-pub(in crate::driver::engine) struct Packet<'d, C: ring::Context, B, F: host::Flight> {
+pub(in crate::ring) struct Packet<'d, C: ring::Context, B, F: host::Flight> {
     pub(super) parts: Parts<C, F>,
     pub(super) buffer: Option<native::raw::Pending<'d, B>>,
 }
 
 impl<'d, C, B, F, S, N, H, J, const OPTIONS: usize> Packet<'d, C, B, F>
 where
-    C: ring::Context<Tuning = crate::driver::raw::Table<NativeKey<C>, OPTIONS>>,
+    C: ring::Context<Tuning = dope_uring::driver::raw::Table<NativeKey<C>, OPTIONS>>,
     B: native::raw::Context + 'd,
     NativeSlot<C>: TryFrom<u32>,
     F: host::Flight<Key = NativeKey<C>, Fault = NativeFault<C, F, S, N, H, J>>,
-    F::Observation: for<'a> From<&'a crate::Observed<C::Token>>,
+    F::Observation: for<'a> From<&'a dope_uring::Observed<C::Token>>,
     F::AcceptFailure: From<Errno>,
     F::SocketFailure: From<socket::Create>,
     S: From<native::raw::Index>,
 {
     pub(super) fn next<'event>(
-        output: slot::raw::Vacant<'event, Self>,
+        output: slot::Vacant<'event, Self>,
         backend: &mut Engine<C>,
     ) -> Option<Option<slot::Occupied<'event, Self>>> {
         let (ring, tuning) = backend.split();
         let parts = match tuning.next(ring.submission()) {
-            Some(Some(tune)) => crate::Observed::new(
+            Some(Some(tune)) => dope_uring::Observed::new(
                 C::Token::tuning(tune),
                 Outcome::from_error(Errno::CANCELED),
                 Flags::new(0),
@@ -97,12 +96,12 @@ where
         Ok(())
     }
 
-    pub(in crate::driver::engine) fn deliver<'event, Q, O, M, D, A, R>(
+    pub(in crate::ring) fn deliver<'event, Q, O, M, D, A, R>(
         loan: &mut super::Loan<'_, 'd, C, D, A, R>,
         take: quota::Take<'_>,
         status: &mut ControlFlow<()>,
         observer: &O,
-        output: slot::raw::Vacant<'event, event::raw::Completion<'d, F>>,
+        output: slot::Vacant<'event, event::raw::Completion<'d, F>>,
     ) -> Delivery<'event, 'd, F>
     where
         D: host::raw::Drain<Key = NativeKey<C>, Flight<'d> = F> + 'd,
@@ -112,7 +111,7 @@ where
         M: Mode<'d, Q, O>,
     {
         let mut input = MaybeUninit::uninit();
-        let packet = Self::next(slot::raw::Vacant::new(&mut input), loan.backend)?;
+        let packet = Self::next(slot::Vacant::new(&mut input), loan.backend)?;
         take.commit();
         let Some(mut packet) = packet else {
             return Some(Ok(None));
@@ -130,7 +129,7 @@ where
         loan: &mut super::Loan<'_, 'd, C, D, A, R>,
         status: &mut ControlFlow<()>,
         observer: &O,
-        output: slot::raw::Vacant<'event, event::raw::Completion<'d, F>>,
+        output: slot::Vacant<'event, event::raw::Completion<'d, F>>,
     ) -> Result<Option<event::raw::Delivery<'event, 'd, F>>, F::Fault>
     where
         D: host::raw::Drain<Key = NativeKey<C>, Flight<'d> = F> + 'd,
@@ -198,7 +197,7 @@ where
         flight: F,
         observed: kind::Native,
         fds: &A,
-        output: slot::raw::Vacant<'event, event::raw::Completion<'d, F>>,
+        output: slot::Vacant<'event, event::raw::Completion<'d, F>>,
     ) -> Result<slot::Occupied<'event, event::raw::Completion<'d, F>>, F::Fault>
     where
         A: Slots<F, Index = NativeSlot<C>, Capacity = H> + AsRef<R>,
@@ -279,11 +278,10 @@ where
                             };
                             return Err(self.parts.reject_bound(flight, cause));
                         };
-                        let bid = self.parts.raw.flags.bid().0;
-                        // SAFETY: this packet retains the original BID, selected owner and initialized prefix.
+                        // SAFETY: this packet retains the selected owner and initialized prefix.
                         return match unsafe {
                             event::raw::Completion::received(
-                                flight, proof, flow, len, buffer, bid, output,
+                                flight, proof, flow, len, buffer, output,
                             )
                         } {
                             Ok(output) => Ok(output),
@@ -303,7 +301,7 @@ where
                     Decode::Value(value) => {
                         return Err(self.parts.reject_bound(
                             flight,
-                            fault::Violation::Outcome(crate::error::Returned::value(value)),
+                            fault::Violation::Outcome(Returned::value(value)),
                         ));
                     }
                     Decode::Error(errno) => {
@@ -315,7 +313,7 @@ where
                     Decode::Invalid(invalid) => {
                         return Err(self.parts.reject_bound(
                             flight,
-                            fault::Violation::Outcome(crate::error::Returned::invalid(invalid)),
+                            fault::Violation::Outcome(Returned::invalid(invalid)),
                         ));
                     }
                 };
@@ -396,9 +394,7 @@ where
             }
             Decode::Error(errno) => Err(errno),
             Decode::Invalid(invalid) => {
-                return Err(fault::Violation::Outcome(crate::error::Returned::invalid(
-                    invalid,
-                )));
+                return Err(fault::Violation::Outcome(Returned::invalid(invalid)));
             }
         };
         Ok(outcome)
@@ -406,11 +402,11 @@ where
 
     fn tuning<'event, D, A>(
         &self,
-        state: crate::driver::raw::Occupied<'_, NativeKey<C>, OPTIONS>,
+        state: dope_uring::driver::raw::Occupied<'_, NativeKey<C>, OPTIONS>,
         flights: &'d D,
         fds: &A,
         control: NativeControl<C>,
-        output: slot::raw::Vacant<'event, event::raw::Completion<'d, F>>,
+        output: slot::Vacant<'event, event::raw::Completion<'d, F>>,
     ) -> Result<event::raw::Delivery<'event, 'd, F>, F::Fault>
     where
         D: host::raw::Drain<Key = NativeKey<C>, Flight<'d> = F> + 'd,
@@ -465,9 +461,9 @@ where
     where
         R: buffer::Access<native::raw::Root<'d, B>, F::Exhausted>,
     {
-        if self.buffer.take().is_some() {
-            // SAFETY: taking the pending owner returns the BID selected from these unchanged flags.
-            unsafe { memory::raw::Release::release(backend, self.parts.raw.flags.bid().0) };
+        if let Some(buffer) = self.buffer.take() {
+            // SAFETY: the taken pending owner returns its own BID.
+            unsafe { memory::raw::Release::release(backend, buffer.bid()) };
             driver.release();
         }
     }

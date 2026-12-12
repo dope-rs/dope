@@ -381,7 +381,7 @@ fn split_options_complete() {
             );
             let mut place = MaybeUninit::uninit();
             let mut ring = ring
-                .try_register(slot::raw::Vacant::new(&mut place))
+                .try_register(slot::Vacant::new(&mut place))
                 .expect("registered ring");
             let calls = Cell::new(0);
             let mut values = [-1; 3];

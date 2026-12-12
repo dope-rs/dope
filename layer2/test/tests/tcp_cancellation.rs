@@ -2,9 +2,10 @@ use std::{net, task::Poll, time::Duration};
 
 use dope_core::{
     driver::settings,
-    executor::{Build as _, drive, session::PROPAGATE, task::PollFn},
+    executor::{drive, session::PROPAGATE, task::PollFn},
 };
 use dope_test::harness::{
+    Executor,
     observe::Trace,
     peer::{AcceptScript, Error, Peer, TcpAcceptor, TcpScript},
     scenario::process::Deadline,
@@ -71,12 +72,8 @@ fn native_is_not_cancelled() {
                 let socket = Peer::at(peer.addr()).try_connect().expect("connect");
                 socket.read_exact(&mut [0]).expect("worker ready");
                 let mut reports = Events::default();
-                peer.completion().run(
-                    settings::Config::default(),
-                    (),
-                    (),
-                    &mut reports,
-                    |(), _, core| {
+                Executor(peer.completion(), settings::Config::default())
+                    .try_run(&mut reports, |core, _: &mut (), _| {
                         let trace = Trace::<_, 0>::new();
                         PROPAGATE
                             .run(core, &trace, (), |app| {
@@ -90,9 +87,8 @@ fn native_is_not_cancelled() {
                                 assert!(matches!(result, Err(drive::Error::Shutdown)));
                             })
                             .expect("application cleanup");
-                    },
-                    |result| result.expect("executor completion"),
-                );
+                    })
+                    .expect("executor completion");
                 reports.assert_stop();
                 peer.finish().expect("finish");
             },

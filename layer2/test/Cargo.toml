@@ -20,3 +20,6 @@ pin-project.workspace = true
 [[test]]
 name = "watchdog"
 harness = false
+
+[lints]
+workspace = true

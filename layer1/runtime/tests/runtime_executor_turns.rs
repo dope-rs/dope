@@ -23,7 +23,6 @@ use dope_core::driver::{
     route::{self, KeyTag, indices::SlotIndex},
     schedule,
     settings::{self, Config, demands::slots::Slots},
-    storage::Loan,
 };
 use dope_core::executor::Build as _;
 use dope_runtime::shutdown;
@@ -34,8 +33,7 @@ use crate::common::{runtime::executor::turns::*, scenario::rt::QUIC};
 fn bounds_ready_cascade() {
     let polls = Rc::new(Cell::new(Some(0)));
     let first = Rc::new(Cell::new(None));
-    let config = QUIC.with_domains(settings::Domain::ONE);
-    stopped(config, |(), _, session| {
+    stopped(QUIC, |session| {
         let driver = session.driver().driver_ref();
         let target = driver
             .targets::<KeyTag<254>>()
@@ -67,8 +65,7 @@ fn bounds_ready_cascade() {
 fn admits_root_and_park() {
     let active = Cell::new(None);
     let parked = Cell::new(None);
-    let config = QUIC.with_domains(settings::Domain::ONE);
-    stopped(config, |(), _, session| {
+    stopped(QUIC, |session| {
         let driver = session.driver().driver_ref();
         let target = driver
             .targets::<KeyTag<254>>()
@@ -98,12 +95,11 @@ fn admits_root_and_park() {
 fn preserves_ready_storm() {
     let polls = Rc::new(Cell::new(Some(0)));
     let first = Rc::new(Cell::new(None));
-    let config = QUIC.with_domains(settings::Domain::ONE);
-    let config = config.set_schedule(settings::Schedule::new(
+    let config = QUIC.set_schedule(settings::Schedule::new(
         Slots::fixed::<300>(),
-        config.schedule().timers(),
+        QUIC.schedule().timers(),
     ));
-    stopped(config, |(), _, session| {
+    stopped(config, |session| {
         let driver = session.driver().driver_ref();
         let space = driver.targets::<KeyTag<254>>();
         let targets = [space.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch(); 300];
@@ -139,8 +135,7 @@ fn preserves_ready_storm() {
 #[test]
 fn keeps_turn_clock_stable() {
     let stable = Rc::new(Cell::new(None));
-    let config = QUIC.with_domains(settings::Domain::ONE);
-    stopped(config, |(), _, session| {
+    stopped(QUIC, |session| {
         let driver = session.driver().driver_ref();
         let target = driver
             .targets::<KeyTag<254>>()
@@ -169,21 +164,20 @@ fn keeps_turn_clock_stable() {
 fn retains_deferred_event() {
     let mut calls = Some(0);
     let mut fired = None;
-    let config = QUIC.with_domains(settings::Domain::ONE);
     let pair = (shutdown::Pair::new()).expect("shutdown pair");
     let (source, trigger) = pair.split();
     let mut place = Place::default();
     let executor = source
-        .try_build(config, &mut place)
+        .try_build(QUIC, &mut place)
         .map_err(|error| format!("{:?}", error.kind()))
         .expect("register shutdown");
-    let mut reports = Reports::new::<route::Route>(config, []);
+    let mut reports = Reports::new::<route::Route>(QUIC, []);
 
     {
         let result = executor.run(
             (),
             (),
-            |(), _, session| {
+            |(), _, session, _: &mut (), _| {
                 let (socket, address) = {
                     let driver = session.driver();
                     let (socket, address) = (Install::bind_udp(
@@ -258,11 +252,7 @@ fn retains_deferred_event() {
 
 fn stopped(
     config: Config,
-    run: impl for<'env, 'life, 'p, 'd> FnOnce(
-        (),
-        Loan<'life, 'p, 'd, ()>,
-        &mut Core<'env, 'd, shutdown::Source, Events>,
-    ),
+    run: impl for<'env, 'd> FnOnce(&mut Core<'env, 'd, shutdown::Source, Events>),
 ) {
     let pair = (shutdown::Pair::new()).expect("shutdown pair");
     let (source, trigger) = pair.split();
@@ -275,7 +265,9 @@ fn stopped(
     let mut reports = Events::default();
 
     assert!(
-        executor.run((), (), run, &mut reports).is_ok(),
+        executor
+            .run((), (), |(), _, core, _: &mut (), _| run(core), &mut reports)
+            .is_ok(),
         "runtime turn"
     );
     reports.assert_empty();

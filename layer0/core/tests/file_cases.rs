@@ -6,6 +6,7 @@ use std::{
     io::{Seek as _, SeekFrom},
     mem::MaybeUninit,
     os::fd::AsFd as _,
+    path::Path,
     time::Duration,
 };
 use {dope_core::dope_sys::io::reactor::event::Reclaimed, o3::base::num::Epoch};
@@ -44,7 +45,12 @@ fn file_metadata() {
 
     use dope_sys::io::file::File as _;
 
-    let root = Directory::try_new("file_metadata", Result::unwrap).expect("temporary directory");
+    let root = Directory::try_with(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "file_metadata",
+        Result::unwrap,
+    )
+    .expect("temporary directory");
     let target = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -89,7 +95,12 @@ fn sync_completes() {
 
     use dope_core::dope_sys::io::file::Sync;
 
-    let tmp = Directory::try_new("data_sync", Result::unwrap).expect("temporary directory");
+    let tmp = Directory::try_with(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "data_sync",
+        Result::unwrap,
+    )
+    .expect("temporary directory");
     let path = tmp.path().join("data");
     write(&path, b"durable").expect("fixture data");
     let file = OpenOptions::new()
@@ -101,7 +112,7 @@ fn sync_completes() {
     use std::cell::Cell;
 
     Executor((), Config::for_profile::<profile::Datagram<2, 8>>())
-        .try_clean(|core| {
+        .try_clean(|core, _: &mut (), _| {
             let driver = core.driver();
             let target = target(driver.driver_ref(), 2);
             let slots = driver.try_slots::<Route, 1>().expect("flight slots");
@@ -139,7 +150,12 @@ fn sync_completes() {
 fn read_at_completes() {
     use fs::raw::Submit;
 
-    let tmp = Directory::try_new("bounded_read", Result::unwrap).expect("temporary directory");
+    let tmp = Directory::try_with(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "bounded_read",
+        Result::unwrap,
+    )
+    .expect("temporary directory");
     let path = tmp.path().join("data");
     write(&path, b"abcdefghij").expect("fixture data");
     let mut file = File::open(&path).expect("readable file");
@@ -155,7 +171,7 @@ fn read_at_completes() {
     use std::cell::Cell;
 
     Executor((), Config::for_profile::<profile::Datagram<2, 8>>())
-        .try_run(&mut reports, |core| {
+        .try_run(&mut reports, |core, _: &mut (), _| {
             for (fd, offset, expected) in [
                 (file.as_fd(), fs::Offset::fixed::<7>(), Ok(3)),
                 (file.as_fd(), fs::Offset::fixed::<10>(), Ok(0)),
@@ -228,7 +244,12 @@ fn read_at_completes() {
 fn finish_drains_reads() {
     use fs::raw::Submit;
 
-    let tmp = Directory::try_new("read_quiescence", Result::unwrap).expect("temporary directory");
+    let tmp = Directory::try_with(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "read_quiescence",
+        Result::unwrap,
+    )
+    .expect("temporary directory");
     let path = tmp.path().join("data");
     write(&path, b"retained").expect("fixture data");
     let file = File::open(path).expect("readable file");
@@ -236,7 +257,7 @@ fn finish_drains_reads() {
     let mut reports = Events(Vec::new());
 
     Executor((), Config::for_profile::<profile::Datagram<2, 8>>())
-        .try_run(&mut reports, |core| {
+        .try_run(&mut reports, |core, _: &mut (), _| {
             {
                 let driver = core.driver();
                 let target = target(driver.driver_ref(), 4);
@@ -279,7 +300,12 @@ fn finish_drains_reads() {
 fn creates_component() {
     use fs::raw::Submit;
 
-    let root = Directory::try_new("component_create", Result::unwrap).expect("temporary directory");
+    let root = Directory::try_with(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "component_create",
+        Result::unwrap,
+    )
+    .expect("temporary directory");
     let dir = (fs::Dir::open(root.path())).expect("directory capability");
     let name = format!("{}.gz", "x".repeat(252));
     let part = (path::Component::parse_os(name[..252].as_ref())).expect("bounded component");
@@ -299,7 +325,7 @@ fn creates_component() {
     use std::cell::Cell;
 
     Executor((), Config::for_profile::<profile::Datagram<2, 8>>())
-        .try_clean(|core| {
+        .try_clean(|core, _: &mut (), _| {
             for (attempt, request) in [&request, &request, &existing].into_iter().enumerate() {
                 let driver = core.driver();
                 let target = target(driver.driver_ref(), attempt as u16 + 1);
@@ -352,8 +378,12 @@ fn finish_drains_opens() {
 
     const OPEN_COUNT: usize = 192;
 
-    let root =
-        Directory::try_new("quiescence_cq_overflow", Result::unwrap).expect("temporary directory");
+    let root = Directory::try_with(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "quiescence_cq_overflow",
+        Result::unwrap,
+    )
+    .expect("temporary directory");
     let dir = (fs::Dir::open(root.path())).expect("directory capability");
     let mut requests = Vec::with_capacity(OPEN_COUNT);
     let mut reports = Events(Vec::new());
@@ -373,7 +403,7 @@ fn finish_drains_opens() {
         Config::for_profile::<profile::Datagram<2, 8>>()
             .with_queues(QueueLayout::fixed::<256, 256>()),
     )
-    .try_run(&mut reports, |core| {
+    .try_run(&mut reports, |core, _: &mut (), _| {
         {
             let (_, driver, schedule) = core.split();
             let mut turn = schedule.begin();
@@ -442,8 +472,12 @@ fn finish_drains_opens() {
 fn reaps_unobserved_open() {
     use fs::raw::Submit;
 
-    let root = Directory::try_new("unobserved_open_quiescence", Result::unwrap)
-        .expect("temporary directory");
+    let root = Directory::try_with(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "unobserved_open_quiescence",
+        Result::unwrap,
+    )
+    .expect("temporary directory");
     let opened = root.path().join("opened");
     let dir = (fs::Dir::open(root.path())).expect("directory capability");
     let name = (path::Component::parse_os("opened".as_ref())).expect("component");
@@ -455,7 +489,7 @@ fn reaps_unobserved_open() {
     let mut reports = Events(Vec::new());
 
     Executor((), Config::for_profile::<profile::Datagram<2, 8>>())
-        .try_run(&mut reports, |core| {
+        .try_run(&mut reports, |core, _: &mut (), _| {
             let (_, driver, schedule) = core.split();
             let mut turn = schedule.begin();
             let owner = target(driver.driver_ref(), 0);

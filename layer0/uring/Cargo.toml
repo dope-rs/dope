@@ -25,3 +25,6 @@ dope-test.workspace = true
 [[test]]
 name = "timer_expiry"
 harness = false
+
+[lints]
+workspace = true

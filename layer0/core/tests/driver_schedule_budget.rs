@@ -40,7 +40,7 @@ fn resume_refunds_delivery() {
         .with_queues(settings::QueueLayout::fixed::<256, 256>());
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
     Executor((), config)
-        .try_run(&mut reports, |core| {
+        .try_run(&mut reports, |core, _: &mut (), _| {
             let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind shutdown peer");
             let address = peer.local_addr().expect("shutdown peer address");
             let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind shutdown socket");
@@ -100,11 +100,10 @@ fn resume_refunds_delivery() {
 
 #[test]
 fn reserve_is_atomic() {
-    let config = settings::Config::for_profile::<profile::Datagram<2, 8>>()
-        .with_domains(settings::Domain::ONE);
+    let config = settings::Config::for_profile::<profile::Datagram<2, 8>>();
 
     Executor((), config)
-        .try_clean(|core| {
+        .try_clean(|core, _: &mut (), _| {
             {
                 let (_, _, turn) = core.split();
                 {
@@ -198,11 +197,10 @@ fn reserve_is_atomic() {
 
 #[test]
 fn maint_share_is_nested() {
-    let config = settings::Config::for_profile::<profile::Datagram<2, 8>>()
-        .with_domains(settings::Domain::ONE);
+    let config = settings::Config::for_profile::<profile::Datagram<2, 8>>();
 
     Executor((), config)
-        .try_clean(|core| {
+        .try_clean(|core, _: &mut (), _| {
             let (_, _, turn) = core.split();
             let active = turn.begin();
             let work = active.turn().maint();
@@ -243,11 +241,10 @@ fn maint_share_is_nested() {
 
 #[test]
 fn app_share_returns_unused() {
-    let config = settings::Config::for_profile::<profile::Datagram<2, 8>>()
-        .with_domains(settings::Domain::ONE);
+    let config = settings::Config::for_profile::<profile::Datagram<2, 8>>();
 
     Executor((), config)
-        .try_clean(|core| {
+        .try_clean(|core, _: &mut (), _| {
             let (_, _, turn) = core.split();
             let active = turn.begin();
             let work = active.turn().app();

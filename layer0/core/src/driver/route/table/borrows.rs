@@ -13,10 +13,6 @@ pub struct Access<'a, T, Tag: route::Tag>(
 );
 
 impl<'a, T, Tag: route::Tag> Access<'a, T, Tag> {
-    pub fn advance_to(self, floor: Option<route::Epoch>) {
-        self.0.advance_to(floor);
-    }
-
     pub fn get(self, parts: table::Parts<Tag>) -> Option<&'a mut T> {
         Some(self.0.occupied(parts.external())?.into_mut())
     }

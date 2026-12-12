@@ -67,7 +67,7 @@ impl<T: token::Codec, L: memory::raw::Canary, P> Resources<T, L, P> {
     pub fn close_ring<'p>(
         ring: Ring<T>,
         primary: P,
-        slot: slot::raw::Vacant<'p, Self>,
+        slot: slot::Vacant<'p, Self>,
     ) -> Stored<'p, T, L, P> {
         match ring.try_close() {
             Ok(()) => Ok(primary),
@@ -116,7 +116,7 @@ impl<T: token::Codec, L: memory::raw::Canary, P: Copy + From<Primary> + From<mem
         ring: Ring<T>,
         primary: P,
         buffers: Canary<L>,
-        slot: slot::raw::Vacant<'p, Self>,
+        slot: slot::Vacant<'p, Self>,
     ) -> Stored<'p, T, L, P> {
         match cleanup::Pending::from(buffers).try_close() {
             Ok(()) => Self::close_ring(ring, primary, slot),
@@ -168,7 +168,7 @@ impl<T: token::Codec, L: memory::raw::Canary, P: Copy + From<Primary> + From<mem
 {
     pub(crate) fn into_result<'p>(
         self,
-        slot: slot::raw::Vacant<'p, Resources<T, L, P>>,
+        slot: slot::Vacant<'p, Resources<T, L, P>>,
     ) -> Stored<'p, T, L, P> {
         self.0
             .map_err(|pending| slot.insert(Resources(State::Unbound(pending))))
@@ -177,7 +177,7 @@ impl<T: token::Codec, L: memory::raw::Canary, P: Copy + From<Primary> + From<mem
     pub(crate) fn close<'p>(
         self,
         context: buffers::raw::Context<L>,
-        slot: slot::raw::Vacant<'p, Resources<T, L, P>>,
+        slot: slot::Vacant<'p, Resources<T, L, P>>,
     ) -> Stored<'p, T, L, P> {
         let context = context.into_region();
         match self.0 {

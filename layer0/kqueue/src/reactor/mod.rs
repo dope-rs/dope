@@ -25,14 +25,12 @@ const LANES: u8 = 4;
 use crate::{
     Backend, Key, Slot, Slots,
     store::{
-        buffer::{Buffer, ReceivePool},
+        buffer::{Buffer, Context},
         done,
     },
 };
-use dope_sys::memory::buffer;
 use entry::event::Event;
 
-type Context<L> = <ReceivePool<L> as buffer::Pool>::Context;
 type Closed<C> = closed::Completed<
     Slot<C>,
     <Slots<C> as table::raw::Slots>::Missing,

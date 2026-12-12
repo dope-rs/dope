@@ -11,7 +11,6 @@ pub(crate) use receiver::Receiver;
 use std::{
     mem::{self, MaybeUninit},
     num,
-    ops::ControlFlow,
     os::fd::{AsRawFd as _, BorrowedFd, OwnedFd},
     ptr,
 };
@@ -21,11 +20,9 @@ use dope_sys::{
     io::{
         file::{self, metadata},
         pipe,
-        socket::Socket as _,
     },
     kernel,
 };
-use o3::buffer;
 
 use crate::{Backend, Listening};
 
@@ -102,34 +99,19 @@ pub(super) fn is_listening(file: BorrowedFd<'_>) -> Result<bool, Listening> {
     Ok(unsafe { (&raw const (*info.as_ptr()).tcpi_state).read() } == LISTEN)
 }
 
-pub(crate) fn stream(
-    file: BorrowedFd<'_>,
-    mut output: buffer::raw::Output<'_>,
-) -> Result<ControlFlow<()>, Errno> {
-    let bytes = Backend::recv::<0, Errno>(file, output.as_mut_slice())?;
-    let Some(actual) = num::NonZero::new(bytes.len()) else {
-        return Ok(ControlFlow::Break(()));
-    };
-    // SAFETY: recv returned this positive prefix of the exact borrowed output.
-    unsafe { output.complete(actual) };
-    Ok(ControlFlow::Continue(()))
-}
-
 /// # Safety
 /// Output belongs to a datagram pool with at least sixteen metadata bytes
 /// followed by sockaddr_storage and the admitted payload capacity.
 pub(crate) unsafe fn datagram(
     file: BorrowedFd<'_>,
-    mut output: buffer::raw::Output<'_>,
-) -> Result<(), Errno> {
+    output: &mut [u8],
+) -> Result<num::NonZero<usize>, Errno> {
     const NAME: usize = mem::size_of::<libc::sockaddr_storage>();
     const MIN: usize = 16 + NAME;
     // SAFETY: the caller's contract reserves at least sixteen metadata bytes
     // followed by sockaddr_storage, so this split point stays in bounds.
-    let (prefix, body) = unsafe { output.as_mut_slice().split_at_mut_unchecked(16) };
-    // SAFETY: the same contract places a full sockaddr_storage after those
-    // metadata bytes, so the name/payload split also stays in bounds.
-    let (name, payload) = unsafe { body.split_at_mut_unchecked(NAME) };
+    let (head, payload) = unsafe { output.split_at_mut_unchecked(MIN) };
+    let (prefix, name) = head.split_at_mut(16);
     let mut iov = libc::iovec {
         iov_base: payload.as_mut_ptr().cast(),
         iov_len: payload.len(),
@@ -154,8 +136,7 @@ pub(crate) unsafe fn datagram(
     prefix[4..8].copy_from_slice(&0u32.to_ne_bytes());
     prefix[8..12].copy_from_slice(&(received as u32).to_ne_bytes());
     prefix[12..16].copy_from_slice(&(header.msg_flags as u32).to_ne_bytes());
-    unsafe { output.complete(total) };
-    Ok(())
+    Ok(total)
 }
 
 pub(crate) fn pipe() -> Result<(OwnedFd, OwnedFd), pipe::Error> {

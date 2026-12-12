@@ -1,4 +1,4 @@
-use crate::driver::engine::Engine;
+use crate::ring::Engine;
 use dope_sys::engine::{self, register, ring};
 
 impl<C: ring::Context> engine::raw::Register for Engine<C> {
@@ -9,7 +9,7 @@ impl<C: ring::Context> engine::raw::Register for Engine<C> {
             .try_one()
             .map_err(register::Error::Full)?;
         // SAFETY: the caller retains this exact descriptor through quiescence.
-        unsafe { super::arm(vacancy, source) };
+        unsafe { vacancy.arm(source) };
         Ok(())
     }
 }

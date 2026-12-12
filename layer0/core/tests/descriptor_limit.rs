@@ -1,6 +1,6 @@
 pub mod common;
 
-use dope_core::driver::settings::{self, Config};
+use dope_core::driver::settings::Config;
 
 use crate::common::rt::profile;
 
@@ -13,8 +13,7 @@ fn reports_descriptor_limit() {
     };
 
     let seed = Seed::acquire().expect("seed before descriptor limit");
-    let config =
-        Config::for_profile::<profile::Datagram<2, 8>>().with_domains(settings::Domain::ONE);
+    let config = Config::for_profile::<profile::Datagram<2, 8>>();
     let mut place = domain::Place::default();
     let limit = libc::rlimit {
         rlim_cur: 0,

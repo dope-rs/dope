@@ -5,7 +5,7 @@ mod cleanup;
 pub(crate) use attempt::Attempt;
 pub(crate) use cleanup::Cleanup;
 use dope_sys::{io::reactor::complete, kernel, ring::register};
-pub(crate) mod owned;
+pub mod owned;
 mod probe;
 
 use std::{marker, mem, os::fd, ptr};
@@ -117,7 +117,7 @@ impl<T> Register<'_, T> {
     where
         T: complete::raw::Token,
     {
-        let mut payload = Self::prepare(ring::ffi::encode_token(token), 1);
+        let mut payload = Self::prepare(token.encode(), 1);
         self.fd.cancel(&mut payload)
     }
     pub fn sparse_files<const MAX: u32>(

@@ -14,7 +14,7 @@ fn is_atomic() {
         (),
         settings::Config::for_profile::<profile::Datagram<2, 8>>(),
     )
-    .try_clean(|core| {
+    .try_clean(|core, _: &mut (), _| {
         {
             let (_, _, schedule) = core.split();
             {

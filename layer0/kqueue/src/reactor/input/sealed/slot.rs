@@ -4,14 +4,49 @@ use dope_sys::{
     io::{reactor::read, socket::addr},
     table::{change::Id as _, registry},
 };
+use o3::depot::map::keyed::{self, Cell, Homes, Probe};
 
-use crate::reactor::input::{File, Key, Kind};
+use crate::{
+    reactor::input::{File, Key, Kind},
+    store::hash,
+};
 
 #[derive(Clone, Copy)]
 pub struct Slot<C: read::Context> {
     pub(in crate::reactor::input) file: File<C>,
     pub(in crate::reactor::input) key: C::Key,
     pub(in crate::reactor::input) kind: Kind<(Option<NonNull<addr::Storage>>, C::Flow)>,
+}
+
+impl<C: read::Context> Cell for Slot<C> {
+    fn home(&self) -> u64 {
+        hash(self.key.into())
+    }
+}
+
+impl<C: read::Context> Homes<1> for Slot<C> {
+    fn homes(&self) -> [u64; 1] {
+        [hash(self.file.fd() as usize)]
+    }
+}
+
+impl<C: read::Context> Probe<Slot<C>> for Slot<C> {
+    fn hash(self) -> u64 {
+        hash(self.key.into())
+    }
+
+    fn same(self, item: &Slot<C>) -> Option<&Slot<C>> {
+        let key: usize = self.key.into();
+        (Into::<usize>::into(item.key) == key).then_some(item)
+    }
+}
+
+impl<C: read::Context> keyed::Key<Slot<C>> for Slot<C> {
+    type Rest = ();
+
+    fn make(self, (): ()) -> Slot<C> {
+        self
+    }
 }
 
 impl<C: read::Context> registry::Entry for Slot<C> {

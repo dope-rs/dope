@@ -76,7 +76,8 @@ pub enum ReceiveError {
 }
 
 /// Rejected receive storage together with its exact decode cause.
-type Received<'d> = Value<provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, ()>>>;
+type Received<'d> =
+    Value<provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, provided::raw::Open, ()>>>;
 type Failure<'d> = Rejected<Received<'d>, Cause>;
 
 const _: () = assert!(mem::size_of::<Cause>() == 3 * mem::size_of::<usize>());

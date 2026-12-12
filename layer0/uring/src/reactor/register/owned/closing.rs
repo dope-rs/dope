@@ -8,7 +8,7 @@ use dope_sys::{
 use o3::mem::Rejected;
 
 #[repr(transparent)]
-pub struct Closing<P: io::Close, R>(pub(crate) Cleanup<(R, P), P::State>);
+pub struct Closing<P: io::Close, R>(pub Cleanup<(R, P), P::State>);
 
 pub struct Pending<P: io::Close, R>(Cleanup<(R, P), <P::State as io::Retry>::Owner>);
 

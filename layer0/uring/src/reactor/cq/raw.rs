@@ -1,17 +1,14 @@
 use std::{marker, num, ptr, sync::atomic};
 
-use dope_sys::io::reactor::complete;
+use dope_sys::{io::reactor::complete, ring::cqe};
 
-use crate::{
-    Observed,
-    reactor::{cq, ring},
-};
+use crate::{Observed, reactor::ring};
 
 #[derive(Debug)]
 pub(crate) struct State {
     head: ptr::NonNull<atomic::AtomicU32>,
     tail: ptr::NonNull<atomic::AtomicU32>,
-    entries: ptr::NonNull<cq::Entry<()>>,
+    entries: ptr::NonNull<cqe::Cqe<()>>,
     mask: u32,
     local_head: u32,
     pub(super) available: u32,
@@ -47,12 +44,12 @@ impl State {
 
     /// # Safety
     /// The acquired tail proves the current head is initialized and unconsumed.
-    unsafe fn read<T>(&self) -> cq::Entry<T> {
+    unsafe fn read<T>(&self) -> cqe::Cqe<T> {
         unsafe {
             self.entries
                 .as_ptr()
                 .add(self.offset())
-                .cast::<cq::Entry<T>>()
+                .cast::<cqe::Cqe<T>>()
                 .read()
         }
     }
@@ -63,7 +60,7 @@ impl State {
     pub(crate) unsafe fn new(
         axis: ring::Axis,
         [head, tail]: [ptr::NonNull<atomic::AtomicU32>; 2],
-        entries: ptr::NonNull<cq::Entry<()>>,
+        entries: ptr::NonNull<cqe::Cqe<()>>,
     ) -> Self {
         let head_at = unsafe { head.as_ref().load(atomic::Ordering::Relaxed) };
         let tail_at = unsafe { tail.as_ref().load(atomic::Ordering::Acquire) };
@@ -105,7 +102,7 @@ impl State {
         })
     }
 
-    pub(crate) fn pop<T>(&mut self) -> Option<cq::Entry<T>> {
+    pub(crate) fn pop<T>(&mut self) -> Option<cqe::Cqe<T>> {
         self.available = self.available.checked_sub(1)?;
         // SAFETY: the acquired tail publishes this initialized CQE and this
         // consumer owns the selected head slot until its release sync.

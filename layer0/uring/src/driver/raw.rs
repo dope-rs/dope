@@ -1,35 +1,15 @@
 use std::{marker, mem, num, ops::ControlFlow, pin};
 
 use crate::{
-    driver::{
-        Key, poll,
-        tuning::{Progress, token},
-    },
-    reactor::{cq::outcome::Outcome, op::sockets, sq},
+    driver::{Key, tuning::Progress},
+    reactor::{op::sockets, sq},
 };
 use dope_sys::{
-    engine::register::Source,
-    io::{
-        reactor::{Full, submit::Poll as _},
-        socket::option::tuning,
-    },
+    io::{reactor::Full, socket::option::tuning},
+    ring::cqe::outcome::Outcome,
     table::token::Codec,
 };
 use o3::alloc;
-mod register;
-mod release;
-mod socket;
-
-/// # Safety
-/// The generation retains this descriptor through native quiescence.
-pub(in crate::driver) unsafe fn arm<T: Codec>(
-    vacancy: sq::raw::Vacancy<'_, T>,
-    source: Source<'_>,
-) {
-    let entry = poll::Poll::new(source, T::shutdown());
-    // SAFETY: the retained source outlives this submission and its completion.
-    unsafe { vacancy.borrow(entry.entry()) }.push();
-}
 
 #[derive(Debug)]
 pub struct State<E, const N: usize> {
@@ -97,20 +77,20 @@ pub struct Occupied<'a, E, const N: usize> {
     target: E,
 }
 
-pub(crate) enum Retirement<'a> {
+pub enum Retirement<'a> {
     Ready,
     Pending,
     Cancel(Cancelling<'a>),
 }
 
 /// The exact active chain which must terminate before this slot can close.
-pub(crate) struct Cancelling<'a> {
+pub struct Cancelling<'a> {
     status: &'a mut Status,
     slot: sq::Fixed,
 }
 
 impl<E, const N: usize> Table<E, N> {
-    pub(crate) fn retirement(&mut self, slot: sq::Fixed) -> Retirement<'_> {
+    pub fn retirement(&mut self, slot: sq::Fixed) -> Retirement<'_> {
         let Some(state) = self.states.get_mut(slot.index() as usize) else {
             return Retirement::Ready;
         };
@@ -130,9 +110,9 @@ impl<E, const N: usize> Table<E, N> {
 impl Cancelling<'_> {
     /// Without LINK/FORCE_ASYNC, Linux v6.12 io_submit_sqes -> io_submit_sqe -> io_queue_sqe issues io_async_cancel synchronously (IOU_OK; liburing prep_cancel.3 NOTES).
     /// It matches before a later close/new chain in that SQ; only its CQ may outlive slot reuse, where retry_cancel changes no target or owner.
-    pub(crate) fn try_submit<T: Codec>(self, queue: sq::raw::Queue<'_, T>) -> Result<(), Full> {
+    pub fn try_submit<T: Codec>(self, queue: sq::raw::Queue<'_, T>) -> Result<(), Full> {
         let vacancy = queue.try_one()?;
-        let target = token::<T>(self.slot);
+        let target = self.slot.tuning::<T>();
         vacancy.cancel::<true>(T::tuning(target), T::cancel_tune(target));
         self.status.retiring = true;
         self.status.stopped = true;
@@ -143,7 +123,7 @@ impl Cancelling<'_> {
 impl<E, const N: usize> Table<E, N> {
     /// # Safety
     /// The retained descriptor indexes this table's immutable allocation.
-    pub(crate) unsafe fn admitted(&mut self, slot: sq::Fixed) -> pin::Pin<&mut State<E, N>> {
+    pub unsafe fn admitted(&mut self, slot: sq::Fixed) -> pin::Pin<&mut State<E, N>> {
         // SAFETY: the box never replaces or moves any slot; the descriptor proves this index.
         unsafe { pin::Pin::new_unchecked(self.states.get_unchecked_mut(slot.index() as usize)) }
     }
@@ -256,7 +236,7 @@ impl<E, const N: usize> State<E, N> {
     /// # Safety
     /// No previous native operation uses this state. Retain its values and any
     /// deferred terminal address until the complete two-stage flight terminates.
-    pub(crate) unsafe fn begin(
+    pub unsafe fn begin(
         self: pin::Pin<&mut Self>,
         target: E,
         count: num::NonZero<u32>,
@@ -337,7 +317,7 @@ impl<E: Copy, const N: usize> State<E, N> {
 
     /// # Safety
     /// Retain the admitted descriptor, pinned output and target through terminal completion.
-    pub(crate) unsafe fn peer<T: Codec>(
+    pub unsafe fn peer<T: Codec>(
         self: pin::Pin<&mut Self>,
         ready: sq::raw::Vacancy<'_, T>,
         slot: sq::Fixed,
@@ -399,14 +379,14 @@ impl<T: Codec, const N: usize> Progress<T> for Table<Key<T>, N> {
             // This consumes it once; its host retains every encoded address
             // until the terminal CQE, including after this link is released.
             let entry = unsafe { state.connect.assume_init_read() };
-            entry.submit(vacancy, T::tuning(token::<T>(slot)));
+            entry.submit(vacancy, T::tuning(slot.tuning::<T>()));
         }
         self.ready = state.next.take();
         if self.ready.is_none() {
             self.tail = None;
         }
         Some(if stopped {
-            Some(token::<T>(slot))
+            Some(slot.tuning::<T>())
         } else {
             None
         })

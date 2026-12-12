@@ -12,3 +12,6 @@ authors.workspace = true
 [dependencies]
 libc.workspace = true
 o3.workspace = true
+
+[lints]
+workspace = true

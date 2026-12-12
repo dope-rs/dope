@@ -5,11 +5,11 @@ use dope_sys::{
     io::{Close as _, reactor::event},
     probe::Stopped,
 };
-use o3::mem::slot::Occupied;
+use o3::{base::cell::region, mem::slot::Occupied};
 
 use crate::{
     Engine,
-    driver::{self, Seed, life, retained::flight, settings, storage, storage::resident::Arena},
+    driver::{self, Seed, life, retained::flight, settings, storage},
     executor,
 };
 
@@ -18,10 +18,7 @@ pub struct Generation<'place, Q = ()>(Occupied<'place, Parts<Q>>);
 
 type Parts<Q> = (
     Engine,
-    (
-        (Arena, flight::Arena),
-        (driver::ReceiveArena, raw::Source<Q>),
-    ),
+    (flight::Arena, (driver::ReceiveArena, raw::Source<Q>)),
 );
 
 /// Uninitialized storage for one generation or its unfinished native recovery.
@@ -43,7 +40,7 @@ pub(crate) mod raw;
 type Outcome<T, E, Q = ()> = Result<T, Error<E, T, Q>>;
 
 impl<Q> Generation<'_, Q> {
-    pub fn run<'env, S, I, F, R, Report>(
+    pub fn run<'env, S, I, F, R, Report, D>(
         self,
         plan: S,
         input: I,
@@ -53,21 +50,22 @@ impl<Q> Generation<'_, Q> {
     where
         S: storage::Build<Error = Infallible> + 'env,
         Q: 'env,
+        D: Default + 'env,
         I: 'env,
         F: 'env
             + for<'life, 'p, 'd> FnOnce(
                 I,
                 storage::Loan<'life, 'p, 'd, S>,
                 &mut life::Core<'env, 'd, Q, Report>,
+                &'d mut D,
+                region::Seed<'d, ((), ())>,
             ) -> R,
         Report: event::Report<Event = crate::Reported>,
     {
-        raw::run(self, &mut (), report, |storage::Roots(()), core| {
-            core.run_storage(plan, input, body, infallible)
-        })
+        self.enter(plan, (input, body), report)
     }
 
-    pub fn try_run<'env, S, I, F, R, Report>(
+    pub fn try_run<'env, S, I, F, R, Report, D>(
         self,
         plan: S,
         input: I,
@@ -77,68 +75,80 @@ impl<Q> Generation<'_, Q> {
     where
         S: storage::Build + 'env,
         Q: executor::Startup + 'env,
+        D: Default + 'env,
         I: 'env,
         F: 'env
             + for<'life, 'p, 'd> FnOnce(
                 I,
                 storage::Loan<'life, 'p, 'd, S>,
                 &mut life::Core<'env, 'd, Q, Report>,
+                &'d mut D,
+                region::Seed<'d, ((), ())>,
             ) -> R,
         Report: event::Report<Event = crate::Reported>,
     {
-        raw::run(self, &mut (), report, |storage::Roots(()), core| {
-            core.run_storage(plan, input, body, Rejected::before_run)
-        })
+        self.enter(plan, (input, body), report)
+    }
+
+    fn enter<'env, S, I, F, R, Report, D, E>(
+        self,
+        plan: S,
+        op: (I, F),
+        report: &mut Report,
+    ) -> Outcome<R, E, Q>
+    where
+        S: storage::Build + 'env,
+        Q: 'env,
+        D: Default + 'env,
+        I: 'env,
+        E: Refuse<Q, (I, F), Cause = S::Error>,
+        F: 'env
+            + for<'life, 'p, 'd> FnOnce(
+                I,
+                storage::Loan<'life, 'p, 'd, S>,
+                &mut life::Core<'env, 'd, Q, Report>,
+                &'d mut D,
+                region::Seed<'d, ((), ())>,
+            ) -> R,
+        Report: event::Report<Event = crate::Reported>,
+    {
+        raw::run(
+            self,
+            &mut (),
+            report,
+            |storage::Roots(()), core, domains, seed| {
+                core.run_storage(plan, op, domains, seed)
+            },
+        )
     }
 
     /// Lends application storage until this generation ends all native access.
-    pub fn scope<'env, A, F, R, Report>(
+    pub fn scope<'env, A, I, F, R, Report, D>(
         self,
         arenas: &'env mut A,
+        input: I,
         body: F,
         report: &mut Report,
     ) -> Outcome<R, Infallible, Q>
     where
         A: storage::raw::Arenas,
         Q: 'env,
-        F: for<'d> FnOnce(storage::Roots<'d, A>, &mut life::Core<'env, 'd, Q, Report>) -> R,
-        Report: event::Report<Event = crate::Reported>,
-    {
-        raw::run(self, arenas, report, |roots, core| {
-            let result = body(roots, core);
-            (Ok(result), core.retire())
-        })
-    }
-
-    /// Finishes at the worker's report while a failed native shutdown still owns its result.
-    pub fn observe<'env, S, I, F, R, Report, T>(
-        self,
-        plan: S,
-        input: I,
-        body: F,
-        report: &mut Report,
-        finish: impl FnOnce(&mut Report, Result<R, (crate::Unmap, &R)>) -> T,
-    ) -> T
-    where
-        S: storage::Build<Error = Infallible> + 'env,
-        Q: 'env,
+        D: Default + 'env,
         I: 'env,
         F: 'env
-            + for<'life, 'p, 'd> FnOnce(
+            + for<'d> FnOnce(
                 I,
-                storage::Loan<'life, 'p, 'd, S>,
+                storage::Roots<'d, A>,
                 &mut life::Core<'env, 'd, Q, Report>,
+                &'d mut D,
+                region::Seed<'d, ((), ())>,
             ) -> R,
         Report: event::Report<Event = crate::Reported>,
     {
-        match self.run(plan, input, body, report) {
-            Ok(value) => finish(report, Ok(value)),
-            Err(Error::Close(closing)) => match &closing.result {
-                Ok(value) => finish(report, Err((closing.failure(), value))),
-                Err(never) => match *never {},
-            },
-            Err(Error::Storage(never)) => match never {},
-        }
+        raw::run(self, arenas, report, |roots, mut core, domains, seed| {
+            let result = body(input, roots, &mut core, domains, seed);
+            (Ok(result), core.retire())
+        })
     }
 }
 
@@ -154,12 +164,27 @@ pub struct Rejected<E, O> {
     pub operation: O,
 }
 
-impl<E, I, F> Rejected<E, (I, F)> {
-    fn before_run<Q: executor::Startup>(source: &Q, cause: E, input: I, body: F) -> Self {
+pub(super) trait Refuse<Q, Op>: Sized {
+    type Cause;
+    fn reject(source: &Q, cause: Self::Cause, op: Op) -> Self;
+}
+
+impl<Q, Op> Refuse<Q, Op> for Infallible {
+    type Cause = Infallible;
+
+    fn reject(_: &Q, cause: Infallible, _: Op) -> Self {
+        cause
+    }
+}
+
+impl<Q: executor::Startup, E, Op> Refuse<Q, Op> for Rejected<E, Op> {
+    type Cause = E;
+
+    fn reject(source: &Q, cause: E, op: Op) -> Self {
         executor::failed(source);
         Self {
             cause,
-            operation: (input, body),
+            operation: op,
         }
     }
 }
@@ -180,6 +205,25 @@ impl<E, T, Q> Error<E, T, Q> {
         match self {
             Self::Storage(error) => Error::Storage(map(error)),
             Self::Close(state) => Error::Close(state.map_storage(map)),
+        }
+    }
+}
+
+impl<T, Q> Error<Infallible, T, Q> {
+    pub fn failure(&self) -> crate::Unmap {
+        match self {
+            Self::Storage(never) => match *never {},
+            Self::Close(state) => state.failure(),
+        }
+    }
+
+    pub fn output(&self) -> &T {
+        match self {
+            Self::Storage(never) => match *never {},
+            Self::Close(state) => match state.result() {
+                Ok(value) => value,
+                Err(never) => match *never {},
+            },
         }
     }
 }
@@ -218,10 +262,6 @@ impl<'p, Q: fd::AsFd> Generation<'p, Q> {
     ) -> Result<Self, executor::Error<'p>> {
         raw::open(&config, seed, source, interest, place)
     }
-}
-
-fn infallible<Q, I, F>(_: &Q, never: Infallible, _: I, _: F) -> Infallible {
-    match never {}
 }
 
 trait Registration<Q> {
@@ -275,19 +315,14 @@ impl<E, T, Q> Closing<E, T, Q> {
         shutdown::Cleanup::failure(&self.stopped.cause)
     }
 
-    /// Reports the previous failure before retrying its native owner.
-    pub fn try_close(self, report: impl FnMut(crate::Unmap)) -> Outcome<T, E, Q> {
-        let (source, closed) = retry(self.stopped, report);
+    pub fn try_close(self) -> Outcome<T, E, Q> {
+        let (source, closed) = retry(self.stopped);
         Self::finish(self.result, source, closed)
     }
 }
 
-fn retry<Q, C: shutdown::Cleanup>(
-    stopped: Stopped<Q, C>,
-    mut report: impl FnMut(shutdown::Failure<C::Error>),
-) -> (Q, Result<(), C>) {
-    let (owner, error) = stopped.cause.recover().into_parts();
-    report(error.into());
+fn retry<Q, C: shutdown::Cleanup>(stopped: Stopped<Q, C>) -> (Q, Result<(), C>) {
+    let (owner, _) = stopped.cause.recover().into_parts();
     (stopped.state, owner.try_close())
 }
 

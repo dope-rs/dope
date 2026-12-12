@@ -67,7 +67,7 @@ where
         if let Some(event) = pending.take() {
             let mut output = MaybeUninit::uninit();
             self.offer(
-                event.dispatch(slot::raw::Vacant::new(&mut output)),
+                event.dispatch(slot::Vacant::new(&mut output)),
                 work,
                 pending,
             )

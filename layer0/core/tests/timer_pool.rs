@@ -21,7 +21,7 @@ fn reuses_slot_no_alloc() {
         slots::Slots::fixed::<1>(),
     ));
     Executor((), config)
-        .try_clean(|core| {
+        .try_clean(|core, _: &mut (), _| {
             let (_, life, schedule) = core.split();
             let mut turn = schedule.begin();
             let driver = life.context();

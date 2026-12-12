@@ -61,7 +61,7 @@ impl<T: token::Codec, L: memory::raw::Canary, P: Copy> Recover<T, L, P> {
         ring: Ring<T>,
         primary: P,
         file: owned::Occupied,
-        slot: slot::raw::Vacant<'p, Resources<T, L, P>>,
+        slot: slot::Vacant<'p, Resources<T, L, P>>,
     ) -> Stored<'p, T, L, P> {
         let closed = ring.try_close().map_err(|ring| Held::new(ring, file));
         Self::closed(closed, primary, Pending::File, slot)
@@ -70,7 +70,7 @@ impl<T: token::Codec, L: memory::raw::Canary, P: Copy> Recover<T, L, P> {
     pub(in crate::reactor::ring) fn session<'p>(
         state: Session<T, Canary<L>>,
         primary: P,
-        slot: slot::raw::Vacant<'p, Resources<T, L, P>>,
+        slot: slot::Vacant<'p, Resources<T, L, P>>,
     ) -> Stored<'p, T, L, P> {
         Self::closed(state.try_close(), primary, Pending::Session, slot)
     }
@@ -78,7 +78,7 @@ impl<T: token::Codec, L: memory::raw::Canary, P: Copy> Recover<T, L, P> {
     pub(in crate::reactor::ring) fn receive<'p>(
         state: Session<T, Canary<L>, owned::Occupied>,
         stopped: Stopped<State<(), Identity<T>>, P>,
-        slot: slot::raw::Vacant<'p, Resources<T, L, P>>,
+        slot: slot::Vacant<'p, Resources<T, L, P>>,
     ) -> Stored<'p, T, L, P> {
         Self::pending(state, stopped, Pending::Cancel, Pending::Receive, slot)
     }
@@ -86,7 +86,7 @@ impl<T: token::Codec, L: memory::raw::Canary, P: Copy> Recover<T, L, P> {
     pub(in crate::reactor::ring) fn socket<'p>(
         state: Session<T, Canary<L>, Direct>,
         primary: P,
-        slot: slot::raw::Vacant<'p, Resources<T, L, P>>,
+        slot: slot::Vacant<'p, Resources<T, L, P>>,
     ) -> Stored<'p, T, L, P> {
         Self::closed(state.try_close(), primary, Pending::Socket, slot)
     }
@@ -94,7 +94,7 @@ impl<T: token::Codec, L: memory::raw::Canary, P: Copy> Recover<T, L, P> {
     pub(in crate::reactor::ring) fn option<'p>(
         state: Session<T, Canary<L>, Direct>,
         stopped: Stopped<State<(), Identity<T>>, P>,
-        slot: slot::raw::Vacant<'p, Resources<T, L, P>>,
+        slot: slot::Vacant<'p, Resources<T, L, P>>,
     ) -> Stored<'p, T, L, P> {
         Self::pending(state, stopped, Pending::Option, Pending::Socket, slot)
     }
@@ -103,7 +103,7 @@ impl<T: token::Codec, L: memory::raw::Canary, P: Copy> Recover<T, L, P> {
         result: Result<(), S>,
         primary: P,
         retain: impl FnOnce(S) -> Pending<T, L>,
-        slot: slot::raw::Vacant<'p, Resources<T, L, P>>,
+        slot: slot::Vacant<'p, Resources<T, L, P>>,
     ) -> Stored<'p, T, L, P> {
         let state = match result {
             Ok(()) => return Ok(primary),
@@ -120,7 +120,7 @@ impl<T: token::Codec, L: memory::raw::Canary, P: Copy> Recover<T, L, P> {
         stopped: Stopped<State<(), Identity<T>>, P>,
         active: impl FnOnce(Stopped<Retained<T, F>, ProbeFault<T>>) -> Pending<T, L>,
         closed: impl FnOnce(Closed<Session<T, cleanup::Pending, F>>) -> Pending<T, L>,
-        slot: slot::raw::Vacant<'p, Resources<T, L, P>>,
+        slot: slot::Vacant<'p, Resources<T, L, P>>,
     ) -> Stored<'p, T, L, P> {
         let Stopped {
             state: phase,

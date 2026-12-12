@@ -16,7 +16,7 @@ use o3::base::num::Epoch;
 #[test]
 fn reuses_ready_pool() {
     Executor((), settings::Config::default())
-        .try_clean(|core| {
+        .try_clean(|core, _: &mut (), _| {
             let driver = core.driver().driver_ref();
             let target = driver
                 .targets::<KeyTag<0>>()
@@ -44,7 +44,7 @@ fn reuses_ready_pool() {
 #[test]
 fn wakes_after_vacancy() {
     Executor((), settings::Config::default())
-        .try_clean(|core| {
+        .try_clean(|core, _: &mut (), _| {
             let driver = core.driver().driver_ref();
             let target = driver
                 .targets::<KeyTag<0>>()
@@ -67,7 +67,7 @@ fn wakes_after_vacancy() {
 #[test]
 fn ignores_retired_wake() {
     Executor((), settings::Config::default())
-        .try_clean(|core| {
+        .try_clean(|core, _: &mut (), _| {
             let driver = core.driver().driver_ref();
             let target = driver
                 .targets::<KeyTag<0>>()

@@ -1,5 +1,8 @@
-use dope_core::executor::{Build as _, session::PROPAGATE};
-use dope_test::{harness::scenario::TIMEOUT, reclaim::Events};
+use dope_core::executor::session::PROPAGATE;
+use dope_test::{
+    harness::{Executor, scenario::TIMEOUT},
+    reclaim::Events,
+};
 pub mod common;
 
 use std::{cell::Cell, rc::Rc, time};
@@ -18,12 +21,8 @@ fn timeout_reuses_session() {
     let out = Rc::new(Cell::new(false));
     let mut reports = Events::default();
 
-    ().run(
-        QUIC,
-        (),
-        (),
-        &mut reports,
-        |_, _, sess| {
+    Executor((), QUIC)
+        .try_run(&mut reports, |sess, _: &mut (), _| {
             let clock = sess.driver().driver_ref().clock();
             let start = clock.now();
             {
@@ -69,8 +68,7 @@ fn timeout_reuses_session() {
                     .is_ok(),
                 "forced finalization must leave the session reusable"
             );
-        },
-        |result| result.expect("executor completion"),
-    );
+        })
+        .expect("executor completion");
     reports.assert_empty();
 }

@@ -22,14 +22,13 @@ const CONFIG: Config = Config::new(
     settings::Schedule::DEFAULT,
     settings::FileSlots::fixed::<0, 256>(),
     settings::Receive::fixed::<1024, { 64 * 1024 }>(),
-    settings::Domain::ZERO,
     settings::Progress::BatchedWhenSupported,
 );
 
 #[test]
 fn rearm_is_affine() {
     Executor((), CONFIG)
-        .try_clean(|scope| {
+        .try_clean(|scope, _: &mut (), _| {
             let (_, context, schedule) = scope.split();
             let turn = schedule.begin_at(Sample::new(Instant::now()));
             let driver = context.context();
@@ -102,7 +101,7 @@ fn rearm_is_affine() {
 #[test]
 fn foreign_keeps_owner() {
     Executor((), CONFIG)
-        .try_clean(|scope| {
+        .try_clean(|scope, _: &mut (), _| {
             let (_, context, schedule) = scope.split();
             let _turn = schedule.begin_at(Sample::new(Instant::now()));
             let driver = context.context();

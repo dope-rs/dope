@@ -1,4 +1,4 @@
-use std::{cell::Cell, marker, mem::MaybeUninit, num::NonZero};
+use std::{cell::Cell, marker, mem::MaybeUninit, num::NonZero, ops::ControlFlow};
 
 use o3::{
     alloc::{self, tail},
@@ -114,10 +114,13 @@ impl Table {
             end
         });
         let layout = Layout { base, ends };
-        let block = tail::Plan::try_new(count)?
-            .try_allocate()?
-            .fill(layout, |_layout, _index| Row::new());
-        Ok(Self { block: Some(block) })
+        let mut fill = tail::Plan::try_new(count)?.try_allocate()?.fill(layout);
+        loop {
+            fill = match fill.next() {
+                ControlFlow::Continue(vacant) => vacant.insert(Row::new()),
+                ControlFlow::Break(block) => return Ok(Self { block: Some(block) }),
+            };
+        }
     }
 
     fn view(&self) -> Option<tail::raw::View<'_, Layout, Row>> {

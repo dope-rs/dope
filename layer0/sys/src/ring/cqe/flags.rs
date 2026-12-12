@@ -1,6 +1,6 @@
 use std::{mem, num};
 
-use dope_sys::io::reactor::complete::flags::Flow;
+use crate::io::reactor::complete::flags::Flow;
 
 const BUFFER: u32 = 1 << 0;
 const MORE: u32 = 1 << 1;
@@ -34,7 +34,7 @@ impl Flags {
         Self(raw)
     }
 
-    pub(crate) const fn bid(self) -> Buffer {
+    pub const fn bid(self) -> Buffer {
         Buffer((self.0 >> SHIFT) as u16)
     }
 
@@ -80,7 +80,7 @@ impl Buffer {
         self.0 < capacity.get()
     }
 
-    pub(in crate::reactor) fn address(self, base: *const u8, stride: num::NonZero<u32>) -> *mut u8 {
+    pub fn address(self, base: *const u8, stride: num::NonZero<u32>) -> *mut u8 {
         base.wrapping_add((u64::from(self.0) * u64::from(stride.get())) as usize)
             .cast_mut()
     }

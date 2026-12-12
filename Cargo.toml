@@ -38,6 +38,9 @@ readme = "README.md"
 license = "MIT"
 authors = ["inq <gofiri@gmail.com>"]
 
+[workspace.lints.clippy]
+err_expect = "allow"
+
 [workspace.dependencies]
 dope-test = { path = "layer2/test" }
 dope = { path = "layer1/dope", version = "0.77.0" }

@@ -1,4 +1,3 @@
-use dope_core::executor::Build as _;
 use std::{cell::Cell, convert::Infallible, pin, ptr, time::Duration};
 
 use dope_core::{
@@ -13,7 +12,7 @@ use dope_core::{
     topology::lending,
 };
 use dope_runtime::shutdown;
-use dope_test::reclaim::Reports;
+use dope_test::{harness::Executor, reclaim::Reports};
 
 pub mod common;
 
@@ -24,30 +23,25 @@ use crate::common::runtime::{
 
 #[test]
 fn install_retains_disarm() {
-    use dope_core::driver::{life::domain, settings, storage::Roots};
-    use o3::buffer::storage::provided::raw::Arena;
+    use dope_core::driver::{life::domain, storage::Roots};
+    use o3::buffer::{resident, storage::provided};
     use std::num::NonZeroU32;
 
-    let config = PROFILE_CONFIG.with_domains(settings::Domain::ONE);
-    let mut reports = Reports::new::<route::Route>(config, []);
+    let mut reports = Reports::new::<route::Route>(PROFILE_CONFIG, []);
     let mut place = domain::Place::default();
     let mut bytes = *b"upload";
     let upload = bytes.as_mut_slice();
     let pointer = upload.as_mut_ptr();
-    let mut arena = Arena::try_allocate(NonZeroU32::MIN)
+    let mut arena = provided::raw::Arena::try_allocate(NonZeroU32::MIN)
         .expect("application slot")
         .initialize(());
-    let returned = domain::Generation::try_new(config, &mut place)
+    let returned = domain::Generation::try_new(PROFILE_CONFIG, &mut place)
         .unwrap_or_else(|error| panic!("driver: {:?}", error.kind()))
         .scope(
             &mut arena,
-            |Roots(root), session| {
-                let budget = session
-                    .driver()
-                    .storage()
-                    .allocator()
-                    .try_budget(6)
-                    .expect("budget");
+            upload,
+            |upload, Roots(root), session, domain: &mut resident::Domain, seed| {
+                let budget = domain.try_budget(6, seed).expect("budget");
                 let loan = root
                     .vacant()
                     .expect("vacant")
@@ -56,7 +50,8 @@ fn install_retains_disarm() {
                     .expect("borrowed upload");
                 let held = loan
                     .into_shared()
-                    .try_account(&budget)
+                    .bill::<provided::raw::Paid<_>>()
+                    .try_account(budget)
                     .expect("upload charge");
                 let events = Cell::new(0);
                 let cause = Errno::try_from(libc::EPERM).expect("permission errno");
@@ -95,12 +90,8 @@ fn install_retains_disarm() {
 #[test]
 fn quiesce_disarm_output() {
     let mut reports = Reports::new::<route::Route>(PROFILE_CONFIG, []);
-    ().run(
-        PROFILE_CONFIG,
-        (),
-        (),
-        &mut reports,
-        |_, _, session| {
+    Executor((), PROFILE_CONFIG)
+        .try_run(&mut reports, |session, _: &mut (), _| {
             let events = Cell::new(0);
             let out = Cell::new(false);
             let cause = Errno::try_from(libc::EPERM).expect("permission errno");
@@ -127,9 +118,8 @@ fn quiesce_disarm_output() {
                 assert!(!out.get(), "callback output remains owned by its caller");
             }
             assert!(out.get());
-        },
-        |result| result.expect("executor completion"),
-    );
+        })
+        .expect("executor completion");
     reports.events().expect("valid reclaim observations");
 }
 
@@ -140,12 +130,8 @@ fn lending_disarm_drop() {
     let cause = Errno::try_from(libc::EPERM).expect("permission errno");
     let (source, trigger) = shutdown::Pair::new().expect("shutdown source").split();
     trigger.fire().expect("request shutdown");
-    source.run(
-        PROFILE_CONFIG,
-        (),
-        (),
-        &mut reports,
-        |_, _, session| {
+    Executor(source, PROFILE_CONFIG)
+        .try_run(&mut reports, |session, _: &mut (), _| {
             let owner = Observer::<0> {
                 events: &events,
                 stalled: false,
@@ -179,8 +165,7 @@ fn lending_disarm_drop() {
                 error.cause()
             );
             assert_eq!(events.get(), 0x162534, "client precedes provider cleanup");
-        },
-        |result| result.expect("lifecycle domain"),
-    );
+        })
+        .expect("lifecycle domain");
     reports.events().expect("valid reclaim observations");
 }

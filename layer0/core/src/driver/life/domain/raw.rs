@@ -1,5 +1,4 @@
 use std::{
-    cell::Cell,
     marker::PhantomData,
     mem,
     os::{fd, fd::AsRawFd as _},
@@ -12,7 +11,7 @@ use dope_sys::{
     io::reactor::event,
 };
 use o3::{
-    base::{cell::brand, num::Epoch},
+    base::cell::{brand, region},
     mem::slot,
 };
 
@@ -28,15 +27,13 @@ use crate::{
         },
         result::Refused,
         retained::flight,
-        route,
-        route::queues::Pending,
         schedule,
         schedule::{
             clock::{Sample, timer::heap},
             sequence::Owner,
         },
         settings,
-        storage::{self, resident::Arena},
+        storage,
     },
     executor::{self, session},
     topology::lending,
@@ -84,7 +81,6 @@ fn build<'p, Q>(
     place: &'p mut Place<Q>,
 ) -> Result<Generation<'p, Q>, executor::Error<'p>> {
     let config = plan.config();
-    let resident = Arena::try_new(config.domains().get() as usize).map_err(Refused::from)?;
     let init =
         driver::ReceiveArena::try_allocate(config.receive().count()).map_err(Refused::from)?;
     let schedule = schedule::State::try_new(plan).map_err(Refused::from)?;
@@ -108,8 +104,6 @@ fn build<'p, Q>(
         schedule,
         receive,
         buffer,
-        retire: Pending::new(),
-        generations: [const { Cell::new(Some(Epoch::INITIAL)) }; route::CAPACITY],
         sequence: Owner::new(),
         timer,
     });
@@ -117,12 +111,9 @@ fn build<'p, Q>(
         .source(&value)
         .map(|source| (source.fd.as_raw_fd(), source.interest));
     // SAFETY: successful creation ended the recovery loan before taking the ready arm.
-    let mut ready = slot::raw::Vacant::new(unsafe { &mut *(*place).ready }).insert((
+    let mut ready = unsafe { slot::raw::Adopt::vacant((&raw mut (*place).ready).cast()) }.insert((
         backend,
-        (
-            (resident, flight::Arena::new()),
-            (shared, Source { fd, value }),
-        ),
+        (flight::Arena::new(), (shared, Source { fd, value })),
     ));
     let (backend, (_, (_, source))) = ready.get_mut();
     if let Some(source) = source.descriptor() {
@@ -133,7 +124,7 @@ fn build<'p, Q>(
     Ok(Generation(ready))
 }
 
-pub(super) fn run<'env, Q, A, F, R, E, Report>(
+pub(super) fn run<'env, Q, A, F, R, E, Report, D>(
     domain: Generation<'_, Q>,
     external: &mut A,
     report: &mut Report,
@@ -142,41 +133,48 @@ pub(super) fn run<'env, Q, A, F, R, E, Report>(
 where
     A: storage::raw::Arenas + 'env,
     Q: 'env,
+    D: Default + 'env,
     F: for<'d> FnOnce(
         storage::Roots<'d, A>,
-        &mut life::Core<'env, 'd, Q, Report>,
+        life::Core<'env, 'd, Q, Report>,
+        &'d mut D,
+        region::Seed<'d, ((), ())>,
     ) -> (Result<R, E>, Closed),
     Report: event::Report<Event = crate::Reported>,
 {
     use dope_sys::memory::Context as _;
     let (mut backend, rest) = domain.0.split();
-    let (mut arenas, rest) = rest.split();
+    let (mut flights, rest) = rest.split();
     let (mut shared, source) = rest.split();
     let accounts = shared.context().buffer().layout().0.accounts();
-    let (resident, flights) = arenas.get_mut();
+    let mut domains = D::default();
     let root = life::Root {
-        flights,
-        resident,
+        flights: flights.get_mut(),
         source: &source,
         report,
         environment: PhantomData::<&'env mut &'env ()>,
     };
-    let mut parts = (root, shared.get_mut(), backend.get_mut(), external);
-    let (result, Closed { .. }) =
-        brand::Identity::scope_pinned(Pin::new(&mut parts), |token, regions, parts| {
-            let (root, shared, backend, external) = parts.get_mut();
-            // SAFETY: this generation exclusively owns the inactive mapping and backend.
-            let shared = unsafe { shared.enter(accounts) };
-            // SAFETY: the private body retires this core and returns its native
-            // retirement proof. No generation loan can escape in its result.
-            let (roots, terminal) = unsafe { external.enter() };
-            let (result, closed) = {
-                let mut core = root.enter(shared, token, regions, backend);
-                body(storage::Roots(roots), &mut core)
-            };
-            terminal.for_each(drop);
-            (result, closed)
-        });
+    let mut parts = (
+        root,
+        shared.get_mut(),
+        backend.get_mut(),
+        external,
+        &mut domains,
+    );
+    let (result, Closed { .. }) = region::Seed::scope(&mut parts, |seed, parts| {
+        let (trunk, leaf) = seed.split();
+        let (token, regions) = brand::Identity::claim(trunk);
+        let (root, shared, backend, external, domains) = parts;
+        // SAFETY: this generation exclusively owns the inactive mapping and backend.
+        let shared = unsafe { shared.enter(accounts) };
+        // SAFETY: the private body retires this core and returns its native
+        // retirement proof. No generation loan can escape in its result.
+        let (roots, terminal) = unsafe { external.enter() };
+        let core = root.enter(shared, token, regions, backend);
+        let (result, closed) = body(storage::Roots(roots), core, &mut **domains, leaf);
+        terminal.for_each(drop);
+        (result, closed)
+    });
     // SAFETY: retirement returned Closed from this generation, and its last loan
     // ended with the branded scope. The arena and its paying budgets are still live.
     unsafe { shared.get_mut().refund_ended() };
@@ -188,7 +186,8 @@ where
     let buffer = unsafe { ptr::read(shared.context().buffer()) };
     drop(shared);
     let closed = backend.into_inner().try_shutdown(buffer);
-    drop(arenas);
+    drop(flights);
+    drop(domains);
     Closing::finish(result, source.into_inner().value, closed)
 }
 

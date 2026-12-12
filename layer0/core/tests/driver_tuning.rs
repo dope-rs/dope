@@ -49,7 +49,7 @@ fn empty_preserves_flight() {
     let config = Config::for_profile::<profile::Datagram<2, 8>>();
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
     Executor((), config)
-        .try_run(&mut reports, |core| {
+        .try_run(&mut reports, |core, _: &mut (), _| {
             let driver = core.driver();
             let flights = driver
                 .storage()
@@ -110,7 +110,7 @@ fn settled_reuses_flight() {
         Config::for_profile::<profile::Datagram<2, 8>>().with_queues(QueueLayout::fixed::<8, 8>());
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
     Executor((), config)
-        .try_run(&mut reports, |core| {
+        .try_run(&mut reports, |core, _: &mut (), _| {
             let driver = core.driver();
             let flights = driver
                 .storage()
@@ -141,7 +141,7 @@ fn settled_reuses_flight() {
                                 .expect("typed tuning cancellation");
                         }
                         let mut place = MaybeUninit::uninit();
-                        let pending = slot::raw::Vacant::new(&mut place).insert(pending);
+                        let pending = slot::Vacant::new(&mut place).insert(pending);
                         let (mut pending, [done]) = tuning::try_wait(
                             core,
                             [Some(target)],
@@ -196,7 +196,7 @@ fn failure_reuses_slot() {
     let config = Config::for_profile::<profile::Datagram<2, 8>>();
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
     Executor((), config)
-        .try_run(&mut reports, |core| {
+        .try_run(&mut reports, |core, _: &mut (), _| {
             let driver = core.driver();
             let flights = driver
                 .storage()

@@ -1,5 +1,7 @@
 use std::{cell, mem};
 
+use o3::alloc;
+
 use crate::driver::{self, schedule::ready};
 
 /// Lifetime-free storage used only inside a driver-owned resident container.
@@ -7,6 +9,12 @@ use crate::driver::{self, schedule::ready};
 #[repr(transparent)]
 pub(in crate::driver) struct Slot {
     target: cell::Cell<Option<ready::Stored>>,
+}
+
+impl alloc::Blank for Slot {
+    const BLANK: Self = Self {
+        target: cell::Cell::new(None),
+    };
 }
 
 impl Slot {

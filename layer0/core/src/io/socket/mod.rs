@@ -6,7 +6,8 @@ use std::{
 pub use addr::{
     Addr,
     inet::{Inet, Listener},
-    prepared::{Prepared, View},
+    prepared::{Bind, Prepared, View},
+    unix::Unix,
 };
 use dope_sys::io::socket::addr::{Error, Local};
 use dope_sys::{
@@ -25,6 +26,7 @@ mod addr;
 pub mod install;
 pub mod msg;
 pub mod option;
+pub mod peer;
 pub mod pending;
 pub mod raw;
 
@@ -121,20 +123,20 @@ impl Handle {
         Backend::listen(self.fd.as_fd(), backlog)
     }
 
-    pub(crate) fn try_reuse<const UNFRAGMENTED: bool>(
-        &self,
-        config: &Config<UNFRAGMENTED>,
-    ) -> Result<(), (Reuse, Errno)> {
-        if config.has_addr() {
-            Backend::set_reuse::<Errno>(self.fd.as_fd(), socket::Reuse::Address)
-                .map_err(|error| (Reuse::Address, error))?;
-        }
-        if !config.has_port() {
-            return Ok(());
-        }
-        Backend::set_reuse::<Errno>(self.fd.as_fd(), socket::Reuse::Port)
-            .map_err(|error| (Reuse::Port, error))
+}
+
+pub(crate) fn try_reuse<const UNFRAGMENTED: bool>(
+    fd: fd::BorrowedFd<'_>,
+    config: &Config<UNFRAGMENTED>,
+) -> Result<(), (Reuse, Errno)> {
+    if config.has_addr() {
+        Backend::set_reuse::<Errno>(fd, socket::Reuse::Address)
+            .map_err(|error| (Reuse::Address, error))?;
     }
+    if !config.has_port() {
+        return Ok(());
+    }
+    Backend::set_reuse::<Errno>(fd, socket::Reuse::Port).map_err(|error| (Reuse::Port, error))
 }
 
 const _: () = {

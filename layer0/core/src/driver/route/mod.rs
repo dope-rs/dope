@@ -3,7 +3,10 @@ use core::{convert::Infallible, hash, marker, mem};
 
 pub use erased::Erased;
 use indices::SlotIndex;
-use o3::base::num::Epoch;
+use o3::{
+    base::{cell::region, num::Epoch},
+    buffer::resident,
+};
 pub(crate) use token::Brand;
 pub use token::{Token, control::Control};
 
@@ -15,7 +18,6 @@ use crate::driver::route;
 
 mod erased;
 pub mod lease;
-pub(in crate::driver) mod queues;
 pub mod raw;
 pub mod table;
 mod token;
@@ -227,6 +229,7 @@ pub trait Identity:
     + Materialize<Sync>
     + Materialize<Read>
 {
+    type Path: resident::Payer;
 }
 
 /// One route identity materialized as a specific operation class.
@@ -237,7 +240,9 @@ pub trait Materialize<C: kind::Class>: Tag<Class = kind::Any> {
     type With: App<Class = C> + Select<C>;
 }
 
-impl<const ROUTE: u8> Identity for KeyTag<ROUTE, kind::Any> {}
+impl<const ROUTE: u8> Identity for KeyTag<ROUTE, kind::Any> {
+    type Path = region::Rank<ROUTE, (((), ()), ())>;
+}
 
 impl<const ROUTE: u8, C: kind::Class> Materialize<C> for KeyTag<ROUTE, kind::Any>
 where

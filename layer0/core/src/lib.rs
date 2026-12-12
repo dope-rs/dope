@@ -64,6 +64,7 @@ impl<A, B> From<Infallible> for BranchError<A, B> {
 cfg_select! {
     target_os = "linux" => {
         pub use dope_uring::Backend;
+        pub mod ring;
     }
     target_os = "macos" => {
         pub use dope_kqueue::Backend;

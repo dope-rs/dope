@@ -1,13 +1,8 @@
-use dope_sys::{io::reactor::event, memory::Cleanup};
+use dope_sys::memory::Cleanup;
 use o3::mem::slot::Occupied;
 use std::{convert, marker, num::NonZero, ops::ControlFlow, os::fd};
 
-use crate::driver::{
-    life::{self, creation, domain},
-    result, settings,
-    settings::errors,
-    storage,
-};
+use crate::driver::{life::domain, result, settings, settings::errors};
 
 use crate::{dope_sys::engine::register, driver::schedule::ready::wake::store::Slot};
 
@@ -148,40 +143,6 @@ pub trait Build: Sized {
         config: settings::Config,
         place: &'p mut domain::Place<Self::Shutdown>,
     ) -> Result<domain::Generation<'p, Self::Shutdown>, Error<'p>>;
-
-    fn run<'env, S, I, F, R, Report, T>(
-        self,
-        config: settings::Config,
-        plan: S,
-        input: I,
-        report: &mut Report,
-        body: F,
-        finish: impl for<'cause> FnOnce(Result<R, creation::Cause<'cause, &'cause S::Error>>) -> T,
-    ) -> T
-    where
-        Self::Shutdown: 'env,
-        S: storage::Build + 'env,
-        I: 'env,
-        F: 'env
-            + for<'life, 'p, 'd> FnOnce(
-                I,
-                storage::Loan<'life, 'p, 'd, S>,
-                &mut life::Core<'env, 'd, Self::Shutdown, Report>,
-            ) -> R,
-        Report: event::Report<Event = crate::Reported>,
-    {
-        let mut place = domain::Place::default();
-        let native = match self.try_build(config, &mut place) {
-            Ok(native) => native,
-            Err(cause) => return finish(Err(creation::Cause::Create(cause.kind()))),
-        };
-        match native.try_run(plan, input, body, report) {
-            Ok(value) => finish(Ok(value)),
-            Err(error) => finish(Err(creation::Cause::Domain(
-                error.cause().map_storage(|rejected| &rejected.cause),
-            ))),
-        }
-    }
 }
 
 /// A descriptor registered directly at startup with no terminal failure target.

@@ -33,7 +33,7 @@ fn tracks_fixed_slots() {
         .with_files(settings::FileSlots::fixed::<0, 2>());
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
     Executor((), config)
-        .try_run(&mut reports, |core| {
+        .try_run(&mut reports, |core, _: &mut (), _| {
             let driver = core.driver();
             let flights = driver
                 .storage()
@@ -72,7 +72,7 @@ fn tracks_fixed_slots() {
                         core.split().1.release(socket);
                         None
                     }
-                    Tuning::Pending(pending) => Some(slot::raw::Vacant::new(place).insert(pending)),
+                    Tuning::Pending(pending) => Some(slot::Vacant::new(place).insert(pending)),
                 }
             });
             let (pending, done) =

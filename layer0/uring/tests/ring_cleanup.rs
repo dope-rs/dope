@@ -18,7 +18,7 @@ use dope_sys::{
 use dope_uring::Backend;
 use dope_uring::reactor::ring;
 use dope_uring::reactor::ring::{teardown, wait};
-use o3::mem::slot::raw::Vacant;
+use o3::mem::slot::Vacant;
 
 use crate::common::{
     cleanup::{

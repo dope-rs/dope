@@ -41,7 +41,7 @@ impl Runtime {
             if cpu == head || tail.contains(&cpu) {
                 return Err(create::Error::Config(config::Error::DuplicateCpu(cpu)));
             }
-            alloc::VecExt::try_vacant(&mut tail)?.insert(cpu);
+            alloc::VecExt::try_vacant::<true>(&mut tail)?.insert(cpu);
         }
         Ok(Self { head, tail })
     }

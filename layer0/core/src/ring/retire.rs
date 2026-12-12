@@ -1,10 +1,5 @@
-use crate::{
-    Backend,
-    driver::{
-        Key,
-        engine::{Engine, Identity},
-    },
-};
+use crate::ring::{Engine, Identity, Key};
+use dope_uring::Backend;
 use dope_sys::{
     engine::{admit::Context, ring},
     io::{
@@ -24,7 +19,7 @@ use std::{convert::Infallible, iter, task};
 /// them. Native close cannot recycle the slot before the terminal clears it.
 impl<'d, C, V, const N: usize> table::Retire<'d, V> for Engine<C>
 where
-    C: ring::Context<Tuning = crate::driver::raw::Table<Key<<C as ring::Context>::Token>, N>>
+    C: ring::Context<Tuning = dope_uring::driver::raw::Table<Key<<C as ring::Context>::Token>, N>>
         + Context<Native = Backend>,
     V: View<
             Slot = <C::Inputs as request::Context>::Target,
@@ -50,9 +45,9 @@ where
         };
         let target = <Backend as request::Source<C::Inputs>>::target(slot);
         match self.tuning.retirement(target) {
-            crate::driver::raw::Retirement::Ready => {}
-            crate::driver::raw::Retirement::Pending => return task::Poll::Pending,
-            crate::driver::raw::Retirement::Cancel(chain) => {
+            dope_uring::driver::raw::Retirement::Ready => {}
+            dope_uring::driver::raw::Retirement::Pending => return task::Poll::Pending,
+            dope_uring::driver::raw::Retirement::Cancel(chain) => {
                 return match chain.try_submit(self.ring.submission()) {
                     Ok(()) | Err(Full) => task::Poll::Pending,
                 };

@@ -1,4 +1,4 @@
-use std::{fs, io, mem, num::NonZero, pin::Pin, time::Duration};
+use std::{fs, io, mem, num::NonZero, path::Path, pin::Pin, time::Duration};
 
 use dope::{
     core::{
@@ -6,7 +6,6 @@ use dope::{
         driver::{
             route::KeyTag,
             settings::{self, claim::Needs},
-            storage::Resident,
         },
         executor::{session::PROPAGATE, task::Task},
     },
@@ -64,16 +63,18 @@ fn watch_registration() -> io::Result<()> {
         settings::Schedule::fixed::<16, 1>(),
         settings::FileSlots::fixed::<0, 256>(),
         settings::Receive::fixed::<2, 4096>(),
-        settings::Domain::ONE,
         settings::Progress::BatchedWhenSupported,
     );
-    let dir =
-        file::Directory::try_new("fiber_file_watch", |result| result.expect("remove fixture"))
-            .expect("file fixture");
+    let dir = file::Directory::try_with(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "fiber_file_watch",
+        |result| result.expect("remove fixture"),
+    )
+    .expect("file fixture");
     fs::write(dir.path().join("data"), b"abc")?;
     let native = <Backend as Directory>::Watch::try_new(dir.as_ref()).expect("watch admission");
     fs::rename(dir.path().join("data"), dir.path().join("first")).expect("bootstrap event");
-    let layout = read::Layout::<KeyTag<43>>::try_new(NonZero::<u32>::MIN.saturating_add(1))
+    let layout = read::Layout::<KeyTag<0>>::try_new(NonZero::<u32>::MIN.saturating_add(1))
         .expect("two request slots");
     Executor(
         (),
@@ -81,17 +82,16 @@ fn watch_registration() -> io::Result<()> {
             .and_then(|needs| needs.apply_to(CONFIG))
             .expect("watch layout"),
     )
-    .try_clean(|core| {
-        let port = layout
-            .try_port::<read::Release<Owned<resident::Budget<'_>>>>()
-            .expect("request slots");
-        let reader = read::Reader::<KeyTag<43>>::try_new(&port, core.driver()).expect("reader");
-        let budget = core
-            .driver()
-            .storage()
-            .budget(Resident::bytes(512))
-            .expect("resident budget");
-        let output = Owned::try_allocate(&budget, 8).expect("small output");
+    .try_clean(|core, domain: &mut resident::Domain, seed| {
+        let (payer, key) = seed.split().1.split().1.rank::<0>().split();
+        let storage = layout.try_storage().expect("request slots");
+        let (reader, _) = read::Reader::try_new(&storage, core.driver(), key).expect("reader");
+        let port = storage.port();
+        let budget = domain
+            .try_budget(512, payer)
+            .expect("resident budget")
+            .any();
+        let output = Owned::try_allocate(budget, 8).expect("small output");
         let request =
             read::Read::try_new(native, Lease::open(read::Release::default(), output), ())
                 .map_err(Rejected::discard)
@@ -99,7 +99,7 @@ fn watch_registration() -> io::Result<()> {
         PROPAGATE
             .run(core, reader, LIMIT, |app| {
                 let result = app
-                    .drive(LIMIT, Operation::new(&port, request))
+                    .drive(LIMIT, Operation::new(port, request))
                     .expect("small read")
                     .map_err(Rejected::discard)
                     .expect("read admission");
@@ -107,14 +107,14 @@ fn watch_registration() -> io::Result<()> {
                 assert_eq!(cause, read::Error::System(Errno::INVALID_ARGUMENT));
                 let (native, output, ()) = request.into_parts();
                 drop(output);
-                let output = Owned::try_allocate(&budget, 512).expect("record buffer");
+                let output = Owned::try_allocate(budget, 512).expect("record buffer");
                 let address = output.as_ref().as_ptr();
                 let mut request =
                     read::Read::try_new(native, Lease::open(read::Release::default(), output), ())
                         .map_err(Rejected::discard)
                         .expect("record capacity");
                 for name in [c"first", c"second"] {
-                    let mut op = Task::new(Operation::new(&port, request));
+                    let mut op = Task::new(Operation::new(port, request));
                     if name == c"second" {
                         assert!(
                             app.drive(LIMIT, fibers::TEST.poll_once(Pin::new(&mut op)),)
@@ -148,7 +148,7 @@ fn watch_registration() -> io::Result<()> {
                 fs::rename(dir.path(), &moved).expect("move parent");
                 fs::rename(&moved, dir.path()).expect("restore fixture");
                 let batch = app
-                    .drive(LIMIT, Operation::new(&port, request))
+                    .drive(LIMIT, Operation::new(port, request))
                     .expect("parent event")
                     .map_err(Rejected::discard)
                     .expect("read admission")
@@ -167,7 +167,7 @@ fn watch_registration() -> io::Result<()> {
                 let request = read::Read::try_new(native, output, ())
                     .map_err(Rejected::discard)
                     .expect("reuse buffer");
-                let mut op = Task::new(Operation::new(&port, request));
+                let mut op = Task::new(Operation::new(port, request));
                 assert!(
                     app.drive(LIMIT, fibers::TEST.poll_once(Pin::new(&mut op)),)
                         .expect("empty read admitted")

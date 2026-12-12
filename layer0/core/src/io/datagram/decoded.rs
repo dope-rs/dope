@@ -1,7 +1,7 @@
 use std::{mem, net};
 
 use dope_sys::io::socket::addr;
-use o3::buffer::bytes::scope;
+use o3::{base::cell::region, buffer::bytes::scope};
 
 use crate::io::datagram;
 
@@ -20,7 +20,8 @@ pub enum Decoded<'d> {
 
 impl<'d> Decoded<'d> {
     pub fn decode(buffer: datagram::Received<'d>) -> Self {
-        scope::Owner::with(buffer, |owner| {
+        region::Seed::scope(&mut (), |seed, ()| {
+            let owner = scope::Owner::new(buffer, seed);
             match datagram::Projection::parse(owner.view()) {
                 datagram::Projection::Packet { source, payload } => Self::Packet {
                     source,

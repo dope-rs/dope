@@ -3,8 +3,10 @@ pub mod common;
 
 use std::mem;
 
-use dope_sys::memory::{self, buffer};
-use dope_uring::reactor::cq::flags::Buffer;
+use dope_sys::{
+    memory::{self, buffer},
+    ring::cqe::flags::Buffer,
+};
 
 #[test]
 fn completion_retains_slot() -> Result<(), &'static str> {

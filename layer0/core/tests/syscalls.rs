@@ -4,6 +4,7 @@ use std::{
         fd::{AsFd as _, AsRawFd as _},
         unix::ffi::OsStrExt as _,
     },
+    path::Path,
     slice, time,
 };
 
@@ -24,9 +25,11 @@ use dope_test::harness::support::file::Directory;
 
 #[test]
 fn preserves_file_ownership() {
-    let temp = Directory::try_new("syscalls", |result| {
-        result.expect("fixture directory cleanup")
-    })
+    let temp = Directory::try_with(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "syscalls",
+        |result| result.expect("fixture directory cleanup"),
+    )
     .expect("isolated directory");
     let mut path = temp.path().as_os_str().as_bytes().to_vec();
     path.extend_from_slice(b"/data");
@@ -75,9 +78,11 @@ fn preserves_file_ownership() {
 
 #[test]
 fn open_keeps_failure() {
-    let temp = Directory::try_new("syscalls", |result| {
-        result.expect("fixture directory cleanup")
-    })
+    let temp = Directory::try_with(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "syscalls",
+        |result| result.expect("fixture directory cleanup"),
+    )
     .expect("isolated directory");
     let mut path = temp.path().as_os_str().as_bytes().to_vec();
     path.extend_from_slice(b"/missing");
@@ -232,8 +237,10 @@ fn datagram_plain() {
 
 #[test]
 fn mkdir_keeps_failure() {
-    let temp = Directory::try_new("mkdir", |result| result.expect("fixture directory cleanup"))
-        .expect("isolated directory");
+    let temp = Directory::try_with(Path::new(env!("CARGO_TARGET_TMPDIR")), "mkdir", |result| {
+        result.expect("fixture directory cleanup")
+    })
+    .expect("isolated directory");
     let mut path = temp.as_ref().to_bytes().to_vec();
     path.extend_from_slice(b"/child");
     let path = std::ffi::CString::new(path).expect("child path");
@@ -252,9 +259,11 @@ fn mkdir_keeps_failure() {
 
 #[test]
 fn keeps_buffered_entries() {
-    let temp = Directory::try_new("entries", |result| {
-        result.expect("fixture directory cleanup")
-    })
+    let temp = Directory::try_with(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "entries",
+        |result| result.expect("fixture directory cleanup"),
+    )
     .expect("isolated directory");
     fs::write(temp.path().join("data"), b"").expect("entry fixture");
     let mut dir = Dir::<Backend>::open::<Errno>(temp.as_ref()).expect("open directory");

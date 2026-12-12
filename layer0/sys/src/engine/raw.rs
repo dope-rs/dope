@@ -37,14 +37,14 @@ impl<C, R> Default for Recovery<C, R> {
 }
 
 impl<C, R> Recovery<C, R> {
-    pub fn cleanup_slot(&mut self) -> slot::raw::Vacant<'_, C> {
+    pub fn cleanup_slot(&mut self) -> slot::Vacant<'_, C> {
         // SAFETY: this arm is uninitialized backing and the slot keeps the exclusive loan.
-        slot::raw::Vacant::new(unsafe { &mut *self.cleanup })
+        slot::Vacant::new(unsafe { &mut *self.cleanup })
     }
 
-    pub fn release_slot(&mut self) -> slot::raw::Vacant<'_, R> {
+    pub fn release_slot(&mut self) -> slot::Vacant<'_, R> {
         // SAFETY: this arm is uninitialized backing and the slot keeps the exclusive loan.
-        slot::raw::Vacant::new(unsafe { &mut *self.release })
+        slot::Vacant::new(unsafe { &mut *self.release })
     }
 
     pub fn cleanup<F>(&mut self, state: C) -> Rejection<'_, F, C, R> {
