@@ -8,6 +8,7 @@ repository.workspace = true
 readme.workspace = true
 license.workspace = true
 authors.workspace = true
+exclude = ["tests"]
 
 [package.metadata.xan]
 platform-owner = "../core"
@@ -19,8 +20,8 @@ linux-raw-sys = { version = "=0.12.1", default-features = false, features = ["ge
 o3.workspace = true
 
 [dev-dependencies]
-dope = { path = "../../layer1/dope", version = "0.79.0" }
-dope-test.workspace = true
+dope = { path = "../../layer1/dope" }
+dope-test = { path = "../../layer2/test" }
 
 [lints]
 workspace = true

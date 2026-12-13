@@ -8,6 +8,7 @@ repository.workspace = true
 readme.workspace = true
 license.workspace = true
 authors.workspace = true
+exclude = ["tests"]
 
 [package.metadata.xan]
 platform-owner = "../core"
@@ -21,8 +22,8 @@ libc.workspace = true
 o3.workspace = true
 
 [dev-dependencies]
-dope-core = { path = "../core", version = "0.79.0" }
-dope-test.workspace = true
+dope-core = { path = "../core" }
+dope-test = { path = "../../layer2/test" }
 
 [lints]
 workspace = true

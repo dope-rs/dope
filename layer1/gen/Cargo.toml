@@ -8,6 +8,7 @@ repository.workspace = true
 readme.workspace = true
 license.workspace = true
 authors.workspace = true
+exclude = ["tests"]
 
 [lib]
 proc-macro = true
@@ -19,7 +20,7 @@ syn.workspace = true
 quote.workspace = true
 
 [dev-dependencies]
-engine.workspace = true
+engine = { package = "dope", path = "../dope" }
 
 [lints]
 workspace = true

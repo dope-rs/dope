@@ -22,7 +22,7 @@ quote.workspace = true
 [dev-dependencies]
 dope-test.workspace = true
 engine.workspace = true
-fibers = { package = "dope-fiber", path = "..", version = "0.79.0" }
+fibers = { package = "dope-fiber", path = ".." }
 pin-project.workspace = true
 
 [lints]
