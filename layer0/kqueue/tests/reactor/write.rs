@@ -6,14 +6,18 @@ use dope_sys::{
     Errno,
     io::socket::{self, Prepare as _, Socket as _, msg, option::Source as _},
 };
+use dope_test::harness::scenario::process::Child;
 use o3::buffer::bytes::bounded::Value;
 
 use crate::common::{cancel::Context, signal::Signals};
 
 #[test]
-fn adopted_send_error() {
+fn adopt_epipe() {
     type Data = socket::Pending<()>;
 
+    if !Child::try_run("reactor::write::adopt_epipe").expect("isolated process") {
+        return;
+    }
     Signals::default_pipe();
     let listener = net::TcpListener::bind((net::Ipv4Addr::LOCALHOST, 0)).expect("listener");
     Backend::set_option::<Errno>(listener.as_fd(), libc::SOL_SOCKET, libc::SO_NOSIGPIPE, &0)

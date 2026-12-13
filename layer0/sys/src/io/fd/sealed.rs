@@ -1,10 +1,12 @@
 use std::{
+    borrow::BorrowMut,
     mem::MaybeUninit,
     os::fd::{self, IntoRawFd as _, OwnedFd},
 };
 
-use crate::{Errno, kernel};
+use crate::{Errno, io::file::Offset, kernel};
 use kernel::errno;
+use o3::buffer::write;
 
 pub(in crate::io) fn fstat<S: errno::Source + ?Sized, E: From<Errno>, M>(
     file: fd::RawFd,
@@ -47,13 +49,22 @@ pub(super) fn duplicate<S: errno::Source + ?Sized, E: From<Errno>>(
     }
 }
 
-pub(super) fn read<E: From<Errno>>(file: fd::RawFd, output: &mut [u8]) -> Result<&mut [u8], E> {
+pub(in crate::io) fn read<E: From<Errno>>(
+    file: fd::RawFd,
+    mut output: write::raw::Slice<'_, impl BorrowMut<usize>>,
+    offset: Option<Offset>,
+) -> Result<&mut [u8], E> {
     // SAFETY: read initializes at most this exclusive output extent or sets errno.
     unsafe {
-        let raw = libc::read(file, output.as_mut_ptr().cast(), output.len());
-        let count = kernel::raw::Status::try_size::<E>(raw)?;
-        Ok(output.get_unchecked_mut(..count))
+        let (len, spare) = output.spare_parts();
+        let bytes = spare.as_mut_ptr().cast();
+        let raw = match offset {
+            Some(at) => libc::pread(file, bytes, spare.len(), at.get() as libc::off_t),
+            None => libc::read(file, bytes, spare.len()),
+        };
+        *len += kernel::raw::Status::try_size::<E>(raw)?;
     }
+    Ok(output.into_mut())
 }
 
 pub(super) fn write<E: From<Errno>>(file: fd::RawFd, input: &[u8]) -> Result<&[u8], E> {

@@ -80,19 +80,12 @@ impl signal::Receiver for Receiver {
     }
 
     fn try_wait<B: Thread<Receiver = Self>>(source: &signal::Source<'_, B>) -> Result<(), Errno> {
-        use std::os::fd::{AsFd as _, AsRawFd as _};
+        use dope_sys::io::fd::Fd as _;
+        use std::os::fd::AsFd as _;
 
-        let mut info = mem::MaybeUninit::<libc::signalfd_siginfo>::uninit();
-        const SIZE: libc::c_int = mem::size_of::<libc::signalfd_siginfo>() as libc::c_int;
-        // SAFETY: the borrowed signalfd supplies one complete writable record or sets errno.
-        unsafe {
-            let len = libc::read(
-                source.as_fd().as_raw_fd(),
-                info.as_mut_ptr().cast(),
-                SIZE as usize,
-            );
-            kernel::raw::Status::from_count(len).try_exact::<SIZE, Backend, Errno>()
-        }
+        let mut record = [mem::MaybeUninit::uninit(); size_of::<libc::signalfd_siginfo>()];
+        Backend::read_uninit(source.as_fd(), &mut record)?;
+        Ok(())
     }
 
     fn restore(&self) -> Result<(), signal::ReleaseFault> {

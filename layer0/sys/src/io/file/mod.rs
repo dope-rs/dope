@@ -5,7 +5,10 @@ use o3::{
     buffer::{bytes::bounded::Value, write},
 };
 
-use crate::{Count, Errno, io::fd::sealed::fstat};
+use crate::{
+    Count, Errno,
+    io::fd::sealed::{fstat, read},
+};
 
 mod kind;
 pub mod metadata;
@@ -68,7 +71,7 @@ impl<S: native::Dir> Entries<'_, S> {
 /// Native file operations and retained storage.
 pub trait File: native::Dir {
     type Options;
-    type Metadata;
+    type Metadata: Copy;
     fn open<E: From<Errno>>(path: &std::ffi::CStr, flags: Open, mode: Mode) -> Result<OwnedFd, E> {
         sealed::open::<Self, E>(None, path, flags, mode)
     }
@@ -148,7 +151,11 @@ pub trait File: native::Dir {
         output: &'a mut [u8],
         offset: Offset,
     ) -> Result<&'a mut [u8], E> {
-        sealed::read::<E>(file, write::raw::Slice::new(output), offset)
+        read(
+            file.as_raw_fd(),
+            write::raw::Slice::new(output),
+            Some(offset),
+        )
     }
 
     fn write_at<E: From<Errno>>(

@@ -16,9 +16,7 @@ use std::{
 
 use dope_sys::{
     Errno,
-    engine::admit::Issued,
     io::{
-        file::metadata,
         pipe,
         socket::{accept, addr},
     },
@@ -26,7 +24,7 @@ use dope_sys::{
     memory::{self, buffer},
 };
 
-use crate::{Backend, Metadata, sockets::Handle, store::buffer::ReceivePool};
+use crate::{Backend, sockets::Handle, store::buffer::ReceivePool};
 use o3::{
     base::num::bounded,
     buffer::bytes::bounded::{MAX, Value},
@@ -137,9 +135,4 @@ pub(crate) fn pipe() -> Result<(OwnedFd, OwnedFd), pipe::Error> {
             .map_err(pipe::Error::Open)?;
         Ok(fds.assume_init().into())
     }
-}
-
-pub(super) fn completed(issued: Issued<(), (), &Metadata>) -> &metadata::Metadata {
-    let ((), (), output) = issued.into_parts();
-    unsafe { output.0.assume_init_ref() }
 }

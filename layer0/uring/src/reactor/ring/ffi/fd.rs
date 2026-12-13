@@ -46,7 +46,7 @@ impl Fd {
         let mut failure = Backend::close(mem::replace(&mut self.0, reader)).err();
         let fd = self.0.as_fd();
         loop {
-            match Backend::read::<Errno>(fd, &mut [0]) {
+            match Backend::read_uninit(fd, &mut [mem::MaybeUninit::uninit()]) {
                 Ok([]) => return failure,
                 Err(error) if error.is_intr() => continue,
                 Err(error) => failure.get_or_insert(error),

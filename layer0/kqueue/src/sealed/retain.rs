@@ -3,17 +3,20 @@ use std::os::fd::BorrowedFd;
 use dope_sys::{
     engine::admit::{self, Issued},
     io::{
-        file::{self, File as _},
+        file::{self, File as _, metadata::Metadata},
         reactor::complete::{self, Vacancy as _},
         socket::{self, addr, msg},
     },
     memory::buffer,
 };
 
-use o3::buffer::{bytes::bounded::Value, write};
+use o3::{
+    buffer::{bytes::bounded::Value, write},
+    mem::slot,
+};
 
 use crate::{
-    Backend, Metadata, Unsupported,
+    Backend, Unsupported,
     file::Options,
     ring::{Slot, event::Event, queue::Vacancy},
     sealed::{Peer, sync_data},
@@ -97,10 +100,10 @@ where
             .push(Event::bytes(key, Backend::write_at(fd, input, offset)));
     }
 
-    fn metadata(issued: Issued<Self, T, (BorrowedFd<'_>, &mut Metadata)>) {
+    fn metadata(issued: Issued<Self, T, (BorrowedFd<'_>, slot::Vacant<'_, Metadata>)>) {
         let (vacancy, key, (fd, output)) = issued.into_parts();
         let result = Backend::metadata(fd).map(|value| {
-            output.0.write(value);
+            output.insert(value).detach();
         });
         vacancy.vacant.push(Event::sync(key, result));
     }

@@ -7,7 +7,7 @@ use o3::{
 
 use crate::{
     Count, Errno,
-    io::file::sealed,
+    io::fd::sealed,
     kernel::{self, errno},
 };
 
@@ -40,7 +40,7 @@ impl Offset {
     ) -> Result<usize, E> {
         let mut stage = write::Reserved::from(output).into_staged();
         let view = write::raw::Slice::from((&mut stage, limit));
-        sealed::read::<E>(file, view, self)?;
+        sealed::read::<E>(file.as_raw_fd(), view, Some(self))?;
         Ok(stage.commit().len())
     }
 

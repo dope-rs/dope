@@ -47,11 +47,7 @@ impl<T, O, P> Builder<T, O, P> {
     }
 
     pub fn try_push(&mut self, entry: T, parent: P) -> Result<(), alloc::Error> {
-        alloc::raw::Vacant::try_one::<true>(&mut self.slots)?.insert(Slot(Record {
-            value: prepare(entry),
-            thread: cell::Cell::new(MaybeUninit::uninit()),
-            parent,
-        }));
+        alloc::raw::Vacant::try_one::<true>(&mut self.slots)?.insert(Slot::new(entry, parent));
         Ok(())
     }
 
@@ -81,6 +77,19 @@ struct Record<T, O, P> {
 }
 
 impl<T, O, P> Slot<T, O, P> {
+    fn new(entry: T, parent: P) -> Self {
+        let mut value = MaybeUninit::uninit();
+        slot::Vacant::new(&mut value)
+            .after::<(), T>()
+            .insert(entry)
+            .detach();
+        Self(Record {
+            value: UnsafeCell::new(value),
+            thread: cell::Cell::new(MaybeUninit::uninit()),
+            parent,
+        })
+    }
+
     pub fn parent(&self) -> &P {
         &self.0.parent
     }
@@ -191,22 +200,23 @@ impl<'scope, O> Join<'scope, O> {
         stack: NonZero<usize>,
         run: impl for<'a> FnOnce(Join<'a, O>) -> R,
     ) -> Result<R, Error> {
-        let value = prepare(entry);
+        let input = ManuallyDrop::new(Slot::new(entry, ()));
+        let value = &input.0.value;
         let mut storage = MaybeUninit::uninit();
         let handle = match Attrs::with_stack(&mut storage, stack)
             .map_err(Error::Attributes)
-            .and_then(|attrs| attrs.spawn(&value).map_err(Error::Create))
+            .and_then(|attrs| attrs.spawn(value).map_err(Error::Create))
         {
             Ok(handle) => handle,
             Err(error) => {
                 drop(run);
-                unsafe { value.get().cast::<T>().drop_in_place() };
+                drop(ManuallyDrop::into_inner(input));
                 return Err(error);
             }
         };
         let mut worker = mem::raw::Storage::new(());
         let result = run(Join {
-            worker: worker.insert((handle, ptr::NonNull::from(&value).cast())),
+            worker: worker.insert((handle, ptr::NonNull::from(value).cast())),
         });
         if let Some(worker) = worker.occupied() {
             drop(Join { worker }.reap());
@@ -248,15 +258,6 @@ impl<T, O, P> Group<T, O, P> {
 }
 
 type Value<T, O> = UnsafeCell<MaybeUninit<slot::Fork<T, O>>>;
-
-fn prepare<T, O>(entry: T) -> Value<T, O> {
-    let mut value = MaybeUninit::uninit();
-    slot::Vacant::new(&mut value)
-        .after::<(), T>()
-        .insert(entry)
-        .detach();
-    UnsafeCell::new(value)
-}
 
 /// Native thread attributes carrying one validated stack extent.
 #[repr(transparent)]

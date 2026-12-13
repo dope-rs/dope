@@ -2,12 +2,11 @@ pub(super) mod complete;
 pub(super) mod offset;
 
 use std::{
-    borrow::BorrowMut,
     mem::MaybeUninit,
     os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd},
 };
 
-use o3::buffer::{bytes::bounded::Value, storage, write};
+use o3::buffer::{bytes::bounded::Value, storage};
 
 use crate::{Count, Errno, engine::admit::Issued, io, kernel};
 use io::file::{self, metadata::Metadata};
@@ -92,24 +91,6 @@ pub(super) fn rename<S: errno::Source + ?Sized, E: From<Errno>>(
         };
         kernel::raw::Status::new(result).try_zero::<S, E>()
     }
-}
-
-pub(super) fn read<'a, E: From<Errno>>(
-    file: BorrowedFd<'_>,
-    mut output: write::raw::Slice<'a, impl BorrowMut<usize>>,
-    offset: file::Offset,
-) -> Result<&'a mut [u8], E> {
-    unsafe {
-        let (len, spare) = output.spare_parts();
-        let raw = libc::pread(
-            file.as_raw_fd(),
-            spare.as_mut_ptr().cast(),
-            spare.len(),
-            offset.get() as libc::off_t,
-        );
-        *len += kernel::raw::Status::try_size::<E>(raw)?;
-    }
-    Ok(output.into_mut())
 }
 
 pub(super) fn mkdir<S: errno::Source + ?Sized, E: From<Errno>>(

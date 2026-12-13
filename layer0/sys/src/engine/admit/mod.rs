@@ -4,6 +4,7 @@ use o3::{
     base::marker::ThreadBound,
     buffer::{bytes::bounded::Value, write},
     depot::{self, index::Initialized},
+    mem::slot,
 };
 
 use crate::{
@@ -61,7 +62,7 @@ impl<V, K, A> AsRef<A> for Issued<V, K, A> {
 
 type Slot<C> = <<C as Context>::Native as request::Source<<C as Context>::Inputs>>::Target;
 type Options<C> = <<C as Context>::Native as file::File>::Options;
-type Metadata<C> = <<C as Context>::Native as file::File>::Metadata;
+type Metadata<'a, C> = slot::Vacant<'a, <<C as Context>::Native as file::File>::Metadata>;
 type Watch<C> = <<C as Context>::Native as native::Dir>::Watch;
 type Permit<C> = <<C as Context>::Native as accept::Batch>::Permit;
 type Socket<'a, C> = (Permit<C>, BorrowedFd<'a>);
@@ -84,7 +85,7 @@ pub trait Retain<C: Context>: Sized {
     fn open(issued: Entry<Self, C, (BorrowedFd<'_>, &std::ffi::CStr, &Options<C>)>);
     fn read_at(issued: Entry<Self, C, (BorrowedFd<'_>, Output<'_>, file::Offset)>);
     fn write_at(issued: Entry<Self, C, (BorrowedFd<'_>, Input<'_>, file::Offset)>);
-    fn metadata(issued: Entry<Self, C, (BorrowedFd<'_>, &mut Metadata<C>)>);
+    fn metadata(issued: Entry<Self, C, (BorrowedFd<'_>, Metadata<'_, C>)>);
     fn sync(issued: Entry<Self, C, (BorrowedFd<'_>, file::Sync)>);
     fn rename(issued: Entry<Self, C, (BorrowedFd<'_>, &std::ffi::CStr, &std::ffi::CStr)>);
     fn unlink(issued: Entry<Self, C, (BorrowedFd<'_>, &std::ffi::CStr)>);

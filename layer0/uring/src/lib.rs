@@ -1,16 +1,14 @@
 mod backend;
 use std::{
-    mem,
-    num::{self, NonZero},
+    mem, num,
     os::fd::{AsFd, BorrowedFd, OwnedFd},
 };
 
 pub use backend::Backend;
 use dope_sys::{
-    Errno,
-    engine::{self, admit::Issued},
+    Errno, engine,
     io::{
-        file::{self, metadata, watch::Event},
+        file::{self, watch::Event},
         pipe,
         reactor::{complete, submit},
         socket::{self, accept, gso, option, option::fast, record},
@@ -55,32 +53,9 @@ mod system;
 mod sealed;
 mod sockets;
 
-#[repr(transparent)]
-pub struct Metadata(mem::MaybeUninit<libc::statx>);
-
-impl Metadata {
-    pub const UNINIT: Self = Self(mem::MaybeUninit::uninit());
-    const MASK: u32 = libc::STATX_TYPE | libc::STATX_SIZE;
-
-    pub fn try_kind_len(
-        issued: Issued<(), (), &Self>,
-    ) -> Result<(file::Kind, file::Offset), metadata::Error> {
-        Self::decode(sealed::completed(issued))
-    }
-
-    pub fn decode(raw: &libc::statx) -> Result<(file::Kind, file::Offset), metadata::Error> {
-        if let Some(missing) = NonZero::new(Self::MASK & !raw.stx_mask) {
-            return Err(metadata::Error::Missing(missing));
-        }
-        let size =
-            file::Offset::new(raw.stx_size).ok_or(metadata::Error::Overflow(raw.stx_size))?;
-        Ok((file::Kind::from_mode(raw.stx_mode.into()), size))
-    }
-}
-
 const _: () = {
-    assert!(mem::size_of::<Metadata>() == 256);
-    assert!(mem::align_of::<Metadata>() == 8);
+    assert!(mem::size_of::<libc::statx>() == 256);
+    assert!(mem::align_of::<libc::statx>() == 8);
 };
 
 pub struct Stream {

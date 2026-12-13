@@ -8,7 +8,7 @@ use dope_sys::{
     Cloexec, Nonblock,
     io::{
         fd::Fd as _,
-        file::{Dir, File as _, Mode},
+        file::{Dir, File as _, Mode, Offset},
         pipe::Pipe as _,
         socket::{self, Socket as _, addr},
     },
@@ -38,6 +38,15 @@ fn preserves_file_ownership() {
     let copy = {
         let read = reader.open(path).expect("open reader");
         let mut output = [0xcc; 64];
+        let at = Offset::clamp(9);
+        assert_eq!(
+            Backend::read_at::<Errno>(read.as_fd(), &mut output, at).expect("read tail"),
+            b"bytes"
+        );
+        let mut spare = Vec::with_capacity(8);
+        spare.push(b'+');
+        assert_eq!(at.read_spare::<Errno>(read.as_fd(), &mut spare, 2), Ok(2));
+        assert_eq!(spare, b"+by");
         let pointer = output.as_mut_ptr();
         let bytes = read.try_read(&mut output).expect("read data");
         assert_eq!(bytes, input);

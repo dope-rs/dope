@@ -15,7 +15,10 @@ use dope_sys::{
         socket::{accept::Batch, addr, msg},
     },
 };
-use o3::buffer::{bytes::bounded::Value, write};
+use o3::{
+    buffer::{bytes::bounded::Value, write},
+    mem::slot,
+};
 
 use crate::{
     Backend,
@@ -129,8 +132,8 @@ where
         );
     }
 
-    fn metadata(issued: Issued<Self, T, (BorrowedFd<'_>, &mut crate::Metadata)>) {
-        let (vacancy, key, (fd, output)) = issued.into_parts();
+    fn metadata(issued: Issued<Self, T, (BorrowedFd<'_>, slot::Vacant<'_, libc::statx>)>) {
+        let (vacancy, key, (fd, mut output)) = issued.into_parts();
         vacancy.push_file(
             files::METADATA,
             fd.as_raw_fd(),
@@ -138,8 +141,8 @@ where
             key,
             Command {
                 address: c"".as_ptr() as u64,
-                length: crate::Metadata::MASK,
-                offset: (output.0.as_mut_ptr() as u64).to_ne_bytes(),
+                length: Backend::STATX,
+                offset: (output.as_mut_ptr() as u64).to_ne_bytes(),
                 options: libc::AT_EMPTY_PATH as u32,
                 ..Command::default()
             },

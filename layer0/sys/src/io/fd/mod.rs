@@ -1,4 +1,9 @@
-use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
+use std::{
+    mem::MaybeUninit,
+    os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd},
+};
+
+use o3::buffer::write;
 
 use crate::{Errno, io::file::metadata, kernel::errno};
 
@@ -92,11 +97,18 @@ pub trait Fd: errno::Source {
         file: BorrowedFd<'_>,
         output: &'a mut [u8],
     ) -> Result<&'a mut [u8], E> {
-        sealed::read::<E>(file.as_raw_fd(), output)
+        sealed::read(file.as_raw_fd(), write::raw::Slice::new(output), None)
     }
 
     fn read_stdin<E: From<Errno>>(output: &mut [u8]) -> Result<&mut [u8], E> {
-        sealed::read::<E>(libc::STDIN_FILENO, output)
+        sealed::read(libc::STDIN_FILENO, write::raw::Slice::new(output), None)
+    }
+
+    fn read_uninit<'a>(
+        file: BorrowedFd<'_>,
+        output: &'a mut [MaybeUninit<u8>],
+    ) -> Result<&'a mut [u8], Errno> {
+        sealed::read(file.as_raw_fd(), write::raw::Slice::uninit(output), None)
     }
 
     fn write<'a, E: From<Errno>>(file: BorrowedFd<'_>, input: &'a [u8]) -> Result<&'a [u8], E> {

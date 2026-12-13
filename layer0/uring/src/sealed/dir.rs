@@ -2,12 +2,14 @@ use std::{
     iter, mem,
     num::NonZero,
     os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd},
-    slice,
 };
 
 use dope_sys::{
     Errno,
-    io::file::{self, native, watch},
+    io::{
+        fd::Fd as _,
+        file::{self, native, watch},
+    },
     kernel,
 };
 
@@ -28,19 +30,8 @@ impl native::Dir for Backend {
         watch: &Self::Watch,
         output: &'a mut [mem::MaybeUninit<u8>; 4096],
     ) -> Result<impl Iterator<Item = Option<&'a [u8]>>, Errno> {
-        // SAFETY: read may initialize only this exclusive, fixed-size destination.
-        let mut events = unsafe {
-            let raw = libc::read(
-                watch.file.as_raw_fd(),
-                output.as_mut_ptr().cast(),
-                output.len(),
-            );
-            let count = kernel::raw::Status::from_count(raw).try_count::<Backend, Errno>()?;
-            Frames::new(slice::from_raw_parts(
-                output.as_ptr().cast(),
-                count.into_usize(),
-            ))
-        };
+        let bytes = Self::read_uninit(watch.file.as_fd(), output)?;
+        let mut events = unsafe { Frames::new(bytes) };
         Ok(iter::from_fn(move || {
             let (mask, name) = events.next()?;
             Some(

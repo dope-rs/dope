@@ -7,13 +7,7 @@ use std::{
     os::fd::{AsRawFd as _, BorrowedFd, OwnedFd},
 };
 
-use crate::{Backend, Errno, Issued, Metadata, ThreadBound, Watch, kernel, pipe};
-
-pub(super) fn completed(issued: Issued<(), (), &Metadata>) -> &libc::statx {
-    let ((), (), output) = issued.into_parts();
-    // SAFETY: the successful native writer initialized the complete statx.
-    unsafe { output.0.assume_init_ref() }
-}
+use crate::{Backend, Errno, ThreadBound, Watch, kernel, pipe};
 
 pub(crate) fn pipe(flags: libc::c_int) -> Result<(OwnedFd, OwnedFd), pipe::Error> {
     let mut fds = mem::MaybeUninit::<[OwnedFd; 2]>::uninit();

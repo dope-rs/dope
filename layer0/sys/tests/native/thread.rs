@@ -15,13 +15,15 @@ fn destruction_joins() {
     assert_eq!(Errno::try_from(libc::EINTR), Ok(Errno::INTERRUPTED));
     for (stack, expected) in [(NonZero::<usize>::MIN, invalid), (minimum, Ok(()))] {
         let mut done = false;
-        assert_eq!(Join::scope(|| done = true, stack, |_| {}), expected);
-        assert_eq!(done, expected.is_ok());
+        let mut drops = 0;
+        let owned = Owned(&mut drops);
+        let task = || {
+            done = true;
+            owned
+        };
+        let result = Join::scope(task, stack, |_| {});
+        assert_eq!((result, done, drops), (expected, expected.is_ok(), 1));
     }
-
-    let mut drops = 0;
-    Join::scope(Owned(&mut drops), STACK, |_| {}).expect("join");
-    assert_eq!(drops, 1);
 }
 
 #[test]

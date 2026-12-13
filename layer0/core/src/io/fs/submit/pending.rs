@@ -15,7 +15,10 @@ use o3::{
     alloc::{self, tail},
     buffer,
     depot::queue::indexed::fifo::resident::{self, Domain, Loan},
-    mem::{Rejected, Return, slot::Borrow},
+    mem::{
+        Rejected, Return,
+        slot::{Borrow, Vacant},
+    },
 };
 
 use crate::{
@@ -236,7 +239,7 @@ type Node = ManuallyDrop<tail::raw::Block<Link, MaybeUninit<()>>>;
 type Stat = Result<(file::Kind, Len), metadata::Error>;
 
 struct Link {
-    output: Output,
+    output: MaybeUninit<Output>,
     next: Option<Node>,
 }
 
@@ -259,7 +262,7 @@ impl Scratch {
         } else {
             match tail::Plan::<Link, ()>::fixed::<0>().try_allocate() {
                 Ok(block) => ManuallyDrop::new(block.init(Link {
-                    output: Output::UNINIT,
+                    output: MaybeUninit::uninit(),
                     next: None,
                 })),
                 Err(error) => return Err(Rejected::new(grant, InspectError::Allocate(error))),
@@ -279,8 +282,8 @@ impl Drop for Scratch {
 }
 
 impl<G> Inspect<G> {
-    pub(super) fn parts(&mut self) -> (&G, &mut Output) {
-        (&self.0, &mut self.1.header_mut().output)
+    pub(super) fn parts(&mut self) -> (&G, Vacant<'_, Output>) {
+        (&self.0, Vacant::new(&mut self.1.header_mut().output))
     }
 
     pub fn release(mut self, pool: &Scratch) -> G {
@@ -298,8 +301,9 @@ impl<'d, G> Pending<'d, Inspect<G>, kind::Sync> {
     ) -> Matched<Self, Sync<'e, 'd, S>, G, Stat> {
         let (mut pending, result) = self.matched(member)?;
         let value = result.map(|()| {
-            let output = Complete(&pending.grant.1.header_mut().output).issue(&pending.host);
-            Output::try_kind_len(output).map(|(kind, len)| (kind, Len(len)))
+            let (_, output) = pending.grant.parts();
+            let ready = Complete(output).issue(&pending.host).complete();
+            Backend::try_kind_len(ready).map(|(kind, len)| (kind, Len(len)))
         });
         Ok((pending.grant.release(pool), value))
     }

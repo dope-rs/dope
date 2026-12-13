@@ -61,13 +61,17 @@ impl Status<-1, 0> {
     /// # Safety
     /// On failure, `S` reads this call's positive, unchanged errno.
     pub unsafe fn try_zero<S: Source + ?Sized, E: From<Errno>>(self) -> Result<(), E> {
-        unsafe { self.try_exact::<0, S, E>() }
+        if self.0 == 0 {
+            Ok(())
+        } else {
+            Err(E::from(unsafe { Code::last::<S>() }.into()))
+        }
     }
 }
 
 impl Status<-1, { i32::MAX }> {
     pub(crate) unsafe fn try_size<E: From<Errno>>(raw: libc::ssize_t) -> Result<usize, E> {
-        if raw == -1 {
+        if raw < 0 {
             Err(E::from(unsafe { Code::new(errno::read()) }.into()))
         } else {
             Ok(raw as usize)
@@ -99,23 +103,6 @@ impl Status<-1, { i32::MAX }> {
         match Count::new(self.0 as u32) {
             Some(count) => Ok(count),
             None => Err(E::from(unsafe { Code::last::<S>() }.into())),
-        }
-    }
-}
-
-impl<const MAX: libc::c_int> Status<-1, MAX> {
-    /// # Safety
-    /// That operation reports exactly `VALUE` or -1 for these arguments.
-    /// On failure, `S` reads this call's positive, unchanged errno.
-    pub unsafe fn try_exact<const VALUE: libc::c_int, S: Source + ?Sized, E: From<Errno>>(
-        self,
-    ) -> Result<(), E> {
-        const { assert!(0 <= VALUE && VALUE <= MAX) };
-        if self.0 == VALUE {
-            Ok(())
-        } else {
-            // SAFETY: the caller retains this failed call's positive, unchanged errno.
-            Err(E::from(unsafe { Code::last::<S>() }.into()))
         }
     }
 }

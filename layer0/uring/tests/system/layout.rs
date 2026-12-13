@@ -3,7 +3,7 @@ use std::{fs, mem, os::fd::AsFd as _, process, time::Duration};
 use dope_sys::{
     Errno,
     io::{
-        file::{self, metadata},
+        file::metadata,
         socket::{Domain, Socket as _, addr},
     },
 };
@@ -55,7 +55,6 @@ fn timeout_bounds() {
 fn metadata_checks_result() {
     use std::os::fd::AsRawFd as _;
 
-    type Metadata = <Backend as file::File>::Metadata;
     let file = fs::File::open(".").expect("package directory");
     let mut raw = mem::MaybeUninit::uninit();
     let output = unsafe {
@@ -72,18 +71,19 @@ fn metadata_checks_result() {
         raw.assume_init_mut()
     };
     output.stx_mask &= libc::STATX_TYPE | libc::STATX_SIZE;
-    let (kind, len) = Metadata::decode(output).expect("type and size");
+    let record = &*output;
+    let (kind, len) = Backend::try_kind_len(record).expect("type and size");
     assert!(kind.is_dir());
-    assert_eq!(len.get(), output.stx_size);
-    let size = i64::MAX as u64 + 1;
-    output.stx_size = size;
+    assert_eq!(len.get(), record.stx_size);
+    output.stx_size = i64::MAX as u64 + 1;
+    let record = &*output;
     assert_eq!(
-        Metadata::decode(output),
-        Err(metadata::Error::Overflow(size))
+        Backend::try_kind_len(record),
+        Err(metadata::Error::Overflow(record.stx_size))
     );
     output.stx_mask &= !libc::STATX_TYPE;
     assert!(
-        matches!(Metadata::decode(output), Err(metadata::Error::Missing(mask)) if mask.get() == libc::STATX_TYPE)
+        matches!(Backend::try_kind_len(output), Err(metadata::Error::Missing(mask)) if mask.get() == libc::STATX_TYPE)
     );
 }
 

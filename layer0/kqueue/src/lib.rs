@@ -1,13 +1,11 @@
 use std::{
-    convert, iter,
-    mem::MaybeUninit,
-    num,
+    borrow::Borrow,
+    convert, iter, num,
     os::fd::{AsFd, BorrowedFd, OwnedFd},
 };
 
 use dope_sys::{
     Cloexec, Errno, Nonblock,
-    engine::admit::Issued,
     io::{
         fd::Fd as _,
         file::{File, Kind, Offset, metadata},
@@ -46,20 +44,6 @@ pub mod table;
 #[derive(Clone, Copy, Debug)]
 pub struct Backend;
 
-#[repr(transparent)]
-pub struct Metadata(MaybeUninit<metadata::Metadata>);
-
-impl Metadata {
-    pub const UNINIT: Self = Self(MaybeUninit::uninit());
-
-    pub fn try_kind_len(issued: Issued<(), (), &Self>) -> Result<(Kind, Offset), metadata::Error> {
-        let value = sealed::completed(issued);
-        let size = value.size();
-        let len = Offset::new(size as u64).ok_or(metadata::Error::Negative(size))?;
-        Ok((value.kind(), len))
-    }
-}
-
 /// Failure to query one socket's listening state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Listening {
@@ -68,6 +52,15 @@ pub enum Listening {
 }
 
 impl Backend {
+    pub fn try_kind_len(
+        output: impl Borrow<metadata::Metadata>,
+    ) -> Result<(Kind, Offset), metadata::Error> {
+        let value = output.borrow();
+        let size = value.size();
+        let len = Offset::new(size as u64).ok_or(metadata::Error::Negative(size))?;
+        Ok((value.kind(), len))
+    }
+
     pub fn file_limit(soft: usize) -> usize {
         soft.min(<Slots as change::Slots>::MAX)
     }
@@ -217,7 +210,7 @@ impl pipe::Pipe for Backend {
 
 impl File for Backend {
     type Options = Options;
-    type Metadata = Metadata;
+    type Metadata = metadata::Metadata;
 }
 
 impl permit::Source for Backend {

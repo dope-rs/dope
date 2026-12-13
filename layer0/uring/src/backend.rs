@@ -1,10 +1,14 @@
 use dope_sys::ring::cqe::outcome::Returned;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::{
+    borrow::Borrow,
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
+};
 
 use dope_sys::{
     Cloexec, Nonblock,
     io::{
         fd::Fd,
+        file::metadata,
         socket::{Setup, Socket as _, addr, option::Source as _},
     },
     thread::Thread,
@@ -21,6 +25,19 @@ pub struct Backend;
 
 impl Backend {
     pub(crate) const FIXED_FILES: u32 = 1 << 20;
+    pub(crate) const STATX: u32 = libc::STATX_TYPE | libc::STATX_SIZE;
+
+    pub fn try_kind_len(
+        output: impl Borrow<libc::statx>,
+    ) -> Result<(file::Kind, file::Offset), metadata::Error> {
+        let raw = output.borrow();
+        if let Some(missing) = num::NonZero::new(Self::STATX & !raw.stx_mask) {
+            return Err(metadata::Error::Missing(missing));
+        }
+        let size =
+            file::Offset::new(raw.stx_size).ok_or(metadata::Error::Overflow(raw.stx_size))?;
+        Ok((file::Kind::from_mode(raw.stx_mode.into()), size))
+    }
 
     pub fn file_limit(soft: usize) -> usize {
         soft.min(Self::FIXED_FILES as usize).saturating_sub(1)
@@ -87,7 +104,7 @@ impl permit::Source for Backend {
 
 impl file::File for Backend {
     type Options = types::OpenHow;
-    type Metadata = crate::Metadata;
+    type Metadata = libc::statx;
 }
 
 impl socket::Socket for Backend {
