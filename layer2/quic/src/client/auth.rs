@@ -36,6 +36,17 @@ impl<'d, const ID: u8> Auth<'d, ID> for &Pool<clients::Authority> {
     }
 }
 
+impl<'d, 'tls, const ID: u8> Auth<'d, ID> for &'tls clients::Routes {
+    type Admission<'a>
+        = &'tls Pool<clients::Authority>
+    where
+        Self: 'a;
+
+    fn admission(&self) -> Self::Admission<'_> {
+        &self.pool
+    }
+}
+
 impl<'d, 'tls, const ID: u8> Auth<'d, ID> for Routed<'tls> {
     type Admission<'a>
         = &'tls Pool<clients::Authority>
@@ -43,6 +54,6 @@ impl<'d, 'tls, const ID: u8> Auth<'d, ID> for Routed<'tls> {
         Self: 'a;
 
     fn admission(&self) -> Self::Admission<'_> {
-        self.0
+        &self.0.pool
     }
 }

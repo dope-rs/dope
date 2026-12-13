@@ -1,6 +1,5 @@
-use crate::common::peer::udp::recv;
 use crate::common::{
-    peer::raw,
+    peer::{raw, udp},
     protocol,
     receive::client::Pull,
     recovery,
@@ -8,10 +7,13 @@ use crate::common::{
         self, BIND, CLIENT_ROUTE, Causal, Close, ENDPOINT, Events, Observed, Pooled, Routed,
         SERVER_ROUTE, Zero, timing,
     },
-    suite::peers::{
-        Authority,
-        packet::{self, Session},
-        tls,
+    suite::{
+        mux::version::try_wire,
+        peers::{
+            Authority,
+            packet::{self, Session},
+            tls,
+        },
     },
 };
 use dope::core::{
@@ -271,21 +273,28 @@ fn keeps_issuing_shard() {
 fn verify_issuer(keys: Option<(&lb::Key, lb::Cipher)>) {
     let (tls, server, _) = protocol::configs::<0x77, 64>().expect("routed TLS");
     let target = (tls, Ipv4Addr::LOCALHOST);
-    let (auth, codecs) = match keys {
+    let auth = clients::Authority::try_new(target).expect("routed authority");
+    let (cipher, codecs) = match keys {
         Some((ring, previous)) => (
-            clients::Authority::try_routed(target, ring).expect("peer keys"),
+            Some(lb::Cipher::try_new(ring).expect("peer keys")),
             Some((lb::Cipher::try_new(ring).expect("active"), previous)),
         ),
-        None => (
-            clients::Authority::try_new(target).expect("routed authority"),
-            None,
-        ),
+        None => (None, None),
     };
-    let pool = Pool::new(auth, NonZero::<usize>::MIN);
+    let pool = clients::Routes::new(Pool::new(auth, NonZero::<usize>::MIN), cipher);
     let server = Arc::new(server);
     let params = Authority::params().expect("peer parameters");
-    let mut issued = Vec::<cid::Id>::with_capacity(6);
-    for (lane, fill, early) in [(1_u8, 1, false), (0, 0x66, false), (1, 0x68, true)] {
+    let retries: &[usize] = if codecs.is_none() { &[9, 10] } else { &[] };
+    let mut issued = Vec::<cid::Id>::with_capacity(6 + retries.len());
+    let cases = [
+        (1_u8, 1, false, None),
+        (0, 0x66, false, None),
+        (1, 0x68, true, None),
+    ];
+    for (lane, fill, early, retry) in cases
+        .into_iter()
+        .chain(retries.iter().map(|&width| (1, 0x69, false, Some(width))))
+    {
         let input = Routed {
             route: routing::Shard::from_index(lane),
             options: if lane == 0 {
@@ -344,7 +353,7 @@ fn verify_issuer(keys: Option<(&lb::Key, lb::Cipher)>) {
                     loop {
                         if opened
                             && let Some(wire) =
-                                recv(&socket, remote, &mut buffer).expect("client packet")
+                                udp::recv(&socket, remote, &mut buffer).expect("client packet")
                         {
                             if let Some(peer) = &mut accepted {
                                 if wire[0] & 0xf0 == 0xd0 {
@@ -369,6 +378,25 @@ fn verify_issuer(keys: Option<(&lb::Key, lb::Cipher)>) {
                             } else {
                                 let packet = long::Admission::try_new(wire).expect("Initial");
                                 let dcid = packet.dcid().into_slice();
+                                if let Some(width) = retry {
+                                    let mut id = [fill; 10];
+                                    id[0] = lane;
+                                    let target = &id[..width];
+                                    if !packet.token().is_empty() {
+                                        assert_eq!(packet.token(), b"retry");
+                                        assert_eq!(dcid, target);
+                                        break;
+                                    }
+                                    let response = try_wire(
+                                        dcid,
+                                        packet.scid().into_slice(),
+                                        target,
+                                        b"retry",
+                                    )
+                                    .expect("Retry");
+                                    udp::send(&socket, remote, &response).expect("Retry send");
+                                    continue;
+                                }
                                 let entropy = match &codecs {
                                     Some((active, prior)) => {
                                         assert_eq!(
@@ -474,7 +502,7 @@ fn verify_issuer(keys: Option<(&lb::Key, lb::Cipher)>) {
             })
             .expect("QUIC driver and receive retirement");
     }
-    assert_eq!(issued.len(), 6);
+    assert_eq!(issued.len(), 6 + retries.len());
     issued.sort_unstable_by(|a, b| a.as_slice().cmp(b.as_slice()));
     assert!(issued.windows(2).all(|pair| pair[0] != pair[1]));
 }

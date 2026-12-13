@@ -10,6 +10,7 @@ use crate::common::{
             packet::{
                 bytes,
                 frames::{Frames, Item},
+                initial_key,
             },
         },
     },
@@ -22,7 +23,6 @@ use dope_quic::{
         endpoint::{config::Config, server},
         receive,
     },
-    security::qkdf,
     wire::{
         frame::{self, decode::error},
         packet::{cid, long},
@@ -76,10 +76,7 @@ fn crypto_reassembly() {
         let pending = matches!(case, Case::Pending);
         let socket = Socket::bind(BIND).expect("peer socket");
         socket.nonblock(true);
-        let read = qkdf::Initial::try_new(&INITIAL_DCID)
-            .expect("Initial keys")
-            .try_server()
-            .expect("server Initial reader");
+        let read = initial_key(&INITIAL_DCID, rustls::Side::Client).expect("server Initial reader");
         let mut next = 0;
         let mut write = sealer::Raw::initial(&INITIAL_DCID, rustls::Side::Client, 0)
             .expect("client Initial keys");

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use dope_tls::tls::client;
-use rustls::{ClientConfig, client::Resumption, quic};
+use rustls::{ClientConfig, Side, client::Resumption, quic};
 
 use crate::proto::param;
 use crate::runtime::mux::auth::Boundary;
@@ -30,6 +30,7 @@ impl<'a> Client<'a> {
         self,
         auth: clients::Authority,
         route: impl routing::PeerRoute,
+        keys: A::Peer,
         token: Option<life::Token>,
     ) -> Result<conn::Machine<'d, DOMAIN, B, TRACKED>, errors::Connect>
     where
@@ -52,7 +53,7 @@ impl<'a> Client<'a> {
                 if peer
                     .identity()
                     .initial()
-                    .is_none_or(|cid| !auth.matches_peer::<A, false>(shard, cid))
+                    .is_none_or(|cid| !A::matches::<false>(&keys, shard, cid))
                 {
                     drop(hs);
                     let mut config = target.config.as_ref().clone();
@@ -105,8 +106,7 @@ impl<'a> Client<'a> {
             alpn,
         )
         .map_err(errors::Connect::Setup)?;
-        let keys = qkdf::Initial::try_new(&self.dcid)
-            .and_then(qkdf::Pair::try_client)
+        let keys = qkdf::Pair::try_new(&self.dcid, Side::Client)
             .map_err(|error| errors::Connect::Protocol(error.into()))?;
         let mut hs = Handshake::try_new(
             state.into(),

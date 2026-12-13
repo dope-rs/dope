@@ -59,23 +59,8 @@ impl Lanes {
         next: Version,
         record: delivery::Control,
     ) {
-        let view = row.view();
-        let old = control::kind(&view.get().record);
-        let new = control::kind(&record);
-        let queued = matches!(view.get().status, Status::Queued);
-        if !queued || old != new {
-            self.queue(&mut row, new);
-            if queued {
-                self.sent(&row, old);
-            }
-            if old != new {
-                if let Some(old) = old {
-                    self.release(old);
-                }
-                if let Some(new) = new {
-                    self.retain(new);
-                }
-            }
+        if matches!(row.view().get().status, Status::InFlight { .. }) {
+            self.queue(&mut row, control::kind(&record));
         }
         let slot = row.get_mut();
         slot.revision = next;

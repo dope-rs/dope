@@ -132,7 +132,7 @@ pub(crate) trait Commit<P: long::Buffer, B: stream::Recv>: Copy {
         packet: Packet<P>,
         input: &mut conn::Machine<'source, DOMAIN, B, TRACKED>,
         work: &mut conn::Workspace,
-        route: Option<local::Key>,
+        route: (Option<local::Key>, A::Peer),
         observer: &mut events::Datagram<'_, J, F, E>,
     ) -> Result<(), conn::Error>;
 }
@@ -151,7 +151,7 @@ impl<P: long::Buffer, B: stream::Recv> Commit<P, B> for () {
         auth: Packet<P>,
         input: &mut conn::Machine<'source, DOMAIN, B, TRACKED>,
         work: &mut conn::Workspace,
-        route: Option<local::Key>,
+        route: (Option<local::Key>, A::Peer),
         observer: &mut events::Datagram<'_, J, F, E>,
     ) -> Result<(), conn::Error> {
         record::ingest::<A, P, DOMAIN, B, TRACKED, _, J, F, E>(
@@ -184,7 +184,7 @@ where
         auth: Packet<P>,
         input: &mut conn::Machine<'source, DOMAIN, stream::RecvBuffer<'d, ADAPTIVE>, TRACKED>,
         work: &mut conn::Workspace,
-        route: Option<local::Key>,
+        route: (Option<local::Key>, A::Peer),
         observer: &mut events::Datagram<'_, J, F, E>,
     ) -> Result<(), conn::Error> {
         let auth = auth.freeze();

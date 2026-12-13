@@ -1,17 +1,13 @@
 use crate::common::{
     peer,
-    suite::peers::packet::{bytes, initial},
+    suite::peers::packet::{bytes, initial, initial_key},
 };
 use dope_quic::security::crypto::error::Error;
-use dope_quic::security::qkdf::Initial;
 use peer::sealer;
 
 #[test]
 fn server_initial_vector() {
-    let opener = Initial::try_new(bytes::RFC_DCID)
-        .expect("initial derivation")
-        .try_server()
-        .expect("server key admission");
+    let opener = initial_key(bytes::RFC_DCID, rustls::Side::Client).expect("server key admission");
     let mut sealer = sealer::Raw::initial(bytes::RFC_DCID, rustls::Side::Server, 1)
         .expect("packet number one is inside QUIC's packet-number domain");
     let header = bytes::RFC_HEADER;
@@ -34,10 +30,7 @@ fn server_initial_vector() {
 
 #[test]
 fn errors_in_order() {
-    let opener = Initial::try_new(&[])
-        .expect("initial keys")
-        .try_client()
-        .expect("client key");
+    let opener = initial_key(&[], rustls::Side::Server).expect("client key");
     let mut sealer = sealer::Raw::initial(&[], rustls::Side::Client, 0).expect("Initial keys");
     let header = [0xcc, 0, 0, 0, 1, 0, 0, 0, 49, 0];
     let wire = sealer

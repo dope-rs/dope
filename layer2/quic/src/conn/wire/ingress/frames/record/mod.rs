@@ -206,7 +206,7 @@ pub(in crate::conn::wire::ingress) fn ingest<
     packet: &Packet<P>,
     input: &mut conn::Machine<'_, DOMAIN, B, TRACKED>,
     scratch: &mut conn::Workspace,
-    route: Option<local::Key>,
+    (route, peer): (Option<local::Key>, A::Peer),
     source: S,
     observer: &mut events::Datagram<'_, J, F, E>,
 ) -> Result<(), conn::Error>
@@ -312,7 +312,7 @@ where
                     &mut records,
                     buffers,
                     meta,
-                    cid,
+                    (cid, peer),
                     source,
                     observer,
                 )

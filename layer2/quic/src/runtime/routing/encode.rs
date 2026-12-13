@@ -82,7 +82,7 @@ impl Encode for Routed<Direct, Classic> {
     }
 
     fn is_home(&self, id: cid::Ref<'_>) -> bool {
-        Shard::from_bytes::<false>(id.into_slice()) == Some(self.shard)
+        self.shard.is_home(id)
     }
 }
 
@@ -102,7 +102,7 @@ impl Encode for Routed<Direct, lb::Cipher> {
     }
 
     fn is_home(&self, id: cid::Ref<'_>) -> bool {
-        self.code.shard(id.into_slice()) == Some(self.shard)
+        self.code.shard(id.into_slice()) == self.home()
     }
 }
 

@@ -111,7 +111,7 @@ fn writes_fixed_payload() {
         entered = true;
         assert!(out.is_empty());
     });
-    assert!(empty.expect("empty fixed payload").is_empty());
+    assert!(empty.expect("empty fixed payload").payload().is_empty());
     assert!(entered);
     assert_eq!(arena.available(), 1);
 }

@@ -5,8 +5,7 @@ use dope_sys::io::socket::route::selector::PrefixPlan;
 use o3::mem::slot;
 
 use crate::runtime::routing::{
-    Binding, Classic, Count, Direct, PREFIX, Placement, Plain, Routed, Shard, Spread, Steering,
-    Strategy, lb,
+    Binding, Count, Direct, PREFIX, Placement, Plain, Routed, Shard, Spread, Steering, Strategy, lb,
 };
 
 pub struct Group<P = Spread, E = Plain> {
@@ -16,17 +15,20 @@ pub struct Group<P = Spread, E = Plain> {
     code: E,
 }
 
+impl<P: Placement> Group<P> {
+    pub fn bind(addr: net::SocketAddr, count: Count, place: P) -> Result<Self, datagram::Error> {
+        Self::install(addr, count.0, None, place.steered(None), Plain)
+    }
+}
+
 impl<P: Placement, E: Strategy> Group<P, E> {
-    pub fn bind(
+    pub fn bind_lb(
         addr: net::SocketAddr,
         count: Count,
         steering: impl Steering<Place = P, Code = E>,
-    ) -> Result<Self, datagram::Error>
-    where
-        E: Default,
-    {
-        let (place, mode) = steering.setup(count);
-        Self::install(addr, mode, None, place, E::default())
+    ) -> Result<Self, datagram::Error> {
+        let (place, code, mode) = steering.setup::<false>(count);
+        Self::install(addr, mode, None, place, code)
     }
 
     fn install(
@@ -64,30 +66,18 @@ impl<P: Placement, E: Strategy> Group<P, E> {
     }
 }
 
-impl Group<Direct, Classic> {
-    pub fn bind_bpf(addr: net::SocketAddr, count: Count) -> Result<Self, datagram::Error> {
-        let plan = count.plan().with_prefix(PREFIX);
-        Self::install(addr, plan, plan.prefix(), Direct, Classic)
+impl<E: Strategy> Group<Direct, E> {
+    pub fn bind_relay(
+        addr: net::SocketAddr,
+        count: Count,
+        steering: impl Steering<Place = Direct, Code = E>,
+    ) -> Result<Self, datagram::Error> {
+        let (place, code, mode) = steering.setup::<true>(count);
+        Self::install(addr, mode, Some(PREFIX), place, code)
     }
 }
 
 impl Group<Direct, lb::Key> {
-    pub fn bind_lb(
-        addr: net::SocketAddr,
-        count: Count,
-        key: lb::Key,
-    ) -> Result<Self, datagram::Error> {
-        Self::install(addr, count.0, None, Direct, key)
-    }
-
-    pub fn bind_relay(
-        addr: net::SocketAddr,
-        count: Count,
-        key: lb::Key,
-    ) -> Result<Self, datagram::Error> {
-        Self::install(addr, count.0, Some(PREFIX), Direct, key)
-    }
-
     pub fn sockets(&self) -> impl ExactSizeIterator<Item = fd::BorrowedFd<'_>> {
         self.native.sockets()
     }

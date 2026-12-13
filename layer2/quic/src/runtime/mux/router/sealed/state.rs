@@ -271,6 +271,7 @@ where
             domain,
             route,
             issuer,
+            keys: Default::default(),
             opening_lifetime: limits.opening_lifetime,
         };
         let table = routes::Table::try_new(slots, &binding).map_err(Failure::Storage)?;

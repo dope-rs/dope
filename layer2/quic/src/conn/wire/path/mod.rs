@@ -325,9 +325,10 @@ impl State {
     pub(in crate::conn) fn set_peer<A: Boundary>(
         &mut self,
         id: cid::Id,
+        keys: A::Peer,
     ) -> Result<(), conn::Error> {
         self.peer
-            .replacement::<A, false>(&self.origin, &id)?
+            .replacement::<A, false>(&self.origin, &id, keys)?
             .commit();
         self.origin.peer_first_scid = Some(id);
         Ok(())
@@ -338,6 +339,7 @@ impl State {
         update: decode::Notice<cid::Id>,
         retire: decode::Retire,
         control: &mut control::State,
+        keys: A::Peer,
     ) -> Result<Migration, peer::Error> {
         let previous = self.address.previous.map(|item| {
             (
@@ -347,7 +349,7 @@ impl State {
         });
         let pending = self.candidate();
         let result = self.peer.accept::<A>(
-            &self.origin,
+            (&self.origin, keys),
             update,
             retire,
             self.local.active_connection_id_limit,

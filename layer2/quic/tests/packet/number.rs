@@ -1,13 +1,12 @@
 use crate::common::peer;
 use crate::common::suite::peers::{
-    packet::{bytes, initial},
+    packet::{bytes, initial, initial_key},
     tls,
 };
 use dope_quic::conn::Packets;
 use std::time::Instant;
 
 use dope_quic::conn::life::options;
-use dope_quic::security::qkdf::Initial;
 use dope_quic::wire::packet::cid;
 
 #[test]
@@ -32,10 +31,7 @@ fn initial_uses_one_byte_pn() {
         "Initial padding remains exact"
     );
 
-    let open = Initial::try_new(&bytes::WIDTH_DCID)
-        .expect("initial derivation")
-        .try_client()
-        .expect("client key admission");
+    let open = initial_key(&bytes::WIDTH_DCID, rustls::Side::Server).expect("client key admission");
     let mut wire = flight.remove(0);
     let (number, opened) = initial(wire.as_mut())
         .expect("first client Initial")

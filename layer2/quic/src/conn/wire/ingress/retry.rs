@@ -1,3 +1,4 @@
+use rustls::Side;
 use std::mem;
 
 use crate::{
@@ -20,6 +21,7 @@ pub(super) enum Outcome {
 pub(super) fn receive<'d, A: Boundary, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
     input: &mut conn::Machine<'d, DOMAIN, B, TRACKED>,
     wire: &[u8],
+    keys: A::Peer,
     token: &mut Option<reset::Token>,
 ) -> Result<Outcome, conn::Error> {
     let protocol = &mut input.protocol;
@@ -42,7 +44,9 @@ pub(super) fn receive<'d, A: Boundary, const DOMAIN: u8, B: stream::Recv, const 
     };
     *token = None;
     let peer = valid.scid().into_owned();
-    let update = path.peer.replacement::<A, true>(&path.origin, &peer)?;
+    let update = path
+        .peer
+        .replacement::<A, true>(&path.origin, &peer, keys)?;
     let egress = &mut protocol.egress;
     let metrics = egress.cc.metrics();
     let limit = metrics.ceiling().min(metrics.current_mtu() as usize);
@@ -65,7 +69,7 @@ pub(super) fn receive<'d, A: Boundary, const DOMAIN: u8, B: stream::Recv, const 
         input.mark(conn::Effects::LIFECYCLE);
         return Err(conn::Error::PacketCeiling);
     }
-    let keys = qkdf::Initial::try_new(peer.as_slice()).and_then(qkdf::Pair::try_client)?;
+    let keys = qkdf::Pair::try_new(peer.as_slice(), Side::Client)?;
     update.commit();
     *buf = path.origin.retry(mem::take(buf));
     path.origin.retry_source_cid = Some(peer);

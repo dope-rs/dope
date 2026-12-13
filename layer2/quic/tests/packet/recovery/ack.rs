@@ -12,7 +12,7 @@ fn sparse_ack_budget() {
         frames::{Frames, Item},
     };
     use dope_quic::conn::{Workspace, life::accept};
-    use dope_quic::{security::qkdf, wire::frame};
+    use dope_quic::wire::frame;
 
     let id = cid::Id::try_from([0x75; 8]).expect("CID");
     let options = Config::default().try_build().expect("options");
@@ -24,10 +24,8 @@ fn sparse_ack_budget() {
     let mut work = Workspace::try_new().expect("workspace");
     let mut write =
         Raw::initial(id.as_slice(), rustls::Side::Client, 510).expect("client Initial key");
-    let read = qkdf::Initial::try_new(id.as_slice())
-        .expect("Initial keys")
-        .try_server()
-        .expect("server Initial key");
+    let read =
+        packet::initial_key(id.as_slice(), rustls::Side::Client).expect("server Initial key");
     let now = Instant::now();
     let (mut bytes, mut ranges) = (Vec::new(), Vec::new());
     let mut baseline = 0;

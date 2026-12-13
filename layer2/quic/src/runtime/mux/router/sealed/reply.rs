@@ -11,21 +11,16 @@ use crate::{
             auth, output,
             router::{State, routing::issuer},
         },
-        routing::{Encode, LocalRoute, Offer, Shard},
+        routing::{Encode, LocalRoute, Offer},
     },
     security::{relay::Ticket, secrets},
     stream,
-    wire::packet::{
-        QUIC_V1, cid,
-        long::{self, retry},
-        version,
-    },
+    wire::packet::{QUIC_V1, cid, long::retry, version},
 };
 use issuer::Source as _;
 use o3::{
     alloc,
     buffer::{
-        self,
         bytes::bounded::{self, Value},
         storage::inline,
         write::{
@@ -257,17 +252,15 @@ impl<'a> Reply<'a> {
     pub(in crate::runtime::mux::router) fn retry<'d, A, C, const DOMAIN: u8, B: stream::Recv>(
         root: &'a mut State<'d, A, C, DOMAIN, B>,
         from: Peer,
-        init: &long::Admission<impl buffer::raw::Source>,
+        (dcid, scid): (cid::Ref<'_>, cid::Ref<'_>),
         key: &retry::Key,
         secret: &secrets::Retry,
-        (target, offer): (Option<Shard>, Option<Offer<'_, '_>>),
+        offer: Option<Offer<'_, '_>>,
         seen: epoch::Observed<'_>,
     ) -> Result<(), errors::Receive>
     where
         A: auth::Mode<'d, DOMAIN>,
     {
-        let dcid = init.dcid();
-        let scid = init.scid();
         let overhead = from.overhead();
         let cid_len = <<A::LocalRoute as LocalRoute>::Bound as Encode>::LEN;
         let wire_len = retry::prefix_len(scid.len(), cid_len)
@@ -285,15 +278,17 @@ impl<'a> Reply<'a> {
                 return Err(errors::Receive::Expiry(error));
             }
         };
-        let issued = match target {
-            Some(shard) if root.binding.route.home() != Some(shard) => {
+        let issued = match &offer {
+            Some(Offer {
+                away: Some(shard), ..
+            }) => {
                 let issuer = &mut root.binding.issuer;
-                match issuer.cid(&shard) {
-                    Some(cid) if cid.as_ref_id() == dcid => issuer.cid(&shard),
+                match issuer.cid(shard) {
+                    Some(cid) if cid.as_ref_id() == dcid => issuer.cid(shard),
                     cid => cid,
                 }
             }
-            Some(_) | None => root
+            _ => root
                 .binding
                 .next_cid(&root.table.registry, Some(dcid.into_slice()))
                 .map(|issued| issued.0),

@@ -103,14 +103,6 @@ impl Packet<'_> {
     pub fn truncate(&mut self, len: usize) {
         self.lease.truncate(len);
     }
-
-    pub fn len(&self) -> usize {
-        self.lease.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
 }
 
 impl AsRef<[u8]> for Packet<'_> {

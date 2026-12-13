@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use rustls::{ServerConfig, quic};
+use rustls::{ServerConfig, Side, quic};
 
 use crate::{
     conn, errors,
@@ -52,8 +52,7 @@ impl<'a> Acceptor<'a> {
             .map_err(errors::Connect::Setup)?;
         let keys = match keys {
             Some(keys) => keys,
-            None => qkdf::Initial::try_new(&ids.initial_dcid)
-                .and_then(qkdf::Pair::try_server)
+            None => qkdf::Pair::try_new(&ids.initial_dcid, Side::Server)
                 .map_err(|error| errors::Connect::Protocol(error.into()))?,
         };
         let hs =

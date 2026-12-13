@@ -47,9 +47,12 @@ impl Reconnect {
         &self.auth
     }
 
-    pub(crate) fn matches_path<A: Boundary>(&self, route: impl routing::PeerRoute) -> bool {
-        self.auth
-            .matches_peer::<A, false>(route.shard(), &self.route)
+    pub(crate) fn matches_path<A: Boundary>(
+        &self,
+        route: impl routing::PeerRoute,
+        keys: A::Peer,
+    ) -> bool {
+        A::matches::<false>(&keys, route.shard(), &self.route)
     }
 
     pub(crate) fn into_parts(self) -> (Token, clients::Authority) {

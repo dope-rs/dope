@@ -89,11 +89,12 @@ impl Peer {
         &'a mut self,
         origin: &origin::State,
         id: &'a cid::Id,
+        keys: A::Peer,
     ) -> Result<Replacement<'a>, conn::Error> {
         if self.active.sequence != varint::VarInt::ZERO {
             return Err(conn::Error::ProtocolViolation);
         }
-        origin.validate_id::<A, RETRY>(id)?;
+        origin.validate_id::<A, RETRY>(id, keys)?;
         Ok(Replacement(&mut self.active, id))
     }
 
@@ -180,7 +181,7 @@ impl Peer {
 
     pub(super) fn accept<A: Boundary>(
         &mut self,
-        origin: &origin::State,
+        (origin, keys): (&origin::State, A::Peer),
         update: decode::Notice<cid::Id>,
         retire: decode::Retire,
         limit: u64,
@@ -193,7 +194,7 @@ impl Peer {
             return Err(Error::Connection(conn::Error::ProtocolViolation));
         }
         origin
-            .validate_id::<A, false>(&id)
+            .validate_id::<A, false>(&id, keys)
             .map_err(Error::Connection)?;
         let token = reset::Token::new(token);
         let prior = self.retire_prior_to.max(prior);

@@ -187,7 +187,7 @@ impl<'key, O: qkdf::KeyOrigin, P: long::Buffer> Unmasked<'key, O, P> {
 
 const _: () = {
     assert!(
-        mem::size_of::<Key<kind::Initial, origin::Client, op::Seal>>()
+        mem::size_of::<Key<kind::Initial, origin::Local, op::Seal>>()
             == mem::size_of::<cipher::Cipher<op::Seal>>()
     );
 };

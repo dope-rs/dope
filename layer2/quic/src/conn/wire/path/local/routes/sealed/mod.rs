@@ -209,7 +209,7 @@ where
         let (result, effect) = ingress::receive::<A, DOMAIN, B, _, I, P, _, _, E>(
             conn,
             &mut root.receive_workspace,
-            local,
+            (local, binding.keys),
             input,
             keep,
             now,

@@ -91,7 +91,7 @@ impl<'d, const DOMAIN: u8, B: stream::Recv> Packets<'_, 'd, DOMAIN, B, 0> {
         ingress::receive::<Owned<Plain, id::Static>, DOMAIN, B, 0, _, _, _, _, _>(
             self.0,
             work,
-            None,
+            (None, ()),
             Datagram::protected(wire),
             (),
             now,

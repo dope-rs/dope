@@ -30,7 +30,7 @@ pub(super) fn packet<
     records: &mut record::Records<'_, '_, 'slots, '_, '_, '_, '_, '_>,
     buffers: &mut scratch::Buffers,
     meta: frames::PacketMeta,
-    cid: Option<frames::PacketCid<'_>>,
+    (cid, keys): (Option<frames::PacketCid<'_>>, A::Peer),
     source: S,
     observer: &mut events::Datagram<'_, J, F, E>,
 ) -> Result<frames::Disposition, conn::Error> {
@@ -214,7 +214,7 @@ pub(super) fn packet<
                     break 'apply Ok(frames::Disposition::Drop);
                 }
                 Kind::NewConnectionId { notice, retire } => {
-                    match path.accept::<A>(notice.clone().into_owned(), *retire, ctrl) {
+                    match path.accept::<A>(notice.clone().into_owned(), *retire, ctrl, keys) {
                         Ok(path::Migration::Committed) => {
                             migrated = true;
                             peer.reconcile.insert(conn::Effects::PATH);

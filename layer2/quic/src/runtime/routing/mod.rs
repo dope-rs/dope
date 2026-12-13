@@ -22,7 +22,7 @@ pub use group::Group;
 pub(crate) use parts::Parts;
 pub(crate) use sealed::Sealed;
 pub use spread::Spread;
-pub(in crate::runtime) use spread::{Dispatch, Offer, Placed, Turn};
+pub(in crate::runtime) use spread::{Dispatch, Offer, Pin, Placed, Turn};
 
 /// Unmodified entropy carried by both plain and routed connection IDs.
 pub const ENTROPY_LEN: usize = 8;
@@ -40,10 +40,6 @@ impl Count {
 
     pub const fn get(self) -> u16 {
         self.0.encode()
-    }
-
-    fn plan(self) -> Plan {
-        Plan::new(self.0, SELECTOR).with_boot(BOOTSTRAP)
     }
 
     pub fn resolve(self, paths: usize, index: usize) -> Option<(Shard, usize)> {
@@ -96,6 +92,10 @@ impl Shard {
 
     pub const fn index(self) -> u8 {
         self.0
+    }
+
+    fn is_home(self, id: cid::Ref<'_>) -> bool {
+        Self::from_bytes::<false>(id.into_slice()) == Some(self)
     }
 
     pub(crate) fn from_bytes<const RETRY: bool>(bytes: &[u8]) -> Option<Self> {
@@ -158,10 +158,6 @@ pub trait PeerRoute: Sealed + Copy {
 
     #[doc(hidden)]
     fn from_shard(shard: Shard) -> Option<Self>;
-}
-
-pub(crate) fn matches_peer(shard: Option<Shard>, cid: cid::Ref<'_>) -> bool {
-    shard.is_none_or(|expected| Shard::from_bytes::<false>(cid.into_slice()) == Some(expected))
 }
 
 /// A local endpoint whose CIDs carry only the full entropy payload.
@@ -318,7 +314,7 @@ pub trait Placement: Install<Shard> + Sized {
     fn seed(&self, shard: Shard) -> Self;
 
     #[doc(hidden)]
-    fn steered(self, _: Count) -> Self {
+    fn steered(self, _: Option<Count>) -> Self {
         self
     }
 }
@@ -336,9 +332,12 @@ impl Placement for Direct {
 
 pub trait Steering: Sealed {
     type Place: Placement;
-    type Code: Strategy + Default;
+    type Code: Strategy;
 
-    fn setup(self, count: Count) -> (Self::Place, impl datagram::Steering);
+    fn setup<const RELAY: bool>(
+        self,
+        count: Count,
+    ) -> (Self::Place, Self::Code, impl datagram::Steering);
 }
 
 pub trait Strategy: Sealed + Clone {
@@ -347,7 +346,7 @@ pub trait Strategy: Sealed + Clone {
     fn prepare(&self, shard: Shard, prefix: Option<PrefixPlan>) -> Result<Self::Bound, Failure>;
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub struct Classic;
 
 impl Sealed for Classic {}
@@ -368,25 +367,29 @@ impl Strategy for Plain {
     }
 }
 
-pub struct Bpf<P>(pub P);
+impl Steering for lb::Key {
+    type Place = Direct;
+    type Code = Self;
 
-impl<P> Sealed for Bpf<P> {}
-
-impl Steering for Direct {
-    type Place = Self;
-    type Code = Plain;
-
-    fn setup(self, count: Count) -> (Self, impl datagram::Steering) {
-        (self, count.0)
+    fn setup<const RELAY: bool>(self, count: Count) -> (Direct, Self, impl datagram::Steering) {
+        (Direct, self, count.0)
     }
 }
 
-impl<P: Placement> Steering for Bpf<P> {
+impl<P: Placement> Sealed for (P, Classic) {}
+
+impl<P: Placement> Steering for (P, Classic) {
     type Place = P;
     type Code = Classic;
 
-    fn setup(self, count: Count) -> (P, impl datagram::Steering) {
-        (self.0.steered(count), count.plan())
+    fn setup<const RELAY: bool>(self, count: Count) -> (P, Classic, impl datagram::Steering) {
+        let plan = Plan::new(count.0, SELECTOR).with_boot(BOOTSTRAP);
+        let plan = if RELAY {
+            plan.with_prefix(PREFIX)
+        } else {
+            plan
+        };
+        (self.0.steered(Some(count)), self.1, plan)
     }
 }
 

@@ -101,16 +101,17 @@ impl Set {
             *owner = None;
             return Err(Error::Vacant);
         };
-        let view = row.view();
-        let slot = view.get();
+        let slot = row.view().get();
         if slot.record == record {
             return Ok(());
         }
-        let Some(next) = slot.revision.checked_add(1) else {
-            let spent = revision::Key::new(parts, slot.revision);
-            self.lanes.remove(row);
-            *owner = None;
-            return Err(Error::Revision(spent));
+        let next = match slot.next() {
+            Ok(next) => next,
+            Err(spent) => {
+                self.lanes.remove(row);
+                *owner = None;
+                return Err(Error::Revision(revision::Key::new(parts, spent)));
+            }
         };
         self.lanes.replace(row, next, record);
         Ok(())
@@ -124,20 +125,20 @@ impl Set {
         if let Some(key) = *owner
             && let Ok(row) = self.slots.occupied(storage::key(key.inner()))
         {
-            let view = row.view();
-            let slot = view.get();
+            let slot = row.view().get();
             if slot.record == record {
                 return Ok(());
             }
-            if let Some(next) = slot.revision.checked_add(1) {
-                self.lanes.replace(row, next, record);
-                return Ok(());
-            }
-            if key.inner().generation().get() == owner::MAX {
-                self.try_reserve(Count::new(1))?;
-                self.remove(owner);
-            } else {
-                self.lanes.remove(row);
+            match slot.next() {
+                Ok(next) => {
+                    self.lanes.replace(row, next, record);
+                    return Ok(());
+                }
+                Err(_) if key.inner().generation().get() == owner::MAX => {
+                    self.try_reserve(Count::new(1))?;
+                    self.remove(owner);
+                }
+                Err(_) => self.lanes.remove(row),
             }
         } else {
             self.try_reserve(Count::new(1))?;

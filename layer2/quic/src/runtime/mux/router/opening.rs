@@ -1,5 +1,5 @@
 use crate::{
-    conn::life::{initial, options, tls::clients},
+    conn::life::{initial, options},
     errors,
     proto::datagram::Size,
     runtime::{
@@ -82,22 +82,14 @@ impl<'a, 'd, A: auth::Mode<'d, DOMAIN>, C, const DOMAIN: u8, B: stream::Recv>
     pub(super) fn client<'o>(
         root: &'a mut State<'d, A, C, DOMAIN, B>,
         options: &'o mut options::Options,
-        peer: (impl PeerRoute, &clients::Authority),
+        route: impl PeerRoute,
         now: time::Instant,
     ) -> Result<(Self, initial::Client<'o>), errors::Preflight> {
         let open = Self::preflight(root, options, now)?;
-        let issuer = &mut open.root.binding.issuer;
-        let remote = match peer {
-            (route, auth)
-                if let Some(shard) = route.shard()
-                    && let Some(cipher) = auth.cipher() =>
-            {
-                if !A::PEER_LB {
-                    return Err(errors::Preflight::InvalidConfig);
-                }
-                issuer.cid(&(shard, cipher))
-            }
-            (route, _) => issuer.cid(&route),
+        let binding = &mut open.root.binding;
+        let remote = match (route.shard(), A::cipher(&binding.keys)) {
+            (Some(shard), Some(cipher)) => binding.issuer.cid(&(shard, cipher)),
+            _ => binding.issuer.cid(&route),
         }
         .ok_or(errors::Preflight::IdentifierSpaceExhausted)?;
         let client = open.request(remote, options);

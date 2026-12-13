@@ -34,7 +34,7 @@ default-members = [
 [workspace.package]
 edition = "2024"
 rust-version = "1.100"
-version = "0.79.0"
+version = "0.79.1"
 repository = "https://github.com/dope-rs/dope"
 readme = "README.md"
 license = "MIT"
@@ -44,20 +44,20 @@ authors = ["inq <gofiri@gmail.com>"]
 err_expect = "allow"
 
 [workspace.dependencies]
-dope-test = { path = "layer2/test", version = "0.79.0" }
-dope = { path = "layer1/dope", version = "0.79.0" }
-dope-core = { path = "layer0/core", version = "0.79.0" }
-dope-net = { path = "layer1/net", version = "0.79.0" }
-dope-runtime = { path = "layer1/runtime", version = "0.79.0" }
-dope-manifold = { path = "layer1/manifold", version = "0.79.0" }
-dope-fiber = { path = "layer2/fiber", version = "0.79.0" }
-dope-uring = { path = "layer0/uring", version = "0.79.0" }
-dope-sys = { path = "layer0/sys", version = "0.79.0" }
-dope-kqueue = { path = "layer0/kqueue", version = "0.79.0" }
-dope-fiber-gen = { path = "layer2/fiber/gen", version = "0.79.0" }
-dope-gen = { path = "layer1/gen", version = "0.79.0" }
-dope-tls = { path = "layer2/tls", version = "0.79.0" }
-engine = { package = "dope", path = "layer1/dope", version = "0.79.0" }
+dope-test = { path = "layer2/test", version = "0.79.1" }
+dope = { path = "layer1/dope", version = "0.79.1" }
+dope-core = { path = "layer0/core", version = "0.79.1" }
+dope-net = { path = "layer1/net", version = "0.79.1" }
+dope-runtime = { path = "layer1/runtime", version = "0.79.1" }
+dope-manifold = { path = "layer1/manifold", version = "0.79.1" }
+dope-fiber = { path = "layer2/fiber", version = "0.79.1" }
+dope-uring = { path = "layer0/uring", version = "0.79.1" }
+dope-sys = { path = "layer0/sys", version = "0.79.1" }
+dope-kqueue = { path = "layer0/kqueue", version = "0.79.1" }
+dope-fiber-gen = { path = "layer2/fiber/gen", version = "0.79.1" }
+dope-gen = { path = "layer1/gen", version = "0.79.1" }
+dope-tls = { path = "layer2/tls", version = "0.79.1" }
+engine = { package = "dope", path = "layer1/dope", version = "0.79.1" }
 o3 = "0.64.1"
 libc = "0.2.191"
 pin-project = "1.1.13"

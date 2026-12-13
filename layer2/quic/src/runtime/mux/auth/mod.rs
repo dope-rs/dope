@@ -102,6 +102,7 @@ where
 
 impl<'tls, 'd, R, G, const DOMAIN: u8, const LB: bool> Mode<'d, DOMAIN> for Pooled<'tls, R, G, LB>
 where
+    Self: Boundary,
     R: routing::LocalRoute,
     G: issuer::Binding,
 {

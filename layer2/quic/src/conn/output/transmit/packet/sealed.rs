@@ -30,7 +30,7 @@ pub(crate) fn try_pooled<'pool, const DOMAIN: u8, B: stream::Recv, const TRACKED
     let Some(limit) = conn.view().payload_max() else {
         return Err(SendFailure::Unsupported(packet));
     };
-    let len = packet.len();
+    let len = packet.lease.len();
     if len > limit {
         return Err(SendFailure::TooLarge(packet));
     }

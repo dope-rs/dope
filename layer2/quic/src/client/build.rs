@@ -76,7 +76,15 @@ impl Dense<&Pool<clients::Authority>> for routing::Count {
     }
 }
 
-pub struct Routed<'tls>(pub &'tls Pool<clients::Authority>);
+impl Dense<&clients::Routes> for routing::Count {
+    type Route = routing::Shard;
+
+    fn count(self) -> routing::Count {
+        self
+    }
+}
+
+pub struct Routed<'tls>(pub &'tls clients::Routes);
 
 impl Dense<Routed<'_>> for routing::Count {
     type Route = routing::Shard;
@@ -88,6 +96,10 @@ impl Dense<Routed<'_>> for routing::Count {
 
 impl<'d, 'tls, const ID: u8> owner::Binding<'d, ID> for Routed<'tls> {
     type Mode = auth::Pooled<'tls, routing::Routed<routing::Direct, lb::Key>, id::Driver<'d>, true>;
+
+    fn keys(&self) -> <Self::Mode as auth::Boundary>::Peer {
+        self.0.cipher.as_ref()
+    }
 }
 
 pub(super) struct Topology<A, R> {
@@ -178,9 +190,10 @@ impl<P, A, B, C, R: routing::PeerRoute> Builder<P, A, B, C, R> {
         let now = driver.driver_ref().clock().now().into_raw();
         let state = Store::try_new(capacity, now)?;
         let bridge = client::Bridge::new(self.protocol, state, self.backoff);
-        let endpoint = endpoint
+        let mut endpoint = endpoint
             .bind::<_, A>(bridge, driver, seed, domains)
             .map_err(Error::Endpoint)?;
+        endpoint.mux.state.binding.keys = self.topology.auth.keys();
         Ok(client::Dialer {
             endpoint,
             topology: self.topology,

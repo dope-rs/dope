@@ -18,7 +18,6 @@ use dope_quic::conn::life::options::capacity::Capacity;
 use dope_quic::{
     conn::State,
     errors::{self, Code},
-    security::qkdf,
     wire::{
         frame::{self, decode::Cursor},
         stream,
@@ -263,9 +262,7 @@ fn initial_close_floor() {
     config.journals.control = Capacity::constant::<8192>();
     let config = Options::try_from(config).expect("original control capacity");
     let tls = tls::client(key).expect("original client authority");
-    let open = qkdf::Initial::try_new(&[0x44; 8])
-        .expect("original Initial keys")
-        .try_client()
+    let open = packet::initial_key(&[0x44; 8], rustls::Side::Server)
         .expect("native client Initial reader");
     let socket = Socket::bind(retry::BIND).expect("native output receiver");
     socket.nonblock(true);

@@ -59,6 +59,12 @@ pub(in crate::conn::output::control) struct Slot {
     pub(in crate::conn::output::control) status: Status,
 }
 
+impl Slot {
+    fn next(&self) -> Result<Version, Version> {
+        self.revision.checked_add(1).ok_or(self.revision)
+    }
+}
+
 fn insert<Kind>(set: &mut Set, record: delivery::Control) -> owner::Key<Kind> {
     let lane = control::kind(&record);
     let Some(slot) = set.slots.vacant(()) else {

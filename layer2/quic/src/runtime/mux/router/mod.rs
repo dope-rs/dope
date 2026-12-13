@@ -86,6 +86,7 @@ pub(crate) struct Binding<'d, A: auth::Mode<'d, DOMAIN>, const DOMAIN: u8> {
     pub(crate) domain: id::Domain<A::Identity, DOMAIN>,
     pub(crate) route: <A::LocalRoute as LocalRoute>::Bound,
     pub(crate) issuer: A::Random,
+    pub(crate) keys: A::Peer,
     pub(crate) opening_lifetime: Option<Positive>,
 }
 
@@ -172,6 +173,7 @@ impl<
         let conn = open.request(dcid, options).try_direct::<A, DOMAIN, B, _>(
             auth.try_clone()?,
             Plain,
+            open.root.binding.keys,
             None,
         )?;
         routes::Table::connect(open, mux.handler, conn, tls, peer.into())
@@ -191,9 +193,14 @@ impl<
     {
         let this = self.project();
         let auth = quota.source();
-        let (open, client) = Opening::client(this.state, options, (route, &auth), now)?;
+        let (open, client) = Opening::client(this.state, options, route, now)?;
         let tls = quota.reserve()?;
-        let conn = client.try_direct::<A, DOMAIN, B, _>(auth.try_clone()?, route, None)?;
+        let conn = client.try_direct::<A, DOMAIN, B, _>(
+            auth.try_clone()?,
+            route,
+            open.root.binding.keys,
+            None,
+        )?;
         routes::Table::connect(open, this.handler, conn, tls, peer.into())
     }
 
@@ -215,7 +222,7 @@ impl<
                 again,
             ));
         }
-        if !again.matches_path::<A>(route) {
+        if !again.matches_path::<A>(route, self.state.binding.keys) {
             return Err(errors::Reconnect::retained(
                 errors::Preflight::InvalidConfig,
                 again,
@@ -226,15 +233,14 @@ impl<
             Err(error) => return Err(errors::Reconnect::retained(error, again)),
         };
         let this = self.project();
-        let (open, client) = match Opening::client(this.state, options, (route, again.auth()), now)
-        {
+        let (open, client) = match Opening::client(this.state, options, route, now) {
             Ok(admitted) => admitted,
             Err(error) => return Err(errors::Reconnect::retained(error, again)),
         };
         let peer = again.peer();
         let (token, auth) = again.into_parts();
         let conn = client
-            .try_direct::<A, DOMAIN, B, _>(auth, route, Some(token))
+            .try_direct::<A, DOMAIN, B, _>(auth, route, open.root.binding.keys, Some(token))
             .map_err(errors::Reconnect::consumed)?;
         routes::Table::connect(open, this.handler, conn, tls, peer.into())
             .map_err(errors::Reconnect::consumed)

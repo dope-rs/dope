@@ -1,6 +1,7 @@
 use dope_quic::runtime::routing::{
-    Count, Direct, Encode, Group, LocalRoute, PeerRoute, Plain, Shard, Socket, Strategy,
+    Classic, Count, Direct, Encode, Group, LocalRoute, PeerRoute, Plain, Shard, Socket, Strategy,
 };
+use dope_quic::wire::packet::cid;
 use o3::mem::raw::Storage;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
@@ -28,9 +29,23 @@ fn cid_shape() {
 }
 
 #[test]
+fn classic_pin_width() {
+    let home = Shard::from_index(1);
+    let route = Classic.prepare(home, None).expect("classic route");
+    let id = route.encode(ENTROPY, [0; 8]);
+    let mut bytes = [1; 10];
+    bytes[1..9].copy_from_slice(&ENTROPY);
+    assert_eq!(id.as_slice(), &bytes[..9]);
+    for len in 8..=10 {
+        let peer = cid::Id::try_from(&bytes[..len]).expect("peer CID");
+        assert_eq!(home.matches(&peer), len == 9);
+        assert_eq!(route.is_home(peer.as_ref_id()), len == 9);
+    }
+}
+
+#[test]
 fn rotated_bindings() {
     use dope_quic::runtime::routing::lb::{Cipher, Config, Key};
-    use dope_quic::wire::packet::cid;
     use std::os::fd::AsRawFd;
 
     let count = Count::try_from(2).expect("two workers");

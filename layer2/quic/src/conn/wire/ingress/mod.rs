@@ -36,7 +36,7 @@ pub(in crate::conn) fn receive<
 >(
     input: &mut conn::Machine<'d, DOMAIN, B, TRACKED>,
     work: &mut conn::Workspace,
-    route: Option<local::Key>,
+    route: (Option<local::Key>, A::Peer),
     mut packet: long::Datagram<P>,
     policy: S,
     now: time::Instant,
@@ -177,6 +177,7 @@ where
                     match retry::receive::<A, DOMAIN, B, TRACKED>(
                         input,
                         packet.as_ref(),
+                        route.1,
                         &mut token,
                     ) {
                         Ok(retry::Outcome::Accepted) => {
@@ -228,7 +229,7 @@ where
                             Err(error) => break 'decrypt error,
                         };
                         if let Some(cid) = peer {
-                            if let Err(error) = input.protocol.path.set_peer::<A>(cid) {
+                            if let Err(error) = input.protocol.path.set_peer::<A>(cid, route.1) {
                                 token = None;
                                 break 'receive Err(error);
                             }

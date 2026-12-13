@@ -25,6 +25,10 @@ pub struct Pooled<'tls, R = routing::Plain> {
 #[doc(hidden)]
 pub trait Binding<'d, const ID: u8> {
     type Mode: auth::Mode<'d, ID, Identity = id::Driver<'d>>;
+
+    fn keys(&self) -> <Self::Mode as auth::Boundary>::Peer {
+        Default::default()
+    }
 }
 
 impl<'d, const ID: u8, R: routing::LocalRoute> Binding<'d, ID> for Owned<R> {
@@ -43,7 +47,15 @@ impl<'d, const ID: u8> Binding<'d, ID> for clients::Authority {
 }
 
 impl<'d, 'tls, const ID: u8> Binding<'d, ID> for &'tls Pool<clients::Authority> {
+    type Mode = auth::Pooled<'tls, routing::Plain, id::Driver<'d>>;
+}
+
+impl<'d, 'tls, const ID: u8> Binding<'d, ID> for &'tls clients::Routes {
     type Mode = auth::Pooled<'tls, routing::Plain, id::Driver<'d>, true>;
+
+    fn keys(&self) -> <Self::Mode as auth::Boundary>::Peer {
+        self.cipher.as_ref()
+    }
 }
 
 const _: () = assert!(mem::size_of::<Pooled<'static>>() == 0);

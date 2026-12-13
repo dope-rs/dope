@@ -1,5 +1,4 @@
 use crate::security::crypto::error;
-use o3::base::marker::ThreadBound;
 use rustls::{Side, crypto::aws_lc_rs::cipher_suite, quic};
 
 use crate::{security::crypto, wire::packet::kind};
@@ -12,8 +11,6 @@ pub(crate) use boundary::Boundary;
 
 /// A sealed sender-origin marker for key provenance.
 pub trait KeyOrigin: Boundary {}
-impl KeyOrigin for origin::Client {}
-impl KeyOrigin for origin::Server {}
 impl KeyOrigin for origin::Local {}
 impl KeyOrigin for origin::Peer {}
 
@@ -23,51 +20,16 @@ pub(crate) struct Pair {
     pub(crate) peer: crypto::Key<kind::Initial, origin::Peer, op::Open>,
 }
 
-/// Initial packet protection derived by the upstream QUIC implementation.
-pub struct Initial {
-    keys: quic::Keys,
-    _bound: ThreadBound,
-}
-
-impl Initial {
-    pub fn try_new(dcid: &[u8]) -> Result<Self, error::Error> {
+impl Pair {
+    pub(crate) fn try_new(dcid: &[u8], side: Side) -> Result<Self, error::Error> {
         let suite = cipher_suite::TLS13_AES_128_GCM_SHA256
             .tls13()
             .and_then(|suite| suite.quic_suite())
             .ok_or(error::Error::InitialSuite)?;
-        Ok(Self {
-            keys: suite.keys(dcid, Side::Client, quic::Version::V1),
-            _bound: ThreadBound::NEW,
-        })
-    }
-
-    pub fn try_client(
-        self,
-    ) -> Result<crypto::Key<kind::Initial, origin::Client, op::Open>, error::Error> {
-        crypto::Key::try_new(self.keys.local)
-    }
-
-    pub fn try_server(
-        self,
-    ) -> Result<crypto::Key<kind::Initial, origin::Server, op::Open>, error::Error> {
-        crypto::Key::try_new(self.keys.remote)
-    }
-}
-
-impl Pair {
-    pub(crate) fn try_client(initial: Initial) -> Result<Self, error::Error> {
-        let Initial { keys, _bound: _ } = initial;
+        let keys = suite.keys(dcid, side, quic::Version::V1);
         Ok(Self {
             local: crypto::Key::try_new(keys.local)?,
             peer: crypto::Key::try_new(keys.remote)?,
-        })
-    }
-
-    pub(crate) fn try_server(initial: Initial) -> Result<Self, error::Error> {
-        let Initial { keys, _bound: _ } = initial;
-        Ok(Self {
-            local: crypto::Key::try_new(keys.remote)?,
-            peer: crypto::Key::try_new(keys.local)?,
         })
     }
 }

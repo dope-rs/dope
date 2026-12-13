@@ -249,10 +249,11 @@ fn owned_routes_start_app() {
     let address = ([127, 0, 0, 1], 0).into();
     let count = routing::Count::try_from(2).expect("two shards");
     for relay in [false, true] {
+        let mode = (routing::Direct, routing::Classic);
         let group = if relay {
-            routing::Group::bind_bpf(address, count)
+            routing::Group::bind_relay(address, count, mode)
         } else {
-            routing::Group::bind(address, count, routing::Bpf(routing::Direct))
+            routing::Group::bind_lb(address, count, mode)
         };
         if let Err(datagram::Error::Unsupported {
             address: actual,

@@ -34,11 +34,10 @@ impl State {
     pub(in crate::conn::wire::path) fn validate_id<A: Boundary, const RETRY: bool>(
         &self,
         id: &cid::Id,
+        keys: A::Peer,
     ) -> Result<(), conn::Error> {
         if let Tokens::Client { auth, shard, .. } = &self.tokens
-            && auth
-                .as_ref()
-                .is_none_or(|auth| !auth.matches_peer::<A, RETRY>(*shard, id))
+            && (auth.is_none() || !A::matches::<RETRY>(&keys, *shard, id))
         {
             return Err(conn::Error::ProtocolViolation);
         }

@@ -7,7 +7,7 @@ use crate::common::{
     suite::peers::packet::{
         Session,
         frames::{Frames, Item},
-        initial,
+        initial, initial_key,
     },
 };
 use dope::core::{
@@ -22,7 +22,7 @@ use dope_quic::{
     conn::{self, life::options::Options, output::transmit},
     errors,
     runtime::{endpoint::server, receive},
-    security::{crypto::error, qkdf::Initial},
+    security::crypto::error,
     wire::{frame, packet::cid},
 };
 use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
@@ -138,9 +138,7 @@ fn protection_failures() {
                                 ))
                             );
                         }
-                        let opener = Initial::try_new(local.as_slice())
-                            .expect("Initial derivation")
-                            .try_server()
+                        let opener = initial_key(local.as_slice(), rustls::Side::Client)
                             .expect("server Initial key");
                         loop {
                             if let Some(wire) =

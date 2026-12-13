@@ -17,7 +17,7 @@ use crate::{
             sealed::{reply::Reply, state::Gate},
         },
     },
-    runtime::routing::{Encode as _, Placed, Turn},
+    runtime::routing::{Encode as _, Pin, Placed, Turn},
     security::{crypto::error, qkdf, relay::Ticket, secrets},
     stream,
     wire::packet::{cid, long, version},
@@ -28,6 +28,7 @@ use o3::{
     buffer::{self, bytes::scope::Owner},
     depot::queue::indexed::fifo,
 };
+use rustls::Side;
 use std::{net, pin, time};
 
 struct Received<P, S> {
@@ -46,8 +47,7 @@ type Opened<P, S> = (
 
 impl<P: long::Buffer, S> Received<P, S> {
     fn decrypt(self) -> Result<Opened<P, S>, errors::Receive> {
-        let keys = qkdf::Initial::try_new(self.init.dcid().into_slice())
-            .and_then(qkdf::Pair::try_server)
+        let keys = qkdf::Pair::try_new(self.init.dcid().into_slice(), Side::Server)
             .map_err(|error| errors::Receive::Accept(errors::Connect::Protocol(error.into())))?;
         let (init, failure) = self
             .init
@@ -271,7 +271,7 @@ where
             .as_ref()
             .map(|policy| &policy.secret);
         let route = (dcid, root.binding.route.retry_scope());
-        let (key, secret, target, seen) = match (gate, address) {
+        let (key, secret, scid, offer, seen) = match (gate, address) {
             (Gate::Direct(_), None) => {
                 if secrets::Address::admit(token).is_err() {
                     return Ok(None);
@@ -287,23 +287,38 @@ where
                 let Ok(proof) = spread.secret().present(address, &from, token, route, &seen) else {
                     return Ok(None);
                 };
-                let (secret, placed) = spread.place(
-                    &from,
-                    (dcid, init.scid()),
-                    &seen,
-                    proof,
-                    front.is_some(),
-                    &mut root.outgoing,
-                );
-                match placed {
-                    Placed::Home(proof, turn) => {
-                        break 'gate (Some(proof), turn);
+                let valid = match proof {
+                    Some(proof @ secrets::Proof::Retry(_)) => break 'gate (Some(proof), None),
+                    Some(secrets::Proof::Address(valid)) => front.is_some().then_some(valid),
+                    None => None,
+                };
+                let (secret, pin) = spread.pin(dcid);
+                match (pin, valid) {
+                    (Pin::Home, Some(valid)) => {
+                        break 'gate (Some(secrets::Proof::Address(valid)), None);
                     }
-                    Placed::Repeat(outcome) => {
-                        outcome.map_err(Reply::failure)?;
-                        return Ok(None);
+                    (Pin::Home, None) => (key, secret, init.scid(), None, seen),
+                    (Pin::Open(wheel), valid) => {
+                        let scid = init.scid();
+                        let placed = wheel.place(
+                            secret,
+                            &from,
+                            (dcid, scid),
+                            &seen,
+                            valid,
+                            &mut root.outgoing,
+                        );
+                        match placed {
+                            Placed::Home(valid, turn) => {
+                                break 'gate (Some(secrets::Proof::Address(valid)), Some(turn));
+                            }
+                            Placed::Repeat(outcome) => {
+                                outcome.map_err(Reply::failure)?;
+                                return Ok(None);
+                            }
+                            Placed::Retry(offer) => (key, secret, scid, Some(offer), seen),
+                        }
                     }
-                    Placed::Away(shard, offer) => (key, secret, (Some(shard), offer), seen),
                 }
             }
             (Gate::Direct(key), Some(secret)) => {
@@ -316,10 +331,10 @@ where
                 let (Some(key), None) = (key, &proof) else {
                     break 'gate (proof, None);
                 };
-                (key, secret, (None, None), seen)
+                (key, secret, init.scid(), None, seen)
             }
         };
-        Reply::retry(root, from, init, key, secret, target, seen)?;
+        Reply::retry(root, from, (dcid, scid), key, secret, offer, seen)?;
         return Ok(None);
     };
     let Some(front) = front else {

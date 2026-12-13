@@ -1,9 +1,8 @@
-use dope::core::io::datagram;
 use o3::{alloc, mem::Rejected};
 
 use crate::{
     proto::{epoch, path::Peer},
-    runtime::routing::{Count, Placement, Plain, Sealed, Shard, Steering, count, matches_peer},
+    runtime::routing::{Count, Placement, Sealed, Shard, count},
     runtime::{endpoint::sealed::Storage, mux::router::Image},
     security::secrets,
     wire::packet::cid,
@@ -36,19 +35,9 @@ impl Placement for Spread {
         }
     }
 
-    fn steered(mut self, count: Count) -> Self {
-        self.workers = Some(count);
+    fn steered(mut self, count: Option<Count>) -> Self {
+        self.workers = count;
         self
-    }
-}
-
-impl Steering for Spread {
-    type Place = Self;
-    type Code = Plain;
-
-    fn setup(mut self, count: Count) -> (Self, impl datagram::Steering) {
-        self.workers = None;
-        (self, count.0)
     }
 }
 
@@ -63,11 +52,16 @@ impl Spread {
 
 pub(in crate::runtime) struct Dispatch {
     secret: secrets::Retry,
-    home: Shard,
     wheel: Option<Box<Wheel>>,
 }
 
-struct Wheel {
+pub(in crate::runtime) enum Pin<'a> {
+    Home,
+    Open(&'a mut Wheel),
+}
+
+pub(in crate::runtime) struct Wheel {
+    home: Shard,
     count: Count,
     cursor: count::Index,
     recent: [Option<Attempt>; RECENT],
@@ -80,6 +74,7 @@ impl Dispatch {
     ) -> Result<Self, alloc::Exhausted> {
         let wheel = match spread.workers {
             Some(count) => Some(alloc::Global.try_box(Wheel {
+                home,
                 count,
                 cursor: count::Index::ZERO,
                 recent: [const { None }; RECENT],
@@ -88,7 +83,6 @@ impl Dispatch {
         };
         Ok(Self {
             secret: spread.secret,
-            home,
             wheel,
         })
     }
@@ -97,64 +91,52 @@ impl Dispatch {
         &self.secret
     }
 
+    pub(in crate::runtime) fn pin(&mut self, dcid: cid::Ref<'_>) -> (&secrets::Retry, Pin<'_>) {
+        let pin = match self.wheel.as_deref_mut() {
+            Some(wheel) if !wheel.home.is_home(dcid) => Pin::Open(wheel),
+            _ => Pin::Home,
+        };
+        (&self.secret, pin)
+    }
+}
+
+impl Wheel {
     pub(in crate::runtime) fn place<'wire>(
         &mut self,
+        secret: &secrets::Retry,
         peer: &'wire Peer,
         (odcid, scid): (cid::Ref<'wire>, cid::Ref<'wire>),
         seen: &epoch::Observed<'_>,
-        proof: Option<secrets::Proof>,
-        vacant: bool,
+        address: Option<secrets::Validated>,
         outgoing: &mut Storage,
-    ) -> (&secrets::Retry, Placed<'_, 'wire>) {
-        let home = self.home;
-        let secret = &self.secret;
-        let proof = match proof {
-            Some(proof @ secrets::Proof::Retry(_)) => {
-                return (secret, Placed::Home(proof, None));
-            }
-            Some(proof @ secrets::Proof::Address(_)) => Some(proof),
-            None => None,
-        };
-        let wheel = match self.wheel.as_deref_mut() {
-            Some(wheel) if !matches_peer(Some(home), odcid) => wheel,
-            Some(_) | None => {
-                if let Some(proof) = proof
-                    && vacant
-                {
-                    return (secret, Placed::Home(proof, None));
-                }
-                return (secret, Placed::Away(home, None));
-            }
-        };
+    ) -> Placed<'_, 'wire> {
         let key = secret.attempt(peer, odcid);
-        let slot = &mut wheel.recent[key as usize % RECENT];
+        let slot = &mut self.recent[key as usize % RECENT];
         if let Some(attempt) = slot
             && attempt.odcid.as_ref_id() == odcid
             && attempt.scid.as_ref_id() == scid
             && attempt.peer == *peer
             && seen.unix_seconds() < attempt.expiry
         {
-            return (secret, Placed::Repeat(attempt.image.replay(outgoing, peer)));
+            return Placed::Repeat(attempt.image.replay(outgoing, peer));
         }
-        let shard = Shard::from(wheel.cursor);
+        let shard = Shard::from(self.cursor);
         let turn = Turn {
-            next: wheel.count.0.after(wheel.cursor),
-            cursor: &mut wheel.cursor,
+            next: self.count.0.after(self.cursor),
+            cursor: &mut self.cursor,
         };
-        if let Some(proof) = proof
-            && shard == home
-            && vacant
-        {
-            return (secret, Placed::Home(proof, Some(turn)));
+        let away = (shard != self.home).then_some(shard);
+        if let (None, Some(valid)) = (away, address) {
+            return Placed::Home(valid, turn);
         }
-        let offer = Offer {
+        Placed::Retry(Offer {
+            away,
             turn,
             slot,
             peer,
             odcid,
             scid,
-        };
-        (secret, Placed::Away(shard, Some(offer)))
+        })
     }
 }
 
@@ -170,6 +152,7 @@ impl Turn<'_> {
 }
 
 pub(crate) struct Offer<'spread, 'wire> {
+    pub(in crate::runtime) away: Option<Shard>,
     turn: Turn<'spread>,
     slot: &'spread mut Option<Attempt>,
     peer: &'wire Peer,
@@ -195,7 +178,7 @@ impl<'spread> Offer<'spread, '_> {
 }
 
 pub(in crate::runtime) enum Placed<'spread, 'wire> {
-    Home(secrets::Proof, Option<Turn<'spread>>),
+    Home(secrets::Validated, Turn<'spread>),
     Repeat(Result<(), Rejected<usize, alloc::Error>>),
-    Away(Shard, Option<Offer<'spread, 'wire>>),
+    Retry(Offer<'spread, 'wire>),
 }

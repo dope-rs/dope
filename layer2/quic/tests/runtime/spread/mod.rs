@@ -289,10 +289,10 @@ fn routed<P: routing::Placement>(place: P) -> Option<routing::Group<P, routing::
     use datagram::Steering as _;
     use routing::Steering as _;
     let count = routing::Count::try_from(4).expect("four shards");
-    match routing::Group::bind(BIND, count, routing::Bpf(place)) {
+    match routing::Group::bind_lb(BIND, count, (place, routing::Classic)) {
         Ok(group) => Some(group),
         Err(datagram::Error::Unsupported { address, plan }) => {
-            let (_, steering) = routing::Bpf(routing::Direct).setup(count);
+            let (_, _, steering) = (routing::Direct, routing::Classic).setup::<false>(count);
             assert_eq!(address, BIND);
             assert_eq!(Some(plan), steering.selection().1);
             let mut storage = Backend::STORAGE;
@@ -768,21 +768,28 @@ fn honors_address_tokens() {
 fn honors_plain_tokens() {
     const ADDRESS: [u8; 32] = [0x7e; 32];
     let setup = Setup {
+        rows: 3,
         tokens: Tokens::Address(ADDRESS),
-        ..PLAIN
     };
     spread(setup, |server, shards| {
         let expiry = token_epoch() + 60;
-        let pinned = [0; routing::CONNECTION_ID_LEN];
-        for (dcid, scid, count) in [(&[0xc0; 8][..], [0x41; 8], 1), (&pinned, [0x42; 8], 2)] {
+        let mut pinned = [0; routing::CONNECTION_ID_LEN];
+        for (index, nonce) in [(1, &[][..]), (2, &[]), (3, &[1; 8]), (4, &[2; 8])] {
+            pinned[1] = index;
+            let dcid = if index == 1 { &[0xc0; 8][..] } else { &pinned };
+            let scid = [0x40 + index; 8];
             let client = socket();
-            let token = peer::address_token(&ADDRESS, address(&client), None, expiry, &[]);
-            assert_eq!(token.len(), 24);
+            let token = peer::address_token(&ADDRESS, address(&client), None, expiry, nonce);
+            assert_eq!(token.len(), 24 + nonce.len());
             send_initial(&client, server, dcid, &scid, 0, &token).expect("send Initial");
-            placed(&client, &scid, &[0]);
-            settled(shards, [count, 0, 0, 0]);
+            if usize::from(index) > setup.rows {
+                assert_eq!(Classic::read(&client, dcid, &scid).scid[0], 0);
+            } else {
+                placed(&client, &scid, &[0]);
+                settled(shards, [usize::from(index), 0, 0, 0]);
+            }
         }
-        let next = Classic::ask(server, &socket(), &[0xc1; 8], &[0x43; 8]);
+        let next = Classic::ask(server, &socket(), &[0xc1; 8], &[0x45; 8]);
         assert_eq!(next.scid[0], 1, "pinned home consumed a turn");
     });
 }

@@ -43,10 +43,10 @@ impl<T> Action<T> {
         if slot.record == delivery::Control::NewConnectionId(record) {
             return None;
         }
-        Some(match slot.revision.checked_add(1) {
-            Some(next) => Self::Revise(id, next),
-            None if id.generation().get() == owner::MAX => Self::Retire(owner),
-            None => Self::Recycle(owner),
+        Some(match slot.next() {
+            Ok(next) => Self::Revise(id, next),
+            Err(_) if id.generation().get() == owner::MAX => Self::Retire(owner),
+            Err(_) => Self::Recycle(owner),
         })
     }
 }
