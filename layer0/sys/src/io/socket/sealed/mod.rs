@@ -12,9 +12,6 @@ use crate::{
     kernel::{self, errno},
 };
 
-use addr::Addr;
-use requests::Deferred;
-
 pub(super) mod requests;
 
 pub(super) fn open<S: errno::Source + ?Sized, E: From<Errno>>(
@@ -189,11 +186,4 @@ pub(super) fn name<S: errno::Source + ?Sized, E: From<Errno>, const PEER: bool>(
         };
         kernel::raw::Status::new(status).try_zero::<S, E>()
     }
-}
-
-pub(super) fn apply<S: errno::Source + ?Sized, E: From<Errno>, const CONNECT: bool>(
-    file: BorrowedFd<'_>,
-    address: Addr<'_>,
-) -> Result<(), E> {
-    Deferred::encoded((), address).apply::<S, E, CONNECT>(file)
 }

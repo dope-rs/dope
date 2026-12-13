@@ -246,7 +246,7 @@ impl<'d, R: sync::Policy> Admission<'d, R> {
         }
         let mut old = None;
         for (index, peer) in observed.peers[..2].iter().enumerate() {
-            if peer.into_std().map_err(Failure::Address)? == *this.removed {
+            if peer.map_err(Failure::Address)? == *this.removed {
                 old = Some(observed.conn[index]);
                 break;
             }

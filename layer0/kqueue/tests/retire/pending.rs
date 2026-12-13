@@ -1,4 +1,3 @@
-
 use crate::common::Failure;
 use crate::common::slots::Slots;
 use dope_kqueue::reactor::watch;

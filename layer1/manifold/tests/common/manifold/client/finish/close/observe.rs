@@ -1,10 +1,10 @@
 use dope_manifold::client::{Destination, app::SendEvents};
 use dope_manifold::network::conn::egress::metadata::Queue;
-use std::{cell::Cell, convert::Infallible, rc::Rc};
+use std::{cell::Cell, convert::Infallible, net::SocketAddr, rc::Rc};
 
 use dope_core::{
+    dope_sys::io::socket::addr,
     driver::{self, route::KeyTag},
-    io::socket,
 };
 use dope_manifold::client::close::Request as _;
 use dope_manifold::{
@@ -34,7 +34,7 @@ use crate::common::manifold::client::{self, Error::Finish, Report, finish::Error
 
 pub struct Events<'d> {
     pub(crate) conn: Vec<conn::Id<'d, KeyTag<0>>>,
-    pub(crate) peers: Vec<socket::Addr>,
+    pub(crate) peers: Vec<Result<SocketAddr, addr::Error>>,
     pub(crate) closed: Vec<(conn::Id<'d, KeyTag<0>>, Reason)>,
     pub(crate) quarantined: Vec<(conn::Id<'d, KeyTag<0>>, usize, usize)>,
     pub(crate) replies: Option<usize>,
@@ -257,7 +257,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, C: Input<E>, E> app::Connected<'w, 'd, W>
         let (_, peer, lifetime, _) = opened.into_parts();
         let mut events = self.log.events.take();
         events.conn.push(lifetime.connection());
-        events.peers.push(peer.into());
+        events.peers.push(peer.into_std());
         self.log.events.set(events);
         self.log.gate.handle().hit();
     }

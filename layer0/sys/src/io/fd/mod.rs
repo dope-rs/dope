@@ -14,10 +14,6 @@ pub enum Output {
 }
 
 impl Output {
-    pub(crate) fn report(self, input: &[u8]) {
-        let _ = sealed::write::<Errno>(self as RawFd, input);
-    }
-
     pub fn metadata<S: errno::Source, E: From<Errno>>(self) -> Result<metadata::Metadata, E> {
         sealed::fstat::<S, E, _>(self as RawFd)
     }

@@ -76,13 +76,8 @@ impl Timer {
 impl Drop for Timer {
     /// `EINVAL` requires an identifier this owner never replaced or deleted.
     fn drop(&mut self) {
-        // SAFETY: self exclusively owns one live identifier and timer_delete
-        // returns zero or -1 with errno.
-        if let Err(cause) = unsafe {
-            kernel::raw::Status::new(libc::timer_delete(self.timer)).try_zero::<Backend, Errno>()
-        } {
-            kernel::Fatal::TimerDelete(cause).terminate();
-        }
+        // SAFETY: self exclusively owns one live identifier.
+        unsafe { libc::timer_delete(self.timer) };
     }
 }
 

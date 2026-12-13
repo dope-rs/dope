@@ -36,11 +36,11 @@ impl<'a> Stream<'a> {
         if let Some(source) = source {
             addr::Internet::from_std::<Backend>(&source)
                 .as_addr()
-                .try_bind::<Backend, Errno>(stream.as_fd())?;
+                .apply::<Backend, { addr::BIND }>(stream.as_fd())?;
         }
         match address
             .as_addr()
-            .try_connect::<Backend, Errno>(stream.as_fd())
+            .apply::<Backend, { addr::CONNECT }>(stream.as_fd())
         {
             Ok(()) => {}
             Err(error) if error == Errno::IN_PROGRESS => {
@@ -133,8 +133,9 @@ impl<'a> Stream<'a> {
         else {
             return Ok(0);
         };
+        let pending = socket::Pending::<()>::message(message);
         self.0.io::<_, true>(|| {
-            message
+            pending
                 .send::<Backend, Errno, { libc::MSG_NOSIGNAL }>(self.as_fd())
                 .map(|count| count.get() as usize)
         })

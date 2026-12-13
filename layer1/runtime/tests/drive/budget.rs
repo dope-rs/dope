@@ -2,7 +2,7 @@ use dope_core::executor::session::PROPAGATE;
 use dope_test::harness::Executor;
 use std::{thread, time};
 
-use crate::common::{runtime::executor::shutdown::budget::*, scenario::rt::QUIC};
+use crate::common::{runtime::executor::shutdown::budget::*, scenario::QUIC};
 
 #[test]
 fn starts_after_call() {

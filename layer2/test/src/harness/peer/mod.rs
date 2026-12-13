@@ -15,7 +15,6 @@ use dope_core::{
         },
         thread,
     },
-    io::socket::install::adopt,
 };
 use dope_runtime::process::control::{Control, Main};
 use fd::AsFd as _;
@@ -50,7 +49,9 @@ pub enum Error {
     Syscall(Errno),
     Create(socket::Create),
     Setup(socket::Setup),
-    Adopt(adopt::Error),
+    StreamKind { actual: i32 },
+    ListenerState { actual: i32 },
+    DatagramKind { actual: i32 },
     Listening(<Backend as option::Source>::Listening),
     Vectors(Bounds),
     Address(addr::Error),
@@ -400,19 +401,19 @@ fn adopt(file: fd::OwnedFd, kind: socket::Kind) -> Result<fd::OwnedFd, Error> {
     match kind {
         socket::Kind::Stream => {
             if !actual.is_stream() {
-                return Err(Error::Adopt(adopt::Error::StreamKind {
+                return Err(Error::StreamKind {
                     actual: actual.raw(),
-                }));
+                });
             }
             if !Backend::is_listening(file.as_fd()).map_err(Error::Listening)? {
-                return Err(Error::Adopt(adopt::Error::ListenerState { actual: 0 }));
+                return Err(Error::ListenerState { actual: 0 });
             }
         }
         socket::Kind::Dgram => {
             if !actual.is_datagram() {
-                return Err(Error::Adopt(adopt::Error::DatagramKind {
+                return Err(Error::DatagramKind {
                     actual: actual.raw(),
-                }));
+                });
             }
         }
     }
@@ -436,7 +437,7 @@ fn bind(address: net::SocketAddr, kind: socket::Kind) -> Result<fd::OwnedFd, Err
         .map_err(Error::Setup)?;
     addr::Internet::from_std::<Backend>(&address)
         .as_addr()
-        .try_bind::<Backend, Errno>(socket.as_fd())?;
+        .apply::<Backend, { addr::BIND }>(socket.as_fd())?;
     if kind == socket::Kind::Stream {
         Backend::listen::<Errno>(socket.as_fd(), socket::BACKLOG)?;
     }

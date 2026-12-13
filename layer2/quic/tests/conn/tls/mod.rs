@@ -1,7 +1,7 @@
 use crate::assert_live;
 use crate::common::peer::udp::{self, recv};
 use crate::common::suite::drive::{Step, WAIT, once, until, wait_for};
-mod auth;
+mod keys;
 
 use crate::common::{
     peer, recovery,

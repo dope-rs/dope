@@ -9,7 +9,7 @@ use dope_sys::{
 };
 
 use crate::io::socket::{
-    Addr, Bind, BindError, Listener, Prepared, StreamSpec, addr::prepared, install::Error,
+    Bind, BindError, Listener, Prepared, StreamSpec, addr::prepared, install::Error,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -69,5 +69,5 @@ impl Bind for Unix {}
 
 const _: () = {
     assert!(size_of::<addr::Unix>() == size_of::<Unix>());
-    assert!(size_of::<Unix>() < size_of::<Addr>());
+    assert!(size_of::<Unix>() < size_of::<addr::Storage<addr::Socklen>>());
 };

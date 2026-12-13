@@ -184,20 +184,17 @@ fn local_slots_reuse() {
 
 #[test]
 fn control_keeps_failure() {
-    use std::{
-        net::{SocketAddr, TcpListener},
-        ops::ControlFlow,
-        os::fd::AsFd as _,
-    };
+    use std::{net::SocketAddr, ops::ControlFlow, os::fd::AsFd as _};
 
-    use crate::common::manifold::listener::Native;
     use dope_core::executor::drive;
+    use dope_core::io::socket;
     use dope_core::{
         Backend, Errno,
         dope_sys::io::socket::{How, Socket as _},
     };
     use dope_manifold::network::listener::{AcceptError, ExecutionError};
     use dope_test::harness::GUARD;
+    use dope_test::harness::server;
 
     let expected = AcceptError::Completion(accept::Failure::Syscall(Errno::INVALID_ARGUMENT));
     for (per_ip, retiring, timeout) in [
@@ -207,10 +204,10 @@ fn control_keeps_failure() {
         (None, false, true),
     ] {
         let bind = SocketAddr::from(([127, 0, 0, 1], 0));
-        let fault = TcpListener::bind(bind).expect("listener address");
-        let addr = fault.local_addr().expect("bound address");
+        let bound = socket::Listener::bind(bind).expect("listener address");
+        let addr = bound.local_addr();
         assert_ne!(addr.port(), 0);
-        let bound = fault.try_clone().expect("listener fault descriptor");
+        let fault = server::Fault::try_dup(&bound).expect("listener fault descriptor");
         let config = config::Prepared {
             connections: Capacity::fixed::<1>(),
             direct_flights: config::Flights::Minimum,
@@ -236,9 +233,9 @@ fn control_keeps_failure() {
             .try_run(&mut reports, |session, domains, seed| {
                 let install = Install::<
                     KeyTag<0>,
-                    Bundle<Native, Identity, Throughput>,
+                    Bundle<Tcp, Identity, Throughput>,
                     _,
-                >::select(config, Identity, Some(Native::Tcp(bound)));
+                >::select(config, Identity, Some(bound));
                 let hash =
                     random::HashState::new(session.driver(), listener::Domain::for_listener(0));
                 let mut watched = listener::Watch::new();

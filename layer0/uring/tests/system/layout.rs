@@ -99,7 +99,7 @@ fn unix_abstract_extent() {
     let socket = Backend::datagram::<Errno>(Domain::Unix).expect("abstract datagram socket");
     address
         .as_addr()
-        .try_bind::<Backend, Errno>(socket.as_fd())
+        .apply::<Backend, { addr::BIND }>(socket.as_fd())
         .expect("bind binary abstract name");
     let mut storage = addr::Storage::empty();
     let local = addr::Addr::local::<Backend, Errno>(socket.as_fd(), &mut storage)

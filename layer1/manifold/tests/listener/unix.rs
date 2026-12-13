@@ -120,7 +120,7 @@ fn serves<N: native::Listen<Unix>>(tag: &str) {
                     expected.set(Some(peer));
                     target
                         .as_addr()
-                        .try_connect::<Backend, Errno>(socket.as_fd())
+                        .apply::<Backend, { addr::CONNECT }>(socket.as_fd())
                         .expect("connect peer");
                     case.reach(&active, active.hits() + 1);
                     assert!(expected.take().is_none());
@@ -242,7 +242,7 @@ fn rejects_peer_family() {
     let mut setup =
         Listener::<Delivery<Borrowed, false, true>, Native>::new::<1>(Default::default())
             .per_ip(PerIp::fixed::<1>());
-    setup.bound = Some(Native::Unix(bound, local));
+    setup.bound = Some((bound, local));
     let wire = wire::Probe::new(Mode::FailOnEof);
     let app = Probe::<false> {
         wire: &wire,

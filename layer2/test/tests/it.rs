@@ -1,4 +1,4 @@
 pub mod common;
-mod isolated;
 mod harness;
+mod isolated;
 mod network;

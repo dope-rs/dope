@@ -37,7 +37,7 @@ const _: () = {
 /// A CPU proven present in a native affinity discovery result.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[repr(transparent)]
-pub struct Cpu(affinity::raw::Cpu);
+pub struct Cpu(affinity::Cpu);
 
 impl Cpu {
     pub fn current() -> Result<

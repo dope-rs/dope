@@ -3,7 +3,7 @@ use std::{cell::Cell, convert::Infallible, mem::ManuallyDrop};
 use dope_core::driver::{schedule::clock::Clock, settings};
 use dope_core::executor::{boot, root};
 
-use crate::common::scenario::app::Empty;
+use crate::common::scenario::Empty;
 
 pub mod stages;
 

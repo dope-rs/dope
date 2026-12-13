@@ -37,6 +37,7 @@ use std::{net::SocketAddr, time::Duration};
 
 mod backing;
 mod duplex;
+mod shared;
 mod slot;
 mod terminal;
 

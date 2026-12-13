@@ -6,9 +6,10 @@ use std::{
 
 use crate::{
     Errno,
-    io::{
-        socket,
-        socket::option::{Kind, Value},
+    io::socket::{
+        self,
+        option::{Kind, Value},
+        sealed,
     },
     kernel::errno,
 };
@@ -30,12 +31,7 @@ pub trait Source: errno::Source {
             assert!(mem::offset_of!(libc::linger, l_onoff) == 0);
             assert!(mem::offset_of!(libc::linger, l_linger) == size_of::<libc::c_int>());
         }
-        socket::sealed::set_option::<Self, E, 2>(
-            file.as_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_LINGER,
-            &[1, 0],
-        )
+        sealed::set_option::<Self, E, 2>(file.as_fd(), libc::SOL_SOCKET, libc::SO_LINGER, &[1, 0])
     }
 
     /// Observes the socket type of one adopted descriptor.
@@ -45,7 +41,7 @@ pub trait Source: errno::Source {
 
     /// Clears the pending socket error and returns its positive errno, if any.
     fn take_error(file: BorrowedFd<'_>) -> Result<Option<Errno>, Errno> {
-        let error = socket::sealed::get_option::<Self, Errno, { libc::SO_ERROR }>(file)?;
+        let error = sealed::get_option::<Self, Errno, { libc::SO_ERROR }>(file)?;
         Ok(NonZero::new(error).map(Errno))
     }
 
@@ -70,7 +66,7 @@ pub trait Source: errno::Source {
     fn get_option<const OPTION: libc::c_int, E: From<Errno>>(
         file: BorrowedFd<'_>,
     ) -> Result<libc::c_int, E> {
-        socket::sealed::get_option::<Self, E, OPTION>(file)
+        sealed::get_option::<Self, E, OPTION>(file)
     }
 
     fn set_option<E: From<Errno>>(
@@ -79,7 +75,7 @@ pub trait Source: errno::Source {
         option: libc::c_int,
         value: &libc::c_int,
     ) -> Result<(), E> {
-        socket::sealed::set_option::<Self, E, 1>(file, level, option, array::from_ref(value))
+        sealed::set_option::<Self, E, 1>(file, level, option, array::from_ref(value))
     }
 
     fn option(kind: Kind) -> (libc::c_int, libc::c_int) {
@@ -100,7 +96,7 @@ pub trait Source: errno::Source {
 
     fn get<E: From<Errno>>(fd: fd::BorrowedFd<'_>, kind: Kind) -> Result<libc::c_int, E> {
         let (level, name) = Self::option(kind);
-        socket::sealed::read_option::<Self, E>(fd, level, name)
+        sealed::read_option::<Self, E>(fd, level, name)
     }
 
     fn set(fd: fd::BorrowedFd<'_>, kind: Kind, value: &Value) -> Result<(), Errno> {

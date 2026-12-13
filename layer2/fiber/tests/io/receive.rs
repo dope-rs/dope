@@ -1,3 +1,4 @@
+use crate::common::First;
 use dope::{
     core::driver::settings::Receive,
     core::executor::session::PROPAGATE,
@@ -8,7 +9,6 @@ use dope_core::driver::route::KeyTag;
 use dope_fiber::session::Drive as _;
 use dope_test::harness::{Executor, GUARD, scenario};
 use dope_test::turn::Reach as _;
-use crate::common::First;
 
 use dope::core::driver::route::table::conn::Capacity;
 use dope::core::driver::route::{FrameworkTag, Tag, kind};

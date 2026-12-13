@@ -5,11 +5,7 @@ use dope_core::dope_sys::io::reactor::{
 };
 use dope_core::io::event::Dispatch;
 use std::{
-    cell::Cell,
-    marker::PhantomData,
-    mem::MaybeUninit,
-    net::{SocketAddr, TcpListener},
-    ops::ControlFlow,
+    cell::Cell, marker::PhantomData, mem::MaybeUninit, net::SocketAddr, ops::ControlFlow,
     option::IntoIter,
 };
 
@@ -255,10 +251,7 @@ impl event::Report for Exhaustion<'_> {
     }
 }
 
-pub enum Native {
-    Tcp(TcpListener),
-    Unix(socket::Listener<socket::Unix>, SocketAddr),
-}
+pub struct Native;
 
 impl dope_net::Transport for Native {
     type Addr = SocketAddr;
@@ -272,7 +265,7 @@ impl dope_net::Transport for Native {
 
 impl dope_net::Listen for Native {
     type ListenerConfig = <Tcp as dope_net::Listen>::ListenerConfig;
-    type BoundListener = Self;
+    type BoundListener = (socket::Listener<socket::Unix>, SocketAddr);
 
     fn bind<'d>(
         driver: &mut driver::Local<'d>,
@@ -286,12 +279,10 @@ impl dope_net::Listen for Native {
 
     fn adopt<'d>(
         driver: &mut driver::Local<'d>,
-        bound: Self,
+        (fd, local): Self::BoundListener,
     ) -> Result<(Descriptor<'d>, SocketAddr), dope_net::BindingError> {
-        match bound {
-            Self::Tcp(fd) => Install::adopt_stream(driver, fd.into()),
-            Self::Unix(fd, local) => Install::adopt_bound(driver, fd).map(|(fd, _)| (fd, local)),
-        }
-        .map_err(dope_net::BindingError::Bootstrap)
+        Install::adopt_bound(driver, fd)
+            .map(|(fd, _)| (fd, local))
+            .map_err(dope_net::BindingError::Bootstrap)
     }
 }

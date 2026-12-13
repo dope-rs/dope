@@ -30,14 +30,12 @@ pub const STACK_MIN: usize = libc::PTHREAD_STACK_MIN;
 
 /// Native thread services and their backend-specific signal and timer owners.
 pub trait Thread: errno::Source {
-    type Cpus: DoubleEndedIterator<Item = affinity::raw::Cpu>
-        + ExactSizeIterator
-        + iter::FusedIterator;
+    type Cpus: DoubleEndedIterator<Item = affinity::Cpu> + ExactSizeIterator + iter::FusedIterator;
     type Timer: crate::Timer;
     type Receiver: signal::Receiver;
 
     fn current() -> Result<Self::Cpus, affinity::Error>;
-    fn bind(cpu: affinity::raw::Cpu) -> Result<(), affinity::Error>;
+    fn bind(cpu: affinity::Cpu) -> Result<(), affinity::Error>;
 
     /// Returns hardware admission, or None when the operating system must be queried.
     fn crc32() -> Option<bool> {

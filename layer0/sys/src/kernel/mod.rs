@@ -1,6 +1,4 @@
-use std::{marker, mem, num, process};
-
-use crate::io::fd;
+use std::{marker, mem, num};
 
 pub use source::Source;
 
@@ -49,20 +47,3 @@ const _: () = {
     assert!(mem::size_of::<Errno<()>>() == mem::size_of::<i32>());
     assert!(mem::size_of::<Result<(), Errno<()>>>() == mem::size_of::<i32>());
 };
-
-/// Native failures that prevent releasing worker or driver storage, or an armed watchdog.
-#[derive(Debug)]
-pub enum Fatal {
-    Join(crate::Errno),
-    TimerDelete(crate::Errno),
-}
-
-impl Fatal {
-    /// Stops before workers, kernel borrows, or live watchdogs can outlive their owners.
-    #[cold]
-    pub fn terminate(self) -> ! {
-        let message = format!("fatal native: {self:?}\n");
-        fd::Output::Stderr.report(message.as_bytes());
-        process::abort()
-    }
-}

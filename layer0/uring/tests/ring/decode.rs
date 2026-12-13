@@ -1,4 +1,3 @@
-
 use std::{mem, num};
 
 use dope_sys::{
@@ -32,12 +31,17 @@ fn control_word() {
     let key = num::NonZero::<u64>::MIN;
     assert!(matches!(Token::flight(key).decode(), Decoded::Flight(found) if found == key));
     let decode = <Token as complete::Token>::decode;
-    for tag in [245_u64, 246, 247] {
+    for tag in [245_u64, 247] {
         let token = decode((tag << 56) | key.get());
         assert!(matches!(token.decode(), Decoded::Flight(found) if found == key));
         assert!(matches!(decode(tag << 56).decode(), Decoded::Invalid));
     }
-    for raw in [(248_u64 << 56) | key.get(), (249_u64 << 56) | (1_u64 << 24)] {
+    for raw in [
+        246_u64 << 56,
+        (246_u64 << 56) | key.get(),
+        (248_u64 << 56) | key.get(),
+        (249_u64 << 56) | (1_u64 << 24),
+    ] {
         assert!(matches!(decode(raw).decode(), Decoded::Invalid));
     }
     assert!(

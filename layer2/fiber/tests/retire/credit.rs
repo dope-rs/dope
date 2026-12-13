@@ -8,7 +8,6 @@ use dope_test::{harness::Executor, reclaim::Events};
 use o3::base::cell::region;
 use std::task::Poll;
 
-
 use crate::common::storage::replies::{
     builds::{SCALAR, Scalar},
     support::{self, Cause, Counted, Drops, Maintenance, Setup},

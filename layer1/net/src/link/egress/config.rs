@@ -64,8 +64,9 @@ impl Config {
     /// Maximum non-empty fixed-size chunks admitted by both credit axes.
     pub const fn chunks(self, bytes: transfer::NonZero) -> Option<NonZero<u32>> {
         let bytes = bytes.into_nonzero().get();
-        let entries = self.entries().raw();
-        let resident = self.bytes().raw() / bytes;
+        let credit = self.available(self.reserved());
+        let entries = credit.entries().raw();
+        let resident = credit.resident().raw() / bytes;
         let chunks = if entries < resident {
             entries
         } else {

@@ -1,5 +1,9 @@
 use std::{cell::Cell, convert::Infallible, pin, ptr};
 
+use crate::common::{
+    runtime::topology::{PROFILE_CONFIG, stages},
+    scenario::{QUIC, Shutdown},
+};
 use dope_core::{
     executor::{
         drive::clock::Wall,
@@ -9,10 +13,6 @@ use dope_core::{
     topology::lending,
 };
 use dope_test::harness::Executor;
-use crate::common::{
-    runtime::topology::{PROFILE_CONFIG, stages},
-    scenario::rt::{QUIC, Shutdown},
-};
 
 #[test]
 fn drains_after_client_drop() {

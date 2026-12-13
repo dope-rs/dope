@@ -3,7 +3,7 @@ use dope_sys::thread::Join;
 use dope_sys::thread::signal::{Acquire, Error, Source};
 use dope_test::harness::scenario::process::Entry;
 
-use crate::common::rt::thread::STACK;
+use crate::common::thread::STACK;
 
 pub(crate) struct Policy;
 

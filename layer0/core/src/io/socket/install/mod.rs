@@ -1,14 +1,13 @@
-pub mod adopt;
 pub mod receive;
 pub mod slot;
 
 mod error;
 
-use std::{cell::Cell, mem, net, os::fd};
+use std::{mem, net, os::fd};
 
 use dope_sys::{
-    Errno, engine,
-    io::socket::{Kind, Prepare, Setup, addr, option, route::Source},
+    engine,
+    io::socket::{Kind, Prepare, addr, option, route::Source},
 };
 pub use error::Error;
 use fd::AsFd as _;
@@ -36,39 +35,8 @@ pub enum Operation {
     NoDelay,
     Bind,
     Listen,
-    Validate,
     Duplicate,
     SendBuffer,
-}
-
-/// A prepared listener lent exclusively to one driver generation at a time.
-pub struct Retained<F: socket::Prepared> {
-    file: Cell<<crate::Backend as Prepare>::Handle>,
-    local: F::Local,
-}
-
-impl<F: socket::Prepared> Retained<F> {
-    pub fn try_new(listener: socket::Listener<F>) -> Result<Self, Setup> {
-        let (file, local) = listener.into_parts();
-        Ok(Self {
-            file: Cell::new(crate::Backend::prepare(file)?),
-            local,
-        })
-    }
-
-    pub fn install<'d>(
-        &'d mut self,
-        driver: &mut driver::Local<'d>,
-    ) -> Result<(Descriptor<'d>, F::Local), Error> {
-        let entry = reserve(driver)?;
-        let file = self.file.get_mut();
-        let handle = lease(file.as_fd())?;
-        Ok((entry.install(handle)?, self.local))
-    }
-}
-
-fn lease(file: fd::BorrowedFd<'_>) -> Result<<crate::Backend as Source>::Lease<'_>, Error> {
-    crate::Backend::try_lease(file).map_err(|errno| Error::syscall(Operation::Duplicate, errno))
 }
 
 pub struct Install<'borrow, 'd> {
@@ -130,26 +98,6 @@ pub(in crate::io::socket) fn listening<A: socket::Bind<P>, P>(
 }
 
 impl<'d> Install<'_, 'd> {
-    fn adopt(file: fd::OwnedFd, kind: Kind) -> Result<socket::Handle, Error> {
-        let handle = socket::Handle::new(crate::Backend::adopt(file).map_err(Error::Setup)?);
-        let actual =
-            crate::Backend::kind::<Errno>(handle.owned().as_fd()).map_err(Error::validate)?;
-        match kind {
-            Kind::Stream if !actual.is_stream() => {
-                return Err(Error::Adopt(adopt::Error::StreamKind {
-                    actual: actual.raw(),
-                }));
-            }
-            Kind::Dgram if !actual.is_datagram() => {
-                return Err(Error::Adopt(adopt::Error::DatagramKind {
-                    actual: actual.raw(),
-                }));
-            }
-            Kind::Stream | Kind::Dgram => {}
-        }
-        Ok(handle)
-    }
-
     fn inet(
         handle: socket::Handle,
     ) -> Result<(<crate::Backend as Prepare>::Handle, net::SocketAddr), Error> {
@@ -205,36 +153,15 @@ impl<'d> Install<'_, 'd> {
         Ok((fd, local))
     }
 
-    pub fn adopt_stream(
-        driver: &mut driver::Local<'d>,
-        fd: fd::OwnedFd,
-    ) -> Result<(Descriptor<'d>, net::SocketAddr), Error> {
-        let entry = reserve(driver)?;
-        let handle = Self::adopt(fd, Kind::Stream)?;
-        if !crate::Backend::is_listening(handle.owned().as_fd()).map_err(Error::Listening)? {
-            return Err(Error::Adopt(adopt::Error::ListenerState { actual: 0 }));
-        }
-        let (file, local) = Self::inet(handle)?;
-        Ok((entry.install(file)?, local))
-    }
-
     /// Installs an owned listener without rechecking its established socket role.
     pub fn adopt_bound<F: socket::Prepared>(
         driver: &mut driver::Local<'d>,
         listener: socket::Listener<F>,
     ) -> Result<(Descriptor<'d>, F::Local), Error> {
         let entry = reserve(driver)?;
-        let listener = Retained::try_new(listener).map_err(Error::Setup)?;
-        Ok((entry.install(listener.file.into_inner())?, listener.local))
-    }
-
-    pub fn adopt_udp(
-        driver: &mut driver::Local<'d>,
-        fd: fd::OwnedFd,
-    ) -> Result<(Datagram<'d>, net::SocketAddr), Error> {
-        let reserved = reserve_datagram(driver)?;
-        let handle = Self::adopt(fd, Kind::Dgram)?;
-        Install::datagram(reserved, Self::inet(handle)?)
+        let (file, local) = listener.into_parts();
+        let handle = crate::Backend::prepare(file).map_err(Error::Setup)?;
+        Ok((entry.install(handle)?, local))
     }
 
     /// Installs a routed datagram lease with its established socket role.
@@ -244,7 +171,9 @@ impl<'d> Install<'_, 'd> {
     ) -> Result<(Datagram<'d>, net::SocketAddr), Error> {
         let reserved = reserve_datagram(driver)?;
         let (file, local) = socket.into_parts();
-        Install::datagram(reserved, (lease(file)?, local))
+        let lease = crate::Backend::try_lease(file)
+            .map_err(|errno| Error::syscall(Operation::Duplicate, errno))?;
+        Install::datagram(reserved, (lease, local))
     }
 
     pub fn bind_udp<const UNFRAGMENTED: bool>(

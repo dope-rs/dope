@@ -36,7 +36,7 @@ impl Loopback {
         let client = Backend::socket(socket::Domain::Inet4.raw(), socket::Kind::Stream.raw())?;
         self.storage
             .as_addr()
-            .try_connect::<Backend, Errno>(client.as_fd())?;
+            .apply::<Backend, { addr::CONNECT }>(client.as_fd())?;
         Ok(client)
     }
 }

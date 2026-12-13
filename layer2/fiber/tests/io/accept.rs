@@ -184,10 +184,7 @@ fn accept_exhaustion() {
 
 #[test]
 fn completion_failure() {
-    use std::{
-        net::{SocketAddr, TcpListener},
-        os::fd::AsFd as _,
-    };
+    use std::{net::SocketAddr, os::fd::AsFd as _};
 
     use dope::manifold::network::listener::AcceptError;
     use dope_core::{
@@ -198,10 +195,12 @@ fn completion_failure() {
     use dope_fiber::net::server::accept::Error;
     use dope_test::turn;
 
-    use common::network::accept::{Native, NativeReport};
+    use common::network::accept::NativeReport;
+    use dope_test::harness::server;
 
-    let fault = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("listener address");
-    let bound = fault.try_clone().expect("listener fault descriptor");
+    let bound =
+        socket::Listener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("listener address");
+    let fault = server::Fault::try_dup(&bound).expect("listener fault descriptor");
     let plan = Plan::new(Capacity::fixed::<1>());
     let reports = NativeReport::default();
     let setup = Needs::from_tree(&plan)
@@ -216,7 +215,7 @@ fn completion_failure() {
                 .expect("listener port");
             {
                 let watch = Watch::new();
-                let listener = Listener::<KeyTag<0>, Native, Identity, _>::adopt(
+                let listener = Listener::<KeyTag<0>, Tcp, Identity, _>::adopt(
                     &storage,
                     Config {
                         direct_flights: 0.into(),

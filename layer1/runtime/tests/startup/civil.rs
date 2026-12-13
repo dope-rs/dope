@@ -1,9 +1,9 @@
 use std::time::Duration;
 
-use dope_test::setup::Clock;
-use dope_runtime::civil::{Error, Source as _};
-use o3::base::time::{Offset, Shift, Unix};
 use crate::common::civil::Source;
+use dope_runtime::civil::{Error, Source as _};
+use dope_test::setup::Clock;
+use o3::base::time::{Offset, Shift, Unix};
 
 #[test]
 fn anchor_projects_elapsed() {

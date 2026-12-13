@@ -1,4 +1,3 @@
-
 use std::mem;
 
 use dope_sys::{

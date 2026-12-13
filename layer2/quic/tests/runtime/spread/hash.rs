@@ -1,9 +1,9 @@
 use crate::{
+    common::{peer, retry::BIND},
     runtime::spread::{
         Binding, Checkpoints, PLAIN, Redirect, SECRET, Setup, Tokens, address, group, initial,
         settled, silent, socket,
     },
-    common::{peer, retry::BIND},
 };
 use dope_quic::runtime::routing;
 use o3::mem::raw::Storage;

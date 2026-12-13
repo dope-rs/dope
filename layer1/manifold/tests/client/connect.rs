@@ -6,7 +6,6 @@ use dope_core::{
         settings::{self, claim},
     },
     executor::{drive, session::PROPAGATE},
-    io::socket,
 };
 use dope_manifold::{
     app::env::Bundle,
@@ -283,7 +282,7 @@ fn owned_plan_reused() {
     let resolves = Rc::new(Cell::new(0));
     let ready_g = LocalGate::new();
     let ready = ready_g.handle();
-    let peers = Trace::<socket::Addr, 4>::new();
+    let peers = Trace::new();
     let wire = DeferredWire::default();
     let audit = Rc::new(Report::default());
 
@@ -334,13 +333,8 @@ fn owned_plan_reused() {
     assert_eq!(ready.hits(), 1);
     assert_eq!(wire.opens(), 2);
     assert_eq!(resolves.get(), 1);
-    assert!(
-        peers
-            .values()
-            .expect("recorded observations")
-            .iter()
-            .copied()
-            .map(|peer| peer.into_std().expect("TCP peer address"))
-            .eq([address])
+    assert_eq!(
+        &*peers.values().expect("recorded observations"),
+        &[Ok(address)]
     );
 }

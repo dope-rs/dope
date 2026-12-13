@@ -1,7 +1,6 @@
-use std::{mem::MaybeUninit, os::fd::BorrowedFd, ptr};
+use std::{mem::MaybeUninit, ptr};
 
 use o3::{
-    base::num::bounded,
     buffer::{
         bytes::bounded::{MAX, Value},
         segments::scatter,
@@ -9,10 +8,7 @@ use o3::{
     depot::{Bounds, array},
 };
 
-use crate::{
-    Errno,
-    io::socket::{self, Socket, addr},
-};
+use crate::io::socket::{Socket, addr};
 
 pub mod source;
 
@@ -112,13 +108,6 @@ const _: () = {
 impl<'a> Message<'a> {
     pub fn header(self) -> &'a Header {
         self.0
-    }
-
-    pub fn send<S: Socket, E: From<Errno>, const FLAGS: libc::c_int>(
-        self,
-        file: BorrowedFd<'_>,
-    ) -> Result<bounded::raw::U32<0, { i32::MAX as u32 }>, E> {
-        socket::Pending::<()>::message(self).send::<S, E, FLAGS>(file)
     }
 
     pub fn from_vectors<S: Socket, const N: usize>(

@@ -200,7 +200,7 @@ impl<S: Socket> Fresh<S> {
     }
 
     pub fn bind(&self, address: addr::Addr<'_>) -> Result<(), Errno> {
-        address.try_bind::<S, Errno>(self.fd.as_fd())
+        address.apply::<S, { addr::BIND }>(self.fd.as_fd())
     }
 
     pub fn listen(&self) -> Result<(), Errno> {

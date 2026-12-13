@@ -236,14 +236,7 @@ fn next_endpoint_connects() {
         }
         log.assert_idle();
         let observed = log.finish();
-        assert!(
-            observed
-                .peers
-                .iter()
-                .copied()
-                .map(|peer| peer.into_std().expect("TCP peer address"))
-                .eq([good])
-        );
+        assert_eq!(observed.peers, [Ok(good)]);
     });
 }
 

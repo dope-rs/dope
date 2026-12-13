@@ -3,7 +3,6 @@ use std::{cell::Cell, pin::Pin, rc::Rc};
 use dope_core::{driver::route::Id, executor::raw::App};
 use dope_test::harness::observe::{Error, Trace};
 
-
 #[test]
 fn excludes_completions() {
     let trace = Trace::<_, 1>::new();

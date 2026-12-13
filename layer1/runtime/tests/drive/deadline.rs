@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use crate::common::{
     runtime::executor::client::{Alarm, App, Immediate, Pending},
-    scenario::rt::QUIC,
+    scenario::QUIC,
 };
 use dope_core::executor::drive;
 use dope_test::harness::{Executor, scenario::TIMEOUT};

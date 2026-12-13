@@ -1,15 +1,11 @@
-pub mod recovery;
-
-pub mod retry;
-
-pub mod receive;
-
 pub mod peer;
 pub mod protocol;
-pub mod suite;
-
+pub mod receive;
+pub mod recovery;
+pub mod retry;
 pub mod routing;
 pub mod runtime;
+pub mod suite;
 
 use dope::core::driver::route::{Identity, KeyTag};
 use dope::core::ring::{Engine, Spec};

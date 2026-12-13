@@ -1,3 +1,3 @@
-pub mod cases;
+pub mod answers;
 pub mod failure;
 pub mod server;

@@ -182,13 +182,13 @@ impl kernel::Source for Backend {
 impl Thread for Backend {
     type Timer = convert::Infallible;
     type Receiver = sealed::Receiver;
-    type Cpus = iter::Empty<affinity::raw::Cpu>;
+    type Cpus = iter::Empty<affinity::Cpu>;
 
     fn current() -> Result<Self::Cpus, affinity::Error> {
         Err(affinity::Error::DiscoveryUnsupported)
     }
 
-    fn bind(cpu: affinity::raw::Cpu) -> Result<(), affinity::Error> {
+    fn bind(cpu: affinity::Cpu) -> Result<(), affinity::Error> {
         Err(affinity::Error::BindingUnsupported { cpu })
     }
 }

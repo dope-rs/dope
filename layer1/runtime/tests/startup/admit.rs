@@ -1,5 +1,6 @@
 use std::cell::Cell;
 
+use crate::common::runtime::topology::{Admission, PROFILE_CONFIG, Profile};
 use dope_core::executor::drive;
 use dope_core::{
     Errno,
@@ -21,7 +22,6 @@ use dope_test::{
 };
 use o3::depot::arena::slab::Vacancy;
 use socket::Prepared as _;
-use crate::common::runtime::topology::{Admission, PROFILE_CONFIG, Profile};
 
 type Route = KeyTag<ROUTE>;
 

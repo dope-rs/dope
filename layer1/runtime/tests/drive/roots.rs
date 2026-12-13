@@ -10,7 +10,7 @@ use o3::base::time::Positive;
 
 use crate::common::{
     runtime::executor::shutdown::{Count, DrainProbe, roots::*},
-    scenario::rt::{QUIC, Shutdown},
+    scenario::{QUIC, Shutdown},
 };
 
 #[test]

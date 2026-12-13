@@ -139,7 +139,7 @@ impl<T: Copy> Deferred<T> {
         Self::encoded(slot, address)
     }
 
-    pub(super) fn encoded(slot: T, address: Addr<'_>) -> Self {
+    pub(in crate::io::socket) fn encoded(slot: T, address: Addr<'_>) -> Self {
         let (address, length) = address.parts();
         Self {
             slot,

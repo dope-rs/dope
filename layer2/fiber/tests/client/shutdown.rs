@@ -4,7 +4,6 @@ use dope_fiber::session::Drive as _;
 use dope_fiber::task::{PollFn, Task, context::Continue};
 use dope_test::harness::{Executor, peer::TcpScript, scenario};
 
-
 use std::{array, task::Poll};
 
 use dope::core::driver::route::Id;

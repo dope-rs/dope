@@ -3,7 +3,7 @@ use std::{mem::MaybeUninit, net, os::fd::AsFd as _, time};
 use dope_kqueue::Backend;
 use dope_sys::{
     Errno,
-    io::socket::{addr, msg, msg::source::Source as _},
+    io::socket::{Pending, addr, msg, msg::source::Source as _},
 };
 use o3::buffer::bytes::bounded::Value;
 
@@ -51,8 +51,7 @@ fn sends_selected_source() {
         let mut builder = msg::Builder::new(&mut header);
         builder.name(address.as_addr());
         builder.control(control.as_ref());
-        builder
-            .finish(&mut vector, &bytes)
+        Pending::<()>::message(builder.finish(&mut vector, &bytes))
             .send::<Backend, Errno, 0>(sender.as_fd())
             .expect("send selected source");
         let mut output = [0u8];

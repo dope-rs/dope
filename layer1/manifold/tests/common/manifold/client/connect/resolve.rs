@@ -2,6 +2,7 @@ use dope_manifold::network::conn::egress::metadata::Queue;
 use std::{cell::Cell, net::SocketAddr, rc::Rc};
 
 use dope_core::{
+    dope_sys::io::socket::addr,
     driver::{self, route::KeyTag},
     io::socket::{self, option},
 };
@@ -48,7 +49,7 @@ impl Transport for Net {
 
 pub struct State<'test> {
     pub(crate) ready: LocalGateRef<'test>,
-    pub(crate) peers: &'test Trace<socket::Addr, 4>,
+    pub(crate) peers: &'test Trace<Result<SocketAddr, addr::Error>, 4>,
 }
 
 impl<'d> app::Prepare<'d, (), Shared> for &Case<State<'_>> {
@@ -88,7 +89,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Connected<'w, 'd, W> for Case<State<'_
         _: &mut driver::Local<'d>,
     ) {
         let (_, peer, _, _) = active.into_parts();
-        self.state.peers.record(peer.into());
+        self.state.peers.record(peer.into_std());
         self.state.ready.hit();
     }
 }

@@ -314,13 +314,8 @@ struct Handle(libc::pthread_t, ThreadBound);
 impl Drop for Handle {
     fn drop(&mut self) {
         // SAFETY: successful spawn created this unique joinable handle, retained
-        // by its creating thread. pthread_join returns zero or a positive error
-        // code, which is checked before the owner can reclaim worker storage.
-        if let Err(cause) = unsafe {
-            kernel::raw::Status::new(libc::pthread_join(self.0, ptr::null_mut())).try_direct()
-        } {
-            kernel::Fatal::Join(cause).terminate()
-        }
+        // by its creating thread.
+        unsafe { libc::pthread_join(self.0, ptr::null_mut()) };
     }
 }
 

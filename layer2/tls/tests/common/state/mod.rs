@@ -12,4 +12,4 @@ pub(crate) fn name<'a>() -> ServerName<'a> {
 
 pub(crate) const SEED: [u8; 32] = [0x3c; 32];
 
-pub mod certs;
+pub mod keys;

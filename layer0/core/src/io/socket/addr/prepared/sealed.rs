@@ -18,10 +18,5 @@ pub trait Open<P>: Sealed {
 
     fn admit(policy: &P) -> Result<Self::Tuning, Error>;
 
-    fn tune(
-        &self,
-        fd: fd::BorrowedFd<'_>,
-        policy: &P,
-        tuning: Self::Tuning,
-    ) -> Result<(), Error>;
+    fn tune(&self, fd: fd::BorrowedFd<'_>, policy: &P, tuning: Self::Tuning) -> Result<(), Error>;
 }

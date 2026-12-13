@@ -3,14 +3,14 @@ use std::{
     hash::{BuildHasher, Hasher as _},
 };
 
-use dope_runtime::random::Entropy;
-use dope_test::harness::Executor;
 use dope_core::driver::Seed;
 use dope_runtime::random;
+use dope_runtime::random::Entropy;
+use dope_test::harness::Executor;
 
 use crate::common::{
     random::{HASH_DOMAIN, HASH_INPUT, Purpose},
-    scenario::rt::QUIC,
+    scenario::QUIC,
 };
 
 #[test]

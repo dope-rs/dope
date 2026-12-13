@@ -1,7 +1,7 @@
+use crate::common::First;
 use crate::common::poll::{Probe as _, Yield};
 use dope::core::dope_sys::io::reactor::event::Reclaimed;
 use dope::core::executor::session::PROPAGATE;
-use crate::common::First;
 
 use std::{
     cell::Cell,

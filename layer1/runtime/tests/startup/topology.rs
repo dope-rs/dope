@@ -1,5 +1,12 @@
 use std::{cell::Cell, convert::Infallible, time::Instant};
 
+use crate::common::{
+    runtime::{
+        executor::storage::Pinned,
+        topology::{PROFILE_CONFIG, YieldOnce},
+    },
+    scenario::Empty,
+};
 use dope_core::{
     driver::route::Route,
     executor::session::{Install, PROPAGATE},
@@ -7,13 +14,6 @@ use dope_core::{
 use dope_test::{
     harness::{Executor, scenario::TIMEOUT},
     setup::Value,
-};
-use crate::common::{
-    runtime::{
-        executor::storage::Pinned,
-        topology::{PROFILE_CONFIG, YieldOnce},
-    },
-    scenario::app::Empty,
 };
 
 #[test]

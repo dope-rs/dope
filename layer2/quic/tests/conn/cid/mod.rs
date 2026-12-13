@@ -104,7 +104,8 @@ fn hash_rotation() {
                             let wire = peer
                                 .receive(packet, &active, remote, None)
                                 .expect("peer input")?;
-                            let (number, body) = peer.open(wire).expect("authenticated output").into_bound();
+                            let (number, body) =
+                                peer.open(wire).expect("authenticated output").into_bound();
                             let mut next = None;
                             for item in Frames::new(body.as_slice()) {
                                 if let Item::NewCid {
@@ -198,7 +199,8 @@ fn ack_recycles_cids() {
                                 };
                                 let target: [u8; 8] =
                                     wire[1..9].try_into().expect("destination CID");
-                                let (number, body) = peer.open(wire).expect("authenticated output").into_bound();
+                                let (number, body) =
+                                    peer.open(wire).expect("authenticated output").into_bound();
                                 for item in Frames::new(body.as_slice()) {
                                     let frame = item.expect("native frame");
                                     if let Item::Retire(sequence) = frame {

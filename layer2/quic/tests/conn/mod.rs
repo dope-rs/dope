@@ -1,8 +1,8 @@
 mod bounds;
+mod buffer;
 mod cid;
-mod config;
 mod life;
-mod params;
+mod param;
 mod path;
 mod resume;
 mod tls;

@@ -1,5 +1,5 @@
-pub mod common;
 mod client;
+pub mod common;
 
 use dope_test::alloc::Tracker;
 

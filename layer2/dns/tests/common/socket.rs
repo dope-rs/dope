@@ -15,7 +15,9 @@ pub(super) fn bind() -> Result<(SocketAddr, OwnedFd, OwnedFd), Error> {
             Backend::open(socket::Domain::Inet4, socket::Kind::Stream).map_err(Error::Create)?,
         );
         let address = addr::Internet::from_std::<Backend>(&(Ipv4Addr::LOCALHOST, 0).into());
-        address.as_addr().try_bind::<Backend, Errno>(tcp.as_fd())?;
+        address
+            .as_addr()
+            .apply::<Backend, { addr::BIND }>(tcp.as_fd())?;
         Backend::listen::<Errno>(tcp.as_fd(), socket::BACKLOG)?;
         let address = addr::Addr::local::<Backend, Errno>(tcp.as_fd(), &mut addr::Storage::empty())
             .map_err(Error::Local)?
@@ -26,7 +28,7 @@ pub(super) fn bind() -> Result<(SocketAddr, OwnedFd, OwnedFd), Error> {
         );
         match addr::Internet::from_std::<Backend>(&address)
             .as_addr()
-            .try_bind::<Backend, Errno>(udp.as_fd())
+            .apply::<Backend, { addr::BIND }>(udp.as_fd())
         {
             Ok(()) => return Ok((address, tcp, udp)),
             Err(error) if error.code().get() == libc::EADDRINUSE && attempt != 31 => {}

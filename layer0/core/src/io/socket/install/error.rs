@@ -2,12 +2,12 @@ use std::num;
 
 use dope_sys::{
     Errno,
-    io::socket::{Create, Origin, Setup, addr, option},
+    io::socket::{Create, Origin, Setup, addr},
 };
 
 use crate::io::{
     socket,
-    socket::install::{Operation, adopt, receive, slot},
+    socket::install::{Operation, receive, slot},
 };
 
 /// Exact bootstrap failure with typed validation and numeric OS causes.
@@ -15,8 +15,6 @@ use crate::io::{
 pub enum Error {
     Slot(slot::Error),
     Receive(receive::Error),
-    Adopt(adopt::Error),
-    Listening(<crate::Backend as option::Source>::Listening),
     FastOpen(num::NonZero<i32>),
     Address(addr::Error),
     LocalAddress(addr::Local<Errno>),
@@ -40,10 +38,6 @@ impl Error {
             Origin::Socket(errno) => Self::syscall(Operation::Socket, errno),
             Origin::Setup(error) => Self::Setup(error),
         }
-    }
-
-    pub(crate) const fn validate(fault: dope_sys::Errno) -> Self {
-        Self::syscall(Operation::Validate, fault)
     }
 
     pub(crate) fn reuse((reuse, errno): (socket::Reuse, dope_sys::Errno)) -> Self {

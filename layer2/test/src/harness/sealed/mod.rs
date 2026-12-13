@@ -1,9 +1,14 @@
 use crate::harness::scenario::process::Entry;
 use dope_core::{Backend, Errno, dope_sys::kernel::errno::Source as _};
+use std::os::fd::{OwnedFd, RawFd};
 
 pub(super) mod action;
 pub(super) mod native;
 pub(super) mod request;
+
+unsafe extern "C" {
+    pub(super) safe fn dup(fd: RawFd) -> Option<OwnedFd>;
+}
 
 pub(super) fn on_exit<E: Entry>() -> Result<(), libc::c_int> {
     match unsafe { libc::atexit(E::run) } {
@@ -19,7 +24,7 @@ fn try_zero(status: libc::c_int) -> Result<(), Errno> {
     Err(errno())
 }
 
-fn errno() -> Errno {
+pub(super) fn errno() -> Errno {
     let Ok(Some(cause)) = Backend::try_get() else {
         unreachable!("errno");
     };

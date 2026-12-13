@@ -1,4 +1,3 @@
-
 use std::{array, mem, time::Duration};
 
 use dope::runtime::process;

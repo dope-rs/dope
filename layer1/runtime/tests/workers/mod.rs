@@ -23,7 +23,7 @@ use crate::common::{
         executor::storage::{Failing, Failure},
         topology,
     },
-    scenario::{app::Empty, rt::QUIC},
+    scenario::{Empty, QUIC},
     turns::{Case, Step, Trial},
 };
 

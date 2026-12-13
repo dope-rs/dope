@@ -10,12 +10,15 @@ use o3::{
 
 use crate::{
     Errno,
-    io::socket::{self, Domain},
+    io::socket::{Deferred, Domain, sealed},
     kernel::errno,
 };
 
 mod internet;
 pub use internet::Internet;
+
+pub const BIND: bool = false;
+pub const CONNECT: bool = true;
 
 /// Exact byte capacity of one native socket-address buffer.
 pub const CAPACITY: usize = mem::size_of::<libc::sockaddr_storage>();
@@ -395,7 +398,7 @@ impl<'a> Addr<'a> {
         file: BorrowedFd<'_>,
         storage: &'a mut Storage<Length>,
     ) -> Result<Self, Local<E>> {
-        socket::sealed::name::<S, E, false>(file, storage).map_err(Local::Syscall)?;
+        sealed::name::<S, E, false>(file, storage).map_err(Local::Syscall)?;
         let actual = storage.len.0 as usize;
         let len = bounded::raw::NonZeroU32::<1, { CAPACITY as u32 }>::new(storage.len.0).ok_or(
             Local::Length {
@@ -406,17 +409,10 @@ impl<'a> Addr<'a> {
         Ok(Self::new(&storage.storage.bytes, len))
     }
 
-    pub fn try_bind<S: errno::Source + ?Sized, E: From<Errno>>(
+    pub fn apply<S: errno::Source + ?Sized, const CONNECT: bool>(
         self,
         file: BorrowedFd<'_>,
-    ) -> Result<(), E> {
-        socket::sealed::apply::<S, E, false>(file, self)
-    }
-
-    pub fn try_connect<S: errno::Source + ?Sized, E: From<Errno>>(
-        self,
-        file: BorrowedFd<'_>,
-    ) -> Result<(), E> {
-        socket::sealed::apply::<S, E, true>(file, self)
+    ) -> Result<(), Errno> {
+        Deferred::encoded((), self).apply::<S, Errno, CONNECT>(file)
     }
 }

@@ -1,2 +1,2 @@
-mod api;
+mod config;
 mod lookup;

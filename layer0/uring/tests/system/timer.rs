@@ -5,7 +5,6 @@ use dope_sys::{
 use dope_uring::Backend;
 use o3::base::time::Positive;
 
-
 use crate::common::ring::seccomp::Filter;
 
 #[test]

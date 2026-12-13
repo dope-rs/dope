@@ -24,7 +24,7 @@ use dope_test::{
 
 use crate::common::{
     runtime::executor::turns::*,
-    scenario::rt::{QUIC, Shutdown},
+    scenario::{QUIC, Shutdown},
 };
 
 #[test]

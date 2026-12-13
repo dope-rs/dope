@@ -1,6 +1,6 @@
-use crate::stream::receive::resident;
 use crate::common::suite::drive::WAIT;
 use crate::common::{recovery, runtime, suite::owners::Pair};
+use crate::stream::receive::resident;
 use dope::core::executor::{drive::clock, session};
 use dope::runtime::shutdown;
 use dope_quic::{

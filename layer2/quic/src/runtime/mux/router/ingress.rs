@@ -265,7 +265,11 @@ where
     let dcid = init.dcid();
     let token = init.token();
     let (proof, turn) = 'gate: {
-        let address = cfg.security.validation.as_ref().map(|policy| &policy.secret);
+        let address = cfg
+            .security
+            .validation
+            .as_ref()
+            .map(|policy| &policy.secret);
         let route = (dcid, root.binding.route.retry_scope());
         let (key, secret, target, seen) = match (gate, address) {
             (Gate::Direct(_), None) => {

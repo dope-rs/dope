@@ -20,10 +20,7 @@ use crate::common::{
         executor::{client::Pending, shutdown::*},
         topology,
     },
-    scenario::{
-        app::Empty,
-        rt::{QUIC, Shutdown},
-    },
+    scenario::{Empty, QUIC, Shutdown},
 };
 
 #[test]

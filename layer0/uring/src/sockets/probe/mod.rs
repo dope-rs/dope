@@ -19,6 +19,6 @@ fn bind(kind: libc::c_int) -> Result<fd::OwnedFd, Errno> {
     let file = Backend::socket(socket::Domain::Inet4.raw(), kind)?;
     address
         .as_addr()
-        .try_bind::<Backend, Errno>(fd::AsFd::as_fd(&file))?;
+        .apply::<Backend, { addr::BIND }>(fd::AsFd::as_fd(&file))?;
     Ok(file)
 }

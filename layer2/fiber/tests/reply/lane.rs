@@ -1,6 +1,6 @@
+use crate::common::First;
 use dope::core::{driver::settings::Config, executor::session::PROPAGATE};
 use dope_test::turn::Reach as _;
-use crate::common::First;
 
 use std::{array, cell::Cell};
 

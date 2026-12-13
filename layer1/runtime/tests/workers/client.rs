@@ -15,7 +15,7 @@ use dope_test::alloc::Tracker;
 
 use crate::common::{
     runtime::executor::{client::*, turns::Routes},
-    scenario::rt::THROUGHPUT,
+    scenario::THROUGHPUT,
 };
 
 fn no_alloc<'d>(app: &mut impl Runner<'d>, source: impl Input<'d> + Copy) {

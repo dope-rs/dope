@@ -4,12 +4,11 @@ use std::{
 };
 
 pub use addr::{
-    Addr,
     inet::{Inet, Listener},
     prepared::{Bind, Prepared, View},
     unix::Unix,
 };
-use dope_sys::io::socket::addr::{Error, Local};
+use dope_sys::io::socket::addr::{BIND, Error, Local};
 use dope_sys::{
     Errno,
     io::socket::{self, Socket as _, option::Source as _},
@@ -101,9 +100,7 @@ impl Handle {
     }
 
     pub(crate) fn bind(&self, addr: &impl Prepared) -> Result<(), Errno> {
-        addr.view()
-            .native()
-            .try_bind::<Backend, Errno>(self.fd.as_fd())
+        addr.view().native().apply::<Backend, BIND>(self.fd.as_fd())
     }
 
     pub(crate) fn listen(&self, backlog: i32) -> Result<(), Errno> {

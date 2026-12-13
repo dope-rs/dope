@@ -2,7 +2,7 @@ use std::{mem::MaybeUninit, net, num, os::fd::AsFd as _, time};
 
 use dope_sys::{
     Errno,
-    io::socket::{gso, msg},
+    io::socket::{Pending, gso, msg},
 };
 use dope_uring::Backend;
 use gso::Mode as _;
@@ -33,8 +33,7 @@ fn segments_datagrams() {
         let mut iov = MaybeUninit::uninit();
         let mut builder = msg::Builder::new(&mut header);
         builder.control(control.bytes());
-        let sent = builder
-            .finish(&mut iov, &data)
+        let sent = Pending::<()>::message(builder.finish(&mut iov, &data))
             .send::<Backend, Errno, 0>(sender.as_fd())
             .expect("segmented sendmsg");
         assert_eq!(sent.get() as usize, payload.len());

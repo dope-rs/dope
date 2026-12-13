@@ -30,7 +30,7 @@ impl Pair {
         let writer = probe::bind(kind)?;
         let mut storage = addr::Storage::<addr::Length>::empty();
         let address = addr::Addr::local::<Backend, Errno>(reader.as_fd(), &mut storage)?;
-        address.try_connect::<Backend, Errno>(writer.as_fd())?;
+        address.apply::<Backend, { addr::CONNECT }>(writer.as_fd())?;
         Ok(Self { reader, writer })
     }
 

@@ -1,4 +1,3 @@
-
 use std::{mem::MaybeUninit, net, os::fd::AsFd as _};
 
 use dope_kqueue::Backend;

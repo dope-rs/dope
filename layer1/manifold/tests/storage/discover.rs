@@ -158,14 +158,9 @@ fn deferred_epochs() {
         });
         audit.assert_idle();
         assert_eq!(ready.handle().hits(), 1);
-        assert!(
-            peers
-                .values()
-                .expect("recorded observations")
-                .iter()
-                .copied()
-                .map(|peer| peer.into_std().expect("TCP peer address"))
-                .eq([address])
+        assert_eq!(
+            &*peers.values().expect("recorded observations"),
+            &[Ok(address)]
         );
     }
 }
@@ -395,7 +390,7 @@ fn withdrawal_releases_slot() {
                                 let ready = seen
                                     .peers
                                     .iter()
-                                    .any(|peer| peer.into_std().expect("TCP address") == b);
+                                    .any(|peer| peer.expect("TCP address") == b);
                                 log.events.set(seen);
                                 ready
                             }),
@@ -708,14 +703,7 @@ fn retired_retries() {
                     .expect("accept fresh endpoint");
                 assert_eq!(failures.hits(), 4);
                 let observed = log.events.take();
-                assert!(
-                    observed
-                        .peers
-                        .iter()
-                        .copied()
-                        .map(|peer| peer.into_std().expect("TCP peer address"))
-                        .eq([good, good])
-                );
+                assert_eq!(observed.peers, [Ok(good), Ok(good)]);
                 assert_eq!(observed.closed.len(), 1);
                 log.events.set(observed);
                 pending.set(Some(Snapshot::empty(Revision::new(6))));

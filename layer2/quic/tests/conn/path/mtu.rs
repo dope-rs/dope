@@ -338,12 +338,10 @@ fn foreign_path<'d>(
         let Some(error) = endpoint.handler().errors.first() else {
             return false;
         };
-        assert!(
-            matches!(error, errors::Receive::Migration {
+        assert!(matches!(error, errors::Receive::Migration {
                 active: errors::ReportedPeer::Direct(past),
                 source: errors::ReportedPeer::Direct(received),
-            } if *past == active && *received == source)
-        );
+            } if *past == active && *received == source));
         assert_live(endpoint.connections(step.now()), peer.handle, |mut conn| {
             assert_eq!(
                 conn.view().path().ingress().peer().map(Peer::addr),

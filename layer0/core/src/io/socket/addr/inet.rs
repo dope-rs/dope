@@ -183,6 +183,6 @@ const _: () = assert!(size_of::<Inet>() <= 32);
 impl Inet {
     /// Connects the caller's existing socket to this retained address.
     pub fn try_connect(&self, fd: fd::BorrowedFd<'_>) -> Result<(), crate::Errno> {
-        self.view().native().try_connect::<Backend, Errno>(fd)
+        self.view().native().apply::<Backend, { addr::CONNECT }>(fd)
     }
 }

@@ -5,26 +5,12 @@ use dope::core::dope_sys::io::reactor::{
 };
 use dope::core::io::event::Kind;
 use o3::{base::num::Epoch, depot::arena::slab::external};
-use std::{
-    cell::Cell,
-    net::{SocketAddr, TcpListener},
-    pin::Pin,
-    task::Poll,
-};
+use std::{cell::Cell, net::SocketAddr, pin::Pin, task::Poll};
 
-use dope::core::driver::{
-    self,
-    schedule::{app::Work, ready::node::owner},
-};
+use dope::core::driver::schedule::{app::Work, ready::node::owner};
 use dope::core::executor::root;
-use dope::core::io::{
-    event::net::accept::Failure,
-    fd::handles,
-    socket::{self, install::Install, option::Set},
-};
+use dope::core::io::event::net::accept::Failure;
 use dope::manifold::network::wire::Identity;
-use dope::net;
-use dope::net::tcp::Tcp;
 use dope_fiber::net::server::{self, accept::Accept};
 use dope_fiber::task::{
     Fiber, context::wake::RootWaker, storage::Scope, storage::fixed::Id,
@@ -39,8 +25,6 @@ use dope_test::{
 use o3::base::Either;
 
 use crate::common::storage::policies::owner::Tasks;
-
-pub struct Native;
 
 #[derive(Default)]
 pub struct NativeReport {
@@ -61,38 +45,6 @@ impl Report for &NativeReport {
         {
             self.cause.set(Some(cause));
         }
-    }
-}
-
-impl net::Transport for Native {
-    type Addr = SocketAddr;
-    type Prepared = socket::Inet;
-    type StreamConfig = <Tcp as net::Transport>::StreamConfig;
-
-    fn options(config: Self::StreamConfig) -> Set {
-        <Tcp as net::Transport>::options(config)
-    }
-}
-
-impl net::Listen for Native {
-    type ListenerConfig = <Tcp as net::Listen>::ListenerConfig;
-    type BoundListener = TcpListener;
-
-    fn bind<'d>(
-        driver: &mut driver::Local<'d>,
-        addr: &SocketAddr,
-        cap: socket::Backlog,
-        config: &Self::ListenerConfig,
-        options: &mut Set,
-    ) -> Result<(handles::Descriptor<'d>, SocketAddr), net::BindingError> {
-        <Tcp as net::Listen>::bind(driver, addr, cap, config, options)
-    }
-
-    fn adopt<'d>(
-        driver: &mut driver::Local<'d>,
-        bound: TcpListener,
-    ) -> Result<(handles::Descriptor<'d>, SocketAddr), net::BindingError> {
-        Install::adopt_stream(&mut *driver, bound.into()).map_err(net::BindingError::Bootstrap)
     }
 }
 

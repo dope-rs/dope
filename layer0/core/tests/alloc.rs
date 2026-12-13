@@ -1,6 +1,8 @@
 pub mod common;
-mod h1;
-mod h2;
+mod network;
+mod pools;
+mod storage;
+mod wait;
 
 use dope_test::alloc::Tracker;
 

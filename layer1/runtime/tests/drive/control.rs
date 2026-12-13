@@ -1,4 +1,4 @@
-use crate::common::{runtime::topology::PROFILE_CONFIG, scenario::app::Empty};
+use crate::common::{runtime::topology::PROFILE_CONFIG, scenario::Empty};
 use dope_core::{
     driver::life::domain::Place,
     executor::{Build as _, session::PROPAGATE},

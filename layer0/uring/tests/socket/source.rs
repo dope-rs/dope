@@ -10,7 +10,7 @@ use std::{
 
 use dope_sys::{
     Errno,
-    io::socket::{addr, msg, msg::source::Source as _},
+    io::socket::{Pending, addr, msg, msg::source::Source as _},
 };
 use dope_uring::Backend;
 use o3::buffer::bytes::bounded::Value;
@@ -49,8 +49,7 @@ fn retains_source_and_port() {
         builder.name(target.as_addr());
         builder.control(source.as_ref());
         let bytes = b"source";
-        let sent = builder
-            .finish(&mut iov, &Value::prefix(bytes))
+        let sent = Pending::<()>::message(builder.finish(&mut iov, &Value::prefix(bytes)))
             .send::<Backend, Errno, 0>(sender.as_fd())
             .expect("sourced send");
         assert_eq!(sent.get() as usize, bytes.len());

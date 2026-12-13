@@ -32,12 +32,11 @@ use dope::manifold::service::discover::{self, PollAt as _, RefreshAt as _};
 use crate::common::{
     fixture,
     lookup::{
-        cases::*,
+        answers::*,
         failure::Run,
         server::{Alter, Cookie, Mode, Peer, QUESTION, Reply},
     },
 };
-
 
 type Answer = Result<Option<SocketAddr>, Error<error::Completion<1>>>;
 

@@ -9,7 +9,6 @@ use dope_fiber::reply::{
 use o3::{base::cell::region, mem::slot::Vacant};
 use std::{mem::MaybeUninit, ptr, task::Poll};
 
-
 use crate::common::storage::replies::{
     builds::Refuse,
     support::{Cause, Counted, Drops, Setup},

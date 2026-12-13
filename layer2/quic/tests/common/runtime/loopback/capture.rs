@@ -245,7 +245,9 @@ impl<'event, 'd, const ID: u8> Observe<SocketEvent<'event, id::Driver<'d>, ID>>
                 if matches!(&*ledger, Ledger::Open(_)) {
                     *ledger = Ledger::Failed(Failure::Transmit(cause));
                 }
-                self.events.transmit.push((handle, self.events.closed.len()));
+                self.events
+                    .transmit
+                    .push((handle, self.events.closed.len()));
             }
             SocketEvent::Receive(_, error) => {
                 let mut ledger = self.network.0.borrow_mut();

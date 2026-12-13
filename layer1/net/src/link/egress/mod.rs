@@ -126,10 +126,6 @@ impl Entries {
     pub const fn raw(self) -> u32 {
         self.0
     }
-
-    const fn floor(self, lanes: lane::Capacity) -> Self {
-        Self(self.0 / lanes.position().get())
-    }
 }
 
 /// The live wait queue exhausted its serial domain. Existing waiters retain
@@ -225,7 +221,11 @@ impl Credit {
     }
 
     pub const fn floor(self, lanes: lane::Capacity) -> Self {
-        Self::new(self.entries.floor(lanes), self.resident.floor(lanes))
+        let count = lanes.position().get();
+        Self::new(
+            Entries::new(self.entries.raw() / count),
+            Resident::new(self.resident.raw() / count),
+        )
     }
 }
 

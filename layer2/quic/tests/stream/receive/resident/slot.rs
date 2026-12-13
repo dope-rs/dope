@@ -1,5 +1,5 @@
-use crate::stream::receive::resident::writable;
 use crate::common::{recovery, runtime, suite::owners::Pair};
+use crate::stream::receive::resident::writable;
 use dope::core::executor::{drive::clock, session};
 use dope::runtime::shutdown;
 use dope_quic::conn::{

@@ -45,11 +45,11 @@ pub trait Source: socket::Prepare + addr::Source {
             local.set_port(0);
             addr::Internet::from_std::<Self>(&local)
                 .as_addr()
-                .try_bind::<Self, Errno>(file.as_fd())
+                .apply::<Self, { addr::BIND }>(file.as_fd())
                 .map_err(Error::Bind)?;
             addr::Internet::from_std::<Self>(&peer)
                 .as_addr()
-                .try_connect::<Self, Errno>(file.as_fd())
+                .apply::<Self, { addr::CONNECT }>(file.as_fd())
                 .map_err(Error::Connect)?;
             let mut local =
                 addr::Addr::local::<Self, Errno>(file.as_fd(), &mut addr::Storage::empty())

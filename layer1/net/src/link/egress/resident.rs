@@ -1,4 +1,4 @@
-use crate::link::egress::{self, lane};
+use crate::link::egress;
 use o3::buffer::segments::assembly::Overflow;
 
 /// Exact resident-byte credit independent of metadata-entry credit.
@@ -19,10 +19,6 @@ impl Resident {
 
     pub const fn raw(self) -> u32 {
         self.0
-    }
-
-    pub const fn floor(self, lanes: lane::Capacity) -> Self {
-        Self(self.0 / lanes.position().get())
     }
 
     pub const fn checked_add(self, added: Self) -> Result<Self, Overflow<Self>> {

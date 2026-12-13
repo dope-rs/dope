@@ -1,4 +1,3 @@
-
 use std::{cell::Cell, num::NonZero, task::Poll, time::Duration};
 
 use dope_core::driver::life::native::Context;

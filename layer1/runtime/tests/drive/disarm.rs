@@ -1,9 +1,10 @@
 use std::{cell::Cell, convert::Infallible, num::NonZero, pin};
 
-use crate::common::scenario::{
-    app::Empty,
-    rt::{QUIC, Shutdown},
+use crate::common::runtime::{
+    executor::disarm::{Child, Observer, Restore},
+    topology::PROFILE_CONFIG,
 };
+use crate::common::scenario::{Empty, QUIC, Shutdown};
 use dope_core::{
     Errno,
     driver::{route, schedule},
@@ -18,10 +19,6 @@ use dope_core::{
 use dope_test::{
     harness::{Executor, scenario::TIMEOUT},
     reclaim::Reports,
-};
-use crate::common::runtime::{
-    executor::disarm::{Child, Observer, Restore},
-    topology::PROFILE_CONFIG,
 };
 
 #[test]

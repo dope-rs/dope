@@ -1,4 +1,6 @@
 mod abandon;
-mod alloc;
+mod extent;
+mod gaps;
+mod plan;
 mod resident;
 mod retired;
