@@ -68,13 +68,13 @@ where
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) {
         let pool = &mut self.links.pool;
-        if let Err(((mut resident, recv), cause)) = storage::flush(
-            &mut pool.slab,
-            &pool.flights,
-            &mut pool.runtime,
-            turn,
-            driver,
-        ) {
+        let work = turn.maint();
+        let Some(passes) = pool.retry_recv(work) else {
+            return;
+        };
+        if let Err(((mut resident, recv), cause)) =
+            storage::flush(&mut pool.slab, &pool.flights, work, passes, driver)
+        {
             let (_, (state, _)) = resident.get_mut();
             let error = self.state.controller.rejected(state.owner.attempt(), cause);
             conn::Closing::apply(

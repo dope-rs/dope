@@ -210,7 +210,7 @@ impl<'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for Bound
         self.0.publish(state, &mut conn, driver);
         let mut backing = MaybeUninit::uninit();
         assert!(matches!(
-            write::Turn::try_admit::<false>(&mut conn, driver, &mut backing),
+            write::Turn::<_>::try_admit::<false>(&mut conn, driver, &mut backing),
             Err(Admission::Deferred(write::Deferred::Capacity))
         ));
         assert!(!self.0.called.get());
@@ -228,7 +228,7 @@ impl<'w, 'd: 'w, ID: route::Identity> events::Activity<'w, 'd, ID, Self> for Bou
     ) {
         if matches!(reason, events::Wake::Activate) && !self.0.called.get() {
             let mut backing = MaybeUninit::uninit();
-            match write::Turn::try_admit::<false>(&mut conn, driver, &mut backing) {
+            match write::Turn::<_>::try_admit::<false>(&mut conn, driver, &mut backing) {
                 Ok(mut output) => {
                     self.0.called.set(true);
                     assert!(state.is_none());
@@ -353,7 +353,7 @@ impl<'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for Store
                     }
                     let mut refused = MaybeUninit::uninit();
                     assert!(matches!(
-                        write::Turn::try_admit::<false>(&mut conn, driver, &mut refused),
+                        write::Turn::<_>::try_admit::<false>(&mut conn, driver, &mut refused),
                         Err(Admission::Deferred(write::Deferred::Capacity))
                     ));
                     let expected = if self.retired.hits() == 0 { b"S" } else { b"T" };

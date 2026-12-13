@@ -1,9 +1,7 @@
-use dope_net::link::egress::Resident;
+use o3::buffer::resident::bound;
 
 pub(super) mod sealed;
 
-pub trait Geometry: sealed::Slots {
-    const PREFIX: Resident;
-
-    fn resident(self) -> Resident;
+pub trait Geometry<const BYTES: usize>: sealed::Slots {
+    type Limit<B: bound::Bound>: bound::Bound;
 }

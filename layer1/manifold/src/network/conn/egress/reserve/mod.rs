@@ -53,24 +53,21 @@ const _: () = {
 };
 
 #[derive(Clone, Copy)]
-pub struct Prefix<const BYTES: usize>(());
+#[repr(transparent)]
+pub struct Capacity<const PREFIX: usize, C = row::Charge<PREFIX>>(C);
 
-impl<const BYTES: usize> Prefix<BYTES> {
-    pub(crate) const fn new() -> Self {
+impl<D: demand::Mode, const BYTES: usize> From<&D> for Capacity<BYTES, ()> {
+    fn from(_: &D) -> Self {
         const { assert!(BYTES > 0 && BYTES <= transfer::MAX_BYTES) }
         Self(())
     }
 }
 
-impl<const BYTES: usize> Geometry for Prefix<BYTES> {
-    const PREFIX: Resident = Resident::new(BYTES as u32);
-
-    fn resident(self) -> Resident {
-        Resident::new(BYTES as u32)
-    }
+impl<const BYTES: usize> Geometry<BYTES> for Capacity<BYTES, ()> {
+    type Limit<B: bound::Bound> = bound::AtMost<0>;
 }
 
-impl<const BYTES: usize> sealed::Slots for Prefix<BYTES> {
+impl<const BYTES: usize> sealed::Slots for Capacity<BYTES, ()> {
     type Slots<'q, 'd: 'q, T: 'q, K: Copy + 'q, D: demand::Mode + 'q> = One<'q, 'd, T, K, D>;
 
     fn poll<'q, 'd, T, K: Copy, D: demand::Mode>(
@@ -91,17 +88,6 @@ impl<const BYTES: usize> sealed::Slots for Prefix<BYTES> {
     }
 }
 
-impl<D: demand::Mode, const N: usize> From<&D> for Prefix<N> {
-    fn from(_: &D) -> Self {
-        Self::new()
-    }
-}
-
-/// Compact queue-capacity proof for one bounded body and copied prefix.
-#[derive(Clone, Copy)]
-#[repr(transparent)]
-pub struct Capacity<const PREFIX: usize>(row::Charge<PREFIX>);
-
 impl<const PREFIX: usize> Capacity<PREFIX> {
     const fn for_bound<G: bound::Bound>() -> Option<(Self, G::Finite)> {
         let prefix = transfer::NonZero::fixed_size::<PREFIX>();
@@ -116,14 +102,14 @@ impl<const PREFIX: usize> Capacity<PREFIX> {
             None => None,
         }
     }
-}
-
-impl<const BYTES: usize> Geometry for Capacity<BYTES> {
-    const PREFIX: Resident = Resident::new(BYTES as u32);
 
     fn resident(self) -> Resident {
         Resident::new(self.0.total().get())
     }
+}
+
+impl<const BYTES: usize> Geometry<BYTES> for Capacity<BYTES> {
+    type Limit<B: bound::Bound> = B;
 }
 
 impl<const BYTES: usize> sealed::Slots for Capacity<BYTES> {

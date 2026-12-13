@@ -136,8 +136,10 @@ impl<'d, ID: Identity, B: data::Payload<'d>, K: Copy> DirectSlot<'d, ID, B, K> {
         let mut sent = progress::State::new(view.len());
         let offer = Submission::<ID, X::Wire, _, _, true>(context.source, view, context.slots);
         let handoff = sealed::submit(offer, context.driver);
-        let step = advance::<ID, X::Wire>(context.source, *context.pending, &mut sent, handoff);
-        Input::Header(self).start(context, work, end, sent, step);
+        let (next, motion) =
+            advance::<ID, X::Wire>(context.source, *context.pending, &mut sent, handoff);
+        *context.state = Input::Header(self).flight(sent, motion);
+        submitted(context, work, end, next, motion.is_ok());
         Ok(())
     }
 
@@ -179,14 +181,15 @@ impl<'d, ID: Identity, B: data::Payload<'d>, K: Copy> DirectSlot<'d, ID, B, K, r
     ) {
         let (total, body) = lengths.into_parts();
         let mut sent = progress::State::new(transfer::Len::from_nonzero(total));
-        let step = self.submit::<X::Wire, _, true>(
+        let (next, motion) = self.submit::<X::Wire, _, true>(
             body,
             &mut sent,
             context.writes,
             (context.source, context.slots, *context.pending),
             context.driver,
         );
-        Input::Body(self, body).start(context, work, end, sent, step);
+        *context.state = Input::Body(self, body).flight(sent, motion);
+        submitted(context, work, end, next, motion.is_ok());
     }
 
     fn submit<'w, W: wire::Spec + 'd, N: Native<'d>, const ADMITTED: bool>(
@@ -245,30 +248,32 @@ impl<'d, ID: Identity, B: data::Payload<'d>, K: Copy> DirectSlot<'d, ID, B, K, r
     }
 }
 
-impl<'d, ID: Identity, B: data::Payload<'d>, K: Copy> Input<'d, ID, B, K> {
-    fn start<'turn, X: conn::Spec<'d, Id = ID, Body = B, Tag = K>>(
+impl<'d, ID: Identity, B, K> Input<'d, ID, B, K> {
+    fn flight(
         self,
-        context: &mut write::Context<'turn, '_, '_, 'd, X>,
-        work: app::Lease<'turn, 'd>,
-        end: End,
         sent: progress::State,
-        (next, motion): Step,
-    ) {
-        if motion.is_ok() {
-            context
-                .schedule
-                .ensure_send(context.source, context.driver.driver_ref());
-        }
-        *context.state = state::State::Direct(Direct {
+        motion: Result<Motion, conn::Transmit>,
+    ) -> state::State<'d, ID, B, K> {
+        state::State::Direct(Direct {
             input: self,
             progress: motion.map(|motion| Active { motion, sent }),
-        });
-        let _permit = work.commit();
-        end.apply(context.source);
-        if next.is_continue() {
-            context.pending.wake();
-        }
+        })
     }
+}
+
+fn submitted<'turn, 'd, X: conn::Spec<'d>>(
+    context: &mut write::Context<'turn, '_, '_, 'd, X>,
+    work: app::Lease<'turn, 'd>,
+    end: End,
+    next: ControlFlow<()>,
+    active: bool,
+) {
+    if active {
+        context
+            .schedule
+            .ensure_send(context.source, context.driver.driver_ref());
+    }
+    context.commit(work, end, next);
 }
 
 fn invalid<'w, 'd: 'w, ID: Identity, W: wire::Spec + 'd>(

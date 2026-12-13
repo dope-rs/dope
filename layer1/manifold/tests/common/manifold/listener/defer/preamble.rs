@@ -1,4 +1,4 @@
-use crate::common::manifold::listener::{awaken, observe_end};
+use crate::common::manifold::listener::{Header, awaken, observe_end};
 use dope_core::driver::receive::Target;
 use std::mem::MaybeUninit;
 use {
@@ -215,7 +215,7 @@ impl<'w, 'd: 'w, ID: Identity> events::Activity<'w, 'd, ID, Self> for App<'_> {
                 let this = self.get_mut();
                 for frame in this.frames.iter().skip(usize::from(*state)) {
                     let mut backing = MaybeUninit::uninit();
-                    let result = write::Turn::try_prefix(&mut conn, driver, &mut backing).map(
+                    let result = Header::try_admit::<false>(&mut conn, driver, &mut backing).map(
                         |mut output| {
                             assert_eq!(output.get_mut().header().write_slice(frame), Ok(()));
                             *state += 1;

@@ -2,6 +2,7 @@ use crate::network::conn::{Setup, egress::storage::Storage, setup::Native};
 use o3::base::num::{Epoch, bounded};
 use std::{
     mem::{self, MaybeUninit},
+    num::NonZero,
     ptr::NonNull,
 };
 
@@ -16,7 +17,7 @@ use dope_core::driver::{
     receive::credit::Take,
     retained::flight,
     route::{self, Identity, KeyTag},
-    schedule::{clock, ready},
+    schedule::{clock, maint, ready},
 };
 use o3::depot::{
     arena::slab::{external::errors, sibling},
@@ -26,7 +27,10 @@ use o3::depot::{
     queue::indexed::fifo,
 };
 
-use crate::network::wire::receive::{Policy, reserve::Kind as _};
+use crate::network::wire::{
+    open::Runtime as _,
+    receive::{Policy, reserve::Kind as _},
+};
 use pending::node::Node;
 use recv::{input, storage::queue::Ops as _};
 
@@ -128,6 +132,11 @@ where
 
     pub(crate) fn is_send_idle(&self) -> bool {
         self.pending.is_empty() && !(self.pending.has_waiting() && W::has_capacity(&self.runtime))
+    }
+
+    pub(crate) fn retry_recv(&mut self, work: maint::Work<'_, 'd>) -> Option<NonZero<usize>> {
+        self.runtime.retry_ready(work).continue_value()?;
+        NonZero::new(self.slab.pending())
     }
 
     pub(crate) fn resume_recv(

@@ -1,4 +1,4 @@
-use crate::common::manifold::listener::observe_end;
+use crate::common::manifold::listener::{Header, observe_end};
 use {
     crate::common::manifold::listener::coupled::QUEUED_BODY,
     dope_core::{
@@ -67,7 +67,7 @@ impl Wake<'_> {
                 conn.close_after(Stated::Handler);
             } else {
                 let mut backing = MaybeUninit::uninit();
-                let mut output = match write::Turn::try_prefix(conn, driver, &mut backing) {
+                let mut output = match Header::try_admit::<false>(conn, driver, &mut backing) {
                     Ok(output) => output,
                     Err(cause) => {
                         assert!(matches!(cause, error::Admission::Deferred(_)));
@@ -152,7 +152,7 @@ impl Zero<'_> {
         let before = work.remaining();
         assert_ne!(before, 0);
         let mut backing = MaybeUninit::uninit();
-        let turn = write::Turn::try_admit::<true>(&mut conn, driver, &mut backing)?;
+        let turn = write::Turn::<_>::try_admit::<true>(&mut conn, driver, &mut backing)?;
         drop(write::Turn::finish(turn, write::End::Open));
         assert_eq!(work.remaining(), before);
 
@@ -185,7 +185,7 @@ impl Zero<'_> {
 
         let measure = Tracker::begin();
         let mut backing = MaybeUninit::uninit();
-        let mut output = write::Turn::try_prefix(&mut conn, driver, &mut backing)?;
+        let mut output = Header::try_admit::<false>(&mut conn, driver, &mut backing)?;
         let mut header = output.get_mut().header();
         assert_eq!(header.remaining(), write::HEADER_CAPACITY);
         assert!(header.write_byte(b'X').is_ok());
@@ -194,7 +194,7 @@ impl Zero<'_> {
         assert!(matches!(conn.pending(), egress::Pending::Absent));
 
         let mut backing = MaybeUninit::uninit();
-        let mut output = write::Turn::try_prefix(&mut conn, driver, &mut backing)?;
+        let mut output = Header::try_admit::<false>(&mut conn, driver, &mut backing)?;
         assert!(output.get_mut().header().write_byte(b'Z').is_ok());
         drop(write::Turn::finish(output, write::End::Close));
         let activity = measure.finish();

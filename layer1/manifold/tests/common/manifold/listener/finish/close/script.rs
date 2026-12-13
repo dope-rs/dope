@@ -18,7 +18,7 @@ use dope_manifold::{
 use dope_test::harness::{observe::Trace, signals::LocalGateRef};
 use o3::buffer::{bytes::TryRetain, resident, storage, write::Sink as _, write::consume};
 
-use crate::common::manifold::listener::finish::close::wire::Wire;
+use crate::common::manifold::listener::{Header, finish::close::wire::Wire};
 
 pub struct App<'a> {
     pub(crate) payload: Option<&'a [u8]>,
@@ -88,7 +88,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App<'_> {
         for _ in 0..2 {
             {
                 let mut backing = MaybeUninit::uninit();
-                let mut output = match write::Turn::try_prefix(&mut conn, driver, &mut backing) {
+                let mut output = match Header::try_admit::<false>(&mut conn, driver, &mut backing) {
                     Ok(output) => output,
                     Err(cause) => {
                         self.faults.record(Failure::Admission(cause));
@@ -143,7 +143,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App<'_> {
             return Outcome::Continue;
         };
         let mut backing = MaybeUninit::uninit();
-        let mut output = match write::Turn::try_prefix(&mut conn, driver, &mut backing) {
+        let mut output = match Header::try_admit::<false>(&mut conn, driver, &mut backing) {
             Ok(output) => output,
             Err(cause) => {
                 self.faults.record(Failure::Admission(cause));

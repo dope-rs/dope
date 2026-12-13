@@ -27,6 +27,7 @@ use dope_core::{
 use dope_manifold::{
     app::receive::Outcome,
     network::{
+        conn::egress::reserve::Capacity,
         listener::{
             Listener,
             conn::{self, write, write::error::Admission},
@@ -47,7 +48,10 @@ use dope_test::{
 };
 use o3::{
     base::Either,
-    buffer::write::{Sink as _, consume},
+    buffer::{
+        resident::bound::AtMost,
+        write::{Sink as _, consume},
+    },
     depot::capacity,
     mem::slot,
 };
@@ -60,6 +64,9 @@ pub mod probes;
 pub mod terminal;
 pub mod trace;
 
+type Header<'turn, 'a, 'w, 'd, X> =
+    write::Turn<'turn, 'a, 'w, 'd, X, AtMost<0>, false, Capacity<{ write::HEADER_CAPACITY }, ()>>;
+
 fn try_reply<'d, X: conn::Spec<'d>>(
     conn: &mut conn::Ctx<'_, '_, 'd, X>,
     driver: &mut driver::Local<'d>,
@@ -67,7 +74,8 @@ fn try_reply<'d, X: conn::Spec<'d>>(
     end: write::End,
 ) -> Result<(), Either<Admission, consume::Error>> {
     let mut backing = MaybeUninit::uninit();
-    let mut output = write::Turn::try_prefix(conn, driver, &mut backing).map_err(Either::Left)?;
+    let mut output =
+        Header::try_admit::<false>(conn, driver, &mut backing).map_err(Either::Left)?;
     output
         .get_mut()
         .header()

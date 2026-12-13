@@ -5,11 +5,11 @@ use o3::{
 };
 
 use crate::{
-    Pool,
+    Errno, Pool,
     driver::{Shared, retained::flight::Complete, route::Erased, schedule::ready},
     io::{
         Received,
-        event::{Item, Kind},
+        event::{Dispatch, Item, Kind, Stop},
     },
 };
 
@@ -17,8 +17,8 @@ type Pending<'d> = native::raw::Pending<'d, Clock<(Pool, Shared), ready::Stored>
 
 #[repr(C)]
 pub struct Entry<'d, K: kind::Flight, V> {
-    pub(super) target: Erased<'d, K>,
-    pub(super) value: V,
+    target: Erased<'d, K>,
+    value: V,
 }
 
 impl<'d, K: kind::Flight, V> Entry<'d, K, V> {
@@ -94,6 +94,25 @@ impl<'d, V, E: Copy> Entry<'d, kind::Accept, Item<Result<V, E>>> {
     ) {
         let (target, flow, value) = Self::consume(owner);
         (target, flow, value.into_result())
+    }
+}
+
+impl<'d> Entry<'d, kind::Recv, Item<Stop<false>>> {
+    pub fn terminal<'event>(
+        self,
+        error: Errno,
+        output: slot::Vacant<'event, Kind<'d>>,
+    ) -> Dispatch<'event, 'd> {
+        let route = self.target.route();
+        let event = if error.is_canceled() {
+            output.insert(Kind::RecvCancelled(self))
+        } else {
+            output.insert(Kind::RecvFailed(Entry {
+                target: self.target,
+                value: Item::new(self.flow(), error),
+            }))
+        };
+        Dispatch { event, route }
     }
 }
 

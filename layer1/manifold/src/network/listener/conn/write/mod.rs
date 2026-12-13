@@ -10,7 +10,8 @@ use crate::network::{
     },
     wire,
 };
-use dope_core::driver::{self, route::Identity};
+use dope_core::driver::{self, route::Identity, schedule::app};
+use std::ops::ControlFlow;
 
 pub mod body;
 pub mod error;
@@ -76,6 +77,19 @@ impl<'turn, 'a, 'w, 'd, X: Spec<'d>> Context<'turn, 'a, 'w, 'd, X> {
             },
             &mut send.homes,
         )
+    }
+
+    pub(in crate::network::listener) fn commit(
+        &mut self,
+        work: app::Lease<'turn, 'd>,
+        end: End,
+        next: ControlFlow<()>,
+    ) {
+        let _permit = work.commit();
+        end.apply(self.source);
+        if next.is_continue() {
+            self.pending.wake();
+        }
     }
 }
 

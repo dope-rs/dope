@@ -321,14 +321,14 @@ impl<'d> Kind<'d> {
                     output.insert(Kind::RecvStarved(entry.with_value(item)))
                 }
             }
-            Err(error) if error == Errno::CANCELED => {
-                output.insert(Kind::RecvCancelled(entry.with_value(Item::new(flow, Stop))))
-            }
             Err(error) if error.is_intr() || error.is_block() => {
                 let item = Item::new(flow, Retryable(error));
                 output.insert(Kind::RecvStarved(entry.with_value(item)))
             }
-            Err(error) => output.insert(Kind::RecvFailed(entry.with_value(Item::new(flow, error)))),
+            Err(error) => {
+                let stopped = entry.with_value(Item::new(flow, Stop));
+                stopped.terminal(error, output).into_event()
+            }
         }
     }
 }

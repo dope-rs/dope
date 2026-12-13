@@ -1,4 +1,4 @@
-use crate::common::manifold::listener::try_reply;
+use crate::common::manifold::listener::{Header, try_reply};
 use dope_manifold::network::conn::egress::exec::Fallible;
 use std::{cell::Cell, convert, mem::MaybeUninit, num::NonZero, pin::Pin, time};
 
@@ -407,7 +407,7 @@ impl<'w, 'd: 'w, ID: route::Identity> events::Activity<'w, 'd, ID, Self> for Rel
             assert_eq!(conn.try_arm(at), Err(Error::Sealed));
             let mut backing = MaybeUninit::uninit();
             assert!(matches!(
-                write::Turn::try_prefix(&mut conn, driver, &mut backing),
+                Header::try_admit::<false>(&mut conn, driver, &mut backing),
                 Err(Admission::Closed)
             ));
             self.activated.hit();

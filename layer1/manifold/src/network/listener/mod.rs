@@ -210,14 +210,14 @@ impl<'watch, 'w, 'd: 'w, P: Spec<'w, 'd>> Listener<'watch, 'w, 'd, P> {
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) {
         let fields = self.project();
+        let work = turn.maint();
+        let Some(passes) = fields.owner.pool.retry_recv(work) else {
+            return;
+        };
         let (slab, egress, mut call) = Dispatch::parts(fields, turn);
-        if let Err(((resident, recv), cause)) = storage::flush(
-            slab,
-            call.writer.flights,
-            call.runtime,
-            turn.reborrow(),
-            driver,
-        ) {
+        if let Err(((resident, recv), cause)) =
+            storage::flush(slab, call.writer.flights, work, passes, driver)
+        {
             let (output, queue) = egress.lanes.bind_mut(recv.rearm.key());
             output.fail(conn::Failure::Submit(cause));
             let _ = sealed::finish::<false, P::Id, P::App>(

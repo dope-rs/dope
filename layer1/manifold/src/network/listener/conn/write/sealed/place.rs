@@ -1,17 +1,8 @@
 use crate::network::{
     conn::egress::{self, credit},
-    listener::{
-        self,
-        conn::{
-            Spec,
-            write::{Context, End},
-        },
-    },
+    listener,
 };
-use dope_core::{
-    driver::{route::Identity, schedule::app},
-    io::transfer,
-};
+use dope_core::{driver::route::Identity, io::transfer};
 use o3::{base::cell::region, depot::arena::linked::row};
 use std::mem::MaybeUninit;
 
@@ -42,14 +33,4 @@ pub(super) fn queue_prefix<'d, H, B, K: Copy, D>(
         MaybeUninit::new(()),
         transfer::NonZero::from_bound(len),
     );
-}
-
-pub(super) fn queue_commit<'d, X: Spec<'d>>(
-    context: &mut Context<'_, '_, '_, 'd, X>,
-    work: app::Lease<'_, 'd>,
-    end: End,
-) {
-    let _permit = work.commit();
-    end.apply(context.source);
-    context.pending.wake();
 }

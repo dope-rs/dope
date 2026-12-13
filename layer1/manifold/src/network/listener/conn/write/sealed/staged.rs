@@ -6,6 +6,7 @@ use o3::{
     depot::arena::linked::row::{self, Reservation as _},
     mem::{self, lease, slot},
 };
+use std::ops::ControlFlow;
 
 use crate::network::{
     conn::egress::{self, credit},
@@ -167,7 +168,7 @@ impl<'turn, 'a, 'w, 'd, X: Spec<'d>, G: bound::Bound> Body<'turn, 'a, 'w, 'd, X,
                         }
                     }
                     second.commit(token, pair.body, tag);
-                    place::queue_commit(&mut context, work, end);
+                    context.commit(work, end, ControlFlow::Continue(()));
                     return Ok(());
                 }
                 Err(slots) => Place::Queued(proof, header, slots, pending),

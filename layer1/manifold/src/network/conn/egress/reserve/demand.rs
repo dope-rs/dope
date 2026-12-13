@@ -5,7 +5,7 @@ use o3::buffer::resident::bound;
 
 use dope_net::link::egress::{self, lane};
 
-use crate::network::conn::egress::reserve::{Capacity, Geometry as _};
+use crate::network::conn::egress::reserve::Capacity;
 
 /// Reserve policy carried by one retained egress storage.
 pub trait Mode: Sized {

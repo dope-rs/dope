@@ -8,7 +8,7 @@ use crate::{
     driver::route,
     io::{
         Received,
-        event::{Data, Dispatch, Entry, Item, Kind, Recv, Stop, net::Owned},
+        event::{Data, Dispatch, Entry, Kind, net::Owned},
         transfer,
     },
 };
@@ -49,20 +49,6 @@ impl<'event, 'd, T, S: route::Selection> Member<'event, 'd, T, S> {
         let (value, slot) = self.value.take();
         Dispatch {
             event: slot.insert(value.into()),
-            route: self.route,
-        }
-    }
-}
-
-impl<'event, 'd, S: route::Selection> Member<'event, 'd, Recv<'d, Stop<false>>, S> {
-    pub fn into_failed(self, error: Errno) -> Dispatch<'event, 'd, S> {
-        let (done, slot) = self.value.take();
-        let (target, flow, _) = done.into_batch();
-        Dispatch {
-            event: slot.insert(Kind::RecvFailed(Entry {
-                target,
-                value: Item::new(flow, error),
-            })),
             route: self.route,
         }
     }

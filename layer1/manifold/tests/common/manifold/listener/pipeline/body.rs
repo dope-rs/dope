@@ -89,7 +89,7 @@ impl<N: native::Policy> Body<'_, N> {
             let before = conn.work().remaining();
             let mut backing = MaybeUninit::uninit();
             let usage = self.first_header.then(Tracker::begin);
-            let mut output = write::Turn::try_admit::<true>(conn, driver, &mut backing)
+            let mut output = write::Turn::<_>::try_admit::<true>(conn, driver, &mut backing)
                 .map_err(Failure::Admission)?;
             if let Some(usage) = usage {
                 let turn = output.get_mut();
@@ -142,7 +142,7 @@ impl<N: native::Policy> Body<'_, N> {
         input: &[u8],
     ) -> Result<(), Failure> {
         let mut backing = MaybeUninit::uninit();
-        let mut output = write::Turn::try_admit::<true>(conn, driver, &mut backing)
+        let mut output = write::Turn::<_>::try_admit::<true>(conn, driver, &mut backing)
             .map_err(Failure::Admission)?;
         if input == b"!" {
             output

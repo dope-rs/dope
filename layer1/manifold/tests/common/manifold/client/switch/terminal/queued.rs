@@ -119,10 +119,13 @@ where
             (Selected::RecvCancelled(member), Some(state))
                 if state.queued.hits() == 0 && self.pending.is_none() =>
             {
-                let done = member.get();
+                let (done, slot) = member.take();
                 state.cancelled_flow.set(Some(done.flow()));
                 self.pending = Some(done.token());
-                (member.into_failed(state.error), Some(&state.queued))
+                let Ok(failed) = done.terminal(state.error, slot).scoped() else {
+                    unreachable!("route")
+                };
+                (failed, Some(&state.queued))
             }
             (Selected::RecvFailed(member), Some(state)) => {
                 let done = member.get();

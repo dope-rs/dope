@@ -26,7 +26,7 @@ use o3::{
     depot::arena::linked::row,
     mem,
 };
-use std::task;
+use std::{ops::ControlFlow, task};
 
 mod place;
 pub(super) mod staged;
@@ -35,7 +35,7 @@ mod writer;
 use place::Place;
 use staged::Staged;
 use turn::Turn;
-use writer::{cancel, cancel_idle, prepare};
+use writer::{cancel, cancel_idle};
 
 type Written = bounded::raw::U32<0, { write::HEADER_CAPACITY as u32 }>;
 type Positive = bounded::raw::NonZeroU32<1, { write::HEADER_CAPACITY as u32 }>;
@@ -187,8 +187,7 @@ impl<'a, 'turn, 'w, 'd, X: Spec<'d>> Writer<'a, 'turn, 'w, 'd, X> {
                 let token = context.driver.region_token();
                 let item = row::Item::new(body, tag);
                 taken.commit(token, item, (), geometry);
-                let _permit = work.commit();
-                context.pending.wake();
+                context.commit(work, write::End::Open, ControlFlow::Continue(()));
             }
         }
         vacant

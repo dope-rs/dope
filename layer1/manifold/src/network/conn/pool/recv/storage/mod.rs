@@ -7,7 +7,6 @@ use crate::network::{
     },
     wire::{
         self,
-        open::Runtime as _,
         receive::{
             Chunk,
             mode::{Direct, Disabled, Enabled, Flag, Parking},
@@ -29,7 +28,8 @@ use dope_core::{
                 entries::{occupied, vacant},
             },
         },
-        schedule, settings,
+        schedule::maint,
+        settings,
     },
 };
 use dope_net::Resource;
@@ -41,7 +41,7 @@ use o3::{
     mem::{self, slot},
 };
 pub(in crate::network::conn::pool::recv) use seal::Seal;
-use std::ops::Deref;
+use std::{num::NonZero, ops::Deref};
 
 mod loan;
 pub mod queue;
@@ -366,21 +366,16 @@ pub(crate) fn flush<
 >(
     table: &'a mut tail::Table<'d, network::Row<'w, 'd, ID, W, S, N>, ID, T, P, C>,
     flights: &flight::raw::Slots<'d, ID>,
-    runtime: &mut W::Runtime<'w, 'd, ID>,
-    turn: schedule::Turn<'_, 'd>,
+    work: maint::Work<'_, 'd>,
+    passes: NonZero<usize>,
     driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
 ) -> Flushed<'a, 'w, 'd, ID, W, S, T, P, C, N>
 where
     ID: Identity + 'd,
     W: wire::Spec + 'd,
 {
-    let work = turn.reborrow().maint();
-    if runtime.retry_ready(work).is_break() {
-        return Ok(());
-    }
-    let passes = table.pending();
     let mut rows = table.slab.access();
-    for _ in 0..passes {
+    for _ in 0..passes.get() {
         let Some(lease) = work.lease() else { break };
         let Some(mut ready) = rows.pop() else { break };
         let () = lease.into_parts().1;

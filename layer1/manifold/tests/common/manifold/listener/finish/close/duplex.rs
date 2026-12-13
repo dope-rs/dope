@@ -1,6 +1,6 @@
 use std::mem::MaybeUninit;
 use {
-    crate::common::manifold::listener::{finish::close::wire::Wire, try_reply},
+    crate::common::manifold::listener::{Header, finish::close::wire::Wire, try_reply},
     dope_core::driver::{self, Seed, route::Identity, schedule::clock},
     dope_manifold::{
         app::receive::{self, Outcome},
@@ -165,7 +165,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for Duplex<'_> {
                 conn.shutdown();
                 let mut backing = MaybeUninit::uninit();
                 assert!(matches!(
-                    write::Turn::try_prefix(&mut conn, driver, &mut backing),
+                    Header::try_admit::<false>(&mut conn, driver, &mut backing),
                     Err(error::Admission::Closed)
                 ));
             }
