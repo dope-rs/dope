@@ -26,6 +26,7 @@ use o3::{
 use stream::cursor::Cursor;
 
 use crate::{
+    Frame,
     lookup::error,
     net::{
         entropy, stream,
@@ -36,11 +37,7 @@ use crate::{
     },
     storage::{
         self,
-        queries::{
-            self, StreamStatus, index,
-            receive::try_stream,
-            stream::{Frame, Submission},
-        },
+        queries::{self, StreamStatus, index, receive::try_stream, stream::Submission},
     },
 };
 
@@ -64,10 +61,6 @@ impl<'life, 's, 'd, ID: Identity, const LANES: usize, const N: usize>
             random,
             link: cell::Cell::new(None),
         }
-    }
-
-    pub(crate) const fn storage(&self) -> &'life storage::State<'s, 'd, LANES, N> {
-        self.root
     }
 
     fn bind(&self, token: conn::Id<'d, ID>) -> Option<Bind<'d, ID>> {
@@ -156,11 +149,12 @@ where
         const { assert!(codec::MAX_FRAME <= transfer::MAX_BYTES) };
         let id = output.id();
         let (storage, _, _, _) = conn.parts();
-        let bytes = storage.as_ref();
-        let count = codec::Prefix::required(bytes);
-        let Some(frame) = bytes.get(codec::HEADER..count.get() as usize) else {
+        let count = codec::Prefix::required(storage.as_ref());
+        let Ok(frame) = buffer::raw::Input::from(storage)
+            .try_prefix::<{ transfer::MAX_BYTES as u32 }>(codec::HEADER, count)
+        else {
             conn.direct();
-            return conn.wait(Some(count.get() as usize));
+            return conn.wait(Some(count.get()));
         };
         'packet: {
             let Some(bind) = self.bind(id) else {
@@ -172,7 +166,7 @@ where
                 &self.root.queries,
                 driver.state_token(),
                 bind.server,
-                frame,
+                frame.view().as_slice(),
                 now,
             ) {
                 Ok(status) => status,
@@ -189,13 +183,8 @@ where
                 close.request(close::Directive::reconnect(reason));
             }
         }
-        // SAFETY: the unchanged exclusive source contains the complete bounded frame.
-        unsafe {
-            buffer::raw::Input::from(storage)
-                .prefix::<{ transfer::MAX_BYTES as u32 }>(codec::HEADER, count)
-        }
-        .commit();
-        *conn.direct() = response::raw::Pending::default();
+        frame.commit();
+        *conn.direct() = response::Pending::default();
         Ok(true)
     }
 
@@ -215,7 +204,7 @@ where
             }
             Self::reject(close);
         }
-        *conn.clear(&self.codec) = response::raw::Pending::default();
+        *conn.clear(&self.codec) = response::Pending::default();
         Ok(true)
     }
 }
@@ -242,7 +231,7 @@ impl<'d, ID: Identity + 'd, const LANES: usize, const N: usize> SendEvents<'d, F
         payload: slot::Occupied<'_, Frame>,
         token: &mut region::Token<region::Identity<'d, 1>>,
     ) {
-        let id = payload.cancel();
+        let id = *payload.tag();
         drop(payload);
         self.root.queries.undo_stream(token, id);
     }
@@ -420,13 +409,13 @@ where
 }
 
 impl<'w, 'd: 'w, ID: Identity + 'd, const LANES: usize, const N: usize, W>
-    app::Connected<'w, 'd, W, ID, (), index::Server> for Logic<'_, '_, 'd, ID, LANES, N>
+    app::Connected<'w, 'd, W, ID, (), crate::ServerIndex> for Logic<'_, '_, 'd, ID, LANES, N>
 where
     W: wire::Spec + 'd,
 {
     fn connect(
         &mut self,
-        (server, id, ready): (index::Server, conn::Id<'d, ID>, ready::Target<'d>),
+        (server, id, ready): (crate::ServerIndex, conn::Id<'d, ID>, ready::Target<'d>),
         _: &mut Self::ConnState,
         _: &conn::Closing,
         _: Queue<'_, 'd, Self::Send>,

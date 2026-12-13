@@ -2,7 +2,7 @@ use std::{mem, net};
 
 use dope::manifold::service::address::Set;
 
-use crate::{lookup::error, wire::packet};
+use crate::{lookup::error, wire::packet::sealed::Expanded};
 
 pub(crate) const MAX_ALIAS_HOPS: usize = 16;
 const _: () = assert!(MAX_ALIAS_HOPS <= u8::MAX as usize);
@@ -38,7 +38,7 @@ pub(crate) enum Reply<'packet, F, const N: usize> {
         alias_hops: Hops,
     },
     Alias {
-        name: packet::raw::Expanded<'packet>,
+        name: Expanded<'packet>,
         ttl: u32,
         hops: Hops,
     },

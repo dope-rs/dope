@@ -1,12 +1,9 @@
 use std::{mem, net};
 
 use dope::manifold::service::{self, discover};
-use o3::base::cell::region;
+use o3::{base::cell::region, depot::array};
 
-use crate::{
-    config,
-    storage::{self, queries::index},
-};
+use crate::{config, storage};
 
 pub(crate) struct Set<'life, 's, 'd: 'life, const LANES: usize, const N: usize> {
     store: &'life storage::State<'s, 'd, LANES, N>,
@@ -19,16 +16,22 @@ impl<'life, 's, 'd, const LANES: usize, const N: usize> Set<'life, 's, 'd, LANES
 
     pub(crate) fn snapshot(
         &self,
-    ) -> service::Snapshot<service::Endpoint<index::Server, net::SocketAddr>, { config::MAX_SERVERS }>
-    {
+    ) -> service::Snapshot<
+        service::Endpoint<crate::ServerIndex, net::SocketAddr>,
+        { config::MAX_SERVERS },
+    > {
         let servers = &self.store.queries.config.servers;
-        let peers = servers.endpoints();
+        let mut peers = array::Vec::new();
+        let mut fill = peers.map_from(servers.entries());
+        while let Some((row, out)) = fill.row() {
+            out.insert(service::Endpoint::new(row.index, row.value));
+        }
         service::Snapshot::from_vec(service::Revision::new(1), peers)
     }
 }
 
 impl<'d, const LANES: usize, const N: usize> discover::Demand<'d> for Set<'_, '_, 'd, LANES, N> {
-    type Endpoint = index::Server;
+    type Endpoint = crate::ServerIndex;
 
     fn is_needed(&self, token: &region::Token<region::Identity<'d, 1>>) -> bool {
         self.store.queries.has_stream(token)

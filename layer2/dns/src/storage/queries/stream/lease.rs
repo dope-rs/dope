@@ -1,17 +1,15 @@
 use std::mem;
 
-use crate::storage::queries::index;
-
 #[must_use]
 #[repr(transparent)]
-pub(in crate::storage::queries) struct Lease(index::Server);
+pub(in crate::storage::queries) struct Lease(crate::ServerIndex);
 
 impl Lease {
-    pub(in crate::storage::queries::stream) const fn acquired(server: index::Server) -> Self {
+    pub(in crate::storage::queries::stream) const fn acquired(server: crate::ServerIndex) -> Self {
         Self(server)
     }
 
-    pub(in crate::storage::queries) const fn server(&self) -> index::Server {
+    pub(in crate::storage::queries) const fn server(&self) -> crate::ServerIndex {
         self.0
     }
 }

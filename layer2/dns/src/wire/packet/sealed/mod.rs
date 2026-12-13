@@ -3,9 +3,11 @@ use std::{convert::Infallible, iter, marker, num::NonZero, ops};
 use crate::wire::response::aliases::Chain;
 use o3::base::cell::region;
 
-use crate::wire::packet::{
-    self, Bound, Labels, Name, Offset, Packet, Part, Read, Record, error, records,
-};
+use crate::wire::packet::{self, Bound, Name, Offset, Packet, Part, Read, Record, error, records};
+
+mod expanded;
+
+pub(crate) use expanded::Expanded;
 
 #[derive(Clone, Copy)]
 pub(in crate::wire) struct Span<'id> {
@@ -29,27 +31,7 @@ pub(in crate::wire) trait Mode: Copy {
     fn prefix(length: usize) -> Result<(), Self::Error>;
 
     /// Returns exactly `length` initialized packet bytes and their ending offset.
-    ///
-    /// # Safety
-    /// Validated mode requires the exact range's immutable traversal proof.
-    unsafe fn read(
-        packet: Packet<'_>,
-        position: Offset,
-        length: u16,
-    ) -> Result<Read<'_>, Self::Error>;
-
-    /// # Safety
-    /// Validated mode requires the exact range's immutable traversal proof.
-    unsafe fn array<const N: usize>(
-        packet: Packet<'_>,
-        position: Offset,
-    ) -> Result<([u8; N], Offset), Self::Error> {
-        const { assert!(N <= u16::MAX as usize) };
-        // SAFETY: checked mode admits N bytes; validated mode retains that range.
-        let read = unsafe { Self::read(packet, position, N as u16)? };
-        // SAFETY: both modes return exactly N initialized bytes in this packet.
-        Ok((unsafe { *read.bytes.as_ptr().cast::<[u8; N]>() }, read.end))
-    }
+    fn read(field: Field<'_, Self>, length: u16) -> Result<Read<'_>, Self::Error>;
 }
 
 impl Mode for Checked {
@@ -86,12 +68,20 @@ impl Mode for Checked {
         Ok(())
     }
 
-    unsafe fn read(
-        packet: Packet<'_>,
-        position: Offset,
-        length: u16,
-    ) -> Result<Read<'_>, Self::Error> {
-        packet::bytes(packet, position, length)
+    fn read(field: Field<'_, Self>, length: u16) -> Result<Read<'_>, Self::Error> {
+        let input = field.packet.bytes;
+        let offset = field.position.get();
+        let required = usize::from(length);
+        let end = offset + required;
+        let bytes = input.get(offset..end).ok_or(error::Packet::Truncated {
+            offset,
+            required,
+            actual: input.len().saturating_sub(offset),
+        })?;
+        Ok(Read {
+            bytes,
+            end: Offset::new(end as u16),
+        })
     }
 }
 
@@ -110,16 +100,12 @@ impl Mode for Validated {
         Ok(())
     }
 
-    unsafe fn read(
-        packet: Packet<'_>,
-        position: Offset,
-        length: u16,
-    ) -> Result<Read<'_>, Self::Error> {
-        let start = position.get();
+    fn read(field: Field<'_, Self>, length: u16) -> Result<Read<'_>, Self::Error> {
+        let start = field.position.get();
         let end = start + usize::from(length);
         Ok(Read {
             // SAFETY: the complete immutable traversal checked this exact range.
-            bytes: unsafe { packet.bytes.get_unchecked(start..end) },
+            bytes: unsafe { field.packet.bytes.get_unchecked(start..end) },
             end: Offset::new(end as u16),
         })
     }
@@ -134,109 +120,63 @@ impl<'id> Span<'id> {
         } = self;
         // SAFETY: record admission checked this range in the same branded,
         // immutable packet; the retained Span preserves its ordered endpoints.
-        packet::validated(unsafe {
-            Validated::read(packet.packet, start, end.raw().wrapping_sub(start.raw()))
-        })
-        .bytes
+        unsafe { packet.bytes().get_unchecked(start.get()..end.get()) }
     }
 }
 
-pub(super) struct Label<'packet> {
-    pub(super) packet: Packet<'packet>,
-    pub(super) position: Offset,
+#[derive(Clone, Copy)]
+pub(in crate::wire) struct Field<'packet, M> {
+    packet: Packet<'packet>,
+    position: Offset,
+    mode: marker::PhantomData<M>,
 }
 
-impl<'packet> Label<'packet> {
-    pub(super) fn try_read(self) -> Result<Part<'packet>, error::Packet> {
-        // SAFETY: checked mode validates every accessed range and tag.
-        unsafe { self.decode::<Checked>() }
+impl<'packet> Field<'packet, Checked> {
+    pub(super) const fn checked(packet: Packet<'packet>, position: Offset) -> Self {
+        Self {
+            packet,
+            position,
+            mode: marker::PhantomData,
+        }
+    }
+}
+
+impl<'packet, M: Mode> Field<'packet, M> {
+    fn array<const N: usize>(self) -> Result<([u8; N], Offset), M::Error> {
+        const { assert!(N <= u16::MAX as usize) };
+        let read = M::read(self, N as u16)?;
+        let Ok(bytes) = read.bytes.try_into() else {
+            unreachable!("width")
+        };
+        Ok((bytes, read.end))
     }
 
-    /// Validated mode requires a position reached by the immutable traversal.
-    unsafe fn decode<M: Mode>(&self) -> Result<Part<'packet>, M::Error> {
-        let Self { packet, position } = *self;
-        // SAFETY: checked mode validates; otherwise the traversal proves this header.
-        let ([length], end) = unsafe { M::array::<1>(packet, position)? };
+    pub(super) fn decode(mut self) -> Result<Part<'packet>, M::Error> {
+        let ([length], end) = self.array()?;
         if length & 0xc0 == 0xc0 {
-            // SAFETY: the same traversal proves both compression-pointer bytes.
-            let ([_, low], end) = unsafe { M::array::<2>(packet, position)? };
+            let ([_, low], end) = self.array()?;
             let target = Offset::new(u16::from_be_bytes([length & 0x3f, low]));
-            M::pointer(packet, position, target)?;
+            M::pointer(self.packet, self.position, target)?;
             return Ok(Part::Pointer { target, end });
         }
-        M::label(position, length)?;
-        // SAFETY: validation establishes this label's entire immutable range.
-        Ok(Part::Label(unsafe {
-            M::read(packet, end, u16::from(length))?
-        }))
-    }
-}
-
-/// Checked compressed name retained in its original immutable packet.
-pub(crate) struct Expanded<'packet> {
-    next: Label<'packet>,
-    remaining: usize,
-}
-
-impl<'packet> Expanded<'packet> {
-    pub(super) fn try_new(mut labels: Labels<'packet>) -> Result<Self, error::Packet> {
-        let next = Label {
-            packet: labels.packet,
-            position: labels.position,
-        };
-        while labels.next().transpose()?.is_some() {}
-        Ok(Self {
-            next,
-            remaining: labels.expanded_len,
-        })
-    }
-
-    pub(crate) fn into_parts(self) -> (Option<usize>, impl Iterator<Item = &'packet [u8]>) {
-        (self.remaining.checked_sub(1), self)
-    }
-}
-
-impl<'packet> Iterator for Expanded<'packet> {
-    type Item = &'packet [u8];
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.remaining == 0 {
-            return None;
-        }
-        loop {
-            // SAFETY: the complete immutable traversal was admitted before
-            // publication. Positive remaining length excludes the terminator.
-            match packet::validated(unsafe { self.next.decode::<Validated>() }) {
-                Part::Pointer { target, .. } => self.next.position = target,
-                Part::Label(label) => {
-                    self.next.position = label.end;
-                    self.remaining -= label.bytes.len() + 1;
-                    return Some(label.bytes);
-                }
-            }
-        }
+        M::label(self.position, length)?;
+        self.position = end;
+        Ok(Part::Label(M::read(self, u16::from(length))?))
     }
 }
 
 impl<'packet, 'id, M: Mode> Cursor<'packet, 'id, M> {
     pub(in crate::wire) const fn position(self) -> Offset {
-        self.position
+        self.field.position
     }
 
     pub(in crate::wire) fn name(&mut self) -> Result<Name<'id>, M::Error> {
-        let offset = self.position;
+        let offset = self.field.position;
         let mut prefix = 0usize;
         let anchor = loop {
-            let position = self.position;
-            // SAFETY: unchecked cursors retain the exact immutable record traversal.
-            let part = unsafe {
-                Label {
-                    packet: self.packet.packet,
-                    position,
-                }
-                .decode::<M>()?
-            };
-            self.position = part.end();
+            let position = self.field.position;
+            let part = self.field.decode()?;
+            self.field.position = part.end();
             let label = match part {
                 Part::Pointer { target, .. } => {
                     break if position == offset {
@@ -256,7 +196,7 @@ impl<'packet, 'id, M: Mode> Cursor<'packet, 'id, M> {
         Ok(Name {
             offset,
             anchor,
-            packet: self.packet.proof,
+            packet: self.proof,
         })
     }
 
@@ -269,9 +209,8 @@ impl<'packet, 'id, M: Mode> Cursor<'packet, 'id, M> {
     }
 
     fn array<const N: usize>(&mut self) -> Result<[u8; N], M::Error> {
-        // SAFETY: unchecked cursors retain the exact immutable record traversal.
-        let (bytes, end) = unsafe { M::array::<N>(self.packet.packet, self.position)? };
-        self.position = end;
+        let (bytes, end) = self.field.array()?;
+        self.field.position = end;
         Ok(bytes)
     }
 
@@ -287,9 +226,9 @@ impl<'packet, 'id, M: Mode> Cursor<'packet, 'id, M> {
             ttl
         };
         let length = self.u16()?;
-        let start = self.position;
+        let start = self.field.position;
         self.bytes(length)?;
-        let end = self.position;
+        let end = self.field.position;
         Ok(Record {
             owner,
             kind,
@@ -298,15 +237,14 @@ impl<'packet, 'id, M: Mode> Cursor<'packet, 'id, M> {
             data: Span {
                 start,
                 end,
-                packet: self.packet.proof,
+                packet: self.proof,
             },
         })
     }
 
     pub(in crate::wire) fn bytes(&mut self, length: u16) -> Result<&'packet [u8], M::Error> {
-        // SAFETY: unchecked cursors retain the exact immutable record traversal.
-        let read = unsafe { M::read(self.packet.packet, self.position, length)? };
-        self.position = read.end;
+        let read = M::read(self.field, length)?;
+        self.field.position = read.end;
         Ok(read.bytes)
     }
 }
@@ -314,9 +252,8 @@ impl<'packet, 'id, M: Mode> Cursor<'packet, 'id, M> {
 /// An error ends the current packet traversal; callers do not resume this cursor.
 #[derive(Clone, Copy)]
 pub(in crate::wire) struct Cursor<'packet, 'id, M = Checked> {
-    pub(super) packet: Bound<'packet, 'id>,
-    pub(super) position: Offset,
-    pub(super) mode: marker::PhantomData<M>,
+    pub(super) field: Field<'packet, M>,
+    pub(super) proof: region::Identity<'id>,
 }
 
 pub(in crate::wire) struct Answers<'id> {
@@ -330,12 +267,15 @@ impl<'id> Answers<'id> {
         packet: Bound<'_, 'id>,
     ) -> impl Iterator<Item = Record<'id>> {
         let mut cursor = Cursor::<Validated> {
-            packet,
-            position: self.rest.start,
-            mode: marker::PhantomData,
+            field: Field {
+                packet: packet.packet,
+                position: self.rest.start,
+                mode: marker::PhantomData,
+            },
+            proof: packet.proof,
         };
         self.first.into_iter().chain(iter::from_fn(move || {
-            (cursor.position != self.rest.end).then(|| packet::validated(cursor.record()))
+            (cursor.field.position != self.rest.end).then(|| packet::validated(cursor.record()))
         }))
     }
 }
@@ -349,12 +289,16 @@ impl<'packet, 'id> Cursor<'packet, 'id> {
         let mut chain = Ok(chain);
         let mut answers = Answers {
             first: None,
-            rest: self.position..self.position,
+            rest: self.field.position..self.field.position,
         };
         for _ in 0..count {
             let record = self.record()?;
             if record.is_in(records::Kind::CNAME) {
-                let target = record.name(self.packet)?;
+                let packet = Bound {
+                    packet: self.field.packet,
+                    proof: self.proof,
+                };
+                let target = record.name(packet)?;
                 chain = match chain {
                     Ok(chain) => chain.push(record, target),
                     Err(actual) => Err(actual.saturating_add(1)),
@@ -362,9 +306,9 @@ impl<'packet, 'id> Cursor<'packet, 'id> {
             } else {
                 if answers.first.is_none() {
                     answers.first = Some(record);
-                    answers.rest.start = self.position;
+                    answers.rest.start = self.field.position;
                 }
-                answers.rest.end = self.position;
+                answers.rest.end = self.field.position;
             }
         }
         Ok((answers, chain))

@@ -1,15 +1,13 @@
 pub mod common;
-use dope::core::driver::life::domain;
+use dope::core::driver::{life::domain, schedule::clock};
 
 use std::{cell::Cell, time::Duration};
 
 use dope::{
-    core::{
-        driver::schedule::clock::Deadline,
-        executor::{
-            drive,
-            session::{PROPAGATE, Session},
-        },
+    core::executor::{
+        drive,
+        root::Runner as _,
+        session::{Install, PROPAGATE},
     },
     manifold::{
         network::datagram::RejectCause,
@@ -21,17 +19,119 @@ use dope_dns::{
     lookup::{error, refresh::Transport},
 };
 use dope_test::{
-    harness::{observe::VecCellExt as _, scenario},
+    harness::{observe::VecCellExt as _, scenario::TIMEOUT},
     reclaim::Events,
 };
 
 use crate::common::{
     fixture,
     refresh::{
-        self, ADDRESSES, Advance, BOTH, FIRST, LANES, NEXT, OUTBOUND, Resolution, Run,
-        server::{Failure, Server, Stub},
+        ADDRESSES, Advance, BOTH, FIRST, Fault, LANES, NEXT, OUTBOUND, Resolution, Run, Setup,
+        server::{self, Server, Stub},
     },
+    stream,
 };
+
+enum Peer<'a> {
+    Refresh(Server<'a>, Option<Duration>),
+    Stream(stream::Server<'a>),
+}
+
+impl Peer<'_> {
+    fn resolve(self, config: config::Config, run: &Run) {
+        let mut received = Vec::new();
+        let (storage, plan, layout) =
+            fixture::prepare::<OUTBOUND, LANES, ADDRESSES>(config, &mut received)
+                .expect("DNS plan");
+        let mut reports = Events::default();
+        let outcome = domain::Generation::try_new(layout, &mut Default::default())
+            .unwrap_or_else(|error| panic!("DNS driver: {:?}", error.kind()))
+            .try_run(
+                storage,
+                plan,
+                |plan, storage, core, domains, seed| {
+                    let owner = fixture::bind(plan, storage, core.driver(), domains, seed)
+                        .map_err(Setup::Install)?;
+                    let target = Target::parse("service.example:443").map_err(Setup::Target)?;
+                    let now = core.driver_ref().clock().now();
+                    let (result, ()) = PROPAGATE.lend(core, owner, |core, head| {
+                        let resolver = head.root_client();
+                        let mut session = match Install::admit(core, head, (now.into(), TIMEOUT)) {
+                            Ok(session) => session,
+                            Err(done) => return (done, ()),
+                        };
+                        let mut query = match resolver
+                            .discovery::<Transport>(session.driver().state_token(), target)
+                        {
+                            Ok(query) => query,
+                            Err(error) => return (session.reject(error), ()),
+                        };
+                        query.refresh_at(now, discover::Reason::Startup);
+                        let next = Cell::new(Some(now.into()));
+                        let app = Resolution {
+                            discovery: session.driver().region_token().bind(query),
+                            run,
+                            next: &next,
+                        };
+                        let done = session.with_app(app, |app| {
+                            let (mut server, mut delay) = match self {
+                                Peer::Refresh(server, delay) => (server, delay),
+                                Peer::Stream(server) => return server.drive(app, now.into(), run),
+                            };
+                            let mut now = clock::Deadline::from(now);
+                            while run.resolved.len() < run.stop_after {
+                                let fixed = app
+                                    .run_turns((now, TIMEOUT), run.until(&mut server))
+                                    .map_err(Advance::Drive)?;
+                                if let Some(error) = run.fault.get() {
+                                    return Err(Advance::Observed(error));
+                                }
+                                if let Some((reply, peer)) = fixed.map_err(Advance::Signal)? {
+                                    let delay = delay
+                                        .take()
+                                        .ok_or(Advance::Signal(server::Failure::Alias))?;
+                                    now = now.try_add(delay).map_err(Advance::Clock)?;
+                                    server.send(&reply, peer).map_err(Advance::Signal)?;
+                                } else if run.resolved.len() < run.stop_after {
+                                    let due = next.get().ok_or(Advance::Deadline)?;
+                                    if due <= now {
+                                        return Err(Advance::Deadline);
+                                    }
+                                    now = due;
+                                }
+                            }
+                            Ok(())
+                        });
+                        (done, ())
+                    });
+                    Ok::<_, Setup>(result)
+                },
+                &mut reports,
+            )
+            .unwrap_or_else(|error| {
+                panic!("DNS scope: {:?}", error.cause().map_storage(|e| &e.cause))
+            });
+        fixture::reclaim::<true>(reports).expect("DNS reclaim");
+        outcome
+            .expect("DNS setup")
+            .expect("DNS session")
+            .expect("DNS application");
+        assert!(received.is_empty(), "unexpected DNS receive: {received:?}");
+    }
+}
+
+#[test]
+fn tcp_quiet_selection() {
+    let (server, addrs) = stream::Server::new().expect("stream fixture");
+    let servers = config::Servers::try_new(addrs).expect("server list");
+    let run = Run::new(false, 1);
+    Peer::Stream(server).resolve(fixture::configure(servers, 2), &run);
+    assert!(
+        run.fault.get().is_none(),
+        "DNS shutdown fault: {:?}",
+        run.fault.get()
+    );
+}
 
 #[test]
 fn stops_pending_datagram() {
@@ -39,14 +139,11 @@ fn stops_pending_datagram() {
     let mut config = fixture::configure(servers, 1);
     config.query.attempt_timeout = Duration::from_secs(60);
     config.query.total_timeout = Duration::from_secs(60);
-    let run = refresh::Run::new(false, 1);
+    let run = Run::new(false, 1);
     let mut received = Vec::new();
-    let (storage, plan, layout) = fixture::prepare::<
-        { refresh::OUTBOUND },
-        { refresh::LANES },
-        { refresh::ADDRESSES },
-    >(config, &mut received)
-    .expect("datagram fixture plan");
+    let (storage, plan, layout) =
+        fixture::prepare::<OUTBOUND, LANES, ADDRESSES>(config, &mut received)
+            .expect("datagram fixture plan");
     let mut reports = Events::default();
     domain::Generation::try_new(layout, &mut Default::default())
         .unwrap_or_else(|error| panic!("DNS driver: {:?}", error.kind()))
@@ -55,17 +152,11 @@ fn stops_pending_datagram() {
             plan,
             |plan, storage, core, domains, seed| {
                 let target = Target::parse("pending.example:443").expect("DNS target");
-                let owner = fixture::bind(
-                    plan,
-                    storage.pinned().get_ref(),
-                    core.driver(),
-                    domains,
-                    seed,
-                )
-                .expect("DNS install");
+                let owner = fixture::bind(plan, storage, core.driver(), domains, seed)
+                    .expect("DNS install");
                 let (result, ()) = PROPAGATE.lend(core, owner, |core, head| {
                     let resolver = head.root_client();
-                    let mut session = match Session::admit(core, head, scenario::TIMEOUT) {
+                    let mut session = match Install::admit(core, head, TIMEOUT) {
                         Ok(session) => session,
                         Err(done) => return (done, ()),
                     };
@@ -82,8 +173,8 @@ fn stops_pending_datagram() {
                         discover::Action::Pending { .. }
                     ));
                     let next = Cell::new(Some(now.into()));
-                    let app = refresh::Resolution {
-                        discovery: query,
+                    let app = Resolution {
+                        discovery: session.driver().region_token().bind(query),
                         run: &run,
                         next: &next,
                     };
@@ -95,12 +186,10 @@ fn stops_pending_datagram() {
             &mut reports,
         )
         .unwrap_or_else(|error| panic!("DNS scope: {:?}", error.cause().map_storage(|e| &e.cause)));
-    for report in reports.0 {
-        fixture::reclaim(report).expect("DNS reclaim");
-    }
+    fixture::reclaim::<true>(reports).expect("DNS reclaim");
     assert!(matches!(
         run.fault.get(),
-        Some(refresh::Fault::Query(error::Error::Query {
+        Some(Fault::Query(error::Error::Query {
             kind: error::Kind::Datagram(error::Datagram::Rejected(RejectCause::Inactive)),
             ..
         }))
@@ -171,99 +260,7 @@ fn refresh_cases() {
         config.refresh.before = Duration::from_millis(max);
         config.refresh.stale = Duration::from_millis(stale);
         let run = Run::new(allow, limit);
-        let mut received = Vec::new();
-        let (storage, plan, layout) =
-            fixture::prepare::<OUTBOUND, LANES, ADDRESSES>(config, &mut received)
-                .expect("refresh fixture plan");
-        let mut reports = Events::default();
-        let outcome = domain::Generation::try_new(layout, &mut Default::default())
-            .unwrap_or_else(|error| panic!("DNS driver: {:?}", error.kind()))
-            .try_run(
-                storage,
-                plan,
-                |plan, storage, core, domains, seed| {
-                    let owner = fixture::bind(
-                        plan,
-                        storage.pinned().get_ref(),
-                        core.driver(),
-                        domains,
-                        seed,
-                    )
-                    .map_err(refresh::Setup::Install)?;
-                    let target =
-                        Target::parse("service.example:443").map_err(refresh::Setup::Target)?;
-                    let now = core.driver().driver_ref().clock().now();
-                    let (result, ()) = PROPAGATE.lend(core, owner, |core, head| {
-                        let resolver = head.root_client();
-                        let mut session =
-                            match Session::admit(core, head, (now.into(), scenario::TIMEOUT)) {
-                                Ok(session) => session,
-                                Err(done) => return (done, ()),
-                            };
-                        let mut query = match resolver
-                            .discovery::<Transport>(session.driver().state_token(), target)
-                        {
-                            Ok(query) => query,
-                            Err(error) => return (session.reject(error), ()),
-                        };
-                        query.refresh_at(now, discover::Reason::Startup);
-                        let next = Cell::new(Some(now.into()));
-                        let app = Resolution {
-                            discovery: query,
-                            run: &run,
-                            next: &next,
-                        };
-                        let done = session.with_app(app, |app| {
-                            let mut server = server;
-                            let mut delay = delay;
-                            let mut now = Deadline::from(now);
-                            while run.resolved.len() < run.stop_after {
-                                let fixed = app
-                                    .drive((now, scenario::TIMEOUT), run.until(&mut server))
-                                    .map_err(Advance::Drive)?;
-                                if let Some(error) = run.fault.get() {
-                                    return Err(Advance::Observed(error));
-                                }
-                                if let Some((reply, peer)) = fixed.map_err(Advance::Signal)? {
-                                    let delay =
-                                        delay.take().ok_or(Advance::Signal(Failure::Alias))?;
-                                    now = now.try_add(delay).map_err(Advance::Clock)?;
-                                    server.send(&reply, peer).map_err(Advance::Signal)?;
-                                    continue;
-                                }
-                                if run.resolved.len() < run.stop_after {
-                                    let due = next.get().ok_or(Advance::Deadline)?;
-                                    if due <= now {
-                                        return Err(Advance::Deadline);
-                                    }
-                                    now = due;
-                                }
-                            }
-                            Ok(())
-                        });
-                        (done, ())
-                    });
-                    Ok::<_, refresh::Setup>(result)
-                },
-                &mut reports,
-            )
-            .unwrap_or_else(|error| {
-                panic!(
-                    "refresh scope: {:?}",
-                    error.cause().map_storage(|e| &e.cause)
-                )
-            });
-        for report in reports.0 {
-            fixture::reclaim(report).expect("refresh reclaim");
-        }
-        outcome
-            .expect("refresh setup")
-            .expect("refresh session")
-            .expect("refresh application");
-        assert!(
-            received.is_empty(),
-            "unexpected DNS receive failure: {received:?}"
-        );
+        Peer::Refresh(server, delay).resolve(config, &run);
 
         match check {
             Check::Both(_) => assert_eq!(run.resolved.take()[0], BOTH),

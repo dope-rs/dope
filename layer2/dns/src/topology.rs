@@ -6,28 +6,31 @@ use dope::core::driver::route::{Identity, KeyTag};
 use dope::core::driver::settings;
 use dope::core::driver::settings::{claim, errors};
 use dope::core::io::datagram::ReceiveError;
+use dope::core::topology::lending;
 use dope::manifold;
 use dope::manifold::app::{creation, env};
-use dope::manifold::client::session;
+use dope::manifold::client::{
+    conn::engine::{Bundle, Machine},
+    session,
+};
 use dope::manifold::network::client::topology::plan::{Layout, Spec};
 use dope::manifold::network::datagram::{plan, send};
 use dope::manifold::network::wire;
-use dope::manifold::service::{bindings::failures, health, sync};
+use dope::manifold::service::{bindings::failures, sync};
 use dope::manifold::timing;
 use dope::net::{link::egress, tcp};
 use dope::runtime::random;
 use o3::{
     alloc,
     base::cell::region,
-    buffer::pool::{self, Pool, Width, owners::Plain, state::Uninit},
-    buffer::resident,
+    buffer::{pool, resident},
 };
 use session::ingress;
 
 use crate::{
-    Report, config,
+    Packets, QueryWidth, Report, config,
     net::{Udp, entropy, stream},
-    storage::{self, queries::index},
+    storage,
     wire::frames,
 };
 
@@ -57,7 +60,7 @@ pub struct Plan<
     R,
 > {
     report: R,
-    packets: Pool<Uninit, Plain<Width<{ frames::MAX_QUERY_BYTES }>>>,
+    packets: Packets,
     datagram: plan::Plan<DatagramTag, send::Sourced, ()>,
     stream: Layout<StreamTag, 1>,
     egress: egress::Config,
@@ -80,7 +83,7 @@ impl<
                 per_query: frames::MAX_QUERY_BYTES,
             }))?;
         let config = plan::Config::new(OUTBOUND, bytes, OUTBOUND).map_err(Prepare::Datagram)?;
-        let layout = Width::new(OUTBOUND).map_err(Prepare::BufferLayout)?;
+        let layout = QueryWidth::new(OUTBOUND).map_err(Prepare::BufferLayout)?;
         let datagram = plan::Plan::new(config);
         let stream = Layout::new(1).map_err(Prepare::Stream)?;
         const ENTRIES: egress::Entries = egress::Entries::new(1);
@@ -96,7 +99,7 @@ impl<
                 available_resident: resident,
             });
         }
-        let packets = Pool::try_from(layout).map_err(Prepare::Allocation)?;
+        let packets = Packets::try_from(layout).map_err(Prepare::Allocation)?;
         Ok(Self {
             report,
             packets,
@@ -114,23 +117,23 @@ impl<
         client: region::Seed<'d, StreamTag::Path>,
         domains: &'d mut <Self as settings::Resource>::Domains,
     ) -> Result<
-        crate::Resolver<'life, 's, 'd, DatagramTag, StreamTag, LANES, ADDRESSES, R>,
+        impl lending::Root<
+            'd,
+            Provider = crate::Resolver<'life, 's, 'd, DatagramTag, StreamTag, LANES, ADDRESSES, R>,
+        > + lending::Resume<'d>
+        + use<'life, 's, 'd, DatagramTag, StreamTag, OUTBOUND, LANES, ADDRESSES, R>,
         creation::Error,
     >
     where
         StreamTag: 'd,
         R: Report,
     {
-        let config = &storage.queries.config;
-        let stream = self.stream.into_plan(
-            Spec::new(config.refresh.backoff.base, config.refresh.backoff.max)
-                .map_err(creation::Error::Retry)?
-                .with_egress(self.egress),
-        );
+        let spec = Spec::from(storage.queries.config.refresh.backoff).with_egress(self.egress);
+        let stream = self.stream.into_plan(spec);
         let udp_rng = entropy::Datagram::new(
             random::Root::try_acquire(driver).map_err(creation::Error::RootExhausted)?,
         );
-        let datagram = Udp::bind(
+        let datagram = Udp::<DatagramTag, StreamTag, LANES, ADDRESSES, R>::bind(
             self.datagram,
             self.packets,
             storage,
@@ -146,15 +149,13 @@ impl<
         let limits = ingress::Plan::none();
         let peers = stream::Set::new(storage);
         let set = peers.snapshot();
-        let hash = random::HashState::new(driver, health::Domain::for_id(StreamTag::ID.raw()));
-        let (origin, leaf) = client.split();
-        let stream = stream.bind(wire::Identity, hash, origin, leaf, &mut domains.1);
-        let stream = stream.watch::<
-            _, _, _, _, sync::Replace, index::Server,
+        let stream = stream.bind_local(wire::Identity, driver, client, &mut domains.1);
+        let stream: Machine<'d, 'd, Bundle<StreamTag, _, _, _, _, _>> = stream.watch::<
+            _, _, _, _, sync::Replace, crate::ServerIndex,
             env::Bundle<tcp::Tcp, wire::Identity, timing::Balanced>,
             { config::MAX_SERVERS },
         >(limits, failures::Root, logic, set, peers, driver)?;
-        Ok(crate::Resolver { datagram, stream })
+        Ok(lending::Pair::alongside(datagram, stream))
     }
 }
 
@@ -188,7 +189,7 @@ const _: () = {
     assert!(
         mem::size_of::<Plan<KeyTag<0>, KeyTag<1>, 1, 1, 1, fn(ReceiveError)>>()
             == mem::size_of::<(
-                Pool<Uninit, Plain<Width<{ frames::MAX_QUERY_BYTES }>>>,
+                Packets,
                 plan::Plan<KeyTag<0>, send::Sourced, ()>,
                 Layout<KeyTag<1>, 1>,
                 egress::Config,

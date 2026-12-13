@@ -1,3 +1,5 @@
+dope_fiber::probe!(dope_fiber);
+
 mod cookies;
 mod extent;
 pub use extent::Extent;
@@ -7,7 +9,6 @@ pub mod refresh;
 mod socket;
 pub mod stream;
 
-use dope::core::dope_sys::table::token::host;
-use dope::core::driver::retained::flight::Arena;
+use dope::core::ring::{Engine, Spec};
 
-type Reported = <Arena as host::raw::Drain>::Reported;
+type Reported = <Engine as Spec>::Reported;

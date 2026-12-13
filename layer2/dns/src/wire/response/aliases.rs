@@ -1,12 +1,12 @@
 use std::{mem, num::NonZero, ops::ControlFlow};
 
 use dope::manifold::service::address::Set;
-use o3::depot::array::init;
+use o3::{alloc::array, mem::slot};
 
 use crate::{
     lookup::error,
     query::{answer::reply, family},
-    wire::{packet, records},
+    wire::{packet, packet::sealed::Answers, records},
 };
 
 const MAX_RECORDS: usize = u32::BITS as usize;
@@ -40,13 +40,13 @@ impl<'id> Current<'id> {
 }
 
 pub(in crate::wire) struct Chain<'storage, 'id> {
-    edges: init::Guard<'storage, Edge<'id>, MAX_RECORDS>,
+    edges: array::raw::Fill<slot::Vacant<'storage, [Edge<'id>; MAX_RECORDS]>>,
 }
 
 impl<'storage, 'id> Chain<'storage, 'id> {
     pub(super) fn new(storage: &'storage mut mem::MaybeUninit<[Edge<'id>; MAX_RECORDS]>) -> Self {
         Self {
-            edges: init::Guard::new(storage),
+            edges: array::raw::Fill::new(slot::Vacant::new(storage)),
         }
     }
 
@@ -135,7 +135,7 @@ impl<'storage, 'id> Chain<'storage, 'id> {
     pub(super) fn resolve<'packet, F: family::Address, const N: usize>(
         &self,
         packet: packet::Bound<'packet, 'id>,
-        answers: packet::raw::Answers<'id>,
+        answers: Answers<'id>,
         question: (packet::Name<'id>, &crate::host::Name),
     ) -> Result<reply::Reply<'packet, F, N>, error::Malformed> {
         let (owner, ttl, hops) = match self.follow(packet, question)? {
@@ -158,7 +158,7 @@ impl<'storage, 'id> Chain<'storage, 'id> {
                 let address =
                     F::try_decode(record.data.slice(packet)).map_err(error::Malformed::Address)?;
                 if let Err(err) = values.try_insert(address) {
-                    return Ok(reply::Reply::Capacity { actual: err.actual });
+                    return Ok(reply::Reply::Capacity { actual: err.index });
                 }
                 min = min.min(record.ttl());
             } else if !record.is_in(records::Kind::CNAME) {

@@ -1,24 +1,25 @@
 //! Bounded DNS discovery driven by one dope application domain.
 
 use std::{
+    marker::PhantomData,
     mem,
     net::{AddrParseError, IpAddr, SocketAddr},
     num,
 };
 
+use dope::core::client;
 use dope::core::driver::route;
 use dope::core::io::datagram::ReceiveError;
-use dope::core::{client, executor, topology::lending};
-use dope::manifold::app::env;
-use dope::manifold::client::conn::engine::Machine;
-use dope::manifold::client::side;
-use dope::manifold::network::wire::Identity;
-use dope::manifold::service::{self, discover, sync};
-use dope::manifold::timing;
-use dope::net::tcp;
 pub use net::stream::codec::{Error, Prefix};
-use o3::{alloc, base::cell::region};
-use storage::queries::index;
+use o3::{
+    alloc::{self, Global},
+    base::cell::region,
+    buffer::{
+        pool::{self, owners::Plain, state::Uninit},
+        storage::{Tagged, inline},
+    },
+    depot::array,
+};
 
 pub mod config;
 pub mod host;
@@ -30,25 +31,15 @@ pub mod topology;
 mod wire;
 
 use lookup::{create, refresh};
-use net::{Udp, stream};
+use storage::queries::tx;
+use wire::frames;
 
-type Stream<'life, 's, 'd, ID, const LANES: usize, const N: usize> = Machine<
-    'd,
-    'd,
-    ID,
-    stream::Logic<'life, 's, 'd, ID, LANES, N>,
-    service::Pool<
-        'd,
-        ID,
-        tcp::Tcp,
-        sync::Replace,
-        index::Server,
-        { config::MAX_SERVERS },
-        discover::Watched<stream::Set<'life, 's, 'd, LANES, N>>,
-    >,
-    env::Bundle<tcp::Tcp, Identity, timing::Balanced>,
-    side::Disabled,
->;
+type ServerIndex = array::Index<{ config::MAX_SERVERS }>;
+type Frame = Tagged<inline::Bytes<{ frames::MAX_STREAM_FRAME_BYTES }, u16>, wire::Id>;
+type QueryWidth = pool::Width<{ frames::MAX_QUERY_BYTES }>;
+type Packets = pool::Pool<Uninit, Plain<QueryWidth>>;
+type QueryPacket = pool::Cursor<QueryWidth>;
+type Datagram = Tagged<QueryPacket, (wire::Id, tx::Epoch)>;
 
 /// Receives exact DNS datagram failures at the transport boundary.
 ///
@@ -57,9 +48,7 @@ pub trait Report {
     fn receive(&mut self, cause: ReceiveError);
 }
 
-#[pin_project::pin_project]
-#[derive(dope::Application)]
-#[dispatcher(driver = 'd)]
+#[repr(transparent)]
 pub struct Resolver<
     'life,
     's,
@@ -70,31 +59,8 @@ pub struct Resolver<
     const ADDRESSES: usize,
     R: Report,
 > {
-    #[pin]
-    #[app]
-    datagram: Udp<'life, 's, 'd, DatagramTag, LANES, ADDRESSES, R>,
-    #[pin]
-    #[app]
-    stream: Stream<'life, 's, 'd, StreamTag, LANES, ADDRESSES>,
-}
-
-// SAFETY: the resolver owns exactly these two pinned native owners, and its
-// generated dispatcher includes both shutdown and stopped liveness proofs.
-unsafe impl<
-    'life,
-    's,
-    'd: 'life,
-    DatagramTag: route::Identity,
-    StreamTag: route::Identity,
-    const LANES: usize,
-    const ADDRESSES: usize,
-    R: Report,
-> lending::raw::Resume<'d> for Resolver<'life, 's, 'd, DatagramTag, StreamTag, LANES, ADDRESSES, R>
-where
-    Self: executor::raw::App<'d>,
-    Udp<'life, 's, 'd, DatagramTag, LANES, ADDRESSES, R>: lending::raw::Resume<'d>,
-    Stream<'life, 's, 'd, StreamTag, LANES, ADDRESSES>: lending::raw::Resume<'d>,
-{
+    state: &'life storage::State<'s, 'd, LANES, ADDRESSES>,
+    routes: PhantomData<(DatagramTag, StreamTag, R)>,
 }
 
 pub struct Handle<'app, 's, 'd: 'app, R: ?Sized, const LANES: usize, const ADDRESSES: usize> {
@@ -141,7 +107,7 @@ impl<
     {
         let (provider, bound) = context.into_parts();
         Handle {
-            state: provider.get_ref().stream.session().storage(),
+            state: provider.get_ref().state,
             bound,
         }
     }
@@ -218,7 +184,7 @@ impl Target {
             Err(ip) => {
                 let name =
                     host::Name::parse(host).map_err(|name| TargetError::Host { ip, name })?;
-                Host::Name(alloc::BoxExt::try_new(name).map_err(TargetError::Exhausted)?)
+                Host::Name(Global.try_box(name).map_err(TargetError::Exhausted)?)
             }
         };
         Ok(Self { host, port })
@@ -226,7 +192,7 @@ impl Target {
 
     pub fn try_clone(&self) -> Result<Self, alloc::Exhausted> {
         let host = match &self.host {
-            Host::Name(name) => Host::Name(alloc::BoxExt::try_new((**name).clone())?),
+            Host::Name(name) => Host::Name(Global.try_box((**name).clone())?),
             Host::Address(address) => Host::Address(*address),
         };
         Ok(Self {

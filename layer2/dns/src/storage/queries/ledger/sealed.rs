@@ -1,4 +1,7 @@
-use o3::base::{Either, cell::region};
+use o3::{
+    base::{Either, cell::region},
+    depot::array::Vacancy,
+};
 
 use crate::storage::queries::{
     Selected,
@@ -10,13 +13,8 @@ pub(in crate::storage::queries) fn write<'a, 's, 'd, const LANES: usize, const N
     token: &'a mut region::Token<region::Identity<'d, 1>>,
 ) -> (&'a mut Slot<'s, N>, &'a mut Registry<'s>) {
     let ledger = lane.queries.get_mut(token);
-    let index = usize::from(lane.removed.index().raw());
-    // SAFETY: take_front used this exact owner's LANES-wide set. Its immutable
-    // extent equals the initialized ledger extent; the token lends it exclusively.
-    (
-        unsafe { ledger.slots.get_unchecked_mut(index) },
-        &mut ledger.reg,
-    )
+    let slot = Vacancy::from_entry(&lane.removed).get_mut(&mut ledger.slots);
+    (slot, &mut ledger.reg)
 }
 
 pub(in crate::storage::queries) fn is_ready<'d, const LANES: usize, const N: usize>(
@@ -24,9 +22,7 @@ pub(in crate::storage::queries) fn is_ready<'d, const LANES: usize, const N: usi
     token: &region::Token<region::Identity<'d, 1>>,
 ) -> bool {
     let ledger = token.borrow(&lane.queries.inner);
-    let index = usize::from(lane.removed.index().raw());
-    // SAFETY: this selection retains the owner of both the set and all LANES slots.
-    let slot = unsafe { ledger.slots.get_unchecked(index) };
+    let slot = Vacancy::from_entry(&lane.removed).get(&ledger.slots);
     slot::is_ready(slot, ledger.reg.stream_failure.is_some())
 }
 

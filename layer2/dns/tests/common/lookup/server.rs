@@ -1,6 +1,6 @@
 use std::{iter, mem, net::SocketAddr, os::fd::OwnedFd, thread::sleep, time::Duration};
 
-use dope::core::platform::thread;
+use dope::core::dope_sys::thread;
 use dope_test::harness::peer::{self, Stream, TcpAcceptor, udp};
 
 use crate::common::{cookies::Client, lookup::failure::Server, socket};
@@ -281,7 +281,7 @@ impl<'a> Peer<'a> {
     }
 }
 
-impl thread::Task for Peer<'_> {
+impl thread::Entry for Peer<'_> {
     type Output = Result<usize, Server>;
 
     fn run(self) -> Self::Output {
@@ -426,7 +426,7 @@ impl Mode<'_> {
                 write(&conn, &query.reply(reply, false)?)?;
             }
             Self::Malformed(retry) => {
-                let conn = listen.accept().map_err(Server::Io)?;
+                let conn = listen.accept_in(Some(LIMIT)).map_err(Server::Io)?;
                 let bad = read(&conn)?;
                 bad.require_kind(A)?;
                 write(&conn, &bad.buf[..2])?;
@@ -437,31 +437,31 @@ impl Mode<'_> {
             }
             Self::Close(retry) => {
                 {
-                    let conn = listen.accept().map_err(Server::Io)?;
+                    let conn = listen.accept_in(Some(LIMIT)).map_err(Server::Io)?;
                     read(&conn)?.require_kind(A)?;
                 }
                 if retry {
-                    let conn = listen.accept().map_err(Server::Io)?;
+                    let conn = listen.accept_in(Some(LIMIT)).map_err(Server::Io)?;
                     let query = read(&conn)?;
                     answer(&conn, query, &[[192, 0, 2, 6]])?;
                 }
             }
             Self::Partial => {
                 let kind = {
-                    let conn = listen.accept().map_err(Server::Io)?;
+                    let conn = listen.accept_in(Some(LIMIT)).map_err(Server::Io)?;
                     let done = read(&conn)?;
                     let lost = read(&conn)?;
                     let kind = lost.kind;
                     answer(&conn, done, &[[192, 0, 2, 7]])?;
                     kind
                 };
-                let conn = listen.accept().map_err(Server::Io)?;
+                let conn = listen.accept_in(Some(LIMIT)).map_err(Server::Io)?;
                 let retry = read(&conn)?;
                 retry.require_kind(kind)?;
                 answer(&conn, retry, &[[192, 0, 2, 7]])?;
             }
             Self::Cookie(Cookie::Missing | Cookie::Bad) => {
-                let conn = listen.accept().map_err(Server::Io)?;
+                let conn = listen.accept_in(Some(LIMIT)).map_err(Server::Io)?;
                 let mut left = 2;
                 while left != 0 {
                     let query = read(&conn)?;

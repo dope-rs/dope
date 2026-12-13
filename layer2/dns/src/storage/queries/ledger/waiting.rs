@@ -1,101 +1,88 @@
 use std::time;
 
+use o3::mem::slot;
+
 use crate::{
     lookup::error,
     query::answer::reply,
-    storage::queries::{index, ledger, state, tx},
+    storage::queries::{state, state::Branch, tx},
     wire::response,
 };
 
-/// Borrows the exact waiting fields until rejection or one consuming transition.
-pub(in crate::storage::queries) struct Waiting<'ledger, 's, F, const N: usize> {
-    active: state::Active<'ledger, 's, F, N, &'ledger mut tx::Lease<'s>>,
-    reg: &'ledger mut ledger::Registry<'s>,
-    hard: time::Instant,
+pub(in crate::storage::queries) struct Waiting<'a, 's> {
+    pub(super) active: state::Active<'a, 's>,
+    pub(super) phase: slot::Occupied<'a, tx::Lease<'s>, (), slot::Tagged>,
+    pub(super) ids: &'a mut tx::Table<'s>,
+    pub(super) hard: time::Instant,
 }
 
-impl<'ledger, 's, F, const N: usize> Waiting<'ledger, 's, F, N> {
-    pub(in crate::storage::queries::ledger) fn try_new(
-        slot: &'ledger mut state::Row<'s, F, N>,
-        reg: &'ledger mut ledger::Registry<'s>,
-        hard: time::Instant,
-        filter: ledger::Filter,
-    ) -> Option<Self> {
-        let active = state::Active::waiting(slot)?;
-        filter
-            .matches(active.request, active.transaction())
-            .then_some(Self { active, reg, hard })
-    }
-
+impl<'a, 's> Waiting<'a, 's> {
     pub(in crate::storage::queries) fn request(&self) -> &state::Request<'s> {
         self.active.request
     }
 
     pub(in crate::storage::queries) fn transaction(&self) -> &tx::Lease<'s> {
-        self.active.transaction()
+        self.phase.get()
     }
 
-    pub(in crate::storage::queries) fn deadline(&self) -> time::Instant {
-        self.active.request.deadline
+    fn release(self) -> (state::Active<'a, 's>, &'a mut tx::Table<'s>) {
+        self.ids.release(self.phase.take().0);
+        (self.active, self.ids)
     }
 
-    pub(in crate::storage::queries) fn apply(
+    pub(in crate::storage::queries) fn apply<F, const N: usize>(
         self,
         reply: reply::Reply<'_, F, N>,
         retry: state::Retry,
         now: time::Instant,
-    ) {
+    ) -> Branch<(), F, N> {
         let hard = self.hard;
-        let reg = self.reg;
-        let active = self.active.release(&mut reg.ids);
-        active.apply(reply, retry, hard, now, &mut reg.live);
+        self.release().0.apply(reply, retry, hard, now)
     }
 
-    pub(in crate::storage::queries) fn failed(
+    pub(in crate::storage::queries) fn failed<F, const N: usize>(
         self,
         retry: state::Retry,
         now: time::Instant,
         cause: error::Kind,
-    ) {
+    ) -> Branch<(), F, N> {
         let hard = self.hard;
-        let reg = self.reg;
-        let active = self.active.release(&mut reg.ids);
-        active.retry(retry, hard, now, &mut reg.live, cause);
+        self.release().0.failed(retry, hard, now, cause)
     }
 
-    pub(in crate::storage::queries) fn rollback(self) {
-        self.active.release(&mut self.reg.ids).requeue();
+    pub(super) fn rollback<F, const N: usize>(self) -> Branch<(), F, N> {
+        self.release();
+        Branch::Active(())
     }
 
-    pub(in crate::storage::queries) fn udp(
+    pub(in crate::storage::queries) fn udp<F, const N: usize>(
         self,
         data: response::Datagram<'_, F, N>,
         cookie: tx::Cookie,
-        server: index::Server,
+        server: crate::ServerIndex,
         retry: state::Retry,
         now: time::Instant,
-    ) {
+    ) -> Branch<(), F, N> {
         let hard = self.hard;
-        let reg = self.reg;
-        let active = self.active.release(&mut reg.ids);
+        let (active, ids) = self.release();
         match data {
             response::Datagram::Authenticated {
                 reply,
                 server_cookie: value,
             } => {
-                let _ = reg.ids.cookies.cache(cookie, server, value);
-                active.apply(reply, retry, hard, now, &mut reg.live);
+                let _ = ids.cookies.cache(cookie, server, value);
+                active.apply(reply, retry, hard, now)
             }
             response::Datagram::BadCookie {
                 server_cookie: value,
             } => {
-                if reg.ids.cookies.cache(cookie, server, value).is_continue() {
-                    active.cookie(&mut reg.live);
+                if ids.cookies.cache(cookie, server, value).is_continue() {
+                    active.cookie()
                 } else {
-                    active.stream(&mut reg.live);
+                    active.fallback()
                 }
             }
-            response::Datagram::StreamRequired => active.stream(&mut reg.live),
+            response::Datagram::StreamRequired => active.fallback(),
         }
     }
 }

@@ -11,7 +11,7 @@ use crate::{
 #[derive(Clone, Copy)]
 pub(super) struct Bind<'d, ID: Identity> {
     pub(super) token: conn::Id<'d, ID>,
-    pub(super) server: index::Server,
+    pub(super) server: crate::ServerIndex,
     pub(super) wake: ready::Target<'d>,
     pub(super) ids: Cursor,
     pub(super) blocked: bool,
@@ -20,7 +20,7 @@ pub(super) struct Bind<'d, ID: Identity> {
 #[derive(Clone, Copy)]
 pub(super) struct Retiring<'d, ID: Identity, const LANES: usize> {
     pub(super) token: conn::Id<'d, ID>,
-    pub(super) server: index::Server,
+    pub(super) server: crate::ServerIndex,
     pub(super) branches: index::Retirement<LANES>,
     pub(super) error: Option<error::Kind>,
 }

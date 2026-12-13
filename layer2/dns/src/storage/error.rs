@@ -1,7 +1,7 @@
 use dope::runtime::civil;
 use o3::{
     alloc,
-    depot::{capacity, index::bitmap},
+    depot::{Bounds, capacity},
 };
 
 use crate::config;
@@ -13,6 +13,6 @@ pub enum Error {
     Branches(capacity::Error),
     Transactions(capacity::Error),
     Allocation(alloc::Error),
-    Entries(bitmap::Error),
+    Entries(Bounds),
     Clock(civil::Error),
 }

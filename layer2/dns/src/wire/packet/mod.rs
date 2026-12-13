@@ -1,16 +1,17 @@
-use std::{convert::Infallible, marker, mem};
+use std::{convert::Infallible, mem};
 
 use o3::base::cell::region;
 
 use crate::{
     host,
     lookup::error,
-    wire::{Offset, records},
+    wire::{Id, Offset, records},
 };
 
 const MAX_POINTER_HOPS: usize = 32;
+pub(in crate::wire) const TRANSACTION_BYTES: u16 = 2;
 
-pub(crate) mod raw;
+pub(crate) mod sealed;
 
 fn validated<T>(result: Result<T, Infallible>) -> T {
     match result {
@@ -20,7 +21,7 @@ fn validated<T>(result: Result<T, Infallible>) -> T {
 }
 
 #[derive(Clone, Copy)]
-pub(in crate::wire) struct Packet<'packet> {
+pub(crate) struct Packet<'packet> {
     bytes: &'packet [u8],
 }
 
@@ -50,7 +51,7 @@ pub(in crate::wire) struct Record<'id> {
     kind: records::Kind,
     class: records::Class,
     ttl: u32,
-    pub(in crate::wire) data: raw::Span<'id>,
+    pub(in crate::wire) data: sealed::Span<'id>,
 }
 
 /// Callers discard this traversal on its first error.
@@ -81,23 +82,28 @@ impl Part<'_> {
 }
 
 impl<'packet> Packet<'packet> {
-    pub(in crate::wire) fn try_new(bytes: &'packet [u8]) -> Result<Self, error::Packet> {
+    pub(crate) fn parse(bytes: &'packet [u8]) -> Result<(Id, Self), error::Packet> {
         if bytes.len() > usize::from(u16::MAX) {
             return Err(error::Packet::Length {
                 actual: bytes.len(),
                 maximum: usize::from(u16::MAX),
             });
         }
-        Ok(Self { bytes })
+        let [a, b, ..] = bytes else {
+            return Err(error::Packet::Truncated {
+                offset: 0,
+                actual: bytes.len(),
+                required: usize::from(TRANSACTION_BYTES),
+            });
+        };
+        Ok((Id::from_bytes([*a, *b]), Self { bytes }))
     }
 
-    pub(in crate::wire) fn scope<R>(self, f: impl for<'id> FnOnce(Bound<'packet, 'id>) -> R) -> R {
-        region::Seed::scope(&mut (), |seed, ()| {
-            f(Bound {
-                packet: self,
-                proof: seed.token().proof(),
-            })
-        })
+    pub(in crate::wire) const fn bind<'id>(self, seed: region::Seed<'id>) -> Bound<'packet, 'id> {
+        Bound {
+            packet: self,
+            proof: seed.token().proof(),
+        }
     }
 }
 
@@ -106,11 +112,10 @@ impl<'packet, 'id> Bound<'packet, 'id> {
         self.packet.bytes
     }
 
-    pub(in crate::wire) const fn cursor(self, position: Offset) -> raw::Cursor<'packet, 'id> {
-        raw::Cursor {
-            packet: self,
-            position,
-            mode: marker::PhantomData,
+    pub(in crate::wire) const fn cursor(self, position: Offset) -> sealed::Cursor<'packet, 'id> {
+        sealed::Cursor {
+            field: sealed::Field::checked(self.packet, position),
+            proof: self.proof,
         }
     }
 
@@ -201,8 +206,8 @@ impl<'packet, 'id> Bound<'packet, 'id> {
     pub(in crate::wire) fn expand(
         self,
         name: Name<'id>,
-    ) -> Result<raw::Expanded<'packet>, error::Packet> {
-        raw::Expanded::try_new(self.labels(name))
+    ) -> Result<sealed::Expanded<'packet>, error::Packet> {
+        sealed::Expanded::try_new(self.labels(name))
     }
 
     fn labels(self, name: Name<'id>) -> Labels<'packet> {
@@ -235,6 +240,12 @@ impl<'id> Record<'id> {
 
     pub(in crate::wire) const fn ttl(self) -> u32 {
         self.ttl
+    }
+
+    pub(in crate::wire) fn options<'packet>(self, packet: Bound<'packet, 'id>) -> Packet<'packet> {
+        Packet {
+            bytes: self.data.slice(packet),
+        }
     }
 
     pub(in crate::wire) fn name<'packet>(
@@ -273,12 +284,8 @@ impl<'packet> Iterator for Labels<'packet> {
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            let part = match (raw::Label {
-                packet: self.packet,
-                position: self.position,
-            })
-            .try_read()
-            {
+            let field = sealed::Field::checked(self.packet, self.position);
+            let part = match field.decode() {
                 Ok(part) => part,
                 Err(error) => return Some(Err(error)),
             };
@@ -313,35 +320,14 @@ impl<'packet> Iterator for Labels<'packet> {
     }
 }
 
-fn bytes<'packet>(
-    packet: Packet<'packet>,
-    offset: Offset,
-    required: u16,
-) -> Result<Read<'packet>, error::Packet> {
-    let input = packet.bytes;
-    let offset = offset.get();
-    let required = usize::from(required);
-    let actual = input.len().saturating_sub(offset);
-    let end = offset + required;
-    let value = input.get(offset..end).ok_or(error::Packet::Truncated {
-        offset,
-        required,
-        actual,
-    })?;
-    Ok(Read {
-        bytes: value,
-        end: Offset::new(end as u16),
-    })
-}
-
 const _: () = {
     assert!(mem::size_of::<Name<'static>>() == 2 * mem::size_of::<u16>());
     assert!(mem::size_of::<Record<'static>>() == 16);
-    assert!(mem::size_of::<raw::Cursor<'static, 'static>>() == 3 * mem::size_of::<usize>());
+    assert!(mem::size_of::<sealed::Cursor<'static, 'static>>() == 3 * mem::size_of::<usize>());
     assert!(
-        mem::size_of::<raw::Cursor<'static, 'static, raw::Validated>>()
-            == mem::size_of::<raw::Cursor<'static, 'static>>()
+        mem::size_of::<sealed::Cursor<'static, 'static, sealed::Validated>>()
+            == mem::size_of::<sealed::Cursor<'static, 'static>>()
     );
     assert!(!mem::needs_drop::<Packet<'static>>());
-    assert!(!mem::needs_drop::<raw::Cursor<'static, 'static>>());
+    assert!(!mem::needs_drop::<sealed::Cursor<'static, 'static>>());
 };

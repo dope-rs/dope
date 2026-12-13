@@ -1,11 +1,10 @@
 use std::{mem, net, num, ops, time};
 
-use crate::{
-    config, host,
-    lookup::error,
-    query::answer::reply,
-    storage::queries::{index, stream},
-};
+use o3::depot::array;
+
+use crate::{host, lookup::error, query::answer::reply, storage::queries::stream};
+
+type Selected<'s> = array::raw::Selected<'s, net::SocketAddr, crate::ServerIndex>;
 
 pub(in crate::storage::queries) struct Request<'s> {
     name: host::Name,
@@ -13,7 +12,7 @@ pub(in crate::storage::queries) struct Request<'s> {
     valid_until: Option<time::Instant>,
     hops: reply::Hops,
     attempt: Probe,
-    server: config::Selected<'s>,
+    server: Selected<'s>,
     stream: Option<stream::Lease>,
     cookie_retry: bool,
 }
@@ -39,7 +38,7 @@ impl<'s> Request<'s> {
     pub(in crate::storage::queries::state) fn new(
         name: host::Name,
         deadline: time::Instant,
-        server: config::Selected<'s>,
+        server: Selected<'s>,
     ) -> Self {
         Self {
             name,
@@ -57,15 +56,15 @@ impl<'s> Request<'s> {
         &self.name
     }
 
-    pub(in crate::storage::queries) const fn server(&self) -> index::Server {
-        self.server.index()
+    pub(in crate::storage::queries) const fn server(&self) -> crate::ServerIndex {
+        self.server.row().index
     }
 
     pub(in crate::storage::queries) const fn address(&self) -> net::SocketAddr {
-        self.server.address()
+        self.server.row().value
     }
 
-    pub(in crate::storage::queries) const fn stream(&self) -> Option<index::Server> {
+    pub(in crate::storage::queries) const fn stream(&self) -> Option<crate::ServerIndex> {
         match &self.stream {
             Some(lease) => Some(lease.server()),
             None => None,
@@ -118,11 +117,10 @@ impl<'s> Request<'s> {
     ) {
         self.attempt = attempt;
         self.cookie_retry = false;
-        self.server = self.server.next();
-        self.stream = match self.stream.take() {
-            None => None,
-            Some(lease) => Some(live.transfer(lease, self.server.index())),
-        };
+        self.server = self.server.advance();
+        if let Some(lease) = self.stream.take() {
+            self.stream = Some(live.transfer(lease, self.server()));
+        }
     }
 
     pub(in crate::storage::queries::state) fn try_alias(
@@ -147,15 +145,19 @@ impl<'s> Request<'s> {
         if self.stream.is_some() {
             return ops::ControlFlow::Break(());
         }
-        self.stream = Some(live.acquire(self.server.index()));
+        self.stream = Some(live.acquire(self.server()));
         ops::ControlFlow::Continue(())
     }
 
-    pub(in crate::storage::queries::state) fn release(&mut self, live: &mut stream::Live) {
+    pub(in crate::storage::queries) fn release(&mut self, live: &mut stream::Live) {
         if let Some(lease) = self.stream.take() {
             live.release(lease);
         }
     }
 }
 
-const _: () = assert!(mem::size_of::<Request<'static>>() == 304);
+const _: () = {
+    assert!(mem::size_of::<Selected<'static>>() == mem::size_of::<usize>());
+    assert!(mem::size_of::<Option<Selected<'static>>>() == mem::size_of::<usize>());
+    assert!(mem::size_of::<Request<'static>>() == 304);
+};

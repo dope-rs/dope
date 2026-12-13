@@ -9,12 +9,15 @@ use dope::{
             self,
             route::{self, KeyTag, kind::Kind},
             settings::{self, claim, errors},
+            storage::Loan,
         },
         io::datagram::ReceiveError,
+        topology::lending,
     },
     manifold::{app::creation, timing::Balanced},
 };
 use dope_dns::{config, storage, topology};
+use dope_test::reclaim::Events;
 use o3::base::cell::region;
 use topology::Plan;
 
@@ -34,17 +37,21 @@ type Prepared<'a, const O: usize, const L: usize, const A: usize> =
 
 pub(crate) fn bind<'a, 'life, 's: 'life, 'd: 's, const O: usize, const L: usize, const A: usize>(
     plan: Resolver<'a, O, L, A>,
-    storage: &'life storage::State<'s, 'd, L, A>,
+    storage: Loan<'life, 's, 'd, storage::Plan<L, A>>,
     driver: &mut driver::Local<'d>,
     domains: &'d mut <Resolver<'a, O, L, A> as settings::Resource>::Domains,
     seed: region::Seed<'d, ((), ())>,
 ) -> Result<
-    dope_dns::Resolver<'life, 's, 'd, KeyTag<0>, KeyTag<1>, L, A, Received<'a>>,
+    impl lending::Root<
+        'd,
+        Provider = dope_dns::Resolver<'life, 's, 'd, KeyTag<0>, KeyTag<1>, L, A, Received<'a>>,
+    > + lending::Resume<'d>
+    + use<'a, 'life, 's, 'd, O, L, A>,
     creation::Error,
 > {
     let (routes, udp) = seed.split().1.split();
     plan.bind(
-        storage,
+        storage.pinned().get_ref(),
         driver,
         udp.rank::<0>(),
         routes.split().1.rank::<1>(),
@@ -71,40 +78,35 @@ pub(crate) fn prepare<const OUTBOUND: usize, const LANES: usize, const ADDRESSES
     Ok((storage, resolver, layout))
 }
 
-pub(crate) fn shutdown(report: crate::common::Reported) -> Result<(), crate::common::Reported> {
-    match report {
-        Reclaimed::Shutdown
-        | Reclaimed::Close {
-            file: File::Closed(Ok(())),
-            reactor: Ok(()),
-            ..
-        } => Ok(()),
-        report => Err(report),
-    }
-}
-
-pub(crate) fn reclaim(report: crate::common::Reported) -> Result<(), crate::common::Reported> {
-    match report {
-        Reclaimed::Recv {
-            result: Err(Errno::CANCELED),
-            flow: Flow::Last,
-            ..
-        } => Ok(()),
-        Reclaimed::RecvRoute {
-            target,
-            result: Err(Errno::CANCELED),
-            flow: Flow::Last,
-        } if target.kind() == Ok(Kind::Recv)
-            && [
-                route::Id::fixed::<0>().into(),
-                route::Id::fixed::<1>().into(),
-            ]
-            .contains(&target.route()) =>
-        {
-            Ok(())
+pub(crate) fn reclaim<const RECEIVE: bool>(reports: Events) -> Result<(), super::Reported> {
+    for report in reports.0 {
+        match report {
+            Reclaimed::Shutdown
+            | Reclaimed::Close {
+                file: File::Closed(Ok(())),
+                reactor: Ok(()),
+                ..
+            } => {}
+            Reclaimed::Recv {
+                result: Err(Errno::CANCELED),
+                flow: Flow::Last,
+                ..
+            } if RECEIVE => {}
+            Reclaimed::RecvRoute {
+                target,
+                result: Err(Errno::CANCELED),
+                flow: Flow::Last,
+            } if RECEIVE
+                && target.kind() == Ok(Kind::Recv)
+                && [
+                    route::Id::fixed::<0>().into(),
+                    route::Id::fixed::<1>().into(),
+                ]
+                .contains(&target.route()) => {}
+            report => return Err(report),
         }
-        report => shutdown(report),
     }
+    Ok(())
 }
 
 pub const SERVER: net::SocketAddr =

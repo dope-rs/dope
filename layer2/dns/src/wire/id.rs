@@ -13,10 +13,6 @@ impl Id {
         Self(u16::from_be_bytes(id))
     }
 
-    pub(crate) const fn from_wire(id: u16) -> Self {
-        Self(id)
-    }
-
     pub(crate) const fn from_ordinal(index: index::Ordinal<Self, u16>) -> Self {
         Self(index.raw())
     }
@@ -35,8 +31,8 @@ impl Id {
 }
 
 const _: () = {
-    assert!(Id::from_wire(u16::MIN).wire() == u16::MIN);
-    assert!(Id::from_wire(u16::MAX).wire() == u16::MAX);
+    assert!(Id::from_bytes(u16::MIN.to_be_bytes()).wire() == u16::MIN);
+    assert!(Id::from_bytes(u16::MAX.to_be_bytes()).wire() == u16::MAX);
 };
 
 const _: () = assert!(mem::size_of::<Id>() == mem::size_of::<u16>());

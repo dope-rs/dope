@@ -1,12 +1,6 @@
 use std::ops::ControlFlow;
 
-use crate::{
-    config,
-    lookup::error,
-    net::entropy,
-    storage::queries::{index, tx::Epoch},
-    wire::cookies,
-};
+use crate::{config, lookup::error, net::entropy, storage::queries::tx::Epoch, wire::cookies};
 
 pub(in crate::storage::queries) struct Cookies {
     generation: Epoch,
@@ -45,7 +39,7 @@ impl Cookies {
     /// Unassociated requests retain distinct, checked permutation inputs.
     pub(in crate::storage::queries::tx) fn issue(
         &mut self,
-        server: index::Server,
+        server: crate::ServerIndex,
         random: &entropy::Datagram<'_>,
     ) -> Result<Cookie, error::Identity> {
         if let Some(pair) = server.get(&self.values) {
@@ -67,7 +61,7 @@ impl Cookies {
 
     pub(in crate::storage::queries::tx) fn active(
         &self,
-        server: index::Server,
+        server: crate::ServerIndex,
     ) -> Option<&cookies::Server> {
         Some(&server.get(&self.values).as_ref()?.server)
     }
@@ -75,7 +69,7 @@ impl Cookies {
     pub(in crate::storage::queries) fn cache(
         &mut self,
         cookie: Cookie,
-        server: index::Server,
+        server: crate::ServerIndex,
         value: cookies::Server,
     ) -> ControlFlow<()> {
         if cookie.generation <= self.retired {

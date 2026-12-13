@@ -1,9 +1,6 @@
 use std::mem;
 
-use crate::{
-    config,
-    storage::queries::{index, stream},
-};
+use crate::{config, storage::queries::stream};
 
 pub(in crate::storage::queries) struct Live {
     counts: [u16; config::MAX_SERVERS],
@@ -16,7 +13,10 @@ impl Live {
         }
     }
 
-    pub(in crate::storage::queries) fn acquire(&mut self, server: index::Server) -> stream::Lease {
+    pub(in crate::storage::queries) fn acquire(
+        &mut self,
+        server: crate::ServerIndex,
+    ) -> stream::Lease {
         *server.get_mut(&mut self.counts) += 1;
         stream::Lease::acquired(server)
     }
@@ -24,7 +24,7 @@ impl Live {
     pub(in crate::storage::queries) fn transfer(
         &mut self,
         lease: stream::Lease,
-        to: index::Server,
+        to: crate::ServerIndex,
     ) -> stream::Lease {
         let from = lease.server();
         if from == to {
@@ -44,7 +44,7 @@ impl Live {
         self.counts.iter().any(|live| *live != 0)
     }
 
-    pub(in crate::storage::queries) fn contains(&self, server: index::Server) -> bool {
+    pub(in crate::storage::queries) fn contains(&self, server: crate::ServerIndex) -> bool {
         *server.get(&self.counts) != 0
     }
 }

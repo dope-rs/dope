@@ -1,6 +1,9 @@
 use std::mem;
 
-use o3::buffer::{bytes, storage::inline};
+use o3::{
+    base::cell::region,
+    buffer::{bytes::bounded::Value, storage::inline},
+};
 
 use crate::{
     lookup::error,
@@ -32,14 +35,14 @@ impl Client {
 
 impl Server {
     pub(in crate::wire) fn from_options(
-        options: &[u8],
+        options: packet::Packet<'_>,
         expected: Client,
     ) -> Result<Option<Self>, error::Cookie> {
-        let packet = packet::Packet::try_new(options).map_err(error::Cookie::Packet)?;
-        packet.scope(|packet| {
+        region::Seed::scope(&mut (), |seed, ()| {
+            let packet = options.bind(seed);
             let mut cursor = packet.cursor(Offset::ZERO);
             let mut cookie = None;
-            while cursor.position().get() < options.len() {
+            while cursor.position().get() < packet.bytes().len() {
                 let code = cursor.u16().map_err(error::Cookie::Packet)?;
                 let length = cursor.u16().map_err(error::Cookie::Packet)?;
                 let data = cursor.bytes(length).map_err(error::Cookie::Packet)?;
@@ -66,7 +69,7 @@ impl Server {
                         maximum: MAX_SERVER_BYTES,
                     });
                 }
-                let prefix = bytes::Prefix::try_new(server).map_err(error::Cookie::Capacity)?;
+                let prefix = Value::try_from(server).map_err(error::Cookie::Capacity)?;
                 cookie = Some(Self(inline::Bytes::from(prefix)));
             }
             Ok(cookie)
@@ -74,7 +77,7 @@ impl Server {
     }
 }
 
-impl<'a> From<&'a Server> for bytes::Prefix<'a, MAX_SERVER_BYTES> {
+impl<'a> From<&'a Server> for Value<&'a [u8], MAX_SERVER_BYTES> {
     fn from(server: &'a Server) -> Self {
         Self::from(&server.0)
     }

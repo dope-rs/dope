@@ -1,20 +1,23 @@
 use std::{mem, str};
 
-use o3::buffer::{bytes, storage::inline};
+use o3::buffer::{
+    bytes::bounded::Value,
+    storage::{Str, inline},
+};
 
 use crate::{
     host::{
         Error,
         sealed::{self, MAX_PRESENTATION_LEN},
     },
-    wire::packet,
+    wire::packet::sealed::Expanded,
 };
 
 /// Validated canonical ASCII hostname stored inline.
 #[repr(transparent)]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Name {
-    pub(super) bytes: inline::Bytes<MAX_PRESENTATION_LEN>,
+    pub(super) bytes: Str<inline::Bytes<MAX_PRESENTATION_LEN>>,
 }
 
 impl Name {
@@ -32,7 +35,7 @@ impl Name {
         sealed::assemble(input.len(), input.split('.').map(str::as_bytes))
     }
 
-    pub(crate) fn try_decode(expanded: packet::raw::Expanded<'_>) -> Result<Self, Error> {
+    pub(crate) fn try_decode(expanded: Expanded<'_>) -> Result<Self, Error> {
         let (Some(total), labels) = expanded.into_parts() else {
             return Err(Error::NoLabels);
         };
@@ -40,16 +43,15 @@ impl Name {
     }
 
     pub fn as_str(&self) -> &str {
-        // SAFETY: assemble stores only ASCII labels and dots; this borrow retains them.
-        unsafe { str::from_utf8_unchecked(self.bytes.as_ref()) }
+        self.bytes.as_str()
     }
 
     pub(crate) fn labels(&self) -> impl Iterator<Item = &[u8]> {
-        self.bytes.as_ref().split(|byte| *byte == b'.')
+        self.bytes.as_bytes().split(|byte| *byte == b'.')
     }
 }
 
-impl<'a> From<&'a Name> for bytes::Prefix<'a, MAX_PRESENTATION_LEN> {
+impl<'a> From<&'a Name> for Value<&'a [u8], MAX_PRESENTATION_LEN> {
     fn from(name: &'a Name) -> Self {
         Self::from(&name.bytes)
     }

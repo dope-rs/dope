@@ -1,9 +1,6 @@
 use std::mem;
 
-use o3::{
-    alloc::{self, BoxArrayExt as _},
-    depot::index::set,
-};
+use o3::{alloc, depot::index::set};
 use wire::Id;
 
 use crate::{
@@ -35,7 +32,7 @@ impl<'s> Table<'s> {
     pub(in crate::storage::queries) fn try_new(
         pool: &'s set::State<Id, u16, 2, set::Disjoint>,
     ) -> Result<Self, alloc::Error> {
-        let owners = Box::try_repeat(None)?;
+        let owners = alloc::Global.try_filled(None)?;
         Ok(Self {
             pool,
             epochs: [set::Id::at::<0>(), set::Id::at::<1>()],
@@ -55,7 +52,7 @@ impl<'s> Table<'s> {
     pub(in crate::storage::queries) fn try_udp(
         &mut self,
         owner: index::Branch,
-        server: index::Server,
+        server: crate::ServerIndex,
         random: &entropy::Datagram<'_>,
     ) -> Result<lease::Udp<'s>, error::Identity> {
         let next = self.cursor.wrapping_add(1);
@@ -87,7 +84,10 @@ impl<'s> Table<'s> {
         Ok(lease::Udp::new(removed, self.epoch, cookie))
     }
 
-    pub(in crate::storage::queries) fn cookies(&self, server: index::Server) -> Option<&Server> {
+    pub(in crate::storage::queries) fn cookies(
+        &self,
+        server: crate::ServerIndex,
+    ) -> Option<&Server> {
         self.cookies.active(server)
     }
 
@@ -155,7 +155,7 @@ impl Epoch {
     const OFFSETS: [u64; config::MAX_SERVERS] = [0, 1, 2, 3];
     pub(in crate::storage::queries::tx) const ZERO: Self = Self(0);
 
-    pub(in crate::storage::queries::tx) fn cookie(self, server: index::Server) -> u64 {
+    pub(in crate::storage::queries::tx) fn cookie(self, server: crate::ServerIndex) -> u64 {
         self.0 * config::MAX_SERVERS as u64 + server.get(&Self::OFFSETS)
     }
 

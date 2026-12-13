@@ -1,7 +1,7 @@
 use std::num::TryFromIntError;
 
 use dope_dns::{TargetError, lookup::create};
-use dope_test::{fibers, harness::peer};
+use dope_test::{harness::peer, turn};
 use o3::alloc;
 
 #[derive(Debug)]
@@ -13,7 +13,7 @@ pub enum Run {
     Exhausted(alloc::Exhausted),
     Target(TargetError),
     Create(create::Error),
-    Fiber(fibers::Run),
+    Fiber(turn::Run),
 }
 
 #[derive(Debug)]

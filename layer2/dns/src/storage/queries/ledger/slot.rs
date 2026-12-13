@@ -1,7 +1,8 @@
 use std::{mem, time};
 
 use crate::storage::queries::ledger::{Registry, Slot};
-use o3::{base::Either, depot::index::bitmap};
+use dope::core::driver::result::SubmitError;
+use o3::{base::Either, depot::Bounds};
 
 use crate::{
     query::family,
@@ -17,7 +18,7 @@ use crate::{
 pub(super) fn try_new<'s, const N: usize>(
     store: &'s storage::Store,
     lane: Index,
-) -> Result<Slot<'s, N>, bitmap::Error> {
+) -> Result<Slot<'s, N>, Bounds> {
     let four = store
         .pending
         .try_entry(index::Branch::new(lane, family::Version::Four).ordinal())?;
@@ -48,7 +49,10 @@ fn ready<const N: usize>(
     })
 }
 
-pub(super) fn complete<const N: usize>(slot: &mut Slot<'_, N>, now: time::Instant) {
+pub(in crate::storage::queries) fn complete<const N: usize>(
+    slot: &mut Slot<'_, N>,
+    now: time::Instant,
+) {
     if let Either::Right(query) = slot
         && let Some(done) = ready(query, now)
     {
@@ -95,6 +99,11 @@ pub(super) fn retire<'s, const N: usize>(query: &mut state::Query<'s, N>, reg: &
 }
 
 const _: () = {
-    assert!(mem::size_of::<Slot<'static, 1>>() <= 784);
-    assert!(mem::align_of::<Slot<'static, 1>>() == mem::align_of::<usize>());
+    let size = mem::size_of::<Slot<'_, 1>>();
+    if mem::size_of::<SubmitError>() == 1 {
+        assert!(size <= 784);
+    } else {
+        assert!(size == 800);
+    }
+    assert!(mem::align_of::<Slot<'_, 1>>() == mem::align_of::<usize>());
 };

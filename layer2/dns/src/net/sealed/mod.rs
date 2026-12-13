@@ -8,12 +8,12 @@ use dope::{
 };
 use o3::{base::cell::region, mem::slot};
 
-use crate::{lookup::error, storage, wire::frames};
+use crate::{Datagram, lookup::error, storage};
 
 fn settle<'s, 'd, const LANES: usize, const ADDRESSES: usize>(
     db: &storage::State<'s, 'd, LANES, ADDRESSES>,
     state: send::Outcome,
-    done: slot::Occupied<'_, send::Payload<frames::Datagram>>,
+    done: slot::Occupied<'_, send::Payload<Datagram>>,
     at: clock::Moment<'d>,
     token: &mut region::Token<region::Identity<'d, 1>>,
 ) {
@@ -29,8 +29,8 @@ fn settle<'s, 'd, const LANES: usize, const ADDRESSES: usize>(
         send::Outcome::Submit(error) => error::Kind::Datagram(error::Datagram::Submit(error)),
         send::Outcome::Shutdown => error::Kind::Datagram(error::Datagram::Shutdown),
     };
-    let datagram: &frames::Datagram = done.value.borrow();
-    let (id, epoch) = datagram.transaction();
+    let datagram: &Datagram = done.value.borrow();
+    let (id, epoch) = *datagram.tag();
     let addr = done.destination;
     drop(done);
     db.queries

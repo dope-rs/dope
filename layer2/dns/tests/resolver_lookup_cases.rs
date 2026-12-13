@@ -1,3 +1,4 @@
+use crate::common::Probe as _;
 pub mod common;
 use dope::core::driver::life::domain;
 
@@ -10,11 +11,8 @@ use std::{
 
 use dope::{
     core::{
-        Errno,
-        driver::settings,
-        executor::{session::PROPAGATE, task::PollFn},
+        Errno, dope_sys::thread::Join, driver::settings, executor::session::PROPAGATE,
         io::datagram::ReceiveError,
-        platform::thread::Join,
     },
     manifold::{app::creation, client::close, timing::Balanced},
     runtime::process::STACK,
@@ -27,7 +25,8 @@ use dope_dns::{
         refresh::Transport,
     },
 };
-use dope_test::{alloc::Tracker, fibers, harness::scenario::TIMEOUT, reclaim::Events};
+use dope_fiber::task::PollFn;
+use dope_test::{alloc::Tracker, harness::scenario::TIMEOUT, reclaim::Events, turn};
 
 use dope::manifold::service::discover::{self, PollAt as _, RefreshAt as _};
 
@@ -62,7 +61,7 @@ fn reclaims_live_lane() {
 
 #[test]
 fn reports_receive_errors() {
-    use dope::core::io::datagram::{Cause, ReceiveError};
+    use dope::core::io::datagram::Cause;
 
     let receive = settings::Config::for_profile::<Balanced>().receive();
     let capacity = receive.buffer_len().into_nonzero().get() as usize
@@ -100,7 +99,15 @@ fn reports_receive_errors() {
 }
 
 #[test]
-fn alias_paths() {
+fn response_scenarios() {
+    let label = Err(Kind::Malformed(Malformed::Packet(Packet::Label {
+        offset: 13,
+        value: b'a',
+    })));
+    let hyphen = Err(Kind::Malformed(Malformed::Name(host::Error::LabelHyphen {
+        index: 0,
+        offset: 0,
+    })));
     for (mode, want) in [
         (Mode::Stream(Reply::Interleaved), CAPACITY),
         (
@@ -131,76 +138,34 @@ fn alias_paths() {
                 maximum: 16,
             })),
         ),
-        (
-            Mode::Stream(Reply::Alias(None, b"\x03api\xc0\x0d")),
-            Err(Kind::Malformed(Malformed::Packet(Packet::Label {
-                offset: 13,
-                value: b'a',
-            }))),
-        ),
+        (Mode::Stream(Reply::Alias(None, b"\x03api\xc0\x0d")), label),
         (
             Mode::Stream(Reply::Aliases([
                 (QUESTION, b"\xc0\x0d"),
                 (QUESTION, b"\xc0\x0d"),
             ])),
-            Err(Kind::Malformed(Malformed::Packet(Packet::Label {
-                offset: 13,
-                value: b'a',
-            }))),
+            label,
         ),
-    ] {
-        response("api.example:443", mode, 2, 1, want);
-    }
-}
-
-#[test]
-fn alias_record_limit() {
-    response(
-        "api.example:443",
-        Mode::Stream(Reply::Repeated(34, false)),
-        2,
-        1,
-        Err(Kind::Malformed(Malformed::AliasRecords {
-            actual: 34,
-            maximum: 32,
-        })),
-    );
-}
-
-#[test]
-fn response_scenarios() {
-    for (mode, rounds, tries, want) in [
-        (FILTER, 2, 1, Ok(1)),
-        (ALIAS, 2, 1, Ok(2)),
-        (Mode::Follow(b"\x04edge\xc0\x10"), 3, 1, Ok(12)),
+        (
+            Mode::Stream(Reply::Repeated(34, false)),
+            Err(Kind::Malformed(Malformed::AliasRecords {
+                actual: 34,
+                maximum: 32,
+            })),
+        ),
+        (FILTER, Ok(1)),
+        (ALIAS, Ok(2)),
         (
             Mode::Reply(Reply::Alias(None, b"\0")),
-            2,
-            1,
             Err(Kind::Malformed(Malformed::Name(host::Error::NoLabels))),
         ),
-        (
-            Mode::Reply(Reply::Alias(None, b"\x04-bad\xc0\x10")),
-            2,
-            1,
-            Err(Kind::Malformed(Malformed::Name(host::Error::LabelHyphen {
-                index: 0,
-                offset: 0,
-            }))),
-        ),
+        (Mode::Reply(Reply::Alias(None, b"\x04-bad\xc0\x10")), hyphen),
         (
             Mode::Reply(Reply::Alias(None, b"\x04-bad\x07example\0")),
-            2,
-            1,
-            Err(Kind::Malformed(Malformed::Name(host::Error::LabelHyphen {
-                index: 0,
-                offset: 0,
-            }))),
+            hyphen,
         ),
         (
             Mode::Reply(Reply::Alias(None, b"\x04b!ad\x07example\0")),
-            2,
-            1,
             Err(Kind::Malformed(Malformed::Name(
                 host::Error::LabelCharacter {
                     index: 0,
@@ -209,40 +174,44 @@ fn response_scenarios() {
                 },
             ))),
         ),
-        (FULL, 2, 1, CAPACITY),
-        (Mode::Reply(Reply::Family), 2, 1, CAPACITY),
-        (Mode::Reply(Reply::Name), 2, 1, Err(Kind::Name)),
-        (Mode::Reply(Reply::Empty), 2, 1, Err(Kind::Empty)),
-        (Mode::Code(2), 2, 1, Err(Kind::Server { code: 2 })),
-        (Mode::Malformed(true), 2, 2, Ok(3)),
+        (FULL, CAPACITY),
+        (Mode::Reply(Reply::Family), CAPACITY),
+        (Mode::Reply(Reply::Name), Err(Kind::Name)),
+        (Mode::Reply(Reply::Empty), Err(Kind::Empty)),
+        (Mode::Code(2), Err(Kind::Server { code: 2 })),
         (
             Mode::Malformed(false),
-            2,
-            1,
             Err(Kind::Malformed(Malformed::Packet(Packet::Truncated {
                 offset: 2,
                 required: 2,
                 actual: 0,
             }))),
         ),
-        (Mode::Close(true), 2, 2, Ok(6)),
         (
             Mode::Close(false),
-            2,
-            1,
             Err(Kind::Close {
                 reason: close::Reason::Remote,
             }),
         ),
-        (Mode::Cookie(Cookie::Missing), 2, 1, Ok(8)),
-        (Mode::Code(2048), 2, 1, Err(Kind::Server { code: 2048 })),
-        (Mode::Alter(Alter::Wrong), 2, 1, Ok(10)),
-        (Mode::Alter(Alter::Duplicate), 2, 1, Ok(9)),
-        (Mode::Alter(Alter::Trailing), 2, 1, Ok(10)),
-        (Mode::Alter(Alter::Forward), 2, 1, Ok(10)),
-        (Mode::Alter(Alter::AliasConflict), 2, 1, Ok(10)),
+        (Mode::Cookie(Cookie::Missing), Ok(8)),
+        (Mode::Code(2048), Err(Kind::Server { code: 2048 })),
+        (Mode::Alter(Alter::Wrong), Ok(10)),
+        (Mode::Alter(Alter::Duplicate), Ok(9)),
+        (Mode::Alter(Alter::Trailing), Ok(10)),
+        (Mode::Alter(Alter::Forward), Ok(10)),
+        (Mode::Alter(Alter::AliasConflict), Ok(10)),
     ] {
-        response("api.example:443", mode, rounds, tries, want);
+        response("api.example:443", mode, 2, 1, want);
+    }
+    response(
+        "api.example:443",
+        Mode::Follow(b"\x04edge\xc0\x10"),
+        3,
+        1,
+        Ok(12),
+    );
+    for (mode, last) in [(Mode::Malformed(true), 3), (Mode::Close(true), 6)] {
+        response("api.example:443", mode, 2, 2, Ok(last));
     }
 }
 
@@ -252,13 +221,7 @@ fn response(target: &str, mode: Mode<'_>, rounds: usize, tries: u8, want: Result
         config::Servers::try_new([server.addr]).expect("fixture server list must be valid");
     let ((out, start), worker) = Join::scope(server, STACK, |worker| {
         let start = Instant::now();
-        let out = resolve(
-            target,
-            servers,
-            tries,
-            Duration::from_secs(1),
-            Duration::from_secs(u64::from(tries)),
-        );
+        let out = resolve(target, fixture::configure(servers, tries));
         ((out, start), worker.finish())
     })
     .expect("DNS worker start");
@@ -303,7 +266,10 @@ fn bounds_alias_deadline() {
     let total = Duration::from_millis(260);
     let ((out, elapsed), worker) = Join::scope(server, STACK, |worker| {
         let start = Instant::now();
-        let out = resolve("api.example:443", servers, 3, attempt, total);
+        let mut config = fixture::configure(servers, 3);
+        config.query.attempt_timeout = attempt;
+        config.query.total_timeout = total;
+        let out = resolve("api.example:443", config);
         ((out, start.elapsed()), worker.finish())
     })
     .expect("DNS worker start");
@@ -326,7 +292,10 @@ fn kernel_failures() {
     let limit = Duration::from_secs(2);
     let start = Instant::now();
     let servers = config::Servers::try_new([bad]).expect("fixture server list must be valid");
-    let out = resolve("api.example:443", servers, 1, limit, limit);
+    let mut config = fixture::configure(servers, 1);
+    config.query.attempt_timeout = limit;
+    config.query.total_timeout = limit;
+    let out = resolve("api.example:443", config);
     let elapsed = start.elapsed();
     let errno = match out.expect("kernel fixture plan") {
         Err(Error::Query {
@@ -350,7 +319,10 @@ fn kernel_failures() {
         (config::Servers::try_new([bad, server.addr])).expect("fixture server list must be valid");
     let ((out, elapsed), worker) = Join::scope(server, STACK, |worker| {
         let start = Instant::now();
-        let out = resolve("api.example:443", list, 2, limit, limit * 2);
+        config.servers = list;
+        config.query.attempts = 2;
+        config.query.total_timeout = limit * 2;
+        let out = resolve("api.example:443", config);
         ((out, start.elapsed()), worker.finish())
     })
     .expect("DNS worker start");
@@ -366,14 +338,10 @@ fn cycles_servers() {
         let addrs = iter::once(server.addr)
             .chain((1..count).map(|offset| SocketAddr::from(([255, 255, 255, 255], 53 + offset))));
         let servers = config::Servers::try_new(addrs).expect("distinct configured servers");
-        let limit = Duration::from_secs(1);
         let (out, worker) = Join::scope(server, STACK, |worker| {
             let out = resolve(
                 "api.example:443",
-                servers,
-                count as u8 + 1,
-                limit,
-                limit * u32::from(count + 1),
+                fixture::configure(servers, count as u8 + 1),
             );
             (out, worker.finish())
         })
@@ -409,16 +377,7 @@ fn check(out: Answer, want: Result<u8, Kind>) {
     }
 }
 
-fn resolve(
-    target: &str,
-    servers: config::Servers,
-    tries: u8,
-    attempt: Duration,
-    total: Duration,
-) -> Result<Answer, fixture::Prepare> {
-    let mut config = fixture::configure(servers, tries);
-    config.query.attempt_timeout = attempt;
-    config.query.total_timeout = total;
+fn resolve(target: &str, config: config::Config) -> Result<Answer, fixture::Prepare> {
     let (result, received) = resolve_configured::<1>(target, config)?;
     assert!(
         received.is_empty(),
@@ -440,19 +399,13 @@ fn resolve_configured<const LANES: usize>(
             storage,
             plan,
             |plan, storage, core, domains, seed| {
-                let resolver = fixture::bind(
-                    plan,
-                    storage.pinned().get_ref(),
-                    core.driver(),
-                    domains,
-                    seed,
-                )?;
+                let resolver = fixture::bind(plan, storage, core.driver(), domains, seed)?;
                 let now = (LANES == 2).then(|| core.driver().driver_ref().clock().now());
                 Ok::<_, creation::Error>(PROPAGATE.run(
                     core,
                     resolver,
                     TIMEOUT,
-                    |app| -> Result<Result<Option<SocketAddr>, Error<error::Completion<1>>>, Run> {
+                    |app| -> Result<Answer, Run> {
                         let resolver = app.root_client();
                         let target = dope_dns::Target::parse(target).map_err(Run::Target)?;
                         let (mut query, _held) = if let Some(now) = now {
@@ -498,7 +451,7 @@ fn resolve_configured<const LANES: usize>(
                             (query, None)
                         };
                         let mut start = now.is_some();
-                        fibers::TEST
+                        turn::TEST
                             .try_run(
                                 app,
                                 PollFn::new(move |cx| {
@@ -553,9 +506,7 @@ fn resolve_configured<const LANES: usize>(
             &mut reports,
         )
         .unwrap_or_else(|error| panic!("DNS scope: {:?}", error.cause().map_storage(|e| &e.cause)));
-    for report in reports.0 {
-        fixture::reclaim(report).expect("DNS reclaim");
-    }
+    fixture::reclaim::<true>(reports).expect("DNS reclaim");
     let resolved = resolved
         .expect("DNS install")
         .expect("DNS session")

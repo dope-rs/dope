@@ -1,4 +1,4 @@
-use std::{mem, net, ops, pin, time, time::Instant};
+use std::{mem, net, ops, time, time::Instant};
 
 use dope::{
     core::{
@@ -19,13 +19,12 @@ use o3::{
         cell::region,
         time::{Nanos, Positive, Unix},
     },
-    buffer::pool,
     depot::index::{Ordinal, set},
     mem::{Lease, Return, quota},
 };
 
 use crate::{
-    config, lookup,
+    Datagram, Frame, Packets, QueryPacket, config, lookup,
     lookup::error,
     net::entropy,
     query::family,
@@ -33,7 +32,7 @@ use crate::{
         ledger::{sealed, slot},
         state::poll,
     },
-    wire::{Id, frames},
+    wire::Id,
 };
 
 pub(crate) mod index;
@@ -44,18 +43,20 @@ pub(crate) mod stream;
 pub(crate) mod tx;
 
 type Index = Ordinal<index::LaneTag, u16>;
+type Lanes<const N: usize> = set::State<index::LaneTag, u16, 2, set::Fixed<N>>;
 
-type Entry<'s> = set::Entry<
+type Entry<'s, P = ()> = set::Entry<
     &'s set::State<index::Branch, u16, { config::MAX_SERVERS + 1 }>,
     index::Branch,
     u16,
     { config::MAX_SERVERS + 1 },
+    P,
 >;
 
 pub(crate) struct Queries<'s, 'd, const LANES: usize, const N: usize> {
     pub(in crate::storage) inner:
         region::Value<region::Identity<'d, 1>, ledger::Ledger<'s, LANES, N>>,
-    pub(in crate::storage) lanes: set::State<index::LaneTag, u16, 2, set::Disjoint>,
+    pub(in crate::storage) lanes: Lanes<LANES>,
     pub(crate) config: &'s config::Validated,
 }
 
@@ -145,7 +146,7 @@ impl StreamStatus {
     pub(crate) fn has_pending<'d, const LANES: usize, const N: usize>(
         queries: &Queries<'_, 'd, LANES, N>,
         token: &region::Token<region::Identity<'d, 1>>,
-        server: index::Server,
+        server: crate::ServerIndex,
     ) -> bool {
         token.borrow(&queries.inner).reg.pending.has_server(server)
     }
@@ -153,11 +154,11 @@ impl StreamStatus {
     pub(crate) fn read<'d, const LANES: usize, const N: usize>(
         queries: &Queries<'_, 'd, LANES, N>,
         token: &region::Token<region::Identity<'d, 1>>,
-        server: index::Server,
+        server: crate::ServerIndex,
     ) -> Self {
         let inner = token.borrow(&queries.inner);
         Self {
-            pending_for_server: Self::has_pending(queries, token, server),
+            pending_for_server: inner.reg.pending.has_server(server),
             live: inner.reg.live.any(),
             live_for_server: inner.reg.live.contains(server),
             transactions: inner.reg.ids.has_stream(),
@@ -220,10 +221,10 @@ impl<'s, 'd, const LANES: usize, const N: usize> Queries<'s, 'd, LANES, N> {
         token: &mut region::Token<region::Identity<'d, 1>>,
         now: time::Instant,
         work: app::Work<'_, '_>,
-        value: pool::Cursor<pool::Width<{ frames::MAX_QUERY_BYTES }>>,
+        value: QueryPacket,
         random: &mut entropy::Datagram<'_>,
-        (socket, sources): (
-            pin::Pin<&mut socket::raw::State<'d, ID, frames::Datagram, send::Sourced>>,
+        (sender, sources): (
+            &mut socket::Sender<'d, ID, Datagram, send::Sourced>,
             &[Source; config::MAX_SERVERS],
         ),
     ) -> quota::Admission<Submission> {
@@ -234,7 +235,7 @@ impl<'s, 'd, const LANES: usize, const N: usize> Queries<'s, 'd, LANES, N> {
         let Some(_permit) = work.permit() else {
             return quota::Admission::Exhausted;
         };
-        let finish = start.start(random, value, socket, sources);
+        let finish = start.start(random, value, sender, sources);
         quota::Admission::Item(finish.apply(inner, now))
     }
 
@@ -242,9 +243,9 @@ impl<'s, 'd, const LANES: usize, const N: usize> Queries<'s, 'd, LANES, N> {
         &self,
         token: &mut region::Token<region::Identity<'d, 1>>,
         now: clock::Moment<'d>,
-        server: index::Server,
+        server: crate::ServerIndex,
         id: Id,
-        requests: &mut request::Requests<'_, '_, 'd, stream::Frame, ID>,
+        requests: &mut request::Requests<'_, '_, 'd, Frame, ID>,
         blocked: &mut bool,
     ) -> stream::Submission {
         if !self.lanes.is_empty(set::Id::at::<0>()) {
@@ -262,10 +263,10 @@ impl<'s, 'd, const LANES: usize, const N: usize> Queries<'s, 'd, LANES, N> {
     pub(crate) fn has_udp(
         &self,
         token: &region::Token<region::Identity<'d, 1>>,
-        spare: usize,
+        packets: &Packets,
     ) -> bool {
         !self.lanes.is_empty(set::Id::at::<0>())
-            || (spare != 0 && token.borrow(&self.inner).reg.pending.has_udp())
+            || (packets.available() != 0 && token.borrow(&self.inner).reg.pending.has_udp())
     }
 
     pub(crate) fn has_stream(&self, token: &region::Token<region::Identity<'d, 1>>) -> bool {
@@ -275,7 +276,7 @@ impl<'s, 'd, const LANES: usize, const N: usize> Queries<'s, 'd, LANES, N> {
     pub(crate) fn has_pending(
         &self,
         token: &region::Token<region::Identity<'d, 1>>,
-        server: index::Server,
+        server: crate::ServerIndex,
     ) -> bool {
         self.lanes.is_empty(set::Id::at::<0>()) && StreamStatus::has_pending(self, token, server)
     }
@@ -283,7 +284,7 @@ impl<'s, 'd, const LANES: usize, const N: usize> Queries<'s, 'd, LANES, N> {
     pub(crate) fn has_live(
         &self,
         token: &region::Token<region::Identity<'d, 1>>,
-        server: index::Server,
+        server: crate::ServerIndex,
     ) -> bool {
         token.borrow(&self.inner).reg.live.contains(server)
     }
@@ -309,7 +310,6 @@ impl<'s, 'd, const LANES: usize, const N: usize> Queries<'s, 'd, LANES, N> {
         cause: error::Kind,
         now: time::Instant,
     ) {
-        let retry = state::Retry::from_config(self.config);
         let inner = self.get_mut(token);
         let Some(branch) = inner.reg.ids.udp_owner(id) else {
             return;
@@ -318,6 +318,7 @@ impl<'s, 'd, const LANES: usize, const N: usize> Queries<'s, 'd, LANES, N> {
         if self.is_cancelled(lane) {
             return;
         }
+        let retry = state::Retry::from_config(self.config);
         let filter = ledger::Filter::Datagram { id, epoch, server };
         match branch.family() {
             family::Version::Four => {
@@ -332,30 +333,31 @@ impl<'s, 'd, const LANES: usize, const N: usize> Queries<'s, 'd, LANES, N> {
         let Some(branch) = inner.reg.ids.stream_owner(id) else {
             return;
         };
-        if self.is_cancelled(branch.lane()) {
+        let lane = branch.lane();
+        if self.is_cancelled(lane) {
             return;
         }
         match branch.family() {
-            family::Version::Four => inner.rollback::<net::Ipv4Addr>(branch.lane(), id),
-            family::Version::Six => inner.rollback::<net::Ipv6Addr>(branch.lane(), id),
+            family::Version::Four => inner.rollback::<net::Ipv4Addr>(lane, id),
+            family::Version::Six => inner.rollback::<net::Ipv6Addr>(lane, id),
         }
     }
 
     pub(crate) fn retire(
         &self,
         token: &mut region::Token<region::Identity<'d, 1>>,
-        server: index::Server,
+        server: crate::ServerIndex,
         end: Retirement,
         now: clock::Moment<'d>,
         work: app::Work<'_, 'd>,
         branches: &mut index::Retirement<LANES>,
     ) -> RetireStream {
         let now = now.into_raw();
-        let retry = state::Retry::from_config(self.config);
         let inner = self.get_mut(token);
         if !inner.reg.ids.has_stream() {
             return RetireStream::Done;
         }
+        let retry = state::Retry::from_config(self.config);
         let end = inner.reg.stream_failure.map_or(end, Retirement::Fail);
         loop {
             let Some((branch, next)) = branches.next() else {
@@ -381,17 +383,12 @@ impl<'s, 'd, const LANES: usize, const N: usize> Queries<'s, 'd, LANES, N> {
     }
 }
 
-type Removed<'queries> = set::Entry<
-    &'queries set::State<index::LaneTag, u16, 2, set::Disjoint>,
-    index::LaneTag,
-    u16,
-    2,
-    set::Id<2>,
->;
+type Removed<'queries, const LANES: usize> =
+    set::Entry<&'queries Lanes<LANES>, index::LaneTag, u16, 2, set::Id<2>>;
 
 struct Selected<'queries, 's, 'd, const LANES: usize, const N: usize> {
     queries: &'queries Queries<'s, 'd, LANES, N>,
-    removed: Removed<'queries>,
+    removed: Removed<'queries, LANES>,
 }
 
 pub(crate) struct Lane<'queries, 's, 'd, const LANES: usize, const N: usize>(

@@ -3,10 +3,8 @@ use std::mem;
 use o3::depot::index::set;
 
 use crate::{
-    storage::queries::{
-        stream,
-        tx::{Cookie, Epoch},
-    },
+    Frame,
+    storage::queries::tx::{Cookie, Epoch},
     wire::{Id, cookies},
 };
 
@@ -78,9 +76,9 @@ impl Tcp {
         Lease::Tcp(Occupied(commit.0))
     }
 
-    pub(in crate::storage::queries) const fn cancel(self, returned: stream::Frame) -> Occupied {
+    pub(in crate::storage::queries) fn cancel(self, returned: Frame) -> Occupied {
         let Self = self;
-        Occupied(returned.cancel())
+        Occupied(*returned.tag())
     }
 }
 

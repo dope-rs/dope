@@ -152,7 +152,7 @@ impl Kind {
             )
             | Self::Close {
                 reason: close::Reason::Receive(event::ParkError::Submit(cause)),
-            } => matches!(cause.cause(), result::SubmitCause::IdentityExhausted),
+            } => cause.cause() != result::SubmitCause::Full,
             Self::Opening(_)
             | Self::Clock(_)
             | Self::Deadline(_)

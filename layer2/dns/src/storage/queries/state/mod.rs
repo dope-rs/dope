@@ -11,4 +11,4 @@ pub(in crate::storage::queries) use branch::Branch;
 pub(in crate::storage::queries) use query::{Query, Select};
 pub(in crate::storage::queries) use request::Request;
 pub(in crate::storage::queries) use retry::Retry;
-pub(in crate::storage::queries) use sealed::{Active, Row};
+pub(in crate::storage::queries) use sealed::{Active, Progress, Row};

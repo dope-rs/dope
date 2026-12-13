@@ -15,12 +15,12 @@ pub enum Error {
 pub struct Prefix;
 
 impl Prefix {
-    pub fn required(bytes: &[u8]) -> NonZero<u32> {
+    pub fn required(bytes: &[u8]) -> NonZero<usize> {
         let length = match bytes {
-            [first, second, ..] => u32::from(u16::from_be_bytes([*first, *second])),
+            [first, second, ..] => usize::from(u16::from_be_bytes([*first, *second])),
             _ => 0,
         };
-        NonZero::<u32>::MIN.saturating_add(HEADER as u32 - 1 + length)
+        NonZero::<usize>::MIN.saturating_add(HEADER - 1 + length)
     }
 
     pub fn finish(bytes: &[u8]) -> Result<(), Error> {
@@ -29,7 +29,7 @@ impl Prefix {
         } else {
             Err(Error::Truncated {
                 actual: bytes.len(),
-                required: Self::required(bytes).get() as usize,
+                required: Self::required(bytes).get(),
             })
         }
     }

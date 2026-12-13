@@ -36,7 +36,8 @@ enum Cookie {
 }
 
 #[derive(Clone, Copy)]
-struct Question {
+pub(crate) struct Question<'a> {
+    bytes: &'a [u8],
     end: usize,
     kind: u16,
 }
@@ -47,32 +48,32 @@ enum Reply {
     Drop(u8),
 }
 
-pub struct Stub {
+pub struct Stub<'a> {
     truncate: bool,
     rotate: bool,
     cookie: Cookie,
     drop: u8,
-    ttls: Vec<u32>,
-    alias: Option<Vec<u32>>,
+    ttls: &'a [u32],
+    alias: Option<&'a [u32]>,
     seen: u8,
     generation: u8,
 }
 
-impl Stub {
+impl<'a> Stub<'a> {
     pub fn new(
         truncate: bool,
         rotate: bool,
         drop: u8,
-        ttls: &[u32],
-        alias: Option<&[u32]>,
+        ttls: &'a [u32],
+        alias: Option<&'a [u32]>,
     ) -> Self {
         Self {
             truncate,
             rotate,
             cookie: Cookie::Present,
             drop,
-            ttls: ttls.to_vec(),
-            alias: alias.map(<[u32]>::to_vec),
+            ttls,
+            alias,
             seen: 0,
             generation: 0,
         }
@@ -87,8 +88,10 @@ impl Stub {
         self.cookie = Cookie::Renew(0);
         self
     }
+}
 
-    fn question(query: &[u8]) -> Option<Question> {
+impl<'a> Question<'a> {
+    pub(crate) fn read(query: &'a [u8]) -> Option<Self> {
         if query.len() < 17 {
             return None;
         }
@@ -104,26 +107,21 @@ impl Stub {
                 return None;
             }
         }
-        Some(Question {
+        Some(Self {
+            bytes: query,
             end: pos.checked_add(4)?,
             kind: u16::from_be_bytes([*query.get(pos)?, *query.get(pos + 1)?]),
         })
     }
 
-    fn begin(
-        query: &[u8],
-        q: Question,
-        flags: u16,
-        count: u16,
-        cap: usize,
-    ) -> Option<(Vec<u8>, Option<[u8; 8]>)> {
-        let cookie = Client::read(query, q.end).map(Client::into_bytes);
+    fn begin(self, flags: u16, count: u16, cap: usize) -> Option<(Vec<u8>, Option<[u8; 8]>)> {
+        let cookie = Client::read(self.bytes, self.end).map(Client::into_bytes);
         let mut out = Vec::with_capacity(cap);
-        out.extend_from_slice(query.get(..2)?);
+        out.extend_from_slice(self.bytes.get(..2)?);
         for value in [flags, 1, count, 0, u16::from(cookie.is_some())] {
             out.extend_from_slice(&value.to_be_bytes());
         }
-        out.extend_from_slice(query.get(12..q.end)?);
+        out.extend_from_slice(self.bytes.get(12..self.end)?);
         Some((out, cookie))
     }
 
@@ -136,34 +134,32 @@ impl Stub {
         out
     }
 
-    pub(crate) fn truncated(query: &[u8]) -> Option<Vec<u8>> {
-        let q = Self::question(query)?;
-        let (out, cookie) = Self::begin(query, q, 0x8380, 0, q.end)?;
+    pub(crate) fn truncated(self) -> Option<Vec<u8>> {
+        let (out, cookie) = self.begin(0x8380, 0, self.end)?;
         Some(Self::finish(out, cookie))
     }
 
-    pub(crate) fn answer(query: &[u8], epoch: u8, ttls: &[u32], rotate: bool) -> Option<Vec<u8>> {
-        let q = Self::question(query)?;
+    pub(crate) fn answer(self, epoch: u8, ttls: &[u32], rotate: bool) -> Option<Vec<u8>> {
         let v6 = Ipv6Addr::LOCALHOST.octets();
-        match (q.kind, epoch, rotate) {
-            (1, 0, _) => Self::values(query, q, &[&[10, 1, 105, 164]], ttls),
-            (1, _, true) => Self::values(query, q, &[&[10, 1, 84, 243], &[10, 1, 108, 45]], ttls),
-            (1, _, false) => Self::values(query, q, &[&[10, 1, 84, 243]], ttls),
-            (28, _, true) => Self::values(query, q, &[], ttls),
-            (28, _, false) => Self::values(query, q, &[&v6], ttls),
+        match (self.kind, epoch, rotate) {
+            (1, 0, _) => self.values(&[&[10, 1, 105, 164]], ttls),
+            (1, _, true) => self.values(&[&[10, 1, 84, 243], &[10, 1, 108, 45]], ttls),
+            (1, _, false) => self.values(&[&[10, 1, 84, 243]], ttls),
+            (28, _, true) => self.values(&[], ttls),
+            (28, _, false) => self.values(&[&v6], ttls),
             _ => None,
         }
     }
 
-    fn values(query: &[u8], q: Question, values: &[&[u8]], ttls: &[u32]) -> Option<Vec<u8>> {
-        let cap = values.iter().try_fold(q.end, |cap, value| {
+    fn values(self, values: &[&[u8]], ttls: &[u32]) -> Option<Vec<u8>> {
+        let cap = values.iter().try_fold(self.end, |cap, value| {
             cap.checked_add(12usize.checked_add(value.len())?.checked_mul(ttls.len())?)
         })?;
         let count = u16::try_from(values.len().checked_mul(ttls.len())?).ok()?;
-        let (mut out, cookie) = Self::begin(query, q, 0x8180, count, cap)?;
+        let (mut out, cookie) = self.begin(0x8180, count, cap)?;
         for value in values {
             for ttl in ttls {
-                for word in [0xc00c, q.kind, 1] {
+                for word in [0xc00c, self.kind, 1] {
                     out.extend_from_slice(&word.to_be_bytes());
                 }
                 out.extend_from_slice(&ttl.to_be_bytes());
@@ -174,8 +170,21 @@ impl Stub {
         Some(Self::finish(out, cookie))
     }
 
+    fn aliases(self, ttls: &[u32]) -> Option<Vec<u8>> {
+        let count = u16::try_from(ttls.len()).ok()?;
+        let (mut out, cookie) = self.begin(0x8180, count, self.end)?;
+        for ttl in ttls {
+            out.extend_from_slice(&[0xc0, 12, 0, 5, 0, 1]);
+            out.extend_from_slice(&ttl.to_be_bytes());
+            out.extend_from_slice(b"\0\x0e\x04edge\x07example\0");
+        }
+        Some(Self::finish(out, cookie))
+    }
+}
+
+impl Stub<'_> {
     fn reply(&mut self, query: &[u8]) -> Result<Option<Reply>, Failure> {
-        let question = Self::question(query);
+        let question = Question::read(query);
         let kind = question.map(|q| q.kind);
         let renew = if self.generation == 0 || matches!(self.cookie, Cookie::Present) {
             false
@@ -206,29 +215,20 @@ impl Stub {
             }
         };
         let mut pause = false;
-        if let (Some(1), Some(ttls)) = (kind, &self.alias) {
+        if let (Some(q), Some(ttls)) = (question, self.alias)
+            && q.kind == 1
+        {
             if query[12..].starts_with(b"\x04edge") {
                 pause = true;
                 self.alias = None;
             } else {
-                return Ok((|| {
-                    let q = Self::question(query)?;
-                    let count = u16::try_from(ttls.len()).ok()?;
-                    let (mut out, cookie) = Self::begin(query, q, 0x8180, count, q.end)?;
-                    for ttl in ttls {
-                        out.extend_from_slice(&[0xc0, 12, 0, 5, 0, 1]);
-                        out.extend_from_slice(&ttl.to_be_bytes());
-                        out.extend_from_slice(b"\0\x0e\x04edge\x07example\0");
-                    }
-                    Some(Self::finish(out, cookie))
-                })()
-                .map(Reply::Send));
+                return Ok(q.aliases(ttls).map(Reply::Send));
             }
         }
         let mut reply = if renew {
             let q = question.ok_or(Failure::Cookie)?;
-            let (out, cookie) = Self::begin(query, q, 0x8187, 0, q.end).ok_or(Failure::Cookie)?;
-            let mut reply = Self::finish(out, cookie);
+            let (out, cookie) = q.begin(0x8187, 0, q.end).ok_or(Failure::Cookie)?;
+            let mut reply = Question::finish(out, cookie);
             reply[q.end + 5] = 1;
             Some(reply)
         } else if self.generation != 0 && self.drop != 0 {
@@ -241,18 +241,18 @@ impl Stub {
             return Ok(Some(Reply::Drop(family)));
         } else if matches!(self.cookie, Cookie::Missing) && self.generation == 1 {
             let q = question.ok_or(Failure::Cookie)?;
-            let (mut reply, _) = Self::begin(query, q, 0x8180, 0, q.end).ok_or(Failure::Cookie)?;
+            let (mut reply, _) = q.begin(0x8180, 0, q.end).ok_or(Failure::Cookie)?;
             reply[11] = 0;
             Some(reply)
         } else if self.truncate {
-            Self::truncated(query)
+            question.and_then(Question::truncated)
         } else {
             let ttls = if self.generation == 0 {
-                &self.ttls[..]
+                self.ttls
             } else {
                 &[30]
             };
-            Self::answer(query, self.generation, ttls, self.rotate)
+            question.and_then(|q| q.answer(self.generation, ttls, self.rotate))
         };
         if self.generation != 0
             && matches!(self.cookie, Cookie::Renew(_))
@@ -286,13 +286,13 @@ pub struct Server<'peer> {
     tcp: TcpAcceptor<'peer>,
     udp: udp::Socket<'peer>,
     stream: Option<Connection<'peer>>,
-    stub: Stub,
+    stub: Stub<'peer>,
 }
 
-impl TryFrom<Stub> for Server<'_> {
+impl<'a> TryFrom<Stub<'a>> for Server<'a> {
     type Error = Failure;
 
-    fn try_from(stub: Stub) -> Result<Self, Self::Error> {
+    fn try_from(stub: Stub<'a>) -> Result<Self, Self::Error> {
         let (addr, tcp, udp) = socket::bind().map_err(Failure::Io)?;
         let tcp = TcpAcceptor::try_adopt(tcp).map_err(Failure::Io)?;
         let udp = udp::Socket::try_adopt(udp).map_err(Failure::Io)?;

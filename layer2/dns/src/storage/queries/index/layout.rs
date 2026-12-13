@@ -13,7 +13,6 @@ use crate::{
 
 #[derive(Clone, Copy)]
 pub(in crate::storage) struct Layout {
-    lanes: Domain<index::LaneTag, u16>,
     branches: Domain<index::Branch, u16>,
     transactions: Domain<wire::Id, u16>,
 }
@@ -28,7 +27,7 @@ impl Layout {
                 minimum: 1,
             }));
         }
-        let lanes = Domain::try_new(lanes).map_err(storage::Error::Lanes)?;
+        let lanes = Domain::<index::LaneTag, u16>::try_new(lanes).map_err(storage::Error::Lanes)?;
         let count = lanes.capacity() * family::Version::COUNT;
         if count >= usize::from(u16::MAX) {
             return Err(storage::Error::Config(
@@ -41,14 +40,9 @@ impl Layout {
         let branches = Domain::try_new(count).map_err(storage::Error::Branches)?;
         let ids = Domain::try_new(wire::Id::CAPACITY).map_err(storage::Error::Transactions)?;
         Ok(Self {
-            lanes,
             branches,
             transactions: ids,
         })
-    }
-
-    pub(in crate::storage) const fn lanes(self) -> Domain<index::LaneTag, u16> {
-        self.lanes
     }
 
     pub(in crate::storage) const fn branches(self) -> Domain<index::Branch, u16> {
@@ -67,4 +61,4 @@ const _: () = {
     assert!(index::Branch::new(lane, family::Version::Six).raw() != u16::MAX);
 };
 
-const _: () = assert!(mem::size_of::<Layout>() == 3 * mem::size_of::<Domain>());
+const _: () = assert!(mem::size_of::<Layout>() == 2 * mem::size_of::<Domain>());

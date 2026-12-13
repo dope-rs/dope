@@ -1,4 +1,4 @@
-use dope::core::driver::schedule::clock;
+use dope::{core::driver::schedule::clock, manifold::service::health};
 
 use crate::lookup;
 
@@ -23,14 +23,11 @@ pub(super) enum Age<'d> {
     Expired,
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct Retry(u8);
-
 pub(super) struct Schedule<'d> {
     pub(super) requested: Option<lookup::Reason>,
     pub(super) refresh_at: Option<clock::Deadline<'d>>,
     state: State<'d>,
-    failures: Option<Retry>,
+    failures: Option<health::Failures<16>>,
 }
 
 impl<'d> Schedule<'d> {
@@ -39,11 +36,17 @@ impl<'d> Schedule<'d> {
             requested: None,
             refresh_at: None,
             state: State::Idle { next: None },
-            failures: Some(Retry::ZERO),
+            failures: Some(health::Failures::ZERO),
         }
     }
 
     pub(super) fn request(&mut self, reason: lookup::Reason) {
+        if self.is_active() {
+            self.enqueue(reason);
+        }
+    }
+
+    fn enqueue(&mut self, reason: lookup::Reason) {
         let pending = matches!(
             self.requested,
             Some(
@@ -53,9 +56,7 @@ impl<'d> Schedule<'d> {
                     | lookup::Reason::IdleFailure
             )
         );
-        if !self.is_active()
-            || pending && matches!(reason, lookup::Reason::Startup | lookup::Reason::Scheduled)
-        {
+        if pending && matches!(reason, lookup::Reason::Startup | lookup::Reason::Scheduled) {
             return;
         }
         self.requested = Some(reason);
@@ -78,30 +79,29 @@ impl<'d> Schedule<'d> {
         }
     }
 
-    pub(super) fn delay(&mut self, due: clock::Deadline<'d>) {
+    pub(super) fn fail(
+        &mut self,
+        now: clock::Moment<'d>,
+        reason: lookup::Reason,
+        plan: &health::Plan,
+    ) -> Option<clock::Deadline<'d>> {
+        let due = now.clamp_add(self.failures.as_mut()?.delay(plan));
+        self.enqueue(reason);
         match &mut self.state {
             State::Idle { next } => *next = Some(due),
             State::Fresh { next, .. } | State::Stale { next, .. } => *next = due,
         }
+        Some(due)
     }
 
-    pub(super) fn allow(&mut self, due: clock::Deadline<'d>) {
+    pub(super) fn allow(&mut self, due: clock::Deadline<'d>, reason: lookup::Reason) {
         if !self.is_active() {
             return;
         }
         if let State::Idle { next } = &mut self.state {
             next.get_or_insert(due);
         }
-    }
-
-    pub(super) fn fail(&mut self) -> Option<Retry> {
-        let retry = self.failures?;
-        let mut next = retry;
-        if next.0 < Retry::LIMIT {
-            next.0 += 1;
-        }
-        self.failures = Some(next);
-        Some(retry)
+        self.enqueue(reason);
     }
 
     pub(super) const fn is_active(&self) -> bool {
@@ -151,7 +151,7 @@ impl<'d> Schedule<'d> {
         at: Option<clock::Deadline<'d>>,
         fresh: Option<(clock::Deadline<'d>, clock::Deadline<'d>)>,
     ) {
-        self.failures = Some(Retry::ZERO);
+        self.failures = Some(health::Failures::ZERO);
         self.refresh_at = at;
         self.state = match fresh {
             Some((until, stale)) => State::Fresh {
@@ -166,14 +166,5 @@ impl<'d> Schedule<'d> {
     pub(super) fn expire(&mut self, now: clock::Moment<'d>) {
         self.state = State::Idle { next: self.next() };
         self.refresh_at = self.is_active().then_some(now.into());
-    }
-}
-
-impl Retry {
-    const ZERO: Self = Self(0);
-    const LIMIT: u8 = 16;
-
-    pub(super) const fn factor(self) -> u32 {
-        1_u32 << self.0
     }
 }

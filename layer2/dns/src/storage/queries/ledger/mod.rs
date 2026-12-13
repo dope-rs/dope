@@ -1,9 +1,9 @@
-use std::{mem, net, ops, time};
+use std::{mem, net, time};
 
 use o3::{
-    alloc::VecExt as _,
+    alloc::Global,
     base::Either,
-    depot::{self, index::set},
+    depot::index::set,
     mem::{Lease, Return, lease::Open},
 };
 
@@ -36,7 +36,7 @@ pub(in crate::storage::queries) enum Filter {
         id: Id,
         now: time::Instant,
     },
-    Stream(index::Server),
+    Stream(crate::ServerIndex),
 }
 
 impl Filter {
@@ -64,13 +64,13 @@ impl Filter {
 }
 
 pub(in crate::storage) struct Ledger<'s, const LANES: usize, const N: usize> {
-    slots: Box<[Slot<'s, N>]>,
+    slots: Box<[Slot<'s, N>; LANES]>,
     pub(in crate::storage::queries) reg: Registry<'s>,
 }
 
 impl<const LANES: usize, const N: usize> Drop for Ledger<'_, LANES, N> {
     fn drop(&mut self) {
-        for slot in &mut self.slots {
+        for slot in &mut *self.slots {
             if let Either::Right(query) = slot {
                 slot::retire(query, &mut self.reg);
             }
@@ -82,14 +82,17 @@ impl<'s, const LANES: usize, const N: usize> Ledger<'s, LANES, N> {
     pub(in crate::storage) fn try_new(store: &'s storage::Store) -> Result<Self, storage::Error> {
         use crate::storage::queries::tx::Table;
 
-        let mut slots = Vec::try_new(LANES).map_err(storage::Error::Allocation)?;
+        let mut slots = Global.try_vec(LANES).map_err(storage::Error::Allocation)?;
         for lane in 0..LANES {
             slots.push(
                 slot::try_new(store, Index::new(lane as u16)).map_err(storage::Error::Entries)?,
             );
         }
+        let Ok(slots) = slots.try_into() else {
+            unreachable!("lanes")
+        };
         Ok(Self {
-            slots: slots.into_boxed_slice(),
+            slots,
             reg: Registry {
                 pending: Pending::new(&store.pending),
                 live: stream::Live::new(),
@@ -102,57 +105,66 @@ impl<'s, const LANES: usize, const N: usize> Ledger<'s, LANES, N> {
     pub(in crate::storage::queries) fn start_udp(
         &mut self,
         now: time::Instant,
-    ) -> Option<starts::Udp<'_, 's, N>> {
-        let Self { slots, reg, .. } = self;
-        let Registry {
-            pending: wait,
-            live,
-            ids,
-            ..
-        } = reg;
-        Some(starts::Udp::new(wait.claim_udp()?, slots, live, ids, now))
+    ) -> Option<starts::Candidate<'_, 's, (), N>> {
+        self.start(None, (), now)
     }
 
     pub(in crate::storage::queries) fn start_tcp(
         &mut self,
-        server: index::Server,
+        server: crate::ServerIndex,
         id: Id,
         now: time::Instant,
-    ) -> Option<starts::Tcp<'_, 's, N>> {
-        let Self { slots, reg, .. } = self;
-        let Registry {
-            pending: wait,
-            live,
-            ids,
-            ..
-        } = reg;
-        Some(starts::Tcp::new(
-            wait.claim_stream(server)?,
-            slots,
-            live,
-            ids,
-            now,
-            id,
-        ))
+    ) -> Option<starts::Candidate<'_, 's, Id, N>> {
+        self.start(Some(server), id, now)
     }
 
-    pub(in crate::storage::queries) fn claim<'ledger, F: state::Select + 'ledger>(
-        &'ledger mut self,
+    fn start<T>(
+        &mut self,
+        server: Option<crate::ServerIndex>,
+        link: T,
+        now: time::Instant,
+    ) -> Option<starts::Candidate<'_, 's, T, N>> {
+        Some(starts::Candidate {
+            claim: self.reg.pending.take(server)?,
+            slots: self.slots.as_mut_slice(),
+            live: &mut self.reg.live,
+            ids: &mut self.reg.ids,
+            now,
+            transport: link,
+        })
+    }
+
+    pub(in crate::storage::queries) fn claim<F: state::Select>(
+        &mut self,
         lane: Index,
         filter: Filter,
-    ) -> Option<waiting::Waiting<'ledger, 's, F, N>> {
-        let Self { slots, reg, .. } = self;
-        let Either::Right(query) = slots.get_mut(usize::from(lane.raw()))? else {
+        step: impl FnOnce(waiting::Waiting<'_, 's>) -> Option<state::Branch<(), F, N>>,
+    ) -> Option<&mut Slot<'s, N>> {
+        let slot = self.slots.get_mut(usize::from(lane.raw()))?;
+        let Either::Right(query) = slot else {
             return None;
         };
         let hard = query.hard_deadline;
-        waiting::Waiting::try_new(F::row(query), reg, hard, filter)
+        let result = F::row(query).advance(&mut self.reg, |active, grant, ids| {
+            let phase = grant.occupied()?;
+            if !filter.matches(active.request, phase.get()) {
+                return None;
+            }
+            step(waiting::Waiting {
+                active,
+                phase,
+                ids,
+                hard,
+            })
+        });
+        match result {
+            state::Progress::Active => None,
+            state::Progress::Finished => Some(slot),
+        }
     }
 
     pub(in crate::storage::queries) fn rollback<F: state::Select>(&mut self, lane: Index, id: Id) {
-        if let Some(wait) = self.claim::<F>(lane, Filter::Id(id)) {
-            wait.rollback();
-        }
+        let _ = self.claim::<F>(lane, Filter::Id(id), |wait| Some(wait.rollback()));
     }
 
     pub(in crate::storage::queries) fn fail<F: state::Select>(
@@ -163,32 +175,33 @@ impl<'s, const LANES: usize, const N: usize> Ledger<'s, LANES, N> {
         now: time::Instant,
         cause: error::Kind,
     ) {
-        if let Some(wait) = self.claim::<F>(lane, filter) {
-            wait.failed(retry, now, cause);
-            self.complete(lane, now);
+        if let Some(slot) =
+            self.claim::<F>(lane, filter, |wait| Some(wait.failed(retry, now, cause)))
+        {
+            slot::complete(slot, now);
         }
     }
 
     pub(in crate::storage::queries) fn retire<F: state::Select>(
         &mut self,
         lane: Index,
-        server: index::Server,
+        server: crate::ServerIndex,
         end: Retirement,
         retry: state::Retry,
         now: time::Instant,
     ) {
-        let Some(wait) = self.claim::<F>(lane, Filter::Stream(server)) else {
-            return;
-        };
-        match end {
-            Retirement::Resume => wait.rollback(),
-            Retirement::Expired if wait.deadline() <= now => {
-                wait.failed(retry, now, error::Kind::Timeout)
-            }
-            Retirement::Expired => wait.rollback(),
-            Retirement::Fail(error) => wait.failed(retry, now, error),
+        let result = self.claim::<F>(lane, Filter::Stream(server), |wait| {
+            Some(match end {
+                Retirement::Expired if wait.request().deadline <= now => {
+                    wait.failed(retry, now, error::Kind::Timeout)
+                }
+                Retirement::Resume | Retirement::Expired => wait.rollback(),
+                Retirement::Fail(error) => wait.failed(retry, now, error),
+            })
+        });
+        if let Some(slot) = result {
+            slot::complete(slot, now);
         }
-        self.complete(lane, now);
     }
 
     pub(in crate::storage::queries) fn complete(&mut self, lane: Index, now: time::Instant) {
@@ -201,14 +214,6 @@ impl<'s, const LANES: usize, const N: usize> Ledger<'s, LANES, N> {
 pub(in crate::storage::queries) struct Pending<'s> {
     sets: &'s set::State<index::Branch, u16, { config::MAX_SERVERS + 1 }>,
 }
-
-type Taken<'a, 's> = set::Entry<
-    &'a mut Pending<'s>,
-    index::Branch,
-    u16,
-    { config::MAX_SERVERS + 1 },
-    set::Id<{ config::MAX_SERVERS + 1 }>,
->;
 
 impl<'s> Pending<'s> {
     const SERVERS: [set::Id<{ config::MAX_SERVERS + 1 }>; config::MAX_SERVERS] = [
@@ -224,33 +229,23 @@ impl<'s> Pending<'s> {
         Self { sets }
     }
 
-    pub(in crate::storage::queries) fn claim_udp(&mut self) -> Option<Claim<'_, 's>> {
-        Some(Claim::new(set::Entry::take_front(
-            self,
-            set::Id::at::<0>(),
-        )?))
-    }
-
-    pub(in crate::storage::queries) fn claim_stream(
-        &mut self,
-        server: index::Server,
-    ) -> Option<Claim<'_, 's>> {
-        Some(Claim::new(set::Entry::take_front(
-            self,
-            Self::id(Some(server)),
-        )?))
+    fn take(&mut self, server: Option<crate::ServerIndex>) -> Option<Claim<'_>> {
+        let taken = set::Entry::take_front(self.sets, Self::id(server))?;
+        Some(Claim {
+            taken: Lease::open(Restore(taken), ()),
+        })
     }
 
     pub(in crate::storage::queries) fn has_udp(&self) -> bool {
-        !self.sets.get::<0>().is_empty()
+        !self.sets.is_empty(Self::id(None))
     }
 
-    pub(in crate::storage::queries) fn has_server(&self, server: index::Server) -> bool {
-        !self.sets.plane(Self::id(Some(server))).is_empty()
+    pub(in crate::storage::queries) fn has_server(&self, server: crate::ServerIndex) -> bool {
+        !self.sets.is_empty(Self::id(Some(server)))
     }
 
     pub(in crate::storage::queries) fn id(
-        server: Option<index::Server>,
+        server: Option<crate::ServerIndex>,
     ) -> set::Id<{ config::MAX_SERVERS + 1 }> {
         match server {
             Some(server) => *server.get(&Self::SERVERS),
@@ -260,25 +255,23 @@ impl<'s> Pending<'s> {
 }
 
 #[must_use = "commit the selected request or restore it"]
-pub(in crate::storage::queries) struct Claim<'a, 's> {
-    taken: Lease<Restore<'a, 's>, Open>,
+struct Claim<'a> {
+    taken: Lease<Restore<'a>, Open>,
 }
 
-struct Restore<'a, 's>(Taken<'a, 's>);
+struct Restore<'a>(Entry<'a, set::Id<{ config::MAX_SERVERS + 1 }>>);
 
-impl<'a, 's> Claim<'a, 's> {
-    pub(in crate::storage::queries::ledger) fn new(taken: Taken<'a, 's>) -> Self {
-        Self {
-            taken: Lease::open(Restore(taken), ()),
-        }
+impl Claim<'_> {
+    fn branch(&self) -> index::Branch {
+        index::Branch::from_ordinal(self.taken.sink().0.index())
     }
 
-    pub(in crate::storage::queries::ledger) fn commit(self) {
+    fn commit(self) {
         let (Restore(_), ()) = self.taken.into_parts();
     }
 }
 
-impl Return for Restore<'_, '_> {
+impl Return for Restore<'_> {
     type Item = ();
 
     fn return_item(self, (): Self::Item) {
@@ -286,30 +279,7 @@ impl Return for Restore<'_, '_> {
     }
 }
 
-impl<'a, 's> ops::Deref for Claim<'a, 's> {
-    type Target = Taken<'a, 's>;
-    fn deref(&self) -> &Self::Target {
-        &self.taken.sink().0
-    }
-}
-
 const _: () = {
-    assert!(
-        mem::size_of::<Claim<'static, 'static>>() == mem::size_of::<Restore<'static, 'static>>()
-    );
-    assert!(
-        mem::size_of::<Option<Claim<'static, 'static>>>()
-            == mem::size_of::<Option<Restore<'static, 'static>>>()
-    );
+    assert!(mem::size_of::<Claim<'static>>() == mem::size_of::<Restore<'static>>());
+    assert!(mem::size_of::<Option<Claim<'static>>>() == mem::size_of::<Option<Restore<'static>>>());
 };
-
-// SAFETY: the exclusive controller retains its original immutable storage loan.
-unsafe impl depot::raw::SetSource<index::Branch, u16, { config::MAX_SERVERS + 1 }>
-    for &mut Pending<'_>
-{
-    type Mode = set::Planar;
-
-    fn planes(&self) -> &set::State<index::Branch, u16, { config::MAX_SERVERS + 1 }> {
-        self.sets
-    }
-}

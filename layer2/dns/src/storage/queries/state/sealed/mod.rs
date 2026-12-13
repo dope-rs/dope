@@ -1,17 +1,28 @@
 use std::time;
 
+use o3::mem;
+
 mod active;
 pub(in crate::storage::queries) use active::Active;
 
 use crate::{
     lookup::error,
-    storage::queries::{Entry, ledger, state, tx},
+    storage::queries::{
+        Entry, ledger, state,
+        state::{Branch, Request},
+        tx,
+    },
 };
 
+pub(in crate::storage::queries) enum Progress {
+    Active,
+    Finished,
+}
+
 pub(in crate::storage::queries) struct Row<'s, F, const N: usize> {
-    pub(in crate::storage::queries) value: state::Branch<state::Request<'s>, F, N>,
+    pub(in crate::storage::queries) value: Branch<Request<'s>, F, N>,
     entry: Entry<'s>,
-    transaction: Option<tx::Lease<'s>>,
+    pub(in crate::storage::queries) transaction: mem::raw::Storage<tx::Lease<'s>>,
 }
 
 impl<'s, F, const N: usize> Row<'s, F, N> {
@@ -19,21 +30,18 @@ impl<'s, F, const N: usize> Row<'s, F, N> {
         self.entry
     }
 
-    pub(in crate::storage::queries::state) fn new(
-        entry: Entry<'s>,
-        request: state::Request<'s>,
-    ) -> Self {
+    pub(in crate::storage::queries::state) fn new(entry: Entry<'s>, request: Request<'s>) -> Self {
         entry.set(ledger::Pending::id(request.stream()));
         Self {
             entry,
-            value: state::Branch::Active(request),
-            transaction: None,
+            value: Branch::Active(request),
+            transaction: mem::raw::Storage::new(()),
         }
     }
 
     pub(in crate::storage::queries) fn retire(&mut self, reg: &mut ledger::Registry<'s>) {
-        if let state::Branch::Active(request) = &mut self.value {
-            let lease = self.transaction.take();
+        if let Branch::Active(request) = &mut self.value {
+            let lease = self.transaction.occupied().map(|grant| grant.take().0);
             if lease.is_none() {
                 self.entry.clear(ledger::Pending::id(request.stream()));
             }
@@ -42,7 +50,7 @@ impl<'s, F, const N: usize> Row<'s, F, N> {
                 reg.ids.release(lease);
             }
         }
-        self.value = state::Branch::Empty;
+        self.value = Branch::Empty;
     }
 
     pub(in crate::storage::queries) fn fail_stream(
@@ -52,8 +60,41 @@ impl<'s, F, const N: usize> Row<'s, F, N> {
     ) {
         if self.value.is_stream() {
             self.retire(reg);
-            self.value = state::Branch::Failed(cause);
+            self.value = Branch::Failed(cause);
         }
+    }
+
+    pub(in crate::storage::queries) fn advance(
+        &mut self,
+        reg: &mut ledger::Registry<'s>,
+        step: impl FnOnce(
+            Active<'_, 's>,
+            &mut mem::raw::Storage<tx::Lease<'s>>,
+            &mut tx::Table<'s>,
+        ) -> Option<Branch<(), F, N>>,
+    ) -> Progress {
+        let Branch::Active(request) = &mut self.value else {
+            return Progress::Active;
+        };
+        let active = Active {
+            request,
+            live: &mut reg.live,
+        };
+        let Some(next) = step(active, &mut self.transaction, &mut reg.ids) else {
+            return Progress::Active;
+        };
+        let end = match next {
+            Branch::Active(()) => {
+                self.entry.set(ledger::Pending::id(request.stream()));
+                return Progress::Active;
+            }
+            Branch::Done(values, until) => Branch::Done(values, until),
+            Branch::Failed(cause) => Branch::Failed(cause),
+            Branch::Empty => Branch::Empty,
+        };
+        request.release(&mut reg.live);
+        self.value = end;
+        Progress::Finished
     }
 
     pub(in crate::storage::queries) fn expire(
@@ -64,18 +105,15 @@ impl<'s, F, const N: usize> Row<'s, F, N> {
         reg: &mut ledger::Registry<'s>,
     ) {
         let entry = self.entry;
-        let Some((active, lease)) = state::Active::select(self) else {
-            return;
-        };
-        if active.request.deadline > now {
-            return;
-        }
-        match lease.take() {
-            Some(lease) => reg.ids.release(lease),
-            None => {
-                entry.clear(ledger::Pending::id(active.request.stream()));
+        self.advance(reg, |active, grant, ids| {
+            if active.request.deadline > now {
+                return None;
             }
-        }
-        active.retry(retry, hard, now, &mut reg.live, error::Kind::Timeout);
+            match grant.occupied() {
+                Some(grant) => ids.release(grant.take().0),
+                None => entry.clear(ledger::Pending::id(active.request.stream())),
+            }
+            Some(active.failed(retry, hard, now, error::Kind::Timeout))
+        });
     }
 }

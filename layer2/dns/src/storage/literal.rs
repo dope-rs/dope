@@ -1,5 +1,6 @@
 use dope::{
     core::driver::storage,
+    manifold::service::health,
     runtime::civil::{self, Source as _},
 };
 use lookup::{create, refresh};
@@ -10,7 +11,7 @@ use crate::{Target, config, lookup};
 #[derive(Clone, Copy)]
 #[repr(transparent)]
 pub struct Plan {
-    refresh: config::Refresh,
+    refresh: config::Refresh<health::Plan>,
 }
 
 impl Plan {
@@ -53,7 +54,7 @@ impl storage::Claimless for Plan {}
 
 /// Driver-branded state for IP-literal discovery.
 pub struct State<'d> {
-    refresh: config::Refresh,
+    refresh: config::Refresh<health::Plan>,
     clock: civil::Anchor<'d>,
 }
 

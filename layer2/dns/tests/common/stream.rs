@@ -1,3 +1,4 @@
+use dope::core::executor::root::Runner as _;
 use std::{mem, net::SocketAddr, task::Poll};
 
 use dope::core::{
@@ -15,7 +16,7 @@ use dope_test::{
 use crate::common::{
     refresh::{
         Advance, Run,
-        server::{self, Stub},
+        server::{self, Question},
     },
     socket,
 };
@@ -73,7 +74,9 @@ impl Server<'_> {
                     }
                     Err(error) => return Err(server::Failure::Io(error)),
                 };
-                let mut reply = Stub::truncated(&packet[..len]).ok_or(server::Failure::Packet)?;
+                let mut reply = Question::read(&packet[..len])
+                    .and_then(Question::truncated)
+                    .ok_or(server::Failure::Packet)?;
                 if round < 2 {
                     reply[2..4].copy_from_slice(&0x8185u16.to_be_bytes());
                 }
@@ -170,7 +173,7 @@ impl Server<'_> {
     ) -> Result<(), Advance<'run>> {
         loop {
             let done = app
-                .drive(
+                .run_turns(
                     (now, TIMEOUT),
                     Until {
                         server: &mut self,
@@ -232,7 +235,9 @@ impl<'peer> Connection<'peer> {
     }
 
     pub(super) fn reply(&mut self, query: Vec<u8>) -> Result<(), server::Failure> {
-        let reply = Stub::answer(&query, 0, &[30], false).ok_or(server::Failure::Packet)?;
+        let reply = Question::read(&query)
+            .and_then(|q| q.answer(0, &[30], false))
+            .ok_or(server::Failure::Packet)?;
         let len = u16::try_from(reply.len()).map_err(server::Failure::Length)?;
         self.frame = Frame::Reply(len.to_be_bytes(), reply, 0);
         Ok(())

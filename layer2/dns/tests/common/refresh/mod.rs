@@ -16,9 +16,8 @@ use dope::{
         driver::{
             life,
             schedule::{Turn, Waits, clock},
-            settings,
         },
-        executor::{self, drive, root},
+        executor::{self, drive, root, session::Permit},
     },
     manifold::{
         app::creation,
@@ -30,7 +29,6 @@ use dope_dns::{
     lookup::{Discovery, Metadata, error, refresh},
 };
 use o3::base::cell::region;
-use pin_project::pin_project;
 
 pub const LANES: usize = 1;
 pub const ADDRESSES: usize = 4;
@@ -100,16 +98,17 @@ impl<'d> root::Root<'d> for Until<'_, '_> {
     }
 }
 
-#[pin_project]
-pub(crate) struct Resolution<'observe, 'storage, 's, 'd, B> {
-    pub(crate) discovery: Discovery<'storage, 's, 'd, refresh::Transport, LANES, ADDRESSES, B>,
-    pub(crate) run: &'observe Run,
-    pub(crate) next: &'observe Cell<Option<clock::Deadline<'d>>>,
+type Query<'a, 's, 'd, B> = Discovery<'a, 's, 'd, refresh::Transport, LANES, ADDRESSES, B>;
+
+pub struct Resolution<'observe, 'storage, 's, 'd, B> {
+    pub discovery: region::Value<region::Identity<'d>, Query<'storage, 's, 'd, B>>,
+    pub run: &'observe Run,
+    pub next: &'observe Cell<Option<clock::Deadline<'d>>>,
 }
 
 impl<B> Resolution<'_, '_, '_, '_, B> {
     fn poll<'d>(
-        query: &mut Discovery<'_, '_, 'd, refresh::Transport, LANES, ADDRESSES, B>,
+        query: &mut Query<'_, '_, 'd, B>,
         run: &Run,
         now: clock::Moment<'d>,
         token: &mut region::Token<region::Identity<'d, 1>>,
@@ -194,56 +193,46 @@ pub const BOTH: [SocketAddr; 2] = [
     SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 443),
 ];
 
-impl<'d, B> executor::raw::Layout<'d> for Resolution<'_, '_, '_, 'd, B> {
+impl<'d, B: Unpin> executor::Observer<'d> for Resolution<'_, '_, '_, 'd, B> {
     type Scope = Infallible;
-    type ParkPlan = ();
-}
-
-// SAFETY: this leaf holds the exact discovery through shutdown and native quiescence.
-// It submits no native operation and receives no route; its provider retains those owners.
-unsafe impl<'app, 's: 'app, 'd: 'app, B> executor::raw::App<'d>
-    for Resolution<'_, 'app, 's, 'd, B>
-{
-    const ROUTES: settings::Routes = settings::Routes::EMPTY;
     const PARK: bool = true;
 
-    unsafe fn park<'a, 'driver, 'turn>(
-        app: pin::Pin<&'a mut Self>,
-        turn: Turn<'turn, 'd>,
-        driver: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
+    fn parked<'i>(
+        this: pin::Pin<&Self>,
+        turn: Turn<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
+        _: Permit<'i, 'd>,
     ) where
-        'd: 'driver + 'turn,
+        Self: 'i,
     {
-        let this = app.project();
         let now = turn.clock().now();
-        let token = driver.context().state_token();
-        if !this.discovery.is_ready(token)
-            && this.next.get().is_none_or(|deadline| !deadline.is_due(now))
-        {
+        let (owner, token) = driver.context().regions_mut();
+        let query = owner.borrow_mut(&this.discovery);
+        if !query.is_ready(token) && this.next.get().is_none_or(|deadline| !deadline.is_due(now)) {
             return;
         }
-        let poll_at = Self::poll(this.discovery, this.run, now, token);
-        if this.discovery.is_ready(token) {
+        let poll_at = Self::poll(query, this.run, now, token);
+        if query.is_ready(token) {
             let _ = this.run.fault.set(Fault::Readiness);
         }
         this.next.set(poll_at);
     }
 
-    fn shutdown(
-        app: pin::Pin<&mut Self>,
+    fn stopping(
+        this: pin::Pin<&Self>,
         _: Turn<'_, 'd>,
         _: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) {
-        app.project().next.set(None);
+        this.next.set(None);
     }
 
-    fn progress<const STOP: bool>(
-        app: pin::Pin<&Self>,
+    fn waiting<const STOP: bool>(
+        this: pin::Pin<&Self>,
         view: executor::raw::Progress<'_, '_, 'd>,
         state: Option<&mut Waits<'d>>,
     ) -> ControlFlow<()> {
-        let this = app.project_ref();
-        if this.discovery.is_ready(&view.regions().1) {
+        let (owner, token) = view.regions();
+        if owner.borrow(&this.discovery).is_ready(token) {
             return ControlFlow::Break(());
         }
         if let Some(waits) = state

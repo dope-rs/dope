@@ -2,7 +2,7 @@ use std::{marker, net::SocketAddr, num, time::Duration};
 
 use dope::{
     core::driver::schedule::clock,
-    manifold::service::{self, Published, discover},
+    manifold::service::{self, Published, discover, health},
     runtime::civil,
 };
 use o3::base::cell::region;
@@ -32,7 +32,7 @@ type Action<'d, 'out, const N: usize> =
 pub struct Discovery<'storage, 's, 'd, P, const LANES: usize, const ADDRESSES: usize, B = ()> {
     source: Source<'storage, 's, 'd, LANES, ADDRESSES>,
     port: num::NonZero<u16>,
-    refresh: &'storage config::Refresh,
+    refresh: &'storage config::Refresh<health::Plan>,
     revision: service::Revision,
     schedule: schedule::Schedule<'d>,
     clock: civil::Anchor<'d>,
@@ -46,7 +46,7 @@ impl<'storage, 's, 'd, P, const LANES: usize, const ADDRESSES: usize, B>
     pub(crate) fn new(
         source: Source<'storage, 's, 'd, LANES, ADDRESSES>,
         port: num::NonZero<u16>,
-        refresh: &'storage config::Refresh,
+        refresh: &'storage config::Refresh<health::Plan>,
         clock: civil::Anchor<'d>,
         bound: B,
     ) -> Self {
@@ -75,11 +75,6 @@ where
         }
     }
 
-    fn retry_delay(&self, retry: schedule::Retry) -> Duration {
-        let backoff = &self.refresh.backoff;
-        backoff.base.saturating_mul(retry.factor()).min(backoff.max)
-    }
-
     /// Reserves a withdrawal revision; expiry may advance it during a lookup.
     fn publication(&self, query: bool) -> Result<service::Revision, service::Exhausted> {
         let next = self.revision.try_next()?;
@@ -106,12 +101,7 @@ where
             self.schedule.stop();
             None
         } else {
-            self.schedule.fail().map(|retry| {
-                let due = now.clamp_add(self.retry_delay(retry));
-                self.schedule.request(reason);
-                self.schedule.delay(due);
-                due
-            })
+            self.schedule.fail(now, reason, &self.refresh.backoff)
         };
         discover::Action::Failed {
             error,
@@ -259,8 +249,7 @@ where
                 reason
             }
         };
-        self.schedule.allow(now.into());
-        self.schedule.request(reason);
+        self.schedule.allow(now.into(), reason);
     }
 }
 

@@ -1,11 +1,12 @@
-mod sealed;
-
 use std::{mem, net, num, time};
 
-use o3::{base::time::Positive, depot::array::copy};
+use dope::manifold::service::health;
+use o3::{
+    base::time::Positive,
+    depot::array::{self, copy},
+};
 
 pub(crate) const MAX_SERVERS: usize = 4;
-pub(crate) use sealed::{Configured, Selected};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -153,9 +154,9 @@ pub struct Backoff {
 }
 
 #[derive(Clone, Copy)]
-pub struct Refresh {
+pub struct Refresh<B = Backoff> {
     pub minimum: time::Duration,
-    pub backoff: Backoff,
+    pub backoff: B,
     pub maximum_ttl: time::Duration,
     pub before: time::Duration,
     /// How long the installed snapshot remains desired after its DNS TTL.
@@ -174,16 +175,16 @@ pub struct Config {
 #[derive(Clone, Copy)]
 pub(crate) struct Validated {
     pub(crate) bind: net::SocketAddr,
-    pub(crate) servers: Configured,
+    pub(crate) servers: array::raw::Cycle<net::SocketAddr, crate::ServerIndex, MAX_SERVERS>,
     pub(crate) query: Query<num::NonZero<u8>, Positive>,
-    pub(crate) refresh: Refresh,
+    pub(crate) refresh: Refresh<health::Plan>,
 }
 
 impl Validated {
     pub(crate) fn try_new(config: Config) -> Result<Self, Error> {
-        use o3::base::time::Zero;
+        use o3::base::Zero;
 
-        let servers = Configured::try_new(config.servers)?;
+        let servers = array::raw::Cycle::new(&config.servers.values).ok_or(Error::NoServers)?;
         let attempt = Positive::try_new(config.query.attempt_timeout)
             .map_err(|Zero| Error::QueryAttemptTimeoutZero)?;
         let total = Positive::try_new(config.query.total_timeout)
@@ -215,19 +216,17 @@ impl Validated {
 }
 
 impl Refresh {
-    pub fn validate(self) -> Result<Self, Error> {
+    pub fn validate(self) -> Result<Refresh<health::Plan>, Error> {
         if self.minimum.is_zero() {
             return Err(Error::RefreshMinimumZero);
         }
-        if self.backoff.base.is_zero() {
-            return Err(Error::RefreshBackoffBaseZero);
-        }
-        if self.backoff.max < self.backoff.base {
-            return Err(Error::RefreshBackoffOrder {
-                base: self.backoff.base,
-                maximum: self.backoff.max,
-            });
-        }
+        let backoff = match health::Plan::new(self.backoff.base, self.backoff.max) {
+            Ok(plan) => plan,
+            Err(health::Error::Base) => return Err(Error::RefreshBackoffBaseZero),
+            Err(health::Error::Order { base, maximum }) => {
+                return Err(Error::RefreshBackoffOrder { base, maximum });
+            }
+        };
         if self.maximum_ttl.is_zero() {
             return Err(Error::RefreshMaximumTtlZero);
         }
@@ -243,7 +242,13 @@ impl Refresh {
                 maximum: self.maximum_ttl,
             });
         }
-        Ok(self)
+        Ok(Refresh {
+            minimum: self.minimum,
+            backoff,
+            maximum_ttl: self.maximum_ttl,
+            before: self.before,
+            stale: self.stale,
+        })
     }
 }
 
