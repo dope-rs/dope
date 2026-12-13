@@ -1,4 +1,4 @@
-use o3::alloc::{self, VecExt as _};
+use o3::alloc;
 use rustls::pki_types::{Der, TrustAnchor};
 
 pub(crate) use sealed::Sealed;
@@ -14,7 +14,7 @@ pub trait Ext: Sealed + Sized {
 impl Ext for rustls::RootCertStore {
     fn try_webpki() -> Result<Self, alloc::Error> {
         let anchors = webpki_roots::TLS_SERVER_ROOTS;
-        let mut roots = Vec::try_new(anchors.len())?;
+        let mut roots = alloc::Global.try_vec(anchors.len())?;
         roots.extend(anchors.iter().map(|anchor| {
             TrustAnchor {
                 subject: Der::from_slice(anchor.subject.as_ref()),

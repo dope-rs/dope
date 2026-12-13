@@ -1,21 +1,16 @@
-use std::io::{self, BufRead as _, Read as _};
+use std::io::{self, BufRead as _};
 
 use dope::core::driver::route;
-use o3::{buffer, mem::slot};
+use o3::{
+    buffer::{self, write::consume::Rewrite},
+    mem::slot,
+};
 
 use crate::{
     Pooled, error, staging,
     state::{buffers, staged},
     tls::{conn::Connection, roles},
 };
-
-/// One exclusive input projection whose authenticated prefix cannot exceed
-/// the ciphertext already consumed from that same projection.
-struct Input<'a> {
-    bytes: &'a mut [u8],
-    used: usize,
-    len: usize,
-}
 
 type Control<'a> = Result<slot::Vacant<'a, error::Error>, slot::Occupied<'a, error::Error>>;
 
@@ -29,28 +24,17 @@ pub(crate) fn read<'out, 'd, B, R: roles::Protocol + 'd, ID: route::Identity + '
 where
     B: buffer::raw::Mutable + buffer::raw::Store,
 {
-    let mut input = Input {
-        bytes: bytes.as_mut(),
-        used: 0,
-        len: 0,
-    };
+    let mut input = Rewrite::new(bytes);
     let mut staged = staged::Staged::Ready(recv);
     let result = loop {
-        if state.peer_closed || state.failed {
+        if state.peer_closed || state.failed || !input.has_input() {
             break Ok(error);
         }
-        let mut tail = match input.bytes.get(input.used..) {
-            Some(tail) if !tail.is_empty() => tail,
-            _ => break Ok(error),
-        };
-        if let Err(cause) = state.native.read_tls(&mut tail) {
-            break Err(error.insert(error::Error::Io(cause)));
+        match state.native.read_tls(&mut input) {
+            Ok(0) => break Ok(error),
+            Ok(_) => {}
+            Err(cause) => break Err(error.insert(error::Error::Io(cause))),
         }
-        let used = input.bytes.len() - tail.len();
-        if used == input.used {
-            break Ok(error);
-        }
-        input.used = used;
         if let Err(cause) = process(&mut input, state, &mut staged) {
             break Err(error.insert(cause));
         }
@@ -64,19 +48,16 @@ where
         staged::Staged::Retained(chunk) => Some(chunk),
         staged::Staged::Released => None,
     };
-    let len = input.len;
-    // SAFETY: Mutable lent the owner's exact stable extent. Only authenticated
-    // writes advance len, each within the consumed ciphertext of that same loan.
-    B::restrict(unsafe { buffer::raw::Input::from_parts(bytes, 0..len) });
+    input.commit();
     (chunk, result)
 }
 
 fn process<'d, R: roles::Protocol + 'd, ID: route::Identity + 'd>(
-    input: &mut Input<'_>,
+    input: &mut Rewrite<'_, impl buffer::raw::Mutable + buffer::raw::Store>,
     state: &mut Connection<'d, R, ID>,
     staged: &mut staged::Staged<'d>,
 ) -> Result<(), error::Error> {
-    let control = match state.native.process_new_packets() {
+    let (control, reader) = match state.native.process_new_packets() {
         Ok(output) => {
             state.peer_closed |= output.peer_has_closed();
             let control = if state.can_write() && output.tls_bytes_to_write() == 0 {
@@ -85,34 +66,25 @@ fn process<'d, R: roles::Protocol + 'd, ID: route::Identity + 'd>(
                 Ok(())
             };
             let count = output.plaintext_bytes_to_read();
-            if count <= input.used - input.len {
-                let end = input.len + count;
-                // SAFETY: end <= used, within this exclusive input. Updating
-                // outbound keys leaves the reported plaintext queue unchanged.
-                let target = unsafe { input.bytes.get_unchecked_mut(input.len..end) };
-                let copied = state
-                    .native
-                    .reader()
-                    .read_exact(target)
-                    .map(|()| input.len = end);
+            let mut reader = state.native.reader();
+            if let Some(copied) = input.try_fill(count, &mut reader) {
                 return control.and(copied.map_err(error::Error::Io));
             }
-            control
+            (control, reader)
         }
-        Err(cause) => Err(cause.into()),
+        Err(cause) => (Err(cause.into()), state.native.reader()),
     };
-    control.and(copy_plain(input, state, staged))
+    control.and(copy_plain(input, reader, staged))
 }
 
 /// Promotes the first complete record when it contains earlier input.
 /// Pool admission precedes compaction, preserving bytes on rejection.
-fn copy_plain<'d, R: roles::Protocol + 'd, ID: route::Identity + 'd>(
-    input: &mut Input<'_>,
-    state: &mut Connection<'d, R, ID>,
+fn copy_plain<'d>(
+    input: &mut Rewrite<'_, impl buffer::raw::Mutable + buffer::raw::Store>,
+    mut reader: rustls::Reader<'_>,
     staged: &mut staged::Staged<'d>,
 ) -> Result<(), error::Error> {
     loop {
-        let mut reader = state.native.reader();
         let plain = match reader.fill_buf() {
             Ok([]) => return Ok(()),
             Ok(plain) => plain,
@@ -120,30 +92,17 @@ fn copy_plain<'d, R: roles::Protocol + 'd, ID: route::Identity + 'd>(
             Err(cause) => return Err(error::Error::Io(cause)),
         };
         let len = plain.len();
-        if len > input.used - input.len {
-            if input.len == 0 {
+        if input.try_append(plain).is_err() {
+            if let Some(prior) = input.prefix(staging::MAX_PLAINTEXT) {
+                staged.copy(prior.as_ref())?;
+                Rewrite::discard(prior);
+                if input.try_append(plain).is_err() {
+                    return Err(error::Error::InvalidBufferProgress);
+                }
+            } else {
                 staged.copy(plain)?;
-                reader.consume(len);
-                continue;
-            }
-            // SAFETY: only admitted writes increase len; the original
-            // exclusive projection retains that authenticated prefix.
-            let prior = unsafe { input.bytes.get_unchecked_mut(..input.len) };
-            let prefix = prior.len().min(staging::MAX_PLAINTEXT);
-            staged.copy(&prior[..prefix])?;
-            prior.copy_within(prefix.., 0);
-            input.len -= prefix;
-            if len > input.used - input.len {
-                return Err(error::Error::InvalidBufferProgress);
             }
         }
-        let end = input.len + len;
-        // SAFETY: admission above proves end <= used <= this unchanged
-        // input's extent. This exact target has the plaintext's length.
-        let target = unsafe { input.bytes.get_unchecked_mut(input.len..end) };
-        target.copy_from_slice(plain);
-        input.len = end;
         reader.consume(len);
     }
 }
-const _: () = assert!(size_of::<Input<'static>>() == 4 * size_of::<usize>());

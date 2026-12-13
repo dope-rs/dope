@@ -45,6 +45,20 @@ impl Kind {
         Ok((cert, private))
     }
 
+    pub fn trusted() -> Result<(Arc<RootCertStore>, ServerConfig), Error> {
+        let (cert, key) = Self::certificate([9; 32], "host.local").map_err(Error::Certificate)?;
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from_slice(cert.as_ref()))
+            .map_err(Error::Tls)?;
+        let server = ServerConfig::try_tls13()
+            .map_err(Error::Config)?
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .map_err(Error::Tls)?;
+        Ok((Arc::new(roots), server))
+    }
+
     pub fn configs(self) -> Result<(ClientConfig, ServerConfig), Error> {
         match self {
             Self::Raw => {

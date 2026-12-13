@@ -54,12 +54,13 @@ impl<'d, R: roles::Protocol + 'd, ID: route::Identity + 'd> Connection<'d, R, ID
             role: marker::PhantomData,
         };
         if conn.native.wants_write() {
-            let Some(out) = send.buffer.as_mut() else {
+            let Some(out) = send.buffer.get_mut() else {
                 return Err(error::Error::BufferUnavailable);
             };
             output::drain(&mut conn.native, out, true)?;
+        } else {
+            send = Storage::default();
         }
-        let _ = send.free_empty();
         Ok((conn, send))
     }
 
@@ -109,11 +110,11 @@ impl<'d, R: roles::Protocol + 'd, ID: route::Identity + 'd> Connection<'d, R, ID
         let limit = transfer::Len::fixed::<{ staging::MAX_PLAINTEXT }>();
         loop {
             self.drain(out, self.native.wants_write())?;
-            if !writable || input.is_empty() || out.spare_len() < staging::MAX_TLS_RECORD {
+            if !writable || out.spare_len() < staging::MAX_TLS_RECORD {
                 return Ok(());
             }
             writable = match input.write_to(limit, &mut self.native.writer()) {
-                Ok(n) => n != 0,
+                Ok(n) => n != 0 && !input.is_empty(),
                 Err(cause) => {
                     self.failed = true;
                     return Err(error::Error::Io(cause));
@@ -157,8 +158,9 @@ impl<'d, R: roles::Protocol + 'd, ID: route::Identity + 'd> Connection<'d, R, ID
                     return Poll::Pending;
                 };
                 if out.is_empty()
-                    && let Err(cause) = self.drain(out, true)
+                    && let Err(cause) = output::refill(&mut self.native, out)
                 {
+                    self.failed = true;
                     end.fail(cause);
                 }
             }

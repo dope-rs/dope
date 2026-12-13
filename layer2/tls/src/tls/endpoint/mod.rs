@@ -7,13 +7,12 @@ use o3::{
     base::marker::ThreadBound,
     buffer::{pool, pool::owners},
     depot::capacity,
-    mem::quota,
+    mem::{self, quota},
 };
 use wire::{domain, open};
 
 use crate::error;
-use crate::tls::receive::waiters::{self, sealed};
-use crate::tls::{self, client, output::sealed::Storage, roles};
+use crate::tls::{self, client, output::sealed::Storage, receive::waiters, roles};
 
 pub mod layout;
 
@@ -230,17 +229,12 @@ impl<'w, 'd, R: roles::Protocol + 'w, ID: route::Identity + 'w, P: ReceivePool>
 {
     fn is_ready(&self) -> bool {
         self.waiters
-            .ready(&self.buffers.recv, &self.buffers.send)
-            .is_some()
+            .is_ready(&self.buffers.recv, &self.buffers.send)
     }
 
     fn retry_ready(&mut self, work: maint::Work<'_, 'd>) -> ControlFlow<()> {
-        sealed::retry_ready(
-            &mut self.waiters,
-            &self.buffers.recv,
-            &self.buffers.send,
-            work,
-        )
+        self.waiters
+            .retry_ready(&self.buffers.recv, &self.buffers.send, work)
     }
 
     fn try_open(
@@ -257,9 +251,9 @@ impl<'w, 'd, R: roles::Protocol + 'w, ID: route::Identity + 'w, P: ReceivePool>
             let Some(cursor) = self.buffers.send.view() else {
                 return Ok(None);
             };
-            Some(cursor)
+            mem::raw::Storage::filled(cursor, ())
         } else {
-            None
+            mem::raw::Storage::new(())
         };
         let opened = R::open(&self.role, roles::Contract(())).and_then(|conn| {
             tls::Connection::new(conn, &self.buffers.send, lease, Storage { buffer: pending })

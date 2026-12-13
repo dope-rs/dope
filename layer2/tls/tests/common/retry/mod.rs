@@ -1,62 +1,64 @@
-use crate::common::{Reported, fiber::Peer, native, state};
+use self::error::{Error, Wait};
+use crate::common::{fiber::Peer, native, state};
 use dope::core::{
-    dope_sys::io::reactor::{complete::flags::Flow, event::Reclaimed},
+    dope_sys::io::reactor::{
+        complete::flags::Flow,
+        event::{Reclaimed, kind},
+    },
     driver::{
         life::{creation::Cause, domain},
-        result::SubmitError,
         retained::flight,
         route::{self, KeyTag, indices::SlotIndex, kind::Class},
         schedule::ready,
-        settings::{self, claim::Needs, errors},
+        settings::{self, claim::Needs},
         storage::Value,
     },
     executor::{self, Build as _, drive, session},
     io::{
+        event::Kind,
         fd::handles::Descriptor,
         socket::{self, install, option},
     },
 };
 use dope::manifold::{
-    self,
-    app::{creation, env::Bundle, receive},
+    app::{env::Bundle, receive},
     network::{
-        conn::egress::Failure,
         listener::{
             self,
             config::Config,
-            conn::{self, write::body},
-            topology::Layout,
+            conn,
+            topology::{Install, Layout},
         },
         wire::domain::Owner,
     },
     timing,
 };
 use dope::net::{
-    self,
     link::egress,
     tcp::{StreamConfig, Tcp},
 };
 use dope::runtime::random;
 use dope_test::{
-    fibers::{self, TEST},
     harness::{
         GUARD, peer,
         signals::{LocalGate, Progress},
     },
-    reclaim::{self, Reports},
+    reclaim::Reports,
+    turn::{
+        self, TEST,
+        replay::{Action, Observed, Phase, Probe},
+    },
 };
 use dope_tls::{
     config::keys::Identity,
     tls::{Tls, endpoint, endpoint::layout::Staged},
 };
 use o3::{
-    alloc,
     base::num::Epoch,
     buffer::{
-        hold, resident, storage,
-        write::{self, SpareExt as _, consume::scope},
+        resident, storage,
+        write::{self, SpareExt as _},
     },
-    mem::credit,
 };
 use rustls::ServerConnection;
 use std::marker;
@@ -70,14 +72,19 @@ use std::{
     time::Duration,
 };
 
+pub mod error;
 mod server;
 
 type Route = KeyTag<0>;
 type Wire<P> = Tls<ServerConnection, P>;
+type Env<P> = Bundle<Tcp, Wire<P>, timing::Throughput>;
 type Body<'d> = storage::Shared<resident::State<'d>>;
 const PARTIAL_BYTES: usize = 512 * 1024;
 const PRESSED_BYTES: usize = 300_000;
-const FLIGHT_BYTES: usize = 4 * (5 + (1 << 14) + 256);
+const RECORDS: usize = 4;
+const PREFIX_BYTES: usize = RECORDS * (1 << 14);
+const PREFIX_WIRE: usize = PREFIX_BYTES + RECORDS * (5 + 1 + 16);
+const FLIGHT_BYTES: usize = PREFIX_BYTES + RECORDS * (5 + 256);
 const FIRST: &[u8] = &[b's'; 512];
 const SIBLING: &[u8] = b"provided";
 const AFTER: &[u8] = b"after";
@@ -105,50 +112,6 @@ impl Case {
         };
         Some((0..bytes).map(|at| (at % 251) as u8).collect())
     }
-}
-
-#[derive(Debug)]
-pub enum Wait {
-    Held,
-    Shutdown(u32),
-    Pressure,
-    WriteShutdown,
-    Closed(usize),
-}
-
-pub enum Error {
-    Startup(String),
-    Native(native::Error),
-    Config(manifold::ConfigError),
-    Claim(errors::Claim),
-    Resident(resident::Reuse),
-    Charge(credit::Error),
-    Buffer(storage::AllocError),
-    Bind(install::Error),
-    Allocation(alloc::Error),
-    Resource(net::Resource),
-    Creation(creation::Error),
-    Peer(peer::Error),
-    Tls(dope_tls::Error),
-    Protocol(rustls::Error),
-    Retain(hold::Error),
-    Cursor(scope::Error),
-    Body(Failure),
-    Submit(SubmitError),
-    Admit(body::Error),
-    Drive(fibers::Run),
-    Wait(Wait, fibers::Run),
-    Reclaim(reclaim::Error),
-    Unexpected(Reported),
-    Target(usize),
-    Response(usize),
-    Send,
-    Receive,
-    Tag,
-    Suffix,
-    Staging,
-    Session(session::Error<Infallible>),
-    Shutdown(Option<session::Shutdown>),
 }
 
 #[derive(Default)]
@@ -209,7 +172,7 @@ struct Connection<'d> {
 
 #[derive(Default)]
 struct Delayed {
-    at: Cell<Option<u32>>,
+    at: Cell<Option<usize>>,
     held: LocalGate,
     release: Cell<bool>,
     deferred: LocalGate,
@@ -273,7 +236,7 @@ impl<'d> Seen<'d> {
             links: Default::default(),
             write_shutdown: LocalGate::default(),
             delayed: Delayed {
-                at: Cell::new(matches!(case, Case::Updates).then_some(1)),
+                at: Cell::new(matches!(case, Case::Updates).then_some(0)),
                 ..Default::default()
             },
             pressure: Pressure::default(),
@@ -290,7 +253,7 @@ impl<'d> Seen<'d> {
     ) -> Result<(), Error> {
         let case = self.case;
         let accepted = TEST.try_wait(running, self, 2);
-        if let Err(error @ (fibers::Run::Drive(_) | fibers::Run::Timer(_))) = accepted {
+        if let Err(error @ (turn::Run::Drive(_) | turn::Run::Timer(_))) = accepted {
             return Err(Error::Drive(error));
         }
         if !self.errors.borrow().is_empty() {
@@ -376,17 +339,26 @@ impl<'d> Seen<'d> {
                 self.arm(1)?;
             }
             Case::Partial | Case::Released | Case::Close => {
-                let after = if case == Case::Partial { 2 } else { 1 };
-                self.delayed
-                    .at
-                    .set(Some(primary.output.count.ready.handle().hits() + after));
+                let base = primary.output.count.bytes.get();
+                let after = if case == Case::Partial {
+                    PREFIX_WIRE
+                } else {
+                    0
+                };
+                self.delayed.at.set(Some(base + after));
                 self.arm(0)?;
+                if case == Case::Partial {
+                    self.flights(running, &mut peers[0], base)?;
+                }
                 TEST.try_wait(running, &self.delayed.held.handle(), 1)
                     .map_err(|cause| Error::Wait(Wait::Held, cause))?;
                 if primary.output.returned.handle().hits() != 0 {
                     return Err(Error::Response(0));
                 }
                 if case == Case::Partial {
+                    if primary.output.count.bytes.get() <= base + after {
+                        return Err(Error::Send);
+                    }
                     if budget.resident() != PARTIAL_BYTES {
                         return Err(Error::Staging);
                     }
@@ -514,18 +486,27 @@ impl<'d> Seen<'d> {
         base: usize,
     ) -> Result<(), Error> {
         let sent = &self.links[0].output.count;
-        let want = self.case.pattern().ok_or(Error::Response(0))?;
+        let want = self.case.pattern();
+        let (bytes, limit) = match &want {
+            Some(want) => (want.len(), usize::MAX),
+            None if self.case == Case::Partial => (PREFIX_BYTES, PREFIX_WIRE),
+            None => return Err(Error::Response(0)),
+        };
         let mut wire = Vec::new();
         let mut plain = Vec::new();
-        while plain.len() < want.len() {
+        while plain.len() < bytes {
             if sent.bytes.get() == base + wire.len() {
                 let next = sent.ready.handle().hits() + 1;
                 TEST.try_wait(running, &sent.ready.handle(), next)?;
             }
-            let mut input = vec![0; sent.bytes.get() - base - wire.len()];
-            peer.socket.read_exact(&mut input)?;
-            wire.extend_from_slice(&input);
-            let mut rest = input.as_slice();
+            let offset = wire.len();
+            let end = (sent.bytes.get() - base).min(limit);
+            if end == offset {
+                return Err(Error::Send);
+            }
+            wire.resize(end, 0);
+            peer.socket.read_exact(&mut wire[offset..])?;
+            let mut rest = &wire[offset..];
             while !rest.is_empty() {
                 if peer.tls.read_tls(&mut rest).map_err(native::Error::Io)? == 0 {
                     return Err(Error::Receive);
@@ -539,31 +520,48 @@ impl<'d> Seen<'d> {
                 }
             }
         }
+        let Some(want) = want else {
+            if wire.len() != limit {
+                return Err(Error::Send);
+            }
+            if plain.len() != bytes || plain.iter().any(|&byte| byte != b'x') {
+                return Err(Error::Response(0));
+            }
+            return Ok(());
+        };
         if plain != want {
             return Err(Error::Response(0));
         }
-        let mut edges = vec![base];
-        let mut at = 0;
-        while let Some(&[_, _, _, high, low]) = wire.get(at..at + 5) {
-            at += 5 + usize::from(u16::from_be_bytes([high, low]));
-            edges.push(base + at);
-        }
-        let ends = sent.ends.borrow();
-        let ends = ends.iter().filter(|&&end| end > base);
-        let mut last = base;
-        let mut split = 0;
-        for &end in ends {
-            if end - last > FLIGHT_BYTES {
+        let mut start = base;
+        let mut boundary = base;
+        let mut split = false;
+        for &end in sent.ends.borrow().iter().filter(|&&end| end > base) {
+            if end - start > FLIGHT_BYTES {
                 return Err(Error::Send);
             }
-            split += usize::from(!edges.contains(&end));
-            last = end;
+            while boundary < end {
+                let at = boundary - base;
+                let Some(&[_, _, _, high, low]) = wire.get(at..at + 5) else {
+                    return Err(Error::Receive);
+                };
+                boundary += 5 + usize::from(u16::from_be_bytes([high, low]));
+            }
+            if end != boundary {
+                if self.case != Case::Pressed {
+                    return Err(Error::RecordSplit {
+                        start,
+                        end,
+                        boundary,
+                    });
+                }
+                split = true;
+            }
+            start = end;
         }
-        match (self.case, split) {
-            (Case::Pressed, 0) => Err(Error::Staging),
-            (Case::Pressed, _) | (_, 0) => Ok(()),
-            _ => Err(Error::Staging),
+        if self.case == Case::Pressed && !split {
+            return Err(Error::NoSplit);
         }
+        Ok(())
     }
 
     fn index<C: Class>(&self, target: route::Erased<'d, C>) -> Option<usize> {
@@ -586,21 +584,78 @@ impl<'d> Seen<'d> {
     }
 }
 
-impl From<fibers::Run> for Error {
-    fn from(error: fibers::Run) -> Self {
-        Self::Drive(error)
-    }
-}
+impl<'d> Probe<'d> for Seen<'d> {
+    type Mark = Option<usize>;
 
-impl From<native::Error> for Error {
-    fn from(error: native::Error) -> Self {
-        Self::Native(error)
+    fn is_ready(&self, phase: Phase) -> bool {
+        match phase {
+            Phase::Park | Phase::Progress => self.delayed.release.get(),
+            Phase::Stop => true,
+        }
     }
-}
 
-impl From<peer::Error> for Error {
-    fn from(error: peer::Error) -> Self {
-        Self::Peer(error)
+    fn replayed<T>(&self, refused: Option<T>) -> Option<T> {
+        if refused.is_some() {
+            self.fail(Error::Send);
+        }
+        self.links[0].output.applied.handle().hit();
+        None
+    }
+
+    fn select(&self, event: &Kind<'d>, occupied: bool) -> Action<Self::Mark> {
+        let mut sent = None;
+        match event {
+            Kind::Send(item) => {
+                let target = item.token().erase_route();
+                if self
+                    .pressure
+                    .target
+                    .get()
+                    .is_some_and(|pressure| pressure.operation::<kind::Send>().matches(target))
+                {
+                    self.pressure.drained.handle().hit();
+                    return Action::Consume;
+                }
+                if let Some(index) = self.index(target) {
+                    let count = &self.links[index].output.count;
+                    let outcome = item.outcome();
+                    if index == 1 && outcome.is_ok_and(|bytes| bytes.into_raw() == 0) {
+                        self.write_shutdown.handle().hit();
+                    }
+                    let start = count.bytes.get();
+                    count.record(outcome.map_or(0, |bytes| bytes.into_raw()));
+                    if index == 0 && self.delayed.at.get() == Some(start) {
+                        if !occupied {
+                            self.delayed.at.set(None);
+                            self.delayed.held.handle().hit();
+                            return Action::Hold;
+                        }
+                        self.fail(Error::Send);
+                    } else {
+                        sent = Some(index);
+                    }
+                } else {
+                    self.fail(Error::Send);
+                }
+            }
+            Kind::RecvData(item) => {
+                if let Some(index) = self.index(item.token().erase_route()) {
+                    let bytes = item.data().as_ref();
+                    self.scoped.native.set(bytes.as_ptr());
+                    self.links[index].native.record(bytes.len());
+                } else {
+                    self.fail(Error::Receive);
+                }
+            }
+            _ => {}
+        }
+        Action::Forward(sent)
+    }
+
+    fn applied(&self, sent: Self::Mark) {
+        if let Some(index) = sent {
+            self.links[index].output.applied.handle().hit();
+        }
     }
 }
 
@@ -629,6 +684,12 @@ impl Case {
                 Error::Startup(cause) => cause,
                 Error::Drive(cause) => format!("driver {cause:?}"),
                 Error::Wait(stage, cause) => format!("{stage:?} {cause:?}"),
+                Error::RecordSplit {
+                    start,
+                    end,
+                    boundary,
+                } => format!("send {start}..{end} ended inside record ending at {boundary}"),
+                Error::NoSplit => "all pressured sends ended at record boundaries".into(),
                 Error::Session(error) => format!("session {:?}", error.cause()),
                 Error::Shutdown(shutdown) => format!(
                     "session {:?}",
@@ -764,13 +825,9 @@ impl Case {
                     let Ok(endpoint) = storage.pinned().get_ref().bind(wire);
                     let hash = random::HashState::new(session.driver(), listener::Domain::DEFAULT);
                     let watch = listener::Watch::new();
-                    let prepared = listener::Install::<
-                        Route,
-                        Bundle<Tcp, Wire<P>, timing::Throughput>,
-                        _,
-                    >::new(net, endpoint)
-                    .prepare::<_, _, _>(hash, session.driver(), route)
-                    .map_err(Error::Creation)?;
+                    let prepared = Install::<Route, Env<P>, _>::new(net, endpoint)
+                        .prepare::<_, _, _>(hash, session.driver(), route)
+                        .map_err(Error::Creation)?;
                     let listener = prepared
                         .build(
                             server::Server {
@@ -793,11 +850,7 @@ impl Case {
                     ];
                     let result = session::OBSERVE.run(
                         session,
-                        server::Observed {
-                            listener,
-                            seen: &seen,
-                            pending: None,
-                        },
+                        Observed::new(listener, &seen),
                         if case == Case::Partial {
                             Duration::ZERO
                         } else {

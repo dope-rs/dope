@@ -40,6 +40,16 @@ impl<T, C: Borrow<u32>> io::Write for Writer<'_, T, C> {
     }
 }
 
+pub(super) fn refill<Data>(
+    conn: &mut rustls::ConnectionCommon<Data>,
+    out: &mut Cursor<'_>,
+) -> Result<(), error::Error> {
+    let mut writer = Writer(out.replace());
+    let result = writer.fill(conn);
+    writer.0.commit_slice();
+    result
+}
+
 pub(super) fn drain<Data>(
     conn: &mut rustls::ConnectionCommon<Data>,
     out: &mut Cursor<'_>,

@@ -15,19 +15,15 @@ use dope::manifold::app::env::Bundle;
 use dope::manifold::app::receive::{Borrowed, Delivery};
 use dope::manifold::network::listener;
 use dope::manifold::network::listener::config::Config;
-use dope::manifold::network::listener::topology::Layout;
+use dope::manifold::network::listener::topology::{Install, Layout};
 use dope::manifold::network::wire::domain::Owner;
 use dope::manifold::timing;
 use dope::net::tcp::Tcp;
 use dope::runtime::random;
 use dope_test::{
-    fibers,
-    harness::{
-        Executor, peer,
-        scenario::TIMEOUT,
-        signals::{Gate, Progress as _},
-    },
+    harness::{Executor, peer, scenario::TIMEOUT, signals::Progress as _},
     reclaim::Reports,
+    turn,
 };
 use dope_tls::{
     config::keys::Identity,
@@ -35,65 +31,37 @@ use dope_tls::{
 };
 
 use common::{
-    reply::{App, Event, LEN, Mode, PREFIX, Records, Reply},
+    reply::{App, LEN, Mode, PREFIX, Records, Reply, Status},
     state::{QUEUES, SEED},
 };
 
 type Wire = Tls<ServerConnection>;
 
 #[test]
-fn vectored_reply_drains() {
+fn reply_order() {
     let body: Vec<_> = (0..LEN).map(|i| (i % 251) as u8).collect();
-    let mut expected = PREFIX.to_vec();
-    expected.extend_from_slice(&body);
-    let (received, records) = run(Mode::Close, body, 16);
-    assert_eq!(received, expected, "reply precedes authenticated EOF");
-    assert_eq!(
-        records.count,
-        expected.len().div_ceil(1 << 14) + 1,
-        "vectored boundaries must not create separate application records"
-    );
-    assert!(records.tail.is_empty(), "the final record is complete");
-}
-
-#[test]
-fn shutdown_keeps_receiving() {
-    let body: Vec<_> = (0..LEN).map(|i| (i % 251) as u8).collect();
-    let mut expected = PREFIX.to_vec();
-    expected.extend_from_slice(&body);
-    for direct in [0, 16] {
-        let (received, _) = run(Mode::Local, body.clone(), direct);
-        assert_eq!(received, expected);
+    for (mode, body, direct) in [
+        (Mode::Close, body.as_slice(), 16),
+        (Mode::Local, &body, 0),
+        (Mode::Local, &body, 16),
+        (Mode::Peer, b"after peer EOF", 16),
+    ] {
+        let (received, records) = run(mode, body, direct);
+        assert_eq!(received.strip_prefix(PREFIX), Some(body));
+        if matches!(mode, Mode::Close) {
+            assert_eq!(records.count, received.len().div_ceil(1 << 14) + 1);
+            assert!(records.tail.is_empty(), "the final record is complete");
+        }
     }
 }
 
-#[test]
-fn peer_close_keeps_writing() {
-    let (received, _) = run(Mode::Peer, b"after peer EOF".to_vec(), 16);
-    let mut expected = PREFIX.to_vec();
-    expected.extend_from_slice(b"after peer EOF");
-    assert_eq!(received, expected);
-}
-
-fn run(mode: Mode, body: Vec<u8>, direct: usize) -> (Vec<u8>, Records) {
+fn run(mode: Mode, body: &[u8], direct: usize) -> (Vec<u8>, Records) {
     let key = Identity::from_seed(&SEED).expect("signing key");
     let pubkey = key.public_key();
-    let closes = Gate::new();
-    let fault = RefCell::new(None);
-    let inputs = Cell::new(Vec::new());
+    let status = Status::default();
+    let closes = status.closes.handle();
+    let inputs = RefCell::new(Vec::new());
     let eofs = Cell::new(0);
-    let observe = |event: Event| match event {
-        Event::Input(mut bytes) => {
-            let mut input = inputs.take();
-            input.append(&mut bytes);
-            inputs.set(input);
-        }
-        Event::Eof(true) => eofs.set(eofs.get() + 1),
-        Event::Write(Ok(())) => {}
-        event => {
-            fault.borrow_mut().get_or_insert(event);
-        }
-    };
     let net = Config::<Tcp> {
         max_connections: 16,
         per_ip: None,
@@ -117,9 +85,7 @@ fn run(mode: Mode, body: Vec<u8>, direct: usize) -> (Vec<u8>, Records) {
             let wire = endpoint::Config::from(Arc::new(key.server().expect("server policy")));
             let Ok(endpoint) = owner.bind(wire);
             let init =
-                listener::Install::<KeyTag<0>, Bundle<Tcp, Wire, timing::Throughput>, _>::new(
-                    net, endpoint,
-                );
+                Install::<KeyTag<0>, Bundle<Tcp, Wire, timing::Throughput>, _>::new(net, endpoint);
             let hash = random::HashState::new(sess.driver(), listener::Domain::for_listener(0));
             let watch = listener::Watch::new();
             let prepared = init
@@ -129,8 +95,9 @@ fn run(mode: Mode, body: Vec<u8>, direct: usize) -> (Vec<u8>, Records) {
                 .build(
                     Reply {
                         body,
-                        closes: closes.clone(),
-                        observe: &observe,
+                        inputs: &inputs,
+                        eofs: &eofs,
+                        status: &status,
                         mode,
                     },
                     &watch,
@@ -144,8 +111,8 @@ fn run(mode: Mode, body: Vec<u8>, direct: usize) -> (Vec<u8>, Records) {
                     |client| {
                         let driven =
                             PROPAGATE.run(sess, App { listener: listen }, TIMEOUT, |app| {
-                                fibers::TEST.try_wait(app, &closes, 1)?;
-                                Ok::<(), fibers::Run>(())
+                                turn::TEST.try_wait(app, &closes, 1)?;
+                                Ok::<(), turn::Run>(())
                             });
                         (driven, client.finish())
                     },
@@ -154,8 +121,7 @@ fn run(mode: Mode, body: Vec<u8>, direct: usize) -> (Vec<u8>, Records) {
         })
         .expect("native lifecycle");
     reports.assert_empty();
-    let fault = fault.into_inner();
-    assert!(fault.is_none(), "unexpected TLS event");
+    status.check();
     assert!(
         matches!(driven, Ok(Ok(()))),
         "listener shutdown: {driven:?}"
@@ -164,7 +130,7 @@ fn run(mode: Mode, body: Vec<u8>, direct: usize) -> (Vec<u8>, Records) {
     assert!(closed, "close_notify must precede TCP EOF");
     assert_eq!(closes.hits(), 1);
     assert_eq!(
-        inputs.take(),
+        inputs.into_inner(),
         if matches!(mode, Mode::Local) {
             b"startafter".as_slice()
         } else {

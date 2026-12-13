@@ -1,5 +1,6 @@
-use std::{ptr, sync::Arc};
+use std::sync::Arc;
 
+use o3::buffer::write::Output;
 use rustls::{
     CertificateError, Error, InconsistentKeys, crypto::aws_lc_rs::sign,
     pki_types::PrivatePkcs8KeyDer, sign::SigningKey,
@@ -17,8 +18,7 @@ pub(super) fn try_load(seed: &[u8; 32]) -> Result<(Arc<dyn SigningKey>, [u8; 32]
     encoded[..PKCS8.len()].copy_from_slice(&PKCS8);
     encoded[PKCS8.len()..].copy_from_slice(seed);
     let result = sign::any_eddsa_type(&PrivatePkcs8KeyDer::from(encoded.as_slice()));
-    // SAFETY: the native key no longer borrows this live, exclusive DER array.
-    unsafe { ptr::write_volatile(&raw mut encoded, [0; PKCS8.len() + 32]) };
+    Output::wipe(&mut encoded);
     let key = result?;
     let spki = key
         .public_key()

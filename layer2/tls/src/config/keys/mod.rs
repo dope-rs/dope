@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use o3::alloc::BoxExt;
+use o3::alloc::Global;
 use o3::base::marker::ThreadBound;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::{AlwaysResolvesClientRawPublicKeys, Resumption};
@@ -10,11 +10,11 @@ use rustls::compress::CompressionCache;
 use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls13_signature_with_raw_key};
 use rustls::pki_types::{CertificateDer, ServerName, SubjectPublicKeyInfoDer, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
-use rustls::server::{AlwaysResolvesServerRawPublicKeys, NoClientAuth, NoServerSessionStorage};
+use rustls::server::{AlwaysResolvesServerRawPublicKeys, NoServerSessionStorage};
 use rustls::sign::CertifiedKey;
 use rustls::{
-    CertificateError, ClientConfig, DigitallySignedStruct, DistinguishedName, Error,
-    PeerIncompatible, ServerConfig, SignatureScheme,
+    CertificateError, ClientConfig, ConfigBuilder, ConfigSide, DigitallySignedStruct,
+    DistinguishedName, Error, PeerIncompatible, ServerConfig, SignatureScheme, WantsVerifier,
 };
 
 use crate::config::Ext as _;
@@ -37,11 +37,11 @@ impl Identity {
     /// Loads an Ed25519 seed through AWS-LC.
     pub fn from_seed(seed: &[u8; 32]) -> Result<Self, crate::Error> {
         let (key, public) = sealed::try_load(seed)?;
-        let mut cert: Box<[u8]> = <Box<_> as BoxExt<_>>::try_new([0; SPKI.len() + 32])?;
+        let mut cert: Box<[u8]> = Global.try_box([0; SPKI.len() + 32])?;
         cert[..SPKI.len()].copy_from_slice(&SPKI);
         cert[SPKI.len()..].copy_from_slice(&public);
         let cert = CertificateDer::from(cert.into_vec());
-        let certs: Box<[_]> = <Box<_> as BoxExt<_>>::try_new([cert])?;
+        let certs: Box<[_]> = Global.try_box([cert])?;
         let key = Arc::new(CertifiedKey::new(certs.into_vec(), key));
         Ok(Self {
             key,
@@ -72,14 +72,13 @@ impl Identity {
 
     fn server_with(self, pin: Option<[u8; 32]>) -> Result<ServerConfig, crate::Error> {
         let builder = ServerConfig::try_tls13()?;
-        let verifier: Arc<dyn ClientCertVerifier> = match pin {
-            Some(key) => Arc::new(Peer::new(
-                key,
-                builder.crypto_provider().signature_verification_algorithms,
-            )),
-            None => Arc::new(NoClientAuth),
+        let builder = match pin {
+            Some(key) => {
+                let verifier = Peer::pinned(key, &builder);
+                builder.with_client_cert_verifier(verifier)
+            }
+            None => builder.with_no_client_auth(),
         };
-        let builder = builder.with_client_cert_verifier(verifier);
         let resolver = Arc::new(AlwaysResolvesServerRawPublicKeys::new(self.key));
         let mut config = builder.with_cert_resolver(resolver);
         config.send_tls13_tickets = 0;
@@ -105,10 +104,7 @@ impl Identity {
         identity: Option<(Arc<CertifiedKey>, ThreadBound)>,
     ) -> Result<ClientConfig, crate::Error> {
         let builder = ClientConfig::try_tls13()?;
-        let verifier = Arc::new(Peer::new(
-            pin,
-            builder.crypto_provider().signature_verification_algorithms,
-        ));
+        let verifier = Peer::pinned(pin, &builder);
         let builder = builder
             .dangerous()
             .with_custom_certificate_verifier(verifier);
@@ -132,14 +128,21 @@ struct Peer {
 }
 
 impl Peer {
-    fn new(public: [u8; 32], algs: WebPkiSupportedAlgorithms) -> Self {
+    const TLS12: Result<HandshakeSignatureValid, Error> =
+        Err(Error::PeerIncompatible(PeerIncompatible::Tls12NotOffered));
+    const SCHEME: SignatureScheme = SignatureScheme::ED25519;
+
+    fn pinned<S: ConfigSide>(
+        public: [u8; 32],
+        builder: &ConfigBuilder<S, WantsVerifier>,
+    ) -> Arc<Self> {
         let mut spki = [0; 44];
         spki[..12].copy_from_slice(&SPKI);
         spki[12..].copy_from_slice(&public);
-        Self {
+        Arc::new(Self {
             spki,
-            algorithms: algs,
-        }
+            algorithms: builder.crypto_provider().signature_verification_algorithms,
+        })
     }
 
     fn verify(&self, leaf: &CertificateDer<'_>, chain: &[CertificateDer<'_>]) -> Result<(), Error> {
@@ -149,6 +152,19 @@ impl Peer {
             ));
         }
         Ok(())
+    }
+
+    fn signature(
+        &self,
+        message: &[u8],
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        verify_tls13_signature_with_raw_key(
+            message,
+            &SubjectPublicKeyInfoDer::from(self.spki.as_slice()),
+            dss,
+            &self.algorithms,
+        )
     }
 }
 
@@ -171,25 +187,20 @@ impl ServerCertVerifier for Peer {
         _cert: &CertificateDer<'_>,
         _dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        Err(PeerIncompatible::Tls12NotOffered.into())
+        Self::TLS12
     }
 
     fn verify_tls13_signature(
         &self,
         message: &[u8],
-        cert: &CertificateDer<'_>,
+        _cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        verify_tls13_signature_with_raw_key(
-            message,
-            &SubjectPublicKeyInfoDer::from(cert.as_ref()),
-            dss,
-            &self.algorithms,
-        )
+        self.signature(message, dss)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        vec![SignatureScheme::ED25519]
+        vec![Self::SCHEME]
     }
 
     fn requires_raw_public_keys(&self) -> bool {
@@ -218,25 +229,20 @@ impl ClientCertVerifier for Peer {
         _cert: &CertificateDer<'_>,
         _dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        Err(PeerIncompatible::Tls12NotOffered.into())
+        Self::TLS12
     }
 
     fn verify_tls13_signature(
         &self,
         message: &[u8],
-        cert: &CertificateDer<'_>,
+        _cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        verify_tls13_signature_with_raw_key(
-            message,
-            &SubjectPublicKeyInfoDer::from(cert.as_ref()),
-            dss,
-            &self.algorithms,
-        )
+        self.signature(message, dss)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        vec![SignatureScheme::ED25519]
+        vec![Self::SCHEME]
     }
 
     fn requires_raw_public_keys(&self) -> bool {

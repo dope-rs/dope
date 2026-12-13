@@ -1,3 +1,4 @@
+use dope_fiber::session::Drive as _;
 use rustls::ClientConnection;
 use std::{
     io::{self, Read as _, Write as _},

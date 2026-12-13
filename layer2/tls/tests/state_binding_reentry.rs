@@ -14,7 +14,7 @@ use dope_tls::{
 };
 
 #[global_allocator]
-static ALLOCATOR: Reentrant = Reentrant;
+static ALLOCATOR: Tracker<Reentrant> = Tracker::observing::<Reentrant>();
 
 #[test]
 fn rejects_reentry() {
@@ -24,7 +24,7 @@ fn rejects_reentry() {
             .server()
             .expect("server configuration"),
     );
-    for after in [0, 2] {
+    for (after, exhaust) in [(0, false), (2, false), (2, true)] {
         let sessions = endpoint::Sessions::try_new(1).expect("one session slot");
         CONTEXT.with_borrow_mut(|owner| {
             *owner = Some(Context {
@@ -33,26 +33,40 @@ fn rejects_reentry() {
             });
         });
 
-        let ((rejected, inner), activity) = Tracker::activity(|| {
+        let ((outer, inner), activity) = Tracker::activity(|| {
             let observed = CONTEXT.with_borrow(|owner| {
                 let owner = owner.as_ref().expect("binding context");
-                let (outer, inner) = Reentrant::on_alloc(after, || {
+                let bind = || {
                     Tls::<ServerConnection>::try_runtime::<KeyTag<0>>(
                         Limits::fixed::<1, 0, 0, { 64 * 1024 }>(),
                         endpoint::Config::from(owner.config.clone()).bind(&owner.sessions),
                     )
+                };
+                let (outer, inner) = Reentrant::on_alloc(after, || {
+                    if exhaust {
+                        Tracker::fail_after(5, bind)
+                    } else {
+                        bind()
+                    }
                 });
-                (
-                    matches!(outer, Err(Resource::Binding(BindingError::AlreadyBound))),
-                    inner,
-                )
+                (outer.err(), inner)
             });
             CONTEXT.with_borrow_mut(|owner| drop(owner.take()));
             observed
         });
 
         assert!(matches!(inner, Some(Ok(()))), "inner binding: {inner:?}");
-        assert!(rejected, "the inner binding already published its pools");
+        if exhaust {
+            assert!(matches!(
+                outer,
+                Some(Resource::Queue(o3::alloc::Error::Exhausted))
+            ));
+        } else {
+            assert!(matches!(
+                outer,
+                Some(Resource::Binding(BindingError::AlreadyBound))
+            ));
+        }
         assert_eq!(activity.allocations, activity.deallocations);
         assert_eq!(activity.allocated_bytes, activity.deallocated_bytes);
     }

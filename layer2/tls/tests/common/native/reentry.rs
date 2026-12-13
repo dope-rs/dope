@@ -1,14 +1,14 @@
 use rustls::ServerConnection;
 use std::{
-    alloc::{GlobalAlloc, Layout},
     cell::{BorrowError, Cell, RefCell},
+    num::NonZero,
     sync::Arc,
 };
 
 use dope::core::driver::route::KeyTag;
 use dope::manifold::network::wire::domain::{Bootstrap as _, Limits};
 use dope::net::Resource;
-use dope_test::alloc::Tracker;
+use dope_test::alloc::Observe;
 use dope_tls::tls::{
     Tls,
     endpoint::{self, layout::Staged},
@@ -49,8 +49,12 @@ impl Reentrant {
         };
         (value, result)
     }
+}
 
-    fn before() {
+impl Observe for Reentrant {
+    type Events = ();
+
+    extern "C" fn can_allocate(_: usize, _: usize, _: Option<NonZero<usize>>) -> bool {
         let state = match ARMED.replace(State::Idle) {
             State::After(0) => State::Complete(CONTEXT.with(|owner| {
                 let owner = owner.try_borrow().map_err(Error::Borrow)?;
@@ -68,28 +72,6 @@ impl Reentrant {
             state => state,
         };
         ARMED.set(state);
-    }
-}
-
-// SAFETY: every pointer and layout is forwarded unchanged to Tracker. The arm
-// is cleared before binding, so its allocations cannot recursively invoke it.
-unsafe impl GlobalAlloc for Reentrant {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        Self::before();
-        unsafe { Tracker.alloc(layout) }
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        Self::before();
-        unsafe { Tracker.alloc_zeroed(layout) }
-    }
-
-    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        unsafe { Tracker.dealloc(pointer, layout) };
-    }
-
-    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        Self::before();
-        unsafe { Tracker.realloc(pointer, layout, size) }
+        true
     }
 }

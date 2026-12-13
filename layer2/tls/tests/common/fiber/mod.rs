@@ -1,7 +1,7 @@
 use crate::common::native::{self, Error};
 use crate::common::state::{SEED, name};
 use dope::core::driver::route::KeyTag;
-use dope::core::io::socket::{self, Backlog, BindError};
+use dope::core::io::socket::{self, BindError};
 use dope::manifold::network::wire::open;
 use dope::net::tcp::Tcp;
 use dope_fiber::net::server::{Config, Listener};
@@ -50,10 +50,7 @@ impl<'socket> Peer<'socket> {
     pub fn config<R>(bound: socket::Listener, flights: usize, wire: R) -> Config<Tcp, R> {
         Config {
             direct_flights: flights.into(),
-            bind: bound.local_addr(),
-            backlog: Backlog::fixed::<16>(),
             stream: Default::default(),
-            transport: Default::default(),
             egress: Default::default(),
             bound,
             wire,

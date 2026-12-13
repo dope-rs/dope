@@ -9,13 +9,13 @@ use dope::core::driver::{
     schedule, settings,
 };
 use dope::manifold::network::wire::domain::{Bootstrap as _, Limits};
-use dope::manifold::network::wire::open::Runtime as _;
+use dope::manifold::network::wire::open::{self, Runtime as _};
 use dope::manifold::network::wire::receive::{
     mode::Enabled,
     reserve::{Kind as _, Outcome, Registration as _, Resources as _, Wait as _},
 };
 use dope::manifold::network::wire::send::{Availability, Store as _};
-use dope_test::harness::Executor;
+use dope_test::{alloc::Tracker, harness::Executor};
 use dope_tls::{
     config::keys::Identity,
     tls::{
@@ -25,68 +25,75 @@ use dope_tls::{
     },
 };
 
-#[test]
-fn reuses_hello() {
-    let slots = endpoint::Sessions::<ClientConnection>::try_new(1).expect("session storage");
-    let config = endpoint::Config::from((
+#[global_allocator]
+static ALLOCATOR: Tracker = Tracker::new();
+
+fn client() -> endpoint::Config<ClientConnection> {
+    endpoint::Config::from((
         Arc::new(Identity::client([9; 32]).expect("client policy")),
         ServerName::try_from("example.com").expect("server name"),
-    ));
+    ))
+}
+
+fn release(send: Storage<'_>) -> Availability {
+    Storage::release(slot::Vacant::new(&mut MaybeUninit::uninit()).insert(send))
+}
+
+#[test]
+fn reuses_hello() -> Result<(), dope_tls::Error> {
+    let slots = endpoint::Sessions::try_new(1).expect("session storage");
     let mut run = Tls::<ClientConnection>::try_runtime::<KeyTag<0>>(
         Limits::fixed::<1, 0, 0, { 64 * 1024 }>(),
-        config.bind(&slots),
+        client().bind(&slots),
     )
     .expect("endpoint runtime");
 
-    let (wire, send) = run
-        .try_open()
-        .unwrap_or_default()
-        .expect("initial client open");
-    let hello = send.view().as_slice().to_vec();
-    run.retry(wire, send);
-    assert!(!hello.is_empty());
-    assert!(match run.try_open() {
-        Ok(Some((wire, send))) => {
-            assert_eq!(send.view().as_slice(), hello);
-            run.retry(wire, send);
-            true
-        }
-        Ok(None) | Err(_) => false,
-    });
     let (mut wire, mut send) = run
         .try_open()
-        .unwrap_or_default()
-        .expect("reuse admitted connection");
+        .map_err(open::Error::into_cause)?
+        .expect("first open");
+    let hello = send.view().as_slice().to_vec();
+    assert!(!hello.is_empty());
+    let (full, activity) = Tracker::counts(|| run.try_open());
+    assert!(matches!(full, Ok(None)));
+    assert_eq!(activity, [0, 0]);
+    assert_eq!(send.view().as_slice(), hello);
+    for _ in 0..2 {
+        run.retry(wire, send);
+        (wire, send) = run
+            .try_open()
+            .map_err(open::Error::into_cause)?
+            .expect("retry");
+        assert_eq!(send.view().as_slice(), hello);
+    }
     assert!(
         <Tls<ClientConnection> as dope::manifold::network::wire::Spec>::protocol::<KeyTag<0>>(
             &wire
         )
         .is_pending()
     );
-    let txn = match Tls::<ClientConnection>::reserve::<KeyTag<0>, Enabled>(
+    let Outcome::Ready(txn) = Tls::<ClientConnection>::reserve::<KeyTag<0>, Enabled>(
         &mut wire,
         Some(&mut send),
         &mut run,
-    ) {
-        Outcome::Ready(txn) => Some(txn),
-        _ => None,
-    }
-    .expect("reuse queued client hello");
+    ) else {
+        panic!("reuse queued client hello");
+    };
     drop(txn);
     assert_eq!(send.view().as_slice(), hello);
     assert!(matches!(run.try_open(), Ok(None)));
     drop((wire, send));
-    assert!(matches!(run.try_open(), Ok(Some(_))));
+    assert!(run.try_open().map_err(open::Error::into_cause)?.is_some());
+    Ok(())
 }
 
 #[test]
 fn loan_limits() {
-    let slots = endpoint::Sessions::<ClientConnection>::try_new(2).expect("session storage");
-    let config = endpoint::Config::from((
-        Arc::new(Identity::client([9; 32]).expect("client policy")),
-        ServerName::try_from("example.com").expect("server name"),
-    ))
-    .with_send(NonZero::<usize>::MIN);
+    let mut empty = Storage::default();
+    assert!(empty.output().is_none());
+    assert!(matches!(release(empty), Availability::Unchanged));
+    let slots = endpoint::Sessions::try_new(2).expect("session storage");
+    let config = client().with_send(NonZero::<usize>::MIN);
     let mut run = Tls::<ClientConnection>::try_runtime::<KeyTag<0>>(
         Limits::fixed::<2, 0, 0, { 64 * 1024 }>(),
         config.bind(&slots),
@@ -98,10 +105,7 @@ fn loan_limits() {
         .expect("first client open");
     assert!(!send.view().as_slice().is_empty());
     assert!(matches!(run.try_open(), Ok(None)));
-    assert!(matches!(
-        Storage::release(slot::Vacant::new(&mut MaybeUninit::uninit()).insert(send)),
-        Availability::Released
-    ));
+    assert!(matches!(release(send), Availability::Released));
     let second = run
         .try_open()
         .unwrap_or_default()
@@ -166,13 +170,8 @@ fn cancelled_waiter() {
             let site = driver.driver_ref();
             let active = schedule.begin();
             let work = active.turn().maint();
-            let slots =
-                endpoint::Sessions::<ClientConnection>::try_new(3).expect("session storage");
-            let config = endpoint::Config::from((
-                Arc::new(Identity::client([9; 32]).expect("client policy")),
-                ServerName::try_from("example.com").expect("server name"),
-            ))
-            .with_send(NonZero::<usize>::MIN);
+            let slots = endpoint::Sessions::try_new(3).expect("session storage");
+            let config = client().with_send(NonZero::<usize>::MIN);
             let mut run = Tls::<ClientConnection>::try_runtime::<KeyTag<0>>(
                 Limits::fixed::<3, 0, 0, { 64 * 1024 }>(),
                 config.bind(&slots),
@@ -183,8 +182,7 @@ fn cancelled_waiter() {
                     .try_open()
                     .unwrap_or_default()
                     .expect("handshaking client");
-                let space =
-                    Storage::release(slot::Vacant::new(&mut MaybeUninit::uninit()).insert(send));
+                let space = release(send);
                 Tls::<ClientConnection>::release::<KeyTag<0>>(space, &mut run);
                 (wire, Storage::default())
             });
@@ -218,8 +216,7 @@ fn cancelled_waiter() {
                     _ => None,
                 }
                 .expect("both handshakes wait for the shared send buffer");
-                let pending = credits
-                    .get(slot)
+                let pending = credit::Slot::get(&credits, slot)
                     .expect("credit slot")
                     .control()
                     .arm(target, ready.target())
@@ -238,13 +235,13 @@ fn cancelled_waiter() {
                 before,
                 "occupied send capacity must not spin"
             );
+            let space = release(send);
+            assert!(matches!(space, Availability::Released));
+            Tls::<ClientConnection>::release::<KeyTag<0>>(space, &mut run);
             assert!(matches!(
-                Storage::release(slot::Vacant::new(&mut MaybeUninit::uninit()).insert(send)),
-                Availability::Released
-            ));
-            Tls::<ClientConnection>::release::<KeyTag<0>>(Availability::Released, &mut run);
-            assert!(matches!(
-                credits.get(SlotIndex::ZERO).expect("first credit").take(),
+                credit::Slot::get(&credits, SlotIndex::ZERO)
+                    .expect("first credit")
+                    .take(),
                 Take::Ready(Wake::Retry)
             ));
             Tls::<ClientConnection>::resources::<KeyTag<0>>(&mut run)
@@ -262,8 +259,7 @@ fn cancelled_waiter() {
             assert!(run.retry_ready(work).is_continue());
             assert_eq!(work.remaining(), before - 1);
             assert!(matches!(
-                credits
-                    .get(SlotIndex::fixed::<1>())
+                credit::Slot::get(&credits, SlotIndex::fixed::<1>())
                     .expect("second credit")
                     .take(),
                 Take::Ready(Wake::Retry)

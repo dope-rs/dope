@@ -1,8 +1,8 @@
 use crate::tls::endpoint::{Bound, Pools, ReceivePool, Runtime, Sessions};
 use crate::tls::output::sealed::{Storage, Vacant};
-use crate::tls::receive::{Batch, Transaction, release, sealed::Retained, waiters};
+use crate::tls::receive::{Transaction, release, waiters};
 use crate::{
-    error,
+    Pooled, error,
     state::{buffers::Reserve, sealed},
 };
 use dope::core::driver::receive::Target;
@@ -10,12 +10,13 @@ use dope::core::driver::{route, route::table::conn::Capacity};
 use dope::manifold::network::conn::pool::recv::storage;
 use dope::manifold::network::wire::{
     domain, failure,
-    receive::{Chunk, Policy, eof, mode, publish, reserve},
+    receive::{Chunk, Pair, Policy, eof, mode, publish, reserve},
     terminal,
 };
 use dope::net;
 use o3::{
-    buffer::{pool, pool::owners::Plain, pool::state::Uninit, storage::provided},
+    base::Either,
+    buffer::{hold, pool, pool::owners::Plain, pool::state::Uninit, storage::provided},
     mem::{Lease, lease, quota, slot},
 };
 use reserve::{Resource, Resources as _};
@@ -91,12 +92,12 @@ impl<R: roles::Protocol, P: ReceivePool> domain::Bootstrap<Tls<R, P>> for Tls<R,
 }
 
 impl<R: roles::Protocol, P: ReceivePool> reserve::Kind<Tls<R, P>> for Tls<R, P> {
-    type Store<M: storage::raw::Mode> = mode::Enabled;
+    type Store<M: storage::Mode> = mode::Enabled;
     type Failure<'w>
         = terminal::Error<'w, Tls<R, P>>
     where
         Tls<R, P>: 'w;
-    type Block<'a, 'w, 'd, ID: route::Identity + 'w, M: storage::raw::Mode>
+    type Block<'a, 'w, 'd, ID: route::Identity + 'w, M: storage::Mode>
         = reserve::Waiting<waiters::Blocked<'a, 'd, ID>>
     where
         Tls<R, P>: 'w,
@@ -111,7 +112,7 @@ impl<R: roles::Protocol, P: ReceivePool> reserve::Kind<Tls<R, P>> for Tls<R, P> 
 
     /// Submitted ciphertext keeps its send owner until completion; receiving
     /// defers new native TLS output to after_send, preserving wire order.
-    fn reserve<'a, 'w, 'd, ID: route::Identity + 'w, M: storage::raw::Mode>(
+    fn reserve<'a, 'w, 'd, ID: route::Identity + 'w, M: storage::Mode>(
         wire: &'a mut Connection<'w, R, ID>,
         send: Option<&'a mut Storage<'w>>,
         run: &'a mut endpoint::Runtime<'w, 'd, R, ID, P>,
@@ -138,7 +139,9 @@ impl<R: roles::Protocol, P: ReceivePool> reserve::Kind<Tls<R, P>> for Tls<R, P> 
                 return reserve::Outcome::Failed(terminal::Error::from_cause(cause));
             }
         };
-        let send = if let (true, Some(send)) = (wire.native.is_handshaking(), send) {
+        let send = if let Some(send) = send
+            && wire.native.is_handshaking()
+        {
             let Some(send) = send.reserve(wire.pool) else {
                 drop(recv);
                 run.waiters.wake(Resource::Recv);
@@ -171,11 +174,11 @@ impl<R: roles::Protocol, P: ReceivePool> reserve::Kind<Tls<R, P>> for Tls<R, P> 
 
 impl<R: roles::Protocol, P: ReceivePool> Policy<Tls<R, P>> for Tls<R, P> {
     type Batch<'a>
-        = Batch<'a>
+        = Pair<'a, Pooled<'a>>
     where
         Self: 'a;
     type Cursor<'w, 'd>
-        = Retained<'w, 'd>
+        = hold::raw::Staged<'w, 'd>
     where
         Self: 'w,
         'd: 'w;
@@ -209,7 +212,7 @@ impl<R: roles::Protocol, P: ReceivePool> Policy<Tls<R, P>> for Tls<R, P> {
         let mut cause = MaybeUninit::uninit();
         let (chunk, result) = sealed::read(wire, &mut bytes, recv, slot::Vacant::new(&mut cause));
         let released = chunk.is_none();
-        let output = Batch {
+        let output = Pair {
             owned: chunk,
             plain: (!bytes.is_empty()).then_some(bytes),
         };
@@ -236,15 +239,19 @@ impl<R: roles::Protocol, P: ReceivePool> Policy<Tls<R, P>> for Tls<R, P> {
         let mut cause = MaybeUninit::uninit();
         let (chunk, mut result) =
             sealed::read(wire, &mut bytes, recv, slot::Vacant::new(&mut cause));
-        let plain = bytes.into();
+        use o3::buffer::raw::Freeze as _;
+        let plain = bytes.freeze();
         let (output, released) = match chunk {
-            None => (Retained::from_plain(plain), true),
-            Some(chunk) => match Retained::try_staged(chunk, plain) {
+            None => (hold::raw::Staged::from_plain(plain), true),
+            Some(chunk) => match hold::raw::Staged::try_new(chunk, plain) {
                 Ok(output) => (Some(output), false),
                 Err(cause) => {
                     wire.failed = true;
                     if let Ok(vacant) = result {
-                        result = Err(vacant.insert(cause));
+                        result = Err(vacant.insert(match cause {
+                            Either::Left(error) => error::Error::Staged(error),
+                            Either::Right(error) => error::Error::Retained(error),
+                        }));
                     }
                     (None, true)
                 }

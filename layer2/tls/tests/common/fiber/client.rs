@@ -1,4 +1,5 @@
 use dope::core::executor::session::PROPAGATE;
+use dope_fiber::session::Drive as _;
 use rustls::ClientConnection;
 use std::{io::Write as _, process::Termination, sync::Arc};
 

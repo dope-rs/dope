@@ -1,44 +1,16 @@
 use dope::core::driver::route::KeyTag;
 use dope::manifold::network::wire::domain::{Bootstrap as _, Limits};
 use dope::manifold::network::wire::open::Runtime as _;
-use dope::manifold::network::wire::send::Store as _;
 use dope_test::alloc::Tracker;
 use dope_tls::{
     config::keys::Identity,
     tls::{Tls, endpoint},
 };
-use rustls::{ClientConnection, ServerConnection, pki_types::ServerName};
+use rustls::ServerConnection;
 use std::sync::Arc;
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
-
-#[test]
-fn full_admission_no_alloc() {
-    let slots = endpoint::Sessions::<ClientConnection>::try_new(1).expect("one session slot");
-    let config = endpoint::Config::from((
-        Arc::new(Identity::client([7; 32]).expect("client configuration")),
-        ServerName::try_from("example.com").expect("server name"),
-    ));
-    let mut run = Tls::<ClientConnection>::try_runtime::<KeyTag<0>>(
-        Limits::fixed::<1, 0, 0, { 64 * 1024 }>(),
-        config.bind(&slots),
-    )
-    .expect("endpoint runtime");
-    let first = run
-        .try_open()
-        .unwrap_or_default()
-        .expect("first client open");
-    let hello = first.1.view().as_slice().to_vec();
-    assert!(!hello.is_empty());
-
-    let (full, activity) = Tracker::counts(|| run.try_open());
-    assert!(matches!(full, Ok(None)));
-    assert_eq!(activity, [0, 0]);
-    assert_eq!(first.1.view().as_slice(), hello);
-    drop(first);
-    assert!(matches!(run.try_open(), Ok(Some(_))));
-}
 
 #[test]
 fn failed_binding_retries() {

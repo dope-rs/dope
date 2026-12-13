@@ -6,7 +6,9 @@ use rustls::crypto::{CryptoProvider, aws_lc_rs};
 use rustls::pki_types::UnixTime;
 use rustls::time_provider::TimeProvider;
 use rustls::version::TLS13;
-use rustls::{ClientConfig, ConfigBuilder, ConfigSide, NamedGroup, ServerConfig, WantsVerifier};
+use rustls::{
+    ClientConfig, ConfigBuilder, ConfigSide, NamedGroup, ServerConfig, WantsVerifier, WantsVersions,
+};
 
 use crate::Error;
 
@@ -32,21 +34,27 @@ pub trait Ext: ConfigSide + Sized {
     fn try_tls13() -> Result<ConfigBuilder<Self, WantsVerifier>, Error>;
 }
 
-impl Ext for ClientConfig {
+impl<S: Start> Ext for S {
     fn try_tls13() -> Result<ConfigBuilder<Self, WantsVerifier>, Error> {
-        Ok(
-            Self::builder_with_details(Arc::new(Self::provider()), Arc::new(Time))
-                .with_protocol_versions(&[&TLS13])?,
-        )
+        Self::start(Arc::new(Self::provider()), Arc::new(Time))
+            .with_protocol_versions(&[&TLS13])
+            .map_err(Error::from)
     }
 }
 
-impl Ext for ServerConfig {
-    fn try_tls13() -> Result<ConfigBuilder<Self, WantsVerifier>, Error> {
-        Ok(
-            Self::builder_with_details(Arc::new(Self::provider()), Arc::new(Time))
-                .with_protocol_versions(&[&TLS13])?,
-        )
+trait Start: ConfigSide + Sized {
+    fn start(provider: Arc<CryptoProvider>, time: Arc<Time>) -> ConfigBuilder<Self, WantsVersions>;
+}
+
+impl Start for ClientConfig {
+    fn start(provider: Arc<CryptoProvider>, time: Arc<Time>) -> ConfigBuilder<Self, WantsVersions> {
+        Self::builder_with_details(provider, time)
+    }
+}
+
+impl Start for ServerConfig {
+    fn start(provider: Arc<CryptoProvider>, time: Arc<Time>) -> ConfigBuilder<Self, WantsVersions> {
+        Self::builder_with_details(provider, time)
     }
 }
 

@@ -19,14 +19,12 @@ fn cloned_plan_policy() -> impl Termination {
     server.session_storage = ServerSessionMemoryCache::new(8);
     server.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 
-    let mut config = Identity::client(pubkey).expect("client config");
-    config.resumption = Resumption::in_memory_sessions(16);
-    config.alpn_protocols = vec![b"http/1.1".to_vec(), b"h2".to_vec()];
-    let plan = Plan::from((Arc::new(config), name()));
-    let mut config = Identity::client(pubkey).expect("separate client config");
-    config.resumption = Resumption::in_memory_sessions(16);
-    config.alpn_protocols = vec![b"http/1.1".to_vec(), b"h2".to_vec()];
-    let separate = Plan::from((Arc::new(config), name()));
+    let [plan, separate] = [(); 2].map(|()| {
+        let mut config = Identity::client(pubkey).expect("client config");
+        config.resumption = Resumption::in_memory_sessions(16);
+        config.alpn_protocols = vec![b"http/1.1".to_vec(), b"h2".to_vec()];
+        Plan::from((Arc::new(config), name()))
+    });
     let mut config = Identity::client(pubkey).expect("unmatched client config");
     config.alpn_protocols = vec![b"other".to_vec()];
     let other = Plan::from((Arc::new(config), name()));

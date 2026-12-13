@@ -4,22 +4,18 @@ use crate::{
         Tls,
         conn::Connection,
         endpoint::{self, ReceivePool},
-        output::{
-            Writer,
-            sealed::{Storage, advance},
-        },
+        output::{self, sealed::Storage},
         roles,
     },
 };
-use dope::core::driver::receive::Target;
-use dope::core::{driver::route, io::transfer};
+use dope::core::driver::{receive::Target, route};
+use dope::manifold::network::conn::pool::send::{Complete, Output};
 use dope::manifold::network::wire::{
     self, failure,
-    send::{self, Availability, Store as _, progress},
+    send::{self, Availability, progress},
     terminal,
 };
-use o3::buffer;
-use std::{ptr, task::Poll};
+use std::task::Poll;
 
 impl<R: roles::Protocol, P: ReceivePool> wire::Spec for Tls<R, P> {
     type Connection<'d, ID: route::Identity + 'd>
@@ -62,8 +58,8 @@ impl<R: roles::Protocol, P: ReceivePool> wire::Spec for Tls<R, P> {
     where
         Self: 'w,
     {
-        if input.is_empty() && send.view().len().is_zero() && !wire.native.wants_write() {
-            return Poll::Ready(Ok(()));
+        if input.is_empty() {
+            return Self::flush_send::<ID>(wire, send);
         }
         let Some(egress) = send.try_buffer(wire.pool) else {
             return Poll::Pending;
@@ -76,34 +72,30 @@ impl<R: roles::Protocol, P: ReceivePool> wire::Spec for Tls<R, P> {
 
     fn after_send<'a, 'turn, 'w, 'd, ID: route::Identity + 'w>(
         wire: &mut Connection<'w, R, ID>,
-        done: send::Complete<'a, Storage<'w>>,
+        mut done: Complete<'a, Storage<'w>>,
         end: terminal::Send<'turn, 'd, terminal::Error<'w, Self>, impl Target<'d>>,
     ) -> (
         Option<terminal::Failed<'turn>>,
         send::Availability,
-        Option<send::raw::Output<'a, Storage<'w>>>,
+        Option<Output<'a, Storage<'w>>>,
     )
     where
         Self: 'w,
     {
-        let (send, sent, left) = done.into_parts();
-        if let Some(left) = left {
-            let Some(cursor) = send.buffer.as_mut() else {
-                return (
-                    Some(end.fail(error::Error::InvalidBufferProgress)),
-                    Availability::Unchanged,
-                    None,
-                );
-            };
-            // SAFETY: this completion proves the exact remaining bytes of the original cursor.
-            let output =
-                unsafe { send::raw::Output::new(advance(cursor, sent.into_raw(), left.widen())) };
-            return (None, Availability::Unchanged, Some(output));
+        let Some(mut live) = done.get_mut().buffer.occupied() else {
+            return (
+                Some(end.fail(error::Error::InvalidBufferProgress)),
+                Availability::Unchanged,
+                None,
+            );
+        };
+        if !live.get().is_empty() {
+            return (None, Availability::Unchanged, done.output());
         }
         match wire.prepare_send() {
             Ok(true) => {}
             pending => {
-                send.buffer = None;
+                live.clear();
                 return (
                     pending.err().map(|cause| end.fail(cause)),
                     Availability::Released,
@@ -111,29 +103,12 @@ impl<R: roles::Protocol, P: ReceivePool> wire::Spec for Tls<R, P> {
                 );
             }
         }
-        let store = ptr::from_mut(send);
-        // SAFETY: this completion holds the store's exclusive borrow.
-        let Some(cursor) = (unsafe { &mut *store }).buffer.as_mut() else {
-            return (
-                Some(end.fail(error::Error::InvalidBufferProgress)),
-                Availability::Unchanged,
-                None,
-            );
-        };
-        let mut writer = Writer(cursor.replace());
-        let result = writer.fill(&mut wire.native);
-        let bytes = writer.0.commit_slice();
-        let (free, output) = if bytes.is_empty() {
-            // SAFETY: the cursor borrow has ended and there is no returned view.
-            unsafe { (*store).buffer = None };
-            (Availability::Released, None)
+        let result = output::refill(&mut wire.native, live.get_mut());
+        let output = done.output();
+        let free = if output.is_some() {
+            Availability::Unchanged
         } else {
-            const { assert!(crate::staging::TLS_STAGING_CAP <= transfer::MAX_BYTES) }
-            // SAFETY: the empty cursor now holds exactly this nonempty published prefix.
-            let output = unsafe {
-                send::raw::Output::new(transfer::View::from_chunk(buffer::raw::Chunk::new(bytes)))
-            };
-            (Availability::Unchanged, Some(output))
+            Availability::Released
         };
         let failed = result.err().map(|cause| {
             wire.failed = true;
@@ -165,16 +140,17 @@ impl<R: roles::Protocol, P: ReceivePool> wire::Spec for Tls<R, P> {
     where
         Self: 'w,
     {
-        let pending = wire.native.wants_write();
-        if !pending && send.view().len().is_zero() {
+        if !wire.native.wants_write() {
             return Poll::Ready(Ok(()));
         }
         let Some(egress) = send.try_buffer(wire.pool) else {
             return Poll::Pending;
         };
-        let result = wire.drain(egress, pending);
-        let _ = send.free_empty();
-        Poll::Ready(result.map_err(terminal::Error::from_cause))
+        if let Err(cause) = wire.drain(egress, true) {
+            let _ = send.free_empty();
+            return Poll::Ready(Err(terminal::Error::from_cause(cause)));
+        }
+        Poll::Ready(Ok(()))
     }
 
     fn drain_send<'w, ID: route::Identity + 'w>(

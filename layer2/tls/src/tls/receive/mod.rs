@@ -1,26 +1,16 @@
 use dope::core::driver::route;
 use dope::manifold::network::wire::{
-    receive::{self, reserve},
+    receive::reserve::{Resource, Resources as _},
     send,
 };
-use o3::buffer::bytes;
-use reserve::{Resource, Resources as _};
-use std::num;
 
 use crate::{
-    Pooled,
     state::buffers,
     tls::{self, Buffered, endpoint, roles},
 };
 
-pub mod sealed;
 #[doc(hidden)]
 pub mod waiters;
-
-pub struct Batch<'a> {
-    pub(super) owned: Option<Pooled<'a>>,
-    pub(super) plain: Option<&'a [u8]>,
-}
 
 /// Holds the admitted receive slot and any handshake output loan through processing.
 pub struct Transaction<'a, 'w, 'd, R: roles::Protocol + 'w, ID: route::Identity + 'w, P>
@@ -54,32 +44,4 @@ impl<'w, R: roles::Protocol + 'w, ID: route::Identity + 'w, P> Transaction<'_, '
         drop(self.recv);
         release(self.send, self.run, true);
     }
-}
-impl<'a> Iterator for Batch<'a> {
-    type Item = bytes::Source<'a, Pooled<'a>>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if let Some(owned) = self.owned.take() {
-            return Some(bytes::Source::Owned(owned));
-        }
-        let plain = self.plain.take()?;
-        Some(bytes::Source::Borrowed(plain))
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let len = self.len();
-        (len, Some(len))
-    }
-}
-
-impl ExactSizeIterator for Batch<'_> {
-    fn len(&self) -> usize {
-        usize::from(self.owned.is_some()) + usize::from(self.plain.is_some())
-    }
-}
-
-// SAFETY: next takes each of the two optional owners once; len counts those
-// same owners, and every yielded slice retains its authenticated lifetime.
-unsafe impl receive::raw::Batch for Batch<'_> {
-    const MAX_ITEMS: num::NonZero<usize> = num::NonZero::<usize>::MIN.saturating_add(1);
 }

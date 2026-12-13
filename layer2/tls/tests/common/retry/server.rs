@@ -3,35 +3,18 @@ use crate::common::{
     retry::{AFTER, Body, Case, Error, FIRST, PARTIAL_BYTES, Route, SIBLING, Seen, Wire},
 };
 use dope::core::{
-    dope_sys::io::reactor::event::{Kind, Report, kind},
-    driver::{
-        self, Seed,
-        life::{self, finish},
-        result::SubmitCause,
-        retained::flight,
-        route::{self, kind::Any},
-        schedule, settings,
-    },
-    executor,
-    io::{
-        event::{self, Dispatch},
-        fd::handles::Descriptor,
-        socket,
-    },
+    driver::{self, Seed, result::SubmitCause, retained::flight, route},
+    io::fd::handles::Descriptor,
 };
 use dope::manifold::network::listener::native::Fixed;
 use dope::manifold::{
-    app::{
-        env::Bundle,
-        receive::{self, limits},
-    },
+    app::receive::{self, limits},
     network::{
         conn::{
             Stated,
             egress::{NonEmpty, Pending, exec},
         },
         listener::{
-            self,
             conn::{
                 self,
                 write::{Deferred, body},
@@ -40,9 +23,7 @@ use dope::manifold::{
         },
         wire::{receive::scoped, terminal},
     },
-    timing,
 };
-use dope::net::tcp::Tcp;
 use dope_test::harness::signals::Progress as _;
 use dope_tls::tls::endpoint::ReceivePool;
 use o3::{
@@ -51,12 +32,9 @@ use o3::{
         hold::{self, limits::Bound},
         resident::{self, bound::Unbounded},
     },
-    mem::slot,
+    mem::{self, slot},
 };
-use std::{
-    convert::Infallible, marker::PhantomData, mem::MaybeUninit, ops::ControlFlow, pin::Pin,
-    task::Poll,
-};
+use std::{convert::Infallible, marker::PhantomData, mem::MaybeUninit, pin::Pin, task::Poll};
 
 type Path = <Route as route::Identity>::Path;
 type Ctx<'a, 'w, 'd, P> = conn::Ctx<'a, 'w, 'd, conn::Bundle<'d, Route, Wire<P>, Body<'d>, u8>>;
@@ -255,10 +233,7 @@ impl<'w, 'd: 'w, P: ReceivePool + 'd> events::Activity<'w, 'd, Route, Self> for 
                 if let Some((socket, flights, target)) = &this.pressure {
                     let mut admitted = 0;
                     for _ in 0..513 {
-                        // SAFETY: the installed server retains the pressure descriptor through drain.
-                        match unsafe {
-                            socket::raw::Endpoint::shutdown(socket, &mut *driver, flights, *target)
-                        } {
+                        match flights.shutdown(driver, socket, *target) {
                             Ok(flight) => {
                                 drop(flight);
                                 admitted += 1;
@@ -297,10 +272,10 @@ impl<'w, 'd: 'w, P: ReceivePool + 'd> events::Activity<'w, 'd, Route, Self> for 
                     return;
                 }
             };
-            let mut space = MaybeUninit::uninit();
-            let value = slot::Vacant::new(&mut space).insert((body, TAGS[index]));
+            let mut space = mem::raw::Storage::new(());
+            let value = space.insert((body, TAGS[index]));
             match conn.try_send(value, driver) {
-                Ok(()) => {
+                Ok(_vacant) => {
                     *used = true;
                     link.output.started.handle().hit();
                     if this.seen.case != Case::Partial {
@@ -309,7 +284,7 @@ impl<'w, 'd: 'w, P: ReceivePool + 'd> events::Activity<'w, 'd, Route, Self> for 
                 }
                 Err(rejected) => {
                     let (value, error) = rejected.into_parts();
-                    let (body, tag) = value.into_inner();
+                    let (body, tag) = value.take().0;
                     if tag != TAGS[index] {
                         this.seen.fail(Error::Tag);
                     }
@@ -369,169 +344,5 @@ impl<'a, 'w, 'd: 'w, P: ReceivePool + 'd> failures::Policy<'w, 'd, Server<'a, 'd
             }
         }
         app.seen.failures.handle().hit();
-    }
-}
-#[pin_project::pin_project]
-pub(super) struct Observed<'a, 'watch, 'w, 'd: 'w, P: ReceivePool + 'd> {
-    #[pin]
-    pub(super) listener: listener::Listener<
-        'watch,
-        'w,
-        'd,
-        Route,
-        Server<'a, 'd, P>,
-        Bundle<Tcp, Wire<P>, timing::Throughput>,
-    >,
-    pub(super) seen: &'a Seen<'d>,
-    pub(super) pending: Option<event::Retained<'d, PhantomData<Route>>>,
-}
-impl<'d, P: ReceivePool + 'd> executor::raw::Layout<'d> for Observed<'_, '_, '_, 'd, P> {
-    type Scope = PhantomData<Route>;
-    type ParkPlan = ();
-}
-impl<'d, P: ReceivePool + 'd> Observed<'_, '_, '_, 'd, P> {
-    fn replay(
-        self: Pin<&mut Self>,
-        turn: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
-    ) {
-        let this = self.project();
-        if let Some(done) = this.pending.take() {
-            let mut space = MaybeUninit::uninit();
-            let done = done.dispatch(slot::Vacant::new(&mut space));
-            if executor::raw::App::dispatch(this.listener, done, turn, &mut *driver).is_break() {
-                this.seen.fail(Error::Send);
-            }
-            this.seen.links[0].output.applied.handle().hit();
-        }
-    }
-}
-// SAFETY: the installed listener remains pinned; only an owned completion is
-// delayed. Shutdown returns it to that same listener before native retirement.
-// Pressure operations use the disjoint MAX slot on this same route; Server owns
-// that descriptor and its flight group until this installed owner is retired.
-unsafe impl<'d, P: ReceivePool + 'd> executor::raw::App<'d> for Observed<'_, '_, '_, 'd, P> {
-    const ROUTES: settings::Routes = settings::Routes::singleton::<Route>();
-    const WAKE_ROUTES: settings::Routes = Self::ROUTES;
-    const PARK: bool = true;
-
-    unsafe fn park<'app, 'driver, 'turn>(
-        mut app: Pin<&'app mut Self>,
-        turn: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
-    ) where
-        'd: 'driver + 'turn,
-    {
-        if app.seen.delayed.release.get() {
-            app.as_mut().replay(turn.reborrow(), &mut *driver);
-        }
-        unsafe {
-            executor::raw::App::park(app.project().listener, turn, &mut *driver);
-        }
-    }
-
-    fn shutdown(
-        mut app: Pin<&mut Self>,
-        turn: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
-    ) {
-        app.as_mut().replay(turn.reborrow(), &mut *driver);
-        executor::raw::App::shutdown(app.project().listener, turn, &mut *driver);
-    }
-
-    fn finish(
-        app: Pin<&mut Self>,
-        install: life::Install<'_, 'd>,
-        finish: &mut finish::Finish<'_, 'd, impl Report<Event = crate::common::Reported>>,
-    ) {
-        executor::raw::App::finish(app.project().listener, install, finish);
-    }
-
-    unsafe fn activate<'app, 'driver, 'turn>(
-        app: Pin<&'app mut Self>,
-        target: route::Erased<'d, Any>,
-        turn: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
-    ) -> ControlFlow<()>
-    where
-        'd: 'driver + 'turn,
-    {
-        unsafe { executor::raw::App::activate(app.project().listener, target, turn, &mut *driver) }
-    }
-
-    fn progress<const STOP: bool>(
-        app: Pin<&Self>,
-        view: executor::raw::Progress<'_, '_, 'd>,
-        state: Option<&mut schedule::Waits<'d>>,
-    ) -> ControlFlow<()> {
-        if app.pending.is_some() && app.seen.delayed.release.get() {
-            return ControlFlow::Break(());
-        }
-        executor::raw::App::progress::<STOP>(app.project_ref().listener, view, state)
-    }
-
-    fn dispatch<'event>(
-        owner: Pin<&mut Self>,
-        done: Dispatch<'event, 'd, Self::Scope>,
-        turn: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
-    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
-        let this = owner.project();
-        let mut sent = None;
-        match done.as_ref() {
-            Kind::Send(item) => {
-                let target = item.token().erase_route();
-                if this
-                    .seen
-                    .pressure
-                    .target
-                    .get()
-                    .is_some_and(|pressure| pressure.operation::<kind::Send>().matches(target))
-                {
-                    this.seen.pressure.drained.handle().hit();
-                    drop(done.into_event());
-                    return ControlFlow::Continue(());
-                }
-                if let Some(index) = this.seen.index(target) {
-                    let count = &this.seen.links[index].output.count;
-                    let outcome = item.outcome();
-                    if index == 1 && outcome.is_ok_and(|bytes| bytes.into_raw() == 0) {
-                        this.seen.write_shutdown.handle().hit();
-                    }
-                    count.record(outcome.map_or(0, |bytes| bytes.into_raw()));
-                    if index == 0 && this.seen.delayed.at.get() == Some(count.ready.handle().hits())
-                    {
-                        if this.pending.is_none() {
-                            *this.pending = Some(done.retain().0);
-                            this.seen.delayed.at.set(None);
-                            this.seen.delayed.held.handle().hit();
-                            return ControlFlow::Continue(());
-                        }
-                        this.seen.fail(Error::Send);
-                    } else {
-                        sent = Some(index);
-                    }
-                } else {
-                    this.seen.fail(Error::Send);
-                }
-            }
-            Kind::RecvData(item) => {
-                if let Some(index) = this.seen.index(item.token().erase_route()) {
-                    let bytes = item.data().as_ref();
-                    this.seen.scoped.native.set(bytes.as_ptr());
-                    this.seen.links[index].native.record(bytes.len());
-                } else {
-                    this.seen.fail(Error::Receive);
-                }
-            }
-            _ => {}
-        }
-        let result = executor::raw::App::dispatch(this.listener, done, turn, &mut *driver);
-        if result.is_continue()
-            && let Some(index) = sent
-        {
-            this.seen.links[index].output.applied.handle().hit();
-        }
-        result
     }
 }

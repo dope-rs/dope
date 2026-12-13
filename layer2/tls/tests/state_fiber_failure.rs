@@ -1,4 +1,5 @@
 use dope::core::driver::route::KeyTag;
+use dope_fiber::session::Drive as _;
 use dope_tls::tls::Tls;
 use rustls::ServerConnection;
 type Wire = Tls<ServerConnection>;
@@ -41,8 +42,9 @@ enum Input {
     Truncated,
 }
 
-fn assert_end(input: Input) {
-    {
+#[test]
+fn data_precedes_failure() {
+    for input in [Input::CorruptRecord, Input::Truncated] {
         let (end, pubkey) = Peer::try_server().expect("TLS fixture initialization");
         let bound = Peer::bind().expect("reserve TLS listener");
         let capacity = Capacity::fixed::<1>();
@@ -60,7 +62,7 @@ fn assert_end(input: Input) {
                     .expect("listener port must initialize");
                 let Ok(wire) = plan.wire_domain().bind(end);
                 let config = Peer::config(bound, 1, wire);
-                let addr = config.bind;
+                let addr = config.bound.local_addr();
                 let mut rejected = Vec::new();
                 let watch = listener::Watch::new();
                 let pool = Listener::<KeyTag<0>, Tcp, Wire, _>::adopt(
@@ -227,14 +229,4 @@ fn assert_end(input: Input) {
             .expect("listener port storage");
         reports.assert_empty();
     }
-}
-
-#[test]
-fn data_precedes_record() {
-    assert_end(Input::CorruptRecord);
-}
-
-#[test]
-fn data_precedes_truncation() {
-    assert_end(Input::Truncated);
 }

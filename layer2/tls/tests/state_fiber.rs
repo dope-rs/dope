@@ -1,4 +1,5 @@
 use dope::core::driver::route::KeyTag;
+use dope_fiber::session::Drive as _;
 use dope_tls::tls::Tls;
 use rustls::ServerConnection;
 type Wire = Tls<ServerConnection>;
@@ -56,7 +57,7 @@ fn records_share_cursors() {
                 let store = plan.try_build(core.driver().storage()).expect("listener port must initialize");
                 let Ok(wire) = plan.wire_domain().bind(end);
                 let config = Peer::config(bound, MAX_CONNECTIONS, wire);
-                let addr = config.bind;
+                let addr = config.bound.local_addr();
                 let mut rejected = Vec::new();
                 let watch = listener::Watch::new();
                 let pool = Listener::<KeyTag<0>, Tcp, Wire, _>::adopt(

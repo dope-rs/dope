@@ -1,7 +1,7 @@
 use std::{ops, sync::Arc};
 
 use o3::{
-    alloc::{self, BoxSliceExt as _, array},
+    alloc::{self, array},
     base::marker::ThreadBound,
 };
 use rustls::{ClientConfig, pki_types::ServerName};
@@ -31,7 +31,7 @@ impl Plan {
         loop {
             fill = match fill.next() {
                 ops::ControlFlow::Continue(vacant) => {
-                    let protocol = Box::<[u8]>::try_copy(&source[vacant.index()])?;
+                    let protocol = alloc::Global.try_copy(&source[vacant.index()])?;
                     vacant.insert(protocol.into_vec())
                 }
                 ops::ControlFlow::Break(block) => return Ok(block.into_vec()),

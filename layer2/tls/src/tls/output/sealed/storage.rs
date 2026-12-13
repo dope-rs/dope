@@ -2,18 +2,18 @@ use crate::tls::{Buffered, Cursor, SendPool};
 use dope::core::io::transfer;
 use dope::manifold::network::wire::send;
 use o3::{
-    buffer::bytes,
-    mem::{Lease, Return, slot},
+    buffer::bytes::bounded::Value,
+    mem::{self, Lease, Return, slot},
 };
-use std::{num::NonZero, ptr};
+use std::ops::ControlFlow;
 
 #[derive(Default)]
 pub struct Storage<'d> {
-    pub(in crate::tls) buffer: Option<Cursor<'d>>,
+    pub(in crate::tls) buffer: mem::raw::Storage<Cursor<'d>>,
 }
 
 #[repr(transparent)]
-pub(in crate::tls) struct Vacant<'a, 'd>(&'a mut Storage<'d>);
+pub(in crate::tls) struct Vacant<'a, 'd>(slot::Vacant<'a, Cursor<'d>, (), slot::Tagged>);
 
 impl<'d> Return for Vacant<'_, 'd> {
     type Item = Cursor<'d>;
@@ -28,7 +28,7 @@ impl<'d> Vacant<'_, 'd> {
         if cursor.is_empty() {
             send::Availability::Released
         } else {
-            self.0.buffer = Some(cursor);
+            self.0.insert(cursor);
             send::Availability::Unchanged
         }
     }
@@ -36,20 +36,26 @@ impl<'d> Vacant<'_, 'd> {
 
 impl<'d> Storage<'d> {
     pub(in crate::tls) fn reserve(&mut self, pool: &'d SendPool) -> Option<Buffered<'_, 'd>> {
-        let cursor = self.buffer.take().or_else(|| pool.view())?;
-        Some(Lease::open(Vacant(self), cursor))
+        let (cursor, vacant) = match self.buffer.entry() {
+            ControlFlow::Break(live) => live.take(),
+            ControlFlow::Continue(slot) => (pool.view()?, slot),
+        };
+        Some(Lease::open(Vacant(vacant), cursor))
     }
 
     pub(in crate::tls) fn try_buffer(&mut self, pool: &'d SendPool) -> Option<&mut Cursor<'d>> {
-        if self.buffer.is_none() {
-            self.buffer = pool.view();
-        }
-        self.buffer.as_mut()
+        let live = match self.buffer.entry() {
+            ControlFlow::Break(live) => live,
+            ControlFlow::Continue(slot) => slot.insert(pool.view()?),
+        };
+        Some(live.into_mut())
     }
 
     pub(in crate::tls) fn free_empty(&mut self) -> send::Availability {
-        if self.buffer.as_ref().is_some_and(Cursor::is_empty) {
-            self.buffer = None;
+        if let Some(live) = self.buffer.occupied()
+            && live.get().is_empty()
+        {
+            live.clear();
             send::Availability::Released
         } else {
             send::Availability::Unchanged
@@ -61,40 +67,38 @@ impl send::Consume for Storage<'_> {}
 
 impl send::Store for Storage<'_> {
     fn view(&self) -> transfer::View<'_> {
-        match &self.buffer {
-            Some(cursor) => transfer::View::from_prefix(bytes::Prefix::from_cursor(cursor)),
+        match self.buffer.get() {
+            Some(cursor) => transfer::View::from_prefix(Value::from(cursor)),
             None => transfer::View::prefix(&[]),
         }
     }
 
     fn output(&mut self) -> Option<transfer::View<'_, true>> {
-        let store = ptr::from_mut(self);
-        // SAFETY: this method exclusively borrows the store that owns the cursor.
-        let cursor = unsafe { &mut *store }.buffer.as_mut()?;
-        let Some(left) = NonZero::new(cursor.len()) else {
-            // SAFETY: the cursor borrow has ended and there is no returned view.
-            unsafe { (*store).buffer = None };
-            return None;
-        };
-        // SAFETY: the original cursor retains exactly this initialized extent.
-        Some(unsafe { super::advance(cursor, 0, left) })
-    }
-
-    fn consume(done: send::Complete<'_, Self>) -> &mut Self {
-        let (store, sent, left) = done.into_parts();
-        if let Some(cursor) = store.buffer.as_mut() {
-            if let Some(left) = left {
-                // SAFETY: the completion admits this unchanged cursor's exact extent.
-                unsafe { super::advance(cursor, sent.into_raw(), left.widen()) };
-            } else {
-                cursor.clear();
+        let live = self.buffer.occupied()?;
+        match Cursor::chunk(live) {
+            Ok(chunk) => Some(transfer::View::from_chunk(chunk)),
+            Err(empty) => {
+                empty.clear();
+                None
             }
         }
-        store
+    }
+
+    fn try_advance(
+        &mut self,
+        sent: transfer::Len,
+        limit: transfer::Len,
+    ) -> Result<(), send::Excess> {
+        match self.buffer.get_mut() {
+            Some(cursor) => cursor
+                .try_advance(sent.into_raw())
+                .map_err(|_error| send::Excess),
+            None => send::Store::try_advance(&mut (), sent, limit),
+        }
     }
 
     fn release(storage: slot::Occupied<'_, Self>) -> send::Availability {
-        if storage.buffer.is_some() {
+        if storage.buffer.get().is_some() {
             send::Availability::Released
         } else {
             send::Availability::Unchanged

@@ -3,7 +3,7 @@ use o3::buffer::write::Sink as _;
 use rustls::ServerConnection;
 use std::mem::MaybeUninit;
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     convert,
     io::{self, Read as _},
     net::Shutdown,
@@ -24,11 +24,11 @@ use dope::manifold::app::receive::{Borrowed, Delivery, Outcome};
 use dope::manifold::network::conn::Stated;
 use dope::manifold::network::conn::egress::{self, exec};
 use dope::manifold::network::listener::handler::{Application, events, failures};
-use dope::manifold::network::listener::{Listener, conn, handler};
+use dope::manifold::network::listener::{Listener, conn, handler, topology};
 use dope::manifold::network::wire::terminal;
 use dope::manifold::timing;
 use dope::net::tcp::Tcp;
-use dope_test::harness::{peer, signals::Gate};
+use dope_test::harness::{peer, signals::LocalGate};
 use dope_tls::tls::Tls;
 use o3::{
     buffer::{
@@ -70,23 +70,55 @@ pub enum Mode {
 }
 
 pub struct Reply<'r> {
-    pub body: Vec<u8>,
-    pub closes: Gate,
-    pub observe: &'r dyn Fn(Event),
+    pub body: &'r [u8],
+    pub inputs: &'r RefCell<Vec<u8>>,
+    pub eofs: &'r Cell<u32>,
+    pub status: &'r Status,
     pub mode: Mode,
 }
 
-pub enum Event {
+#[derive(Debug)]
+pub enum Fault {
     Open(dope_tls::Error),
     Wire((dope_tls::Error, Option<dope_tls::Error>)),
     Peer(addr::Error),
     Copy(storage::AllocError),
-    Write(Result<(), error::Admission>),
+    Send(Submit),
+    Missing(usize),
+}
+
+#[derive(Debug)]
+pub enum Submit {
+    Write(error::Admission),
     Header(consume::Error),
     Publication(egress::Failure),
-    Missing(usize),
-    Input(Vec<u8>),
-    Eof(bool),
+}
+
+#[derive(Default)]
+pub struct Status {
+    pub closes: LocalGate,
+    fault: RefCell<Option<Fault>>,
+}
+
+impl Status {
+    fn fail(&self, fault: Fault) {
+        self.fault.borrow_mut().get_or_insert(fault);
+    }
+
+    fn open(&self, cause: failures::Open<'_, Wire>) {
+        self.fail(match cause {
+            failures::Open::Wire(cause) => Fault::Open(cause.into_cause()),
+            failures::Open::Peer(cause) => Fault::Peer(cause),
+        });
+    }
+
+    pub fn check(&self) {
+        assert!(
+            self.fault.borrow().is_none(),
+            "unexpected TLS event {:?}",
+            self.fault.borrow()
+        );
+    }
 }
 
 impl Reply<'_> {
@@ -95,45 +127,34 @@ impl Reply<'_> {
         conn: &mut Ctx<'_, '_, 'd, ID, bound::AtMost<LEN>>,
         driver: &mut driver::Local<'d>,
     ) {
-        let bytes = match Shared::try_copy(&self.body) {
+        let bytes = match Shared::try_copy(self.body) {
             Ok(bytes) => bytes,
             Err(cause) => {
-                (self.observe)(Event::Copy(cause));
+                self.status.fail(Fault::Copy(cause));
                 conn.close_after(Stated::Handler);
                 return;
             }
         };
-        let event = Self::send(
-            conn,
-            driver,
-            storage::Shared::<resident::State<'_>>::from(bytes),
-        );
-        (self.observe)(event);
+        if let Err(cause) = Self::send(conn, driver, bytes.into()) {
+            self.status.fail(Fault::Send(cause));
+        }
     }
 
     fn send<'d, ID: Identity, G: bound::Bound>(
         conn: &mut Ctx<'_, '_, 'd, ID, G>,
         driver: &mut driver::Local<'d>,
         bytes: storage::Shared<resident::State<'d>>,
-    ) -> Event {
+    ) -> Result<(), Submit> {
         let mut backing = MaybeUninit::uninit();
-        match write::raw::Turn::try_admit::<false>(conn, driver, &mut backing) {
-            Ok(mut output) => {
-                let head = output.get_mut().header().write_slice(PREFIX);
-                match head {
-                    Ok(()) => match write::raw::Staged::try_publish(
-                        write::raw::Turn::stage(output, bytes),
-                        (),
-                        write::End::Open,
-                    ) {
-                        Ok(()) => Event::Write(Ok(())),
-                        Err(cause) => Event::Publication(cause),
-                    },
-                    Err(cause) => Event::Header(cause),
-                }
-            }
-            Err(cause) => Event::Write(Err(cause)),
-        }
+        let mut output =
+            write::Turn::try_admit::<false>(conn, driver, &mut backing).map_err(Submit::Write)?;
+        output
+            .get_mut()
+            .header()
+            .write_slice(PREFIX)
+            .map_err(Submit::Header)?;
+        write::Staged::try_publish(write::Turn::stage(output, bytes), (), write::End::Open)
+            .map_err(Submit::Publication)
     }
 }
 
@@ -166,7 +187,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for Reply<'_> {
         'w: 'call,
     {
         let this = self.get_mut();
-        (this.observe)(Event::Input(chunk.as_ref().to_vec()));
+        this.inputs.borrow_mut().extend_from_slice(chunk.as_ref());
         if *state {
             return Outcome::CloseAfter;
         }
@@ -196,7 +217,8 @@ impl<'w, 'd: 'w, ID: Identity> events::Activity<'w, 'd, ID, Self> for Reply<'_> 
     ) {
         if let events::Wake::Eof(_) = reason {
             let this = self.get_mut();
-            (this.observe)(Event::Eof(*state));
+            assert!(*state, "EOF before input");
+            this.eofs.set(this.eofs.get() + 1);
             if matches!(this.mode, Mode::Peer) {
                 this.reply(&mut conn, driver);
             }
@@ -207,17 +229,14 @@ impl<'w, 'd: 'w, ID: Identity> events::Activity<'w, 'd, ID, Self> for Reply<'_> 
 impl<'w, 'd: 'w, ID: Identity> events::Closing<'w, 'd, ID, Self> for Reply<'_> {
     fn closing(self: Pin<&mut Self>, _: &mut bool, end: events::End<'_, 'd, ID>) {
         if let events::End::Closing { .. } = end {
-            self.get_mut().closes.hit();
+            self.get_mut().status.closes.handle().hit();
         }
     }
 }
 
 impl<'r, 'w, 'd: 'w, ID: Identity> failures::Policy<'w, 'd, Reply<'r>, ID> for Reply<'r> {
     fn open_failed(app: Pin<&mut Reply<'r>>, cause: failures::Open<'w, Wire>) {
-        (app.get_mut().observe)(match cause {
-            failures::Open::Wire(cause) => Event::Open(cause.into_cause()),
-            failures::Open::Peer(cause) => Event::Peer(cause),
-        });
+        app.get_mut().status.open(cause);
     }
 
     fn wire_failed<'e>(
@@ -226,28 +245,38 @@ impl<'r, 'w, 'd: 'w, ID: Identity> failures::Policy<'w, 'd, Reply<'r>, ID> for R
         _: Ctx<'e, 'w, 'd, ID, bound::AtMost<LEN>>,
         cause: terminal::Error<'w, Wire>,
     ) {
-        (app.get_mut().observe)(Event::Wire(cause.into_parts()));
+        app.get_mut().status.fail(Fault::Wire(cause.into_parts()));
     }
 }
 
 pub struct Capacity<'r, 'd> {
-    pub reply: Reply<'r>,
+    pub status: &'r Status,
     pub bodies: [Option<storage::Shared<resident::State<'d>>>; 2],
     pub targets: &'r Cell<[Option<ready::Target<'d>>; 2]>,
-    pub armed: &'r Cell<bool>,
-    pub ready: Gate,
-    pub observe: &'r dyn Fn(Change<'_>),
+    pub starts: [*const u8; 2],
+    pub budget: resident::Budget<'d>,
+    pub direct: &'r Direct,
+    pub forced: bool,
 }
 
-pub enum Change<'a> {
-    Ready(egress::Pending),
-    Activated(usize),
-    Released {
-        index: usize,
-        body: &'a [u8],
-        resident: usize,
-        cause: handler::Disposition,
-    },
+#[derive(Default)]
+pub struct Direct {
+    pub ready: LocalGate,
+    pub started: LocalGate,
+    pub armed: Cell<bool>,
+    pub forcing: Cell<bool>,
+    pub released: Cell<[bool; 2]>,
+}
+
+impl Direct {
+    pub fn held(&self) -> usize {
+        self.released
+            .get()
+            .into_iter()
+            .filter(|&done| !done)
+            .count()
+            * CAPACITY_BODY.len()
+    }
 }
 
 impl<'w, 'd: 'w> Application<'w, 'd, KeyTag<0>> for Capacity<'_, 'd> {
@@ -271,12 +300,22 @@ impl<'w, 'd: 'w> Application<'w, 'd, KeyTag<0>> for Capacity<'_, 'd> {
         _: (),
         cause: handler::Disposition,
     ) {
-        (self.get_mut().observe)(Change::Released {
-            index: id.index().into_usize(),
-            body: body.as_ref(),
-            resident: body.resident(),
-            cause,
-        });
+        let this = self.get_mut();
+        let index = id.index().into_usize();
+        let expected = if this.direct.forcing.get() {
+            handler::Disposition::Closed
+        } else {
+            handler::Disposition::Sent
+        };
+        assert!(cause == expected, "release disposition for peer {index}");
+        assert_eq!(body.as_ref().as_ptr(), this.starts[index]);
+        assert_eq!(body.as_ref(), CAPACITY_BODY);
+        let mut done = this.direct.released.get();
+        assert!(!done[index], "one release per output owner");
+        assert_eq!(body.resident(), CAPACITY_BODY.len());
+        assert_eq!(this.budget.resident(), this.direct.held());
+        done[index] = true;
+        this.direct.released.set(done);
     }
 
     fn connection(self: Pin<&Self>, _: &Seed, (): (), _: &()) -> Result<Self::Conn, Self::Build> {
@@ -294,12 +333,12 @@ impl<'w, 'd: 'w> Application<'w, 'd, KeyTag<0>> for Capacity<'_, 'd> {
         'w: 'call,
     {
         let this = self.get_mut();
-        (this.reply.observe)(Event::Input(chunk.as_ref().to_vec()));
-        (this.observe)(Change::Ready(conn.pending()));
+        assert_eq!(chunk.as_ref(), START);
+        assert!(matches!(conn.pending(), egress::Pending::Absent));
         let mut targets = this.targets.get();
         targets[conn.id().index().into_usize()] = Some(conn.control().wake_target());
         this.targets.set(targets);
-        this.ready.hit();
+        this.direct.ready.handle().hit();
         Outcome::Continue
     }
 }
@@ -314,18 +353,25 @@ impl<'w, 'd: 'w> events::Activity<'w, 'd, KeyTag<0>, Self> for Capacity<'_, 'd> 
     ) {
         if let events::Wake::Activate = reason {
             let this = self.get_mut();
-            if this.armed.get() && !*state {
+            if this.direct.armed.get() && !*state {
                 *state = true;
                 let index = conn.id().index().into_usize();
                 match this.bodies[index].take() {
                     Some(body) => match Reply::send(&mut conn, driver, body) {
-                        event @ Event::Write(Ok(())) => {
-                            (this.reply.observe)(event);
-                            (this.observe)(Change::Activated(index));
+                        Ok(()) => {
+                            this.direct.started.handle().hit();
+                            let released = this.direct.released.get();
+                            assert!(!released[index], "admission retains this owner");
+                            if !this.forced {
+                                assert_eq!(
+                                    released, [false; 2],
+                                    "both owners precede CQ settlement"
+                                );
+                            }
                         }
-                        event => (this.reply.observe)(event),
+                        Err(cause) => this.status.fail(Fault::Send(cause)),
                     },
-                    None => (this.reply.observe)(Event::Missing(index)),
+                    None => this.status.fail(Fault::Missing(index)),
                 }
                 conn.close_after(Stated::Handler);
             }
@@ -336,17 +382,14 @@ impl<'w, 'd: 'w> events::Activity<'w, 'd, KeyTag<0>, Self> for Capacity<'_, 'd> 
 impl<'w, 'd: 'w> events::Closing<'w, 'd, KeyTag<0>, Self> for Capacity<'_, 'd> {
     fn closing(self: Pin<&mut Self>, _: &mut bool, end: events::End<'_, 'd, KeyTag<0>>) {
         if let events::End::Closing { .. } = end {
-            self.get_mut().reply.closes.hit();
+            self.get_mut().status.closes.handle().hit();
         }
     }
 }
 
 impl<'r, 'w, 'd: 'w> failures::Policy<'w, 'd, Capacity<'r, 'd>, KeyTag<0>> for Capacity<'r, 'd> {
     fn open_failed(app: Pin<&mut Capacity<'r, 'd>>, cause: failures::Open<'w, Wire>) {
-        (app.get_mut().reply.observe)(match cause {
-            failures::Open::Wire(cause) => Event::Open(cause.into_cause()),
-            failures::Open::Peer(cause) => Event::Peer(cause),
-        });
+        app.get_mut().status.open(cause);
     }
 
     fn wire_failed<'e>(
@@ -355,7 +398,7 @@ impl<'r, 'w, 'd: 'w> failures::Policy<'w, 'd, Capacity<'r, 'd>, KeyTag<0>> for C
         _: Ctx<'e, 'w, 'd, KeyTag<0>, bound::AtMost<{ CAPACITY_BODY.len() }>>,
         cause: terminal::Error<'w, Wire>,
     ) {
-        (app.get_mut().reply.observe)(Event::Wire(cause.into_parts()));
+        app.get_mut().status.fail(Fault::Wire(cause.into_parts()));
     }
 }
 
@@ -365,7 +408,12 @@ impl<'r, 'w, 'd: 'w> failures::Policy<'w, 'd, Capacity<'r, 'd>, KeyTag<0>> for C
 pub struct App<'r, 'n, 'w, 'd: 'w> {
     #[pin]
     #[app]
-    pub listener: Listener<'n, 'w, 'd, KeyTag<0>, Reply<'r>, Bundle<Tcp, Wire, timing::Throughput>>,
+    pub listener: Listener<
+        'n,
+        'w,
+        'd,
+        topology::Bundle<KeyTag<0>, Reply<'r>, Bundle<Tcp, Wire, timing::Throughput>>,
+    >,
 }
 
 #[derive(Default)]

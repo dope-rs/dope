@@ -1,3 +1,4 @@
+use dope_fiber::session::Drive as _;
 use dope_test::reclaim::Reports;
 use rustls::ClientConnection;
 pub mod common;
