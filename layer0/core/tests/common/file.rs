@@ -22,7 +22,7 @@ use dope_sys::io::{
 };
 use o3::{
     buffer::{self, storage::inline::Bytes},
-    mem::{Lease, Rejected, Return},
+    mem::{Lease, Rejected, Return, lease::Open},
 };
 
 pub struct Buffer<const N: usize, const START: usize>;
@@ -35,12 +35,14 @@ impl<const N: usize, const START: usize> Return for Buffer<N, START> {
     }
 }
 
+type Destination<B> = buffer::raw::Output<(Lease<B, Open>, u32)>;
+
 impl<const N: usize, const START: usize> Buffer<N, START> {
-    pub fn try_output() -> Result<buffer::raw::Output<Self>, buffer::raw::SizeError> {
+    pub fn try_output() -> Result<Destination<Self>, buffer::raw::SizeError> {
         const { assert!(START < N) };
         let mut bytes = Bytes::from([0xa5; N]);
         bytes.truncate(START);
-        buffer::raw::Output::try_new(Lease::open(Self, bytes)).map_err(Rejected::discard)
+        Destination::try_new(Lease::open(Self, bytes)).map_err(Rejected::discard)
     }
 }
 

@@ -21,7 +21,7 @@ pub(in crate::conn) struct Lease<'id>(scope::Lease<'id, Store>);
 
 pub(in crate::conn) struct Fresh<'id> {
     lease: Lease<'id>,
-    fresh: Option<scope::Fresh<'id, Store>>,
+    fresh: Option<scope::Fresh<'id, Store, Store>>,
 }
 
 pub(in crate::conn) struct Canceled<'a, 'id> {

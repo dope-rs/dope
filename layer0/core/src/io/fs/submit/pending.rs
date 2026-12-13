@@ -170,7 +170,7 @@ type Watched<'p, D, R, O> = Result<
 pub struct Batch<R: Return>(fs::Read<R, Watch, ()>, Authority);
 
 impl<R: Return<Item: buffer::raw::Target>> Batch<R> {
-    pub fn into_parts(self) -> (Watch, buffer::raw::Output<R>, ()) {
+    pub fn into_parts(self) -> (Watch, fs::Output<R>, ()) {
         self.0.into_parts()
     }
 

@@ -2,7 +2,11 @@ use std::{fs, mem, os::fd};
 
 use dope_sys::io::{fd::Fd as _, file, file::native};
 use file::File as _;
-use o3::{base::marker::ThreadBound, buffer, mem::Return};
+use o3::{
+    base::marker::ThreadBound,
+    buffer,
+    mem::{Lease, Return, lease::Open},
+};
 
 use crate::{
     Backend, Errno,
@@ -27,23 +31,24 @@ pub use submit::{
 };
 
 type Watch = <Backend as native::Dir>::Watch;
+type Output<R> = buffer::raw::Output<(Lease<R, Open>, u32)>;
 
-pub struct Read<R: Return, F = File, P = Offset>(F, buffer::raw::Output<R>, P);
+pub struct Read<R: Return, F = File, P = Offset>(F, Output<R>, P);
 
 impl<R: Return<Item: buffer::raw::Target>> Read<R> {
-    pub fn new(file: File, mut output: buffer::raw::Output<R>, offset: Offset) -> Self {
+    pub fn new(file: File, mut output: Output<R>, offset: Offset) -> Self {
         output.truncate();
         Self(file, output, offset)
     }
 
-    pub fn watch(watch: Watch, mut output: buffer::raw::Output<R>) -> Read<R, Watch, ()> {
+    pub fn watch(watch: Watch, mut output: Output<R>) -> Read<R, Watch, ()> {
         output.reset();
         Read(watch, output, ())
     }
 }
 
 impl<R: Return, F, P> Read<R, F, P> {
-    pub fn into_parts(self) -> (F, buffer::raw::Output<R>, P) {
+    pub fn into_parts(self) -> (F, Output<R>, P) {
         (self.0, self.1, self.2)
     }
 }

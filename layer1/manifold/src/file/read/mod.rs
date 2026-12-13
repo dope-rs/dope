@@ -43,6 +43,7 @@ type Capacity = bounded::raw::NonZeroU32<1, { LAST + 1 }>;
 
 /// Exclusive storage carrying its original resident-byte charge.
 type Buffer<'d> = storage::Owned<Budget<'d>>;
+type Output<R> = buffer::raw::Output<(Lease<R, Open>, u32)>;
 
 #[derive(Debug)]
 pub struct Release<T>(marker::PhantomData<T>);
@@ -64,7 +65,7 @@ impl<T> Return for Release<T> {
 /// A read whose nonempty buffer capacity was admitted exactly once.
 pub struct Read<R: Return, F = fs::File, O = fs::Offset> {
     file: F,
-    output: buffer::raw::Output<R>,
+    output: Output<R>,
     offset: O,
 }
 
@@ -110,7 +111,7 @@ impl<'d> Read<Release<Buffer<'d>>> {
     ) -> Result<Self, storage::AllocError<credit::Error>> {
         Ok(Self {
             file,
-            output: buffer::raw::Output::try_allocate(Release::default(), *budget, length.bound())?,
+            output: Output::try_allocate(Release::default(), *budget, length.bound())?,
             offset,
         })
     }
@@ -122,7 +123,7 @@ impl<R: Return<Item: buffer::raw::Target>, F, O> Read<R, F, O> {
         output: Lease<R, Open>,
         offset: O,
     ) -> Result<Self, Rejected<Parts<F, R, O>, buffer::raw::SizeError>> {
-        match buffer::raw::Output::try_new(output) {
+        match Output::try_new(output) {
             Ok(output) => Ok(Self {
                 file,
                 output,
@@ -148,7 +149,7 @@ type Watch<R> = Read<R, <Backend as native::Dir>::Watch, ()>;
 type Parts<F, R, O> = (F, Lease<R, Open>, O);
 
 type Meta = (file::Kind, fs::Len, Option<metadata::Identity>);
-type Payload<R, F = fs::File, O = fs::Offset> = (F, buffer::raw::Output<R>, O);
+type Payload<R, F = fs::File, O = fs::Offset> = (F, Output<R>, O);
 type Observe<R> = fs::Read<R, <Backend as native::Dir>::Watch, ()>;
 type Notice<'d> = Option<Option<wake::Address<'d>>>;
 type Size = Result<(file::Kind, fs::Len), MetadataError>;
