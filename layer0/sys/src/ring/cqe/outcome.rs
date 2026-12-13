@@ -6,7 +6,7 @@ const RDHUP: i32 = 0x2000;
 
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
 #[repr(transparent)]
-pub struct Outcome(i32);
+pub struct Outcome(pub(super) i32);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(transparent)]
@@ -40,6 +40,10 @@ impl Returned {
 impl Outcome {
     pub const fn new(raw: i32) -> Self {
         Self(raw)
+    }
+
+    pub const fn raw(self) -> i32 {
+        self.0
     }
 
     pub const fn from_error(code: Errno) -> Self {
@@ -106,7 +110,7 @@ impl Outcome {
     }
 
     pub fn aborted(self) -> Result<(), Returned> {
-        if self.0 == -libc::ECANCELED {
+        if self.0 == -libc::ECANCELED || self.0 == -libc::ENOTCONN {
             Ok(())
         } else {
             Err(Returned::from(self))

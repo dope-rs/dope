@@ -9,7 +9,7 @@ pub mod wire;
 
 use std::num::NonZero;
 
-use o3::alloc::{self, BoxSliceExt as _};
+use o3::alloc;
 use proof::{Completion, Incomplete};
 
 /// Bytes occupied by the flow and sequence identity in every payload.
@@ -103,7 +103,8 @@ impl Datagram {
     /// Allocates one payload while preserving invalid requested identities.
     pub fn try_payload(self, flow: usize, sequence: usize) -> Result<Vec<u8>, EncodeError> {
         self.validate(flow, sequence)?;
-        let mut payload = Box::<[u8]>::try_repeat(self.bytes(), 0)
+        let mut payload = alloc::Global
+            .try_repeat(self.bytes(), 0u8)
             .map_err(EncodeError::Allocation)?
             .into_vec();
         Self::write(flow, sequence, &mut payload);

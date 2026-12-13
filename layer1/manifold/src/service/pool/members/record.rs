@@ -1,12 +1,12 @@
 use o3::base::cell::region;
-use o3::depot::queue::round::set;
+use o3::depot::heap::keyed;
 
 use crate::service::{
     discover,
     health::{Failures, Generation, Next},
     pool::{
         MemberKey, Target,
-        members::{Occupied, Unlinked, Update},
+        members::{Occupied, Queue, Unlinked, Update},
     },
 };
 
@@ -28,20 +28,20 @@ impl Health {
     const fn new() -> Self {
         Self {
             generation: Generation::INITIAL,
-            failures: Failures::new(),
+            failures: Failures::ZERO,
             phase: Phase::Dial(Ready::Healthy),
             demand: Some(Demand::Both),
             owners: 0,
         }
     }
-    pub(super) const fn target(&self, member: MemberKey) -> Target {
+    pub(super) const fn target<B>(&self, member: MemberKey<B>) -> Target<B> {
         Target {
             member,
             health: self.generation,
         }
     }
 
-    pub(super) fn matches(&self, target: Target) -> bool {
+    pub(super) fn matches<B>(&self, target: Target<B>) -> bool {
         self.generation == target.health
     }
 
@@ -50,7 +50,7 @@ impl Health {
             Next::Advanced(epoch) => {
                 self.generation = epoch;
                 if let Ready::Healthy = ready {
-                    self.failures = Failures::new();
+                    self.failures = Failures::ZERO;
                 }
                 self.phase = Phase::Dial(ready);
                 Ok(())
@@ -104,7 +104,6 @@ pub(super) enum Ready {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Phase {
     Dial(Ready),
-    Backoff,
     Exhausted,
 }
 
@@ -128,25 +127,36 @@ impl<I, A> Record<I, A> {
     }
 
     /// Only successful health advancement can consume idle ownership into schedule membership.
-    pub(super) fn try_resume<'a>(
-        mut entry: Unlinked<'a, I, A>,
+    pub(super) fn try_resume<B>(
+        mut entry: Unlinked<'_, I, A, B>,
         ready: Ready,
-    ) -> Result<&'a mut Self, Exhausted> {
+    ) -> Result<&mut Self, Exhausted> {
         entry.get_mut().health.try_ready(ready)?;
         Ok(entry.insert().into_mut())
     }
 
-    pub(super) fn cancel(entry: Occupied<'_, I, A>, target: Target) -> Update {
+    pub(super) fn remove<'a, B>(
+        entry: Occupied<'a, I, A, B>,
+        queue: &mut Queue<'_, B>,
+    ) -> Unlinked<'a, I, A, B> {
+        match entry.state() {
+            keyed::State::Ready(slot) => slot.remove().into_inner(),
+            keyed::State::Idle(slot) => slot.into_inner(),
+            keyed::State::Waiting(slot) => slot.release(queue),
+        }
+    }
+
+    pub(super) fn cancel<B>(entry: Occupied<'_, I, A, B>, target: Target<B>) -> Update {
         if !entry.get().health.matches(target) {
             return Update::Ignored;
         }
-        let set::State::Idle(entry) = entry.state() else {
+        let keyed::State::Idle(entry) = entry.state() else {
             return Update::Ignored;
         };
         if entry.get().health.phase != Phase::Dial(Ready::Probe) {
             return Update::Ignored;
         }
-        match Self::try_resume(entry, Ready::Probe) {
+        match Self::try_resume(entry.into_inner(), Ready::Probe) {
             Ok(_) => Update::Applied,
             Err(self::Exhausted) => Update::Exhausted,
         }

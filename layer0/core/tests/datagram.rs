@@ -1,30 +1,27 @@
+use dope_core::executor::root::Runner as _;
 pub mod common;
 
 use common::{
-    driver::{Datagrams, Retired},
-    rt::profile,
+    driver::{Datagrams, Native as _, Retired},
     wake::Seen,
 };
 use dope_core::{
     dope_sys::engine::admit::Cancelled,
     driver::{
-        retained::flight,
-        route::{FrameworkTag, KeyTag, Tag, indices::SlotIndex},
+        route::{KeyTag, Tag, indices::SlotIndex},
         settings,
     },
     executor::session,
     io::{datagram, fd::handles::Descriptor, socket::install::Install},
 };
 use dope_test::harness::Executor;
+use dope_test::setup::{profile, support::Targets as _};
 use dope_test::{alloc::Tracker, reclaim::Reports};
 use std::{cell::Cell, net::UdpSocket, time::Duration};
 use {
-    dope_core::{
-        dope_sys::io::reactor::{
-            complete::flags::Flow,
-            event::{Reclaimed, kind},
-        },
-        driver::route::kind::Any,
+    dope_core::dope_sys::io::reactor::{
+        complete::flags::Flow,
+        event::{Reclaimed, kind},
     },
     o3::base::num::Epoch,
 };
@@ -36,8 +33,7 @@ static ALLOCATOR: Tracker = Tracker::new();
 fn keeps_next_datagram() {
     type Route = KeyTag<7>;
     let config = settings::Config::for_profile::<profile::Datagram<3, 8>>();
-    let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
-    Executor((), config).try_run(&mut reports, |core, _: &mut (), _| {
+    Executor::audit(config, [common::FRAMEWORK], |core, _: &mut (), _| {
         let driver = core.driver();
         let (socket, address) =
             Install::bind_udp(&mut *driver, common::LOCALHOST, common::DATAGRAM)
@@ -46,14 +42,9 @@ fn keeps_next_datagram() {
         let local = peer.local_addr().expect("bound peer address");
         let target = driver
             .driver_ref()
-            .targets::<Route>()
-            .bind(SlotIndex::ZERO, Epoch::INITIAL)
+            .tuned_target::<Route>(SlotIndex::ZERO)
             .operation::<kind::Recv>();
-        let slots = driver
-            .storage()
-            .try_flights(flight::Need::<Route>::new(flight::Capacity::fixed::<1>()))
-            .expect("one receive flight")
-            .slots();
+        let slots = driver.try_slots::<Route, 1>().expect("one receive flight");
         let flight = slots
             .recv_dgram(&mut *driver, &socket, target)
             .expect("receive admission");
@@ -90,7 +81,7 @@ fn keeps_next_datagram() {
                         } else {
                             assert_eq!(peer.send_to(input, address).expect("send datagram"), input.len());
                         }
-                        app.drive(timeout, Seen::new(&events, expected))
+                        app.run_turns(timeout, Seen::new(&events, expected))
                             .expect("datagram completion");
                         let value = decoded.take();
                         if index == receives {
@@ -118,15 +109,14 @@ fn keeps_next_datagram() {
             },
         )
         .expect("datagram owner retirement");
-    }).expect("native retirement");
-    reports.assert_empty();
+    });
 }
 
 #[test]
 fn retires_routed() {
     type Route = KeyTag<7>;
     let config = settings::Config::for_profile::<profile::Datagram<2, 8>>();
-    let mut reports = Reports::<_>::new(config, [<FrameworkTag<Any> as Tag>::ROUTE]);
+    let mut reports = Reports::new(config, [common::FRAMEWORK]);
     Executor((), config)
         .try_run(&mut reports, |core, _: &mut (), _| {
             let driver = core.driver();
@@ -134,15 +124,10 @@ fn retires_routed() {
                 .expect("bind receive socket");
             let target = driver
                 .driver_ref()
-                .targets::<Route>()
-                .bind(SlotIndex::ZERO, Epoch::INITIAL)
+                .tuned_target::<Route>(SlotIndex::ZERO)
                 .operation::<kind::Recv>();
-            let slots = driver
-                .storage()
-                .try_flights(flight::Need::<Route>::new(flight::Capacity::fixed::<1>()))
-                .expect("one receive flight")
-                .slots();
-            let mut flight = slots
+            let slots = driver.try_slots::<Route, 1>().expect("one receive flight");
+            let flight = slots
                 .recv_dgram(&mut *driver, &socket, target)
                 .expect("submit receive");
             {
@@ -155,7 +140,7 @@ fn retires_routed() {
             let canceled = flight
                 .try_cancel(core.driver())
                 .expect("submit exact receive cancellation");
-            assert!(matches!(canceled, Cancelled::Submitted | Cancelled::Queued));
+            assert!(matches!(canceled, Cancelled::Submitted));
             let observed = Cell::new(0);
 
             session::PROPAGATE
@@ -168,7 +153,7 @@ fn retires_routed() {
                     },
                     (),
                     |app| {
-                        app.drive(Duration::from_secs(1), Seen::new(&observed, 1))
+                        app.run_turns(Duration::from_secs(1), Seen::new(&observed, 1))
                             .expect("routed cancellation");
                     },
                 )
@@ -177,18 +162,16 @@ fn retires_routed() {
         })
         .expect("native retirement");
     let reports = reports.events().expect("valid reclamation");
-    assert_eq!(reports.len(), 1);
-    let (target, result, flow) = reports
-        .iter()
-        .find_map(|report| match report {
-            Reclaimed::RecvRoute {
-                target,
-                result,
-                flow,
-            } => Some((target, result, flow)),
-            _ => None,
-        })
-        .expect("expected routed receive retirement");
+    let [
+        Reclaimed::RecvRoute {
+            target,
+            result,
+            flow,
+        },
+    ] = reports
+    else {
+        unreachable!("reclamation")
+    };
     assert_eq!(target.route(), <Route as Tag>::ROUTE);
     assert_eq!(target.slot(), SlotIndex::ZERO);
     assert_eq!(target.epoch(), Epoch::INITIAL);

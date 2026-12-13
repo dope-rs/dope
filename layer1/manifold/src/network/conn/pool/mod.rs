@@ -1,56 +1,46 @@
 use crate::network::conn::{Setup, egress::storage::Storage, setup::Native};
-use o3::base::num::Epoch;
-use std::marker;
+use o3::base::num::{Epoch, bounded};
+use std::{
+    mem::{self, MaybeUninit},
+    ptr::NonNull,
+};
 
 use crate::network::{
-    Receive, Resident, Slot, Store, Tail,
-    conn::{Rearm, egress::reserve::demand},
+    MAX, Physical, Receive, Resident, Slot, Store, Tail,
+    conn::{Rearm, egress::reserve::demand, slot::types::Access as _},
     wire,
 };
+use crate::{Control, Stamp};
 use dope_core::driver::{
     self,
     receive::credit::Take,
     retained::flight,
-    route::{self, Identity, indices},
-    schedule::ready,
+    route::{self, Identity, KeyTag},
+    schedule::{clock, ready},
 };
-use dope_net::link::egress::data;
-use o3::depot::arena::slab::external::errors;
+use o3::depot::{
+    arena::slab::{external::errors, sibling},
+    capacity,
+    heap::{self, keyed},
+    map::Entry,
+    queue::indexed::fifo,
+};
 
 use crate::network::wire::receive::{Policy, reserve::Kind as _};
+use pending::node::Node;
 use recv::{input, storage::queue::Ops as _};
 
 pub mod change;
 mod key;
-pub mod outbound;
 pub mod pending;
-pub(crate) mod raw;
 pub mod recv;
 pub mod send;
 pub use key::Key;
-pub(crate) use key::Keyspace;
+pub(crate) use key::{Keyspace, Parsed};
 
-/// Intrusive scheduler identity retaining its driver and route brands.
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(transparent)]
-pub struct Physical<'d, ID: Identity> {
-    lane: indices::SlotIndex,
-    brand: marker::PhantomData<route::Target<'d, ID>>,
-}
-
-impl<'d, ID: Identity> Physical<'d, ID> {
-    /// Projects a live connection key into its branded physical storage lane.
-    pub const fn bind(key: Key<'d, ID>) -> Self {
-        Self {
-            lane: key.lane(),
-            brand: marker::PhantomData,
-        }
-    }
-
-    pub(crate) const fn lane(self) -> indices::SlotIndex {
-        self.lane
-    }
-}
+type QueueIndex = bounded::raw::U32<0, MAX>;
+type Rearms = fifo::List<(), QueueIndex>;
+type Pending<'d, ID> = sibling::Pending<Node<'d, ID>, MAX>;
 
 type Lookup<T, ID> = Result<T, errors::Lookup<Epoch, ID>>;
 
@@ -82,9 +72,9 @@ type Parts<'a, 'w, 'd, ID, W, S, M, B, K, const IOV: usize, D, O, C, N> = (
     Io<'a, 'd, ID, Storage<'d, ID, B, K, IOV, D, O>, <W as wire::Spec>::Runtime<'w, 'd, ID>>,
 );
 
-type Admission<'w, 'd, ID, W, S, M, B, K, const IOV: usize, D, O, C, N> = Result<
+type Admission<'w, 'd, ID, W, S, M, B, K, const IOV: usize, D, O, C, N, X> = Result<
     (
-        change::raw::Prepared<'w, 'd, ID, W, S, M, B, K, IOV, D, O, C, N>,
+        change::Prepared<'w, 'd, ID, W, S, M, B, K, IOV, D, O, C, N, X>,
         flight::Need<ID>,
     ),
     dope_net::Resource,
@@ -97,7 +87,7 @@ pub(crate) struct Connections<
     W: wire::Spec + 'w + 'd,
     S,
     M: input::Mode<W>,
-    B: data::raw::Payload<'d>,
+    B,
     K: Copy,
     const IOV: usize,
     D: demand::Mode,
@@ -120,7 +110,6 @@ where
     ID: Identity + 'w,
     W: wire::Spec + 'w + 'd,
     M: input::Mode<W>,
-    B: data::raw::Payload<'d>,
     K: Copy,
     D: demand::Mode,
     N: Native<'d>,
@@ -145,7 +134,7 @@ where
         &mut self,
         target: route::Target<'d, ID>,
     ) -> Lookup<ready::Target<'d>, ID> {
-        let key = Key::from_target(target);
+        let key = Parsed::from_target(target);
         let Self {
             slab,
             runtime,
@@ -153,7 +142,7 @@ where
             ..
         } = self;
         let (mut entry, mut recv) = slab.try_entry(key)?;
-        let slot = &mut **entry.get_mut();
+        let ((native, (_, slot)), _) = entry.get_mut();
         if !slot.is_recv_done() && slot.engine.recv.arm.returned().is_needed() {
             recv.rearm.queue();
         }
@@ -171,9 +160,137 @@ where
             }
             <<W as wire::Spec>::Receive as Policy<W>>::Reserve::returned::<ID>(wake, &mut *runtime);
             if closing {
-                pending.bound(key).wake();
+                pending.bound(recv.rearm.key()).wake();
             }
         }
-        Ok(slot.wake_target())
+        Ok(native.wake_target())
     }
 }
+
+type Priority<'d, K> = (clock::Deadline<'d>, K);
+type LanePtr<L> = NonNull<MaybeUninit<L>>;
+
+pub(crate) struct Timers<'d, ID: Identity, K, L>(
+    keyed::raw::Table<
+        Stamp,
+        Priority<'d, K>,
+        MaybeUninit<L>,
+        LanePtr<L>,
+        capacity::Count,
+        true,
+        true,
+    >,
+    route::Space<'d, ID>,
+);
+pub(crate) struct TimerSlot<'a, 'd, ID: Identity, K, L, I = u32>(
+    keyed::raw::Row<
+        'a,
+        Stamp,
+        Priority<'d, K>,
+        MaybeUninit<L>,
+        LanePtr<L>,
+        I,
+        capacity::Count,
+        true,
+        true,
+    >,
+    route::Space<'d, ID>,
+);
+pub(crate) enum TimerEntry<'a, 'd, ID: Identity, K, L> {
+    Occupied(TimerSlot<'a, 'd, ID, K, L>),
+    Vacant(TimerSlot<'a, 'd, ID, K, L, ()>),
+}
+
+impl<'d, ID: Identity, K: Copy + Ord, L: Copy> Timers<'d, ID, K, L> {
+    pub(crate) fn try_new(
+        cap: capacity::Count,
+        space: route::Space<'d, ID>,
+    ) -> Result<Self, heap::Error> {
+        Ok(Self(keyed::raw::Table::try_lanes(cap)?, space))
+    }
+
+    pub(crate) fn entry(
+        &mut self,
+        source: &Control<'_, 'd, ID, impl wire::Spec, impl Native<'d>>,
+    ) -> TimerEntry<'_, 'd, ID, K, L> {
+        match self.0.try_entry(source.fields().key().stamp()) {
+            Ok(Entry::Occupied(row)) => TimerEntry::Occupied(TimerSlot(row, self.1)),
+            Ok(Entry::Vacant(row)) => TimerEntry::Vacant(TimerSlot(row, self.1)),
+            Err(_) => unreachable!("timer"),
+        }
+    }
+
+    pub(crate) fn earliest(&self) -> Option<clock::Deadline<'d>> {
+        self.0.first().map(|(_key, (at, _kind))| at)
+    }
+
+    pub(crate) fn due(
+        &mut self,
+        now: clock::Moment<'d>,
+    ) -> Option<(TimerSlot<'_, 'd, ID, K, L>, Priority<'d, K>)> {
+        let head = self.0.first_mut().filter(|head| head.priority.0 <= now)?;
+        Some((TimerSlot(head.row, self.1), head.priority))
+    }
+}
+
+impl<'a, 'd, ID: Identity, K: Copy + Ord, L: Copy> TimerEntry<'a, 'd, ID, K, L> {
+    pub(crate) fn lane(&mut self) -> Option<&mut L> {
+        match self {
+            Self::Occupied(slot) => Some(slot.lane()),
+            Self::Vacant(_) => None,
+        }
+    }
+
+    pub(crate) fn clear(self) {
+        if let Self::Occupied(slot) = self {
+            slot.commit(None);
+        }
+    }
+
+    pub(crate) fn reset(self, head: Priority<'d, K>) -> &'a mut L
+    where
+        L: Default,
+    {
+        match self {
+            Self::Occupied(slot) => {
+                let lane = slot.0.reset(head);
+                *lane = L::default();
+                lane
+            }
+            Self::Vacant(slot) => slot.insert(head),
+        }
+    }
+}
+
+impl<'a, 'd, ID: Identity, K: Copy + Ord, L: Copy + Default> TimerSlot<'a, 'd, ID, K, L, ()> {
+    pub(crate) fn insert(self, first: Priority<'d, K>) -> &'a mut L {
+        self.0.insert_with(first, L::default())
+    }
+}
+
+impl<'d, ID: Identity, K: Copy + Ord, L: Copy> TimerSlot<'_, 'd, ID, K, L> {
+    pub(crate) fn key(&self) -> Parsed<'d, ID> {
+        Parsed::from_stamp(self.1, self.0.key())
+    }
+
+    pub(crate) fn value(&self) -> Priority<'d, K> {
+        self.0.value()
+    }
+
+    pub(crate) fn lane(&mut self) -> &mut L {
+        self.0.lane()
+    }
+
+    pub(crate) fn replace(self, value: Priority<'d, K>) {
+        self.0.replace(value);
+    }
+
+    pub(crate) fn commit(self, next: Option<Priority<'d, K>>) {
+        self.0.commit(next);
+    }
+}
+
+const _: () = {
+    assert!(mem::size_of::<Physical<'static, KeyTag<0>>>() == mem::size_of::<u32>());
+    assert!(mem::align_of::<Physical<'static, KeyTag<0>>>() == mem::align_of::<u32>());
+};

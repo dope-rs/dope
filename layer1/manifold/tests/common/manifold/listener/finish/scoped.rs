@@ -1,3 +1,4 @@
+use crate::common::manifold::listener::observe_end;
 use {
     dope_core::driver::{self, Seed, route},
     dope_manifold::{
@@ -89,10 +90,6 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for App {
 
 impl<'w, 'd: 'w, ID: route::Identity> events::Closing<'w, 'd, ID, Self> for App {
     fn closing(self: Pin<&mut Self>, _: &mut bool, end: events::End<'_, 'd, ID>) {
-        let gate = match end {
-            events::End::Closing { .. } => &self.closed,
-            events::End::Retired(_) => &self.retired,
-        };
-        gate.hit();
+        observe_end(end, &self.closed, Some(&self.retired));
     }
 }

@@ -1,13 +1,13 @@
 //! Bounded, owned file operations retained through native completion.
 
-use std::{cell, marker, num::NonZero, ops};
+use std::{marker, num::NonZero};
 
 use dope_core::{
     Backend,
-    dope_sys::io::file::{self, metadata},
+    dope_sys::io::file::{self, metadata, native},
     driver::{
         result::SubmitError,
-        route::{Identity, table},
+        route::{self, Identity, table},
         schedule::ready::wake,
         settings::{self, claim, errors},
     },
@@ -15,29 +15,34 @@ use dope_core::{
 };
 use o3::{
     alloc,
-    base::num::bounded::Overflow,
-    buffer::{self, bytes::bounded, resident, storage},
-    depot::queue::indexed::fifo::store,
-    mem::{Lease, Rejected, Return, credit, lease::Open},
+    base::num::bounded,
+    buffer::{self, bytes::bounded::Value, resident::Budget, storage},
+    depot::queue::indexed::fifo::resident::{self, Admission, Installed, Pair, Store},
+    mem::{
+        Lease, Rejected, Return, credit,
+        lease::Open,
+        slot::{Fork, Leaf},
+    },
 };
 
-pub mod raw;
 mod reader;
 mod sealed;
 
 pub use reader::Reader;
-use sealed::replies::Inspect;
-use sealed::requests;
+use sealed::{
+    replies::Inspect,
+    requests::{Domain, Input},
+};
 pub use sealed::{
     replies::{Opened, Opening, Operation, Poll, Ticket},
     requests::Batch,
 };
 
-const FREE: usize = 0;
-const WORK: usize = 1;
+const LAST: u32 = route::SLOT_MASK as u32;
+type Capacity = bounded::raw::NonZeroU32<1, { LAST + 1 }>;
 
 /// Exclusive storage carrying its original resident-byte charge.
-type Buffer<'d> = storage::Owned<resident::Budget<'d>>;
+type Buffer<'d> = storage::Owned<Budget<'d>>;
 
 #[derive(Debug)]
 pub struct Release<T>(marker::PhantomData<T>);
@@ -59,9 +64,18 @@ impl<T> Return for Release<T> {
 /// A read whose nonempty buffer capacity was admitted exactly once.
 pub struct Read<R: Return, F = fs::File, O = fs::Offset> {
     file: F,
-    output: Lease<R, Open>,
+    output: buffer::raw::Output<R>,
     offset: O,
-    length: transfer::NonZero,
+}
+
+impl<R: Return, F, O> Read<R, F, O> {
+    fn from_payload((file, output, offset): Payload<R, F, O>) -> Self {
+        Self {
+            file,
+            output,
+            offset,
+        }
+    }
 }
 
 impl<R: Return<Item: buffer::raw::Target>> Read<R> {
@@ -76,30 +90,28 @@ impl<R: Return<Item: buffer::raw::Target>> Read<R> {
     }
 
     /// Selects the left allocation without copying its initialized prefix.
-    pub fn try_append(mut self, offset: fs::Offset) -> Result<Self, Rejected<Self, SizeError>> {
-        let left = requests::remaining(&self);
-        let Some(length) = left.nonzero() else {
-            return Err(Rejected::new(self, SizeError::Empty));
-        };
-        self.length = length;
-        self.offset = offset;
-        Ok(self)
+    pub fn try_append(
+        mut self,
+        offset: fs::Offset,
+    ) -> Result<Self, Rejected<Self, buffer::raw::SizeError>> {
+        if self.output.try_append().is_err() {
+            return Err(Rejected::new(self, buffer::raw::SizeError::Empty));
+        }
+        Ok(self.at(offset))
     }
 }
 
 impl<'d> Read<Release<Buffer<'d>>> {
     pub fn try_allocate(
         file: fs::File,
-        budget: &resident::Budget<'d>,
+        budget: &Budget<'d>,
         length: transfer::NonZero,
         offset: fs::Offset,
     ) -> Result<Self, storage::AllocError<credit::Error>> {
-        let output = storage::Owned::try_allocate(*budget, length.widen().get())?;
         Ok(Self {
             file,
-            output: Lease::open(Release::default(), output),
+            output: buffer::raw::Output::try_allocate(Release::default(), *budget, length.bound())?,
             offset,
-            length,
         })
     }
 }
@@ -109,40 +121,49 @@ impl<R: Return<Item: buffer::raw::Target>, F, O> Read<R, F, O> {
         file: F,
         output: Lease<R, Open>,
         offset: O,
-    ) -> Result<Self, Rejected<Parts<F, R, O>, SizeError>> {
-        let length = transfer::Len::try_new(buffer::raw::Target::capacity(output.item()))
-            .map_err(SizeError::Overflow)
-            .and_then(|length| length.nonzero().ok_or(SizeError::Empty));
-        let length = match length {
-            Ok(length) => length,
-            Err(cause) => return Err(Rejected::new((file, output, offset), cause)),
-        };
-        Ok(Self {
-            file,
-            output,
-            offset,
-            length,
-        })
+    ) -> Result<Self, Rejected<Parts<F, R, O>, buffer::raw::SizeError>> {
+        match buffer::raw::Output::try_new(output) {
+            Ok(output) => Ok(Self {
+                file,
+                output,
+                offset,
+            }),
+            Err(rejected) => {
+                let (output, cause) = rejected.into_parts();
+                Err(Rejected::new((file, output, offset), cause))
+            }
+        }
     }
 
     pub fn into_parts(self) -> Parts<F, R, O> {
-        (self.file, self.output, self.offset)
+        (self.file, self.output.into_lease(), self.offset)
     }
 
-    fn prepare(&mut self) {
-        let prefix = buffer::raw::Target::capacity(self.output.item()) - self.length.widen().get();
-        buffer::raw::Target::truncate(self.output.item_mut(), prefix);
-    }
-
-    pub fn output(&self) -> bounded::Value<&[u8]> {
-        bounded::Value::from_raw(requests::initialized(self))
+    pub fn output(&self) -> Value<&[u8]> {
+        self.output.initialized()
     }
 }
 
-type Watch<R> = Read<R, <Backend as file::raw::Directory>::Watch, ()>;
+type Watch<R> = Read<R, <Backend as native::Dir>::Watch, ()>;
 type Parts<F, R, O> = (F, Lease<R, Open>, O);
 
 type Meta = (file::Kind, fs::Len, Option<metadata::Identity>);
+type Payload<R, F = fs::File, O = fs::Offset> = (F, buffer::raw::Output<R>, O);
+type Observe<R> = fs::Read<R, <Backend as native::Dir>::Watch, ()>;
+type Notice<'d> = Option<Option<wake::Address<'d>>>;
+type Size = Result<(file::Kind, fs::Len), MetadataError>;
+type Stat = Pair<fs::File, Size>;
+type OpenResult = Result<fs::File, Error>;
+type Directory = Result<fs::Directory, Error>;
+type Amount = Result<transfer::Len, Error>;
+type Details = Result<Meta, MetadataError>;
+type Events<R> = resident::Return<fs::Batch<R>>;
+
+type Reads<R> = Fork<Leaf<Pair<fs::Read<R>, Amount>>, Leaf<Pair<Observe<R>, Error, Events<R>>>>;
+type Opens =
+    Fork<Leaf<Pair<fs::OpenRequest, OpenResult>>, Leaf<Pair<fs::OpenRequest<fs::Dir>, Directory>>>;
+type Info = Fork<Leaf<Pair<fs::OpenRequest, OpenResult, Stat>>, Leaf<Pair<fs::File, Details>>>;
+type Shape<R> = Fork<Reads<R>, Fork<Opens, Info>>;
 
 #[repr(transparent)]
 pub struct Metadata(fs::File);
@@ -154,9 +175,9 @@ impl Metadata {
 }
 
 /// The request type fixes its exact reply throughout the slot's lifetime.
-pub trait Request<R: Return>: raw::Input<R> {}
+pub trait Request<R: Return>: Input<R> {}
 
-impl<R: Return, O: raw::Input<R>> Request<R> for O {}
+impl<R: Return, O: Input<R>> Request<R> for O {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -165,6 +186,21 @@ pub enum Error {
     Allocation(alloc::Exhausted),
     Cancelled,
     Shutdown,
+}
+
+impl From<SubmitError> for Error {
+    fn from(error: SubmitError) -> Self {
+        Self::Submission(error)
+    }
+}
+
+impl From<fs::InspectError> for Error {
+    fn from(error: fs::InspectError) -> Self {
+        match error {
+            fs::InspectError::Allocate(cause) => Self::Allocation(cause),
+            fs::InspectError::Submit(cause) => Self::Submission(cause),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -180,26 +216,16 @@ pub enum OpenError {
     Closed,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Admission {
-    Full,
-    Closed,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SizeError {
-    Empty,
-    Overflow(Overflow<{ bounded::MAX as u32 }>),
-}
-
 #[derive(Debug)]
 pub enum CreateError {
     Capacity(table::Invalid),
+    Installed(Installed),
     Allocation(alloc::Error),
 }
 
 pub struct Storage<'d, ID: Identity, R: Return = Release<Buffer<'d>>> {
     port: Port<'d, R>,
+    capacity: table::Capacity,
     route: crate::Family<ID>,
 }
 
@@ -211,7 +237,7 @@ impl<'d, ID: Identity, R: Return> Storage<'d, ID, R> {
 
 /// One route and its positive request capacity, shared by planning and storage.
 pub struct Layout<ID: Identity> {
-    capacity: table::Capacity,
+    capacity: Capacity,
     route: marker::PhantomData<fn() -> ID>,
 }
 
@@ -219,7 +245,7 @@ impl<ID: Identity> Layout<ID> {
     pub fn try_new(count: NonZero<u32>) -> Result<Self, CreateError> {
         let capacity = table::Capacity::try_nonzero(count).map_err(CreateError::Capacity)?;
         Ok(Self {
-            capacity: capacity.into(),
+            capacity,
             route: marker::PhantomData,
         })
     }
@@ -228,7 +254,10 @@ impl<ID: Identity> Layout<ID> {
         &self,
     ) -> Result<Storage<'d, ID, R>, CreateError> {
         Ok(Storage {
-            port: Port::try_new(self.capacity)?,
+            port: Port {
+                slots: Store::try_new(self.capacity).map_err(CreateError::Allocation)?,
+            },
+            capacity: self.capacity.into(),
             route: self.route,
         })
     }
@@ -242,101 +271,26 @@ impl<ID: Identity> settings::Resource for Layout<ID> {
     }
 }
 
-type Slot<'a, 'd, R> = store::Entry<'a, (), raw::Entry<'d, R>, 2, ()>;
-
 /// A worker-local request/reply port. Construct once, then install one Reader.
 ///
 /// Slots bound queued, native, and uncollected operations together. Buffer
 /// residency remains charged by each supplied owner, including after completion.
 pub struct Port<'d, R: Return = Release<Buffer<'d>>> {
-    slots: store::Store<(), raw::Entry<'d, R>, 2, ()>,
-    capacity: table::Capacity,
-    accepting: cell::Cell<bool>,
-    pending: cell::Cell<usize>,
+    slots: Store<Domain<'d, R>>,
 }
 
 impl<'d, R: Return<Item: buffer::raw::Target>> Port<'d, R> {
-    fn try_new(capacity: table::Capacity) -> Result<Self, CreateError> {
-        let slots = store::Store::<(), raw::Entry<'d, R>, 2, ()>::try_new(capacity.count().get())
-            .map_err(CreateError::Allocation)?;
-        for slot in slots.iter() {
-            slot.push::<FREE>(());
-        }
-        Ok(Self {
-            slots,
-            capacity,
-            accepting: cell::Cell::new(false),
-            pending: cell::Cell::new(0),
-        })
-    }
-
     /// Returns the unchanged request immediately on Full or Closed; no capacity
-    /// waiter is registered. The caller retains its existing task admission policy.
+    /// waiter is registered. The caller retains its admission policy.
     pub fn try_request<O: Request<R>>(
         &self,
         request: O,
-        waiter: Option<wake::Waker<'d>>,
+        waiter: Option<wake::Address<'d>>,
     ) -> Result<Ticket<'_, 'd, O, R>, Rejected<O, Admission>> {
-        match self.try_slot() {
-            Ok(slot) => Ok(self.start(slot, request, waiter)),
-            Err(error) => Err(Rejected::new(request, error)),
-        }
-    }
-
-    fn try_slot(&self) -> Result<Slot<'_, 'd, R>, Admission> {
-        if !self.accepting.get() {
-            return Err(Admission::Closed);
-        }
-        self.slots
-            .queue::<FREE>()
-            .next()
-            .map(|(slot, ())| slot)
-            .ok_or(Admission::Full)
-    }
-
-    fn start<'a, O: Request<R>>(
-        &self,
-        slot: Slot<'a, 'd, R>,
-        request: O,
-        waiter: Option<wake::Waker<'d>>,
-    ) -> Ticket<'a, 'd, O, R> {
-        slot.state().insert(request, waiter);
-        self.pending.set(self.pending.get() + 1);
-        slot.push::<WORK>(());
-        Ticket {
-            slot,
-            operation: marker::PhantomData,
-        }
-    }
-
-    fn settle(&self, slot: &Slot<'_, 'd, R>) -> ops::ControlFlow<()> {
-        slot.clear::<WORK>();
-        self.pending.set(self.pending.get() - 1);
-        let entry = slot.state();
-        if entry.reply.get() == raw::Reply::Detached {
-            raw::Entry::discard::<false>(slot, true);
-            ops::ControlFlow::Continue(())
-        } else {
-            entry.phase.set(raw::Phase::Done);
-            if let Some(waiter) = entry.waiter.get() {
-                waiter.wake();
-                ops::ControlFlow::Continue(())
-            } else {
-                ops::ControlFlow::Break(())
-            }
-        }
-    }
-}
-
-impl<R: Return> Drop for Port<'_, R> {
-    fn drop(&mut self) {
-        for slot in self.slots.iter() {
-            if slot.get::<FREE>().is_none() {
-                let phase = slot.state().phase.replace(raw::Phase::Queued);
-                let done = matches!(phase, raw::Phase::Done);
-                drop(phase);
-                raw::Entry::discard::<true>(&slot, done);
-            }
-        }
+        let vacant = match self.slots.try_reserve() {
+            Ok(vacant) => vacant,
+            Err(cause) => return Err(Rejected::new(request, cause)),
+        };
+        Ok(Ticket(vacant.insert::<O::Path>(request.prepare(), waiter)))
     }
 }

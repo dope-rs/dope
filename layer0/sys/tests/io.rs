@@ -2,7 +2,6 @@ use std::{
     mem,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     num::NonZero,
-    ptr,
 };
 
 use addr::{Error, Internet, Storage};
@@ -43,59 +42,59 @@ fn prefix_borrows() {
             assert_eq!(body, &[first]);
         }
     }
-    assert_eq!(
-        region::Seed::scope(&mut (), |seed, ()| {
-            let owner = scope::Owner::new(&[][..], seed);
-            plan.try_parse(owner.view()).err()
-        }),
-        Some(PrefixError::Truncated {
-            actual: 0,
-            required: NonZero::<usize>::MIN,
-        })
-    );
-    for actual in [1, 30, 31] {
-        let packet = [0x14; 31];
-        assert_eq!(
-            region::Seed::scope(&mut (), |seed, ()| {
-                let owner = scope::Owner::new(&packet[..actual], seed);
-                plan.try_parse(owner.view()).err()
-            }),
-            Some(PrefixError::Truncated {
-                actual,
-                required: NonZero::new(32).expect("nonzero extent"),
-            })
+    let mut packet = [0x14; 32];
+    for actual in [0, 1, 30, 31] {
+        let required = NonZero::new(if actual == 0 { 1 } else { 32 }).expect("nonzero extent");
+        rejected(
+            plan,
+            &packet[..actual],
+            PrefixError::Truncated { actual, required },
         );
     }
-    assert_eq!(
-        region::Seed::scope(&mut (), |seed, ()| {
-            let owner = scope::Owner::new(&[0x15][..], seed);
-            plan.try_parse(owner.view()).err()
-        }),
-        Some(PrefixError::Unknown(0x15))
-    );
-    let mut packet = [0x14; 32];
+    rejected(plan, &[0x15], PrefixError::Unknown(0x15));
     for tag in plan.tags() {
         packet[31] = tag;
-        assert_eq!(
-            region::Seed::scope(&mut (), |seed, ()| {
-                let owner = scope::Owner::new(packet.as_slice(), seed);
-                plan.try_parse(owner.view()).err()
-            }),
-            Some(PrefixError::Nested(tag))
-        );
+        rejected(plan, &packet, PrefixError::Nested(tag));
     }
     packet[31] = 0x15;
-    assert_eq!(
-        region::Seed::scope(&mut (), |seed, ()| {
-            let owner = scope::Owner::new(packet.as_slice(), seed);
-            plan.try_parse(owner.view()).err()
-        }),
-        Some(PrefixError::Inner(0x15))
-    );
+    rejected(plan, &packet, PrefixError::Inner(0x15));
+}
+
+fn rejected(plan: PrefixPlan, packet: &[u8], expected: PrefixError) {
+    region::Seed::scope(&mut (), |seed, ()| {
+        let owner = scope::Owner::new(packet, seed);
+        assert_eq!(plan.try_parse(owner.view()).err(), Some(expected));
+    });
 }
 
 #[test]
 fn inet_raw() {
+    let mut buffer = [0xa5; addr::CAPACITY + 2];
+    let offset = usize::from((buffer.as_ptr() as usize).is_multiple_of(2));
+    let bytes = &mut buffer[offset..][..=addr::CAPACITY];
+    let mut storage = Storage::empty();
+    let start = mem::offset_of!(libc::sockaddr_storage, ss_family);
+    let header = addr::FAMILY_BYTES;
+    let family = libc::AF_UNSPEC;
+    bytes[start..header].copy_from_slice(&(family as libc::sa_family_t).to_ne_bytes());
+    storage.output_mut().0.as_mut()[..header].copy_from_slice(&bytes[..header]);
+    check(
+        &mut storage,
+        bytes,
+        Err(Error::Storage {
+            actual: bytes.len(),
+            capacity: addr::CAPACITY,
+        }),
+    );
+    check(
+        &mut storage,
+        &bytes[..header],
+        Err(Error::Unsupported {
+            family,
+            actual: header,
+        }),
+    );
+
     for expected in [
         SocketAddr::from(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 7), 5353)),
         SocketAddr::from(SocketAddrV6::new(
@@ -105,124 +104,69 @@ fn inet_raw() {
             4,
         )),
     ] {
-        let (size, align, port, ip, family) = match expected {
-            SocketAddr::V4(_) => (
-                mem::size_of::<libc::sockaddr_in>(),
-                mem::align_of::<libc::sockaddr_in>(),
-                mem::offset_of!(libc::sockaddr_in, sin_port),
-                mem::offset_of!(libc::sockaddr_in, sin_addr),
-                libc::AF_INET,
-            ),
-            SocketAddr::V6(_) => (
-                mem::size_of::<libc::sockaddr_in6>(),
-                mem::align_of::<libc::sockaddr_in6>(),
-                mem::offset_of!(libc::sockaddr_in6, sin6_port),
-                mem::offset_of!(libc::sockaddr_in6, sin6_addr),
-                libc::AF_INET6,
-            ),
-        };
-        let mut buffer = [0xa5; addr::CAPACITY + 1];
-        let offset = usize::from((buffer.as_ptr() as usize).is_multiple_of(align));
-        let bytes = &mut buffer[offset..offset + addr::CAPACITY];
-        let start = mem::offset_of!(libc::sockaddr_storage, ss_family);
-        bytes[start..addr::FAMILY_BYTES]
-            .copy_from_slice(&(family as libc::sa_family_t).to_ne_bytes());
-        bytes[port..port + 2].copy_from_slice(&expected.port().to_be_bytes());
-        match expected {
+        let (family, required, port) = match expected {
             SocketAddr::V4(value) => {
+                assert!(!bytes.as_ptr().cast::<libc::sockaddr_in>().is_aligned());
+                let ip = mem::offset_of!(libc::sockaddr_in, sin_addr);
                 bytes[ip..ip + 4].copy_from_slice(&value.ip().octets());
+                (
+                    libc::AF_INET,
+                    mem::size_of::<libc::sockaddr_in>(),
+                    mem::offset_of!(libc::sockaddr_in, sin_port),
+                )
             }
             SocketAddr::V6(value) => {
+                assert!(!bytes.as_ptr().cast::<libc::sockaddr_in6>().is_aligned());
+                let ip = mem::offset_of!(libc::sockaddr_in6, sin6_addr);
                 bytes[ip..ip + 16].copy_from_slice(&value.ip().octets());
                 let flow = mem::offset_of!(libc::sockaddr_in6, sin6_flowinfo);
                 bytes[flow..flow + 4].copy_from_slice(&value.flowinfo().to_ne_bytes());
                 let scope = mem::offset_of!(libc::sockaddr_in6, sin6_scope_id);
                 bytes[scope..scope + 4].copy_from_slice(&value.scope_id().to_ne_bytes());
+                (
+                    libc::AF_INET6,
+                    mem::size_of::<libc::sockaddr_in6>(),
+                    mem::offset_of!(libc::sockaddr_in6, sin6_port),
+                )
+            }
+        };
+        bytes[start..header].copy_from_slice(&(family as libc::sa_family_t).to_ne_bytes());
+        bytes[port..port + 2].copy_from_slice(&expected.port().to_be_bytes());
+        storage
+            .output_mut()
+            .0
+            .as_mut()
+            .copy_from_slice(&bytes[..addr::CAPACITY]);
+        if family == libc::AF_INET {
+            for actual in [0, header - 1] {
+                check(
+                    &mut storage,
+                    &bytes[..actual],
+                    Err(Error::Header {
+                        actual,
+                        required: header,
+                    }),
+                );
             }
         }
-        assert_ne!(bytes.as_ptr() as usize % align, 0);
-        for len in [size, addr::CAPACITY] {
-            let bytes = &bytes[..len];
-            assert_eq!(Internet::try_parse(bytes), Ok(expected));
-            let mut storage = Storage::empty();
-            let (raw, len) = storage.output_mut();
-            // SAFETY: the initialized source fits this distinct native storage.
-            unsafe {
-                ptr::copy_nonoverlapping(bytes.as_ptr(), ptr::from_mut(raw).cast(), bytes.len())
-            };
-            *len = bytes.len() as libc::socklen_t;
-            assert_eq!(storage.to_std(), Ok(expected));
+        for len in [required, addr::CAPACITY] {
+            check(&mut storage, &bytes[..len], Ok(expected));
         }
+        let actual = required - 1;
+        check(
+            &mut storage,
+            &bytes[..actual],
+            Err(Error::Address {
+                family,
+                actual,
+                required,
+            }),
+        );
     }
 }
 
-#[test]
-fn addr_err() {
-    let header = addr::FAMILY_BYTES;
-    let v4 = mem::size_of::<libc::sockaddr_in>();
-    let v6 = mem::size_of::<libc::sockaddr_in6>();
-    for (actual, family, error) in [
-        (
-            addr::CAPACITY + 1,
-            libc::AF_UNSPEC,
-            Error::Storage {
-                actual: addr::CAPACITY + 1,
-                capacity: addr::CAPACITY,
-            },
-        ),
-        (
-            0,
-            libc::AF_INET,
-            Error::Header {
-                actual: 0,
-                required: header,
-            },
-        ),
-        (
-            header - 1,
-            libc::AF_INET,
-            Error::Header {
-                actual: header - 1,
-                required: header,
-            },
-        ),
-        (
-            header,
-            libc::AF_UNSPEC,
-            Error::Unsupported {
-                family: libc::AF_UNSPEC,
-                actual: header,
-            },
-        ),
-        (
-            v4 - 1,
-            libc::AF_INET,
-            Error::Address {
-                family: libc::AF_INET,
-                actual: v4 - 1,
-                required: v4,
-            },
-        ),
-        (
-            v6 - 1,
-            libc::AF_INET6,
-            Error::Address {
-                family: libc::AF_INET6,
-                actual: v6 - 1,
-                required: v6,
-            },
-        ),
-    ] {
-        let family = family as libc::sa_family_t;
-        let mut bytes = [0; addr::CAPACITY + 1];
-        let start = mem::offset_of!(libc::sockaddr_storage, ss_family);
-        bytes[start..header].copy_from_slice(&family.to_ne_bytes());
-        assert_eq!(Internet::try_parse(&bytes[..actual]), Err(error));
-        let mut storage = Storage::empty();
-        let (raw, len) = storage.output_mut();
-        // SAFETY: the initialized header fits this distinct native buffer.
-        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), ptr::from_mut(raw).cast(), header) };
-        *len = actual as libc::socklen_t;
-        assert_eq!(storage.to_std(), Err(error));
-    }
+fn check(storage: &mut Storage, bytes: &[u8], expected: Result<SocketAddr, Error>) {
+    assert_eq!(Internet::try_parse(bytes), expected);
+    *storage.output_mut().1 = bytes.len() as libc::socklen_t;
+    assert_eq!(storage.to_std(), expected);
 }

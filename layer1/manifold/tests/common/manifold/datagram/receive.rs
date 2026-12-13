@@ -1,13 +1,26 @@
-use dope_core::driver::route::{Identity, Materialize, indices::SlotIndex, table};
+use dope_core::driver::route::{self, Identity, Materialize, indices::SlotIndex, table};
 use dope_core::{
     dope_sys::io::reactor::{
         complete::flags::Flow,
         event::{Reclaimed, kind},
     },
-    driver::route::kind::Kind,
+    driver::route::kind::{Any, Kind},
 };
+use dope_manifold::network::datagram::socket;
 use dope_test::reclaim::{Matches, Reports};
 use o3::base::num::Epoch;
+use std::{ops::ControlFlow, pin::Pin};
+
+pub(super) fn activate<'d, ID: Identity>(
+    receive: Pin<&mut socket::Receive<'d, ID>>,
+    target: route::Erased<'d, Any>,
+) -> ControlFlow<()> {
+    if target.route() != ID::ROUTE {
+        return ControlFlow::Continue(());
+    }
+    receive.resume();
+    ControlFlow::Break(())
+}
 
 pub struct Receive<ID: Identity>(pub(crate) table::Parts<<ID as Materialize<kind::Recv>>::With>);
 

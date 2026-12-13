@@ -1,104 +1,89 @@
-use crate::client::attempt::Issue as _;
-use crate::network::{conn::event, wire};
-use app::failure::{self, Controlled, Observed};
-use dope_core::driver::{self, route::Identity};
+use dope_core::driver;
 
 use crate::{
     client::{
-        app,
-        attempt::{
+        app::{
             self,
+            failure::{self, Controlled, Observed},
+        },
+        attempt::{
+            self, Issue as _,
             queue::{mailbox, storage},
         },
+        conn::engine::{Link, Spec},
     },
+    network::conn::event,
     service::{self, discover, sync},
 };
 
-pub(in crate::client) trait Fail<'w, 'd: 'w, W, ID: Identity + 'd, A, S, T>:
-    failure::Mode + Sized
-where
-    W: wire::Spec + 'd,
-    A: app::Application<'w, 'd, W, ID, Failure = Self>,
-    S: attempt::Control<'d, T, ID>,
-    T: dope_net::Transport,
-{
+pub(in crate::client) trait Fail<'w, 'd: 'w, P: Spec<'w, 'd>, M: failure::Mode> {
     fn fail(
-        ctrl: &mut S,
-        app: &mut A,
-        owner: attempt::Id<'d, ID>,
+        &mut self,
+        app: &mut P::App,
+        owner: attempt::Id<'d, P::Id>,
         cause: event::ConnectError,
         driver: &mut driver::Local<'d>,
     );
 }
 
-impl<'w, 'd: 'w, W, ID: Identity + 'd, A, T, R, I, const N: usize, F>
-    Fail<'w, 'd, W, ID, A, service::Pool<'d, ID, T, R, I, N, F>, T> for Controlled
+impl<'w, 'd: 'w, P: Spec<'w, 'd>, R, I, const N: usize, F> Fail<'w, 'd, P, Controlled>
+    for service::Pool<'d, P::Id, Link<'w, 'd, P>, R, I, N, F>
 where
-    W: wire::Spec + 'd,
-    A: app::Application<'w, 'd, W, ID, Failure = Self>,
-    T: dope_net::Transport,
     R: sync::Policy,
     I: Eq,
     F: discover::Driver<'d>,
     F::Feedback: discover::Feedback,
 {
     fn fail(
-        ctrl: &mut service::Pool<'d, ID, T, R, I, N, F>,
-        _: &mut A,
-        owner: attempt::Id<'d, ID>,
+        &mut self,
+        _: &mut P::App,
+        owner: attempt::Id<'d, P::Id>,
         cause: event::ConnectError,
         driver: &mut driver::Local<'d>,
     ) {
-        let now = driver.driver_ref().clock().now();
-        ctrl.fail(owner, cause, now);
+        self.fail(owner, cause, driver.driver_ref().clock().now());
     }
 }
 
-impl<'w, 'd: 'w, W, ID: Identity + 'd, A, T, R, I, const N: usize, F>
-    Fail<'w, 'd, W, ID, A, service::Pool<'d, ID, T, R, I, N, F>, T> for Observed
+impl<'w, 'd: 'w, P: Spec<'w, 'd>, R, I, const N: usize, F> Fail<'w, 'd, P, Observed>
+    for service::Pool<'d, P::Id, Link<'w, 'd, P>, R, I, N, F>
 where
-    W: wire::Spec + 'd,
-    A: app::Application<'w, 'd, W, ID, Failure = Self> + app::Failed<'w, 'd, W, ID>,
-    T: dope_net::Transport,
+    P::App: app::Failed<'w, 'd, P::Wire, P::Id>,
     R: sync::Policy,
     I: Eq,
     F: discover::Driver<'d>,
     F::Feedback: discover::Feedback,
 {
     fn fail(
-        ctrl: &mut service::Pool<'d, ID, T, R, I, N, F>,
-        app: &mut A,
-        owner: attempt::Id<'d, ID>,
+        &mut self,
+        app: &mut P::App,
+        owner: attempt::Id<'d, P::Id>,
         cause: event::ConnectError,
         driver: &mut driver::Local<'d>,
     ) {
-        let now = driver.driver_ref().clock().now();
-        ctrl.fail(owner, cause, now);
+        self.fail(owner, cause, driver.driver_ref().clock().now());
         app::Failed::failed(
             app,
-            ctrl.reported(owner),
+            self.reported(owner),
             attempt::ConnectFault::Transport(cause),
             driver,
         );
     }
 }
 
-impl<'source, 'w, 'd: 'w, W, ID: Identity + 'd, A, T, C, O>
-    Fail<'w, 'd, W, ID, A, &'source mailbox::Domain<'d, T, C, O, ID>, T> for Observed
+impl<'w, 'd: 'w, P: Spec<'w, 'd>, C, O> Fail<'w, 'd, P, Observed>
+    for &mailbox::Domain<'d, Link<'w, 'd, P>, C, O, P::Id>
 where
-    W: wire::Spec + 'd,
-    A: app::Application<'w, 'd, W, ID, Failure = Self>
-        + app::Failed<'w, 'd, W, ID, &'source mailbox::Domain<'d, T, C, O, ID>>,
-    T: dope_net::Transport,
+    P::App: app::Failed<'w, 'd, P::Wire, P::Id, Self>,
 {
     fn fail(
-        ctrl: &mut &'source mailbox::Domain<'d, T, C, O, ID>,
-        app: &mut A,
-        owner: attempt::Id<'d, ID>,
+        &mut self,
+        app: &mut P::App,
+        owner: attempt::Id<'d, P::Id>,
         cause: event::ConnectError,
         driver: &mut driver::Local<'d>,
     ) {
-        let (owner, cause) = match ctrl.failed(owner) {
+        let (owner, cause) = match self.failed(owner) {
             Ok(attempt::Transition::Applied) => (owner, attempt::ConnectFault::Transport(cause)),
             Ok(attempt::Transition::Stale) => return,
             Err(error) if storage::is_stale(&error) => return,
@@ -108,6 +93,6 @@ where
                 (owner, cause)
             }
         };
-        app::Failed::failed(app, ctrl.reported(owner), cause, driver);
+        app::Failed::failed(app, self.reported(owner), cause, driver);
     }
 }

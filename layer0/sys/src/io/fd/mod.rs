@@ -1,8 +1,29 @@
-use std::os::fd::{BorrowedFd, OwnedFd};
+use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
 
-use crate::{Errno, kernel::errno};
+use crate::{Errno, io::file::metadata, kernel::errno};
 
-pub mod raw;
+pub(in crate::io) mod sealed;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(i32)]
+pub enum Output {
+    Stdout = libc::STDOUT_FILENO,
+    Stderr = libc::STDERR_FILENO,
+}
+
+impl Output {
+    pub(crate) fn report(self, input: &[u8]) {
+        let _ = sealed::write::<Errno>(self as RawFd, input);
+    }
+
+    pub fn metadata<S: errno::Source, E: From<Errno>>(self) -> Result<metadata::Metadata, E> {
+        sealed::fstat::<S, E, _>(self as RawFd)
+    }
+
+    pub fn duplicate<S: errno::Source, E: From<Errno>>(self, min: RawFd) -> Result<OwnedFd, E> {
+        sealed::duplicate::<S, E>(self as RawFd, min)
+    }
+}
 
 pub trait Flags: Sized {
     const READ: libc::c_int;
@@ -14,7 +35,7 @@ pub trait Flags: Sized {
 /// Native descriptor operations using the calling thread's exact error slot.
 pub trait Fd: errno::Source {
     fn try_limit() -> Result<(libc::rlim_t, libc::rlim_t), Errno> {
-        raw::try_limit::<Self>()
+        sealed::try_limit::<Self>()
     }
 
     /// Adds a descriptor flag, retrying only each interrupted native attempt.
@@ -35,11 +56,23 @@ pub trait Fd: errno::Source {
     /// Consumes descriptor ownership through one native close attempt.
     /// The returned errno is observable; ownership is never issued for a retry.
     fn close<E: From<Errno>>(file: OwnedFd) -> Result<(), E> {
-        raw::close::<Self, E>(file)
+        sealed::close::<Self, E>(file)
+    }
+
+    fn status<E: From<Errno>>(file: impl AsRawFd) -> Result<metadata::Status, E> {
+        sealed::fstat::<Self, E, _>(file.as_raw_fd())
+    }
+
+    fn flags<F: Flags>(file: impl AsRawFd) -> Result<libc::c_int, Errno> {
+        sealed::flags::<Self, F, false, false>(file.as_raw_fd(), 0)
+    }
+
+    fn identity<E: From<Errno>>(file: RawFd) -> Result<metadata::Identity, E> {
+        sealed::fstat::<Self, E, metadata::Metadata>(file).map(metadata::Metadata::identity)
     }
 
     fn duplicate<E: From<Errno>>(file: BorrowedFd<'_>) -> Result<OwnedFd, E> {
-        raw::duplicate::<Self, E>(file)
+        sealed::duplicate::<Self, E>(file.as_raw_fd(), 0)
     }
 
     fn set<const COMMAND: libc::c_int, E: From<Errno>>(
@@ -60,11 +93,15 @@ pub trait Fd: errno::Source {
         file: BorrowedFd<'_>,
         output: &'a mut [u8],
     ) -> Result<&'a mut [u8], E> {
-        raw::read::<Self, E>(file, output)
+        sealed::read::<E>(file.as_raw_fd(), output)
+    }
+
+    fn read_stdin<E: From<Errno>>(output: &mut [u8]) -> Result<&mut [u8], E> {
+        sealed::read::<E>(libc::STDIN_FILENO, output)
     }
 
     fn write<'a, E: From<Errno>>(file: BorrowedFd<'_>, input: &'a [u8]) -> Result<&'a [u8], E> {
-        raw::try_write::<Self, E>(file, input)
+        sealed::write::<E>(file.as_raw_fd(), input)
     }
 }
 
@@ -73,13 +110,14 @@ impl<S: errno::Source> Fd for S {}
 fn update<S: Fd + ?Sized, E: Flags, const RETRY: bool, const ENABLED: bool>(
     file: BorrowedFd<'_>,
 ) -> Result<(), E> {
-    let flags = raw::flags::<S, E, false, RETRY>(file, 0).map_err(E::failure::<false>)?;
+    let file = file.as_raw_fd();
+    let flags = sealed::flags::<S, E, false, RETRY>(file, 0).map_err(E::failure::<false>)?;
     let flags = if ENABLED {
         flags | E::BIT
     } else {
         flags & !E::BIT
     };
-    raw::flags::<S, E, true, RETRY>(file, flags).map_err(E::failure::<true>)?;
+    sealed::flags::<S, E, true, RETRY>(file, flags).map_err(E::failure::<true>)?;
     Ok(())
 }
 
@@ -89,9 +127,9 @@ fn set<S: Fd + ?Sized, E: From<Errno>, const COMMAND: libc::c_int, const RETRY: 
 ) -> Result<(), E> {
     const { assert!(COMMAND == libc::F_SETFD || COMMAND == libc::F_SETFL) };
     if COMMAND == libc::F_SETFD {
-        raw::flags::<S, crate::Cloexec, true, RETRY>(file, flags)?;
+        sealed::flags::<S, crate::Cloexec, true, RETRY>(file.as_raw_fd(), flags)?;
     } else {
-        raw::flags::<S, crate::Nonblock, true, RETRY>(file, flags)?;
+        sealed::flags::<S, crate::Nonblock, true, RETRY>(file.as_raw_fd(), flags)?;
     }
     Ok(())
 }

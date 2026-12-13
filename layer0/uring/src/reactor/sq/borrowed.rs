@@ -13,7 +13,7 @@ impl<'a> Borrowed<'a> {
         Self(entry, marker::PhantomData)
     }
 
-    pub(crate) fn user_data<T: complete::raw::Token>(self, token: T) -> sq::Submit<'a, T> {
+    pub(crate) fn user_data<T: complete::Token>(self, token: T) -> sq::Submit<'a, T> {
         self.0.bind(token)
     }
 }

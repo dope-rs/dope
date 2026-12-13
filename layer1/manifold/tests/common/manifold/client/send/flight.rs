@@ -1,6 +1,6 @@
 use dope_manifold::client::app::SendEvents;
 use dope_manifold::network::conn::egress::metadata::Queue;
-use std::cell::Cell;
+use std::{cell::Cell, net::SocketAddr, time::Duration};
 
 use dope_core::driver::{self, route::KeyTag};
 use dope_manifold::client::close::Request as _;
@@ -15,13 +15,14 @@ use dope_manifold::{
     },
     network::{conn::egress, wire},
 };
-use o3::{base::cell::region, buffer::storage::Shared, mem::slot};
+use o3::{alloc, base::cell::region, buffer::storage::Shared, mem::slot};
 
 use dope_test::harness::signals::{LocalGateRef, Progress as _};
 
 use crate::common::{
     contract::codec,
     manifold::client::{self, Case, Error::Send, send::Error},
+    scenario::case::Connector,
 };
 
 pub struct Flight<'a> {
@@ -34,6 +35,14 @@ pub struct Flight<'a> {
 }
 
 impl<'a> Flight<'a> {
+    pub fn connector(address: SocketAddr) -> Connector<1> {
+        Connector::new(address, Duration::from_secs(1), Duration::from_secs(1))
+    }
+
+    pub fn try_payload() -> Result<Shared, alloc::Exhausted> {
+        Shared::try_from(&mut vec![0; super::BYTES])
+    }
+
     pub fn new(
         payload: Shared,
         canceled: LocalGateRef<'a>,
@@ -157,10 +166,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Case<Flight
         _: &mut Option<conn::Transmit>,
         _: &mut driver::Local<'d>,
     ) {
-        if self.state.reason.get().is_none() {
-            self.state.reason.set(Some(*reason));
-        }
-        self.state.closed.hit();
+        super::record_close(self.state.reason, self.state.closed, reason);
     }
 }
 

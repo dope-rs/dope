@@ -1,12 +1,13 @@
+use dope_kqueue::table::change;
 use dope_sys::{
     Errno,
     io::reactor::ready,
-    table::change::{self, Filter},
+    table::change::{Filter, Index},
 };
 
 use crate::common::slots::{Slots, inputs::Missing};
 
-type Index = <Slots as change::raw::Slots>::Index;
+type Position = <Slots as change::Slots>::Index;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Failure {
@@ -16,7 +17,7 @@ pub enum Failure {
         filter: Filter,
         errno: Errno,
     },
-    Backing(change::Index<Index>),
+    Backing(Index<Position>),
     Missing(Missing),
     System(Errno),
 }
@@ -28,23 +29,25 @@ impl From<ready::Cause> for Failure {
 }
 
 impl ready::Failure for Failure {
-    type Index = Index;
+    type Index = Position;
     type Missing = Missing;
     type Operation = ();
 
     fn revoke(fd: usize, filter: Filter, errno: Errno) -> Self {
         Self::Revoke { fd, filter, errno }
     }
+
     fn missing((): (), cause: Missing) -> Self {
         Self::Missing(cause)
     }
+
     fn system((): (), errno: Errno) -> Self {
         Self::System(errno)
     }
 }
 
-impl From<change::Index<Index>> for Failure {
-    fn from(error: change::Index<Index>) -> Self {
+impl From<Index<Position>> for Failure {
+    fn from(error: Index<Position>) -> Self {
         Self::Backing(error)
     }
 }

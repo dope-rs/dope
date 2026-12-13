@@ -1,35 +1,64 @@
-use std::os::fd::OwnedFd;
+use std::os::fd::{FromRawFd, OwnedFd};
 
 use dope_sys::{
-    engine::ring,
-    io::{file, reactor::event::fault},
-    ring::cqe::outcome::Returned,
-    table::token::host,
+    Errno,
+    io::{
+        fd::Fd,
+        reactor::event::{Reclaimed, Report, fault, kind::Native},
+    },
 };
 
-use crate::ring::{Decoded, NativeFault, NativeKey, NativeSlot, parts::Parts};
-use dope_uring::Backend;
+use crate::{
+    Backend, Reported,
+    io::fd::access::Access,
+    ring::{
+        Decoded,
+        sealed::packet::{Opened, Rejected},
+    },
+};
 
-/// # Safety
-/// This completion uniquely owns its native descriptor result.
-pub(super) unsafe fn decode<const ACCEPT: bool, C, F, S, N, H, J>(
-    parts: &Parts<C, F>,
-) -> Decoded<OwnedFd, C, F, S, N, H, J>
-where
-    C: ring::Context,
-    NativeSlot<C>: TryFrom<u32>,
-    F: host::Flight<Key = NativeKey<C>, Fault = NativeFault<C, F, S, N, H, J>>,
-    F::Observation: for<'a> From<&'a dope_uring::Observed<C::Token>>,
-{
-    if ACCEPT {
-        if parts.raw.flags.meta().buffer().is_some() {
-            return Err(fault::Violation::Result);
-        }
-    } else {
-        parts.plain()?;
-    }
+pub(super) fn decode(origin: Opened) -> Decoded<OwnedFd> {
+    let result = origin
+        .outcome()
+        .bytes()
+        .map_err(fault::Violation::Outcome)?;
     // SAFETY: this is the original unconsumed native result.
-    unsafe { <Backend as file::raw::Completion>::open(parts.raw.outcome) }
-        .map_err(Returned::invalid)
-        .map_err(fault::Violation::Outcome)
+    Ok(match result {
+        Ok(value) => Ok(unsafe { OwnedFd::from_raw_fd(value.get() as i32) }),
+        Err(errno) => Err(errno),
+    })
+}
+
+pub(super) fn discard<'d>(
+    packet: Rejected<'_, 'd>,
+    fds: &Access<'d>,
+    report: &mut impl Report<Event = Reported>,
+) {
+    let echo = fault::Echo::new(packet.key());
+    let flow = packet.flow();
+    let event = match packet.producer() {
+        Some(Native::Open | Native::AcceptFd) => {
+            let Ok(Ok(file)) = packet.opened() else {
+                return;
+            };
+            Reclaimed::Open {
+                echo,
+                result: Ok(()),
+                close: Some(<Backend as Fd>::close::<Errno>(file)),
+                flow,
+            }
+        }
+        Some(Native::Accept) => {
+            let Ok(Ok(accepted)) = packet.accepting(fds) else {
+                return;
+            };
+            Reclaimed::Accept {
+                echo,
+                result: Ok(fds.abandon(accepted)),
+                flow,
+            }
+        }
+        _ => return,
+    };
+    report.report(event);
 }

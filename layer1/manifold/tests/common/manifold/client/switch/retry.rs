@@ -2,10 +2,11 @@ use crate::common::manifold::client::Case;
 use dope_manifold::client::{Destination, app::SendEvents};
 use dope_manifold::network::conn::egress::metadata::Queue;
 use dope_manifold::network::wire::terminal;
-use std::{cell::Cell, convert::Infallible, ops::ControlFlow, rc::Rc};
+use std::{cell::Cell, convert::Infallible, ops::ControlFlow, rc::Rc, task::Poll};
 
 use dope_core::driver::schedule::app::Work;
-use dope_core::driver::{self, route::KeyTag, schedule::ready};
+use dope_core::driver::{self, route::KeyTag};
+use dope_core::executor::root;
 use dope_manifold::client::close::Request as _;
 use dope_manifold::{
     app::receive,
@@ -20,7 +21,7 @@ use dope_manifold::{
     },
     network::{conn::egress, wire},
 };
-use dope_test::harness::signals;
+use dope_test::harness::{peer, signals};
 use o3::{
     base::cell::region,
     buffer::{resident, storage::Shared},
@@ -30,21 +31,21 @@ use o3::{
 use crate::common::manifold::client::{
     self,
     Error::Switch,
-    switch::{Error, decode::Decode, terminal::queued},
+    switch::{Error, barrier::Output, decode::Decode, terminal::queued},
 };
 
 pub struct Retry<'d> {
     pub(crate) decode: Decode,
-    pub(crate) target: Rc<Cell<Option<ready::Target<'d>>>>,
-    pub(crate) suffix: Rc<Cell<*const u8>>,
-    pub(crate) tries: Rc<Cell<usize>>,
-    pub(crate) released: Rc<Cell<bool>>,
+    pub(crate) suffix: *const u8,
     pub(crate) closing: bool,
-    pub(crate) stages: Stages,
+    pub(crate) stages: Rc<Stages<'d>>,
 }
 
-pub struct Stages {
-    pub(crate) input: Rc<Cell<Option<session::Input>>>,
+#[derive(Default)]
+pub struct Stages<'d> {
+    pub(crate) output: Output<'d, Option<session::Input>>,
+    pub(crate) tries: Cell<usize>,
+    pub(crate) released: Cell<bool>,
     pub(crate) blocked: signals::Gate,
     pub(crate) commit: signals::Gate,
     pub(crate) cleared: signals::Gate,
@@ -54,7 +55,7 @@ pub struct Stages {
 
 impl Case<Retry<'_>> {
     fn check(&self) {
-        let tried = self.state.tries.get();
+        let tried = self.state.stages.tries.get();
         let limit = if self.state.closing {
             1
         } else {
@@ -71,9 +72,10 @@ impl Case<Retry<'_>> {
 
 impl<'d> app::Prepare<'d, (), Shared> for &mut Case<Retry<'d>> {
     fn prepare(self, out: app::Output<'_, 'd, (), Shared>) {
-        self.state.stages.input.set(Some(out.input));
+        let output = &self.state.stages.output;
+        output.input.set(Some(out.input));
         self.audit
-            .prepared(self.state.target.get().is_some(), &out.queue);
+            .prepared(output.target.get().is_some(), &out.queue);
     }
 }
 
@@ -206,12 +208,13 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W> for Case<Retry<'
         close: &conn::Closing,
         _: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
-        if self.state.tries.get() != 0 && !self.state.released.get() {
-            *input.parts().3 = response::raw::Pending::InputBlocked;
+        let stages = &self.state.stages;
+        let attempt = stages.tries.get();
+        if attempt != 0 && !stages.released.get() {
+            *input.parts().3 = response::Pending::InputBlocked;
             return Ok(false);
         }
-        let duplex = self.state.stages.terminal.is_some()
-            && self.state.tries.get() == self.state.decode.attempts.get();
+        let duplex = stages.terminal.is_some() && attempt == self.state.decode.attempts.get();
         if !input.next(work, duplex)? {
             return Ok(false);
         }
@@ -226,26 +229,25 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W> for Case<Retry<'
             Ok(parsed) => parsed,
             Err(partial) => return partial.resume(input, close, &self.audit),
         };
-        let attempt = self.state.tries.get();
-        self.state.tries.set(attempt + 1);
+        stages.tries.set(attempt + 1);
         if attempt == 0 {
-            self.state.suffix.set(head.suffix);
-            self.state.stages.blocked.hit();
+            self.state.suffix = head.suffix;
+            stages.blocked.hit();
             if self.state.closing {
                 close.request(close::Directive::cut_final(close::Reason::Protocol));
             }
             drop(selected);
-            *input.direct() = response::raw::Pending::InputBlocked;
+            *input.direct() = response::Pending::InputBlocked;
             return Ok(false);
         }
-        if attempt == 1 && head.suffix != self.state.suffix.get() {
+        if attempt == 1 && head.suffix != self.state.suffix {
             self.audit.faults.record(Switch(Error::Suffix {
                 actual: head.suffix,
-                expected: self.state.suffix.get(),
+                expected: self.state.suffix,
             }));
         }
-        self.state.stages.commit.hit();
-        if let Some(terminal) = &self.state.stages.terminal {
+        stages.commit.hit();
+        if let Some(terminal) = &stages.terminal {
             terminal.events.record(queued::Event::Input);
         }
         selected.commit();
@@ -262,17 +264,14 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W> for Case<Retry<'
         close: &impl close::Request,
         _: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
-        Ok(self
-            .state
-            .decode
-            .finish(input, work, close, &self.audit)
-            .is_ready())
+        let poll = self.state.decode.finish(input, work, close, &self.audit);
+        Ok(poll.is_ready())
     }
 }
 
 impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Connected<'w, 'd, W> for Case<Retry<'d>> {
     fn register(&self, active: &conn::Activation<'_, 'd, KeyTag<0>>) -> app::Admission {
-        self.state.target.set(Some(active.ready()));
+        self.state.stages.output.target.set(Some(active.ready()));
         app::Admission::Attached
     }
 
@@ -284,9 +283,33 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Connected<'w, 'd, W> for Case<Retry<'d
         _: Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) {
-        let (_, _, _, ready) = active.into_parts();
-        if self.state.target.get() != Some(ready) {
-            self.audit.faults.record(Switch(Error::TargetMismatch));
+        self.audit
+            .connected(self.state.stages.output.target.get(), active.ready());
+    }
+}
+
+pub struct Suffix<'a> {
+    pub(crate) stream: &'a peer::Stream<'a>,
+    pub(crate) rest: &'a [u8],
+}
+
+impl<'d> root::Root<'d> for Suffix<'_> {
+    const ADMITTED: bool = true;
+    type Output = Result<(), peer::Error>;
+    fn poll(call: root::Context<'_, 'd, Self>) -> Poll<Self::Output> {
+        let (this, target, _, _) = call.into_parts();
+        let this = this.get_mut();
+        match this.stream.write(this.rest) {
+            Ok(0) => return Poll::Ready(Err(peer::Error::WriteZero)),
+            Ok(count) => this.rest = &this.rest[count..],
+            Err(peer::Error::Syscall(error)) if error.is_block() || error.is_intr() => {}
+            Err(error) => return Poll::Ready(Err(error)),
+        }
+        if this.rest.is_empty() {
+            Poll::Ready(Ok(()))
+        } else {
+            target.wake();
+            Poll::Pending
         }
     }
 }

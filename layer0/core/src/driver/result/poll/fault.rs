@@ -1,15 +1,11 @@
 use std::mem;
 
-use dope_sys::io::reactor::{
-    complete,
-    event::fault::{Dispatch, Echo, Raw, Subject},
-};
+use dope_sys::io::reactor::event::fault::{Dispatch, Echo, Raw, Subject};
 
 use crate::{
-    Backend, Engine,
+    Observed,
     driver::{
         receive,
-        result::poll,
         retained::flight,
         route::{self, indices::SlotIndex},
     },
@@ -17,13 +13,10 @@ use crate::{
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 #[repr(transparent)]
-pub struct Observation(<Backend as poll::Native>::Observation);
+pub struct Observation(Observed);
 
-impl<O: Copy> From<&O> for Observation
-where
-    Engine: complete::Observe<Observation = O>,
-{
-    fn from(observed: &O) -> Self {
+impl From<&Observed> for Observation {
+    fn from(observed: &Observed) -> Self {
         Self(*observed)
     }
 }

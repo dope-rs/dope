@@ -4,7 +4,24 @@ use crate::Errno;
 
 pub mod flags;
 pub mod message;
-pub mod raw;
+mod sealed;
+pub(in crate::io::reactor) use sealed::Sealed;
+
+pub trait Token: Copy + Eq + Sealed {
+    fn encode(self) -> u64;
+
+    fn decode(raw: u64) -> Self;
+}
+
+impl Token for u64 {
+    fn encode(self) -> u64 {
+        self
+    }
+
+    fn decode(raw: u64) -> Self {
+        raw
+    }
+}
 
 /// Preserves the typed inputs of an emulated completion before rejection.
 pub trait Capture<E, S, F>: Sized {
@@ -24,6 +41,18 @@ pub enum Decode<V, I> {
 pub enum Dequeued<E> {
     Emit(E),
     Reclaim(E),
+}
+
+impl<E> Dequeued<E> {
+    pub fn into_inner(self) -> E {
+        match self {
+            Self::Emit(value) | Self::Reclaim(value) => value,
+        }
+    }
+
+    pub fn into_value<T: From<E>>(self) -> T {
+        self.into_inner().into()
+    }
 }
 
 pub trait Event {

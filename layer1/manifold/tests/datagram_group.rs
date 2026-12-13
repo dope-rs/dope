@@ -1,3 +1,4 @@
+use dope_core::executor::root::Runner as _;
 use dope_core::executor::session::PROPAGATE;
 use {
     dope_core::dope_sys::io::reactor::{complete::flags::Flow, event::Reclaimed},
@@ -19,12 +20,12 @@ use dope_core::executor::{drive, session};
 use dope_manifold::network::datagram::{group::Plan, plan::Config, send::Outcome};
 use dope_test::harness::Executor;
 use dope_test::{
-    fibers,
     harness::{
         peer::{self, udp},
         signals::{Gate, Progress as _},
     },
     reclaim::{Events, Matches as _, Reports},
+    turn,
 };
 use o3::buffer::pool;
 
@@ -49,6 +50,7 @@ fn routes_work_budget() {
         let mut sink = group::Report {
             reports: &mut reports,
             dropped: &dropped,
+            pool: None,
         };
         Executor((), runtime.config())
             .try_run(&mut sink, |scope, domains, seed| {
@@ -65,15 +67,18 @@ fn routes_work_budget() {
                         errors: &errors,
                     },
                     group::Case::Forward,
-                    sent.clone(),
-                    dropped.clone(),
+                    (sent.clone(), dropped.clone()),
                     scope.driver(),
                     common::route(seed),
                     domains,
                 )
                 .expect("group bind");
-                let front = endpoint.local_addr(SlotIndex::ZERO).expect("front socket");
+                let front = endpoint
+                    .sockets()
+                    .local_addr(SlotIndex::ZERO)
+                    .expect("front socket");
                 let member = endpoint
+                    .sockets()
                     .local_addr(SlotIndex::fixed::<1>())
                     .expect("member socket");
                 assert_ne!(front, member);
@@ -82,46 +87,33 @@ fn routes_work_budget() {
                 }
                 let result = PROPAGATE.run(scope, endpoint, Duration::from_secs(2), |app| {
                     let mut bytes = [0; 8];
-                    for _ in 0..4 {
-                        let result = app.drive(
-                            Duration::from_secs(2),
-                            group::Read {
-                                socket: &upstream,
-                                bytes: &mut bytes,
-                                credits,
-                            },
-                        );
-                        assert_eq!(errors.take(), []);
-                        let (length, source, left) = result
-                            .expect("forward under bounded credits")
-                            .expect("upstream receives");
-                        assert_eq!(
-                            (&bytes[..length], source, left),
-                            (&[1, 2][..], member, credits.get())
-                        );
+                    for (socket, address, expected) in
+                        [(&upstream, member, [1, 2]), (&client, front, [3, 4])]
+                    {
+                        if address == front {
+                            for _ in 0..4 {
+                                upstream.send_to(&expected, member).expect("reply burst");
+                            }
+                        }
+                        for _ in 0..4 {
+                            let result = app.run_turns(
+                                Duration::from_secs(2),
+                                group::Read {
+                                    socket,
+                                    bytes: &mut bytes,
+                                    credits,
+                                },
+                            );
+                            assert_eq!(errors.take(), []);
+                            let (length, source, left) =
+                                result.expect("bounded credits").expect("datagram received");
+                            assert_eq!(
+                                (&bytes[..length], source, left),
+                                (&expected[..], address, credits.get())
+                            );
+                        }
                     }
-                    for _ in 0..4 {
-                        upstream.send_to(&[3, 4], member).expect("reply burst");
-                    }
-                    for _ in 0..4 {
-                        let result = app.drive(
-                            Duration::from_secs(2),
-                            group::Read {
-                                socket: &client,
-                                bytes: &mut bytes,
-                                credits,
-                            },
-                        );
-                        assert_eq!(errors.take(), []);
-                        let (length, source, left) = result
-                            .expect("reply under bounded credits")
-                            .expect("client receives");
-                        assert_eq!(
-                            (&bytes[..length], source, left),
-                            (&[3, 4][..], front, credits.get())
-                        );
-                    }
-                    let progress = fibers::TEST.try_wait(app, &sent, 8);
+                    let progress = turn::TEST.try_wait(app, &sent, 8);
                     assert_eq!(errors.take(), []);
                     progress.expect("send completions");
                 });
@@ -177,19 +169,24 @@ fn admission_keeps_owner() {
                         pending,
                         slot,
                     },
-                    sent.clone(),
-                    dropped.clone(),
+                    (sent.clone(), dropped.clone()),
                     scope.driver(),
                     common::route(seed),
                     domains,
                 )
                 .expect("group bind");
-                let front = endpoint.local_addr(SlotIndex::ZERO).expect("front socket");
-                let outgoing = endpoint.local_addr(slot).expect("selected socket");
+                let front = endpoint
+                    .sockets()
+                    .local_addr(SlotIndex::ZERO)
+                    .expect("front socket");
+                let outgoing = endpoint
+                    .sockets()
+                    .local_addr(slot)
+                    .expect("selected socket");
                 client.send_to(&[1, 2], front).expect("request");
                 let result = PROPAGATE.run(scope, endpoint, Duration::from_secs(2), |app| {
                     let mut bytes = [0; 8];
-                    let result = app.drive(
+                    let result = app.run_turns(
                         Duration::from_secs(2),
                         group::Read {
                             socket: &client,
@@ -201,7 +198,7 @@ fn admission_keeps_owner() {
                     let (length, source, _) =
                         result.expect("pooled forwarding").expect("client receives");
                     assert_eq!((&bytes[..length], source), (&[9, 1, 2][..], outgoing));
-                    let progress = fibers::TEST.try_wait(app, &sent, 1);
+                    let progress = turn::TEST.try_wait(app, &sent, 1);
                     assert_eq!(errors.take(), []);
                     progress.expect("pooled completion");
                 });
@@ -248,17 +245,19 @@ fn reports_native_failure() {
                     pool: &pool,
                     outcomes: &outcomes,
                 },
-                sent.clone(),
-                dropped.clone(),
+                (sent.clone(), dropped.clone()),
                 scope.driver(),
                 common::route(seed),
                 domains,
             )
             .expect("IPv4 group bind");
-            let front = endpoint.local_addr(SlotIndex::ZERO).expect("front socket");
+            let front = endpoint
+                .sockets()
+                .local_addr(SlotIndex::ZERO)
+                .expect("front socket");
             client.send_to(&[1], front).expect("request");
             let result = PROPAGATE.run(scope, endpoint, Duration::from_secs(2), |app| {
-                let progress = fibers::TEST.try_wait(app, &sent, 2);
+                let progress = turn::TEST.try_wait(app, &sent, 2);
                 assert_eq!(errors.take(), []);
                 progress.expect("native send failure");
             });
@@ -285,10 +284,10 @@ fn forced_finish_retains() {
     let dropped = Gate::new();
     let runtime = Runtime::quic::<64, 2048>();
     let mut reports = Reports::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-    let mut sink = group::PooledReport {
+    let mut sink = group::Report {
         reports: &mut reports,
         dropped: &dropped,
-        pool: &pool,
+        pool: Some(&pool),
     };
     Executor((), runtime.config())
         .try_run(&mut sink, |scope, domains, seed| {
@@ -304,17 +303,19 @@ fn forced_finish_retains() {
                     errors: &errors,
                 },
                 group::Case::Forced { pool: &pool },
-                sent.clone(),
-                dropped.clone(),
+                (sent.clone(), dropped.clone()),
                 scope.driver(),
                 common::route(seed),
                 domains,
             )
             .expect("group bind");
-            let front = endpoint.local_addr(SlotIndex::ZERO).expect("front socket");
+            let front = endpoint
+                .sockets()
+                .local_addr(SlotIndex::ZERO)
+                .expect("front socket");
             client.send_to(&[1, 2], front).expect("request owner");
             let result = PROPAGATE.run(scope, endpoint, Duration::ZERO, |app| {
-                let progress = fibers::TEST.try_wait(app, &received, 1);
+                let progress = turn::TEST.try_wait(app, &received, 1);
                 assert_eq!(errors.take(), []);
                 progress.expect("forward admission");
             });

@@ -13,15 +13,16 @@ use dope_core::driver::{
     },
     schedule::clock,
 };
-use o3::{base::marker::ThreadBound, depot};
+use o3::base::marker::ThreadBound;
 
-use crate::network::conn::oneshot::Cancellation;
+use crate::network::conn::oneshot::{Cancellation, Index};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(C)]
-pub(super) struct Index {
-    projected: bounds::Index,
-    invariant: ThreadBound,
+fn projected(index: bounds::Index) -> Index {
+    Index {
+        local: index.local().index().position(),
+        physical: index.physical().index().position(),
+        thread: ThreadBound::NEW,
+    }
 }
 
 pub(super) struct Routes<'d, ID: Identity> {
@@ -93,30 +94,6 @@ impl Ord for Due<'_> {
     }
 }
 
-impl Index {
-    const fn new(inner: bounds::Index) -> Self {
-        Self {
-            projected: inner,
-            invariant: ThreadBound::NEW,
-        }
-    }
-
-    pub(super) const fn local(self) -> indices::SlotIndex {
-        self.projected.local()
-    }
-
-    const fn physical(self) -> indices::SlotIndex {
-        self.projected.physical()
-    }
-}
-
-// SAFETY: the immutable projection preserves the complete identity and local position.
-unsafe impl depot::raw::Address for Index {
-    fn index(self) -> usize {
-        self.local().index().get() as usize
-    }
-}
-
 impl<'d, ID: Identity> Routes<'d, ID> {
     pub(super) fn try_new(
         base: indices::Edge,
@@ -133,11 +110,11 @@ impl<'d, ID: Identity> Routes<'d, ID> {
     }
 
     pub(super) fn try_index(&self, local: indices::SlotIndex) -> Result<Index, bounds::Excluded> {
-        Ok(Index::new(self.segment.try_index(local)?))
+        Ok(projected(self.segment.try_index(local)?))
     }
 
     pub(super) fn indices(&self) -> impl Iterator<Item = Index> {
-        self.segment.indices().map(Index::new)
+        self.segment.indices().map(projected)
     }
 
     pub(super) const fn bind(&self, index: Index, epoch: Epoch) -> Local<'d, ID> {
@@ -153,17 +130,18 @@ impl<'d, ID: Identity> Routes<'d, ID> {
         target: route::Erased<'d, C, impl route::Selection>,
     ) -> Option<Index> {
         let parts = self.space.parse(target).ok()?.parts();
-        self.segment.offset(parts.slot()).ok().map(Index::new)
+        self.segment.offset(parts.slot()).ok().map(projected)
     }
 }
 
 impl<'d, ID: Identity> Local<'d, ID> {
-    pub(super) const fn parts(self) -> table::Parts<ID> {
-        table::Parts::new(self.index.local(), self.epoch)
+    pub(super) fn parts(self) -> table::Parts<ID> {
+        table::Parts::new(self.index.local.into_index().into(), self.epoch)
     }
 
-    pub(super) const fn physical(self) -> route::Target<'d, ID> {
-        self.space.bind(self.index.physical(), self.epoch)
+    pub(super) fn physical(self) -> route::Target<'d, ID> {
+        self.space
+            .bind(self.index.physical.into_index().into(), self.epoch)
     }
 
     pub(super) const fn index(self) -> Index {

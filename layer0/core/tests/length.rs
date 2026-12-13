@@ -1,13 +1,10 @@
 use dope_core::io::fs;
 
 #[test]
-fn preserves_rejected() {
+fn signed_limits() {
     assert!(fs::Len::try_from(i64::MIN).is_err());
-}
-
-#[test]
-fn seals_valid_length() {
-    let observed = fs::Len::try_from(i64::MAX);
-
-    assert!(observed == Ok(fs::Len::fixed::<{ i64::MAX as u64 }>()));
+    assert_eq!(
+        fs::Len::try_from(i64::MAX),
+        Ok(fs::Len::fixed::<{ i64::MAX as u64 }>())
+    );
 }

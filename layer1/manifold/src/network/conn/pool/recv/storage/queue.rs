@@ -8,7 +8,7 @@ use pool::Front;
 use crate::network::conn::event;
 
 pub trait Ops<'lane, 'd: 'lane, R: 'lane = ()> {
-    fn events(&mut self) -> Option<&mut pool::raw::Lane<'lane, event::Completion<'d, R>>> {
+    fn events(&mut self) -> Option<&mut pool::Lane<'lane, event::Completion<'d, R>>> {
         None
     }
 
@@ -47,8 +47,8 @@ pub trait Ops<'lane, 'd: 'lane, R: 'lane = ()> {
 
 impl<'a, 'd: 'a, R: 'a> Ops<'a, 'd, R> for &'a mut () {}
 
-impl<'a, 'd: 'a, R: 'a> Ops<'a, 'd, R> for pool::raw::Lane<'a, event::Completion<'d, R>> {
-    fn events(&mut self) -> Option<&mut pool::raw::Lane<'a, event::Completion<'d, R>>> {
+impl<'a, 'd: 'a, R: 'a> Ops<'a, 'd, R> for pool::Lane<'a, event::Completion<'d, R>> {
+    fn events(&mut self) -> Option<&mut pool::Lane<'a, event::Completion<'d, R>>> {
         Some(self)
     }
 

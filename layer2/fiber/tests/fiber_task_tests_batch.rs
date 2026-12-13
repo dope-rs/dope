@@ -1,28 +1,25 @@
-use dope_test::{fibers::Harness, harness::Executor};
+use dope_test::{harness::Executor, turn::Harness};
 use std::{cell::Cell, pin::pin, rc::Rc, task::Poll};
 
 use dope::core::driver::{
-    route::{KeyTag, indices::SlotIndex},
     schedule::{
         self,
-        ready::{Readiness, task::pool},
+        app::PollResult,
+        ready::{Readiness, node::pool},
     },
     settings::Config,
 };
-use dope::core::executor::task::{
-    Ready, Task,
-    context::{Context, PollResult, wake::RootWaker},
-};
 use dope::manifold::timing::Throughput;
+use dope_fiber::task::{Ready, Task, context::Context, context::wake::RootWaker};
 use dope_test::{alloc, alloc::Tracker};
-use o3::base::num::Epoch;
+use o3::depot::array;
 
 use crate::common::storage::stores::DropOutput;
 pub mod common;
 
 use core::array::from_fn;
 
-use dope::core::executor::task::batch::{Join, Pool};
+use dope_fiber::task::{batch::Join, batch::Pool};
 
 use crate::common::schedule::tasks::fixtures::*;
 
@@ -38,28 +35,21 @@ fn indexed_construction() {
             let driver = context.context();
             let root = Harness::try_root(driver.driver_ref()).expect("ready slot");
             let target = root.target();
-            let pool = Pool::<8>::try_new(RootWaker::from(target));
-            let mut pool = (pool).expect("indexed batch pool");
+            let mut pool = Pool::<8>::try_new(RootWaker::from(target)).expect("indexed batch pool");
             let mut calls = 0;
-            let (poll, activity) = Tracker::usage(|| {
+            let poll = Tracker::no_alloc(|| {
                 let mut batch = pin!(Task::new(Join::from_fn(&mut pool, |index| {
-                    assert_eq!(index.get(), calls);
+                    let position = array::raw::BitIndex::index(index);
+                    assert_eq!(position, calls);
                     calls += 1;
-                    Ready::new(index.get())
+                    Ready::new(position)
                 })));
-                {
-                    let mut context = Context::new(target, turn.turn().app(), &mut *driver);
-                    Polled::polled(context.try_poll(batch.as_mut())).expect("poll budget")
-                }
+                Context::new(target, turn.turn().app(), driver).try_poll(batch.as_mut())
             });
             assert_eq!(calls, 8);
-            assert_eq!(activity, (0, 0));
-            let outputs = match poll {
-                Poll::Ready(outputs) => Some(outputs),
-                _ => None,
-            }
-            .expect("ready batch remained pending");
-            let outputs = (outputs).expect("indexed batch");
+            let PollResult::Polled(Poll::Ready(Ok(outputs))) = poll else {
+                panic!("indexed batch");
+            };
             assert!(outputs.eq(0..8));
 
             let drops = Rc::new(Cell::new(0));
@@ -93,36 +83,28 @@ fn construction_has_ceiling() {
             let root = Harness::try_root(driver.driver_ref()).expect("ready slot");
             let parent = RootWaker::from(root.target());
 
-            let (inline, (allocs, bytes)) = Tracker::usage(|| Pool::<8>::try_new(parent));
-            assert_eq!((allocs, bytes), (0, 0));
-            let mut inline = (inline).expect("inline batch pool");
-            let ((), (allocs, _)) = Tracker::usage(|| {
+            let mut inline =
+                Tracker::no_alloc(|| Pool::<8>::try_new(parent)).expect("inline batch pool");
+            Tracker::no_alloc(|| {
                 let mut batch =
                     Join::<Ready<()>, 8>::from_array(&mut inline, from_fn(|_| Ready::new(())));
                 assert!(batch.try_push(Ready::new(())).is_err());
             });
-            assert_eq!(allocs, 0);
-
-            let (medium, (allocs, _)) = Tracker::usage(|| Pool::<40>::try_new(parent));
-            assert_eq!(allocs, 0);
-            let mut medium = (medium).expect("medium batch pool");
-            let ((), (allocs, _)) = Tracker::usage(|| {
+            let mut medium =
+                Tracker::no_alloc(|| Pool::<40>::try_new(parent)).expect("medium batch pool");
+            Tracker::no_alloc(|| {
                 let mut batch = Join::<Ready<()>, 40>::new(&mut medium);
                 for _ in 0..40 {
                     assert!(batch.try_push(Ready::new(())).is_ok());
                 }
                 assert!(batch.try_push(Ready::new(())).is_err());
             });
-            assert_eq!(allocs, 0);
-
-            let (large, (allocs, _)) = Tracker::usage(|| Pool::<512>::try_new(parent));
-            assert_eq!(allocs, 0);
-            let mut large = (large).expect("largest batch pool");
-            let ((), (allocs, _)) = Tracker::usage(|| {
+            let mut large =
+                Tracker::no_alloc(|| Pool::<512>::try_new(parent)).expect("largest batch pool");
+            Tracker::no_alloc(|| {
                 let mut batch = Join::<Ready<()>, 512>::new(&mut large);
                 assert!(batch.try_push(Ready::new(())).is_ok());
             });
-            assert_eq!(allocs, 0);
         })
         .expect("native lifecycle");
 }
@@ -139,41 +121,29 @@ fn batches_share_ceiling() {
 
             let root = Harness::try_root(driver.driver_ref()).expect("ready slot");
             let target = root.target();
-            let polls = Rc::new(Cell::new(0));
-            let domain = Pool::<WIDTH>::try_new(RootWaker::from(target));
-            let mut domain = (domain).expect("batch pool");
-
-            {
-                let mut context = Context::new(target, turn.turn().app(), &mut *driver);
-                Tracker::no_alloc(|| {
-                    for _ in 0..BATCHES {
-                        let fibers = from_fn(|index| Probe {
-                            polls: Rc::clone(&polls),
-                            ready: [true; WIDTH][index],
-                        });
-                        let mut batch =
-                            pin!(Task::new(Join::<_, WIDTH>::from_array(&mut domain, fibers)));
-                        assert!(
-                            Polled::polled(context.try_poll(batch.as_mut()))
-                                .expect("poll budget")
-                                .is_ready()
-                        );
-                    }
-                });
-                assert_eq!(polls.get(), BATCHES * WIDTH);
-
-                let fibers = from_fn(|index| Probe {
-                    polls: Rc::clone(&polls),
-                    ready: [true; WIDTH][index],
-                });
-                let mut blocked =
-                    pin!(Task::new(Join::<_, WIDTH>::from_array(&mut domain, fibers)));
-                assert!(matches!(
-                    context.try_poll(blocked.as_mut()),
-                    PollResult::Exhausted
-                ));
-                assert_eq!(polls.get(), schedule::LIMIT);
+            let polls = Cell::new(0);
+            let probe = Probe {
+                polls: &polls,
+                ready: &Cell::new(Some(1_usize)),
             };
+            let mut domain = Pool::<WIDTH>::try_new(target.into()).expect("batch pool");
+            let mut context = Context::new(target, turn.turn().app(), driver);
+            Tracker::no_alloc(|| {
+                for _ in 0..BATCHES {
+                    let mut batch = pin!(Task::new(Join::from_array(&mut domain, [probe; WIDTH])));
+                    assert!(matches!(
+                        context.try_poll(batch.as_mut()),
+                        PollResult::Polled(Poll::Ready(Ok(_)))
+                    ));
+                }
+            });
+            assert_eq!(polls.get(), BATCHES * WIDTH);
+            let mut blocked = pin!(Task::new(Join::from_array(&mut domain, [probe; WIDTH])));
+            assert!(matches!(
+                context.try_poll(blocked.as_mut()),
+                PollResult::Exhausted
+            ));
+            assert_eq!(polls.get(), schedule::LIMIT);
         })
         .expect("native lifecycle");
 }
@@ -185,20 +155,8 @@ fn idle_retargets_root() {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
-            let core = driver.driver_ref();
-            let targets = core.targets::<KeyTag<0>>();
-            let first = core
-                .ready()
-                .make_slot(targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch());
-            let first = (first).expect("first root slot");
-            let second = core.ready().make_slot(
-                targets
-                    .bind(SlotIndex::from(1_u16), Epoch::INITIAL)
-                    .dispatch(),
-            );
-            let second = (second).expect("second root slot");
-            let domain = Pool::<1>::try_new(RootWaker::from(first.target()));
-            let mut domain = (domain).expect("batch pool");
+            let [first, second] = driver.driver_ref().try_roots().expect("root slots");
+            let mut domain = Pool::<1>::try_new(first.target().into()).expect("batch pool");
 
             {
                 let mut context = Context::new(first.target(), turn.turn().app(), &mut *driver);
@@ -206,11 +164,10 @@ fn idle_retargets_root() {
                     &mut domain,
                     [Ready::new(())]
                 )));
-                assert!(
-                    Polled::polled(context.try_poll(batch.as_mut()))
-                        .expect("poll budget")
-                        .is_ready()
-                );
+                assert!(matches!(
+                    context.try_poll(batch.as_mut()),
+                    PollResult::Polled(Poll::Ready(Ok(_)))
+                ));
             };
 
             let wake = Rc::new(Cell::new(None));
@@ -222,15 +179,11 @@ fn idle_retargets_root() {
                     wake: Rc::clone(&wake),
                 }],
             )));
-            assert!({
-                let mut context = Context::new(second.target(), turn.turn().app(), &mut *driver);
-                Polled::polled(context.try_poll(batch.as_mut()))
-                    .expect("poll budget")
-                    .is_pending()
-            });
-            let wake = wake.take();
-            let wake = (wake).expect("child wake");
-            wake.wake();
+            assert!(matches!(
+                Context::new(second.target(), turn.turn().app(), driver).try_poll(batch.as_mut()),
+                PollResult::Polled(Poll::Pending)
+            ));
+            wake.take().expect("child wake").wake();
 
             assert!(matches!(first.take(), Readiness::Idle));
             assert!(matches!(second.take(), Readiness::Ready));
@@ -250,18 +203,14 @@ fn nested_wake_reaches_root() {
             let target = root.target();
             let mut inner = Pool::<1>::try_new(RootWaker::from(target)).expect("inner pool");
             let mut outer = Pool::<1>::try_new(RootWaker::from(target)).expect("outer pool");
-            let wake = Rc::new(Cell::new(None));
-            let polls = Rc::new(Cell::new(0));
-            let drops = Rc::new(Cell::new(0));
-            let ready = Rc::new(Cell::new(false));
+            let state = Capture::default();
+            let ready = Cell::new(false);
             let mut child = Join::new(&mut inner);
             assert!(
                 child
                     .try_push(CaptureReady {
-                        wake: Rc::clone(&wake),
-                        polls: Rc::clone(&polls),
-                        drops: Rc::clone(&drops),
-                        ready: Rc::clone(&ready),
+                        state: &state,
+                        ready: &ready,
                         output: 7,
                     })
                     .is_ok()
@@ -269,24 +218,18 @@ fn nested_wake_reaches_root() {
             let mut batch = pin!(Task::new(Join::from_array(&mut outer, [child],)));
             {
                 let mut context = Context::new(target, turn.turn().app(), &mut *driver);
-                assert!(
-                    Polled::polled(context.try_poll(batch.as_mut()))
-                        .expect("poll budget")
-                        .is_pending()
-                );
-                assert_eq!(polls.get(), 1);
-                wake.take().expect("first leaf wake").wake();
-                assert!(matches!(root.take(), Readiness::Ready));
-                assert!(
-                    Polled::polled(context.try_poll(batch.as_mut()))
-                        .expect("poll budget")
-                        .is_pending()
-                );
-                ready.set(true);
-                wake.take().expect("leaf wake").wake();
-                assert!(matches!(root.take(), Readiness::Ready));
-                let Poll::Ready(Ok(mut output)) =
-                    Polled::polled(context.try_poll(batch.as_mut())).expect("poll budget")
+                for polls in 1..=2 {
+                    assert!(matches!(
+                        context.try_poll(batch.as_mut()),
+                        PollResult::Polled(Poll::Pending)
+                    ));
+                    assert_eq!(state.polls.get(), polls);
+                    ready.set(polls == 2);
+                    state.wake.take().expect("leaf wake").wake();
+                    assert!(matches!(root.take(), Readiness::Ready));
+                }
+                let PollResult::Polled(Poll::Ready(Ok(mut output))) =
+                    context.try_poll(batch.as_mut())
                 else {
                     panic!("late leaf wake did not reach nested batch");
                 };
@@ -298,14 +241,14 @@ fn nested_wake_reaches_root() {
                         .eq([7])
                 );
             };
-            assert_eq!((polls.get(), drops.get()), (3, 1));
+            assert_eq!((state.polls.get(), state.drops.get()), (3, 1));
         })
         .expect("native lifecycle");
 }
 
 #[test]
 fn rejects_foreign_wake() {
-    use dope::core::executor::task::PollFn;
+    use dope_fiber::task::PollFn;
     use std::{mem, pin::Pin};
 
     Executor((), Config::for_profile::<Throughput>())
@@ -358,23 +301,14 @@ fn rejects_foreign_wake() {
 
 #[test]
 fn changed_root_reclaims() {
-    use dope::core::executor::task::batch::{Error, RootError};
+    use dope_fiber::task::{batch::Error, batch::RootError};
 
     Executor((), Config::for_profile::<Throughput>())
         .try_clean::<()>(|session, (), _| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
-            let core = driver.driver_ref();
-            let roots = from_fn::<_, 2, _>(|index| {
-                core.ready()
-                    .make_slot(
-                        core.targets::<KeyTag<0>>()
-                            .bind(SlotIndex::from(index as u16), Epoch::INITIAL)
-                            .dispatch(),
-                    )
-                    .expect("root slot")
-            });
+            let roots = driver.driver_ref().try_roots().expect("root slots");
             let targets = roots.each_ref().map(|root| root.target());
             let ids = targets.map(|target| {
                 pool::Root::try_new(target.into())
@@ -382,48 +316,39 @@ fn changed_root_reclaims() {
                     .id()
             });
             let mut pool = Pool::<1>::try_new(RootWaker::from(targets[0])).expect("batch pool");
-            let wake = Rc::new(Cell::new(None));
-            let polls = Rc::new(Cell::new(0));
-            let drops = Rc::new(Cell::new(0));
+            let state = Capture::default();
+            let ready = Cell::new(false);
             {
                 let mut batch = pin!(Task::new(Join::from_array(
                     &mut pool,
                     [CaptureReady {
-                        wake: Rc::clone(&wake),
-                        drops: Rc::clone(&drops),
-                        polls: Rc::clone(&polls),
-                        ready: Rc::new(Cell::new(false)),
+                        state: &state,
+                        ready: &ready,
                         output: 0,
                     }],
                 )));
                 for (index, target) in targets.into_iter().enumerate() {
-                    let poll = {
-                        let mut context = Context::new(target, turn.turn().app(), &mut *driver);
-                        Polled::polled(context.try_poll(batch.as_mut())).expect("poll budget")
-                    };
+                    let poll = Context::new(target, turn.turn().app(), driver).try_poll(batch.as_mut());
                     if index == 0 {
-                        assert!(poll.is_pending());
+                        assert!(matches!(poll, PollResult::Polled(Poll::Pending)));
                     } else {
                         assert!(matches!(
                             poll,
-                            Poll::Ready(Err(Error::Root(RootError::Changed { active, observed })))
+                            PollResult::Polled(Poll::Ready(Err(Error::Root(RootError::Changed { active, observed }))))
                                 if [active, observed] == ids
                         ));
                     }
                 }
             }
-            assert_eq!((polls.get(), drops.get()), (1, 1));
-            wake.take().expect("cancelled child wake").wake();
+            assert_eq!((state.polls.get(), state.drops.get()), (1, 1));
+            state.wake.take().expect("cancelled child wake").wake();
             for root in &roots {
                 assert!(matches!(root.take(), Readiness::Idle));
             }
 
             let mut batch = pin!(Task::new(Join::from_array(&mut pool, [Ready::new(())])));
-            let poll = {
-                let mut context = Context::new(targets[1], turn.turn().app(), &mut *driver);
-                Polled::polled(context.try_poll(batch.as_mut())).expect("poll budget")
-            };
-            assert!(matches!(poll, Poll::Ready(Ok(_))));
+            let poll = Context::new(targets[1], turn.turn().app(), driver).try_poll(batch.as_mut());
+            assert!(matches!(poll, PollResult::Polled(Poll::Ready(Ok(_)))));
         })
         .expect("native lifecycle");
 }

@@ -1,5 +1,16 @@
-use std::{marker::PhantomData, ops::ControlFlow, ptr};
+use std::{marker::PhantomData, ops::ControlFlow};
 
+use crate::{
+    reactor::{
+        read::{self, Enabled, Family},
+        ready::{Poll, acquire},
+    },
+    table::{
+        Files as _,
+        change::{self, Interest as _},
+        registry::{Entry as _, Occupied as _, Vacancy as _},
+    },
+};
 use dope_sys::{
     Errno,
     engine::admit,
@@ -7,16 +18,9 @@ use dope_sys::{
         reactor::{
             Full,
             complete::{self, Vacancy},
-            read::{self, Enabled, Family},
-            ready::{self, Failure as _},
+            ready,
         },
-        request,
-        socket::{accept, addr},
-    },
-    table::{
-        Error, Files as _,
-        change::{self, Interest as _},
-        registry::{self, Entry as _, Occupied as _, Vacancy as _},
+        socket::accept,
     },
 };
 
@@ -25,7 +29,8 @@ use crate::{
         File, Key, Kind,
         sealed::{Slot, registry::Reads},
     },
-    store::table::Files,
+    ring::event::registration,
+    store::{change::Interest, table::Files},
 };
 
 pub struct Arm<'a, C: read::Context, E, P> {
@@ -39,11 +44,7 @@ impl<'a, C, E, P> Arm<'a, C, E, P>
 where
     C: read::Context,
     E: read::Complete<Key = C::Key, Flow = C::Flow>,
-    P: ready::Poll<
-            C::Slots,
-            Files = Files<C::Slots>,
-            Failure: ready::Failure<Operation = C::Operation>,
-        >,
+    P: Poll<C::Slots, Files = Files<C::Slots>, Failure: ready::Failure<Operation = C::Operation>>,
 {
     pub fn new(files: &'a mut Files<C::Slots>, reads: &'a mut Reads<C>, poll: &'a mut P) -> Self {
         Self {
@@ -57,22 +58,17 @@ where
     pub fn accept_one(
         &mut self,
         key: C::Key,
-        slot: <C::Slots as change::raw::Slots>::Physical,
-        addr: &mut addr::Storage,
+        slot: <C::Slots as change::Slots>::Physical,
+        addr: C::Peer,
         vacant: impl Vacancy<Event = E>,
     ) {
-        self.start(
-            slot,
-            key,
-            Kind::Accept((Some(ptr::NonNull::from(addr)), E::LAST)),
-            vacant,
-        );
+        self.start(slot, key, Kind::Accept((Some(addr), E::LAST)), vacant);
     }
 
     pub fn accept_many(
         &mut self,
         key: C::Key,
-        slot: <C::Slots as change::raw::Slots>::Physical,
+        slot: <C::Slots as change::Slots>::Physical,
         vacant: impl Vacancy<Event = E>,
     ) {
         self.start(slot, key, Kind::Accept((None, E::MORE)), vacant);
@@ -81,26 +77,20 @@ where
     pub fn recv(
         &mut self,
         key: C::Key,
-        slot: <C::Slots as change::raw::Slots>::Physical,
+        slot: <C::Slots as change::Slots>::Physical,
         vacant: impl Vacancy<Event = E>,
     ) {
         self.start(slot, key, Kind::Recv, vacant);
     }
 
-    pub fn message<I: request::Context>(
+    pub fn message(
         &mut self,
         key: C::Key,
-        fd: &I::Datagram<'_>,
+        slot: <C::Slots as change::Slots>::Physical,
+        datagram: C::Datagram,
         vacant: impl Vacancy<Event = E>,
-    ) where
-        C::Slots: change::raw::Slots<Physical = I::Target>,
-    {
-        self.start(
-            <I::Target as From<&I::Datagram<'_>>>::from(fd),
-            key,
-            Kind::Message,
-            vacant,
-        );
+    ) {
+        self.start(slot, key, Kind::Message(datagram), vacant);
     }
 
     pub fn try_cancel<F: From<P::Failure>>(
@@ -131,10 +121,7 @@ where
     }
 
     pub fn enable(&mut self, file: File<C>, key: C::Key) -> Enabled {
-        match self
-            .poll
-            .execute(|| self.files.read(file), P::Failure::from)
-        {
+        match self.interest(file) {
             ControlFlow::Continue(Some(file)) => {
                 file.arm(libc::EV_ENABLE | libc::EV_DISPATCH, key.into());
                 Enabled::Ready
@@ -145,8 +132,10 @@ where
     }
 
     pub fn finish(&mut self, id: Key) {
-        if let Some(call) = self.reads.take(id) {
-            self.delete(call.file());
+        if let Some(call) = self.reads.take(id)
+            && let ControlFlow::Continue(Some(file)) = self.interest(call.file())
+        {
+            file.delete();
         }
     }
 }
@@ -155,29 +144,22 @@ impl<C, E, P> Arm<'_, C, E, P>
 where
     C: read::Context,
     E: read::Complete<Key = C::Key, Flow = C::Flow>,
-    P: ready::Poll<
-            C::Slots,
-            Files = Files<C::Slots>,
-            Failure: ready::Failure<Operation = C::Operation>,
-        >,
+    P: Poll<C::Slots, Files = Files<C::Slots>, Failure: ready::Failure<Operation = C::Operation>>,
 {
     fn start(
         &mut self,
-        fixed: <C::Slots as change::raw::Slots>::Physical,
+        fixed: <C::Slots as change::Slots>::Physical,
         key: C::Key,
-        kind: Kind<(Option<ptr::NonNull<addr::Storage>>, C::Flow)>,
+        kind: Kind<(Option<C::Peer>, C::Flow), C::Datagram>,
         vacant: impl Vacancy<Event = E>,
     ) {
-        let op = kind.operation::<C>();
-        let file = match self.poll.execute(
-            || self.files.try_read(fixed),
-            |error| match error {
-                Error::Missing(cause) => P::Failure::missing(op, cause),
-                Error::Index(error) => error.into(),
-            },
-        ) {
-            ControlFlow::Continue(file) => file,
-            ControlFlow::Break(()) => return,
+        let Some((_, file)) = acquire::<_, _, { libc::EVFILT_READ }>(
+            self.files,
+            self.poll,
+            fixed,
+            kind.operation::<C>(),
+        ) else {
+            return;
         };
         let slot = Slot {
             file: file.id(),
@@ -194,14 +176,7 @@ where
                         E::LAST,
                     )),
                     Family::Recv => {
-                        let errno = match cause {
-                            registry::Failure::Slot => Errno::BAD_DESCRIPTOR,
-                            registry::Failure::TargetOccupied | registry::Failure::FileOccupied => {
-                                Errno::ALREADY_EXISTS
-                            }
-                            registry::Failure::TargetFull => Errno::TOO_MANY_FILES,
-                        };
-                        vacant.push(E::control(slot.key, Err(errno), E::LAST));
+                        vacant.push(E::control(slot.key, Err(registration(cause)), E::LAST));
                     }
                 }
                 return;
@@ -214,12 +189,19 @@ where
         );
     }
 
-    fn delete(&mut self, file: File<C>) {
-        if let ControlFlow::Continue(Some(file)) = self
-            .poll
-            .execute(|| self.files.read(file), P::Failure::from)
-        {
-            file.delete();
+    fn interest(
+        &mut self,
+        file: File<C>,
+    ) -> ControlFlow<(), Option<Interest<'_, C::Slots, { libc::EVFILT_READ }>>> {
+        if self.poll.is_failed() {
+            return ControlFlow::Break(());
+        }
+        match self.files.read(file) {
+            Ok(interest) => ControlFlow::Continue(interest),
+            Err(error) => {
+                self.poll.fail(error.into());
+                ControlFlow::Break(())
+            }
         }
     }
 }

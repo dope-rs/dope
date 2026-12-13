@@ -1,6 +1,6 @@
 //! Driver configuration failures.
 
-use o3::buffer::storage::Zero;
+use o3::base::Zero;
 
 use crate::{
     driver::{route, route::table, settings::demands::slots},

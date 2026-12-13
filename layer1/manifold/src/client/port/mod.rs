@@ -19,9 +19,9 @@ use crate::network::conn::egress::{
 use crate::network::conn::{egress, identity::Identity as _};
 
 pub mod batch;
+mod entry;
 pub mod error;
 mod plan;
-mod raw;
 mod sealed;
 mod sender;
 mod slot;
@@ -34,20 +34,20 @@ pub use sealed::{
 pub use sender::Sender;
 pub use slot::Slot;
 
-type Lane<'a, 'd, B, K, ID> = arena::Slot<'a, 'd, B, K, raw::Entry<'d, conn::Id<'d, ID>>>;
+type Lane<'a, 'd, B, K, ID> = arena::Slot<'a, 'd, B, K, entry::Entry<'d, conn::Id<'d, ID>>>;
 type Bound<'a, 'd, B, K, ID> = (
-    metadata::Queue<'a, 'd, B, K, metadata::Local, demand::Fallible, ()>,
-    raw::Transaction<'a, 'd, conn::Id<'d, ID>>,
+    metadata::Queue<'a, 'd, B, K, metadata::Local, demand::Fallible>,
+    entry::Transaction<'a, 'd, conn::Id<'d, ID>>,
 );
 
 /// A connector-side request port bound to one exact driver route.
 ///
 /// A connection from another route cannot enter this port.
 pub struct Port<'d, B, ID: Identity = KeyTag<0>, K: Copy = ()> {
-    arena: arena::Arena<'d, B, K, raw::Entry<'d, conn::Id<'d, ID>>>,
+    arena: arena::Arena<'d, B, K, entry::Entry<'d, conn::Id<'d, ID>>>,
 }
 
-impl<'d, B: data::raw::Payload<'d>, ID: Identity, K: Copy> Port<'d, B, ID, K> {
+impl<'d, B: data::Payload<'d>, ID: Identity, K: Copy> Port<'d, B, ID, K> {
     pub fn is_active(&self, conn: conn::Id<'d, ID>) -> bool {
         self.entry(conn).is_some()
     }
@@ -154,12 +154,12 @@ impl<'d, B: data::raw::Payload<'d>, ID: Identity, K: Copy> Port<'d, B, ID, K> {
     ) -> egress::Cleared {
         match Drain::start(self, conn, work, token) {
             ControlFlow::Break(cleared) => cleared,
-            ControlFlow::Continue(drain) => raw::discard(drain),
+            ControlFlow::Continue(drain) => drain.discard(),
         }
     }
 }
 
-impl<'d, B: data::raw::Payload<'d>, ID: Identity> Port<'d, B, ID> {
+impl<'d, B: data::Payload<'d>, ID: Identity> Port<'d, B, ID> {
     pub fn sender(&self, conn: conn::Id<'d, ID>) -> Option<Sender<'_, 'd, B, ID>> {
         self.entry(conn).map(Sender)
     }
@@ -175,9 +175,7 @@ impl<'d, B: data::raw::Payload<'d>, ID: Identity> Port<'d, B, ID> {
     }
 }
 
-impl<'d, L: data::raw::Payload<'d>, R: data::raw::Payload<'d>, ID: Identity>
-    Port<'d, Either<L, R>, ID>
-{
+impl<'d, L: data::Payload<'d>, R: data::Payload<'d>, ID: Identity> Port<'d, Either<L, R>, ID> {
     pub fn try_insert<const BRANCH: u8, V>(
         &self,
         token: &mut region::Token<region::Identity<'d>>,
@@ -211,9 +209,8 @@ impl<'d, L: data::raw::Payload<'d>, R: data::raw::Payload<'d>, ID: Identity>
                 });
             }
         };
-        queue.commit(
+        taken.commit(
             token,
-            taken,
             mem::raw::Convert::<_, BRANCH>::into(load.into_inner()),
             (),
             geometry,

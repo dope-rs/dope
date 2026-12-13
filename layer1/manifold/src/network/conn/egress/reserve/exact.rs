@@ -1,8 +1,11 @@
-use crate::network::conn::egress::{credit, metadata, metadata::pool::store, reserve::demand};
-use credit::Access as _;
+use crate::network::conn::egress::{
+    credit,
+    metadata::pool::Taken,
+    reserve::{Lane, demand},
+};
 use dope_core::driver::schedule::ready;
-use dope_net::link::egress::{Geometry, Tickets, data::position, lane};
-use o3::base::cell::region;
+use dope_net::link::egress::{Geometry, Tickets, lane};
+use o3::{base::cell::region, depot::arena::linked::row};
 use std::task;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -21,29 +24,26 @@ pub enum Failure {
     },
 }
 
-pub(crate) fn poll<'q, 'd, T, K: Copy, D: demand::Mode, P: position::State>(
-    queue: metadata::Queue<'q, 'd, T, K, credit::Ready<'d>, D, P>,
-    token: &mut region::Token<region::Identity<'d>>,
+type Reservation<'q, 'd, T, K, D> = Result<Taken<'q, 'd, T, K, credit::Ready<'d>, D>, Failure>;
+
+pub(crate) fn poll<'q, 'd, T, K: Copy, D: demand::Mode>(
+    queue: Lane<'q, 'd, T, K, D>,
+    cells: &mut region::Cells<region::Identity<'d>>,
     geometry: Geometry,
     target: ready::Target<'d>,
-) -> task::Poll<Result<store::Taken<'q, 'd, T, K, P>, Failure>> {
-    let queued = credit::Queued::one(geometry.resident());
-    let lane = credit::Lane::new(queue);
-    let granted = credit::Ready::poll(token, lane, queued, target);
-    if granted
-        .map_err(|cause| Failure::Tickets {
-            lane: queue.lane,
-            cause,
-        })?
-        .is_pending()
-    {
-        return task::Poll::Pending;
-    }
-    task::Poll::Ready(queue.pool.store.take_one(token).ok_or_else(|| {
-        credit::Ready::refund(token, lane, lane.account(), queued.amount());
-        Failure::Storage {
-            lane: queue.lane,
+) -> task::Poll<Reservation<'q, 'd, T, K, D>> {
+    let result = queue
+        .row
+        .poll_one(cells, geometry.resident().raw(), target.key());
+    task::Poll::Ready(match task::ready!(result) {
+        Ok(slot) => Ok(Taken(slot)),
+        Err(row::Failure::Tickets(_)) => Err(Failure::Tickets {
+            lane: queue.lane(),
+            cause: Tickets,
+        }),
+        Err(row::Failure::Storage(_)) => Err(Failure::Storage {
+            lane: queue.lane(),
             geometry,
-        }
-    }))
+        }),
+    })
 }

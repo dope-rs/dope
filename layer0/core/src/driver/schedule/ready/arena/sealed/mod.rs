@@ -3,8 +3,7 @@ use std::{array, cell, marker, mem, num, ops};
 pub(in crate::driver::schedule::ready) use layout::Layout;
 use layout::TILE_SLOTS;
 
-use o3::{alloc, alloc::tail, base::num::Step, mem::Lease};
-use state::State;
+use o3::{alloc, alloc::tail, base::num::Step, depot::queue::links, mem::Lease};
 
 use crate::driver::{
     route,
@@ -12,7 +11,7 @@ use crate::driver::{
         ready,
         ready::{
             key::{
-                DispatchKey, FreeIndex, Index, Local, ReservedKey, Staged, TaskIndex, TaskKey,
+                DispatchKey, FreeIndex, Index, Local, NodeIndex, NodeKey, ReservedKey, Staged,
                 TopologyKey,
             },
             kind::Kind,
@@ -35,24 +34,14 @@ struct Tile {
 
 #[repr(C)]
 struct Cell {
-    value: cell::Cell<Value>,
-    state: State,
-}
-
-#[derive(Clone, Copy)]
-union Value {
-    free: FreeIndex,
-    target: route::Token,
-    stream: ready::DynamicIndex,
-    task: (ready::Record, Link),
-    root: ([Link; 2], u64),
-    _retired: (),
+    state: cell::Cell<Kind>,
+    link: cell::Cell<Link>,
 }
 
 #[derive(Clone, Copy)]
 pub(in crate::driver::schedule::ready) struct Link {
-    pub(in crate::driver::schedule::ready) next: Option<TaskIndex>,
-    pub(in crate::driver::schedule::ready) prev: Option<TaskIndex>,
+    pub(in crate::driver::schedule::ready) next: Option<NodeIndex>,
+    pub(in crate::driver::schedule::ready) prev: Option<NodeIndex>,
 }
 
 impl Link {
@@ -68,19 +57,15 @@ impl Tile {
             cells: array::from_fn(|lane| {
                 let offset = (tile * TILE_SLOTS + lane) as u32;
                 let index = layout.dynamic + offset;
-                let (value, kind) = if index >= layout.capacity.raw() {
-                    (Value { _retired: () }, Kind::Retired)
+                let epoch = ready::Generation::INITIAL;
+                let kind = if index >= layout.capacity.raw() {
+                    Kind::Retired(epoch)
                 } else {
-                    (
-                        Value {
-                            free: layout.next_free(index),
-                        },
-                        Kind::Free,
-                    )
+                    Kind::Free(epoch, layout.next_free(index))
                 };
                 Cell {
-                    value: cell::Cell::new(value),
-                    state: State::new(ready::Generation::INITIAL, kind),
+                    state: cell::Cell::new(kind),
+                    link: cell::Cell::new(Link::EMPTY),
                 }
             }),
         }
@@ -102,81 +87,93 @@ impl<S> Clone for Resident<'_, S> {
 impl<S> Copy for Resident<'_, S> {}
 
 impl<'a, S> Resident<'a, S> {
-    pub(in crate::driver::schedule::ready) fn state(self) -> &'a State {
+    pub(in crate::driver::schedule::ready) fn state(self) -> &'a cell::Cell<Kind> {
         &self.cell.state
     }
 
     pub(in crate::driver::schedule::ready) fn generation(self) -> ready::Generation {
-        self.state().generation()
+        self.state().get().generation()
     }
 
-    pub(in crate::driver::schedule::ready) fn kind(self) -> Kind {
-        self.state().kind()
-    }
-
-    pub(in crate::driver::schedule::ready) fn set_kind(self, kind: Kind) {
-        self.state().set_kind(kind);
+    fn set_kind(self, kind: Kind) {
+        self.state().set(kind);
     }
 }
 
 impl<'a> Resident<'a> {
     pub(super) fn resolve(self, key: ready::Stored) -> Option<Entry<'a>> {
-        if self.generation() != key.epoch() {
+        let kind = self.state().get();
+        if kind.generation() != key.epoch() {
             return None;
         }
-        match self.kind() {
-            Kind::Dispatch => Some(Entry::dispatch(key.dense())),
-            Kind::Stream => {
-                // SAFETY: the live stream projection selected this union arm.
-                Some(Entry::dispatch(unsafe {
-                    (*self.cell.value.as_ptr()).stream
-                }))
-            }
-            Kind::Task => Some(Entry {
+        match kind {
+            Kind::Dispatch(..) => Some(Entry::dispatch(key.dense())),
+            Kind::Stream(_, stream) => Some(Entry::dispatch(stream)),
+            Kind::Node(..) => Some(Entry {
                 index: key.dense(),
-                task: Some(self.cell),
+                node: Some(self.cell),
             }),
-            Kind::Free | Kind::Reserved | Kind::Topology | Kind::Retired => None,
+            Kind::Free(..) | Kind::Reserved(_) | Kind::Topology(..) | Kind::Retired(_) => None,
         }
     }
 }
 
-impl Resident<'_, state::Task> {
-    pub(in crate::driver::schedule::ready) fn record(self) -> ready::Record {
-        // SAFETY: a live task key or the kind check in resolve selected this row.
-        unsafe { (*self.cell.value.as_ptr()).task.0 }
+impl Resident<'_, state::Free> {
+    fn free(self) -> (ready::Generation, FreeIndex) {
+        let Kind::Free(epoch, next) = self.state().get() else {
+            unreachable!("free")
+        };
+        (epoch, next)
+    }
+}
+
+impl<'a> Resident<'a, state::Node> {
+    pub(in crate::driver::schedule::ready) fn unnode(self, key: NodeKey<'a>) -> ReservedKey<'a> {
+        self.set_kind(Kind::Reserved(key.key().raw().epoch()));
+        key.reserve()
     }
 
     pub(in crate::driver::schedule::ready) fn link(self) -> Link {
-        // SAFETY: only a task resident reads the link initialized with its record.
-        unsafe { (*self.cell.value.as_ptr()).task.1 }
+        self.cell.link.get()
     }
 
     pub(in crate::driver::schedule::ready) fn set_link(self, link: Link) {
-        // SAFETY: this resident owns the live task link inside the shared Cell.
-        unsafe { (*self.cell.value.as_ptr()).task.1 = link };
+        self.cell.link.set(link);
     }
 }
 
 impl<'a> Resident<'a, state::Topology> {
+    fn root(self) -> (ready::Generation, Link, u64) {
+        let Kind::Topology(epoch, link, flags) = self.state().get() else {
+            unreachable!("root")
+        };
+        (epoch, link, flags)
+    }
+
     pub(in crate::driver::schedule::ready) fn flags(self) -> u64 {
-        // SAFETY: the topology key selects the initialized root arm.
-        unsafe { (*self.cell.value.as_ptr()).root.1 }
+        self.root().2
     }
 
     pub(in crate::driver::schedule::ready) fn set_flags(self, flags: u64) {
-        // SAFETY: this root's flags are initialized inside the shared Cell.
-        unsafe { (*self.cell.value.as_ptr()).root.1 = flags };
+        let (epoch, link, _) = self.root();
+        self.set_kind(Kind::Topology(epoch, link, flags));
     }
 
     pub(in crate::driver::schedule::ready) fn links(self, side: state::Lane) -> Link {
-        // SAFETY: the topology key selects both initialized lanes.
-        unsafe { (*self.cell.value.as_ptr()).root.0[side.index()] }
+        match side {
+            state::Lane::First => self.root().1,
+            state::Lane::Second => self.cell.link.get(),
+        }
     }
 
     pub(in crate::driver::schedule::ready) fn set_links(self, side: state::Lane, link: Link) {
-        // SAFETY: this root owns both lane links inside the shared Cell.
-        unsafe { (*self.cell.value.as_ptr()).root.0[side.index()] = link };
+        match side {
+            state::Lane::First => {
+                let (epoch, _, flags) = self.root();
+                self.set_kind(Kind::Topology(epoch, link, flags));
+            }
+            state::Lane::Second => self.cell.link.set(link),
+        }
     }
 
     /// Releases this root using its exact owning key.
@@ -184,24 +181,24 @@ impl<'a> Resident<'a, state::Topology> {
         self,
         key: TopologyKey<'a>,
     ) -> ReservedKey<'a> {
-        self.set_kind(Kind::Reserved);
+        self.set_kind(Kind::Reserved(key.key().raw().epoch()));
         key.reserve()
     }
 }
 
 pub(super) struct Entry<'a> {
     pub(super) index: ready::DynamicIndex,
-    task: Option<&'a Cell>,
+    node: Option<&'a Cell>,
 }
 
 impl<'a> Entry<'a> {
     pub(super) fn dispatch(index: ready::DynamicIndex) -> Self {
-        Self { index, task: None }
+        Self { index, node: None }
     }
 
-    pub(super) fn task(&self) -> Option<Resident<'a, state::Task>> {
+    pub(super) fn node(&self) -> Option<Resident<'a, state::Node>> {
         Some(Resident {
-            cell: self.task?,
+            cell: self.node?,
             index: self.index.0,
             proof: marker::PhantomData,
         })
@@ -248,49 +245,51 @@ impl Slots {
         &self,
         index: I,
     ) -> Resident<'_, I::State> {
-        let index = index.code();
-        let raw = index.get() - 1;
-        let dynamic = (raw - self.header().dynamic) as usize;
-        let tile = dynamic / TILE_SLOTS;
-        let lane = dynamic % TILE_SLOTS;
-        // SAFETY: exact index capabilities name live ready slots. `Local` is
-        // created only after the arena bounds and descriptor boundary are proved.
-        let tile = unsafe {
-            tail::raw::View::new(&self.block)
-                .as_slice()
-                .get_unchecked(tile)
+        let Some(resident) = self.lookup(index) else {
+            unreachable!("resident")
         };
-        let cell = &tile.cells[lane];
-        Resident {
-            cell,
+        resident
+    }
+
+    pub(super) fn lookup<I: Index>(&self, index: I) -> Option<Resident<'_, I::State>> {
+        let index = index.code();
+        let view = tail::raw::View::new(&self.block);
+        let dynamic = (index.get() - 1 - view.header().dynamic) as usize;
+        let tile = view.as_slice().get(dynamic / TILE_SLOTS)?;
+        Some(Resident {
+            cell: &tile.cells[dynamic % TILE_SLOTS],
             index,
             proof: marker::PhantomData,
-        }
+        })
     }
 
     pub(in crate::driver::schedule::ready) fn target(
         &self,
         index: ready::DynamicIndex,
     ) -> route::Token {
-        // SAFETY: only dispatch keys enter the ready bitmap. Removal clears the bit before recycling.
-        let item = self.resident(Local(index.0));
-        unsafe { (*item.cell.value.as_ptr()).target }
+        let Kind::Dispatch(_, target) = self.resident(Local(index.0)).state().get() else {
+            unreachable!("dispatch")
+        };
+        target
     }
 
     pub(in crate::driver::schedule::ready) fn next(&self, index: FreeIndex) -> FreeIndex {
-        // SAFETY: the pool retained the free-list identity until this lookup.
-        unsafe { (*self.resident(index).cell.value.as_ptr()).free }
+        self.resident(index).free().1
     }
 
     pub(in crate::driver::schedule::ready) fn link(&self, index: FreeIndex, next: FreeIndex) {
-        self.resident(index).cell.value.set(Value { free: next });
+        let resident = self.resident(index);
+        resident.set_kind(Kind::Free(resident.generation(), next));
     }
 
-    pub(in crate::driver::schedule::ready) fn reserve(&self, index: FreeIndex) -> ReservedKey<'_> {
+    pub(in crate::driver::schedule::ready) fn reserve(
+        &self,
+        index: FreeIndex,
+    ) -> (ReservedKey<'_>, FreeIndex) {
         let resident = self.resident(index);
-        let epoch = resident.generation();
-        resident.set_kind(Kind::Reserved);
-        ReservedKey::new(index, epoch)
+        let (epoch, next) = resident.free();
+        resident.set_kind(Kind::Reserved(epoch));
+        (ReservedKey::new(index, epoch), next)
     }
 
     pub(in crate::driver::schedule::ready) fn dispatch<'a>(
@@ -299,8 +298,7 @@ impl Slots {
         target: route::Token,
     ) -> DispatchKey<'a> {
         let resident = self.resident(&key);
-        resident.cell.value.set(Value { target });
-        resident.set_kind(Kind::Dispatch);
+        resident.set_kind(Kind::Dispatch(key.key().raw().epoch(), target));
         key.dispatch()
     }
 
@@ -310,24 +308,21 @@ impl Slots {
         stream: ready::DynamicIndex,
     ) -> DispatchKey<'a, true> {
         let resident = self.resident(&key);
-        resident.cell.value.set(Value { stream });
-        resident.set_kind(Kind::Stream);
+        resident.set_kind(Kind::Stream(key.key().raw().epoch(), stream));
         key.dispatch()
     }
 
-    pub(in crate::driver::schedule::ready) fn task<'a>(
+    pub(in crate::driver::schedule::ready) fn node<'a>(
         &'a self,
         key: ReservedKey<'a>,
         parent: ready::Key<'a>,
         root: &TopologyKey<'a>,
-        local: u32,
+        local: links::Index,
     ) -> Staged<'a> {
         let resident = self.resident(&key);
         let record = ready::Record::new(parent.raw(), ready::RootIndex::new(root), local);
-        resident.cell.value.set(Value {
-            task: (record, Link::EMPTY),
-        });
-        resident.set_kind(Kind::Task);
+        resident.cell.link.set(Link::EMPTY);
+        resident.set_kind(Kind::Node(None, key.key().raw().epoch(), record));
         key.stage()
     }
 
@@ -336,10 +331,8 @@ impl Slots {
         key: ReservedKey<'a>,
     ) -> TopologyKey<'a> {
         let resident = self.resident(&key);
-        resident.cell.value.set(Value {
-            root: ([Link::EMPTY; 2], 0),
-        });
-        resident.set_kind(Kind::Topology);
+        resident.cell.link.set(Link::EMPTY);
+        resident.set_kind(Kind::Topology(key.key().raw().epoch(), Link::EMPTY, 0));
         key.topology()
     }
 
@@ -348,16 +341,7 @@ impl Slots {
         key: DispatchKey<'a, STREAM>,
     ) -> ReservedKey<'a> {
         let resident = self.resident(&key);
-        resident.set_kind(Kind::Reserved);
-        key.reserve()
-    }
-
-    pub(in crate::driver::schedule::ready) fn untask<'a>(
-        &'a self,
-        key: TaskKey<'a>,
-    ) -> ReservedKey<'a> {
-        let resident = self.resident(&key);
-        resident.set_kind(Kind::Reserved);
+        resident.set_kind(Kind::Reserved(key.key().raw().epoch()));
         key.reserve()
     }
 
@@ -367,13 +351,14 @@ impl Slots {
     ) -> Renewal<'a> {
         let resident = self.resident(&key);
         let index = FreeIndex::from_code(resident.index);
-        match resident.generation().next() {
+        let epoch = key.key().raw().epoch();
+        match epoch.next() {
             Some(next) => {
-                resident.state().set_epoch(next);
+                resident.set_kind(Kind::Reserved(next));
                 Renewal::Reusable(ReservedKey::new(index, next))
             }
             None => {
-                resident.set_kind(Kind::Retired);
+                resident.set_kind(Kind::Retired(epoch));
                 Renewal::Retired
             }
         }
@@ -385,8 +370,7 @@ impl Slots {
         next: FreeIndex,
     ) {
         let resident = self.resident(&key);
-        resident.cell.value.set(Value { free: next });
-        resident.set_kind(Kind::Free);
+        resident.set_kind(Kind::Free(key.key().raw().epoch(), next));
     }
 }
 
@@ -394,8 +378,7 @@ const _: () = {
     assert!(mem::size_of::<Lease<DispatchKey<'static>>>() == 2 * mem::size_of::<usize>());
     assert!(mem::align_of::<Lease<DispatchKey<'static>>>() == mem::align_of::<usize>());
     assert!(mem::size_of::<FreeIndex>() == mem::size_of::<u32>());
-    assert!(mem::size_of::<Value>() == 3 * mem::size_of::<u64>());
-    assert!(mem::align_of::<Value>() == mem::align_of::<u64>());
+    assert!(mem::size_of::<Cell>() == 4 * mem::size_of::<u64>());
     assert!(mem::size_of::<Link>() == mem::size_of::<u64>());
     assert!(mem::size_of::<Tile>() == 64);
     assert!(mem::align_of::<Tile>() == 64);
@@ -403,7 +386,7 @@ const _: () = {
     assert!(mem::size_of::<Entry<'static>>() == mem::size_of::<Resident<'static>>());
     assert!(mem::size_of::<Option<Entry<'static>>>() == mem::size_of::<Entry<'static>>());
     assert!(
-        mem::size_of::<Resident<'static, state::Task>>() == mem::size_of::<Resident<'static>>()
+        mem::size_of::<Resident<'static, state::Node>>() == mem::size_of::<Resident<'static>>()
     );
     assert!(mem::size_of::<Slots>() == mem::size_of::<usize>());
     assert!(mem::size_of::<Table>() == 2 * mem::size_of::<usize>());

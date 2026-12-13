@@ -3,7 +3,7 @@ use std::os::fd;
 use crate::{engine::register, io::reactor::complete};
 
 /// A shutdown poll retaining the exact source descriptor and thread affinity.
-pub trait Poll<'a, T: complete::raw::Token>: Sized {
+pub trait Poll<'a, T: complete::Token>: Sized {
     type Entry;
 
     fn new(source: register::Source<'a>, token: T) -> Self;

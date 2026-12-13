@@ -1,3 +1,4 @@
+use dope_core::executor::root::Runner as _;
 use dope_test::harness::Executor;
 use {
     crate::common::{
@@ -6,7 +7,7 @@ use {
                 Report,
                 switch::{
                     eof::{self, Stages, decode},
-                    terminal::Eof,
+                    terminal::{Eof, Peer},
                 },
             },
             root::Until,
@@ -42,7 +43,7 @@ use {
 };
 
 pub mod common;
-use dope_test::fibers::Reach as _;
+use dope_test::turn::Reach as _;
 
 #[test]
 fn eof_retry_and_cancel() {
@@ -72,11 +73,7 @@ fn eof_retry_and_cancel() {
                     cancel,
                 });
                 let audit = Rc::new(Report::default());
-                let setup = Connector::<1>::new(
-                    peer.addr(),
-                    Duration::from_millis(10),
-                    Duration::from_millis(50),
-                );
+                let setup = Peer::connector(peer.addr());
                 let lifetime = Positive::from_millis::<250>();
                 let setup = if matches!(cancel, Some(Reason::Timeout(_))) {
                     setup.lifetime(lifetime)
@@ -122,7 +119,7 @@ fn eof_retry_and_cancel() {
                             let now = session.driver().driver_ref().clock().now();
                             PROPAGATE
                                 .run(session, host, (now.into(), Duration::from_secs(2)), |app| {
-                                    app.drive(
+                                    app.run_turns(
                                         (Deadline::from(now), GUARD),
                                         Until(|| blocked.hits() >= 1),
                                     )
@@ -141,7 +138,7 @@ fn eof_retry_and_cancel() {
                                         } else {
                                             now.clamp_add(lifetime.get())
                                         };
-                                        app.drive((at, GUARD), Until(|| closed.hits() >= 1))
+                                        app.run_turns((at, GUARD), Until(|| closed.hits() >= 1))
                                             .expect("blocked EOF connection closed");
                                     }
                                 })
@@ -175,8 +172,7 @@ fn eof_retry_and_cancel() {
 #[test]
 fn eof_commits_then_settles() {
     for (split, excess) in [(true, false), (true, true), (false, false), (false, true)] {
-        let listener =
-            peer::TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("bind terminal peer");
+        let (listener, addr) = Peer::bind().expect("bind terminal peer");
         let terminal = Eof::new(if excess {
             Reason::Ingress(receive::Failure::ParseCapacity)
         } else {
@@ -187,15 +183,7 @@ fn eof_commits_then_settles() {
         let commit = terminal.commit.handle();
         let settled = terminal.settled.handle();
         let closed = terminal.closed.handle();
-        let audit = &terminal.audit;
-
-        let setup = Connector::<1>::new(
-            listener.local_addr().expect("terminal peer address"),
-            Duration::from_millis(10),
-            Duration::from_millis(50),
-        );
-        let app = &terminal;
-        let (config, plan, catalog) = setup
+        let (config, plan, catalog) = Peer::connector(addr)
             .prepare::<KeyTag<0>, Bundle<Tcp, wire::Identity, Balanced>>()
             .expect("prepare actual client layout");
 
@@ -207,7 +195,7 @@ fn eof_commits_then_settles() {
                         Connector::build::<KeyTag<0>, _, Bundle<Tcp, wire::Identity, Balanced>>(
                             plan,
                             catalog,
-                            app,
+                            &terminal,
                             session.driver(),
                             common::route(seed),
                             domains,
@@ -216,17 +204,7 @@ fn eof_commits_then_settles() {
                     PROPAGATE
                         .run(session, host, Duration::from_secs(2), |case| {
                             case.reach(&conn, 1);
-                            let stream = listener
-                                .accept_for(GUARD)
-                                .expect("accept terminal peer")
-                                .expect("connected terminal peer");
-                            stream.set_nodelay(true).expect("terminal nodelay");
-                            stream
-                                .read_wait(Some(GUARD))
-                                .expect("terminal read deadline");
-                            stream
-                                .write_wait(Some(GUARD))
-                                .expect("terminal write deadline");
+                            let stream = listener.accept().expect("terminal peer");
                             if split {
                                 stream.write_all(b"T").expect("write terminal input");
                                 case.reach(&partial, 1);
@@ -255,7 +233,7 @@ fn eof_commits_then_settles() {
             output
         };
 
-        audit.assert_idle();
+        terminal.audit.assert_idle();
         let accepted = u32::from(!excess);
         assert_eq!(
             [commit.hits(), settled.hits(), closed.hits()],

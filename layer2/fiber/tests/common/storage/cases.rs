@@ -1,16 +1,20 @@
 use dope::core::io::event::Dispatch;
-use std::{cell::Cell, marker::PhantomData, rc::Rc, task::Poll};
+use std::{cell::Cell, marker::PhantomData, ops::ControlFlow, pin::Pin, rc::Rc, task::Poll};
 use {dope::core::dope_sys::io::reactor::event::Report, o3::base::num::Epoch};
 
-use dope::core::executor::task::{Fiber, context};
 use dope::{
-    core::driver::{
-        route::{self, KeyTag, indices::SlotIndex, kind::Any},
-        schedule::{self, ready::wake::store},
-        settings::{Profile, QueueLayout, Routes, Schedule},
+    core::{
+        driver::{
+            life,
+            route::{self, KeyTag, indices::SlotIndex, kind::Any},
+            schedule::{self, ready::wake::store},
+            settings::{Profile, QueueLayout, Schedule},
+        },
+        executor::{self, session::Permit},
     },
     manifold::timing::Policy,
 };
+use dope_fiber::task::{Fiber, context};
 use o3::base::time::Positive;
 
 use crate::common::runtime::profile::Tasks;
@@ -65,31 +69,19 @@ pub struct WakeProbe<'slot, 'd> {
     pub(crate) state: Rc<WakeState>,
 }
 
-use std::{ops::ControlFlow, pin::Pin};
-
-use dope::core::{
-    driver::{life, settings},
-    executor,
-};
-
-impl<'d> executor::raw::Layout<'d> for WakeProbe<'_, 'd> {
+impl<'d> executor::Observer<'d> for WakeProbe<'_, 'd> {
     type Scope = PhantomData<KeyTag<0>>;
-    type ParkPlan = ();
-}
+    const WAKE: Option<route::Id> = Some(route::Id::fixed::<0>());
+    const PARK: bool = true;
 
-// SAFETY: the application owns only an Rc and a borrowed wake slot, both Unpin.
-unsafe impl<'d> executor::raw::App<'d> for WakeProbe<'_, 'd> {
-    const ROUTES: settings::Routes = Routes::singleton::<KeyTag<0>>();
-    const WAKE_ROUTES: settings::Routes = Self::ROUTES;
-    fn dispatch<'event>(
-        _: Pin<&mut Self>,
+    fn receive<'event>(
+        _: Pin<&Self>,
         _: Dispatch<'event, 'd, Self::Scope>,
-        _: schedule::Turn<'_, 'd>,
-        _: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         ControlFlow::Continue(())
     }
-    fn progress<const STOP: bool>(
+
+    fn waiting<const STOP: bool>(
         app: Pin<&Self>,
         _: executor::raw::Progress<'_, '_, 'd>,
         _: Option<&mut schedule::Waits<'d>>,
@@ -100,16 +92,14 @@ unsafe impl<'d> executor::raw::App<'d> for WakeProbe<'_, 'd> {
             ControlFlow::Break(())
         }
     }
-    const COORDS: usize = 0;
-    const PARK: bool = true;
-    /// # Safety
-    /// The root and turn belong to this installed owner.
-    unsafe fn park<'app, 'driver, 'turn>(
-        app: Pin<&'app mut Self>,
-        _: schedule::Turn<'turn, 'd>,
-        _: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
+
+    fn parked<'i>(
+        app: Pin<&Self>,
+        _: schedule::Turn<'_, 'd>,
+        _: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
+        _: Permit<'i, 'd>,
     ) where
-        'd: 'driver + 'turn,
+        Self: 'i,
     {
         if app.state.polls.get() == 0 || app.state.allowed.get() {
             return;
@@ -122,19 +112,13 @@ unsafe impl<'d> executor::raw::App<'d> for WakeProbe<'_, 'd> {
         }
     }
 
-    /// # Safety
-    /// The runtime supplies this route-zero application and its exact retained driver.
-    unsafe fn activate<'app, 'driver, 'turn>(
-        app: Pin<&'app mut Self>,
+    fn activated(
+        app: Pin<&Self>,
         target: route::Erased<'d, Any>,
-        _: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
-    ) -> ControlFlow<()>
-    where
-        'd: 'driver + 'turn,
-    {
+        _: schedule::Turn<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
+    ) -> ControlFlow<()> {
         let expected = driver
-            .context()
             .driver_ref()
             .targets::<KeyTag<0>>()
             .bind(SlotIndex::ZERO, Epoch::INITIAL)

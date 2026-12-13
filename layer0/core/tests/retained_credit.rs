@@ -1,122 +1,34 @@
-use dope_core::driver::settings;
 pub mod common;
+
+use common::contract::credits;
+use dope_core::{
+    driver::{
+        receive::credit::{Held, Slot, Take, Wake, error::Arm},
+        route::{KeyTag, indices::SlotIndex, table::conn},
+        schedule::ready::{self, Readiness},
+        settings,
+    },
+    executor::session,
+};
+use dope_test::{alloc::Tracker, harness::Executor};
+use o3::base::num::Epoch;
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
 
-use dope_core::driver::{
-    receive::credit::{Take, Wake, error::Arm},
-    route::{KeyTag, indices::SlotIndex, table::conn},
-    schedule::ready::Readiness,
-};
-use dope_test::alloc::Tracker;
-use dope_test::harness::Executor;
-use o3::base::num::Epoch;
+fn release(held: Held<'_, KeyTag<0>>, retry: bool) {
+    if retry {
+        held.retry();
+    }
+}
 
-#[test]
-fn take_keeps_ready() {
-    Executor((), settings::Config::default())
-        .try_clean(|core, _: &mut (), _| {
-            let driver = core.driver();
-            let site = driver.driver_ref();
-            let target = site
-                .targets::<KeyTag<0>>()
-                .bind(SlotIndex::ZERO, Epoch::INITIAL)
-                .dispatch();
-            let ready = site.ready().make_slot(target).expect("ready slot");
-            let store = site
-                .scheduler()
-                .try_storage(conn::Capacity::fixed::<1>())
-                .expect("credit storage");
-            let slot = store.get(SlotIndex::ZERO).expect("credit slot");
-            let control = slot.control();
-            let activity = Tracker::begin();
-            let pending = slot.arm(target, ready.target()).expect("idle credit");
-            assert!(pending.id().slot() == SlotIndex::ZERO);
-            let held = pending.claim();
-            assert!(held.id().slot() == SlotIndex::ZERO);
-            drop(held);
-            assert!(matches!(slot.take(), Take::Ready(Wake::Returned)));
-            assert!(matches!(ready.take(), Readiness::Ready));
-            assert!(matches!(ready.take(), Readiness::Idle));
-            for retry in [false, true] {
-                let held = control
-                    .arm(target, ready.target())
-                    .expect("idle credit")
-                    .claim();
-                ready.activate();
-                if retry {
-                    held.retry();
-                } else {
-                    drop(held);
-                }
-                assert!(matches!(
-                    (retry, slot.take()),
-                    (false, Take::Ready(Wake::Returned)) | (true, Take::Ready(Wake::Retry))
-                ));
-                assert!(matches!(slot.take(), Take::Idle));
-                assert!(!slot.is_active());
-                assert!(matches!(ready.take(), Readiness::Ready));
-                assert!(matches!(ready.take(), Readiness::Idle));
-            }
-            let pending = control.arm(target, ready.target()).expect("idle credit");
-            ready.activate();
-            pending.cancel();
-            assert!(matches!(slot.take(), Take::Idle));
-            assert!(!slot.is_active());
-            assert!(matches!(ready.take(), Readiness::Ready));
-            assert!(matches!(ready.take(), Readiness::Idle));
-            assert_eq!(activity.finish(), [0; 4].into());
-        })
-        .expect("native retirement");
+fn take_once(ready: &ready::Slot<'_, KeyTag<0>>) {
+    assert!(matches!(ready.take(), Readiness::Ready));
+    assert!(matches!(ready.take(), Readiness::Idle));
 }
 
 #[test]
-fn revoke_keeps_ready() {
-    Executor((), settings::Config::default())
-        .try_clean(|core, _: &mut (), _| {
-            let driver = core.driver();
-            let site = driver.driver_ref();
-            let target = site
-                .targets::<KeyTag<0>>()
-                .bind(SlotIndex::ZERO, Epoch::INITIAL)
-                .dispatch();
-            let ready = site.ready().make_slot(target).expect("ready slot");
-            for retry in [false, true] {
-                let store = site
-                    .scheduler()
-                    .try_storage(conn::Capacity::fixed::<1>())
-                    .expect("credit storage");
-                let slot = store.get(SlotIndex::ZERO).expect("credit slot");
-                let control = slot.control();
-                let held = control
-                    .arm(target, ready.target())
-                    .expect("idle credit")
-                    .claim();
-                ready.activate();
-                if retry {
-                    held.retry();
-                } else {
-                    drop(held);
-                }
-                assert!(slot.is_active());
-                assert!(!slot.is_held());
-                drop(store);
-                assert!(matches!(
-                    control.arm(target, ready.target()),
-                    Err(Arm::Stale(_))
-                ));
-                assert!(matches!(ready.take(), Readiness::Ready));
-                assert!(matches!(ready.take(), Readiness::Idle));
-            }
-        })
-        .expect("native retirement");
-}
-
-#[test]
-fn detach_keeps_ready() {
-    use common::contract::credits;
-    use dope_core::executor::session;
+fn credit_readiness() {
     Executor((), settings::Config::default())
         .try_clean(|core, _: &mut (), _| {
             let site = core.driver().driver_ref();
@@ -124,42 +36,89 @@ fn detach_keeps_ready() {
                 .targets::<KeyTag<0>>()
                 .bind(SlotIndex::ZERO, Epoch::INITIAL)
                 .dispatch();
+            let capacity = conn::Capacity::fixed::<1>();
+            let schedule = site.scheduler();
             let ready = site.ready().make_slot(target).expect("ready slot");
-            for retry in [false, true] {
-                let storage = site
-                    .scheduler()
-                    .try_storage(conn::Capacity::fixed::<1>())
-                    .expect("credit storage");
-                let slot = storage.get(SlotIndex::ZERO).expect("credit slot");
-                let control = slot.control();
+            let store = schedule.try_storage(capacity).expect("credit storage");
+            let slot = Slot::get(&store, SlotIndex::ZERO).expect("credit slot");
+            let control = slot.control();
+            let activity = Tracker::begin();
+            let pending = slot.arm(target, ready.target()).expect("idle credit");
+            assert_eq!(pending.id().slot(), SlotIndex::ZERO);
+            let held = pending.claim();
+            assert_eq!(held.id().slot(), SlotIndex::ZERO);
+            drop(held);
+            assert!(matches!(slot.take(), Take::Ready(Wake::Returned)));
+            take_once(&ready);
+            for (retry, wake) in [(false, Wake::Returned), (true, Wake::Retry)] {
                 let held = control
                     .arm(target, ready.target())
                     .expect("idle credit")
                     .claim();
-                if retry {
-                    held.retry();
-                } else {
-                    drop(held);
-                }
-                assert!(slot.is_active());
-                assert!(!slot.is_held());
+                ready.activate();
+                release(held, retry);
+                assert!(matches!(slot.take(), Take::Ready(reason) if reason == wake));
+                assert!(matches!(slot.take(), Take::Idle));
+                assert!(!slot.is_active());
+                take_once(&ready);
+            }
+            let pending = control.arm(target, ready.target()).expect("idle credit");
+            ready.activate();
+            pending.cancel();
+            assert!(matches!(slot.take(), Take::Idle));
+            assert!(!slot.is_active());
+            take_once(&ready);
+            assert_eq!(activity.finish(), [0; 4].into());
+            drop(store);
 
-                session::PROPAGATE
-                    .run(
-                        core,
-                        credits::Owner {
+            for detach in [false, true] {
+                for retry in [false, true] {
+                    let storage = schedule.try_storage(capacity).expect("credit storage");
+                    let slot = Slot::get(&storage, SlotIndex::ZERO).expect("credit slot");
+                    let control = slot.control();
+                    let held = control
+                        .arm(target, ready.target())
+                        .expect("idle credit")
+                        .claim();
+                    if !detach {
+                        ready.activate();
+                    }
+                    release(held, retry);
+                    assert!(slot.is_active());
+                    assert!(!slot.is_held());
+                    if detach {
+                        let owner = credits::Owner {
                             storage,
                             ready: &ready,
                             target,
-                        },
-                        (),
-                        |_| (),
-                    )
-                    .expect("credit owner retirement");
-                assert!(matches!(
-                    control.arm(target, ready.target()),
-                    Err(Arm::Stale(_))
-                ));
+                        };
+                        session::PROPAGATE
+                            .run(core, owner, (), |_| ())
+                            .expect("credit owner retirement");
+                    } else {
+                        drop(storage);
+                        take_once(&ready);
+                    }
+                    assert!(matches!(
+                        control.arm(target, ready.target()),
+                        Err(Arm::Stale(_))
+                    ));
+                }
+            }
+            drop(ready);
+            let store = schedule.try_storage(capacity).expect("credit storage");
+            let slot = Slot::get(&store, SlotIndex::ZERO).expect("credit slot");
+            for (retry, wake) in [(false, Wake::StaleReturned), (true, Wake::StaleRetry)] {
+                let ready = site.ready().make_slot(target).expect("first slot");
+                let held = slot
+                    .arm(target, ready.target())
+                    .expect("idle credit")
+                    .claim();
+                drop(ready);
+                let next = site.ready().make_slot(target).expect("replacement");
+                release(held, retry);
+                assert!(matches!(slot.take(), Take::Ready(reason) if reason == wake));
+                assert!(matches!(next.take(), Readiness::Idle));
             }
         })
         .expect("native retirement");

@@ -33,7 +33,7 @@ pub mod failure;
 pub mod request;
 pub mod resume;
 
-pub struct Output<'a, 'd, S, B: data::raw::Payload<'d>, ID: Identity = KeyTag<0>> {
+pub struct Output<'a, 'd, S, B: data::Payload<'d>, ID: Identity = KeyTag<0>> {
     pub id: conn::Id<'d, ID>,
     pub state: &'a mut S,
     pub close: &'a conn::Closing,
@@ -42,11 +42,11 @@ pub struct Output<'a, 'd, S, B: data::raw::Payload<'d>, ID: Identity = KeyTag<0>
     pub input: session::Input,
 }
 
-pub trait Prepare<'d, S, B: data::raw::Payload<'d>, ID: Identity = KeyTag<0>> {
+pub trait Prepare<'d, S, B: data::Payload<'d>, ID: Identity = KeyTag<0>> {
     fn prepare(self, output: Output<'_, 'd, S, B, ID>);
 }
 
-impl<'d, S, B: data::raw::Payload<'d>, ID: Identity> Prepare<'d, S, B, ID> for Infallible {
+impl<'d, S, B: data::Payload<'d>, ID: Identity> Prepare<'d, S, B, ID> for Infallible {
     fn prepare(self, _: Output<'_, 'd, S, B, ID>) {
         match self {}
     }
@@ -130,7 +130,7 @@ where
     type Continuation: resume::Mode<'w, 'd, W, Self, ID>;
     type Connect: connect::Mode;
     type Failure: failure::Mode;
-    type Send: data::raw::Payload<'d>;
+    type Send: data::Payload<'d>;
     type Requests: request::Mode;
 
     fn quiesce(&self, _: conn::Id<'d, ID>, _: &mut driver::Local<'d>) -> task::Poll<()> {

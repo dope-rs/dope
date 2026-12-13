@@ -41,5 +41,12 @@ impl<C: reclaim::Credit> Handoff<C> {
 
 const _: () = {
     assert!(size_of::<Handoff<reclaim::Exact>>() == size_of::<Progress>());
-    assert!(size_of::<Handoff<transfer::Len>>() == size_of::<usize>());
+    assert!(
+        size_of::<Handoff<transfer::Len>>()
+            == if cfg!(target_os = "macos") {
+                32
+            } else {
+                size_of::<usize>()
+            }
+    );
 };

@@ -1,8 +1,11 @@
-use dope_sys::memory;
 pub use nonzero::NonZero;
 use o3::{
     base::num::bounded,
-    buffer::bytes::bounded::{MAX, Value},
+    buffer::{
+        bytes::bounded::{MAX, Value},
+        hold,
+        storage::provided,
+    },
 };
 pub use view::View;
 
@@ -11,7 +14,6 @@ pub const MAX_BYTES: usize = MAX;
 
 mod nonzero;
 pub mod progress;
-mod sealed;
 mod view;
 
 /// A value which preserves one backend-representable byte-count proof.
@@ -31,12 +33,10 @@ impl<T: AsRef<[u8]>> Length for Value<T> {
     }
 }
 
-pub enum Extent {}
-
-// SAFETY: both transfer proof types preserve one immutable ABI-bounded count.
-unsafe impl memory::raw::Extent for Extent {
-    type Length = Len;
-    type Capacity = NonZero;
+impl<A: provided::raw::Bill> Length for hold::raw::Staged<'_, '_, A> {
+    fn len(&self) -> Len {
+        self.total().into()
+    }
 }
 
 /// A byte count proven representable by every backend and completion ABI.
@@ -64,7 +64,7 @@ impl Len {
     }
 
     pub const fn from_nonzero(bytes: NonZero) -> Self {
-        Self(sealed::widen(bytes))
+        Self(bytes.bound().into_u32().widen())
     }
 
     pub const fn try_new(bytes: usize) -> Result<Self, bounded::Overflow<{ MAX_BYTES as u32 }>> {

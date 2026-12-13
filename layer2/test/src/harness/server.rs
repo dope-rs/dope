@@ -1,8 +1,8 @@
 use std::{convert, net, time};
 
 use dope_core::{
+    dope_sys::thread,
     io::{socket, socket::Listener},
-    platform::thread,
 };
 use dope_runtime::process::{self, control};
 
@@ -20,8 +20,8 @@ pub enum Error {
     },
 }
 
-pub struct Pair {
-    listener: Listener,
+pub struct Pair<A = Listener> {
+    bind: A,
     startup: time::Duration,
     deadline: time::Duration,
 }
@@ -32,28 +32,20 @@ impl Pair {
     }
 
     pub fn listen(bind: net::SocketAddr) -> Result<Self, Error> {
-        Ok(Self {
-            listener: Listener::bind(bind).map_err(Error::Bind)?,
-            startup: STARTUP_TIMEOUT,
-            deadline: E2E_DEADLINE,
-        })
-    }
-
-    pub fn timeouts(
-        mut self,
-        startup: time::Duration,
-        deadline: time::Duration,
-    ) -> Result<Self, Error> {
-        if startup.is_zero() || deadline <= startup {
-            return Err(Error::InvalidTimeouts { startup, deadline });
-        }
-        self.startup = startup;
-        self.deadline = deadline;
-        Ok(self)
+        Listener::bind(bind).map(Self::new).map_err(Error::Bind)
     }
 
     pub fn addr(&self) -> net::SocketAddr {
-        self.listener.local_addr()
+        self.bind.local_addr()
+    }
+
+    fn split(self) -> (Pair<net::SocketAddr>, Listener) {
+        let address = Pair {
+            bind: self.addr(),
+            startup: self.startup,
+            deadline: self.deadline,
+        };
+        (address, self.bind)
     }
 
     pub fn run<S, C, R, E>(self, server: S, client: C) -> Result<R, run::Error<E>>
@@ -62,19 +54,8 @@ impl Pair {
         C: FnOnce(net::SocketAddr) -> R,
         E: Send,
     {
-        let Self {
-            listener,
-            startup,
-            deadline,
-        } = self;
-        let bind = listener.local_addr();
-        Self::execute(
-            bind,
-            startup,
-            deadline,
-            move |source| server(source, listener),
-            client,
-        )
+        let (address, listener) = self.split();
+        address.execute(move |source| server(source, listener), client)
     }
 
     /// Consumes the exact server outcome in its owning thread's final assertion.
@@ -125,31 +106,46 @@ impl Pair {
         C: FnOnce(net::SocketAddr) -> R,
         E: Send,
     {
-        let (bind, startup, deadline) = {
-            let Self {
-                listener,
-                startup,
-                deadline,
-            } = self;
-            (listener.local_addr(), startup, deadline)
-        };
-        Self::execute(bind, startup, deadline, server, client)
+        let (address, _) = self.split();
+        address.execute(server, client)
+    }
+}
+
+impl<A> Pair<A> {
+    pub fn new(bind: A) -> Self {
+        Self {
+            bind,
+            startup: STARTUP_TIMEOUT,
+            deadline: E2E_DEADLINE,
+        }
     }
 
-    fn execute<S, C, R, E>(
-        bind: net::SocketAddr,
+    pub fn timeouts(
+        mut self,
         startup: time::Duration,
         deadline: time::Duration,
-        server: S,
-        client: C,
-    ) -> Result<R, run::Error<E>>
+    ) -> Result<Self, Error> {
+        if startup.is_zero() || deadline <= startup {
+            return Err(Error::InvalidTimeouts { startup, deadline });
+        }
+        self.startup = startup;
+        self.deadline = deadline;
+        Ok(self)
+    }
+
+    pub fn execute<S, C, R, E>(self, server: S, client: C) -> Result<R, run::Error<E>>
     where
         S: for<'run> FnOnce(process::Shutdown<'run>) -> Result<(), E> + Send,
-        C: FnOnce(net::SocketAddr) -> R,
+        C: FnOnce(A) -> R,
         E: Send,
     {
         use crate::harness::scenario::process::Deadline;
 
+        let Self {
+            bind,
+            startup,
+            deadline,
+        } = self;
         Deadline::with(deadline, |_guard| {
             let (main, worker) = control::Main::try_pair().map_err(run::Error::ShutdownCreate)?;
             let ((outcome, stopped), served) = thread::Join::scope(

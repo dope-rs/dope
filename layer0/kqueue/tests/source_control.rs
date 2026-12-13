@@ -1,10 +1,11 @@
-use std::{net, os::fd::AsFd as _, time};
+use std::{mem::MaybeUninit, net, os::fd::AsFd as _, time};
 
 use dope_kqueue::Backend;
 use dope_sys::{
     Errno,
-    io::socket::{self, addr, msg, msg::source::Source as _},
+    io::socket::{addr, msg, msg::source::Source as _},
 };
+use o3::buffer::bytes::bounded::Value;
 
 #[test]
 fn sends_selected_source() {
@@ -45,15 +46,15 @@ fn sends_selected_source() {
             Backend::source(sender.local_addr().expect("bind"), peer).expect("source selection");
         let control = Backend::compose(source, None);
         let address = addr::Internet::from_std::<Backend>(&peer);
-        let bytes = [1u8];
-        let input = [msg::Iovec::from_slice(&bytes)];
-        let mut message = msg::Header::new();
-        message.name(address.as_addr());
-        message.bind(&input);
-        message.control(control.as_ref());
-        // SAFETY: the input, address and aligned control remain alive at their
-        // initialized addresses until this synchronous send completes.
-        unsafe { <Backend as socket::raw::Source>::sendmsg::<Errno>(sender.as_fd(), &message, 0) }
+        let bytes = Value::new([1u8]);
+        let mut header = MaybeUninit::uninit();
+        let mut vector = MaybeUninit::uninit();
+        let mut builder = msg::Builder::new(&mut header);
+        builder.name(address.as_addr());
+        builder.control(control.as_ref());
+        builder
+            .finish(&mut vector, &bytes)
+            .send::<Backend, Errno, 0>(sender.as_fd())
             .expect("send selected source");
         let mut output = [0u8];
         let (len, actual) = receiver.recv_from(&mut output).expect("datagram");
@@ -61,7 +62,7 @@ fn sends_selected_source() {
             (len, output, actual.ip().to_canonical(), actual.port()),
             (
                 1,
-                bytes,
+                bytes.into_inner(),
                 selected.get().ip().to_canonical(),
                 selected.get().port(),
             ),

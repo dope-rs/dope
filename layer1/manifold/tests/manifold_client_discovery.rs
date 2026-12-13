@@ -1,5 +1,5 @@
+use dope_core::executor::root::Runner as _;
 use dope_core::{driver::schedule::clock::Deadline, executor::session};
-use dope_manifold::service::sync::State as _;
 pub mod common;
 
 use std::{
@@ -21,23 +21,20 @@ use dope_manifold::{
     service::{
         self, Endpoint, Reconcile, Revision, Snapshot,
         bindings::failures,
-        health::Domain,
-        sync::{self, Preserve, Replace},
+        sync::{self, Preserve, Replace, State as _},
     },
     timing::Balanced,
 };
 use dope_net::tcp::Tcp;
-use dope_runtime::random::HashState;
-use dope_test::harness::Executor;
 use dope_test::{
     alloc::Tracker,
     harness::{
-        GUARD,
+        Executor, GUARD,
         observe::Trace,
         peer,
+        scenario::TIMEOUT,
         signals::{Gate, LocalGate, Progress as _},
     },
-    reclaim::Reports,
 };
 use o3::{base::time::Positive, buffer::write::consume::scope, depot::array};
 
@@ -57,15 +54,17 @@ use crate::common::{
                 },
                 observe::{Events, Session},
             },
-            side::Limited,
+            side::driver::Driver,
             switch::terminal::{plain::Decode, queued},
         },
         root::Until,
     },
 };
 
-/// Withdrawal preserves the endpoint owned by an already selected epoch.
-/// Authoritative discovery rebinds a deferred plan when only its address changes.
+fn plan<const N: usize>(max: Duration) -> Plan<KeyTag<0>, N> {
+    Plan::new(N, Spec::new(TIMEOUT, max).expect("retry bounds")).expect("connection plan")
+}
+
 #[test]
 fn deferred_epochs() {
     run::<Preserve>(None);
@@ -87,22 +86,15 @@ fn deferred_epochs() {
         let audit = Rc::new(Report::default());
         wire.state.first.set(false);
         wire.state.blocked.set(true);
-        let plan = Plan::<KeyTag<0>, 1>::new(
-            1,
-            Spec::new(Duration::from_secs(2), Duration::from_secs(2)).expect("retry bounds"),
-        )
-        .expect("one connection");
+        let plan = plan::<1>(TIMEOUT);
         let config = plan.configured().expect("deferred connector resources");
-        let mut reports = Reports::<_>::new(config, [Id::fixed::<0>()]);
-        Executor((), config).try_run(&mut reports, |core, domains, seed| {
-let (origin, leaf) = common::route(seed).split();
+        Executor::audit(config, [Id::fixed::<0>()], |core, domains, seed| {
             let state = audit.case(State {
                 ready: ready.handle(),
                 peers: &peers,
             });
-            let hash = HashState::new(core.driver(), Domain::DEFAULT);
             let prepared = plan
-                .bind(wire.clone(), hash, origin, leaf, domains)
+                .bind_local(wire.clone(), core.driver(), common::route(seed), domains)
                 .prepare::<_, _, _, R, _, Bundle<Tcp, DeferredWire, Balanced>, 4>(
                     ingress::Plan::none(),
                     failures::Root,
@@ -119,17 +111,10 @@ let (origin, leaf) = common::route(seed).split();
             let watch = Watch(changes.clone());
             let (host, allocs) = Tracker::counts(|| prepared.discover(source, watch, now));
             assert_eq!(allocs, [0, 0], "attach admitted discovery storage");
-            let result = session::PROPAGATE.run(
-                core,
-                host,
-                (now.into(),
-                Duration::from_secs(2)),
-                |app| {
-                    app.drive(
-                        (Deadline::from(now), Duration::from_secs(2)),
-                        Until(|| wire.opens() != 0),
-                    )
-                    .expect("selected epoch is deferred");
+            let clock = (Deadline::from(now), TIMEOUT);
+            session::PROPAGATE.run(core, host, clock, |app| {
+                    app.run_turns(clock, Until(|| wire.opens() != 0))
+                        .expect("selected epoch is deferred");
                     let current = Revision::new(1);
                     let (revision, error) = match previous {
                         None => (current, Reconcile::Stale { current, incoming: current }),
@@ -138,9 +123,11 @@ let (origin, leaf) = common::route(seed).split();
                     pending.set(Some(Snapshot::from_vec(revision, array::Vec::from(
                         [10, 17, 19, 17].map(|id| Endpoint::new(id, address))
                     ))));
-                    app.drive(
-                        (Deadline::from(now), Duration::from_secs(2)),
-                        Until(|| changes.values().is_ok_and(|items| items.last() == Some(&Notice::Rejected(error)))),
+                    app.run_turns(
+                        clock,
+                        Until(|| {
+                            changes.values().is_ok_and(|items| items.last() == Some(&Notice::Rejected(error)))
+                        }),
                     )
                     .expect("invalid snapshot leaves the selected epoch intact");
                     let snapshot = match previous {
@@ -149,11 +136,12 @@ let (origin, leaf) = common::route(seed).split();
                     };
                     pending.set(Some(snapshot));
                     let next = now.clamp_add(Duration::from_millis(1));
-                    app.drive((next, Duration::from_secs(2)),
+                    let revision = Revision::new(2);
+                    app.run_turns((next, TIMEOUT),
                             Until(|| {
                                 wire.opens() >= 2
                                     && changes.values().expect("discovery observations").iter().any(
-                                        |notice| matches!(notice, Notice::Reconciled(rev, _) if *rev == Revision::new(2)),
+                                        |notice| matches!(notice, Notice::Reconciled(rev, _) if *rev == revision),
                                     )
                             }),
                         )
@@ -161,18 +149,15 @@ let (origin, leaf) = common::route(seed).split();
                     assert_eq!(ready.handle().hits(), 0);
                     wire.state.blocked.set(false);
                     let retry = now.clamp_add(Duration::from_millis(3));
-                    app.drive(
-                        (retry, Duration::from_secs(2)),
+                    app.run_turns(
+                        (retry, TIMEOUT),
                         Until(|| ready.handle().hits() == 1),
                     )
                     .expect("revised epoch connects");
-                },
-            );
-            result.expect("deferred application teardown");
-        }).expect("native lifecycle");
+                }).expect("deferred application teardown");
+        });
         audit.assert_idle();
         assert_eq!(ready.handle().hits(), 1);
-        reports.assert_empty();
         assert!(
             peers
                 .values()
@@ -185,7 +170,6 @@ let (origin, leaf) = common::route(seed).split();
     }
 }
 
-/// New snapshots cannot restart a budgeted retirement scan ahead of a live slot.
 #[test]
 fn replacement_retires_all() {
     run::<Replace>();
@@ -206,27 +190,20 @@ fn replacement_retires_all() {
             Revision::new(1),
             array::Vec::from([0, 1].map(|id| Endpoint::new(id, addrs[id as usize]))),
         ))));
-        let plan = Plan::<KeyTag<0>, 2>::new(
-            2,
-            Spec::new(Duration::from_secs(2), Duration::from_secs(2)).expect("retry bounds"),
-        )
-        .expect("two connections");
+        let plan = plan::<2>(TIMEOUT);
         let config = plan.configured().expect("discovery resources");
         Executor::audit(config, [Id::fixed::<0>()], |runtime, domains, seed| {
-            let (origin, leaf) = common::route(seed).split();
             let target = Session::<codec::Outbound> {
                 wait_reply: Some(Gate::new()),
-                ..Session::default()
+                ..Session::new(codec::Outbound)
             };
-            let events = target.events.clone();
-            let audit = target.audit.clone();
-            let errors = target.errors.clone();
+            let log = target.log.clone();
             let changes = Rc::new(Trace::new());
             let checked = Gate::new();
-            let setup = target;
-            let hash = HashState::new(runtime.driver(), Domain::DEFAULT);
+            let opened = log.gate.handle();
             {
-                let plan = plan.bind(Identity, hash, origin, leaf, domains);
+                let plan =
+                    plan.bind_local(Identity, runtime.driver(), common::route(seed), domains);
                 let lookup = Source {
                     pending: pending.clone(),
                     failures: Gate::new(),
@@ -237,7 +214,7 @@ fn replacement_retires_all() {
                     .prepare::<_, _, _, R, _, Bundle<Tcp, Identity, Balanced>, 2>(
                         ingress::Plan::none(),
                         failures::Root,
-                        setup,
+                        target,
                         (),
                         runtime.driver(),
                     )
@@ -245,90 +222,79 @@ fn replacement_retires_all() {
 
                 let host = host.discover(lookup, watch, at);
 
-                let now = runtime.driver().driver_ref().clock().now();
+                let clock = (
+                    Deadline::from(runtime.driver().driver_ref().clock().now()),
+                    TIMEOUT,
+                );
                 let outcome = session::PROPAGATE
                     .run(
                         runtime,
                         Admission {
-                            pool: Limited { inner: host },
+                            pool: Driver::limited(host),
                             changes,
                             checked: checked.clone(),
                             removed: addrs[0],
                         },
-                        (now.into(), Duration::from_secs(2)),
+                        clock,
                         |app| {
-                            app.drive(
-                                (Deadline::from(now), Duration::from_secs(2)),
-                                Until(|| Events::snapshot(&events).conn.len() == 2),
-                            )?;
-                            let observed = Events::snapshot(&events);
-                            let original = [observed.conn[0], observed.conn[1]];
+                            app.run_turns(clock, Until(|| opened.hits() == 2))?;
+                            let original =
+                                Events::targets(&log.events).expect("original connections");
                             pending.set(Some(snapshot(2, 1)));
-                            app.drive(
-                                (Deadline::from(now), Duration::from_secs(2)),
+                            app.run_turns(
+                                clock,
                                 Until(|| {
                                     checked.hits() == 1 + u32::from(<R::State>::AUTHORITATIVE)
-                                        || !audit
-                                            .faults
-                                            .values()
-                                            .is_ok_and(|faults| faults.is_empty())
+                                        || log.has_faults()
                                 }),
                             )?;
-                            if !audit.faults.values().is_ok_and(|faults| faults.is_empty()) {
+                            if log.has_faults() {
                                 return Ok(());
                             }
                             if !<R::State>::AUTHORITATIVE {
                                 checked.hit();
                                 return Ok(());
                             }
-                            let retired = || {
-                                let observed = Events::snapshot(&events);
-                                original.iter().all(|id| {
-                                    observed.closed.iter().any(|(closed, reason)| {
-                                        closed == id && *reason == Reason::EndpointRetired
-                                    })
-                                })
-                            };
                             let revision = Cell::new(3);
-                            app.drive(
-                                (Deadline::from(now), Duration::from_secs(2)),
+                            app.run_turns(
+                                clock,
                                 Until(|| {
-                                    if retired() {
+                                    let observed = log.events.take();
+                                    let retired = original.iter().all(|id| {
+                                        observed.closed.iter().any(|(closed, reason)| {
+                                            closed == id && *reason == Reason::EndpointRetired
+                                        })
+                                    });
+                                    log.events.set(observed);
+                                    if retired {
                                         return true;
                                     }
                                     let last = revision.get();
                                     let ready = pending.take();
                                     if ready.is_some() {
                                         pending.set(ready);
-                                    } else if last == 8 {
-                                        return true;
                                     } else {
+                                        assert!(last < 8, "original connections did not retire");
                                         pending.set(Some(snapshot(last, 1 + (last as u32 % 2))));
                                         revision.set(last + 1);
                                     }
                                     false
                                 }),
                             )?;
-                            assert!(
-                                retired(),
-                                "every original connection retires during replacement"
-                            );
                             Ok::<(), drive::Error>(())
                         },
                     )
                     .expect("application teardown");
-                audit.assert_idle();
+                log.assert_idle();
                 outcome.expect("discovery progress");
                 if !<R::State>::AUTHORITATIVE {
                     assert_eq!(checked.hits(), 3);
                 }
             }
-            assert!(errors.values().expect("codec observations").is_empty());
         });
     }
 }
 
-/// An installed endpoint may relinquish its submitted epoch while another remains needed.
 #[test]
 fn withdrawal_releases_slot() {
     for response in [None, Some(true), Some(false)] {
@@ -339,22 +305,17 @@ fn withdrawal_releases_slot() {
         let b = second.local_addr().expect("second address");
         let chosen = Rc::new(Trace::new());
         let demand = Rc::<DemandState>::default();
-        let mut spec =
-            Spec::new(Duration::from_secs(2), Duration::from_secs(2)).expect("retry bounds");
+        let mut plan = plan::<1>(TIMEOUT);
         if response == Some(false) {
-            spec = spec.with_ttl(Positive::from_millis::<250>());
+            plan = plan.with_ttl(Positive::from_millis::<250>());
         }
-        let plan = Plan::<KeyTag<0>, 1>::new(1, spec).expect("one connection");
         let config = plan.configured().expect("watched connector resources");
         Executor::audit(config, [Id::fixed::<0>()], |runtime, domains, seed| {
-            let (origin, leaf) = common::route(seed).split();
             let mut target = Session::<_, scope::Error>::new(Decode);
             let removed = Gate::new();
             target.wait_reply = waiting.then(|| removed.clone());
-            let events = target.events.clone();
-            let audit = target.audit.clone();
-            let errors = target.errors.clone();
-            let setup = target;
+            let log = target.log.clone();
+            let opened = log.gate.handle();
             let set = Snapshot::from_vec(
                 Revision::new(1),
                 array::Vec::from([(0, a), (1, b)].map(|(id, addr)| {
@@ -367,14 +328,13 @@ fn withdrawal_releases_slot() {
                     )
                 })),
             );
-            let hash = HashState::new(runtime.driver(), Domain::DEFAULT);
             {
                 let host = plan
-                    .bind(Identity, hash, origin, leaf, domains)
+                    .bind_local(Identity, runtime.driver(), common::route(seed), domains)
                     .watch::<_, _, _, _, Replace, _, Bundle<Net, Identity, Balanced>, 2>(
                         ingress::Plan::none(),
                         failures::Root,
-                        setup,
+                        target,
                         set,
                         Demand(demand.clone()),
                         runtime.driver(),
@@ -382,13 +342,14 @@ fn withdrawal_releases_slot() {
                     .expect("install watched connector");
 
                 let now = runtime.driver().driver_ref().clock().now();
+                let clock = (Deadline::from(now), TIMEOUT);
                 session::PROPAGATE
-                    .run(runtime, host, (now.into(), Duration::from_secs(2)), |app| {
-                        app.drive(
-                            (Deadline::from(now), Duration::from_secs(2)),
+                    .run(runtime, host, clock, |app| {
+                        app.run_turns(
+                            clock,
                             Until(|| {
                                 let selected = if waiting {
-                                    !Events::snapshot(&events).conn.is_empty()
+                                    opened.hits() != 0
                                 } else {
                                     !chosen.values().expect("selected endpoints").is_empty()
                                 };
@@ -403,12 +364,9 @@ fn withdrawal_releases_slot() {
                         .expect("transfer submitted demand");
                         let _peer = if waiting {
                             let (mut peer, _) = first.accept().expect("admitted peer");
-                            app.drive(
-                                (Deadline::from(now), Duration::from_secs(2)),
-                                Until(|| removed.hits() != 0),
-                            )
-                            .expect("withdraw admitted generation");
-                            assert!(Events::snapshot(&events).closed.is_empty());
+                            app.run_turns(clock, Until(|| removed.hits() != 0))
+                                .expect("withdraw admitted generation");
+                            assert_eq!(Events::closed(&log.events), 0);
                             if response == Some(true) {
                                 peer.write_all(b"R").expect("complete admitted response");
                             }
@@ -421,288 +379,148 @@ fn withdrawal_releases_slot() {
                         } else {
                             now.into()
                         };
-                        app.drive(
-                            (next, Duration::from_secs(2)),
+                        app.run_turns(
+                            (next, TIMEOUT),
                             Until(|| {
-                                Events::snapshot(&events)
+                                let seen = log.events.take();
+                                let ready = seen
                                     .peers
                                     .iter()
-                                    .any(|peer| peer.into_std().expect("TCP address") == b)
+                                    .any(|peer| peer.into_std().expect("TCP address") == b);
+                                log.events.set(seen);
+                                ready
                             }),
                         )
                         .expect("replacement uses the released slot");
-                        assert_eq!(
-                            Events::snapshot(&events).replies,
-                            Some(usize::from(response == Some(true)))
-                        );
+                        let seen = log.events.take();
+                        assert_eq!(seen.replies, Some(usize::from(response == Some(true))));
                         if waiting {
                             let reason = if response == Some(true) {
                                 Reason::EndpointRetired
                             } else {
                                 Reason::Timeout(deadline::Kind::Lifetime)
                             };
-                            let seen = Events::snapshot(&events);
                             assert_eq!(seen.closed, vec![(seen.conn[0], reason)]);
                         }
+                        log.events.set(seen);
                         assert_eq!(&*chosen.values().expect("selected endpoints"), &[a, b]);
                     })
                     .expect("watched application teardown");
             }
-            audit.assert_idle();
-            assert!(errors.values().expect("codec observations").is_empty());
+            log.assert_idle();
         });
     }
 }
 
-/// Native admission and queued retirement recheck live demand after its cached withdrawal.
 #[test]
 fn renewal_keeps_epochs() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("endpoint");
-    let address = listener.local_addr().expect("endpoint address");
-    let chosen = Rc::new(Trace::new());
-    let demand = Rc::<DemandState>::default();
-    let plan = Plan::<KeyTag<0>, 1>::new(
-        1,
-        Spec::new(Duration::from_secs(2), Duration::from_secs(2)).expect("retry bounds"),
-    )
-    .expect("one connection");
-    let config = plan.configured().expect("watched connector resources");
-    Executor::audit(config, [Id::fixed::<0>()], |runtime, domains, seed| {
-        let (origin, leaf) = common::route(seed).split();
-        let target = Session::<codec::Outbound>::default();
-        let events = target.events.clone();
-        let audit = target.audit.clone();
-        let errors = target.errors.clone();
-        let opened = target.gate.clone();
-        let setup = target;
-        let set = Snapshot::<_, 1>::from_one(
-            Revision::new(1),
-            Endpoint::new(
-                0,
-                Address {
-                    addr: address,
-                    chosen: chosen.clone(),
-                },
-            ),
-        );
-        let hash = HashState::new(runtime.driver(), Domain::DEFAULT);
-        {
-            let host = plan
-                .bind(Identity, hash, origin, leaf, domains)
-                .watch::<_, _, _, _, Replace, _, Bundle<Net, Identity, Balanced>, 1>(
-                    ingress::Plan::none(),
-                    failures::Root,
-                    setup,
-                    set,
-                    Demand(demand.clone()),
-                    runtime.driver(),
-                )
-                .expect("install watched connector");
+    run::<1>();
+    run::<2>();
 
-            let now = runtime.driver().driver_ref().clock().now();
-            session::PROPAGATE
-                .run(
-                    runtime,
-                    Limited {
-                        inner: queued::Host {
-                            inner: host,
-                            state: None,
-                            renewal: Some(demand.clone()),
-                            pending: None,
-                        },
-                    },
-                    (now.into(), Duration::from_secs(2)),
-                    |app| {
-                        app.drive(
-                            (Deadline::from(now), Duration::from_secs(2)),
-                            Until(|| opened.hits() == 1),
-                        )
-                        .expect("connect retained endpoint");
-                        assert_eq!(&*chosen.values().expect("selected endpoints"), &[address]);
-                        demand.pending.set(None);
-                        app.drive(Deadline::from(now), Until(|| true))
-                            .expect("waiting demand becomes ineligible");
-                        for needed in [true, false] {
-                            demand.withdrawn.set(false);
-                            demand.needed.set(needed);
-                            demand.live.set(None);
-                            app.drive(
-                                (Deadline::from(now), Duration::from_secs(2)),
-                                Until(|| {
-                                    if !demand.withdrawn.get() {
-                                        return false;
-                                    }
-                                    demand.needed.set(true);
-                                    demand.live.set(Some(0));
-                                    true
-                                }),
-                            )
-                            .expect("renew demand before its queued retirement");
-                            assert_eq!(opened.hits(), 1);
-                            assert!(Events::snapshot(&events).closed.is_empty());
-                        }
-                    },
-                )
-                .expect("watched application teardown");
-        }
-        audit.assert_idle();
-        assert!(errors.values().expect("codec observations").is_empty());
-    });
-}
-
-/// A fresh retention observation cannot hide the next withdrawal of either demand bit.
-#[test]
-fn renewal_sees_withdrawal() {
-    for global in [false, true] {
+    fn run<const N: usize>() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("endpoint");
         let address = listener.local_addr().expect("endpoint address");
+        let chosen = Rc::new(Trace::new());
         let demand = Rc::<DemandState>::default();
-        let plan = Plan::<KeyTag<0>, 1>::new(
-            1,
-            Spec::new(Duration::from_secs(2), Duration::from_secs(2)).expect("retry bounds"),
-        )
-        .expect("one connection");
+        let plan = plan::<N>(TIMEOUT);
         let config = plan.configured().expect("watched connector resources");
         Executor::audit(config, [Id::fixed::<0>()], |runtime, domains, seed| {
-            let (origin, leaf) = common::route(seed).split();
-            let target = Session::<codec::Outbound>::default();
-            let events = target.events.clone();
-            let audit = target.audit.clone();
-            let errors = target.errors.clone();
-            let opened = target.gate.clone();
-            let setup = target;
-            let set = Snapshot::<_, 1>::from_one(Revision::new(1), Endpoint::new(0, address));
-            let hash = HashState::new(runtime.driver(), Domain::DEFAULT);
-            {
-                let host = plan
-                    .bind(Identity, hash, origin, leaf, domains)
-                    .watch::<_, _, _, _, Replace, _, Bundle<Tcp, Identity, Balanced>, 1>(
+            let target = Session::new(codec::Outbound);
+            let log = target.log.clone();
+            let opened = log.gate.handle();
+            let set = Snapshot::<_, 1>::from_one(
+                Revision::new(1),
+                Endpoint::new(
+                    0,
+                    Address {
+                        addr: address,
+                        chosen: chosen.clone(),
+                    },
+                ),
+            );
+            let bound = plan.bind_local(Identity, runtime.driver(), common::route(seed), domains);
+            if N == 1 {
+                let host = bound
+                    .watch::<_, _, _, _, Replace, _, Bundle<Net, Identity, Balanced>, 1>(
                         ingress::Plan::none(),
                         failures::Root,
-                        setup,
+                        target,
                         set,
                         Demand(demand.clone()),
                         runtime.driver(),
                     )
                     .expect("install watched connector");
 
-                let now = runtime.driver().driver_ref().clock().now();
+                let clock = (
+                    Deadline::from(runtime.driver().driver_ref().clock().now()),
+                    TIMEOUT,
+                );
                 session::PROPAGATE
                     .run(
                         runtime,
-                        Limited { inner: host },
-                        (now.into(), Duration::from_secs(2)),
+                        Driver::limited(queued::Host::install(host, None, Some(demand.clone()))),
+                        clock,
                         |app| {
-                            app.drive(
-                                (Deadline::from(now), Duration::from_secs(2)),
-                                Until(|| opened.hits() == 1),
-                            )
-                            .expect("connected endpoint");
+                            app.run_turns(clock, Until(|| opened.hits() == 1))
+                                .expect("connect retained endpoint");
+                            assert_eq!(&*chosen.values().expect("selected endpoints"), &[address]);
                             demand.pending.set(None);
-                            app.drive(Deadline::from(now), Until(|| true))
-                                .expect("settled demand");
-                            let step = Cell::new(0);
-                            app.drive(
-                                (Deadline::from(now), Duration::from_secs(2)),
-                                Until(|| {
-                                    if let Some(&retained) = [false, true, false].get(step.get()) {
-                                        assert!(
-                                            Events::snapshot(&events).closed.is_empty(),
-                                            "renewal must preserve the first epoch"
-                                        );
-                                        demand.needed.set(!global || retained);
-                                        demand.live.set((global || retained).then_some(0));
-                                        step.set(step.get() + 1);
-                                    }
-                                    Events::snapshot(&events)
-                                        .closed
-                                        .iter()
-                                        .any(|(_, reason)| *reason == Reason::EndpointRetired)
-                                }),
-                            )
-                            .expect("second withdrawal remains observable");
-                            assert_eq!(step.get(), 3);
-                            assert_eq!(opened.hits(), 1);
+                            app.run_turns(clock.0, Until(|| true))
+                                .expect("waiting demand becomes ineligible");
+                            for needed in [true, false] {
+                                demand.withdrawn.set(false);
+                                demand.needed.set(needed);
+                                demand.live.set(None);
+                                app.run_turns(
+                                    clock,
+                                    Until(|| {
+                                        if !demand.withdrawn.get() {
+                                            return false;
+                                        }
+                                        demand.needed.set(true);
+                                        demand.live.set(Some(0));
+                                        true
+                                    }),
+                                )
+                                .expect("renew demand before its queued retirement");
+                                assert_eq!(opened.hits(), 1);
+                                assert_eq!(Events::closed(&log.events), 0);
+                            }
                         },
                     )
-                    .expect("application teardown");
-            }
-            audit.assert_idle();
-            assert!(errors.values().expect("codec observations").is_empty());
-        });
-    }
-}
-
-/// Renewing an active epoch also resumes an already ready dial.
-#[test]
-fn renewal_resumes_dial() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("endpoint");
-    let address = listener.local_addr().expect("endpoint address");
-    let chosen = Rc::new(Trace::new());
-    let limit = Rc::new(Cell::new(NonZero::<usize>::MIN));
-    let demand = Rc::<DemandState>::default();
-    let plan = Plan::<KeyTag<0>, 2>::new(
-        2,
-        Spec::new(Duration::from_secs(2), Duration::from_secs(2)).expect("retry bounds"),
-    )
-    .expect("two connections");
-    let config = plan.configured().expect("watched connector resources");
-    Executor::audit(config, [Id::fixed::<0>()], |runtime, domains, seed| {
-        let (origin, leaf) = common::route(seed).split();
-        let target = Session::<codec::Outbound>::default();
-        let events = target.events.clone();
-        let audit = target.audit.clone();
-        let errors = target.errors.clone();
-        let opened = target.gate.clone();
-        let setup = target;
-        let set = Snapshot::<_, 1>::from_one(
-            Revision::new(1),
-            Endpoint::new(
-                0,
-                Address {
-                    addr: address,
-                    chosen: chosen.clone(),
-                },
-            ),
-        );
-        let hash = HashState::new(runtime.driver(), Domain::DEFAULT);
-        {
-            let host = plan
-                .bind(Identity, hash, origin, leaf, domains)
-                .watch::<_, _, _, _, Replace, _, Bundle<Net, Identity, Balanced>, 1>(
-                    ingress::Plan::none(),
-                    failures::Root,
-                    setup,
-                    set,
-                    Quota {
-                        inner: Demand(demand.clone()),
-                        chosen: chosen.clone(),
-                        limit: limit.clone(),
-                    },
-                    runtime.driver(),
-                )
-                .expect("install watched connector");
-
-            let now = runtime.driver().driver_ref().clock().now();
-            session::PROPAGATE
-                .run(
-                    runtime,
-                    Limited { inner: host },
-                    (now.into(), Duration::from_secs(2)),
-                    |app| {
-                        app.drive(
-                            (Deadline::from(now), Duration::from_secs(2)),
-                            Until(|| opened.hits() == 1),
-                        )
-                        .expect("one active and one ready dial");
+                    .expect("watched application teardown");
+            } else {
+                let limit = Rc::new(Cell::new(NonZero::<usize>::MIN));
+                let host = bound
+                    .watch::<_, _, _, _, Replace, _, Bundle<Net, Identity, Balanced>, 1>(
+                        ingress::Plan::none(),
+                        failures::Root,
+                        target,
+                        set,
+                        Quota {
+                            inner: Demand(demand.clone()),
+                            chosen: chosen.clone(),
+                            limit: limit.clone(),
+                        },
+                        runtime.driver(),
+                    )
+                    .expect("install watched connector");
+                let clock = (
+                    Deadline::from(runtime.driver().driver_ref().clock().now()),
+                    TIMEOUT,
+                );
+                session::PROPAGATE
+                    .run(runtime, Driver::limited(host), clock, |app| {
+                        app.run_turns(clock, Until(|| opened.hits() == 1))
+                            .expect("one active and one ready dial");
                         let step = Cell::new(0);
                         assert!(matches!(
-                            app.drive(
-                                (Deadline::from(now), Duration::from_millis(100)),
+                            app.run_turns(
+                                (clock.0, Duration::from_millis(100)),
                                 Renewal {
                                     demand: &demand,
                                     limit: &limit,
-                                    step: &step,
+                                    step: &step
                                 },
                             ),
                             Err(drive::Error::Timeout)
@@ -713,17 +531,85 @@ fn renewal_resumes_dial() {
                             &*chosen.values().expect("selected endpoints"),
                             &[address, address]
                         );
-                        assert!(Events::snapshot(&events).closed.is_empty());
-                    },
-                )
-                .expect("application teardown");
-        }
-        audit.assert_idle();
-        assert!(errors.values().expect("codec observations").is_empty());
-    });
+                        assert_eq!(Events::closed(&log.events), 0);
+                    })
+                    .expect("application teardown");
+            }
+            log.assert_idle();
+        });
+    }
 }
 
-/// Replacement and withdrawal remove pending retries before the same slot is reused.
+#[test]
+fn renewal_sees_withdrawal() {
+    for global in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("endpoint");
+        let address = listener.local_addr().expect("endpoint address");
+        let demand = Rc::<DemandState>::default();
+        let plan = plan::<1>(TIMEOUT);
+        let config = plan.configured().expect("watched connector resources");
+        Executor::audit(config, [Id::fixed::<0>()], |runtime, domains, seed| {
+            let target = Session::new(codec::Outbound);
+            let log = target.log.clone();
+            let opened = log.gate.handle();
+            let set = Snapshot::<_, 1>::from_one(Revision::new(1), Endpoint::new(0, address));
+            {
+                let host = plan
+                    .bind_local(Identity, runtime.driver(), common::route(seed), domains)
+                    .watch::<_, _, _, _, Replace, _, Bundle<Tcp, Identity, Balanced>, 1>(
+                        ingress::Plan::none(),
+                        failures::Root,
+                        target,
+                        set,
+                        Demand(demand.clone()),
+                        runtime.driver(),
+                    )
+                    .expect("install watched connector");
+
+                let clock = (
+                    Deadline::from(runtime.driver().driver_ref().clock().now()),
+                    TIMEOUT,
+                );
+                session::PROPAGATE
+                    .run(runtime, Driver::limited(host), clock, |app| {
+                        app.run_turns(clock, Until(|| opened.hits() == 1))
+                            .expect("connected endpoint");
+                        demand.pending.set(None);
+                        app.run_turns(clock.0, Until(|| true))
+                            .expect("settled demand");
+                        let step = Cell::new(0);
+                        app.run_turns(
+                            clock,
+                            Until(|| {
+                                let observed = log.events.take();
+                                if let Some(&retained) = [false, true, false].get(step.get()) {
+                                    assert!(
+                                        observed.closed.is_empty(),
+                                        "renewal must preserve the first epoch"
+                                    );
+                                    demand.needed.set(!global || retained);
+                                    demand.live.set((global || retained).then_some(0));
+                                    step.set(step.get() + 1);
+                                }
+                                let retired = observed
+                                    .closed
+                                    .iter()
+                                    .any(|(_, reason)| *reason == Reason::EndpointRetired);
+                                log.events.set(observed);
+                                retired
+                            }),
+                        )
+                        .expect("second withdrawal remains observable");
+                        assert_eq!(step.get(), 3);
+                        assert_eq!(opened.hits(), 1);
+                    })
+                    .expect("application teardown");
+            }
+            log.assert_idle();
+        });
+    }
+}
+
 #[test]
 fn retired_retries() {
     let refused = TcpListener::bind("127.0.0.1:0").expect("reserve refused address");
@@ -739,23 +625,14 @@ fn retired_retries() {
     )));
     let failures = Gate::new();
     let changes = Rc::new(Trace::new());
-    let plan = Plan::<KeyTag<0>, 1>::new(
-        1,
-        Spec::new(Duration::from_secs(2), Duration::from_secs(4)).expect("valid retry bounds"),
-    )
-    .expect("single connection");
+    let plan = plan::<1>(Duration::from_secs(4));
     let config = plan.configured().expect("discovery resources");
     Executor::audit(config, [Id::fixed::<0>()], |runtime, domains, seed| {
-        let (origin, leaf) = common::route(seed).split();
-        let target = Session::<codec::Outbound>::default();
-        let events = target.events.clone();
-        let errors = target.errors.clone();
-        let audit = target.audit.clone();
-        let opened = target.gate.clone();
-        let hash = HashState::new(runtime.driver(), Domain::DEFAULT);
+        let target = Session::new(codec::Outbound);
+        let log = target.log.clone();
+        let opened = log.gate.handle();
         {
-            let plan = plan.bind(Identity, hash, origin, leaf, domains);
-            let setup = target;
+            let plan = plan.bind_local(Identity, runtime.driver(), common::route(seed), domains);
             let lookup = Source {
                 pending: pending.clone(),
                 failures: failures.clone(),
@@ -766,7 +643,7 @@ fn retired_retries() {
                 .prepare::<_, _, _, Preserve, _, Bundle<Tcp, Identity, Balanced>, 1>(
                     ingress::Plan::none(),
                     failures::Root,
-                    setup,
+                    target,
                     (),
                     runtime.driver(),
                 )
@@ -776,113 +653,83 @@ fn retired_retries() {
 
             let now = runtime.driver().driver_ref().clock().now();
             let timer = runtime.driver().driver_ref().timer();
-            let result = session::PROPAGATE.run(
-                runtime,
-                host,
-                (now.into(), Duration::from_secs(2)),
-                |app| {
-                    let at = |ms| now.clamp_add(Duration::from_millis(ms));
-                    app.drive(at(0), Until(|| failures.hits() == 1))
-                        .expect("refused endpoint enters backoff");
-                    app.drive(at(2000), Until(|| failures.hits() == 2))
-                        .expect("same endpoint increases backoff");
-                    let later = timer.earliest().expect("second backoff is armed");
-                    assert!(at(4000) <= later && later < at(6000));
-                    pending.set(Some(Snapshot::<Endpoint<u32, SocketAddr>, 1>::from_one(
-                        Revision::new(2),
-                        Endpoint::new(11, bad),
-                    )));
-                    app.drive(at(2000), Until(|| failures.hits() == 3))
-                        .expect("new endpoint starts its own backoff");
-                    let earlier = timer.earliest().expect("replacement backoff is armed");
-                    assert!(at(3000) <= earlier && earlier < at(4000));
-                    pending.set(Some(Snapshot::<Endpoint<u32, SocketAddr>, 1>::from_one(
-                        Revision::new(3),
-                        Endpoint::new(20, good),
-                    )));
-                    app.drive(at(2001), Until(|| opened.hits() == 1))
-                        .expect("replacement connects before old retry");
-                    drop(
-                        listener
-                            .accept_for(GUARD)
-                            .expect("accept replacement")
-                            .expect("connected endpoint"),
-                    );
-                    app.drive(at(2002), Until(|| failures.hits() == 4))
-                        .expect("replacement enters backoff");
-                    pending.set(Some(Snapshot::<Endpoint<u32, SocketAddr>, 1>::empty(
-                        Revision::new(4),
-                    )));
-                    app.drive(
-                        at(2003),
-                        Until(|| changes.values().expect("discovery observations").len() == 8),
-                    )
-                    .expect("withdraw backed-off endpoint");
-                    app.drive(at(5000), Until(|| true))
-                        .expect("removed retry deadlines are quiescent");
-                    assert_eq!(failures.hits(), 4);
-                    assert_eq!(opened.hits(), 1);
-                    pending.set(Some(Snapshot::<Endpoint<u32, SocketAddr>, 1>::from_one(
-                        Revision::new(5),
-                        Endpoint::new(30, good),
-                    )));
-                    app.drive(at(5001), Until(|| opened.hits() == 2))
-                        .expect("withdrawn slot accepts a fresh endpoint");
-                    let second = listener
-                        .accept_for(GUARD)
-                        .expect("accept fresh endpoint")
-                        .expect("connected endpoint");
-                    assert_eq!(failures.hits(), 4);
-                    assert!(
-                        Events::snapshot(&events)
-                            .peers
-                            .iter()
-                            .copied()
-                            .map(|peer| peer.into_std().expect("TCP peer address"))
-                            .eq([good, good])
-                    );
-                    assert_eq!(Events::snapshot(&events).closed.len(), 1);
-                    pending.set(Some(Snapshot::<Endpoint<u32, SocketAddr>, 1>::empty(
-                        Revision::new(6),
-                    )));
-                    app.drive(
-                        at(5002),
-                        Until(|| changes.values().expect("discovery observations").len() == 12),
-                    )
-                    .expect("withdraw connected endpoint");
-                    drop(second);
-                    app.drive(
-                        at(5003),
-                        Until(|| {
-                            let observed = events.take();
-                            let closed = observed.closed.len();
-                            events.set(observed);
-                            closed == 2
-                        }),
-                    )
+            let result = session::PROPAGATE.run(runtime, host, (now.into(), TIMEOUT), |app| {
+                let at = |ms| now.clamp_add(Duration::from_millis(ms));
+                app.run_turns(at(0), Until(|| failures.hits() == 1))
+                    .expect("refused endpoint enters backoff");
+                app.run_turns(at(2000), Until(|| failures.hits() == 2))
+                    .expect("same endpoint increases backoff");
+                let later = timer.earliest().expect("second backoff is armed");
+                assert!(at(4000) <= later && later < at(6000));
+                pending.set(Some(Snapshot::from_one(
+                    Revision::new(2),
+                    Endpoint::new(11, bad),
+                )));
+                app.run_turns(at(2000), Until(|| failures.hits() == 3))
+                    .expect("new endpoint starts its own backoff");
+                let earlier = timer.earliest().expect("replacement backoff is armed");
+                assert!(at(3000) <= earlier && earlier < at(4000));
+                pending.set(Some(Snapshot::from_one(
+                    Revision::new(3),
+                    Endpoint::new(20, good),
+                )));
+                app.run_turns(at(2001), Until(|| opened.hits() == 1))
+                    .expect("replacement connects before old retry");
+                drop(listener.accept_in(Some(GUARD)).expect("accept replacement"));
+                app.run_turns(at(2002), Until(|| failures.hits() == 4))
+                    .expect("replacement enters backoff");
+                pending.set(Some(Snapshot::empty(Revision::new(4))));
+                app.run_turns(
+                    at(2003),
+                    Until(|| changes.values().expect("discovery observations").len() == 8),
+                )
+                .expect("withdraw backed-off endpoint");
+                app.run_turns(at(5000), Until(|| true))
+                    .expect("removed retry deadlines are quiescent");
+                assert_eq!(failures.hits(), 4);
+                assert_eq!(opened.hits(), 1);
+                pending.set(Some(Snapshot::from_one(
+                    Revision::new(5),
+                    Endpoint::new(30, good),
+                )));
+                app.run_turns(at(5001), Until(|| opened.hits() == 2))
+                    .expect("withdrawn slot accepts a fresh endpoint");
+                let second = listener
+                    .accept_in(Some(GUARD))
+                    .expect("accept fresh endpoint");
+                assert_eq!(failures.hits(), 4);
+                let observed = log.events.take();
+                assert!(
+                    observed
+                        .peers
+                        .iter()
+                        .copied()
+                        .map(|peer| peer.into_std().expect("TCP peer address"))
+                        .eq([good, good])
+                );
+                assert_eq!(observed.closed.len(), 1);
+                log.events.set(observed);
+                pending.set(Some(Snapshot::empty(Revision::new(6))));
+                app.run_turns(
+                    at(5002),
+                    Until(|| changes.values().expect("discovery observations").len() == 12),
+                )
+                .expect("withdraw connected endpoint");
+                drop(second);
+                app.run_turns(at(5003), Until(|| Events::closed(&log.events) == 2))
                     .expect("retired epoch closes without health feedback");
-                    pending.set(Some(Snapshot::<Endpoint<u32, SocketAddr>, 1>::empty(
-                        Revision::new(7),
-                    )));
-                    app.drive(
-                        at(5004),
-                        Until(|| changes.values().expect("discovery observations").len() == 14),
-                    )
-                    .expect("observe discovery after retired failure");
-                    assert_eq!(failures.hits(), 4);
-                },
-            );
+                pending.set(Some(Snapshot::empty(Revision::new(7))));
+                app.run_turns(
+                    at(5004),
+                    Until(|| changes.values().expect("discovery observations").len() == 14),
+                )
+                .expect("observe discovery after retired failure");
+                assert_eq!(failures.hits(), 4);
+            });
             assert!(result.is_ok(), "discovery application teardown");
         }
-        audit.assert_idle();
-        assert!(errors.values().expect("codec observations").is_empty());
-        let observed = Events::snapshot(&events);
-        assert_eq!(opened.hits() as usize, observed.conn.len());
-        assert!(
-            observed.is_ordered(),
-            "{:?}",
-            (&observed.conn, &observed.closed, &observed.quarantined)
-        );
+        log.assert_idle();
+        log.finish();
     });
 
     let changes = changes.values().expect("discovery observations");

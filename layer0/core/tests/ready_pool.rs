@@ -1,90 +1,46 @@
-use dope_core::driver::settings;
-pub mod common;
+use dope_core::driver::{
+    route::{KeyTag, indices::SlotIndex},
+    schedule::{
+        self,
+        ready::{Readiness, wake::store},
+    },
+    settings,
+};
+use dope_test::{alloc::Tracker, harness::Executor, setup::support::Targets as _};
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
-
-use dope_core::driver::{
-    route::{KeyTag, indices::SlotIndex},
-    schedule,
-    schedule::ready::{Readiness, wake, wake::store},
-};
-use dope_test::alloc::Tracker;
-use dope_test::harness::Executor;
-use o3::base::num::Epoch;
 
 #[test]
 fn reuses_ready_pool() {
     Executor((), settings::Config::default())
         .try_clean(|core, _: &mut (), _| {
             let driver = core.driver().driver_ref();
-            let target = driver
-                .targets::<KeyTag<0>>()
-                .bind(SlotIndex::ZERO, Epoch::INITIAL)
-                .dispatch();
-
+            let target = driver.tuned_target::<KeyTag<0>>(SlotIndex::ZERO).dispatch();
+            let pool = driver.ready();
             Tracker::no_alloc(|| {
-                for cycle in 0..4 {
-                    for step in 0..schedule::LIMIT {
-                        let slot = (driver.ready().make_slot(target))
-                            .expect("recycled dynamic ready slot");
-                        slot.activate();
-                        let index = cycle * schedule::LIMIT + step;
-                        assert!(
-                            matches!(slot.take(), Readiness::Ready),
-                            "ready slot was not drained at iteration {index}",
-                        );
-                    }
+                for index in 0..4 * schedule::LIMIT {
+                    let slot = pool.make_slot(target).expect("recycled ready slot");
+                    slot.activate();
+                    assert!(matches!(slot.take(), Readiness::Ready), "iteration {index}");
                 }
-            });
-        })
-        .expect("native retirement");
-}
 
-#[test]
-fn wakes_after_vacancy() {
-    Executor((), settings::Config::default())
-        .try_clean(|core, _: &mut (), _| {
-            let driver = core.driver().driver_ref();
-            let target = driver
-                .targets::<KeyTag<0>>()
-                .bind(SlotIndex::ZERO, Epoch::INITIAL)
-                .dispatch();
-            let ready = (driver.ready().make_slot(target))
-                .expect("dynamic ready slot must remain available");
-            Tracker::no_alloc(|| {
-                let wakes = store::Store::new(driver);
-                let entry = store::Entry::empty();
-                wakes.set(&entry, wake::Waker::from(ready.target()));
-                wakes.wake_once(&entry);
-                wakes.wake_once(&entry);
-            });
-            assert!(matches!(ready.take(), Readiness::Ready));
-        })
-        .expect("native retirement");
-}
-
-#[test]
-fn ignores_retired_wake() {
-    Executor((), settings::Config::default())
-        .try_clean(|core, _: &mut (), _| {
-            let driver = core.driver().driver_ref();
-            let target = driver
-                .targets::<KeyTag<0>>()
-                .bind(SlotIndex::ZERO, Epoch::INITIAL)
-                .dispatch();
-            let stale = {
-                let first = (driver.ready().make_slot(target))
-                    .expect("first ready slot must remain available");
-                first.target().key()
-            };
-            let next =
-                (driver.ready().make_slot(target)).expect("released ready slot must be reusable");
-            Tracker::no_alloc(|| {
+                let stale = pool.make_slot(target).expect("first slot").target().key();
+                let next = pool.make_slot(target).expect("reused slot");
                 stale.wake(driver);
                 assert!(matches!(next.take(), Readiness::Idle));
                 next.target().key().wake(driver);
                 assert!(matches!(next.take(), Readiness::Ready));
+
+                let wakes = store::Store::new(driver);
+                let entry = store::Entry::empty();
+                wakes.set(&entry, next.target().into());
+                wakes.wake(&entry);
+                assert!(matches!(next.take(), Readiness::Ready));
+                wakes.wake_once(&entry);
+                assert!(matches!(next.take(), Readiness::Ready));
+                wakes.wake_once(&entry);
+                assert!(matches!(next.take(), Readiness::Idle));
             });
         })
         .expect("native retirement");

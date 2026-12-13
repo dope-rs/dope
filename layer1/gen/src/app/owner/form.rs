@@ -26,17 +26,10 @@ pub(super) fn parse_option(ty: &Type) -> Result<&Type, Failure> {
     inner(ty, "Option").ok_or_else(|| Failure::at(ty.span(), App::OptionalType))
 }
 
-pub(super) fn parse_loan(ty: &Type, head: bool) -> Result<&Type, Failure> {
-    let inner = inner(ty, if head { "Pin" } else { "ManuallyDrop" });
-    let inner = if head {
-        match inner {
-            Some(Type::Reference(borrow)) if borrow.mutability.is_some() => {
-                Some(borrow.elem.as_ref())
-            }
-            _ => None,
-        }
-    } else {
-        inner
+pub(super) fn parse_loan(ty: &Type) -> Result<&Type, Failure> {
+    let inner = match inner(ty, "Pin") {
+        Some(Type::Reference(borrow)) if borrow.mutability.is_some() => borrow.elem.as_ref(),
+        _ => return Err(Failure::at(ty.span(), App::Lifecycle)),
     };
-    inner.ok_or_else(|| Failure::at(ty.span(), App::Lifecycle))
+    Ok(inner)
 }

@@ -1,8 +1,9 @@
 use std::os::fd;
 
-use dope_sys::{Errno, io::reactor::retry, table::change::Id as _};
+use crate::{reactor::retry, table::change::Id as _};
+use dope_sys::{Errno, io::socket};
 
-use crate::output::{Data, File};
+use crate::output::File;
 
 pub struct Pending<C: retry::Context> {
     pub(super) target: C::Key,
@@ -50,6 +51,6 @@ pub struct Record<C: retry::Context> {
 }
 
 pub(super) enum Kind<C: retry::Context> {
-    Data(Data<C>),
+    Data(socket::Pending<C::Extent, C::Hold>),
     Connect,
 }

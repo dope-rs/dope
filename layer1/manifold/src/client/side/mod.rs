@@ -94,9 +94,7 @@ pub struct Disabled;
 pub struct Enabled<R> {
     pub(crate) registry: R,
 }
-impl<'r, 'd, I: data::raw::StableOwner<'d> + 'd, ID: Identity>
-    Enabled<&'r registry::Table<'d, I, ID>>
-{
+impl<'r, 'd, I: data::StableOwner<'d> + 'd, ID: Identity> Enabled<&'r registry::Table<'d, I, ID>> {
     pub const fn new(registry: &'r registry::Table<'d, I, ID>) -> Self {
         Self { registry }
     }

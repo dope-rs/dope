@@ -143,10 +143,12 @@ impl<'d> Point<'d> {
     }
 
     fn clamp_add<D: Copy + borrow::Borrow<time::Duration>>(self, duration: D) -> Self {
-        match self.try_add(duration) {
-            Ok(point) => point,
-            Err(range) => self.at(range.furthest()),
-        }
+        use o3::buffer::storage::provided::native::timer::Start;
+
+        let Some(at) = duration.borrow().due(self.at) else {
+            unreachable!("duration")
+        };
+        self.at(at)
     }
 }
 

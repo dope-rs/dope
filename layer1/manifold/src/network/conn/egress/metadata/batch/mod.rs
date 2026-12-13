@@ -1,4 +1,4 @@
-use crate::network::conn::egress::{self, credit};
+use crate::network::conn::egress;
 use dope_net::link::egress::{Entries, Rejection, Resident};
 
 mod sealed;
@@ -6,17 +6,17 @@ pub use sealed::draft::Draft;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 #[repr(transparent)]
-pub struct Plan(credit::Amount);
+pub struct Plan([u32; 2]);
 
 impl Plan {
     pub const fn new(entries: Entries, resident: Resident) -> Result<Self, Empty> {
         if entries.is_empty() {
             return Err(Empty);
         }
-        Ok(Self(credit::Amount::new(entries, resident)))
+        Ok(Self([entries.raw(), resident.raw()]))
     }
 
-    pub(in crate::network::conn::egress) const fn amount(self) -> credit::Amount {
+    pub(in crate::network::conn::egress) const fn amount(self) -> [u32; 2] {
         self.0
     }
 }

@@ -2,23 +2,24 @@
 name = "dope-fiber"
 edition.workspace = true
 rust-version.workspace = true
-version = "0.77.0"
+version = "0.79.0"
 description = "Worker-local async execution for dope"
 repository.workspace = true
 readme.workspace = true
 license.workspace = true
 authors.workspace = true
-exclude = ["tests"]
+[lib]
+path = "lib.rs"
 
 [dependencies]
 dope.workspace = true
-dope-gen.workspace = true
+dope-fiber-gen.workspace = true
 o3.workspace = true
 pin-project.workspace = true
 
 [dev-dependencies]
 dope-test.workspace = true
-dope-core = { path = "../../layer0/core" }
+dope-core.workspace = true
 libc.workspace = true
 
 [[test]]

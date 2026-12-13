@@ -1,7 +1,9 @@
-use dope_core::dope_sys::io::socket::record;
 use std::time;
 
-use dope_core::{Errno, platform::thread};
+use dope_core::{
+    Errno,
+    dope_sys::{io::socket::record, thread},
+};
 use dope_runtime::process::{control::WaitError, failure::bus};
 
 #[derive(Debug)]

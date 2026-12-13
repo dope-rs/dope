@@ -11,7 +11,7 @@ type Frame<C> = Decoded<
 >;
 
 /// Native identity construction and classification, before host ownership binding.
-pub trait Codec: complete::raw::Token {
+pub trait Codec: complete::Token {
     type Context: host::Context;
     type Close<'d>: Close<'d, Context = Self::Context>;
     type Tuning: Tuning<Slot = <Self::Context as Context>::Slot>;
@@ -20,8 +20,6 @@ pub trait Codec: complete::raw::Token {
     fn close(control: Self::Close<'_>) -> Self;
     fn flight(key: <Self::Context as host::Context>::Key) -> Self;
     fn prepare() -> Self;
-    fn probe(probe: <Self::Context as host::Context>::Probe) -> Self;
-    fn cancel_probe(probe: <Self::Context as host::Context>::Probe) -> Self;
     fn shutdown() -> Self;
     fn tuning(control: Self::Tuning) -> Self;
     fn cancel_key(key: <Self::Context as host::Context>::Key) -> Self;

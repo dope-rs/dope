@@ -1,11 +1,17 @@
 //! Native socket addresses.
 
-use std::{marker, mem, net, num, os::fd::BorrowedFd, ptr};
+use std::{marker, mem, net, os::fd::BorrowedFd, ptr};
+
+use libc::sa_family_t;
+use o3::{
+    base::{marker::ThreadBound, num::bounded},
+    buffer,
+};
 
 use crate::{
     Errno,
     io::socket::{self, Domain},
-    kernel,
+    kernel::errno,
 };
 
 mod internet;
@@ -16,38 +22,16 @@ pub const CAPACITY: usize = mem::size_of::<libc::sockaddr_storage>();
 
 /// Exact byte length of the namespace prefix every address carries.
 pub const FAMILY_BYTES: usize =
-    mem::offset_of!(libc::sockaddr_storage, ss_family) + mem::size_of::<libc::sa_family_t>();
+    mem::offset_of!(libc::sockaddr_storage, ss_family) + mem::size_of::<sa_family_t>();
 
 /// A validated nonzero native socket-address length.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 #[repr(transparent)]
-pub struct Socklen(num::NonZero<libc::socklen_t>);
+pub struct Socklen(bounded::raw::NonZeroU32<1, { CAPACITY as u32 }>);
 
 impl Socklen {
-    /// Exact length of one admitted address payload.
-    pub(super) const fn of<T>() -> Self {
-        const {
-            assert!(
-                mem::size_of::<T>() > 0 && mem::size_of::<T>() <= CAPACITY,
-                "address payload does not fit sockaddr_storage",
-            );
-        }
-        Self(
-            num::NonZero::<libc::socklen_t>::MIN
-                .saturating_add(mem::size_of::<T>() as libc::socklen_t - 1),
-        )
-    }
-
-    /// Validates one observed length against the exact storage capacity.
-    fn try_from_len(len: usize) -> Option<Self> {
-        if len > CAPACITY {
-            return None;
-        }
-        num::NonZero::new(len as libc::socklen_t).map(Self)
-    }
-
     pub const fn get(self) -> usize {
-        self.0.get() as usize
+        self.0.into_usize()
     }
 
     pub(crate) const fn raw(self) -> libc::socklen_t {
@@ -65,11 +49,16 @@ pub trait Source {
     fn header(domain: Domain, len: Socklen) -> [u8; 2];
 }
 
+const UNIX_BYTES: usize = mem::size_of::<libc::sockaddr_un>();
+const UNIX_CAPACITY: usize = UNIX_BYTES - FAMILY_BYTES;
+
 /// One native Unix-domain socket address with its exact path length.
 #[derive(Clone, Copy)]
+#[repr(C)]
 pub struct Unix {
-    raw: libc::sockaddr_un,
-    len: Socklen,
+    _align: [libc::sockaddr_un; 0],
+    raw: [u8; UNIX_BYTES],
+    len: bounded::raw::NonZeroU32<1, { UNIX_BYTES as u32 }>,
 }
 
 enum Name {
@@ -89,27 +78,44 @@ impl Unix {
     }
 
     fn encode<S: Source>(bytes: &[u8], name: Name) -> Result<Self, PathError> {
-        let capacity = socket::raw::UNIX_CAPACITY;
-        let (prefix, suffix) = match name {
+        let actual = bytes.len();
+        let (prefix, suffix, maximum) = match name {
             Name::Path => {
-                PathError::check(bytes, capacity - usize::from(S::UNIX_TERMINATED))?;
-                (0, usize::from(bytes.len() < capacity))
+                if bytes.is_empty() {
+                    return Err(PathError::Empty);
+                }
+                (
+                    0,
+                    usize::from(S::UNIX_TERMINATED || actual < UNIX_CAPACITY),
+                    UNIX_CAPACITY - usize::from(S::UNIX_TERMINATED),
+                )
             }
             Name::Abstract => {
                 if !S::UNIX_ABSTRACT {
                     return Err(PathError::Unsupported);
                 }
-                PathError::length(bytes.len(), capacity - 1)?;
-                (1, 0)
+                (1, 0, UNIX_CAPACITY - 1)
             }
         };
-        let len = num::NonZero::<libc::socklen_t>::MIN.saturating_add(
-            (mem::offset_of!(libc::sockaddr_un, sun_path) + prefix + bytes.len() + suffix - 1)
-                as libc::socklen_t,
-        );
-        let len = Socklen(len);
-        let raw = socket::raw::unix::<S>(bytes, prefix, len);
-        Ok(Self { raw, len })
+        let start = FAMILY_BYTES + prefix;
+        let len = bounded::raw::NonZeroU32::from_usize(start + actual + suffix)
+            .ok_or(PathError::Length { actual, maximum })?;
+        if prefix == 0
+            && let Some(offset) = bytes.iter().position(|byte| *byte == 0)
+        {
+            return Err(PathError::Nul { offset });
+        }
+        let mut raw = [0; UNIX_BYTES];
+        raw[..FAMILY_BYTES].copy_from_slice(&S::header(
+            Domain::Unix,
+            Socklen(len.extend::<0, { CAPACITY as u32 }>()),
+        ));
+        raw[start..start + actual].copy_from_slice(bytes);
+        Ok(Self {
+            _align: [],
+            raw,
+            len,
+        })
     }
 
     /// Typed view of this address for one syscall.
@@ -121,7 +127,7 @@ impl Unix {
 
 impl PartialEq for Unix {
     fn eq(&self, other: &Self) -> bool {
-        self.len.raw() == other.len.raw() && self.raw.sun_path == other.raw.sun_path
+        self.len == other.len && self.raw[FAMILY_BYTES..] == other.raw[FAMILY_BYTES..]
     }
 }
 
@@ -133,8 +139,24 @@ impl Eq for Unix {}
 pub struct Length(libc::socklen_t);
 
 #[derive(Clone, Copy)]
-#[repr(transparent)]
-pub struct Buffer(libc::sockaddr_storage);
+#[repr(C)]
+pub struct Buffer {
+    _align: [libc::sockaddr_storage; 0],
+    bytes: [u8; CAPACITY],
+}
+
+impl Buffer {
+    const EMPTY: Self = Self {
+        _align: [],
+        bytes: [0; CAPACITY],
+    };
+}
+
+impl AsMut<[u8]> for Buffer {
+    fn as_mut(&mut self) -> &mut [u8] {
+        &mut self.bytes
+    }
+}
 
 /// One native address buffer with its exact length.
 #[derive(Clone, Copy)]
@@ -148,7 +170,7 @@ impl Storage<Length> {
     #[must_use]
     pub fn empty() -> Self {
         Self {
-            storage: Buffer(socket::raw::empty()),
+            storage: Buffer::EMPTY,
             len: Length(CAPACITY as libc::socklen_t),
         }
     }
@@ -197,21 +219,32 @@ impl<'a> From<&'a mut Storage> for Output<'a> {
 impl Storage<Socklen> {
     #[must_use]
     pub fn as_addr(&self) -> Addr<'_> {
-        Addr::new(&self.storage, self.len)
+        Addr::new(&self.storage.bytes, self.len.0)
     }
 
     /// Copies one exact native address view into a fresh buffer.
     #[must_use]
     pub fn from_addr(source: Addr<'_>) -> Self {
+        let mut storage = Buffer::EMPTY;
+        source.bytes.copy_to(&mut storage.bytes);
         Self {
-            storage: Buffer(socket::raw::copy(source)),
-            len: source.len,
+            storage,
+            len: Socklen(source.bytes.len32()),
         }
     }
 }
 
 const _: () = {
     assert!(CAPACITY <= libc::socklen_t::MAX as usize);
+    assert!(mem::size_of::<Buffer>() == CAPACITY);
+    assert!(mem::align_of::<Buffer>() == mem::align_of::<libc::sockaddr_storage>());
+    assert!(mem::offset_of!(Buffer, bytes) == 0);
+    assert!(
+        mem::offset_of!(libc::sockaddr_storage, ss_family)
+            == mem::offset_of!(libc::sockaddr_un, sun_family)
+    );
+    assert!(FAMILY_BYTES == 2 && FAMILY_BYTES == mem::offset_of!(libc::sockaddr_un, sun_path));
+    assert!(mem::size_of::<Addr<'_>>() == mem::size_of::<&[u8]>());
     let fields = CAPACITY + mem::size_of::<libc::socklen_t>();
     let align = mem::align_of::<Storage<Socklen>>();
     assert!(mem::size_of::<Storage<Socklen>>() == fields.div_ceil(align) * align);
@@ -245,9 +278,50 @@ impl Storage<Socklen> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Peer<'p> {
+    Unnamed,
+    Path(&'p [u8]),
+    Abstract(&'p [u8]),
+}
+
 impl Storage<Length> {
     pub fn to_std(&self) -> Result<net::SocketAddr, Error> {
-        socket::raw::observed(&self.storage, self.len.0 as usize)
+        Internet::decode(split(self.observed()?)?)
+    }
+
+    fn observed(&self) -> Result<&[u8], Error> {
+        let actual = self.len.0 as usize;
+        self.storage.bytes.get(..actual).ok_or(Error::Storage {
+            actual,
+            capacity: CAPACITY,
+        })
+    }
+
+    pub fn unix<S: Source>(&self) -> Result<Peer<'_>, Error> {
+        use std::ffi::CStr;
+
+        let bytes = self.observed()?;
+        let actual = bytes.len();
+        let (family, name) = split(bytes)?;
+        if family != libc::AF_UNIX {
+            return Err(Error::Unsupported { family, actual });
+        }
+        let max = UNIX_CAPACITY;
+        let len = name.len();
+        if len > max
+            && !(S::UNIX_ABSTRACT && len == max + 1 && matches!(name, [1..=u8::MAX, .., 0]))
+        {
+            return Err(Error::Storage {
+                actual,
+                capacity: FAMILY_BYTES + max,
+            });
+        }
+        Ok(match name {
+            [0, bytes @ ..] if S::UNIX_ABSTRACT => Peer::Abstract(bytes),
+            [] | [0, ..] => Peer::Unnamed,
+            path => Peer::Path(CStr::from_bytes_until_nul(path).map_or(path, CStr::to_bytes)),
+        })
     }
 }
 
@@ -260,33 +334,31 @@ pub enum PathError {
     Nul { offset: usize },
 }
 
-impl PathError {
-    fn check(bytes: &[u8], maximum: usize) -> Result<(), Self> {
-        if bytes.is_empty() {
-            return Err(Self::Empty);
-        }
-        Self::length(bytes.len(), maximum)?;
-        if let Some(offset) = bytes.iter().position(|byte| *byte == 0) {
-            return Err(Self::Nul { offset });
-        }
-        Ok(())
-    }
+fn field<const START: usize, const N: usize, const WIDTH: usize>(bytes: &[u8; N]) -> [u8; WIDTH] {
+    const { assert!(START + WIDTH <= N) };
+    let Some(field) = bytes[START..].first_chunk() else {
+        unreachable!("field")
+    };
+    *field
+}
 
-    fn length(actual: usize, maximum: usize) -> Result<(), Self> {
-        if actual > maximum {
-            return Err(Self::Length { actual, maximum });
-        }
-        Ok(())
-    }
+fn split(bytes: &[u8]) -> Result<(i32, &[u8]), Error> {
+    let (header, body) = bytes
+        .split_first_chunk::<FAMILY_BYTES>()
+        .ok_or(Error::Header {
+            actual: bytes.len(),
+            required: FAMILY_BYTES,
+        })?;
+    let family = field::<{ mem::offset_of!(libc::sockaddr_storage, ss_family) }, _, _>(header);
+    Ok((sa_family_t::from_ne_bytes(family) as i32, body))
 }
 
 /// Exact native address extent borrowed from its immutable owner.
 #[derive(Clone, Copy)]
-#[repr(C)]
+#[repr(transparent)]
 pub struct Addr<'a> {
-    addr: ptr::NonNull<libc::sockaddr>,
-    len: Socklen,
-    owner: marker::PhantomData<&'a libc::sockaddr>,
+    bytes: buffer::raw::Chunk<'a, CAPACITY>,
+    _thread: ThreadBound,
 }
 
 /// Exact failure while observing one descriptor's local address.
@@ -297,46 +369,54 @@ pub enum Local<E> {
 }
 
 impl<'a> Addr<'a> {
-    fn new<T>(storage: &'a T, len: Socklen) -> Self {
+    fn new<const N: usize, const END: u32>(
+        storage: &'a [u8; N],
+        len: bounded::raw::NonZeroU32<1, END>,
+    ) -> Self {
         Self {
-            addr: ptr::NonNull::from(storage).cast(),
-            len,
-            owner: marker::PhantomData,
+            bytes: buffer::raw::Chunk::prefix(storage, len),
+            _thread: ThreadBound::NEW,
         }
     }
 
+    pub const fn as_bytes(&self) -> &'a [u8] {
+        self.bytes.bytes()
+    }
+
     pub const fn parts(self) -> (*const (), Socklen) {
-        (self.addr.as_ptr().cast_const().cast(), self.len)
+        (self.as_bytes().as_ptr().cast(), Socklen(self.bytes.len32()))
     }
 
     pub fn into_std(self) -> Result<net::SocketAddr, Error> {
-        socket::raw::decoded(self)
+        Internet::decode(split(self.as_bytes())?)
     }
 
-    pub fn local<S: kernel::raw::Source + ?Sized, E: From<Errno>>(
+    pub fn local<S: errno::Source + ?Sized, E: From<Errno>>(
         file: BorrowedFd<'_>,
         storage: &'a mut Storage<Length>,
     ) -> Result<Self, Local<E>> {
-        socket::raw::name::<S, E, false>(file, storage).map_err(Local::Syscall)?;
+        socket::sealed::name::<S, E, false>(file, storage).map_err(Local::Syscall)?;
         let actual = storage.len.0 as usize;
-        let len = Socklen::try_from_len(actual).ok_or(Local::Length {
-            actual,
-            capacity: CAPACITY,
-        })?;
-        Ok(Self::new(&storage.storage, len))
+        let len = bounded::raw::NonZeroU32::<1, { CAPACITY as u32 }>::new(storage.len.0).ok_or(
+            Local::Length {
+                actual,
+                capacity: CAPACITY,
+            },
+        )?;
+        Ok(Self::new(&storage.storage.bytes, len))
     }
 
-    pub fn try_bind<S: kernel::raw::Source + ?Sized, E: From<Errno>>(
+    pub fn try_bind<S: errno::Source + ?Sized, E: From<Errno>>(
         self,
         file: BorrowedFd<'_>,
     ) -> Result<(), E> {
-        socket::raw::apply::<S, E, false>(file, self)
+        socket::sealed::apply::<S, E, false>(file, self)
     }
 
-    pub fn try_connect<S: kernel::raw::Source + ?Sized, E: From<Errno>>(
+    pub fn try_connect<S: errno::Source + ?Sized, E: From<Errno>>(
         self,
         file: BorrowedFd<'_>,
     ) -> Result<(), E> {
-        socket::raw::apply::<S, E, true>(file, self)
+        socket::sealed::apply::<S, E, true>(file, self)
     }
 }

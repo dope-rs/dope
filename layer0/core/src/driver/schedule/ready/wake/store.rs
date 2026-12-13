@@ -6,7 +6,7 @@ use crate::{
     driver,
     driver::schedule::{
         ready,
-        ready::wake::{Waker, resident::slot},
+        ready::wake::{Address, resident::slot},
     },
 };
 
@@ -44,7 +44,7 @@ impl<'d> Store<'d> {
         Self { driver }
     }
 
-    pub fn set(&self, entry: &Entry<'d>, wake: Waker<'d>) {
+    pub fn set(&self, entry: &Entry<'d>, wake: Address<'d>) {
         entry.raw.set(*wake.key());
     }
 
@@ -64,8 +64,8 @@ impl<'d> Slot<'d> {
         }
     }
 
-    pub fn set(&self, wake: Waker<'d>) {
-        self.wake.set(Some(wake.0));
+    pub fn set(&self, wake: Address<'d>) {
+        self.wake.set(Some(wake));
     }
 
     pub fn clear(&self) {
@@ -78,7 +78,7 @@ impl<'d> Slot<'d> {
         let Some(wake) = self.wake.take() else {
             return;
         };
-        Waker(wake).wake();
+        wake.wake();
     }
 }
 
@@ -97,7 +97,7 @@ impl Entry<'_> {
 }
 
 const _: () = {
-    assert!(mem::size_of::<Slot<'static>>() == mem::size_of::<Waker<'static>>());
+    assert!(mem::size_of::<Slot<'static>>() == mem::size_of::<Address<'static>>());
     assert!(mem::size_of::<Store<'static>>() == mem::size_of::<usize>());
     assert!(mem::size_of::<Entry<'static>>() == mem::size_of::<u64>());
 };

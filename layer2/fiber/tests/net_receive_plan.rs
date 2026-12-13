@@ -1,9 +1,21 @@
 use std::num::NonZero;
 
-use dope::core::driver::route::table::conn::Capacity;
+use dope::core::driver::{
+    route::{SLOT_MASK, table::conn::Capacity},
+    settings::claim::Needs,
+};
 use dope::manifold::network::wire::Identity;
 use dope::net::tcp::Tcp;
 use dope_fiber::net::{client, read, server};
+
+#[test]
+fn capacity_before_build() {
+    let max = Capacity::try_from(SLOT_MASK as usize).expect("maximum route capacity");
+    let listen = server::Plan::<Identity>::new(max, Identity);
+    let dial = client::Plan::<Tcp, Identity>::new(max, Identity);
+    assert!(Needs::from_tree(&listen).is_ok());
+    assert!(Needs::from_tree(&dial).is_ok());
+}
 
 #[test]
 fn reserve_each_connection() {

@@ -24,7 +24,7 @@ use o3::{
     },
     mem::slot,
 };
-use std::cell::Cell;
+use std::{cell::Cell, task::Poll};
 
 use crate::common::manifold::client::{self, Error::Switch, Report, switch};
 
@@ -208,7 +208,7 @@ impl<'w, 'd: 'w> session::Parser<'w, 'd, Identity> for &Eof {
         let target = input.clear(self.codec());
         self.check_phase(self.phase.replace(2), 1);
         self.commit.handle().hit();
-        *target = response::raw::Pending::Ready(());
+        *target = response::Pending::Value(Poll::Ready(()), ());
         Ok(true)
     }
 }
@@ -251,7 +251,7 @@ impl<'w, 'd: 'w> app::Exhausted<'w, 'd, Identity> for &Eof {
 
 impl<'t, 'd> response::Resume<'d, &'t Eof, (), KeyTag<0>> for () {
     fn resume<A: work::Admission>(
-        pending: response::raw::Ready<'_, Self>,
+        pending: response::Ready<'_, Self>,
         app: &mut &'t Eof,
         _: &mut (),
         _: conn::Id<'d, KeyTag<0>>,

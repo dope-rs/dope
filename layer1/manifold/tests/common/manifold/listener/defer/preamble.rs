@@ -1,3 +1,4 @@
+use crate::common::manifold::listener::{awaken, observe_end};
 use dope_core::driver::receive::Target;
 use std::mem::MaybeUninit;
 use {
@@ -8,7 +9,7 @@ use {
         network::{
             conn::{Stated, egress::exec::Fallible},
             listener::{
-                conn::write::{self, error},
+                conn::write,
                 handler::{Application, events, failures},
             },
             wire::{
@@ -23,10 +24,7 @@ use {
     o3::buffer::{
         bytes::TryRetain,
         resident, storage,
-        write::{
-            Sink as _,
-            consume::{self, Consume as _},
-        },
+        write::{Sink as _, consume::Consume as _},
     },
     std::{convert, option, pin::Pin, task::Poll},
 };
@@ -35,84 +33,51 @@ pub const HANDSHAKE: &[u8] = b"hellohello";
 pub const PREFIX: u8 = 0xa5;
 pub const FRAMES: &[&[u8]] = &[b"PREAMBLE", b"SETTINGS"];
 
-pub enum Event<'a> {
-    Write(Result<(), consume::Error>),
-    Input {
-        expected: &'a [u8],
-        actual: &'a [u8],
-    },
-    Consumed {
-        expected: usize,
-        actual: usize,
-    },
-    Enqueued(Result<(), error::Admission>),
-    Chunk(&'a [u8]),
-    Eof(End),
+pub struct Preamble {
+    pending: usize,
+    wrote: Option<Gate>,
 }
 
-pub struct Preamble<F> {
-    pub(crate) pending: usize,
-    eof_on_ready: bool,
-    observe: F,
-}
-
-impl<F> Preamble<F>
-where
-    F: for<'a> Fn(Event<'a>) + Clone + Unpin,
-{
-    pub(crate) fn is_ready(&self) -> bool {
-        self.pending == HANDSHAKE.len()
+impl Preamble {
+    fn consume(&mut self, bytes: &[u8]) -> usize {
+        let left = &HANDSHAKE[self.pending..];
+        let count = left.len().min(bytes.len());
+        assert_eq!(&bytes[..count], &left[..count]);
+        self.pending += count;
+        count
     }
 
     fn finish<'w, 'd: 'w>(
         &self,
         end: terminal::Both<'_, 'd, terminal::Error<'w, Self>, impl Target<'d>>,
-    ) where
-        Self: 'w,
-    {
-        if self.eof_on_ready && self.is_ready() {
+    ) {
+        if self.wrote.is_some() && self.pending == HANDSHAKE.len() {
             end.eof();
         }
     }
 }
 
-pub struct Recv;
-
-pub struct Runtime<F>(pub(crate) F, pub(crate) bool);
-
-impl<'w, 'd: 'w, ID: Identity + 'w, F> open::Runtime<'w, 'd, Preamble<F>, ID> for Runtime<F>
-where
-    F: for<'a> Fn(Event<'a>) + Clone + Unpin + 'w,
-{
-    fn try_open(
-        &mut self,
-    ) -> Result<Option<(Preamble<F>, Buffer<1024>)>, open::Error<'w, Preamble<F>>> {
+impl<'w, 'd: 'w, ID: Identity + 'w> open::Runtime<'w, 'd, Preamble, ID> for Option<Gate> {
+    fn try_open(&mut self) -> Result<Option<(Preamble, Buffer<1024>)>, open::Error<'w, Preamble>> {
         let wire = Preamble {
             pending: 0,
-            eof_on_ready: self.1,
-            observe: self.0.clone(),
+            wrote: self.clone(),
         };
         Ok(Some((wire, Buffer::default())))
     }
 }
 
-impl<F> receive::Policy<Preamble<F>> for Recv
-where
-    F: for<'a> Fn(Event<'a>) + Clone + Unpin,
-{
-    type Batch<'a>
-        = option::IntoIter<&'a [u8]>
-    where
-        Preamble<F>: 'a;
+pub struct Recv;
+
+impl receive::Policy<Preamble> for Recv {
+    type Batch<'a> = option::IntoIter<&'a [u8]>;
     type Cursor<'w, 'd>
         = crate::common::Shared<'d>
     where
-        Preamble<F>: 'w,
         'd: 'w;
     type Native<'w, 'd>
-        = receive::Chunk<'w, 'd, Preamble<F>, crate::common::Open, mode::Disabled>
+        = receive::Chunk<'w, 'd, Preamble, crate::common::Open, mode::Disabled>
     where
-        Preamble<F>: 'w,
         'd: 'w;
     type Eof = eof::Clean;
     type Reserve = ();
@@ -121,79 +86,49 @@ where
     type Publication = publish::Decoded;
 
     fn process<'a, 'input, 'w, 'd, ID: Identity + 'w>(
-        wire: &'a mut Preamble<F>,
+        wire: &'a mut Preamble,
         bytes: &'input mut [u8],
-        end: terminal::Both<'_, 'd, terminal::Error<'w, Preamble<F>>, impl Target<'d>>,
+        end: terminal::Both<'_, 'd, terminal::Error<'w, Preamble>, impl Target<'d>>,
     ) -> Self::Batch<'input>
     where
-        Preamble<F>: 'w,
         'd: 'w,
         'w: 'a + 'input,
     {
-        let count = (HANDSHAKE.len() - wire.pending).min(bytes.len());
-        (wire.observe)(Event::Input {
-            expected: &HANDSHAKE[wire.pending..][..count],
-            actual: &bytes[..count],
-        });
-        wire.pending += count;
-        let bytes = &bytes[count..];
+        let bytes = &bytes[wire.consume(bytes)..];
         wire.finish(end);
         (!bytes.is_empty()).then_some(bytes).into_iter()
     }
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
-        wire: &'a mut Preamble<F>,
-        bytes: crate::common::Received<'d>,
-        end: terminal::Both<'_, 'd, terminal::Error<'w, Preamble<F>>, impl Target<'d>>,
+        wire: &'a mut Preamble,
+        mut bytes: crate::common::Received<'d>,
+        end: terminal::Both<'_, 'd, terminal::Error<'w, Preamble>, impl Target<'d>>,
     ) -> Option<Self::Native<'w, 'd>>
     where
-        Preamble<F>: 'w,
         'd: 'w,
         'w: 'a,
     {
-        let mut bytes = bytes;
-        let count = (HANDSHAKE.len() - wire.pending).min(bytes.as_ref().len());
-        (wire.observe)(Event::Input {
-            expected: &HANDSHAKE[wire.pending..][..count],
-            actual: &bytes.as_ref()[..count],
-        });
-        (wire.observe)(Event::Consumed {
-            expected: count,
-            actual: bytes.consume_max(count),
-        });
-        wire.pending += count;
+        let count = wire.consume(bytes.as_ref());
+        assert_eq!(bytes.consume_max(count), count);
         let output = if bytes.as_ref().is_empty() {
             None
         } else {
             Some(bytes.into())
         };
         wire.finish(end);
-        output.map(receive::Chunk::from_raw)
+        output
     }
 }
 
-impl<F> wire::Spec for Preamble<F>
-where
-    F: for<'a> Fn(Event<'a>) + Clone + Unpin,
-{
-    type Connection<'d, ID: Identity + 'd>
-        = Self
-    where
-        Self: 'd;
+impl wire::Spec for Preamble {
+    type Connection<'d, ID: Identity + 'd> = Self;
     type Storage<ID: Identity> = ();
-    type Binding<'d, ID: Identity + 'd>
-        = (F, bool)
-    where
-        Self: 'd;
+    type Binding<'d, ID: Identity + 'd> = Option<Gate>;
     type Runtime<'w, 'd, ID: Identity + 'w>
-        = Runtime<F>
+        = Option<Gate>
     where
-        Self: 'w,
         'd: 'w;
-    type SendStorage<'d>
-        = Buffer<1024>
-    where
-        Self: 'd;
+    type SendStorage<'d> = Buffer<1024>;
     type OpenFailure = failure::Never;
     type TerminalFailure = failure::Never;
     type Bootstrap = Self;
@@ -208,29 +143,32 @@ where
         Self: 'w,
     {
         let used = input.remaining();
-        if wire.is_ready() && store.bytes.is_empty() && store.bytes.available() > used {
-            (wire.observe)(Event::Write(store.bytes.write_slice(&[PREFIX])));
+        if wire.pending == HANDSHAKE.len()
+            && store.bytes.is_empty()
+            && store.bytes.available() > used
+        {
+            assert_eq!(store.bytes.write_slice(&[PREFIX]), Ok(()));
             for part in input.take(used) {
-                (wire.observe)(Event::Write(store.bytes.write_slice(part.bytes())));
+                assert_eq!(store.bytes.write_slice(part.bytes()), Ok(()));
+            }
+            if let Some(wrote) = &wire.wrote {
+                wrote.hit();
             }
         }
         Poll::Ready(Ok(()))
     }
 }
 
-pub struct App<'a, F> {
+pub struct App<'a> {
     pub(crate) frames: &'a [&'a [u8]],
-    pub(crate) gate: Gate,
-    pub(crate) observe: F,
+    pub(crate) gate: &'a Gate,
+    pub(crate) early: Option<(&'a Gate, &'a Gate)>,
 }
 
-impl<'w, 'd: 'w, ID: Identity, F> Application<'w, 'd, ID> for App<'_, F>
-where
-    F: for<'a> Fn(Event<'a>) + Clone + Unpin + 'd,
-{
+impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App<'_> {
     type Conn = u8;
     type Build = convert::Infallible;
-    type Wire = Preamble<F>;
+    type Wire = Preamble;
     type Native = crate::common::Fixed;
     type WireFailure = failures::Close;
     type Activity = events::Enabled;
@@ -251,8 +189,7 @@ where
         _: &mut u8,
         conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
     ) -> Outcome {
-        conn.control().wake_target().wake();
-        Outcome::Continue
+        awaken(conn.control().wake_target())
     }
 
     fn receive<'call, R: TryRetain>(
@@ -265,15 +202,12 @@ where
     where
         'w: 'call,
     {
-        (self.observe)(Event::Chunk(chunk.as_ref()));
+        assert!(!chunk.as_ref().is_empty());
         Outcome::Continue
     }
 }
 
-impl<'w, 'd: 'w, ID: Identity, F> events::Activity<'w, 'd, ID, Self> for App<'_, F>
-where
-    F: for<'a> Fn(Event<'a>) + Clone + Unpin + 'd,
-{
+impl<'w, 'd: 'w, ID: Identity> events::Activity<'w, 'd, ID, Self> for App<'_> {
     fn wake(
         self: Pin<&mut Self>,
         state: &mut u8,
@@ -286,44 +220,37 @@ where
                 let this = self.get_mut();
                 for frame in this.frames.iter().skip(usize::from(*state)) {
                     let mut backing = MaybeUninit::uninit();
-                    let result = match write::raw::Turn::try_prefix(&mut conn, driver, &mut backing)
-                    {
+                    let admitted = match write::Turn::try_prefix(&mut conn, driver, &mut backing) {
                         Ok(mut output) => {
-                            let mut prefix = output.get_mut().header();
-                            if let Err(cause) = prefix.write_slice(frame) {
-                                (this.observe)(Event::Write(Err(cause)));
-                                return;
-                            }
+                            assert_eq!(output.get_mut().header().write_slice(frame), Ok(()));
                             *state += 1;
-                            drop(write::raw::Turn::finish(output, write::End::Open));
+                            drop(write::Turn::finish(output, write::End::Open));
                             Ok(())
                         }
                         Err(cause) => Err(cause),
                     };
-                    (this.observe)(Event::Enqueued(result));
+                    assert!(admitted.is_ok(), "{admitted:?}");
+                    if let Some((admitted, _)) = this.early {
+                        admitted.hit();
+                    }
                 }
             }
-            events::Wake::Sent => {
-                let sent = state;
-                if usize::from(*sent) == self.frames.len() {
-                    conn.close_after(Stated::Handler);
-                }
+            events::Wake::Sent if usize::from(*state) == self.frames.len() => {
+                conn.close_after(Stated::Handler);
             }
             events::Wake::Eof(end) => {
-                (self.observe)(Event::Eof(end));
+                if let Some((_, eof)) = self.early {
+                    assert!(matches!(end, End::Read));
+                    eof.hit();
+                }
             }
             _ => {}
         }
     }
 }
 
-impl<'w, 'd: 'w, ID: Identity, F> events::Closing<'w, 'd, ID, Self> for App<'_, F>
-where
-    F: for<'a> Fn(Event<'a>) + Clone + Unpin + 'd,
-{
+impl<'w, 'd: 'w, ID: Identity> events::Closing<'w, 'd, ID, Self> for App<'_> {
     fn closing(self: Pin<&mut Self>, _: &mut u8, end: events::End<'_, 'd, ID>) {
-        if let events::End::Closing { .. } = end {
-            self.get_mut().gate.hit();
-        }
+        observe_end(end, self.gate, None);
     }
 }

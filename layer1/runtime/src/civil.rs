@@ -9,21 +9,9 @@ use o3::base::time;
 pub enum Error {
     BeforeUnixEpoch { delta: Duration },
     NanosecondsOverflow { duration: Duration },
-    Add { source: time::Add },
-    Sub { source: time::Sub },
+    Add { source: time::Shift },
+    Sub { source: time::Shift },
     MonotonicRegression { origin: Instant, observed: Instant },
-}
-
-impl From<time::Add> for Error {
-    fn from(source: time::Add) -> Self {
-        Self::Add { source }
-    }
-}
-
-impl From<time::Sub> for Error {
-    fn from(source: time::Sub) -> Self {
-        Self::Sub { source }
-    }
 }
 
 /// Statically dispatched source of absolute civil time.
@@ -48,7 +36,9 @@ pub trait Source: Sized {
             .checked_duration_since(origin)
             .ok_or(Error::MonotonicRegression { origin, observed })?;
         Ok(Anchor {
-            epoch: epoch.try_sub(elapsed)?,
+            epoch: epoch
+                .try_sub(elapsed)
+                .map_err(|source| Error::Sub { source })?,
             origin: *witness,
         })
     }
@@ -97,7 +87,9 @@ impl<'d> Anchor<'d> {
                 origin: self.origin.into_raw(),
                 observed: witness.into_raw(),
             })?;
-        Ok(self.epoch.try_add(elapsed)?)
+        self.epoch
+            .try_add(elapsed)
+            .map_err(|source| Error::Add { source })
     }
 }
 

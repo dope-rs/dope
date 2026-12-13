@@ -5,11 +5,7 @@ use std::{
 
 use crate::{
     Errno,
-    engine::admit,
-    io::{
-        request,
-        socket::{Setup, addr},
-    },
+    io::socket::{Setup, addr, msg},
     table::registry,
 };
 
@@ -29,13 +25,9 @@ pub trait Source {
     fn can_defer(error: Errno) -> bool;
 }
 
-/// Builds an accept request that returns an owned descriptor, where supported.
-pub trait Owned<C: request::Context>: admit::Native + request::Source<C> {
-    fn accept_fd<const MULTI: bool>(listener: &Self::Target) -> Option<Self::Request<'_>>;
-}
-
 /// Native readiness and stream operations on ordinary descriptors.
-pub trait Batch: admit::Native {
+pub trait Batch {
+    type Request<'a>;
     type Select<Enabled, Disabled>;
     type Permit: Copy;
 
@@ -46,20 +38,20 @@ pub trait Batch: admit::Native {
         )
     }
 
-    fn batch() -> Option<<Self as Batch>::Permit>;
+    fn batch() -> Option<Self::Permit>;
     fn accept(
-        permit: <Self as Batch>::Permit,
+        permit: Self::Permit,
         listener: BorrowedFd<'_>,
         peer: addr::Output<'_>,
     ) -> Result<OwnedFd, Errno>;
-    fn poll(permit: <Self as Batch>::Permit, listener: BorrowedFd<'_>) -> Self::Request<'_>;
-    fn recv(permit: <Self as Batch>::Permit, stream: BorrowedFd<'_>) -> Self::Request<'_>;
+    fn poll(permit: Self::Permit, listener: BorrowedFd<'_>) -> Self::Request<'_>;
+    fn recv(permit: Self::Permit, stream: BorrowedFd<'_>) -> Self::Request<'_>;
     fn send_msg<'a>(
-        permit: <Self as Batch>::Permit,
+        permit: Self::Permit,
         stream: BorrowedFd<'a>,
-        message: impl crate::io::raw::Message<'a>,
+        message: msg::Message<'a>,
     ) -> Self::Request<'a>;
-    fn shutdown(permit: <Self as Batch>::Permit, stream: BorrowedFd<'_>) -> Self::Request<'_>;
+    fn shutdown(permit: Self::Permit, stream: BorrowedFd<'_>) -> Self::Request<'_>;
 }
 
 #[derive(Debug)]

@@ -1,6 +1,6 @@
 use std::os::fd;
 
-use dope_sys::table::change;
+use crate::table::change;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(C)]

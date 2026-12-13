@@ -1,9 +1,7 @@
-use dope_core::driver::receive::Target;
 use dope_manifold::network::conn::egress::exec::Fallible;
 use std::{
     convert::{self, Infallible},
-    mem::{self, MaybeUninit},
-    option,
+    mem::replace,
     pin::Pin,
     rc::Rc,
 };
@@ -11,8 +9,8 @@ use std::{
 use dope_core::driver::{self, Seed, route};
 use dope_manifold::network::conn::{Stated, egress, pool::recv::storage};
 use dope_manifold::network::wire;
-use dope_manifold::network::wire::receive::{self, eof, mode, publish, reserve, scoped};
-use dope_manifold::network::wire::{Identity, failure, open, terminal};
+use dope_manifold::network::wire::receive::{mode, reserve, scoped};
+use dope_manifold::network::wire::{Identity, failure, open};
 use dope_manifold::{
     app::receive::{Borrowed, Delivery, Failure, Outcome, Scoped, limits::Budget},
     network::listener::{
@@ -26,18 +24,18 @@ use o3::{
         bytes::TryRetain,
         hold::limits,
         resident,
-        segments::{self, assembly},
+        segments::{self, assembly, scatter},
         storage::{AllocError, Shared},
         write::consume::scope,
     },
-    mem::slot,
+    mem::{self, slot},
 };
 
 pub const BODY_LEN: usize = 1024 * 1024;
 pub(crate) static QUEUED_BODY: [u8; BODY_LEN] = [0x6b; BODY_LEN];
 
 pub enum State<'source> {
-    First(egress::NonEmpty<segments::raw::Data<'source>>),
+    First(egress::NonEmpty<scatter::raw::Retained<'source>>),
     Second,
     Done,
 }
@@ -59,7 +57,7 @@ impl<'source: 'd, 'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for A
     type WireFailure = failures::Close;
     type Activity = ();
     type Closing = events::Enabled;
-    type Egress = segments::raw::Data<'source>;
+    type Egress = scatter::raw::Retained<'source>;
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = Delivery<Borrowed, false, true>;
@@ -82,11 +80,11 @@ impl<'source: 'd, 'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for A
     {
         let this = self.get_mut();
         this.seen.record(chunk.as_ref().to_vec());
-        match mem::replace(&mut this.state, State::Done) {
+        match replace(&mut this.state, State::Done) {
             State::First(body) => {
                 this.state = State::Second;
-                let mut place = MaybeUninit::uninit();
-                let body = slot::Vacant::new(&mut place).insert((body, ()));
+                let mut place = mem::raw::Storage::new(());
+                let body = place.insert((body, ()));
                 assert!(conn.try_send(body, driver).is_ok());
                 this.first.hit();
             }
@@ -117,7 +115,7 @@ pub enum BuildError {
 }
 
 impl<'source> State<'source> {
-    pub fn try_body() -> Result<Option<segments::raw::Data<'source>>, BuildError> {
+    pub fn try_body() -> Result<Option<scatter::raw::Retained<'source>>, BuildError> {
         let mut source = None;
         for _ in 0..BODY_LEN / 4096 {
             let owner = Shared::try_copy(&[0x5a; 4096]).map_err(BuildError::Owner)?;
@@ -127,7 +125,7 @@ impl<'source> State<'source> {
                     .map_err(|error| BuildError::Segments(error.into_parts().1))?;
             }
         }
-        Ok(source)
+        Ok(source.map(scatter::raw::Retained::from))
     }
 }
 
@@ -207,8 +205,8 @@ impl<'w, 'd: 'w, ID: route::Identity, const DRAIN: bool> Application<'w, 'd, ID>
             0 => {
                 state.phase = 1;
                 let body = egress::NonEmpty::from_array(&QUEUED_BODY);
-                let mut place = MaybeUninit::uninit();
-                let body = slot::Vacant::new(&mut place).insert((body, ()));
+                let mut place = mem::raw::Storage::new(());
+                let body = place.insert((body, ()));
                 assert!(conn.try_send(body, driver).is_ok());
                 this.first.hit();
                 if this.gated {
@@ -309,8 +307,8 @@ impl<const DRAIN: bool> DynamicApp<DRAIN> {
 
 pub struct BorrowedWire(pub Rc<Trace<bool, 16>>);
 impl reserve::Kind<BorrowedWire> for BorrowedWire {
-    type Store<M: storage::raw::Mode> = M;
-    type Block<'a, 'w, 'd, ID: route::Identity + 'w, M: storage::raw::Mode>
+    type Store<M: storage::Mode> = M;
+    type Block<'a, 'w, 'd, ID: route::Identity + 'w, M: storage::Mode>
         = Infallible
     where
         'd: 'w,
@@ -322,7 +320,7 @@ impl reserve::Kind<BorrowedWire> for BorrowedWire {
         'w: 'a;
     type Failure<'w> = Infallible;
 
-    fn reserve<'a, 'w, 'd, ID: route::Identity + 'w, M: storage::raw::Mode>(
+    fn reserve<'a, 'w, 'd, ID: route::Identity + 'w, M: storage::Mode>(
         _: &'a mut Identity,
         send: Option<&'a mut ()>,
         run: &'a mut BorrowedWire,
@@ -333,47 +331,6 @@ impl reserve::Kind<BorrowedWire> for BorrowedWire {
     {
         run.0.record(send.is_some());
         reserve::Outcome::Ready(())
-    }
-}
-
-impl receive::Policy<BorrowedWire> for BorrowedWire {
-    type Batch<'input> = option::IntoIter<&'input [u8]>;
-    type Cursor<'w, 'd>
-        = crate::common::Shared<'d>
-    where
-        'd: 'w;
-    type Native<'w, 'd>
-        = receive::Chunk<'w, 'd, BorrowedWire, crate::common::Open, mode::Disabled>
-    where
-        'd: 'w;
-    type Eof = eof::Clean;
-    type Reserve = Self;
-    type Credit = mode::Disabled;
-    type Discard = mode::Disabled;
-    type Publication = publish::Raw;
-
-    fn process<'a, 'input, 'w, 'd, ID: route::Identity + 'w>(
-        (): (),
-        bytes: &'input mut [u8],
-        _: terminal::Both<'_, 'd, terminal::Error<'w, BorrowedWire>, impl Target<'d>>,
-    ) -> Self::Batch<'input>
-    where
-        'd: 'w,
-        'w: 'a + 'input,
-    {
-        Some(&*bytes).into_iter()
-    }
-
-    fn read_lease<'a, 'w, 'd, ID: route::Identity + 'w>(
-        (): (),
-        bytes: crate::common::Received<'d>,
-        _: terminal::Both<'_, 'd, terminal::Error<'w, BorrowedWire>, impl Target<'d>>,
-    ) -> Option<Self::Native<'w, 'd>>
-    where
-        'd: 'w,
-        'w: 'a,
-    {
-        Some(receive::Chunk::from_raw(bytes.into()))
     }
 }
 
@@ -397,7 +354,7 @@ impl wire::Spec for BorrowedWire {
     type OpenFailure = failure::Never;
     type TerminalFailure = failure::Never;
     type Bootstrap = Self;
-    type Receive = Self;
+    type Receive = super::RawReceive<Self, mode::Disabled>;
 }
 
 pub struct BorrowedApp {
@@ -456,8 +413,8 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for BorrowedApp {
         match chunk.as_ref() {
             b"A" => {
                 let body = egress::NonEmpty::from_array(&QUEUED_BODY);
-                let mut place = MaybeUninit::uninit();
-                let body = slot::Vacant::new(&mut place).insert((body, ()));
+                let mut place = mem::raw::Storage::new(());
+                let body = place.insert((body, ()));
                 let done = conn.try_send(body, driver);
                 self.written.record(done.is_ok());
                 self.first.hit();

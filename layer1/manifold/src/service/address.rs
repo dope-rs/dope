@@ -3,7 +3,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
 };
 
-use o3::depot::array::{self, copy};
+use o3::depot::{Bounds, array::copy};
 
 use crate::service::{Endpoint, Published, Revision};
 
@@ -15,13 +15,13 @@ pub struct Set<F, const N: usize> {
 }
 
 impl<F: Into<IpAddr>, const N: usize> Set<F, N> {
-    pub fn try_insert(&mut self, address: F) -> Result<(), array::Error> {
+    pub fn try_insert(&mut self, address: F) -> Result<(), Bounds> {
         let address = address.into();
         if !self.values.contains(&address) {
             self.values
                 .vacancy()
-                .ok_or(array::Error {
-                    actual: N + 1,
+                .ok_or(Bounds {
+                    index: N + 1,
                     capacity: N,
                 })?
                 .insert(address);
@@ -47,7 +47,7 @@ impl<const N: usize> Set<IpAddr, N> {
     pub fn try_join(
         four: Option<&Set<Ipv4Addr, N>>,
         six: Option<&Set<Ipv6Addr, N>>,
-    ) -> Result<Self, array::Error> {
+    ) -> Result<Self, Bounds> {
         let tail = six.map(|set| &set.values);
         let values = match (four, tail) {
             (Some(set), tail) => set.values.try_concat(tail)?,
@@ -66,10 +66,11 @@ impl<const N: usize> Set<IpAddr, N> {
         port: u16,
     ) -> &'out mut Published<SocketAddr, SocketAddr, N, true> {
         let snapshot = slot.insert(Published::empty(revision));
-        snapshot.0.endpoints.map_from(&self.values, |ip| {
+        let mut fill = snapshot.0.endpoints.map_from(&self.values);
+        while let Some((ip, out)) = fill.row() {
             let address = SocketAddr::new(*ip, port);
-            Endpoint::new(address, address)
-        });
+            out.insert(Endpoint::new(address, address));
+        }
         snapshot
     }
 }

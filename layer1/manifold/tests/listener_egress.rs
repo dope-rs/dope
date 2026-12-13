@@ -1,6 +1,6 @@
 use dope_manifold::network::listener::native::Fixed;
 pub mod common;
-use dope_test::fibers::Reach as _;
+use dope_test::turn::Reach as _;
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
@@ -11,7 +11,7 @@ use common::{
     manifold::listener::{
         egress::{
             App, Event, RESPONSE,
-            apps::{Bounded, Direct, Stored},
+            apps::{Bounded, Direct, Stored, Writes},
         },
         pipeline::prefix::Admission,
     },
@@ -19,7 +19,7 @@ use common::{
 };
 use dope_core::driver::route::{FrameworkTag, KeyTag, Tag, kind};
 use dope_manifold::network::{
-    conn::egress::{self, Pending},
+    conn::egress::{self, Pending, exec},
     wire::Identity,
 };
 use dope_manifold::{
@@ -42,7 +42,7 @@ use dope_test::{
     },
     reclaim::Reports,
 };
-use o3::buffer::storage;
+use o3::buffer::{resident::bound, storage};
 
 #[test]
 fn releases_on_send_abort() {
@@ -51,11 +51,6 @@ fn releases_on_send_abort() {
         (1, false, handler::Disposition::Sent),
         (0, true, handler::Disposition::Closed),
     ] {
-        let closed = Gate::new();
-        let released = Gate::new();
-        let returned = Gate::new();
-        let retired = Gate::new();
-        let events = Rc::new(Trace::new());
         let queue = if abort {
             Config::DEFAULT
         } else {
@@ -72,193 +67,192 @@ fn releases_on_send_abort() {
         let setup = Listener::new::<4>(Default::default())
             .direct(direct)
             .egress(queue);
-        setup
-            .run::<Bundle<Tcp, Identity, Throughput>, _, _, _>(
-                App::<Fixed> {
-                    _native: Default::default(),
-                    response: RESPONSE,
-                    admitted: Gate::new(),
-                    closed: closed.clone(),
-                    released: released.clone(),
-                    returned: returned.clone(),
-                    retired: retired.clone(),
-                    abort,
-                    events: Rc::clone(&events),
-                },
-                Identity,
-                |case| {
-                    peer::Peer::at(case.inspect().local_addr())
-                        .exchange(b"request".to_vec(), |peer| {
-                            case.reach(&closed, 1);
-                            case.reach(&released, 1);
-                            case.reach(&returned, 1);
-                            case.reach(&retired, 1);
-                            let response = peer
-                                .finish()
-                                .expect("finish client peer")
-                                .expect("client peer failed");
-                            if abort {
-                                assert!(response.is_empty());
-                            } else {
-                                assert_eq!(response, RESPONSE);
-                            }
-                            assert_eq!(
-                                released.hits(),
-                                1,
-                                "payload owner must retire exactly once"
-                            );
-                            assert_eq!(returned.hits(), 1, "owner must cross one release callback");
-                            assert_eq!(retired.hits(), 1, "retirement audit must run exactly once");
-                        })
-                        .expect("spawn egress peer");
-                },
-            )
-            .expect("listener lifecycle");
-        let events = events.values().expect("egress observations");
-        assert!(matches!(&*events, [
-            Event::Chunk(peer, input),
-            Event::Admitted(Admission::Committed, (0, 0), before, after),
-            Event::Released(conn, body, 0, cause),
-            Event::Retired(retired, 1, 1),
-        ] if input == b"request" && peer == conn && conn == retired && body == RESPONSE && *cause == expected && after + 1 == *before));
+        assert_release::<exec::Fallible>(setup, abort, expected);
     }
 }
 
 #[test]
-fn unbounded_uses_fallback() {
+fn body_grant_rollback() {
+    const BODY: usize = write::HEADER_CAPACITY;
+    for (direct, credit) in [
+        (0, Credit::fixed::<2, { 2 * BODY as u32 }>()),
+        (1, Credit::fixed::<0, 0>()),
+    ] {
+        let setup = Listener::new::<2>(Default::default())
+            .direct(direct)
+            .egress(Config::shared(credit));
+        assert_release::<exec::Guaranteed<bound::AtMost<BODY>>>(
+            setup,
+            false,
+            handler::Disposition::Sent,
+        );
+    }
+}
+
+fn assert_release<M: exec::Mode + 'static>(
+    setup: Listener,
+    abort: bool,
+    expected: handler::Disposition,
+) {
     let closed = Gate::new();
+    let released = Gate::new();
+    let returned = Gate::new();
     let retired = Gate::new();
-    let setup = Listener::new::<1>(Default::default()).minimal();
-    setup
-        .run::<Bundle<Tcp, Identity, Throughput>, _, _, _>(
-            Direct {
-                closed: closed.clone(),
-                retired: retired.clone(),
-                body: Cell::new(Some(
-                    storage::Shared::try_copy(&[0x5a; 2 * 1024 * 1024]).expect("body allocation"),
-                )),
-                observe: |event| assert!(matches!(event, Event::Written(Some(_), (0, 0)))),
-            },
-            Identity,
-            |case| {
-                peer::Peer::at(case.inspect().local_addr())
-                    .exchange(b"request".to_vec(), |peer| {
-                        case.reach(&closed, 1);
-                        case.reach(&retired, 1);
-                        let response = peer
-                            .finish()
-                            .expect("finish client peer")
-                            .expect("client peer failed");
-                        assert_eq!(response.len(), 1 + 2 * 1024 * 1024);
-                        assert_eq!(response[0], 0xa5);
-                        assert!(response[1..].iter().all(|byte| *byte == 0x5a));
-                    })
-                    .expect("spawn egress peer");
-            },
-        )
-        .expect("listener lifecycle");
+    let events = Rc::new(Trace::new());
+    Writes::assert_reply(
+        setup,
+        App::<Fixed, false, M> {
+            _native: Default::default(),
+            response: RESPONSE,
+            admitted: Gate::new(),
+            closed: closed.clone(),
+            released: released.clone(),
+            returned: returned.clone(),
+            retired: retired.clone(),
+            abort,
+            events: Rc::clone(&events),
+        },
+        &[&closed, &released, &returned, &retired],
+        &[if abort { &[] } else { RESPONSE }],
+    );
+    let events = events.values().expect("egress observations");
+    assert!(matches!(&*events, [
+        Event::Chunk(peer, input),
+        Event::Admitted(Admission::Committed, (0, 0), before, after),
+        Event::Released(conn, body, 0, cause),
+        Event::Retired(retired, 1, 1),
+    ] if input == b"request" && peer == conn && conn == retired && body == RESPONSE && *cause == expected && after + 1 == *before));
 }
 
 #[test]
-fn bounded_uses_queue() {
-    let closed = Gate::new();
-    let retired = Gate::new();
-    let called = Rc::new(Cell::new(false));
-    let setup = Listener::new::<2>(Default::default())
-        .direct(0)
-        .egress(Config::shared(Credit::fixed::<2, { 32 * 1024 }>()));
-    setup
-        .run::<Bundle<Tcp, Identity, Throughput>, _, _, _>(
-            Bounded {
-                closed: closed.clone(),
-                retired: retired.clone(),
-                called: called.clone(),
-                observe: |event| {
-                    assert!(match event {
-                        Event::Resident(body) => body == Some(ResidentSize::ZERO),
-                        Event::Written(body, allocations) =>
-                            body.is_some() && allocations == (0, 0),
-                        Event::Deferred {
-                            body,
-                            called,
-                            result,
-                        } =>
-                            body.is_none()
-                                && !called
-                                && matches!(
-                                    result,
-                                    Err(write::error::Admission::Deferred(
-                                        write::Deferred::Capacity
-                                    ))
-                                ),
-                        Event::Activated { body, result } =>
-                            !matches!(body, Some(Some(_)))
-                                && matches!(
-                                    result,
-                                    Ok(()) | Err(write::error::Admission::Deferred(_))
-                                ),
-                        _ => false,
-                    })
-                },
-            },
-            Identity,
-            |case| {
-                peer::Peer::at(case.inspect().local_addr())
-                    .exchange(b"request".to_vec(), |peer| {
-                        case.reach(&closed, 1);
-                        case.reach(&retired, 1);
-                        let response = peer
-                            .finish()
-                            .expect("finish client peer")
-                            .expect("client peer failed");
-                        assert_eq!(response[0], 0xb5);
-                        assert_eq!(&response[1..response.len() - 1], RESPONSE);
-                        assert_eq!(response.last(), Some(&0xc5));
-                        assert!(
-                            called.get(),
-                            "the deferred builder must resume after credit release"
-                        );
-                    })
-                    .expect("spawn egress peer");
-            },
-        )
-        .expect("listener lifecycle");
-}
+fn deferred_recv_at_close() {
+    use common::manifold::{client::switch::terminal::queued, listener::coupled::QUEUED_BODY};
+    use dope_core::{executor::session::PROPAGATE, io::socket::option};
+    use dope_manifold::network::conn::Cause;
+    use dope_net::tcp::StreamConfig;
+    use std::time::Duration;
 
-#[test]
-fn bounded_needs_egress() {
-    let entered = Cell::new(false);
-    let app = Bounded {
+    type Env = Bundle<Tcp, Identity, Throughput>;
+    let setup =
+        Listener::<receive::Delivery<receive::Borrowed, false, true>>::new::<4>(Default::default())
+            .direct(1)
+            .egress(Config::shared(Credit::fixed::<0, 0>()))
+            .stream(StreamConfig {
+                send_buffer_size: Some(
+                    option::Buffer::try_from(1024_usize).expect("socket buffer"),
+                ),
+                ..Default::default()
+            });
+    let settings = setup.settings::<KeyTag<0>, Env>().expect("listener layout");
+    let mut reports = Reports::new(settings, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+    let fault = queued::State::try_reset().expect("receive reset");
+    let app = App::<Fixed, true> {
+        _native: Default::default(),
+        response: &QUEUED_BODY,
+        admitted: Gate::new(),
         closed: Gate::new(),
+        released: Gate::new(),
+        returned: Gate::new(),
         retired: Gate::new(),
-        called: Rc::new(Cell::new(false)),
-        observe: |_| entered.set(true),
+        abort: false,
+        events: Rc::new(Trace::new()),
     };
+    let admitted = app.admitted.clone();
+    let closed = app.closed.clone();
+    let released = app.released.clone();
+    let retired = app.retired.clone();
+    let events = Rc::clone(&app.events);
+    Executor((), settings)
+        .try_run(&mut reports, |session, domains, seed| {
+            let watch = listener::Watch::new();
+            let inner = setup
+                .try_build::<KeyTag<0>, _, Env, _>(
+                    app,
+                    Identity,
+                    &watch,
+                    session.driver(),
+                    common::route(seed),
+                    domains,
+                )
+                .expect("install listener");
+            let peer = peer::Peer::at(inner.local_addr())
+                .try_connect()
+                .expect("connect peer");
+            let host = queued::Host::install(inner, Some(Rc::clone(&fault)), None);
+            PROPAGATE
+                .run(session, host, Duration::from_secs(2), |case| {
+                    peer.write_all(b"A").expect("first input");
+                    case.reach(&admitted, 1);
+                    peer.write_all(b"B").expect("parked input");
+                    case.reach(&fault.queued, 1);
+                    assert_eq!((closed.hits(), released.hits(), retired.hits()), (0, 0, 0));
+                    peer.nonblock(true);
+                    assert_eq!(case.drain(&peer), QUEUED_BODY.as_slice());
+                    case.reach(&retired, 1);
+                })
+                .expect("normal close");
+        })
+        .expect("native lifecycle");
+    reports.assert_empty();
+    fault.assert_reset();
+    assert_eq!((closed.hits(), retired.hits()), (1, 1));
+    let events = events.values().expect("retirement events");
+    assert!(matches!(&*events, [
+        Event::Chunk(peer, input),
+        Event::Admitted(Admission::Committed, _, _, _),
+        Event::Released(conn, body, 0, handler::Disposition::Sent),
+        Event::Receive(error, Cause::Handler),
+        Event::Retired(retired, 1, 1),
+    ] if input == b"A" && conn == peer && conn == retired && body == QUEUED_BODY.as_slice() && *error == fault.error));
+}
+
+#[test]
+fn header_credit() {
+    let body = &[0x5a; 2 * 1024 * 1024];
+    let seen = Writes::default();
+    Writes::assert_reply(
+        Listener::new::<1>(Default::default()).minimal(),
+        Direct {
+            seen: &seen,
+            body: Cell::new(Some(
+                storage::Shared::try_copy(body).expect("body allocation"),
+            )),
+        },
+        &[&seen.closed, &seen.retired],
+        &[&[0xa5], body],
+    );
+
+    let seen = Writes::default();
+    Writes::assert_reply(
+        Listener::new::<2>(Default::default())
+            .direct(0)
+            .egress(Config::shared(Credit::fixed::<2, { 32 * 1024 }>())),
+        Bounded(&seen),
+        &[&seen.closed, &seen.retired],
+        &[&[0xb5], RESPONSE, &[0xc5]],
+    );
+    assert!(seen.called.get());
+}
+
+#[test]
+fn rejects_missing_capacity() {
+    let seen = Writes::default();
     assert!(matches!(
-        rejected_egress(Credit::fixed::<1, { write::HEADER_CAPACITY as u32 - 1 }>(), app),
+        rejected_egress(Credit::fixed::<1, { write::HEADER_CAPACITY as u32 - 1 }>(), Bounded(&seen)),
         creation::Error::Config(ConfigError::ListenerBoundedEgress { body })
             if body == ResidentSize::ZERO
     ));
-    assert!(!entered.get());
-}
-
-#[test]
-fn unbounded_needs_direct() {
-    let entered = Cell::new(false);
-    let app = Direct {
-        closed: Gate::new(),
-        retired: Gate::new(),
-        body: Cell::new(None),
-        observe: |_| entered.set(true),
-    };
     assert!(matches!(
         rejected_egress(
             Credit::fixed::<1, { 2 * write::HEADER_CAPACITY as u32 }>(),
-            app
+            Direct {
+                seen: &seen,
+                body: Cell::new(None)
+            }
         ),
         creation::Error::Config(ConfigError::ListenerUnboundedEgress)
     ));
-    assert!(!entered.get());
+    assert!(!seen.entered.get());
 }
 
 fn rejected_egress<A>(credit: Credit, app: A) -> creation::Error
@@ -304,6 +298,8 @@ where
 
 #[test]
 fn stored_custody() {
+    use common::manifold::listener::finish::teardown::Teardown;
+
     let released = Gate::new();
     let retired = Gate::new();
     let events = Trace::new();
@@ -314,34 +310,41 @@ fn stored_custody() {
             { write::HEADER_CAPACITY as u32 },
         >()));
     setup
-        .run::<Bundle<Tcp, Identity, Throughput>, _, _, _>(
+        .run::<Bundle<Tcp, Teardown, Throughput>, _, _, _>(
             Stored {
                 released: released.clone(),
                 retired: retired.clone(),
                 events: &events,
             },
-            Identity,
+            Teardown,
             |case| {
-                peer::Peer::at(case.inspect().local_addr())
-                    .exchange(b"S".to_vec(), |peer| {
-                        case.reach(&retired, 1);
-                        assert_eq!(
-                            peer.finish().expect("finish peer").expect("peer response"),
-                            RESPONSE,
-                        );
-                    })
-                    .expect("spawn peer");
+                for (request, count) in [(b'S', 1), (b'T', 2)] {
+                    peer::Peer::at(case.inspect().local_addr())
+                        .exchange(vec![request], |peer| {
+                            case.reach(&retired, count);
+                            assert_eq!(
+                                peer.finish().expect("finish peer").expect("peer response"),
+                                RESPONSE,
+                            );
+                        })
+                        .expect("spawn peer");
+                    assert_eq!((released.hits(), retired.hits()), (3 * count, count));
+                }
             },
         )
         .expect("listener lifecycle");
-    assert!(matches!(&*events.values().expect("stored observations"), [
-        Event::Stored(before, 0, Pending::Absent),
-        Event::Stored(discarded, 1, Pending::Absent),
-        Event::Measured(expected, Err(egress::Failure::Bound { charge, maximum: 0 })),
-        Event::Stored(rejected, 2, Pending::Absent),
-        Event::Published(Ok(())),
-        Event::Stored(published, 2, Pending::Present),
-    ] if before == discarded && discarded == rejected
-        && before.checked_sub(1) == Some(*published) && expected == charge));
-    assert_eq!((released.hits(), retired.hits()), (3, 1));
+    let events = events.values().expect("stored observations");
+    assert_eq!(events.len(), 12);
+    for (run, base) in events.as_chunks::<6>().0.iter().zip([0, 3]) {
+        assert!(matches!(run, [
+            Event::Stored(before, start, Pending::Absent),
+            Event::Stored(discarded, first, Pending::Absent),
+            Event::Measured(expected, Err(egress::Failure::Bound { charge, maximum: 0 })),
+            Event::Stored(rejected, second, Pending::Absent),
+            Event::Published(Ok(())),
+            Event::Stored(published, held, Pending::Present),
+        ] if (*start, *first, *second, *held) == (base, base + 1, base + 2, base + 2)
+            && before == discarded && discarded == rejected
+            && before.checked_sub(1) == Some(*published) && expected == charge));
+    }
 }

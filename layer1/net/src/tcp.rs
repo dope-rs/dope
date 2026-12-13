@@ -1,12 +1,6 @@
 use std::net;
 
-use dope_core::{
-    driver,
-    io::{
-        fd::handles,
-        socket::{self, install::Install, option},
-    },
-};
+use dope_core::io::socket::{self, option};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct StreamConfig {
@@ -39,25 +33,7 @@ impl crate::Transport for Tcp {
     }
 }
 
-impl crate::Listen for Tcp {
-    type ListenerConfig = socket::Config;
-    type BoundListener = socket::Listener;
-
-    fn bind<'d>(
-        driver: &mut driver::Local<'d>,
-        addr: &net::SocketAddr,
-        cap: socket::Backlog,
-        config: &socket::Config,
-        options: &mut option::Set,
-    ) -> Result<(handles::Descriptor<'d>, net::SocketAddr), crate::BindingError> {
-        Install::bind_stream(&mut *driver, &socket::Inet::from(addr), cap, config, options)
-            .map_err(crate::BindingError::Bootstrap)
-    }
-
-    fn adopt<'d>(
-        driver: &mut driver::Local<'d>,
-        bound: socket::Listener,
-    ) -> Result<(handles::Descriptor<'d>, net::SocketAddr), crate::BindingError> {
-        Install::adopt_bound(&mut *driver, bound).map_err(crate::BindingError::Bootstrap)
-    }
+impl crate::Builtin for Tcp {
+    type Policy = socket::Config;
+    type Native<'a> = Self::Prepared;
 }

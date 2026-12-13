@@ -18,7 +18,10 @@ use dope_manifold::{
     },
     network::wire,
 };
-use dope_test::harness::{observe::Trace, signals::Gate};
+use dope_test::harness::{
+    observe::Trace,
+    signals::{Gate, LocalGate, Progress as _},
+};
 use o3::{
     base::cell::region,
     buffer::{resident, storage::Shared, write::consume::scope},
@@ -29,7 +32,6 @@ use crate::common::contract::codec::{Outbound, Pending, errors};
 use crate::common::manifold::client::switch::terminal::plain::Decode;
 use crate::common::manifold::client::{self, Error::Finish, Report, finish::Error};
 
-#[derive(Clone)]
 pub struct Events<'d> {
     pub(crate) conn: Vec<conn::Id<'d, KeyTag<0>>>,
     pub(crate) peers: Vec<socket::Addr>,
@@ -50,13 +52,23 @@ impl Default for Events<'_> {
     }
 }
 
-impl Events<'_> {
-    /// Restores the live history before returning its independent observation.
-    pub fn snapshot(events: &Cell<Self>) -> Self {
+impl<'d> Events<'d> {
+    pub fn closed(events: &Cell<Self>) -> usize {
         let recorded = events.take();
-        let observed = recorded.clone();
+        let count = recorded.closed.len();
         events.set(recorded);
-        observed
+        count
+    }
+
+    pub fn targets(events: &Cell<Self>) -> Result<[conn::Id<'d, KeyTag<0>>; 2], usize> {
+        let recorded = events.take();
+        let pair = recorded
+            .conn
+            .as_slice()
+            .try_into()
+            .map_err(|_| recorded.conn.len());
+        events.set(recorded);
+        pair
     }
 
     pub fn is_ordered(&self) -> bool {
@@ -90,47 +102,77 @@ pub trait Input<E>: Codec + Sized {
     ) -> Result<bool, receive::Failure>;
 }
 
-pub struct Session<'d, C: Codec, E = errors::Inbound> {
+pub struct History<'d, E> {
     pub(crate) audit: Rc<Report>,
+    pub(crate) errors: Trace<E, 16>,
+    pub(crate) events: Cell<Events<'d>>,
+    pub(crate) gate: LocalGate,
+}
 
+impl<'d, E> History<'d, E> {
+    pub fn has_faults(&self) -> bool {
+        !self
+            .audit
+            .faults
+            .values()
+            .is_ok_and(|faults| faults.is_empty())
+    }
+
+    pub fn assert_idle(&self) {
+        self.audit.assert_idle();
+        assert!(self.errors.values().is_ok_and(|errors| errors.is_empty()));
+    }
+
+    pub fn finish(&self) -> Events<'d> {
+        let observed = self.events.take();
+        assert_eq!(self.gate.handle().hits() as usize, observed.conn.len());
+        assert!(observed.replies.is_some(), "reply count overflowed");
+        assert!(
+            observed.is_ordered(),
+            "{:?}",
+            (&observed.conn, &observed.closed, &observed.quarantined)
+        );
+        observed
+    }
+}
+
+pub struct Session<'d, C: Codec, E = errors::Inbound> {
     pub(crate) codec: C,
-    pub(crate) errors: Rc<Trace<E, 16>>,
-    pub(crate) events: Rc<Cell<Events<'d>>>,
-    pub(crate) gate: Gate,
+    pub(crate) log: Rc<History<'d, E>>,
     pub(crate) wait_reply: Option<Gate>,
 }
 
 impl<'d, C: Codec, E> Session<'d, C, E> {
     pub fn new(codec: C) -> Self {
+        Self::with_audit(codec, Rc::default())
+    }
+
+    pub fn with_audit(codec: C, audit: Rc<Report>) -> Self {
         Self {
-            audit: Rc::default(),
             codec,
-            errors: Rc::default(),
-            events: Rc::default(),
-            gate: Gate::default(),
+            log: Rc::new(History {
+                audit,
+                errors: Trace::new(),
+                events: Cell::default(),
+                gate: LocalGate::new(),
+            }),
             wait_reply: None,
         }
     }
 
     fn quarantine(&self, conn: conn::Id<'d, KeyTag<0>>) {
-        let mut events = self.events.take();
+        let mut events = self.log.events.take();
         let count = events.conn.len();
         let closed = events.closed.len();
         events.quarantined.push((conn, count, closed));
-        self.events.set(events);
-    }
-}
-
-impl<C: Codec + Default, E> Default for Session<'_, C, E> {
-    fn default() -> Self {
-        Self::new(C::default())
+        self.log.events.set(events);
     }
 }
 
 impl<'d, C: Input<E>, E> app::Prepare<'d, (), Shared> for &mut Session<'d, C, E> {
     fn prepare(self, out: app::Output<'_, 'd, (), Shared>) {
         if !out.queue.is_empty() {
-            self.audit.faults.record(Finish(Error::NonemptyOutput));
+            self.log.audit.faults.record(Finish(Error::NonemptyOutput));
         }
     }
 }
@@ -150,7 +192,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, C: Input<E>, E> app::Application<'w, 'd, W>
     }
 
     fn send_events(&mut self) -> Option<impl SendEvents<'d, Self::Send>> {
-        Some(self.audit.send_counts::<true>())
+        Some(self.log.audit.send_counts::<true>())
     }
 
     fn withdraw(&mut self, _: conn::Id<'d, KeyTag<0>>, _: &mut ()) -> app::Fence {
@@ -158,9 +200,9 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, C: Input<E>, E> app::Application<'w, 'd, W>
             return app::Fence::Ready;
         };
         wait.hit();
-        let events = self.events.take();
+        let events = self.log.events.take();
         let pending = events.replies == Some(0);
-        self.events.set(events);
+        self.log.events.set(events);
         if pending {
             app::Fence::Pending
         } else {
@@ -176,7 +218,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, C: Input<E>, E> app::Application<'w, 'd, W>
         _: &impl close::Request,
         _: &mut driver::Local<'d>,
     ) {
-        self.audit.faults.record(client::Error::Receive(error));
+        self.log.audit.faults.record(client::Error::Receive(error));
     }
 
     fn disconnect(
@@ -187,13 +229,14 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, C: Input<E>, E> app::Application<'w, 'd, W>
         _: &mut Option<conn::Transmit>,
         _: &mut driver::Local<'d>,
     ) {
-        let mut events = self.events.take();
+        let mut events = self.log.events.take();
         events.closed.push((proof.connection(), *reason));
         let conn = events.conn.len();
         let closed = events.closed.len();
-        self.events.set(events);
+        self.log.events.set(events);
         if closed > conn {
-            self.audit
+            self.log
+                .audit
                 .faults
                 .record(Finish(Error::Closed { conn, closed }));
         }
@@ -212,11 +255,11 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, C: Input<E>, E> app::Connected<'w, 'd, W>
         _: &mut driver::Local<'d>,
     ) {
         let (_, peer, lifetime, _) = opened.into_parts();
-        let mut events = self.events.take();
+        let mut events = self.log.events.take();
         events.conn.push(lifetime.connection());
         events.peers.push(peer.into());
-        self.events.set(events);
-        self.gate.hit();
+        self.log.events.set(events);
+        self.log.gate.handle().hit();
     }
 }
 
@@ -229,7 +272,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, C: Input<E>, E> app::Exhausted<'w, 'd, W>
         error: Exhaustion,
         _: &mut driver::Local<'d>,
     ) {
-        self.audit.faults.record(client::Error::Exhaust(error));
+        self.log.audit.faults.record(client::Error::Exhaust(error));
     }
 }
 
@@ -295,7 +338,7 @@ impl Input<errors::Inbound> for Outbound {
             input.direct();
             next
         } else {
-            app.errors.record(errors::Inbound);
+            app.log.errors.record(errors::Inbound);
             close.request(close::Directive::reconnect(Reason::Protocol));
             input.direct();
             Ok(false)
@@ -308,7 +351,7 @@ impl Input<errors::Inbound> for Outbound {
         close: &impl close::Request,
     ) -> Result<bool, receive::Failure> {
         if !input.parts().0.as_ref().is_empty() {
-            app.errors.record(errors::Inbound);
+            app.log.errors.record(errors::Inbound);
             close.request(close::Directive::reconnect(Reason::Protocol));
         }
         input.clear(&app.codec);
@@ -323,7 +366,7 @@ impl<const N: usize> Input<errors::Truncated> for Pending<N> {
         close: &impl close::Request,
     ) -> Result<bool, receive::Failure> {
         if !input.parts().0.as_ref().is_empty() {
-            app.errors.record(errors::Truncated);
+            app.log.errors.record(errors::Truncated);
             close.request(close::Directive::reconnect(Reason::Protocol));
         }
         input.clear(&app.codec);
@@ -354,9 +397,9 @@ impl Input<scope::Error> for Decode {
         let (source, _, _, _) = input.parts();
         match Decode::select(source) {
             Ok(Some((_, selected))) => {
-                let mut events = app.events.take();
+                let mut events = app.log.events.take();
                 events.replies = events.replies.and_then(|count| count.checked_add(1));
-                app.events.set(events);
+                app.log.events.set(events);
                 selected.commit();
                 input.direct();
                 Ok(true)
@@ -367,7 +410,7 @@ impl Input<scope::Error> for Decode {
                 next
             }
             Err(cause) => {
-                app.errors.record(cause);
+                app.log.errors.record(cause);
                 close.request(close::Directive::reconnect(Reason::Protocol));
                 input.direct();
                 Ok(false)

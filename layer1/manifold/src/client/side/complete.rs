@@ -10,13 +10,13 @@ use crate::{
 use dope_core::io::socket::Prepared;
 use dope_core::{
     Errno,
-    dope_sys::io::reactor::event::{Connect, Entry, Report, kind},
+    dope_sys::io::reactor::event::{Connect, Report, kind},
     driver::{
         life,
-        retained::flight,
         route::{self, Identity},
         schedule::{self, ready},
     },
+    io::event::Entry,
     io::{
         event::{Member, net::socket},
         fd::handles,
@@ -27,14 +27,10 @@ use dope_net::link::egress::data;
 use o3::mem::{quota, slot};
 use std::convert::Infallible;
 
-type Sent<'a, 'd, K> =
-    Member<'a, 'd, Entry<flight::Complete<'d>, kind::Send, Result<transfer::Len, Errno>>, K>;
-type Created<'a, 'd> = slot::Occupied<
-    'a,
-    Entry<flight::Complete<'d>, kind::Socket, Result<handles::CreatedSlot<'d>, socket::Failure>>,
->;
-type Connected<'a, 'd, K> =
-    Member<'a, 'd, Entry<flight::Complete<'d>, kind::Connect, Result<(), Connect>>, K>;
+type Sent<'a, 'd, K> = Member<'a, 'd, Entry<'d, kind::Send, Result<transfer::Len, Errno>>, K>;
+type Created<'a, 'd> =
+    slot::Occupied<'a, Entry<'d, kind::Socket, Result<handles::CreatedSlot<'d>, socket::Failure>>>;
+type Connected<'a, 'd, K> = Member<'a, 'd, Entry<'d, kind::Connect, Result<(), Connect>>, K>;
 pub(in crate::client) trait Complete<'d, ID, P>: Schedule<'d, ID, P>
 where
     ID: Identity + 'd,
@@ -147,7 +143,7 @@ impl<'d, ID, P, I> Complete<'d, ID, P> for side::Enabled<&Table<'d, I, ID>>
 where
     ID: Identity + 'd,
     P: Prepared,
-    I: data::raw::StableOwner<'d> + 'd,
+    I: data::StableOwner<'d> + 'd,
 {
     fn poll<'w, const CANCEL: bool, N, E>(
         &self,
@@ -167,7 +163,9 @@ where
         let registry = self.registry;
         if CANCEL {
             loop {
-                let stop = match registry.take_cancel(turn.reborrow().maint()) {
+                let stop = match registry
+                    .take_cancel(driver.driver_ref().targets(), turn.reborrow().maint())
+                {
                     quota::Admission::Item(stop) => stop,
                     quota::Admission::Empty | quota::Admission::Exhausted => return,
                 };
@@ -270,7 +268,7 @@ where
 fn settle<'d, ID, I>(registry: &Table<'d, I, ID>, step: oneshot::Progress<side::Ticket<'d, ID>>)
 where
     ID: Identity,
-    I: data::raw::StableOwner<'d> + 'd,
+    I: data::StableOwner<'d> + 'd,
 {
     if let oneshot::Progress::Complete {
         authority: owner,

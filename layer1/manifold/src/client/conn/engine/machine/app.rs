@@ -4,15 +4,15 @@ use crate::{
         app::{self, Stop as _},
         attempt,
         conn::engine::{
-            Machine, Peers, RecvStore,
-            ops::{close, fail, opens},
+            Bundle, Machine, Peers, RecvStore,
+            machine::cycle::Cycle,
+            ops::{close, opens},
             shutdown::{self, state},
             transfer::{complete, send},
         },
         side::complete::Complete,
     },
     network::{
-        client::cycle::Cycle,
         conn::pool::recv::delivery,
         wire::{self, open::Runtime, receive::Policy},
     },
@@ -25,23 +25,21 @@ use dope_core::{
         route::{self, Identity, kind::Any, table},
         schedule, settings,
     },
-    executor,
+    executor::{self, session::Permit},
     io::event::{Dispatch, Selected},
 };
 use std::{ops::ControlFlow, pin};
 
 // SAFETY: the engine retains each admitted primary and side operation through final completion.
 unsafe impl<'w, 'd: 'w, ID, N, S, E, X, F> executor::raw::App<'d>
-    for Machine<'w, 'd, ID, N, S, E, X, F>
+    for Machine<'w, 'd, Bundle<ID, N, S, E, X, F>>
 where
     ID: Identity + 'd,
     E: env::Spec,
     E::Wire: wire::Spec + 'd,
-    N::Requests: send::Policy<'w, 'd, E::Wire, ID, N>,
-    N::Failure: fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>,
-    S::Error: attempt::Report<'w, 'd, E::Wire, ID, N, S::Receipt>,
-    S::Mode: close::Finalize<'w, 'd, E::Wire, ID, N, S, E::Transport>,
-    N: app::Connected<'w, 'd, E::Wire, ID, S::Receipt, S::Target>,
+    N::Requests: send::Policy<'w, 'd, Bundle<ID, N, S, E, X, F>>,
+    S: close::Finalize<'w, 'd, Bundle<ID, N, S, E, X, F>>,
+    N: app::Connected<'w, 'd, E::Wire, ID, <S as attempt::Contract<'d, ID>>::Receipt, S::Target>,
     S: attempt::Connected<
             'd,
             E::Transport,
@@ -53,34 +51,43 @@ where
     F::Sink: end::Sink<'w, 'd, E::Wire, ID>,
     <<E::Wire as wire::Spec>::Receive as Policy<E::Wire>>::Credit:
         delivery::Ownership<E::Wire, RecvStore<E::Wire>>,
-    Self: Cycle<'d> + shutdown::Drain<'d>,
-    Peers<'w, 'd, ID, N, S, E, X, F>: opens::Phase<'d, ID>,
+    S: Cycle<'w, 'd, Bundle<ID, N, S, E, X, F>>,
+    Self: shutdown::Drain<'d>,
+    Peers<'w, 'd, Bundle<ID, N, S, E, X, F>>: opens::Phase<'d, ID>,
 {
+    type Access = Self;
     const ROUTES: settings::Routes = settings::Routes::singleton::<ID>();
     const WAKE_ROUTES: settings::Routes = Self::ROUTES;
     const PARK: bool = true;
 
     fn install(app: pin::Pin<&mut Self>, _: life::Install<'_, 'd>) {
-        if S::WAKE_ON_INSTALL {
+        if <S as attempt::Control<'d, E::Transport, ID>>::WAKE_ON_INSTALL {
             app.as_ref().get_ref().drive.activate();
         }
     }
 
-    unsafe fn park<'app, 'driver, 'turn>(
+    unsafe fn park<'app, 'driver, 'turn, 'i>(
         mut app: pin::Pin<&'app mut Self>,
         turn: schedule::Turn<'turn, 'd>,
         driver: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
+        _: Permit<'i, 'd>,
     ) where
         'd: 'driver + 'turn,
+        Self: 'i,
     {
         if app.as_ref().get_ref().peers.state.shutdown.is_open()
-            && let Some(proof) = Self::PREPARE
+            && let Some(proof) = <S as Cycle<'w, 'd, Bundle<ID, N, S, E, X, F>>>::PREPARE
         {
+            let fields = app.as_mut().project();
+            let peers = fields.peers;
             Cycle::prepare(
-                app.as_mut(),
+                &mut peers.state.controller,
+                proof,
+                fields.discovery,
+                (&mut peers.links, &mut peers.state.app),
+                &*fields.drive,
                 turn.reborrow(),
                 driver.context().state_token(),
-                proof,
             );
         }
         shutdown::Drain::drain(app.as_mut(), turn.reborrow(), &mut *driver);
@@ -97,14 +104,17 @@ where
         fields.peers.flush_recv(turn, driver);
     }
 
-    fn shutdown(
+    fn shutdown<'i>(
         mut app: pin::Pin<&mut Self>,
         turn: schedule::Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) {
+        _: Permit<'i, 'd>,
+    ) where
+        Self: 'i,
+    {
         if let state::Start::Started = app.as_mut().project().peers.state.shutdown.begin() {
             shutdown::Drain::stop(app.as_mut());
-            if let Some(owner) = app.as_mut().session_mut().stopping() {
+            if let Some(owner) = app.as_mut().control().session_mut().stopping() {
                 owner.stop();
             }
         }
@@ -117,7 +127,8 @@ where
         finish: &mut Finish<'_, 'd, impl Report<Event = crate::Reported>>,
     ) {
         let Peers { links, state } = app.project().peers;
-        if let Some(side) = X::SIDE {
+        let side = X::SIDE;
+        if let Some(side) = side {
             state.side.finish(side, &mut state.liveness, finish);
         }
         links.finish(&mut state.app, finish);
@@ -128,20 +139,27 @@ where
         view: executor::raw::Progress<'_, '_, 'd>,
         mut waits: Option<&mut schedule::Waits<'d>>,
     ) -> ControlFlow<()> {
+        let this = app.project_ref();
+        let Peers { links, state } = this.peers;
         let cycle = if STOP {
             ControlFlow::Continue(())
         } else {
-            if Cycle::is_retiring(app) {
-                return ControlFlow::Break(());
-            }
-            let cycle = Cycle::wait(app, &view.regions().1, waits.as_deref_mut());
+            let cycle = match <S as Cycle<'w, 'd, Bundle<ID, N, S, E, X, F>>>::PREPARE {
+                Some(_) if state.controller.is_retiring() => return ControlFlow::Break(()),
+                Some(proof) => Cycle::wait(
+                    &state.controller,
+                    proof,
+                    this.discovery,
+                    &view.regions().1,
+                    waits.as_deref_mut(),
+                ),
+                None => ControlFlow::Continue(()),
+            };
             if cycle.is_break() {
                 waits = None;
             }
             cycle
         };
-        let this = app.project_ref();
-        let Peers { links, state } = this.peers;
         let pool = &links.pool;
         if STOP && state.shutdown.is_draining() {
             return ControlFlow::Break(());
@@ -149,7 +167,7 @@ where
         if !pool.is_send_idle()
             || pool.slab.pending() != 0
             || Runtime::is_ready(&pool.runtime)
-            || pool.egress.lanes.pool.credit.has_work()
+            || pool.egress.lanes.has_work()
             || X::is_runnable(&state.side, &state.liveness)
             || (state.shutdown.is_open() && state.controller.is_runnable(&this.drive.retry))
         {
@@ -165,34 +183,31 @@ where
         cycle
     }
 
-    fn dispatch<'event>(
+    fn dispatch<'event, 'i>(
         this: pin::Pin<&mut Self>,
         event: Dispatch<'event, 'd, Self::Scope>,
         turn: schedule::Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
+        _: Permit<'i, 'd>,
+    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>>
+    where
+        Self: 'i,
+    {
         let fields = this.project();
         let drive = fields.drive;
         let peers = fields.peers;
         let primary = table::Capacity::from(peers.links.primary);
+        let side = X::SIDE;
         let work = turn.reborrow();
         match event.select() {
             Selected::RecvData(m) => peers.data(drive.target(), m, work, driver),
-            Selected::RecvEof(m) => peers.control::<true, _, _>(drive.target(), m, work, driver),
-            Selected::RecvCancelled(m) => {
-                peers.control::<false, _, _>(drive.target(), m, work, driver)
-            }
-            Selected::RecvStarved(m) => {
-                peers.control::<false, _, _>(drive.target(), m, work, driver)
-            }
-            Selected::RecvExhausted(m) => {
-                peers.control::<false, _, _>(drive.target(), m, work, driver)
-            }
-            Selected::RecvFailed(m) => {
-                peers.control::<false, _, _>(drive.target(), m, work, driver)
-            }
+            Selected::RecvEof(m) => peers.control(drive.target(), m, work, driver),
+            Selected::RecvCancelled(m) => peers.control(drive.target(), m, work, driver),
+            Selected::RecvStarved(m) => peers.control(drive.target(), m, work, driver),
+            Selected::RecvExhausted(m) => peers.control(drive.target(), m, work, driver),
+            Selected::RecvFailed(m) => peers.control(drive.target(), m, work, driver),
             Selected::Send(m) => {
-                if let Some(side) = X::SIDE
+                if let Some(side) = side
                     && !primary.contains(m.get().token().slot())
                 {
                     let state = &mut peers.state;
@@ -210,7 +225,7 @@ where
             }
             Selected::Socket(m) => {
                 let state = &mut peers.state;
-                if let Some(side) = X::SIDE
+                if let Some(side) = side
                     && !primary.contains(m.get().token().slot())
                 {
                     state.side.socket(
@@ -228,7 +243,7 @@ where
             }
             Selected::Connect(m) => {
                 let state = &mut peers.state;
-                let result = if let Some(side) = X::SIDE
+                let result = if let Some(side) = side
                     && !primary.contains(m.get().token().slot())
                 {
                     state
@@ -246,21 +261,23 @@ where
         peers.flush_recv(turn.reborrow(), driver);
         let state = &mut peers.state;
         let target = drive.target();
-        if let Some(side) = X::SIDE {
+        if let Some(side) = side {
             state.side.resume(side, &mut state.liveness, target)
         }
         state.flush(&mut peers.links, target, turn, driver);
         ControlFlow::Continue(())
     }
 
-    unsafe fn activate<'app, 'driver, 'turn>(
+    unsafe fn activate<'app, 'driver, 'turn, 'i>(
         app: pin::Pin<&'app mut Self>,
         target: route::Erased<'d, Any>,
         turn: schedule::Turn<'turn, 'd>,
         driver: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
+        _: Permit<'i, 'd>,
     ) -> ControlFlow<()>
     where
         'd: 'driver + 'turn,
+        Self: 'i,
     {
         let target = driver
             .driver_ref()

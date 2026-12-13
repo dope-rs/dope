@@ -99,9 +99,7 @@ impl<S: Observe> receive::Policy<Wire<S>> for Recv {
         'd: 'w,
         'w: 'a,
     {
-        let len = bytes.as_ref().len();
-        let output = Some(bytes.into());
-        wire.process(len, output, end).map(receive::Chunk::from_raw)
+        wire.process(bytes.as_ref().len(), Some(receive::Chunk::from(bytes)), end)
     }
 }
 

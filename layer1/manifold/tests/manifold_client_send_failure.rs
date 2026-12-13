@@ -3,21 +3,15 @@ use {
     crate::common::{
         manifold::client::{
             self, Report,
-            send::{
-                Flight, Profile,
-                reject::{self, Reject},
-                wait::{self, PAYLOAD_BYTES},
-            },
+            send::{Flight, Profile, QUEUED, reject::Reject},
+            switch::terminal::queued,
         },
         scenario::case::Connector,
     },
     dope_core::{
-        Backend, Errno,
-        dope_sys::io::{reactor::complete::flags::Flow, socket::option::Source as _},
-        driver::{
-            route::{Id, KeyTag, Tag},
-            settings::claim::Needs,
-        },
+        Backend,
+        dope_sys::io::socket::option::Source as _,
+        driver::route::{Id, KeyTag},
         executor::session::PROPAGATE,
     },
     dope_manifold::{
@@ -30,23 +24,21 @@ use {
         link::egress::{Config, Credit},
         tcp::Tcp,
     },
-    dope_runtime::random,
     dope_test::{
-        fibers,
         harness::{
-            GUARD,
-            observe::Trace,
-            peer,
+            GUARD, peer,
             signals::{Gate, LocalGate, Progress as _},
         },
-        reclaim::Reports,
+        turn,
     },
     o3::buffer::storage::Shared,
     std::{cell::Cell, net, rc::Rc, time::Duration},
 };
 
 pub mod common;
-use dope_test::fibers::Reach as _;
+use dope_test::turn::Reach as _;
+
+type Env = Bundle<Tcp, Identity, Profile<2000>>;
 
 #[test]
 fn impossible_send() {
@@ -58,40 +50,32 @@ fn impossible_send() {
 
     let audit = Rc::new(Report::default());
 
-    let setup =
-        Connector::<{ reject::MAX }>::new(address, Duration::from_secs(1), Duration::from_secs(1))
-            .egress(Config::shared(Credit::fixed::<1, 1>()));
+    let setup = Flight::connector(address).egress(Config::shared(Credit::fixed::<1, 1>()));
     let logic = audit.case(Reject {
         pending: Cell::new(false),
         closed,
         reason: &reason,
     });
     let (settings, plan, catalog) = setup
-        .prepare::<KeyTag<0>, Bundle<Tcp, Identity, Profile<2000>>>()
+        .prepare::<KeyTag<0>, Env>()
         .expect("prepare actual client layout");
 
-    {
-        Executor::audit(
-            settings,
-            [<KeyTag<0> as Tag>::ROUTE],
-            |session, domains, seed| {
-                let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Profile<2000>>>(
-                    plan,
-                    catalog,
-                    logic,
-                    session.driver(),
-                    common::route(seed),
-                    domains,
-                )
-                .expect("native preparation");
-                PROPAGATE
-                    .run(session, host, Duration::from_secs(2), |case| {
-                        case.reach(&closed, 1);
-                    })
-                    .expect("application lifecycle")
-            },
-        );
-    }
+    Executor::audit(settings, [Id::fixed::<0>()], |session, domains, seed| {
+        let host = Connector::build::<_, _, Env>(
+            plan,
+            catalog,
+            logic,
+            session.driver(),
+            common::route(seed),
+            domains,
+        )
+        .expect("native preparation");
+        PROPAGATE
+            .run(session, host, Duration::from_secs(2), |case| {
+                case.reach(&closed, 1);
+            })
+            .expect("application lifecycle")
+    });
 
     audit.assert_idle();
     assert_eq!(closed.hits(), 1);
@@ -99,12 +83,6 @@ fn impossible_send() {
         reason.get(),
         Some(Reason::Egress(egress::reserve::exact::Failure::Lane { .. }))
     ));
-}
-
-const QUEUED: Config = Config::shared(Credit::fixed::<4, { PAYLOAD_BYTES as u32 }>());
-
-fn payload() -> Shared {
-    Shared::try_from(&mut vec![0; PAYLOAD_BYTES]).expect("owned payload retains its allocation")
 }
 
 #[test]
@@ -130,49 +108,38 @@ fn flight_flushes_input() {
             let reason = Cell::new(None);
             let audit = Rc::new(Report::default());
 
-            let setup = Connector::<{ wait::MAX }>::new(
-                peer.addr(),
-                Duration::from_secs(1),
-                Duration::from_secs(1),
-            )
-            .egress(QUEUED);
+            let payload = Flight::try_payload().expect("owned payload retains its allocation");
             let logic =
-                audit.case(Flight::new(payload(), canceled, closed, &reason).blocked(flushed));
-            let (settings, plan, catalog) = setup
-                .prepare::<KeyTag<0>, Bundle<Tcp, Identity, Profile<2000>>>()
+                audit.case(Flight::new(payload, canceled, closed, &reason).blocked(flushed));
+            let (settings, plan, catalog) = Flight::connector(peer.addr())
+                .egress(QUEUED)
+                .prepare::<KeyTag<0>, Env>()
                 .expect("prepare actual client layout");
 
-            {
-                Executor::audit(
-                    settings,
-                    [<KeyTag<0> as Tag>::ROUTE],
-                    |session, domains, seed| {
-                        let host =
-                            Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Profile<2000>>>(
-                                plan,
-                                catalog,
-                                logic,
-                                session.driver(),
-                                common::route(seed),
-                                domains,
-                            )
-                            .expect("native preparation");
-                        PROPAGATE
-                            .run(session, host, Duration::from_secs(2), |case| {
-                                case.reach(&flushed, 1);
-                                assert_eq!(canceled.hits(), 0);
-                                assert_eq!(closed.hits(), 0);
-                                case.reach(&closed, 1)
-                            })
-                            .expect("application lifecycle")
-                    },
-                );
-            }
+            Executor::audit(settings, [Id::fixed::<0>()], |session, domains, seed| {
+                let host = Connector::build::<_, _, Env>(
+                    plan,
+                    catalog,
+                    logic,
+                    session.driver(),
+                    common::route(seed),
+                    domains,
+                )
+                .expect("native preparation");
+                PROPAGATE
+                    .run(session, host, Duration::from_secs(2), |case| {
+                        case.reach(&flushed, 1);
+                        assert_eq!(canceled.hits(), 0);
+                        assert_eq!(closed.hits(), 0);
+                        case.reach(&closed, 1)
+                    })
+                    .expect("application lifecycle")
+            });
 
             assert!(matches!(audit.faults.values().as_deref(), Ok([])));
             assert_eq!(canceled.hits(), 1);
             assert_eq!(closed.hits(), 1);
-            assert!((reason.get()) == (Some(Reason::Timeout(deadline::Kind::Send))));
+            assert_eq!(reason.get(), Some(Reason::Timeout(deadline::Kind::Send)));
             peer.stop().expect("scripted peer");
         },
     )
@@ -180,48 +147,30 @@ fn flight_flushes_input() {
 }
 
 #[test]
-fn retire_keeps_deadline() {
-    check_retirement(false, None);
+fn close_send() {
+    for shutdown in [false, true] {
+        retirement(shutdown, None);
+        let reset = queued::State::try_reset().expect("receive reset");
+        retirement(shutdown, Some(reset));
+    }
 }
 
 #[test]
-fn shutdown_keeps_deadline() {
-    check_retirement(true, None);
+fn send_policy() {
+    transmit::<true, true>();
+    transmit::<false, false>();
+    transmit::<false, true>();
 }
 
-#[test]
-fn recv_error_after_close() {
-    check_retirement(
-        false,
-        Some(Errno::try_from(libc::ECONNRESET).expect("receive reset errno")),
-    );
-}
-
-#[test]
-fn consume_before_close() {
-    check_transmit::<true, true>();
-}
-
-#[test]
-fn default_retains_transmit() {
-    check_transmit::<false, false>();
-}
-
-#[test]
-fn retain_once_before_close() {
-    check_transmit::<false, true>();
-}
-
-fn check_retirement(shutdown: bool, fault: Option<Errno>) {
+fn retirement(shutdown: bool, fault: Option<Rc<queued::State>>) {
     use dope_manifold::{
         client::{close::LocalOrigin, session::ingress},
-        network::client::topology::plan,
-        service::{Endpoint, Revision, Snapshot, health, sync},
+        service::sync,
     };
 
-    use crate::common::manifold::{
-        client::switch::terminal::queued, listener::finish::close::wire,
-    };
+    use crate::common::manifold::listener::finish::close::wire;
+
+    type Held = Bundle<Tcp, wire::Wire, Profile<100>>;
 
     let listener = peer::TcpAcceptor::bind((net::Ipv4Addr::LOCALHOST, 0).into()).expect("listener");
     let address = listener.local_addr().expect("listener address");
@@ -237,37 +186,19 @@ fn check_retirement(shutdown: bool, fault: Option<Errno>) {
     let release = Gate::new();
     let reason = Cell::new(None);
     let audit = Rc::new(Report::default());
-    let fault = fault.map(|error| {
-        Rc::new(queued::State {
-            error,
-            queued: Gate::new(),
-            cancelled_flow: Cell::new(None),
-            events: Trace::new(),
-        })
-    });
-    let plan = plan::Plan::<KeyTag<0>, 1>::new(
-        1,
-        plan::Spec::new(Duration::from_secs(1), Duration::from_secs(1)).expect("retry bounds"),
-    )
-    .expect("client layout");
-    let runtime = match Needs::from_tree(&plan) {
-        Ok(needs) => needs.resolve::<Profile<100>>(),
-        Err(cause) => Err(cause),
-    }
-    .expect("client settings");
-    let mut reports = Reports::<_>::new(runtime, [Id::fixed::<0>()]);
-    Executor((), runtime).try_run(&mut reports, |runtime, domains, seed| {
-let (origin, leaf) = common::route(seed).split();
+    let (config, plan, peers) = Flight::connector(address)
+        .prepare::<KeyTag<0>, Held>()
+        .expect("client layout");
+    Executor::audit(config, [Id::fixed::<0>()], |runtime, domains, seed| {
         let payload = Shared::try_copy(b"x").expect("request payload");
-        let app = audit.case(Flight::new(payload, canceled, closed, &reason)
-            .closing(ready, isolated, shutdown));
+        let app = audit.case(
+            Flight::new(payload, canceled, closed, &reason).closing(ready, isolated, shutdown),
+        );
         let wire = wire::Wire::waiting(entered.clone(), release.clone());
-        let hash = random::HashState::new(runtime.driver(), health::Domain::DEFAULT);
-        let peers = Snapshot::from_one(Revision::new(1), Endpoint::new(address, address));
         {
             let host = plan
-                .bind(wire, hash, origin, leaf, domains)
-                .prepare::<_, _, _, sync::Preserve, _, Bundle<Tcp, wire::Wire, Profile<100>>, 1>(
+                .bind_local(wire, runtime.driver(), common::route(seed), domains)
+                .prepare::<_, _, _, sync::Preserve, _, Held, 1>(
                     ingress::Plan::none(),
                     failures::Root,
                     app,
@@ -278,15 +209,10 @@ let (origin, leaf) = common::route(seed).split();
 
             let result = PROPAGATE.run(
                 runtime,
-                queued::Host {
-                    inner: host,
-                    state: fault.clone(),
-                    renewal: None,
-                    pending: None,
-                },
+                queued::Host::install(host, fault.clone(), None),
                 Duration::from_secs(2),
                 |app| {
-                    let bounded = fibers::Harness::new(Duration::from_millis(500));
+                    let bounded = turn::Harness::new(Duration::from_millis(500));
                     bounded.try_wait(app, &ready, 1).expect("connect");
                     if !shutdown {
                         bounded.try_wait(app, &closed, 1).expect("close");
@@ -301,9 +227,10 @@ let (origin, leaf) = common::route(seed).split();
                 reason.get(),
             );
         }
-    }).expect("native lifecycle");
+    });
     assert_eq!(release.hits(), 0);
     assert_eq!(isolated.hits(), 1, "late close must preserve retirement");
+    assert_eq!(canceled.hits(), 1, "retire the unsent payload exactly once");
     assert_eq!(closed.hits(), 1);
     assert_eq!(
         reason.get(),
@@ -314,8 +241,7 @@ let (origin, leaf) = common::route(seed).split();
         }))
     );
     if let Some(fault) = fault {
-        assert_eq!(fault.queued.hits(), 1);
-        assert_eq!(fault.cancelled_flow.get(), Some(Flow::Last));
+        fault.assert_reset();
         let faults = audit.faults.values().expect("receive fault observations");
         assert!(
             matches!(&*faults, [client::Error::Receive(actual)] if *actual == fault.error),
@@ -325,17 +251,10 @@ let (origin, leaf) = common::route(seed).split();
         assert_ne!(entered.hits(), 0, "retirement reaches the held wire");
         assert!(matches!(audit.faults.values().as_deref(), Ok([])));
     }
-    reports.assert_empty();
 }
 
-fn check_transmit<const TAKE: bool, const REPORT: bool>() {
-    use dope_core::driver::settings::claim::Needs;
-    use dope_manifold::{
-        client::{conn, session::ingress},
-        network::{client::topology::plan, conn::event},
-        service::{Endpoint, Revision, Snapshot, bindings::failures, health, sync},
-    };
-    use dope_runtime::random::HashState;
+fn transmit<const TAKE: bool, const REPORT: bool>() {
+    use dope_manifold::{client::conn, network::conn::event};
     use dope_test::harness::scenario;
 
     use crate::common::manifold::client::send::policy::{Event, Logic, Probe};
@@ -343,46 +262,35 @@ fn check_transmit<const TAKE: bool, const REPORT: bool>() {
     let listener =
         peer::TcpAcceptor::bind((net::Ipv4Addr::LOCALHOST, 0).into()).expect("reset listener");
     let address = listener.local_addr().expect("listener address");
-    let plan = plan::Plan::<KeyTag<0>, 1>::new(
-        1,
-        plan::Spec::new(Duration::from_secs(1), Duration::from_secs(1))
-            .expect("retry bounds")
-            .with_egress(QUEUED),
-    )
-    .expect("client layout");
-    let config = Needs::from_tree(&plan)
-        .expect("client claims")
-        .resolve::<Profile<2000>>()
-        .expect("client settings");
+    let (config, plan, peers) = Flight::connector(address)
+        .egress(QUEUED)
+        .prepare::<KeyTag<0>, Env>()
+        .expect("client layout");
     Executor::audit(config, [Id::fixed::<0>()], |core, domains, seed| {
-        let (origin, leaf) = common::route(seed).split();
         let probe = Probe::default();
-        let hash = HashState::new(core.driver(), health::Domain::DEFAULT);
-        let peers = Snapshot::from_one(Revision::new(1), Endpoint::new(address, address));
-        let native = plan
-            .bind(Identity, hash, origin, leaf, domains)
-            .prepare::<_, _, _, sync::Preserve, _, Bundle<Tcp, Identity, Profile<2000>>, 1>(
-                ingress::Plan::none(),
-                failures::Root,
-                Logic::<TAKE, REPORT>::new(&probe, payload()),
-                peers,
-                core.driver(),
-            )
-            .expect("client installation");
+        let payload = Flight::try_payload().expect("owned payload retains its allocation");
+        let native = Connector::build::<_, _, Env>(
+            plan,
+            peers,
+            Logic::<TAKE, REPORT>::new(&probe, payload),
+            core.driver(),
+            common::route(seed),
+            domains,
+        )
+        .expect("client installation");
         PROPAGATE
             .run(core, native, scenario::TIMEOUT, |app| {
-                let ready = fibers::TEST.try_wait(app, &probe, 1);
+                let ready = turn::TEST.try_wait(app, &probe, 1);
                 assert!(
                     ready.is_ok(),
                     "connect: {ready:?}; callbacks: {:?}",
                     probe.errors.values(),
                 );
                 let peer = listener
-                    .accept_for(scenario::TIMEOUT)
-                    .expect("accept peer")
-                    .expect("connected peer");
+                    .accept_in(Some(scenario::TIMEOUT))
+                    .expect("accept peer");
                 peer.shutdown(net::Shutdown::Write).expect("receive EOF");
-                let eof = fibers::TEST.try_wait(app, &probe.eof, 1);
+                let eof = turn::TEST.try_wait(app, &probe.eof, 1);
                 assert!(
                     eof.is_ok(),
                     "EOF: {eof:?}; callbacks: {:?}",
@@ -396,7 +304,7 @@ fn check_transmit<const TAKE: bool, const REPORT: bool>() {
                     .get()
                     .expect("connected readiness target")
                     .wake();
-                let closed = fibers::TEST.try_wait(app, &probe.closed, 1);
+                let closed = turn::TEST.try_wait(app, &probe.closed, 1);
                 assert!(
                     closed.is_ok(),
                     "retirement: {closed:?}; callbacks: {:?}",

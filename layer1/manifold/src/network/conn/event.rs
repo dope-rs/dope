@@ -1,22 +1,18 @@
 use dope_core::dope_sys::io::{
-    reactor::{
-        complete::flags::Flow,
-        event::{Retryable, kind},
-    },
+    reactor::{complete::flags::Flow, event::kind},
     socket::Create,
 };
 use dope_core::{
     driver::{
         receive::{Exhausted, Stale, credit::error::Arm},
-        result,
-        route::{self, table::conn},
+        result, route,
     },
-    io::transfer::{self, progress},
+    io::{event::Retryable, transfer},
 };
-use o3::{depot::queue::tagged::entry, mem::rc};
+use o3::{base::num::bounded, depot::queue::tagged::entry, mem::rc};
 
+use crate::network::conn::Source;
 use crate::network::conn::slot::transmit;
-use crate::network::conn::{Source, egress::metadata::pool::store::index::Index};
 
 #[derive(Clone, Copy, Debug)]
 pub enum ConnectError {
@@ -53,7 +49,7 @@ pub enum Disposition {
 pub enum ParkError {
     Submit(result::SubmitError),
     Credit(Arm),
-    Register(entry::Error<conn::Capacity>),
+    Register(entry::Error<bounded::raw::U32<1, { route::SLOT_MASK as u32 }>>),
     Full,
     Occupied,
     Unavailable,
@@ -157,12 +153,12 @@ impl<E> SendFailure<E> {
 
 /// The send result at its retained publication owner.
 #[must_use = "the send outcome must be dispatched"]
-pub(crate) enum SendOutcome<'d, C> {
+pub(crate) enum SendOutcome<C> {
     Direct {
         completed: C,
     },
     DirectClosed,
-    Queued((Index<'d>, transfer::NonZero)),
+    Queued(transfer::NonZero),
     Settled,
     Terminal,
     Deferred,
@@ -180,7 +176,14 @@ pub(crate) enum SendOutcome<'d, C> {
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<ParkError>() == 3 * std::mem::size_of::<usize>());
+    assert!(
+        size_of::<ParkError>()
+            == if cfg!(target_os = "macos") {
+                32
+            } else {
+                3 * size_of::<usize>()
+            }
+    );
     assert!(
         std::mem::size_of::<Data<'static>>() == std::mem::size_of::<crate::Received<'static>>()
     );
@@ -189,10 +192,10 @@ const _: () = {
     );
     assert!(std::mem::size_of::<SendFailure<dope_core::Errno>>() == std::mem::size_of::<usize>());
     assert!(
-        std::mem::size_of::<SendFailure<result::SubmitError>>() <= std::mem::size_of::<usize>()
+        size_of::<SendFailure<result::SubmitError>>()
+            == if cfg!(target_os = "macos") { 32 } else { 2 }
     );
     assert!(
-        std::mem::size_of::<SendOutcome<'static, progress::raw::Confirmed>>()
-            <= 3 * std::mem::size_of::<usize>()
+        size_of::<SendOutcome<transfer::Len>>() == if cfg!(target_os = "macos") { 32 } else { 12 }
     );
 };

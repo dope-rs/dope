@@ -1,19 +1,23 @@
 use std::{
-    mem,
+    io,
     num::NonZeroUsize,
     os::fd::{self, AsFd as _, AsRawFd as _},
-    ptr,
+    os::unix::net::UnixStream,
+    time::Duration,
 };
 
 use dope_kqueue::Backend;
+use dope_kqueue::{
+    reactor::ready::Poll as _,
+    table::{self, Files as _, change},
+};
 use dope_sys::{
     Errno, Nonblock,
     io::{
-        fd::Fd as _, reactor::ready::Poll as _, socket, socket::Prepare as _, socket::Socket as _,
-        socket::record,
+        fd::Fd as _,
+        socket::{self, Prepare as _, Socket as _, record},
     },
-    kernel,
-    table::{self, Files as _, change},
+    table::Install,
 };
 use o3::base::{marker::ThreadBound, num::bounded};
 
@@ -23,18 +27,18 @@ use crate::common::{
 };
 
 type Handle = <Files as table::Files<Slots>>::Handle;
-type Index = <Slots as change::raw::Slots>::Index;
+type Index = <Slots as change::Slots>::Index;
 type Pair = (Option<Peer>, Peer);
 
 #[derive(Debug)]
 pub enum Error {
     Pair(record::Error),
-    Timeout(Errno),
+    Timeout(io::Error),
     Nonblock(Nonblock),
     Write(Errno),
     Read(Errno),
     Adopt(socket::Setup),
-    Install(table::Install<Index>),
+    Install(Install<Index>),
     Arm(Errno),
     Missing(Physical),
     WriteZero,
@@ -106,25 +110,11 @@ impl fd::AsRawFd for Peer {
 
 pub(crate) fn try_pair() -> Result<(Handle, Peer), Error> {
     let (stream, peer) = Backend::pair().map_err(Error::Pair)?;
-    let timeout = libc::timeval {
-        tv_sec: 5,
-        tv_usec: 0,
-    };
-    // SAFETY: the live socket and complete timeval stay borrowed through setsockopt;
-    // its result is zero or -1, with the failing errno captured immediately.
-    unsafe {
-        kernel::raw::Status::new(libc::setsockopt(
-            peer.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_RCVTIMEO,
-            ptr::from_ref(&timeout).cast(),
-            mem::size_of::<libc::timeval>() as libc::socklen_t,
-        ))
-        .try_zero::<Backend, Errno>()
-    }
-    .map_err(Error::Timeout)?;
+    let peer = UnixStream::from(peer);
+    peer.set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(Error::Timeout)?;
     let handle = Backend::adopt(stream).map_err(Error::Adopt)?;
-    Ok((handle, Peer::new(peer)))
+    Ok((handle, Peer::new(peer.into())))
 }
 
 fn read(file: fd::BorrowedFd<'_>, output: &mut [u8]) -> Result<usize, Errno> {

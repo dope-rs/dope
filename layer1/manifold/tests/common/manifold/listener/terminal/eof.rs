@@ -1,10 +1,8 @@
 use dope_manifold::network::conn::egress::{self, exec::Fallible};
 use o3::buffer::resident;
-use o3::buffer::write::Sink as _;
-use std::mem::MaybeUninit;
-use std::{cell::Cell, convert, pin::Pin, rc::Rc, time::Duration};
+use std::{convert, pin::Pin, time::Duration};
 
-use dope_core::driver::{self, Seed, route::Identity, schedule::ready::task::owner::Identity as _};
+use dope_core::driver::{self, Seed, route::Identity, schedule::ready::node::owner::Identity as _};
 use dope_manifold::network::conn::slot::types::CloseGate;
 use dope_manifold::network::wire::receive::scoped;
 use dope_manifold::network::wire::terminal;
@@ -15,28 +13,22 @@ use dope_manifold::{
         handler::{self, Application, events, failures},
     },
 };
-use dope_test::harness::{
-    observe::VecCellExt as _,
-    signals::{Gate, Progress as _},
-};
+use dope_test::harness::signals::{Gate, Progress as _};
 use o3::buffer::bytes::TryRetain;
 use o3::buffer::hold::limits;
 use o3::buffer::storage::Shared;
 
 use crate::common::manifold::listener::terminal::{
-    Failure, Observation,
-    wire::{Event, Wire},
+    Failure, try_reply,
+    wire::{self, Event, Wire},
 };
 
-pub struct Probe<F, const CONTROL: bool = false> {
-    pub(crate) ready: Gate,
-    pub(crate) release: Gate,
-    pub(crate) eof: Gate,
-    pub(crate) finish: Gate,
-    pub(crate) close: Gate,
-    pub(crate) retired: Gate,
-    pub(crate) events: Rc<Cell<Vec<Event>>>,
-    pub(crate) observe: F,
+pub struct Probe<'a, const CONTROL: bool> {
+    pub(crate) wire: &'a wire::Probe,
+    pub(crate) ready: &'a Gate,
+    pub(crate) release: &'a Gate,
+    pub(crate) eof: &'a Gate,
+    pub(crate) finish: &'a Gate,
 }
 
 #[derive(Clone, Copy)]
@@ -49,9 +41,7 @@ pub enum State {
     Closed,
 }
 
-impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CONTROL: bool>
-    Application<'w, 'd, ID> for Probe<F, CONTROL>
-{
+impl<'w, 'd: 'w, ID: Identity, const CONTROL: bool> Application<'w, 'd, ID> for Probe<'_, CONTROL> {
     type Conn = State;
     type Build = convert::Infallible;
     type Wire = Wire;
@@ -127,59 +117,43 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CON
     where
         'w: 's,
     {
-        let this = self.get_mut();
         let Some(head) = chunk else {
-            (this.observe)(Observation::Empty);
+            self.wire.observe(Event::Empty);
             return Ok(Outcome::Failed(receive::Failure::Contract));
         };
-        this.ready.hit();
+        self.ready.hit();
         if matches!(*state, State::First) {
             *state = State::Pending;
-            (this.observe)(Observation::Deadline(
-                conn.try_ensure(driver.driver_ref().clock().now()),
-            ));
+            assert!(conn.try_ensure(driver.driver_ref().clock().now()).is_ok());
             let (lane, epoch) = conn.id().parts();
-            this.events.push(Event::Generation(lane, epoch));
+            self.wire.observe(Event::Generation(lane, epoch));
             if !CONTROL {
-                this.events
-                    .push(Event::Deferred(head.input().as_ref().to_vec()));
-                let mut backing = MaybeUninit::uninit();
-                let result = match write::raw::Turn::try_prefix(&mut conn, driver, &mut backing) {
-                    Ok(mut output) => {
-                        if let Err(cause) = output.get_mut().header().write_slice(b"before") {
-                            (this.observe)(Observation::Prefix(cause));
-                            return Ok(Outcome::Failed(receive::Failure::Contract));
-                        }
-                        drop(write::raw::Turn::finish(output, write::End::Open));
-                        Ok(())
-                    }
-                    Err(cause) => Err(cause),
-                };
-                (this.observe)(Observation::Write(result));
+                self.wire
+                    .observe(Event::Deferred(head.input().as_ref().to_vec()));
+                let result = try_reply(&mut conn, driver, b"before", write::End::Open);
+                assert!(result.is_ok(), "{result:?}");
                 return Err(head.defer());
             }
         }
-        if !CONTROL && this.release.hits() == 0 {
+        if !CONTROL && self.release.hits() == 0 {
             return Err(head.defer());
         }
-        this.events
-            .push(Event::Chunk(head.input().as_ref().to_vec()));
-        let next = match head.finish() {
-            Ok(next) => next,
+        self.wire
+            .observe(Event::Chunk(head.input().as_ref().to_vec()));
+        match head.finish() {
+            Ok(next) => scoped::Head::settle(next)?,
             Err(cause) => {
-                (this.observe)(Observation::Finish(cause));
+                self.wire.observe(Event::Finish(cause));
                 return Ok(Outcome::Failed(receive::Failure::Contract));
             }
-        };
-        scoped::Head::settle(next)?;
-        (this.observe)(Observation::Replay);
+        }
         *state = State::Consumed;
         Ok(Outcome::Continue)
     }
 }
 
-impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CONTROL: bool>
-    events::Activity<'w, 'd, ID, Self> for Probe<F, CONTROL>
+impl<'w, 'd: 'w, ID: Identity, const CONTROL: bool> events::Activity<'w, 'd, ID, Self>
+    for Probe<'_, CONTROL>
 {
     fn wake(
         self: Pin<&mut Self>,
@@ -189,71 +163,44 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CON
         reason: events::Wake,
     ) {
         if let events::Wake::Eof(_) = reason {
-            let this = self.get_mut();
             let (lane, epoch) = conn.id().parts();
-            this.events.push(Event::Generation(lane, epoch));
-            this.events.push(Event::Eof);
-            this.eof.hit();
+            self.wire.observe(Event::Generation(lane, epoch));
+            self.wire.observe(Event::Eof);
+            self.eof.hit();
             *state = State::Eof;
             if !CONTROL {
-                let mut backing = MaybeUninit::uninit();
-                let result = match write::raw::Turn::try_prefix(&mut conn, driver, &mut backing) {
-                    Ok(mut output) => {
-                        if let Err(cause) = output.get_mut().header().write_slice(b"after") {
-                            (this.observe)(Observation::Prefix(cause));
-                            return;
-                        }
-                        drop(write::raw::Turn::finish(output, write::End::Open));
-                        Ok(())
-                    }
-                    Err(cause) => Err(cause),
-                };
-                (this.observe)(Observation::Write(result));
+                let result = try_reply(&mut conn, driver, b"after", write::End::Open);
+                assert!(result.is_ok(), "{result:?}");
             }
         }
     }
 }
 
-impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CONTROL: bool>
-    events::Closing<'w, 'd, ID, Self> for Probe<F, CONTROL>
+impl<'w, 'd: 'w, ID: Identity, const CONTROL: bool> events::Closing<'w, 'd, ID, Self>
+    for Probe<'_, CONTROL>
 {
     fn closing(self: Pin<&mut Self>, _: &mut State, end: events::End<'_, 'd, ID>) {
-        match end {
-            events::End::Closing { id, .. } => {
-                let this = self.get_mut();
-                let (lane, epoch) = id.parts();
-                this.events.push(Event::Generation(lane, epoch));
-                this.events.push(Event::Close);
-                this.close.hit();
-            }
-            events::End::Retired(_) => {
-                let this = self.get_mut();
-                this.events.push(Event::Retired);
-                this.retired.hit();
-            }
+        if let events::End::Closing { id, .. } = &end {
+            let (lane, epoch) = id.parts();
+            self.wire.observe(Event::Generation(lane, epoch));
         }
+        self.wire.end(end);
     }
 }
 
-impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CONTROL: bool>
-    failures::Policy<'w, 'd, Probe<F, CONTROL>, ID> for Failure
+impl<'w, 'd: 'w, ID: Identity, const CONTROL: bool> failures::Policy<'w, 'd, Probe<'_, CONTROL>, ID>
+    for Failure
 {
-    fn open_failed(app: Pin<&mut Probe<F, CONTROL>>, cause: failures::Open<'w, Wire>) {
-        match cause {
-            failures::Open::Wire(cause) => cause.eliminate(),
-            failures::Open::Peer(cause) => app.get_mut().events.push(Event::Peer(cause)),
-        }
+    fn open_failed(app: Pin<&mut Probe<'_, CONTROL>>, cause: failures::Open<'w, Wire>) {
+        Self::open(&app.wire.events, cause);
     }
 
     fn wire_failed<'e>(
-        app: Pin<&mut Probe<F, CONTROL>>,
+        app: Pin<&mut Probe<'_, CONTROL>>,
         _: &mut State,
-        conn: crate::common::Context<'e, 'w, 'd, ID, Probe<F, CONTROL>>,
+        conn: crate::common::Context<'e, 'w, 'd, ID, Probe<'_, CONTROL>>,
         cause: terminal::Error<'w, Wire>,
     ) {
-        let (cause, closing) = cause.into_parts();
-        app.get_mut()
-            .events
-            .push(Event::Wire(cause, closing, conn.id().index().into_usize()));
+        Self::wire(&app.wire.events, cause, conn.id().index().into_usize());
     }
 }

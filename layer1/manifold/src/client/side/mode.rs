@@ -37,7 +37,7 @@ impl<'d, ID: Identity> Mode<'d, ID> for side::Disabled {
 
 impl<'d, ID: Identity + 'd, I> Mode<'d, ID> for side::Enabled<&registry::Table<'d, I, ID>>
 where
-    I: data::raw::StableOwner<'d> + 'd,
+    I: data::StableOwner<'d> + 'd,
 {
     type Transport<P: socket::Prepared> =
         Transport<'d, oneshot::raw::Pool<'d, ID, side::Ticket<'d, ID>, P, I>>;

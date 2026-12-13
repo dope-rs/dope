@@ -6,10 +6,11 @@ use std::{marker, mem, num};
 use dope_sys::{
     engine, io,
     io::reactor::complete,
-    kernel, memory, probe,
-    probe::{Stopped, accept},
+    kernel,
+    memory::buffer,
+    probe,
+    probe::accept,
     ring::{create, prepare, prepare::inspect},
-    table::token::Codec,
 };
 use enter::Enter;
 pub(crate) use map::{axis::Axis, cleanup::Cleanup, closing::Closing};
@@ -25,7 +26,7 @@ use wait::Range;
 use wait::{Released, Waiting};
 
 use crate::{
-    Identity, ProbeFault, Register, Removed, Update, error,
+    Probe, ProbeFault, Register, Removed, SetupError, Update, error,
     reactor::{cq, register, sq},
 };
 
@@ -38,43 +39,40 @@ pub mod enter;
 pub(crate) mod ffi;
 mod map;
 
-type Checked<T> = Outcome<T, Identity<T>>;
-type Active<T, S, F> = Waiting<Session<T, S, F>, T>;
-type Phase<S, T> = probe::State<S, Waiting<S, T>>;
-type Stage<T, S, F> = Phase<Session<T, S, F>, T>;
-type Interrupted<S, T> = Stopped<Phase<S, T>, ProbeFault<T>>;
+type Checked<T> = Outcome<T, Probe>;
+type Active<T, S, F> = Waiting<Session<T, S, F>>;
+type Phase<S> = probe::State<S, Waiting<S>>;
+type Stage<T, S, F> = Phase<Session<T, S, F>>;
 type Stored<'p, T, L, P> = Result<P, Occupied<'p, Resources<T, L, P>>>;
-type SetupSlot<T, L, P> = engine::raw::Recovery<Resources<T, L, P>, Released<T, L, Removed<T>>>;
-type SetupError<'p, T, L, P, F> =
-    engine::Rejected<F, Occupied<'p, Resources<T, L, P>>, Occupied<'p, Released<T, L, Removed<T>>>>;
+type SetupSlot<T, L, P, Q> = engine::raw::Recovery<Resources<T, L, P>, Released<T, L, Removed>, Q>;
 
-impl<T: Codec> Ring<T> {
-    pub(crate) fn accept<'p, L, P, F>(
+type Probed<'p, T, L, P, Q, S> =
+    Result<(S, &'p mut SetupSlot<T, L, P, Q>), SetupError<'p, T, L, P>>;
+
+impl<T: complete::Token> Ring<T> {
+    pub(crate) fn accept<'p, L, P, Q>(
         mut self,
         range: Range,
-        recovery: &'p mut SetupSlot<T, L, P>,
-    ) -> Result<Self, SetupError<'p, T, L, P, F>>
+        recovery: &'p mut SetupSlot<T, L, P, Q>,
+    ) -> Probed<'p, T, L, P, Q, Self>
     where
-        T::Context: probe::Context,
-        L: memory::raw::Canary,
+        L: buffer::Canary,
         P: Copy
             + From<ProbeFault<T>>
-            + From<probe::Syscall<Identity<T>, probe::Creation>>
-            + From<probe::Syscall<Identity<T>, dope_sys::Errno>>
-            + From<probe::Syscall<Identity<T>, Update>>
-            + From<accept::Check<Identity<T>>>,
-        F: From<P> + From<(Removed<T>, sq::Fixed)>,
+            + From<probe::Syscall<Probe, probe::Creation>>
+            + From<probe::Syscall<Probe, dope_sys::Errno>>
+            + From<probe::Syscall<Probe, Update>>
+            + From<accept::Check<Probe>>,
     {
         use std::os::fd::AsFd as _;
 
         use complete::flags::Flow;
         use dope_sys::{Errno, engine::Rejected, io::fd::Fd};
-        use probe::Context as _;
 
         use crate::{Backend, reactor::op::sockets, sockets::probe::Loopback};
         use wait::{Accepted, Listener};
 
-        let probe = T::Context::LISTENER;
+        let probe = Probe::RegisterAcceptListener;
         let link = match Loopback::new() {
             Ok(link) => link,
             Err(error) => {
@@ -104,7 +102,7 @@ impl<T: Codec> Ring<T> {
         if let Err(cause) = state.direct::<P>() {
             return Err(Rejected::from(state.fail(cause, recovery.cleanup_slot())));
         }
-        let probe = T::Context::MULTISHOT;
+        let probe = Probe::DirectAcceptMultishot;
         let client = match state.link.connect() {
             Ok(client) => client,
             Err(error) => {
@@ -114,7 +112,8 @@ impl<T: Codec> Ring<T> {
                 )));
             }
         };
-        let entry = sockets::accept::<true, true>(state.range.fixed()).user_data(T::probe(probe));
+        let entry =
+            sockets::accept::<true, true>(state.range.fixed()).user_data(probe.token::<T>());
         let (active, done) = match Accepted::submit(&mut state.ring, &entry, probe) {
             Ok(done) => done,
             Err(cause) => {
@@ -158,26 +157,26 @@ impl<T: Codec> Ring<T> {
                 state.fail(cause.into(), recovery.cleanup_slot()),
             ));
         }
-        if let Err(cause) = state.close(slot, T::Context::MULTI_CLOSE) {
+        if let Err(cause) = state.close(slot, Probe::CloseDirectAcceptMultishot) {
             return Err(Rejected::from(
                 state.fail(cause.into(), recovery.cleanup_slot()),
             ));
         }
         let removed = match state.ring.registry().try_remove(state.file) {
-            Ok(()) => return Ok(state.ring),
+            Ok(()) => return Ok((state.ring, recovery)),
             Err(removed) => removed,
         };
         let primary = probe::Removed::Release(probe::Syscall {
-            probe: T::Context::RELEASE,
+            probe: Probe::ReleaseAcceptListener,
             error: removed.failure,
         });
         Err(match Released::raw(state.ring, removed.file, primary) {
-            Ok(refused) => Rejected::Refused(refused.into()),
+            Ok(refused) => Rejected::Removed(refused),
             Err(retained) => recovery.release(retained),
         })
     }
 
-    pub(crate) fn empty(&mut self, probe: Identity<T>) -> Result<(), ProbeFault<T>> {
+    pub(crate) fn empty(&mut self, probe: Probe) -> Result<(), ProbeFault<T>> {
         let submit = {
             let mut queue = self.sq();
             queue.refresh();
@@ -238,7 +237,7 @@ impl<T> Ring<T> {
     }
 }
 
-impl<T: complete::raw::Token> create::Create for Ring<T> {
+impl<T: complete::Token> create::Create for Ring<T> {
     type Setup = kernel::Errno<error::Setup>;
     type Map = kernel::Errno<error::Map>;
     type Unmap = kernel::Errno<error::Unmap>;
@@ -347,11 +346,11 @@ impl<T> io::Close for Release<T> {
 }
 
 impl<T> Ring<T> {
-    pub fn sq(&mut self) -> sq::raw::Queue<'_, T>
+    pub fn sq(&mut self) -> sq::Queue<'_, T>
     where
-        T: complete::raw::Token,
+        T: complete::Token,
     {
-        sq::raw::Queue::new(&mut self.mapped.sq)
+        sq::Queue::new(&mut self.mapped.sq)
     }
     pub fn enter(&mut self) -> Enter<'_, T> {
         Enter::new(&mut self.mapped.sq, self.fd.target())

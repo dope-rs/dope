@@ -1,5 +1,4 @@
-use o3::base::time::DurationExt as _;
-use std::{borrow, time};
+use std::time;
 
 use crate::driver::schedule::clock::Origin;
 
@@ -21,28 +20,6 @@ impl<D: Copy> Range<D> {
 
     pub const fn origin(self) -> time::Instant {
         self.origin.0
-    }
-
-    #[cold]
-    pub(super) fn furthest(self) -> time::Instant
-    where
-        D: borrow::Borrow<time::Duration>,
-    {
-        let mut lower = time::Duration::ZERO;
-        let mut upper = *self.duration.borrow();
-        let mut at = self.origin.0;
-        while lower < upper {
-            let middle = lower.average::<2>(upper);
-            let next = if middle == lower { upper } else { middle };
-            match self.origin.0.checked_add(next) {
-                Some(value) => {
-                    lower = next;
-                    at = value;
-                }
-                None => upper = next.saturating_sub(time::Duration::from_nanos(1)),
-            }
-        }
-        at
     }
 }
 

@@ -1,7 +1,7 @@
 use crate::network::{conn::pool::recv::storage, wire};
 
 pub trait Policy {
-    type Store<W: wire::Spec>: storage::raw::Mode;
+    type Store<W: wire::Spec>: storage::Mode;
 
     /// Whether listener egress causally gates subsequent receive delivery.
     const EGRESS_COUPLED: bool = false;

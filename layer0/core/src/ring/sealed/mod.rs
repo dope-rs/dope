@@ -1,155 +1,100 @@
-use crate::ring::{
-    Engine, NativeFault, NativeKey, NativeReport, NativeReturned, NativeSlot, parts::Parts,
+use crate::{
+    Fault, Reported, Token,
+    driver::{
+        life::{Lifecycle, Shutdown},
+        result::poll,
+        retained::flight::{self, Complete, GENERATION_BITS, INDEX_BITS, Target},
+    },
+    io::fd::access::Access,
+    ring::{Engine, Grant, retire},
 };
-use dope_uring::Backend;
 
+pub(crate) mod dispatch;
+pub(crate) mod host;
 mod owned;
-mod packet;
-pub(super) use packet::Packet;
+pub(crate) mod packet;
+use packet::{
+    Packet, Removed,
+    actions::{Action, Selection},
+    reclaim,
+};
 
 use dope_sys::{
-    Errno,
-    engine::{self, register, ring, shutdown::Cause},
-    io::{
-        fd::Fd,
-        reactor::{
-            complete::{Decode, flags::Flow},
-            event::{self, Connect, fault, kind},
-        },
-        socket::{
-            self,
-            option::tuning::{self, Occupied as _},
-        },
+    engine::{Port, Publish as _, admit, register, shutdown::Cause},
+    io::reactor::{
+        complete::flags::Flow,
+        event::{self, fault, kind},
     },
-    memory::buffer,
-    ring::{cqe::outcome::Returned, enter},
-    table::{
-        self,
-        reclaim::{self, Queue as _},
-        token::{
-            self, Codec as _,
-            frame::{self, Decode as _},
-            host,
-        },
+    ring::enter,
+    table::token::{
+        Codec as _,
+        frame::{self, Decode as _},
     },
 };
-use o3::{buffer::storage::provided::native, mem::slot};
+use o3::{depot::arena::flight::Wire, mem::slot};
 use std::mem::MaybeUninit;
 
-pub(super) struct Loan<'a, 'd, C: ring::Context, D, A, R> {
-    pub(super) backend: &'a mut Engine<C>,
-    flights: &'d D,
-    pub(super) fds: A,
-    report: &'a mut R,
+pub(crate) struct Receipt<'d> {
+    echo: flight::Echo,
+    _driver: crate::driver::Invariant<'d>,
+}
+
+impl From<Receipt<'_>> for Wire<Target, INDEX_BITS, GENERATION_BITS> {
+    fn from(receipt: Receipt<'_>) -> Self {
+        receipt.echo.into()
+    }
+}
+
+pub(super) struct Loan<'a, 'd, R> {
+    pub(super) backend: &'a mut Engine,
+    flights: &'a flight::Installed<'d>,
+    pub(super) fds: Access<'d>,
+    pub(super) report: &'a mut R,
     source: &'a mut Option<register::Source<'d>>,
-    pub(super) pending: &'a mut bool,
+    pub(super) pending: &'a mut Option<Shutdown>,
 }
 
-impl<'a, 'd, C: ring::Context, D: host::raw::Drain + 'd, A, R> Loan<'a, 'd, C, D, A, R> {
-    pub(super) fn new<O: engine::raw::Owner<'d, Engine<C>, D, A, Report = R>>(
-        owner: &'a mut O,
-    ) -> Self {
-        // SAFETY: the exclusive owner lends the same engine and native domains until re-entry.
-        let (backend, flights, fds, report, source, pending) = unsafe { owner.parts() };
+impl<'a, 'd, R: event::Report<Event = Reported>> Loan<'a, 'd, R> {
+    pub(super) fn new(life: &'a mut Lifecycle<'d, R>) -> Self {
         Self {
-            backend,
-            flights,
-            fds,
-            report,
-            source,
-            pending,
+            backend: life.local.backend,
+            flights: &life.local.flights,
+            fds: life.local.driver.descriptors(),
+            report: life.report,
+            source: &mut life.source,
+            pending: &mut life.pending,
         }
     }
-}
 
-impl<'d, C, D, A, R, F, S, N, J, P, K, M, X, const OPTIONS: usize> Loan<'_, 'd, C, D, A, R>
-where
-    C: ring::Context<Tuning = dope_uring::driver::raw::Table<NativeKey<C>, OPTIONS>>,
-    NativeSlot<C>: TryFrom<u32>,
-    F: host::Flight<
-            Key = NativeKey<C>,
-            Fault = NativeFault<C, F, S, N, A::Capacity, J>,
-            Reported = NativeReport<F, P, K, M, A::Physical, A::Reclaimed, X>,
-        >,
-    F::Observation: for<'a> From<&'a dope_uring::Observed<C::Token>>,
-    F::Fault: Copy,
-    F::AcceptFailure: From<Errno>,
-    F::SocketFailure: From<socket::Create>,
-    S: From<native::raw::Index>,
-    X: From<socket::Create>,
-    P: From<dope_uring::PollError>,
-    D: host::raw::Drain<Key = NativeKey<C>, Flight<'d> = F, Reported = F::Reported> + 'd,
-    A: table::Slots<F, Index = NativeSlot<C>> + AsRef<D::Driver<'d>>,
-    A::Retirement: reclaim::Queue<Returned = NativeReturned<C>, Class = J>,
-    R: event::Report<Event = F::Reported>,
-{
-    fn reclaim_fd<const ACCEPT: bool, Op: kind::Flight>(
+    pub(super) fn finish<const STOP: bool, const RESUME: bool>(
         &mut self,
-        parts: &Parts<C, F>,
-        flight: F,
-        proof: kind::Witness<Op>,
-    ) -> Result<F::Reported, F::Fault> {
-        // SAFETY: the retiring flight uniquely owns the native result.
-        let opened = match unsafe { owned::decode::<ACCEPT, _, _, _, _, _, _>(parts) } {
-            Ok(value) => value,
-            Err(cause) => return Err(parts.reject_bound(flight, cause)),
-        };
-        let subject = fault::Subject::Target(flight.target(proof).into());
-        let flow = if ACCEPT { parts.flow() } else { Flow::Last };
-        let echo = fault::Echo::new(flight.end(flow));
-        let (result, close) = match opened {
-            Ok(file) => (Ok(()), Some(<Backend as Fd>::close::<Errno>(file))),
-            Err(errno) => (Err(errno), None),
-        };
-        let event = event::Reclaimed::Open {
-            echo,
-            result,
-            close,
-            flow,
-        };
-        if let Some(Err(errno)) = close {
-            self.report.report(event);
-            return Err(parts.reject(subject, fault::Violation::Cleanup(errno)));
-        }
-        Ok(event)
-    }
-
-    pub(super) fn finish<const STOP: bool, const RESUME: bool, B>(
-        &mut self,
-    ) -> Result<(), Cause<F::Fault, P>>
-    where
-        B: native::raw::Context + 'd,
-        D::Driver<'d>: buffer::Access<native::raw::Root<'d, B>, F::Exhausted, Capacity = N>,
-        Engine<C>: table::Retire<'d, A::Retirement>,
-        F::Reported:
-            From<<<Engine<C> as table::Retire<'d, A::Retirement>>::Output as IntoIterator>::Item>,
-    {
+    ) -> Result<(), Cause<Fault, poll::Cause>> {
         let view = self.fds.retirement();
         let mut queued = view.pending();
         'retire: loop {
-            table::Retire::drain(self.backend, view, queued, self.report);
+            retire::drain(self.backend, view, queued, self.report)
+                .map_err(poll::Cause::from)
+                .map_err(Cause::File)?;
             self.backend
                 .ring
                 .submit()
                 .map_err(|cause| Cause::File(cause.into()))?;
             if RESUME && !STOP {
                 loop {
-                    self.drain::<RESUME, false, B>()?;
+                    self.drain::<RESUME, false>()?;
                     let source = *self.source;
-                    let (ring, tuning) = (&mut self.backend.ring, &mut self.backend.tuning);
+                    let (ring, tuning, auth) = self.backend.split();
                     let Some(vacancy) =
                         ring.try_idle().map_err(|cause| Cause::File(cause.into()))?
                     else {
                         continue;
                     };
                     if self.flights.is_pending() {
-                        drop(vacancy);
                         ring.try_wait(None)
                             .map_err(|cause| Cause::File(cause.into()))?;
                         continue;
                     }
                     if view.has_inflight() {
-                        drop(vacancy);
                         ring.try_wait(None)
                             .map_err(|cause| Cause::File(cause.into()))?;
                         queued = view.pending();
@@ -157,20 +102,20 @@ where
                     }
                     queued = view.pending();
                     if queued.is_some() {
-                        drop(vacancy);
                         continue 'retire;
                     }
-                    if !tuning::raw::Quiesce::is_quiescent(tuning) {
+                    if !tuning.is_quiescent() {
                         return Err(Cause::Tuning);
                     }
                     if let Some(source) = source {
-                        // SAFETY: the same generation retains the source through this idle vacancy.
-                        unsafe { vacancy.arm(source) };
+                        let grant = Grant(vacancy, Token::shutdown(), source);
+                        admit::Service::arm(auth.issue(grant))
+                            .map_err(|cause| Cause::File(poll::Cause::Submit(cause)))?;
                     }
                     return Ok(());
                 }
             }
-            self.drain::<RESUME, true, B>()?;
+            self.drain::<RESUME, true>()?;
             if view.has_inflight() {
                 self.backend
                     .ring
@@ -184,51 +129,92 @@ where
                 break;
             }
         }
-        self.backend.ring.flush();
-        if STOP || tuning::raw::Quiesce::is_quiescent(&self.backend.tuning) {
+        if let Some(out) = self.backend.ring.output() {
+            out.flush();
+        }
+        if STOP || self.backend.tuning.is_quiescent() {
             Ok(())
         } else {
             Err(Cause::Tuning)
         }
     }
 
-    pub(super) fn drain<const RESUME: bool, const WAIT: bool, B>(
+    pub(super) fn failed<const RESUME: bool>(
         &mut self,
-    ) -> Result<(), Cause<F::Fault, P>>
-    where
-        B: native::raw::Context + 'd,
-        D::Driver<'d>: buffer::Access<native::raw::Root<'d, B>, F::Exhausted, Capacity = N>,
-    {
+        cause: poll::Cause,
+    ) -> Cause<Fault, poll::Cause> {
+        if let Some(out) = self.backend.ring.output() {
+            out.snapshot();
+        }
+        let mut first = None;
+        let mut storage = MaybeUninit::uninit();
+        while let Some(packet) = Packet::queued(slot::Vacant::new(&mut storage), self.backend) {
+            self.reclaim::<RESUME>(packet, &mut first);
+        }
+        if let Some(out) = self.backend.ring.output() {
+            out.publish();
+            out.flush();
+        }
+        match first {
+            Some(_) => Cause::Reactor {
+                cause,
+                completion: first,
+            },
+            None => Cause::File(cause),
+        }
+    }
+
+    fn reclaim<const RESUME: bool>(&mut self, packet: Removed<'_>, first: &mut Option<Fault>) {
+        let mut selected = Selection::default();
+        let result = match selected.route(packet, self) {
+            Ok(action) => self.complete::<RESUME>(action, &mut selected),
+            Err(cause) => Err(cause),
+        };
+        if let Err(cause) = result {
+            selected.release(self.backend, self.fds.as_ref());
+            first.get_or_insert(cause);
+            self.report.report(event::Reclaimed::Fault(cause));
+        }
+    }
+
+    pub(super) fn drain<const RESUME: bool, const WAIT: bool>(
+        &mut self,
+    ) -> Result<(), Cause<Fault, poll::Cause>> {
         loop {
-            self.backend.ring.acquire();
+            self.backend
+                .ring
+                .acquire()
+                .map_err(poll::Cause::from)
+                .map_err(Cause::File)?;
             loop {
                 let mut first = None;
                 loop {
                     let mut storage = MaybeUninit::uninit();
-                    let mut packet = match Packet::<'d, C, B, F>::next(
-                        slot::Vacant::new(&mut storage),
-                        self.backend,
-                    ) {
+                    let packet = match Packet::next(slot::Vacant::new(&mut storage), self.backend)
+                        .map_err(poll::Cause::from)
+                        .map_err(Cause::File)?
+                    {
                         Some(Some(packet)) => packet,
                         Some(None) => continue,
                         None => break,
                     };
-                    let packet = packet.get_mut();
-                    let result = match packet.admit(&self.fds) {
-                        Ok(()) => self.complete::<RESUME, B>(packet),
-                        Err(cause) => Err(cause),
-                    };
-                    if let Err(cause) = result {
-                        packet.release(self.backend, self.fds.as_ref());
-                        first.get_or_insert(cause);
-                        self.report.report(event::Reclaimed::Fault(cause));
-                    }
+                    self.reclaim::<RESUME>(packet, &mut first);
                 }
                 if let Some(cause) = first {
-                    self.backend.ring.publish();
+                    if let Some(out) = self.backend.ring.output() {
+                        out.publish();
+                    }
                     return Err(Cause::Completion(cause));
                 }
-                if self.backend.ring.refresh().get() == 0 {
+                if self
+                    .backend
+                    .ring
+                    .refresh()
+                    .map_err(poll::Cause::from)
+                    .map_err(Cause::File)?
+                    .get()
+                    == 0
+                {
                     break;
                 }
             }
@@ -252,23 +238,16 @@ where
         }
     }
 
-    fn complete<const RESUME: bool, B>(
+    fn complete<const RESUME: bool>(
         &mut self,
-        packet: &mut Packet<'d, C, B, F>,
-    ) -> Result<(), F::Fault>
-    where
-        B: native::raw::Context + 'd,
-        D::Driver<'d>: buffer::Access<native::raw::Root<'d, B>, F::Exhausted, Capacity = N>,
-    {
-        let flight = match packet.parts.raw.token.decode() {
-            token::Decoded::Flight(key) => {
-                // SAFETY: the paired CQ supplied this result; reclamation preserves its flow.
-                let Some(flight) = (unsafe { self.flights.bind(key, self.fds.as_ref()) }) else {
-                    return Err(packet.parts.unbound());
-                };
-                flight
-            }
-            token::Decoded::Framework(control) => {
+        action: Action<'_, 'd>,
+        selected: &mut Selection<'d>,
+    ) -> Result<(), Fault> {
+        match action {
+            Action::Flight(bound, _) => reclaim::complete::<RESUME>(self, bound, selected),
+            Action::Settled => Ok(()),
+            Action::Framework(mut packet, control) => {
+                let packet = packet.get_mut();
                 match packet.parts.frame(control) {
                     frame::Control::Tuning(tune) => {
                         let control = control.control();
@@ -281,10 +260,12 @@ where
                         };
                         let result = packet.parts.tuning_value(&state, control)?;
                         let target = state.target();
-                        // SAFETY: this paired tuning terminal retains its original target.
-                        let Some(flight) =
-                            (unsafe { self.flights.bind(target, self.fds.as_ref()) })
-                        else {
+                        let driver = self.fds.as_ref();
+                        let receipt = Receipt {
+                            echo: target,
+                            _driver: driver.brand,
+                        };
+                        let Some(flight) = Complete::bind(self.flights, receipt, driver) else {
                             state.clear();
                             let echo = fault::Echo::new(target);
                             return Err(packet.parts.reject(
@@ -333,150 +314,16 @@ where
                         }
                         let owned = self.source.take().is_some();
                         if RESUME && owned {
-                            *self.pending = true;
+                            *self.pending = Some(Shutdown::Fresh);
                         } else {
                             self.report.report(event::Reclaimed::Shutdown);
                         }
                     }
-                    frame::Control::ClosePrep => {
-                        return match packet.parts.raw.outcome.aborted() {
-                            Ok(()) => Ok(()),
-                            Err(cause) => Err(packet.parts.reject(
-                                fault::Subject::Control(control.control()),
-                                fault::Violation::Outcome(cause),
-                            )),
-                        };
-                    }
+                    frame::Control::ClosePrep => packet.parts.close_prep(control, self.report),
                     frame::Control::Unknown => return Err(packet.parts.control(control)),
                 }
-                return Ok(());
+                Ok(())
             }
-            token::Decoded::Close(returned) => return packet.parts.returned(returned, &self.fds),
-            token::Decoded::CancelFlight(key) => {
-                return packet
-                    .parts
-                    .cancel(&mut self.backend.tuning, host::Cancel::Flight(key));
-            }
-            token::Decoded::CancelTuning(tune) => {
-                return packet
-                    .parts
-                    .cancel(&mut self.backend.tuning, host::Cancel::Tuning(tune));
-            }
-            token::Decoded::Invalid => return Err(packet.parts.unbound()),
-        };
-        let event = match flight.routing().0.into() {
-            kind::Shape::Socket(proof) => {
-                let outcome = match packet.parts.unit() {
-                    Ok(outcome) => outcome,
-                    Err(cause) => return Err(packet.parts.reject_bound(flight, cause)),
-                };
-                let creation = match self.fds.creation(flight.target(proof)) {
-                    Some(creation) => creation,
-                    None => return Err(packet.parts.reject_bound(flight, fault::Violation::Slot)),
-                };
-                let echo = fault::Echo::new(flight.end(Flow::Last));
-                let slot = *creation.as_ref();
-                let result = match outcome {
-                    Ok(()) => {
-                        self.fds.reclaim(creation);
-                        Ok(())
-                    }
-                    Err(errno) => {
-                        self.fds.fail_create(creation);
-                        Err(X::from(socket::Create::socket(errno)))
-                    }
-                };
-                event::Reclaimed::Socket {
-                    echo,
-                    slot: slot.into(),
-                    result,
-                    close: None,
-                }
-            }
-            kind::Shape::Open(proof) => {
-                self.reclaim_fd::<false, _>(&packet.parts, flight, proof)?
-            }
-            kind::Shape::AcceptFd(proof) => {
-                self.reclaim_fd::<true, _>(&packet.parts, flight, proof)?
-            }
-            kind::Shape::Accept(_) => {
-                let outcome = match packet.accepting(&self.fds) {
-                    Ok(outcome) => outcome,
-                    Err(cause) => return Err(packet.parts.reject_bound(flight, cause)),
-                };
-                let flow = packet.parts.flow();
-                let echo = fault::Echo::new(flight.end(flow));
-                let result = match outcome {
-                    Ok(accepted) => Ok(self.fds.abandon(accepted)),
-                    Err(error) => Err(F::AcceptFailure::from(error)),
-                };
-                event::Reclaimed::Accept { echo, result, flow }
-            }
-            kind::Shape::Recv(_) => {
-                let empty = packet.buffer.is_none();
-                let outcome = match packet.parts.raw.outcome.decode() {
-                    Decode::Value(value) => {
-                        if (value.get() == 0) != empty {
-                            return Err(packet
-                                .parts
-                                .reject_bound(flight, fault::Violation::Buffer));
-                        }
-                        Ok(value)
-                    }
-                    Decode::Error(errno) => {
-                        if !empty {
-                            return Err(packet
-                                .parts
-                                .reject_bound(flight, fault::Violation::Buffer));
-                        }
-                        Err(errno)
-                    }
-                    Decode::Invalid(invalid) => {
-                        return Err(packet.parts.reject_bound(
-                            flight,
-                            fault::Violation::Outcome(Returned::invalid(invalid)),
-                        ));
-                    }
-                };
-                let flow = packet.parts.flow();
-                let echo = fault::Echo::new(flight.end(flow));
-                let result = outcome.map(|value| value.get() as usize);
-                packet.release(self.backend, self.fds.as_ref());
-                event::Reclaimed::Recv { echo, result, flow }
-            }
-            kind::Shape::Send(_) | kind::Shape::SendOwned(_) => {
-                let (echo, result) = packet.ended(flight, packet.parts.bytes())?;
-                event::Reclaimed::Send { echo, result }
-            }
-            kind::Shape::Poll(_) => {
-                let (echo, result) = packet.ended(flight, packet.parts.poll())?;
-                event::Reclaimed::Poll { echo, result }
-            }
-            kind::Shape::Write(_) => {
-                let (echo, result) = packet.ended(flight, packet.parts.bytes())?;
-                event::Reclaimed::Write { echo, result }
-            }
-            kind::Shape::Read(_) => {
-                let (echo, result) = packet.ended(flight, packet.parts.bytes())?;
-                event::Reclaimed::Read { echo, result }
-            }
-            kind::Shape::Connect(_) => {
-                let (echo, result) = packet.ended(flight, packet.parts.unit())?;
-                event::Reclaimed::Connect {
-                    echo,
-                    result: result.map_err(Connect::Connect),
-                }
-            }
-            kind::Shape::Sync(_) => {
-                let (echo, result) = packet.ended(flight, packet.parts.unit())?;
-                event::Reclaimed::Sync { echo, result }
-            }
-            kind::Shape::Tuning(_) => {
-                let (echo, result) = packet.ended(flight, packet.parts.unit())?;
-                event::Reclaimed::Tuning { echo, result }
-            }
-        };
-        self.report.report(event);
-        Ok(())
+        }
     }
 }

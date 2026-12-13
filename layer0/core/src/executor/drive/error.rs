@@ -1,12 +1,15 @@
-use dope_sys::{engine, io::reactor::event::fault};
+use dope_sys::io::reactor::event::fault;
 use std::{convert::Infallible, mem};
 
 use crate::{
     Errno,
-    driver::{life, result::poll, schedule::ready},
+    driver::{life, result::poll, route, schedule::ready},
 };
 
-use crate::executor::drive::{clock, regress::Regression};
+use crate::executor::{
+    self,
+    drive::{clock, regress::Regression},
+};
 
 /// Failure while driving one executor application.
 
@@ -16,10 +19,14 @@ pub enum Error {
     Capacity(ready::Capacity),
     Poll(poll::Error),
     Completion(fault::Dispatch<crate::Fault>),
+    Reactor(fault::Dispatch<crate::Reject>),
     Deadline(clock::Range),
     ClockMovedBackwards(Regression),
+    TimerRefresh { route: route::Route, cause: Errno },
     TimerDisarm(Errno),
+    ResumePlan(executor::raw::ParkError),
     Shutdown,
+    Retired,
     QuiescenceTimeout,
     Timeout,
 }
@@ -31,6 +38,12 @@ impl Error {
 
     pub(crate) const fn quiesce(clock::Elapsed: clock::Elapsed) -> Self {
         Self::QuiescenceTimeout
+    }
+}
+
+impl From<executor::raw::ParkError> for Error {
+    fn from(error: executor::raw::ParkError) -> Self {
+        Self::ResumePlan(error)
     }
 }
 
@@ -67,18 +80,6 @@ impl From<poll::Error> for Error {
 impl From<fault::Dispatch<crate::Fault>> for Error {
     fn from(failure: fault::Dispatch<crate::Fault>) -> Self {
         Self::Completion(failure)
-    }
-}
-
-impl<P> From<engine::Failure<P, crate::Fault>> for Error
-where
-    crate::Engine: engine::raw::Poll<Error = P>,
-{
-    fn from(failure: engine::Failure<P, crate::Fault>) -> Self {
-        match failure {
-            engine::Failure::Native(error) => Self::Poll(poll::Error::from_backend(error)),
-            engine::Failure::Completion(fault) => Self::Completion(fault),
-        }
     }
 }
 

@@ -8,8 +8,9 @@ use dope_core::{
     io::{datagram, event},
 };
 use o3::{
-    base::num::bounded::Overflow,
-    buffer::{bytes::bounded, resident::Charge, storage::provided},
+    base::{Either, num::bounded::Overflow},
+    buffer::{bytes::bounded, pool, resident::Charge, storage::provided},
+    depot::arena::slab::sibling,
     mem,
 };
 
@@ -22,10 +23,16 @@ pub mod socket;
 use send::flights;
 
 type Tag<ID, K> = <ID as route::Materialize<K>>::With;
+type Route<ID> = ((<ID as route::Identity>::Path, ()), ());
+type Key<'d, ID> = sibling::Key<'d, Route<ID>, { route::SLOT_MASK as u32 + 1 }>;
 type Delivery<'event, 'd, ID, T> =
     ControlFlow<event::Dispatch<'event, 'd, PhantomData<ID>>, Option<T>>;
 type Billed<'d, P> = crate::Received<'d, provided::raw::Paid<P>>;
-type Native<'turn, 'd, P> = packet::Packet<'turn, 'd, Billed<'d, P>>;
+type Routed<'d, P> = Either<
+    pool::Cursor,
+    provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, provided::raw::Paid<P>, ()>>,
+>;
+type Native<'turn, 'd, P> = provided::raw::Turn<'turn, 'd, Billed<'d, P>, packet::Dispatch>;
 type Received<'turn, 'd, P> =
     Result<(net::SocketAddr, Native<'turn, 'd, P>), datagram::ReceiveError>;
 type Queued<'d, B, M> = (

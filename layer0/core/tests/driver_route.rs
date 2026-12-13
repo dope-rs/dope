@@ -2,8 +2,10 @@ use dope_core::dope_sys::io::reactor::event::kind::Send;
 use dope_core::driver::life::domain::{Generation, Place};
 use o3::base::num::Epoch;
 
-use crate::common::rt::profile::{Batched, Prompt};
-pub mod common;
+use dope_test::setup::{
+    profile::{self, Batched, Prompt},
+    support::ROUTE,
+};
 
 use dope_core::{
     driver::Seed,
@@ -17,14 +19,12 @@ use dope_core::{
         },
         settings,
         settings::{
-            demands::{Accept, Files, Outbound, Submit},
+            FileSlots, Progress, QueueLayout, Schedule,
+            demands::{Accept, Files, Outbound, Submit, slots::Slots},
             errors::{Claim, Config},
         },
     },
 };
-use settings::demands::slots;
-
-use crate::common::{driver::support::ROUTE, rt::profile};
 
 #[test]
 fn tokens_preserve_identity() {
@@ -77,18 +77,13 @@ fn segments_report_bounds() {
 fn slots_enforce_raw_bounds() {
     let overflow = SLOT_MASK as u32 + 1;
     assert!(SlotIndex::try_from(SLOT_MASK as u32).is_ok());
-    assert_eq!(
-        SlotIndex::try_from(overflow)
-            .err()
-            .map(|error| error.actual()),
-        Some(overflow as usize),
-    );
-    assert_eq!(
-        SlotIndex::try_from(overflow as usize)
-            .err()
-            .map(|error| error.actual()),
-        Some(overflow as usize),
-    );
+    for result in [
+        SlotIndex::try_from(overflow),
+        SlotIndex::try_from(overflow as usize),
+    ] {
+        let error = result.err().expect("slot overflow");
+        assert_eq!(error.actual(), overflow as usize);
+    }
 
     let indexed = (Capacity::try_from(SLOT_MASK as usize)).expect("sentinel capacity was rejected");
     assert_eq!(indexed.count().get(), SLOT_MASK as usize);
@@ -113,9 +108,9 @@ fn slots_enforce_raw_bounds() {
 #[test]
 fn skips_preserve_bounds() {
     for count in 0..8 {
+        let capacity = Capacity::try_from(count).expect("small capacity");
         for front in 0..10 {
             for back in 0..10 {
-                let capacity = Capacity::try_from(count).expect("small capacity");
                 let mut slots = capacity.into_iter();
                 let mut expected =
                     (0..count).map(|raw| SlotIndex::try_from(raw).expect("small slot"));
@@ -142,91 +137,76 @@ fn skips_preserve_bounds() {
 
 #[test]
 fn file_layout_resolves() {
-    let base = settings::FileSlots::fixed::<0, 1>();
-    assert!(
-        base.resolve(Files::accept(Accept::from(
-            settings::demands::slots::Slots::fixed::<1>()
-        ))) == Ok(settings::FileSlots::fixed::<1, 1>())
+    let base = FileSlots::fixed::<0, 1>();
+    let one = Files::accept(Accept::from(Slots::fixed::<1>()));
+    assert!(base.resolve(one) == Ok(FileSlots::fixed::<1, 1>()));
+
+    const LARGE: u32 = SLOT_MASK as u32 + 2;
+    let excess = Files::accept(Accept::from(Slots::fixed::<LARGE>()));
+    let wide = Files::new(
+        Accept::from(Slots::fixed::<16>()),
+        Outbound::fixed::<{ u32::MAX }>(),
     );
-    let accepted = SLOT_MASK as u32 + 2;
-    assert!(
-        base.resolve(Files::accept(Accept::from(
-            settings::demands::slots::Slots::fixed::<{ SLOT_MASK as u32 + 2 }>()
-        ),)) == Err(Config::DescriptorCapacityOutOfRange {
-            accepted,
-            outbound: 1,
-            actual: u64::from(accepted) + 1,
-            minimum: 1,
-            maximum: SLOT_MASK as u32 + 1,
-        })
-    );
-    assert!(
-        base.resolve(Files::new(
-            Accept::from(settings::demands::slots::Slots::fixed::<16>()),
-            Outbound::fixed::<{ u32::MAX }>()
-        )) == Err(Config::DescriptorCapacityOutOfRange {
-            accepted: 16,
-            outbound: u32::MAX,
-            actual: u64::from(u32::MAX) + 16,
-            minimum: 1,
-            maximum: SLOT_MASK as u32 + 1,
-        })
-    );
-    let split = settings::FileSlots::fixed::<65_279, 256>();
-    assert!((split.capacity()) == (settings::FileSlots::fixed::<0, 65_535>().outbound()));
-    assert!((split.accept()) == (settings::FileSlots::fixed::<0, 65_279>().outbound()));
-    assert!((split.outbound()) == (settings::FileSlots::fixed::<0, 256>().outbound()));
+    for (need, accepted, outbound) in [(excess, LARGE, 1), (wide, 16, u32::MAX)] {
+        assert_eq!(
+            base.resolve(need).err(),
+            Some(Config::DescriptorCapacityOutOfRange {
+                accepted,
+                outbound,
+                actual: u64::from(accepted) + u64::from(outbound),
+                minimum: 1,
+                maximum: SLOT_MASK as u32 + 1,
+            })
+        );
+    }
+    let split = FileSlots::fixed::<65_279, 256>();
+    assert!(split.capacity() == FileSlots::fixed::<0, 65_535>().outbound());
+    assert!(split.accept() == FileSlots::fixed::<0, 65_279>().outbound());
+    assert!(split.outbound() == FileSlots::fixed::<0, 256>().outbound());
 }
 
 #[test]
 fn queue_layout_resolves() {
-    use settings::QueueLayout;
-
     let base = QueueLayout::fixed::<8, 8>();
-    assert!(base.resolve(Submit::from(0)) == Ok(base));
-    assert!(base.resolve(Submit::from(9)) == Ok(QueueLayout::fixed::<16, 16>()));
-    assert!(
-        base.resolve(Submit::from(32_769))
-            == Err(Claim::Layout(Config::QueueSubmissionsOutOfRange {
-                actual: 65_536,
-                minimum: 8,
-                maximum: 32_768,
-            }))
-    );
-    assert!(base.resolve(Submit::from(32_768)) == Ok(QueueLayout::fixed::<32_768, 32_768>()));
-    assert!(
-        QueueLayout::fixed::<32_768, 65_536>().resolve(Submit::from(32_768))
-            == Ok(QueueLayout::fixed::<32_768, 65_536>())
-    );
-    assert!((settings::Config::default().queue_layout()) == (QueueLayout::fixed::<1024, 2048>()));
-    assert!(
-        (settings::Config::for_profile::<profile::Datagram<2, 8>>().queue_layout())
-            == (QueueLayout::fixed::<256, 1024>())
+    let large = QueueLayout::fixed::<32_768, 65_536>();
+    for (layout, need, expected) in [
+        (base, 0, base),
+        (base, 9, QueueLayout::fixed::<16, 16>()),
+        (base, 32_768, QueueLayout::fixed::<32_768, 32_768>()),
+        (large, 32_768, large),
+    ] {
+        assert_eq!(layout.resolve(Submit::from(need)), Ok(expected));
+    }
+    assert_eq!(
+        base.resolve(Submit::from(32_769)),
+        Err(Claim::Layout(Config::QueueSubmissionsOutOfRange {
+            actual: 65_536,
+            minimum: 8,
+            maximum: 32_768,
+        }))
     );
 }
 
 #[test]
-fn keeps_completion_policy() {
-    assert!((settings::Config::default().progress()) == (settings::Progress::Prompt));
+fn profile_defaults() {
+    let base = settings::Config::default();
+    let udp = settings::Config::for_profile::<profile::Datagram<2, 8>>();
+    assert_eq!(base.queue_layout(), QueueLayout::fixed::<1024, 2048>());
+    assert_eq!(udp.queue_layout(), QueueLayout::fixed::<256, 1024>());
+    assert!(udp.schedule() == Schedule::DEFAULT);
+    for config in [base, udp, settings::Config::for_profile::<Prompt>()] {
+        assert!(config.progress() == Progress::Prompt);
+    }
     assert!(
-        (settings::Config::for_profile::<profile::Datagram<2, 8>>().progress())
-            == (settings::Progress::Prompt)
-    );
-    assert!((settings::Config::for_profile::<Prompt>().progress()) == (settings::Progress::Prompt));
-    assert!(
-        (settings::Config::for_profile::<Batched>().progress())
-            == (settings::Progress::BatchedWhenSupported)
+        settings::Config::for_profile::<Batched>().progress() == Progress::BatchedWhenSupported
     );
 }
 
 #[test]
 fn keeps_schedule_capacity() {
-    use settings::Schedule;
-    use slots::Slots;
-
     assert_eq!(Slots::ZERO.count().get(), 0);
     let base = Schedule::fixed::<0, 0>();
-    let maximum = base.resolve(settings::Schedule::new(Slots::MAX, Slots::ZERO));
+    let maximum = base.resolve(Schedule::new(Slots::MAX, Slots::ZERO));
     assert_eq!(maximum.ready().count().get(), u32::MAX as usize);
     if let Some(overflow) = (u32::MAX as usize).checked_add(1) {
         assert!(Slots::try_from(overflow).is_err());
@@ -236,39 +216,25 @@ fn keeps_schedule_capacity() {
     assert_eq!(layout.ready().count().get(), 7);
     assert_eq!(layout.timers().count().get(), 11);
 
-    let changed = settings::Schedule::fixed::<0, 0>().resolve(settings::Schedule::new(
-        Slots::fixed::<13>(),
-        layout.timers(),
-    ));
+    let changed = base.resolve(Schedule::new(Slots::fixed::<13>(), layout.timers()));
     assert_eq!(changed.ready().count().get(), 13);
-    assert!((changed.timers()) == (layout.timers()));
+    assert!(changed.timers() == layout.timers());
 
-    let changed = settings::Schedule::fixed::<0, 0>()
-        .resolve(settings::Schedule::new(layout.ready(), Slots::ZERO));
-    assert!((changed.ready()) == (layout.ready()));
-    assert!((changed.timers()) == (Slots::ZERO));
-    assert!(
-        (settings::Config::for_profile::<profile::Datagram<2, 8>>().schedule())
-            == (Schedule::DEFAULT)
-    );
+    let changed = base.resolve(Schedule::new(layout.ready(), Slots::ZERO));
+    assert!(changed.ready() == layout.ready());
+    assert!(changed.timers() == Slots::ZERO);
 }
 
 #[test]
 fn rejects_ready_overflow() {
-    use std::{cell::Cell, convert::Infallible};
+    use std::cell::Cell;
 
     use dope_core::{
-        driver::{
-            life::{Core, creation},
-            route::KeyTag,
-            settings::claim,
-            storage::Loan,
-        },
+        driver::{life::Core, settings::claim, storage::Loan},
         executor::{Build as _, Kind},
     };
     use dope_test::reclaim::Events;
     use o3::base::cell::region;
-    use slots::Slots;
 
     fn mark<'d>(
         called: &Cell<bool>,
@@ -303,12 +269,10 @@ fn rejects_ready_overflow() {
         let built = ()
             .try_build(config, &mut place)
             .map(|native| native.run((), &called, mark, &mut Events::default()));
-        let result = built
-            .as_ref()
-            .map_err(|error| creation::Cause::<Infallible>::Create(error.kind()));
-        assert!(
-            matches!(result, Err(creation::Cause::Create(Kind::Refused(Refused::Plan(actual)))) if *actual == expected)
-        );
+        assert!(matches!(
+            built.as_ref().map_err(|error| error.kind()),
+            Err(Kind::Refused(Refused::Plan(actual))) if *actual == expected
+        ));
     }
     assert!(!called.get());
     let seed = Seed::acquire().expect("driver seed");
@@ -320,7 +284,7 @@ fn rejects_ready_overflow() {
 
 #[test]
 fn slabs_bound_keys() {
-    let capacity = settings::FileSlots::fixed::<0, 1>().outbound();
+    let capacity = settings::FileSlots::fixed::<0, 2>().outbound();
     let mut slab =
         (Slab::<_, KeyTag<ROUTE, Send>>::try_new(capacity)).expect("slab allocation failed");
     let vacant = (slab.access().try_reserve()).expect("empty slab rejected its slot");
@@ -329,6 +293,11 @@ fn slabs_bound_keys() {
     let token = Token::from_parts(key.parts());
     assert!(token.slot() == SlotIndex::ZERO);
     assert!((token.kind()) == (Ok(kind::Kind::Send)));
+    let next = slab.access().try_reserve().expect("second slot");
+    let other = next.key();
+    let entry = next.stage(11).publish();
+    assert!(entry.key() == other);
+    assert_eq!(entry.remove(), 11);
     assert_eq!(slab.get(key.parts()), Some(&7));
 
     let overflow = SLOT_MASK as usize + 2;

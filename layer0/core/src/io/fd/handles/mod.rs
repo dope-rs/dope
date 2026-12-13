@@ -1,8 +1,6 @@
 use std::{mem, ops};
 
-use o3::buffer::{bytes::bounded::Value, storage::provided};
-
-use crate::driver::route::indices;
+use crate::{driver::route::indices, io::Received};
 
 mod sealed;
 pub(in crate::io::fd) use sealed::Discard;
@@ -10,7 +8,7 @@ pub use sealed::creation::{CreatedSlot, Creation};
 
 use crate::{
     driver,
-    driver::{route, route::table, schedule::ready},
+    driver::{route, route::table},
     io::{
         fd::{domain, identity, lease},
         socket::install::receive,
@@ -138,19 +136,19 @@ impl<'d> Descriptor<'d> {
     }
 
     pub(crate) fn slot(&self) -> PhysicalSlot {
-        self.lease.slot()
+        self.lease.identity().slot()
     }
 
     pub fn index(&self) -> indices::SlotIndex {
-        self.lease.slot().into()
+        self.lease.identity().index()
     }
 
     pub fn driver(&self) -> driver::Reference<'d> {
         self.lease.driver()
     }
 
-    pub fn ready_handle(&self) -> ready::Handle<'d> {
-        self.lease.ready_handle()
+    pub(in crate::io) fn identity(&self) -> identity::Identity<'d> {
+        self.lease.identity()
     }
 }
 
@@ -181,12 +179,7 @@ const _: () = {
 };
 const _: () = assert!(mem::size_of::<Retirement>() == mem::size_of::<u8>());
 const _: () = assert!(mem::size_of::<Accepted>() == mem::size_of::<PhysicalSlot>());
-const _: () = assert!(
-    mem::size_of::<Descriptor<'_>>()
-        <= mem::size_of::<
-            Value<provided::raw::Slice<&mut [u8], provided::raw::Owner<'_, provided::raw::Open, ()>>>,
-        >()
-);
+const _: () = assert!(mem::size_of::<Descriptor<'_>>() <= mem::size_of::<Received<'_>>());
 const _: () =
     assert!(mem::size_of::<Descriptor<'_>>() == mem::size_of::<lease::Lease<'_, lease::Active>>());
 const _: () = {

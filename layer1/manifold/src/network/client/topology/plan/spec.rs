@@ -12,13 +12,19 @@ pub struct Spec {
     pub(super) ttl: Option<Positive>,
 }
 
-impl Spec {
-    pub fn new(base: time::Duration, max: time::Duration) -> Result<Self, health::Error> {
-        Ok(Self {
-            retry: health::Plan::new(base, max)?,
+impl From<health::Plan> for Spec {
+    fn from(retry: health::Plan) -> Self {
+        Self {
+            retry,
             egress: egress::Config::DEFAULT,
             ttl: None,
-        })
+        }
+    }
+}
+
+impl Spec {
+    pub fn new(base: time::Duration, max: time::Duration) -> Result<Self, health::Error> {
+        health::Plan::new(base, max).map(Self::from)
     }
 
     #[must_use]

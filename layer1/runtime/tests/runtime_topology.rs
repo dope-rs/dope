@@ -1,31 +1,28 @@
 use std::{cell::Cell, convert::Infallible, time::Instant};
 
 use dope_core::{
-    driver::{life::domain::Place, storage},
-    executor::{
-        Build as _,
-        session::{PROPAGATE, Session},
-    },
+    driver::{route::Route, storage},
+    executor::session::{Install, PROPAGATE},
 };
-use dope_test::{
-    harness::{Executor, scenario::TIMEOUT},
-    reclaim::Events,
-};
+use dope_test::harness::{Executor, scenario::TIMEOUT};
 
 pub mod common;
 
 use crate::common::{
-    runtime::topology::{PROFILE_CONFIG, YieldOnce},
+    runtime::{
+        executor::storage::Pinned,
+        topology::{PROFILE_CONFIG, YieldOnce},
+    },
     scenario::app::Empty,
 };
 
 #[test]
 fn installs_earlier_clock() {
     Executor((), PROFILE_CONFIG)
-        .try_run(&mut Events::default(), |core, _: &mut (), _| {
+        .try_clean(|core, _: &mut (), _| {
             let clock = core.driver_ref().clock();
             let before = Instant::now();
-            let start = Session::admit(core, (), ());
+            let start = Install::admit(core, (), ());
             let building = Instant::now();
             let bound = match start {
                 Ok(start) => {
@@ -42,38 +39,29 @@ fn installs_earlier_clock() {
 
 #[test]
 fn yields_before_publish() {
-    let storage = (
-        storage::Value::new(Cell::new(0)),
-        storage::Value::new(Cell::new(0)),
+    let dropped = [Cell::new(None), Cell::new(None)];
+    let [left, right] = dropped
+        .each_ref()
+        .map(|cell| storage::Value::new(Pinned::new(cell)));
+    Executor::stored::<_, Route, 0, ()>(
+        PROFILE_CONFIG,
+        (left, right),
+        [],
+        |storage, core, _, _| {
+            let (first, second) = storage.pinned().get_ref();
+            let (left, right) = (first.record(), second.record());
+            core.drive(YieldOnce(left))
+                .expect("first boot")
+                .expect("first");
+            assert_eq!((left.get(), right.get()), (2, 0));
+            core.drive(YieldOnce(right))
+                .expect("second boot")
+                .expect("second");
+            PROPAGATE
+                .run(core, Empty {}, TIMEOUT, |_| {})
+                .expect("finalize");
+            assert_eq!((left.get(), right.get()), (2, 2));
+        },
     );
-    let mut reports = Events::default();
-    let mut place = Place::default();
-    ().try_build(PROFILE_CONFIG, &mut place)
-        .unwrap_or_else(|error| panic!("{:?}", error.kind()))
-        .try_run(
-            storage,
-            (),
-            |(), storage, core, _: &mut (), _| {
-                let (left, right) = storage.pinned().get_ref();
-                core.drive(YieldOnce(left))
-                    .expect("first boot")
-                    .expect("first");
-                assert_eq!((left.get(), right.get()), (2, 0));
-                core.drive(YieldOnce(right))
-                    .expect("second boot")
-                    .expect("second");
-                PROPAGATE
-                    .run(core, Empty {}, TIMEOUT, |_| {})
-                    .expect("finalize");
-                assert_eq!((left.get(), right.get()), (2, 2));
-            },
-            &mut reports,
-        )
-        .unwrap_or_else(|error| {
-            panic!(
-                "yielding domain: {:?}",
-                error.cause().map_storage(|e| &e.cause)
-            )
-        });
-    reports.assert_empty();
+    assert_eq!(dropped.map(Cell::into_inner), [Some(true); 2]);
 }

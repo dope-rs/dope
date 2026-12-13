@@ -7,32 +7,33 @@ use dope_core::{
     driver::{
         retained::flight,
         route::{KeyTag, Tag as _, indices::SlotIndex},
-        settings::{self, Profile as _},
+        settings::Profile as _,
     },
     io::{
         fd::{handles::Creation, outbound::Reserved},
         socket,
     },
 };
-use dope_test::harness::Executor;
-use dope_test::reclaim::{Events, Reports};
-use o3::base::num::Epoch;
+use dope_test::{
+    harness::Executor,
+    reclaim::Reports,
+    setup::support::{ROUTE, Targets as _},
+};
 use o3::depot::arena::slab::Vacancy;
 use socket::Prepared as _;
 
 pub mod common;
 
-use common::runtime::topology::{Admission, Profile};
+use common::runtime::topology::{Admission, PROFILE_CONFIG, Profile};
 
-type Route = KeyTag<7>;
+type Route = KeyTag<ROUTE>;
 
 #[test]
 fn native_rejects_boot() {
     let polls = Cell::new(0);
     let cancel = Cell::new(0);
-    let config = settings::Config::for_profile::<Profile>();
-    let mut reports = Reports::new(config, [Route::ROUTE]);
-    Executor((), config)
+    let mut reports = Reports::new(PROFILE_CONFIG, [Route::ROUTE]);
+    Executor((), PROFILE_CONFIG)
         .try_run(&mut reports, |core, _: &mut (), _| {
             let (slots, target, creation) = {
                 let driver = core.driver();
@@ -43,10 +44,7 @@ fn native_rejects_boot() {
                     .slots();
                 let slots = Reserved::<Route>::try_new(driver, Profile::FILES.outbound())
                     .expect("outbound slot");
-                let target = driver
-                    .driver_ref()
-                    .targets::<Route>()
-                    .bind(SlotIndex::ZERO, Epoch::INITIAL);
+                let target = driver.driver_ref().tuned_target::<Route>(SlotIndex::ZERO);
                 let stream = socket::Inet::from(&([127, 0, 0, 1], 9).into()).stream_spec();
                 let creation = Creation::try_new(
                     driver,
@@ -94,15 +92,9 @@ fn native_rejects_boot() {
 fn capacity_cancels_boot() {
     let polls = Cell::new(0);
     let cancel = Cell::new(0);
-    let config = settings::Config::for_profile::<Profile>();
-    let mut reports = Events::default();
-    Executor((), config).try_run(&mut reports, |core, _: &mut (), _| {
+    Executor((), PROFILE_CONFIG).try_clean(|core, _: &mut (), _| {
         let driver = core.driver_ref();
-        let target = driver
-            .targets::<Route>()
-            .bind(SlotIndex::ZERO, Epoch::INITIAL)
-            .dispatch();
-        let ready = driver.ready().make_slot(target).expect("only ready slot");
+        let ready = driver.ready().make_slot(driver.target()).expect("only ready slot");
         assert!(
             matches!(core.drive(Admission { polls: &polls, cancelled: &cancel }), Err(drive::Error::Capacity(error)) if error.available() == 0),
             "startup must preserve exact capacity failure"
@@ -110,9 +102,4 @@ fn capacity_cancels_boot() {
         drop(ready);
     }).expect("driver retirement after rejected startup");
     assert_eq!((polls.get(), cancel.get()), (0, 1));
-    assert!(
-        reports.0.is_empty(),
-        "unexpected native work: {:?}",
-        reports.0
-    );
 }

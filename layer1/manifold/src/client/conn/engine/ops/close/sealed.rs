@@ -2,9 +2,8 @@ use crate::client::conn::{
     engine::ops::close::{Finalize, gate},
     open,
 };
-use crate::network::conn::Cause;
 use dope_core::dope_sys::io::reactor::event::Report;
-use std::{cell::Cell, mem, ptr, task::Poll};
+use std::{cell::Cell, mem, task::Poll};
 
 use o3::mem::slot;
 
@@ -17,6 +16,7 @@ use dope_core::driver::{
 };
 use dope_net::Transport;
 
+use crate::client::conn::engine::Bundle;
 use crate::{
     app::env,
     client::{
@@ -33,20 +33,17 @@ use crate::{
     },
     network::{
         conn::{
-            egress::credit,
             event,
             pool::{
                 Io,
-                change::{self, close},
+                change::close,
                 recv::storage::{self, tail},
             },
-            slot::transmit,
+            setup::Native as _,
+            slot::{transmit, types::Access as _},
             state::Ownership,
         },
-        wire::{
-            self,
-            receive::{self, reserve::Kind},
-        },
+        wire,
     },
     timing,
 };
@@ -63,7 +60,7 @@ pub(in crate::client::conn::engine) fn close_entry<
     X,
     F,
 >(
-    state: &mut engine::State<'w, 'd, ID, N, S, E, X, F>,
+    state: &mut engine::State<'w, 'd, Bundle<ID, N, S, E, X, F>>,
     target: ready::Target<'d>,
     (mut resident, mut recv): engine::Selected<'a, 'w, 'd, ID, N, E::Wire>,
     reason: Reason,
@@ -76,10 +73,8 @@ where
     E: env::Spec,
     E::Wire: wire::Spec + 'd,
     N: app::Application<'w, 'd, E::Wire, ID>,
-    N::Failure: fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>,
     S: attempt::Retire<'d, E::Transport, ID>,
-    S::Error: attempt::Report<'w, 'd, E::Wire, ID, N, S::Receipt>,
-    S::Mode: Finalize<'w, 'd, E::Wire, ID, N, S, E::Transport>,
+    S: Finalize<'w, 'd, Bundle<ID, N, S, E, X, F>>,
     X: Mode<'d, ID> + liveness::Schedule<'d, ID, <E::Transport as Transport>::Prepared>,
 {
     let Io {
@@ -90,20 +85,17 @@ where
     } = io;
     let key = recv.rearm.key();
     let id = conn::Id::from_key(key);
-    let (entry, tail) = tail::Store::bind(&mut resident);
-    let entry = &mut **entry;
-    let control = &mut entry.control;
-    let local = &mut entry.state;
+    let ((control, (local, phase)), tail) = tail::Store::bind(&mut resident);
     let closing = &mut local.closing;
     let owner;
     let packed;
     let time;
     if FINALIZE {
-        let ready = control.io().wake_target();
+        let ready = control.0.wake_target();
         let _ = gate::request(&state.app, control, closing);
         if reason == Reason::EndpointRetired
             && closing.is_withdrawn()
-            && let Some(active) = &mut local.phase
+            && let Some(active) = phase.as_mut()
             && matches!(
                 state.app.withdraw(id, &mut active.conn.conn_state),
                 app::Fence::Pending,
@@ -111,24 +103,17 @@ where
         {
             return Some((resident, recv));
         }
-        let terminal = control.terminal.is_pending();
+        let fields = control.fields();
+        let terminal = fields.terminal.is_pending();
         let wake = if terminal {
-            control.terminal.has_send()
+            fields.terminal.has_send()
         } else {
-            !control.io().is_discarded() && local.work.has_next()
+            !fields.engine.is_discarded() && local.work.has_next()
         };
         owner = local.owner.attempt();
         packed = conn::Closing::apply(closing.state.get_mut(), Directive::reconnect(reason));
         let rule = packed.rule;
-        time = Some(<S::Mode as Finalize<
-            'w,
-            'd,
-            E::Wire,
-            ID,
-            N,
-            S,
-            E::Transport,
-        >>::prepare(
+        time = Some(<S as Finalize<'w, 'd, Bundle<ID, N, S, E, X, F>>>::prepare(
             &mut state.controller,
             &mut state.app,
             owner,
@@ -158,10 +143,14 @@ where
             let output = Destination {
                 id,
                 ready,
-                pool: &egress.lanes.pool,
+                queue: egress.lanes.queue(key),
             };
-            credit::Lane::new(output.queue()).cancel(driver.context().region_token());
-            let rule = match &mut local.phase {
+            output
+                .queue()
+                .row
+                .account()
+                .cancel(driver.context().region_token());
+            let rule = match phase.as_mut() {
                 Some(active) => {
                     let work = turn.reborrow().app();
                     let pending = pending.bound(key);
@@ -233,22 +222,24 @@ where
         time = None;
     }
     let (lane, queue) = egress.lanes.bind_mut(key);
-    credit::Lane::new(queue).cancel(driver.context().region_token());
+    queue.row.account().cancel(driver.context().region_token());
     let result = 'retired: {
         'retained: {
             let retry = 'close: {
-                match close::prepare::<
+                let mut control = match close::prepare::<
                     ID,
                     E::Wire,
                     engine::Input,
                     engine::Receipt<'w, 'd, ID, N, E::Wire>,
-                >(control, tail, &mut recv, runtime, pending, driver)
-                {
+                    _,
+                >(
+                    control, tail, &mut recv, runtime, pending, driver
+                ) {
                     Ok(Poll::Pending) => break 'retained,
-                    Ok(Poll::Ready(())) => {}
+                    Ok(Poll::Ready(ready)) => ready,
                     Err(error) => {
-                        let ready = control.io().wake_target();
-                        match &mut local.phase {
+                        let ready = control.0.wake_target();
+                        match phase.as_mut() {
                             Some(active) => state.app.io_fail(
                                 error,
                                 id,
@@ -257,15 +248,7 @@ where
                                 driver.context(),
                             ),
                             None => {
-                                <N::Failure as fail::Fail<
-                                    'w,
-                                    'd,
-                                    E::Wire,
-                                    ID,
-                                    N,
-                                    S,
-                                    E::Transport,
-                                >>::fail(
+                                <S as fail::Fail<'w, 'd, Bundle<ID, N, S, E, X, F>, N::Failure>>::fail(
                                     &mut state.controller,
                                     &mut state.app,
                                     owner,
@@ -277,36 +260,37 @@ where
                         packed.apply(Directive::reconnect(Reason::Transport));
                         break 'close Some(ready);
                     }
-                }
-                match control.engine.lifecycle.close.owner {
+                };
+                match control.fields().engine.lifecycle.close.owner {
                     Ownership::Held => {
-                        if local.phase.is_some()
+                        if phase.is_some()
                             && packed.is_preserved()
-                            && !control.terminal.is_done()
+                            && !control.fields().terminal.is_done()
                         {
                             state.liveness.ensure_after(
-                                control,
+                                &control,
                                 target,
                                 deadline::Fixed::Send,
                                 driver.driver_ref().clock().now(),
                                 <E::Timing as timing::Policy>::SEND_DEADLINE,
                             );
-                            match transmit::seal(control, flights, driver.context()) {
+                            match control.seal(flights, driver.context()) {
                                 transmit::Finalize::Armed(()) => {
                                     let waiting = control.send_status().is_waiting();
                                     pending.bound(key).wait_send::<E::Wire>(waiting);
                                     close::release_send::<ID, E::Wire>(pending, runtime);
                                     if !waiting {
-                                        control.io().wake_target().wake();
+                                        control.0.wake_target().wake();
                                     }
                                     break 'retained;
                                 }
                                 transmit::Finalize::Rejected(failure) => {
                                     match failure.into_error().cause() {
                                         result::SubmitCause::Full => {
-                                            break 'close Some(control.io().wake_target());
+                                            break 'close Some(control.0.wake_target());
                                         }
-                                        result::SubmitCause::IdentityExhausted => {
+                                        result::SubmitCause::IdentityExhausted
+                                        | result::SubmitCause::Reactor(_) => {
                                             conn::Closing::record(
                                                 &mut closing.transmit,
                                                 &mut closing.transmit_pending,
@@ -316,120 +300,95 @@ where
                                                 .controller
                                                 .rejected(owner, failure.into_error());
                                             packed.apply(Directive::from_submit(error));
-                                            control.discard(Cause::Capacity);
                                         }
                                     }
                                 }
                                 transmit::Finalize::Settled | transmit::Finalize::Abandoned => {}
                             }
                         }
-                        if control.terminal.is_pending() {
+                        if control.fields().terminal.is_pending() {
                             break 'close None;
                         }
-                        state.liveness.clear(control, target);
-                        control.engine.lifecycle.close.owner = Ownership::Released;
+                        state.liveness.clear(&control, target);
+                        control.release();
                     }
                     Ownership::Released => {}
                 }
                 if lane.is_some() {
                     break 'close None;
                 }
-                if let Some(index) = queue.state().links.head() {
+                let (native, app_id) = driver.context().regions_mut();
+                if let Some(head) = queue.front(native) {
                     let Some(_permit) = turn.reborrow().maint().permit() else {
-                        break 'close Some(control.io().wake_target());
+                        break 'close Some(control.0.wake_target());
                     };
-                    let node = queue.pool.store.node(index);
-                    let (native, app_id) = driver.context().regions_mut();
-                    let (_, body) = unsafe {
-                        node.retire(queue, credit::Lane::new(queue).account(), index, native)
-                    };
+                    let body = head.pop();
                     if !control.send_status().is_waiting() {
                         pending.bound(key).wait_send::<E::Wire>(false);
                     }
                     close::release_send::<ID, E::Wire>(pending, runtime);
                     app::cancel::<_, ID>(state.app.send_events(), body.split().0, app_id);
-                    control.io().wake_target().wake();
+                    control.0.wake_target().wake();
                     break 'retained;
                 }
-                if control.engine.recv.is_armed() {
+                if control.fields().engine.recv.is_armed() {
                     break 'close None;
                 }
-                let active = <engine::RecvStore<E::Wire> as storage::raw::Mode>::credit::<
+                let active = <engine::RecvStore<E::Wire> as storage::Mode>::credit::<
                     engine::Receipt<'w, 'd, ID, N, E::Wire>,
                 >(&recv.storage)
                 .is_some_and(Slot::is_active);
                 if active {
                     break 'close None;
                 }
-                let pointer = ptr::from_mut(&mut *control);
-                let rule = ptr::from_ref(&packed.rule);
-                let app_conn = match local.phase.as_mut() {
-                    Some(active) => {
-                        if state.app.quiesce(id, driver.context()).is_pending() {
-                            break 'close Some(control.io().wake_target());
-                        }
-                        Some((
-                            ptr::from_mut(&mut active.conn),
-                            ptr::from_mut(&mut closing.transmit),
-                        ))
+                if phase.is_some() && state.app.quiesce(id, driver.context()).is_pending() {
+                    break 'close Some(control.0.wake_target());
+                }
+                let rule = packed.rule;
+                let closed = control.withdraw(recv);
+                break 'retired resident.into_entry().retire().split(|row| {
+                    let (control, record) = row.split();
+                    closed.settle(control, pending, runtime, driver);
+                    let (mut local, phase) = record.split();
+                    if let Some(session) =
+                        Option::<slot::Occupied<'_, conn::Attached<'d, _>>>::from(phase)
+                    {
+                        state.app.disconnect(
+                            conn::Retired::new(id),
+                            session,
+                            &rule.reason,
+                            &mut local.get_mut().closing.transmit,
+                            driver.context(),
+                        );
                     }
-                    None => None,
-                };
-                recv.rearm.remove();
-                let backing = resident.into_entry().retire().into_uninit();
-                // SAFETY: the detached generation owns the quiescent descriptor and its backing stays reserved.
-                let (send, close) = unsafe { change::raw::release::<true, _, _>(pointer, key) };
-                if let Err(cause) = close {
-                    driver.close_error(key.target(), cause);
-                }
-                <<<E::Wire as wire::Spec>::Receive as receive::Policy<E::Wire>>::Reserve as Kind<
-                    E::Wire,
-                >>::release::<ID>(send, runtime);
-                drop(recv.storage);
-                pending.retire(key);
-                close::release_send::<ID, E::Wire>(pending, runtime);
-                let rule = unsafe { &*rule };
-                if let Some((app_conn, transmit)) = app_conn {
-                    // SAFETY: disconnect takes sole destruction of the initialized session in the still-reserved slot.
-                    let (session, transmit) =
-                        unsafe { (slot::raw::Adopt::occupied(app_conn), &mut *transmit) };
-                    state.app.disconnect(
-                        conn::Retired::new(id),
-                        session,
-                        &rule.reason,
-                        transmit,
-                        driver.context(),
-                    );
-                }
-                let result = match time {
-                    Some(time) => match rule.policy() {
-                        Policy::Permanent | Policy::ImmediatePermanent => {
-                            let cause = match rule.reason() {
-                                Reason::Capacity(Capacity::IdentityExhausted) => {
-                                    Some(open::Exhaustion::Identity)
-                                }
-                                Reason::Receive(event::ParkError::Submit(error))
-                                    if error.cause() == result::SubmitCause::IdentityExhausted =>
-                                {
-                                    Some(open::Exhaustion::Submission(error))
-                                }
-                                _ => None,
-                            };
-                            state.controller.kill(owner, cause)
-                        }
-                        Policy::Reconnect | Policy::ImmediateReconnect => {
-                            <S::Mode as Finalize<'w, 'd, E::Wire, ID, N, S, E::Transport>>::retry(
-                                &mut state.controller,
-                                owner,
-                                rule.reason(),
-                                time,
-                            )
-                        }
-                    },
-                    None => Ok(()),
-                };
-                drop(backing);
-                break 'retired result;
+                    match time {
+                        Some(time) => match rule.policy() {
+                            Policy::Permanent | Policy::ImmediatePermanent => {
+                                let cause = match rule.reason() {
+                                    Reason::Capacity(Capacity::IdentityExhausted) => {
+                                        Some(open::Exhaustion::Identity)
+                                    }
+                                    Reason::Receive(event::ParkError::Submit(error))
+                                        if error.cause() != result::SubmitCause::Full =>
+                                    {
+                                        Some(open::Exhaustion::Submission(error))
+                                    }
+                                    _ => None,
+                                };
+                                state.controller.kill(owner, cause)
+                            }
+                            Policy::Reconnect | Policy::ImmediateReconnect => {
+                                <S as Finalize<'w, 'd, Bundle<ID, N, S, E, X, F>>>::retry(
+                                    &mut state.controller,
+                                    owner,
+                                    rule.reason(),
+                                    time,
+                                )
+                            }
+                        },
+                        None => Ok(()),
+                    }
+                });
             };
             if !control.send_status().is_waiting() {
                 pending.bound(key).wait_send::<E::Wire>(false);
@@ -440,15 +399,15 @@ where
             }
         }
         if packed.restore().is_ready() {
-            control.io().wake_target().wake();
+            control.0.wake_target().wake();
         }
         return Some((resident, recv));
     };
     if FINALIZE {
         if let Err(cause) = result {
-            <S::Error as attempt::Report<'w, 'd, E::Wire, ID, N, S::Receipt>>::retire(
+            <S as Finalize<'w, 'd, Bundle<ID, N, S, E, X, F>>>::report::<true>(
+                &state.controller,
                 cause,
-                state.controller.reported(owner),
                 &mut state.app,
                 driver.context(),
             );

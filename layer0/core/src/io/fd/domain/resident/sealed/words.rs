@@ -31,8 +31,7 @@ impl<'a> Words<'a> {
         if meta & STATE_MASK != LEASE_MASK {
             return;
         }
-        let packed = route::raw::Packed::new(target, route::raw::Auxiliary::from_meta(meta));
-        let [identity, meta] = packed.words();
+        let [identity, meta] = target.words(meta);
         self.pair[0].set(identity);
         self.pair[1].set(meta);
     }
@@ -51,8 +50,7 @@ impl<'a> Words<'a> {
     pub(in crate::io::fd::domain::resident) fn dispatch(self) -> Option<route::Token> {
         let meta = self.meta().get();
         let identity = self.published(meta)?;
-        let packed = route::raw::Packed::from_words(identity, meta, self.thread);
-        Some(packed.target())
+        Some(route::Token::from_words(identity, meta, self.thread))
     }
 }
 

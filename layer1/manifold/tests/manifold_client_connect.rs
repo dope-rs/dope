@@ -1,61 +1,61 @@
-use crate::common::manifold::client::Report;
-use dope_core::executor::session::PROPAGATE;
 pub mod common;
-use dope_test::fibers::Reach as _;
 
-use std::{cell::Cell, net::SocketAddr, rc::Rc, time::Duration};
+use std::{array, cell::Cell, rc::Rc, time::Duration};
 
-use dope_core::executor::drive;
 use dope_core::{
     driver::{
         route::{Id, KeyTag, lease::Claim, table::conn::Capacity},
         settings::{self, claim},
     },
+    executor::{drive, session::PROPAGATE},
     io::socket,
 };
-use dope_manifold::client::attempt::queue::mailbox::Cancellation;
-use dope_manifold::network::wire::Identity;
-use dope_manifold::network::wire::domain::Local;
 use dope_manifold::{
     app::env::Bundle,
-    client::{attempt::StreamTarget, conn::engine, session::ingress, side},
-    network::client::topology::plan,
-    service::{Endpoint, Revision, Snapshot, bindings::failures, health, sync},
+    client::{attempt::queue::mailbox::Cancellation, conn::engine, session::ingress, side},
+    network::{
+        client::topology::plan,
+        wire::{Identity, domain::Local},
+    },
+    service::{Endpoint, Revision, Snapshot, bindings::failures, sync},
     timing::Throughput,
 };
 use dope_net::tcp::Tcp;
-use dope_runtime::random;
-use dope_test::harness::Executor;
 use dope_test::{
-    fibers,
     harness::{
+        Executor,
         observe::Trace,
         peer::{self, TcpAcceptor},
-        signals::{Gate, LocalGate, Progress as _},
+        signals::{LocalGate, Progress as _},
     },
-    reclaim::Reports,
+    turn::{self, Reach as _},
 };
 use o3::depot::capacity;
 
 use crate::common::{
-    manifold::client::connect::{
-        Rejected,
-        open::{
-            Deferred, DeferredWire, Failed, Probe, Wire,
-            parked::{self, Parked},
+    manifold::client::{
+        Report,
+        connect::{
+            open::{
+                Deferred, DeferredWire, Probe, Rejected, Wire,
+                parked::{self, Parked},
+            },
+            resolve::{self, Addr, Net},
         },
-        resolve::{self, Addr, Net},
     },
-    scenario::case::attempt::{Attempt, Mailbox},
+    scenario::{
+        case::attempt::{Attempt, Mailbox},
+        ports::Loopback,
+    },
 };
 
 #[test]
 fn reject_skips_callbacks() {
-    let server = TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("bind peer");
+    let server = TcpAcceptor::bind(Loopback(0).addr()).expect("bind peer");
     let addr = server.local_addr().expect("peer address");
-    let gate = Gate::new();
-    let scoped = Rc::new(Cell::new(0));
-    let audit = Rc::new(Report::default());
+    let signal = LocalGate::new();
+    let gate = signal.handle();
+    let audit = Report::default();
     let config = settings::Config::for_profile::<Throughput>();
     Executor::stored(
         config,
@@ -68,10 +68,11 @@ fn reject_skips_callbacks() {
             let source = storage.pinned().get_ref();
             let (engine, attempt) = Attempt::new(addr)
                 .build::<KeyTag<3>, _, Bundle<Tcp, Identity, Throughput>, _>(
-                    audit.case(Rejected {
-                        gate: gate.clone(),
-                        scoped: Rc::clone(&scoped),
-                    }),
+                    Probe {
+                        audit: &audit,
+                        gate,
+                        state: Rejected,
+                    },
                     source,
                     Identity,
                     core.driver(),
@@ -87,108 +88,40 @@ fn reject_skips_callbacks() {
             output.expect("application lifecycle");
         },
     );
-    assert_eq!(scoped.get(), 0);
-    assert!(matches!(audit.faults.values().as_deref(), Ok([])));
+    assert_eq!(gate.hits(), 1);
+    audit.assert_idle();
 }
 
 #[test]
 fn fatal_opens_report_once() {
-    for count in [1, 16] {
-        let runtime = settings::Config::for_profile::<Throughput>();
-        let signal = LocalGate::new();
-        let gate = signal.handle();
-        let audit = Report::default();
-        let counts = Failed::default();
-
-        Executor::stored(
-            runtime,
-            Mailbox::<(), (), KeyTag<0>>::new(capacity::Count::new(count)),
-            [Id::fixed::<0>()],
-            |storage, session, _: &mut (), seed| {
-                let source = storage.pinned().get_ref();
-                let attempts = (0..count)
-                    .map(|_| {
-                        source.try_reserve().expect("queued attempt").start(
-                            (),
-                            StreamTarget::new(
-                                &SocketAddr::from(([127, 0, 0, 1], 9)),
-                                Default::default(),
-                            ),
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                {
-                    let engine =
-                        engine::Machine::<_, _, _, Bundle<Tcp, Wire, Throughput>>::prepare(
-                            Local::new(()),
-                            (
-                                (),
-                                failures::Root,
-                                Probe {
-                                    audit: &audit,
-                                    gate,
-                                    state: &counts,
-                                },
-                            ),
-                            source,
-                            side::Disabled,
-                            (
-                                side::Capacities::standard(Capacity::fixed::<1>()),
-                                Default::default(),
-                                None,
-                            ),
-                            Claim::new(common::route(seed).split().1).0,
-                            session.driver(),
-                        )
-                        .expect("connector installation");
-
-                    PROPAGATE
-                        .run(session, engine, Duration::from_secs(2), |app| {
-                            assert!(matches!(
-                                app.run(Duration::from_millis(100)),
-                                Err(drive::Error::Timeout)
-                            ));
-                            assert_eq!(gate.hits(), count, "all queued opens complete");
-                        })
-                        .expect("application teardown");
-                };
-                assert!(!source.has_room(), "failed attempts retain their leases");
-                for attempt in attempts {
-                    assert!(matches!(attempt.cancel(), Cancellation::Settled(())));
-                }
-            },
-        );
-        assert_eq!(gate.hits(), count, "each failed open reports once");
-        assert_eq!(
-            [
-                counts.received.get(),
-                counts.connected.get(),
-                counts.prepared.get(),
-                counts.closed.get(),
-                counts.drained.get(),
-            ],
-            [0; 5],
-        );
-        audit.assert_idle();
-    }
+    failing::<1>();
+    failing::<16>();
+    failing::<0>();
 }
 
-#[test]
-fn fresh_open_after_idle() {
-    let counts = Failed::default();
-    let runtime = settings::Config::for_profile::<Throughput>();
+fn failing<const QUEUED: usize>() {
+    let count = u32::try_from(QUEUED.max(1)).expect("mailbox capacity");
     let signal = LocalGate::new();
     let gate = signal.handle();
     let audit = Report::default();
 
     Executor::stored(
-        runtime,
-        Mailbox::<(), (), KeyTag<0>>::new(capacity::Count::new(1)),
+        settings::Config::for_profile::<Throughput>(),
+        Mailbox::<(), ()>::new(capacity::Count::new(count)),
         [Id::fixed::<0>()],
         |storage, session, _: &mut (), seed| {
             let source = storage.pinned().get_ref();
+            let issue = || {
+                source
+                    .try_reserve()
+                    .expect("attempt")
+                    .start((), Loopback(9).target())
+            };
+            let attempts: [_; QUEUED] = array::from_fn(|_| issue());
             {
-                let engine = engine::Machine::<_, _, _, Bundle<Tcp, Wire, Throughput>>::prepare(
+                let engine = engine::Machine::<
+                    engine::Bundle<_, _, _, Bundle<Tcp, Wire, Throughput>>,
+                >::prepare(
                     Local::new(()),
                     (
                         (),
@@ -196,7 +129,7 @@ fn fresh_open_after_idle() {
                         Probe {
                             audit: &audit,
                             gate,
-                            state: &counts,
+                            state: Wire,
                         },
                     ),
                     source,
@@ -213,33 +146,36 @@ fn fresh_open_after_idle() {
 
                 PROPAGATE
                     .run(session, engine, Duration::from_secs(2), |app| {
-                        fibers::TEST
-                            .try_pause(app, Duration::from_millis(100))
-                            .expect("quiet empty engine");
-                        let attempt = source.try_reserve().expect("fresh attempt").start(
-                            (),
-                            StreamTarget::new(
-                                &SocketAddr::from(([127, 0, 0, 1], 9)),
-                                Default::default(),
-                            ),
-                        );
-                        assert!(matches!(
-                            app.run(Duration::from_millis(100)),
-                            Err(drive::Error::Timeout)
-                        ));
-                        assert_eq!(gate.hits(), 1, "fresh opening must run");
-                        let _ = attempt.cancel();
+                        let quiet = Duration::from_millis(100);
+                        let fresh = if QUEUED == 0 {
+                            turn::TEST
+                                .try_pause(app, quiet)
+                                .expect("quiet empty engine");
+                            Some(issue())
+                        } else {
+                            None
+                        };
+                        assert!(matches!(app.run(quiet), Err(drive::Error::Timeout)));
+                        assert_eq!(gate.hits(), count, "all opens complete");
+                        if let Some(attempt) = fresh {
+                            assert!(matches!(attempt.cancel(), Cancellation::Settled(())));
+                        }
                     })
                     .expect("application teardown");
-            };
+            }
+            assert_eq!(source.has_room(), QUEUED == 0);
+            for attempt in attempts {
+                assert!(matches!(attempt.cancel(), Cancellation::Settled(())));
+            }
         },
     );
+    assert_eq!(gate.hits(), count, "each failed open reports once");
     audit.assert_idle();
 }
 
 #[test]
 fn deferred_open_retries() {
-    let server = TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("bind peer");
+    let server = TcpAcceptor::bind(Loopback(0).addr()).expect("bind peer");
     let addr = server.local_addr().expect("peer address");
     let signal = LocalGate::new();
     let gate = signal.handle();
@@ -324,8 +260,9 @@ fn rejected_credit_closes() {
                         case.reach(&closed, 1)
                     });
                     let held = !source.has_room();
-                    let _ = attempt.cancel();
+                    assert!(matches!(attempt.cancel(), Cancellation::Settled(())));
                     assert!(held, "terminal attempt lease: {output:?}");
+                    assert!(source.has_room(), "return the disconnected generation");
                     output.expect("application lifecycle");
                 },
             );
@@ -341,7 +278,7 @@ fn rejected_credit_closes() {
 
 #[test]
 fn owned_plan_reused() {
-    let server = TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("bind peer");
+    let server = TcpAcceptor::bind(Loopback(0).addr()).expect("bind peer");
     let address = server.local_addr().expect("peer address");
     let identity = String::from("borrowed-service");
     let resolves = Rc::new(Cell::new(0));
@@ -375,31 +312,24 @@ fn owned_plan_reused() {
     let runtime = claim::Needs::from_tree(&plan)
         .and_then(|needs| needs.resolve::<Throughput>())
         .expect("prepare service connector layout");
-    let mut reclaim1 = Reports::<_>::new(runtime, [Id::fixed::<0>()]);
-    let result = Executor((), runtime)
-        .try_run(&mut reclaim1, |session, domains, seed| {
-            let (origin, leaf) = common::route(seed).split();
-            let wire = binding;
-            let hash = random::HashState::new(session.driver(), health::Domain::for_id(0));
-            let native = plan
-                .bind(wire, hash, origin, leaf, domains)
-                .prepare::<_, _, _, sync::Preserve, _, Bundle<Net, DeferredWire, Throughput>, 1>(
-                    ingress::Plan::none(),
-                    failures::Root,
-                    node,
-                    set,
-                    session.driver(),
-                )
-                .expect("native preparation");
-            PROPAGATE
-                .run(session, native, Duration::from_secs(2), |app| {
-                    fibers::TEST.try_wait(app, &ready, 1)
-                })
-                .expect("service connector application teardown")
-        })
-        .expect("native lifecycle");
-    result.expect("service connector progress");
-    reclaim1.assert_empty();
+    Executor::audit(runtime, [Id::fixed::<0>()], |session, domains, seed| {
+        let native = plan
+            .bind_local(binding, session.driver(), common::route(seed), domains)
+            .prepare::<_, _, _, sync::Preserve, _, Bundle<Net, DeferredWire, Throughput>, 1>(
+                ingress::Plan::none(),
+                failures::Root,
+                node,
+                set,
+                session.driver(),
+            )
+            .expect("native preparation");
+        PROPAGATE
+            .run(session, native, Duration::from_secs(2), |app| {
+                turn::TEST.try_wait(app, &ready, 1)
+            })
+            .expect("service connector application teardown")
+            .expect("service connector progress");
+    });
 
     audit.assert_idle();
     assert_eq!(ready.hits(), 1);

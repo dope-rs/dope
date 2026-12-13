@@ -1,25 +1,17 @@
-use dope::core::executor::task::wait::Slot;
 use dope::{
-    core::{
-        driver::settings::Config,
-        executor::session::{Error, PROPAGATE},
-    },
+    core::{driver::settings::Config, executor::session::PROPAGATE},
     manifold::timing::Throughput,
 };
-use dope_test::{
-    harness::{Executor, scenario},
-    reclaim::Events,
-};
+use dope_fiber::session::Drive as _;
+use dope_fiber::task::wait::Slot;
+use dope_test::harness::{Executor, scenario};
 
 pub mod common;
 
 use core::array;
 use std::cell::Cell;
 
-use dope::core::executor::task::{
-    batch::{Join, Pool},
-    wait::Waiter,
-};
+use dope_fiber::task::{batch::Join, batch::Pool, wait::Waiter};
 use dope_test::alloc::Tracker;
 
 use crate::common::schedule::batches::*;
@@ -31,10 +23,8 @@ static ALLOCATOR: Tracker = Tracker::new();
 #[deny(unsafe_code)]
 fn preserves_ready_round() {
     const WIDTH: usize = 512;
-    let mut reports = Events::default();
-
     Executor((), Config::for_profile::<Throughput>())
-        .try_run(&mut reports, |session, _: &mut (), _| {
+        .try_clean::<()>(|session, (), _| {
             for first in [WIDTH / 2 - 1, WIDTH / 2] {
                 let polls = [const { Cell::new(Some(0)) }; WIDTH];
                 let ready = Cell::new(false);
@@ -46,7 +36,7 @@ fn preserves_ready_round() {
                     ready: &ready,
                     wakes: &wakes,
                 });
-                let (outputs, (allocs, bytes)) = Tracker::usage(|| {
+                let outputs = Tracker::no_alloc(|| {
                     PROPAGATE
                         .run(session, (), scenario::TIMEOUT, |app| {
                             app.drive(
@@ -61,72 +51,51 @@ fn preserves_ready_round() {
                         .expect("batch drive failed")
                         .expect("batch construction failed")
                 });
-                assert_eq!((allocs, bytes), (0, 0));
-                let outputs = outputs.collect::<Vec<_>>();
-                assert_eq!(outputs, (0..WIDTH).collect::<Vec<_>>());
+                assert!(outputs.eq(0..WIDTH));
                 assert!(polls.iter().all(|polls| polls.get() == Some(2)));
             }
         })
         .expect("executor completion");
-    reports.assert_empty();
 }
 
 #[test]
 #[deny(unsafe_code)]
 fn preserves_parked_child() {
-    let mut reports = Events::default();
-
     Executor((), Config::for_profile::<Throughput>())
-        .try_run(&mut reports, |session, _: &mut (), _| {
+        .try_clean::<()>(|session, (), _| {
             let slot = Slot::new();
             let ready = Cell::new(false);
             let polls = [const { Cell::new(Some(0)) }; 2];
-            let fibers = [
-                ParkedChild {
-                    follower: true,
-                    slot: &slot,
-                    ready: &ready,
-                    polls: &polls[0],
-                    waiter: Waiter::new(),
-                },
-                ParkedChild {
-                    follower: false,
-                    slot: &slot,
-                    ready: &ready,
-                    polls: &polls[1],
-                    waiter: Waiter::new(),
-                },
-            ];
+            let fibers = array::from_fn(|index| ParkedChild {
+                follower: index == 0,
+                slot: &slot,
+                ready: &ready,
+                polls: &polls[index],
+                waiter: Waiter::new(),
+            });
 
             let outputs = PROPAGATE.run(session, (), scenario::TIMEOUT, |app| {
                 app.drive(
                     (),
                     dope_fiber::fiber!('_ => async move {
                         let mut domain = Pool::<2>::acquire().await?;
-                        Join::from_array(&mut domain, fibers)
-                            .await
+                        Join::from_array(&mut domain, fibers).await
                     }),
                 )
             });
+            let outputs = match outputs {
+                Ok(outputs) => outputs,
+                Err(error) => panic!("batch session failed {:?}", error.cause()),
+            }
+            .expect("batch drive failed")
+            .expect("batch construction failed");
             assert!(
-                outputs.is_ok(),
-                "batch session failed: {:?}",
-                outputs.as_ref().err().map(Error::cause)
+                outputs
+                    .map(|item| item.map_err(|error| error.cause()).expect("waiter slot"))
+                    .eq([0, 1])
             );
-            let outputs = outputs
-                .ok()
-                .expect("batch session failed")
-                .expect("batch drive failed")
-                .expect("batch construction failed");
-            let outputs = outputs
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|error| error.cause())
-                .expect("follower owns the sole waiter slot");
-
-            assert_eq!(outputs, [0, 1]);
             assert_eq!(polls[0].get(), Some(2));
             assert_eq!(polls[1].get(), Some(1));
         })
         .expect("executor completion");
-    reports.assert_empty();
 }

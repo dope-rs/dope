@@ -1,28 +1,81 @@
 use dope::core::dope_sys::io::reactor::event::Report;
-use std::{cell::Cell, convert::Infallible, ops::ControlFlow, pin};
+use std::{cell::Cell, convert::Infallible, num::NonZero, ops::ControlFlow, pin};
 
 use dope::core::{
-    driver::{
-        life, schedule,
-        settings::{self, Routes},
-    },
+    driver::{life, schedule, schedule::state},
     executor::{
         self,
         session::{self, PROPAGATE},
     },
 };
-use dope_fiber::{
-    reply,
-    reply::{
-        Work, layout,
-        layout::{Capacity, Data, Entries, Lanes, Layout, Limit},
-        recv::{Accepted, attach},
-        usage,
-        usage::{Bytes, Usage},
-    },
+use dope_fiber::reply::{
+    Work,
+    layout::{self, Capacity, Data, Entries, Lanes, Layout, Limit},
+    recv::{Accepted, attach},
+    store::{Arena, Lane, Receiver},
+    usage::{self, Bytes, Usage},
 };
 use dope_test::harness::scenario;
-use o3::{alloc, base::cell::region, mem::rc};
+use o3::{
+    alloc,
+    base::cell::{brand, region},
+    depot::queue::{
+        links,
+        pool::{self, fair, fair::credit::Peers},
+    },
+    mem::rc,
+};
+
+type Gate<'d, const N: u8 = 0> = region::Token<region::Identity<'d, N>>;
+
+pub struct Setup<'d>(
+    pub Gate<'d>,
+    pub Gate<'d, 1>,
+    pub region::Seed<'d, ((), ())>,
+);
+
+#[derive(Debug)]
+pub enum Build {
+    Layout(layout::Error),
+    Storage(alloc::Error),
+    Queue(fair::Error),
+    Lanes(NonZero<u32>),
+}
+
+type Paired<'d, K> = (
+    Gate<'d>,
+    Gate<'d, 1>,
+    Arena<'d, (), Usage, (), K>,
+    Peers<'d, ((), ()), ()>,
+);
+
+impl<'d> Setup<'d> {
+    pub fn new(seed: region::Seed<'d>) -> Self {
+        let (root, seed) = seed.split();
+        let (_, (token, issue)) = brand::Identity::claim(root);
+        Self(token, issue, seed)
+    }
+
+    pub fn try_pair<K>(seed: region::Seed<'d>, layout: Layout) -> Result<Paired<'d, K>, Build> {
+        let Self(token, issue, seed) = Self::new(seed);
+        let lanes = layout.lane_count().get() as usize;
+        let arena = Arena::try_new(layout, &issue, seed).map_err(Build::Storage)?;
+        let plan = pool::Plan::fair(lanes, lanes).map_err(Build::Queue)?;
+        let queues = fair::Lanes::try_new(plan, &token).map_err(Build::Storage)?;
+        let queues = arena.requests(queues).map_err(Build::Lanes)?;
+        Ok((token, issue, arena, queues))
+    }
+
+    pub fn try_arena<'a, D: usage::Footprint>(
+        issue: &Gate<'d, 1>,
+        seed: region::Seed<'d, ((), ())>,
+        [lanes, entries]: [usize; 2],
+        sizes: [[usize; 3]; 2],
+    ) -> Result<Arena<'d, D, D::Amount, Counted<'a>>, Build> {
+        let layout = layout(lanes, entries, sizes).map_err(Build::Layout)?;
+        Arena::try_new(layout, issue, seed).map_err(Build::Storage)
+    }
+}
 
 pub(crate) fn limit(data: usize, bytes: usize, values: usize) -> layout::Limit {
     Limit::new(Data::new(data), Bytes::new(bytes), values)
@@ -86,35 +139,28 @@ impl Drops {
 }
 
 impl<'a> Counted<'a> {
-    pub fn try_arena<'d>(
-        layout: Layout,
-        proof: region::Identity<'d>,
-    ) -> Result<reply::raw::Arena<'d, Self, Usage>, alloc::Error> {
-        reply::raw::Storage::try_new(layout, proof)?.try_arena()
+    pub fn try_receiver<'s, 'd>(
+        lane: Lane<'s, 'd, Self, Usage>,
+        token: &mut Gate<'d>,
+        issue: &mut Gate<'d, 1>,
+    ) -> Result<Receiver<&'s Arena<'d, Self, Usage>>, attach::Error> {
+        lane.try_register(token, issue, [Accepted::Payload], ((), None))
     }
 
-    pub fn try_receiver<'s, 'd>(
-        lane: reply::raw::Lane<'s, 'd, Self, Usage>,
-        token: &mut region::Token<region::Identity<'d>>,
-        issue: &mut region::Token<region::Identity<'d, 1>>,
-    ) -> Result<reply::raw::Receiver<&'s reply::raw::Arena<'d, Self, Usage>>, attach::Error> {
-        reply::raw::Receiver::try_new(lane, token, issue, [Accepted::Payload], ())
+    pub const fn payload(drops: &'a Drops, bytes: usize) -> Self {
+        Self {
+            failure: None,
+            bytes,
+            drops,
+        }
     }
 
     pub const fn data(drops: &'a Drops) -> Self {
-        Self {
-            failure: None,
-            bytes: 0,
-            drops,
-        }
+        Self::payload(drops, 0)
     }
 
     pub const fn mixed(drops: &'a Drops) -> Self {
-        Self {
-            failure: None,
-            bytes: 1,
-            drops,
-        }
+        Self::payload(drops, 1)
     }
 
     pub const fn is_data(&self) -> bool {
@@ -171,12 +217,38 @@ impl From<Counted<'_>> for Error {
 }
 
 pub struct Maintenance<'scope, 'region, 'a, D: usage::Footprint = Counted<'a>> {
-    arena: &'scope reply::raw::Arena<'region, D, D::Amount, Counted<'a>>,
-    pub(crate) released: Vec<reply::raw::Released>,
+    arena: &'scope Arena<'region, D, D::Amount, Counted<'a>>,
+    released: Vec<links::raw::Key<'region, ((), ())>>,
 }
 
 impl<'scope, 'region, 'a, D: usage::Footprint> Maintenance<'scope, 'region, 'a, D> {
-    pub const fn new(arena: &'scope reply::raw::Arena<'region, D, D::Amount, Counted<'a>>) -> Self {
+    pub fn step<const ONE: bool, P>(
+        control: &mut state::Core<'region>,
+        token: &mut Gate<'region>,
+        arena: &Arena<'region, D, D::Amount, Counted<'a>, (), ONE, 1, P>,
+    ) -> Option<usize> {
+        let turn = control.begin();
+        let work = turn.turn().app();
+        let _share = work.share::<{ schedule::LIMIT }>();
+        arena.maintain(work, token).map(|lane| lane.index().get())
+    }
+
+    pub fn reclaim<const ONE: bool, P>(
+        control: &mut state::Core<'region>,
+        token: &mut Gate<'region>,
+        arena: &Arena<'region, D, D::Amount, Counted<'a>, (), ONE, 1, P>,
+    ) {
+        for _ in 0..3 {
+            if arena.inflight().get() == 0 {
+                break;
+            }
+            Self::step(control, token, arena);
+        }
+        assert_eq!(arena.inflight().get(), 0);
+        assert!(matches!(arena.work(), Work::Idle));
+    }
+
+    pub const fn new(arena: &'scope Arena<'region, D, D::Amount, Counted<'a>>) -> Self {
         Self {
             arena,
             released: Vec::new(),
@@ -187,51 +259,56 @@ impl<'scope, 'region, 'a, D: usage::Footprint> Maintenance<'scope, 'region, 'a, 
         &mut self,
         session: &mut life::Core<'_, 'region, (), impl Report<Event = crate::common::Reported>>,
     ) -> Result<(), session::Error<()>> {
-        PROPAGATE.run(session, self, scenario::TIMEOUT, |_| ())
+        let drain = Drain(session.driver().state_token().bind(self));
+        PROPAGATE.run(session, drain, scenario::TIMEOUT, |_| ())
+    }
+
+    pub fn try_check<const N: usize>(
+        &mut self,
+        session: &mut life::Core<'_, 'region, (), impl Report<Event = crate::common::Reported>>,
+        expected: [usize; N],
+    ) -> Result<(), session::Error<()>> {
+        self.try_drain(session)?;
+        assert!(
+            self.released
+                .drain(..)
+                .map(|key| key.index().get())
+                .eq(expected)
+        );
+        Ok(())
     }
 }
 
-impl<'region, D: usage::Footprint> executor::raw::Layout<'region>
-    for &mut Maintenance<'_, 'region, '_, D>
-{
-    type Scope = Infallible;
-    type ParkPlan = ();
-}
+struct Drain<'s, 'scope, 'region, 'a, D: usage::Footprint>(
+    region::Value<region::Identity<'region, 1>, &'s mut Maintenance<'scope, 'region, 'a, D>>,
+);
 
-// SAFETY: the pinned root exclusively borrows this observer, has no routes or
-// pinned fields, and consumes the supplied turn only in its own park call.
-unsafe impl<'region, D: usage::Footprint> executor::raw::App<'region>
-    for &mut Maintenance<'_, 'region, '_, D>
-{
-    const ROUTES: settings::Routes = Routes::EMPTY;
-    const COORDS: usize = 0;
+impl<'region, D: usage::Footprint> executor::Observer<'region> for Drain<'_, '_, 'region, '_, D> {
+    type Scope = Infallible;
     const PARK: bool = true;
 
-    fn progress<const STOP: bool>(
+    fn waiting<const STOP: bool>(
         app: pin::Pin<&Self>,
-        _: executor::raw::Progress<'_, '_, 'region>,
+        view: executor::raw::Progress<'_, '_, 'region>,
         _: Option<&mut schedule::Waits<'region>>,
     ) -> ControlFlow<()> {
-        match app.arena.work() {
+        match view.regions().1.borrow(&app.0).arena.work() {
             Work::Pending => ControlFlow::Break(()),
             Work::Idle => ControlFlow::Continue(()),
         }
     }
 
-    /// # Safety
-    /// The root and turn belong to this installed owner.
-    unsafe fn park<'app, 'driver, 'turn>(
-        app: pin::Pin<&'app mut Self>,
-        turn: schedule::Turn<'turn, 'region>,
-        driver: &'driver mut life::Lifecycle<'region, impl Report<Event = crate::common::Reported>>,
+    fn parked<'i>(
+        app: pin::Pin<&Self>,
+        turn: schedule::Turn<'_, 'region>,
+        driver: &mut life::Lifecycle<'region, impl Report<Event = crate::common::Reported>>,
+        _: session::Permit<'i, 'region>,
     ) where
-        'region: 'driver + 'turn,
+        Self: 'i,
     {
-        let this = app.get_mut();
-        if let Some(released) = this
-            .arena
-            .maintain(turn.app(), driver.context().region_token())
-        {
+        let (token, state) = driver.context().regions_mut();
+        let this = state.borrow_mut(&app.0);
+        if let Some(released) = this.arena.maintain(turn.app(), token) {
             this.released.push(released);
         }
     }

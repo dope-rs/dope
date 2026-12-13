@@ -165,9 +165,6 @@ impl<'w, 'd: 'w, ID: route::Identity, N: native::Policy> events::Closing<'w, 'd,
     for Allocation<N>
 {
     fn closing(self: Pin<&mut Self>, _: &mut Rc<Cell<bool>>, end: events::End<'_, 'd, ID>) {
-        match end {
-            events::End::Closing { .. } => self.closed.hit(),
-            events::End::Retired(_) => self.retired.hit(),
-        }
+        super::observe_end(end, &self.closed, Some(&self.retired));
     }
 }

@@ -1,7 +1,8 @@
 use crate::common::{Reported, Shared};
 use dope_core::dope_sys::io::reactor::event::Report;
 use dope_core::{
-    driver::{life::Lifecycle, route::KeyTag, schedule::Turn, settings::Routes},
+    BranchError,
+    driver::route::KeyTag,
     executor,
     io::{
         event::{Dispatch, Selected},
@@ -11,7 +12,7 @@ use dope_core::{
 use dope_test::harness::observe::Trace;
 use o3::buffer::{
     resident::Budget,
-    storage::provided::{self, account},
+    storage::provided::{self, account, view},
 };
 use std::{cell, marker::PhantomData, mem, ops::ControlFlow, pin::Pin};
 
@@ -19,12 +20,28 @@ use std::{cell, marker::PhantomData, mem, ops::ControlFlow, pin::Pin};
 pub enum Event {
     Sent,
     Canceled,
-    Dropped,
+    Dropped(usize),
 }
 
 pub struct Payload<'a> {
     pub bytes: Vec<u8>,
     pub order: &'a Trace<Event, 3>,
+}
+
+impl Payload<'_> {
+    pub fn try_charge<'d>(
+        self,
+        slot: provided::raw::Vacant<'d, Self>,
+        resident: u32,
+        budget: Budget<'d, ((), ())>,
+    ) -> Result<impl AsRef<[u8]>, BranchError<view::LengthError, account::Cause>> {
+        slot.try_insert(self, resident)
+            .map_err(|error| BranchError::First(error.discard()))?
+            .bill::<provided::raw::Paid<_>>()
+            .into_shared()
+            .try_account(budget)
+            .map_err(BranchError::Second)
+    }
 }
 
 impl AsMut<[u8]> for Payload<'_> {
@@ -35,7 +52,7 @@ impl AsMut<[u8]> for Payload<'_> {
 
 impl Drop for Payload<'_> {
     fn drop(&mut self) {
-        self.order.record(Event::Dropped);
+        self.order.record(Event::Dropped(self.bytes.len()));
     }
 }
 
@@ -68,25 +85,18 @@ pub struct Forgotten<'a, 'd> {
     pub socket: Descriptor<'d>,
     pub count: &'a cell::Cell<usize>,
     pub budget: Budget<'d, ((), ())>,
-    pub account: Option<Result<usize, account::Error>>,
+    pub account: cell::Cell<Option<Result<usize, account::Error>>>,
 }
 
-impl<'d> executor::raw::Layout<'d> for Forgotten<'_, 'd> {
+impl<'d> executor::Observer<'d> for Forgotten<'_, 'd> {
     type Scope = PhantomData<KeyTag<1>>;
-    type ParkPlan = ();
-}
 
-// SAFETY: this owner retains the receive descriptor and its accounting until
-// the same installed application has completed native quiescence.
-unsafe impl<'d> executor::raw::App<'d> for Forgotten<'_, 'd> {
-    const ROUTES: Routes = Routes::singleton::<KeyTag<1>>();
-
-    fn dispatch<'event>(
-        this: Pin<&mut Self>,
+    fn receive<'event>(
+        this: Pin<&Self>,
         event: Dispatch<'event, 'd, Self::Scope>,
-        _: Turn<'_, 'd>,
-        _: &mut Lifecycle<'d, impl Report<Event = Reported>>,
     ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
+        use o3::buffer::raw::Freeze as _;
+
         let member = match event.select() {
             Selected::RecvData(member) => member,
             other => return ControlFlow::Break(other.dispatch()),
@@ -94,9 +104,8 @@ unsafe impl<'d> executor::raw::App<'d> for Forgotten<'_, 'd> {
         let (done, _) = member.take();
         let (_, _, owner) = done.into_batch();
         assert_eq!(owner.as_ref(), b"retained");
-        let this = this.get_mut();
-        let result = this.retain(owner.into());
-        assert!(this.account.replace(result).is_none());
+        let result = this.retain(owner.freeze());
+        assert!(this.account.replace(Some(result)).is_none());
         this.count.set(this.count.get() + 1);
         ControlFlow::Continue(())
     }

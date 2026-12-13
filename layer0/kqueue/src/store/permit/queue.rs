@@ -1,7 +1,11 @@
 use std::{convert, marker};
 
 use dope_sys::table::permit;
-use o3::{base::num::Step, depot};
+use o3::{
+    alloc,
+    base::num::Step,
+    depot::{self, queue::resident::fifo::State},
+};
 
 /// Uninhabited receive authority with no registration storage.
 /// Generation and index domains stay invariant without owning either.
@@ -16,15 +20,15 @@ impl<G: Step, I: depot::raw::Compact> permit::Queue for Queue<G, I> {
         Err(permit::Absent)
     }
 
-    fn arm(&self, permit: &Self::Capability, _: I, _: G) -> Result<(), permit::State> {
+    fn arm(&self, permit: &Self::Capability, _: I, _: G) -> Result<(), State> {
         match *permit {}
     }
 
-    fn cancel(&self, permit: &Self::Capability, _: I, _: G) -> permit::State {
+    fn cancel(&self, permit: &Self::Capability, _: I, _: G) -> State {
         match *permit {}
     }
 
-    fn take(&self, permit: &Self::Capability, _: I, _: G) -> permit::State {
+    fn take(&self, permit: &Self::Capability, _: I, _: G) -> State {
         match *permit {}
     }
 
@@ -33,8 +37,8 @@ impl<G: Step, I: depot::raw::Compact> permit::Queue for Queue<G, I> {
     }
 }
 
-impl<G: Step, I: depot::raw::Compact> permit::Empty for Queue<G, I> {
-    fn new() -> Self {
-        Self(marker::PhantomData)
+impl<G: Step, I: depot::raw::Compact> permit::Create for Queue<G, I> {
+    fn try_new(_: usize) -> Result<Self, alloc::Error> {
+        Ok(Self(marker::PhantomData))
     }
 }

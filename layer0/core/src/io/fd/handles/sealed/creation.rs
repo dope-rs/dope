@@ -1,4 +1,4 @@
-use std::{mem, ptr};
+use std::mem;
 
 use dope_sys::{
     engine::admit::{self, Guard},
@@ -7,7 +7,7 @@ use dope_sys::{
 use o3::mem::{Lease, lease::Open, slot};
 
 use crate::{
-    driver::{self, life::native::host::Host, result, retained::flight, route, schedule::ready},
+    driver::{self, life::native::Context, result, retained::flight, route, schedule::ready},
     io::{
         fd::{
             handles::{Descriptor, Discard, PhysicalSlot, SocketSlot},
@@ -39,7 +39,7 @@ pub struct Creation<'d> {
 
 impl<'d> Creation<'d> {
     pub fn try_cancel(
-        &mut self,
+        &self,
         driver: &mut driver::Local<'d>,
     ) -> Result<(), admit::Error<crate::CancelRejection>> {
         self.flight.try_cancel(driver)?;
@@ -62,11 +62,11 @@ impl<'d> Creation<'d> {
     ) -> Result<Self, result::SubmitError> {
         let (target, reserved) = request.into_parts();
         let (native, pending) = slots.admit(driver, target.operation::<Socket>())?;
-        Guard::<Host>::socket(
+        Guard::<Context>::socket(
             native,
             reserved.outbound(),
             socket.domain(),
-            flight::Echo::from(&pending),
+            (&pending).into(),
         );
         Ok(Self {
             lease: reserved.lease.begin(),
@@ -75,39 +75,27 @@ impl<'d> Creation<'d> {
     }
 
     /// Consumes the original creation after its native authority is quiescent.
-    pub fn detach(owner: slot::Occupied<'_, Self>) {
-        let value = owner.into_uninit().get_mut().as_mut_ptr();
-        // SAFETY: the affine slot owns both initialized fields. The flight is
-        // retired before the descriptor lease; the backing no longer drops Self.
-        unsafe {
-            ptr::drop_in_place(&raw mut (*value).flight);
-            ptr::drop_in_place(&raw mut (*value).lease);
-        }
+    pub fn detach(self) {
+        drop(self.flight);
+        drop(self.lease);
     }
 }
 
 impl<'d> CreatedSlot<'d> {
-    pub fn join<'slot>(
+    pub fn join(
         made: slot::Occupied<'_, Self>,
-        creating: slot::Occupied<'slot, Creation<'d>>,
+        creating: Creation<'d>,
         token: route::Erased<'d, Socket>,
-    ) -> Result<slot::Occupied<'slot, Descriptor<'d>>, slot::Occupied<'slot, Creation<'d>>> {
+    ) -> Result<Descriptor<'d>, Creation<'d>> {
         if !creating.flight.matches(token)
             || PhysicalSlot::from(*made.inner.item()) != creating.lease.slot()
         {
             return Err(creating);
         }
-        made.into_uninit();
-        let value = creating.into_uninit().get_mut().as_mut_ptr();
-        // SAFETY: both matching halves are consumed. Creation has a checked
-        // descriptor-sized, aligned prefix; only its lease encoding changes.
-        // Activation precedes flight release, as on the native creation path.
-        unsafe {
-            let lease = (&raw const (*value).lease).read().activate();
-            ptr::drop_in_place(&raw mut (*value).flight);
-            Ok(slot::raw::Adopt::vacant(value.cast::<Descriptor<'d>>())
-                .insert(Descriptor { lease }))
-        }
+        let _ = made.into_uninit();
+        let lease = creating.lease.activate();
+        drop(creating.flight);
+        Ok(Descriptor { lease })
     }
 }
 

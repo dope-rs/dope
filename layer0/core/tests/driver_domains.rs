@@ -1,9 +1,6 @@
 pub mod common;
 
-use common::{
-    Part,
-    rt::profile::{Minimal, Receive},
-};
+use common::Part;
 use dope_core::{
     driver::{
         route::KeyTag,
@@ -16,6 +13,7 @@ use dope_core::{
     io::transfer,
 };
 use dope_test::harness::Executor;
+use dope_test::setup::profile::{Minimal, Receive};
 use o3::buffer::resident::Domain;
 
 type Pair = (Part<2>, Part<3>);
@@ -32,22 +30,6 @@ fn resident_domains() {
             })
             .expect("empty resident plan");
     }
-    Executor((), settings::Config::for_profile::<Minimal>())
-        .try_clean(|_, (a, b): &mut <Pair as Resource>::Domains, seed| {
-            let (left, right) = seed.split();
-            let first = a[1].try_budget(3, left).expect("last left counter").any();
-            let next = b[0]
-                .try_budget(5, right)
-                .expect("first right counter")
-                .any();
-            let held = first.try_charge(3).expect("left capacity");
-            assert_eq!((first.resident(), next.resident()), (3, 0));
-            let other = next.try_charge(5).expect("right capacity");
-            drop(held);
-            assert_eq!((first.resident(), next.resident()), (0, 5));
-            drop(other);
-        })
-        .expect("disjoint resident domains");
 }
 
 #[test]

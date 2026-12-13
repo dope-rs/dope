@@ -8,18 +8,17 @@ use dope_kqueue::store::table;
 use std::{num::NonZeroUsize, os::fd::AsFd as _, time::Duration};
 
 use dope_kqueue::Backend;
-use dope_sys::{
-    Errno,
-    io::{
-        fd::Fd as _,
-        reactor::ready::{Poll as _, delivery::Event as _},
-        socket::Prepare as _,
-    },
+use dope_kqueue::{
+    reactor::ready::{Poll as _, delivery::Event as _},
     table::{
         Files as _,
         change::{Changes as _, Interest as _},
-        closed,
     },
+};
+use dope_sys::{
+    Errno,
+    io::{fd::Fd as _, socket::Prepare as _},
+    table::closed,
 };
 use o3::mem::quota;
 
@@ -60,7 +59,7 @@ fn close_clears_edits() {
         .arm(libc::EV_ADD | libc::EV_DISPATCH, key);
     peer.write_all(b"x").expect("replacement peer write");
     let source = quota::Ledger::<()>::new(1);
-    let mut budget = quota::Lease::<()>::reserve_all(&source);
+    let mut budget = source.lease_up::<()>(usize::MAX);
     let mut storage = Poll::storage();
     let mut events = poll
         .wait(

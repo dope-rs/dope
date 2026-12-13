@@ -1,19 +1,24 @@
+use crate::common::manifold::listener::{finish::teardown::Teardown, observe_end};
+use crate::common::{Fixed, scenario::case::Listener};
+use dope_manifold::{app::env::Bundle, timing::Throughput};
+use dope_net::tcp::Tcp;
+use dope_test::{harness::peer::Peer, turn::Reach as _};
 use std::mem::MaybeUninit;
-use std::{cell::Cell, convert, mem, pin::Pin, rc::Rc};
+use std::{cell::Cell, convert, mem, pin::Pin};
 
 use dope_core::driver::{self, Seed, route};
 use dope_manifold::{
-    app::{receive, receive::Outcome},
+    app::receive::{self, Outcome, limits::Retention},
     network::{
-        conn::{Stated, egress::exec},
+        conn::egress::exec,
         listener::{
-            conn::write,
+            conn::{self, write, write::error::Admission},
             handler::{self, events, failures},
         },
-        wire::Identity,
+        wire::{Identity, receive::Chunk},
     },
 };
-use dope_net::link::egress::data;
+use dope_net::link::egress::{ResidentSize, data};
 use dope_test::{
     alloc::Tracker,
     harness::{
@@ -28,45 +33,126 @@ use o3::buffer::{
     write::Sink as _,
 };
 
-use crate::common::manifold::listener::egress::{Event, RESPONSE, Release, header};
+use crate::common::manifold::listener::egress::{Event, RESPONSE, Release};
 
-pub struct State<'d> {
-    pub(crate) body: Option<storage::Shared<resident::State<'d>>>,
-}
-
-pub struct Direct<F> {
+#[derive(Default)]
+pub struct Writes {
     pub(crate) closed: Gate,
     pub(crate) retired: Gate,
-    pub(crate) body: Cell<Option<storage::Shared>>,
-    pub(crate) observe: F,
+    pub(crate) entered: Cell<bool>,
+    pub(crate) called: Cell<bool>,
 }
 
-impl<'w, 'd: 'w, ID: route::Identity, F: Fn(Event)> handler::Application<'w, 'd, ID> for Direct<F> {
-    type Conn = State<'d>;
+type Body<'d> = storage::Shared<resident::State<'d>>;
+
+impl Writes {
+    pub fn assert_reply(
+        setup: Listener,
+        app: impl for<'d> handler::Application<
+            'd,
+            'd,
+            route::KeyTag<0>,
+            Input = receive::Delivery<receive::Borrowed, false, false>,
+            Wire = Identity,
+            Native = Fixed,
+            Peer = (),
+        >,
+        gates: &[&Gate],
+        expected: &[&[u8]],
+    ) {
+        let reply =
+            setup.run::<Bundle<Tcp, Identity, Throughput>, _, _, _>(app, Identity, |case| {
+                Peer::at(case.inspect().local_addr()).exchange(b"request".to_vec(), |peer| {
+                    for &gate in gates {
+                        case.reach(gate, 1);
+                    }
+                    let response = peer.finish();
+                    for &gate in gates {
+                        assert_eq!(gate.hits(), 1);
+                    }
+                    response
+                })
+            });
+        assert!(
+            matches!(&reply, Ok(Ok(Ok(Ok(response))))
+                if response.iter().eq(expected.iter().copied().flatten())),
+            "{reply:?}"
+        );
+    }
+
+    fn publish<'w, 'd: 'w, ID: route::Identity, B: bound::Bound>(
+        &self,
+        body: &mut Option<Body<'d>>,
+        conn: &mut conn::Ctx<
+            '_,
+            'w,
+            'd,
+            conn::Bundle<'d, ID, Identity, Body<'d>, (), exec::Guaranteed<B>>,
+        >,
+        driver: &mut driver::Local<'d>,
+    ) {
+        self.entered.set(true);
+        let direct = matches!(B::LIMIT, bound::Limit::Unbounded);
+        let result = Tracker::no_alloc(|| {
+            if direct {
+                for staged in [None, Some(RESPONSE)] {
+                    let mut backing = MaybeUninit::uninit();
+                    let mut output = write::Turn::try_admit::<false>(conn, driver, &mut backing)?;
+                    assert_eq!(output.get_mut().header().write_byte(0xff), Ok(()));
+                    match staged {
+                        None => mem::forget(output),
+                        Some(payload) => mem::forget(write::Turn::stage(output, payload)),
+                    }
+                }
+            }
+            let mut backing = MaybeUninit::uninit();
+            let mut output = write::Turn::try_admit::<false>(conn, driver, &mut backing)?;
+            let mut prefix = output.get_mut().header();
+            assert_eq!(prefix.len(), 0);
+            assert_eq!(prefix.write_byte(if direct { 0xa5 } else { 0xb5 }), Ok(()));
+            assert_eq!(prefix.len(), 1);
+            let Some(payload) = body.take() else {
+                return Ok::<_, Admission>(false);
+            };
+            let end = if direct {
+                write::End::Close
+            } else {
+                write::End::Open
+            };
+            let sent = write::Staged::try_publish(write::Turn::stage(output, payload), (), end);
+            assert!(sent.is_ok(), "{sent:?}");
+            Ok(true)
+        });
+        assert!(matches!(result, Ok(true)), "{result:?}");
+    }
+}
+
+pub struct Direct<'a> {
+    pub(crate) seen: &'a Writes,
+    pub(crate) body: Cell<Option<storage::Shared>>,
+}
+
+impl<'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for Direct<'_> {
+    type Conn = Option<Body<'d>>;
     type Build = convert::Infallible;
     type Wire = Identity;
     type Native = crate::common::Fixed;
     type WireFailure = failures::Close;
     type Activity = ();
     type Closing = events::Enabled;
-    type Egress = storage::Shared<resident::State<'d>>;
+    type Egress = Body<'d>;
     type EgressTag = ();
     type EgressMode = exec::Guaranteed<bound::Unbounded>;
     type Input = receive::Delivery<receive::Borrowed, false, false>;
     type Peer = ();
 
     fn connection(self: Pin<&Self>, _: &Seed, (): (), _: &()) -> Result<Self::Conn, Self::Build> {
-        Ok(State {
-            body: self
-                .body
-                .take()
-                .map(storage::Shared::<resident::State<'_>>::from),
-        })
+        Ok(self.body.take().map(Body::from))
     }
 
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
-        state: &mut State<'d>,
+        state: &mut Self::Conn,
         mut conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
         _: R,
         driver: &mut driver::Local<'d>,
@@ -74,107 +160,40 @@ impl<'w, 'd: 'w, ID: route::Identity, F: Fn(Event)> handler::Application<'w, 'd,
     where
         'w: 'call,
     {
-        let mut consumed = None;
-        let measure = Tracker::begin();
-        let result = 'write: {
-            {
-                let mut backing = MaybeUninit::uninit();
-                let mut output =
-                    match write::raw::Turn::try_admit::<false>(&mut conn, driver, &mut backing) {
-                        Ok(output) => output,
-                        Err(cause) => break 'write Err(Event::Output(cause)),
-                    };
-                if let Err(cause) = output.get_mut().header().write_byte(0xff) {
-                    break 'write Err(Event::Header(cause));
-                }
-                mem::forget(output);
-            }
-            let mut backing = MaybeUninit::uninit();
-            let mut output =
-                match write::raw::Turn::try_admit::<false>(&mut conn, driver, &mut backing) {
-                    Ok(output) => output,
-                    Err(cause) => break 'write Err(Event::Output(cause)),
-                };
-            if let Err(cause) = header(output.get_mut().header(), 0xa5) {
-                break 'write Err(Event::Header(cause));
-            }
-            let body = state.body.take();
-            consumed = body.as_ref().map(|body| body.as_ref().len());
-            match body {
-                Some(body) => {
-                    if let Err(cause) = write::raw::Staged::try_publish(
-                        write::raw::Turn::stage(output, body),
-                        (),
-                        write::End::Close,
-                    ) {
-                        break 'write Err(Event::Published(Err(cause)));
-                    }
-                }
-                None => drop(write::raw::Turn::finish(output, write::End::Close)),
-            }
-            Ok(())
-        };
-        let activity = measure.finish();
-        match result {
-            Ok(()) => {
-                (self.observe)(Event::Written(
-                    consumed,
-                    (activity.allocations, activity.allocated_bytes),
-                ));
-                Outcome::Continue
-            }
-            Err(event) => {
-                (self.observe)(event);
-                Outcome::Failed(receive::Failure::Contract)
-            }
-        }
+        self.seen.publish(state, &mut conn, driver);
+        Outcome::Continue
     }
 }
 
-impl<'w, 'd: 'w, ID: route::Identity, F: Fn(Event)> events::Closing<'w, 'd, ID, Self>
-    for Direct<F>
-{
-    fn closing(self: Pin<&mut Self>, _: &mut State<'d>, end: events::End<'_, 'd, ID>) {
-        let gate = match end {
-            events::End::Closing { .. } => &self.closed,
-            events::End::Retired(_) => &self.retired,
-        };
-        gate.hit();
+impl<'w, 'd: 'w, ID: route::Identity> events::Closing<'w, 'd, ID, Self> for Direct<'_> {
+    fn closing(self: Pin<&mut Self>, _: &mut Option<Body<'d>>, end: events::End<'_, 'd, ID>) {
+        observe_end(end, &self.seen.closed, Some(&self.seen.retired));
     }
 }
 
-pub struct Bounded<F> {
-    pub(crate) closed: Gate,
-    pub(crate) retired: Gate,
-    pub(crate) called: Rc<Cell<bool>>,
-    pub(crate) observe: F,
-}
+pub struct Bounded<'a>(pub(crate) &'a Writes);
 
-impl<'w, 'd: 'w, ID: route::Identity, F: Fn(Event)> handler::Application<'w, 'd, ID>
-    for Bounded<F>
-{
-    type Conn = State<'d>;
+impl<'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for Bounded<'_> {
+    type Conn = Option<Body<'d>>;
     type Build = convert::Infallible;
     type Wire = Identity;
     type Native = crate::common::Fixed;
     type WireFailure = failures::Close;
     type Activity = events::Enabled;
     type Closing = events::Enabled;
-    type Egress = storage::Shared<resident::State<'d>>;
+    type Egress = Body<'d>;
     type EgressTag = ();
     type EgressMode = exec::Guaranteed<bound::AtMost<0>>;
     type Input = receive::Delivery<receive::Borrowed, false, false>;
     type Peer = ();
 
     fn connection(self: Pin<&Self>, _: &Seed, (): (), _: &()) -> Result<Self::Conn, Self::Build> {
-        Ok(State {
-            body: Some(storage::Shared::<resident::State<'_>>::from(RESPONSE)),
-        })
+        Ok(Some(Body::from(RESPONSE)))
     }
 
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
-        state: &mut State<'d>,
+        state: &mut Self::Conn,
         mut conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
         _: R,
         driver: &mut driver::Local<'d>,
@@ -182,127 +201,49 @@ impl<'w, 'd: 'w, ID: route::Identity, F: Fn(Event)> handler::Application<'w, 'd,
     where
         'w: 'call,
     {
-        (self.observe)(Event::Resident(
+        assert!(
             state
-                .body
                 .as_ref()
-                .map(|body| data::raw::Payload::extent::<true>(body).resident()),
-        ));
-        let mut consumed = None;
-        let measure = Tracker::begin();
-        let result = 'write: {
-            let mut backing = MaybeUninit::uninit();
-            let mut output =
-                match write::raw::Turn::try_admit::<false>(&mut conn, driver, &mut backing) {
-                    Ok(output) => output,
-                    Err(cause) => break 'write Err(Event::Output(cause)),
-                };
-            if let Err(cause) = header(output.get_mut().header(), 0xb5) {
-                break 'write Err(Event::Header(cause));
-            }
-            let body = state.body.take();
-            consumed = body.as_ref().map(|body| body.as_ref().len());
-            match body {
-                Some(body) => {
-                    if let Err(cause) = write::raw::Staged::try_publish(
-                        write::raw::Turn::stage(output, body),
-                        (),
-                        write::End::Open,
-                    ) {
-                        break 'write Err(Event::Published(Err(cause)));
-                    }
-                }
-                None => drop(write::raw::Turn::finish(output, write::End::Open)),
-            }
-            Ok(())
-        };
-        let activity = measure.finish();
-        match result {
-            Ok(()) => (self.observe)(Event::Written(
-                consumed,
-                (activity.allocations, activity.allocated_bytes),
-            )),
-            Err(event) => {
-                (self.observe)(event);
-                return Outcome::Failed(receive::Failure::Contract);
-            }
-        }
-        let mut body = None;
+                .map(|body| data::Payload::extent::<true>(body).resident())
+                == Some(ResidentSize::ZERO)
+        );
+        self.0.publish(state, &mut conn, driver);
         let mut backing = MaybeUninit::uninit();
-        let result = match write::raw::Turn::try_admit::<false>(&mut conn, driver, &mut backing) {
-            Ok(output) => {
-                self.called.set(true);
-                body = Some(state.body.take().map(|body| body.as_ref().len()));
-                drop(write::raw::Turn::finish(output, write::End::Open));
-                Ok(())
-            }
-            Err(cause) => Err(cause),
-        };
-        (self.observe)(Event::Deferred {
-            body,
-            called: self.called.get(),
-            result,
-        });
+        assert!(matches!(
+            write::Turn::try_admit::<false>(&mut conn, driver, &mut backing),
+            Err(Admission::Deferred(write::Deferred::Capacity))
+        ));
+        assert!(!self.0.called.get());
         Outcome::Continue
     }
 }
 
-impl<'w, 'd: 'w, ID: route::Identity, F: Fn(Event)> events::Activity<'w, 'd, ID, Self>
-    for Bounded<F>
-{
+impl<'w, 'd: 'w, ID: route::Identity> events::Activity<'w, 'd, ID, Self> for Bounded<'_> {
     fn wake(
         self: Pin<&mut Self>,
-        state: &mut State<'d>,
+        state: &mut Option<Body<'d>>,
         mut conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
         driver: &mut driver::Local<'d>,
         reason: events::Wake,
     ) {
-        if let events::Wake::Activate = reason {
-            let this = self.as_ref().get_ref();
-            if this.called.get() {
-                return;
-            }
-            let event = 'write: {
-                let mut backing = MaybeUninit::uninit();
-                let mut output =
-                    match write::raw::Turn::try_admit::<false>(&mut conn, driver, &mut backing) {
-                        Ok(output) => output,
-                        Err(cause) => {
-                            break 'write Event::Activated {
-                                body: None,
-                                result: Err(cause),
-                            };
-                        }
-                    };
-                let mut prefix = output.get_mut().header();
-                this.called.set(true);
-                let body = Some(state.body.as_ref().map(|body| body.as_ref().len()));
-                if let Err(cause) = prefix.write_byte(0xc5) {
-                    break 'write Event::Header(cause);
+        if matches!(reason, events::Wake::Activate) && !self.0.called.get() {
+            let mut backing = MaybeUninit::uninit();
+            match write::Turn::try_admit::<false>(&mut conn, driver, &mut backing) {
+                Ok(mut output) => {
+                    self.0.called.set(true);
+                    assert!(state.is_none());
+                    assert_eq!(output.get_mut().header().write_byte(0xc5), Ok(()));
+                    drop(write::Turn::finish(output, write::End::Close));
                 }
-                drop(write::raw::Turn::finish(output, write::End::Close));
-                Event::Activated {
-                    body,
-                    result: Ok(()),
-                }
-            };
-            if matches!(&event, Event::Header(_)) {
-                conn.close_after(Stated::Handler);
+                Err(cause) => assert!(matches!(cause, Admission::Deferred(_)), "{cause:?}"),
             }
-            (this.observe)(event);
         }
     }
 }
 
-impl<'w, 'd: 'w, ID: route::Identity, F: Fn(Event)> events::Closing<'w, 'd, ID, Self>
-    for Bounded<F>
-{
-    fn closing(self: Pin<&mut Self>, _: &mut State<'d>, end: events::End<'_, 'd, ID>) {
-        let gate = match end {
-            events::End::Closing { .. } => &self.closed,
-            events::End::Retired(_) => &self.retired,
-        };
-        gate.hit();
+impl<'w, 'd: 'w, ID: route::Identity> events::Closing<'w, 'd, ID, Self> for Bounded<'_> {
+    fn closing(self: Pin<&mut Self>, _: &mut Option<Body<'d>>, end: events::End<'_, 'd, ID>) {
+        observe_end(end, &self.0.closed, Some(&self.0.retired));
     }
 }
 
@@ -336,15 +277,16 @@ pub struct Stored<'a> {
 impl<'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for Stored<'_> {
     type Conn = ();
     type Build = convert::Infallible;
-    type Wire = Identity;
+    type Wire = Teardown;
     type Native = crate::common::Fixed;
     type WireFailure = failures::Close;
     type Activity = ();
     type Closing = events::Enabled;
-    type Egress = Release<storage::Shared<resident::State<'d>>>;
+    type Egress = storage::Tagged<storage::Shared<resident::State<'d>>, Release>;
     type EgressTag = ();
     type EgressMode = exec::Guaranteed<Boxed>;
-    type Input = receive::Delivery<receive::Borrowed, false, false>;
+    type Input = receive::Delivery<receive::Retained, false, false>;
+    const RETENTION: Retention = Retention::new(1, 0);
     type Peer = ();
 
     fn connection(self: Pin<&Self>, _: &Seed, (): (), _: &()) -> Result<Self::Conn, Self::Build> {
@@ -355,7 +297,7 @@ impl<'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for Store
         self: Pin<&mut Self>,
         _: &mut (),
         mut conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
-        _: R,
+        input: Chunk<'w, 'd, Teardown, crate::common::Open>,
         driver: &mut driver::Local<'d>,
     ) -> Outcome
     where
@@ -378,13 +320,9 @@ impl<'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for Store
             } else {
                 storage::Shared::<resident::State<'d>>::from(RESPONSE)
             };
-            let payload = Release {
-                bytes,
-                gate: self.released.clone(),
-            };
+            let payload = storage::Tagged::new(bytes, Release(self.released.clone()));
             let mut backing = MaybeUninit::uninit();
-            let output = match write::raw::Turn::try_admit::<false>(&mut conn, driver, &mut backing)
-            {
+            let output = match write::Turn::try_admit::<false>(&mut conn, driver, &mut backing) {
                 Ok(output) => output,
                 Err(cause) => {
                     self.events.record(Event::Output(cause));
@@ -392,19 +330,19 @@ impl<'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for Store
                 }
             };
             match step {
-                0 => drop(write::raw::Turn::stage(output, payload)),
+                0 => drop(write::Turn::stage(output, payload)),
                 1 => {
-                    let charge = data::raw::Payload::extent::<true>(&payload);
-                    let output = write::raw::Turn::stage(output, payload);
-                    let (output, _, _) = write::raw::Staged::measure(output);
+                    let charge = data::Payload::extent::<true>(&payload);
+                    let output = write::Turn::stage(output, payload);
+                    let (output, _, _) = write::Staged::measure(output);
                     self.events.record(Event::Measured(
                         charge,
-                        write::raw::Staged::try_publish(output, (), write::End::Open),
+                        write::Staged::try_publish(output, (), write::End::Open),
                     ));
                 }
                 _ => {
-                    let result = write::raw::Staged::try_publish(
-                        write::raw::Turn::stage(output, payload),
+                    let result = write::Staged::try_publish(
+                        write::Turn::stage(output, payload),
                         (),
                         write::End::Close,
                     );
@@ -413,6 +351,13 @@ impl<'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for Store
                     if failed {
                         return Outcome::Failed(receive::Failure::Contract);
                     }
+                    let mut refused = MaybeUninit::uninit();
+                    assert!(matches!(
+                        write::Turn::try_admit::<false>(&mut conn, driver, &mut refused),
+                        Err(Admission::Deferred(write::Deferred::Capacity))
+                    ));
+                    let expected = if self.retired.hits() == 0 { b"S" } else { b"T" };
+                    assert_eq!(input.as_ref(), expected);
                 }
             }
             self.events.record(Event::Stored(

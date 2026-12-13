@@ -4,9 +4,9 @@ pub mod process;
 pub mod random;
 pub mod runtime;
 pub mod scenario;
+pub mod turns;
 pub mod work;
 
-use dope_core::dope_sys::table::token::host;
-use dope_core::driver::retained::flight::Arena;
+use dope_core::ring::{Engine, Spec};
 
-type Reported = <Arena as host::raw::Drain>::Reported;
+type Reported = <Engine as Spec>::Reported;

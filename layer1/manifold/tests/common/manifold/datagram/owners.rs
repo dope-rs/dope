@@ -22,6 +22,7 @@ pub struct Event {
 type Flight<'d, const ID: u8> =
     route::Operation<'d, <KeyTag<ID> as route::Materialize<kind::Send>>::With, kind::Send>;
 
+#[derive(Default)]
 pub struct Owners<'d, const ID: u8 = 0> {
     pub(crate) queued: Option<owners::Queued<'d, KeyTag<ID>>>,
     pub(crate) flight: Option<Flight<'d, ID>>,

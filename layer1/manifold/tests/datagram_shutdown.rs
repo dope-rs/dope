@@ -11,7 +11,7 @@ use {
         executor::{drive, session::PROPAGATE},
     },
     dope_manifold::network::datagram::plan::{self, Config},
-    dope_test::{fibers, harness::signals::Gate, reclaim::Reports},
+    dope_test::{harness::signals::Gate, reclaim::Reports, turn},
     std::{cell::Cell, net, num::NonZero, rc::Rc, time::Duration},
 };
 
@@ -62,55 +62,45 @@ fn settles_queue_and_flight() {
                     Mode::Flight => Duration::ZERO,
                 };
                 let result = PROPAGATE.run(session, endpoint, timeout, |app| {
-                    let progress = fibers::TEST.try_wait(app, &queued, 1);
+                    let progress = turn::TEST.try_wait(app, &queued, 1);
                     assert_eq!(errors.take(), []);
                     progress.expect("progress wait");
                 });
                 assert_eq!(errors.take(), []);
                 match mode {
                     Mode::Queue => assert!(result.is_ok(), "application teardown"),
-                    Mode::Flight => assert!(
-                        matches!(result, Err(dope_core::executor::session::Error::Quiesce {
-                            output: (), drive, disarm: None,
-                        }) if matches!(drive, drive::Error::QuiescenceTimeout))
-                    ),
+                    Mode::Flight => assert!(matches!(
+                        result,
+                        Err(dope_core::executor::session::Error::Quiesce {
+                            output: (),
+                            drive: drive::Error::QuiescenceTimeout,
+                            disarm: None,
+                        })
+                    )),
                 }
             })
             .expect("native lifecycle");
         match mode {
             Mode::Queue => Receive::<KeyTag<0>>::expect_one(&reports),
             Mode::Flight => {
-                let events = reports.events().expect("reclaim validation");
-                assert_eq!(events.len(), 2, "one send and one receive remain native");
-                let mut send = None;
-                let mut recv = None;
-                for event in events {
-                    match event {
-                        Reclaimed::Send { echo, result } => {
-                            assert!(
-                                send.replace(echo).is_none(),
-                                "the in-flight send retires once"
-                            );
-                            assert_eq!(
-                                result.expect("the submitted datagram completed").into_raw(),
-                                2
-                            );
-                        }
-                        Reclaimed::Recv { echo, result, flow } => {
-                            assert!(
-                                recv.replace(echo).is_none(),
-                                "the multishot receive retires once"
-                            );
-                            assert_eq!(*result, Err(dope_core::Errno::CANCELED));
-                            assert!(matches!(flow, Flow::Last));
-                        }
-                        event => panic!("unexpected reclaimed operation: {event:?}"),
+                let (send, recv) = match reports.events().expect("reclaim validation") {
+                    [Reclaimed::Send { echo, result }, recv]
+                    | [recv, Reclaimed::Send { echo, result }] => {
+                        assert_eq!(result.expect("submitted datagram").into_raw(), 2);
+                        (echo, recv)
                     }
-                }
-                assert_ne!(
-                    send, recv,
-                    "send and receive retain distinct flight identities"
-                );
+                    events => panic!("expected one send and one receive, got {events:?}"),
+                };
+                let Reclaimed::Recv {
+                    echo,
+                    result,
+                    flow: Flow::Last,
+                } = recv
+                else {
+                    panic!("expected terminal receive, got {recv:?}");
+                };
+                assert_eq!(*result, Err(dope_core::Errno::CANCELED));
+                assert_ne!(send, echo, "distinct flight identities");
                 assert!(
                     audit.forced.get(),
                     "the single in-flight FIFO owner must retire after every queued owner"

@@ -1,40 +1,33 @@
-use dope_core::dope_sys::io::reactor::event;
 use dope_core::{
-    dope_sys::io::reactor::{
-        complete::flags::Flow,
-        event::{Item, Kind, Report, kind},
+    dope_sys::{
+        io::reactor::{
+            complete::flags::Flow,
+            event::{Report, kind},
+        },
+        kernel,
     },
-    driver::route::kind::Any,
+    io::event::{Dispatch, Selected},
 };
-use std::{
-    cell::Cell,
-    marker::PhantomData,
-    mem::{self, ManuallyDrop},
-    ops::ControlFlow,
-    pin::Pin,
-    ptr,
-    rc::Rc,
-};
+use std::{cell::Cell, marker::PhantomData, ops::ControlFlow, rc::Rc};
 
 use dope_core::{
     Errno,
-    driver::{
-        life,
-        retained::flight,
-        route, schedule,
-        settings::{self, claim, errors},
-    },
+    driver::{route, schedule},
     executor,
-    io::event::{Dispatch, Retained},
 };
 use dope_manifold::client::close;
 use dope_test::harness::{
     observe::Trace,
     signals::{Gate, Progress as _},
 };
-use o3::alloc;
 
-use crate::common::manifold::client::finish::close::members::DemandState;
+use crate::common::{
+    Reported,
+    manifold::client::{
+        finish::close::members::DemandState,
+        side::driver::{Driver, Scenario, Step},
+    },
+};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Event {
@@ -51,200 +44,104 @@ pub struct State {
     pub(crate) events: Trace<Event, 4>,
 }
 
-#[pin_project::pin_project]
-pub struct Host<'d, M> {
-    #[pin]
-    pub(crate) inner: M,
-    pub(crate) state: Option<Rc<State>>,
-    pub(crate) renewal: Option<Rc<DemandState>>,
+impl State {
+    pub fn try_reset() -> Result<Rc<Self>, kernel::Invalid> {
+        Ok(Rc::new(Self {
+            error: Errno::try_from(libc::ECONNRESET)?,
+            queued: Gate::new(),
+            cancelled_flow: Cell::new(None),
+            events: Trace::new(),
+        }))
+    }
+
+    pub fn assert_reset(&self) {
+        assert_eq!(self.queued.hits(), 1);
+        assert_eq!(self.cancelled_flow.get(), Some(Flow::Last));
+    }
+}
+
+pub struct Host<'d> {
+    state: Option<Rc<State>>,
+    renewal: Option<Rc<DemandState>>,
     /// Identifies the injected completion retained by the executor for replay.
-    pub(crate) pending: Option<route::Erased<'d, kind::Recv>>,
+    pending: Option<route::Erased<'d, kind::Recv>>,
 }
 
-impl<'d, M> executor::raw::Layout<'d> for Host<'d, M>
-where
-    M: executor::raw::Layout<'d, Scope = PhantomData<route::KeyTag<0>>>,
-{
-    type Scope = M::Scope;
-    type ParkPlan = M::ParkPlan;
-}
-
-// SAFETY: lifecycle operations keep the same pinned application, admitted routes,
-// and native completion owners through replay and final reclamation.
-unsafe impl<'d, M> executor::raw::App<'d> for Host<'d, M>
-where
-    M: executor::raw::App<'d, Scope = PhantomData<route::KeyTag<0>>>,
-{
-    const ROUTES: settings::Routes = M::ROUTES;
-    const DISPATCH_ROUTES: settings::Routes = M::DISPATCH_ROUTES;
-    const WAKE_ROUTES: settings::Routes = M::WAKE_ROUTES;
-    const COORDS: usize = M::COORDS;
-    const PARK: bool = M::PARK;
-
-    fn census(app: Pin<&Self>, counts: &mut executor::raw::Census) -> Result<(), alloc::Overflow> {
-        M::census(app.project_ref().inner, counts)
-    }
-
-    unsafe fn sweep<'app, 'driver, 'turn>(
-        app: Pin<&'app mut Self>,
-        sweep: &mut schedule::raw::Sweep<
-            'driver,
-            'turn,
-            'd,
-            impl Report<Event = crate::common::Reported>,
-        >,
-    ) where
-        'd: 'driver + 'turn,
-    {
-        // SAFETY: the unchanged projection is the owner admitted by this census.
-        unsafe { M::sweep(app.project().inner, sweep) };
-    }
-
-    fn child(app: Pin<&mut Self>) -> Option<Pin<&mut impl executor::raw::App<'d>>> {
-        Some(app.project().inner)
-    }
-
-    unsafe fn activate<'app, 'driver, 'turn>(
-        app: Pin<&'app mut Self>,
-        target: route::Erased<'d, Any>,
-        turn: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
-    ) -> ControlFlow<()>
-    where
-        'd: 'driver + 'turn,
-    {
-        // SAFETY: this projection retains the same admitted wake route and owner.
-        unsafe { M::activate(app.project().inner, target, turn, &mut *driver) }
-    }
-
-    fn admit(app: Pin<&Self>, needs: &mut claim::Needs) -> Result<(), errors::Claim> {
-        M::admit(app.project_ref().inner, needs)
-    }
-
-    fn has_receiver(app: Pin<&Self>, route: route::Route) -> bool {
-        M::has_receiver(app.project_ref().inner, route)
-    }
-
-    fn progress<const STOP: bool>(
-        app: Pin<&Self>,
-        view: executor::raw::Progress<'_, '_, 'd>,
-        state: Option<&mut schedule::Waits<'d>>,
-    ) -> ControlFlow<()> {
-        M::progress::<STOP>(app.project_ref().inner, view, state)
-    }
-
-    fn dispatch<'event>(
-        owner: Pin<&mut Self>,
-        done: Dispatch<'event, 'd, Self::Scope>,
-        turn: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
-    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
-        let mut this = owner.project();
-        let (done, vacant) = done.into_event().take();
-        let mut selected = false;
-        let kind = done.into_kind();
-        if matches!(&kind, Kind::Connect(_))
-            && let Some(demand) = this.renewal.take()
-        {
-            let pending = demand.pending.replace(None);
-            let live = demand.live.replace(None);
-            demand.needed.set(false);
-            demand.withdrawn.set(false);
-            assert_ne!(turn.maint().remaining(), 0, "native admission maintenance");
-            {
-                let _share = turn.reborrow().maint().share::<{ schedule::LIMIT }>();
-                // SAFETY: the same pinned owner retains the undispatched native completion.
-                unsafe { M::park(this.inner.as_mut(), turn.reborrow(), &mut *driver) };
-            }
-            assert!(
-                demand.withdrawn.get(),
-                "withdrawal is reconciled before native admission"
-            );
-            demand.needed.set(true);
-            demand.pending.set(pending);
-            demand.live.set(live);
+impl Host<'_> {
+    pub fn install<M>(
+        inner: M,
+        state: Option<Rc<State>>,
+        renewal: Option<Rc<DemandState>>,
+    ) -> Driver<M, Self> {
+        Driver {
+            inner,
+            state: Self {
+                state,
+                renewal,
+                pending: None,
+            },
         }
-        let kind = match (kind, this.state.as_ref()) {
-            (Kind::RecvCancelled(done), Some(state))
-                if state.queued.hits() == 0 && this.pending.is_none() =>
-            {
-                state.cancelled_flow.set(Some(done.flow()));
-                *this.pending = Some(done.token());
-                selected = true;
-                #[repr(C)]
-                struct Entry<'d> {
-                    target: route::Erased<'d, kind::Recv>,
-                    item: Item<Errno>,
-                }
-                const {
+    }
+}
+
+impl<'d, M> Scenario<'d, M> for Host<'d>
+where
+    M: executor::raw::App<'d, Scope = PhantomData<route::KeyTag<0>>, ParkPlan = ()>,
+{
+    fn dispatch<'e>(
+        &mut self,
+        mut step: Step<'_, '_, 'd, M, impl Report<Event = Reported>>,
+        done: Dispatch<'e, 'd, M::Scope>,
+    ) -> ControlFlow<Dispatch<'e, 'd, M::Scope>> {
+        let turn = step.turn();
+        let (done, queued) = match (done.select(), self.state.as_deref()) {
+            (Selected::Connect(member), _) => {
+                if let Some(demand) = self.renewal.take() {
+                    let pending = demand.pending.replace(None);
+                    let live = demand.live.replace(None);
+                    demand.needed.set(false);
+                    demand.withdrawn.set(false);
+                    assert_ne!(turn.maint().remaining(), 0, "native admission maintenance");
+                    {
+                        let _share = turn.maint().share::<{ schedule::LIMIT }>();
+                        step.park();
+                    }
                     assert!(
-                        mem::size_of::<Entry<'d>>()
-                            == mem::size_of::<
-                                event::Entry<flight::Complete<'d>, kind::Recv, Item<Errno>>,
-                            >()
+                        demand.withdrawn.get(),
+                        "withdrawal is reconciled before native admission"
                     );
-                    assert!(
-                        mem::align_of::<Entry<'d>>()
-                            == mem::align_of::<
-                                event::Entry<flight::Complete<'d>, kind::Recv, Item<Errno>>,
-                            >()
-                    );
+                    demand.needed.set(true);
+                    demand.pending.set(pending);
+                    demand.live.set(live);
                 }
-                let (target, flow, ()) = done.into_batch();
-                let entry = ManuallyDrop::new(Entry {
-                    target,
-                    item: Item::new(flow, state.error),
-                });
-                // SAFETY: Entry retains the native target and flow in the canonical
-                // repr(C) layout. The zero-sized class marker adds no storage.
-                // ManuallyDrop transfers the initialized payload exactly once.
-                Kind::RecvFailed(unsafe {
-                    ptr::from_ref(&*entry)
-                        .cast::<event::Entry<flight::Complete<'d>, kind::Recv, Item<Errno>>>()
-                        .read()
-                })
+                (member.dispatch(), None)
             }
-            (Kind::RecvFailed(done), Some(state))
-                if state.queued.hits() == 0
+            (Selected::RecvCancelled(member), Some(state))
+                if state.queued.hits() == 0 && self.pending.is_none() =>
+            {
+                let done = member.get();
+                state.cancelled_flow.set(Some(done.flow()));
+                self.pending = Some(done.token());
+                (member.into_failed(state.error), Some(&state.queued))
+            }
+            (Selected::RecvFailed(member), Some(state)) => {
+                let done = member.get();
+                let replay = state.queued.hits() == 0
                     && done.flow() == Flow::Last
                     && *done.data() == state.error
-                    && this
+                    && self
                         .pending
-                        .is_some_and(|pending| pending.matches(done.token())) =>
-            {
-                selected = true;
-                Kind::RecvFailed(done)
+                        .is_some_and(|pending| pending.matches(done.token()));
+                (member.dispatch(), replay.then_some(&state.queued))
             }
-            (kind, _) => kind,
+            (other, _) => (other.dispatch(), None),
         };
-        const {
-            assert!(
-                mem::size_of::<Retained<'d, PhantomData<route::KeyTag<0>>>>()
-                    == mem::size_of::<event::raw::Completion<'d, flight::Complete<'d>>>()
-            );
-            assert!(
-                mem::align_of::<Retained<'d, PhantomData<route::KeyTag<0>>>>()
-                    == mem::align_of::<event::raw::Completion<'d, flight::Complete<'d>>>()
-            );
-        }
-        let event = ManuallyDrop::new(event::raw::Completion::from(kind));
-        // SAFETY: the input's fixed KeyTag<0> scope is preserved. Both replacements
-        // retain its native token and Flow; all other events remain unchanged.
-        // Retained is repr(C) with Event first and only a PhantomData tail.
-        // ManuallyDrop transfers that exact Event's destruction authority once.
-        let done = unsafe {
-            ptr::from_ref(&*event)
-                .cast::<Retained<'d, PhantomData<route::KeyTag<0>>>>()
-                .read()
-        }
-        .dispatch(vacant);
-        let result = M::dispatch(this.inner, done, turn, &mut *driver);
-        if selected
+        let result = step.dispatch(done);
+        if let Some(queued) = queued
             && result.is_continue()
-            && let Some(state) = this.state.as_ref()
         {
-            this.pending.take();
-            state.queued.hit();
+            self.pending.take();
+            queued.hit();
         }
         result
     }

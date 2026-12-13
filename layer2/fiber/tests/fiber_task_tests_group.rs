@@ -1,12 +1,9 @@
-use dope_test::{fibers::Harness, harness::Executor};
+use dope_test::{harness::Executor, turn::Harness};
 use std::{cell::Cell, mem::MaybeUninit, pin::Pin, rc::Rc};
 
 use dope::core::driver::{schedule::ready::Readiness, settings::Config};
-use dope::core::executor::task::{
-    Ready,
-    context::{Context, wake::RootWaker},
-};
 use dope::manifold::timing::Throughput;
+use dope_fiber::task::{Ready, context::Context, context::wake::RootWaker};
 use dope_test::{alloc, alloc::Tracker};
 use o3::{depot::array::Len, mem::slot::Vacant};
 
@@ -14,7 +11,7 @@ pub mod common;
 
 use core::array::from_fn;
 
-use dope::core::executor::task::group::Group;
+use dope_fiber::task::group::Group;
 
 use crate::common::schedule::tasks::fixtures::*;
 
@@ -32,36 +29,19 @@ fn self_wake_waits_for_turn() {
             let target = root.target();
             let polls = Rc::new(Cell::new(0));
             let mut storage = MaybeUninit::uninit();
-            let group = Group::try_with(
+            let mut group = Group::try_with(
                 Vacant::new(&mut storage),
                 RootWaker::from(target),
                 [SelfWake(Rc::clone(&polls))],
-            );
-            let mut group = group.expect("group domain");
+            )
+            .expect("group domain");
             let mut group = Pin::new(group.get_mut());
-
-            {
-                let mut context = Context::new(target, turn.turn().app(), &mut *driver);
-                let mut output = MaybeUninit::uninit();
-                let mut drain = group
-                    .as_mut()
-                    .drive_ready(&mut context, Vacant::new(&mut output));
-                assert!(drain.next().is_none());
-                let (report, _) = drain.finish();
-                assert!(report.error.is_none() && report.completed() == Len::ZERO);
-                drop(report);
-                assert_eq!(polls.get(), 1);
-                let _ = root.take();
-                let mut output = MaybeUninit::uninit();
-                let mut drain = group
-                    .as_mut()
-                    .drive_ready(&mut context, Vacant::new(&mut output));
-                assert!(drain.next().is_none());
-                let (report, _) = drain.finish();
-                assert!(report.error.is_none() && report.completed() == Len::ZERO);
-                drop(report);
-                assert_eq!(polls.get(), 2);
-            };
+            let mut context = Context::new(target, turn.turn().app(), driver);
+            group.as_mut().assert_empty(&mut context);
+            assert_eq!(polls.get(), 1);
+            let _ = root.take();
+            group.as_mut().assert_empty(&mut context);
+            assert_eq!(polls.get(), 2);
         })
         .expect("native lifecycle");
 }
@@ -81,51 +61,30 @@ fn polls_ready_members() {
             let wake1 = Rc::new(Cell::new(None));
             let wake2 = Rc::new(Cell::new(None));
             let mut storage = MaybeUninit::uninit();
-            let group = Group::<WakeProbe<'_>, 2>::try_new(Vacant::new(&mut storage), parent);
-            let mut group = (group).expect("group allocation");
+            let mut group = Group::<_, 2>::try_new(Vacant::new(&mut storage), parent)
+                .expect("group allocation");
             let mut group = Pin::new(group.get_mut());
-            {
-                Tracker::no_alloc(|| {
-                    for (polls, wake) in [(&polls1, &wake1), (&polls2, &wake2)] {
-                        group
-                            .as_mut()
-                            .vacant()
-                            .expect("group vacancy")
-                            .insert(WakeProbe {
-                                polls: Rc::clone(polls),
-                                wake: Rc::clone(wake),
-                            });
-                    }
-                });
-                assert_eq!((polls1.get(), polls2.get()), (0, 0));
-                assert!(matches!(root.take(), Readiness::Ready));
-
-                {
-                    let mut context = Context::new(target, turn.turn().app(), &mut *driver);
-                    let mut output = MaybeUninit::uninit();
-                    let mut drain = group
+            Tracker::no_alloc(|| {
+                for (polls, wake) in [(&polls1, &wake1), (&polls2, &wake2)] {
+                    group
                         .as_mut()
-                        .drive_ready(&mut context, Vacant::new(&mut output));
-                    assert!(drain.next().is_none());
-                    let (report, _) = drain.finish();
-                    assert!(report.error.is_none() && report.completed() == Len::ZERO);
-                    drop(report);
-                    assert_eq!((polls1.get(), polls2.get()), (1, 1));
-                    let wake = wake1.take();
-                    let wake = (wake).expect("first wake");
-                    wake.wake();
-                    let _ = root.take();
-                    let mut output = MaybeUninit::uninit();
-                    let mut drain = group
-                        .as_mut()
-                        .drive_ready(&mut context, Vacant::new(&mut output));
-                    assert!(drain.next().is_none());
-                    let (report, _) = drain.finish();
-                    assert!(report.error.is_none() && report.completed() == Len::ZERO);
-                    drop(report);
-                    assert_eq!((polls1.get(), polls2.get()), (2, 1));
-                };
-            }
+                        .vacant()
+                        .expect("group vacancy")
+                        .insert(WakeProbe {
+                            polls: Rc::clone(polls),
+                            wake: Rc::clone(wake),
+                        });
+                }
+            });
+            assert_eq!((polls1.get(), polls2.get()), (0, 0));
+            assert!(matches!(root.take(), Readiness::Ready));
+            let mut context = Context::new(target, turn.turn().app(), driver);
+            group.as_mut().assert_empty(&mut context);
+            assert_eq!((polls1.get(), polls2.get()), (1, 1));
+            wake1.take().expect("first wake").wake();
+            let _ = root.take();
+            group.as_mut().assert_empty(&mut context);
+            assert_eq!((polls1.get(), polls2.get()), (2, 1));
         })
         .expect("native lifecycle");
 }
@@ -140,97 +99,63 @@ fn stale_wake_misses_reuse() {
             let root = Harness::try_root(driver.driver_ref()).expect("ready slot");
             let target = root.target();
             let parent = RootWaker::from(target);
-            let stale = Rc::new(Cell::new(None));
-            let drops = Rc::new(Cell::new(0));
-            let polls1 = Rc::new(Cell::new(0));
+            let first = Capture::default();
+            let second = Capture::default();
+            let ready = Cell::new(true);
             let mut storage = MaybeUninit::uninit();
-            let group = Group::try_with(
+            let mut group = Group::try_with(
                 Vacant::new(&mut storage),
                 parent,
                 [CaptureReady {
-                    wake: Rc::clone(&stale),
-                    drops: Rc::clone(&drops),
-                    polls: Rc::clone(&polls1),
-                    ready: Rc::new(Cell::new(true)),
+                    state: &first,
+                    ready: &ready,
                     output: 7,
                 }],
-            );
-            let mut group = group.expect("group allocation");
+            )
+            .expect("group allocation");
             let mut group = Pin::new(group.get_mut());
+            let mut context = Context::new(target, turn.turn().app(), driver);
             {
-                let mut context = Context::new(target, turn.turn().app(), &mut *driver);
-                let mut output = None;
                 let mut state = MaybeUninit::uninit();
                 let mut drain = group
                     .as_mut()
                     .drive_ready(&mut context, Vacant::new(&mut state));
-                for value in drain.by_ref() {
-                    assert_eq!(drops.get(), 1);
-                    output = Some(value);
-                }
+                assert_eq!(drain.next(), Some(7));
+                assert_eq!(first.drops.get(), 1);
+                assert!(drain.next().is_none());
                 let (report, _) = drain.finish();
                 assert!(report.error.is_none() && report.completed() == Len::exact::<1>());
-                drop(report);
-                assert_eq!(output, Some(7));
-                assert!(group.len() == Len::ZERO);
-                let stale = stale.take();
-                let stale = (stale).expect("stale child wake");
-
-                let current = Rc::new(Cell::new(None));
-                let drops2 = Rc::new(Cell::new(0));
-                let polls2 = Rc::new(Cell::new(0));
-                let ready2 = Rc::new(Cell::new(false));
-                let vacant = group.as_mut().vacant();
-                let vacant = (vacant).expect("replacement group vacancy");
-                vacant.insert(CaptureReady {
-                    wake: Rc::clone(&current),
-                    drops: Rc::clone(&drops2),
-                    polls: Rc::clone(&polls2),
-                    ready: Rc::clone(&ready2),
+            }
+            assert!(group.len() == Len::ZERO);
+            let stale = first.wake.take().expect("stale child wake");
+            ready.set(false);
+            group
+                .as_mut()
+                .vacant()
+                .expect("replacement group vacancy")
+                .insert(CaptureReady {
+                    state: &second,
+                    ready: &ready,
                     output: 9,
                 });
-                let mut output = MaybeUninit::uninit();
-                let mut drain = group
-                    .as_mut()
-                    .drive_ready(&mut context, Vacant::new(&mut output));
-                assert!(drain.next().is_none());
-                let (report, _) = drain.finish();
-                assert!(report.error.is_none() && report.completed() == Len::ZERO);
-                drop(report);
-                assert_eq!(polls2.get(), 1);
-                assert_eq!(drops2.get(), 0);
-
-                stale.wake();
-                let _ = root.take();
-                let mut output = MaybeUninit::uninit();
-                let mut drain = group
-                    .as_mut()
-                    .drive_ready(&mut context, Vacant::new(&mut output));
-                assert!(drain.next().is_none());
-                let (report, _) = drain.finish();
-                assert!(report.error.is_none() && report.completed() == Len::ZERO);
-                drop(report);
-                assert_eq!(polls2.get(), 1);
-
-                ready2.set(true);
-                let current = current.take();
-                let current = (current).expect("replacement child wake");
-                current.wake();
-                let _ = root.take();
-                let mut next = None;
-                let mut state = MaybeUninit::uninit();
-                let mut drain = group
-                    .as_mut()
-                    .drive_ready(&mut context, Vacant::new(&mut state));
-                for value in drain.by_ref() {
-                    next = Some(value);
-                }
-                let (report, _) = drain.finish();
-                assert!(report.error.is_none() && report.completed() == Len::exact::<1>());
-                drop(report);
-                assert_eq!(next, Some(9));
-                assert_eq!(drops2.get(), 1);
-            };
+            group.as_mut().assert_empty(&mut context);
+            assert_eq!((second.polls.get(), second.drops.get()), (1, 0));
+            stale.wake();
+            let _ = root.take();
+            group.as_mut().assert_empty(&mut context);
+            assert_eq!(second.polls.get(), 1);
+            ready.set(true);
+            second.wake.take().expect("replacement child wake").wake();
+            let _ = root.take();
+            let mut state = MaybeUninit::uninit();
+            let mut drain = group
+                .as_mut()
+                .drive_ready(&mut context, Vacant::new(&mut state));
+            assert!(drain.by_ref().eq([9]));
+            let (report, _) = drain.finish();
+            assert!(report.error.is_none() && report.completed() == Len::exact::<1>());
+            drop(report);
+            assert_eq!(second.drops.get(), 1);
         })
         .expect("native lifecycle");
 }
@@ -246,55 +171,39 @@ fn hot_path_allocates_none() {
             let target = root.target();
             let parent = RootWaker::from(target);
             let mut storage = MaybeUninit::uninit();
-            let measured = Tracker::begin();
-            let group = Group::<Ready<usize>, 16>::try_with(
-                Vacant::new(&mut storage),
-                parent,
-                from_fn(Ready::new),
-            );
-            let usage = measured.finish();
-            assert_eq!((usage.allocations, usage.allocated_bytes), (0, 0));
-            let mut group = group.expect("inline group allocation");
+            let mut group = Tracker::no_alloc(|| {
+                Group::<Ready<usize>, 16>::try_with(
+                    Vacant::new(&mut storage),
+                    parent,
+                    from_fn(Ready::new),
+                )
+            })
+            .expect("inline group allocation");
             let mut group = Pin::new(group.get_mut());
             assert!(group.len() == Len::MAX);
             assert!(group.is_ready());
             assert!(group.as_mut().vacant().is_none());
             assert!(matches!(root.take(), Readiness::Ready));
-            let mut next = 0;
-
-            let (allocs, bytes) = {
-                let mut context = Context::new(target, turn.turn().app(), &mut *driver);
-                Tracker::during(|| {
+            let mut context = Context::new(target, turn.turn().app(), driver);
+            Tracker::no_alloc(|| {
+                for (expected, count) in [(0..16, Len::MAX), (16..17, Len::exact::<1>())] {
+                    if expected.start == 16 {
+                        assert!(group.len() == Len::ZERO);
+                        group
+                            .as_mut()
+                            .vacant()
+                            .expect("reused group vacancy")
+                            .insert(Ready::new(16));
+                    }
                     let mut output = MaybeUninit::uninit();
                     let mut drain = group
                         .as_mut()
                         .drive_ready(&mut context, Vacant::new(&mut output));
-                    for value in drain.by_ref() {
-                        assert_eq!(value, next);
-                        next += 1;
-                    }
+                    assert!(drain.by_ref().eq(expected));
                     let (report, _) = drain.finish();
-                    assert!(report.error.is_none() && report.completed() == Len::MAX);
-                    drop(report);
-                    assert!(group.len() == Len::ZERO);
-                    let vacant = group.as_mut().vacant();
-                    let vacant = (vacant).expect("reused group vacancy");
-                    vacant.insert(Ready::new(16));
-                    let mut output = MaybeUninit::uninit();
-                    let mut drain = group
-                        .as_mut()
-                        .drive_ready(&mut context, Vacant::new(&mut output));
-                    for value in drain.by_ref() {
-                        assert_eq!(value, next);
-                        next += 1;
-                    }
-                    let (report, _) = drain.finish();
-                    assert!(report.error.is_none() && report.completed() == Len::exact::<1>());
-                    drop(report);
-                })
-            };
-            assert_eq!((allocs, bytes), (0, 0));
-            assert_eq!(next, 17);
+                    assert!(report.error.is_none() && report.completed() == count);
+                }
+            });
         })
         .expect("native lifecycle");
 }

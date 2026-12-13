@@ -1,70 +1,39 @@
-use crate::driver::life::finish;
-mod complete;
-mod echo;
 pub mod raw;
-pub mod storage;
+mod sealed;
+
 use std::{marker, mem};
 
-pub use complete::Complete;
-
-/// A native socket submission borrowing the inputs it captures.
-pub struct Submission<'a, 'd, Tag, C = <Tag as route::Tag>::Class>
-where
-    Tag: route::Tag,
-    C: Class,
-{
-    raw: <Backend as admit::Native>::Request<'a>,
-    target: route::Operation<'d, Tag, C>,
-}
-
-impl<'a, 'd, Tag, C> Submission<'a, 'd, Tag, C>
-where
-    Tag: route::Tag,
-    C: Class,
-{
-    pub(crate) fn bind(
-        raw: <Backend as admit::Native>::Request<'a>,
-        target: route::Operation<'d, Tag, C>,
-    ) -> Self {
-        Self { raw, target }
-    }
-}
 use dope_sys::{
     engine::admit,
-    io::reactor::event::{
-        self, Report, fault,
-        kind::{self, Native},
+    io::{
+        reactor::event::{
+            Report,
+            kind::{self, Native},
+        },
+        socket::addr,
     },
-    io::socket::Create,
-    kernel,
-    table::token::host,
 };
-pub use echo::Echo;
-use o3::base::num::Epoch;
+use o3::{
+    base::{cell::region, num::Epoch},
+    depot::arena::flight,
+};
 use route::table;
+pub use sealed::echo::Echo;
+pub(crate) use sealed::{Complete, Terminal};
 use table::conn;
 
 use crate::driver::{
     self,
+    life::{self, finish},
+    retained::{Authority, Path},
     route::{
         self,
-        indices::{SlotIndex, SlotOverflow},
+        indices::SlotIndex,
         kind::{Any, Class, Code, Kind},
     },
 };
 
-use crate::{
-    Backend,
-    driver::{
-        receive,
-        result::poll::{self, fault::Observation},
-    },
-    io::{
-        event::net::accept,
-        fd::handles,
-        transfer::{Len, NonZero},
-    },
-};
+use crate::ring::sealed::Receipt;
 
 pub(crate) const INDEX_BITS: u32 = route::SLOT_BITS;
 pub(crate) const GENERATION_BITS: u32 = 32;
@@ -111,8 +80,59 @@ impl Target {
     }
 }
 
-#[repr(transparent)]
-pub struct Arena(storage::Flights<Target, INDEX_BITS, GENERATION_BITS>);
+type Vacant<'s, 'd, B> = flight::Vacant<'s, 'd, Path, Target, INDEX_BITS, GENERATION_BITS, B>;
+type Reserved<'q, 'd> = flight::Reserved<'q, 'd, Path, Target, INDEX_BITS, GENERATION_BITS>;
+type Bound<'d, const LAST: bool> =
+    flight::Complete<'d, Path, Target, INDEX_BITS, GENERATION_BITS, LAST>;
+type Cells<'d, B> = flight::Backing<'d, Path, Target, INDEX_BITS, GENERATION_BITS, B>;
+type Grant<'s, 'd, B, J> = flight::Place<'s, 'd, Path, Target, INDEX_BITS, GENERATION_BITS, B, J>;
+type Ready<'s, 'q, 'd, B, J> =
+    flight::Staged<'s, 'q, 'd, Path, Target, INDEX_BITS, GENERATION_BITS, B, J>;
+type Retire<'s, 'd, B> = flight::Retire<'s, 'd, Path, Target, INDEX_BITS, GENERATION_BITS, B>;
+type Slots<'d, B = ()> = flight::Slots<'d, Path, Target, INDEX_BITS, GENERATION_BITS, B>;
+pub(crate) struct Arena(flight::Store<Target, INDEX_BITS, GENERATION_BITS>);
+
+impl Arena {
+    pub(in crate::driver) fn new() -> Self {
+        Self(flight::Store::new())
+    }
+}
+type Wire = flight::Wire<Target, INDEX_BITS, GENERATION_BITS>;
+type Seed<'d> = region::Token<region::Identity<'d, 0, Path>>;
+pub struct Stopped<'q, 'd>(flight::Stopped<'q, 'd, Path, Target, INDEX_BITS, GENERATION_BITS>);
+
+pub(crate) struct Installed<'d> {
+    pub(super) authority: Authority,
+    builder: flight::Builder<'d, Path, Target, INDEX_BITS, GENERATION_BITS>,
+    pub(super) port: flight::Port<
+        'd,
+        Path,
+        Target,
+        INDEX_BITS,
+        GENERATION_BITS,
+        Receipt<'d>,
+        life::Quiescent<'d>,
+    >,
+}
+
+impl<'d> Installed<'d> {
+    pub(in crate::driver) fn new(arena: &'d mut Arena, seed: Seed<'d>, host: Authority) -> Self {
+        let (builder, port) = arena.0.begin(seed);
+        Self {
+            builder,
+            port,
+            authority: host,
+        }
+    }
+
+    pub(crate) fn is_pending(&self) -> bool {
+        self.builder.drain().is_pending()
+    }
+
+    pub(in crate::driver) fn stop(&mut self, proof: life::Quiescent<'d>) -> Stopped<'_, 'd> {
+        Stopped(self.port.stop(&self.builder.drain(), proof))
+    }
+}
 
 /// Exact kernel-flight capacity derived from an existing typed resource bound.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -238,97 +258,61 @@ impl<Tags, const GROUPS: usize, B> Need<Tags, GROUPS, B> {
 }
 
 #[must_use = "prepared flight slots must be committed"]
-pub struct Prepared<'a, 'd, Tags, const GROUPS: usize = 1, B = ()> {
-    prepared: storage::Prepared<'a, 'd, Target, INDEX_BITS, GENERATION_BITS, GROUPS, B>,
+pub struct Prepared<'a, 'd, Tags, const GROUPS: usize = 1, B: 'd = ()> {
+    prepared: flight::Prepared<'a, 'd, Path, Target, INDEX_BITS, GENERATION_BITS, GROUPS, B>,
     driver: driver::Invariant<'d>,
     tags: marker::PhantomData<Tags>,
-}
-
-#[must_use = "a reserved flight must be committed or released"]
-#[repr(transparent)]
-pub(crate) struct Reserved<'d, C: Class = Any> {
-    reservation: storage::Reserved<'d, Target, INDEX_BITS, GENERATION_BITS>,
-    driver: driver::Invariant<'d>,
-    class: marker::PhantomData<C>,
 }
 
 /// Exact kernel-flight authority bound invariantly to its driver.
 /// Dropping this owner preserves any pending native completion.
 #[must_use = "a live flight must reach terminal completion or quiescence"]
 #[repr(transparent)]
-pub struct Flight<'d, C: Class = Any> {
-    flight: storage::Lease<'d, Target, INDEX_BITS, GENERATION_BITS>,
+pub struct Flight<'d, C: Class = Any, B: Copy + 'd = ()> {
+    flight: flight::Ticket<'d, Path, Target, INDEX_BITS, GENERATION_BITS, B>,
     driver: driver::Invariant<'d>,
     class: marker::PhantomData<C>,
 }
 
-impl Arena {
-    pub(crate) fn new() -> Self {
-        Self(storage::Flights::new())
-    }
-
-    pub(in crate::driver) fn finish(&self) {
-        self.0.finish();
+impl<'d, Tag: route::Tag, B: Copy> Prepared<'_, 'd, Tag, 1, B> {
+    pub fn slots(self) -> raw::Slots<'d, Tag, B> {
+        raw::Slots::new(self.prepared.output(), self.driver)
     }
 }
 
-impl<'d, Tags, const GROUPS: usize, B> Prepared<'_, 'd, Tags, GROUPS, B> {
-    fn commit(
-        self,
-    ) -> (
-        [storage::raw::Slots<'d, Target, INDEX_BITS, GENERATION_BITS>; GROUPS],
-        driver::Invariant<'d>,
-    ) {
-        let Self {
-            prepared,
-            driver,
-            tags: marker::PhantomData,
-        } = self;
-        let slots = prepared.groups();
-        (slots, driver)
-    }
-}
-
-impl<'d, Tag: route::Tag> Prepared<'_, 'd, Tag> {
-    pub fn slots(self) -> raw::Slots<'d, Tag> {
-        let ([slots], driver) = self.commit();
-        raw::Slots::new(slots, driver)
-    }
-}
-
-impl<'d, A: route::Tag, B: route::Tag> Prepared<'_, 'd, (A, B), 2> {
-    pub fn slots(self) -> (raw::Slots<'d, A>, raw::Slots<'d, B>) {
-        let ([first, second], driver) = self.commit();
+impl<'d, A: route::Tag, C: route::Tag, B: Copy> Prepared<'_, 'd, (A, C), 2, B> {
+    pub fn slots(self) -> (raw::Slots<'d, A>, raw::Slots<'d, C, B>) {
+        let (first, second) = self.prepared.outputs();
         (
-            raw::Slots::new(first, driver),
-            raw::Slots::new(second, driver),
+            raw::Slots::new(first, self.driver),
+            raw::Slots::new(second, self.driver),
         )
     }
 }
 
 impl<'d, A: route::Tag, B: route::Tag, C: route::Tag> Prepared<'_, 'd, (A, B, C), 3> {
     pub fn slots(self) -> (raw::Slots<'d, A>, raw::Slots<'d, B>, raw::Slots<'d, C>) {
-        let ([first, second, third], driver) = self.commit();
+        let [first, second, third] = self.prepared.groups();
         (
-            raw::Slots::new(first, driver),
-            raw::Slots::new(second, driver),
-            raw::Slots::new(third, driver),
+            raw::Slots::new(first, self.driver),
+            raw::Slots::new(second, self.driver),
+            raw::Slots::new(third, self.driver),
         )
     }
 }
 
 impl<'d, A: route::Tag, C: route::Tag, B> Prepared<'_, 'd, (A, C), 2, B> {
     pub fn split(self) -> (raw::Slots<'d, A>, raw::Backing<'d, C, B>) {
-        let ([first, second], driver) = self.commit();
+        let (first, second) = self.prepared.split();
         (
-            raw::Slots::new(first, driver),
-            raw::Backing::new(second, driver),
+            raw::Slots::new(first, self.driver),
+            raw::Backing::new(second),
         )
     }
 }
 
-impl<'d, C: Class> From<Reserved<'d, C>> for Flight<'d, C> {
-    fn from(reserved: Reserved<'d, C>) -> Self {
+impl<'d, C: Class> From<raw::Reserved<'_, 'd, C>> for Flight<'d, C> {
+    fn from(reserved: raw::Reserved<'_, 'd, C>) -> Self {
         Self {
             flight: reserved.reservation.commit(),
             driver: reserved.driver,
@@ -337,60 +321,17 @@ impl<'d, C: Class> From<Reserved<'d, C>> for Flight<'d, C> {
     }
 }
 
-impl host::raw::Drain for Arena {
-    type Driver<'d> = driver::Reference<'d>;
-    type Key = Echo;
-    type Flight<'d> = Complete<'d>;
-    type Fault = fault::Fault<
-        Observation,
-        fault::Subject<route::Token, route::Control, fault::Echo<Echo>, SlotIndex>,
-        fault::Violation<
-            receive::Selection,
-            fault::Echo<Echo>,
-            Len,
-            NonZero,
-            <Backend as kernel::Source>::Returned,
-            SlotIndex,
-            SlotOverflow,
-            table::Capacity,
-            handles::Retirement,
-        >,
-    >;
-    type Reported = event::Reclaimed<
-        Self::Fault,
-        poll::Cause,
-        crate::CancelRejection,
-        route::Token,
-        handles::PhysicalSlot,
-        accept::Failure,
-        fault::Echo<Echo>,
-        Len,
-        poll::Missing,
-        handles::Reclaimed,
-        Create,
-    >;
-
-    unsafe fn bind<'d>(&'d self, key: Echo, driver: &Self::Driver<'d>) -> Option<Self::Flight<'d>> {
-        let bound = self.0.drain().bind(key.into_inner())?;
-        Some(Complete {
-            echo: key,
-            completion: bound,
-            driver: driver.brand,
-        })
-    }
-
-    fn is_pending(&self) -> bool {
-        self.0.is_pending()
-    }
-}
-
-impl<'d, C: Class> Flight<'d, C> {
+impl<'d, C: Class, B: Copy> Flight<'d, C, B> {
     pub(crate) fn is_pending(&self) -> bool {
         self.flight.is_pending()
     }
 
+    pub(in crate::driver) fn native(&self) -> Native {
+        self.flight.value().kind
+    }
+
     pub(crate) fn key(&self) -> Echo {
-        Echo::from_inner(self.flight.echo())
+        Echo::from_inner(self.flight.wire())
     }
 
     pub fn target(&self) -> route::Erased<'d, C> {
@@ -410,7 +351,20 @@ impl<'d, C: Class> Flight<'d, C> {
     }
 }
 
+impl<'d> Flight<'d, kind::Accept, addr::Storage> {
+    pub(super) fn take<'a, Tag: route::Tag<Class = kind::Accept>>(
+        self,
+        slots: &'a mut raw::Slots<'d, Tag, addr::Storage>,
+    ) -> Result<&'a addr::Storage, Self> {
+        match slots.slots.take(self.flight) {
+            Ok(peer) => Ok(peer),
+            Err(flight) => Err(Self { flight, ..self }),
+        }
+    }
+}
+
 const _: () = {
+    assert!(mem::size_of::<Installed<'static>>() == mem::size_of::<usize>());
     assert!(mem::size_of::<Arena>() == 4 * mem::size_of::<usize>());
     assert!(mem::align_of::<Arena>() == mem::align_of::<usize>());
     assert!(mem::size_of::<Target>() == mem::size_of::<route::Token>());
@@ -418,34 +372,18 @@ const _: () = {
     assert!(mem::size_of::<Echo>() == mem::size_of::<usize>());
     assert!(mem::size_of::<Flight<'static>>() == mem::size_of::<usize>());
     assert!(mem::size_of::<Option<Flight<'static>>>() == mem::size_of::<usize>());
-    assert!(mem::size_of::<Reserved<'static>>() == mem::size_of::<usize>());
+    assert!(mem::size_of::<raw::Reserved<'static, 'static>>() == mem::size_of::<usize>());
+    assert!(mem::align_of::<raw::Reserved<'static, 'static>>() == mem::align_of::<usize>());
     assert!(mem::size_of::<Complete<'static>>() == 2 * mem::size_of::<usize>());
     assert!(mem::size_of::<raw::Slots<'static, route::KeyTag<1>>>() == mem::size_of::<usize>());
 };
 
-impl<'d, C: Class> Flight<'d, C> {
+impl<'d, C: Class, B: Copy> Flight<'d, C, B> {
     /// Submits cancellation for this exact flight without releasing its owners.
     pub fn try_cancel(
-        &mut self,
+        &self,
         driver: &mut driver::Local<'d>,
     ) -> Result<admit::Cancelled, admit::Error<crate::CancelRejection>> {
-        let echo = self.key();
-        let pending = self.is_pending();
-        match C::KIND {
-            Kind::Accept => driver.cancel::<0>(echo, pending, None),
-            Kind::Recv => driver.cancel::<1>(echo, pending, None),
-            Kind::Send | Kind::Connect => driver.cancel::<2>(echo, pending, None),
-            Kind::Unspecified
-            | Kind::Socket
-            | Kind::Shutdown
-            | Kind::Open
-            | Kind::Poll
-            | Kind::OneShot
-            | Kind::TaskQueue
-            | Kind::Tuning
-            | Kind::Write
-            | Kind::Read
-            | Kind::Sync => driver.cancel::<3>(echo, pending, None),
-        }
+        driver.cancel(self, None)
     }
 }

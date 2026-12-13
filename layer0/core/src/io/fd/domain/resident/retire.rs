@@ -17,12 +17,6 @@ pub(in crate::io::fd::domain) struct Retirement {
     pub(super) generation: num::Generation,
 }
 
-#[repr(u8)]
-pub(in crate::io::fd::domain) enum Reuse {
-    Reusable,
-    Exhausted,
-}
-
 #[must_use = "a validated descriptor release must settle or enqueue its registry entry"]
 pub(in crate::io::fd::domain) struct Release<'a> {
     store: &'a resident::Store,
@@ -57,7 +51,6 @@ const _: () = {
     assert!(SIDE_BIT as u64 == route::SLOT_MASK + 1);
     assert!(mem::size_of::<resident::Phase>() == mem::size_of::<u8>());
     assert!(mem::size_of::<Retirement>() == mem::size_of::<u64>());
-    assert!(mem::size_of::<Reuse>() == mem::size_of::<u8>());
 };
 
 impl Retirement {

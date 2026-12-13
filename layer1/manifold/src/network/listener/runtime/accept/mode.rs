@@ -9,8 +9,7 @@ use dope_core::driver::{
     route::{self, Identity, indices},
 };
 use o3::{
-    alloc,
-    alloc::BoxSliceExt as _,
+    alloc::{self, array},
     base::num::{Step, bounded},
     depot::capacity,
 };
@@ -124,13 +123,18 @@ impl<'d, ID: Identity> Lanes<'d, ID> {
     ) -> Result<Self, alloc::Error> {
         let len = usize::from(cap);
         let mut cursor = LaneId::FIRST;
-        let lanes = Box::try_init(len, || {
+        let mut fill = array::raw::Fill::new(array::raw::Block::try_new(len, ())?);
+        let lanes = loop {
+            let vacant = match fill.next() {
+                ControlFlow::Break(full) => break full.into_boxed(),
+                ControlFlow::Continue(vacant) => vacant,
+            };
             let lane = cursor;
             if let Some(next) = lane.next() {
                 cursor = next;
             }
-            Lane::new(routes.bind(edge.slot(), lane.0))
-        })?;
+            fill = vacant.insert(Lane::new(routes.bind(edge.slot(), lane.0)));
+        };
         Ok(Self {
             entries: Slots::new(lanes),
             cursor: LaneId::FIRST,
@@ -139,7 +143,7 @@ impl<'d, ID: Identity> Lanes<'d, ID> {
     }
 }
 
-impl<'d, ID: Identity> accept::raw::Control<'d, <ID as route::Materialize<Accept>>::With>
+impl<'d, ID: Identity> accept::Control<'d, <ID as route::Materialize<Accept>>::With>
     for Multi<'d, ID>
 {
     fn is_stopped(&self) -> bool {
@@ -186,7 +190,7 @@ impl<'d, ID: Identity> accept::raw::Control<'d, <ID as route::Materialize<Accept
     }
 }
 
-impl<'d, ID: Identity> accept::raw::Control<'d, <ID as route::Materialize<Accept>>::With>
+impl<'d, ID: Identity> accept::Control<'d, <ID as route::Materialize<Accept>>::With>
     for Lanes<'d, ID>
 {
     fn is_stopped(&self) -> bool {
@@ -232,7 +236,7 @@ impl<'d, ID: Identity> accept::raw::Control<'d, <ID as route::Materialize<Accept
     }
 }
 
-impl<'d, ID: Identity> accept::raw::Control<'d, <ID as route::Materialize<Accept>>::With>
+impl<'d, ID: Identity> accept::Control<'d, <ID as route::Materialize<Accept>>::With>
     for Mode<'d, ID>
 {
     fn is_stopped(&self) -> bool {

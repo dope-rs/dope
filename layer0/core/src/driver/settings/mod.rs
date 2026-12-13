@@ -3,7 +3,8 @@ use std::num;
 pub use config::Config;
 pub(crate) use config::plan::{Plan, Ready};
 use demands::slots;
-use o3::{base::num::bounded, depot, depot::capacity};
+use dope_sys::memory;
+use o3::{base::num::bounded, depot::capacity};
 pub use receive::Receive;
 pub use resource::Resource;
 pub use routes::Routes;
@@ -83,24 +84,19 @@ pub trait Profile {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(transparent)]
-pub struct Buffers(num::NonZero<u16>);
+pub struct Buffers(memory::Entries);
 
 impl Buffers {
-    const MAX: u32 = 32_768;
-
     const fn fixed<const COUNT: u16>() -> Self {
-        const {
-            assert!(COUNT >= 2 && COUNT as u32 <= Self::MAX);
-            Self(num::NonZero::<u16>::MIN.saturating_add(COUNT - 1))
-        }
+        Self(memory::Entries::fixed::<COUNT>())
     }
 
     pub const fn into_nonzero(self) -> num::NonZero<u16> {
-        self.0
+        self.0.nonzero()
     }
 
     pub(crate) const fn get(self) -> u16 {
-        self.0.get()
+        self.0.nonzero().get()
     }
 }
 
@@ -108,16 +104,13 @@ impl TryFrom<u32> for Buffers {
     type Error = errors::Config;
 
     fn try_from(entries: u32) -> Result<Self, Self::Error> {
-        if !(2..=Self::MAX).contains(&entries) {
-            return Err(errors::Config::ReceiveEntriesOutOfRange {
+        memory::Entries::new(entries)
+            .map(Self)
+            .ok_or(errors::Config::ReceiveEntriesOutOfRange {
                 actual: entries,
                 minimum: 2,
-                maximum: Self::MAX,
-            });
-        }
-        Ok(Self(
-            num::NonZero::<u16>::MIN.saturating_add(entries as u16 - 1),
-        ))
+                maximum: memory::Entries::MAX,
+            })
     }
 }
 
@@ -140,7 +133,7 @@ impl QueueLayout {
             assert!(COMPLETIONS >= SUBMISSIONS);
             QueueLayout {
                 submissions: Submission(bounded::raw::U32::clamp(SUBMISSIONS as usize)),
-                completions: Completion(bounded::raw::U32::clamp(COMPLETIONS as usize)),
+                completions: Completion::exact::<COMPLETIONS>(),
             }
         }
     }
@@ -160,11 +153,11 @@ impl QueueLayout {
             .into());
         }
 
-        let complete = self.completions().max(submit);
+        let submit = bounded::raw::U32::clamp(submit as usize);
 
         Ok(Self {
-            submissions: Submission(bounded::raw::U32::clamp(submit as usize)),
-            completions: Completion(bounded::raw::U32::clamp(complete as usize)),
+            submissions: Submission(submit),
+            completions: self.completions.max(submit.widen()),
         })
     }
 
@@ -204,9 +197,11 @@ impl FileSlots {
     ///
     ///
     pub const fn fixed<const ACCEPT: u32, const OUTBOUND: u32>() -> Self {
-        const { assert!(OUTBOUND != 0) };
         const {
-            match Self::try_new(ACCEPT, OUTBOUND) {
+            match Self::try_new(
+                ACCEPT,
+                bounded::raw::NonZeroU32::<1, MAX_FILE_CAPACITY>::exact::<OUTBOUND>().get(),
+            ) {
                 Ok(slots) => slots,
                 Err(_) => panic!("capacity"),
             }
@@ -257,8 +252,8 @@ impl FileSlots {
         Some(SlotIndex::from_field(u64::from(span.get())))
     }
 
-    pub(crate) const fn bound(self) -> bounded::raw::U32<1, MAX_FILE_CAPACITY> {
-        self.table.into_u32()
+    pub(crate) const fn bound(self) -> bounded::raw::NonZeroU32<1, MAX_FILE_CAPACITY> {
+        self.table
     }
 }
 
@@ -272,15 +267,7 @@ impl Submission {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[repr(transparent)]
-pub(crate) struct Completion(pub(crate) bounded::raw::U32<1, MAX_COMPLETION_CAPACITY>);
-
-impl Completion {
-    pub(crate) const fn get(self) -> u32 {
-        self.0.get()
-    }
-}
+type Completion = bounded::raw::U32<1, MAX_COMPLETION_CAPACITY>;
 
 const _: () = {
     assert!(std::mem::size_of::<Completion>() == std::mem::size_of::<u32>());
@@ -290,15 +277,6 @@ const _: () = {
 impl From<FileSlots> for (table::Capacity, table::Capacity) {
     fn from(layout: FileSlots) -> Self {
         (layout.capacity(), layout.accept)
-    }
-}
-
-// SAFETY: Completion retains one immutable bounded queue capacity in every copy.
-unsafe impl depot::raw::Count for Completion {
-    const MAX: u32 = MAX_COMPLETION_CAPACITY;
-
-    fn count(self) -> capacity::Count {
-        capacity::Count::new(self.0.get())
     }
 }
 

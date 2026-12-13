@@ -1,5 +1,6 @@
-use dope_test::fibers::Reach as _;
+use dope_core::executor::root::Runner as _;
 use dope_test::harness::Executor;
+use dope_test::turn::Reach as _;
 use {
     common::{
         manifold::listener::trace::{self, App, Connect as _, One},
@@ -25,7 +26,10 @@ use {
             receive::{Borrowed, Delivery},
         },
         network::{
-            listener::{self, config, topology::Layout},
+            listener::{
+                self, config,
+                topology::{Install, Layout},
+            },
             wire::Identity,
         },
         timing::Throughput,
@@ -49,6 +53,7 @@ fn local_slots_reuse() {
     for (per_ip, burst) in [
         (PerIp::UNLIMITED, false),
         (PerIp::fixed::<1>(), false),
+        (PerIp::fixed::<2>(), false),
         (PerIp::UNLIMITED, true),
     ] {
         let first = Rc::new(trace::Trace::default());
@@ -79,12 +84,11 @@ fn local_slots_reuse() {
                     let hash =
                         random::HashState::new(session.driver(), listener::Domain::for_listener(0));
                     let watch_a = listener::Watch::new();
-                    let prepared =
-                        listener::Install::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>, _>::new(
-                            config, Identity,
-                        )
-                        .prepare::<_, _, _>(hash, session.driver(), key.rank::<0>())
-                        .expect("first listener");
+                    let prepared = Install::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>, _>::new(
+                        config, Identity,
+                    )
+                    .prepare::<_, _, _>(hash, session.driver(), key.rank::<0>())
+                    .expect("first listener");
                     let left = prepared
                         .build(
                             App::<true> {
@@ -106,12 +110,11 @@ fn local_slots_reuse() {
                         gate: accepted[1].clone(),
                     };
                     let watch_b = listener::Watch::new();
-                    let prepared =
-                        listener::Install::<KeyTag<1>, Bundle<Tcp, Identity, Throughput>, _>::new(
-                            config, Identity,
-                        )
-                        .prepare::<_, _, _>(hash, session.driver(), rest.split().1.rank::<1>())
-                        .expect("second listener");
+                    let prepared = Install::<KeyTag<1>, Bundle<Tcp, Identity, Throughput>, _>::new(
+                        config, Identity,
+                    )
+                    .prepare::<_, _, _>(hash, session.driver(), rest.split().1.rank::<1>())
+                    .expect("second listener");
                     let right = prepared
                         .build(app, &watch_b, session.driver(), right)
                         .expect("second listener");
@@ -142,9 +145,11 @@ fn local_slots_reuse() {
                                     Backend::reset::<Error>(peer).expect("second reset");
                                     drop(held);
                                     host.reach(&first.closed, 1);
+                                    host.reach(&first.retired, accepted[0].hits());
                                     let want = accepted[1].hits();
                                     if want != 0 {
                                         host.reach(&second.closed, want);
+                                        host.reach(&second.retired, want);
                                     }
                                     let peer = Peer::at(a).try_connect().expect("first recovery");
                                     peer.write_all(b"first").expect("first data");
@@ -171,11 +176,7 @@ fn local_slots_reuse() {
             )
             .expect("native lifecycle");
         if burst {
-            assert!(reports.events().expect("reclamation").iter().all(|event| {
-                matches!(event, Reclaimed::AcceptRoute {
-                    cause: accept::Failure::Syscall(error), flow: Flow::Last, ..
-                } if error.code().get() == 23)
-            }));
+            assert_burst(&reports);
         } else {
             reports.assert_empty();
             assert_eq!((first.accepted.get(), second.accepted.get()), (1, 2));
@@ -193,7 +194,7 @@ fn control_keeps_failure() {
     };
 
     use common::manifold::listener::Native;
-    use dope_core::executor::{drive, task::Ready};
+    use dope_core::executor::drive;
     use dope_core::{
         Backend, Errno,
         dope_sys::io::socket::{How, Socket as _},
@@ -208,13 +209,15 @@ fn control_keeps_failure() {
         (Some(PerIp::fixed::<1>()), true, false),
         (None, false, true),
     ] {
-        let fault =
-            TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("listener address");
+        let bind = SocketAddr::from(([127, 0, 0, 1], 0));
+        let fault = TcpListener::bind(bind).expect("listener address");
+        let addr = fault.local_addr().expect("bound address");
+        assert_ne!(addr.port(), 0);
         let bound = fault.try_clone().expect("listener fault descriptor");
         let config = config::Prepared {
             connections: Capacity::fixed::<1>(),
             direct_flights: config::Flights::Minimum,
-            bind: fault.local_addr().expect("bound address"),
+            bind,
             backlog: Backlog::fixed::<1>(),
             stream: Default::default(),
             per_ip,
@@ -234,17 +237,18 @@ fn control_keeps_failure() {
         let mut reports = Events::default();
         let result = Executor((), runtime)
             .try_run(&mut reports, |session, domains, seed| {
-                let install =
-                    listener::Install::<KeyTag<0>, Bundle<Native, Identity, Throughput>, _>::new(
-                        config, Identity,
-                    )
-                    .with_bound(Some(bound));
+                let install = Install::<
+                    KeyTag<0>,
+                    Bundle<Native, Identity, Throughput>,
+                    _,
+                >::select(config, Identity, Some(Native::Tcp(bound)));
                 let hash =
                     random::HashState::new(session.driver(), listener::Domain::for_listener(0));
                 let mut watched = listener::Watch::new();
                 let prepared = install.prepare::<_, _, _>(hash, session.driver(), common::route(seed))?;
                 let (watch, wait) = watched.split();
                 let host = prepared.build(app, watch, session.driver(), domains)?;
+                assert_eq!(host.local_addr(), addr);
                 let shutdown = Backend::shutdown::<Errno>(fault.as_fd(), How::READ);
                 if consts::OS == "macos" {
                     assert_eq!(
@@ -278,16 +282,16 @@ fn control_keeps_failure() {
                             return Ok(ControlFlow::Continue(()));
                         }
                         if retiring {
-                            app.drive(GUARD, Ready::new(()))
+                            app.run_turns(GUARD, trace::Turns(0))
                                 .expect("arm accept before shutdown");
                             assert_eq!(watch.error(), None);
                             Ok(ControlFlow::Continue(()))
                         } else {
                             assert_eq!(
-                                app.drive(GUARD, wait).expect("terminal accept"),
+                                app.run_turns(GUARD, wait).expect("terminal accept"),
                                 expected
                             );
-                            app.drive(Duration::ZERO, Ready::new(()))
+                            app.run_turns(Duration::ZERO, trace::Turns(0))
                                 .map(ControlFlow::Continue)
                         }
                     },
@@ -363,12 +367,21 @@ fn burst_recovers() {
         })
         .expect("native lifecycle")
         .expect("listener run");
-    assert!(
-        reports.events().expect("reclamation").iter().all(|event| {
+    assert_burst(&reports);
+}
+
+fn assert_burst(reports: &Reports<1>) {
+    let expected = if consts::OS == "macos" {
+        accept::Failure::Capacity { close: Ok(()) }
+    } else {
+        accept::Failure::Syscall(dope_core::Errno::try_from(libc::ENFILE).expect("errno"))
+    };
+    for event in reports.events().expect("reclamation") {
+        assert!(
             matches!(event, Reclaimed::AcceptRoute {
-                cause: accept::Failure::Syscall(error), flow: Flow::Last, ..
-            } if error.code().get() == libc::ENFILE)
-        }),
-        "reclamation: {reports:?}"
-    );
+                cause, flow: Flow::Last, ..
+            } if *cause == expected),
+            "reclamation: {reports:?}"
+        );
+    }
 }

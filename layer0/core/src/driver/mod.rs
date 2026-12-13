@@ -1,29 +1,23 @@
 use std::{marker, mem, ptr};
 
-use dope_sys::table::permit::Queue as _;
 use dope_sys::{
-    engine::{self, admit},
-    io::reactor::{Full, event::kind::Connect},
+    engine::{Inputs, admit},
     memory::Context as _,
-    memory::buffer::Access,
-    table::Slots as _,
-    thread::Thread as _,
 };
-use o3::base::cell::region;
-use route::table;
+use o3::{
+    base::cell::region,
+    buffer::storage::provided::{self, native, native::timer::Clock},
+    depot::capacity,
+};
+use route::{kind::Class, table};
 
 use crate::{
-    Engine,
+    Engine, Pool, Vacancy,
     driver::{
-        life::native::{host, sealed::shared::Shared},
         retained::flight,
-        schedule::{clock, clock::timer, ready, ready::task::owner, sequence},
+        schedule::{clock, clock::timer, ready, ready::node::owner, sequence},
     },
-    io::{
-        fd::{access, handles},
-        socket::install::slot,
-        transfer,
-    },
+    io::fd::{access, handles},
 };
 
 /// Two seed words acquired from the selected operating-system backend.
@@ -32,9 +26,12 @@ pub struct Seed([u64; 2]);
 
 impl Seed {
     pub fn acquire() -> Result<Self, crate::Errno> {
+        Self::try_acquire(crate::Backend)
+    }
+
+    pub fn try_acquire(inputs: impl Inputs) -> Result<Self, crate::Errno> {
         let mut bytes = mem::MaybeUninit::uninit();
-        let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] =
-            *crate::Backend::entropy::<16>(&mut bytes)?;
+        let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = *inputs.fill::<16>(&mut bytes)?;
         Ok(Self([
             u64::from_ne_bytes([a, b, c, d, e, f, g, h]),
             u64::from_ne_bytes([i, j, k, l, m, n, o, p]),
@@ -72,11 +69,17 @@ pub mod storage;
 
 use result::SubmitError;
 
-type ReceiveArena = <Engine as engine::Buffer>::Arena<Shared>;
-type ReceiveRoot<'d> = <Engine as engine::Buffer>::Root<'d, Shared>;
+type Context = Clock<(Pool, Shared), ready::Stored>;
+type ReceiveArena = provided::raw::Arena<(), Context, native::raw::Ring>;
+type ReceiveRoot<'d> = provided::raw::Root<'d, (), Context, native::raw::Ring>;
 type Native<'d> = &'d mut Engine;
 
-type Admission<'a> = <Engine as admit::Admit<host::Host>>::Admission<'a>;
+pub(crate) struct Shared {
+    random_seed: Seed,
+    schedule: schedule::State,
+    receive: crate::Permits,
+    sequence: sequence::Owner,
+}
 
 /// Keeps every derived capability in the exact driver lifetime that issued it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -116,7 +119,7 @@ pub struct Reference<'d> {
 }
 
 impl<'d> Reference<'d> {
-    pub fn outbound_cap(self) -> table::Capacity {
+    pub fn outbound_cap(self) -> capacity::Count {
         let arena = self.ready().arena();
         arena.descriptors().outbound_cap()
     }
@@ -152,6 +155,8 @@ impl<'d> Reference<'d> {
         let raw = self
             .shared
             .context()
+            .state()
+            .1
             .sequence
             .next()
             .ok_or(sequence::Exhausted)?;
@@ -167,11 +172,11 @@ impl<'d> Reference<'d> {
     }
 
     pub(crate) fn exhausted(self) -> &'d crate::Permits {
-        &self.shared.context().receive
+        &self.shared.context().state().1.receive
     }
 
     pub(crate) fn layout(self) -> settings::Receive {
-        self.shared.context().buffer().layout().0
+        self.shared.context().state().0.layout().into()
     }
 
     pub(crate) const fn descriptors(self) -> access::Access<'d> {
@@ -185,42 +190,15 @@ impl<'d> Reference<'d> {
 
     #[doc(hidden)]
     pub fn random_seed(self) -> &'d Seed {
-        self.shared.context().random_seed()
-    }
-}
-
-impl<'d, Root: Copy> Access<Root, receive::Exhausted<'d>> for Reference<'d>
-where
-    Engine: engine::Buffer<Root<'d, Shared> = Root>,
-{
-    type Capacity = transfer::NonZero;
-
-    fn owners(&self) -> Root {
-        self.shared
+        &self.shared.context().state().1.random_seed
     }
 
-    fn buffer_len(&self) -> Self::Capacity {
-        self.layout().buffer_len()
-    }
-
-    fn release(&self) {
-        if let Ok(permit) = crate::Permits::try_acquire() {
-            receive::release(&permit, self.exhausted(), *self);
-        }
-    }
-
-    fn try_exhaust(&self) -> Option<receive::Exhausted<'d>> {
-        if crate::Permits::try_acquire().is_ok() {
-            Some(receive::Exhausted::from_driver(*self))
-        } else {
-            None
-        }
-    }
-}
-
-impl engine::Pending for Reference<'_> {
-    fn has_deferred(&self) -> bool {
+    pub fn has_deferred(&self) -> bool {
         self.shared.has_returned() || self.descriptors().retirement().has_pending()
+    }
+
+    pub(crate) fn owners(&self) -> ReceiveRoot<'d> {
+        self.shared
     }
 }
 
@@ -229,10 +207,16 @@ const _: () = {
     assert!(mem::align_of::<Reference<'_>>() == mem::align_of::<usize>());
     assert!(mem::size_of::<Invariant<'_>>() == 0);
     assert!(mem::align_of::<Invariant<'_>>() == 1);
-    assert!(mem::size_of::<SubmitError>() == 1 && mem::align_of::<SubmitError>() == 1);
+    type Rejection = Result<crate::Reject, bool>;
+    assert!(mem::size_of::<SubmitError>() == mem::size_of::<Rejection>());
+    assert!(mem::align_of::<SubmitError>() == mem::align_of::<Rejection>());
     assert!(
         mem::size_of::<Result<flight::Flight<'static>, SubmitError>>()
-            == mem::size_of::<(flight::Flight<'static>, SubmitError)>()
+            == if mem::size_of::<SubmitError>() > mem::size_of::<flight::Flight<'static>>() {
+                mem::size_of::<SubmitError>()
+            } else {
+                mem::size_of::<(flight::Flight<'static>, u8)>()
+            }
     );
     assert!(
         mem::align_of::<Result<flight::Flight<'static>, SubmitError>>()
@@ -245,13 +229,44 @@ pub struct Local<'d> {
     pub(crate) driver: Reference<'d>,
     pub(crate) backend: Native<'d>,
     pub(crate) retry: bool,
-    pub(crate) flights: &'d flight::Arena,
+    pub(crate) flights: flight::Installed<'d>,
     pub(crate) region: crate::Regions<'d>,
+}
+
+pub struct Sender<'a, 'd> {
+    backend: Native<'a>,
+    retry: &'a mut bool,
+    flights: &'a flight::Installed<'d>,
+}
+
+impl<'a, 'd> From<&'a mut Local<'d>> for Sender<'a, 'd> {
+    fn from(local: &'a mut Local<'d>) -> Self {
+        local.sender().1
+    }
+}
+
+impl<'a, 'd> Sender<'a, 'd> {
+    fn try_admit(self) -> Result<(Vacancy<'a>, &'a flight::Installed<'d>), result::SubmitError> {
+        let native = self
+            .backend
+            .try_admit()
+            .map_err(|full| result::SubmitError::from(full.retry(self.retry)))?;
+        Ok((native, self.flights))
+    }
 }
 
 impl<'d> Local<'d> {
     pub fn storage(&mut self) -> storage::Context<'_, 'd> {
         storage::Context::new(self)
+    }
+
+    pub fn sender(&mut self) -> (&mut region::Token<region::Identity<'d>>, Sender<'_, 'd>) {
+        let sender = Sender {
+            backend: self.backend,
+            retry: &mut self.retry,
+            flights: &self.flights,
+        };
+        (&mut self.region.0, sender)
     }
 
     pub fn region_token(&mut self) -> &mut region::Token<region::Identity<'d>> {
@@ -278,48 +293,20 @@ impl<'d> Local<'d> {
         self.driver
     }
 
-    pub(crate) fn try_admit(&mut self) -> Result<Admission<'_>, Full> {
-        admit::Admit::<host::Host>::try_admit(&mut *self.backend)
-            .map_err(|full| full.retry(&mut self.retry))
-    }
-
-    pub(crate) fn try_stop_at(
+    pub(crate) fn cancel(
         &mut self,
-        flight: &mut flight::Flight<'d, Connect>,
-        fd: &handles::Descriptor<'d>,
+        flight: &flight::Flight<'d, impl Class, impl Copy + 'd>,
+        fd: Option<&handles::Descriptor<'d>>,
     ) -> Result<admit::Cancelled, admit::Error<crate::CancelRejection>> {
-        self.cancel::<2>(flight.key(), flight.is_pending(), Some(fd.slot()))
-    }
-
-    fn cancel<const FAMILY: u8>(
-        &mut self,
-        echo: flight::Echo,
-        pending: bool,
-        slot: Option<handles::PhysicalSlot>,
-    ) -> Result<admit::Cancelled, admit::Error<crate::CancelRejection>> {
-        let result =
-            admit::Backend::try_cancel::<FAMILY>(&mut *self.backend, echo, pending, slot.as_ref());
+        if !flight.is_pending() {
+            return Ok(admit::Cancelled::Completed);
+        }
+        let echo = flight.key();
+        let slot = fd.map(handles::Descriptor::slot);
+        let result = self.backend.try_cancel(echo, flight.native(), slot);
         if matches!(result, Err(admit::Error::Full(_))) {
             self.retry = true;
         }
-        result
-    }
-
-    pub(crate) fn install<H, E>(
-        &mut self,
-        hold: slot::Reserved<'d>,
-        handle: H,
-    ) -> Result<handles::Descriptor<'d>, E>
-    where
-        Engine: engine::Install<handles::OwnedSlot, H, Error = E>,
-    {
-        let state = &mut *self.backend;
-        let slot = handles::OwnedSlot::from(hold.slot());
-        if let Err(error) = engine::Install::install(state, slot, handle) {
-            drop(hold);
-            return Err(error);
-        }
-        let (driver, slot) = hold.commit();
-        Ok(handles::Descriptor::from_slot(slot, driver))
+        result.map_err(|error| error.with_target(echo))
     }
 }

@@ -1,0 +1,29 @@
+[package]
+name = "dope-fiber-gen"
+edition.workspace = true
+rust-version.workspace = true
+version = "0.79.0"
+description = "Procedural macros for dope"
+repository.workspace = true
+readme.workspace = true
+license.workspace = true
+authors.workspace = true
+exclude = ["tests"]
+
+[lib]
+proc-macro = true
+test = false
+
+[dependencies]
+proc-macro2.workspace = true
+syn.workspace = true
+quote.workspace = true
+
+[dev-dependencies]
+dope-test.workspace = true
+engine.workspace = true
+fibers = { package = "dope-fiber", path = "..", version = "0.79.0" }
+pin-project.workspace = true
+
+[lints]
+workspace = true

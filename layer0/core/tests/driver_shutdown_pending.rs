@@ -1,11 +1,12 @@
 use crate::common::{
     driver::tuning::{Notified, Shutdown},
-    rt::profile,
     wake::Seen,
 };
 use dope_core::driver::settings::Config;
+use dope_core::executor::root::Runner as _;
 use dope_core::executor::session::PROPAGATE;
 use dope_test::harness::Executor;
+use dope_test::setup::profile;
 use std::{
     cell::Cell,
     io::{Read as _, Write as _},
@@ -25,6 +26,7 @@ fn reports_pending() {
         Executor(
             Notified {
                 source,
+                selected: Cell::new(false),
                 observed: &observed,
             },
             Config::for_profile::<profile::Datagram<2, 8>>(),
@@ -53,7 +55,7 @@ fn reports_pending() {
                 notify.write_all(&[1]).expect("resumed shutdown");
                 PROPAGATE
                     .run(core, (), (), |app| {
-                        app.drive(Duration::from_secs(1), Seen::new(&observed, 1))
+                        app.run_turns(Duration::from_secs(1), Seen::new(&observed, 1))
                             .expect("resumed shutdown delivery");
                     })
                     .expect("observer retirement");

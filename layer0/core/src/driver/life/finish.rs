@@ -1,34 +1,50 @@
 use dope_sys::io::reactor::{
     complete::flags::Flow,
-    event::{self, kind},
+    event::{self, Reclaimed, kind},
 };
 use std::{marker, mem};
 
 use dope_sys::Errno;
-use o3::base::cell::region;
+use o3::{base::cell::region, mem::Lease};
 
 use crate::{
     Reported,
-    driver::{self, life::Lifecycle, receive::credit, route, schedule::clock},
+    driver::{
+        self,
+        life::{Failure, Lifecycle},
+        receive::credit,
+        retained::flight,
+        route,
+        schedule::clock,
+    },
     io::transfer,
 };
 
 /// Post-quiescence access to driver resource finalization.
 #[must_use]
 pub struct Finish<'a, 'd, Report> {
-    lifecycle: &'a mut Lifecycle<'d, Report>,
+    driver: driver::Reference<'d>,
+    region: &'a mut crate::Regions<'d>,
+    report: &'a mut Report,
+    stopped: flight::Stopped<'a, 'd>,
     forced: bool,
     disarm: Option<Errno>,
 }
 
 impl<'a, 'd, Report: event::Report<Event = Reported>> Finish<'a, 'd, Report> {
-    pub(super) fn new(life: &'a mut Lifecycle<'d, Report>, forced: bool) -> Self {
-        life.finish::<true, true>();
-        Self {
-            lifecycle: life,
+    pub(super) fn try_new(
+        life: &'a mut Lifecycle<'d, Report>,
+        forced: bool,
+    ) -> Result<Self, Failure> {
+        let proof = life.try_stop::<true>()?;
+        Ok(Self {
+            driver: life.local.driver,
+            region: &mut life.local.region,
+            report: life.report,
+            stopped: life.local.flights.stop(proof),
             forced,
             disarm: None,
-        }
+        })
     }
 
     /// Returns whether cooperative draining ended before owner quiescence. The
@@ -44,14 +60,13 @@ impl<'a, 'd, Report: event::Report<Event = Reported>> Finish<'a, 'd, Report> {
         }
     }
 
-    /// Returns the first timer-disarm failure; this does not prove timer deletion.
-    pub fn disarm_error(&self) -> Option<Errno> {
-        self.disarm
+    pub(super) fn disarm(self) -> Ended {
+        Ended(self.disarm)
     }
 
     /// Monotonic authority captured for the exact turn that reached finalization.
     pub fn clock<'f>(&'f self) -> clock::Clock<'f, 'd> {
-        self.lifecycle.driver_ref().clock()
+        self.driver.clock()
     }
 
     pub fn received(
@@ -60,28 +75,44 @@ impl<'a, 'd, Report: event::Report<Event = Reported>> Finish<'a, 'd, Report> {
         flow: Flow,
         result: Result<transfer::Len, Errno>,
     ) {
-        self.lifecycle.received(target, flow, result);
+        self.report.report(Reclaimed::RecvRoute {
+            target: target.into_token(),
+            result,
+            flow,
+        });
     }
 
     pub fn close_error(&mut self, target: route::Target<'d, impl route::Tag>, cause: Errno) {
-        self.lifecycle.close_error(target, cause);
+        self.report.report(Reclaimed::CloseRoute {
+            target: target.dispatch().into_token(),
+            cause,
+        });
     }
 
     /// Region authority paired with this exact post-quiescence proof.
     pub fn region_token<'f>(&'f mut self) -> &'f mut region::Token<region::Identity<'d>> {
-        &mut self.lifecycle.local.region.0
+        &mut self.region.0
     }
 
     pub fn regions(&mut self) -> &mut crate::Regions<'d> {
-        &mut self.lifecycle.local.region
+        self.region
     }
 
     pub fn state_token<'f>(&'f mut self) -> &'f mut region::Token<region::Identity<'d, 1>> {
-        &mut self.lifecycle.local.region.1
+        &mut self.region.1
+    }
+
+    pub fn split(
+        &mut self,
+    ) -> (
+        &flight::Stopped<'a, 'd>,
+        &mut region::Token<region::Identity<'d, 1>>,
+    ) {
+        (&self.stopped, &mut self.region.1)
     }
 
     pub(in crate::driver) fn brand(&self) -> driver::Invariant<'d> {
-        self.lifecycle.driver_ref().brand
+        self.driver.brand
     }
 
     /// Binds retained-credit finalization to this exact quiescent turn.
@@ -93,9 +124,35 @@ impl<'a, 'd, Report: event::Report<Event = Reported>> Finish<'a, 'd, Report> {
 const _: () = {
     assert!(
         mem::size_of::<Finish<'static, 'static, ()>>()
-            == mem::size_of::<(&'static mut Lifecycle<'static, ()>, bool)>()
+            == mem::size_of::<(
+                driver::Reference<'static>,
+                &'static mut crate::Regions<'static>,
+                &'static mut (),
+                bool
+            )>()
     );
 };
+
+#[must_use]
+pub(crate) struct Ended(Option<Errno>);
+
+impl Ended {
+    pub(crate) fn complete<'d, Report: event::Report<Event = Reported>>(
+        self,
+        life: &mut Lifecycle<'d, Report>,
+    ) -> Option<Errno> {
+        self.try_complete(life)
+            .unwrap_or_else(|cause| cause.terminate())
+    }
+
+    pub(crate) fn try_complete<'d, Report: event::Report<Event = Reported>>(
+        self,
+        life: &mut Lifecycle<'d, Report>,
+    ) -> Result<Option<Errno>, Failure> {
+        life.try_finish::<false, true>()?;
+        Ok(self.0)
+    }
+}
 
 /// Quiescent authority over one retained-credit owner.
 #[repr(transparent)]
@@ -111,8 +168,8 @@ impl<'d> Credit<'_, 'd> {
     }
 
     /// Detaches every slot proved active by the quiescent storage borrow.
-    pub fn detach(self, storage: &credit::Storage<'d>) {
-        for slot in storage.entries.iter() {
+    pub fn detach(self, storage: &Lease<credit::Storage<'d>>) {
+        for slot in credit::Slot::iter(storage) {
             slot.detach();
         }
     }

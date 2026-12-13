@@ -1,7 +1,5 @@
-use std::ptr::NonNull;
-
-use dope_sys::{
-    io::{reactor::read, socket::addr},
+use crate::{
+    reactor::read,
     table::{change::Id as _, registry},
 };
 use o3::depot::map::keyed::{self, Cell, Homes, Probe};
@@ -15,7 +13,7 @@ use crate::{
 pub struct Slot<C: read::Context> {
     pub(in crate::reactor::input) file: File<C>,
     pub(in crate::reactor::input) key: C::Key,
-    pub(in crate::reactor::input) kind: Kind<(Option<NonNull<addr::Storage>>, C::Flow)>,
+    pub(in crate::reactor::input) kind: Kind<(Option<C::Peer>, C::Flow), C::Datagram>,
 }
 
 impl<C: read::Context> Cell for Slot<C> {
@@ -104,12 +102,7 @@ impl<C: read::Context> read::Call for Slot<C> {
 }
 
 impl<C: read::Context> read::Entry<C> for Slot<C> {
-    fn accept(
-        file: File<C>,
-        key: C::Key,
-        addr: Option<NonNull<addr::Storage>>,
-        flow: C::Flow,
-    ) -> Self {
+    fn accept(file: File<C>, key: C::Key, addr: Option<C::Peer>, flow: C::Flow) -> Self {
         Self {
             file,
             key,
@@ -125,11 +118,11 @@ impl<C: read::Context> read::Entry<C> for Slot<C> {
         }
     }
 
-    fn message(file: File<C>, key: C::Key) -> Self {
+    fn message(file: File<C>, key: C::Key, datagram: C::Datagram) -> Self {
         Self {
             file,
             key,
-            kind: Kind::Message,
+            kind: Kind::Message(datagram),
         }
     }
 }

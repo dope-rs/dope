@@ -1,3 +1,5 @@
+use std::os::fd::AsRawFd;
+
 use dope_sys::engine::register;
 
 use crate::reactor::{op, ring, sq};
@@ -12,7 +14,7 @@ pub(crate) fn poll<const MULTI: bool>(source: register::Source<'_>) -> sq::Borro
         16
     };
 
-    let mut entry = sq::Entry::new(POLL, source.fd.into());
+    let mut entry = sq::Entry::new(POLL, sq::Descriptor::File(source.as_raw_fd()));
     let fields = entry.fields();
     if MULTI {
         fields.command.length = 1;

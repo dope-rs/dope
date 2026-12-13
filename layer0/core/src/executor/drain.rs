@@ -1,108 +1,36 @@
-use std::time;
+use std::{ops::ControlFlow, pin};
 
-use dope_sys::{engine::Mode, io::reactor::event};
+use dope_sys::io::reactor::event;
+use o3::base::cell::region;
 
 use crate::{
-    driver::schedule::{self, ready},
-    executor::{
-        self,
-        drive::{
-            self,
-            clock::{self, Bound, End, Time as _},
-        },
-        session,
-    },
-    topology::lending,
+    control,
+    driver::{life, schedule},
+    executor,
 };
 
-pub(crate) fn run<
-    'app,
-    'env: 'd,
-    'd: 'app,
-    D,
-    C,
-    Q,
-    Report: event::Report<Event = crate::Reported>,
->(
-    state: &mut session::App<'app, 'env, 'd, D, Report, Q>,
-    source: Bound<End, C>,
-) -> Result<Outcome, drive::Error>
-where
-    D: executor::raw::Drain<'d>,
-    C: clock::Time,
-    Q: executor::Startup,
-{
-    let observer = state.core.source;
-    {
-        let (mut core, pending) = state.begin(source.start());
-        let (_events, _status) = core.dispatch::<Q, Q>(pending, observer)?;
-        ready::activate(&mut core, None);
-        D::begin(
-            lending::raw::Project::exclusive(
-                core.mode.token.pin_mut(core.mode.stored).project().app,
-            ),
-            core.turn.turn(),
-            &mut *core.driver,
-        );
-    }
-    loop {
-        let tick = match source.elapsed() {
-            Ok(tick) => tick,
-            Err(clock::Elapsed) => {
-                let (mut core, pending) = state.begin(source.start());
-                let (_events, _status) = core.dispatch::<Q, Q>(pending, observer)?;
-                ready::activate(&mut core, None);
-                D::force(
-                    lending::raw::Project::exclusive(
-                        core.mode.token.pin_mut(core.mode.stored).project().app,
-                    ),
-                    core.turn.turn(),
-                    &mut *core.driver,
-                );
-                return Ok(Outcome::Forced);
-            }
-        };
-        let (mut core, pending) = state.begin(tick);
-        let (events, _) = core.dispatch::<Q, Q>(pending, observer)?;
-        ready::activate(&mut core, None);
-        <_ as Mode<'d>>::park(&mut core);
-        if !core.quiesce(events)? {
-            continue;
-        }
-        let mut waits = schedule::Waits::new();
-        let drain = <D as executor::raw::Drain<'d>>::progress(
-            lending::raw::Project::shared(
-                core.mode
-                    .token
-                    .borrow_pin(core.mode.stored)
-                    .project_ref()
-                    .app,
-            ),
-            &core.driver.local.region.0,
-            Some(&mut waits),
-        );
-        let span = if core.is_quiet() {
-            if drain.is_continue() && waits.as_ref().is_none() {
-                return Ok(Outcome::Quiesced);
-            }
-            let app = core.progress::<false>(if drain.is_continue() {
-                Some(&mut waits)
-            } else {
-                None
-            });
-            if app.is_break() || drain.is_break() {
-                Some(time::Duration::ZERO)
-            } else {
-                match waits.as_ref() {
-                    Some(schedule::Wait::Until(due)) => Some(source.timeout(*due)),
-                    _ => None,
-                }
-            }
-        } else {
-            Some(time::Duration::ZERO)
-        };
-        core.wait_for(span, source)?;
-    }
+/// Keep admitted owner identities, presence, addresses and routes fixed through finish.
+/// Neither method replaces owners or reclaims storage before native shutdown and drain.
+pub trait Drain<'d>: executor::raw::App<'d> {
+    fn begin(
+        this: control::Installed<'_, 'd, Self>,
+        turn: schedule::Turn<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl event::Report<Event = crate::Reported>>,
+    );
+
+    /// Reports drain work after the application's pre-park traversal.
+    /// Completion does not authorize reclaiming retained native owners.
+    fn progress(
+        self: pin::Pin<&Self>,
+        region: &region::Token<region::Identity<'d>>,
+        state: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()>;
+
+    fn force(
+        this: control::Installed<'_, 'd, Self>,
+        turn: schedule::Turn<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl event::Report<Event = crate::Reported>>,
+    );
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]

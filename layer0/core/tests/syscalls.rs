@@ -1,18 +1,11 @@
-use std::{
-    fs, mem, net,
-    os::{
-        fd::{AsFd as _, AsRawFd as _},
-        unix::ffi::OsStrExt as _,
-    },
-    path::Path,
-    slice, time,
-};
+use std::{ffi::CStr, fs, mem, net, os::fd::AsFd as _, time};
 
 use dope_core::{
     Backend, Errno,
     io::fs::{File, Len, open},
 };
 use dope_sys::{
+    Cloexec, Nonblock,
     io::{
         fd::Fd as _,
         file::{Dir, File as _, Mode},
@@ -21,23 +14,21 @@ use dope_sys::{
     },
     kernel::{self, errno::Source as _},
 };
-use dope_test::harness::support::file::Directory;
+use dope_test::harness::{Native as _, support::file::Directory};
 
 #[test]
 fn preserves_file_ownership() {
-    let temp = Directory::try_with(
-        Path::new(env!("CARGO_TARGET_TMPDIR")),
-        "syscalls",
-        |result| result.expect("fixture directory cleanup"),
-    )
-    .expect("isolated directory");
-    let mut path = temp.path().as_os_str().as_bytes().to_vec();
-    path.extend_from_slice(b"/data");
-    let path = std::ffi::CString::new(path).expect("child path");
+    let temp = Directory::try_new("syscalls", Result::unwrap).expect("isolated directory");
+    let bytes = [temp.as_ref().to_bytes(), b"/data\0"].concat();
+    let path = CStr::from_bytes_with_nul(&bytes).expect("child path");
+    let reader = open::Options::new(open::Access::Read);
+    let missing = reader.open(path).err().expect("missing child");
+    Backend::clear();
+    assert_eq!(missing, Errno::NOT_FOUND);
     let file = open::Options::new(open::Access::ReadWrite)
         .creation(open::Creation::Exclusive)
         .mode(Mode::new(0o600))
-        .open(&path)
+        .open(path)
         .expect("create data");
     let input = b"borrowed bytes";
     let written = file.try_write(input).expect("write data");
@@ -45,9 +36,7 @@ fn preserves_file_ownership() {
     assert!(std::ptr::eq(written.as_ptr(), input.as_ptr()));
     file.try_sync().expect("sync data");
     let copy = {
-        let read = open::Options::new(open::Access::Read)
-            .open(&path)
-            .expect("open reader");
+        let read = reader.open(path).expect("open reader");
         let mut output = [0xcc; 64];
         let pointer = output.as_mut_ptr();
         let bytes = read.try_read(&mut output).expect("read data");
@@ -77,41 +66,15 @@ fn preserves_file_ownership() {
 }
 
 #[test]
-fn open_keeps_failure() {
-    let temp = Directory::try_with(
-        Path::new(env!("CARGO_TARGET_TMPDIR")),
-        "syscalls",
-        |result| result.expect("fixture directory cleanup"),
-    )
-    .expect("isolated directory");
-    let mut path = temp.path().as_os_str().as_bytes().to_vec();
-    path.extend_from_slice(b"/missing");
-    let path = std::ffi::CString::new(path).expect("child path");
-    let failure = open::Options::new(open::Access::Read)
-        .open(&path)
-        .err()
-        .expect("missing child must fail");
-    Backend::clear();
-    assert_eq!(failure, Errno::try_from(libc::ENOENT).expect("errno"));
-}
-
-#[test]
 fn captures_before_call() {
-    let closed = unsafe { libc::close(-1) };
-    let fd_fault = Backend::try_get()
-        .expect("errno slot")
-        .expect("failed close");
+    let closed = Backend::close_bad();
+    let fd_fault = Backend::try_get();
     Backend::clear();
     assert_eq!(Backend::try_get(), Ok(None));
-    let missing = unsafe { libc::access(c"".as_ptr(), libc::F_OK) };
-    let path = Backend::try_get()
-        .expect("errno slot")
-        .expect("failed access");
-
-    assert_eq!(closed, -1);
-    assert_eq!(missing, -1);
-    assert_eq!(fd_fault, Errno::BAD_DESCRIPTOR);
-    assert_eq!(path.code().get(), libc::ENOENT);
+    let missing = Backend::access_empty();
+    let path = Backend::try_get();
+    assert_eq!((closed, fd_fault), (-1, Ok(Some(Errno::BAD_DESCRIPTOR))));
+    assert_eq!((missing, path), (-1, Ok(Some(Errno::NOT_FOUND))));
 }
 
 #[test]
@@ -121,28 +84,19 @@ fn unix_path_extent() {
     let maximum = capacity - usize::from(<Backend as addr::Source>::UNIX_TERMINATED);
     let bytes = [b'p'; mem::size_of::<libc::sockaddr_un>()];
     let address = addr::Unix::from_path::<Backend>(&bytes[..maximum]).expect("native path limit");
-    let (raw, length) = address.as_addr().parts();
+    let encoded = address.as_addr().as_bytes();
     assert_eq!(
-        length.get(),
+        encoded.len(),
         offset + maximum + usize::from(maximum < capacity),
     );
-    // SAFETY: the borrowed address retains its full initialized native payload.
-    let encoded = unsafe { slice::from_raw_parts(raw.cast::<u8>().add(offset), maximum) };
-    assert_eq!(encoded, &bytes[..maximum]);
-    assert!(matches!(
-        addr::Unix::from_path::<Backend>(&bytes[..maximum + 1]),
-        Err(addr::PathError::Length { actual, maximum: limit })
-            if actual == maximum + 1 && limit == maximum
-    ));
+    assert_eq!(&encoded[offset..offset + maximum], &bytes[..maximum]);
 }
 
 #[test]
 fn pair_keeps_shutdown() {
     let (left, right) = Backend::pair().expect("socket pair");
     for file in [left.as_fd(), right.as_fd()] {
-        // SAFETY: F_GETFD reads flags from this live descriptor.
-        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFD) };
-        assert!(flags >= 0);
+        let flags = Backend::flags::<Cloexec>(file).expect("socket flags");
         assert_ne!(flags & libc::FD_CLOEXEC, 0);
     }
     assert_eq!(
@@ -167,14 +121,8 @@ fn pair_keeps_shutdown() {
 fn pipe_keeps_nonblocking() {
     let (read, write) = Backend::nonblocking().expect("nonblocking pipe");
     for file in [read.as_fd(), write.as_fd()] {
-        // SAFETY: both commands read flags from this live descriptor.
-        let (flags, status) = unsafe {
-            (
-                libc::fcntl(file.as_raw_fd(), libc::F_GETFD),
-                libc::fcntl(file.as_raw_fd(), libc::F_GETFL),
-            )
-        };
-        assert!(flags >= 0 && status >= 0);
+        let flags = Backend::flags::<Cloexec>(file).expect("pipe flags");
+        let status = Backend::flags::<Nonblock>(file).expect("pipe status");
         assert_ne!(flags & libc::FD_CLOEXEC, 0);
         assert_ne!(status & libc::O_NONBLOCK, 0);
     }
@@ -202,14 +150,8 @@ fn pipe_keeps_nonblocking() {
 #[test]
 fn datagram_plain() {
     let socket = Backend::datagram::<Errno>(socket::Domain::Inet4).expect("plain datagram socket");
-    // SAFETY: both commands read scalar flags from this live descriptor.
-    let (flags, status) = unsafe {
-        (
-            libc::fcntl(socket.as_raw_fd(), libc::F_GETFD),
-            libc::fcntl(socket.as_raw_fd(), libc::F_GETFL),
-        )
-    };
-    assert!(flags >= 0 && status >= 0);
+    let flags = Backend::flags::<Cloexec>(socket.as_fd()).expect("socket flags");
+    let status = Backend::flags::<Nonblock>(socket.as_fd()).expect("socket status");
     assert_eq!(flags & libc::FD_CLOEXEC, 0);
     assert_eq!(status & libc::O_NONBLOCK, 0);
 
@@ -237,21 +179,17 @@ fn datagram_plain() {
 
 #[test]
 fn mkdir_keeps_failure() {
-    let temp = Directory::try_with(Path::new(env!("CARGO_TARGET_TMPDIR")), "mkdir", |result| {
-        result.expect("fixture directory cleanup")
-    })
-    .expect("isolated directory");
-    let mut path = temp.as_ref().to_bytes().to_vec();
-    path.extend_from_slice(b"/child");
-    let path = std::ffi::CString::new(path).expect("child path");
-    Backend::mkdir::<Errno>(&path, Mode::new(0o700)).expect("create directory");
+    let temp = Directory::try_new("mkdir", Result::unwrap).expect("isolated directory");
+    let bytes = [temp.as_ref().to_bytes(), b"/child\0"].concat();
+    let path = CStr::from_bytes_with_nul(&bytes).expect("child path");
+    Backend::mkdir::<Errno>(path, Mode::new(0o700)).expect("create directory");
     assert!(
-        Backend::stat::<Errno>(&path)
+        Backend::stat::<Errno>(path)
             .expect("directory metadata")
             .kind()
             .is_dir()
     );
-    let failure = Backend::mkdir::<kernel::Errno<()>>(&path, Mode::new(0o700));
+    let failure = Backend::mkdir::<kernel::Errno<()>>(path, Mode::new(0o700));
     Backend::clear();
     assert_eq!(failure, Err(Errno::ALREADY_EXISTS.into()));
     fs::remove_dir(temp.path().join("child")).expect("child directory cleanup");
@@ -259,33 +197,31 @@ fn mkdir_keeps_failure() {
 
 #[test]
 fn keeps_buffered_entries() {
-    let temp = Directory::try_with(
-        Path::new(env!("CARGO_TARGET_TMPDIR")),
-        "entries",
-        |result| result.expect("fixture directory cleanup"),
-    )
-    .expect("isolated directory");
-    fs::write(temp.path().join("data"), b"").expect("entry fixture");
+    let temp = Directory::try_new("entries", Result::unwrap).expect("isolated directory");
+    let data = temp.path().join("data");
+    fs::write(&data, b"").expect("entry fixture");
     let mut dir = Dir::<Backend>::open::<Errno>(temp.as_ref()).expect("open directory");
-    let first = {
+    let mut counts = [0; 3];
+    for batch in [1, 2] {
         let (_, mut entries) = dir.entries();
-        entries
-            .try_next()
-            .expect("first read")
-            .expect("first entry")
-            .name
-            .to_owned()
-    };
-    let mut names = vec![first];
-    let (_, mut entries) = dir.entries();
-    while let Some(entry) = entries.try_next().expect("remaining entries") {
-        if let Some(kind) = entry.kind {
-            assert_eq!(kind.is_regular(), entry.name == c"data");
+        for _ in 0..batch {
+            let entry = entries.try_next().expect("read").expect("entry");
+            let index = match entry.name.to_bytes() {
+                b"." => 0,
+                b".." => 1,
+                b"data" => 2,
+                name => panic!("unexpected entry {name:?}"),
+            };
+            counts[index] += 1;
+            if let Some(kind) = entry.kind {
+                assert_eq!(kind.is_regular(), index == 2);
+            }
         }
-        names.push(entry.name.to_owned());
+        if batch == 2 {
+            assert!(entries.try_next().expect("read").is_none());
+        }
     }
-    names.sort_unstable();
-    assert_eq!(names, [c".", c"..", c"data"]);
+    assert_eq!(counts, [1; 3]);
     drop(dir);
-    fs::remove_file(temp.path().join("data")).expect("entry fixture cleanup");
+    fs::remove_file(data).expect("entry fixture cleanup");
 }

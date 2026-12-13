@@ -1,10 +1,9 @@
 use crate::reactor::register::owned;
 use dope_sys::{
-    io::Close,
-    kernel, memory,
-    memory::{Cleanup as _, Failure as _, buffer::provided},
+    io::{Close, reactor::complete},
+    kernel,
+    memory::{self, Cleanup as _, Failure as _, buffer, buffer::provided},
     ring::{create, map, map::Unmap as _},
-    table::token,
 };
 use o3::mem::slot;
 use std::marker::PhantomData;
@@ -14,19 +13,19 @@ use crate::{
     reactor::{
         buffers::{self, cleanup, probe::Canary},
         mappings, register,
-        ring::{self, Stored, wait::recovery::Recover},
+        ring::{self, Stored, wait::recovery::Recovery},
     },
 };
 
 mod sealed;
 
-pub struct Resources<T: token::Codec, L: memory::raw::Canary, P>(State<T, L, P>);
+pub struct Resources<T: complete::Token, L: buffer::Canary, P>(State<T, L, P>);
 
 pub(crate) struct Build<T, L, P>(Result<P, Pending<T, P>>, PhantomData<fn(L) -> L>);
 
-enum State<T: token::Codec, L: memory::raw::Canary, P> {
+enum State<T: complete::Token, L: buffer::Canary, P> {
     Ring(ring::Cleanup),
-    Probe(Recover<T, L, P>),
+    Probe(Recovery<T, L, P>),
     Unbound(Pending<T, P>),
     Bound {
         pending: Pending<T, P>,
@@ -63,7 +62,7 @@ struct Registration<T> {
     buffers: mappings::Region,
 }
 
-impl<T: token::Codec, L: memory::raw::Canary, P> Resources<T, L, P> {
+impl<T: complete::Token, L: buffer::Canary, P> Resources<T, L, P> {
     pub fn close_ring<'p>(
         ring: Ring<T>,
         primary: P,
@@ -80,19 +79,19 @@ impl<T: token::Codec, L: memory::raw::Canary, P> Resources<T, L, P> {
     }
 }
 
-impl<T: token::Codec, L: memory::raw::Canary, P> From<ring::Cleanup> for Resources<T, L, P> {
+impl<T: complete::Token, L: buffer::Canary, P> From<ring::Cleanup> for Resources<T, L, P> {
     fn from(state: ring::Cleanup) -> Self {
         Self(State::Ring(state))
     }
 }
 
-impl<T: token::Codec, L: memory::raw::Canary, P> From<Recover<T, L, P>> for Resources<T, L, P> {
-    fn from(state: Recover<T, L, P>) -> Self {
+impl<T: complete::Token, L: buffer::Canary, P> From<Recovery<T, L, P>> for Resources<T, L, P> {
+    fn from(state: Recovery<T, L, P>) -> Self {
         Self(State::Probe(state))
     }
 }
 
-impl<T: token::Codec, L: memory::raw::Canary, P: Copy + From<Primary> + From<memory::Error>>
+impl<T: complete::Token, L: buffer::Canary, P: Copy + From<Primary> + From<memory::Error>>
     Resources<T, L, P>
 {
     pub(crate) fn open<F: provided::Failure<Cleanup = cleanup::Cleanup>>(
@@ -133,7 +132,7 @@ impl<T: token::Codec, L: memory::raw::Canary, P: Copy + From<Primary> + From<mem
 
     pub(crate) fn registration(
         state: register::Attempt<T>,
-        buffers: buffers::raw::Producer<L>,
+        buffers: buffers::Producer<L>,
     ) -> Build<T, L, P> {
         let buffers = buffers.into_region();
         let result = match state.try_close() {
@@ -147,7 +146,7 @@ impl<T: token::Codec, L: memory::raw::Canary, P: Copy + From<Primary> + From<mem
     pub(crate) fn provided(
         cause: kernel::Errno<error::Register<22>>,
         ring: owned::Registered<T>,
-        buffers: buffers::raw::Producer<L>,
+        buffers: buffers::Producer<L>,
     ) -> Build<T, L, P> {
         let buffers = buffers.into_region();
         let primary = Primary::Provided(cause).into();
@@ -163,7 +162,7 @@ impl<T: token::Codec, L: memory::raw::Canary, P: Copy + From<Primary> + From<mem
     }
 }
 
-impl<T: token::Codec, L: memory::raw::Canary, P: Copy + From<Primary> + From<memory::Error>>
+impl<T: complete::Token, L: buffer::Canary, P: Copy + From<Primary> + From<memory::Error>>
     Build<T, L, P>
 {
     pub(crate) fn into_result<'p>(
@@ -176,7 +175,7 @@ impl<T: token::Codec, L: memory::raw::Canary, P: Copy + From<Primary> + From<mem
 
     pub(crate) fn close<'p>(
         self,
-        context: buffers::raw::Context<L>,
+        context: buffers::Context<L>,
         slot: slot::Vacant<'p, Resources<T, L, P>>,
     ) -> Stored<'p, T, L, P> {
         let context = context.into_region();
@@ -189,7 +188,7 @@ impl<T: token::Codec, L: memory::raw::Canary, P: Copy + From<Primary> + From<mem
     }
 }
 
-impl<T: token::Codec, P: Copy + From<Primary> + From<memory::Error>> Pending<T, P> {
+impl<T: complete::Token, P: Copy + From<Primary> + From<memory::Error>> Pending<T, P> {
     fn primary(&self) -> P {
         match self {
             Self::Buffers(state) => *state.error(),
@@ -216,7 +215,7 @@ impl<T: token::Codec, P: Copy + From<Primary> + From<memory::Error>> Pending<T, 
     }
 }
 
-impl<T: token::Codec, P: Copy + From<Primary> + From<memory::Error>> Pending<T, P> {
+impl<T: complete::Token, P: Copy + From<Primary> + From<memory::Error>> Pending<T, P> {
     fn close_raw(ring: ring::Release<T, ()>, primary: P) -> Result<P, Self> {
         match ring.try_close() {
             Ok(()) => Ok(primary),

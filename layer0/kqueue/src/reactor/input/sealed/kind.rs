@@ -1,25 +1,25 @@
-use dope_sys::io::reactor::read;
+use crate::reactor::read;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::reactor::input) enum Kind<A = ()> {
+pub(in crate::reactor::input) enum Kind<A = (), D = ()> {
     Accept(A),
     Recv,
-    Message,
+    Message(D),
 }
 
-impl<A> Kind<A> {
+impl<A, D> Kind<A, D> {
     pub(in crate::reactor::input) fn tag(&self) -> Kind {
         match self {
             Self::Accept(_) => Kind::Accept(()),
             Self::Recv => Kind::Recv,
-            Self::Message => Kind::Message,
+            Self::Message(_) => Kind::Message(()),
         }
     }
 
     pub(in crate::reactor::input) fn family(&self) -> read::Family {
         match self {
             Self::Accept(_) => read::Family::Accept,
-            Self::Recv | Self::Message => read::Family::Recv,
+            Self::Recv | Self::Message(_) => read::Family::Recv,
         }
     }
 
@@ -27,7 +27,7 @@ impl<A> Kind<A> {
         match self {
             Self::Accept(_) => C::ACCEPT,
             Self::Recv => C::RECV,
-            Self::Message => C::MESSAGE,
+            Self::Message(_) => C::MESSAGE,
         }
     }
 }

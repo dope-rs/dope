@@ -1,24 +1,26 @@
 use std::borrow::Cow;
 
-use proc_macro2::Span;
+use proc_macro2::{Span, TokenStream, TokenTree};
 
 use crate::{
     Failure,
     failure::{App, Manifold},
-    tokens,
 };
 
 pub(crate) struct Brand {
     lifetime: syn::Lifetime,
     added: bool,
-    used: Vec<(usize, syn::Ident)>,
+    used: Vec<String>,
+    pub(crate) app: syn::Ident,
+    pub(crate) field: syn::Ident,
+    pub(crate) owner: syn::Ident,
 }
 
 impl Brand {
     pub(crate) fn try_new(
         generics: &syn::Generics,
         driver: Option<syn::Ident>,
-        source: proc_macro2::TokenStream,
+        source: TokenStream,
     ) -> Result<Self, Failure> {
         let mut params = generics.lifetimes();
         let selected =
@@ -33,17 +35,16 @@ impl Brand {
             _ => {}
         }
         let mut used = Vec::new();
-        tokens::visit_idents(source, &mut |(id, name)| {
-            if name.starts_with("__") || name.trim_end_matches('_') == "root" {
-                used.push((name.len(), id));
-            }
-        });
+        collect(source, &mut used);
         Ok(Self {
             lifetime: selected.map_or_else(
                 || lifetime(ident(&used, "__d")),
                 |param| param.lifetime.clone(),
             ),
             added: selected.is_none(),
+            app: ident(&used, "__app"),
+            field: ident(&used, "__field"),
+            owner: ident(&used, "__owner"),
             used,
         })
     }
@@ -70,12 +71,27 @@ impl Brand {
     }
 }
 
-fn ident(used: &[(usize, syn::Ident)], name: &str) -> syn::Ident {
+fn collect(source: TokenStream, used: &mut Vec<String>) {
+    for token in source {
+        match token {
+            TokenTree::Ident(id) => {
+                let mut name = id.to_string();
+                if name.starts_with("r#") {
+                    name.drain(..2);
+                }
+                if name.starts_with("__") || name.trim_end_matches('_') == "root" {
+                    used.push(name);
+                }
+            }
+            TokenTree::Group(group) => collect(group.stream(), used),
+            TokenTree::Punct(_) | TokenTree::Literal(_) => {}
+        }
+    }
+}
+
+fn ident(used: &[String], name: &str) -> syn::Ident {
     let mut name = Cow::Borrowed(name);
-    while used
-        .iter()
-        .any(|(len, id)| *len == name.len() && id.to_string().ends_with(name.as_ref()))
-    {
+    while used.iter().any(|prior| prior == name.as_ref()) {
         name.to_mut().push('_');
     }
     syn::Ident::new(&name, Span::mixed_site())

@@ -1,74 +1,39 @@
-use std::ptr;
-
 use dope_sys::{
-    io::{Close, Retry as _},
-    memory,
+    io::{Close, Retry as _, reactor::complete},
+    memory::{self, buffer::Canary},
     probe::cleanup::Failure,
     ring::{create, map},
-    table::token,
 };
-use o3::mem::slot::{self, Occupied};
+use o3::mem::slot::Occupied;
 
 use crate::{
     BufferBuild, Fault, Primary,
-    reactor::{
-        mappings,
-        ring::{
-            teardown::{
-                Closed, Open, Pending, Provided, Registration, Resources, State, close_buffers,
-            },
-            wait::recovery,
-        },
+    reactor::ring::teardown::{
+        Closed, Open, Pending, Provided, Registration, Resources, State, close_buffers,
     },
 };
 
-impl<T: token::Codec, L: memory::raw::Canary, P: Copy + From<Primary> + From<memory::Error>>
+impl<T: complete::Token, L: Canary, P: Copy + From<Primary> + From<memory::Error>>
     memory::Cleanup<P> for Resources<T, L, P>
 {
     type Error = Fault<T>;
 
-    fn try_close<'p>(
-        state: Occupied<'p, Self>,
-        mut report: impl FnMut(Fault<T>),
-    ) -> Result<P, Occupied<'p, Self>> {
-        let mut slot = state.into_uninit();
-        // SAFETY: the initialized owner is exclusively borrowed and its destructor
-        // is disarmed. Every moved payload is completed or restored.
-        let primary = unsafe {
-            let place = &raw mut (*slot.get_mut().as_mut_ptr()).0;
-            match &mut *place {
-                State::Ring(state) => {
-                    let dst = ptr::from_mut(state);
-                    let closed = dst.read().retry(|cause| {
-                        report(create::Failure::Storage(map::Storage::Ring(cause)));
-                    });
-                    restore(dst, closed).map(|cause| Primary::Ring(cause).into())
-                }
-                State::Probe(state) => recovery::raw::advance(ptr::from_mut(state), |cause| {
-                    report(probe_error(cause));
-                }),
-                State::Unbound(pending) => advance(ptr::from_mut(pending), &mut report),
-                State::Bound { pending, context } => {
-                    match advance(ptr::from_mut(pending), &mut report) {
-                        Some(primary) => {
-                            match close_buffers(primary, ptr::read(context).try_close()) {
-                                Ok(primary) => Some(primary),
-                                Err(buffers) => {
-                                    place.write(State::Unbound(Pending::Buffers(buffers)));
-                                    None
-                                }
-                            }
-                        }
-                        None => None,
-                    }
-                }
-            }
-        };
-        match primary {
-            Some(primary) => Ok(primary),
-            // SAFETY: an incomplete retry restores every live payload in this slot.
-            None => Err(unsafe { slot::raw::Init::assume_init(slot) }),
+    fn try_close<'p>(state: Occupied<'p, Self>) -> Result<P, Occupied<'p, Self>> {
+        let (Self(state), slot) = state.take();
+        match state {
+            State::Ring(state) => state
+                .retry()
+                .map(|cause| Primary::Ring(cause).into())
+                .map_err(State::Ring),
+            State::Probe(state) => return state.advance(slot),
+            State::Unbound(pending) => advance(pending).map_err(State::Unbound),
+            State::Bound { pending, context } => match advance(pending) {
+                Err(pending) => Err(State::Bound { pending, context }),
+                Ok(primary) => close_buffers(primary, context.try_close())
+                    .map_err(|buffers| State::Unbound(Pending::Buffers(buffers))),
+            },
         }
+        .map_err(|state| slot.insert(Self(state)))
     }
 
     fn primary(&self) -> P {
@@ -90,91 +55,51 @@ impl<T: token::Codec, L: memory::raw::Canary, P: Copy + From<Primary> + From<mem
     }
 }
 
-/// # Safety
-/// The initialized payload is exclusively borrowed with its destructor
-/// disarmed. `None` keeps a live payload and `Some` consumes it completely.
-unsafe fn advance<T: token::Codec, P: Copy + From<Primary> + From<memory::Error>>(
-    place: *mut Pending<T, P>,
-    report: &mut impl FnMut(Fault<T>),
-) -> Option<P> {
-    unsafe {
-        match &mut *place {
-            Pending::Buffers(state) => {
-                let dst = ptr::from_mut(state);
-                restore(dst, buffer(dst.read(), report))
-            }
-            Pending::Open(Open { ring, buffers }) => {
-                let dst = ptr::from_mut(buffers);
-                let primary = restore(dst, buffer(dst.read(), report))?;
-                match ptr::read(ring).try_close() {
-                    Ok(()) => Some(primary),
-                    Err(current) => {
-                        place.write(Pending::Raw(Closed { primary, current }));
-                        None
-                    }
-                }
-            }
-            Pending::Raw(Closed { primary, current }) => {
-                let dst = ptr::from_mut(current);
-                let (owner, cause) = dst.read().recover().into_parts();
-                report(create::Failure::Storage(cause.into()));
-                restore(dst, owner.try_close())?;
-                Some(*primary)
-            }
-            Pending::Provided(Provided {
-                primary,
-                current,
-                buffers,
-            }) => {
-                let dst = ptr::from_mut(current);
-                let (owner, cause) = dst.read().recover().into_parts();
-                report(create::Failure::Storage(cause));
-                restore(dst, owner.try_close())?;
-                finish(place, *primary, ptr::read(buffers))
-            }
-            Pending::Registration(Registration { current, buffers }) => {
-                let dst = ptr::from_mut(current);
-                let closed = dst.read().retry(|cause| {
-                    report(create::Failure::Storage(map::Storage::Ring(cause)));
-                });
-                let cause = restore(dst, closed)?;
-                finish(place, Primary::Register(cause).into(), ptr::read(buffers))
-            }
+fn advance<T: complete::Token, P: Copy + From<Primary> + From<memory::Error>>(
+    pending: Pending<T, P>,
+) -> Result<P, Pending<T, P>> {
+    let (primary, buffers) = match pending {
+        Pending::Buffers(state) => return buffer(state).map_err(Pending::Buffers),
+        Pending::Open(Open { ring, buffers }) => {
+            return match buffer(buffers) {
+                Ok(primary) => Pending::close_raw(ring, primary),
+                Err(buffers) => Err(Pending::Open(Open { ring, buffers })),
+            };
         }
-    }
-}
-
-unsafe fn finish<T, P>(
-    place: *mut Pending<T, P>,
-    primary: P,
-    buffers: mappings::Region,
-) -> Option<P> {
-    match close_buffers(primary, buffers.try_close()) {
-        Ok(primary) => Some(primary),
-        Err(buffers) => {
-            unsafe { place.write(Pending::Buffers(buffers)) };
-            None
+        Pending::Raw(Closed { primary, current }) => {
+            let (owner, _) = current.recover().into_parts();
+            return owner
+                .try_close()
+                .map(|()| primary)
+                .map_err(|current| Pending::Raw(Closed { primary, current }));
         }
-    }
-}
-
-unsafe fn restore<S, R>(place: *mut S, result: Result<R, S>) -> Option<R> {
-    match result {
-        Ok(value) => Some(value),
-        Err(state) => {
-            unsafe { place.write(state) };
-            None
+        Pending::Provided(Provided {
+            primary,
+            current,
+            buffers,
+        }) => {
+            let (owner, _) = current.recover().into_parts();
+            if let Err(current) = owner.try_close() {
+                return Err(Pending::Provided(Provided {
+                    primary,
+                    current,
+                    buffers,
+                }));
+            }
+            (primary, buffers)
         }
-    }
+        Pending::Registration(Registration { current, buffers }) => match current.retry() {
+            Ok(cause) => (Primary::Register(cause).into(), buffers),
+            Err(current) => {
+                return Err(Pending::Registration(Registration { current, buffers }));
+            }
+        },
+    };
+    close_buffers(primary, buffers.try_close()).map_err(Pending::Buffers)
 }
-
-fn buffer<T: token::Codec, P>(
-    state: BufferBuild<P>,
-    report: &mut impl FnMut(Fault<T>),
-) -> Result<P, BufferBuild<P>> {
+fn buffer<P>(state: BufferBuild<P>) -> Result<P, BufferBuild<P>> {
     let (cleanup, primary) = state.into_parts();
-    let (owner, cause) = cleanup.recover().into_parts();
-    report(create::Failure::Memory(cause));
+    let (owner, _) = cleanup.recover().into_parts();
     match owner.try_close() {
         Ok(()) => Ok(primary),
         Err(cleanup) => Err(BufferBuild::new(cleanup, primary)),

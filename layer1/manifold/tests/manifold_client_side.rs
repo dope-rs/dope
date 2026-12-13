@@ -1,79 +1,51 @@
 use dope_core::{driver::storage::Create as _, executor::session};
-use dope_test::fibers::Reach as _;
 use dope_test::harness::Executor;
+use dope_test::turn::Reach as _;
 pub mod common;
 
 use std::{env::consts, net::SocketAddr, rc::Rc, time::Duration};
 
-use dope_core::driver::{
-    route::{Id, KeyTag, table::conn::Capacity},
-    settings::{self, claim},
-};
-use dope_manifold::network::wire;
+use dope_core::driver::{route::Id, settings};
 use dope_manifold::{
-    app::{self, env},
-    client::{
-        close, deadline,
-        session::ingress,
-        side::{Enabled, Error},
-    },
-    network::client::topology::plan,
-    service::{self, bindings::failures, health, sync},
+    app,
+    client::{close, deadline, side::Error},
     timing::Balanced,
 };
-use dope_net::tcp;
-use dope_runtime::random;
 use dope_test::{
-    fibers,
     harness::{
         GUARD,
         observe::Trace,
-        peer::TcpAcceptor,
+        peer::{Stream, TcpAcceptor},
         signals::{LocalGate, Progress as _},
     },
     reclaim::Reports,
+    turn,
 };
-use o3::buffer::storage::Shared;
 
-use crate::common::contract::codec::errors::Truncated;
+use crate::common::contract::codec::{self, errors::Truncated};
 use crate::common::manifold::client::{
     Report,
-    finish::lifetime::{self, Lifetime},
-    side::{Limited, Session, Storage},
+    finish::{
+        close::observe::{self, Events},
+        lifetime::{self, Lifetime},
+    },
+    side::{Retry, Session, driver::Driver},
 };
+use crate::common::scenario::case::Connector;
+
+const BASELINE: settings::Config = settings::Config::for_profile::<Balanced>();
 
 #[test]
-fn fresh_uses_peer() {
-    let server = TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("bind peer");
-    let events = Trace::new();
-    run::<false>(server.local_addr().expect("peer address"), &events);
-    assert!(*events.values().expect("recorded observations") == [Ok(())]);
-    let [main, aux] = [(); 2].map(|()| {
-        server
-            .accept_for(GUARD)
-            .expect("accept peer")
-            .expect("connected peer")
-    });
-    assert_ne!(
-        main.peer_addr().expect("main peer address"),
-        aux.peer_addr().expect("side peer address"),
-    );
-    aux.read_wait(Some(GUARD)).expect("side read deadline");
-    let mut payload = [0; 6];
-    aux.read_exact(&mut payload).expect("side payload");
-    assert_eq!(payload, *b"cancel");
+fn side_request() {
+    run::<false>();
+    run::<true>();
 }
 
-#[test]
-fn abandon_drains_lane() {
-    let server = TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("bind peer");
-    let events = Trace::new();
-    run::<true>(server.local_addr().expect("peer address"), &events);
-    assert!(events.values().expect("recorded observations").is_empty());
-    server
-        .accept_for(GUARD)
-        .expect("accept primary")
-        .expect("connected primary");
+fn check_cancel(side: &Stream<'_>) {
+    side.read_wait(Some(GUARD)).expect("side read deadline");
+    let mut payload = [0; 6];
+    side.read_exact(&mut payload).expect("side payload");
+    assert_eq!(payload, *b"cancel");
 }
 
 #[test]
@@ -82,63 +54,42 @@ fn startup_hides_target() {
     let sending = LocalGate::new();
     let closing = LocalGate::new();
     let events = Trace::new();
-    let plan = plan::Plan::<KeyTag<0>, 1, plan::Side>::try_new(
-        1,
-        plan::Spec::new(Duration::from_millis(10), Duration::from_secs(1))
-            .expect("valid retry bounds"),
-    )
-    .expect("valid side connector plan");
     let audit = Rc::new(Report::default());
-    let layout = Storage(Capacity::fixed::<1>());
-    let config = settings::Resource::include_in(
-        &plan,
-        claim::Needs::from_tree(&layout).expect("storage claims"),
-    )
-    .expect("connector claims")
-    .apply_to(settings::Config::for_profile::<Balanced>())
-    .expect("prepare side connector topology");
-    let mut reports = Reports::<_>::new(config, [Id::fixed::<0>()]);
-    Executor((), config).try_run(&mut reports, |stage, domains, seed| {
-            let registry = &layout.try_build(stage.driver().storage()).expect("side registry");
-            let (origin, leaf) = common::route(seed).split();
-
-            {
-                let timer = stage.driver().driver_ref().timer();
-                let mut alarms = Vec::new();
-                while let Ok(alarm) = timer.try_alarm() {
-                    alarms.push(alarm);
-                }
-                assert!(alarms.pop().is_some());
-                assert!(alarms.pop().is_some());
-                let setup = audit.case(Session::<false> {
-                    registry,
-                    conn: joining.handle(),
-                    pending: None,
-                    armed: false,
-                    done: sending.handle(),
-                    closed: closing.handle(),
-                    events: &events,
-                });
-                let mode = Enabled::new(registry);
-                let hash =
-                    random::HashState::new(stage.driver(), health::Domain::for_id(0));
-                let plan = plan.bind(wire::Identity, hash, origin, leaf, domains);
-                let addr = SocketAddr::from(([127, 0, 0, 1], 1));
-                let snapshot = service::Snapshot::from_one(
-                    service::Revision::new(1),
-                    service::Endpoint::new(addr, addr),
-                );
-                let result = plan.prepare::<_, _, _, _, sync::Preserve, _, env::Bundle<tcp::Tcp, wire::Identity, Balanced>, 16>(ingress::Plan::none(), failures::Root, setup, mode, snapshot, stage.driver());
-                assert!(matches!(result, Err(app::creation::Error::Timer(_))));
-                assert!(registry.ready_target().is_none());
-                assert_eq!(joining.handle().hits(), 0);
-                drop(alarms);
-            };
+    let addr = SocketAddr::from(([127, 0, 0, 1], 1));
+    let (config, layout, side) = Connector::<1>::local(addr)
+        .prepare_side(BASELINE)
+        .expect("side connector layout");
+    Executor::stored(
+        config,
+        layout,
+        [Id::fixed::<0>()],
+        |storage, stage, domains, seed| {
+            let registry = storage.pinned().get_ref();
+            let timer = stage.driver().driver_ref().timer();
+            let mut alarms = Vec::new();
+            while let Ok(alarm) = timer.try_alarm() {
+                alarms.push(alarm);
+            }
+            assert!(alarms.pop().is_some());
+            assert!(alarms.pop().is_some());
+            let setup = audit.case(Session::<false> {
+                registry,
+                conn: joining.handle(),
+                pending: None,
+                armed: false,
+                done: sending.handle(),
+                closed: closing.handle(),
+                events: &events,
+            });
+            let result = side.build(registry, setup, stage.driver(), seed, domains);
+            assert!(matches!(result, Err(app::creation::Error::Timer(_))));
+            assert!(registry.ready_target().is_none());
+            assert_eq!(joining.handle().hits(), 0);
+            drop(alarms);
         },
-).expect("native creation and retirement");
+    );
     audit.assert_idle();
     assert!(events.values().expect("startup observations").is_empty());
-    reports.assert_empty();
 }
 
 #[test]
@@ -148,56 +99,38 @@ fn empty_keeps_quota() {
     let events = Trace::new();
     let audit = Rc::new(Report::default());
     let addr = server.local_addr().expect("peer address");
-    let snapshot = service::Snapshot::from_one(
-        service::Revision::new(1),
-        service::Endpoint::new(addr, addr),
-    );
-    let plan = plan::Plan::<KeyTag<0>, 1, plan::Side>::try_new(
-        1,
-        plan::Spec::new(Duration::from_millis(10), Duration::from_secs(1))
-            .expect("retry bounds")
-            .with_ttl(lifetime::LIMIT),
-    )
-    .expect("side connector plan");
-    let layout = Storage(Capacity::fixed::<1>());
-    let config = settings::Resource::include_in(
-        &plan,
-        claim::Needs::from_tree(&layout).expect("storage claims"),
-    )
-    .expect("connector claims")
-    .apply_to(settings::Config::for_profile::<Balanced>())
-    .expect("side connector layout");
-    let mut reports = Reports::<_>::new(config, [Id::fixed::<0>()]);
-    Executor((), config).try_run(&mut reports, |stage, domains, seed| {
-            let registry = &layout.try_build(stage.driver().storage()).expect("side registry");
-            let (origin, leaf) = common::route(seed).split();
-
-            let result = {
-                let setup = audit.case(Lifetime {
-                    ready: ready.handle(),
-                    events: &events,
-                });
-                let mode = Enabled::new(registry);
-                let hash =
-                    random::HashState::new(stage.driver(), health::Domain::for_id(0));
-                let plan = plan.bind(wire::Identity, hash, origin, leaf, domains);
-                {
-                    let pool = plan.prepare::<_, _, _, _, sync::Preserve, _, env::Bundle<tcp::Tcp, wire::Identity, Balanced>, 16>(ingress::Plan::none(), failures::Root, setup, mode, snapshot, stage.driver()).expect("install side connector");
-                    session::PROPAGATE.run(stage, Limited { inner: pool }, Duration::from_secs(2), |app| {
-                        let progress = fibers::TEST.try_wait(app, &ready.handle(), 2);
-                        for _ in 0..2 {
-                            server
-                                .accept_for(GUARD)
-                                .expect("accept peer")
-                                .expect("connected peer");
-                        }
-                        progress
-                    })
-                }
-            };
+    let (config, layout, side) = Connector::<1>::local(addr)
+        .lifetime(lifetime::LIMIT)
+        .prepare_side(BASELINE)
+        .expect("side connector layout");
+    Executor::stored(
+        config,
+        layout,
+        [Id::fixed::<0>()],
+        |storage, stage, domains, seed| {
+            let registry = storage.pinned().get_ref();
+            let setup = audit.case(Lifetime {
+                ready: ready.handle(),
+                events: &events,
+            });
+            let pool = side
+                .build(registry, setup, stage.driver(), seed, domains)
+                .expect("install side connector");
+            let result = session::PROPAGATE.run(
+                stage,
+                Driver::limited(pool),
+                Duration::from_secs(2),
+                |app| {
+                    let progress = turn::TEST.try_wait(app, &ready.handle(), 2);
+                    for _ in 0..2 {
+                        server.accept_in(Some(GUARD)).expect("connected peer");
+                    }
+                    progress
+                },
+            );
             result.expect("client teardown").expect("client progress");
         },
-).expect("native creation and retirement");
+    );
     assert!(
         events
             .values()
@@ -208,276 +141,168 @@ fn empty_keeps_quota() {
                 lifetime::Event::Closed(close::Reason::Timeout(deadline::Kind::Lifetime,)),
             ))
     );
-    reports.assert_empty();
     audit.assert_idle();
 }
 
 #[test]
 fn finish_settles_queue() {
-    use std::{cell::Cell, task::Poll};
-
     use dope_core::executor::drive;
-    use dope_test::harness::signals::Gate;
-
-    use crate::common::{
-        contract::codec,
-        manifold::client::finish::close::observe::{Events, Session},
-    };
+    use std::task::Poll;
 
     let server = TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("bind peers");
     let audit = Rc::new(Report::default());
-    let joined = Gate::new();
-    let plan = plan::Plan::<KeyTag<0>, 2, plan::Side>::try_new(
-        2,
-        plan::Spec::new(Duration::from_millis(10), Duration::from_secs(1)).expect("retry bounds"),
-    )
-    .expect("two side slots");
-    let layout = Storage(Capacity::fixed::<2>());
-    let config = settings::Resource::include_in(
-        &plan,
-        claim::Needs::from_tree(&layout).expect("storage claims"),
-    )
-    .expect("connector claims")
-    .apply_to(settings::Config::for_profile::<Balanced>())
-    .expect("side shutdown layout");
+    let addr = server.local_addr().expect("peer address");
+    let (config, layout, side) = Connector::<2>::local(addr)
+        .prepare_side(BASELINE)
+        .expect("side shutdown layout");
     let mut reports = Reports::<_>::new(config, [Id::fixed::<0>()]);
-    Executor((), config).try_run(&mut reports, |stage, domains, seed| {
-            let registry = &layout.try_build(stage.driver().storage()).expect("side registry");
-            let (origin, leaf) = common::route(seed).split();
-
-            {
-                let events = Rc::new(Cell::new(Events::default()));
-                let setup = Session::<_, Truncated> {
-                    audit: Rc::clone(&audit),
-                    codec: codec::Pending::<1>,
-                    errors: Rc::new(Trace::new()),
-                    events: Rc::clone(&events),
-                    gate: joined.clone(),
-                    wait_reply: None,
-                };
-                let addr = server.local_addr().expect("peer address");
-                let snapshot = service::Snapshot::from_one(
-                    service::Revision::new(1),
-                    service::Endpoint::new(addr, addr),
-                );
-                let hash =
-                    random::HashState::new(stage.driver(), health::Domain::for_id(0));
-                let result = {
-                    let pool = plan.bind(wire::Identity, hash, origin, leaf, domains).prepare::<_, _, _, _, sync::Preserve, _, env::Bundle<tcp::Tcp, wire::Identity, Balanced>, 16>(ingress::Plan::none(), failures::Root, setup, Enabled::new(registry), snapshot, stage.driver()).expect("install side client");
-                    session::PROPAGATE.run(stage, Limited { inner: pool }, Duration::ZERO, |app| {
-                        app.reach(&joined, 2);
-                        let observed = Events::snapshot(&events);
-                        let [first, second] = observed.conn.as_slice() else {
-                            panic!("two primary targets");
-                        };
-                        let targets = [*first, *second];
-                        let ready = registry.ready_target().expect("side registry ready");
-                        for target in targets {
-                            assert!(
-                                registry
-                                    .try_reserve(
-                                        target,
-                                        Shared::try_copy(b"cancel").expect("side payload"),
-                                        ready.into(),
-                                    )
-                                    .is_ok()
-                            );
-                        }
-                        (targets, ready)
-                    })
-                };
-                let (targets, ready) = match result {
-                    Err(session::Error::Quiesce {
-                        output,
-                        drive,
-                        disarm: None,
-                    }) => {
-                        assert!(matches!(drive, drive::Error::QuiescenceTimeout));
-                        output
-                    }
-                    _ => panic!("forced quiescence timeout"),
-                };
-                for target in targets {
-                    assert!(
-                        matches!(
-                            registry.poll(target, ready.into()),
-                            Poll::Ready(Err(Error::IntakeClosed)),
-                        ),
-                        "forced finish must settle every queued side request"
-                    );
+    Executor((), config)
+        .try_run(&mut reports, |stage, domains, seed| {
+            let registry = &layout
+                .try_build(stage.driver().storage())
+                .expect("side registry");
+            let setup =
+                observe::Session::<_, Truncated>::with_audit(codec::Pending::<1>, audit.clone());
+            let log = setup.log.clone();
+            let pool = side
+                .build(registry, setup, stage.driver(), seed, domains)
+                .expect("install side connector");
+            let result =
+                session::PROPAGATE.run(stage, Driver::limited(pool), Duration::ZERO, |app| {
+                    app.reach(&log.gate.handle(), 2);
+                    let targets = Events::targets(&log.events).expect("two primary targets");
+                    let ready = registry.ready_target().expect("side registry ready");
+                    Retry::reserve(registry, targets, b"cancel", ready).expect("side payload");
+                    (targets, ready)
+                });
+            let (targets, ready) = match result {
+                Err(session::Error::Quiesce {
+                    output,
+                    drive,
+                    disarm: None,
+                }) => {
+                    assert!(matches!(drive, drive::Error::QuiescenceTimeout));
+                    output
                 }
+                _ => panic!("forced quiescence timeout"),
             };
-        },
-).expect("native creation and retirement");
+            for target in targets {
+                assert!(
+                    matches!(
+                        registry.poll(target, ready.into()),
+                        Poll::Ready(Err(Error::IntakeClosed)),
+                    ),
+                    "forced finish must settle every queued side request"
+                );
+            }
+        })
+        .expect("native creation and retirement");
     reports.events().expect("valid reclaim observations");
     audit.assert_idle();
     for _ in 0..2 {
-        server
-            .accept_for(GUARD)
-            .expect("accept primary")
-            .expect("connected primary");
+        server.accept_in(Some(GUARD)).expect("connected primary");
     }
 }
 
 #[test]
 fn cancel_bounds_retry() {
-    use std::cell::Cell;
-
-    use dope_test::harness::signals::Gate;
-
-    use crate::common::{
-        contract::codec,
-        manifold::client::{
-            finish::close::observe::{Events, Session},
-            side::Retry,
-        },
-    };
-
     if consts::OS != "linux" {
         return;
     }
     let server = TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("bind peers");
     let audit = Rc::new(Report::default());
     let done = LocalGate::new();
-    let plan = plan::Plan::<KeyTag<0>, 2, plan::Side>::try_new(
-        2,
-        plan::Spec::new(Duration::from_millis(10), Duration::from_secs(1)).expect("retry bounds"),
-    )
-    .expect("two side slots");
-    let layout = Storage(Capacity::fixed::<2>());
-    let config = settings::Resource::include_in(
-        &plan,
-        claim::Needs::from_tree(&layout).expect("storage claims"),
-    )
-    .expect("connector claims")
-    .apply_to(
-        settings::Config::for_profile::<Balanced>()
-            .with_queues(settings::QueueLayout::fixed::<64, 128>()),
-    )
-    .expect("side retry layout");
-    let mut reports = Reports::<_>::new(config, [Id::fixed::<0>()]);
-    Executor((), config).try_run(&mut reports, |stage, domains, seed| {
-            let registry = &layout.try_build(stage.driver().storage()).expect("side registry");
-            let (origin, leaf) = common::route(seed).split();
-
-            let result = {
-                let events = Rc::new(Cell::new(Events::default()));
-                let errors = Rc::new(Trace::new());
-                let setup = Session::<_, Truncated> {
-                    audit: Rc::clone(&audit),
-                    codec: codec::Pending::<1>,
-                    errors: Rc::clone(&errors),
-                    events: Rc::clone(&events),
-                    gate: Gate::new(),
-                    wait_reply: None,
-                };
-                let addr = server.local_addr().expect("peer address");
-                let snapshot = service::Snapshot::from_one(
-                    service::Revision::new(1),
-                    service::Endpoint::new(addr, addr),
-                );
-                let hash =
-                    random::HashState::new(stage.driver(), health::Domain::for_id(0));
-                let result = {
-                    let pool = plan.bind(wire::Identity, hash, origin, leaf, domains).prepare::<_, _, _, _, sync::Preserve, _, env::Bundle<tcp::Tcp, wire::Identity, Balanced>, 16>(ingress::Plan::none(), failures::Root, setup, Enabled::new(registry), snapshot, stage.driver()).expect("install side connector");
-                    session::PROPAGATE.run(stage,
-                        Retry::new(pool, registry, &events, done.handle(), &audit),
-                        Duration::from_secs(2),
-                        |app| fibers::TEST.try_wait(app, &done.handle(), 4),
-                    )
-                };
-                assert!(errors.values().expect("codec observations").is_empty());
-                result
-            };
-            let (faults, _) = audit.values().expect("side observations");
-            assert!(faults.is_empty(), "side failures: {faults:?}");
+    let addr = server.local_addr().expect("peer address");
+    let (config, layout, side) = Connector::<2>::local(addr)
+        .prepare_side(BASELINE.with_queues(settings::QueueLayout::fixed::<64, 128>()))
+        .expect("side retry layout");
+    Executor::stored(
+        config,
+        layout,
+        [Id::fixed::<0>()],
+        |storage, stage, domains, seed| {
+            let registry = storage.pinned().get_ref();
+            let setup =
+                observe::Session::<_, Truncated>::with_audit(codec::Pending::<1>, audit.clone());
+            let log = setup.log.clone();
+            let pool = side
+                .build(registry, setup, stage.driver(), seed, domains)
+                .expect("install side connector");
+            let result = session::PROPAGATE.run(
+                stage,
+                Retry::install(pool, registry, &log.events, done.handle(), &audit),
+                Duration::from_secs(2),
+                |app| turn::TEST.try_wait(app, &done.handle(), 4),
+            );
+            assert!(log.errors.values().expect("codec observations").is_empty());
             result.expect("side teardown").expect("side progress");
         },
-).expect("native creation and retirement");
-    reports.assert_empty();
+    );
     audit.assert_idle();
     for _ in 0..2 {
-        server
-            .accept_for(GUARD)
-            .expect("accept primary")
-            .expect("connected primary");
+        server.accept_in(Some(GUARD)).expect("connected primary");
     }
     for _ in 0..2 {
         let side = server
-            .accept_for(GUARD)
-            .expect("accept replacement")
+            .accept_in(Some(GUARD))
             .expect("connected replacement");
-        side.read_wait(Some(GUARD))
-            .expect("replacement read deadline");
-        let mut payload = [0; 6];
-        side.read_exact(&mut payload)
-            .expect("replacement side payload");
-        assert_eq!(payload, *b"cancel");
+        check_cancel(&side);
     }
 }
 
-fn run<const EAGER: bool>(addr: SocketAddr, events: &Trace<Result<(), Error>, 4>) {
+fn run<const EAGER: bool>() {
+    let server = TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("bind peer");
+    let addr = server.local_addr().expect("peer address");
+    let events = Trace::new();
     let joining = LocalGate::new();
     let conn = joining.handle();
     let sending = LocalGate::new();
     let done = sending.handle();
     let stopping = LocalGate::new();
     let closed = stopping.handle();
-    let snapshot = service::Snapshot::from_one(
-        service::Revision::new(1),
-        service::Endpoint::new(addr, addr),
-    );
-    let plan = plan::Plan::<KeyTag<0>, 1, plan::Side>::try_new(
-        1,
-        plan::Spec::new(Duration::from_millis(10), Duration::from_secs(1))
-            .expect("valid retry bounds"),
-    )
-    .expect("valid side connector plan");
     let audit = Rc::new(Report::default());
-    let baseline = settings::Config::for_profile::<Balanced>();
-    let layout = Storage(Capacity::fixed::<1>());
-    let config = settings::Resource::include_in(
-        &plan,
-        claim::Needs::from_tree(&layout).expect("storage claims"),
-    )
-    .expect("connector claims")
-    .apply_to(baseline)
-    .expect("prepare side connector topology");
-    let mut reclaim1 = Reports::<_>::new(config, [Id::fixed::<0>()]);
-
-    Executor((), config).try_run(&mut reclaim1, |stage, domains, seed| {
-            let registry = &layout.try_build(stage.driver().storage()).expect("side registry");
-            let (origin, leaf) = common::route(seed).split();
-
-            let result = {
-                let source = audit.case(Session::<EAGER> {
-                    registry,
-                    conn,
-                    pending: None,
-                    armed: false,
-                    done,
-                    closed,
-                    events,
-                });
-                let setup = source;
-                let mode = Enabled::new(registry);
-                let wire = wire::Identity;
-                let hash =
-                    random::HashState::new(stage.driver(), health::Domain::for_id(0));
-                let plan = plan.bind(wire, hash, origin, leaf, domains);
-                {
-                    let pool = plan.prepare::<_, _, _, _, sync::Preserve, _, env::Bundle<tcp::Tcp, wire::Identity, Balanced>, 16>(ingress::Plan::none(), failures::Root, setup, mode, snapshot, stage.driver()).expect("install side connector");
-                    session::PROPAGATE.run(stage, pool, Duration::from_secs(2), |app| {
-                        app.reach(&conn, 1);
-                        app.reach(&done, 1);
-                    })
-                }
-            };
+    let (config, layout, side) = Connector::<1>::local(addr)
+        .prepare_side(BASELINE)
+        .expect("side connector layout");
+    Executor::stored(
+        config,
+        layout,
+        [Id::fixed::<0>()],
+        |storage, stage, domains, seed| {
+            let registry = storage.pinned().get_ref();
+            let setup = audit.case(Session::<EAGER> {
+                registry,
+                conn,
+                pending: None,
+                armed: false,
+                done,
+                closed,
+                events: &events,
+            });
+            let pool = side
+                .build(registry, setup, stage.driver(), seed, domains)
+                .expect("install side connector");
+            let result = session::PROPAGATE.run(stage, pool, Duration::from_secs(2), |app| {
+                app.reach(&conn, 1);
+                app.reach(&done, 1);
+            });
             result.expect("side connector application teardown");
         },
-    ).expect("native creation and retirement");
-    reclaim1.assert_empty();
+    );
 
     audit.assert_idle();
     assert_eq!((conn.hits(), done.hits(), closed.hits()), (1, 1, 1));
+    let observed = events.values().expect("recorded observations");
+    let main = server.accept_in(Some(GUARD)).expect("connected primary");
+    if EAGER {
+        assert!(observed.is_empty());
+    } else {
+        assert!(*observed == [Ok(())]);
+        let aux = server.accept_in(Some(GUARD)).expect("connected side");
+        assert_ne!(
+            main.peer_addr().expect("main peer address"),
+            aux.peer_addr().expect("side peer address"),
+        );
+        check_cancel(&aux);
+    }
 }

@@ -1,3 +1,4 @@
+use crate::network::listener::sealed::settle;
 use crate::{
     app::receive::{Borrowed, Delivery, Mode, Outcome, Policy, Retained, Scoped},
     network::{
@@ -5,7 +6,6 @@ use crate::{
         conn::{
             event::{self, ParkError},
             pool::recv::{delivery, input, storage::tail},
-            slot::types,
         },
         listener::{
             self, handler,
@@ -23,7 +23,11 @@ use dope_core::{
     driver::{self, life, route::Identity, schedule},
 };
 use o3::buffer::storage::provided;
-use o3::mem::{self, lease, slot};
+use o3::mem::{
+    self, Lease,
+    quota::{Ledger, Return},
+    slot,
+};
 use std::{mem::MaybeUninit, ops::ControlFlow, pin::Pin};
 use tail::Store;
 
@@ -56,7 +60,13 @@ pub(in crate::network::listener) trait Input<W: wire::Spec>:
     fn deliver<'a, 'f, 'watch, 'w: 'a + 'f, 'd: 'w, ID: Identity + 'd, A>(
         (mut resident, mut recv): listener::Selected<'a, 'w, 'd, ID, A>,
         input: Result<Self::Feed<'f, 'w, 'd, ID>, event::Disposition>,
-        call: &mut listener::Dispatch<'_, 'watch, 'w, 'd, ID, A, impl listener::Capture>,
+        call: &mut listener::Dispatch<
+            '_,
+            'watch,
+            'w,
+            'd,
+            impl listener::Spec<'w, 'd, Id = ID, App = A>,
+        >,
         egress: &mut listener::Egress<'w, 'd, ID, A>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) where
@@ -73,10 +83,7 @@ pub(in crate::network::listener) trait Input<W: wire::Spec>:
         let key = recv.rearm.key();
         let (output, queue) = egress.lanes.bind_mut(key);
         let (conn, stash) = Store::split(&mut resident);
-        let types::Entry {
-            control: source,
-            state,
-        } = &mut **conn;
+        let (source, (app_conn, _)) = conn;
         let mut scope = call.writer.scope(source, output, key, queue);
         let core = driver.context();
         scope.progress(core);
@@ -85,14 +92,14 @@ pub(in crate::network::listener) trait Input<W: wire::Spec>:
             stash,
             call.authority,
             call.app.as_mut(),
-            &mut state.conn,
+            app_conn,
             &mut scope,
             core,
         ) {
             ControlFlow::Continue(done) => phase::received(
                 done,
                 call.app.as_mut(),
-                &mut state.conn,
+                app_conn,
                 scope,
                 &egress.flights,
                 core,
@@ -100,7 +107,7 @@ pub(in crate::network::listener) trait Input<W: wire::Spec>:
             ControlFlow::Break(()) => (
                 ControlFlow::Continue(phase::pending(
                     call.app.as_mut(),
-                    &mut state.conn,
+                    app_conn,
                     scope,
                     &mut recv,
                     &egress.flights,
@@ -109,9 +116,7 @@ pub(in crate::network::listener) trait Input<W: wire::Spec>:
                 false,
             ),
         };
-        let _ = listener::raw::settle::<false, ID, A>(
-            resident, recv, result, call, output, queue, driver,
-        );
+        let _ = settle::<false, ID, A>(resident, recv, result, call, output, queue, driver);
     }
 
     fn read<'a, 'bytes, 'turn, 'watch, 'w: 'a, 'd: 'w + 'bytes + 'turn, ID: Identity + 'd, A>(
@@ -119,7 +124,13 @@ pub(in crate::network::listener) trait Input<W: wire::Spec>:
         bytes: slot::Occupied<'bytes, crate::Received<'d>>,
         arm: bool,
         work: &mut Self::Work<'turn, 'd>,
-        call: &mut listener::Dispatch<'_, 'watch, 'w, 'd, ID, A, impl listener::Capture>,
+        call: &mut listener::Dispatch<
+            '_,
+            'watch,
+            'w,
+            'd,
+            impl listener::Spec<'w, 'd, Id = ID, App = A>,
+        >,
         egress: &mut listener::Egress<'w, 'd, ID, A>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) where
@@ -128,7 +139,13 @@ pub(in crate::network::listener) trait Input<W: wire::Spec>:
 
     fn replay<'a, 'watch, 'w: 'a, 'd: 'w, ID: Identity + 'd, A>(
         _: listener::Selected<'a, 'w, 'd, ID, A>,
-        _call: &mut listener::Dispatch<'_, 'watch, 'w, 'd, ID, A, impl listener::Capture>,
+        _call: &mut listener::Dispatch<
+            '_,
+            'watch,
+            'w,
+            'd,
+            impl listener::Spec<'w, 'd, Id = ID, App = A>,
+        >,
         _egress: &mut listener::Egress<'w, 'd, ID, A>,
         _driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) -> ControlFlow<()>
@@ -185,7 +202,13 @@ impl<W: wire::Spec, const G: bool> Input<W> for Delivery<Scoped, G, G> {
         bytes: slot::Occupied<'bytes, crate::Received<'d>>,
         arm: bool,
         _work: &mut Self::Work<'turn, 'd>,
-        call: &mut listener::Dispatch<'_, 'watch, 'w, 'd, ID, A, impl listener::Capture>,
+        call: &mut listener::Dispatch<
+            '_,
+            'watch,
+            'w,
+            'd,
+            impl listener::Spec<'w, 'd, Id = ID, App = A>,
+        >,
         egress: &mut listener::Egress<'w, 'd, ID, A>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) where
@@ -201,7 +224,7 @@ impl<W: wire::Spec, const G: bool> Input<W> for Delivery<Scoped, G, G> {
             mode::Disabled,
             (),
         >(
-            &mut resident.get_mut().control,
+            &mut resident.get_mut().0,
             &mut recv,
             bytes,
             (),
@@ -215,7 +238,13 @@ impl<W: wire::Spec, const G: bool> Input<W> for Delivery<Scoped, G, G> {
 
     fn replay<'a, 'watch, 'w: 'a, 'd: 'w, ID: Identity + 'd, A>(
         (mut resident, mut recv): listener::Selected<'a, 'w, 'd, ID, A>,
-        call: &mut listener::Dispatch<'_, 'watch, 'w, 'd, ID, A, impl listener::Capture>,
+        call: &mut listener::Dispatch<
+            '_,
+            'watch,
+            'w,
+            'd,
+            impl listener::Spec<'w, 'd, Id = ID, App = A>,
+        >,
         egress: &mut listener::Egress<'w, 'd, ID, A>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) -> ControlFlow<()>
@@ -229,17 +258,14 @@ impl<W: wire::Spec, const G: bool> Input<W> for Delivery<Scoped, G, G> {
         let Some(mut chunk) = stored.occupied() else {
             return ControlFlow::Break(());
         };
-        let types::Entry {
-            control: source,
-            state,
-        } = &mut **conn;
+        let (source, (app_conn, _)) = conn;
         let mut scope = call.writer.scope(source, output, key, queue);
         scope.progress(driver.context());
         match scope::receive(
             chunk.get_mut(),
             call.authority,
             call.app.as_mut(),
-            &mut state.conn,
+            app_conn,
             &mut scope,
             driver.context(),
         ) {
@@ -248,31 +274,23 @@ impl<W: wire::Spec, const G: bool> Input<W> for Delivery<Scoped, G, G> {
                 let (step, ended) = phase::received(
                     Ok(done),
                     call.app.as_mut(),
-                    &mut state.conn,
+                    app_conn,
                     scope,
                     &egress.flights,
                     driver.context(),
                 );
-                listener::raw::settle::<true, ID, A>(
-                    resident,
-                    recv,
-                    (step, ended),
-                    call,
-                    output,
-                    queue,
-                    driver,
-                )
+                settle::<true, ID, A>(resident, recv, (step, ended), call, output, queue, driver)
             }
             Err(_) => {
                 let unheld = phase::pending(
                     call.app.as_mut(),
-                    &mut state.conn,
+                    app_conn,
                     scope,
                     &mut recv,
                     &egress.flights,
                     driver.context(),
                 );
-                listener::raw::settle::<false, ID, A>(
+                settle::<false, ID, A>(
                     resident,
                     recv,
                     (ControlFlow::Continue(unheld), false),
@@ -334,7 +352,7 @@ where
         bytes: slot::Occupied<'bytes, crate::Received<'d>>,
         arm: bool,
         _work: &mut Self::Work<'turn, 'd>,
-        call: &mut listener::Dispatch<'_, 'watch, 'w, 'd, ID, A, impl listener::Capture>,
+        call: &mut listener::Dispatch<'_, 'watch, 'w, 'd, impl listener::Spec<'w,'d, Id=ID,App=A>>,
         egress: &mut listener::Egress<'w, 'd, ID, A>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) where
@@ -350,7 +368,7 @@ where
             <W::Receive as receive::Policy<W>>::Credit,
             (),
         >(
-            &mut resident.get_mut().control,
+            &mut resident.get_mut().0,
             &mut recv,
             bytes,
             (),
@@ -396,7 +414,7 @@ where
     }
 
     type Work<'turn, 'd: 'turn>
-        = mem::raw::Shared<'turn, schedule::Domain<'d>, lease::Open>
+        = Lease<Return<'turn, schedule::Domain<'d>, Ledger<schedule::Domain<'d>>>, mem::raw::Batch>
     where
         W: 'd;
 
@@ -405,7 +423,13 @@ where
         bytes: slot::Occupied<'bytes, crate::Received<'d>>,
         mut arm: bool,
         work: &mut Self::Work<'turn, 'd>,
-        call: &mut listener::Dispatch<'_, 'watch, 'w, 'd, ID, A, impl listener::Capture>,
+        call: &mut listener::Dispatch<
+            '_,
+            'watch,
+            'w,
+            'd,
+            impl listener::Spec<'w, 'd, Id = ID, App = A>,
+        >,
         egress: &mut listener::Egress<'w, 'd, ID, A>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) where
@@ -415,7 +439,7 @@ where
         let mut held;
         let input = 'batch: {
             let (txn, end, _, received, ()) = match delivery::admit::<ID, W, Self, _, ()>(
-                &mut resident.get_mut().control,
+                &mut resident.get_mut().0,
                 &mut recv,
                 bytes,
                 (),
@@ -433,10 +457,10 @@ where
                 Err(event::Disposition::Control(event::ControlRecv::NoChunk))
             } else {
                 let max =
-                        <<W::Receive as receive::Policy<W>>::Batch<'d> as receive::raw::Batch>::MAX_ITEMS;
+                    <<W::Receive as receive::Policy<W>>::Batch<'d> as receive::Batch>::MAX_ITEMS;
                 // SAFETY: this fresh reservation covers this policy's maximum. Its private
                 // remainder has no child loans. The batch guarantees its exact count fits.
-                unsafe { work.settle(max.get() - count) };
+                work.limit(max.get() - count);
                 Ok(input)
             };
             recv.rearm.queue_if(arm);

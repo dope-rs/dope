@@ -1,5 +1,7 @@
 use std::num;
 
+use dope_sys::memory;
+
 use crate::{
     driver::settings::{Buffers, demands, errors},
     io::{datagram::payload, transfer},
@@ -57,14 +59,25 @@ impl Receive {
         self.entries.get()
     }
     pub(crate) fn count<T: From<num::NonZero<u16>>>(self) -> T {
-        self.entries.0.into()
+        self.entries.into_nonzero().into()
     }
-    /// Keeps one receive slot available while other buffers remain accounted.
-    pub(crate) const fn accounts(self) -> u32 {
-        self.entries.get() as u32 - 1
+    pub(crate) const fn native(self) -> memory::Receive {
+        memory::Receive {
+            slots: self.entries.0,
+            width: self.len.bound(),
+        }
     }
     /// Returns the positive slot length proven representable by every backend.
     pub const fn buffer_len(self) -> transfer::NonZero {
         self.len
+    }
+}
+
+impl From<memory::Receive> for Receive {
+    fn from(layout: memory::Receive) -> Self {
+        Self::from_parts(
+            Buffers(layout.slots),
+            transfer::NonZero::from_bound(layout.width),
+        )
     }
 }

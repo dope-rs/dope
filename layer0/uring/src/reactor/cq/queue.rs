@@ -5,10 +5,10 @@ use o3::base::num::bounded;
 
 use crate::reactor::cq;
 
-pub struct Queue<'a, T>(&'a mut cq::raw::State, marker::PhantomData<fn(T) -> T>);
+pub struct Queue<'a, T>(&'a mut cq::State, marker::PhantomData<fn(T) -> T>);
 
 impl<'a, T> Queue<'a, T> {
-    pub(crate) const fn new(state: &'a mut cq::raw::State) -> Self {
+    pub(crate) const fn new(state: &'a mut cq::State) -> Self {
         Self(state, marker::PhantomData)
     }
 
@@ -41,8 +41,8 @@ impl<'a, T> Queue<'a, T> {
         self.0.pop()
     }
 
-    pub fn front(&mut self) -> Option<cq::raw::Head<'_, T>> {
-        self.0.front()
+    pub fn front(&mut self) -> Option<cq::Head<'_, T>> {
+        self.0.front::<T, true>()
     }
 
     pub fn available(&self) -> bounded::raw::U32<0, { u32::MAX }> {

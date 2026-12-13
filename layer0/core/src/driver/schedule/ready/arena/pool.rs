@@ -2,7 +2,7 @@ use std::{cell, num};
 
 use crate::driver::{
     route,
-    schedule::ready::{self, key, task},
+    schedule::ready::{self, key, node},
 };
 
 /// Counts terminate free chains; every tail retains its own nonzero index.
@@ -43,19 +43,13 @@ impl Chain {
         slots: &'d ready::Slots,
     ) -> Option<(ready::ReservedKey<'d>, &'a Chain)> {
         let state = self.state.get()?;
-        let rest = match num::NonZero::<u32>::new(state.count.get() - 1) {
-            None => None,
-            Some(count) => {
-                let head = slots.next(state.head);
-                Some(Detached {
-                    head,
-                    tail: state.tail,
-                    count,
-                })
-            }
-        };
-        let key = slots.reserve(state.head);
-        self.state.set(rest);
+        let (key, head) = slots.reserve(state.head);
+        let rest = num::NonZero::new(state.count.get() - 1);
+        self.state.set(rest.map(|count| Detached {
+            head,
+            count,
+            ..state
+        }));
         Some((key, self))
     }
 
@@ -65,16 +59,14 @@ impl Chain {
         key: ready::ReservedKey<'d>,
     ) {
         let index = ready::FreeIndex::from_key(key.key());
-        let state = self.state.get();
-        let count = match state {
-            None => num::NonZero::<u32>::MIN,
-            Some(state) => state.count.saturating_add(1),
+        let (head, tail, count) = match self.state.get() {
+            None => (index, index, num::NonZero::<u32>::MIN),
+            Some(state) => (state.head, state.tail, state.count.saturating_add(1)),
         };
-        let head = state.map_or(index, |state| state.head);
         slots.publish(key, head);
         self.state.set(Some(Detached {
             head: index,
-            tail: state.map_or(index, |state| state.tail),
+            tail,
             count,
         }));
     }
@@ -140,14 +132,11 @@ impl Pool {
         slots: &'d ready::Slots,
     ) -> Option<ready::ReservedKey<'d>> {
         let state = self.state.get().0?;
+        let (key, head) = slots.reserve(state.head);
         let rest = match num::NonZero::<u32>::new(state.count.get() - 1) {
             None => State::empty(),
-            Some(count) => {
-                let head = slots.next(state.head);
-                State::occupied(head, count)
-            }
+            Some(count) => State::occupied(head, count),
         };
-        let key = slots.reserve(state.head);
         self.state.set(rest);
         Some(key)
     }
@@ -169,11 +158,11 @@ impl Pool {
         Ok(slots.topology(held))
     }
 
-    pub(in crate::driver::schedule::ready) fn try_task<'d>(
+    pub(in crate::driver::schedule::ready) fn try_node<'d>(
         &'d self,
         slots: &'d ready::Slots,
-    ) -> Result<ready::ReservedKey<'d>, task::Error> {
-        self.claim(slots).ok_or(task::Error::Capacity {
+    ) -> Result<ready::ReservedKey<'d>, node::Error> {
+        self.claim(slots).ok_or(node::Error::Capacity {
             requested: num::NonZero::<usize>::MIN,
             available: 0,
         })
@@ -183,13 +172,13 @@ impl Pool {
         &self,
         slots: &ready::Slots,
         count: num::NonZero<usize>,
-    ) -> Result<Chain, task::Error> {
+    ) -> Result<Chain, node::Error> {
         let state = self.state.get();
         let Some(state) = state
             .0
             .filter(|state| count.get() <= state.count.get() as usize)
         else {
-            return Err(task::Error::Capacity {
+            return Err(node::Error::Capacity {
                 requested: count,
                 available: state.available(),
             });
@@ -212,13 +201,13 @@ impl Pool {
         Ok(Chain::new(state.head, tail, wanted))
     }
 
-    pub(in crate::driver::schedule::ready) fn free_task<'d>(
+    pub(in crate::driver::schedule::ready) fn free_node<'d>(
         &self,
         slots: &'d ready::Slots,
-        key: ready::TaskKey<'d>,
+        key: ready::NodeKey<'d>,
     ) {
-        let key::Detached { task, root } = key.detach(slots);
-        self.recycle(slots, task);
+        let key::Detached { node, root } = key.detach(slots);
+        self.recycle(slots, node);
         if let Some(root) = root {
             self.recycle(slots, root);
         }

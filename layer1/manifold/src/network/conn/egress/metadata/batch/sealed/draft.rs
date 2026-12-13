@@ -1,131 +1,72 @@
 use dope_core::io::transfer;
-use dope_net::link::egress::{Admission, Credit, Entries, Rejection, Resident};
-use std::mem::ManuallyDrop;
+use dope_net::link::egress::{
+    self, Admission, Credit, Deficit, Entries, Rejection, Resident, lane::Lane,
+};
+use o3::{
+    base::cell::region,
+    depot::{arena::linked::row, queue::pool::fair::credit::Shortage},
+};
 
-use o3::{base::cell::region, depot, depot::arena::linked::fifo::ends};
+use crate::network::conn::egress::{
+    NonEmpty, credit,
+    metadata::{self, batch},
+    reserve::demand,
+};
 
-use crate::network::conn::egress;
-use crate::network::conn::egress::metadata::batch;
-use crate::network::conn::egress::metadata::pool::store::index::Index;
-use crate::network::conn::egress::reserve::demand;
-use crate::network::conn::egress::{credit, metadata};
-use dope_net::link::egress::data::position;
+pub struct Draft<'queue, 'token, 'd, T, M: credit::Access<'d>>(
+    row::Draft<'queue, 'token, 'd, T, M::Tag<()>, transfer::NonZero, M::Book, demand::Fallible>,
+);
 
-pub struct Draft<'queue, 'token, 'd, T, M, P: position::State = ()>
-where
-    M: credit::Access<'d>,
-{
-    queue: metadata::Queue<'queue, 'd, T, (), M, demand::Fallible, P>,
-    token: &'token mut region::Token<region::Identity<'d>>,
-    links: ends::Cell<Option<Index<'d>>>,
-    remaining: credit::Amount,
-}
-
-impl<'queue, 'token, 'd, T, M, P: position::State> Draft<'queue, 'token, 'd, T, M, P>
-where
-    M: credit::Access<'d>,
-{
+impl<'queue, 'token, 'd, T, M: credit::Access<'d>> Draft<'queue, 'token, 'd, T, M> {
     pub fn try_new(
-        queue: metadata::Queue<'queue, 'd, T, (), M, demand::Fallible, P>,
+        queue: metadata::Queue<'queue, 'd, T, (), M>,
         token: &'token mut region::Token<region::Identity<'d>>,
         plan: batch::Plan,
     ) -> Result<Self, Admission> {
         let amount = plan.amount();
-        queue.pool.credit.mode.try_acquire(token, queue, amount)?;
-        Ok(Self {
-            queue,
-            token,
-            links: ends::Cell::empty(),
-            remaining: amount,
-        })
+        match queue.row.try_draft(token, amount) {
+            Ok(draft) => Ok(Self(draft)),
+            Err(cause) => Err(credit::error(queue.lane(), amount, cause)),
+        }
     }
 
-    pub fn try_push(&mut self, load: egress::NonEmpty<T>) -> Result<(), batch::Rejected<T>> {
+    pub fn try_push(&mut self, load: NonEmpty<T>) -> Result<(), batch::Rejected<T>> {
         let geometry = load.geometry();
-        let held = credit::Amount::new(Entries::new(1), geometry.resident());
-        let rest = match self.remaining.checked_sub(held) {
-            Ok(rest) => rest,
-            Err(cause) => {
-                let reason = Rejection::BatchCapacity {
-                    requested: load.charge(),
-                    remaining: Credit::new(self.remaining.entries(), self.remaining.resident()),
-                    cause,
+        let shortage = match self.0.try_entry(geometry.resident().raw()) {
+            Ok(spot) => {
+                spot.insert(load.into_inner(), M::tag(()), geometry.wire());
+                return Ok(());
+            }
+            Err(cause) => cause,
+        };
+        let charge = load.charge();
+        let cause = match shortage {
+            Shortage::Entries => {
+                egress::Shortage::Entries(Deficit::new(Entries::new(0), Entries::new(1)))
+            }
+            Shortage::Resident {
+                requested: need,
+                available: have,
+            } => egress::Shortage::Resident(Deficit::new(Resident::new(have), Resident::new(need))),
+            Shortage::Storage { available: free } => {
+                let cause = Admission::Storage {
+                    lane: Lane::at(self.0.index()),
+                    requested: Credit::new(Entries::new(1), geometry.resident()),
+                    available: Entries::new(free),
                 };
+                let reason = Rejection::Capacity { charge, cause };
                 return Err(batch::Rejected { load, reason });
             }
         };
-        let Some(slot) = self.queue.pool.store.take_one(self.token) else {
-            let reason = Rejection::Capacity {
-                charge: load.charge(),
-                cause: Admission::Storage {
-                    lane: self.queue.lane,
-                    requested: Credit::new(held.entries(), held.resident()),
-                    available: Entries::new(0),
-                },
-            };
-            return Err(batch::Rejected { load, reason });
+        let reason = Rejection::BatchCapacity {
+            requested: charge,
+            remaining: credit::balance(self.0.remaining()),
+            cause,
         };
-        self.remaining = rest;
-        let (index, node) = slot.into_parts();
-        let cell = self.token.borrow_mut(&node.cell);
-        cell.insert(load.into_inner(), (), geometry);
-        self.queue
-            .pool
-            .store
-            .append(self.token, &self.links, index, Some(index));
-        Ok(())
+        Err(batch::Rejected { load, reason })
     }
 
     pub fn publish(self) -> Result<(), Credit> {
-        if self.remaining != credit::Amount::ZERO {
-            return Err(Credit::new(
-                self.remaining.entries(),
-                self.remaining.resident(),
-            ));
-        }
-        let mut draft = ManuallyDrop::new(self);
-        if let Some(first) = draft.links.head() {
-            let queue = draft.queue;
-            let lane = queue.state();
-            let last = draft.links.back();
-            queue
-                .pool
-                .store
-                .append(draft.token, &lane.links, first, last);
-        }
-        Ok(())
-    }
-
-    fn pop(&mut self) -> Option<Resident> {
-        let index = self.links.head()?;
-        let node = self.queue.pool.store.node(index);
-        let cell = self.token.borrow_mut(&node.cell);
-        let next = cell.next;
-        cell.remaining = transfer::Len::ZERO;
-        unsafe { cell.value.assume_init_drop() };
-        let resident = unsafe { cell.geometry() }.resident();
-        self.queue.pool.store.recycle_cell(cell, index);
-        unsafe { depot::raw::EndsPop::advance(&self.links, next) };
-        Some(resident)
-    }
-}
-
-impl<'d, T, M, P: position::State> Drop for Draft<'_, '_, 'd, T, M, P>
-where
-    M: credit::Access<'d>,
-{
-    fn drop(&mut self) {
-        let lane = credit::Lane::new(self.queue);
-        let account = lane.account();
-        if let Some(mut previous) = self.pop() {
-            while let Some(resident) = self.pop() {
-                unsafe {
-                    account.release(credit::Amount::new(Entries::new(1), previous));
-                }
-                previous = resident;
-            }
-            unsafe { account.release(credit::Amount::new(Entries::new(1), previous)) };
-        }
-        M::refund(self.token, lane, account, self.remaining);
+        self.0.publish().map_err(credit::balance)
     }
 }

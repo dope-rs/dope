@@ -3,18 +3,38 @@
 use crate::driver::route::indices;
 
 pub mod error;
-mod sealed;
 pub mod storage;
-pub use sealed::storage::Storage;
+use storage::{Entry, Group};
 
 use std::mem::{align_of, size_of};
 
-use o3::{mem, mem::lease};
+use o3::{
+    alloc::tail,
+    depot::{self, arena::linked::chain, index::Initialized},
+    mem,
+    mem::lease,
+};
 
 use crate::{
     driver,
     driver::{route, schedule::ready},
 };
+
+type Header<S> = chain::Node<Group, Entry<S>>;
+type Block<'a, S> = tail::raw::Portion<'a, Header<S>, Entry<S>>;
+
+pub struct Storage<'d> {
+    context: &'d ready::Arena,
+    driver: driver::Invariant<'d>,
+}
+
+impl<'d> mem::Return for Storage<'d> {
+    type Item = Block<'d, Wake>;
+
+    fn return_item(self, block: Self::Item) {
+        block.header().value.retire(block.as_slice());
+    }
+}
 
 /// Exact reason for scheduling the connection that owns a returned credit.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -22,29 +42,14 @@ use crate::{
 pub enum Wake {
     Returned = 1,
     Retry = 2,
+    StaleReturned = 3,
+    StaleRetry = 4,
 }
 
 /// Ready state observed while reclaiming one retained credit.
 pub enum Take {
     Idle,
     Ready(Wake),
-}
-
-/// Exact ready key owned by retained-credit authority.
-#[repr(transparent)]
-pub(in crate::driver) struct Proof<'d> {
-    key: ready::Stored,
-    driver: driver::Invariant<'d>,
-}
-
-impl<'d> Proof<'d> {
-    pub(in crate::driver) const fn new(key: ready::Stored, driver: driver::Invariant<'d>) -> Self {
-        Self { key, driver }
-    }
-
-    pub(in crate::driver) const fn key(self) -> ready::Stored {
-        self.key
-    }
 }
 
 /// Route-branded identity of one receive-credit owner.
@@ -151,16 +156,47 @@ impl<'d> Control<'d> {
 /// Borrowed active credit with infallible reads and driver-bound identity.
 #[derive(Clone, Copy)]
 pub struct Slot<'a, 'd> {
-    entry: storage::Slot<'a, 'd, ready::Stored, Wake, ready::Arena>,
-    driver: driver::Invariant<'d>,
+    entry: &'d Entry<Wake>,
+    active: &'a mem::Lease<Storage<'d>>,
 }
 
-impl<'d> Slot<'_, 'd> {
+impl<'a, 'd> Slot<'a, 'd> {
+    pub fn get(
+        active: &'a mem::Lease<Storage<'d>>,
+        index: indices::SlotIndex,
+    ) -> Result<Self, error::Index> {
+        Ok(Self {
+            entry: storage::select(active.item(), index)?,
+            active,
+        })
+    }
+
+    pub fn project(
+        live: depot::raw::Proof<(&'a mem::Lease<Storage<'d>>, usize), Initialized<()>>,
+    ) -> Self {
+        let (active, entry) = live.portion();
+        Self { entry, active }
+    }
+
+    pub(in crate::driver) fn iter(
+        active: &'a mem::Lease<Storage<'d>>,
+    ) -> impl Iterator<Item = Self> {
+        active
+            .item()
+            .as_slice()
+            .iter()
+            .map(move |entry| Self { entry, active })
+    }
+
+    pub(in crate::driver) fn detach(self) {
+        self.entry.detach();
+    }
+
     /// Captures a checked generation for control that may outlive the storage.
     pub fn control(self) -> Control<'d> {
         Control {
-            key: self.entry.key(),
-            driver: self.driver,
+            key: storage::Key::new(self.entry, self.active.item(), self.active.sink().context),
+            driver: self.active.sink().driver,
         }
     }
 
@@ -169,10 +205,15 @@ impl<'d> Slot<'_, 'd> {
         target: route::Operation<'d, ID>,
         ready: ready::Target<'d>,
     ) -> Result<Pending<'d, ID>, error::Arm> {
-        let lease = self.entry.arm(ready.key().raw())?;
+        let sink = self.active.sink();
+        let lease = self.entry.arm(
+            &self.active.item().header().value,
+            sink.context,
+            ready.key().raw(),
+        )?;
         Ok(Pending {
             lease,
-            driver: self.driver,
+            driver: sink.driver,
             target,
         })
     }
@@ -195,22 +236,22 @@ impl<'d> Slot<'_, 'd> {
 }
 
 const _: () = {
-    assert!(size_of::<Proof<'static>>() == size_of::<ready::Stored>());
-    assert!(align_of::<Proof<'static>>() == align_of::<ready::Stored>());
+    assert!(size_of::<ready::Key<'_>>() == size_of::<ready::Stored>());
+    assert!(align_of::<ready::Key<'_>>() == align_of::<ready::Stored>());
     assert!(size_of::<Wake>() == size_of::<u8>());
     assert!(size_of::<Take>() == size_of::<u8>());
     assert!(size_of::<error::Arm>() == 3 * size_of::<usize>());
-    assert!(size_of::<Slot<'static, 'static>>() == size_of::<usize>());
+    assert!(size_of::<Slot<'static, 'static>>() == 2 * size_of::<usize>());
     assert!(size_of::<route::Operation<'static, route::KeyTag<0>>>() == 2 * size_of::<usize>());
-    assert!(size_of::<Control<'static>>() == 2 * size_of::<usize>());
+    assert!(size_of::<Control<'static>>() == 4 * size_of::<usize>());
     assert!(size_of::<Id<'static, route::KeyTag<0>>>() == 2 * size_of::<usize>());
-    assert!(size_of::<Storage<'static>>() == 2 * size_of::<usize>());
-    assert!(size_of::<Pending<'static, route::KeyTag<0>>>() == 4 * size_of::<usize>());
+    assert!(size_of::<mem::Lease<Storage<'static>>>() == 3 * size_of::<usize>());
+    assert!(size_of::<Pending<'static, route::KeyTag<0>>>() == 6 * size_of::<usize>());
     assert!(
         size_of::<Held<'static, route::KeyTag<0>>>()
             == size_of::<Pending<'static, route::KeyTag<0>>>()
     );
-    assert!(size_of::<Return<'static>>() == 2 * size_of::<usize>());
+    assert!(size_of::<Return<'static>>() == 4 * size_of::<usize>());
     assert!(size_of::<Option<Return<'static>>>() == size_of::<Return<'static>>());
 };
 
@@ -242,14 +283,24 @@ impl<'d> Return<'d> {
 
     fn retry(self) {
         let (notify, lease) = self.lease.into_parts();
-        notify.release(lease, Wake::Retry);
+        notify.release(lease, Wake::Retry, Wake::StaleRetry);
     }
 }
 
 impl<'d> Notify<'d> {
-    fn release(self, lease: storage::Lease<'d, ready::Stored, Wake, ready::Arena>, wake: Wake) {
-        if let Some((owner, target)) = lease.release(wake) {
-            owner.credit_ready(Proof::new(target, self.driver));
+    fn release(
+        self,
+        lease: storage::Lease<'d, ready::Stored, Wake, ready::Arena>,
+        wake: Wake,
+        stale: Wake,
+    ) {
+        if let Some(lease) = lease.complete() {
+            let key = ready::Key::from_stored(lease.target, self.driver);
+            let signal = match lease.context.try_wake(key) {
+                Ok(()) => wake,
+                Err(ready::Stale) => stale,
+            };
+            lease.entry.state.set(storage::State::Ready(signal));
         }
     }
 }
@@ -258,6 +309,6 @@ impl<'d> mem::Return for Notify<'d> {
     type Item = storage::Lease<'d, ready::Stored, Wake, ready::Arena>;
 
     fn return_item(self, lease: Self::Item) {
-        self.release(lease, Wake::Returned);
+        self.release(lease, Wake::Returned, Wake::StaleReturned);
     }
 }

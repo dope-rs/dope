@@ -92,25 +92,25 @@ impl Generation {
 }
 
 #[repr(transparent)]
-pub(crate) struct Failures(u8);
+pub struct Failures<const LIMIT: u8 = 32>(u8);
 
-enum Retry {
-    Scale(u32),
-    Maximum,
-}
-
-impl Failures {
-    pub(crate) const fn new() -> Self {
+impl<const LIMIT: u8> Failures<LIMIT> {
+    pub const ZERO: Self = {
+        assert!(LIMIT <= 32);
         Self(0)
-    }
+    };
 
-    fn advance(&mut self) -> Retry {
-        if u32::from(self.0) >= u32::BITS {
-            return Retry::Maximum;
+    pub fn delay(&mut self, plan: &Plan) -> time::Duration {
+        let shift = self.0;
+        if shift < LIMIT {
+            self.0 += 1;
+        } else if LIMIT == 32 {
+            return plan.maximum;
         }
-        let factor = 1_u32 << u32::from(self.0);
-        self.0 += 1;
-        Retry::Scale(factor)
+        plan.base
+            .get()
+            .saturating_mul(1_u32 << shift)
+            .min(plan.maximum)
     }
 }
 
@@ -124,17 +124,12 @@ impl Backoff {
     }
 
     /// Keeps the admitted positive minimum when halving one nanosecond rounds to zero.
-    fn deadline<'d>(&mut self, now: clock::Moment<'d>, retry: Retry) -> clock::Deadline<'d> {
-        let scaled = match retry {
-            Retry::Scale(factor) => self
-                .plan
-                .base
-                .get()
-                .saturating_mul(factor)
-                .min(self.plan.maximum),
-            Retry::Maximum => self.plan.maximum,
-        };
-        let half = scaled / 2;
+    pub(crate) fn retry_at<'d>(
+        &mut self,
+        failures: &mut Failures,
+        now: clock::Moment<'d>,
+    ) -> clock::Deadline<'d> {
+        let half = failures.delay(&self.plan) / 2;
         let random = self.next_rand();
         let span = half.as_nanos();
         let nanos = if span == 0 {
@@ -147,14 +142,5 @@ impl Backoff {
         let jitter = time::Duration::from_nanos(nanos);
         let delay = half.saturating_add(jitter);
         now.clamp_add(delay)
-    }
-
-    pub(crate) fn retry_at<'d>(
-        &mut self,
-        failures: &mut Failures,
-        now: clock::Moment<'d>,
-    ) -> clock::Deadline<'d> {
-        let retry = failures.advance();
-        self.deadline(now, retry)
     }
 }

@@ -4,7 +4,7 @@ use dope_manifold::network::conn::egress::metadata::Queue;
 use {
     crate::common::manifold::client::{self, Case},
     dope_core::driver::{
-        self,
+        Local,
         route::{KeyTag, table::conn::Capacity},
         settings::{self, claim, errors::Claim},
         storage,
@@ -31,9 +31,8 @@ use {
     std::task,
 };
 
-mod limited;
+pub mod driver;
 mod retry;
-pub use limited::Limited;
 pub use retry::Retry;
 
 #[derive(Debug)]
@@ -175,7 +174,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, const EAGER: bool> app::Application<'w, 'd,
         _: conn::Id<'d, KeyTag<0>>,
         _: &mut (),
         _: &impl close::Request,
-        _: &mut driver::Local<'d>,
+        _: &mut Local<'d>,
     ) {
         self.audit.faults.record(client::Error::Receive(error));
     }
@@ -186,7 +185,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, const EAGER: bool> app::Application<'w, 'd,
         _: slot::Occupied<'_, impl AsMut<Self::ConnState>>,
         _: &Reason,
         _: &mut Option<conn::Transmit>,
-        _: &mut driver::Local<'d>,
+        _: &mut Local<'d>,
     ) {
         self.state.closed.hit();
     }
@@ -209,7 +208,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, const EAGER: bool> app::Connected<'w, 'd, W
         _: &mut (),
         _: &conn::Closing,
         _: Queue<'_, 'd, inline::Bytes<16, u16>>,
-        _: &mut driver::Local<'d>,
+        _: &mut Local<'d>,
     ) {
         let (_, _, lifetime, _) = opened.into_parts();
         let target = lifetime.connection();
@@ -219,7 +218,8 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, const EAGER: bool> app::Connected<'w, 'd, W
                 .record(client::Error::Side(Error::Inactive));
             return;
         };
-        for repeat in [false, true] {
+        let registry = self.state.registry;
+        for attempt in 0..if EAGER { 1 } else { 2 } {
             let payload = match Shared::try_copy(b"cancel") {
                 Ok(value) => value,
                 Err(cause) => {
@@ -230,18 +230,14 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, const EAGER: bool> app::Connected<'w, 'd, W
                 }
             };
             let address = payload.as_ref().as_ptr();
-            match self
-                .state
-                .registry
-                .try_reserve(target, payload, ready.into())
-            {
-                Ok(()) => assert!(!repeat, "duplicate reservation must fail"),
+            match registry.try_reserve(target, payload, ready.into()) {
+                Ok(()) => assert_eq!(attempt, 0, "duplicate reservation must fail"),
                 Err(rejected) => {
-                    assert!(repeat, "initial reservation must succeed");
+                    assert_eq!(attempt, 1, "initial reservation must succeed");
                     assert!(matches!(
-                    rejected.cause(),
-                    registry::Cause::Slot(exact::Refusal::Held { key, stored })
-                    if key == stored && key.index() == target.index()
+                        rejected.cause(),
+                        registry::Cause::Slot(exact::Refusal::Held { key, stored })
+                            if key == stored && key.index() == target.index()
                     ));
                     let (returned, payload, _) = rejected.into_parts();
                     assert!(returned == target, "returned reservation target");

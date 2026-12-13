@@ -4,9 +4,8 @@ use dope_sys::io::reactor::{
 };
 use std::{marker, mem, pin, time};
 
-use dope_sys::table::{self, Slots as _, reclaim::Queue as _};
 use dope_sys::{
-    engine::{self, register, shutdown},
+    engine::{register, shutdown},
     kernel::Fatal,
 };
 use native::sealed;
@@ -29,9 +28,9 @@ use crate::{
     },
     io::{
         event::{Retained, net::accept},
-        fd::access::Access,
         transfer,
     },
+    ring::retire,
     topology::lending,
 };
 
@@ -44,11 +43,29 @@ pub mod native;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Busy;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Failure {
+    pub cause: shutdown::Cause<crate::Fault, poll::Cause>,
+    pub release: Option<crate::Unmap>,
+}
+
+impl Failure {
+    pub(crate) fn terminate(self) -> ! {
+        Fatal::Retirement(format_args!("{:?}", self.cause)).terminate()
+    }
+}
+
+pub(crate) enum Shutdown {
+    Fresh,
+    Observed,
+}
+
 /// Generation-owned source and the policy responsible for its transitions.
 pub struct Lifecycle<'d, Report> {
     pub(crate) local: Local<'d>,
     pub(crate) source: Option<register::Source<'d>>,
-    pub(crate) pending: bool,
+    pub(crate) pending: Option<Shutdown>,
+    pub(crate) refresh: Option<(route::Route, crate::Errno)>,
     pub(crate) report: &'d mut Report,
 }
 
@@ -105,7 +122,7 @@ impl<'d, Report: event::Report<Event = Reported>> Lifecycle<'d, Report> {
         work.reclaim(self);
         let retry = self.local.retry;
         let pending =
-            crate::Engine::commit(self, work.quota, retry).map_err(poll::Error::from_backend)?;
+            Engine::commit(self, retry, work.quota.item()).map_err(poll::Error::from_backend)?;
         self.local.retry = false;
         Ok(if pending {
             poll::Commit::Pending
@@ -120,7 +137,12 @@ impl<'d, Report: event::Report<Event = Reported>> Lifecycle<'d, Report> {
         timeout: Option<time::Duration>,
     ) -> Result<(), poll::Error> {
         work.reclaim(self);
-        sealed::wait(&mut self.local, work, timeout, self.pending)
+        sealed::wait(
+            &mut self.local,
+            timeout,
+            self.pending.is_some(),
+            work.quota.item(),
+        )
     }
 
     pub fn release<T>(&mut self, owner: T) {
@@ -130,51 +152,31 @@ impl<'d, Report: event::Report<Event = Reported>> Lifecycle<'d, Report> {
 
     pub(crate) fn retire(&mut self) {
         let view = self.local.driver.descriptors().retirement();
-        table::Retire::drain(
-            &mut *self.local.backend,
-            view,
-            view.pending(),
-            &mut *self.report,
-        );
+        if let Err(cause) = retire::drain(self.local.backend, view, view.pending(), self.report)
+            .map_err(poll::Cause::from)
+        {
+            self.report.report(Reclaimed::Reactor(cause));
+        }
     }
 
-    fn finish<const STOP: bool, const RESUME: bool>(&mut self) {
+    fn try_finish<const STOP: bool, const RESUME: bool>(&mut self) -> Result<(), Failure> {
         sealed::reclaim(&mut self.local, usize::MAX);
-        if let Err(cause) = Engine::finish(self, shutdown::Mode::<STOP, RESUME>) {
-            Fatal::Retirement(format_args!("{cause:?}")).terminate();
-        }
-        if STOP || !RESUME {
-            self.local.flights.finish();
-        }
+        Engine::finish(self, shutdown::Mode::<STOP, RESUME>).map_err(|cause| Failure {
+            cause,
+            release: None,
+        })
+    }
+
+    fn try_stop<const RESUME: bool>(&mut self) -> Result<Quiescent<'d>, Failure> {
+        self.try_finish::<true, RESUME>()?;
+        Ok(Quiescent {
+            _driver: self.local.driver.brand,
+        })
     }
 }
 
-// SAFETY: Root::enter lends the same engine, flight arena and descriptor domain.
-unsafe impl<'d, R> engine::raw::Owner<'d, Engine, flight::Arena, Access<'d>> for Lifecycle<'d, R>
-where
-    R: event::Report<Event = Reported>,
-{
-    type Report = R;
-
-    unsafe fn parts(
-        &mut self,
-    ) -> (
-        &mut Engine,
-        &'d flight::Arena,
-        Access<'d>,
-        &mut R,
-        &mut Option<register::Source<'d>>,
-        &mut bool,
-    ) {
-        (
-            &mut *self.local.backend,
-            self.local.flights,
-            self.local.driver.descriptors(),
-            &mut *self.report,
-            &mut self.source,
-            &mut self.pending,
-        )
-    }
+pub(in crate::driver) struct Quiescent<'d> {
+    _driver: driver::Invariant<'d>,
 }
 
 /// Owns one native generation and every authority lent while it is running.
@@ -191,7 +193,9 @@ impl<'env, 'd, Q, Report: event::Report<Event = Reported>> Core<'env, 'd, Q, Rep
     pub(crate) fn install<'app, D>(
         &'app mut self,
         start: clock::Sample,
-        backing: pin::Pin<&'app executor::raw::Backing<'d, D>>,
+        backing: pin::Pin<
+            &'app region::Value<brand::Identity<'d>, executor::raw::Stored<D, D::ParkPlan>>,
+        >,
     ) -> session::App<'app, 'env, 'd, D, Report, Q>
     where
         'd: 'app,
@@ -199,15 +203,14 @@ impl<'env, 'd, Q, Report: event::Report<Event = Reported>> Core<'env, 'd, Q, Rep
     {
         let (token, driver, schedule) = self.split();
         schedule.sample(start);
-        let stored = backing.pin();
         let mut install = Install::new(backing, driver.driver_ref());
         D::install(
-            lending::raw::Project::exclusive(token.pin_mut(stored).project().app),
+            lending::Project::<D>::exclusive(token.pin_mut(backing).project().app),
             install.reborrow(),
         );
         session::App {
             core: self,
-            stored,
+            stored: backing,
             install,
         }
     }
@@ -245,9 +248,7 @@ impl<'env, 'd, Q, Report: event::Report<Event = Reported>> Core<'env, 'd, Q, Rep
     }
 
     pub fn try_boot(&self) -> Result<(), Busy> {
-        use dope_sys::table::token::host::raw;
-
-        if raw::Drain::is_pending(self.lifecycle.local.flights) {
+        if self.lifecycle.local.flights.is_pending() {
             Err(Busy)
         } else {
             Ok(())
@@ -255,8 +256,15 @@ impl<'env, 'd, Q, Report: event::Report<Event = Reported>> Core<'env, 'd, Q, Rep
     }
 
     pub fn quiesce(&mut self) {
-        self.lifecycle.finish::<true, true>();
-        self.lifecycle.finish::<false, true>();
+        if let Err(failure) = self.try_quiesce() {
+            failure.terminate();
+        }
+    }
+
+    fn try_quiesce(&mut self) -> Result<(), Failure> {
+        let proof = self.lifecycle.try_stop::<true>()?;
+        self.lifecycle.local.flights.stop(proof);
+        self.lifecycle.try_finish::<false, true>()
     }
 
     fn run_storage<S, I, F, R, E, D>(
@@ -309,56 +317,66 @@ impl<'env, 'd, Q, Report: event::Report<Event = Reported>> Core<'env, 'd, Q, Rep
         }
     }
 
-    fn retire(mut self) -> epochs::Closed {
+    fn retire(self) -> epochs::Closed {
+        match self.try_retire() {
+            Ok(closed) => closed,
+            Err(failure) => failure.terminate(),
+        }
+    }
+
+    fn try_retire(mut self) -> Result<epochs::Closed, Failure> {
         self.pending = None;
-        if mem::take(&mut self.lifecycle.pending) {
+        if let Some(Shutdown::Fresh) = self.lifecycle.pending.take() {
             self.lifecycle.report.report(Reclaimed::Shutdown);
         }
-        self.lifecycle.finish::<true, false>();
-        epochs::Closed { _seal: () }
+        let proof = self.lifecycle.try_stop::<false>()?;
+        self.lifecycle.local.flights.stop(proof);
+        Ok(epochs::Closed { _seal: () })
     }
 }
 
 mod epochs;
 
-struct Root<'native, 'env, Q, Report> {
-    flights: &'native mut flight::Arena,
-    source: &'native domain::raw::Source<Q>,
-    report: &'native mut Report,
-    environment: marker::PhantomData<&'env mut &'env ()>,
+struct Root<'d, Q> {
+    backend: Native<'d>,
+    flights: &'d mut flight::Arena,
+    shared: driver::ReceiveRoot<'d>,
+    source: &'d register::Owner<Q>,
 }
 
-impl<'env, Q, Report: event::Report<Event = Reported>> Root<'_, 'env, Q, Report> {
-    fn enter<'d>(
-        &'d mut self,
-        shared: driver::ReceiveRoot<'d>,
-        token: region::Token<brand::Identity<'d>>,
-        regions: crate::Regions<'d>,
-        backend: Native<'d>,
-    ) -> Core<'env, 'd, Q, Report>
-    where
-        'env: 'd,
-    {
+impl<'d, Q> Root<'d, Q> {
+    fn enter<'env: 'd, Report: event::Report<Event = Reported>>(
+        self,
+        report: &'d mut Report,
+        seed: region::Seed<'d>,
+    ) -> (Core<'env, 'd, Q, Report>, region::Seed<'d, ((), ())>) {
+        let (trunk, leaf) = seed.split();
+        let (trunk, flight) = trunk.split();
+        let (token, regions) = brand::Identity::claim(trunk);
+        let flights =
+            flight::Installed::new(self.flights, flight.token(), self.backend.authority());
         let local = Local {
-            driver: driver::Reference::new(shared, regions.0.proof()),
-            backend,
+            driver: driver::Reference::new(self.shared, regions.0.proof()),
+            backend: self.backend,
             retry: false,
-            flights: &*self.flights,
+            flights,
             region: regions,
         };
-        Core {
+        let core = Core {
             work: state::Core::new(local.driver),
             lifecycle: Lifecycle {
                 local,
                 source: self.source.descriptor(),
-                pending: false,
-                report: &mut *self.report,
+                pending: None,
+                refresh: None,
+                report,
             },
             token,
             pending: None,
             source: self.source.owner(),
-            environment: self.environment,
-        }
+            environment: marker::PhantomData,
+        };
+        (core, leaf)
     }
 }
 
@@ -370,14 +388,10 @@ pub struct Install<'a, 'd> {
 }
 
 impl<'a, 'd> Install<'a, 'd> {
-    fn new<D, S>(
-        _: pin::Pin<&'a executor::raw::Backing<'d, D, S>>,
+    fn new<S, P>(
+        _: pin::Pin<&'a region::Value<brand::Identity<'d>, executor::raw::Stored<S, P>>>,
         driver: driver::Reference<'d>,
-    ) -> Self
-    where
-        D: executor::raw::Layout<'d>,
-        S: lending::raw::Project<App = D>,
-    {
+    ) -> Self {
         Self {
             owner: marker::PhantomData,
             _driver: driver.brand,

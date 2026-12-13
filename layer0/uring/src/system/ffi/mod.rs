@@ -97,18 +97,17 @@ const _: () = {
     assert!(size_of::<Option<Receiver>>() == size_of::<Receiver>());
 };
 
-// SAFETY: PID/TID equality identifies the original thread. Mask installation
-// is the last fallible operation and its previous value stays in this receiver.
-unsafe impl signal::raw::Receiver for Receiver {
+impl signal::Receiver for Receiver {
     fn is_main() -> bool {
         // SAFETY: both calls query native identity without borrowing caller storage.
         unsafe { libc::syscall(libc::SYS_gettid) == libc::getpid() as libc::c_long }
     }
 
-    unsafe fn try_new(
+    fn try_new(
+        _: signal::Claim<Self>,
         vacant: slot::Vacant<'_, Self>,
-    ) -> Result<slot::Occupied<'_, Self>, signal::raw::Rejected<'_, Self>> {
-        use dope_sys::io::fd::raw::Adopt;
+    ) -> Result<slot::Occupied<'_, Self>, signal::Rejected<'_, Self>> {
+        use std::os::fd::FromRawFd as _;
 
         let mut mask = mem::MaybeUninit::<libc::sigset_t>::uninit();
         // SAFETY: libc initializes this set in place; both signals are valid.
@@ -118,9 +117,11 @@ unsafe impl signal::raw::Receiver for Receiver {
             libc::sigaddset(mask.as_mut_ptr(), libc::SIGTERM);
             libc::sigaddset(mask.as_mut_ptr(), libc::SIGINT);
             let raw = libc::signalfd(-1, mask.as_ptr(), libc::SFD_CLOEXEC | libc::SFD_NONBLOCK);
-            fd::OwnedFd::try_adopt::<Backend, Errno>(raw)
-        }
-        .map_err(Acquire::SignalFd)?;
+            let value = kernel::raw::Status::new(raw)
+                .try_value::<Backend, Errno>()
+                .map_err(Acquire::SignalFd)?;
+            fd::OwnedFd::from_raw_fd(value.get())
+        };
         let mut previous = mem::MaybeUninit::<libc::sigset_t>::uninit();
         // SAFETY: libc gets a full output object. Its kernel mask occupies the
         // leading bytes in native word order; SavedMask has byte alignment.

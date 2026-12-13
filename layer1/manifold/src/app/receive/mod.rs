@@ -1,4 +1,4 @@
-use crate::network::conn::pool::recv::{input, storage::tail};
+use crate::network::conn::pool::recv::input;
 use crate::network::wire::{
     self,
     receive::{self, mode, scoped},
@@ -7,6 +7,7 @@ use dope_core::driver::route::table::conn::Capacity;
 use o3::{
     base::cell::region,
     buffer::{bytes, resident, storage::provided},
+    mem,
 };
 use std::marker::PhantomData;
 use wire::domain;
@@ -59,7 +60,9 @@ impl<W: wire::Spec> input::Kind<W> for Scoped {
         'w: 'call;
     type Completion<'call> = Result<Outcome, scoped::Pending<'call>>;
     type Tail<'w, 'd, P: resident::Payer + 'w>
-        = tail::Queued<'w, 'd, W, P>
+        = Box<
+        [mem::raw::Storage<receive::Chunk<'w, 'd, W, provided::raw::Paid<P>, mode::Disabled>>],
+    >
     where
         W: 'w,
         'd: 'w;

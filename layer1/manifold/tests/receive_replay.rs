@@ -1,6 +1,6 @@
 use dope_core::executor::session::PROPAGATE;
 pub mod common;
-use dope_test::fibers::Reach as _;
+use dope_test::turn::{Reach as _, replay::Observed};
 
 use std::{io::Write as _, net::TcpStream, rc::Rc, time::Duration};
 
@@ -9,12 +9,16 @@ use common::{
         finish::{close::control::Control, scoped},
         trace::One,
     },
-    observed::{App, Observed, State},
+    observed::State,
     scenario::case::Listener,
 };
 use dope_core::driver::route::{FrameworkTag, KeyTag, Tag, kind};
 use dope_manifold::network::wire::{Identity, domain};
-use dope_manifold::{app::env::Bundle, network::listener, timing::Throughput};
+use dope_manifold::{
+    app::env::Bundle,
+    network::listener::{self, topology},
+    timing::Throughput,
+};
 use dope_net::tcp::Tcp;
 use dope_runtime::random;
 use dope_test::harness::Executor;
@@ -60,7 +64,7 @@ fn replays_owner() {
 
 #[test]
 fn replay_preserves_wake() {
-    let state = Rc::new(State::default());
+    let state = State::default();
 
     let config = One::driver().expect("listener layout");
     let mut reports = Reports::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
@@ -68,26 +72,21 @@ fn replay_preserves_wake() {
     Executor((), config)
         .try_run(&mut reports, |scope, domains, seed| {
             let hash = random::HashState::new(scope.driver(), listener::Domain::DEFAULT);
-            let install = listener::Install::<KeyTag<0>, Bundle<Tcp, Control, Throughput>, _>::new(
+            let install = topology::Install::<KeyTag<0>, Bundle<Tcp, Control, Throughput>, _>::new(
                 One::config(),
                 domain::Local::new(()),
             );
-            let logic = App(Rc::clone(&state));
             let watch = listener::Watch::new();
             let prepared = install
                 .prepare::<_, _, _>(hash, scope.driver(), common::route(seed))
                 .expect("install listener");
             let listener = prepared
-                .build(logic, &watch, scope.driver(), domains)
+                .build(&state, &watch, scope.driver(), domains)
                 .expect("install listener");
             let addr = listener.local_addr();
             let result = PROPAGATE.run(
                 scope,
-                Observed {
-                    listener,
-                    state: Rc::clone(&state),
-                    pending: None,
-                },
+                Observed::new(listener, &state),
                 Duration::from_secs(2),
                 |app| {
                     let mut peer = TcpStream::connect(addr).expect("connect peer");

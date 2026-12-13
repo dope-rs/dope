@@ -1,5 +1,5 @@
 use dope_core::executor::session::PROPAGATE;
-use dope_test::fibers::Reach as _;
+use dope_test::turn::Reach as _;
 pub mod common;
 use dope_test::harness::Executor;
 
@@ -16,28 +16,27 @@ use dope_manifold::{
 };
 use dope_net::tcp::Tcp;
 use dope_test::{
-    fibers,
     harness::{
-        GUARD,
         observe::Trace,
         peer,
         signals::{self, Progress as _},
     },
     reclaim::Reports,
+    turn,
 };
 use o3::depot::capacity;
 
 use crate::common::{
-    manifold::client::switch::terminal::failure::{
-        Cause, Event, Failure, Fault, outgoing::Outgoing,
+    manifold::client::switch::terminal::{
+        Peer,
+        failure::{Cause, Event, Failure, Fault, outgoing::Outgoing},
     },
     scenario::case::attempt::{Attempt, Mailbox},
 };
 
 #[test]
 fn wire_failure_wins() {
-    let listener =
-        peer::TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("bind wire-failure peer");
+    let (listener, addr) = Peer::bind().expect("bind wire-failure peer");
     let conn = signals::Gate::new();
     let events = Rc::new(Trace::new());
     let closed = signals::Gate::new();
@@ -48,7 +47,7 @@ fn wire_failure_wins() {
         |core, _: &mut (), seed| {
             let source = &Domain::<Tcp, (), ()>::try_new(capacity::Count::new(1)).expect("mailbox");
             let (engine, attempt) =
-                Attempt::new(listener.local_addr().expect("wire-failure peer address"))
+                Attempt::new(addr)
                     .build::<KeyTag<0>, _, Bundle<Tcp, Fault, Balanced>, _>(
                         Failure {
                             events: events.clone(),
@@ -66,7 +65,7 @@ fn wire_failure_wins() {
                 engine,
                 Duration::from_secs(2),
                 |case| {
-                    let ready = fibers::TEST.try_wait(case, &conn, 1);
+                    let ready = turn::TEST.try_wait(case, &conn, 1);
                     assert!(
                         ready.is_ok(),
                         "connect: {ready:?}; {:?}",
@@ -82,15 +81,9 @@ fn wire_failure_wins() {
                         "connection: {:?}",
                         events.values().expect("terminal observations")
                     );
-                    let stream = listener
-                        .accept_for(GUARD)
-                        .expect("accept wire-failure peer")
-                        .expect("connected wire-failure peer");
-                    stream.set_nodelay(true).expect("wire-failure nodelay");
-                    stream.read_wait(Some(GUARD)).expect("wire-failure read deadline");
-                    stream.write_wait(Some(GUARD)).expect("wire-failure write deadline");
+                    let stream = listener.accept().expect("wire-failure peer");
                     stream.write_all(b"X").expect("write failing wire input");
-                    let ended = fibers::TEST.try_wait(case, &closed, 1);
+                    let ended = turn::TEST.try_wait(case, &closed, 1);
                     assert!(
                         ended.is_ok(),
                         "close: {ended:?}; {:?}",
@@ -104,39 +97,36 @@ fn wire_failure_wins() {
         },
     ).expect("native lifecycle");
     reports.assert_empty();
+    failed(&events, Cause::Receive);
+    stream
+        .read_to_end(&mut Vec::new())
+        .expect("wait for failed connection close");
+}
+
+fn failed(events: &Trace<Event, 4>, expected: Cause) {
     let events = events.values().expect("terminal observations");
     assert!(
         matches!(
             &*events,
             [
                 Event::Connected { .. },
-                Event::Failed(Cause::Receive, None),
+                Event::Failed(cause, None),
                 Event::Closed(close::Reason::Transport)
-            ]
+            ] if *cause == expected
         ),
         "terminal sequence: {events:?}"
     );
-    stream
-        .read_to_end(&mut Vec::new())
-        .expect("wait for failed connection close");
 }
 
 #[test]
-fn close_error_once() {
-    outgoing::<false>();
+fn outgoing_failure_once() {
+    outgoing::<false>(Cause::Close, b"");
+    outgoing::<true>(Cause::Completion, b"!?");
 }
 
-#[test]
-fn completion_error_once() {
-    outgoing::<true>();
-}
-
-fn outgoing<const LATE: bool>() {
+fn outgoing<const LATE: bool>(cause: Cause, expected: &[u8]) {
     peer::TcpScript::with(
-        |stream| {
-            let mut output = Vec::new();
-            stream.read_to_end(&mut output).map(|_| output)
-        },
+        |stream| peer::Peer::try_read_all(stream),
         |peer| {
             let conn = signals::Gate::new();
             let closed = signals::Gate::new();
@@ -169,25 +159,8 @@ fn outgoing<const LATE: bool>() {
                     result.expect("application lifecycle");
                 },
             );
-            let events = events.values().expect("terminal observations");
-            let expected = if LATE {
-                Cause::Completion
-            } else {
-                Cause::Close
-            };
-            assert!(
-                matches!(
-                    &*events,
-                    [
-                        Event::Connected { .. },
-                        Event::Failed(cause, None),
-                        Event::Closed(close::Reason::Transport),
-                    ] if *cause == expected
-                ),
-                "terminal sequence: {events:?}"
-            );
+            failed(&events, cause);
             assert_eq!([conn.hits(), closed.hits()], [1; 2]);
-            let expected: &[u8] = if LATE { b"!?" } else { b"" };
             assert_eq!(
                 peer.finish().expect("peer finish").expect("peer I/O"),
                 expected

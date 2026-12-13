@@ -1,5 +1,3 @@
-mod pair;
-pub use pair::Pair;
 pub mod codec;
 
 pub mod chain;

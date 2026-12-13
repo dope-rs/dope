@@ -2,7 +2,6 @@
 //! runtime-owned session roots choose when it may run.
 use dope_sys::io::reactor::event::Report;
 use std::{
-    convert::Infallible,
     num::NonZero,
     ops::{self, ControlFlow},
     pin,
@@ -16,8 +15,9 @@ use crate::{
         settings::{self, claim, errors},
     },
     executor::{
-        self,
+        Observer,
         drive::turn::{modes, scope},
+        session::Permit,
     },
     io::event::Dispatch,
     topology::lending,
@@ -34,7 +34,7 @@ mod stored;
 pub(in crate::executor::raw) use sealed::Sealed;
 
 pub use progress::Progress;
-pub(crate) use stored::{Backing, Stored};
+pub(crate) use stored::Stored;
 
 /// Application storage metadata independent of lifecycle eligibility.
 pub trait Layout<'d> {
@@ -47,13 +47,20 @@ pub trait Layout<'d> {
 /// Visit each unchanged pinned owner once, admitting its fixed Scope route and operation authority.
 /// Shutdown retains clients; finish destroys dependents first. Unit plans park; Flat preserves census order.
 pub unsafe trait App<'d>: Sized + Layout<'d> {
+    type Access;
     const ROUTES: settings::Routes;
 
     /// Routes on which a nested application may observe a completion.
-    const DISPATCH_ROUTES: settings::Routes = Self::ROUTES;
+    const DISPATCH_ROUTES: settings::Routes = if <Self::Scope as route::Selection>::EMPTY {
+        settings::Routes::EMPTY
+    } else {
+        Self::ROUTES
+    };
 
     /// Routes whose installed owners may receive activation.
     const WAKE_ROUTES: settings::Routes = settings::Routes::EMPTY;
+
+    const WATCHDOG: bool = false;
 
     /// Upper bound on idle coordinator probes, including delegated probes.
     const COORDS: usize = 0;
@@ -61,7 +68,10 @@ pub unsafe trait App<'d>: Sized + Layout<'d> {
     const PARK: bool = false;
 
     /// The unchanged pinned child that receives this owner's default lifecycle traversal.
-    fn child(_: pin::Pin<&mut Self>) -> Option<pin::Pin<&mut impl App<'d>>> {
+    fn child<'i>(_: pin::Pin<&mut Self>) -> Option<pin::Pin<&mut (impl App<'d> + 'i)>>
+    where
+        Self: 'i,
+    {
         None::<pin::Pin<&mut ()>>
     }
 
@@ -74,32 +84,54 @@ pub unsafe trait App<'d>: Sized + Layout<'d> {
 
     /// # Safety
     /// Traverse the same admitted pinned owners in their census order.
-    unsafe fn sweep<'app, 'driver, 'turn>(
+    unsafe fn sweep<'app, 'driver, 'turn, 'i>(
         app: pin::Pin<&'app mut Self>,
-        sweep: &mut schedule::raw::Sweep<'driver, 'turn, 'd, impl Report<Event = crate::Reported>>,
+        sweep: &mut schedule::raw::Sweep<
+            'driver,
+            'turn,
+            'i,
+            'd,
+            impl Report<Event = crate::Reported>,
+        >,
     ) where
         'd: 'driver + 'turn,
+        Self: 'i,
     {
         if Self::PARK {
             // SAFETY: this leaf retains the census-admitted root and turn.
-            unsafe { sweep.leaf(app) };
+            unsafe { sweep.park::<true, Self>(app) };
         }
     }
 
     /// # Safety
     /// The exact pinned root is installed and admitted. Run this leaf's work
     /// or this aggregate's own coordinator with the same driver and turn.
-    unsafe fn park<'app, 'driver, 'turn>(
-        app: pin::Pin<&'app mut Self>,
+    unsafe fn park<'app, 'driver, 'turn, 'i>(
+        mut app: pin::Pin<&'app mut Self>,
         turn: schedule::Turn<'turn, 'd>,
         driver: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
+        permit: Permit<'i, 'd>,
     ) where
         'd: 'driver + 'turn,
+        Self: 'i,
     {
-        if let Some(child) = Self::child(app) {
+        if let Some(child) = Self::child(app.as_mut()) {
             // SAFETY: this child shares the installed root's turn and park authority.
-            unsafe { App::park(child, turn, driver) };
+            unsafe { App::park(child, turn, driver, permit) };
         }
+        if Self::parked(app.as_mut(), turn, driver).is_continue()
+            && let Some(child) = Self::child(app)
+        {
+            unsafe { App::park(child, turn, driver, permit) };
+        }
+    }
+
+    fn parked(
+        _: pin::Pin<&mut Self>,
+        _: schedule::Turn<'_, 'd>,
+        _: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
+    ) -> ControlFlow<()> {
+        ControlFlow::Break(())
     }
 
     /// Accumulates the routes of the owners actually present in this pinned root.
@@ -126,15 +158,30 @@ pub unsafe trait App<'d>: Sized + Layout<'d> {
     /// # Safety
     /// Use this installed root, driver and turn with a target admitted by WAKE_ROUTES.
     /// Break only when a present owner consumed this activation.
-    unsafe fn activate<'app, 'driver, 'turn>(
-        _: pin::Pin<&'app mut Self>,
-        _: route::Erased<'d, Any>,
-        _: schedule::Turn<'turn, 'd>,
-        _: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
+    unsafe fn activate<'app, 'driver, 'turn, 'i>(
+        mut app: pin::Pin<&'app mut Self>,
+        target: route::Erased<'d, Any>,
+        turn: schedule::Turn<'turn, 'd>,
+        driver: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
+        permit: Permit<'i, 'd>,
     ) -> ControlFlow<()>
     where
         'd: 'driver + 'turn,
+        Self: 'i,
     {
+        if let Some(child) = Self::child(app.as_mut()) {
+            return unsafe { App::activate(child, target, turn, driver, permit) };
+        }
+        let state = region::Cells::from_token(driver.context().state_token());
+        Self::observed(app, target, turn, state)
+    }
+
+    fn observed(
+        _: pin::Pin<&mut Self>,
+        _: route::Erased<'d, Any>,
+        _: schedule::Turn<'_, 'd>,
+        _: &mut region::Cells<region::Identity<'d, 1>>,
+    ) -> ControlFlow<()> {
         ControlFlow::Continue(())
     }
 
@@ -144,12 +191,16 @@ pub unsafe trait App<'d>: Sized + Layout<'d> {
     }
 
     /// A selected receiver consumes the completion or returns it to the driver.
-    fn dispatch<'event>(
+    fn dispatch<'event, 'i>(
         _: pin::Pin<&mut Self>,
         event: Dispatch<'event, 'd, Self::Scope>,
         _: schedule::Turn<'_, 'd>,
         _: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) -> ops::ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
+        _: Permit<'i, 'd>,
+    ) -> ops::ControlFlow<Dispatch<'event, 'd, Self::Scope>>
+    where
+        Self: 'i,
+    {
         ops::ControlFlow::Break(event)
     }
 
@@ -162,13 +213,16 @@ pub unsafe trait App<'d>: Sized + Layout<'d> {
         ops::ControlFlow::Continue(())
     }
 
-    fn shutdown(
+    fn shutdown<'i>(
         app: pin::Pin<&mut Self>,
         turn: schedule::Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) {
+        permit: Permit<'i, 'd>,
+    ) where
+        Self: 'i,
+    {
         if let Some(child) = Self::child(app) {
-            App::shutdown(child, turn, driver);
+            App::shutdown(child, turn, driver, permit);
         }
     }
 
@@ -183,14 +237,9 @@ pub unsafe trait App<'d>: Sized + Layout<'d> {
     }
 }
 
-impl<'d> Layout<'d> for () {
-    type Scope = Infallible;
+impl<'d, T: Observer<'d>> Layout<'d> for T {
+    type Scope = T::Scope;
     type ParkPlan = ();
-}
-
-// SAFETY: the empty root has no routes, retained owners, or lifecycle work.
-unsafe impl<'d> App<'d> for () {
-    const ROUTES: settings::Routes = settings::Routes::EMPTY;
 }
 
 #[derive(Default)]
@@ -226,60 +275,112 @@ pub struct Flat {
     coord: u32,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ParkError {
+    Overflow,
+    Excess(NonZero<usize>),
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct FlatCursor {
+    next: [usize; 2],
+    coord: u32,
+}
+
 pub trait Plan: Sealed + Default {
+    type Cursor: Copy + Default;
+
     fn flat(&mut self) -> Option<&mut Flat>;
+
+    fn cursor(_: &Flat) -> Self::Cursor {
+        Self::Cursor::default()
+    }
+
+    fn restore<'d, D: App<'d, ParkPlan = Self>>(
+        cursor: Self::Cursor,
+        app: pin::Pin<&D>,
+    ) -> Result<Self, ParkError>;
 
     fn prepare<'d, D: App<'d, ParkPlan = Self>>(
         &mut self,
         app: pin::Pin<&D>,
-    ) -> Result<Count, alloc::Overflow> {
-        Flat::census(self.flat(), app)
+    ) -> Result<(), ParkError> {
+        let mut count = Census::default();
+        D::census(app, &mut count).map_err(|alloc::Overflow| ParkError::Overflow)?;
+        Count::new(count.coords).admit()?;
+        if let Some(flat) = self.flat() {
+            flat.parks = count.parks;
+            flat.groups = count.groups as u32;
+        }
+        Ok(())
     }
 }
 
 impl Plan for () {
+    type Cursor = ();
+
     fn flat(&mut self) -> Option<&mut Flat> {
         None
+    }
+
+    fn restore<'d, D: App<'d, ParkPlan = Self>>(_: (), _: pin::Pin<&D>) -> Result<Self, ParkError> {
+        Ok(())
     }
 }
 
 impl Plan for Flat {
+    type Cursor = FlatCursor;
+
     fn flat(&mut self) -> Option<&mut Flat> {
         Some(self)
+    }
+
+    fn cursor(joined: &Flat) -> FlatCursor {
+        FlatCursor {
+            next: joined.next,
+            coord: joined.coord,
+        }
+    }
+
+    fn restore<'d, D: App<'d, ParkPlan = Self>>(
+        cursor: FlatCursor,
+        app: pin::Pin<&D>,
+    ) -> Result<Self, ParkError> {
+        let mut plan = Self::default();
+        if D::PARK {
+            plan.prepare(app)?;
+            for (next, prior) in plan.next.iter_mut().zip(cursor.next) {
+                if prior < plan.parks {
+                    *next = prior;
+                }
+            }
+            if cursor.coord < plan.groups {
+                plan.coord = cursor.coord;
+            }
+        }
+        Ok(plan)
     }
 }
 
 impl Flat {
-    fn census<'d, D: App<'d>>(
-        flat: Option<&mut Self>,
-        app: pin::Pin<&D>,
-    ) -> Result<Count, alloc::Overflow> {
-        let mut count = Census::default();
-        D::census(app, &mut count)?;
-        if let Some(flat) = flat {
-            flat.parks = count.parks;
-            flat.groups = count.groups as u32;
-        }
-        Ok(Count::new(count.coords))
-    }
-
     pub(crate) fn run<'d, D, P, S, R>(
         core: &mut scope::Core<'_, 'd, modes::App<'_, '_, 'd, D, P, S>, R>,
     ) where
         D: App<'d>,
-        P: lending::raw::Project<App = D>,
+        P: lending::Project<D>,
         R: Report<Event = crate::Reported>,
     {
+        drop(core.mode.grant.take());
         if !D::PARK {
             return;
         }
         let stored = core.mode.token.pin_mut(core.mode.stored).project();
-        let app = lending::raw::Project::exclusive(stored.app);
+        let app = lending::Project::<D>::exclusive(stored.app);
         let turn = core.turn.turn();
         let driver = &mut *core.driver;
         let Some(plan) = stored.park.flat() else {
             // SAFETY: the executing turn owns this installed root and its driver.
-            unsafe { D::park(app, turn, driver) };
+            unsafe { D::park(app, turn, driver, core.mode.permit) };
             return;
         };
         let ahead = [
@@ -292,6 +393,7 @@ impl Flat {
         let mut sweep = schedule::raw::Sweep {
             turn,
             driver,
+            permit: core.mode.permit,
             parks: plan.parks,
             ahead,
             groups: plan.groups,
@@ -299,24 +401,6 @@ impl Flat {
         };
         // SAFETY: preparation admitted the same pinned traversal and its counts.
         unsafe { D::sweep(app, &mut sweep) };
-    }
-
-    /// # Safety
-    /// Resume the unchanged head after native finish. An unadmitted root cannot run.
-    pub(crate) unsafe fn resume<'d, D: App<'d>>(&self, app: pin::Pin<&D>) -> D::ParkPlan {
-        let mut resumed = D::ParkPlan::default();
-        if let Some(plan) = resumed.flat() {
-            let _ = Self::census(Some(plan), app);
-            for (next, prior) in plan.next.iter_mut().zip(self.next) {
-                if prior < plan.parks {
-                    *next = prior;
-                }
-            }
-            if self.coord < plan.groups {
-                plan.coord = self.coord;
-            }
-        }
-        resumed
     }
 }
 
@@ -328,31 +412,6 @@ fn start(next: &mut usize, credits: usize, count: usize) -> usize {
     let next_at = at.wrapping_add(1);
     *next = if next_at == count { 0 } else { next_at };
     at
-}
-
-/// # Safety
-/// Keep admitted owner identities, presence, addresses and routes fixed through finish.
-/// Neither method replaces owners or reclaims storage before native shutdown and drain.
-pub unsafe trait Drain<'d>: App<'d> {
-    fn begin(
-        self: pin::Pin<&mut Self>,
-        turn: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    );
-
-    /// Reports drain work after the application's pre-park traversal.
-    /// Completion does not authorize reclaiming retained native owners.
-    fn progress(
-        self: pin::Pin<&Self>,
-        region: &region::Token<region::Identity<'d>>,
-        state: Option<&mut schedule::Waits<'d>>,
-    ) -> ControlFlow<()>;
-
-    fn force(
-        self: pin::Pin<&mut Self>,
-        turn: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    );
 }
 
 /// One complete coordinator count classified at installation.
@@ -377,13 +436,10 @@ impl Count {
         }
     }
 
-    pub(in crate::executor) fn admit<E>(self) -> Result<(), executor::InstallError<E>> {
+    fn admit(self) -> Result<(), ParkError> {
         match self {
             Self::Bounded(_) => Ok(()),
-            Self::Excess(count) => Err(executor::InstallError::Coordinators {
-                count,
-                limit: schedule::LIMIT,
-            }),
+            Self::Excess(count) => Err(ParkError::Excess(count)),
         }
     }
 }

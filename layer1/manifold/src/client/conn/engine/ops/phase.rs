@@ -8,6 +8,7 @@ use dope_core::driver::{
     schedule::{self, clock, ready},
 };
 
+use crate::client::conn::engine::Bundle;
 use crate::{
     app::env,
     client::{
@@ -27,26 +28,23 @@ use crate::{
         side::mode::Mode,
     },
     network::{
-        conn::{
-            event,
-            pool::{self, recv::storage::queue::Ops as _},
-        },
+        conn::{event, pool::recv::storage::queue::Ops as _, setup::Native as _},
         wire,
     },
 };
 
 type Connected<'a, 'd, ID, T> = (
-    &'a pool::raw::AddressTable<'d, ID, <T as dope_net::Transport>::Prepared>,
+    &'a <T as dope_net::Transport>::Prepared,
     &'a engine::Drive<'d, ID>,
     attempt::Id<'d, ID>,
     clock::Moment<'d>,
 );
 
 pub(in crate::client) fn connected<'a, 'w, 'd: 'w, ID, N, S, E, X, F>(
-    state: &mut engine::State<'w, 'd, ID, N, S, E, X, F>,
+    state: &mut engine::State<'w, 'd, Bundle<ID, N, S, E, X, F>>,
     target: ready::Target<'d>,
     (mut resident, recv): engine::Selected<'a, 'w, 'd, ID, N, E::Wire>,
-    (addrs, cycle, owner, now): Connected<'_, 'd, ID, E::Transport>,
+    (address, cycle, owner, now): Connected<'_, 'd, ID, E::Transport>,
     io: engine::Io<'_, 'w, 'd, ID, N::Send, E::Wire>,
     turn: schedule::Turn<'_, 'd>,
     driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
@@ -54,17 +52,15 @@ pub(in crate::client) fn connected<'a, 'w, 'd: 'w, ID, N, S, E, X, F>(
     ID: Identity + 'd,
     E: env::Spec,
     E::Wire: wire::Spec + 'd,
-    N: app::Connected<'w, 'd, E::Wire, ID, S::Receipt, S::Target>,
-    N::Requests: send::Policy<'w, 'd, E::Wire, ID, N>,
-    N::Failure: fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>,
+    N: app::Connected<'w, 'd, E::Wire, ID, <S as attempt::Contract<'d, ID>>::Receipt, S::Target>,
+    N::Requests: send::Policy<'w, 'd, Bundle<ID, N, S, E, X, F>>,
     S: attempt::Connected<
             'd,
             E::Transport,
             ID,
             <N as app::Application<'w, 'd, E::Wire, ID>>::Connect,
         >,
-    S::Error: attempt::Report<'w, 'd, E::Wire, ID, N, S::Receipt>,
-    S::Mode: close::Finalize<'w, 'd, E::Wire, ID, N, S, E::Transport>,
+    S: close::Finalize<'w, 'd, Bundle<ID, N, S, E, X, F>>,
     X: Mode<'d, ID> + liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
 {
     let peer = 'connected: {
@@ -73,9 +69,9 @@ pub(in crate::client) fn connected<'a, 'w, 'd: 'w, ID, N, S, E, X, F>(
             .connected(owner, driver.context().state_token())
         {
             Err(cause) => {
-                <S::Error as attempt::Report<'w, 'd, E::Wire, ID, N, S::Receipt>>::report(
+                <S as close::Finalize<'w, 'd, Bundle<ID, N, S, E, X, F>>>::report::<false>(
+                    &state.controller,
                     cause,
-                    state.controller.reported(owner),
                     &mut state.app,
                     driver.context(),
                 );
@@ -87,9 +83,9 @@ pub(in crate::client) fn connected<'a, 'w, 'd: 'w, ID, N, S, E, X, F>(
                 Reason::EndpointRetired
             }
             Ok(attempt::Connection::Exhausted) => {
-                let conn = &mut **resident.get_mut();
+                let (control, (local, _)) = resident.get_mut();
                 let rule = Directive::cut_final(Reason::Capacity(Capacity::IdentityExhausted));
-                let (claimed, _) = gate::apply(&mut conn.control, &mut conn.state.closing, rule);
+                let (claimed, _) = gate::apply(control, &mut local.closing, rule);
                 if claimed {
                     return;
                 }
@@ -110,32 +106,30 @@ pub(in crate::client) fn connected<'a, 'w, 'd: 'w, ID, N, S, E, X, F>(
     if state.controller.is_pending() {
         cycle.activate();
     }
-    let expiry = state.connection_lifetime.map(|ttl| now.clamp_add(ttl));
+    let expiry = state.ttl.map(|ttl| now.clamp_add(ttl));
     if let Some(at) = expiry {
-        state.liveness.arm_at(
-            &resident.get().control,
-            target,
-            deadline::Fixed::Lifetime,
-            at,
-        );
+        state
+            .liveness
+            .arm_at(&resident.get().0, target, deadline::Fixed::Lifetime, at);
     }
     let key = recv.rearm.key();
     let id = conn::Id::from_key(key);
-    let ready = resident.get().control.io().wake_target();
-    if resident.get().state.phase.is_some() {
+    let conn = resident.get_mut();
+    let (control, (local, phase)) = conn;
+    let ready = control.0.wake_target();
+    if phase.is_some() {
         submitted::<true, _, _, _, _, _, _>(state, target, (resident, recv), now, io, turn, driver);
         return;
     }
-    let conn = &mut **resident.get_mut();
     let active = match <N::Continuation as resume::Mode<'w, 'd, E::Wire, N, ID>>::initialize(
         &state.app,
         &state.ingress,
-        &mut conn.state.phase,
+        phase,
         now,
     ) {
         Ok(active) => active,
         Err(cause) => {
-            <N::Failure as fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>>::fail(
+            <S as fail::Fail<'w, 'd, Bundle<ID, N, S, E, X, F>, N::Failure>>::fail(
                 &mut state.controller,
                 &mut state.app,
                 owner,
@@ -154,21 +148,17 @@ pub(in crate::client) fn connected<'a, 'w, 'd: 'w, ID, N, S, E, X, F>(
             return;
         }
     };
-    let start = state.controller.activation(
-        owner,
-        peer,
-        &conn.control,
-        addrs,
-        conn::Lifetime::new(id, expiry),
-        ready,
-    );
+    let start =
+        state
+            .controller
+            .activation(owner, peer, address, conn::Lifetime::new(id, expiry), ready);
     match state.app.register(&start) {
         app::Admission::Attached => {}
         app::Admission::Rejected(rule) => {
             drop(start);
-            let (claimed, urgency) = gate::apply(&mut conn.control, &mut conn.state.closing, rule);
+            let (claimed, urgency) = gate::apply(control, &mut local.closing, rule);
             io.pending.bound(key).wake();
-            drop(conn.state.phase.take());
+            drop(phase.take());
             if claimed || !matches!(urgency, claim::Urgency::Immediate) {
                 submitted::<false, _, _, _, _, _, _>(
                     state,
@@ -195,7 +185,7 @@ pub(in crate::client) fn connected<'a, 'w, 'd: 'w, ID, N, S, E, X, F>(
     }
     {
         if matches!(
-            conn.state.closing.state.get(),
+            local.closing.state.get(),
             Some(packed) if matches!(packed.phase, conn::ClosePhase::Finalized | conn::ClosePhase::Claimed),
         ) {
             drop(start);
@@ -214,7 +204,7 @@ pub(in crate::client) fn connected<'a, 'w, 'd: 'w, ID, N, S, E, X, F>(
         state.app.connect(
             start,
             &mut active.conn.conn_state,
-            &conn.state.closing,
+            &local.closing,
             queue,
             driver.context(),
         );
@@ -223,7 +213,7 @@ pub(in crate::client) fn connected<'a, 'w, 'd: 'w, ID, N, S, E, X, F>(
 }
 
 fn observe<'a, 'w, 'd: 'w, ID, N, S, E, X, F>(
-    state: &mut engine::State<'w, 'd, ID, N, S, E, X, F>,
+    state: &mut engine::State<'w, 'd, Bundle<ID, N, S, E, X, F>>,
     target: ready::Target<'d>,
     (mut resident, recv): engine::Selected<'a, 'w, 'd, ID, N, E::Wire>,
     now: clock::Moment<'d>,
@@ -235,17 +225,16 @@ fn observe<'a, 'w, 'd: 'w, ID, N, S, E, X, F>(
     E: env::Spec,
     E::Wire: wire::Spec + 'd,
     N: app::Application<'w, 'd, E::Wire, ID>,
-    N::Requests: send::Policy<'w, 'd, E::Wire, ID, N>,
-    N::Failure: fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>,
+    N::Requests: send::Policy<'w, 'd, Bundle<ID, N, S, E, X, F>>,
     S: attempt::Retire<'d, E::Transport, ID>,
-    S::Error: attempt::Report<'w, 'd, E::Wire, ID, N, S::Receipt>,
-    S::Mode: close::Finalize<'w, 'd, E::Wire, ID, N, S, E::Transport>,
+    S: close::Finalize<'w, 'd, Bundle<ID, N, S, E, X, F>>,
     X: Mode<'d, ID> + liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
 {
     let key = recv.rearm.key();
-    let conn = &mut **resident.get_mut();
+    let conn = resident.get_mut();
+    let (control, (local, _)) = conn;
     if matches!(
-        gate::take_urgency(&mut conn.control, &mut conn.state.closing),
+        gate::take_urgency(control, &mut local.closing),
         claim::Urgency::Immediate
     ) {
         if let Some(reason) = gate::ready(&state.app, conn, driver.context()) {
@@ -259,7 +248,7 @@ fn observe<'a, 'w, 'd: 'w, ID, N, S, E, X, F>(
                 driver,
             ));
         }
-    } else if conn.state.closing.is_closing() {
+    } else if local.closing.is_closing() {
         io.pending.bound(key).wake();
         submitted::<false, _, _, _, _, _, _>(
             state,
@@ -276,7 +265,7 @@ fn observe<'a, 'w, 'd: 'w, ID, N, S, E, X, F>(
 }
 
 fn submitted<'a, 'w, 'd: 'w, const DRAIN: bool, ID, N, S, E, X, F>(
-    state: &mut engine::State<'w, 'd, ID, N, S, E, X, F>,
+    state: &mut engine::State<'w, 'd, Bundle<ID, N, S, E, X, F>>,
     target: ready::Target<'d>,
     (mut resident, mut recv): engine::Selected<'a, 'w, 'd, ID, N, E::Wire>,
     now: clock::Moment<'d>,
@@ -288,11 +277,9 @@ fn submitted<'a, 'w, 'd: 'w, const DRAIN: bool, ID, N, S, E, X, F>(
     E: env::Spec,
     E::Wire: wire::Spec + 'd,
     N: app::Application<'w, 'd, E::Wire, ID>,
-    N::Requests: send::Policy<'w, 'd, E::Wire, ID, N>,
-    N::Failure: fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>,
+    N::Requests: send::Policy<'w, 'd, Bundle<ID, N, S, E, X, F>>,
     S: attempt::Retire<'d, E::Transport, ID>,
-    S::Error: attempt::Report<'w, 'd, E::Wire, ID, N, S::Receipt>,
-    S::Mode: close::Finalize<'w, 'd, E::Wire, ID, N, S, E::Transport>,
+    S: close::Finalize<'w, 'd, Bundle<ID, N, S, E, X, F>>,
     X: Mode<'d, ID> + liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
 {
     let key = recv.rearm.key();
@@ -318,7 +305,7 @@ fn submitted<'a, 'w, 'd: 'w, const DRAIN: bool, ID, N, S, E, X, F>(
         turn.reborrow(),
         driver.context(),
     );
-    if let Some(reason) = gate::ready(&state.app, &**resident.get(), driver.context()) {
+    if let Some(reason) = gate::ready(&state.app, resident.get(), driver.context()) {
         let Some(pair) = close_entry::<true, _, _, _, _, _, _>(
             state,
             target,
@@ -335,13 +322,13 @@ fn submitted<'a, 'w, 'd: 'w, const DRAIN: bool, ID, N, S, E, X, F>(
     if DRAIN {
         refresh::inspect::<ID, N, E, X>(
             &state.app,
-            &**resident.get(),
+            resident.get(),
             &mut state.liveness,
             target,
             now,
             driver.context(),
         );
-        if let Some(reason) = gate::ready(&state.app, &**resident.get(), driver.context()) {
+        if let Some(reason) = gate::ready(&state.app, resident.get(), driver.context()) {
             drop(close_entry::<true, _, _, _, _, _, _>(
                 state,
                 target,

@@ -1,138 +1,114 @@
-use dope_core::executor::session::PROPAGATE;
-use o3::base::num::Epoch;
-use std::num::NonZero;
 pub mod common;
 
-use std::{
-    cell::Cell,
-    net::{Ipv4Addr, UdpSocket},
-    time::Duration,
+use common::{
+    manifold::datagram::{
+        Receive, budget,
+        expected::{Check, Exhaustion, Expected},
+        handler::{Handler, State},
+    },
+    scenario::Runtime,
 };
-
 use dope_core::{
     driver::route::{FrameworkTag, KeyTag, Tag, kind},
+    executor::session::PROPAGATE,
     io::datagram::{Cause, ReceiveError},
 };
 use dope_manifold::network::datagram::plan::{Config, Plan};
-use dope_test::harness::Executor;
-use dope_test::{fibers, harness::signals::Gate, reclaim::Reports};
-
-use crate::common::{
-    manifold::datagram::{expected::*, handler, *},
-    scenario::Runtime,
+use dope_test::{
+    harness::{Executor, signals::Gate},
+    reclaim::Reports,
+    turn,
+};
+use o3::base::num::Epoch;
+use std::{
+    cell::Cell,
+    net::{Ipv4Addr, UdpSocket},
+    num::NonZero,
+    time::Duration,
 };
 
 #[test]
-fn empty_is_packet() {
-    assert_packet::<1>(&[], None);
+fn packet_lengths() {
+    for packet in [&[][..], &[0xA5]] {
+        assert_delivery::<2, 1>(Check::Payload, &[packet]);
+    }
+    assert_delivery::<2, 8>(Check::Payload, &[b"123456789", b"12345678"]);
 }
 
 #[test]
-fn byte_fits_slot() {
-    assert_packet::<1>(&[0xA5], None);
+fn retained_packets() {
+    assert_delivery::<2, 1>(Check::Recycle, &[&[1], &[2], &[3]]);
+    assert_delivery::<4096, 2048>(Check::Budget, &[&[1], &[2]]);
 }
 
-#[test]
-fn truncation_resumes() {
-    assert_packet::<8>(b"12345678", Some(b"123456789"));
-}
-
-#[test]
-fn packet_return_resumes() {
+fn assert_delivery<const SLOTS: u16, const BYTES: u32>(check: Check, packets: &[&[u8]]) {
     let done = Gate::new();
     let errors = Cell::new(Vec::new());
-    let runtime = Runtime::quic::<2, 1>();
-    let mut reports =
-        Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-
-    Executor((), runtime.config())
+    let runtime = Runtime::quic::<SLOTS, BYTES>().config();
+    let mut reports = Reports::new(runtime, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+    Executor((), runtime)
         .try_run(&mut reports, |session, domains, seed| {
-            let config = Config::new(1, 1, 1).expect("valid datagram bounds rejected");
-            let config = config.retain_slots(NonZero::<usize>::MIN.saturating_add(1));
-            let receiver = {
-                let driver = session.driver();
-                let plan = Plan::<KeyTag<0>>::new(config)
-                    .prepare(driver, common::route(seed), Epoch::INITIAL, domains)
-                    .expect("receiver preparation failed");
-                handler::Handler::bind(
-                    plan,
-                    (Ipv4Addr::LOCALHOST, 0).into(),
-                    handler::State::Exhaustion(Exhaustion {
+            let (config, state) = match check {
+                Check::Payload => {
+                    let payload = *packets.last().expect("expected packet");
+                    assert_eq!(payload.len().max(1), BYTES as usize);
+                    let failure =
+                        (packets.len() > 1).then_some(ReceiveError::Truncated(Cause::Flags {
+                            actual: libc::MSG_TRUNC as u32,
+                            payload: BYTES as usize,
+                            stored: BYTES as usize,
+                        }));
+                    (
+                        Config::new(1, 0, 1).expect("receive bounds"),
+                        State::Expected(Expected {
+                            gate: done.clone(),
+                            payload,
+                            failure,
+                        }),
+                    )
+                }
+                Check::Recycle => (
+                    Config::new(1, 1, 1)
+                        .expect("receive bounds")
+                        .retain_slots(NonZero::<usize>::MIN.saturating_add(1)),
+                    State::Exhaustion(Exhaustion {
                         retained: None,
                         done: done.clone(),
                     }),
-                    &errors,
-                    driver,
-                )
-                .expect("receiver bind failed")
-            };
-            let addr = receiver.local_addr();
-            let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("sender bind failed");
-            for payload in [1, 2, 3] {
-                assert!(matches!(sender.send_to(&[payload], addr), Ok(1)));
-            }
-
-            let outcome = PROPAGATE.run(session, receiver, Duration::from_secs(2), |app| {
-                let progress = fibers::TEST.try_wait(app, &done, 1);
-                assert_eq!(errors.take(), []);
-                progress.expect("progress wait");
-            });
-            assert_eq!(errors.take(), []);
-            assert!(outcome.is_ok(), "application teardown");
-        })
-        .expect("native lifecycle");
-    Receive::<KeyTag<0>>::expect_one(&reports);
-}
-
-fn assert_packet<const BYTES: u32>(payload: &'static [u8], excess: Option<&[u8]>) {
-    assert_eq!(payload.len().max(1), BYTES as usize);
-    let gate = Gate::new();
-    let errors = Cell::new(Vec::new());
-    let runtime = Runtime::quic::<2, BYTES>();
-    let mut reports =
-        Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-
-    Executor((), runtime.config())
-        .try_run(&mut reports, |session, domains, seed| {
-            let config = Config::new(1, 0, 1).expect("receive-only bounds rejected");
-            let receiver = {
-                let driver = session.driver();
-                let plan = Plan::<KeyTag<0>>::new(config)
-                    .prepare(driver, common::route(seed), Epoch::INITIAL, domains)
-                    .expect("receiver preparation failed");
-                handler::Handler::bind(
-                    plan,
-                    (Ipv4Addr::LOCALHOST, 0).into(),
-                    handler::State::Expected(Expected {
-                        gate: gate.clone(),
-                        payload,
-                        failure: excess.map(|_| {
-                            ReceiveError::Truncated(Cause::Flags {
-                                actual: libc::MSG_TRUNC as u32,
-                                payload: BYTES as usize,
-                                stored: BYTES as usize,
-                            })
-                        }),
+                ),
+                Check::Budget => (
+                    Config::new(2, 4096, 2)
+                        .expect("send bounds")
+                        .retain_slots(NonZero::<usize>::MIN),
+                    State::Retained(budget::Receive {
+                        retained: None,
+                        capacity: runtime.receive().buffer_len().into_nonzero().get() as usize,
+                        done: done.clone(),
                     }),
-                    &errors,
-                    driver,
-                )
-                .expect("receiver bind failed")
+                ),
             };
+            let driver = session.driver();
+            let plan = Plan::<KeyTag<0>>::new(config)
+                .prepare(driver, common::route(seed), Epoch::INITIAL, domains)
+                .expect("receiver preparation");
+            let bind = (Ipv4Addr::LOCALHOST, 0);
+            let receiver =
+                Handler::bind(plan, bind.into(), state, &errors, driver).expect("receiver bind");
             let addr = receiver.local_addr();
-            let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("sender bind failed");
-            if let Some(bytes) = excess {
-                assert!(matches!(sender.send_to(bytes, addr), Ok(len) if len == bytes.len()));
+            let sender = UdpSocket::bind(bind).expect("sender bind");
+            for bytes in packets {
+                assert_eq!(
+                    sender.send_to(bytes, addr).expect("send datagram"),
+                    bytes.len()
+                );
             }
-            assert!(matches!(sender.send_to(payload, addr), Ok(len) if len == payload.len()));
-
             let outcome = PROPAGATE.run(session, receiver, Duration::from_secs(2), |app| {
-                let progress = fibers::TEST.try_wait(app, &gate, 1);
+                let progress = turn::TEST.try_wait(app, &done, 1);
                 assert_eq!(errors.take(), []);
-                progress.expect("progress wait");
+                progress.expect("receive progress");
             });
             assert_eq!(errors.take(), []);
-            assert!(outcome.is_ok(), "application teardown");
+            outcome.expect("application teardown");
         })
         .expect("native lifecycle");
     Receive::<KeyTag<0>>::expect_one(&reports);

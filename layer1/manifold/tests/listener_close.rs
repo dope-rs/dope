@@ -1,6 +1,5 @@
-use dope_core::executor::session::PROPAGATE;
 pub mod common;
-use dope_test::fibers::Reach as _;
+use dope_test::turn::Reach as _;
 
 use std::{net::Shutdown, rc::Rc, time::Duration};
 
@@ -16,21 +15,16 @@ use common::{
     },
     scenario::case::Listener,
 };
-use dope_core::{
-    driver::route::{FrameworkTag, KeyTag, Tag, kind},
-    io::socket,
-    platform::thread,
-};
-use dope_manifold::{app::env::Bundle, network::listener, timing::Throughput};
+use dope_core::{dope_sys::thread, io::socket};
+use dope_manifold::{app::env::Bundle, timing::Throughput};
 use dope_net::tcp::Tcp;
 use dope_runtime::process;
-use dope_test::harness::Executor;
 use dope_test::harness::{
     observe::Trace,
     peer::{self, Peer},
     signals::{Gate, Progress as _},
 };
-use dope_test::{fibers, reclaim::Reports};
+use dope_test::turn;
 
 #[test]
 fn flushes_after_plaintext() {
@@ -200,9 +194,6 @@ fn quiesces_buffered_send() {
         abandon: false,
     };
     let wire = Wire::default();
-    let config = spec
-        .settings::<KeyTag<0>, Bundle<Tcp, Wire, Throughput>>()
-        .expect("listener layout");
     let (progress, got) = thread::Join::scope(
         move || -> Result<Vec<u8>, peer::Error> {
             let stream = Peer::at(addr).try_read(Duration::from_secs(10))?;
@@ -211,28 +202,11 @@ fn quiesces_buffered_send() {
         },
         process::STACK,
         |join| {
-            let mut reports = Reports::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-            let result = Executor((), config)
-                .try_run(&mut reports, |core, domains, seed| {
-                    let watch = listener::Watch::new();
-                    let native = spec
-                        .try_build::<KeyTag<0>, _, Bundle<Tcp, Wire, Throughput>, _>(
-                            logic,
-                            wire,
-                            &watch,
-                            core.driver(),
-                            common::route(seed),
-                            domains,
-                        )
-                        .expect("native preparation");
-                    PROPAGATE
-                        .run(core, native, Duration::from_secs(2), |app| {
-                            fibers::TEST.try_wait(app, &chunk, 1)
-                        })
-                        .expect("application lifecycle")
+            let result = spec
+                .run::<Bundle<Tcp, Wire, Throughput>, _, _, _>(logic, wire, |app| {
+                    turn::TEST.try_wait(app, &chunk, 1)
                 })
-                .expect("native lifecycle");
-            reports.assert_empty();
+                .expect("listener lifecycle");
             (result, join.finish())
         },
     )

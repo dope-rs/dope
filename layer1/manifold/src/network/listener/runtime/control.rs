@@ -1,46 +1,38 @@
 use crate::network::listener::conn::deadline::Kind;
-use crate::network::wire::{
-    self,
-    receive::{Policy, reserve},
-};
+use crate::network::listener::sealed;
 use dope_core::dope_sys::io::reactor::event::Report;
 use std::{ops::ControlFlow, pin};
 
 use dope_core::driver::{
-    self, life,
-    route::{self, Identity},
-    schedule,
+    self, life, route, schedule,
     schedule::{clock, ready},
 };
 
-use crate::{
-    app::env,
-    network::{
-        conn::{
-            Cause,
-            pool::{
-                self,
-                recv::{input, storage::tail},
-            },
-            slot::types,
-        },
-        listener::{
-            self, conn, handler,
-            writer::{phase, timers::Event},
-        },
+use crate::network::{
+    conn::{
+        Cause,
+        pool::{self, recv::storage},
+        setup::Native as _,
+        slot::types::Access as _,
+    },
+    listener::{
+        self, conn,
+        handler::{self, Application},
+        writer::{phase, timers::Event},
     },
 };
 
-pub(in crate::network::listener) fn sweep<'watch, 'w, 'd: 'w, const SEAL: bool, ID, A, E>(
-    mut root: pin::Pin<&mut listener::Listener<'watch, 'w, 'd, ID, A, E>>,
+pub(in crate::network::listener) fn sweep<
+    'watch,
+    'w,
+    'd: 'w,
+    const SEAL: bool,
+    P: listener::Spec<'w, 'd>,
+>(
+    mut root: pin::Pin<&mut listener::Listener<'watch, 'w, 'd, P>>,
     turn: schedule::Turn<'_, 'd>,
     driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-) where
-    ID: Identity + 'd,
-    A: handler::Application<'w, 'd, ID>,
-    E: env::Spec<Wire = A::Wire>,
-    A::Peer: handler::For<listener::Socket<E>>,
-{
+) {
     let schedule = root.as_ref().project_ref().schedule;
     let active = if SEAL {
         schedule.is_sealing()
@@ -64,26 +56,21 @@ pub(in crate::network::listener) fn sweep<'watch, 'w, 'd: 'w, const SEAL: bool, 
         let Some(index) = index else {
             break;
         };
-        let keys = this.owner.pool.keys;
         let (slab, egress, mut call) = listener::Dispatch::parts(this, turn);
         let _ = permit.into_parts();
-        let Some((mut resident, mut recv)) = tail::Slot::at::<
-            <<<A::Wire as wire::Spec>::Receive as Policy<A::Wire>>::Reserve as reserve::Kind<
-                A::Wire,
-            >>::Store<<A::Input as input::Mode<A::Wire>>::Storage>,
-            _,
-        >(slab, keys, index) else {
+        let Some((mut resident, mut recv)) = storage::Row::at(slab, index) else {
             continue;
         };
         let key = recv.rearm.key();
         let (output, queue) = egress.lanes.bind_mut(key);
         if SEAL {
-            resident.get_mut().close_after(Cause::Drain);
+            let ((_, (_, fields)), _) = resident.get_mut();
+            fields.close_after(Cause::Drain);
             if !phase::is_due(&mut resident, &mut recv, &call, &output.send, queue, None) {
                 continue;
             }
         }
-        let _ = listener::raw::finish::<false, ID, A>(
+        let _ = sealed::finish::<false, P::Id, P::App>(
             resident,
             recv,
             (true, false),
@@ -95,17 +82,12 @@ pub(in crate::network::listener) fn sweep<'watch, 'w, 'd: 'w, const SEAL: bool, 
     }
 }
 
-pub(in crate::network::listener) fn expire<'watch, 'w, 'd: 'w, ID, A, E>(
-    mut root: pin::Pin<&mut listener::Listener<'watch, 'w, 'd, ID, A, E>>,
+pub(in crate::network::listener) fn expire<'watch, 'w, 'd: 'w, P: listener::Spec<'w, 'd>>(
+    mut root: pin::Pin<&mut listener::Listener<'watch, 'w, 'd, P>>,
     now: clock::Moment<'d>,
     turn: schedule::Turn<'_, 'd>,
     driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-) where
-    ID: Identity + 'd,
-    A: handler::Application<'w, 'd, ID>,
-    E: env::Spec<Wire = A::Wire>,
-    A::Peer: handler::For<listener::Socket<E>>,
-{
+) {
     loop {
         let Some(permit) = turn.reborrow().maint().lease() else {
             break;
@@ -120,52 +102,44 @@ pub(in crate::network::listener) fn expire<'watch, 'w, 'd: 'w, ID, A, E>(
     }
 }
 
-fn expired<'watch, 'w, 'd: 'w, ID, A, E>(
-    root: pin::Pin<&mut listener::Listener<'watch, 'w, 'd, ID, A, E>>,
-    key: pool::Key<'d, ID>,
+fn expired<'watch, 'w, 'd: 'w, P: listener::Spec<'w, 'd>>(
+    root: pin::Pin<&mut listener::Listener<'watch, 'w, 'd, P>>,
+    key: pool::Parsed<'d, P::Id>,
     kind: Kind,
     now: clock::Moment<'d>,
     turn: schedule::Turn<'_, 'd>,
     driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-) where
-    ID: Identity + 'd,
-    A: handler::Application<'w, 'd, ID>,
-    E: env::Spec<Wire = A::Wire>,
-    A::Peer: handler::For<listener::Socket<E>>,
-{
+) {
     let this = root.project();
     let (slab, egress, mut call) = listener::Dispatch::parts(this, turn);
     let Ok((mut resident, recv)) = slab.try_entry(key) else {
         return;
     };
+    let key = recv.rearm.key();
     let (output, queue) = egress.lanes.bind_mut(key);
     let step = 'action: {
-        let conn = &mut **resident.get_mut();
+        let (source, (app_conn, _)) = resident.get_mut();
         match kind {
             Kind::Inbound | Kind::Send | Kind::Drain => {
                 output.fail(conn::Failure::Timeout(kind));
-                conn.discard(Cause::Timeout);
+                source.discard(Cause::Timeout);
                 ControlFlow::Break(true)
             }
             Kind::Absolute => {
                 let Some(drain) = call.writer.timers.drain() else {
                     output.fail(conn::Failure::Timeout(kind));
-                    conn.discard(Cause::Timeout);
+                    source.discard(Cause::Timeout);
                     break 'action ControlFlow::Break(true);
                 };
-                let types::Entry {
-                    control: source,
-                    state,
-                } = conn;
-                let conn::State { conn: app_conn, .. } = state;
                 let mut scope = call.writer.scope(source, output, key, queue);
                 if let Some(schedule) = scope.schedule.as_deref_mut() {
                     schedule.ensure_drain(scope.egress.native.source, now, drain);
                 }
-                match A::drain(call.app.as_mut(), app_conn, scope, driver.context()) {
+                match P::App::drain(call.app.as_mut(), app_conn, scope, driver.context()) {
                     handler::Drain::Pending => ControlFlow::Continue(None),
                     handler::Drain::Complete => {
-                        source.close_after(Cause::Drain);
+                        let (_, (_, fields)) = source;
+                        fields.close_after(Cause::Drain);
                         ControlFlow::Continue(None)
                     }
                     handler::Drain::Discard => {
@@ -176,13 +150,8 @@ fn expired<'watch, 'w, 'd: 'w, ID, A, E>(
                 }
             }
             Kind::Application => {
-                let types::Entry {
-                    control: source,
-                    state,
-                } = conn;
-                let conn::State { conn: app_conn, .. } = state;
                 let mut scope = call.writer.scope(source, output, key, queue);
-                match A::timeout(
+                match P::App::timeout(
                     call.app.as_mut(),
                     app_conn,
                     scope.reborrow(),
@@ -194,8 +163,9 @@ fn expired<'watch, 'w, 'd: 'w, ID, A, E>(
                         ControlFlow::Break(true)
                     }
                     handler::Timeout::CloseAfter => {
-                        scope.egress.native.source.end_discard();
-                        scope.egress.native.source.close_after(Cause::Timeout);
+                        let (_, (_, fields)) = scope.egress.native.source;
+                        fields.end_discard();
+                        fields.close_after(Cause::Timeout);
                         ControlFlow::Continue(None)
                     }
                     handler::Timeout::Continue(update) => match scope.schedule {
@@ -219,7 +189,7 @@ fn expired<'watch, 'w, 'd: 'w, ID, A, E>(
             }
         }
     };
-    let _ = listener::raw::settle::<false, ID, A>(
+    let _ = sealed::settle::<false, P::Id, P::App>(
         resident,
         recv,
         (step, false),
@@ -230,15 +200,10 @@ fn expired<'watch, 'w, 'd: 'w, ID, A, E>(
     );
 }
 
-pub(in crate::network::listener) fn due<'watch, 'w, 'd: 'w, ID: Identity + 'd, A, E>(
-    root: pin::Pin<&listener::Listener<'watch, 'w, 'd, ID, A, E>>,
+pub(in crate::network::listener) fn due<'watch, 'w, 'd: 'w, P: listener::Spec<'w, 'd>>(
+    root: pin::Pin<&listener::Listener<'watch, 'w, 'd, P>>,
     driver: &driver::Local<'d>,
-) -> Option<clock::Moment<'d>>
-where
-    A: handler::Application<'w, 'd, ID>,
-    E: env::Spec<Wire = A::Wire>,
-    A::Peer: handler::For<listener::Socket<E>>,
-{
+) -> Option<clock::Moment<'d>> {
     let now = driver.driver_ref().clock().now();
     root.project_ref()
         .owner
@@ -248,22 +213,22 @@ where
         .then_some(now)
 }
 
-pub(in crate::network::listener) fn admit_deadline<'watch, 'w, 'd: 'w, ID: Identity + 'd, A, E>(
-    mut root: pin::Pin<&mut listener::Listener<'watch, 'w, 'd, ID, A, E>>,
-    target: Option<route::Target<'d, ID>>,
+pub(in crate::network::listener) fn admit_deadline<
+    'watch,
+    'w,
+    'd: 'w,
+    P: listener::Spec<'w, 'd>,
+>(
+    mut root: pin::Pin<&mut listener::Listener<'watch, 'w, 'd, P>>,
+    target: Option<route::Target<'d, P::Id>>,
     now: clock::Moment<'d>,
     turn: schedule::Turn<'_, 'd>,
     driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-) -> ControlFlow<ready::Target<'d>>
-where
-    A: handler::Application<'w, 'd, ID>,
-    E: env::Spec<Wire = A::Wire>,
-    A::Peer: handler::For<listener::Socket<E>>,
-{
+) -> ControlFlow<ready::Target<'d>> {
     let Some(target) = target else {
         return ControlFlow::Continue(());
     };
-    let key = pool::Key::from_target(target);
+    let key = pool::Parsed::from_target(target);
     {
         let listener::Owner {
             pool,
@@ -273,7 +238,7 @@ where
         let Ok(mut entry) = pool.slab.access().try_occupied(key.parts()) else {
             return ControlFlow::Continue(());
         };
-        if !timers.is_due(&entry.get_mut().control, now) {
+        if !timers.is_due(&entry.get_mut().0, now) {
             return ControlFlow::Continue(());
         }
     }
@@ -284,9 +249,9 @@ where
         ..
     } = root.project().owner;
     if let Ok(mut entry) = pool.slab.access().try_occupied(key.parts()) {
-        let conn = &mut **entry.get_mut();
-        if timers.is_due(&conn.control, now) {
-            return ControlFlow::Break(conn.io().wake_target());
+        let (source, _) = entry.get_mut();
+        if timers.is_due(source, now) {
+            return ControlFlow::Break(source.0.wake_target());
         }
     }
     ControlFlow::Continue(())

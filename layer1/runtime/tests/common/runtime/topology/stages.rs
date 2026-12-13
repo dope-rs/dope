@@ -1,34 +1,30 @@
 use dope_core::dope_sys::io::reactor::event::Report;
-use std::{
-    cell::Cell,
-    convert::Infallible,
-    ops::ControlFlow,
-    pin::Pin,
-    ptr::{self, NonNull},
-};
+use std::{cell::Cell, convert::Infallible, ops::ControlFlow, pin::Pin, ptr};
 
 use dope_core::driver::{
     life::{self, finish},
-    schedule, settings,
+    schedule,
 };
 use dope_core::{
     client::{Bound, Context, Provider},
-    executor,
+    executor::{self, session::Permit},
+    io::fd::handles::Datagram,
     topology::lending,
 };
 
-pub struct Owner<'a> {
+pub struct Owner<'a, 'd> {
     pub events: &'a Cell<u64>,
     pub address: &'a Cell<*const ()>,
+    pub socket: Option<Datagram<'d>>,
 }
 
-impl Owner<'_> {
+impl Owner<'_, '_> {
     fn at_residence(&self) {
         assert_eq!(self.address.get(), ptr::from_ref(self).cast());
     }
 }
 
-impl Drop for Owner<'_> {
+impl Drop for Owner<'_, '_> {
     fn drop(&mut self) {
         if !self.address.get().is_null() {
             self.at_residence();
@@ -46,21 +42,19 @@ impl Drop for Backing<'_> {
     }
 }
 
-// SAFETY: this fixture retains no native operation; its late cleanup is one cell transition.
-unsafe impl<'d> lending::raw::Resume<'d> for Owner<'_> {}
+impl<'d> lending::Resume<'d> for Owner<'_, 'd> {}
 
-pub struct Client<'app, 'd: 'app, 'a>(Bound<'app, 'd, Owner<'a>, NonNull<Cell<u64>>>);
+pub struct Client<'app, 'd: 'app, 'a>(Bound<'app, 'd, Owner<'a, 'd>, &'a Cell<u64>>);
 
 impl Drop for Client<'_, '_, '_> {
     fn drop(&mut self) {
-        // SAFETY: the exact provider retains this cell through client destruction.
-        let state = unsafe { self.0.as_ref() };
+        let state = *self.0;
         assert!(matches!(state.get(), 1 | 0x1234));
         state.set((state.get() << 4) | 5);
     }
 }
 
-impl<'d, 'a> Provider<'d> for Owner<'a> {
+impl<'d, 'a> Provider<'d> for Owner<'a, 'd> {
     type Client<'app>
         = Client<'app, 'd, 'a>
     where
@@ -75,33 +69,30 @@ impl<'d, 'a> Provider<'d> for Owner<'a> {
         let (owner, bound) = context.into_parts();
         owner.address.set(ptr::from_ref(owner.get_ref()).cast());
         owner.events.set(1);
-        Client(bound.bind(NonNull::from(owner.events)))
+        Client(bound.bind(owner.events))
     }
 }
 
-impl<'d> executor::raw::Layout<'d> for Owner<'_> {
+impl<'d> executor::Observer<'d> for Owner<'_, 'd> {
     type Scope = Infallible;
-    type ParkPlan = ();
-}
-
-unsafe impl<'d> executor::raw::App<'d> for Owner<'_> {
-    const ROUTES: settings::Routes = settings::Routes::EMPTY;
     const COORDS: usize = 1;
     const PARK: bool = true;
 
-    fn install(app: Pin<&mut Self>, _: life::Install<'_, 'd>) {
+    fn installed(app: executor::Stage<'_, 'd, Self, true>) {
+        let app = app.inspect();
         app.at_residence();
         assert_eq!(app.events.get(), 1);
         app.events.set(0x12);
     }
 
-    unsafe fn released(app: Pin<&mut Self>) {
+    fn ended(app: executor::Stage<'_, 'd, Self, false>) {
+        let app = app.inspect();
         app.at_residence();
         assert_eq!(app.events.get(), 0x12345);
         app.events.set(0x123456);
     }
 
-    fn progress<const STOP: bool>(
+    fn waiting<const STOP: bool>(
         app: Pin<&Self>,
         _: executor::raw::Progress<'_, '_, 'd>,
         _: Option<&mut schedule::Waits<'d>>,
@@ -112,20 +103,22 @@ unsafe impl<'d> executor::raw::App<'d> for Owner<'_> {
             ControlFlow::Continue(())
         }
     }
-    unsafe fn park<'app, 'driver, 'turn>(
-        app: Pin<&'app mut Self>,
-        turn: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
+
+    fn parked<'i>(
+        app: Pin<&Self>,
+        turn: schedule::Turn<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
+        _: Permit<'i, 'd>,
     ) where
-        'd: 'driver + 'turn,
+        Self: 'i,
     {
         if app.events.get() == 0x123456 && turn.next_step(driver.context()).is_some() {
             app.events.set(0x1234567);
         }
     }
 
-    fn shutdown(
-        app: Pin<&mut Self>,
+    fn stopping(
+        app: Pin<&Self>,
         _: schedule::Turn<'_, 'd>,
         _: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) {
@@ -133,9 +126,8 @@ unsafe impl<'d> executor::raw::App<'d> for Owner<'_> {
         app.events.set(0x1234);
     }
 
-    fn finish(
+    fn finished(
         app: Pin<&mut Self>,
-        _: life::Install<'_, 'd>,
         _: &mut finish::Finish<'_, 'd, impl Report<Event = crate::common::Reported>>,
     ) {
         app.at_residence();
@@ -150,6 +142,8 @@ unsafe impl<'d> executor::raw::App<'d> for Owner<'_> {
 pub struct App<'app, 'd: 'app, 'a> {
     #[dispatcher(state)]
     pub client: Client<'app, 'd, 'a>,
+    #[dispatcher(state)]
+    pub socket: Datagram<'d>,
 }
 
 #[pin_project::pin_project]
@@ -162,22 +156,17 @@ pub struct Clients<'app, 'd: 'app, 'a, 'b> {
     pub second: Client<'app, 'd, 'b>,
 }
 
-pub struct Borrowed<'state, 'app, 'd: 'app, 'a>(pub Pin<&'state Client<'app, 'd, 'a>>);
+pub struct Borrowed<'state, 'app, 'd: 'app, 'a>(
+    pub Pin<&'state Client<'app, 'd, 'a>>,
+    pub Datagram<'d>,
+);
 
-impl<'d> executor::raw::Layout<'d> for Borrowed<'_, '_, 'd, '_> {
+impl<'d> executor::Observer<'d> for Borrowed<'_, '_, 'd, '_> {
     type Scope = Infallible;
-    type ParkPlan = ();
-}
 
-// SAFETY: this application retains only its exact callback-local client borrow.
-unsafe impl<'d> executor::raw::App<'d> for Borrowed<'_, '_, 'd, '_> {
-    const ROUTES: settings::Routes = settings::Routes::EMPTY;
-    const COORDS: usize = 0;
-    const PARK: bool = false;
-
-    fn install(app: Pin<&mut Self>, _: life::Install<'_, 'd>) {
-        // SAFETY: this retained client keeps the exact provider cell alive.
-        let state = unsafe { app.0.get_ref().0.as_ref() };
+    fn installed(app: executor::Stage<'_, 'd, Self, true>) {
+        let app = app.inspect();
+        let state = *app.0.get_ref().0;
         assert_eq!(state.get(), 0x12);
         state.set(0x123);
     }

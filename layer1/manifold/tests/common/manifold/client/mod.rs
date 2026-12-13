@@ -8,25 +8,32 @@ use dope_core::Errno;
 use dope_core::driver::{
     self,
     route::{Identity, KeyTag},
+    schedule::ready,
     settings::{self, claim::Needs, errors},
 };
 use dope_manifold::client::{Destination, app::failure::Observed};
 use dope_manifold::{
-    app::receive,
+    app::receive::{self, limits::Retention},
     client::{
         app::{self, SendEvents, connect::Full, request, resume},
         close, conn,
         session::{self, response::work},
     },
-    network::{conn::egress::Pending, wire},
+    network::{
+        conn::egress::Pending,
+        wire::{self, receive::Chunk},
+    },
 };
 use dope_manifold::{
     client::{attempt, conn::open},
     network::conn::egress::reserve::exact,
 };
 use dope_manifold::{network::conn::egress::metadata::Queue, timing};
-use dope_net::link::egress;
-use dope_test::harness::observe::{self, Trace};
+use dope_net::link::egress::{self, data};
+use dope_test::harness::{
+    observe::{self, Trace},
+    signals::{Gate, Progress as _},
+};
 use o3::{
     base::cell::region,
     buffer::{resident, storage::Shared},
@@ -71,22 +78,42 @@ pub struct Case<S, E = ()> {
     pub(crate) exhaustion: E,
 }
 
-trait Retire {
+pub trait Retire {
+    type Payload;
+    type Mode: request::Mode;
+    const WATCH: bool = false;
+
     fn retired(&self, reason: &close::Reason);
+
+    fn shutdown(&self) -> Option<Error> {
+        None
+    }
+}
+
+impl<S> app::Stop for &Case<S>
+where
+    Case<S>: Retire,
+{
+    fn stop(self) {
+        if let Some(cause) = self.shutdown() {
+            self.audit.faults.record(cause);
+        }
+    }
 }
 
 impl<'w, 'd: 'w, W: wire::Spec + 'd, S: Input> app::Application<'w, 'd, W> for Case<S>
 where
     Self: Retire,
     S::Observation: session::Observation<'d, Self, ()>,
-    for<'a> &'a Self: app::Prepare<'d, (), Shared>,
+    <Self as Retire>::Payload: data::Payload<'d>,
+    for<'a> &'a Self: app::Prepare<'d, (), <Self as Retire>::Payload>,
 {
     type ConnState = ();
     type Continuation = resume::Retained;
     type Connect = Full;
     type Failure = Observed;
-    type Send = Shared;
-    type Requests = request::Disabled;
+    type Send = <Self as Retire>::Payload;
+    type Requests = <Self as Retire>::Mode;
 
     fn output(&mut self) -> Option<impl app::Prepare<'d, Self::ConnState, Self::Send>> {
         Some(&*self)
@@ -116,6 +143,29 @@ where
         _: &mut driver::Local<'d>,
     ) {
         self.retired(reason);
+    }
+
+    fn stopping(&mut self) -> Option<impl app::Stop> {
+        Self::WATCH.then_some(&*self)
+    }
+}
+
+trait Discard {}
+
+impl<'w, 'd: 'w, S: Discard> app::Owned<'w, 'd, wire::Identity> for Case<S>
+where
+    Self: app::Application<'w, 'd, wire::Identity, Continuation = resume::Complete>,
+{
+    const RETENTION: Retention = Retention::NONE;
+
+    fn chunk(
+        &mut self,
+        _: conn::Id<'d, KeyTag<0>>,
+        chunk: Chunk<'w, 'd, wire::Identity, crate::common::Open>,
+        _: &mut region::Token<region::Identity<'d>>,
+    ) -> Result<(), receive::Failure> {
+        drop(chunk);
+        Ok(())
     }
 }
 
@@ -298,6 +348,25 @@ impl Default for Report {
 type Values<'a> = (cell::Ref<'a, [Error]>, [Option<usize>; 2]);
 
 impl Report {
+    fn connected<'d>(&self, expected: Option<ready::Target<'d>>, actual: ready::Target<'d>) {
+        if expected != Some(actual) {
+            self.faults
+                .record(Error::Switch(switch::Error::TargetMismatch));
+        }
+    }
+
+    fn closed(&self, conn: &Gate, closed: &Gate) {
+        closed.hit();
+        let conn = conn.hits();
+        let closed = closed.hits();
+        if closed > conn {
+            self.faults.record(Error::Finish(finish::Error::Epoch {
+                connected: conn,
+                closed,
+            }));
+        }
+    }
+
     fn prepared(&self, attached: bool, queue: &Queue<'_, '_, Shared>) {
         if !attached {
             self.faults

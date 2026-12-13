@@ -8,10 +8,14 @@ use {
     dope_core::{
         driver::route::{FrameworkTag, KeyTag, Tag, kind, table::conn::Capacity},
         executor::{drain, session::PROPAGATE},
+        io::socket::Backlog,
     },
     dope_manifold::{
         app::env::{Bundle, quota::PerIp},
-        network::{listener, wire::Identity},
+        network::{
+            listener::{self, topology},
+            wire::Identity,
+        },
         timing::Throughput,
     },
     dope_net::tcp::Tcp,
@@ -34,15 +38,16 @@ fn drains_existing() {
     for per_ip in [None, Some(PerIp::fixed::<4>())] {
         let mut config = One::config();
         config.connections = Capacity::fixed::<4>();
+        config.backlog = Backlog::fixed::<2>();
         config.per_ip = per_ip;
         let settings = Teardown::try_config(config.connections).expect("listener settings");
         let mut reports = Reports::new(settings, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
         let (source, trigger) = shutdown::Pair::new().expect("shutdown pair").split();
-        let (addr, mut fresh) = Executor(source, settings)
+        let (addr, [before, after]) = Executor(source, settings)
             .try_run(&mut reports, |core, domains, seed| {
                 let hash = HashState::new(core.driver(), listener::Domain::DEFAULT);
                 let install =
-                    listener::Install::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>, _>::new(
+                    topology::Install::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>, _>::new(
                         config, Identity,
                     );
                 let writes = Trace::new();
@@ -101,22 +106,32 @@ fn drains_existing() {
                         },
                     )
                     .expect("peer script");
-                let (fresh, ready) = queued.expect("drain began").expect("queue before seal");
-                ready.expect("fresh read timeout");
-                (addr, fresh)
+                (addr, queued.expect("drain began"))
             })
             .expect("finish executor");
         reports.assert_empty();
-        let mut byte = [0];
-        let result = fresh.read(&mut byte);
-        assert!(
-            matches!(&result, Ok(0))
-                || matches!(&result, Err(error)
-                        if matches!(error.kind(),
-                            io::ErrorKind::ConnectionReset
-                                | io::ErrorKind::ConnectionAborted)),
-            "sealed backlog must close: {result:?}"
-        );
+        let before = before.expect("queue before seal");
+        let after = match after {
+            Ok(peer) => Some(peer),
+            Err(error) => {
+                assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+                None
+            }
+        };
+        for mut fresh in [Some(before), after].into_iter().flatten() {
+            fresh
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("fresh read timeout");
+            let result = fresh.read(&mut [0]);
+            assert!(
+                matches!(&result, Ok(0))
+                    || matches!(&result, Err(error)
+                            if matches!(error.kind(),
+                                io::ErrorKind::ConnectionReset
+                                    | io::ErrorKind::ConnectionAborted)),
+                "sealed backlog must close: {result:?}"
+            );
+        }
         let error = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
             .err()
             .expect("retired listener");

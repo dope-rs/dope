@@ -26,7 +26,7 @@ const _: () = {
 
 impl Handle {
     pub fn accept(&self, addr: Option<&mut addr::Storage>) -> Result<Self, accept::Error> {
-        let file = <Backend as socket::raw::Source>::accept::<Errno>(self.as_fd(), addr)
+        let file = <Backend as socket::Source>::accept::<Errno>(self.as_fd(), addr)
             .map_err(accept::Error::Syscall)?;
         Backend::fresh(file.as_fd()).map_err(accept::Error::Setup)?;
         Ok(Self(file))

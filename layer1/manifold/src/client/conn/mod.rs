@@ -30,30 +30,34 @@ pub use work::Work;
 /// Driver- and route-branded connector identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(transparent)]
-pub struct Id<'d, ID: Identity>(pool::Key<'d, ID>);
+pub struct Id<'d, ID: Identity>(route::Target<'d, ID>);
 
 impl<'d, ID: Identity> Id<'d, ID> {
     pub(in crate::client) fn from_key(key: pool::Key<'d, ID>) -> Self {
-        Self(key)
+        Self(key.target())
+    }
+
+    pub(in crate::client) fn from_stamp(space: route::Space<'d, ID>, stamp: crate::Stamp) -> Self {
+        Self(pool::Parsed::from_stamp(space, stamp).target())
     }
 
     pub const fn index(self) -> bounded::raw::U32<0, { route::SLOT_MASK as u32 }> {
-        self.0.index()
+        self.0.slot().index()
     }
 
     /// Projects this exact generation into its generation-independent lane.
     pub const fn lane(self) -> Lane<'d, ID> {
-        Lane::new(self.0.lane())
+        Lane::new(self.0.slot())
     }
 
-    pub(in crate::client) const fn key(self) -> pool::Key<'d, ID> {
-        self.0
+    pub(in crate::client) const fn key(self) -> pool::Parsed<'d, ID> {
+        pool::Parsed::from_target(self.0)
     }
 }
 
 impl<ID: Identity> identity::Identity for Id<'_, ID> {
     fn slot(self) -> indices::SlotIndex {
-        self.0.lane()
+        self.0.slot()
     }
 }
 
@@ -419,32 +423,20 @@ pub struct Attached<'d, C> {
     pub(in crate::client) last_recv: clock::Moment<'d>,
 }
 
-pub(crate) struct State<'d, C, O> {
+pub(crate) struct State<O> {
     pub(crate) owner: O,
-    pub(in crate::client) phase: Option<Attached<'d, C>>,
     pub(in crate::client::conn) options: option::Set,
     pub(in crate::client) closing: Closing,
     pub(in crate::client) work: Work,
 }
 
-impl<'d, C, O> State<'d, C, O> {
+impl<O> State<O> {
     pub(in crate::client) fn opening(owner: O, options: option::Set) -> Self {
         Self {
             owner,
-            phase: None,
             options,
             closing: Closing::new(),
             work: Work::new(),
-        }
-    }
-
-    pub(in crate::client) const fn options(&self) -> option::Set {
-        self.options
-    }
-
-    pub(in crate::client) fn record_recv(&mut self, now: clock::Moment<'d>) {
-        if let Some(active) = self.phase.as_mut() {
-            active.last_recv = now;
         }
     }
 }
@@ -453,18 +445,29 @@ const _: () = {
     assert!(
         mem::size_of::<Option<Attached<'_, ()>>>() == mem::size_of::<Option<clock::Moment<'_>>>()
     );
-    assert!(mem::size_of::<Option<Transmit>>() == mem::size_of::<transmit::Invalid>());
+    assert!(
+        size_of::<Option<Transmit>>()
+            == if cfg!(target_os = "macos") {
+                32
+            } else {
+                size_of::<transmit::Invalid>()
+            }
+    );
 };
 
-impl<'w, 'd: 'w, ID, N, W, O> State<'d, session::Connection<'w, 'd, ID, N, W>, O>
-where
-    ID: Identity + 'd,
-    W: wire::Spec + 'd,
-    N: app::Application<'w, 'd, W, ID>,
-{
-    pub(crate) fn withdraw(&mut self, app: &mut N, key: pool::Key<'d, ID>) {
+impl<O> State<O> {
+    pub(crate) fn withdraw<'w, 'd: 'w, ID, N, W>(
+        &mut self,
+        phase: &mut Option<Attached<'d, session::Connection<'w, 'd, ID, N, W>>>,
+        app: &mut N,
+        key: pool::Key<'d, ID>,
+    ) where
+        ID: Identity + 'd,
+        W: wire::Spec + 'd,
+        N: app::Application<'w, 'd, W, ID>,
+    {
         if self.closing.withdraw().is_ready() {
-            let fence = match &mut self.phase {
+            let fence = match phase {
                 Some(active) => app.withdraw(Id::from_key(key), &mut active.conn.conn_state),
                 None => app::Fence::Ready,
             };

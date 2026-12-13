@@ -11,7 +11,7 @@ mod sequence;
 pub use buffer::Buffer;
 pub use sequence::Sequence;
 
-use dope_core::driver::route::{Identity, KeyTag};
+use dope_core::driver::route::{Identity, KeyTag, SLOT_MASK};
 use dope_manifold::client::attempt::queue::mailbox::Domain;
 use dope_manifold::network::listener::{
     conn,
@@ -19,9 +19,12 @@ use dope_manifold::network::listener::{
     native::{Fixed, Policy},
 };
 use dope_net::tcp::Tcp;
-use o3::base::cell::region;
+use o3::{
+    base::{cell::region, num::bounded},
+    depot::queue::tagged::entry,
+};
 use {
-    dope_core::{dope_sys::table::token::host, driver::retained::flight::Arena},
+    dope_core::ring::{Engine, Spec},
     o3::buffer::{
         bytes::bounded::Value,
         storage::{self, provided},
@@ -30,6 +33,7 @@ use {
 
 type Source<'s, 'd, C, ID = KeyTag<0>> = &'s Domain<'d, Tcp, C, (), ID>;
 type Path<const ID: u8 = 0> = <KeyTag<ID> as Identity>::Path;
+type RegistrationError = entry::Error<bounded::raw::U32<1, { SLOT_MASK as u32 }>>;
 type Open = provided::raw::Open;
 type Received<'d, A = Open> =
     Value<provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, A, ()>>>;
@@ -54,4 +58,4 @@ type Context<'a, 'w, 'd, ID, A> = conn::Ctx<
     >,
 >;
 
-type Reported = <Arena as host::raw::Drain>::Reported;
+type Reported = <Engine as Spec>::Reported;

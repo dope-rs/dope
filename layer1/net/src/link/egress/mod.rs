@@ -1,5 +1,8 @@
 use dope_core::io::transfer;
-use o3::{base::num::bounded, buffer::storage::Zero, mem::credit::fair};
+use o3::{
+    base::{Zero, num::bounded},
+    mem::credit::fair,
+};
 
 mod charge;
 mod config;
@@ -105,12 +108,6 @@ pub struct Deficit<T> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Overflow<T> {
-    left: T,
-    right: T,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResidentOut {
     actual: ResidentSize,
 }
@@ -122,7 +119,7 @@ pub enum Shortage {
 }
 
 impl<T> Deficit<T> {
-    const fn new(held: T, need: T) -> Self {
+    pub const fn new(held: T, need: T) -> Self {
         Self {
             available: held,
             requested: need,
@@ -135,20 +132,6 @@ impl<T> Deficit<T> {
 
     pub const fn requested(&self) -> &T {
         &self.requested
-    }
-}
-
-impl<T> Overflow<T> {
-    const fn new(left: T, right: T) -> Self {
-        Self { left, right }
-    }
-
-    pub const fn left(&self) -> &T {
-        &self.left
-    }
-
-    pub const fn right(&self) -> &T {
-        &self.right
     }
 }
 

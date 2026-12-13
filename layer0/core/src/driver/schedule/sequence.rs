@@ -61,7 +61,7 @@ pub struct Block<'d> {
 
 impl<'d> Block<'d> {
     pub(in crate::driver) fn new(driver: driver::Reference<'d>) -> Self {
-        let next = driver.shared.context().sequence.claim();
+        let next = driver.shared.context().state().1.sequence.claim();
         Self {
             driver,
             next: cell::Cell::new(next),
@@ -75,6 +75,8 @@ impl<'d> Block<'d> {
                 .driver
                 .shared
                 .context()
+                .state()
+                .1
                 .sequence
                 .claim()
                 .ok_or(Exhausted)?,

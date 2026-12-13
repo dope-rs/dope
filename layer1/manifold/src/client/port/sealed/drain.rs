@@ -10,9 +10,9 @@ use crate::network::conn::egress;
 use std::ops::ControlFlow;
 
 pub struct Drain<'entry, 'token, 'turn, 'd, B, ID: Identity, K: Copy = ()> {
-    pub(in crate::client::port) slot: port::Lane<'entry, 'd, B, K, ID>,
-    pub(in crate::client::port) token: &'token mut region::Token<region::Identity<'d>>,
-    pub(in crate::client::port) work: app::Work<'turn, 'd>,
+    slot: port::Lane<'entry, 'd, B, K, ID>,
+    token: &'token mut region::Token<region::Identity<'d>>,
+    work: app::Work<'turn, 'd>,
 }
 
 impl<'entry, 'token, 'turn, 'd, B, ID: Identity, K: Copy>
@@ -25,7 +25,7 @@ impl<'entry, 'token, 'turn, 'd, B, ID: Identity, K: Copy>
         token: &'token mut region::Token<region::Identity<'d>>,
     ) -> ControlFlow<egress::Cleared, Self>
     where
-        B: data::raw::Payload<'d>,
+        B: data::Payload<'d>,
     {
         let Some(slot) = port.slot(conn) else {
             return ControlFlow::Break(egress::Cleared::Done);
@@ -38,11 +38,11 @@ impl<'entry, 'token, 'turn, 'd, B, ID: Identity, K: Copy>
         let Some(work) = self.work.lease() else {
             return quota::Admission::Exhausted;
         };
-        let Some(body) = self.slot.queue().pop_front(self.token) else {
+        let Some(head) = self.slot.queue().front(self.token) else {
             return quota::Admission::Empty;
         };
         let _permit = work.commit();
-        quota::Admission::Item(body.split().0)
+        quota::Admission::Item(head.pop().split().0)
     }
 
     pub fn finish(self) -> egress::Cleared {
@@ -53,8 +53,19 @@ impl<'entry, 'token, 'turn, 'd, B, ID: Identity, K: Copy>
         }
     }
 
-    pub(in crate::client::port) fn done(self) -> egress::Cleared {
-        self.slot.state().state.set(port::raw::State::Retired);
+    pub(in crate::client::port) fn discard(self) -> egress::Cleared {
+        let mut head = self.slot.queue().front(self.token);
+        while let Some(row) = head {
+            let Some(_permit) = self.work.permit() else {
+                return egress::Cleared::Retry;
+            };
+            head = row.discard();
+        }
+        self.done()
+    }
+
+    fn done(self) -> egress::Cleared {
+        self.slot.state().retired();
         egress::Cleared::Done
     }
 }

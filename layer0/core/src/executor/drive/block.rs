@@ -1,4 +1,4 @@
-use dope_sys::{engine::Pending as _, io::reactor::event};
+use dope_sys::io::reactor::event;
 use o3::base::num::Epoch;
 use std::{ops::ControlFlow, time};
 

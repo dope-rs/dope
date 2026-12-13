@@ -1,10 +1,7 @@
-use crate::driver::route::table::entries::vacant;
-use crate::driver::route::table::sealed;
 use o3::depot::arena::slab::{
     entries::Exclusive,
     external::{self, Occupied},
 };
-use o3::depot::{self, index::Initialized};
 
 use crate::driver::{
     route::table::{self, PARTITIONS},
@@ -15,14 +12,6 @@ use crate::driver::{
 pub struct Entry<'a, T, Tag: route::Tag>(
     pub(in crate::driver::route::table) Occupied<'a, T, Epoch, Tag, Exclusive<true>, PARTITIONS>,
 );
-
-impl<'a, T, Tag: route::Tag> From<depot::raw::Proof<vacant::Entry<'a, T, Tag>, Initialized<T>>>
-    for Entry<'a, T, Tag>
-{
-    fn from(proof: depot::raw::Proof<vacant::Entry<'a, T, Tag>, Initialized<T>>) -> Self {
-        Self(sealed::publish(proof))
-    }
-}
 
 impl<'a, T, Tag: route::Tag> Entry<'a, T, Tag> {
     pub fn key(&self) -> table::Key<Tag> {
@@ -53,7 +42,7 @@ impl<'a, T, Tag: route::Tag> Entry<'a, T, Tag> {
         self.0.remove()
     }
 
-    pub fn retire(self) -> external::raw::Withdrawn<'a, T, Epoch, PARTITIONS, true> {
+    pub fn retire(self) -> external::Withdrawn<'a, T, Epoch, PARTITIONS> {
         self.0.retire()
     }
 

@@ -1,30 +1,35 @@
 use std::{
-    marker, mem, ops,
-    os::fd::{self, AsFd as _, AsRawFd as _},
+    marker, mem,
+    os::fd::{self, AsFd as _},
     ptr, slice, time,
 };
 
-use o3::mem::quota;
+use o3::mem::{Lease, quota};
 
-use dope_sys::{
-    Errno,
-    io::{
-        reactor,
-        reactor::ready::{self, delivery::Event as _},
-    },
+use crate::{
+    reactor::ready::{self, Poll as _, delivery::Event as _},
     table::{
         self, Files as _,
-        change::{Changes as _, Filter, Tail as _},
+        change::{Changes as _, Tail as _},
     },
+};
+use dope_sys::{
+    Errno,
+    io::reactor::{
+        self,
+        ready::{Cause, Failure},
+    },
+    table::change::Filter,
 };
 
 use crate::{
     reactor::{CAPACITY, LANES},
+    sealed::{Event, Queue},
     store::{change::Batch, table::Files},
 };
 
 pub struct Poll<S, F> {
-    kq: crate::raw::Queue,
+    kq: Queue,
     failure: Option<F>,
     cursor: u8,
     slots: marker::PhantomData<fn() -> S>,
@@ -38,17 +43,17 @@ impl<S, F> fd::AsFd for Poll<S, F> {
 
 impl<S, F> ready::Poll<S> for Poll<S, F>
 where
-    S: table::raw::Slots,
-    F: ready::Failure<Index = S::Index, Missing = S::Missing>,
+    S: table::Slots,
+    F: Failure<Index = S::Index, Missing = S::Missing>,
 {
     type Failure = F;
     type Files = Files<S>;
-    type Storage = [mem::MaybeUninit<libc::kevent>; CAPACITY];
-    type Event<'a> = &'a crate::raw::Event;
-    type Events<'a> = slice::Iter<'a, crate::raw::Event>;
+    type Storage = [mem::MaybeUninit<Event>; CAPACITY];
+    type Event<'a> = &'a Event;
+    type Events<'a> = slice::Iter<'a, Event>;
     fn try_new() -> Result<Self, reactor::Create> {
         Ok(Self {
-            kq: crate::raw::Queue::new()?,
+            kq: Queue::new()?,
             failure: None,
             cursor: 0,
             slots: marker::PhantomData,
@@ -87,21 +92,8 @@ where
         }
     }
 
-    fn execute<T, E>(
-        &mut self,
-        run: impl FnOnce() -> Result<T, E>,
-        classify: impl FnOnce(E) -> F,
-    ) -> ops::ControlFlow<(), T> {
-        if self.is_failed() {
-            return ops::ControlFlow::Break(());
-        }
-        match run() {
-            Ok(value) => ops::ControlFlow::Continue(value),
-            Err(error) => {
-                self.failure = Some(classify(error));
-                ops::ControlFlow::Break(())
-            }
-        }
+    fn fail(&mut self, error: F) -> F {
+        *self.failure.get_or_insert(error)
     }
 
     fn wait<'a, Tag>(
@@ -110,16 +102,16 @@ where
         events: &'a mut Self::Storage,
         limit: usize,
         timeout: Option<time::Duration>,
-        changes: &mut quota::Lease<'_, Tag>,
+        changes: &mut Lease<quota::Return<'_, Tag, usize>>,
     ) -> Result<Self::Events<'a>, F> {
-        use dope_sys::table::change::raw::Batch as _;
+        use crate::table::change::Batch as _;
         use libc::time_t;
 
         self.check()?;
         let timeout = timeout
             .map(|span| {
                 if span.as_secs() > time_t::MAX as u64 {
-                    return Err(F::from(ready::Cause::Timeout(span)));
+                    return Err(F::from(Cause::Timeout(span)));
                 }
                 Ok(libc::timespec {
                     tv_sec: span.as_secs() as time_t,
@@ -139,13 +131,7 @@ where
             batch.commit();
             return Ok([].iter());
         }
-        let ready = match crate::raw::Queue::wait(
-            self.kq.as_fd(),
-            &updates,
-            events,
-            limit,
-            timeout.as_ref(),
-        ) {
+        let ready = match Queue::wait(self.kq.as_fd(), &updates, events, limit, timeout.as_ref()) {
             Ok(ready) => {
                 batch.commit();
                 ready
@@ -155,7 +141,7 @@ where
                     batch.commit();
                     &[]
                 } else {
-                    return Err(self.fail(F::from(ready::Cause::Wait(errno))));
+                    return Err(self.fail(F::from(Cause::Wait(errno))));
                 }
             }
         };
@@ -163,7 +149,7 @@ where
     }
 
     /// EV_CLEAR consumes readiness once, preventing repeated shutdown completions.
-    fn arm_shutdown(&self, fd: fd::BorrowedFd<'_>, data: S::Data) -> Result<(), Errno> {
+    fn arm_shutdown(&self, fd: impl fd::AsRawFd, data: S::Data) -> Result<(), Errno> {
         let event = libc::kevent {
             ident: fd.as_raw_fd() as libc::uintptr_t,
             filter: libc::EVFILT_READ,
@@ -178,32 +164,27 @@ where
 
 impl<S, F> Poll<S, F>
 where
-    S: table::raw::Slots,
-    F: ready::Failure<Index = S::Index, Missing = S::Missing>,
+    S: table::Slots,
+    F: Failure<Index = S::Index, Missing = S::Missing>,
 {
     /// Each bounded change owns one receipt slot, so no application readiness
     /// can be consumed. Only an absent deletion is an already completed change.
     fn receipts(&mut self, changes: Batch<'_, S>) -> Result<(), ready::Failures<F>> {
-        use dope_sys::table::change::raw::Batch as _;
+        use crate::table::change::Batch as _;
         use ready::{Failures, RECEIPTS};
 
-        let mut receipts = [mem::MaybeUninit::uninit(); RECEIPTS];
+        let mut receipts = [const { mem::MaybeUninit::uninit() }; RECEIPTS];
         for batch in changes.receipts() {
             let staged = batch.as_slice();
             loop {
-                let received = match crate::raw::Queue::wait(
-                    self.kq.as_fd(),
-                    &batch,
-                    &mut receipts,
-                    staged.len(),
-                    None,
-                ) {
-                    Ok(received) => received,
-                    Err(errno) if errno.is_intr() => continue,
-                    Err(errno) => {
-                        return Err(self.fail(F::from(ready::Cause::Changes(errno))).into());
-                    }
-                };
+                let received =
+                    match Queue::wait(self.kq.as_fd(), &batch, &mut receipts, staged.len(), None) {
+                        Ok(received) => received,
+                        Err(errno) if errno.is_intr() => continue,
+                        Err(errno) => {
+                            return Err(self.fail(F::from(Cause::Changes(errno))).into());
+                        }
+                    };
                 let mut failures = received.iter().zip(staged).filter_map(|(receipt, change)| {
                     let errno = match receipt.error() {
                         None => return None,
@@ -236,12 +217,5 @@ where
             }
         }
         Ok(())
-    }
-}
-
-impl<S, F: Copy> Poll<S, F> {
-    fn fail(&mut self, error: F) -> F {
-        self.failure = Some(error);
-        error
     }
 }

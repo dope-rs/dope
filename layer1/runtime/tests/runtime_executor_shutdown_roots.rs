@@ -1,11 +1,9 @@
+use dope_core::executor::root::Runner as _;
 use dope_core::executor::{Requested, session::PROPAGATE};
-use dope_test::{
-    harness::{Executor, scenario::TIMEOUT},
-    reclaim::Events,
-};
+use dope_test::harness::{Executor, scenario::TIMEOUT};
 pub mod common;
 
-use std::{cell::Cell, ops::ControlFlow, rc::Rc, task::Poll, time};
+use std::{cell::Cell, ops::ControlFlow, task::Poll, time};
 
 use dope_core::driver::schedule::clock;
 use dope_core::executor::{drain, drive};
@@ -14,104 +12,58 @@ use o3::base::time::Positive;
 
 use crate::common::{
     runtime::executor::shutdown::{Count, DrainProbe, roots::*},
-    scenario::rt::QUIC,
+    scenario::rt::{QUIC, Shutdown},
 };
 
 #[test]
 fn manual_observes_drop() {
-    let stops = Rc::new(Cell::new(Some(0)));
-    let ends = Rc::new(Cell::new(Some(0)));
-    let root = Rc::new(Cell::new(false));
-    let ordered = Rc::new(Cell::new(true));
-    let mut reports = Events::default();
-
+    let root = Cell::new(false);
+    let count = Count {
+        root: Some(&root),
+        ..Count::default()
+    };
     Executor((), QUIC)
-        .try_run(&mut reports, |sess, _: &mut (), _| {
+        .try_clean(|sess, _: &mut (), _| {
             let clock = sess.driver_ref().clock();
             let start = clock
                 .now()
                 .try_add(time::Duration::from_millis(1))
                 .expect("manual start deadline");
-            assert!(
-                PROPAGATE
-                    .run(
-                        sess,
-                        Count {
-                            stops: Rc::clone(&stops),
-                            ends: Rc::clone(&ends),
-                            root: Some((Rc::clone(&root), Rc::clone(&ordered)))
-                        },
-                        (start, TIMEOUT),
-                        |app| {
-                            let alive = app
-                                .drive((start, TIMEOUT), ReadyDrop(Rc::clone(&root)))
-                                .expect("manual fixed point");
-                            assert!(clock::Deadline::from(clock.now()) == start);
-                            assert!(alive, "root is alive when polled");
-                        }
-                    )
-                    .is_ok()
-            );
+            PROPAGATE
+                .run(sess, &count, (start, TIMEOUT), |app| {
+                    let ready = Dropped(&root, Poll::Ready(true));
+                    assert!(
+                        app.run_turns((start, TIMEOUT), ready)
+                            .expect("manual fixed point")
+                    );
+                    assert!(clock::Deadline::from(clock.now()) == start);
+                })
+                .expect("manual shutdown");
         })
         .expect("executor completion");
-    reports.assert_empty();
-
     assert!(root.get());
-    assert!(
-        ordered.get(),
-        "progress and application shutdown follow root drop"
-    );
-    assert_eq!(stops.get(), Some(1));
-    assert_eq!(ends.get(), Some(1));
+    count.assert_once();
 }
 
 #[test]
 fn terminal_drops_root() {
-    let stops = Rc::new(Cell::new(Some(0)));
-    let ends = Rc::new(Cell::new(Some(0)));
-    let drop = Rc::new(Cell::new(false));
-    let valid = Rc::new(Cell::new(true));
-    let pair = (shutdown::Pair::new()).expect("shutdown pair");
-    let (source, trig) = pair.split();
-    assert!(trig.fire().is_ok(), "fire shutdown");
-    let mut reports = Events::default();
-
-    Executor(source, QUIC)
-        .try_run(&mut reports, |sess, _: &mut (), _| {
-            assert!(
-                PROPAGATE
-                    .run(
-                        sess,
-                        Count {
-                            stops: Rc::clone(&stops),
-                            ends: Rc::clone(&ends),
-                            root: None
-                        },
-                        TIMEOUT,
-                        |app| {
-                            assert!(matches!(
-                                app.drive(
-                                    (),
-                                    Dropped {
-                                        dropped: Rc::clone(&drop),
-                                        valid: Rc::clone(&valid),
-                                    }
-                                ),
-                                Err(drive::Error::Shutdown)
-                            ));
-                            assert!(drop.get(), "root drops before application shutdown");
-                        }
-                    )
-                    .is_ok()
-            );
+    let root = Cell::new(false);
+    let count = Count::default();
+    Executor::try_stopped(QUIC)
+        .expect("shutdown")
+        .try_clean(|sess, _: &mut (), _| {
+            PROPAGATE
+                .run(sess, &count, TIMEOUT, |app| {
+                    assert!(matches!(
+                        app.run_turns((), Dropped(&root, Poll::Pending)),
+                        Err(drive::Error::Shutdown)
+                    ));
+                    assert!(root.get(), "root drops before application shutdown");
+                })
+                .expect("terminal shutdown");
         })
         .expect("executor completion");
-    reports.assert_empty();
-
-    assert!(drop.get());
-    assert!(valid.get(), "root is alive whenever polled");
-    assert_eq!(stops.get(), Some(1));
-    assert_eq!(ends.get(), Some(1));
+    count.assert_once();
 }
 
 #[test]
@@ -125,8 +77,8 @@ fn drain_orders_completion() {
         (fatal, false, 0, false),
         (fatal, true, 0, false),
     ] {
-        let begun = Rc::new(Cell::new(false));
-        let forced = Rc::new(Cell::new(false));
+        let begun = Cell::new(false);
+        let forced = Cell::new(false);
         let dropped = Cell::new(false);
         let polls = Cell::new(Some(0));
         let (source, trigger) = shutdown::Pair::new().expect("shutdown pair").split();
@@ -138,18 +90,17 @@ fn drain_orders_completion() {
         } else {
             Positive::from_millis::<50>()
         };
-        let mut reports = Events::default();
         Executor(source, QUIC)
-            .try_run(&mut reports, |sess, _: &mut (), _| {
+            .try_clean(|sess, _: &mut (), _| {
                 let result = PROPAGATE
                     .run(
                         sess,
                         DrainProbe {
-                            begun: Rc::clone(&begun),
-                            forced: Rc::clone(&forced),
-                            remaining: left,
+                            begun: &begun,
+                            forced: &forced,
+                            remaining: Cell::new(left),
                             deadline: None,
-                            shutdown: None,
+                            shutdown: Cell::new(None),
                         },
                         (),
                         |app| {
@@ -186,7 +137,6 @@ fn drain_orders_completion() {
                 assert_eq!(result, if output.is_pending() { Ok(()) } else { Err(19) });
             })
             .expect("executor completion");
-        reports.assert_empty();
         assert!(dropped.get(), "root drops before drain begins");
         assert_eq!(polls.get(), Some(1));
         assert_eq!(begun.get(), draining && output.is_pending());

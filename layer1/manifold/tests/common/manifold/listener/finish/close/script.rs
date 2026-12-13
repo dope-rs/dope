@@ -88,8 +88,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App<'_> {
         for _ in 0..2 {
             {
                 let mut backing = MaybeUninit::uninit();
-                let mut output = match write::raw::Turn::try_prefix(&mut conn, driver, &mut backing)
-                {
+                let mut output = match write::Turn::try_prefix(&mut conn, driver, &mut backing) {
                     Ok(output) => output,
                     Err(cause) => {
                         self.faults.record(Failure::Admission(cause));
@@ -144,7 +143,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App<'_> {
             return Outcome::Continue;
         };
         let mut backing = MaybeUninit::uninit();
-        let mut output = match write::raw::Turn::try_prefix(&mut conn, driver, &mut backing) {
+        let mut output = match write::Turn::try_prefix(&mut conn, driver, &mut backing) {
             Ok(output) => output,
             Err(cause) => {
                 self.faults.record(Failure::Admission(cause));
@@ -161,7 +160,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App<'_> {
             self.faults.record(Failure::Output(cause));
             return Outcome::CloseAfter;
         }
-        drop(write::raw::Turn::finish(output, write::End::Open));
+        drop(write::Turn::finish(output, write::End::Open));
         if self.abandon {
             match conn.try_ensure(driver.driver_ref().clock().now()) {
                 Ok(()) => Outcome::Continue,

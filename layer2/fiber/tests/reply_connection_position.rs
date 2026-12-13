@@ -1,5 +1,5 @@
 use dope::core::{driver::settings::Config, executor::session::PROPAGATE};
-use dope_test::fibers::Reach as _;
+use dope_test::turn::Reach as _;
 pub mod common;
 use common::First;
 
@@ -31,7 +31,6 @@ fn connection_selects_lane() {
         },
         |server| {
             let ready = Gate::new();
-            let checked = Cell::new(false);
             let setup = Config::for_profile::<Balanced>();
             Executor::audit(setup, [Id::fixed::<0>()], |session, _: &mut (), seed| {
                 let errors = Trace::new();
@@ -43,15 +42,19 @@ fn connection_selects_lane() {
                         .expect("attempt")
                         .start((), StreamTarget::new(&server.addr(), option::Set::EMPTY))
                 });
-                let (route, _) = lease::Claim::new(First::key(seed));
-                let client = engine::Machine::<_, _, _, Bundle<Tcp, Identity, Balanced>>::prepare(
+                let (pending, key) = First::route(seed).split();
+                let pending = Cell::new(Some(pending));
+                let (route, _) = lease::Claim::new(key);
+                let client = engine::Machine::<
+                    engine::Bundle<_, _, _, Bundle<Tcp, Identity, Balanced>>,
+                >::prepare(
                     Identity,
                     (
                         (),
                         failures::Root,
                         position::Session {
                             connected: &ready,
-                            checked: &checked,
+                            pending: &pending,
                             errors: &errors,
                         },
                     ),
@@ -69,7 +72,7 @@ fn connection_selects_lane() {
                 PROPAGATE
                     .run(session, client, scenario::TIMEOUT, |app| {
                         app.reach(&ready, 2);
-                        assert!(checked.get(), "second connection checked");
+                        assert!(pending.take().is_none(), "second connection checked");
                     })
                     .expect("client teardown");
                 for attempt in attempts {

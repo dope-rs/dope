@@ -1,6 +1,9 @@
 use std::mem::size_of;
 
-use o3::mem::{self, quota};
+use o3::mem::{
+    Lease,
+    quota::{Ledger, Return},
+};
 
 use crate::driver::schedule::Domain;
 
@@ -15,10 +18,10 @@ pub(in crate::driver::schedule) fn share<const N: usize>(total: usize, rank: usi
 }
 
 pub(in crate::driver::schedule) fn split<'turn, 'd, Lane>(
-    ledger: &'turn quota::Ledger<Lane>,
+    ledger: &'turn Ledger<Lane>,
     peers: usize,
     ahead: usize,
-) -> mem::raw::Shared<'turn, Domain<'d>> {
+) -> Lease<Return<'turn, Domain<'d>, Ledger<Domain<'d>>>> {
     let credits = ledger.remaining();
     let allowed = if ahead == 0 {
         credits
@@ -27,11 +30,14 @@ pub(in crate::driver::schedule) fn split<'turn, 'd, Lane>(
     } else {
         usize::from(credits > peers.saturating_sub(ahead))
     };
-    mem::raw::Shared::reserve_up(ledger, credits.saturating_sub(allowed))
+    ledger.share_up(credits.saturating_sub(allowed))
 }
 
 const _: () = {
     let words = 2 * size_of::<usize>();
-    assert!(size_of::<mem::raw::Shared<'static, Domain<'static>>>() == words);
-    assert!(size_of::<Option<mem::raw::Shared<'static, Domain<'static>>>>() == words);
+    assert!(size_of::<Lease<Return<'static, Domain<'static>, Ledger<Domain<'static>>>>>() == words);
+    assert!(
+        size_of::<Option<Lease<Return<'static, Domain<'static>, Ledger<Domain<'static>>>>>>()
+            == words
+    );
 };

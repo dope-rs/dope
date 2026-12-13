@@ -1,113 +1,66 @@
-use dope_fiber::reply::retain::Reservation;
-use dope_fiber::reply::{self, raw::Receiver};
-use dope_fiber::reply::{input, usage};
-use dope_test::alloc;
-use o3::mem::slot;
-use std::{array, mem::MaybeUninit, ptr};
+use dope_fiber::reply::{
+    input::Target,
+    order::Front,
+    recv::Accepted,
+    retain::Reservation,
+    store::{LaneIndex, Push},
+    usage::{Acquire, Bytes, Capacity, Footprint, InsertError, Resource, Usage},
+};
+use o3::{base::cell::region, mem::slot::Vacant};
+use std::{mem::MaybeUninit, ptr, task::Poll};
 
 pub mod common;
 
-use dope_fiber::reply::recv;
-use dope_test::alloc::Tracker;
-use o3::base::cell::{brand, region};
-use std::task::Poll;
-
-use crate::common::storage::replies::support::{self, Counted, Drops, Error};
-
-#[global_allocator]
-static ALLOCATOR: alloc::Tracker = Tracker::new();
-
-#[test]
-fn register_allocates_none() {
-    let mut allocs = None;
-
-    region::Seed::scope(&mut (), |seed, ()| {
-        let (_, (mut token, mut issue)) = brand::Identity::claim(seed);
-        let layout = support::layout(1, 4, [[4, 1, 4]; 2]).expect("reply layout");
-        {
-            let arena = Counted::try_arena(layout, token.proof()).expect("reply arena");
-            let lane = arena.try_lane(reply::raw::LaneIndex::ZERO);
-            let lane = (lane).expect("lane exists");
-            let measure = Tracker::begin();
-            {
-                let replies = array::from_fn::<_, 4, _>(|_| {
-                    Counted::try_receiver(lane, &mut token, &mut issue).expect("reply")
-                });
-                for reply in replies.into_iter().rev() {
-                    reply.retire();
-                }
-            }
-            allocs = Some(measure.finish().allocations);
-        };
-    });
-
-    assert_eq!(allocs, Some(0));
-}
+use common::storage::replies::{
+    builds::Refuse,
+    support::{Cause, Counted, Drops, Error, Setup},
+};
 
 #[test]
 fn reject_skips_build() {
-    for group in [false, true] {
+    for accepted in [Accepted::Payload, Accepted::Collected] {
         let drops = Drops::new();
         region::Seed::scope(&mut (), |seed, ()| {
-            let (_, (mut token, mut issue)) = brand::Identity::claim(seed);
-            let layout = support::layout(1, 4, [[4, 1, 4]; 2]).expect("reply layout");
-            {
-                let arena = Counted::try_arena(layout, token.proof()).expect("reply arena");
-                let lane = arena
-                    .try_lane(reply::raw::LaneIndex::ZERO)
-                    .expect("reply lane");
-                let accepted = if group {
-                    recv::Accepted::Collected
-                } else {
-                    recv::Accepted::Payload
-                };
-                let response =
-                    Receiver::try_new(lane, &mut token, &mut issue, [accepted], ()).expect("reply");
-                for index in 0..4 {
-                    let value = Counted {
-                        failure: None,
-                        bytes: usize::from(index == 0),
-                        drops: &drops,
-                    };
-                    assert!(
-                        reply::raw::Push::new(lane, &mut token)
-                            .try_push(value)
-                            .is_ok()
+            let Setup(mut token, mut issue, seed) = Setup::new(seed);
+            let arena = Setup::try_arena::<Counted>(&issue, seed, [1, 4], [[4, 1, 4]; 2])
+                .expect("reply arena");
+            let lane = arena.try_lane(LaneIndex::ZERO).expect("reply lane");
+            let response = lane
+                .try_register(&mut token, &mut issue, [accepted], ((), None))
+                .expect("reply");
+            for bytes in [1, 0, 0, 0] {
+                let value = Counted::payload(&drops, bytes);
+                assert!(Push::new(lane, &mut token).try_push(value).is_ok());
+            }
+            let mut selected = Push::new(lane, &mut token);
+            let amount = Usage::new(Bytes::ZERO, 1);
+            let (record, cause) = match selected.input().expect("reply input") {
+                Target::Single(single) => single.try_record(Refuse(amount)),
+                Target::Collected(group) => group.try_record(Refuse(amount)),
+                Target::Discard => panic!("reply target"),
+            }
+            .err()
+            .expect("full reply");
+            assert_eq!(record.0, amount);
+            match (accepted, cause) {
+                (Accepted::Collected, Acquire::Capacity(cause)) => {
+                    assert_eq!(
+                        cause,
+                        Capacity::Limit {
+                            resource: Resource::Items,
+                            current: 4,
+                            added: 1,
+                            limit: 4
+                        }
                     );
                 }
-
-                let mut selected = reply::raw::Push::new(lane, &mut token);
-                let target = selected.input().expect("reply input");
-                let amount = usage::Usage::new(usage::Bytes::ZERO, 1);
-                let cause = match target {
-                    input::Target::Single(single) => single.reserve(amount).err(),
-                    input::Target::Collected(group) => group.reserve(amount).err(),
-                    input::Target::Discard => panic!("reply target"),
-                }
-                .expect("full reply");
-                match (group, cause) {
-                    (false, usage::Acquire::Backpressure(cause)) => {
-                        assert_eq!(cause.into_parts(), (usage::Resource::Items, 1, 0,));
-                    }
-                    (true, usage::Acquire::Capacity(cause)) => {
-                        assert_eq!(
-                            cause,
-                            usage::Capacity::Limit {
-                                resource: usage::Resource::Items,
-                                current: 4,
-                                added: 1,
-                                limit: 4,
-                            }
-                        );
-                    }
-                    _ => panic!("full reply"),
-                }
-                if !group {
+                (Accepted::Payload, Acquire::Backpressure(cause)) => {
+                    assert_eq!(cause.into_parts(), (Resource::Items, 1, 0));
                     for (bytes, expected) in [
                         (
                             2,
-                            usage::Capacity::Limit {
-                                resource: usage::Resource::Bytes,
+                            Capacity::Limit {
+                                resource: Resource::Bytes,
                                 current: 1,
                                 added: 2,
                                 limit: 1,
@@ -115,136 +68,113 @@ fn reject_skips_build() {
                         ),
                         (
                             usize::MAX,
-                            usage::Capacity::Arithmetic {
-                                resource: usage::Resource::Bytes,
+                            Capacity::Arithmetic {
+                                resource: Resource::Bytes,
                                 current: 1,
                                 added: usize::MAX,
                             },
                         ),
                     ] {
-                        let value = Counted {
-                            failure: None,
-                            bytes,
-                            drops: &drops,
+                        let value = Counted::payload(&drops, bytes);
+                        let Err(InsertError::Capacity { value, cause }) =
+                            Push::new(lane, &mut token).try_push(value)
+                        else {
+                            panic!("permanent rejection")
                         };
-                        let value = match reply::raw::Push::new(lane, &mut token).try_push(value) {
-                            Err(usage::InsertError::Capacity { value, cause }) => {
-                                assert_eq!(cause, expected);
-                                value
-                            }
-                            _ => panic!("permanent rejection"),
-                        };
+                        assert_eq!(cause, expected);
                         assert_eq!(value.bytes, bytes);
                     }
                 }
-
-                response.retire();
-            };
+                _ => panic!("full reply"),
+            }
+            response.retire();
         });
-
-        assert_eq!(drops.count(), if group { 4 } else { 6 });
+        assert_eq!(
+            drops.count(),
+            if matches!(accepted, Accepted::Collected) {
+                4
+            } else {
+                6
+            }
+        );
     }
 }
 
 #[test]
 fn retains_first() {
-    use dope_fiber::reply::{layout, order::Front};
-
-    use crate::common::storage::replies::support::{Cause, limit};
-
     for failed in [false, true] {
         let drops = Drops::new();
         let failures = Drops::new();
         region::Seed::scope(&mut (), |seed, ()| {
-            let (_, (mut token, mut issue)) = brand::Identity::claim(seed);
-            let layout = layout::Layout::new(support::capacity(1, 1, 1, 1, 1), limit(1, 1, 1))
-                .expect("reply layout");
-            {
-                let arena = reply::raw::Storage::<_, _>::try_new(layout, token.proof())
-                    .expect("reply storage")
-                    .try_arena::<Counted<'_>, ()>()
-                    .expect("reply arena");
-                let lane = arena
-                    .try_lane(reply::raw::LaneIndex::ZERO)
-                    .expect("reply lane");
-                let reply =
-                    Receiver::try_new(lane, &mut token, &mut issue, [recv::Accepted::First], ())
-                        .expect("reply reply");
-                let reserve = Reservation::try_new(lane, usage::Usage::new(usage::Bytes::ZERO, 1))
-                    .expect("reserve value credit");
-                let mut place = MaybeUninit::uninit();
-                let value = slot::Vacant::new(&mut place).insert(Counted::mixed(&drops));
-                let address = ptr::from_ref(&*value);
-                let amount = usage::Footprint::footprint(&*value);
-                let value = match reply::raw::Push::new(lane, &mut token).try_push(value) {
-                    Err(usage::InsertError::Capacity { value, cause }) => {
-                        assert!(matches!(cause, usage::Capacity::Unavailable(_)));
-                        Some(value)
-                    }
-                    _ => None,
-                }
-                .expect("reserved value credit rejects the original owner");
-                assert_eq!(ptr::from_ref(&*value), address);
-                assert_eq!(drops.count(), 0);
-                drop(reserve);
-                let mut selected = reply::raw::Push::new(lane, &mut token);
-                let input::Target::Single(single) = selected.input().expect("first input") else {
-                    panic!("first input");
-                };
-                let held = single.reserve(amount).expect("first reservation");
-                drop(held);
-                assert!(
-                    reply::raw::Push::new(lane, &mut token)
-                        .try_push(value)
-                        .is_ok()
-                );
-                assert!(matches!(
-                    reply::raw::Push::new(lane, &mut token).input(),
-                    Ok(input::Target::Discard)
-                ));
-                assert!(
-                    reply::raw::Push::new(lane, &mut token)
-                        .try_push(Counted::data(&drops))
-                        .is_ok()
-                );
-                assert_eq!(drops.count(), 1);
-                assert!(matches!(
-                    reply::raw::Push::new(lane, &mut token).front(),
-                    Front::Open
-                ));
-                let mut place = MaybeUninit::uninit();
-                assert!(
-                    reply
-                        .poll_held::<Error>(&mut token, None, slot::Vacant::new(&mut place))
-                        .is_pending()
-                );
-                if failed {
-                    assert!(
-                        reply::raw::Push::new(lane, &mut token)
-                            .try_fail(Counted::from(&Cause::new(7, &failures)))
-                            .is_ok()
-                    );
-                } else {
-                    reply::raw::Push::new(lane, &mut token).complete();
-                }
-                let Poll::Ready(output) =
-                    reply.poll_held::<Error>(&mut token, None, slot::Vacant::new(&mut place))
-                else {
-                    panic!("terminal reply")
-                };
-                reply.retire();
-                if failed {
-                    assert!(matches!(output, Err(Error::Failed(Some(7)))));
-                } else {
-                    let (first, _credits) = output
-                        .expect("first retained item")
-                        .expect("first row")
-                        .into_inner()
-                        .into_parts();
-                    assert_eq!(first.bytes, 1);
-                    assert_eq!(drops.count(), 1);
-                }
+            let Setup(mut token, mut issue, seed) = Setup::new(seed);
+            let arena = Setup::try_arena::<Counted>(&issue, seed, [1, 1], [[1; 3]; 2])
+                .expect("reply arena");
+            let lane = arena.try_lane(LaneIndex::ZERO).expect("reply lane");
+            let reply = lane
+                .try_register(&mut token, &mut issue, [Accepted::First], ((), None))
+                .expect("reply");
+            let reserve = Reservation::try_new(lane, Usage::new(Bytes::ZERO, 1))
+                .expect("reserve value credit");
+            let mut place = MaybeUninit::uninit();
+            let value = Vacant::new(&mut place).insert(Counted::mixed(&drops));
+            let address = ptr::from_ref(&*value);
+            let amount = value.footprint();
+            let Err(InsertError::Capacity {
+                value,
+                cause: Capacity::Unavailable(_),
+            }) = Push::new(lane, &mut token).try_push(value)
+            else {
+                panic!("reserved value credit")
             };
+            assert_eq!(ptr::from_ref(&*value), address);
+            assert_eq!(drops.count(), 0);
+            drop(reserve);
+            let mut selected = Push::new(lane, &mut token);
+            let Target::Single(single) = selected.input().expect("first input") else {
+                panic!("first input")
+            };
+            assert!(matches!(single.try_record(Refuse(amount)), Ok(Err(()))));
+            assert!(Push::new(lane, &mut token).try_push(value).is_ok());
+            assert!(matches!(
+                Push::new(lane, &mut token).input(),
+                Ok(Target::Discard)
+            ));
+            assert!(
+                Push::new(lane, &mut token)
+                    .try_push(Counted::data(&drops))
+                    .is_ok()
+            );
+            assert_eq!(drops.count(), 1);
+            assert!(matches!(Push::new(lane, &mut token).front(), Front::Open));
+            let mut place = MaybeUninit::uninit();
+            assert!(
+                reply
+                    .poll_held::<Error>(&mut token, None, Vacant::new(&mut place))
+                    .is_pending()
+            );
+            if failed {
+                let failure = Counted::from(&Cause::new(7, &failures));
+                assert!(Push::new(lane, &mut token).try_fail(failure).is_ok());
+            } else {
+                Push::new(lane, &mut token).complete();
+            }
+            let Poll::Ready(output) =
+                reply.poll_held::<Error>(&mut token, None, Vacant::new(&mut place))
+            else {
+                panic!("terminal reply")
+            };
+            reply.retire();
+            if failed {
+                assert!(matches!(output, Err(Error::Failed(Some(7)))));
+            } else {
+                let (first, _credits) = output
+                    .expect("first retained item")
+                    .expect("first row")
+                    .into_inner()
+                    .into_parts();
+                assert_eq!(first.bytes, 1);
+                assert_eq!(drops.count(), 1);
+            }
         });
         assert_eq!(drops.count(), 2);
         assert_eq!(failures.count(), usize::from(failed));

@@ -1,3 +1,5 @@
+use proc_macro2::TokenStream;
+
 use crate::app::{Owner, Spec};
 
 pub(crate) struct Project<'a> {
@@ -10,15 +12,10 @@ impl<'a> Project<'a> {
         Self { owner, app }
     }
 
-    pub(crate) fn map(
-        &self,
-        keep: proc_macro2::TokenStream,
-        build: impl FnOnce(proc_macro2::TokenStream) -> proc_macro2::TokenStream,
-    ) -> proc_macro2::TokenStream {
-        let [vapp, vfield, vowner] =
-            ["__app", "__field", "__owner"].map(|name| self.app.brand.ident(name));
+    pub(crate) fn exclusive(&self, keep: TokenStream, body: TokenStream) -> TokenStream {
+        let brand = &self.app.brand;
+        let (vapp, vfield, vowner) = (&brand.app, &brand.field, &brand.owner);
         let name = self.owner.name();
-        let body = build(quote::quote! { #vowner });
         if self.owner.is_optional() {
             quote::quote! {{
                 let #vfield = #vapp.as_mut().project().#name;
@@ -36,14 +33,10 @@ impl<'a> Project<'a> {
         }
     }
 
-    pub(crate) fn shared(
-        &self,
-        build: impl FnOnce(proc_macro2::TokenStream) -> proc_macro2::TokenStream,
-    ) -> proc_macro2::TokenStream {
-        let [vapp, vfield, vowner] =
-            ["__app", "__field", "__owner"].map(|name| self.app.brand.ident(name));
+    pub(crate) fn shared(&self, body: TokenStream) -> TokenStream {
+        let brand = &self.app.brand;
+        let (vapp, vfield, vowner) = (&brand.app, &brand.field, &brand.owner);
         let name = self.owner.name();
-        let body = build(quote::quote! { #vowner });
         if self.owner.is_optional() {
             quote::quote! {{
                 let #vfield = #vapp.project_ref().#name;
@@ -62,16 +55,21 @@ impl<'a> Project<'a> {
         }
     }
 
-    pub(super) fn field(
-        &self,
-        source: proc_macro2::TokenStream,
-        mutable: bool,
-    ) -> proc_macro2::TokenStream {
+    pub(super) fn field(&self, source: TokenStream, mutable: bool) -> TokenStream {
         if !self.app.lending {
             return source;
         }
         let core = &self.app.core;
+        if !self.owner.is_loan() {
+            let root = &self.app.brand.app;
+            return if mutable {
+                quote::quote!(#core::topology::lending::Bound::tail_mut(#root.as_mut()))
+            } else {
+                quote::quote!(#core::topology::lending::Bound::tail(#root))
+            };
+        }
+        let inner = self.owner.inner();
         let method = quote::format_ident!("{}", if mutable { "exclusive" } else { "shared" });
-        quote::quote!(#core::topology::lending::raw::Project::#method(#source))
+        quote::quote!(#core::topology::lending::Project::<#inner>::#method(#source))
     }
 }

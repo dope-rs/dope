@@ -1,7 +1,8 @@
+use dope_core::executor::root::Runner as _;
 use dope_test::harness::Executor;
 use {
     common::{
-        manifold::listener::finish::lifetime::{Event, Expiry, Lifetime, Observation},
+        manifold::listener::finish::lifetime::{Event, Expiry, Lifetime},
         scenario::case::Listener,
     },
     dope_core::{
@@ -16,29 +17,26 @@ use {
     dope_net::{link::egress, tcp::Tcp},
     dope_runtime::random,
     dope_test::{
-        fibers,
         harness::{
             observe::Trace,
             peer::Peer,
-            signals::{Gate, LocalGate, Progress as _},
+            signals::{LocalGate, Progress as _},
         },
-        reclaim::Reports,
+        turn,
     },
     o3::base::time::Positive,
-    std::{net::Shutdown, num::NonZero, rc::Rc, time::Duration},
+    std::{net::Shutdown, num::NonZero, time::Duration},
 };
 pub mod common;
-use dope_test::fibers::Reach as _;
+use dope_test::turn::{Reach as _, replay::Observed};
 
 #[test]
 fn released_stays_sealed() {
     use common::manifold::listener::finish::lifetime::Released;
-    use dope_manifold::app::receive;
-    use dope_manifold::network::listener::conn::write::error::Admission;
-    use dope_manifold::network::listener::conn::{Failure, deadline::Error, write};
+    use dope_manifold::network::listener::conn::write;
 
-    let active = Gate::new();
-    let retired = Gate::new();
+    let gates: [LocalGate; 2] = Default::default();
+    let [active, retired] = gates.each_ref().map(LocalGate::handle);
     let setup = Listener::new::<1>(Default::default())
         .direct(0)
         .egress(egress::Config::shared(egress::Credit::fixed::<
@@ -48,23 +46,8 @@ fn released_stays_sealed() {
     setup
         .run::<Bundle<Tcp, Identity, Balanced>, _, _, _>(
             Released {
-                activated: active.clone(),
-                retired: retired.clone(),
-                observe: |event: Observation<'_>| match event {
-                    Observation::Closed(was) => assert!(!was),
-                    Observation::Sealed(armed, written) => {
-                        assert_eq!(armed, Err(Error::Sealed));
-                        assert!(matches!(written, Err(Admission::Closed)));
-                    }
-                    Observation::Failure(cause) => assert!(matches!(
-                        cause,
-                        Some(Failure::Application(receive::Failure::Contract))
-                    )),
-                    event => assert!(matches!(
-                        event,
-                        Observation::Deadline(Ok(())) | Observation::Write(Ok(()))
-                    )),
-                },
+                activated: active,
+                retired,
             },
             Identity,
             |case| {
@@ -84,7 +67,6 @@ fn released_stays_sealed() {
 
 #[test]
 fn persists_then_clears() {
-    use dope_manifold::network::listener::conn::{Failure, deadline::Error};
     use dope_manifold::network::listener::handler::Timing;
 
     for (expiry, timing, count) in [
@@ -99,42 +81,20 @@ fn persists_then_clears() {
             expiry,
             Expiry::Overflow | Expiry::Disabled | Expiry::Reject
         ));
-        let accept = Gate::new();
-        let expire = Gate::new();
-        let begun = Gate::new();
-        let closed = Gate::new();
+        let gates: [LocalGate; 4] = Default::default();
+        let [accept, expire, begun, closed] = gates.each_ref().map(LocalGate::handle);
         let mut setup = Listener::new::<1>(Default::default());
         setup.timing = timing;
         setup
             .run::<Bundle<Tcp, Identity, Balanced>, _, _, _>(
                 Lifetime {
-                    accept: accept.clone(),
-                    expire: expire.clone(),
-                    begun: begun.clone(),
-                    closed: closed.clone(),
+                    accept,
+                    expire,
+                    begun,
+                    closed,
                     expiry,
                     drain: handler::Drain::Pending,
                     gate: CloseGate::Immediate,
-                    observe: |event: Observation<'_>| match event {
-                        Observation::Rejected(result, prior) => {
-                            assert_eq!(result, Err(Error::Disabled));
-                            assert!(prior.is_none());
-                        }
-                        Observation::Retired(Expiry::Overflow, origin, cause) => {
-                            let origin = origin.expect("failed origin");
-                            assert!(
-                                matches!(cause, Some(Failure::Deadline(Error::Overflow(cause)))
-                            if cause.origin() == origin && cause.duration() == Duration::MAX)
-                            );
-                        }
-                        Observation::Retired(Expiry::Disabled | Expiry::Reject, _, cause) => {
-                            assert!(matches!(cause, Some(Failure::Deadline(Error::Disabled))));
-                        }
-                        event => assert!(matches!(
-                            event,
-                            Observation::Deadline(Ok(())) | Observation::Write(Ok(()))
-                        )),
-                    },
                 },
                 Identity,
                 |case| {
@@ -148,7 +108,7 @@ fn persists_then_clears() {
                     if closes != 0 {
                         case.reach(&closed, closes);
                     } else {
-                        fibers::TEST
+                        turn::TEST
                             .try_pause(case, Duration::from_millis(50))
                             .expect("drive pause");
                     }
@@ -174,26 +134,21 @@ fn persists_then_clears() {
 #[test]
 fn drain_bound() {
     for drain in [handler::Drain::Pending, handler::Drain::Complete] {
-        let accept = Gate::new();
-        let expire = Gate::new();
-        let begun = Gate::new();
-        let closed = Gate::new();
+        let gates: [LocalGate; 4] = Default::default();
+        let [accept, expire, begun, closed] = gates.each_ref().map(LocalGate::handle);
         let setup = Listener::new::<1>(Default::default()).lifetime(handler::Lifetime::graceful(
             Positive::from_millis::<20>(),
             Positive::from_millis::<20>(),
         ));
         setup.run::<Bundle<Tcp, Identity, Balanced>, _, _, _>(
             Lifetime {
-                accept: accept.clone(),
-                expire: expire.clone(),
-                begun: begun.clone(),
-                closed: closed.clone(),
+                accept,
+                expire,
+                begun,
+                closed,
                 expiry: Expiry::Discard,
                 drain,
                 gate: CloseGate::Deferred,
-                observe: |event: Observation<'_>| {
-                    assert!(matches!(event, Observation::Write(Ok(()))))
-                },
             },
             Identity,
             |case| {
@@ -228,23 +183,15 @@ fn drain_bound() {
 }
 
 #[test]
-fn past_keeps_own_bounds() {
+fn past_keeps_bounds() {
     check_rearmed_lifetime::<1>(Positive::from_millis::<20>());
-}
-
-#[test]
-fn past_keeps_peer_bounds() {
     check_rearmed_lifetime::<2>(Positive::from_millis::<100>());
 }
 
 fn check_rearmed_lifetime<const COUNT: usize>(lifetime: Positive) {
-    let accept = Gate::new();
-    let read = LocalGate::new();
-    let eof = read.handle();
-    let expire = Gate::new();
-    let begun = Gate::new();
-    let closed = Gate::new();
-    let events = Rc::new(Trace::new());
+    let gates: [LocalGate; 5] = Default::default();
+    let [accept, expire, begun, closed, eof] = gates.each_ref().map(LocalGate::handle);
+    let events = Trace::new();
     let mut setup = Listener::new::<COUNT>(Default::default()).lifetime(
         handler::Lifetime::graceful(lifetime, Positive::from_millis::<20>()),
     );
@@ -252,24 +199,18 @@ fn check_rearmed_lifetime<const COUNT: usize>(lifetime: Positive) {
     setup
         .run::<Bundle<Tcp, Identity, Balanced>, _, _, _>(
             Lifetime {
-                accept: accept.clone(),
-                expire: expire.clone(),
-                begun: begun.clone(),
-                closed: closed.clone(),
+                accept,
+                expire,
+                begun,
+                closed,
                 expiry: Expiry::Rearm {
                     slot: COUNT - 1,
                     count: None,
-                    events: events.clone(),
+                    events: &events,
+                    eof,
                 },
                 drain: handler::Drain::Pending,
                 gate: CloseGate::Deferred,
-                observe: move |event: Observation<'_>| match event {
-                    Observation::PeerEof if COUNT == 2 => eof.hit(),
-                    other => assert!(matches!(
-                        other,
-                        Observation::Deadline(Ok(())) | Observation::Rearm(Some(_))
-                    )),
-                },
             },
             Identity,
             |case| {
@@ -308,32 +249,25 @@ fn check_rearmed_lifetime<const COUNT: usize>(lifetime: Positive) {
 
 #[test]
 fn overdue_stays_admitted() {
-    let accept = Gate::new();
-    let expire = Gate::new();
-    let begun = Gate::new();
-    let closed = Gate::new();
+    let gates: [LocalGate; 5] = Default::default();
+    let [accept, expire, begun, closed, eof] = gates.each_ref().map(LocalGate::handle);
     let mut setup = Listener::new::<1>(Default::default());
     setup.timing = handler::Timing::Managed;
     setup
         .run::<Bundle<Tcp, Identity, Balanced>, _, _, _>(
             Lifetime {
-                accept: accept.clone(),
-                expire: expire.clone(),
+                accept,
+                expire,
                 begun,
-                closed: closed.clone(),
+                closed,
                 expiry: Expiry::Rearm {
                     slot: 0,
                     count: NonZero::new(3),
-                    events: Rc::new(Trace::new()),
+                    events: &Trace::new(),
+                    eof,
                 },
                 drain: handler::Drain::Pending,
                 gate: CloseGate::Deferred,
-                observe: |event: Observation<'_>| {
-                    assert!(matches!(
-                        event,
-                        Observation::Deadline(Ok(())) | Observation::Rearm(Some(_))
-                    ))
-                },
             },
             Identity,
             |case| {
@@ -342,7 +276,7 @@ fn overdue_stays_admitted() {
                     .expect("connect overdue backlog peer");
                 case.reach(&accept, 1);
                 case.reach(&expire, 3);
-                fibers::TEST
+                turn::TEST
                     .try_pause(case, Duration::from_millis(20))
                     .expect("drain application backlog");
                 assert_eq!(expire.hits(), 3);
@@ -361,96 +295,91 @@ fn retained_honors_deadline() {
             listener::{finish::lifetime::Deadline, trace::One},
             root::Until,
         },
-        observed::{Observed, State},
+        observed::State,
     };
 
-    use dope_manifold::{network::listener, timing::Throughput};
+    use dope_manifold::{
+        network::listener::{self, topology},
+        timing::Throughput,
+    };
 
     for (trigger, postpone) in [(false, false), (true, false), (false, true), (true, true)] {
-        let done = Gate::new();
-        let expired = Gate::new();
-        let observed = Rc::new(State::default());
+        let gates: [LocalGate; 2] = Default::default();
+        let [done, expired] = gates.each_ref().map(LocalGate::handle);
+        let observed = State::default();
         observed.hold.set(true);
-        let activate = Rc::new(Cell::new(false));
+        let activate = Cell::new(false);
         let settings = One::driver().expect("listener layout");
-
-        let mut reports = Reports::<_>::new(settings, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-
-        Executor((), settings).try_run(&mut reports, |session, domains, seed| {
-            let target = Rc::new(Cell::new(None));
-            let hash = random::HashState::new(session.driver(), listener::Domain::DEFAULT);
-            let install = listener::Install::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>, _>::new(
-                One::config(),
-                Identity,
-            );
-            let logic = Deadline {
-                target: Rc::clone(&target),
-                activate: Rc::clone(&activate),
-                completed: done.clone(),
-                expired: expired.clone(),
-                postpone,
-                observe: |event: Observation<'_>| {
-                    assert!(matches!(event, Observation::Deadline(Ok(()))))
-                },
-            };
-            let watch = listener::Watch::new();
-            let prepared = install
-                .prepare::<_, _, _>(hash, session.driver(), common::route(seed))
-                .expect("listener installation");
-            let listener = prepared
-                .build(logic, &watch, session.driver(), domains)
-                .expect("listener installation");
-            let addr = listener.local_addr();
-            let start = session.driver().driver_ref().clock().now().into();
-            let expired = PROPAGATE.run(session,
-                                    Observed {
-                                        listener,
-                                        state: Rc::clone(&observed),
-                                        pending: None,
-                                    },
-                                    (start,
-                                    Duration::from_secs(2)),
-                                    |app| {
-                                        let peer = Peer::at(addr).try_connect().expect("connect peer");
-                                        peer.write_all(b"A").expect("write native input");
-                                        let held = app.drive((start, Duration::from_secs(1)),
-                                            Until(|| observed.intercepted.hits() >= 1),
-                                        )
-                                        ;
-                                        assert!(held.is_ok(), "retain native completion: {held:?}; accepted={}, expired={}, completed={}, intercepted={}, parked={}", target.get().is_some(), expired.hits(), done.hits(), observed.intercepted.hits(), observed.parked.get());
-                                        assert_eq!(done.hits(), 0);
-                                        if trigger {
-                                            activate.set(true);
-                                            target.get().expect("accepted target").wake();
-                                        } else {
-                                            observed.hold.set(false);
-                                        }
-                                        let due = start
-                                            .try_add(Duration::from_millis(11))
-                                            .expect("expired deadline coordinate");
-                                        app.drive((due, Duration::from_secs(1)),
-                                            Until(|| done.hits() >= 1),
-                                        )
-                                        .expect("resolve expired admission");
-                                        let count = expired.hits();
-                                        observed.hold.set(false);
-                                        activate.set(false);
-                                        app.drive((due, Duration::from_secs(1)),
-                                            Until(|| done.hits() >= (if postpone && trigger { 2 } else { 1 })),
-                                        )
-                                        .expect("settle held native input");
-                                        assert!(app.inspect().get_ref().pending.is_none());
-                                        count
-                                    },
-                                )
-                                .expect("listener teardown");
-            assert_eq!(
-                expired,
-                u32::from(!postpone),
-                "actual deadline admission; activation={trigger}, postpone={postpone}",
-            );
-        }).expect("native lifecycle");
-
-        reports.assert_empty();
+        Executor::audit(
+            settings,
+            [<FrameworkTag<kind::Any> as Tag>::ROUTE],
+            |session, domains, seed| {
+                let target = Cell::new(None);
+                let hash = random::HashState::new(session.driver(), listener::Domain::DEFAULT);
+                let install =
+                    topology::Install::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>, _>::new(
+                        One::config(),
+                        Identity,
+                    );
+                let logic = Deadline {
+                    target: &target,
+                    activate: &activate,
+                    completed: done,
+                    expired,
+                    postpone,
+                };
+                let watch = listener::Watch::new();
+                let prepared = install
+                    .prepare::<_, _, _>(hash, session.driver(), common::route(seed))
+                    .expect("listener installation");
+                let listener = prepared
+                    .build(logic, &watch, session.driver(), domains)
+                    .expect("listener installation");
+                let addr = listener.local_addr();
+                let start = session.driver().driver_ref().clock().now().into();
+                let expired = PROPAGATE
+                    .run(
+                        session,
+                        Observed::new(listener, &observed),
+                        (start, Duration::from_secs(2)),
+                        |app| {
+                            let peer = Peer::at(addr).try_connect().expect("connect peer");
+                            peer.write_all(b"A").expect("write native input");
+                            app.run_turns(
+                                (start, Duration::from_secs(1)),
+                                Until(|| observed.intercepted.hits() >= 1),
+                            )
+                            .expect("retain native completion");
+                            assert_eq!(done.hits(), 0);
+                            if trigger {
+                                activate.set(true);
+                                target.get().expect("accepted target").wake();
+                            } else {
+                                observed.hold.set(false);
+                            }
+                            let due = start
+                                .try_add(Duration::from_millis(11))
+                                .expect("expired deadline coordinate");
+                            let until = (due, Duration::from_secs(1));
+                            app.run_turns(until, Until(|| done.hits() >= 1))
+                                .expect("resolve expired admission");
+                            let count = expired.hits();
+                            observed.hold.set(false);
+                            activate.set(false);
+                            let total = if postpone && trigger { 2 } else { 1 };
+                            app.run_turns(until, Until(|| done.hits() >= total))
+                                .expect("settle held native input");
+                            assert!(app.inspect().pending().is_none());
+                            count
+                        },
+                    )
+                    .expect("listener teardown");
+                assert_eq!(
+                    expired,
+                    u32::from(!postpone),
+                    "actual deadline admission; activation={trigger}, postpone={postpone}",
+                );
+            },
+        );
     }
 }

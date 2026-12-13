@@ -5,11 +5,10 @@ use crate::network::conn::{event, pool::recv};
 use crate::network::wire::send::Availability;
 use dope_core::driver::{
     receive::{Target, credit},
-    route::{Identity, table::conn},
+    route::{self, Identity},
     schedule::ready,
 };
-use o3::depot::queue::tagged::entry;
-use o3::mem::slot;
+use o3::{base::num::bounded, depot::queue::tagged::entry, mem::slot};
 use receive::mode;
 
 use crate::network::wire::{self, receive, terminal};
@@ -21,7 +20,7 @@ pub trait Wait<'d, ID: Identity> {
     fn register(
         self,
         credit: credit::Pending<'d, ID>,
-    ) -> Result<Self::Registration, entry::Error<conn::Capacity>>;
+    ) -> Result<Self::Registration, entry::Error<bounded::raw::U32<1, { route::SLOT_MASK as u32 }>>>;
 }
 
 /// A provisional resource wait committed after its completion is stored.
@@ -59,13 +58,13 @@ impl<'d, ID: Identity> Resources<'d, ID> for Infallible {
 
 /// Static reservation shape selected by a receive policy.
 pub trait Kind<W: wire::Spec> {
-    type Store<M: storage::raw::Mode>: storage::raw::Mode;
+    type Store<M: storage::Mode>: storage::Mode;
     type Transaction<'a, 'w, 'd, ID: Identity + 'w>
     where
         W: 'w,
         'd: 'w,
         'w: 'a;
-    type Block<'a, 'w, 'd, ID: Identity + 'w, M: storage::raw::Mode>: Park<'d, ID, Self::Store<M>>
+    type Block<'a, 'w, 'd, ID: Identity + 'w, M: storage::Mode>: Park<'d, ID, Self::Store<M>>
     where
         W: 'w,
         'd: 'w,
@@ -74,7 +73,7 @@ pub trait Kind<W: wire::Spec> {
     where
         W: 'w;
 
-    fn reserve<'a, 'w, 'd, ID: Identity + 'w, M: storage::raw::Mode>(
+    fn reserve<'a, 'w, 'd, ID: Identity + 'w, M: storage::Mode>(
         wire: &'a mut W::Connection<'w, ID>,
         send: Option<&'a mut W::SendStorage<'w>>,
         runtime: &'a mut W::Runtime<'w, 'd, ID>,
@@ -109,23 +108,22 @@ pub trait Kind<W: wire::Spec> {
     where
         W: 'w + 'd,
     {
-        if wake == credit::Wake::Returned
+        if matches!(wake, credit::Wake::Returned | credit::Wake::StaleReturned)
             && let Some(waiters) = Self::resources::<ID>(run)
         {
             waiters.wake(Resource::Recv);
         }
     }
 
-    fn cancel<'w, 'd: 'w, ID: Identity + 'w, C, M: storage::raw::Mode>(
-        storage: &<Self::Store<M> as storage::raw::Mode>::Bound<'_, 'd, C>,
+    fn cancel<'w, 'd: 'w, ID: Identity + 'w, C, M: storage::Mode>(
+        storage: &<Self::Store<M> as storage::Mode>::Bound<'_, 'd, C>,
         run: &mut W::Runtime<'w, 'd, ID>,
         target: credit::Id<'d, ID>,
     ) where
         W: 'w + 'd,
     {
         if let Some(waiters) = Self::resources::<ID>(run)
-            && <Self::Store<M> as storage::raw::Mode>::credit(storage)
-                .is_some_and(credit::Slot::is_held)
+            && <Self::Store<M> as storage::Mode>::credit(storage).is_some_and(credit::Slot::is_held)
         {
             waiters.cancel(target);
         }
@@ -134,12 +132,12 @@ pub trait Kind<W: wire::Spec> {
 
 /// An immediate reservation lends the connection to the receive policy.
 impl<W: wire::Spec> Kind<W> for () {
-    type Store<M: storage::raw::Mode> = M;
+    type Store<M: storage::Mode> = M;
     type Transaction<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>
         = &'a mut W::Connection<'w, ID>
     where
         W: 'w;
-    type Block<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w, M: storage::raw::Mode>
+    type Block<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w, M: storage::Mode>
         = Infallible
     where
         W: 'w;
@@ -148,7 +146,7 @@ impl<W: wire::Spec> Kind<W> for () {
     where
         W: 'w;
 
-    fn reserve<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w, M: storage::raw::Mode>(
+    fn reserve<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w, M: storage::Mode>(
         wire: &'a mut W::Connection<'w, ID>,
         _: Option<&'a mut W::SendStorage<'w>>,
         _: &'a mut W::Runtime<'w, 'd, ID>,
@@ -172,7 +170,7 @@ pub enum Outcome<T, B, E> {
 }
 
 /// A blocked reservation parks its observed event in the policy-selected storage.
-pub trait Park<'d, ID: Identity, M: storage::raw::Mode>: Sized {
+pub trait Park<'d, ID: Identity, M: storage::Mode>: Sized {
     fn park<'s, C: 's, E>(
         self,
         storage: &mut M::Bound<'s, 'd, C>,
@@ -185,7 +183,7 @@ pub trait Park<'d, ID: Identity, M: storage::raw::Mode>: Sized {
         'd: 's;
 }
 
-impl<'d, ID: Identity, M: storage::raw::Mode> Park<'d, ID, M> for Infallible {
+impl<'d, ID: Identity, M: storage::Mode> Park<'d, ID, M> for Infallible {
     fn park<'s, C: 's, E>(
         self,
         _: &mut M::Bound<'s, 'd, C>,
@@ -215,7 +213,7 @@ impl<'d, ID: Identity, B: Wait<'d, ID>> Park<'d, ID, mode::Enabled> for Waiting<
     where
         'd: 's,
     {
-        let pending = match <mode::Enabled as storage::raw::Mode>::binding::<ID, C>(storage)
+        let pending = match <mode::Enabled as storage::Mode>::binding::<ID, C>(storage)
             .arm(rearm.key().target().dispatch(), wake)
         {
             Ok(pending) => pending,

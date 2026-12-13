@@ -1,17 +1,33 @@
-use dope_test::harness::Executor;
 use {
-    crate::common::{manifold::root::Until, oneshot::Failure},
+    crate::common::{
+        manifold::root::Until,
+        oneshot::{Failure, Fixture},
+    },
     dope_core::{
+        Errno,
         dope_sys::io::{reactor::event::Reclaimed, socket::Create},
         driver::{
-            route::{KeyTag, Tag, table::conn},
+            result::SubmitCause,
+            route::{
+                KeyTag, Tag,
+                indices::{Edge, SlotIndex},
+                table::conn,
+            },
             settings,
         },
-        executor::session::PROPAGATE,
-        io::{fd::outbound::Reserved, socket::option},
+        executor::{
+            drive,
+            root::Runner as _,
+            session::{self, PROPAGATE},
+        },
+        io::socket::{self, option},
     },
-    dope_test::reclaim::Reports,
-    o3::{buffer::storage::Shared, mem::slot},
+    dope_manifold::{
+        network::conn::oneshot::{self, Busy, Progress, Rejection},
+        timing::Throughput,
+    },
+    dope_test::{harness::Executor, reclaim::Reports},
+    o3::{base::time::Positive, buffer::storage::Shared, mem::slot},
     std::{cell::Cell, mem::MaybeUninit, net::SocketAddr, ptr, time::Duration},
 };
 
@@ -23,18 +39,6 @@ type Route = KeyTag<23>;
 /// Linux-only pending creation; kqueue creates sockets synchronously.
 fn retries_creation_cancel() {
     use std::env::consts;
-
-    use dope_core::executor::{drive, session};
-    use dope_core::{
-        driver::{
-            result::SubmitCause,
-            route::indices::{Edge, SlotIndex},
-        },
-        io::socket,
-    };
-    use dope_manifold::network::conn::oneshot;
-    use dope_manifold::network::conn::oneshot::{Busy, Progress, Rejection};
-    use o3::base::time::Positive;
 
     if consts::OS != "linux" {
         return;
@@ -48,18 +52,9 @@ fn retries_creation_cancel() {
     Executor((), config)
         .try_run(&mut reports, |core, _: &mut (), _| {
             let (_, driver, _) = core.split();
-            let cap = conn::Capacity::fixed::<128>().into();
-            let held = Reserved::<Route>::try_new(
-                driver.context(),
-                settings::FileSlots::fixed::<0, 129>().outbound(),
-            )
-            .expect("outbound reservation");
-            let mut pool = oneshot::raw::Pool::<Route, u16, socket::Inet, Shared>::prepare(
-                base,
-                cap,
-                driver.context(),
-            )
-            .expect("oneshot pool");
+            let Fixture { held, mut pool } =
+                Fixture::try_new::<128>(driver.context(), config.file_slots().outbound())
+                    .expect("oneshot pool");
             let window = Positive::from_secs::<1>();
             let until = driver.driver_ref().clock().now().clamp_add(window);
             for index in 0_u16..128 {
@@ -72,19 +67,14 @@ fn retries_creation_cancel() {
                     connect_deadline: until,
                     send_window: window,
                 });
-                let result =
-                    pool.try_send(&held, SlotIndex::from(index), request, driver.context());
-                if matches!(result, Ok(())) {
-                    count += 1;
-                    continue;
+                match pool.try_send(&held, SlotIndex::from(index), request, driver.context()) {
+                    Ok(()) => count += 1,
+                    Err((_, Rejection::Busy(Busy::Submit(error)))) => {
+                        assert_eq!(error.cause(), SubmitCause::Full);
+                        break;
+                    }
+                    _ => panic!("unexpected creation rejection"),
                 }
-                let error = match result {
-                    Err((_, Rejection::Busy(Busy::Submit(error)))) => Some(error),
-                    _ => None,
-                }
-                .expect("native submission queue full");
-                assert_eq!(error.cause(), SubmitCause::Full);
-                break;
             }
             assert!(count > 0 && count < 128, "submission queue saturated");
             assert!(matches!(
@@ -139,7 +129,7 @@ fn retries_creation_cancel() {
                     && base.offset(SlotIndex::from(*slot))
                         .is_some_and(|local| (local.index().get() as usize) < count)
                     && (result.is_ok()
-                        || result == &Err(Create::socket(dope_core::Errno::CANCELED)))
+                        || result == &Err(Create::socket(Errno::CANCELED)))
             ),
             "unexpected reclaimed operation: {event:?}"
         );
@@ -148,14 +138,6 @@ fn retries_creation_cancel() {
 
 #[test]
 fn oneshot_option_failure() {
-    use dope_core::{
-        Errno,
-        driver::route::indices::{Edge, SlotIndex},
-        io::socket,
-    };
-    use dope_manifold::network::conn::oneshot;
-    use o3::base::time::Positive;
-
     let interval = option::Period::try_from(Duration::from_secs(i32::MAX as u64))
         .expect("ABI-representable period");
     let options = option::Set::new(None, None, None, None, None, Some(interval), None);
@@ -166,40 +148,26 @@ fn oneshot_option_failure() {
     let observed = Cell::new(None);
     Executor((), config)
         .try_run(&mut reports, |core, _: &mut (), _| {
-            let (_held, mut pool) = {
-                let driver = core.driver();
-                let cap = settings::FileSlots::fixed::<0, 1>().outbound();
-                let held = Reserved::<Route>::try_new(
-                    &*driver,
-                    settings::FileSlots::fixed::<0, 2>().outbound(),
-                )
-                .expect("oneshot descriptor reservation");
-                let mut pool = oneshot::raw::Pool::<Route, (), socket::Inet, Shared>::prepare(
-                    Edge::from(conn::Capacity::fixed::<1>()),
-                    cap,
-                    &mut *driver,
-                )
-                .expect("oneshot storage");
-                let window = Positive::from_secs::<5>();
-                let until = driver.driver_ref().clock().now().clamp_add(window);
-                let mut request = MaybeUninit::uninit();
-                let request = slot::Vacant::new(&mut request).insert(oneshot::Request {
-                    address: socket::Inet::from(&SocketAddr::from(([127, 0, 0, 1], 0))),
-                    options,
-                    authority: (),
-                    payload: Shared::try_copy(b"option").expect("payload"),
-                    connect_deadline: until,
-                    send_window: window,
-                });
-                assert!(
-                    matches!(
-                        pool.try_send(&held, SlotIndex::ZERO, request, &mut *driver),
-                        Ok(())
-                    ),
-                    "oneshot operation must be admitted before testing option rejection"
-                );
-                (held, pool)
-            };
+            let driver = core.driver();
+            let Fixture { held, mut pool } =
+                Fixture::try_new::<1>(driver, config.file_slots().outbound())
+                    .expect("oneshot pool");
+            let window = Positive::from_secs::<5>();
+            let until = driver.driver_ref().clock().now().clamp_add(window);
+            let mut request = MaybeUninit::uninit();
+            let request = slot::Vacant::new(&mut request).insert(oneshot::Request {
+                address: socket::Inet::from(&SocketAddr::from(([127, 0, 0, 1], 0))),
+                options,
+                authority: (),
+                payload: Shared::try_copy(b"option").expect("payload"),
+                connect_deadline: until,
+                send_window: window,
+            });
+            assert!(
+                pool.try_send(&held, SlotIndex::ZERO, request, driver)
+                    .is_ok(),
+                "oneshot operation must be admitted before testing option rejection"
+            );
             let result = PROPAGATE.run(
                 core,
                 Failure {
@@ -207,7 +175,7 @@ fn oneshot_option_failure() {
                     observed: &observed,
                 },
                 (),
-                |app| app.drive(Duration::from_secs(5), Until(|| observed.get().is_some())),
+                |app| app.run_turns(Duration::from_secs(5), Until(|| observed.get().is_some())),
             );
             assert!(
                 matches!(result, Ok(Ok(()))),
@@ -217,37 +185,20 @@ fn oneshot_option_failure() {
         .expect("native lifecycle");
     let events = reports.events().expect("reclaimed operations");
     assert!(events.is_empty(), "unexpected reclamation: {events:?}");
-    match observed.get().expect("terminal option rejection") {
-        Err(oneshot::Error::Option(errno)) => assert_eq!(errno, Errno::INVALID_ARGUMENT),
-        Err(oneshot::Error::Connect(errno)) => {
-            panic!("option rejection classified as connect: {errno:?}");
-        }
-        _ => panic!("missing option rejection"),
-    }
+    assert!(matches!(
+        observed.get(),
+        Some(Err(oneshot::Error::Option(Errno::INVALID_ARGUMENT)))
+    ));
 }
 
 #[test]
 fn oneshot_rejects_outside() {
-    use dope_core::{
-        driver::route::indices::{Edge, SlotIndex},
-        io::socket,
-    };
-    use dope_manifold::network::conn::oneshot;
-    use dope_manifold::network::conn::oneshot::{Progress, Rejection};
-    use o3::base::time::Positive;
-
-    Executor((), settings::Config::for_profile::<Profile>())
+    Executor((), settings::Config::for_profile::<Throughput>())
         .try_clean::<()>(|core, (), _| {
             let (_, driver, _) = core.split();
             let cap = settings::FileSlots::fixed::<0, 1>().outbound();
-            let held = Reserved::<Route>::try_new(driver.context(), cap)
-                .expect("oneshot descriptor reservation");
-            let mut pool = oneshot::raw::Pool::<Route, Box<u32>, socket::Inet, Shared>::prepare(
-                Edge::from(conn::Capacity::fixed::<1>()),
-                cap,
-                driver.context(),
-            )
-            .expect("oneshot storage");
+            let Fixture { held, mut pool } =
+                Fixture::<Box<u32>>::try_new::<1>(driver.context(), cap).expect("oneshot pool");
             let outside = SlotIndex::from(1_u16);
             let cause = cap.excludes(outside).expect("excluded local position");
             assert_eq!(pool.try_cancel(outside, &mut *driver).err(), Some(cause));
@@ -276,11 +227,10 @@ fn oneshot_rejects_outside() {
                 send_window: window,
             });
             let result = pool.try_send(&held, outside, request, driver.context());
-            let (request, actual) = match result {
-                Err((request, Rejection::Outside(cause))) => Some((request.into_inner(), cause)),
-                _ => None,
-            }
-            .expect("outside request must fail before submission");
+            let Err((request, Rejection::Outside(actual))) = result else {
+                panic!("outside request must fail before submission");
+            };
+            let request = request.into_inner();
             assert_eq!(actual, cause);
             assert_eq!(ptr::from_ref(&*request.authority), original);
             assert_eq!(*request.authority, 73);
@@ -296,11 +246,4 @@ fn oneshot_rejects_outside() {
             assert!(pool.earliest().is_none());
         })
         .expect("native lifecycle");
-}
-
-struct Profile;
-
-impl settings::Profile for Profile {
-    const QUEUES: settings::QueueLayout = settings::QueueLayout::fixed::<4096, 65_536>();
-    const RECEIVE: settings::Receive = settings::Receive::fixed::<1024, { 64 * 1024 }>();
 }

@@ -1,22 +1,22 @@
 use dope::core::dope_sys::io::reactor::event::Report;
 use std::{cell::Cell, marker::PhantomData, ops::ControlFlow, pin, task::Poll};
 
-use dope::core::executor::task::storage::{
-    Scope,
-    fixed::schedule::{Pool, result::Selection},
-};
 use dope::core::{
     driver::{
         life,
         route::{self, KeyTag, kind::Any},
         schedule::{
             self,
-            ready::task::owner::{self, Generation, Lane},
+            ready::node::owner::{self, Generation, Lane},
         },
-        settings,
     },
     executor::{self, root},
 };
+use dope_fiber::task::{
+    storage::Scope, storage::fixed::schedule::Pool, storage::fixed::schedule::entry,
+    storage::fixed::schedule::queue::PrepareError, storage::fixed::schedule::result::Selection,
+};
+use o3::{base::num::bounded, depot::capacity::Count};
 
 use crate::common::{Reported, schedule::tasks::fixtures::WakeProbe};
 
@@ -42,55 +42,71 @@ impl owner::Source for Tasks {
     type Identity = Stamp;
 }
 
-pub struct Parents<'s, 'd: 's> {
-    pub plane: Scope<'s, pin::Pin<&'s mut Pool<'d, WakeProbe<'d>, (), usize, Tasks>>>,
+impl Tasks {
+    pub fn try_pool<'d, F, D, T: Copy, const N: u32>(
+        tasks: u32,
+    ) -> Result<Pool<'d, F, D, T, Self>, PrepareError> {
+        let lanes = bounded::raw::NonZeroU32::<1, N>::exact::<N>().nonzero();
+        Pool::try_owned(Count::new(tasks), owner::Capacity::new(lanes))
+    }
+
+    pub fn ready<'p, 't, 'd, F, T: Copy>(
+        pick: Selection<'p, 't, 'd, F, T, Self>,
+    ) -> Option<entry::Item<'p, 't, 'd, F, T, Self>> {
+        match pick {
+            Selection::Ready(item) => Some(item),
+            Selection::Idle | Selection::Yielded => None,
+        }
+    }
+}
+
+type Plane<'s, 'd> = Scope<'s, pin::Pin<&'s mut Pool<'d, WakeProbe<'d>, (), usize, Tasks>>>;
+
+pub struct Parents<'p, 's, 'd> {
+    pub plane: Cell<Option<&'p mut Plane<'s, 'd>>>,
     pub routes: [route::Operation<'d, KeyTag<0>>; 2],
     pub owners: [owner::Owner<Tasks>; 2],
-    pub first: Result<bool, Option<usize>>,
+    pub first: Cell<Result<bool, Option<usize>>>,
 }
 
-impl<'s, 'd: 's> executor::raw::Layout<'d> for &mut Parents<'s, 'd> {
+impl<'d> executor::Observer<'d> for &Parents<'_, '_, 'd> {
     type Scope = PhantomData<KeyTag<0>>;
-    type ParkPlan = ();
-}
+    const WAKE: Option<route::Id> = Some(route::Id::fixed::<0>());
 
-// SAFETY: this installed borrow retains the same pinned plane and its two root routes.
-unsafe impl<'s, 'd: 's> executor::raw::App<'d> for &mut Parents<'s, 'd> {
-    const ROUTES: settings::Routes = settings::Routes::singleton::<KeyTag<0>>();
-    const WAKE_ROUTES: settings::Routes = Self::ROUTES;
-
-    unsafe fn activate<'app, 'driver, 'turn>(
-        app: pin::Pin<&'app mut Self>,
+    fn activated(
+        this: pin::Pin<&Self>,
         event: route::Erased<'d, Any>,
-        turn: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut life::Lifecycle<'d, impl Report<Event = Reported>>,
-    ) -> ControlFlow<()>
-    where
-        'd: 'driver + 'turn,
-    {
-        let this = app.get_mut();
-        let Some(index) = this.routes.iter().position(|route| route.matches(event)) else {
-            if this.first.is_ok() {
-                this.first = Err(None);
+        turn: schedule::Turn<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = Reported>>,
+    ) -> ControlFlow<()> {
+        let index = event.slot().index().into_usize();
+        if index >= this.routes.len() || !this.routes[index].matches(event) {
+            if this.first.get().is_ok() {
+                this.first.set(Err(None));
             }
             return ControlFlow::Continue(());
+        }
+        let Some(plane) = this.plane.take() else {
+            this.first.set(Err(Some(index)));
+            return ControlFlow::Continue(());
         };
-        if this.first == Ok(true) {
-            this.first = if index == 0 {
+        if this.first.get() == Ok(true) {
+            this.first.set(if index == 0 {
                 Ok(false)
             } else {
                 Err(Some(index))
-            };
+            });
         }
         let owner = owner::Scope::Exact(this.owners[index]);
         {
             let work = turn.app();
             let _share = work.share::<{ schedule::LIMIT }>();
-            if let Selection::Ready(item) = this.plane.as_mut().select(owner, work) {
-                let _ = super::poll(item, driver.context());
+            if let Selection::Ready(item) = plane.as_mut().select(owner, work) {
+                let _ = item.poll(driver.context());
             }
         }
-        this.plane.as_mut().wake(owner);
+        plane.try_wake(owner);
+        this.plane.set(Some(plane));
         ControlFlow::Break(())
     }
 }

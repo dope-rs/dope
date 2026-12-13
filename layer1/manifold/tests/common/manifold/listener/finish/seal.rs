@@ -1,14 +1,14 @@
+use crate::common::manifold::listener::try_reply;
 use dope_core::dope_sys::io::reactor::event::Report;
 use dope_manifold::network::conn::egress::exec::Fallible;
 use o3::buffer::storage;
-use o3::buffer::write::Sink as _;
-use std::mem::MaybeUninit;
 use std::{
     convert::Infallible, io, net::TcpStream, ops::ControlFlow, pin::Pin, task::Poll, time::Duration,
 };
 
-use dope_core::executor::{self, root};
+use dope_core::executor::{drain, root};
 use dope_core::{
+    control,
     driver::{self, route::KeyTag, schedule, schedule::ready},
     driver::{Seed, life::Lifecycle},
 };
@@ -20,6 +20,7 @@ use dope_manifold::{
         self, conn,
         conn::write::{self, error::Admission},
         handler::{self, events, failures},
+        topology,
     },
     timing::Throughput,
 };
@@ -53,28 +54,6 @@ impl<'a> App<'a, '_> {
             writes,
         }
     }
-}
-
-fn write<'w, 'd: 'w>(
-    conn: &mut conn::Ctx<
-        '_,
-        'w,
-        'd,
-        conn::Bundle<'d, KeyTag<0>, Identity, storage::Shared<resident::State<'d>>>,
-    >,
-    driver: &mut driver::Local<'d>,
-    byte: u8,
-) -> Result<(), Either<Admission, consume::Error>> {
-    let mut backing = MaybeUninit::uninit();
-    let mut output =
-        write::raw::Turn::try_prefix(conn, driver, &mut backing).map_err(Either::Left)?;
-    output
-        .get_mut()
-        .header()
-        .write_byte(byte)
-        .map_err(Either::Right)?;
-    drop(write::raw::Turn::finish(output, write::End::Open));
-    Ok(())
 }
 
 impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for App<'_, 'd> {
@@ -144,7 +123,8 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for App<'_, 'd> {
         };
         assert_eq!(chunk.as_ref(), [byte]);
         *state = byte == b'b';
-        self.writes.record(write(&mut conn, driver, byte));
+        self.writes
+            .record(try_reply(&mut conn, driver, &[byte], write::End::Open));
         receive::Outcome::Continue
     }
 }
@@ -161,7 +141,8 @@ impl<'w, 'd: 'w> events::Activity<'w, 'd, KeyTag<0>, Self> for App<'_, 'd> {
             let this = self.get_mut();
             if matches!(this.phase, Phase::Sealing) {
                 this.phase = Phase::Sealed;
-                this.writes.record(write(&mut conn, driver, b's'));
+                this.writes
+                    .record(try_reply(&mut conn, driver, b"s", write::End::Open));
             }
         }
     }
@@ -172,35 +153,29 @@ impl<'w, 'd: 'w> events::Activity<'w, 'd, KeyTag<0>, Self> for App<'_, 'd> {
 #[dispatcher(core = ::dope_core, driver = 'd)]
 pub struct Host<'watch, 'd: 'watch> {
     #[dispatcher(state)]
-    pub queued: &'watch mut Option<io::Result<(TcpStream, io::Result<()>)>>,
+    pub queued: &'watch mut Option<[io::Result<TcpStream>; 2]>,
     #[pin]
-    #[app]
+    #[app(control)]
     pub listener: listener::Listener<
         'watch,
         'd,
         'd,
-        KeyTag<0>,
-        App<'watch, 'd>,
-        Bundle<Tcp, Identity, Throughput>,
+        topology::Bundle<KeyTag<0>, App<'watch, 'd>, Bundle<Tcp, Identity, Throughput>>,
     >,
 }
 
-// SAFETY: sealing preserves the installed listener and every admitted connection
-// through the generated native shutdown and finish traversals.
-unsafe impl<'d> executor::raw::Drain<'d> for Host<'_, 'd> {
+impl<'d> drain::Drain<'d> for Host<'_, 'd> {
     fn begin(
-        self: Pin<&mut Self>,
+        this: control::Installed<'_, 'd, Self>,
         _: schedule::Turn<'_, 'd>,
         driver: &mut Lifecycle<'d, impl Report<Event = Reported>>,
     ) {
-        let host = self.project();
+        let mut host = this.view();
         let timeout = Duration::from_secs(2);
-        let queued = TcpStream::connect_timeout(&host.listener.local_addr(), timeout);
-        **host.queued = Some(queued.map(|fresh| {
-            let ready = fresh.set_read_timeout(Some(timeout));
-            (fresh, ready)
-        }));
+        let addr = host.listener.local_addr();
+        let before = TcpStream::connect_timeout(&addr, timeout);
         host.listener.seal(driver);
+        **host.queued = Some([before, TcpStream::connect_timeout(&addr, timeout)]);
     }
 
     fn progress(
@@ -217,11 +192,11 @@ unsafe impl<'d> executor::raw::Drain<'d> for Host<'_, 'd> {
     }
 
     fn force(
-        self: Pin<&mut Self>,
+        this: control::Installed<'_, 'd, Self>,
         turn: schedule::Turn<'_, 'd>,
         driver: &mut Lifecycle<'d, impl Report<Event = Reported>>,
     ) {
-        executor::raw::App::shutdown(self.project().listener, turn, driver);
+        this.view().listener.shutdown(turn, driver);
     }
 }
 

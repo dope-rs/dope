@@ -19,8 +19,12 @@ linux-raw-sys = { version = "=0.12.1", default-features = false, features = ["ge
 o3.workspace = true
 
 [dev-dependencies]
-dope = { path = "../../layer1/dope" }
+dope = { path = "../../layer1/dope", version = "0.79.0" }
 dope-test.workspace = true
+
+[[test]]
+name = "signal_restore"
+harness = false
 
 [[test]]
 name = "timer_expiry"

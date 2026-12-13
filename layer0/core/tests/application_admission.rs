@@ -1,12 +1,20 @@
-use dope_core::driver::settings;
+use std::{cell::Cell, time::Duration};
+
+use dope_core::{
+    driver::{
+        route::{KeyTag, indices::SlotIndex},
+        schedule::{self, LIMIT, app::step},
+        settings,
+    },
+    executor::session::PROPAGATE,
+};
 use dope_test::harness::Executor;
+use dope_test::setup::profile;
+use o3::base::num::Epoch;
+
 pub mod common;
 
-use dope_core::driver;
-use dope_core::driver::schedule::app::step;
-use driver::schedule;
-
-use crate::common::rt::profile;
+use common::wake::Manual;
 
 #[test]
 fn is_atomic() {
@@ -49,4 +57,56 @@ fn is_atomic() {
         };
     })
     .expect("native retirement");
+}
+
+#[test]
+fn installed_grant() {
+    let config = settings::Config::for_profile::<profile::Datagram<2, 8>>();
+    Executor((), config)
+        .try_clean(|core, _: &mut (), _| {
+            let driver = core.driver().driver_ref();
+            for (id, expected) in [(0, (LIMIT, 0)), (1, (1, LIMIT))] {
+                let owner = Manual::<true> {
+                    id,
+                    credits: Cell::default(),
+                };
+                PROPAGATE
+                    .run(core, owner, (), |app| {
+                        let target = driver
+                            .targets::<KeyTag<0>>()
+                            .bind(SlotIndex::try_from(id).expect("slot"), Epoch::INITIAL)
+                            .dispatch();
+                        let ready = driver.ready().make_slot(target).expect("activation");
+                        ready.activate();
+                        let mut turn = app.turn(()).expect("activated");
+                        assert!(turn.step().is_none());
+                        turn.wait((), Duration::ZERO).expect("refused");
+                        assert_eq!(app.inspect().credits.get(), expected);
+
+                        let mut turn = app.turn(()).expect("fresh grant");
+                        let (view, _step) = turn.step().expect("admitted");
+                        assert_eq!(*view, id);
+                        assert!(turn.step().is_none());
+                        turn.finish().expect("spent");
+                        assert_eq!(app.inspect().credits.get(), (LIMIT - 1, LIMIT - 1));
+
+                        app.turn(()).expect("next turn").finish().expect("unused");
+                        assert_eq!(app.inspect().credits.get(), (LIMIT, LIMIT));
+                    })
+                    .expect("release owner");
+            }
+            let owner = Manual::<false> {
+                id: 2,
+                credits: Cell::default(),
+            };
+            PROPAGATE
+                .run(core, owner, (), |app| {
+                    let mut turn = app.turn(()).expect("no sweep");
+                    let (view, _step) = turn.step().expect("nonparking grant");
+                    assert_eq!(*view, 2);
+                    turn.finish().expect("finished");
+                })
+                .expect("release nonparking owner");
+        })
+        .expect("native retirement");
 }

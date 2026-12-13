@@ -1,6 +1,9 @@
 use core::mem;
 
-use dope_sys::io::reactor::event::kind::{Flight, Native, SendOwned};
+use dope_sys::io::reactor::event::kind::{
+    Accept, AcceptFd, Connect, Flight, Native, Open, Poll, Read, Recv, Send, SendOwned, Socket,
+    Sync, Tuning, Write,
+};
 
 mod sealed;
 pub(super) use sealed::Sealed;
@@ -47,29 +50,29 @@ impl Code {
     pub(crate) const fn native(kind: Native) -> Self {
         match kind {
             Native::SendOwned => SendOwned::CODE,
-            Native::AcceptFd => Self::new(Kind::Accept as u8),
+            Native::AcceptFd => AcceptFd::CODE,
             kind => Self::new(kind as u8),
         }
     }
 
     pub(super) const fn kind(self) -> Result<Kind, Unknown> {
-        match self.0 {
-            0 => Ok(Kind::Unspecified),
-            1 => Ok(Kind::Accept),
-            2 => Ok(Kind::Recv),
-            3 => Ok(Kind::Send),
-            4 => Ok(Kind::Poll),
-            5 => Ok(Kind::Socket),
-            6 => Ok(Kind::Connect),
-            7 => Ok(Kind::Shutdown),
-            11 => Ok(Kind::Open),
-            19 => Ok(Kind::OneShot),
-            21 => Ok(Kind::TaskQueue),
-            25 => Ok(Kind::Tuning),
-            28 => Ok(Kind::Write),
-            29 => Ok(Kind::Sync),
-            30 => Ok(Kind::Read),
-            raw => Err(Unknown(raw)),
+        match self {
+            Any::CODE => Ok(Kind::Unspecified),
+            Accept::CODE => Ok(Kind::Accept),
+            Recv::CODE => Ok(Kind::Recv),
+            Send::CODE => Ok(Kind::Send),
+            Poll::CODE => Ok(Kind::Poll),
+            Socket::CODE => Ok(Kind::Socket),
+            Connect::CODE => Ok(Kind::Connect),
+            Shutdown::CODE => Ok(Kind::Shutdown),
+            Open::CODE => Ok(Kind::Open),
+            OneShot::CODE => Ok(Kind::OneShot),
+            ReadyQueue::CODE => Ok(Kind::ReadyQueue),
+            Tuning::CODE => Ok(Kind::Tuning),
+            Write::CODE => Ok(Kind::Write),
+            Sync::CODE => Ok(Kind::Sync),
+            Read::CODE => Ok(Kind::Read),
+            Self(raw) => Err(Unknown(raw)),
         }
     }
 }
@@ -89,7 +92,7 @@ pub enum Kind {
     Shutdown = 7,
     Open = Native::Open as u8,
     OneShot = 19,
-    TaskQueue = 21,
+    ReadyQueue = 21,
     Tuning = Native::Tuning as u8,
     Write = Native::Write as u8,
     Sync = Native::Sync as u8,
@@ -107,11 +110,11 @@ pub enum Shutdown {}
 #[derive(Clone, Copy)]
 pub enum OneShot {}
 #[derive(Clone, Copy)]
-pub enum TaskQueue {}
+pub enum ReadyQueue {}
 impl Sealed<Self> for Any {}
 impl Sealed<Self> for Shutdown {}
 impl Sealed<Self> for OneShot {}
-impl Sealed<Self> for TaskQueue {}
+impl Sealed<Self> for ReadyQueue {}
 impl Class for Any {
     const KIND: Kind = Kind::Unspecified;
 }
@@ -124,8 +127,8 @@ impl Class for OneShot {
     const KIND: Kind = Kind::OneShot;
 }
 
-impl Class for TaskQueue {
-    const KIND: Kind = Kind::TaskQueue;
+impl Class for ReadyQueue {
+    const KIND: Kind = Kind::ReadyQueue;
 }
 
 const _: () = assert!(mem::size_of::<Native>() == mem::size_of::<Kind>());

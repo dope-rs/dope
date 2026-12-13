@@ -45,7 +45,10 @@ use {
             receive::{Borrowed, Delivery},
         },
         network::{
-            listener::{self, Domain, config, handler, native, topology::Layout},
+            listener::{
+                self, Domain, config, handler, native,
+                topology::{Install, Layout},
+            },
             wire::Identity,
         },
         timing::Throughput,
@@ -68,15 +71,11 @@ use {
 };
 
 pub mod common;
-use dope_test::fibers::Reach as _;
+use dope_test::turn::Reach as _;
 
 #[test]
 fn forced_releases_owner() {
     forced_owner::<native::Fixed>();
-}
-
-#[test]
-fn ordinary_finish() {
     if Backend::batch().is_some() {
         forced_owner::<native::Ordinary>();
     }
@@ -110,7 +109,7 @@ fn forced_owner<N: native::Listen<Tcp>>() {
         .try_run(&mut reports, |session, domains, seed| {
             let hash = random::HashState::new(session.driver(), Domain::DEFAULT);
             {
-                let install = listener::Install::<
+                let install = Install::<
                     KeyTag<0>,
                     Bundle<Tcp, Identity, Throughput, Throughput, Standard, N>,
                     _,
@@ -221,9 +220,7 @@ fn forced_detaches_credit() {
             let hash = random::HashState::new(session.driver(), Domain::DEFAULT);
             {
                 let install =
-                    listener::Install::<KeyTag<0>, Bundle<Tcp, Teardown, Throughput>, _>::new(
-                        cfg, Teardown,
-                    );
+                    Install::<KeyTag<0>, Bundle<Tcp, Teardown, Throughput>, _>::new(cfg, Teardown);
                 let app = App::<Teardown> {
                     held: Cell::new([None, None]),
                     accepted: accepted.handle(),
@@ -299,7 +296,7 @@ fn shutdown_scans_capacity() {
     setup
         .run::<Bundle<Tcp, Identity, Throughput>, _, _, _>(
             Drain {
-                payload: Vec::new(),
+                payload: &[],
                 gate: Gate::new(),
             },
             Identity,
@@ -316,7 +313,7 @@ fn reply_drains_first() {
     setup
         .run::<Bundle<Tcp, Identity, Throughput>, _, _, _>(
             Drain {
-                payload: want.clone(),
+                payload: &want,
                 gate: gate.clone(),
             },
             Identity,
@@ -340,132 +337,100 @@ fn reply_drains_first() {
 
 #[test]
 fn control_closes_idle() {
-    let config = One::driver().expect("settings");
-    Executor::audit(
-        config,
-        [<FrameworkTag<kind::Any> as Tag>::ROUTE],
-        |session, domains, seed| {
-            let closed = Gate::new();
-            let id = Rc::new(Cell::new(None));
-            let hash = random::HashState::new(session.driver(), listener::Domain::DEFAULT);
-            {
-                let install =
-                    listener::Install::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>, _>::new(
+    for reuse in [false, true] {
+        let config = One::driver().expect("settings");
+        Executor::audit(
+            config,
+            [<FrameworkTag<kind::Any> as Tag>::ROUTE],
+            |session, domains, seed| {
+                let accepted = Gate::new();
+                let received = Gate::new();
+                let closed = Gate::new();
+                let observed = Rc::new(Cell::new(None));
+                let wanted = if reuse {
+                    Rc::default()
+                } else {
+                    Rc::clone(&observed)
+                };
+                let check = reuse.then(|| (Rc::new(Cell::new(false)), Gate::new()));
+                let hash = random::HashState::new(session.driver(), listener::Domain::DEFAULT);
+                {
+                    let install = Install::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>, _>::new(
                         One::config(),
                         Identity,
                     );
-                let app = host::App {
-                    id: Rc::clone(&id),
-                    accepted: Gate::new(),
-                    received: Gate::new(),
-                    closed: closed.clone(),
+                    let app = host::App {
+                        id: Rc::clone(&observed),
+                        accepted: accepted.clone(),
+                        received: received.clone(),
+                        closed: closed.clone(),
+                    };
+                    let watch = listener::Watch::new();
+                    let prepared = install
+                        .prepare::<_, _, _>(hash, session.driver(), common::route(seed))
+                        .expect("prepare listener");
+                    let listener = prepared
+                        .build(app, &watch, session.driver(), domains)
+                        .expect("install listener");
+
+                    let addr = listener.local_addr();
+                    PROPAGATE
+                        .run(
+                            session,
+                            host::Host {
+                                listener,
+                                id: Rc::clone(&wanted),
+                                checked: check.clone(),
+                            },
+                            Duration::from_secs(2),
+                            |app| {
+                                let peer = Peer::at(addr).try_connect().expect("connect");
+                                let Some((matched, checked)) = check else {
+                                    app.reach(&closed, 1);
+                                    drop(peer);
+                                    return;
+                                };
+                                app.reach(&accepted, 1);
+                                let old = observed.get().expect("first id");
+                                Backend::reset::<Error>(peer).expect("reset peer");
+                                app.reach(&closed, 1);
+                                let peer = Peer::at(addr).try_connect().expect("reconnect");
+                                app.reach(&accepted, 2);
+                                let current = observed.get().expect("second id");
+                                assert_eq!(old.index(), current.index());
+                                wanted.set(Some(old));
+                                app.reach(&checked, 1);
+                                assert!(!matched.get(), "stale id accessed new connection");
+                                peer.write_all(b"x").expect("write after stale close");
+                                app.reach(&received, 1);
+                                assert_eq!(closed.hits(), 1, "old id closed new connection");
+                                wanted.set(Some(current));
+                                app.reach(&closed, 2);
+                                assert!(matched.get(), "current id must select its connection");
+                                Backend::reset::<Error>(peer).expect("reset peer");
+                            },
+                        )
+                        .expect("retire listener");
                 };
-                let watch = listener::Watch::new();
-                let prepared = install
-                    .prepare::<_, _, _>(hash, session.driver(), common::route(seed))
-                    .expect("install listener");
-                let listener = prepared
-                    .build(app, &watch, session.driver(), domains)
-                    .expect("install listener");
-
-                let addr = listener.local_addr();
-                PROPAGATE
-                    .run(
-                        session,
-                        host::Host {
-                            listener,
-                            id,
-                            checked: None,
-                        },
-                        Duration::from_secs(2),
-                        |app| {
-                            let peer = Peer::at(addr).try_connect().expect("connect");
-                            app.reach(&closed, 1);
-                            drop(peer);
-                        },
-                    )
-                    .expect("close idle peer");
-            }
-        },
-    );
-}
-
-#[test]
-fn reuse_rejects_stale() {
-    let config = One::driver().expect("settings");
-    Executor::audit(
-        config,
-        [<FrameworkTag<kind::Any> as Tag>::ROUTE],
-        |session, domains, seed| {
-            let accepted = Gate::new();
-            let received = Gate::new();
-            let closed = Gate::new();
-            let observed = Rc::new(Cell::new(None));
-            let wanted = Rc::new(Cell::new(None));
-            let matched = Rc::new(Cell::new(false));
-            let checked = Gate::new();
-            let hash = random::HashState::new(session.driver(), listener::Domain::DEFAULT);
-            {
-                let install =
-                    listener::Install::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>, _>::new(
-                        One::config(),
-                        Identity,
-                    );
-                let app = host::App {
-                    id: Rc::clone(&observed),
-                    accepted: accepted.clone(),
-                    received: received.clone(),
-                    closed: closed.clone(),
-                };
-                let watch = listener::Watch::new();
-                let prepared = install
-                    .prepare::<_, _, _>(hash, session.driver(), common::route(seed))
-                    .expect("prepare listener");
-                let listener = prepared
-                    .build(app, &watch, session.driver(), domains)
-                    .expect("install listener");
-
-                let addr = listener.local_addr();
-                PROPAGATE
-                    .run(
-                        session,
-                        host::Host {
-                            listener,
-                            id: Rc::clone(&wanted),
-                            checked: Some((Rc::clone(&matched), checked.clone())),
-                        },
-                        Duration::from_secs(2),
-                        |app| {
-                            let peer = Peer::at(addr).try_connect().expect("connect");
-                            app.reach(&accepted, 1);
-                            let old = observed.get().expect("first id");
-                            Backend::reset::<Error>(peer).expect("reset peer");
-                            app.reach(&closed, 1);
-                            let peer = Peer::at(addr).try_connect().expect("reconnect");
-                            app.reach(&accepted, 2);
-                            let current = observed.get().expect("second id");
-                            assert_eq!(old.index(), current.index());
-                            wanted.set(Some(old));
-                            app.reach(&checked, 1);
-                            assert!(!matched.get(), "stale id accessed new connection");
-                            peer.write_all(b"x").expect("write after stale close");
-                            app.reach(&received, 1);
-                            assert_eq!(closed.hits(), 1, "old id closed new connection");
-                            wanted.set(Some(current));
-                            app.reach(&closed, 2);
-                            assert!(matched.get(), "current id must select its connection");
-                            Backend::reset::<Error>(peer).expect("reset peer");
-                        },
-                    )
-                    .expect("retire listener");
-            };
-            assert_eq!(closed.hits(), 2);
-        },
-    );
+                if reuse {
+                    assert_eq!(closed.hits(), 2);
+                }
+            },
+        );
+    }
 }
 
 #[test]
 fn buffers_resume_peer() {
+    use o3::buffer::{
+        Residency as _,
+        hold::{self, raw::Retain},
+        resident,
+        storage::{Shared, provided::raw::Paid},
+    };
+    use o3::mem::slot;
+    use std::mem::MaybeUninit;
+
     let cfg = config::Prepared::<Tcp> {
         connections: Capacity::fixed::<3>(),
         per_ip: None,
@@ -485,65 +450,82 @@ fn buffers_resume_peer() {
     let received = received.handle();
     let mut reports = Reports::new(driver, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
     Executor((), driver)
-        .try_run(&mut reports, |session, domains, seed| {
-            let hash = random::HashState::new(session.driver(), Domain::DEFAULT);
-            let install = listener::Install::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>, _>::new(
-                cfg, Identity,
-            );
-            let watch = listener::Watch::new();
-            let prepared = install
-                .prepare::<_, _, _>(hash, session.driver(), common::route(seed))
-                .expect("prepare listener");
-            let listener = prepared
-                .build(
-                    App::<Identity> {
-                        held: Cell::new([None, None]),
-                        accepted,
-                        observed: received,
-                    },
-                    &watch,
-                    session.driver(),
-                    domains,
-                )
-                .expect("build listener");
-            let address = listener.local_addr();
-            PROPAGATE
-                .run(session, listener, GUARD, |app| {
-                    let holder = Peer::at(address).try_connect().expect("holding peer");
-                    for count in 1..=2 {
-                        holder.write_all(b"H").expect("hold native buffer");
-                        app.reach(&received, count);
-                    }
-                    let idle = Peer::at(address).try_connect().expect("idle peer");
-                    app.reach(&accepted, 2);
-                    let waiting = Peer::at(address).try_connect().expect("waiting peer");
-                    waiting
-                        .write_all(b"N")
-                        .expect("input with both buffers held");
-                    app.reach(&accepted, 3);
-                    assert_eq!(received.hits(), 2);
-                    {
-                        let listener = app.inspect();
-                        assert_eq!(listener.len().get(), 3);
-                        let held = &listener.handler().held;
-                        let [first, second] = held.take();
-                        assert_eq!(first.as_ref().map(|bytes| bytes.as_ref()), Some(&b"H"[..]));
-                        assert_eq!(second.as_ref().map(|bytes| bytes.as_ref()), Some(&b"H"[..]));
-                        held.set([None, second]);
-                        drop(first);
-                    }
-                    app.reach(&received, 3);
-                    {
-                        let listener = app.inspect();
-                        assert_eq!(listener.len().get(), 3);
-                        let [first, second] = listener.handler().held.take();
-                        assert_eq!(first.as_ref().map(|bytes| bytes.as_ref()), Some(&b"N"[..]));
-                        assert_eq!(second.as_ref().map(|bytes| bytes.as_ref()), Some(&b"H"[..]));
-                    }
-                    drop((holder, idle, waiting));
-                })
-                .expect("retire every native receive");
-        })
+        .try_run(
+            &mut reports,
+            |session, domains: &mut (resident::Domain, ()), seed| {
+                let (payer, routes) = seed.split();
+                let budget = domains.0.try_budget(1, payer).expect("one copied byte");
+                let hash = random::HashState::new(session.driver(), Domain::DEFAULT);
+                let install =
+                    Install::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>, _>::new(cfg, Identity);
+                let watch = listener::Watch::new();
+                let prepared = install
+                    .prepare::<_, _, _>(hash, session.driver(), routes.split().1.rank::<0>())
+                    .expect("prepare listener");
+                let listener = prepared
+                    .build(
+                        App::<Identity> {
+                            held: Cell::new([None, None]),
+                            accepted,
+                            observed: received,
+                        },
+                        &watch,
+                        session.driver(),
+                        &mut domains.1,
+                    )
+                    .expect("build listener");
+                let address = listener.local_addr();
+                PROPAGATE
+                    .run(session, listener, GUARD, |app| {
+                        let holder = Peer::at(address).try_connect().expect("holding peer");
+                        for count in 1..=2 {
+                            holder.write_all(b"H").expect("hold native buffer");
+                            app.reach(&received, count);
+                        }
+                        let idle = Peer::at(address).try_connect().expect("idle peer");
+                        app.reach(&accepted, 2);
+                        let waiting = Peer::at(address).try_connect().expect("waiting peer");
+                        waiting
+                            .write_all(b"N")
+                            .expect("input with both buffers held");
+                        app.reach(&accepted, 3);
+                        assert_eq!(received.hits(), 2);
+                        let copy = {
+                            let listener = app.inspect();
+                            assert_eq!(listener.len().get(), 3);
+                            let held = &listener.handler().held;
+                            let [first, second] = held.take();
+                            assert_eq!(first.as_ref().map(|bytes| bytes.as_ref()), Some(&b"H"[..]));
+                            assert_eq!(
+                                second.as_ref().map(|bytes| bytes.as_ref()),
+                                Some(&b"H"[..])
+                            );
+                            held.set([None, second]);
+                            let chunk = first.expect("first buffer").bill::<Paid<_>>();
+                            assert!(chunk.resident() > chunk.as_ref().len());
+                            let mut place = MaybeUninit::<Shared<hold::Owner<'_>>>::uninit();
+                            Retain::try_copy(chunk.view(), budget, slot::Vacant::new(&mut place))
+                                .expect("copy first native byte")
+                                .into_inner()
+                        };
+                        app.reach(&received, 3);
+                        assert_eq!(copy.as_ref(), b"H");
+                        drop(copy);
+                        {
+                            let listener = app.inspect();
+                            assert_eq!(listener.len().get(), 3);
+                            let [first, second] = listener.handler().held.take();
+                            assert_eq!(first.as_ref().map(|bytes| bytes.as_ref()), Some(&b"N"[..]));
+                            assert_eq!(
+                                second.as_ref().map(|bytes| bytes.as_ref()),
+                                Some(&b"H"[..])
+                            );
+                        }
+                        drop((holder, idle, waiting));
+                    })
+                    .expect("retire every native receive");
+            },
+        )
         .expect("native lifecycle");
     assert!(
         reports

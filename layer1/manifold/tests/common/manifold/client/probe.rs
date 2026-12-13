@@ -12,7 +12,7 @@ use dope_core::{
 };
 use dope_manifold::{
     client::{
-        app,
+        app::{self, request},
         attempt::{self, queue::mailbox},
         close::Reason,
         conn::{self, open::Exhaustion},
@@ -65,6 +65,9 @@ impl<'d, F: for<'peer> Fn(socket::View<'peer>, ready::Target<'d>), R> app::Prepa
 }
 
 impl<F, R> client::Retire for Case<Probe<'_, F, R>> {
+    type Payload = Shared;
+    type Mode = request::Disabled;
+
     fn retired(&self, _: &Reason) {
         if self.state.gate.hits() == 0 {
             self.audit

@@ -1,4 +1,3 @@
-use dope_core::dope_sys::io::socket::record;
 use std::{cell::Cell, mem, net, ops, os::fd, time};
 
 use dope_core::{
@@ -11,18 +10,16 @@ use dope_core::{
             socket::{
                 self, Prepare as _, Socket as _, addr,
                 option::{self, Source as _},
+                record,
             },
         },
+        thread,
     },
     io::socket::install::adopt,
-    platform::thread,
 };
 use dope_runtime::process::control::{Control, Main};
 use fd::AsFd as _;
-use o3::{
-    base::marker::ThreadBound,
-    depot::array::{self, init},
-};
+use o3::{alloc::array, base::marker::ThreadBound, depot::Bounds, mem::slot};
 use scripts::Script;
 
 mod finish;
@@ -55,7 +52,7 @@ pub enum Error {
     Setup(socket::Setup),
     Adopt(adopt::Error),
     Listening(<Backend as option::Source>::Listening),
-    Vectors(array::Error),
+    Vectors(Bounds),
     Address(addr::Error),
     Local(addr::Local<Errno>),
     ConnectEvents(i16),
@@ -369,7 +366,7 @@ impl<'a> TcpAcceptor<'a> {
                 return Err(Error::TimedOut);
             }
             let mut address = addr::Storage::empty();
-            match <Backend as socket::raw::Source>::accept::<Errno>(
+            match <Backend as socket::Source>::accept::<Errno>(
                 self.listener.as_fd(),
                 Some(&mut address),
             ) {
@@ -462,10 +459,10 @@ fn fixed<'a, T, const N: usize>(
     script: impl FnOnce(&mut [&Stream<'a>; N]) -> T,
 ) -> Result<T, Error> {
     let mut backing = mem::MaybeUninit::uninit();
-    let mut guard = init::Guard::<_, N>::new(&mut backing);
+    let mut guard = array::raw::Fill::new(slot::Vacant::<[_; N]>::new(&mut backing));
     let streams = loop {
         let vacant = match guard.next() {
-            ops::ControlFlow::Break(full) => break full.into_array(),
+            ops::ControlFlow::Break(full) => break full.into_inner(),
             ops::ControlFlow::Continue(vacant) => vacant,
         };
         guard = vacant.insert(next()?);

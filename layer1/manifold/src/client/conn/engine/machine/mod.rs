@@ -8,7 +8,7 @@ use crate::{
         conn::{
             Id,
             engine::{
-                Drive, Input, Peers, Receipt, Record, State, Storage,
+                Bundle, Control, Drive, Found, Input, Peers, Receipt, Record, Spec, State, Storage,
                 liveness::{self, Links},
                 shutdown::state,
             },
@@ -23,9 +23,10 @@ use crate::{
         },
         wire,
     },
-    service::{self, bindings::failures, discover, sync},
+    service::{self, discover, sync},
 };
 use dope_core::{
+    control,
     driver::{
         self,
         route::{Identity, indices, lease},
@@ -36,26 +37,20 @@ use dope_core::{
 };
 use dope_net::link::egress::Config;
 use o3::base::{num::Epoch, time::Positive};
-use std::{marker::PhantomData, pin};
+use std::{iter, marker::PhantomData, pin};
 
 mod app;
+mod cycle;
 
 #[pin_project::pin_project(!Unpin)]
-pub struct Machine<'w, 'd: 'w, ID: Identity + 'd, N, S, E, X = side::Disabled, F = failures::Root>
-where
-    E: env::Spec,
-    E::Wire: wire::Spec + 'd,
-    N: Application<'w, 'd, E::Wire, ID>,
-    S: attempt::Control<'d, E::Transport, ID>,
-    X: Mode<'d, ID>,
-{
-    pub(crate) peers: Peers<'w, 'd, ID, N, S, E, X, F>,
+pub struct Machine<'w, 'd: 'w, P: Spec<'w, 'd>> {
+    pub(super) peers: Peers<'w, 'd, P>,
     #[pin]
-    pub(crate) drive: Drive<'d, ID>,
-    pub(crate) discovery: S::Discovery,
+    pub(super) drive: Drive<'d, P::Id>,
+    discovery: Found<'w, 'd, P>,
 }
 
-impl<'w, 'd, ID: Identity + 'd, N, S, E, X, F> Machine<'w, 'd, ID, N, S, E, X, F>
+impl<'w, 'd, ID: Identity + 'd, N, S, E, X, F> Machine<'w, 'd, Bundle<ID, N, S, E, X, F>>
 where
     E: env::Spec,
     E::Wire: wire::Spec + 'd,
@@ -82,7 +77,7 @@ where
         let main = caps.primary();
         let count = total.entries().get();
         let handle = driver.driver_ref();
-        let capacity = handle.outbound_cap().count().get();
+        let capacity = handle.outbound_cap().get();
         if count > capacity {
             return Err(creation::Error::Config(
                 crate::ConfigError::ConnectorOutboundCapacity {
@@ -104,27 +99,27 @@ where
             }));
         }
         let setup = demand::Fallible::prepare(egress, main);
-        let (base, flights) = change::raw::Storage::<
+        let (base, flights) = change::Storage::<
             ID,
             N::Send,
             (),
             { client::IOV_CAP },
             _,
-            Option<Lease<'d, { client::IOV_CAP }>>,
-        >::try_new(setup, driver)?
-        .prepare::<E::Wire, Record<'w, 'd, ID, N, E::Wire>, Input, _, Receipt<'w, 'd, ID, N, E::Wire>, _>(
-            retain, bytes, wire, driver,
+            Option<Lease<'d, ID, { client::IOV_CAP }>>,
+        >::try_new(setup, driver, iter::empty())?
+        .prepare::<E::Wire, Record<'w, 'd, ID, N, E::Wire>, Input, _, Receipt<'w, 'd, ID, N, E::Wire>, _, _>(
+            retain, bytes, wire, driver, (),
         )?;
         let timer = handle.timer();
-        let target = handle.targets::<ID>().bind(edge.slot(), Epoch::INITIAL);
+        let space = handle.targets::<ID>();
+        let target = space.bind(edge.slot(), Epoch::INITIAL);
         let ready = handle
             .ready()
             .make_slot(target.dispatch())
             .map_err(creation::Error::Ready)?;
         let drive = Drive::new(timer, ready).map_err(creation::Error::Timer)?;
-        let bound = base.try_outbound(flights, total.into(), driver)?;
-        let links = Links::bind(bound, route, main);
-        let liveness = liveness::State::try_new(main.into(), io, timer)?;
+        let links = Links::try_new(base, flights, route, main, total.into(), driver)?;
+        let liveness = liveness::State::try_new(main.into(), space, io, timer)?;
         let side = aux.start(drive.target());
         Ok(Self {
             peers: Peers {
@@ -137,35 +132,47 @@ where
                     controller: ctl,
                     side,
                     shutdown: state::State::new(),
-                    connection_lifetime: ttl,
+                    ttl,
                 },
             },
             drive,
             discovery: Default::default(),
         })
     }
+}
 
-    pub fn session(&self) -> &N {
+impl<'w, 'd: 'w, P: Spec<'w, 'd>> Machine<'w, 'd, P> {
+    pub fn session(&self) -> &P::App {
         &self.peers.state.app
     }
 
-    pub fn session_mut(self: pin::Pin<&mut Self>) -> &mut N {
-        &mut self.project().peers.state.app
+    pub fn control(self: pin::Pin<&mut Self>) -> Control<'_, 'w, 'd, P> {
+        Control(self.project().peers)
     }
 
-    pub fn conn_mut(self: pin::Pin<&mut Self>, conn: Id<'d, ID>) -> Option<&mut N::ConnState> {
-        let links = &mut self.project().peers.links;
-        let slot = links.pool.slab.access().get(conn.key().parts())?;
-        Some(&mut slot.state.phase.as_mut()?.conn.conn_state)
+    pub fn is_active(&self, conn: Id<'d, P::Id>) -> bool {
+        matches!(
+            self.peers.links.pool.slab.get(conn.key().parts()),
+            Some((_, (_, Some(_))))
+        )
     }
+}
 
-    pub fn try_wake(self: pin::Pin<&mut Self>, conn: Id<'d, ID>) -> Result<(), Id<'d, ID>> {
-        let this = self.project();
-        let Some(slot) = this.peers.links.pool.slab.get(conn.key().parts()) else {
-            return Err(conn);
-        };
-        slot.io().wake_target().wake();
-        Ok(())
+impl<'w, 'd: 'w, P: Spec<'w, 'd>> control::Project<'d> for Machine<'w, 'd, P>
+where
+    Self: executor::raw::App<'d, Access = Self>,
+{
+    type View<'step>
+        = Control<'step, 'w, 'd, P>
+    where
+        Self: 'step,
+        'd: 'step;
+
+    fn project<'step>(owner: control::Loan<'step, 'd, Self>) -> Self::View<'step>
+    where
+        'd: 'step,
+    {
+        owner.exclusive().control()
     }
 }
 
@@ -173,12 +180,14 @@ impl<'w, 'd, ID: Identity + 'd, N, R, I, E, const ENDPOINTS: usize, H>
     Machine<
         'w,
         'd,
-        ID,
-        N,
-        service::Pool<'d, ID, <E as env::Spec>::Transport, R, I, ENDPOINTS>,
-        E,
-        side::Disabled,
-        H,
+        Bundle<
+            ID,
+            N,
+            service::Pool<'d, ID, <E as env::Spec>::Transport, R, I, ENDPOINTS>,
+            E,
+            side::Disabled,
+            H,
+        >,
     >
 where
     N: session::Parser<'w, 'd, E::Wire, ID>,
@@ -206,7 +215,7 @@ where
                     controller: state.controller.bind(),
                     side: state.side,
                     shutdown: state.shutdown,
-                    connection_lifetime: state.connection_lifetime,
+                    ttl: state.ttl,
                 },
             },
             drive: self.drive,
@@ -215,43 +224,21 @@ where
     }
 }
 
-impl<'w, 'd, ID, N, S, E, X, F> executor::raw::Layout<'d> for Machine<'w, 'd, ID, N, S, E, X, F>
-where
-    ID: Identity + 'd,
-    E: env::Spec,
-    E::Wire: wire::Spec + 'd,
-    N: Application<'w, 'd, E::Wire, ID>,
-    S: attempt::Control<'d, E::Transport, ID>,
-    X: Mode<'d, ID>,
-{
-    type Scope = PhantomData<ID>;
+impl<'w, 'd: 'w, P: Spec<'w, 'd>> executor::raw::Layout<'d> for Machine<'w, 'd, P> {
+    type Scope = PhantomData<P::Id>;
     type ParkPlan = ();
 }
 
-// SAFETY: stopped quiescence leaves neither primary nor side operations awaiting dispatch.
-unsafe impl<'w, 'd, ID, N, S, E, X, F> lending::raw::Resume<'d>
-    for Machine<'w, 'd, ID, N, S, E, X, F>
-where
-    ID: Identity + 'd,
-    E: env::Spec,
-    E::Wire: wire::Spec + 'd,
-    N: Application<'w, 'd, E::Wire, ID>,
-    S: attempt::Control<'d, E::Transport, ID>,
-    X: Mode<'d, ID>,
-    Self: executor::raw::App<'d>,
+impl<'w, 'd: 'w, P: Spec<'w, 'd>> lending::Resume<'d> for Machine<'w, 'd, P> where
+    Self: executor::raw::App<'d>
 {
 }
 
-impl<'w, 'd, ID, N, S, E, X, F> lending::Root<'d> for Machine<'w, 'd, ID, N, S, E, X, F>
+impl<'w, 'd: 'w, P: Spec<'w, 'd>> lending::Root<'d> for Machine<'w, 'd, P>
 where
-    ID: Identity + 'd,
-    E: env::Spec,
-    E::Wire: wire::Spec + 'd,
-    N: Application<'w, 'd, E::Wire, ID> + lending::Root<'d> + Unpin,
-    S: attempt::Control<'d, E::Transport, ID>,
-    X: Mode<'d, ID>,
+    P::App: lending::Root<'d> + Unpin,
 {
-    type Provider = N::Provider;
+    type Provider = <P::App as lending::Root<'d>>::Provider;
 
     fn provider(self: pin::Pin<&Self>) -> pin::Pin<&Self::Provider> {
         lending::Root::provider(pin::Pin::new(&self.get_ref().peers.state.app))

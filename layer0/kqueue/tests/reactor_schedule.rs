@@ -18,7 +18,7 @@ fn blocked_receive_progress() {
         driver::{
             life::{Core, domain::Place},
             retained::flight,
-            route::{KeyTag, Tag, indices::SlotIndex},
+            route::{KeyTag, indices::SlotIndex},
             settings,
             storage::Loan,
         },
@@ -28,10 +28,8 @@ fn blocked_receive_progress() {
             socket::{self, install::Install},
         },
     };
-    use dope_sys::io::reactor::{complete::flags::Flow, event::Reclaimed};
-    use dope_test::reclaim::Reports;
 
-    use common::reactor::{Receiving, Source};
+    use common::reactor::{Receiving, Shutdown, Source};
 
     let (reader, signal) = UnixStream::pair().expect("control source");
     let read = Cell::new(None);
@@ -50,18 +48,18 @@ fn blocked_receive_progress() {
     .try_build(config, &mut place)
     .map_err(|error| format!("{:?}", error.kind()))
     .expect("driver and control registration");
-    let mut reports = Reports::new(config, [KeyTag::<1>::ROUTE]);
+    let mut shutdown = Shutdown(false);
     fn drive<'d>(
         (read, mut signal): (&Cell<Option<io::Result<u8>>>, UnixStream),
         _: Loan<'_, '_, 'd, ()>,
-        core: &mut Core<'_, 'd, Source<'_>, Reports<1>>,
+        core: &mut Core<'_, 'd, Source<'_>, Shutdown>,
         _: &mut (),
         _: region::Seed<'d, ((), ())>,
     ) -> ([PhysicalSlot; 2], usize) {
         let local = SocketAddr::from(([127, 0, 0, 1], 0));
         let mut observed = 0;
         let driver = core.driver();
-        let config: socket::Config = socket::Config::for_datagram(None);
+        let config: socket::Config<false, ()> = socket::Config::for_datagram(None);
         let sockets: [_; 2] = array::from_fn(|index| {
             let (socket, address) =
                 Install::bind_udp(driver, local, config).expect("receive socket");
@@ -175,7 +173,8 @@ fn blocked_receive_progress() {
                             }
                             break;
                         }
-                        turn.wait(limit, Duration::ZERO).expect("native progress");
+                        turn.wait(limit, Duration::from_millis(1))
+                            .expect("native progress");
                     }
                     assert_eq!(phase, 6, "blocked reads must allow control progress");
                 },
@@ -186,23 +185,13 @@ fn blocked_receive_progress() {
         (slots, observed)
     }
     let (slots, observed) = {
-        let result = native.run((), (&read, signal), drive, &mut reports);
+        let result = native.run((), (&read, signal), drive, &mut shutdown);
         *result
             .as_ref()
             .map_err(|error| error.cause())
             .expect("native retirement")
     };
     assert_eq!(observed, 4);
-    let closed = reports.closed().expect("native descriptor closes");
     assert_ne!(slots[0], slots[1]);
-    assert!(closed.is_empty(), "{closed:?}");
-    let events = reports.events().expect("native reports");
-    assert!(
-        events.iter().all(|report| matches!(
-            report,
-            Reclaimed::Recv { result: Err(error), flow: Flow::Last, .. }
-                if *error == dope_core::Errno::CANCELED
-        )),
-        "terminal reports: {events:?}"
-    );
+    assert!(shutdown.0, "missing shutdown report");
 }

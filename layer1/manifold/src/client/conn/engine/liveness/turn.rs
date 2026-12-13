@@ -10,6 +10,7 @@ use dope_core::driver::{
 
 use dope_net::Transport;
 
+use crate::client::conn::engine::Bundle;
 use crate::{
     app::env,
     client::{
@@ -18,10 +19,7 @@ use crate::{
         close::{Directive, Reason},
         conn::{
             self,
-            engine::{
-                self, liveness,
-                ops::{close::Finalize, fail},
-            },
+            engine::{self, liveness, ops::close::Finalize},
         },
         deadline::{self, book},
     },
@@ -30,17 +28,15 @@ use crate::{
 };
 
 pub(in crate::client::conn::engine) fn poll<'w, 'd: 'w, ID, N, S, E, X, F>(
-    peers: &mut engine::Peers<'w, 'd, ID, N, S, E, X, F>,
+    peers: &mut engine::Peers<'w, 'd, Bundle<ID, N, S, E, X, F>>,
     target: ready::Target<'d>,
     turn: schedule::Turn<'_, 'd>,
     driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
 ) where
     ID: Identity + 'd,
     N: app::Application<'w, 'd, E::Wire, ID>,
-    N::Failure: fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>,
     S: attempt::Retire<'d, E::Transport, ID>,
-    S::Error: attempt::Report<'w, 'd, E::Wire, ID, N, S::Receipt>,
-    S::Mode: Finalize<'w, 'd, E::Wire, ID, N, S, E::Transport>,
+    S: Finalize<'w, 'd, Bundle<ID, N, S, E, X, F>>,
     E: env::Spec,
     E::Wire: wire::Spec + 'd,
     X: liveness::Schedule<'d, ID, <E::Transport as Transport>::Prepared>,
@@ -50,17 +46,18 @@ pub(in crate::client::conn::engine) fn poll<'w, 'd: 'w, ID, N, S, E, X, F>(
     if state.liveness.alarm.poll(now, target.into()).is_pending() {
         return;
     }
-    if let Some(side) = X::SIDE {
+    let side = X::SIDE;
+    if let Some(open) = side {
         state
             .side
-            .expire(side, &mut state.liveness, now, turn.maint(), driver);
+            .expire(open, &mut state.liveness, now, turn.maint(), driver);
     }
     expire_book(peers, target, now, turn, driver);
     peers.state.liveness.rearm(target);
 }
 
 fn expire_book<'w, 'd: 'w, ID, N, S, E, X, F>(
-    peers: &mut engine::Peers<'w, 'd, ID, N, S, E, X, F>,
+    peers: &mut engine::Peers<'w, 'd, Bundle<ID, N, S, E, X, F>>,
     target: ready::Target<'d>,
     now: clock::Moment<'d>,
     turn: schedule::Turn<'_, 'd>,
@@ -68,10 +65,8 @@ fn expire_book<'w, 'd: 'w, ID, N, S, E, X, F>(
 ) where
     ID: Identity + 'd,
     N: app::Application<'w, 'd, E::Wire, ID>,
-    N::Failure: fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>,
     S: attempt::Retire<'d, E::Transport, ID>,
-    S::Error: attempt::Report<'w, 'd, E::Wire, ID, N, S::Receipt>,
-    S::Mode: Finalize<'w, 'd, E::Wire, ID, N, S, E::Transport>,
+    S: Finalize<'w, 'd, Bundle<ID, N, S, E, X, F>>,
     E: env::Spec,
     E::Wire: wire::Spec + 'd,
     X: liveness::Schedule<'d, ID, <E::Transport as Transport>::Prepared>,
@@ -84,21 +79,20 @@ fn expire_book<'w, 'd: 'w, ID, N, S, E, X, F>(
             return;
         };
         let _ = permit.into_parts();
-        let key = item.key();
         let kind = item.kind();
         let pool = &mut peers.links.pool;
-        let keys = pool.keys;
         let (slab, io) = pool.parts();
-        let Ok(mut row) = slab.try_row(key) else {
+        let Ok(mut row) = slab.try_row(item.key()) else {
             item.clear();
             continue;
         };
         if kind == deadline::Kind::Inbound {
-            if let Some(active) = &row.get().state.phase
+            let ((_, (_, fields)), (_, phase)) = row.get();
+            if let Some(active) = phase
                 && let app::Inbound::Awaiting(window) =
                     <N::Continuation as Mode<'w, 'd, E::Wire, N, ID>>::Observation::inbound(
                         &peers.state.app,
-                        conn::Id::from_key(key),
+                        conn::Id::from_key(fields.key),
                         &active.conn.conn_state,
                         <E::Timing as timing::Policy>::IDLE_WINDOW,
                         driver.context().region_token(),
@@ -115,15 +109,15 @@ fn expire_book<'w, 'd: 'w, ID, N, S, E, X, F>(
             item.clear();
         }
         let rule = Directive::cut_retry(Reason::Timeout(kind));
-        let slot = &mut **row.get_mut();
-        let (claimed, _) = gate::apply(&mut slot.control, &mut slot.state.closing, rule);
+        let (control, (local, _)) = row.get_mut();
+        let (claimed, _) = gate::apply(control, &mut local.closing, rule);
         if claimed {
             continue;
         }
         drop(close_entry::<true, _, _, _, _, _, _>(
             &mut peers.state,
             target,
-            row.select(keys),
+            row.select(),
             rule.reason(),
             io,
             turn.reborrow(),

@@ -1,160 +1,185 @@
-use dope::core::ring::Engine;
-use dope_uring::driver;
-use dope_uring::reactor::buffers;
-use std::{cell::Cell, convert::Infallible, iter, mem::MaybeUninit, num, task};
+use std::{fmt::Debug, io, num::NonZero, os::unix::net, task, time::Duration};
 
+use dope::core::ring::tuning;
 use dope_sys::{
-    engine::{admit, ring::Context, shutdown::Shutdown},
-    io::{
-        request,
-        socket::option::tuning::{self, Create as _, Table as _},
+    Errno,
+    engine::{self, Install as _, Port as _, Rejected, ring::config::Build, shutdown},
+    memory::{Cleanup as _, Receive},
+    table::{
+        reclaim::Kind,
+        token::{Codec, Tuning as _},
     },
-    memory::buffer::provided::{self, Context as _},
-    ring::create,
-    table::{Retire as _, reclaim},
 };
-use dope_uring::Backend;
-use o3::{alloc, mem::slot};
-
-use crate::common::{
-    cleanup::{Echo, Ring, Token},
-    ring::try_create,
-    storage::Layout,
+use dope_uring::{
+    Backend,
+    reactor::{ring::Ready, sq::Fixed},
 };
+use o3::{alloc, base::num::bounded};
 
-type Storage = buffers::raw::Context<Layout>;
-type Tuning = driver::raw::Table<num::NonZero<u64>, 7>;
-type Setup = create::Error<
-    <Ring as create::Create>::Setup,
-    <Ring as create::Create>::Map,
-    <Ring as create::Create>::Cleanup,
->;
-pub enum Error {
+use crate::common::cleanup::{Echo, Token};
+
+type Storage = <Backend as engine::raw::Native>::Pool<Receive>;
+type Tuning = tuning::Table<NonZero<u64>, 7>;
+type Kept = <Backend as engine::raw::Native>::Kept<Token, Receive>;
+type Freed = <Backend as engine::raw::Native>::Freed<Token, Receive>;
+
+#[derive(Debug)]
+pub enum Open<C, R> {
     Tuning(alloc::Error),
-    Ring(Setup),
-    Storage(<Storage as provided::Context>::Error, Ring),
-    Ready(Storage),
-    Shutdown(<Owner as Shutdown>::State),
+    Refused(<Backend as engine::raw::Native>::Refuse<Token, Receive>),
+    Removed((<Backend as engine::raw::Native>::Removed, Fixed)),
+    Cleanup(C),
+    Release(R),
 }
 
-type Owner = Engine<Inputs>;
-pub enum Inputs {}
-
-impl Context for Inputs {
-    type Observation = ();
-    type Token = Token;
-    type Layout = Layout;
-    type Tuning = Tuning;
-}
-
-impl admit::Context for Inputs {
-    type Native = Backend;
-    type Inputs = Self;
-    type Key = num::NonZero<u64>;
-    type Failure = Infallible;
-}
-
-impl request::Context for Inputs {
-    type Target = [u8; 3];
-    type Outbound = [u8; 3];
-    type Datagram<'d> = Self;
-}
-
-impl From<&Inputs> for [u8; 3] {
-    fn from(fd: &Inputs) -> Self {
-        match *fd {}
+impl Open<Kept, Freed> {
+    fn kind(&self) -> Open<impl Debug + use<>, impl Debug + use<>> {
+        match self {
+            Self::Tuning(error) => Open::Tuning(*error),
+            Self::Refused(cause) => Open::Refused(*cause),
+            Self::Removed(cause) => Open::Removed(*cause),
+            Self::Cleanup(state) => Open::Cleanup((state.primary(), state.failure())),
+            Self::Release(state) => Open::Release((state.primary(), state.failure())),
+        }
     }
 }
 
-struct View<'a>(&'a Cell<Vec<Option<u64>>>);
-
-impl reclaim::View for View<'_> {
-    type Slot = [u8; 3];
-    type Flight = u64;
-    type Close = Echo;
-    type Retire = Echo;
-
-    fn submitted(&self, flight: u64) {
-        let mut observed = self.0.take();
-        observed.push(Some(flight));
-        self.0.set(observed);
-    }
-
-    fn commit(self, _: reclaim::Kind<Echo, Echo>) {
-        let mut observed = self.0.take();
-        observed.push(None);
-        self.0.set(observed);
-    }
+#[derive(Debug)]
+pub enum Pair {
+    Socket(io::Error),
+    Install(<Backend as engine::raw::Native>::Update),
+    Occupied,
 }
 
-impl Inputs {
-    pub fn with(
-        failed: &mut MaybeUninit<Error>,
-        run: impl FnOnce(&mut Owner),
-    ) -> Result<(), slot::Occupied<'_, Error>> {
-        let failed = slot::Vacant::new(failed);
-        let table = match Tuning::try_new(num::NonZero::<u32>::MIN.saturating_add(1)) {
-            Ok(table) => table,
-            Err(error) => return Err(failed.insert(Error::Tuning(error))),
-        };
-        let ring = match try_create::<Token, 16, 32>(false) {
-            Ok(ring) => ring,
-            Err(error) => return Err(failed.insert(Error::Ring(error))),
-        };
-        let storage = match Storage::new(Layout::fixed::<2, 64>()) {
-            Ok(storage) => storage,
-            Err(error) => return Err(failed.insert(Error::Storage(error, ring))),
-        };
+pub struct Owner {
+    pub ring: Ready<Token, Receive>,
+    pub tuning: Tuning,
+    storage: Storage,
+}
+
+impl Owner {
+    pub fn config() -> Build<Receive> {
+        Build {
+            submit: NonZero::<u32>::MIN.saturating_add(15),
+            complete: NonZero::<u32>::MIN.saturating_add(31),
+            defer: false,
+            files: bounded::raw::U32::exact::<2>(),
+            range: None,
+            receivers: 2,
+            receive: Receive::fixed::<2, 64>(),
+        }
+    }
+
+    pub fn try_open() -> Result<Self, Box<Open<Kept, Freed>>> {
+        let tuning =
+            Tuning::try_new(NonZero::<u32>::MIN.saturating_add(1)).map_err(Open::Tuning)?;
+        let mut recovery = engine::raw::Recovery::default();
         // SAFETY: storage remains owned until this backend completes native shutdown.
-        let mut refused = MaybeUninit::uninit();
-        let refused = slot::Vacant::new(&mut refused);
-        let ready = match unsafe { buffers::raw::Producer::ready(ring, &storage, refused) } {
-            Ok(ready) => ready,
-            Err(_) => return Err(failed.insert(Error::Ready(storage))),
-        };
-        let mut backend = Owner::new(ready, table);
-        run(&mut backend);
-        backend
-            .try_shutdown(storage)
-            .map_err(|state| failed.insert(Error::Shutdown(state)))
-    }
-}
-
-pub trait State {
-    fn occupy(&mut self, target: num::NonZero<u64>) -> Option<&mut [libc::c_int; 7]>;
-    fn queued(&mut self) -> u32;
-    fn try_retire(
-        &mut self,
-        observed: &mut Vec<Option<u64>>,
-    ) -> Result<task::Poll<iter::Empty<Infallible>>, alloc::Error>;
-}
-
-impl State for Owner {
-    fn occupy(&mut self, target: num::NonZero<u64>) -> Option<&mut [libc::c_int; 7]> {
-        use tuning::raw::State as _;
-        // SAFETY: no tuning SQE is submitted by this fixture; the previous target
-        // is cleared before reuse, and the backend keeps this exact pinned array.
-        Some(unsafe {
-            self.tuning()
-                .get(1)?
-                .values(target, num::NonZero::<u32>::MIN)
+        let (ring, storage, _) = unsafe {
+            <Backend as engine::raw::Native>::try_new::<Token, _, ()>(Self::config(), &mut recovery)
+        }
+        .map_err(|error| match error {
+            Rejected::Refused(cause) => Open::Refused(cause),
+            Rejected::Removed(cause) => Open::Removed(cause),
+            Rejected::Cleanup(state) => Open::Cleanup(state.into_inner()),
+            Rejected::Release(state) => Open::Release(state.into_inner()),
+        })?;
+        Ok(Self {
+            ring,
+            tuning,
+            storage,
         })
     }
 
-    fn queued(&mut self) -> u32 {
-        self.ring().submission().len().get()
+    pub fn try_ready() -> Result<Self, impl Debug> {
+        Self::try_open().map_err(|error| error.kind())
     }
 
-    /// Reserves the one observation allowed by native submit's `FnOnce` callback
-    /// before retirement can publish any native work.
-    fn try_retire(
+    pub fn try_occupied(&mut self) -> Result<net::UnixStream, Pair> {
+        let peer = self.try_pair()?;
+        self.try_occupy(NonZero::<u64>::MIN)?;
+        Ok(peer)
+    }
+
+    pub fn try_stop(self) -> Result<(), impl shutdown::Cleanup> {
+        <Backend as engine::raw::Native>::try_stop(
+            self.ring,
+            self.storage,
+            self.tuning.into_storage(),
+        )
+    }
+
+    pub fn try_occupy(&mut self, target: NonZero<u64>) -> Result<(), Pair> {
+        self.tuning
+            .vacant(1)
+            .ok_or(Pair::Occupied)?
+            .begin(target, NonZero::<u32>::MIN, None);
+        Ok(())
+    }
+
+    pub fn bind(&mut self) -> Option<tuning::Occupied<'_, NonZero<u64>, 7>> {
+        self.tuning.bind(1)
+    }
+
+    pub fn queued(&mut self) -> u32 {
+        self.ring.submission().len().get()
+    }
+
+    pub const SLOT: Fixed = Fixed::new([1, 0, 0]);
+
+    pub fn tune() -> <Token as Codec>::Tuning {
+        let index = bounded::raw::U32::<0, 0xff_ffff>::exact::<1>();
+        <Token as Codec>::Tuning::new(index.into())
+    }
+
+    pub fn try_pair(&mut self) -> Result<net::UnixStream, Pair> {
+        let (socket, peer) = net::UnixStream::pair().map_err(Pair::Socket)?;
+        self.ring
+            .install(Self::SLOT, socket)
+            .map_err(Pair::Install)?;
+        Ok(peer)
+    }
+
+    pub fn retire(&mut self, kind: &Kind<Echo, Echo>) -> task::Poll<()> {
+        let Ok(state) = self.tuning.retire(&mut self.ring, Self::SLOT, kind);
+        state
+    }
+
+    pub fn try_closed(
         &mut self,
-        observed: &mut Vec<Option<u64>>,
-    ) -> Result<task::Poll<iter::Empty<Infallible>>, alloc::Error> {
-        alloc::VecExt::try_reserve(observed, 1)?;
-        Ok(self.retire(
-            reclaim::Kind::Close(Echo(1)),
-            View(Cell::from_mut(observed)),
-        ))
+        echo: u64,
+        fill: u32,
+        cancels: u32,
+    ) -> Result<(), <Backend as engine::raw::Native>::Poll> {
+        self.ring.submit()?;
+        let mut seen = [0; 3];
+        for _ in 0..=Self::config().submit.get() {
+            self.ring.try_wait(Some(Duration::from_millis(125)))?;
+            let Ok(_) = self.ring.refresh();
+            while let Some(receipt) = self.ring.pop() {
+                let parts = receipt.raw.into_parts();
+                let outcome = parts.outcome.unit();
+                if parts.token == Token::shutdown() {
+                    assert_eq!(outcome, Ok(Ok(())));
+                    seen[0] += 1;
+                } else if parts.token == Token::cancel_tune(Self::tune()) {
+                    assert_eq!(outcome, Ok(Err(Errno::NOT_FOUND)));
+                    seen[1] += 1;
+                } else {
+                    assert_eq!(parts.token.closed(), Some(echo));
+                    assert_eq!(outcome, Ok(Ok(())));
+                    seen[2] += 1;
+                }
+            }
+            if seen[0] == fill && seen[2] != 0 {
+                break;
+            }
+        }
+        assert_eq!((seen[0], seen[2]), (fill, 1));
+        assert!(
+            seen[1] <= cancels,
+            "successful cancel-all skips its completion"
+        );
+        Ok(())
     }
 }

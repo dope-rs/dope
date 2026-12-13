@@ -8,20 +8,23 @@ use arena::{
 };
 pub use key::retained::Retained;
 use key::{
-    DispatchKey, FreeIndex, ReservedKey, RootIndex, Staged, TaskIndex, TaskKey, TopologyKey,
+    DispatchKey, FreeIndex, NodeIndex, NodeKey, ReservedKey, RootIndex, Staged, TopologyKey,
 };
 pub(crate) use key::{DynamicIndex, QueueIndex, Stored};
 use kind::Kind;
+use node::topology::Root;
 use o3::{base::num::Generation, mem::Lease};
 use pool::{Chain, Pool};
 use record::Record;
-use task::topology::Root;
 
 use crate::{
-    driver::{self, route},
+    driver::{self, life, route},
     executor::{
         self,
-        drive::turn::{modes, routes, scope},
+        drive::{
+            self,
+            turn::{modes, routes, scope},
+        },
     },
     io::fd::identity,
     topology::lending,
@@ -79,22 +82,15 @@ impl<'d> Access<'_, 'd> {
             driver: driver.brand,
         }
     }
-
-    fn bind(self, stored: Stored) -> Key<'d> {
-        Key {
-            stored,
-            arena: self.driver,
-        }
-    }
 }
 
-enum TaskParent<'d> {
+enum NodeParent<'d> {
     Root,
-    Task(Key<'d>),
+    Node(Key<'d>),
     Stale,
 }
 
-pub mod task;
+pub mod node;
 pub mod wake;
 
 /// A generation-checked address in a driver's local ready queue.
@@ -113,12 +109,19 @@ impl PartialEq for Key<'_> {
 
 impl Eq for Key<'_> {}
 
-impl Key<'_> {
+impl<'d> Key<'d> {
+    pub(in crate::driver) const fn from_stored(
+        stored: Stored,
+        arena: driver::Invariant<'d>,
+    ) -> Self {
+        Self { stored, arena }
+    }
+
     fn from_index(index: num::NonZero<u32>, epoch: Generation) -> Self {
-        Self {
-            stored: Stored::from_parts(index, epoch),
-            arena: driver::Invariant(marker::PhantomData),
-        }
+        Self::from_stored(
+            Stored::from_parts(index, epoch),
+            driver::Invariant(marker::PhantomData),
+        )
     }
 
     pub(in crate::driver) const fn raw(self) -> Stored {
@@ -126,46 +129,9 @@ impl Key<'_> {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Address<'d> {
-    driver: driver::Reference<'d>,
-    key: Retained<'d>,
-}
+use wake::Address;
 
-impl PartialEq for Address<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        self.key == other.key
-    }
-}
-
-impl Eq for Address<'_> {}
-
-impl<'d> Address<'d> {
-    fn new(driver: driver::Reference<'d>, key: Key<'d>) -> Self {
-        Self {
-            driver,
-            key: Retained(key),
-        }
-    }
-
-    fn wake(self) {
-        self.driver.ready().activate(self.key.0);
-    }
-
-    fn belongs_to(self, driver: driver::Reference<'_>) -> bool {
-        self.driver.is_same(driver)
-    }
-
-    fn key(self) -> Key<'d> {
-        self.key.0
-    }
-
-    fn retarget(self, key: Key<'d>) -> Self {
-        Self::new(self.driver, key)
-    }
-}
-
-/// A generation-checked driver readiness target that cannot name a task node.
+/// A generation-checked driver readiness target that cannot name a child node.
 #[derive(Clone, Copy)]
 #[repr(transparent)]
 pub struct Target<'d> {
@@ -194,10 +160,6 @@ impl<'d> Target<'d> {
     #[doc(hidden)]
     pub fn key(&self) -> Retained<'d> {
         self.address.key
-    }
-
-    fn address(self) -> Address<'d> {
-        self.address
     }
 }
 
@@ -308,7 +270,7 @@ impl<'d> Context<'d> {
     }
 
     pub(crate) fn arena(self) -> &'d Arena {
-        self.0.shared.context().schedule.owner.context()
+        self.0.shared.context().state().1.schedule.owner.context()
     }
 
     pub(crate) fn handle(self, id: identity::Identity<'d>) -> Handle<'d> {
@@ -336,7 +298,7 @@ impl<'d> Context<'d> {
 
     /// Activates a retained key when its generation is still current.
     pub fn try_activate(self, key: Retained<'d>) -> Result<(), Stale> {
-        self.arena().try_wake(key.raw())
+        self.arena().try_wake(key.0)
     }
 
     pub fn has_ready(self) -> bool {
@@ -347,13 +309,33 @@ impl<'d> Context<'d> {
 const _: () =
     assert!(mem::size_of::<Context<'static>>() == mem::size_of::<driver::Reference<'static>>());
 
-pub(crate) fn activate<'app, 'd: 'app, D, Report: event::Report<Event = crate::Reported>>(
-    core: &mut scope::Core<
-        '_,
-        'd,
-        modes::App<'_, 'app, 'd, D, impl lending::raw::Project<App = D>>,
-        Report,
-    >,
+type Active<'turn, 'app, 'd, D, S, Report> =
+    scope::Core<'turn, 'd, modes::App<'turn, 'app, 'd, D, S>, Report>;
+
+pub(crate) fn check<'d, D: executor::raw::App<'d>>(
+    driver: &life::Lifecycle<'d, impl event::Report<Event = crate::Reported>>,
+) -> Result<(), drive::Error> {
+    if D::WATCHDOG
+        && let Some((route, cause)) = driver.refresh
+    {
+        return Err(drive::Error::TimerRefresh { route, cause });
+    }
+    Ok(())
+}
+
+pub(crate) fn try_activate<'app, 'd: 'app, D, Report: event::Report<Event = crate::Reported>>(
+    core: &mut Active<'_, 'app, 'd, D, impl lending::Project<D>, Report>,
+    root: Option<(&Slot<'d, routes::Wake>, &mut Readiness)>,
+) -> Result<(), drive::Error>
+where
+    D: executor::raw::App<'d>,
+{
+    activate(core, root);
+    check::<D>(core.driver)
+}
+
+fn activate<'app, 'd: 'app, D, Report: event::Report<Event = crate::Reported>>(
+    core: &mut Active<'_, 'app, 'd, D, impl lending::Project<D>, Report>,
     mut root: Option<(&Slot<'d, routes::Wake>, &mut Readiness)>,
 ) where
     D: executor::raw::App<'d>,
@@ -372,23 +354,26 @@ pub(crate) fn activate<'app, 'd: 'app, D, Report: event::Report<Event = crate::R
             break;
         };
         set.draining(side);
-        loop {
+        let failed = loop {
             if let Some(target) = arena.target(index) {
                 let target = route::Erased::new(target, access.driver);
                 sealed::deliver(mode, target, work.reborrow(), &mut **driver);
+                if D::WATCHDOG && driver.refresh.is_some() {
+                    break true;
+                }
             }
             let Some(next) = set.next(side, &mut budget) else {
-                break;
+                break false;
             };
             index = next;
-        }
+        };
         set.pause(side);
         if let Some((slot, observed)) = root.as_mut()
             && let Readiness::Ready = slot.take()
         {
             **observed = Readiness::Ready;
         }
-        if budget.remaining() == 0 {
+        if failed || *budget.item() == 0 {
             break;
         }
     }

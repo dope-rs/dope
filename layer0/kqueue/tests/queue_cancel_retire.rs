@@ -8,31 +8,35 @@ use dope_kqueue::store::table;
 use std::{array, iter, num::NonZeroUsize, os::fd::AsRawFd as _, time::Duration};
 
 use dope_kqueue::reactor::input::{self, sealed};
-use dope_sys::{
-    Errno,
-    io::{
-        reactor::{
-            complete::Queue as _,
-            read::{self, Entry as _},
-            ready::{self, Failures, Poll as _},
-        },
-        socket::accept,
+use dope_kqueue::{
+    reactor::{
+        read::{self, Entry as _},
+        ready::{Failures, Poll as _},
     },
     table::{
         Files as _,
-        change::{self, Changes as _, Delete as _, Id as _, Interest as _, raw::Batch as _},
-        registry::{self, Entry as _, Occupied as _},
+        change::{Batch as _, Changes as _, Delete as _, Id as _, Interest as _},
+        registry::{Entry as _, Occupied as _, Query},
     },
+};
+use dope_sys::{
+    Errno,
+    io::{
+        reactor::{complete::Queue as _, ready},
+        socket::accept,
+    },
+    table::{change, registry},
 };
 use o3::{depot::map::Plan, mem::quota};
 
 use crate::common::{
-    Failure,
+    Failure, Native,
     cancel::{
         Context, Event,
         pending::{Pending, insert},
     },
     slots::inputs::Physical,
+    socket::try_pair,
 };
 
 type Files = table::Files<Slots>;
@@ -41,7 +45,7 @@ type Poll = watch::Poll<Slots, Failure>;
 type Entry = sealed::Slot<Context>;
 use dope_kqueue::reactor::input::sealed::registry::Reads;
 
-type Id = <Entry as registry::Entry>::File;
+type Id = <Entry as read::Call>::File;
 type Arm<'a> = input::Arm<'a, Context, Event, Poll>;
 
 #[test]
@@ -216,35 +220,26 @@ fn keeps_registry_identity() {
         reads.try_vacant(Entry::recv(ids[0], next)),
         Err((_, registry::Failure::TargetFull))
     ));
-    let stale = Entry::message(ids[0], keys[0]).id();
-    assert!(reads.operation(stale).is_none());
+    let stale = Entry::message(ids[0], keys[0], ()).id();
+    assert!(reads.get(Query::Exact(stale)).is_none());
     assert!(reads.take(stale).is_none());
-    reads.queue_resume(calls[0]);
-    reads.queue_resume(calls[0]);
     assert!(reads.take(calls[0]).is_some());
-    assert_eq!(reads.pop_resume(), None);
     assert!(matches!(
         reads.try_vacant(Entry::recv(ids[1], next)),
         Err((_, registry::Failure::FileOccupied))
     ));
     assert!(matches!(
-        insert(&mut reads, Entry::message(ids[0], keys[0])),
+        insert(&mut reads, Entry::message(ids[0], keys[0], ())),
         Ok(actual) if actual == keys[0]
     ));
-    assert!(reads.operation(calls[0]).is_none());
-    assert_eq!(reads.resolve(keys[0]).map(|(id, _)| id), Some(stale));
-    assert!(reads.operation(stale).is_some());
+    assert!(reads.get(Query::Exact(calls[0])).is_none());
+    assert_eq!(reads.get(Query::Echo(keys[0])).map(Entry::id), Some(stale));
+    assert_eq!(reads.take(stale).map(|entry| entry.id()), Some(stale));
     for call in &calls[1..] {
-        assert!(reads.operation(*call).is_some());
-        reads.queue_resume(*call);
+        assert_eq!(reads.take(*call).map(|entry| entry.id()), Some(*call));
     }
-    for call in &calls[1..] {
-        assert_eq!(reads.pop_resume(), Some(*call));
-    }
-    assert_eq!(reads.pop_resume(), None);
-    reads.clear();
     assert_eq!(reads.files().count(), 0);
-    assert!(reads.resolve(keys[0]).map(|(id, _)| id).is_none());
+    assert!(reads.get(Query::Echo(keys[0])).map(Entry::id).is_none());
     for index in 0..4 {
         assert!(insert(&mut reads, Entry::recv(ids[index], keys[index])).is_ok());
         let occupied = reads
@@ -260,18 +255,77 @@ fn remove_fd_reuses() {
     let mut pending = Pending::try_new().expect("pending fixture");
     let key = NonZeroUsize::MIN;
     let id = pending.reads.find(key, read::Family::Recv).expect("read");
-    let call = pending.reads.resolve(key).expect("read identity").0;
-    pending.reads.queue_resume(call);
     assert_eq!(
         pending.reads.remove_fd(id.fd(), &mut pending.files),
         Ok(Some(key))
     );
-    assert_eq!(pending.reads.pop_resume(), None);
     assert_eq!(
         pending.reads.remove_fd(id.fd(), &mut pending.files),
         Ok(None)
     );
     assert!(insert(&mut pending.reads, Entry::recv(id, key)).is_ok());
+}
+
+#[test]
+fn cancel_queued_receive() {
+    use dope_core::driver::{life::native, route::SLOT_BITS};
+    use dope_kqueue::ring::Slot;
+    use dope_sys::{
+        engine::{
+            Install as _, Port as _, Queue as _,
+            admit::{Guard, Service as _},
+        },
+        io::{
+            Close as _,
+            reactor::{complete::Parts, submit::Target as _},
+        },
+        ring::cqe::{flags::Flags, outcome::Outcome},
+        table::token::{Codec as _, Encoded, host::Context as _},
+    };
+
+    let mut owner = Native::try_new::<1>().expect("kqueue");
+    let ring = &mut owner.ring;
+    let (socket, mut peer) = try_pair().expect("socket pair");
+    ring.install(Slot::ZERO, socket).expect("receive slot");
+    let key = native::Context::read_key(1 << SLOT_BITS).expect("flight");
+    let target = Encoded::<native::Context>::flight(key);
+    let cancel = Encoded::<native::Context>::cancel_key(key);
+    Guard::<native::Context>::recv(
+        ring.try_one().expect("receive vacancy"),
+        Native::physical::<0>().expect("receive slot"),
+        target,
+    );
+    ring.commit().expect("arm receive");
+    for byte in [1, 2] {
+        peer.write_all(&[byte]).expect("ready byte");
+        owner
+            .ring
+            .try_wait(Some(Duration::from_secs(5)))
+            .expect("readable");
+        assert!(owner.receive(target).expect("received byte").is_none());
+        let ring = &mut owner.ring;
+        if byte == 1 {
+            assert_eq!(ring.refresh().expect("retry drained socket").get(), 0);
+            ring.commit().expect("rearm receive");
+        } else {
+            ring.try_one()
+                .expect("cancel vacancy")
+                .cancel::<false>(target, cancel)
+                .expect("cancel queued receive");
+            ring.commit().expect("withdraw receive");
+            let terminal = ring.pop().expect("canceled receive");
+            assert_eq!(
+                terminal.raw.into_parts(),
+                Parts::new(target, Outcome::from_error(Errno::CANCELED), Flags::new(0))
+            );
+        }
+        assert_eq!(
+            ring.try_wait(Some(Duration::MAX)),
+            Err(ready::Fault::Queue(ready::Cause::Timeout(Duration::MAX)))
+        );
+        assert!(ring.pop().is_none());
+    }
+    owner.ring.try_close().expect("quiescent ring");
 }
 
 #[test]
@@ -313,10 +367,46 @@ fn receipts_full() {
 }
 
 #[test]
-fn missing_update_fails() {
-    let mut files = Files::try_new(Layout).expect("file table");
-    let mut poll = Poll::try_new().expect("reactor owner");
-    let id = Id::new(Physical::at::<1>(), -1);
+fn revoke_keeps_replacement() {
+    use dope_kqueue::reactor::ready::delivery::Event as _;
+
+    let Pending {
+        mut files,
+        mut reads,
+        mut poll,
+        mut queue,
+        mut peer,
+    } = Pending::try_new().expect("pending receive");
+    peer.write_all(b"x").expect("ready byte");
+    let budget = quota::Ledger::<()>::new(1);
+    let mut storage = Poll::storage();
+    let event = poll
+        .wait(
+            &mut files,
+            &mut storage,
+            1,
+            Some(Duration::from_secs(5)),
+            &mut budget.lease_up::<()>(1),
+        )
+        .expect("readable")
+        .next()
+        .expect("read event");
+    let key = NonZeroUsize::new(event.data()).expect("read key");
+    let old = reads.get(Query::Echo(key)).expect("read");
+    let file = old.file();
+    let stale = old.id();
+    let next = key.saturating_add(1);
+    Arm::new(&mut files, &mut reads, &mut poll)
+        .try_cancel::<Failure>(key, read::Family::Recv, &mut queue)
+        .expect("retire original");
+    let terminal = Event::try_emit(queue.pop_front().expect("terminal")).expect("canceled");
+    assert_eq!(terminal.key, key);
+    Arm::new(&mut files, &mut reads, &mut poll).recv(
+        next,
+        Physical::at::<1>(),
+        queue.vacant().expect("replacement vacancy"),
+    );
+    let id = Id::new(Physical::at::<0>(), -1);
     files
         .edit()
         .read(id)
@@ -332,7 +422,13 @@ fn missing_update_fails() {
         Err(failure)
     );
     assert_eq!(poll.check(), Err(failure));
-    assert_eq!(files.changes().len(), 1);
+    let mut arm = Arm::new(&mut files, &mut reads, &mut poll);
+    arm.finish(stale);
+    assert_eq!(arm.enable(file, next), read::Enabled::Failed);
+    assert!(reads.get(Query::Echo(key)).is_none());
+    assert_eq!(reads.find(next, read::Family::Recv), Some(file));
+    assert_eq!(files.changes().len(), 2);
+    assert!(queue.is_empty());
 }
 
 #[test]
@@ -347,7 +443,7 @@ fn mixed_error_keeps_edits() {
         .expect("invalid write cell")
         .arm(libc::EV_ADD, NonZeroUsize::MIN);
     let source = quota::Ledger::<()>::new(2);
-    let mut budget = quota::Lease::<()>::reserve_all(&source);
+    let mut budget = source.lease_up::<()>(usize::MAX);
     let mut storage = Poll::storage();
     let failure = Failure::Ready(ready::Cause::Wait(Errno::BAD_DESCRIPTOR));
     assert_eq!(
@@ -364,5 +460,5 @@ fn mixed_error_keeps_edits() {
     );
     assert_eq!(poll.check(), Err(failure));
     assert_eq!(files.changes().len(), 2);
-    assert_eq!(budget.remaining(), 0);
+    assert_eq!(*budget.item(), 0);
 }

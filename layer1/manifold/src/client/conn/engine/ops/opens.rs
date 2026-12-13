@@ -10,11 +10,14 @@ use crate::{
         close::{self, Directive},
         conn::{
             Closing,
-            engine::{self, liveness},
+            engine::{self, liveness, ops::close::Finalize},
         },
         deadline,
     },
-    network::wire::{self, open::Error},
+    network::{
+        conn::slot::types::Access as _,
+        wire::{self, open::Error},
+    },
     service::{
         self,
         bindings::failures::{self, start, start::Sink as _},
@@ -80,8 +83,17 @@ pub(in crate::client::conn::engine) trait Phase<'d, ID: Identity> {
     ) -> Step<'d>;
 }
 
+type Local<'source, 'd, ID, N, E, X, F, C, O> = engine::Bundle<
+    ID,
+    N,
+    &'source mailbox::Domain<'d, <E as env::Spec>::Transport, C, O, ID>,
+    E,
+    X,
+    F,
+>;
+
 impl<'source, 'w, 'd, ID, N, E, X, F, C, O> Phase<'d, ID>
-    for engine::Peers<'w, 'd, ID, N, &'source mailbox::Domain<'d, E::Transport, C, O, ID>, E, X, F>
+    for engine::Peers<'w, 'd, Local<'source, 'd, ID, N, E, X, F, C, O>>
 where
     ID: Identity + 'd,
     E: env::Spec,
@@ -112,14 +124,14 @@ where
                 return;
             };
             let _ = permit.into_parts();
-            let pool = &mut *self.links.pool;
+            let pool = &mut self.links.pool;
             let Ok(mut resident) = pool.slab.access().try_occupied(key.parts()) else {
                 continue;
             };
-            let slot = &mut **resident.get_mut();
-            if slot.state.owner.attempt() == attempt {
+            let (_, (local, _)) = resident.get_mut();
+            if local.owner.attempt() == attempt {
                 Closing::apply(
-                    slot.state.closing.state.get_mut(),
+                    local.closing.state.get_mut(),
                     Directive::reconnect(close::Reason::Local(
                         close::LocalOrigin::OperationCancelled,
                     )),
@@ -141,12 +153,12 @@ where
         let target = drive.target();
         let state = &mut self.state;
         let (conn, cause) = match self.links.open(key, &plan, driver) {
-            open::Attempt::Submitted(slot) => {
-                let conn = slot.key();
+            open::Attempt::Submitted((control, (local, _))) => {
+                let conn = control.fields().key;
                 match state.controller.bind(key, conn) {
                     Ok(()) => {
                         state.liveness.arm_after(
-                            &slot.control,
+                            control,
                             target,
                             deadline::Fixed::Connect,
                             now,
@@ -157,7 +169,7 @@ where
                     }
                     Err(cause) => {
                         Closing::apply(
-                            slot.state.closing.state.get_mut(),
+                            local.closing.state.get_mut(),
                             Directive::reconnect(close::Reason::Transport),
                         );
                         (conn, cause)
@@ -166,23 +178,17 @@ where
             }
             open::Attempt::Deferred(cause) => {
                 if let Err(error) = state.controller.defer(key, plan) {
-                    attempt::Report::<'w, 'd, E::Wire, ID, N, _>::report(
-                        error,
-                        state.controller.reported(key),
-                        &mut state.app,
-                        driver,
-                    );
+                    <_ as Finalize<'w, 'd, Local<'source, 'd, ID, N, E, X, F, C, O>>>::report::<
+                        false,
+                    >(&state.controller, error, &mut state.app, driver);
                 }
                 return cause.into();
             }
             open::Attempt::Failed(error) => {
                 if let Err(cause) = state.controller.reject(key) {
-                    attempt::Report::<'w, 'd, E::Wire, ID, N, _>::report(
-                        cause,
-                        state.controller.reported(key),
-                        &mut state.app,
-                        driver,
-                    );
+                    <_ as Finalize<'w, 'd, Local<'source, 'd, ID, N, E, X, F, C, O>>>::report::<
+                        false,
+                    >(&state.controller, cause, &mut state.app, driver);
                 }
                 return report::<ID, E::Wire, N, F, _>(
                     &mut state.app,
@@ -194,9 +200,9 @@ where
             }
         };
         self.links.pool.pending.bound(conn).wake();
-        attempt::Report::<'w, 'd, E::Wire, ID, N, _>::report(
+        <_ as Finalize<'w, 'd, Local<'source, 'd, ID, N, E, X, F, C, O>>>::report::<false>(
+            &state.controller,
             cause,
-            state.controller.reported(key),
             &mut state.app,
             driver,
         );
@@ -205,7 +211,11 @@ where
 }
 
 impl<'w, 'd, ID, A, E, X, R, I, const N: usize, D, F> Phase<'d, ID>
-    for engine::Peers<'w, 'd, ID, A, service::Pool<'d, ID, E::Transport, R, I, N, D>, E, X, F>
+    for engine::Peers<
+        'w,
+        'd,
+        engine::Bundle<ID, A, service::Pool<'d, ID, E::Transport, R, I, N, D>, E, X, F>,
+    >
 where
     ID: Identity + 'd,
     E: env::Spec,

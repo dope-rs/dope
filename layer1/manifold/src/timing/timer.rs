@@ -38,12 +38,12 @@ impl<'d, ID: Identity> Timer<'d, ID> {
     }
 
     pub(crate) fn poll(&self, now: clock::Moment<'d>) -> task::Poll<()> {
-        let wake = wake::Waker::from(self.ready.target());
+        let wake = wake::Address::from(self.ready.target());
         self.alarm.poll(now, wake)
     }
 
     pub(crate) fn arm(&self, deadline: clock::Deadline<'d>) {
-        let wake = wake::Waker::from(self.ready.target());
+        let wake = wake::Address::from(self.ready.target());
         self.alarm.arm(deadline, wake);
     }
 

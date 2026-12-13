@@ -8,7 +8,12 @@ use dope_core::{
         schedule, settings,
     },
 };
-use dope_core::{client, executor, topology::lending};
+use dope_core::{
+    client,
+    executor::{self, Phase},
+    topology::lending,
+};
+use o3::alloc;
 
 /// Lifecycle digits: install 1, stop 2, finish 3, drop 4, client drop 5, park 6.
 pub struct Observer<'a, const COORDS: usize> {
@@ -17,23 +22,16 @@ pub struct Observer<'a, const COORDS: usize> {
     pub cause: Errno,
 }
 
-impl<'d, const COORDS: usize> executor::raw::Layout<'d> for Observer<'_, COORDS> {
+impl<'d, const COORDS: usize> executor::Observer<'d> for Observer<'_, COORDS> {
     type Scope = Infallible;
-    type ParkPlan = ();
-}
-
-// SAFETY: this fixture owns no routes or native operations. Every lifecycle
-// visit preserves its exact pinned owner and the authority supplied by Runtime.
-unsafe impl<'d, const COORDS: usize> executor::raw::App<'d> for Observer<'_, COORDS> {
-    const ROUTES: settings::Routes = settings::Routes::EMPTY;
     const COORDS: usize = COORDS;
     const PARK: bool = true;
 
-    fn install(app: Pin<&mut Self>, _: life::Install<'_, 'd>) {
-        record(app.events, 1);
+    fn monitor(app: Pin<&Self>) -> Option<&impl executor::Monitor> {
+        Some(app.get_ref())
     }
 
-    fn progress<const STOP: bool>(
+    fn waiting<const STOP: bool>(
         app: Pin<&Self>,
         view: executor::raw::Progress<'_, '_, 'd>,
         waits: Option<&mut schedule::Waits<'d>>,
@@ -47,35 +45,23 @@ unsafe impl<'d, const COORDS: usize> executor::raw::App<'d> for Observer<'_, COO
         ControlFlow::Continue(())
     }
 
-    /// # Safety
-    /// The runtime retains this exact installed owner and its admitted park plan.
-    unsafe fn park<'app, 'driver, 'turn>(
-        app: Pin<&'app mut Self>,
-        _: schedule::Turn<'turn, 'd>,
-        _: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
-    ) where
-        'd: 'driver + 'turn,
-    {
-        if app.events.get() & 0xf != 6 {
-            record(app.events, 6);
-        }
-    }
-
-    fn shutdown(
+    fn finished(
         app: Pin<&mut Self>,
-        _: schedule::Turn<'_, 'd>,
-        _: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
-    ) {
-        record(app.events, 2);
-    }
-
-    fn finish(
-        app: Pin<&mut Self>,
-        _: life::Install<'_, 'd>,
         finish: &mut finish::Finish<'_, 'd, impl Report<Event = crate::common::Reported>>,
     ) {
         record(app.events, 3);
         finish.fail_disarm(app.cause);
+    }
+}
+
+impl<const COORDS: usize> executor::Monitor for Observer<'_, COORDS> {
+    fn record(&self, phase: Phase) {
+        match phase {
+            Phase::Installed => record(self.events, 1),
+            Phase::Stopping => record(self.events, 2),
+            Phase::Parked if self.events.get() & 0xf != 6 => record(self.events, 6),
+            _ => {}
+        }
     }
 }
 
@@ -85,9 +71,7 @@ impl<const COORDS: usize> Drop for Observer<'_, COORDS> {
     }
 }
 
-// SAFETY: after quiescence the observer retains only its borrowed Cell and
-// exact error value; neither it nor its client submits native cleanup work.
-unsafe impl<'d> lending::raw::Resume<'d> for Observer<'_, 0> {}
+impl<'d> lending::Resume<'d> for Observer<'_, 0> {}
 
 pub struct Client<'app, 'd: 'app, 'a>(client::Bound<'app, 'd, Observer<'a, 0>, &'a Cell<u64>>);
 
@@ -120,6 +104,68 @@ pub struct Child<'state, 'app, 'd: 'app, 'a> {
     #[dispatcher(state)]
     pub client: Pin<&'state Client<'app, 'd, 'a>>,
 }
+
+pub struct Restore<'a> {
+    pub owner: Observer<'a, 0>,
+    pub failure: executor::raw::ParkError,
+}
+
+impl<'d, 'a> lending::Root<'d> for Restore<'a> {
+    type Provider = Observer<'a, 0>;
+
+    fn provider(self: Pin<&Self>) -> Pin<&Self::Provider> {
+        Pin::new(&self.get_ref().owner)
+    }
+}
+
+impl<'d> executor::raw::Layout<'d> for Restore<'_> {
+    type Scope = Infallible;
+    type ParkPlan = executor::raw::Flat;
+}
+
+// SAFETY: the sole leaf is always the same pinned observer. Both late censuses fail before traversal.
+unsafe impl<'d> executor::raw::App<'d> for Restore<'_> {
+    type Access = ();
+    const ROUTES: settings::Routes = settings::Routes::EMPTY;
+    const PARK: bool = true;
+
+    fn child<'i>(app: Pin<&mut Self>) -> Option<Pin<&mut (impl executor::raw::App<'d> + 'i)>>
+    where
+        Self: 'i,
+    {
+        Some(Pin::new(&mut app.get_mut().owner))
+    }
+
+    fn census(app: Pin<&Self>, counts: &mut executor::raw::Census) -> Result<(), alloc::Overflow> {
+        let events = app.owner.events;
+        let prior = events.get();
+        record(events, 7);
+        if prior == 0x11 {
+            return executor::raw::App::census(Pin::new(&app.owner), counts);
+        }
+        assert_eq!(prior & 0xff, 0x34);
+        match app.failure {
+            executor::raw::ParkError::Overflow => Err(alloc::Overflow),
+            executor::raw::ParkError::Excess(_) => {
+                for _ in 0..=schedule::LIMIT {
+                    counts.coordinate()?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn finish(
+        app: Pin<&mut Self>,
+        install: life::Install<'_, 'd>,
+        finish: &mut finish::Finish<'_, 'd, impl Report<Event = crate::common::Reported>>,
+    ) {
+        assert!(finish.is_forced());
+        executor::raw::App::finish(Pin::new(&mut app.get_mut().owner), install, finish);
+    }
+}
+
+impl<'d> lending::Resume<'d> for Restore<'_> {}
 
 pub struct Output<'a>(pub &'a Cell<bool>);
 

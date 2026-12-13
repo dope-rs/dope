@@ -24,7 +24,7 @@ mod receive;
 pub use receive::Receive;
 
 type Packet<'turn, 'd, const ID: u8 = 0> =
-    packet::Packet<'turn, 'd, Received<'d, provided::raw::Paid<Path<ID>>>>;
+    provided::raw::Turn<'turn, 'd, Received<'d, provided::raw::Paid<Path<ID>>>, packet::Dispatch>;
 type Retained<'d, const ID: u8 = 0> =
     <Shared<'d, provided::raw::Paid<Path<ID>>> as Frozen<'d>>::Account;
 

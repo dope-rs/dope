@@ -1,10 +1,7 @@
 use {
     crate::common::manifold::client::{
         Report,
-        send::{
-            Profile,
-            requests::{self, Requests},
-        },
+        send::{Profile, requests::Requests},
     },
     dope_core::{
         driver::route::{Id, lease::Claim},
@@ -18,12 +15,12 @@ use {
         peer,
         signals::{Gate, Progress as _},
     },
-    o3::depot::queue::pool::fair,
+    o3::depot::queue::pool::{Plan, fair},
     std::{array, cell::Cell, net::Ipv4Addr, rc::Rc, time::Duration},
 };
 pub mod common;
-use dope_test::fibers::Reach as _;
 use dope_test::harness::Executor;
+use dope_test::turn::Reach as _;
 
 #[test]
 fn credit_grants_source() {
@@ -47,7 +44,6 @@ fn credit_grants_source() {
     let mut peers: Option<[peer::Stream<'static>; 4]> = None;
     let conn = Gate::new();
     let moved = Gate::new();
-    let order = Rc::new(Trace::new());
     let admitted = Rc::new(Trace::new());
     let next = Rc::new(Cell::new(0));
     let sent = Gate::new();
@@ -67,48 +63,45 @@ fn credit_grants_source() {
                     .expect("attempt slot")
                     .start(index as u64, target)
             });
-            let app = audit.case(requests::Lane {
-                requests: Requests {
-                    pending: fair::Lanes::try_new(
-                        fair::Plan::new(4, 4).expect("request lanes"),
-                        &core.driver().regions().0,
-                    )
-                    .expect("source storage"),
-                    assigned: Default::default(),
-                    peers: [None; 4],
-                    next: next.clone(),
-                    order: order.clone(),
-                    admitted: admitted.clone(),
-                },
+            let app = audit.case(Requests {
+                pending: fair::Lanes::try_new(
+                    Plan::fair(4, 4).expect("request lanes"),
+                    &core.driver().regions().0,
+                )
+                .expect("source storage"),
+                assigned: Default::default(),
+                peers: [None; 4],
+                next: next.clone(),
+                admitted: admitted.clone(),
                 conn: conn.clone(),
                 moved: moved.clone(),
                 sent: sent.clone(),
             });
-            let native =
-                engine::Machine::<_, _, _, Bundle<Tcp, Identity, Profile<2000>>, _, _>::prepare(
-                    Identity,
-                    ((), failures::Root, app),
-                    source,
-                    side::Disabled,
-                    (
-                        side::Capacities::standard(Capacity::fixed::<4>()),
-                        egress::Config::shared(egress::Credit::fixed::<3, 10>()),
-                        None,
-                    ),
-                    Claim::new(common::route(seed).split().1).0,
-                    core.driver(),
-                )
-                .expect("install client");
+            let native = engine::Machine::<
+                engine::Bundle<_, _, _, Bundle<Tcp, Identity, Profile<2000>>>,
+            >::prepare(
+                Identity,
+                ((), failures::Root, app),
+                source,
+                side::Disabled,
+                (
+                    side::Capacities::standard(Capacity::fixed::<4>()),
+                    egress::Config::shared(egress::Credit::fixed::<3, 10>()),
+                    None,
+                ),
+                Claim::new(common::route(seed).split().1).0,
+                core.driver(),
+            )
+            .expect("install client");
 
             PROPAGATE
                 .run(core, native, Duration::from_secs(2), |app| {
                     app.reach(&conn, 4);
-                    let peers = peers.insert(array::from_fn(|index| {
-                        servers[index]
-                            .accept_for(GUARD)
-                            .expect("accept peer")
-                            .expect("connected peer")
-                    }));
+                    let peers = peers.insert(
+                        servers
+                            .each_ref()
+                            .map(|server| server.accept_in(Some(GUARD)).expect("accept peer")),
+                    );
                     for peer in peers.iter() {
                         peer.set_nodelay(true).expect("TCP_NODELAY");
                         peer.read_wait(Some(GUARD)).expect("read deadline");
@@ -116,12 +109,8 @@ fn credit_grants_source() {
                     }
                     app.reach(&moved, 4);
                     app.reach(&sent, 4);
-                    for (&(address, marker), &length) in admitted
-                        .values()
-                        .expect("admitted requests")
-                        .iter()
-                        .zip(order.values().expect("request order").iter())
-                    {
+                    let requests = admitted.values().expect("admitted requests");
+                    for &(address, marker, length) in &*requests {
                         let peer = &peers[addrs
                             .iter()
                             .position(|expected| *expected == address)
@@ -138,10 +127,12 @@ fn credit_grants_source() {
             }
         },
     );
-    assert!(matches!(audit.faults.values().as_deref(), Ok([])));
-    assert_eq!(audit.cancelled.get(), Some(0));
+    audit.assert_idle();
     assert_eq!(next.get(), 4);
     assert_eq!(moved.hits(), 4);
     assert_eq!(sent.hits(), 4);
     assert_eq!(admitted.values().expect("admitted requests").len(), 4);
+    for peer in peers.expect("connected peers") {
+        assert_eq!(peer.read(&mut [0]).expect("request EOF"), 0);
+    }
 }

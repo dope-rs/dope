@@ -1,43 +1,41 @@
 use dope_core::driver::settings::Config;
+use dope_core::executor::root::Runner as _;
 pub mod common;
-
-use std::{
-    fs::{File, OpenOptions, read_dir, remove_file, write},
-    io::{Seek as _, SeekFrom},
-    mem::MaybeUninit,
-    os::fd::AsFd as _,
-    path::Path,
-    time::Duration,
-};
-use {dope_core::dope_sys::io::reactor::event::Reclaimed, o3::base::num::Epoch};
 
 use dope_core::{
     Errno,
+    dope_sys::io::reactor::event::Reclaimed,
     driver::{
-        self,
-        route::{KeyTag, Target, indices::SlotIndex},
+        route::{KeyTag, indices::SlotIndex},
         settings::QueueLayout,
     },
-    executor::session::PROPAGATE,
+    executor::session::{PROPAGATE, Permit},
     io::fs::{
-        self,
+        self, Submit,
         open::{Access, Creation, Options},
         path,
     },
 };
 use dope_test::harness::{Executor, support::file::Directory};
 use dope_test::reclaim::Events;
-use o3::buffer::bytes::bounded;
+use std::{
+    array,
+    cell::Cell,
+    fs::{File, OpenOptions, read_dir, remove_file, write},
+    io::{Seek as _, SeekFrom},
+    iter,
+    os::fd::AsFd as _,
+    time::Duration,
+};
 
-use crate::common::{driver::Native as _, file::Identity, rt::profile};
+use crate::common::{
+    driver::Native as _,
+    file::{Buffer, Identity, Opened, Read, Synced},
+    wake::Seen,
+};
+use dope_test::setup::{profile, support::Targets as _};
 
 type Route = KeyTag<7>;
-
-fn target<'d>(driver: driver::Reference<'d>, n: u16) -> Target<'d, Route> {
-    driver
-        .targets::<Route>()
-        .bind(SlotIndex::from(n), Epoch::INITIAL)
-}
 
 #[test]
 fn file_metadata() {
@@ -45,12 +43,7 @@ fn file_metadata() {
 
     use dope_sys::io::file::File as _;
 
-    let root = Directory::try_with(
-        Path::new(env!("CARGO_TARGET_TMPDIR")),
-        "file_metadata",
-        Result::unwrap,
-    )
-    .expect("temporary directory");
+    let root = Directory::try_new("file_metadata", Result::unwrap).expect("temporary directory");
     let target = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -91,16 +84,9 @@ fn file_metadata() {
 
 #[test]
 fn sync_completes() {
-    use fs::raw::Submit;
-
     use dope_core::dope_sys::io::file::Sync;
 
-    let tmp = Directory::try_with(
-        Path::new(env!("CARGO_TARGET_TMPDIR")),
-        "data_sync",
-        Result::unwrap,
-    )
-    .expect("temporary directory");
+    let tmp = Directory::try_new("data_sync", Result::unwrap).expect("temporary directory");
     let path = tmp.path().join("data");
     write(&path, b"durable").expect("fixture data");
     let file = OpenOptions::new()
@@ -108,19 +94,16 @@ fn sync_completes() {
         .open(path)
         .expect("open writable file");
 
-    use common::{file::Synced, wake::Seen};
-    use std::cell::Cell;
-
+    let mut reports = Events::default();
     Executor((), Config::for_profile::<profile::Datagram<2, 8>>())
-        .try_clean(|core, _: &mut (), _| {
+        .try_run(&mut reports, |core, _: &mut (), _| {
             let driver = core.driver();
-            let target = target(driver.driver_ref(), 2);
+            let scope = driver.driver_ref();
+            let target = scope.tuned_target::<Route>(SlotIndex::fixed::<2>());
             let slots = driver.try_slots::<Route, 1>().expect("flight slots");
-            // SAFETY: the file is borrowed by the concrete installed owner until
-            // native completion and final quiescence.
-            let flight =
-                unsafe { Submit::new(&slots).try_sync(driver, file.as_fd(), Sync::Data, target) }
-                    .expect("retained fixture");
+            let flight = Submit::new(&slots, Permit::driver(scope))
+                .try_sync_ref(driver, file.as_fd(), Sync::Data, target)
+                .expect("retained fixture");
             drop(flight);
             let result = Cell::new(None);
             let count = Cell::new(0);
@@ -129,14 +112,13 @@ fn sync_completes() {
                 .run(
                     core,
                     Synced {
-                        file: file.as_fd(),
                         target: target.operation(),
                         result: &result,
                         count: &count,
                     },
                     (),
                     |app| {
-                        app.drive(Duration::from_secs(1), Seen::new(&count, 1))
+                        app.run_turns(Duration::from_secs(1), Seen::new(&count, 1))
                             .expect("file sync");
                         assert_eq!(result.take(), Some(Ok(())));
                     },
@@ -144,18 +126,12 @@ fn sync_completes() {
                 .expect("file sync owner retirement");
         })
         .expect("native retirement");
+    reports.assert_empty();
 }
 
 #[test]
 fn read_at_completes() {
-    use fs::raw::Submit;
-
-    let tmp = Directory::try_with(
-        Path::new(env!("CARGO_TARGET_TMPDIR")),
-        "bounded_read",
-        Result::unwrap,
-    )
-    .expect("temporary directory");
+    let tmp = Directory::try_new("bounded_read", Result::unwrap).expect("temporary directory");
     let path = tmp.path().join("data");
     write(&path, b"abcdefghij").expect("fixture data");
     let mut file = File::open(&path).expect("readable file");
@@ -164,15 +140,14 @@ fn read_at_completes() {
         .write(true)
         .open(&path)
         .expect("write only file");
-    let mut output = [MaybeUninit::new(0xa5); 8];
-    let mut reports = Events(Vec::new());
-
-    use common::{file::Read, wake::Seen};
-    use std::cell::Cell;
-
+    let mut outputs = [(); 3].map(|()| Buffer::<7, 1>::try_output().expect("bounded output"));
+    let mut reports = Events::default();
     Executor((), Config::for_profile::<profile::Datagram<2, 8>>())
         .try_run(&mut reports, |core, _: &mut (), _| {
-            for (fd, offset, expected) in [
+            let scope = core.driver_ref();
+            let target = scope.tuned_target::<Route>(SlotIndex::fixed::<3>());
+            let permit = Permit::driver(scope);
+            for ((fd, offset, expected), output) in [
                 (file.as_fd(), fs::Offset::fixed::<7>(), Ok(3)),
                 (file.as_fd(), fs::Offset::fixed::<10>(), Ok(0)),
                 (
@@ -180,23 +155,15 @@ fn read_at_completes() {
                     fs::Offset::fixed::<0>(),
                     Err(Errno::BAD_DESCRIPTOR),
                 ),
-            ] {
-                output.fill(MaybeUninit::new(0xa5));
+            ]
+            .into_iter()
+            .zip(&mut outputs)
+            {
                 let driver = core.driver();
-                let target = target(driver.driver_ref(), 3);
                 let slots = driver.try_slots::<Route, 1>().expect("flight slots");
-                // SAFETY: the exact descriptor and exclusive output are retained
-                // by the installed Read until native completion and quiescence.
-                let flight = unsafe {
-                    Submit::new(&slots).try_read_at(
-                        driver,
-                        fd,
-                        bounded::Value::try_from(&mut output[1..7]).expect("bounded output"),
-                        offset,
-                        target,
-                    )
-                }
-                .expect("read admission");
+                let flight = Submit::new(&slots, permit)
+                    .try_read_ref(driver, fd, output.suffix(), offset, target)
+                    .expect("read admission");
                 drop(flight);
                 let result = Cell::new(None);
                 let count = Cell::new(0);
@@ -205,15 +172,13 @@ fn read_at_completes() {
                     .run(
                         core,
                         Read {
-                            file: fd,
-                            output: &mut output,
                             target: target.operation(),
                             result: &result,
                             count: &count,
                         },
                         (),
                         |app| {
-                            app.drive(Duration::from_secs(1), Seen::new(&count, 1))
+                            app.run_turns(Duration::from_secs(1), Seen::new(&count, 1))
                                 .expect("file read");
                             assert_eq!(
                                 result
@@ -225,55 +190,42 @@ fn read_at_completes() {
                         },
                     )
                     .expect("file read owner retirement");
-                // SAFETY: every byte was initialized before submission, including sentinels.
-                let output = unsafe { output.assume_init_ref() };
-                if expected == Ok(3) {
-                    assert_eq!(output, b"\xa5hij\xa5\xa5\xa5\xa5");
-                } else {
-                    assert_eq!(output, &[0xa5; 8]);
-                }
             }
         })
         .expect("native retirement");
-    let reports = reports.0;
-    assert!(reports.is_empty(), "unexpected reclamation: {reports:?}");
+    let expected = [b"\xa5hij\xa5\xa5\xa5", &[0xa5; 7], &[0xa5; 7]];
+    for (output, expected) in outputs.into_iter().zip(expected) {
+        assert_eq!(output.into_lease().item_mut().backing_mut(), expected);
+    }
+    reports.assert_empty();
     assert_eq!(file.stream_position().expect("current position"), 4);
 }
 
 #[test]
 fn finish_drains_reads() {
-    use fs::raw::Submit;
-
-    let tmp = Directory::try_with(
-        Path::new(env!("CARGO_TARGET_TMPDIR")),
-        "read_quiescence",
-        Result::unwrap,
-    )
-    .expect("temporary directory");
+    let tmp = Directory::try_new("read_quiescence", Result::unwrap).expect("temporary directory");
     let path = tmp.path().join("data");
     write(&path, b"retained").expect("fixture data");
     let file = File::open(path).expect("readable file");
-    let mut output = [MaybeUninit::uninit(); 8];
+    let mut output = Buffer::<8, 0>::try_output().expect("bounded output");
     let mut reports = Events(Vec::new());
 
     Executor((), Config::for_profile::<profile::Datagram<2, 8>>())
         .try_run(&mut reports, |core, _: &mut (), _| {
             {
                 let driver = core.driver();
-                let target = target(driver.driver_ref(), 4);
+                let scope = driver.driver_ref();
+                let target = scope.tuned_target::<Route>(SlotIndex::fixed::<4>());
                 let slots = driver.try_slots::<Route, 1>().expect("flight slots");
-                // SAFETY: the descriptor and exclusive output outlive this scope
-                // and its quiescence; this deliberately abandons normal delivery.
-                let flight = unsafe {
-                    Submit::new(&slots).try_read_at(
+                let flight = Submit::new(&slots, Permit::driver(scope))
+                    .try_read_ref(
                         driver,
                         file.as_fd(),
-                        bounded::Value::try_from(output.as_mut_slice()).expect("bounded output"),
+                        output.suffix(),
                         fs::Offset::fixed::<0>(),
                         target,
                     )
-                }
-                .expect("read admission");
+                    .expect("read admission");
                 drop(flight);
             };
             core.quiesce();
@@ -286,8 +238,7 @@ fn finish_drains_reads() {
             result: Ok(len), ..
         } => {
             assert_eq!(len.into_raw(), 8);
-            // SAFETY: the retired successful read initialized all eight bytes.
-            assert_eq!(unsafe { output.assume_init_ref() }, b"retained");
+            assert_eq!(output.into_lease().item_mut().backing_mut(), b"retained");
         }
         Reclaimed::Read {
             result: Err(errno), ..
@@ -298,41 +249,35 @@ fn finish_drains_reads() {
 
 #[test]
 fn creates_component() {
-    use fs::raw::Submit;
-
-    let root = Directory::try_with(
-        Path::new(env!("CARGO_TARGET_TMPDIR")),
-        "component_create",
-        Result::unwrap,
-    )
-    .expect("temporary directory");
+    let root = Directory::try_new("component_create", Result::unwrap).expect("temporary directory");
     let dir = (fs::Dir::open(root.path())).expect("directory capability");
-    let name = format!("{}.gz", "x".repeat(252));
+    let mut name = String::with_capacity(255);
+    name.extend(iter::repeat_n('x', 252));
+    name.push_str(".gz");
     let part = (path::Component::parse_os(name[..252].as_ref())).expect("bounded component");
     let suffix = path::Component::parse_os(".gz".as_ref()).expect("suffix");
-    let request = fs::raw::OpenRequest::new(
+    let request = fs::OpenRequest::new(
         dir.confine(part.try_concat(suffix).expect("component allocation"))
             .expect("directory retain"),
         Options::new(Access::ReadWrite).creation(Creation::Exclusive),
     );
-    let existing = fs::raw::OpenRequest::new(
+    let existing = fs::OpenRequest::new(
         dir.confine_name(path::Component::parse_os(name.as_ref()).expect("component"))
             .expect("confined path"),
         Options::new(Access::Read),
     );
 
-    use common::{file::Opened, wake::Seen};
-    use std::cell::Cell;
-
+    let mut reports = Events::default();
     Executor((), Config::for_profile::<profile::Datagram<2, 8>>())
-        .try_clean(|core, _: &mut (), _| {
+        .try_run(&mut reports, |core, _: &mut (), _| {
+            let scope = core.driver_ref();
+            let permit = Permit::driver(scope);
             for (attempt, request) in [&request, &request, &existing].into_iter().enumerate() {
                 let driver = core.driver();
-                let target = target(driver.driver_ref(), attempt as u16 + 1);
+                let target = scope.tuned_target::<Route>(SlotIndex::from(attempt as u16 + 1));
                 let slots = driver.try_slots::<Route, 1>().expect("flight slots");
-                // SAFETY: the exact request is borrowed by the installed Opened
-                // until native completion and final quiescence.
-                let flight = unsafe { Submit::new(&slots).try_open(driver, request, target) }
+                let flight = Submit::new(&slots, permit)
+                    .try_open_ref(driver, request, target)
                     .expect("retained fixture");
                 drop(flight);
                 let result = Cell::new(None);
@@ -342,14 +287,13 @@ fn creates_component() {
                     .run(
                         core,
                         Opened {
-                            request,
                             target: target.operation(),
                             result: &result,
                             count: &count,
                         },
                         (),
                         |app| {
-                            app.drive(Duration::from_secs(1), Seen::new(&count, 1))
+                            app.run_turns(Duration::from_secs(1), Seen::new(&count, 1))
                                 .expect("file creation");
                             match result.take().expect("file open completion") {
                                 Ok(file) => {
@@ -370,79 +314,74 @@ fn creates_component() {
             }
         })
         .expect("native retirement");
+    reports.assert_empty();
 }
 
 #[test]
 fn finish_drains_opens() {
-    use fs::raw::Submit;
+    let config = Config::for_profile::<profile::Datagram<2, 8>>();
+    drain::<1>(config);
+    drain::<192>(config.with_queues(QueueLayout::fixed::<256, 256>()));
+}
 
-    const OPEN_COUNT: usize = 192;
-
-    let root = Directory::try_with(
-        Path::new(env!("CARGO_TARGET_TMPDIR")),
-        "quiescence_cq_overflow",
-        Result::unwrap,
-    )
-    .expect("temporary directory");
-    let dir = (fs::Dir::open(root.path())).expect("directory capability");
-    let mut requests = Vec::with_capacity(OPEN_COUNT);
-    let mut reports = Events(Vec::new());
-
-    for index in 0..OPEN_COUNT {
-        let name = format!("opened-{index}");
-        let name = (path::Component::parse_os(name.as_ref())).expect("component");
-        let path = (dir.confine_name(name)).expect("confined path allocation");
-        requests.push(fs::raw::OpenRequest::new(
+fn drain<const N: usize>(config: Config) {
+    let root =
+        Directory::try_new("quiescence_cq_overflow", Result::unwrap).expect("temporary directory");
+    let dir = fs::Dir::open(root.path()).expect("directory capability");
+    let requests: [_; N] = array::from_fn(|index| {
+        let suffix;
+        let name: &str = if N == 1 {
+            "opened"
+        } else {
+            suffix = format!("opened-{index}");
+            &suffix
+        };
+        let name = path::Component::parse_os(name.as_ref()).expect("component");
+        let path = dir.confine_name(name).expect("confined path allocation");
+        fs::OpenRequest::new(
             path,
             Options::new(Access::ReadWrite).creation(Creation::Exclusive),
-        ));
-    }
-
-    Executor(
-        (),
-        Config::for_profile::<profile::Datagram<2, 8>>()
-            .with_queues(QueueLayout::fixed::<256, 256>()),
-    )
-    .try_run(&mut reports, |core, _: &mut (), _| {
-        {
+        )
+    });
+    let mut reports = Events::default();
+    Executor((), config)
+        .try_run(&mut reports, |core, _: &mut (), _| {
             let (_, driver, schedule) = core.split();
             let mut turn = schedule.begin();
+            let scope = driver.driver_ref();
+            let permit = Permit::driver(scope);
+            let local = driver.context();
             for (index, request) in requests.iter().enumerate() {
-                let owner = target(driver.driver_ref(), index as u16);
-                let local = driver.context();
+                let owner = scope.tuned_target::<Route>(SlotIndex::from(index as u16));
                 let slots = local.try_slots::<Route, 1>().expect("flight slots");
-                // SAFETY: the backing owner outlives the runtime scope and its final
-                // quiescence, including assertion failure and early-return paths.
-                let flight = unsafe { Submit::new(&slots).try_open(local, request, owner) }
+                let flight = Submit::new(&slots, permit)
+                    .try_open_ref(local, request, owner)
                     .expect("retained fixture");
                 drop(flight);
             }
-            assert!(
-                driver
-                    .wait(turn.reactor(), Some(Duration::from_secs(1)))
-                    .is_ok()
-            );
-        };
-        core.quiesce();
-    })
-    .expect("native retirement");
-    let reports = reports.0;
-    assert_eq!(reports.len(), OPEN_COUNT);
-    let mut echoes = Vec::with_capacity(OPEN_COUNT);
+            driver
+                .wait(turn.reactor(), Some(Duration::from_secs(1)))
+                .expect("open completion");
+            if N > 1 {
+                core.quiesce();
+            }
+        })
+        .expect("native retirement");
+    assert_eq!(reports.0.len(), N);
+    let mut echoes = [None; N];
     let mut opened = 0;
-    for event in reports {
-        let (echo, result, close) = match event {
-            Reclaimed::Open {
-                echo,
-                result,
-                close,
-                ..
-            } => Some((echo, result, close)),
-            _ => None,
-        }
-        .expect("every reclaimed operation is a submitted open");
-        assert!(!echoes.contains(&echo), "each open retires exactly once");
-        echoes.push(echo);
+    for (index, event) in reports.0.into_iter().enumerate() {
+        let Reclaimed::Open {
+            echo,
+            result,
+            close,
+            ..
+        } = event
+        else {
+            panic!("unexpected retirement {event:?}");
+        };
+        assert!(!echoes[..index].contains(&Some(echo)), "duplicate open");
+        echoes[index] = Some(echo);
         match result {
             Ok(()) => {
                 assert_eq!(close, Some(Ok(())), "close each opened descriptor");
@@ -454,73 +393,21 @@ fn finish_drains_opens() {
             }
         }
     }
-
-    let entries = read_dir(root.path());
-    let entries = (entries).expect("required fixture outcome");
+    assert!(opened > 0);
+    if N == 1 {
+        let file = Identity::try_new(&root.path().join("opened")).expect("opened file");
+        assert!(!file.has_fd());
+        return;
+    }
+    let live: Vec<_> = Identity::open().collect();
     let mut created = 0;
-    for entry in entries {
-        let path = entry.expect("required fixture outcome").path();
+    for entry in read_dir(root.path()).expect("created entries") {
+        let path = entry.expect("created file").path();
         let identity = Identity::try_new(&path).expect("descriptor fixture");
-        assert!(!identity.has_fd(), "{path:?}");
+        assert!(!live.contains(&identity), "{path:?}");
         created += 1;
     }
-    assert!(created > 0);
     assert_eq!(created, opened);
-}
-
-#[test]
-fn reaps_unobserved_open() {
-    use fs::raw::Submit;
-
-    let root = Directory::try_with(
-        Path::new(env!("CARGO_TARGET_TMPDIR")),
-        "unobserved_open_quiescence",
-        Result::unwrap,
-    )
-    .expect("temporary directory");
-    let opened = root.path().join("opened");
-    let dir = (fs::Dir::open(root.path())).expect("directory capability");
-    let name = (path::Component::parse_os("opened".as_ref())).expect("component");
-    let path = (dir.confine_name(name)).expect("confined path allocation");
-    let request = fs::raw::OpenRequest::new(
-        path,
-        Options::new(Access::ReadWrite).creation(Creation::Exclusive),
-    );
-    let mut reports = Events(Vec::new());
-
-    Executor((), Config::for_profile::<profile::Datagram<2, 8>>())
-        .try_run(&mut reports, |core, _: &mut (), _| {
-            let (_, driver, schedule) = core.split();
-            let mut turn = schedule.begin();
-            let owner = target(driver.driver_ref(), 0);
-            let local = driver.context();
-            let slots = local.try_slots::<Route, 1>().expect("flight slots");
-            // SAFETY: request remains owned outside this generation until native retirement.
-            let flight = unsafe { Submit::new(&slots).try_open(local, &request, owner) }
-                .expect("retained fixture");
-            drop(flight);
-            assert!(
-                driver
-                    .wait(turn.reactor(), Some(Duration::from_secs(1)))
-                    .is_ok()
-            );
-        })
-        .expect("native retirement");
-    let reports = reports.0;
-    assert!(
-        matches!(
-            reports.as_slice(),
-            [Reclaimed::Open {
-                result: Ok(()),
-                close: Some(Ok(())),
-                ..
-            }]
-        ),
-        "the completed open must report successful descriptor cleanup: {reports:?}"
-    );
-
-    let identity = Identity::try_new(&opened).expect("descriptor fixture");
-    assert!(!identity.has_fd(), "{opened:?}");
 }
 
 #[test]

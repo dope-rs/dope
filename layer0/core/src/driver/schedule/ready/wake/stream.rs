@@ -1,5 +1,6 @@
-use std::{cell::Cell, marker, mem::MaybeUninit, num::NonZero, ops::ControlFlow};
+use std::{cell::Cell, marker, num::NonZero, ops::ControlFlow};
 
+use dope_sys::io::socket::addr;
 use o3::{
     alloc::{self, tail},
     base::num::{Epoch, Step as _},
@@ -7,14 +8,22 @@ use o3::{
 
 use crate::driver::{
     self, receive, route,
-    schedule::ready::{self, Arena, Capacity, DispatchKey, DynamicIndex, Stale, state},
+    schedule::ready::{self, Arena, Capacity, DispatchKey, DynamicIndex, Stale},
     settings,
 };
+use crate::io::socket;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Root {
+    Free(ready::Generation),
+    Dispatch(ready::Generation),
+    Retired,
+}
 
 pub(in crate::driver::schedule::ready) struct Row {
     epoch: Cell<Epoch>,
     meta: Cell<u64>,
-    root: state::State,
+    root: Cell<Root>,
 }
 
 impl Row {
@@ -26,7 +35,7 @@ impl Row {
         Self {
             epoch: Cell::new(Epoch::INITIAL),
             meta: Cell::new(Self::FRESH),
-            root: state::State::new(ready::Generation::INITIAL, ready::Kind::Free),
+            root: Cell::new(Root::Free(ready::Generation::INITIAL)),
         }
     }
 
@@ -46,24 +55,20 @@ impl Row {
     }
 
     fn root(&self) -> Option<ready::Generation> {
-        match self.root.kind() {
-            ready::Kind::Free => self.root.set_kind(ready::Kind::Dispatch),
-            ready::Kind::Dispatch => {}
-            ready::Kind::Retired => return None,
-            _ => unreachable!("streamroot"),
+        match self.root.get() {
+            Root::Free(epoch) => {
+                self.root.set(Root::Dispatch(epoch));
+                Some(epoch)
+            }
+            Root::Dispatch(epoch) => Some(epoch),
+            Root::Retired => None,
         }
-        Some(self.root.generation())
     }
 
     fn retire_root(&self) {
-        if self.root.kind() != ready::Kind::Dispatch {
-            return;
-        }
-        if let Some(epoch) = self.root.generation().next() {
-            self.root.set_epoch(epoch);
-            self.root.set_kind(ready::Kind::Free);
-        } else {
-            self.root.set_kind(ready::Kind::Retired);
+        if let Root::Dispatch(epoch) = self.root.get() {
+            self.root
+                .set(epoch.next().map_or(Root::Retired, Root::Free));
         }
     }
 
@@ -95,7 +100,7 @@ pub(in crate::driver::schedule::ready) struct Table {
 
 struct Layout {
     base: u32,
-    ends: [u32; route::CAPACITY],
+    ends: [u32; route::Id::COUNT],
 }
 
 impl Table {
@@ -134,9 +139,8 @@ impl Table {
     }
 
     pub(in crate::driver::schedule::ready) fn is_root(&self, key: ready::Stored) -> bool {
-        self.at(key.dense()).is_some_and(|row| {
-            row.root.kind() == ready::Kind::Dispatch && row.root.generation() == key.epoch()
-        })
+        self.at(key.dense())
+            .is_some_and(|row| row.root.get() == Root::Dispatch(key.epoch()))
     }
 }
 
@@ -187,7 +191,20 @@ impl<'d, Tag: route::App> Range<'d, Tag> {
         self.rows.len()
     }
 
-    pub(crate) fn admit(self, target: route::Operation<'d, Tag>) -> Result<Vacant<'d>, Error> {
+    pub(crate) fn try_accept(
+        self,
+        target: route::Operation<'d, Tag>,
+        listener: &socket::raw::Listener<'d, Tag>,
+        peer: addr::Output<'_>,
+    ) -> Result<(Lease<'d>, socket::raw::Accepted), socket::raw::AcceptError> {
+        let vacant = self
+            .admit(target)
+            .map_err(socket::raw::AcceptError::Ready)?;
+        let socket = listener.try_tuned(peer)?;
+        Ok((vacant.install(), socket))
+    }
+
+    fn admit(self, target: route::Operation<'d, Tag>) -> Result<Vacant<'d>, Error> {
         let token = target.into_token();
         let slot = token.slot().raw();
         let driver = self.driver;
@@ -242,18 +259,12 @@ pub struct Lease<'d> {
     root: Option<DispatchKey<'d, true>>,
 }
 
-pub(crate) struct Vacant<'d> {
+struct Vacant<'d> {
     target: Target<'d>,
     meta: u64,
 }
 
 impl<'d> Vacant<'d> {
-    /// # Safety
-    /// No code may modify this row between admission and publication.
-    pub(crate) unsafe fn publish(self) -> Lease<'d> {
-        self.install()
-    }
-
     fn install(self) -> Lease<'d> {
         let target = self.target;
         target.row.epoch.set(target.epoch);
@@ -274,19 +285,10 @@ impl<'d> Lease<'d> {
         self.target
     }
 
-    /// Admits a task root that wakes this lease's existing ready index.
+    /// Admits a node root that wakes this lease's existing ready index.
     pub fn try_root(&mut self) -> Result<ready::Target<'d>, Capacity> {
         let key = self.try_key()?;
         Ok(ready::Target::new(self.target.driver, key))
-    }
-
-    pub(crate) fn try_root_in(
-        &mut self,
-        place: &mut MaybeUninit<ready::Target<'d>>,
-    ) -> Result<(), Capacity> {
-        let key = self.try_key()?;
-        place.write(ready::Target::new(self.target.driver, key));
-        Ok(())
     }
 
     fn try_key(&mut self) -> Result<ready::Key<'d>, Capacity> {

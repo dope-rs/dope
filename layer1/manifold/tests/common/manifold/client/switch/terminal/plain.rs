@@ -3,7 +3,7 @@ use dope_manifold::network::conn::egress::{self, metadata::Queue};
 use dope_net::link::egress::data;
 use o3::buffer::storage::Shared;
 use o3::mem::slot;
-use std::{cell::Cell, num::NonZero, rc::Rc};
+use std::{cell::Cell, num::NonZero, rc::Rc, task::Poll};
 
 use dope_core::{
     driver::{
@@ -111,7 +111,7 @@ pub enum Event {
 
 pub trait Behavior<'d> {
     type Requests: request::Mode;
-    type Send: data::raw::Payload<'d>;
+    type Send: data::Payload<'d>;
 
     fn mode(&self) -> Mode;
     fn burst(&self) -> Option<&Burst> {
@@ -278,7 +278,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, B: Behavior<'d>> session::Parser<'w, 'd, W>
                 {
                     ready.wake();
                     drop(selected);
-                    *input.direct() = response::raw::Pending::InputBlocked;
+                    *input.direct() = response::Pending::InputBlocked;
                     return Ok(false);
                 }
                 selected.commit();
@@ -288,15 +288,16 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd, B: Behavior<'d>> session::Parser<'w, 'd, W>
                     burst.left.set(3 * schedule::LIMIT);
                     ready.wake();
                 }
-                match self.mode.mode() {
-                    Mode::Ready => {}
-                    Mode::Yield => *target = response::raw::Pending::Ready(head),
+                let poll = match self.mode.mode() {
+                    Mode::Ready => return Ok(true),
+                    Mode::Yield => Poll::Ready(()),
                     Mode::Blocked => {
                         ready.wake();
-                        *target = response::raw::Pending::Blocked(head);
+                        Poll::Pending
                     }
-                    Mode::Timeout => *target = response::raw::Pending::Blocked(head),
-                }
+                    Mode::Timeout => Poll::Pending,
+                };
+                *target = response::Pending::Value(poll, head);
                 Ok(true)
             }
             Err(cause) => {
@@ -413,7 +414,7 @@ impl<'d, B: Behavior<'d>> response::Resume<'d, Plaintext<B>, Option<clock::Deadl
     for u8
 {
     fn resume<A: work::Admission>(
-        mut pending: response::raw::Ready<'_, Self>,
+        mut pending: response::Ready<'_, Self>,
         app: &mut Plaintext<B>,
         state: &mut Option<clock::Deadline<'d>>,
         _: conn::Id<'d, KeyTag<0>>,

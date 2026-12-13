@@ -1,6 +1,6 @@
 use std::mem::MaybeUninit;
 use {
-    crate::common::manifold::listener::finish::close::wire::Wire,
+    crate::common::manifold::listener::{finish::close::wire::Wire, try_reply},
     dope_core::driver::{self, Seed, route::Identity, schedule::clock},
     dope_manifold::{
         app::receive::{self, Outcome},
@@ -16,7 +16,7 @@ use {
         },
     },
     dope_test::harness::{peer, signals::Gate},
-    o3::buffer::{bytes::TryRetain, resident, storage, write::Sink as _},
+    o3::buffer::{bytes::TryRetain, resident, storage},
     std::{convert, pin::Pin},
 };
 
@@ -106,15 +106,7 @@ impl<'w, 'd: 'w, ID: Identity> events::Activity<'w, 'd, ID, Self> for Fence {
                     match *state {
                         Phase::Seen(input) => {
                             *state = Phase::Held(input);
-                            let mut backing = MaybeUninit::uninit();
-                            match write::raw::Turn::try_prefix(&mut conn, driver, &mut backing) {
-                                Ok(mut output) => {
-                                    assert!(output.get_mut().header().write_slice(REPLY).is_ok());
-                                    drop(write::raw::Turn::finish(output, write::End::Open));
-                                    true
-                                }
-                                Err(_) => false,
-                            }
+                            try_reply(&mut conn, driver, REPLY, write::End::Open).is_ok()
                         }
                         _ => false,
                     },
@@ -185,22 +177,12 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for Duplex {
         match *state {
             Stage::Fresh => {
                 *state = Stage::Seen;
-                let mut backing = MaybeUninit::uninit();
-                assert!(
-                    match write::raw::Turn::try_prefix(&mut conn, driver, &mut backing) {
-                        Ok(mut output) => {
-                            assert!(output.get_mut().header().write_slice(REPLY).is_ok());
-                            drop(write::raw::Turn::finish(output, write::End::Open));
-                            true
-                        }
-                        Err(_) => false,
-                    },
-                    "prefix admission"
-                );
+                let result = try_reply(&mut conn, driver, REPLY, write::End::Open);
+                assert!(result.is_ok(), "{result:?}");
                 conn.shutdown();
                 let mut backing = MaybeUninit::uninit();
                 assert!(matches!(
-                    write::raw::Turn::try_prefix(&mut conn, driver, &mut backing),
+                    write::Turn::try_prefix(&mut conn, driver, &mut backing),
                     Err(error::Admission::Closed)
                 ));
             }

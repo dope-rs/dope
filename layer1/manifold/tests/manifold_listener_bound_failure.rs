@@ -1,6 +1,6 @@
 use {
     dope_manifold::network::conn::egress::{Failure, NonEmpty},
-    dope_net::link::egress::data::raw::Payload as _,
+    dope_net::link::egress::data::Payload as _,
     o3::{
         base::cell::region,
         buffer::{
@@ -20,7 +20,7 @@ fn releases_bound_owner() {
             .get_mut()
             .try_budget(64, seed)
             .expect("resident budget");
-        let mut owner = resident::Exact::try_copy(budget.any(), b"bound")
+        let mut owner = resident::Exact::try_slices(budget.any(), [b"bound"])
             .expect("resident owner")
             .into_shared();
         buffer::raw::Store::restrict(

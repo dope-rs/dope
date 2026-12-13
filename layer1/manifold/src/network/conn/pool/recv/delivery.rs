@@ -42,7 +42,7 @@ type Admitted<'a, 'b, 'w, 'd, ID, W, N, R> = (
 );
 
 pub(crate) fn admit<'a, 'b, 's, 'w: 'a, 'd: 'w + 'b + 's, ID, W, M, N, R>(
-    control: &'a mut types::Control<'w, 'd, ID, W, N>,
+    (native, (send, fields)): &'a mut crate::Control<'w, 'd, ID, W, N>,
     recv: &mut pool::Receive<'s, 'd, ID, W, M, R>,
     mut bytes: slot::Occupied<'b, crate::Received<'d>>,
     receipt: R,
@@ -56,15 +56,14 @@ where
     N: Native<'d>,
     R: 's,
 {
-    let types::Control {
+    let types::Fields {
         engine,
         terminal,
         wire,
-        send,
         ..
-    } = control;
+    } = fields;
     let initial = *arm;
-    let (ready, wake) = engine.establish.ready();
+    let (ready, wake) = native.ready();
     let terminal::Admission::Open(end) =
         terminal.both(engine.is_discarded(), &mut engine.recv, ready, arm)
     else {
@@ -112,7 +111,7 @@ where
 type Delivered<'out, 'w, 'd, W, A, C, R> = (slot::Occupied<'out, Chunk<'w, 'd, W, A, C>>, R);
 
 pub(crate) fn read_native<'out, 'b, 's, 'w, 'd: 'w + 'b + 's, ID, W, M, A, C, R>(
-    control: &mut types::Control<'w, 'd, ID, W, impl Native<'d>>,
+    control: &mut crate::Control<'w, 'd, ID, W, impl Native<'d>>,
     recv: &mut pool::Receive<'s, 'd, ID, W, M, R>,
     bytes: slot::Occupied<'b, crate::Received<'d>>,
     receipt: R,
@@ -138,7 +137,8 @@ where
         }
     };
     let item = W::Receive::read_lease::<ID>(txn, bytes.into_inner(), end);
-    let result = C::finish::<ID, A>(credit, item, &mut control.engine.recv, &mut arm, output);
+    let (_, (_, fields)) = control;
+    let result = C::finish::<ID, A>(credit, item, &mut fields.engine.recv, &mut arm, output);
     recv.rearm.queue_if(arm);
     match result {
         Ok(chunk) => Ok((chunk, receipt)),
@@ -146,9 +146,7 @@ where
     }
 }
 
-pub(crate) trait Ownership<W: wire::Spec, M: storage::raw::Mode>:
-    mode::Credit + Sized
-{
+pub(crate) trait Ownership<W: wire::Spec, M: storage::Mode>: mode::Credit + Sized {
     type Pending<'d, ID: Identity>;
 
     fn arm<'s, 'd: 's, ID: Identity, R: 's>(
@@ -168,7 +166,7 @@ pub(crate) trait Ownership<W: wire::Spec, M: storage::raw::Mode>:
         W: 'w + 'd;
 }
 
-impl<W: wire::Spec, M: storage::raw::Mode> Ownership<W, M> for mode::Disabled {
+impl<W: wire::Spec, M: storage::Mode> Ownership<W, M> for mode::Disabled {
     type Pending<'d, ID: Identity> = ();
 
     fn arm<'s, 'd: 's, ID: Identity, R: 's>(
@@ -206,7 +204,7 @@ where
         rearm: &recv::Rearm<'_, 'd, ID>,
         ready: ready::Target<'d>,
     ) -> Result<credit::Pending<'d, ID>, Arm> {
-        storage.get().arm(rearm.key().target().dispatch(), ready)
+        storage.credit.arm(rearm.key().target().dispatch(), ready)
     }
 
     fn finish<'out, 'w, 'd: 'w, ID: Identity, A: provided::raw::Bill + 'w>(

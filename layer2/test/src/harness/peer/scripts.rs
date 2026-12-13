@@ -1,11 +1,13 @@
 use std::{cell::Cell, net, os::fd::AsFd as _, time};
 
-use o3::mem::{self, lease};
+use o3::mem::{self, lease, slot};
 
 use dope_core::{
     Backend, Errno,
-    dope_sys::io::poll::{self, Poll as _},
-    platform::thread,
+    dope_sys::{
+        io::poll::{self, Poll as _},
+        thread,
+    },
 };
 use dope_runtime::process::{
     STACK,
@@ -113,7 +115,7 @@ fn wait<const N: usize>(
 
 pub(super) struct Script<'scope, T> {
     pub(super) addr: net::SocketAddr,
-    main: mem::Lease<mem::raw::Occupied<'scope, Main>, lease::Open>,
+    main: mem::Lease<slot::Occupied<'scope, Main, (), slot::Tagged>, lease::Open>,
     join: thread::Join<'scope, Outcome<T, Error>>,
 }
 
@@ -133,7 +135,7 @@ impl<T: Send> Script<'_, T> {
                 run(Script {
                     addr,
                     main: mem::Lease::open(storage.insert(main), ()),
-                    join,
+                    join: join.shorten(),
                 })
             },
         )

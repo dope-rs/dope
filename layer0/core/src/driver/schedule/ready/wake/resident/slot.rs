@@ -30,16 +30,18 @@ impl Slot {
         let Some(stored) = self.target.take() else {
             return;
         };
-        let key = ready::Access::new(&driver).bind(stored);
-        ready::Retained::new(key).wake(driver);
+        driver
+            .ready()
+            .activate(ready::Key::from_stored(stored, driver.brand));
     }
 
     pub(in crate::driver) fn wake<'d>(&self, driver: driver::Reference<'d>) {
         let Some(stored) = self.target.get() else {
             return;
         };
-        let key = ready::Access::new(&driver).bind(stored);
-        ready::Retained::new(key).wake(driver);
+        driver
+            .ready()
+            .activate(ready::Key::from_stored(stored, driver.brand));
     }
 }
 

@@ -5,7 +5,7 @@ use o3::alloc;
 
 use crate::network::conn::pool;
 
-pub(in crate::network::conn::pool::pending) struct Node<'d, ID: Identity> {
+pub(in crate::network::conn::pool) struct Node<'d, ID: Identity> {
     pub(in crate::network::conn::pool::pending) next: cell::Cell<Option<pool::Physical<'d, ID>>>,
     pub(in crate::network::conn::pool::pending) state: cell::Cell<State>,
     pub(in crate::network::conn::pool::pending) capacity: cell::Cell<bool>,

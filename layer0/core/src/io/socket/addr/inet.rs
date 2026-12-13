@@ -7,6 +7,7 @@ use dope_sys::{
 
 use crate::{
     Backend,
+    io::datagram::payload,
     io::socket::{
         self, Bind, BindError, Config, Prepared, StreamSpec,
         addr::prepared,
@@ -42,8 +43,7 @@ impl Listener {
 impl<F: Prepared> Listener<F> {
     pub(in crate::io::socket) fn open(address: &F) -> Result<Fresh<Backend>, BindError> {
         let fd = Fresh::open(address.stream_spec().domain()).map_err(BindError::Socket)?;
-        fd.bind(address.view().native())
-            .map_err(BindError::Bind)?;
+        fd.bind(address.view().native()).map_err(BindError::Bind)?;
         fd.listen().map_err(BindError::Listen)?;
         Ok(fd)
     }
@@ -62,6 +62,31 @@ impl<F: Prepared> Listener<F> {
 }
 
 impl Inet {
+    fn try_ip<const UNFRAGMENTED: bool>(
+        &self,
+        fd: fd::BorrowedFd<'_>,
+        reuse: Option<socket::Reuse>,
+    ) -> Result<(), Error> {
+        socket::try_reuse(fd, reuse).map_err(Error::reuse)?;
+        if UNFRAGMENTED {
+            let ipv6 = matches!(self.native.domain(), Domain::Inet6);
+            Self::try_unfrag(fd, ipv6, Operation::DontFragment, Operation::SendBuffer)
+                .map_err(|(op, errno)| Error::syscall(op, errno))?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::io) fn try_unfrag<O>(
+        fd: fd::BorrowedFd<'_>,
+        ipv6: bool,
+        df: O,
+        room: O,
+    ) -> Result<(), (O, Errno)> {
+        Backend::dont_frag(fd, ipv6).map_err(|errno| (df, errno))?;
+        let extent = if ipv6 { payload::IPV6 } else { payload::IPV4 };
+        Backend::send_room(fd, extent).map_err(|errno| (room, errno))
+    }
+
     pub fn from_std<'out>(
         address: &net::SocketAddr,
         out: &'out mut MaybeUninit<Self>,
@@ -75,6 +100,12 @@ impl Inet {
 impl From<&net::SocketAddr> for Inet {
     fn from(address: &net::SocketAddr) -> Self {
         *Self::from_std(address, &mut MaybeUninit::uninit())
+    }
+}
+
+impl<'a> From<&'a Inet> for addr::Addr<'a> {
+    fn from(addr: &'a Inet) -> Self {
+        addr.view().native()
     }
 }
 
@@ -103,7 +134,7 @@ impl<const UNFRAGMENTED: bool> prepared::Open<Config<UNFRAGMENTED>> for Inet {
     type Tuning = Option<<Backend as Prepare>::Fast>;
 
     fn admit(config: &Config<UNFRAGMENTED>) -> Result<Self::Tuning, Error> {
-        Backend::fast_open(config.fast_open().map(Into::into))
+        Backend::fast_open(config.fast_open.map(Into::into))
             .map_err(|error| Error::FastOpen(error.0))
     }
 
@@ -113,12 +144,25 @@ impl<const UNFRAGMENTED: bool> prepared::Open<Config<UNFRAGMENTED>> for Inet {
         config: &Config<UNFRAGMENTED>,
         fast: Self::Tuning,
     ) -> Result<(), Error> {
-        socket::try_reuse(fd, config).map_err(Error::reuse)?;
-        if UNFRAGMENTED {
-            Backend::dont_frag(fd, matches!(self.native.domain(), Domain::Inet6))
-                .map_err(|errno| Error::syscall(Operation::DontFragment, errno))?;
-        }
+        self.try_ip::<UNFRAGMENTED>(fd, config.reuse)?;
         hasten(fd, fast)
+    }
+}
+
+impl<const UNFRAGMENTED: bool> prepared::Open<Config<UNFRAGMENTED, ()>> for Inet {
+    type Tuning = ();
+
+    fn admit(_: &Config<UNFRAGMENTED, ()>) -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn tune(
+        &self,
+        fd: fd::BorrowedFd<'_>,
+        config: &Config<UNFRAGMENTED, ()>,
+        (): (),
+    ) -> Result<(), Error> {
+        self.try_ip::<UNFRAGMENTED>(fd, config.reuse)
     }
 }
 

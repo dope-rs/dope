@@ -1,5 +1,6 @@
-use dope_test::fibers::Reach as _;
+use dope_core::executor::root::Runner as _;
 use dope_test::harness::Executor;
+use dope_test::turn::Reach as _;
 pub mod common;
 
 use {
@@ -8,6 +9,7 @@ use {
             listener::{
                 defer::Profile,
                 finish::close::{script, wire::Wire},
+                trace::Refusal as _,
             },
             root::Until,
         },
@@ -22,7 +24,10 @@ use {
         io::socket,
     },
     dope_manifold::{
-        app::{env::Bundle, receive},
+        app::{
+            env::{Bundle, quota::PerIp},
+            receive,
+        },
         network::listener::{self, config, conn::deadline::Kind, handler, topology},
     },
     dope_net::{link::egress, tcp::Tcp},
@@ -41,7 +46,17 @@ use {
 
 #[test]
 fn wait_keeps_deadlines() {
-    for (draining, abandon) in [(false, false), (true, false), (false, true)] {
+    for (draining, abandon, quota) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (true, false, true),
+    ] {
+        let slots = if quota {
+            Capacity::fixed::<2>()
+        } else {
+            Capacity::fixed::<1>()
+        };
         let faults = Trace::new();
         let entered = Gate::new();
         let release = Gate::new();
@@ -50,7 +65,7 @@ fn wait_keeps_deadlines() {
         let layout = topology::Layout::<
             KeyTag<0>,
             receive::Delivery<receive::Borrowed, false, false>,
-        >::new(Capacity::fixed::<1>());
+        >::new(slots);
         let settings = layout
             .include_in(Needs::new())
             .expect("listener resources")
@@ -61,8 +76,8 @@ fn wait_keeps_deadlines() {
             [<FrameworkTag<kind::Any> as Tag>::ROUTE],
             |core, domains, seed| {
                 let config = config::Prepared {
-                    connections: Capacity::fixed::<1>(),
-                    per_ip: None,
+                    connections: slots,
+                    per_ip: quota.then(PerIp::fixed::<1>),
                     direct_flights: usize::from(!abandon).into(),
                     bind: ([127, 0, 0, 1], 0).into(),
                     backlog: socket::Backlog::fixed::<1>(),
@@ -76,7 +91,7 @@ fn wait_keeps_deadlines() {
                 };
                 let hash = random::HashState::new(core.driver(), listener::Domain::DEFAULT);
                 let wire = Wire::waiting(entered.clone(), release.clone());
-                let install = listener::Install::<KeyTag<0>, Bundle<Tcp, Wire, Profile>, _>::new(
+                let install = topology::Install::<KeyTag<0>, Bundle<Tcp, Wire, Profile>, _>::new(
                     config, wire,
                 )
                 .with_timing(if abandon {
@@ -98,7 +113,11 @@ fn wait_keeps_deadlines() {
                         payload: (!draining).then(|| b"R".to_vec()),
                         close: closed.clone(),
                         chunk: Some(received.clone()),
-                        timeout: Some(if draining { Kind::Drain } else { Kind::Send }),
+                        timeout: (!quota).then_some(if draining {
+                            Kind::Drain
+                        } else {
+                            Kind::Send
+                        }),
                         abandon,
                     };
                     let watch = listener::Watch::new();
@@ -115,7 +134,7 @@ fn wait_keeps_deadlines() {
                         .run(core, server, (start, Duration::from_secs(2)), |app| {
                             let peer = Peer::at(addr).try_connect().expect("connect peer");
                             peer.write_all(b"REQ").expect("write request");
-                            app.drive(
+                            app.run_turns(
                                 (start, Duration::from_secs(1)),
                                 Until(|| (if abandon { &entered } else { &received }).hits() >= 1),
                             )
@@ -129,7 +148,7 @@ fn wait_keeps_deadlines() {
                                     0
                                 }))
                                 .expect("close coordinate");
-                            app.drive(
+                            app.run_turns(
                                 (begin, Duration::from_secs(1)),
                                 Until(|| {
                                     (if abandon { &received } else { &entered }).hits()
@@ -137,18 +156,38 @@ fn wait_keeps_deadlines() {
                                 }),
                             )
                             .expect("close waits for wire storage");
+                            if quota {
+                                let excess = Peer::at(addr).try_connect().expect("same-IP peer");
+                                excess.nonblock(true);
+                                app.run_turns(
+                                    (begin, Duration::from_secs(1)),
+                                    Until(|| excess.is_declined()),
+                                )
+                                .expect("refuse while terminal send is pending");
+                                assert_eq!(app.inspect().len().get(), 1);
+                            }
                             assert_eq!(closed.hits(), 0);
                             let due = start
                                 .try_add(Duration::from_millis(if draining { 42 } else { 101 }))
                                 .expect("deadline coordinate");
                             let bounded = app
-                                .drive(
+                                .run_turns(
                                     (due, Duration::from_millis(200)),
                                     Until(|| closed.hits() >= 1),
                                 )
                                 .is_ok();
                             assert_eq!(release.hits(), 0);
                             release.hit();
+                            if quota {
+                                assert_eq!(closed.hits(), 1);
+                                let next = Peer::at(addr).try_connect().expect("same-IP reuse");
+                                next.write_all(b"R").expect("replacement request");
+                                app.run_turns(
+                                    (due, Duration::from_secs(1)),
+                                    Until(|| received.hits() == 2),
+                                )
+                                .expect("readmit after logical close");
+                            }
                             bounded
                         })
                         .expect("listener teardown");

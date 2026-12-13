@@ -7,7 +7,6 @@ use crate::{
         conn::{
             egress,
             pool::{pending, recv},
-            slot::types,
         },
         wire::{self, domain, receive::Chunk},
     },
@@ -31,7 +30,7 @@ type Active<'a, 'w, 'd, ID, N, W> = (
     &'a mut session::Connection<'w, 'd, ID, N, W>,
 );
 type Ingress<'a, 'r, 'w, 'd, ID, W> = (
-    &'a mut types::Control<'w, 'd, ID, W>,
+    &'a mut crate::Control<'w, 'd, ID, W>,
     &'a mut conn::Closing,
     &'a mut conn::Work,
     &'a mut recv::Rearm<'r, 'd, ID>,

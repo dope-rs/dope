@@ -1,6 +1,6 @@
 [package]
 name = "dope-kqueue"
-version = "0.78.0"
+version = "0.79.0"
 edition.workspace = true
 rust-version.workspace = true
 description = "Owned kqueue syscall boundary"
@@ -21,8 +21,11 @@ libc.workspace = true
 o3.workspace = true
 
 [dev-dependencies]
-dope-core = { path = "../core" }
-dope-test.workspace = true
+dope-core = { path = "../core", version = "0.79.0" }
+
+[[test]]
+name = "commits_interrupted"
+harness = false
 
 [lints]
 workspace = true

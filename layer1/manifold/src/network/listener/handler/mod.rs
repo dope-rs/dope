@@ -1,9 +1,10 @@
-use std::net::IpAddr;
+use std::net::SocketAddr;
 use std::{pin, time};
 
 use crate::network::conn::pool::recv::input;
 use crate::network::conn::slot::types::CloseGate;
 use dope_core::{
+    dope_sys::io::socket::addr,
     driver::{self, Seed, route::Identity, schedule::clock},
     io::socket,
 };
@@ -21,21 +22,24 @@ use crate::{
 
 pub mod events;
 pub mod failures;
-pub(in crate::network::listener) mod raw;
 mod sealed;
 
 pub(crate) use sealed::Sealed;
 
 pub trait Demand: Sealed<()> {
-    type Input<'p>;
+    type Input<'p>: Copy;
 }
 
 impl Demand for () {
     type Input<'p> = ();
 }
 
-impl Demand for IpAddr {
-    type Input<'p> = &'p IpAddr;
+impl Demand for SocketAddr {
+    type Input<'p> = &'p SocketAddr;
+}
+
+impl Demand for socket::Unix {
+    type Input<'p> = addr::Peer<'p>;
 }
 
 pub trait For<F>: Demand + Sealed<F> {
@@ -61,6 +65,14 @@ impl For<socket::Unix> for () {
     }
 }
 
+impl For<socket::Unix> for socket::Unix {
+    type Capture = capture::Local;
+
+    fn select<'d, ID: Identity + 'd>((): ()) -> Selected<'d, ID, capture::Local> {
+        ((), None)
+    }
+}
+
 impl For<socket::Inet> for () {
     type Capture = capture::Dynamic;
 
@@ -71,7 +83,7 @@ impl For<socket::Inet> for () {
     }
 }
 
-impl For<socket::Inet> for IpAddr {
+impl For<socket::Inet> for SocketAddr {
     type Capture = capture::Addressed;
 
     fn select<'d, ID: Identity + 'd>(
@@ -184,13 +196,25 @@ pub enum Drain {
 type Incoming<'call, 'w, 'd, W, M, P, I> =
     <<M as input::Mode<W>>::Kind as input::Kind<W>>::Value<'call, 'w, 'd, P, I>;
 
+/// Restricted access view for an installed listener application.
+pub trait Control<'d, ID: Identity>: Sized {
+    type View<'step>
+    where
+        Self: 'step,
+        'd: 'step;
+
+    fn root<'step>(app: pin::Pin<&'step mut Self>) -> Self::View<'step>
+    where
+        'd: 'step;
+}
+
 pub trait Application<'w, 'd: 'w, ID: Identity>: Sized {
     type Conn;
     type Build: failures::Build<Self>;
     type Activity: events::Select<
             Self,
             Target: events::Activity<'w, 'd, ID, Self>,
-            Send: events::Sent<'w, 'd, ID, Self>,
+            Send: for<'a> events::Sent<'w, 'd, ID, Self, &'a mut Self::Conn>,
         >;
     type Closing: events::Select<Self, Target: events::Closing<'w, 'd, ID, Self>>;
     type Wire: wire::Spec + 'd;
@@ -198,7 +222,7 @@ pub trait Application<'w, 'd: 'w, ID: Identity>: Sized {
     type WireFailure: failures::Policy<'w, 'd, Self, ID>;
     /// The single egress representation owned by this application for the
     /// complete generative driver lifetime.
-    type Egress: data::raw::Payload<'d> + 'd;
+    type Egress: data::Payload<'d> + 'd;
     type EgressTag: Copy + 'd;
     type EgressMode: exec::Mode;
     type Input: receive::Mode<Self::Wire>;

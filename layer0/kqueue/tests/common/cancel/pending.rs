@@ -1,16 +1,17 @@
 use std::num::{NonZero, NonZeroUsize};
 
 use dope_kqueue::{reactor::input::sealed, store::done};
-use dope_sys::{
-    io::{
-        reactor,
-        reactor::{complete::Queue as _, read, ready::Poll as _},
-    },
+use dope_kqueue::{
+    reactor::{read, ready::Poll as _},
     table::{
-        self, Files as _, change,
-        change::Interest as _,
+        self, Files as _,
+        change::{self, Interest as _},
         registry::{self, Entry as _, Vacancy as _},
     },
+};
+use dope_sys::{
+    io::reactor::{self, complete::Queue as _},
+    table::{Install, registry::Failure},
 };
 use o3::{alloc, depot::map::Plan};
 
@@ -30,18 +31,18 @@ use dope_kqueue::reactor::input::sealed::registry::Reads;
 type Queue = done::Queue<Event, NonZero<u32>>;
 type Id = <Entry as registry::Entry>::File;
 
-type Index = <Slots as change::raw::Slots>::Index;
+type Index = <Slots as change::Slots>::Index;
 
 #[derive(Debug)]
 pub enum Error {
     Allocation(alloc::Error),
     Socket(socket::Error),
-    Install(table::Install<Index>),
+    Install(Install<Index>),
     Interest(table::Error<Index, Missing>),
     Registry {
         id: <Entry as registry::Entry>::Id,
         file: Id,
-        cause: registry::Failure,
+        cause: Failure,
     },
     Poll(reactor::Create),
 }
@@ -57,7 +58,7 @@ pub struct Pending {
 pub(crate) fn insert(
     reads: &mut Reads<Context>,
     entry: Entry,
-) -> Result<NonZeroUsize, (Entry, registry::Failure)> {
+) -> Result<NonZeroUsize, (Entry, Failure)> {
     Ok(reads.try_vacant(entry)?.insert())
 }
 

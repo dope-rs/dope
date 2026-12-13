@@ -1,7 +1,13 @@
-use o3::depot::arena::slab::{entries, external};
-use std::mem::MaybeUninit;
+use o3::{
+    base::cell::region,
+    depot::arena::slab::{entries, external},
+    mem::slot,
+};
 
 use crate::driver::{route, route::table, route::table::entries::occupied};
+
+type Placed<'p, T> =
+    slot::Occupied<'p, T, region::Identity<'p>, slot::Bare, slot::raw::Guard<'p, T>>;
 
 #[repr(transparent)]
 pub struct Entry<'a, T, Tag: route::Tag> {
@@ -10,12 +16,8 @@ pub struct Entry<'a, T, Tag: route::Tag> {
 }
 
 impl<'a, T, Tag: route::Tag> Entry<'a, T, Tag> {
-    pub fn uninit(&mut self) -> &mut MaybeUninit<T> {
-        self.inner.uninit()
-    }
-
     pub fn insert(self, value: T) {
-        self.inner.commit(value);
+        self.inner.stage(value).publish();
     }
 
     pub fn stage(self, value: T) -> Staged<'a, T, Tag> {
@@ -26,6 +28,17 @@ impl<'a, T, Tag: route::Tag> Entry<'a, T, Tag> {
 
     pub fn key(&self) -> table::Key<Tag> {
         table::Key::new(self.inner.key())
+    }
+
+    pub fn try_place<R, E>(
+        self,
+        init: impl for<'p> FnOnce(
+            slot::Vacant<'p, T, region::Identity<'p>>,
+            region::Seed<'p, ((), ())>,
+        ) -> Result<(Placed<'p, T>, R), E>,
+    ) -> Result<(occupied::Entry<'a, T, Tag>, R), E> {
+        let (entry, result) = self.inner.try_place(init)?;
+        Ok((occupied::Entry(entry), result))
     }
 }
 
@@ -52,6 +65,6 @@ impl<'a, T, Tag: route::Tag> Staged<'a, T, Tag> {
     }
 
     pub fn reject(self) -> T {
-        self.inner.reject()
+        self.publish().remove()
     }
 }

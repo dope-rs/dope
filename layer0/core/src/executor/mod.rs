@@ -1,8 +1,15 @@
-use dope_sys::memory::Cleanup;
+use dope_sys::{io::reactor::event::Report, memory::Cleanup};
 use o3::mem::slot::Occupied;
-use std::{convert, marker, num::NonZero, ops::ControlFlow, os::fd};
+use std::{convert, marker, num::NonZero, ops::ControlFlow, os::fd, pin::Pin};
 
-use crate::driver::{life::domain, result, settings, settings::errors};
+use crate::driver::{
+    life::{self, Lifecycle, domain, finish::Finish},
+    result,
+    route::{self, kind::Any},
+    schedule, settings,
+    settings::errors,
+};
+use crate::io::event::Dispatch;
 
 use crate::{dope_sys::engine::register, driver::schedule::ready::wake::store::Slot};
 
@@ -12,9 +19,154 @@ pub mod drive;
 pub mod raw;
 pub mod root;
 pub mod session;
-pub mod task;
+pub mod signal;
 #[doc(hidden)]
 pub mod work;
+
+pub trait Channel: route::Selection {
+    const ROUTES: settings::Routes;
+}
+
+impl<ID: route::App> Channel for marker::PhantomData<ID> {
+    const ROUTES: settings::Routes = settings::Routes::singleton::<ID>();
+}
+
+impl Channel for convert::Infallible {
+    const ROUTES: settings::Routes = settings::Routes::EMPTY;
+}
+
+#[repr(transparent)]
+pub struct Stage<'a, 'd, T, const INSTALL: bool>(Pin<&'a mut T>, crate::LocalMarker<&'d ()>);
+
+impl<'a, 'd, T> Stage<'a, 'd, T, true> {
+    fn installed(app: Pin<&'a mut T>, _: &life::Install<'_, 'd>) -> Self {
+        Self(app, marker::PhantomData)
+    }
+}
+
+impl<'a, T, const INSTALL: bool> Stage<'a, '_, T, INSTALL> {
+    pub fn inspect(self) -> Pin<&'a T> {
+        self.0.into_ref()
+    }
+}
+
+pub enum Phase {
+    Installed,
+    Parked,
+    Released,
+    Stopping,
+    Finished,
+}
+
+pub trait Monitor {
+    fn record(&self, phase: Phase);
+}
+
+impl Monitor for convert::Infallible {
+    fn record(&self, _: Phase) {
+        match *self {}
+    }
+}
+
+fn notify<'d, T: Observer<'d>>(this: Pin<&T>, phase: Phase) {
+    if let Some(monitor) = T::monitor(this) {
+        monitor.record(phase);
+    }
+}
+
+pub trait Observer<'d>: Sized {
+    type Scope: Channel;
+
+    const WAKE: Option<route::Id> = None;
+    const PARK: bool = false;
+    const COORDS: usize = 0;
+    const WATCHDOG: bool = false;
+    const CLAIM: settings::Routes = settings::Routes::EMPTY;
+
+    fn monitor(_: Pin<&Self>) -> Option<&impl Monitor> {
+        None::<&convert::Infallible>
+    }
+
+    fn installed(this: Stage<'_, 'd, Self, true>) {
+        notify(this.inspect(), Phase::Installed);
+    }
+
+    fn parked<'i>(
+        this: Pin<&Self>,
+        _: schedule::Turn<'_, 'd>,
+        _: &mut Lifecycle<'d, impl Report<Event = crate::Reported>>,
+        _: session::Permit<'i, 'd>,
+    ) where
+        Self: 'i,
+    {
+        notify(this, Phase::Parked);
+    }
+
+    fn waiting<const STOP: bool>(
+        _: Pin<&Self>,
+        _: raw::Progress<'_, '_, 'd>,
+        _: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
+        ControlFlow::Continue(())
+    }
+
+    fn ended(this: Stage<'_, 'd, Self, false>) {
+        notify(this.inspect(), Phase::Released);
+    }
+
+    fn stopping(
+        this: Pin<&Self>,
+        _: schedule::Turn<'_, 'd>,
+        _: &mut Lifecycle<'d, impl Report<Event = crate::Reported>>,
+    ) {
+        notify(this, Phase::Stopping);
+    }
+
+    fn wake(_: Pin<&Self>, _: route::Erased<'d, Any>) -> ControlFlow<()> {
+        ControlFlow::Continue(())
+    }
+
+    fn activated(
+        this: Pin<&Self>,
+        target: route::Erased<'d, Any>,
+        _: schedule::Turn<'_, 'd>,
+        _: &mut Lifecycle<'d, impl Report<Event = crate::Reported>>,
+    ) -> ControlFlow<()> {
+        Self::wake(this, target)
+    }
+
+    fn receive<'event>(
+        _: Pin<&Self>,
+        event: Dispatch<'event, 'd, Self::Scope>,
+    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
+        ControlFlow::Break(event)
+    }
+
+    fn delivered<'event, 'i>(
+        this: Pin<&Self>,
+        event: Dispatch<'event, 'd, Self::Scope>,
+        _: schedule::Turn<'_, 'd>,
+        _: &mut Lifecycle<'d, impl Report<Event = crate::Reported>>,
+        _: session::Permit<'i, 'd>,
+    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>>
+    where
+        Self: 'i,
+    {
+        Self::receive(this, event)
+    }
+
+    fn finished(
+        this: Pin<&mut Self>,
+        _: &mut Finish<'_, 'd, impl Report<Event = crate::Reported>>,
+    ) {
+        notify(this.into_ref(), Phase::Finished);
+    }
+}
+
+impl Observer<'_> for () {
+    type Scope = convert::Infallible;
+}
+
 /// Lifecycle behavior selected by an executor's shutdown source.
 pub trait Startup<Q = Self>: Sized {
     type Error;
@@ -84,6 +236,18 @@ pub enum InstallError<E = convert::Infallible> {
     Coordinators { count: NonZero<usize>, limit: usize },
     CoordinatorCountOverflow,
     Startup(E),
+}
+
+impl<E> From<raw::ParkError> for InstallError<E> {
+    fn from(error: raw::ParkError) -> Self {
+        match error {
+            raw::ParkError::Overflow => Self::CoordinatorCountOverflow,
+            raw::ParkError::Excess(count) => Self::Coordinators {
+                count,
+                limit: schedule::LIMIT,
+            },
+        }
+    }
 }
 
 impl<E> From<errors::Claim> for InstallError<E> {

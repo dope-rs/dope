@@ -1,17 +1,21 @@
 use std::os::fd::{self, AsFd as _, AsRawFd as _};
 
+use crate::table::{
+    self, Error,
+    change::{self, Changes as _, Id as _},
+};
 use dope_sys::{
     io::{fd::Fd as _, socket::Prepare as _},
     table::{
-        self, Error, Install,
-        change::{self, Changes as _, Filter, Id as _, Index},
+        Install,
+        change::{Filter, Index},
         closed,
     },
 };
 use o3::{
     alloc,
     depot::{
-        capacity,
+        self, capacity,
         index::{self, bitmap, set},
     },
 };
@@ -24,7 +28,7 @@ use crate::{
 
 type Watch<'a, S, const FILTER: i16> = (fd::BorrowedFd<'a>, Interest<'a, S, FILTER>);
 
-pub struct Files<S: table::raw::Slots> {
+pub struct Files<S: table::Slots> {
     table: Box<[Option<Handle>]>,
     accepted: S::Capacity,
     available: set::State,
@@ -32,16 +36,16 @@ pub struct Files<S: table::raw::Slots> {
     changes: Changes<S>,
 }
 
-impl<S: table::raw::Slots> table::Files<S> for Files<S> {
+impl<S: table::Slots> table::Files<S> for Files<S> {
     type Handle = Handle;
     type Changes = Changes<S>;
 
     fn try_new(layout: S::Layout) -> Result<Self, alloc::Error> {
         let (capacity, accepted) = layout.into();
         let changes = Changes::try_new(capacity)?;
-        let count = S::count(capacity);
-        let table = alloc::BoxSliceExt::try_default(count)?;
-        let domain = capacity::Count::new(S::count(accepted) as u32).into();
+        let count = depot::raw::Compact::into_raw(capacity) as usize;
+        let table = alloc::Global.try_default(count)?;
+        let domain = capacity::Count::new(depot::raw::Compact::into_raw(accepted)).into();
         Ok(Self {
             table,
             accepted,
@@ -52,7 +56,7 @@ impl<S: table::raw::Slots> table::Files<S> for Files<S> {
     }
 
     fn can_accept(&self) -> bool {
-        !self.available.get::<0>().is_empty()
+        !self.available.is_empty(set::Id::at::<0>())
     }
 
     fn establish(&mut self, handle: Handle) -> Result<S::Accepted, Handle> {
@@ -62,9 +66,9 @@ impl<S: table::raw::Slots> table::Files<S> for Files<S> {
         else {
             return Err(handle);
         };
-        if let Some(index) = self.accepted.into_iter().nth(vacant.index().raw())
-            && let Ok(accepted) = S::Accepted::try_from((index, self.accepted))
-            && let Some(entry) = self.table.get_mut(S::offset(index))
+        let index = vacant.index().raw();
+        if let Ok(accepted) = S::Accepted::try_from((index as u32, self.accepted))
+            && let Some(entry) = self.table.get_mut(index)
         {
             *entry = Some(handle);
             return Ok(accepted);
@@ -78,7 +82,7 @@ impl<S: table::raw::Slots> table::Files<S> for Files<S> {
         if let Some(cause) = S::excludes(self.capacity, index) {
             return closed::File::Missing(cause);
         }
-        let offset = S::offset(index);
+        let offset = depot::raw::Compact::into_raw(index) as usize;
         let Some(entry) = self.table.get_mut(offset) else {
             return closed::File::Missing(S::backing(index));
         };
@@ -93,7 +97,10 @@ impl<S: table::raw::Slots> table::Files<S> for Files<S> {
     fn install(&mut self, slot: S::Owned, handle: Handle) -> Result<(), Install<S::Index>> {
         let physical: S::Physical = slot.into();
         let index = physical.into();
-        let Some(entry) = self.table.get_mut(S::offset(index)) else {
+        let Some(entry) = self
+            .table
+            .get_mut(depot::raw::Compact::into_raw(index) as usize)
+        else {
             return Err(Install::Index(index));
         };
         if entry.is_some() {
@@ -110,7 +117,7 @@ impl<S: table::raw::Slots> table::Files<S> for Files<S> {
 
     fn borrow(&self, slot: S::Physical) -> Option<fd::BorrowedFd<'_>> {
         self.table
-            .get(S::offset((slot).into()))
+            .get(<S::Index as depot::raw::Compact>::into_raw(slot.into()) as usize)
             .and_then(Option::as_ref)
             .map(fd::AsFd::as_fd)
     }
@@ -156,7 +163,7 @@ impl<S: table::raw::Slots> table::Files<S> for Files<S> {
     fn try_delete(
         &mut self,
         entries: impl Iterator<Item = (Id<S::Physical>, Filter)>,
-    ) -> Result<<Changes<S> as change::Changes>::Deletion<'_>, change::Index<S::Index>> {
+    ) -> Result<<Changes<S> as change::Changes>::Deletion<'_>, Index<S::Index>> {
         let table = &self.table;
         self.changes.try_delete(entries.map(|(id, filter)| {
             let index = (id.slot()).into();
@@ -174,7 +181,7 @@ impl<S: table::raw::Slots> table::Files<S> for Files<S> {
     }
 }
 
-impl<S: table::raw::Slots> Files<S> {
+impl<S: table::Slots> Files<S> {
     pub(crate) fn output<const FILTER: i16>(
         &mut self,
         slot: S::Physical,
@@ -210,10 +217,9 @@ impl<S: table::raw::Slots> Files<S> {
     /// The bitmap spans exactly the accepted prefix. Outbound slots live beyond
     /// that prefix and are never tracked, so their transitions leave it intact.
     fn availability(&self, index: S::Index, free: bool) {
-        let Ok(vacant) = self
-            .available
-            .try_entry(index::Ordinal::new(S::offset(index)))
-        else {
+        let Ok(vacant) = self.available.try_entry(index::Ordinal::new(
+            depot::raw::Compact::into_raw(index) as usize,
+        )) else {
             return;
         };
         if free {
@@ -231,7 +237,7 @@ impl<S: table::raw::Slots> Files<S> {
         if let Some(cause) = S::excludes(capacity, index) {
             return Err(cause);
         }
-        let Some(entry) = table.get(S::offset(index)) else {
+        let Some(entry) = table.get(depot::raw::Compact::into_raw(index) as usize) else {
             return Err(S::backing(index));
         };
         let Some(handle) = entry else {
@@ -245,7 +251,9 @@ impl<S: table::raw::Slots> Files<S> {
         id: Id<S::Physical>,
         error: Index<S::Index>,
     ) -> Result<bool, Index<S::Index>> {
-        let entry = table.get(S::offset((id.slot()).into())).ok_or(error)?;
+        let entry = table
+            .get(<S::Index as depot::raw::Compact>::into_raw(id.slot().into()) as usize)
+            .ok_or(error)?;
         Ok(entry
             .as_ref()
             .is_some_and(|handle| handle.as_fd().as_raw_fd() == id.fd()))

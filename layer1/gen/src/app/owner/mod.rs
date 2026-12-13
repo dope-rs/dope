@@ -63,6 +63,7 @@ pub(crate) struct Owner {
     inner: syn::Type,
     optional: bool,
     control: bool,
+    loan: bool,
 }
 
 impl Owner {
@@ -117,11 +118,15 @@ impl Owner {
             inner: inner.clone(),
             optional,
             control,
+            loan: false,
         })
     }
 
     pub(super) fn loan(&mut self, head: bool) -> Result<(), Failure> {
-        self.inner = form::parse_loan(&self.inner, head)?.clone();
+        if head {
+            self.inner = form::parse_loan(&self.inner)?.clone();
+            self.loan = true;
+        }
         Ok(())
     }
 
@@ -135,6 +140,10 @@ impl Owner {
 
     pub(crate) const fn is_optional(&self) -> bool {
         self.optional
+    }
+
+    pub(crate) const fn is_loan(&self) -> bool {
+        self.loan
     }
 
     pub(crate) const fn is_control(&self) -> bool {

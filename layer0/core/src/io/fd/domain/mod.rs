@@ -1,8 +1,9 @@
-use std::cell;
+use std::{cell, num::NonZero};
 
 use o3::{
     alloc,
     base::{marker::ThreadBound, num},
+    depot::{array, capacity::Count},
 };
 use resident::retire::Release;
 pub(crate) use sealed::outbound::Outbound;
@@ -20,7 +21,6 @@ use crate::{
 
 mod sealed;
 mod slots;
-use sealed::Table;
 
 mod resident;
 pub(crate) mod retire;
@@ -29,7 +29,8 @@ pub(crate) struct Domain {
     pub(in crate::io::fd) resident: resident::Store,
     accept: table::Capacity,
     closed: cell::Cell<retire::Completed>,
-    outbound: Table,
+    outbound: array::raw::Groups<Index>,
+    retiring: [cell::Cell<Option<NonZero<u32>>>; route::CAPACITY],
 }
 
 impl TryFrom<settings::FileSlots> for Domain {
@@ -40,7 +41,8 @@ impl TryFrom<settings::FileSlots> for Domain {
             resident: resident::Store::try_new(layout.capacity())?,
             accept: layout.accept(),
             closed: cell::Cell::new(retire::Completed::EMPTY),
-            outbound: Table::try_new(layout)?,
+            outbound: array::raw::Groups::new(sealed::mapping(layout)?),
+            retiring: [const { cell::Cell::new(None) }; route::CAPACITY],
         })
     }
 }
@@ -78,7 +80,7 @@ impl Domain {
         self.resident.can_activate(index, version)
     }
 
-    pub(crate) const fn outbound_cap(&self) -> table::Capacity {
+    pub(crate) const fn outbound_cap(&self) -> Count {
         self.outbound.capacity()
     }
 

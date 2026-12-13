@@ -1,4 +1,4 @@
-use dope_uring::driver::token::Encoded;
+use dope_sys::table::token::Encoded;
 pub mod backend;
 pub mod schedule;
 pub mod unmap;
@@ -6,24 +6,28 @@ pub mod unmap;
 use std::num;
 
 use dope_sys::{
-    ring::create,
-    table::{
-        reclaim,
-        token::{self, host},
-    },
+    engine::admit,
+    io::reactor::complete,
+    ring::create::{self, Create},
+    table::token::{self, host},
 };
 use dope_uring::reactor::ring;
 use o3::base::num::bounded;
 
-use crate::common::ring::try_create;
-
 type Token = Encoded<Host>;
 type Ring = ring::Ring<Token>;
-type Setup = create::Error<
-    <Ring as create::Create>::Setup,
-    <Ring as create::Create>::Map,
-    <Ring as create::Create>::Cleanup,
->;
+type Setup =
+    create::Error<<Ring as Create>::Setup, <Ring as Create>::Map, <Ring as Create>::Cleanup>;
+
+pub(crate) fn try_create<T: complete::Token, const SQ: u32, const CQ: u32>(
+    defer: bool,
+) -> Result<ring::Ring<T>, Setup> {
+    <ring::Ring<T> as Create>::new(
+        bounded::raw::U32::<1, { u32::MAX }>::exact::<SQ>(),
+        bounded::raw::U32::<1, { u32::MAX }>::exact::<CQ>(),
+        defer,
+    )
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Host;
@@ -34,25 +38,16 @@ impl Host {
     }
 }
 
+impl admit::Host for Host {
+    type Grant<V, K, A> = (V, K, A);
+}
+
 #[derive(Debug)]
 pub struct Echo(pub u64);
 
 impl AsRef<u64> for Echo {
     fn as_ref(&self) -> &u64 {
         &self.0
-    }
-}
-
-impl reclaim::Item for Echo {
-    type Slot = [u8; 3];
-    type Flight = u64;
-
-    fn slot(&self) -> Self::Slot {
-        [1, 0, 0]
-    }
-
-    fn submit(self) -> u64 {
-        self.0
     }
 }
 
@@ -81,7 +76,6 @@ impl host::Context for Host {
     type Close<'d> = Echo;
     type Retire<'d> = Echo;
     type Returned = u64;
-    type Probe = u8;
 
     fn read_key(value: u64) -> Option<Self::Key> {
         if value >> 56 != 0 {

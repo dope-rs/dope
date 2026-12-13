@@ -1,26 +1,22 @@
-use crate::driver;
-use crate::reactor::op::sockets;
-use dope_sys::{engine::ring, ring::cqe::outcome::Returned};
+use dope_sys::ring::cqe::outcome::Returned;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
 use dope_sys::{
     Cloexec, Nonblock,
     io::{
         fd::Fd,
-        request,
         socket::{Setup, Socket as _, addr, option::Source as _},
     },
     thread::Thread,
 };
-use o3::{base::num::Step, buffer::storage::provided::native, depot};
+use o3::{base::num::Step, depot};
 
 use crate::{
-    Borrowed, Control, Encoded, Errno, Fifo, Infallible, Observe, Poll, Refused,
-    Released, Removed, Resources, accept, admit, complete, engine, error, fast, file, gso, host,
-    kernel, memory, num, option, permit, pipe, record, socket, sq, submit, types,
+    Control, Errno, Fifo, Observe, Poll, accept, complete, error, fast, file, gso, kernel, num,
+    option, permit, pipe, record, socket, sq, submit, types,
 };
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Backend;
 
 impl Backend {
@@ -62,53 +58,6 @@ impl accept::Source for Backend {
     }
 }
 
-impl<C> accept::Owned<C> for Backend
-where
-    C: request::Context,
-    Self: request::Source<C, Target = sq::Fixed>,
-{
-    fn accept_fd<const MULTI: bool>(listener: &sq::Fixed) -> Option<Borrowed<'_>> {
-        Some(Borrowed::new(sockets::accept::<false, MULTI>(*listener)))
-    }
-}
-
-impl<C: host::Context, L: memory::raw::Canary, const OPTIONS: usize> ring::Source<C, L, OPTIONS>
-    for Backend
-{
-    type Token = Encoded<C>;
-    type Tuning = driver::raw::Table<C::Key, OPTIONS>;
-    const LAYOUT: () = {
-        use crate::buffers::{
-            probe::Canary,
-            raw::{Context, Producer},
-        };
-        use std::mem;
-
-        let word = mem::size_of::<usize>();
-        assert!(mem::size_of::<Context<L>>() == 2 * word + mem::size_of::<L>());
-        assert!(mem::size_of::<Producer<L>>() == 5 * word);
-        assert!(
-            mem::size_of::<Canary<L>>()
-                == mem::size_of::<Context<L>>() + mem::size_of::<Producer<L>>()
-        );
-    };
-}
-
-impl<C, L> engine::Storage<C, L> for Backend
-where
-    C: host::Context,
-    L: memory::raw::Canary,
-{
-    type Primary = Refused<Encoded<C>, L>;
-    type Removed = Removed<Encoded<C>>;
-    type Cleanup = Resources<Encoded<C>, L, Self::Primary>;
-    type Release = Released<Encoded<C>, L, Self::Removed>;
-}
-
-impl engine::Removal for Backend {
-    type Slot = <Self as submit::Control>::Target;
-}
-
 impl gso::Source for Backend {
     type Mode = Control;
 }
@@ -121,11 +70,11 @@ impl kernel::Source for Backend {
 
 impl pipe::Pipe for Backend {
     fn open() -> Result<(OwnedFd, OwnedFd), pipe::Error> {
-        crate::raw::pipe(libc::O_CLOEXEC)
+        crate::sealed::pipe(libc::O_CLOEXEC)
     }
 
     fn nonblocking() -> Result<(OwnedFd, OwnedFd), pipe::Error> {
-        crate::raw::pipe(libc::O_CLOEXEC | libc::O_NONBLOCK)
+        crate::sealed::pipe(libc::O_CLOEXEC | libc::O_NONBLOCK)
     }
 }
 
@@ -135,7 +84,7 @@ impl permit::Source for Backend {
 
 impl file::File for Backend {
     type Options = types::OpenHow;
-    type Metadata = crate::raw::Metadata;
+    type Metadata = crate::Metadata;
 }
 
 impl socket::Socket for Backend {
@@ -147,7 +96,7 @@ impl socket::Socket for Backend {
     }
 
     fn pair() -> Result<(OwnedFd, OwnedFd), record::Error> {
-        <Self as socket::raw::Source>::try_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC)
+        <Self as socket::Source>::try_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC)
     }
 }
 
@@ -218,14 +167,14 @@ impl<T: Copy + Eq, S: Copy + Eq, F: Copy + Eq> Observe<T, S, F> for Backend {
 
 impl submit::Control for Backend {
     type Target = sq::Fixed;
-    type Owned<T: complete::raw::Token> = sq::Owned<T>;
-    type Poll<'a, T: complete::raw::Token> = Poll<'a, T>;
+    type Owned<T: complete::Token> = sq::Owned<T>;
+    type Poll<'a, T: complete::Token> = Poll<'a, T>;
 
-    fn nop<T: complete::raw::Token>(complete: T) -> Self::Owned<T> {
+    fn nop<T: complete::Token>(complete: T) -> Self::Owned<T> {
         sq::Entry::new(sq::Entry::NOP, sq::Descriptor::File(-1)).user_data(complete)
     }
 
-    fn close<T: complete::raw::Token>(slot: Self::Target, complete: T) -> Self::Owned<T> {
+    fn close<T: complete::Token>(slot: Self::Target, complete: T) -> Self::Owned<T> {
         use crate::reactor::op::files;
 
         let mut entry = sq::Entry::new(files::CLOSE, sq::Descriptor::File(0));
@@ -233,18 +182,11 @@ impl submit::Control for Backend {
         entry.user_data(complete)
     }
 
-    fn shutdown<T: complete::raw::Token>(slot: Self::Target, complete: T) -> Self::Owned<T> {
+    fn shutdown<T: complete::Token>(slot: Self::Target, complete: T) -> Self::Owned<T> {
         use crate::reactor::op::sockets;
 
         sockets::shutdown(sq::Descriptor::Fixed(slot), socket::How::BOTH)
             .flags(sq::Flags::HARD_LINK | sq::Flags::SKIP_SUCCESS)
             .user_data(complete)
     }
-}
-
-impl admit::Native for Backend {
-    type Request<'a> = Borrowed<'a>;
-    type Selection = native::raw::Index;
-    type Permit = ();
-    type Error<F> = Infallible;
 }

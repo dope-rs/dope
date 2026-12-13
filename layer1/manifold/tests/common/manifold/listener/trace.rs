@@ -1,4 +1,5 @@
-use std::net::{IpAddr, Ipv4Addr};
+use dope_core::{dope_sys::io::socket::addr, io::socket::Unix};
+use std::marker::PhantomData;
 use {
     dope_core::{
         driver::{
@@ -11,7 +12,7 @@ use {
                 errors,
             },
         },
-        executor::task::{Fiber, context::PollCall},
+        executor::root,
         io::socket::{Backlog, option},
     },
     dope_manifold::{
@@ -23,7 +24,7 @@ use {
             conn::egress::exec::Fallible,
             listener::{
                 config, conn,
-                handler::{Application, events, failures},
+                handler::{Application, Demand, events, failures},
                 native,
             },
             wire::Identity,
@@ -184,11 +185,12 @@ impl Policy for One {
     const PER_IP: quota::PerIp = quota::PerIp::fixed::<1>();
 }
 
-impl<'d> Fiber<'d> for Turns {
+impl<'d> root::Root<'d> for Turns {
+    const ADMITTED: bool = true;
     type Output = ();
 
-    fn poll(call: PollCall<'_, '_, 'd, Self>) -> task::Poll<()> {
-        let (mut self_, cx) = call.into_parts();
+    fn poll(call: root::Context<'_, 'd, Self>) -> task::Poll<()> {
+        let (mut self_, cx, _, _) = call.into_parts();
         if self_.0 == 0 {
             return task::Poll::Ready(());
         }
@@ -198,12 +200,52 @@ impl<'d> Fiber<'d> for Turns {
     }
 }
 
-pub struct Active<N> {
-    pub(crate) _native: N,
-    pub(crate) gate: Gate,
+pub trait Refusal {
+    fn is_declined(&self) -> bool;
 }
 
-impl<'w, 'd: 'w, ID: route::Identity, N: native::Policy> Application<'w, 'd, ID> for Active<N> {
+impl Refusal for peer::Stream<'_> {
+    fn is_declined(&self) -> bool {
+        match self.read(&mut [0]) {
+            Err(peer::Error::Syscall(error)) if error.is_block() || error.is_intr() => false,
+            result => {
+                assert_eq!(result, Ok(0), "excess peer must close without a reply");
+                true
+            }
+        }
+    }
+}
+
+pub trait Expected {
+    type Peer: Demand;
+    fn matches(self, actual: <Self::Peer as Demand>::Input<'_>) -> bool;
+}
+
+impl Expected for SocketAddr {
+    type Peer = SocketAddr;
+
+    fn matches(self, actual: &SocketAddr) -> bool {
+        self == *actual
+    }
+}
+
+impl Expected for addr::Peer<'_> {
+    type Peer = Unix;
+
+    fn matches(self, actual: addr::Peer<'_>) -> bool {
+        self == actual
+    }
+}
+
+pub struct Active<'a, N, P> {
+    pub(crate) _native: PhantomData<N>,
+    pub(crate) gate: Gate,
+    pub(crate) peer: &'a Cell<Option<P>>,
+}
+
+impl<'w, 'd: 'w, ID: route::Identity, N: native::Policy, P: Expected> Application<'w, 'd, ID>
+    for Active<'_, N, P>
+{
     type Build = convert::Infallible;
     type Conn = ();
     type Wire = Identity;
@@ -215,15 +257,15 @@ impl<'w, 'd: 'w, ID: route::Identity, N: native::Policy> Application<'w, 'd, ID>
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = receive::Delivery<receive::Borrowed, false, false>;
-    type Peer = IpAddr;
+    type Peer = P::Peer;
 
     fn connection(
         self: Pin<&Self>,
         _: &Seed,
-        peer: &IpAddr,
+        peer: <P::Peer as Demand>::Input<'_>,
         _: &(),
     ) -> Result<Self::Conn, Self::Build> {
-        assert_eq!(*peer, IpAddr::from(Ipv4Addr::LOCALHOST));
+        assert!(self.peer.take().is_some_and(|want| want.matches(peer)));
         Ok(())
     }
 
@@ -232,8 +274,7 @@ impl<'w, 'd: 'w, ID: route::Identity, N: native::Policy> Application<'w, 'd, ID>
         _: &mut (),
         conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
     ) -> Outcome {
-        conn.control().wake_target().wake();
-        Outcome::Continue
+        super::awaken(conn.control().wake_target())
     }
 
     fn receive<'call, R: TryRetain>(
@@ -250,8 +291,8 @@ impl<'w, 'd: 'w, ID: route::Identity, N: native::Policy> Application<'w, 'd, ID>
     }
 }
 
-impl<'w, 'd: 'w, ID: route::Identity, N: native::Policy> events::Activity<'w, 'd, ID, Self>
-    for Active<N>
+impl<'w, 'd: 'w, ID: route::Identity, N: native::Policy, P: Expected>
+    events::Activity<'w, 'd, ID, Self> for Active<'_, N, P>
 {
     fn wake(
         self: Pin<&mut Self>,

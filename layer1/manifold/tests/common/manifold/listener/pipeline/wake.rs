@@ -1,3 +1,4 @@
+use crate::common::manifold::listener::observe_end;
 use {
     crate::common::manifold::listener::coupled::QUEUED_BODY,
     dope_core::{
@@ -9,7 +10,7 @@ use {
         network::{
             conn::{
                 Stated,
-                egress::{self, exec, reserve::error::Full},
+                egress::{self, exec},
             },
             listener::{
                 conn::{
@@ -22,39 +23,29 @@ use {
         },
     },
     dope_net::link::egress::{WireError, load},
-    dope_test::{
-        alloc::Tracker,
-        harness::{observe::VecCellExt as _, signals::Gate},
-    },
+    dope_test::{alloc::Tracker, harness::signals::Gate},
     o3::{
         buffer::{
             bytes::TryRetain,
             resident::{self, bound},
-            segments, storage,
+            segments::{self, scatter},
+            storage,
             write::Sink as _,
         },
-        mem::slot,
+        mem,
     },
-    std::{cell::Cell, convert, mem::MaybeUninit, pin::Pin, rc::Rc},
+    std::{convert, mem::MaybeUninit, pin::Pin},
 };
 
-pub enum Event {
-    Chunk(usize),
-    Write(Option<u8>, Result<(), error::Admission>),
+pub struct Wake<'a> {
+    pub(crate) gate: &'a Gate,
+    pub(crate) deferred: bool,
+    pub(crate) woken: bool,
 }
 
-pub struct Wake {
-    pub(crate) gate: Gate,
-    pub(crate) commits: Rc<Cell<u32>>,
-    pub(crate) defers: Rc<Cell<u32>>,
-    pub(crate) wakes: Rc<Cell<u32>>,
-    pub(crate) changed: Cell<bool>,
-    pub(crate) events: Rc<Cell<Vec<Event>>>,
-}
-
-impl Wake {
-    pub(crate) fn drain<'d, ID: route::Identity>(
-        &self,
+impl Wake<'_> {
+    fn drain<'d, ID: route::Identity>(
+        &mut self,
         state: &mut u8,
         conn: &mut conn::Ctx<
             '_,
@@ -65,60 +56,34 @@ impl Wake {
         driver: &mut driver::Local<'d>,
     ) {
         while *state < 3 {
-            let commits = self.commits.clone();
-            let mut callback = None;
-            let result = if self.changed.replace(false) {
-                let mut place = MaybeUninit::uninit();
-                let value =
-                    slot::Vacant::new(&mut place).insert((egress::NonEmpty::from_array(b"C"), ()));
-                match conn.try_send(value, driver) {
-                    Ok(()) => {
-                        callback = Some(*state);
-                        *state += 1;
-                        commits.set(commits.get() + 1);
-                        conn.close_after(Stated::Handler);
-                        Ok(())
-                    }
-                    Err(rejected) => match rejected.into_parts().1 {
-                        body::Error::Deferred(cause) => Err(error::Admission::Deferred(cause)),
-                        body::Error::Closed => Err(error::Admission::Closed),
-                        body::Error::Rejected(cause) => Err(error::Admission::Rejected(cause)),
-                        body::Error::Unavailable(cause) => Err(error::Admission::Rejected(
-                            egress::Reject::Geometry(Full::Reserve(cause)),
-                        )),
-                    },
+            if self.deferred {
+                assert_eq!(*state, 2);
+                let mut place = mem::raw::Storage::new(());
+                let value = place.insert((egress::NonEmpty::from_array(b"C"), ()));
+                if let Err(rejected) = conn.try_send(value, driver) {
+                    assert!(matches!(rejected.into_parts().1, body::Error::Deferred(_)));
+                    return;
                 }
+                conn.close_after(Stated::Handler);
             } else {
                 let mut backing = MaybeUninit::uninit();
-                match write::raw::Turn::try_prefix(conn, driver, &mut backing) {
-                    Ok(mut output) => {
-                        let mut prefix = output.get_mut().header();
-                        assert!(prefix.write_byte(b'A' + *state).is_ok());
-                        *state += 1;
-                        commits.set(commits.get() + 1);
-                        drop(write::raw::Turn::finish(output, write::End::Open));
-                        Ok(())
+                let mut output = match write::Turn::try_prefix(conn, driver, &mut backing) {
+                    Ok(output) => output,
+                    Err(cause) => {
+                        assert!(matches!(cause, error::Admission::Deferred(_)));
+                        self.deferred = true;
+                        return;
                     }
-                    Err(cause) => Err(cause),
-                }
-            };
-            let ready = matches!(&result, Ok(()));
-            if matches!(&result, Err(error::Admission::Deferred(_))) {
-                self.defers.set(self.defers.get() + 1);
-                self.changed.set(true);
-            } else if !ready {
-                conn.close_after(Stated::Handler);
+                };
+                assert!(output.get_mut().header().write_byte(b'A' + *state).is_ok());
+                drop(write::Turn::finish(output, write::End::Open));
             }
-            let event = Event::Write(callback, result);
-            self.events.push(event);
-            if !ready {
-                return;
-            }
+            *state += 1;
         }
     }
 }
 
-impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Wake {
+impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Wake<'_> {
     type Conn = u8;
     type Build = convert::Infallible;
     type Wire = Identity;
@@ -146,14 +111,13 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Wake {
     where
         'w: 'call,
     {
-        let event = Event::Chunk(chunk.as_ref().len());
-        self.events.push(event);
+        assert!(!chunk.as_ref().is_empty());
         self.get_mut().drain(state, &mut conn, driver);
         Outcome::Continue
     }
 }
 
-impl<'w, 'd: 'w, ID: route::Identity> events::Activity<'w, 'd, ID, Self> for Wake {
+impl<'w, 'd: 'w, ID: route::Identity> events::Activity<'w, 'd, ID, Self> for Wake<'_> {
     fn wake(
         self: Pin<&mut Self>,
         state: &mut u8,
@@ -163,48 +127,37 @@ impl<'w, 'd: 'w, ID: route::Identity> events::Activity<'w, 'd, ID, Self> for Wak
     ) {
         if let events::Wake::Activate = reason {
             let this = self.get_mut();
-            this.wakes.set(this.wakes.get() + 1);
+            this.woken = true;
             this.drain(state, &mut conn, driver);
         }
     }
 }
 
-impl<'w, 'd: 'w, ID: route::Identity> events::Closing<'w, 'd, ID, Self> for Wake {
-    fn closing(self: Pin<&mut Self>, _: &mut u8, end: events::End<'_, 'd, ID>) {
-        if let events::End::Closing { .. } = end {
-            self.get_mut().gate.hit();
-        }
+impl<'w, 'd: 'w, ID: route::Identity> events::Closing<'w, 'd, ID, Self> for Wake<'_> {
+    fn closing(self: Pin<&mut Self>, state: &mut u8, end: events::End<'_, 'd, ID>) {
+        assert!(self.deferred && self.woken);
+        assert_eq!(*state, 3);
+        observe_end(end, self.gate, None);
     }
 }
 
-pub struct Zero {
-    pub(crate) gate: Gate,
-    pub(crate) attempts: Rc<Cell<Vec<Result<ZeroEvent, error::Admission>>>>,
-}
+pub struct Zero<'a>(pub(crate) &'a Gate);
 
-pub struct ZeroEvent {
-    pub input: usize,
-    pub work: [usize; 3],
-    pub capacity: usize,
-    pub pending: egress::Pending,
-    pub allocations: (usize, usize),
-}
-
-impl Zero {
+impl Zero<'_> {
     fn try_output<'w, 'd: 'w, ID: route::Identity>(
         mut conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
         driver: &mut driver::Local<'d>,
-        input: usize,
-    ) -> Result<ZeroEvent, error::Admission> {
+    ) -> Result<(), error::Admission> {
         let work = conn.work();
         let before = work.remaining();
+        assert_ne!(before, 0);
         let mut backing = MaybeUninit::uninit();
-        let turn = write::raw::Turn::try_admit::<true>(&mut conn, driver, &mut backing)?;
-        drop(write::raw::Turn::finish(turn, write::End::Open));
+        let turn = write::Turn::try_admit::<true>(&mut conn, driver, &mut backing)?;
+        drop(write::Turn::finish(turn, write::End::Open));
         assert_eq!(work.remaining(), before);
 
         for extra in [0, 1] {
-            let mut source = None;
+            let mut source: Option<segments::raw::Data<'_>> = None;
             let mut left = transfer::MAX_BYTES + extra;
             while left != 0 {
                 let len = left.min(QUEUED_BODY.len());
@@ -214,52 +167,44 @@ impl Zero {
                 }
                 left -= len;
             }
-            assert!(match source {
-                Some(source) => {
-                    let mut backing = MaybeUninit::uninit();
-                    let mut output =
-                        write::raw::Turn::try_admit::<false>(&mut conn, driver, &mut backing)?;
-                    assert!(output.get_mut().header().write_byte(b'X').is_ok());
-                    let staged = write::raw::Turn::stage(output, source);
-                    let result = write::raw::Staged::try_publish(staged, (), write::End::Open);
-                    matches!((extra, result),
-                        (0, Err(egress::Failure::Mismatch(egress::Cause::Wire(WireError::Total(cause)))))
-                        | (1, Err(egress::Failure::Mismatch(egress::Cause::Payload(load::Error::Transfer(cause)))))
-                            if cause.actual() == transfer::MAX_BYTES + 1
-                    )
-                }
-                None => false,
+            let mut backing = MaybeUninit::uninit();
+            let mut output = write::Turn::try_admit::<false>(&mut conn, driver, &mut backing)?;
+            assert!(output.get_mut().header().write_byte(b'X').is_ok());
+            let result = source.map(|payload| {
+                let staged = write::Turn::stage(output, payload);
+                write::Staged::try_publish(staged, (), write::End::Open)
             });
+            assert!(matches!((extra, result),
+                (0, Some(Err(egress::Failure::Mismatch(egress::Cause::Wire(WireError::Total(cause))))))
+                | (1, Some(Err(egress::Failure::Mismatch(egress::Cause::Payload(load::Error::Transfer(cause))))))
+                    if cause.actual() == transfer::MAX_BYTES + 1
+            ));
             assert_eq!(work.remaining(), before);
             assert!(matches!(conn.pending(), egress::Pending::Absent));
         }
 
         let measure = Tracker::begin();
         let mut backing = MaybeUninit::uninit();
-        let mut output = write::raw::Turn::try_prefix(&mut conn, driver, &mut backing)?;
+        let mut output = write::Turn::try_prefix(&mut conn, driver, &mut backing)?;
         let mut header = output.get_mut().header();
-        let capacity = header.remaining();
+        assert_eq!(header.remaining(), write::HEADER_CAPACITY);
         assert!(header.write_byte(b'X').is_ok());
-        write::raw::Turn::discard(output, write::End::Open);
-        let refunded = work.remaining();
-        let pending = conn.pending();
+        write::Turn::discard(output, write::End::Open);
+        assert_eq!(work.remaining(), before);
+        assert!(matches!(conn.pending(), egress::Pending::Absent));
 
         let mut backing = MaybeUninit::uninit();
-        let mut output = write::raw::Turn::try_prefix(&mut conn, driver, &mut backing)?;
+        let mut output = write::Turn::try_prefix(&mut conn, driver, &mut backing)?;
         assert!(output.get_mut().header().write_byte(b'Z').is_ok());
-        drop(write::raw::Turn::finish(output, write::End::Close));
+        drop(write::Turn::finish(output, write::End::Close));
         let activity = measure.finish();
-        Ok(ZeroEvent {
-            input,
-            work: [before, refunded, work.remaining()],
-            capacity,
-            pending,
-            allocations: (activity.allocations, activity.allocated_bytes),
-        })
+        assert_eq!((activity.allocations, activity.allocated_bytes), (0, 0));
+        assert_eq!(work.remaining() + 1, before);
+        Ok(())
     }
 }
 
-impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Zero {
+impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Zero<'_> {
     type Conn = ();
     type Build = convert::Infallible;
     type Wire = Identity;
@@ -267,7 +212,7 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Zero {
     type WireFailure = failures::Close;
     type Activity = ();
     type Closing = events::Enabled;
-    type Egress = segments::raw::Data<'d>;
+    type Egress = scatter::raw::Retained<'d>;
     type EgressTag = ();
     type EgressMode = exec::Guaranteed<bound::AtMost<0>>;
     type Input = receive::Delivery<receive::Borrowed, false, false>;
@@ -287,21 +232,15 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Zero {
     where
         'w: 'call,
     {
-        let result = Self::try_output(conn, driver, chunk.as_ref().len());
-        let outcome = if result.is_ok() {
-            Outcome::Continue
-        } else {
-            Outcome::CloseAfter
-        };
-        self.attempts.push(result);
-        outcome
+        assert!(!chunk.as_ref().is_empty());
+        let result = Self::try_output(conn, driver);
+        assert!(result.is_ok(), "{result:?}");
+        Outcome::Continue
     }
 }
 
-impl<'w, 'd: 'w, ID: route::Identity> events::Closing<'w, 'd, ID, Self> for Zero {
+impl<'w, 'd: 'w, ID: route::Identity> events::Closing<'w, 'd, ID, Self> for Zero<'_> {
     fn closing(self: Pin<&mut Self>, _: &mut (), end: events::End<'_, 'd, ID>) {
-        if let events::End::Closing { .. } = end {
-            self.get_mut().gate.hit();
-        }
+        observe_end(end, self.0, None);
     }
 }

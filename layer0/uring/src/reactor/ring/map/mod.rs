@@ -33,8 +33,8 @@ pub(crate) enum Open {
 
 #[derive(Debug)]
 pub(super) struct Mapped {
-    pub(super) sq: sq::raw::State,
-    pub(super) completion: cq::raw::State,
+    pub(super) sq: sq::State,
+    pub(super) completion: cq::State,
     pub(super) maps: ring::ffi::Map,
 }
 
@@ -111,8 +111,8 @@ impl Open {
 const _: () = {
     assert!(
         mem::size_of::<Mapped>()
-            == mem::size_of::<sq::raw::State>()
-                + mem::size_of::<cq::raw::State>()
+            == mem::size_of::<sq::State>()
+                + mem::size_of::<cq::State>()
                 + mem::size_of::<ring::ffi::Map>()
     );
     assert!(mem::align_of::<Mapped>() == mem::align_of::<ring::ffi::Map>());

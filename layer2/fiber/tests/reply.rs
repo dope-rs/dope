@@ -1,4 +1,3 @@
-use dope_fiber::reply::{self, raw::Receiver};
 use dope_fiber::reply::{
     layout,
     layout::{Data, Entries, Error, Lanes, Layout},
@@ -67,89 +66,71 @@ fn rejects_invalid_limits() {
 
 #[test]
 fn rejects_live_pressure() {
-    use dope_fiber::reply::{recv, usage};
-    use o3::base::cell::{brand, region};
+    use dope_fiber::reply::{
+        recv,
+        store::{Arena, LaneIndex, Push},
+        usage,
+    };
+    use o3::{base::cell::region, mem::credit::fair};
 
-    use crate::common::storage::replies::support::{Cause, Counted, Drops};
+    use crate::common::storage::replies::support::{Cause, Counted, Drops, Setup};
 
     let drops = Drops::new();
-    let layout = Layout::bounded(capacity(2, 2, 4, 4, 4)).expect("bounded layout");
+    let layout = Layout::bounded(capacity(2, 2, 4, 4, 4)).expect("layout");
     region::Seed::scope(&mut (), |seed, ()| {
-        let (_, (mut token, mut issue)) = brand::Identity::claim(seed);
-        {
-            let arena = reply::raw::Storage::<_, usage::Usage>::try_new(layout, token.proof())
-                .expect("reply storage")
-                .try_arena::<Counted<'_>, ()>()
-                .expect("reply arena");
-            let first = arena
-                .try_lane(reply::raw::LaneIndex::ZERO)
-                .expect("first lane");
-            let second = arena
-                .try_lane(reply::raw::LaneIndex::new::<1>())
-                .expect("second lane");
-            let collect = Receiver::try_new(
-                first,
+        let Setup(mut token, mut issue, seed) = Setup::new(seed);
+        let arena =
+            Arena::<Counted<'_>, usage::Usage>::try_new(layout, &issue, seed).expect("reply arena");
+        let first = arena.try_lane(LaneIndex::ZERO).expect("first lane");
+        let second = arena.try_lane(LaneIndex::new::<1>()).expect("second lane");
+        let collect = first
+            .try_register(
                 &mut token,
                 &mut issue,
                 [recv::Accepted::Collected],
-                (),
+                ((), None),
             )
             .expect("collect");
-            let stream = Receiver::try_new(
-                second,
-                &mut token,
-                &mut issue,
-                [recv::Accepted::Payload],
-                (),
-            )
-            .expect("stream");
-            for _ in 0..2 {
-                assert!(
-                    reply::raw::Push::new(first, &mut token)
-                        .try_push(Counted::mixed(&drops))
-                        .is_ok()
-                );
-                assert!(
-                    reply::raw::Push::new(second, &mut token)
-                        .try_push(Counted::mixed(&drops))
-                        .is_ok()
-                );
-            }
-            let row = reply::raw::Push::new(first, &mut token).try_push(Counted::mixed(&drops));
-            assert!(matches!(
-                &row,
-                Err(usage::InsertError::Capacity {
-                    cause: usage::Capacity::Unavailable(cause),
-                    ..
-                }) if cause.into_parts() == (
-                    usage::Resource::Items,
-                    1,
-                    0
-                )
-            ));
-            let mut cause = Counted::from(&Cause::new(7, &drops));
-            cause.bytes = 1;
-            let cause = reply::raw::Push::new(first, &mut token).try_fail(cause);
-            assert!(matches!(
-                &cause,
-                Err(usage::InsertError::Capacity {
-                    cause: usage::Capacity::Unavailable(cause),
-                    ..
-                }) if cause.into_parts() == (
-                    usage::Resource::Bytes,
-                    1,
-                    0
-                )
-            ));
-            assert_eq!(drops.count(), 0, "rejection preserves both owners");
-            assert!(matches!(
-                reply::raw::Push::new(second, &mut token).try_push(Counted::mixed(&drops)),
-                Err(usage::InsertError::Backpressure { .. })
-            ));
-            drop((row, cause));
-            collect.retire();
-            stream.retire();
+        assert!(matches!(
+            Counted::try_receiver(first, &mut token, &mut issue),
+            Err(recv::attach::Error::Capacity {
+                lane: LaneIndex::ZERO,
+                cause: fair::Cause::Exhausted { axis, required: 1, available: 0 },
+            }) if axis.index() == 0
+        ));
+        let stream = Counted::try_receiver(second, &mut token, &mut issue).expect("stream");
+        for lane in [first, second, first, second] {
+            assert!(
+                Push::new(lane, &mut token)
+                    .try_push(Counted::mixed(&drops))
+                    .is_ok()
+            );
+        }
+        let Err(row) = Push::new(first, &mut token).try_push(Counted::mixed(&drops)) else {
+            panic!("full rows")
         };
+        let mut cause = Counted::from(&Cause::new(7, &drops));
+        cause.bytes = 1;
+        let Err(cause) = Push::new(first, &mut token).try_fail(cause) else {
+            panic!("full bytes")
+        };
+        for (error, resource) in [
+            (&row, usage::Resource::Items),
+            (&cause, usage::Resource::Bytes),
+        ] {
+            assert!(matches!(error, usage::InsertError::Capacity {
+                    cause: usage::Capacity::Unavailable(cause),
+                    ..
+                } if cause.into_parts() == (resource, 1, 0)));
+        }
+        assert_eq!(drops.count(), 0, "rejection preserves both owners");
+        assert!(matches!(
+            Push::new(second, &mut token).try_push(Counted::mixed(&drops)),
+            Err(usage::InsertError::Backpressure { .. })
+        ));
+        drop((row, cause));
+        collect.retire();
+        stream.retire();
     });
     assert_eq!(drops.count(), 7);
 }

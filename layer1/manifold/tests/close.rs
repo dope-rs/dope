@@ -14,30 +14,8 @@ use {
     std::num::NonZero,
 };
 
-const POLICIES: [Policy; 4] = [
-    Policy::Reconnect,
-    Policy::Permanent,
-    Policy::ImmediateReconnect,
-    Policy::ImmediatePermanent,
-];
-
 #[test]
 fn preserves_directives() {
-    let reason = Reason::Local(LocalOrigin::ApiRequest);
-    for (value, policy) in [
-        (Directive::reconnect(reason), Policy::Reconnect),
-        (Directive::permanent(reason), Policy::Permanent),
-        (Directive::cut_retry(reason), Policy::ImmediateReconnect),
-        (Directive::cut_final(reason), Policy::ImmediatePermanent),
-    ] {
-        assert_eq!(value.reason(), reason);
-        assert_eq!(value.policy(), policy);
-    }
-}
-
-#[test]
-fn retains_spill_cause() {
-    use dope_manifold::app::receive;
     use o3::buffer::{resident, write::consume};
 
     let capacity = consume::Error::new(NonZero::<usize>::MIN.saturating_add(8), 4);
@@ -45,61 +23,61 @@ fn retains_spill_cause() {
     let error = resident::AllocError::Exhausted(alloc::Exhausted);
     let cause = reserve::Error::Spill { source, error };
     let failure = receive::Failure::Staging(cause);
-    let reason = Reason::from(failure);
-    assert_eq!(reason, Reason::Ingress(failure));
-    for policy in POLICIES {
-        let value = Directive::with_policy(reason, policy);
-        assert_eq!(value.reason(), reason);
-        assert_eq!(value.policy(), policy);
-    }
-}
-
-fn class(reason: Reason) -> Cause {
-    match reason {
-        Reason::Local(LocalOrigin::RuntimeShutdown) | Reason::EndpointRetired => Cause::Drain,
-        Reason::Local(
-            LocalOrigin::ApiRequest
-            | LocalOrigin::SideComplete
-            | LocalOrigin::OperationCancelled
-            | LocalOrigin::Superseded
-            | LocalOrigin::ScheduledRotation
-            | LocalOrigin::ResourceFailure,
-        ) => Cause::Handler,
-        Reason::Capacity(_) | Reason::Receive(_) => Cause::Capacity,
-        Reason::Transport => Cause::Transport,
-        Reason::Timeout(_) => Cause::Timeout,
-        Reason::Protocol => Cause::Protocol,
-        Reason::Remote => Cause::PeerEof,
-        Reason::Ingress(_) => Cause::Application,
-        Reason::Egress(_) => Cause::Egress,
+    let spill = Reason::from(failure);
+    assert_eq!(spill, Reason::Ingress(failure));
+    let local = Reason::Local(LocalOrigin::ApiRequest);
+    for (value, policy) in [
+        (Directive::reconnect(local), Policy::Reconnect),
+        (Directive::permanent(local), Policy::Permanent),
+        (Directive::cut_retry(local), Policy::ImmediateReconnect),
+        (Directive::cut_final(local), Policy::ImmediatePermanent),
+    ] {
+        assert_eq!((value.reason(), value.policy()), (local, policy));
+        let explicit = Directive::with_policy(spill, policy);
+        assert_eq!((explicit.reason(), explicit.policy()), (spill, policy));
     }
 }
 
 #[test]
 fn reasons_map_to_causes() {
-    for reason in [
-        Reason::Local(LocalOrigin::ApiRequest),
-        Reason::Local(LocalOrigin::SideComplete),
-        Reason::Local(LocalOrigin::OperationCancelled),
-        Reason::Local(LocalOrigin::Superseded),
-        Reason::Local(LocalOrigin::ScheduledRotation),
-        Reason::Local(LocalOrigin::RuntimeShutdown),
-        Reason::Local(LocalOrigin::ResourceFailure),
-        Reason::Capacity(Capacity::IngressStaging),
-        Reason::Capacity(Capacity::IngressRetention),
-        Reason::Capacity(Capacity::Transport),
-        Reason::Capacity(Capacity::IdentityExhausted),
-        Reason::EndpointRetired,
-        Reason::Transport,
-        Reason::Timeout(Kind::Connect),
-        Reason::Timeout(Kind::Inbound),
-        Reason::Timeout(Kind::Send),
-        Reason::Timeout(Kind::Lifetime),
-        Reason::Protocol,
-        Reason::Remote,
-        Reason::Receive(ParkError::Full),
-        Reason::Ingress(receive::Failure::Contract),
+    for (reason, expected) in [
+        (Reason::Local(LocalOrigin::ApiRequest), Cause::Handler),
+        (Reason::Local(LocalOrigin::SideComplete), Cause::Handler),
+        (
+            Reason::Local(LocalOrigin::OperationCancelled),
+            Cause::Handler,
+        ),
+        (Reason::Local(LocalOrigin::Superseded), Cause::Handler),
+        (
+            Reason::Local(LocalOrigin::ScheduledRotation),
+            Cause::Handler,
+        ),
+        (Reason::Local(LocalOrigin::RuntimeShutdown), Cause::Drain),
+        (Reason::Local(LocalOrigin::ResourceFailure), Cause::Handler),
+        (Reason::Capacity(Capacity::IngressStaging), Cause::Capacity),
+        (
+            Reason::Capacity(Capacity::IngressRetention),
+            Cause::Capacity,
+        ),
+        (Reason::Capacity(Capacity::Transport), Cause::Capacity),
+        (
+            Reason::Capacity(Capacity::IdentityExhausted),
+            Cause::Capacity,
+        ),
+        (Reason::EndpointRetired, Cause::Drain),
+        (Reason::Transport, Cause::Transport),
+        (Reason::Timeout(Kind::Connect), Cause::Timeout),
+        (Reason::Timeout(Kind::Inbound), Cause::Timeout),
+        (Reason::Timeout(Kind::Send), Cause::Timeout),
+        (Reason::Timeout(Kind::Lifetime), Cause::Timeout),
+        (Reason::Protocol, Cause::Protocol),
+        (Reason::Remote, Cause::PeerEof),
+        (Reason::Receive(ParkError::Full), Cause::Capacity),
+        (
+            Reason::Ingress(receive::Failure::Contract),
+            Cause::Application,
+        ),
     ] {
-        assert_eq!(reason.cause(), class(reason));
+        assert_eq!(reason.cause(), expected);
     }
 }

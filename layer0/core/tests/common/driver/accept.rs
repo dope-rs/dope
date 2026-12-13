@@ -1,5 +1,16 @@
-use dope_core::dope_sys::io::reactor::event::{Entry, Item, Kind, Report, kind};
-use dope_core::{dope_sys::io::reactor::event, io::event::Selected};
+use dope_core::dope_sys::io::{
+    reactor::{
+        complete::flags::Flow,
+        event::{Report, kind},
+    },
+    socket::addr,
+};
+use dope_core::executor::root::Runner as _;
+use dope_core::{
+    io::event::Selected,
+    io::event::{Entry, Item, Kind},
+};
+use o3::alloc;
 use std::{
     cell::Cell,
     io,
@@ -12,40 +23,50 @@ use std::{
 };
 
 use dope_core::{
+    dope_sys::engine::admit,
     driver::{
-        life::{self, finish},
+        self,
+        life::finish,
         retained::{
             accept::{Readiness, Slots},
             arm, flight,
         },
-        route, schedule, settings,
+        route,
     },
     executor::{self, drive, root, session},
     io::{
         event::{Dispatch, net::accept},
         fd::handles::Descriptor,
+        socket::{
+            BindError, Listener,
+            install::{self, Install},
+            peer::Query,
+            pending,
+        },
     },
+    ring::{Engine, Spec},
 };
 
-pub struct Capture<'a, 'd, ID: route::App> {
-    pub flights: &'a flight::raw::Slots<'d, ID>,
-    pub done: &'a Cell<Option<event::raw::Completion<'d, flight::Complete<'d>>>>,
+type Route = route::KeyTag<0, kind::Accept>;
+type Peers<'d> = flight::raw::Slots<'d, Route, addr::Storage>;
+
+#[derive(Debug)]
+pub enum Listen {
+    Bind(BindError),
+    Install(install::Error),
 }
 
-impl<'d, ID: route::App> executor::raw::Layout<'d> for Capture<'_, 'd, ID> {
+pub struct Capture<'a, 'd, ID: route::App, B: Copy + 'd> {
+    pub flights: &'a flight::raw::Slots<'d, ID, B>,
+    pub done: &'a Cell<Option<Kind<'d>>>,
+}
+
+impl<'d, ID: route::App, B: Copy + 'd> executor::Observer<'d> for Capture<'_, 'd, ID, B> {
     type Scope = PhantomData<ID>;
-    type ParkPlan = ();
-}
 
-// SAFETY: the caller keeps the original listener, requests and flight storage
-// through this installed observer's quiescence. Each native output is retained once.
-unsafe impl<'d, ID: route::App> executor::raw::App<'d> for Capture<'_, 'd, ID> {
-    const ROUTES: settings::Routes = settings::Routes::singleton::<ID>();
-    fn dispatch<'event>(
-        this: Pin<&mut Self>,
+    fn receive<'event>(
+        this: Pin<&Self>,
         event: Dispatch<'event, 'd, Self::Scope>,
-        _: schedule::Turn<'_, 'd>,
-        _: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         assert!(
             this.done
@@ -56,18 +77,72 @@ unsafe impl<'d, ID: route::App> executor::raw::App<'d> for Capture<'_, 'd, ID> {
     }
 }
 
-pub struct Next<'a, 'd>(pub &'a Cell<Option<event::raw::Completion<'d, flight::Complete<'d>>>>);
+type Answer<'d> = Result<Query<'d>, pending::Rejection<'d>>;
+
+pub struct Ask<'a, 'd> {
+    pub flights: &'a flight::raw::Slots<'d, route::KeyTag<0>>,
+    pub target: route::Target<'d, route::KeyTag<0>>,
+    pub fd: Option<Descriptor<'d>>,
+    pub probe: Option<&'a mut Option<Descriptor<'d>>>,
+    pub abandon: bool,
+}
+
+impl<'d> root::Root<'d> for Ask<'_, 'd> {
+    type Output = (Option<Answer<'d>>, Option<Answer<'d>>);
+
+    fn poll(context: root::Context<'_, 'd, Self>) -> Poll<Self::Output> {
+        let (this, _, _, driver) = context.into_parts();
+        let this = this.get_mut();
+        let Some(fd) = this.fd.take() else {
+            return Poll::Ready((None, None));
+        };
+        let query = this.flights.peer(driver, this.target, fd);
+        if !matches!(query, Ok(Query::Pending(_))) {
+            return Poll::Ready((Some(query), None));
+        }
+        let probe = match this.probe.take().and_then(Option::take) {
+            Some(listener) => Some(this.flights.peer(driver, this.target, listener)),
+            None => None,
+        };
+        Poll::Ready(((!this.abandon).then_some(query), probe))
+    }
+}
+
+pub struct Next<'a, 'd>(pub &'a Cell<Option<Kind<'d>>>);
 
 impl<'d> root::Root<'d> for Next<'_, 'd> {
-    type Output = Kind<'d, flight::Complete<'d>>;
+    type Output = Kind<'d>;
     fn poll(context: root::Context<'_, 'd, Self>) -> Poll<Self::Output> {
         let (this, wake, _, _) = context.into_parts();
         if let Some(event) = this.0.take() {
-            Poll::Ready(event.into_kind())
+            Poll::Ready(event)
         } else {
             wake.wake();
             Poll::Pending
         }
+    }
+}
+
+pub struct Cancel<'a, 'd>(pub &'a flight::Flight<'d, kind::AcceptFd>);
+
+impl<'d> Cancel<'_, 'd> {
+    pub fn check(self, event: Kind<'d>) {
+        let Kind::AcceptFd(done) = event else {
+            unreachable!("cancel");
+        };
+        let (token, flow, result) = done.into_batch();
+        assert!(self.0.matches(token));
+        assert_eq!(flow, Flow::Last);
+        assert!(matches!(result, Err(dope_core::Errno::CANCELED)));
+    }
+}
+
+impl<'d> root::Root<'d> for Cancel<'_, 'd> {
+    type Output = Result<admit::Cancelled, admit::Error<<Engine as Spec>::Reject>>;
+
+    fn poll(context: root::Context<'_, 'd, Self>) -> Poll<Self::Output> {
+        let (this, _, _, driver) = context.into_parts();
+        Poll::Ready(this.0.try_cancel(driver))
     }
 }
 
@@ -114,8 +189,7 @@ pub enum Failure {
     Kind,
 }
 
-type Completion<'d> =
-    Entry<flight::Complete<'d>, kind::Accept, Item<Result<Descriptor<'d>, accept::Failure>>>;
+type Completion<'d> = Entry<'d, kind::Accept, Item<Result<Descriptor<'d>, accept::Failure>>>;
 
 impl<'d> Next<'_, 'd> {
     pub fn connect<'life, D, Q, R: Report<Event = crate::common::Reported>>(
@@ -128,10 +202,10 @@ impl<'d> Next<'_, 'd> {
         Q: executor::Startup,
     {
         let timeout = Duration::from_secs(1);
-        app.drive(timeout, Ready).map_err(Failure::Drive)?;
+        app.run_turns(timeout, Ready).map_err(Failure::Drive)?;
         let peer = TcpStream::connect(address).map_err(Failure::Peer)?;
         peer.set_nonblocking(true).map_err(Failure::Peer)?;
-        match app.drive(timeout, self).map_err(Failure::Drive)? {
+        match app.run_turns(timeout, self).map_err(Failure::Drive)? {
             Kind::Accept(done) => Ok((peer, done)),
             _ => Err(Failure::Kind),
         }
@@ -139,24 +213,43 @@ impl<'d> Next<'_, 'd> {
 }
 
 pub struct Owner<'a, 'd> {
-    pub lanes: &'a mut Slots<'d, route::KeyTag<0, kind::Accept>>,
-    pub state: &'a mut arm::State<'d, route::KeyTag<0, kind::Accept>>,
+    pub lanes: &'a mut Slots<'d, Route>,
+    pub state: &'a mut arm::State<'d, Route>,
 }
 
-impl<'d> executor::raw::Layout<'d> for Owner<'_, 'd> {
-    type Scope = PhantomData<route::KeyTag<0, kind::Accept>>;
-    type ParkPlan = ();
+impl<'d> Owner<'_, 'd> {
+    pub fn listen(driver: &mut driver::Local<'d>) -> Result<(Descriptor<'d>, SocketAddr), Listen> {
+        let listener = Listener::bind(crate::common::LOCALHOST).map_err(Listen::Bind)?;
+        Install::adopt_bound(driver, listener).map_err(Listen::Install)
+    }
+
+    pub fn arm(
+        driver: &mut driver::Local<'d>,
+        lanes: &mut Slots<'d, Route>,
+        flights: &Peers<'d>,
+        listener: &Descriptor<'d>,
+    ) {
+        let lane = lanes.get_mut(0).and_then(|lane| lane.begin());
+        assert!(lane.is_some_and(|arming| matches!(
+            arming.submit(driver, flights, listener),
+            arm::Submission::Armed
+        )));
+    }
+
+    pub fn try_peers<const N: usize>(
+        driver: &mut driver::Local<'d>,
+    ) -> Result<Peers<'d>, alloc::Error> {
+        let need =
+            flight::Need::<Route>::new(flight::Capacity::fixed::<N>()).with_tail::<addr::Storage>();
+        Ok(driver.storage().try_flights(need)?.slots())
+    }
 }
 
-// SAFETY: both retained accept owners remain exclusively borrowed and their
-// listener and flight storage stay alive until this session completes quiescence.
-unsafe impl<'d> executor::raw::App<'d> for Owner<'_, 'd> {
-    const ROUTES: settings::Routes =
-        settings::Routes::singleton::<route::KeyTag<0, kind::Accept>>();
+impl<'d> executor::Observer<'d> for Owner<'_, 'd> {
+    type Scope = PhantomData<Route>;
 
-    fn finish(
+    fn finished(
         this: Pin<&mut Self>,
-        _: life::Install<'_, 'd>,
         finish: &mut finish::Finish<'_, 'd, impl Report<Event = crate::common::Reported>>,
     ) {
         let this = this.get_mut();
@@ -172,22 +265,12 @@ pub struct Accepted<'a, 'd> {
     pub count: &'a Cell<usize>,
 }
 
-impl<'d> executor::raw::Layout<'d> for Accepted<'_, 'd> {
+impl<'d> executor::Observer<'d> for Accepted<'_, 'd> {
     type Scope = PhantomData<route::KeyTag<2, kind::Accept>>;
-    type ParkPlan = ();
-}
 
-// SAFETY: the listener and exact accept flight remain owned through native
-// quiescence; only their admitted completion can publish the accepted descriptor.
-unsafe impl<'d> executor::raw::App<'d> for Accepted<'_, 'd> {
-    const ROUTES: settings::Routes =
-        settings::Routes::singleton::<route::KeyTag<2, kind::Accept>>();
-
-    fn dispatch<'event>(
-        this: Pin<&mut Self>,
+    fn receive<'event>(
+        this: Pin<&Self>,
         event: Dispatch<'event, 'd, Self::Scope>,
-        _: schedule::Turn<'_, 'd>,
-        _: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let member = match event.select() {
             Selected::Accept(member) => member,

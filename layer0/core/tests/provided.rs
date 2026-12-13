@@ -1,4 +1,5 @@
-use dope_core::driver::settings::Config;
+use dope_core::driver::{life::domain, settings::Config};
+use dope_core::executor::root::Runner as _;
 pub mod common;
 
 use std::{cell, mem::MaybeUninit, net, time};
@@ -11,9 +12,14 @@ use dope_core::{
 use dope_test::harness::Executor;
 use dope_test::reclaim::Reports;
 use o3::base::{cell::region, num::Epoch};
-use o3::buffer::{resident::Domain, storage::provided::raw::Paid};
+use o3::buffer::{
+    resident::Domain,
+    storage::provided::{Roots, raw::Arena},
+};
+use o3::mem::slot;
 
-use crate::common::{contract::reclaim::Canceled, rt::profile};
+use crate::common::contract::reclaim::Canceled;
+use dope_test::setup::profile;
 
 #[test]
 fn retires_send_before_drop() {
@@ -22,14 +28,10 @@ fn retires_send_before_drop() {
         IoReport, Payload,
     };
     use dope_core::{
-        driver::{
-            life::{Core, domain},
-            storage::Roots,
-        },
-        io::transfer,
+        driver::life::Core,
+        io::{socket::raw::Endpoint as _, transfer},
     };
     use dope_test::harness::observe::Trace;
-    use o3::buffer::storage::provided::raw::Arena;
     use std::{mem, num::NonZeroU32};
 
     let order = Trace::new();
@@ -68,16 +70,9 @@ fn retires_send_before_drop() {
         let order = owner.order;
         let (_, driver, schedule) = core.split();
         let budget = domain.try_budget(capacity, seed).expect("budget");
-        let loan = root
-            .vacant()
-            .expect("vacant")
-            .try_insert(owner, capacity.try_into().expect("capacity"))
-            .map_err(|error| error.discard())
-            .expect("payload");
-        let retained = loan
-            .bill::<Paid<_>>()
-            .into_shared()
-            .try_account(budget)
+        let slot = root.vacant().expect("vacant");
+        let retained = owner
+            .try_charge(slot, capacity.try_into().expect("capacity"), budget)
             .expect("account");
         assert_eq!(retained.as_ref().as_ptr(), pointer);
         assert_eq!(budget.resident(), capacity);
@@ -104,11 +99,11 @@ fn retires_send_before_drop() {
         // the installed descriptor through the terminal send completion.
         drop(
             unsafe {
-                slots.try_send(
-                    driver.context(),
-                    &socket,
-                    transfer::View::prefix(retained.as_ref()),
+                socket.submit_send(
+                    driver.context().into(),
+                    &slots,
                     target,
+                    transfer::View::prefix(retained.as_ref()),
                 )
             }
             .expect("send"),
@@ -140,7 +135,7 @@ fn retires_send_before_drop() {
     assert!(
         matches!(
             &*events,
-            [Sent, Canceled, Dropped] | [Canceled, Sent, Dropped]
+            [Sent, Canceled, Dropped(8)] | [Canceled, Sent, Dropped(8)]
         ),
         "{events:?}"
     );
@@ -148,7 +143,8 @@ fn retires_send_before_drop() {
 
 #[test]
 fn forgotten_account() {
-    use common::{contract::provided::Forgotten, wake::Seen};
+    use common::{contract::provided::Forgotten, driver::Native as _, wake::Seen};
+    use dope_test::setup::support::Targets as _;
 
     let config = Config::for_profile::<profile::Datagram<2, 8>>();
     let mut reports = Reports::new::<route::Route>(config, []);
@@ -157,26 +153,15 @@ fn forgotten_account() {
             let context = core.driver();
             let bytes = context.receive().buffer_len().into_nonzero().get() as usize;
             let budget = domain.try_budget(bytes, seed).expect("receive budget");
-            let (socket, address) =
-                Install::bind_udp(context, ([127, 0, 0, 1], 0).into(), common::DATAGRAM)
-                    .expect("bind native receiver");
+            let (socket, address) = Install::bind_udp(context, common::LOCALHOST, common::DATAGRAM)
+                .expect("bind native receiver");
             let target = socket
                 .driver()
-                .targets::<route::KeyTag<1>>()
-                .bind(SlotIndex::ZERO, Epoch::INITIAL);
-            let slots = context
-                .storage()
-                .try_flights(flight::Need::<route::KeyTag<1>>::new(
-                    flight::Capacity::fixed::<1>(),
-                ))
-                .expect("receive flight capacity")
-                .slots();
-            drop(
-                slots
-                    .recv(context, &socket, target)
-                    .expect("native receive submission"),
-            );
-            let peer = net::UdpSocket::bind("127.0.0.1:0").expect("bind datagram peer");
+                .tuned_target::<route::KeyTag<1>>(SlotIndex::ZERO);
+            context
+                .submit_recv(&socket, target)
+                .expect("native receive submission");
+            let peer = net::UdpSocket::bind(common::LOCALHOST).expect("bind datagram peer");
             assert_eq!(
                 peer.send_to(b"retained", address).expect("send datagram"),
                 8
@@ -189,55 +174,47 @@ fn forgotten_account() {
                         socket: Descriptor::from(socket),
                         count: &count,
                         budget,
-                        account: None,
+                        account: cell::Cell::new(None),
                     },
                     (),
                     |app| {
-                        app.drive(time::Duration::from_secs(1), Seen::new(&count, 1))
+                        app.run_turns(time::Duration::from_secs(1), Seen::new(&count, 1))
                             .expect("native receive");
                         assert_eq!(count.get(), 1);
                         let owner = app.inspect();
                         let resident = owner
                             .account
-                            .as_ref()
+                            .get()
                             .expect("receive account must survive owner leaks")
-                            .as_ref()
                             .expect("retained receive accounting");
-                        assert_eq!(owner.budget.resident(), *resident);
+                        assert_eq!(owner.budget.resident(), resident);
                     },
                 )
                 .expect("forgotten account owner retirement");
         })
         .expect("native retirement");
-    assert!(
-        matches!(reports.events(), Ok([])) || matches!(reports.matches_one(&Canceled), Ok(true)),
-        "unexpected reclamation: {reports:?}"
-    );
+    Canceled.check(&reports);
 }
 
 #[test]
 fn resumes_owned_receive() {
     use common::driver::accept::{Capture, Next};
     use dope_core::{
-        dope_sys::io::{
-            reactor::event::{Kind, kind},
-            socket::addr,
-        },
+        dope_sys::io::{reactor::event::kind, socket::addr},
         driver::{
-            receive::Registration,
+            receive::{Registration, Stale},
             schedule::ready::wake::stream::{Error, Lease, Range},
             settings::{FileSlots, Routes, claim, demands::slots::Slots},
         },
+        io::event,
         io::socket::{
             self, option,
             raw::{self, Endpoint as _},
         },
     };
-    use std::{
-        io::Write as _,
-        os::fd::{AsFd as _, AsRawFd as _},
-        task::Poll,
-    };
+    use dope_sys::io::socket::option::{Kind, Source as _};
+    use o3::depot::queue::resident::fifo::State;
+    use std::{io::Write as _, os::fd::AsFd as _, task::Poll};
 
     type Route = route::KeyTag<0>;
     let config = claim::Needs::new()
@@ -275,7 +252,7 @@ fn resumes_owned_receive() {
             let udp = net::UdpSocket::bind(common::LOCALHOST).expect("datagram peer");
             let route = owner.targets::<Route>();
             let fixed_op = route.bind(fixed.index(), Epoch::INITIAL);
-            let handle = fixed.ready_handle();
+            let handle = fixed.receiver();
             handle.set_target(fixed_op.dispatch());
             let fixed_rx = || Registration::try_acquire(handle).expect("fixed permit");
             let old = route.bind(SlotIndex::ZERO, Epoch::INITIAL);
@@ -296,31 +273,17 @@ fn resumes_owned_receive() {
             let accepted = listener.accept(addr::Output::NONE).expect("accept");
             let mut place = MaybeUninit::uninit();
             let mut socket = listener
-                .try_install(accepted, target.dispatch(), &mut place)
+                .try_install(accepted, target.dispatch(), slot::Vacant::new(&mut place))
                 .map_err(|(error, _)| error)
                 .expect("ready row");
-            let option = |level, kind| {
-                let mut value = 0i32;
-                let mut len = size_of::<i32>() as libc::socklen_t;
-                // SAFETY: the accepted descriptor and both output objects stay live.
-                assert_eq!(
-                    unsafe {
-                        libc::getsockopt(
-                            socket.as_fd().as_raw_fd(),
-                            level,
-                            kind,
-                            (&raw mut value).cast(),
-                            &raw mut len,
-                        )
-                    },
-                    0
-                );
-                value
+            let option = |kind| {
+                dope_core::Backend::get::<dope_core::Errno>(socket.as_fd(), kind)
+                    .expect("socket option")
             };
-            assert_eq!(option(libc::SOL_SOCKET, libc::SO_KEEPALIVE), 0);
+            assert_eq!(option(Kind::KEEP_ALIVE), 0);
             listener.tune(&socket).expect("socket options");
-            assert_eq!(option(libc::SOL_SOCKET, libc::SO_KEEPALIVE), 1);
-            assert_eq!(option(libc::IPPROTO_TCP, libc::TCP_NODELAY), 1);
+            assert_eq!(option(Kind::KEEP_ALIVE), 1);
+            assert_eq!(option(Kind::NO_DELAY), 1);
             let root = socket.get_mut().try_root().expect("connection task root");
             let ready = socket.receiver();
             let reg = || Registration::try_acquire(ready).expect("receive permit");
@@ -349,8 +312,9 @@ fn resumes_owned_receive() {
                     |app| {
                         let buffers = [*b"abcdefgh", *b"ijklmnop"].map(|input| {
                             peer.write_all(&input).expect("input");
-                            let Kind::RecvData(data) =
-                                app.drive(timeout, Next(&captured)).expect("next buffer")
+                            let event::Kind::RecvData(data) = app
+                                .run_turns(timeout, Next(&captured))
+                                .expect("next buffer")
                             else {
                                 unreachable!("recv");
                             };
@@ -359,8 +323,8 @@ fn resumes_owned_receive() {
                             buffer
                         });
                         peer.write_all(b"qrstuvwx").expect("last input");
-                        let Kind::RecvExhausted(empty) =
-                            app.drive(timeout, Next(&captured)).expect("exhaustion")
+                        let event::Kind::RecvExhausted(empty) =
+                            app.run_turns(timeout, Next(&captured)).expect("exhaustion")
                         else {
                             unreachable!("exhausted");
                         };
@@ -373,8 +337,8 @@ fn resumes_owned_receive() {
                         assert!(matches!(reg().resume(), Ok(Poll::Pending)));
 
                         udp.send_to(b"fixed", addr).expect("datagram");
-                        let Kind::RecvExhausted(empty) = app
-                            .drive(timeout, Next(&captured))
+                        let event::Kind::RecvExhausted(empty) = app
+                            .run_turns(timeout, Next(&captured))
                             .expect("fixed exhaustion")
                         else {
                             unreachable!("exhausted");
@@ -389,12 +353,10 @@ fn resumes_owned_receive() {
 
                         drop(buffers);
                         app.turn(timeout).expect("return native buffer");
-                        assert!(matches!(
-                            Registration::try_acquire(stale)
-                                .expect("stale permit")
-                                .cancel(),
-                            Err(dope_core::driver::receive::Stale)
-                        ));
+                        let old = || Registration::try_acquire(stale).expect("stale permit");
+                        assert_eq!(old().retire(), State::Stale);
+                        assert!(matches!(old().resume(), Err(State::Stale)));
+                        assert_eq!(old().cancel(), Err(Stale));
                         match fixed_rx().resume() {
                             Ok(Poll::Ready(attempt)) => attempt.commit(),
                             _ => unreachable!("grant"),
@@ -458,9 +420,11 @@ fn closes_rejected_streams() {
             ));
             let _held = Lease::try_new(range, target).expect("unspent row");
             let socket = listener.accept(addr::Output::NONE).expect("accept");
-            let Err((Error::Occupied, socket)) =
-                listener.try_install(socket, target, &mut MaybeUninit::uninit())
-            else {
+            let Err((Error::Occupied, socket)) = listener.try_install(
+                socket,
+                target,
+                slot::Vacant::new(&mut MaybeUninit::uninit()),
+            ) else {
                 unreachable!("row");
             };
             socket.close().expect("rejected socket");
@@ -471,4 +435,47 @@ fn closes_rejected_streams() {
             }
         })
         .expect("retirement");
+}
+
+#[test]
+fn retires_pairs_in_reverse() {
+    use common::contract::provided::{Event::Dropped, IoReport, Payload};
+    use dope_test::harness::observe::Trace;
+    use std::{mem, num::NonZeroU32};
+
+    let order = Trace::new();
+    let [left, right] = [(); 2].map(|()| {
+        Arena::<Payload<'_>>::try_allocate(NonZeroU32::MIN)
+            .expect("slot")
+            .initialize(())
+    });
+    let mut arenas = (left, right);
+    let mut place = domain::Place::default();
+    let config = Config::for_profile::<profile::Datagram<2, 8>>();
+    for sizes in [&[1_u32, 2][..], &[3]] {
+        let result = domain::Generation::try_new(config, &mut place)
+            .unwrap_or_else(|error| panic!("driver: {:?}", error.kind()))
+            .scope(
+                &mut arenas,
+                &order,
+                |order, Roots((left, right)), _, domain: &mut Domain, seed| {
+                    let budget = domain.try_budget(3, seed).expect("budget");
+                    for (root, &size) in [left, right].into_iter().zip(sizes) {
+                        let owner = Payload {
+                            bytes: vec![0; size as usize],
+                            order,
+                        };
+                        let slot = root.vacant().expect("vacant");
+                        mem::forget(owner.try_charge(slot, size, budget).expect("account"));
+                    }
+                    assert_eq!(budget.resident(), 3);
+                },
+                &mut IoReport(&order),
+            );
+        assert!(result.is_ok());
+    }
+    assert_eq!(
+        &*order.values().expect("terminal events"),
+        &[Dropped(2), Dropped(1), Dropped(3)]
+    );
 }

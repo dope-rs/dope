@@ -39,6 +39,7 @@ pub trait Setup: settings::Resource + Sized {
         self,
         storage: &'storage mut Self::Storage<'d>,
         driver: &mut driver::Local<'d>,
+        seed: region::Seed<'d, <Self::Key as route::Identity>::Path>,
     ) -> Result<(Self::Port<'storage, 'd>, Self::Pending<'d>), Self::Error>
     where
         Self: 'd;
@@ -48,18 +49,14 @@ pub trait Bind<'d, Pending: 'd> {
     type Key: route::Identity;
     type Domains: Default;
     type Error;
-    type Root<'port>: lending::Root<'d> + lending::raw::Resume<'d>
+    type Root<'port>: lending::Root<'d> + lending::Resume<'d>
     where
         Self: 'port,
         'd: 'port;
 
     fn bind<'port>(
         &'port self,
-        pending: (
-            Pending,
-            &'d mut Self::Domains,
-            region::Seed<'d, <Self::Key as route::Identity>::Path>,
-        ),
+        pending: (Pending, &'d mut Self::Domains),
         driver: &mut driver::Local<'d>,
     ) -> Result<Self::Root<'port>, Self::Error>
     where
@@ -97,7 +94,7 @@ pub enum Cause<'a, B, E, X> {
     Output(&'a E),
     Session(session::Cause<'a, X>),
     Close {
-        failure: crate::Unmap,
+        failure: domain::Failure,
         retained: Result<Result<(), &'a E>, crate::BranchError<&'a B, session::Cause<'a, X>>>,
     },
 }

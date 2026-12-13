@@ -1,4 +1,3 @@
-use dope_core::dope_sys::io::reactor::event::Report;
 use dope_core::io::event::Dispatch;
 use std::{
     cell::Cell,
@@ -14,11 +13,12 @@ use std::{
 };
 
 use dope_core::{
-    dope_sys::table::token::host,
-    driver::{life::Lifecycle, retained::flight, route::KeyTag, schedule, settings},
+    driver::route::KeyTag,
     executor,
     io::{event::Selected, fd::handles::Descriptor},
+    ring::{Engine, Spec},
 };
+use dope_sys::io::reactor::event::{Reclaimed, Report};
 use o3::buffer::{bytes::bounded::Value, storage::provided};
 
 pub struct Source<'a> {
@@ -50,6 +50,20 @@ impl executor::Startup for Source<'_> {
     }
 }
 
+pub struct Shutdown(pub bool);
+
+impl Report for Shutdown {
+    type Event = <Engine as Spec>::Reported;
+
+    fn report(&mut self, event: Self::Event) {
+        assert!(
+            !self.0 && matches!(event, Reclaimed::Shutdown),
+            "unexpected report {event:?}"
+        );
+        self.0 = true;
+    }
+}
+
 type Delivery = (usize, Option<u8>, *const u8);
 
 pub struct Receiving<'a, 'd> {
@@ -59,21 +73,12 @@ pub struct Receiving<'a, 'd> {
     pub tail: &'a [Cell<Option<Delivery>>; 2],
 }
 
-impl<'d> executor::raw::Layout<'d> for Receiving<'_, 'd> {
+impl<'d> executor::Observer<'d> for Receiving<'_, 'd> {
     type Scope = PhantomData<KeyTag<1>>;
-    type ParkPlan = ();
-}
 
-// SAFETY: both descriptors and their route remain with this installed owner.
-// The first two deliveries retain the exact pool leases; subsequent ones drop them.
-unsafe impl<'d> executor::raw::App<'d> for Receiving<'_, 'd> {
-    const ROUTES: settings::Routes = settings::Routes::singleton::<KeyTag<1>>();
-
-    fn dispatch<'event>(
-        this: Pin<&mut Self>,
+    fn receive<'event>(
+        this: Pin<&Self>,
         event: Dispatch<'event, 'd, Self::Scope>,
-        _: schedule::Turn<'_, 'd>,
-        _: &mut Lifecycle<'d, impl Report<Event = Reported<'d>>>,
     ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let member = match event.select() {
             Selected::RecvData(member) => member,
@@ -95,4 +100,3 @@ unsafe impl<'d> executor::raw::App<'d> for Receiving<'_, 'd> {
 
 type Received<'d> =
     Value<provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, provided::raw::Open, ()>>>;
-type Reported<'d> = <flight::Complete<'d> as host::Flight>::Reported;

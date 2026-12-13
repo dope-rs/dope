@@ -1,12 +1,12 @@
+mod address;
 pub mod fanout;
 pub mod queue;
 pub(in crate::driver) mod resident;
 pub mod store;
 pub mod stream;
 pub mod table;
-mod waker;
 
-pub use waker::Waker;
+pub use address::Address;
 
 /// Position observed from a lane or slot already validated by its registry.
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]

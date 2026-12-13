@@ -107,7 +107,7 @@ impl Policy<Fault> for Ingress {
     {
         let output = bytes.into();
         wire.receive(end);
-        Some(Chunk::from_raw(output))
+        Some(output)
     }
 }
 

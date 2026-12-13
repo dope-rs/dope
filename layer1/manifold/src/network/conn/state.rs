@@ -232,14 +232,6 @@ impl Flags {
     }
 }
 
-impl Ownership {
-    pub(crate) fn release(&mut self) {
-        if matches!(self, Ownership::Held) {
-            *self = Ownership::Released;
-        }
-    }
-}
-
 const _: () = {
     use std::mem;
 

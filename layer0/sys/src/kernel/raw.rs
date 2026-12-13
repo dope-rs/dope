@@ -2,15 +2,13 @@ use std::num;
 
 use o3::base::num::bounded;
 
-use crate::{Errno, kernel};
-
-/// Access to errno immediately after a native operation reports failure.
-/// # Safety
-/// `read` returns the unchanged native errno slot of the calling thread.
-pub unsafe trait Source {
-    /// Reads this thread's unchanged native errno slot.
-    fn read() -> i32;
-}
+use crate::{
+    Errno,
+    kernel::{
+        self,
+        errno::{self, Source},
+    },
+};
 
 /// A positive errno established by one native failure or completion field.
 #[derive(Clone, Copy, Debug)]
@@ -24,7 +22,7 @@ impl Code {
     /// A failed native call left this thread's errno positive and unchanged.
     pub unsafe fn last<S: Source + ?Sized>() -> Self {
         // SAFETY: the caller retains the immediately preceding native failure's positive errno.
-        unsafe { Self::new(S::read()) }
+        unsafe { Self::new(errno::read()) }
     }
 
     /// Retains the positive domain established by the native producer.
@@ -32,7 +30,6 @@ impl Code {
     /// # Safety
     /// `raw` is positive, as established by the unchanged native error field.
     pub const unsafe fn new(raw: i32) -> Self {
-        // SAFETY: the caller retains the native producer's positive errno proof.
         Self(unsafe { num::NonZero::new_unchecked(raw) })
     }
 
@@ -80,6 +77,14 @@ impl Status<-1, 0> {
 }
 
 impl Status<-1, { i32::MAX }> {
+    pub(crate) unsafe fn try_size<E: From<Errno>>(raw: libc::ssize_t) -> Result<usize, E> {
+        if raw == -1 {
+            Err(E::from(unsafe { Code::new(errno::read()) }.into()))
+        } else {
+            Ok(raw as usize)
+        }
+    }
+
     /// Retains a native count whose exact syscall operand already bounds it.
     ///
     /// # Safety
@@ -144,32 +149,10 @@ impl<const VALUE: libc::c_int> Exact<VALUE> {
 impl Status<0, { i32::MAX }> {
     /// Decodes the error code returned directly by a pthread operation.
     pub fn try_pthread(self) -> Result<(), Errno> {
-        if self.0 == 0 {
-            Ok(())
-        } else {
-            // SAFETY: pthread's retained return domain makes every failure positive.
-            Err(unsafe { Code::new(self.0) }.into())
+        match num::NonZero::new(self.0) {
+            Some(code) => Err(Errno(code)),
+            None => Ok(()),
         }
-    }
-}
-
-/// One live descriptor whose native producer or retained owner establishes its
-/// nonnegative domain, so later uses do not check that range again.
-#[derive(Clone, Copy, Debug)]
-#[repr(transparent)]
-pub struct Descriptor(bounded::raw::U32<0, { i32::MAX as u32 }>);
-
-impl Descriptor {
-    /// # Safety
-    /// `raw` is the unchanged live nonnegative descriptor produced by a successful
-    /// native operation or retained by its exclusive owner.
-    pub const unsafe fn new(raw: libc::c_int) -> Self {
-        // SAFETY: the native nonnegative c_int retains the exact 0..=i32::MAX bound.
-        Self(unsafe { bounded::raw::U32::from_proven(raw as u32) })
-    }
-
-    pub const fn get(self) -> libc::c_int {
-        self.0.get() as libc::c_int
     }
 }
 

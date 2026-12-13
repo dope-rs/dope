@@ -1,7 +1,7 @@
-use std::{mem, time};
+use std::{convert::Infallible, mem, time};
 
 use dope_sys::{
-    io::reactor::ready,
+    io::reactor::ready::{self, Failure as _},
     ring::enter,
     table::{change, change::Filter},
 };
@@ -14,6 +14,7 @@ use crate::driver::{
 /// Lossless, allocation-free reactor polling failure.
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
 pub enum Cause {
+    Native(ready::Fault),
     Timeout {
         requested: time::Duration,
     },
@@ -113,3 +114,23 @@ const _: () = {
     assert!(mem::size_of::<Cause>() == 3 * mem::size_of::<usize>());
     assert!(mem::size_of::<Result<(), Cause>>() == mem::size_of::<Cause>());
 };
+
+impl From<ready::Fault> for Cause {
+    fn from(cause: ready::Fault) -> Self {
+        match cause {
+            ready::Fault::Queue(fault) => fault.into(),
+            ready::Fault::Revoke {
+                descriptor: fd,
+                filter,
+                errno,
+            } => Self::revoke(fd, filter, errno),
+            other => Self::Native(other),
+        }
+    }
+}
+
+impl From<Infallible> for Cause {
+    fn from(never: Infallible) -> Self {
+        match never {}
+    }
+}

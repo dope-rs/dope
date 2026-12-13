@@ -34,6 +34,15 @@ impl Flags {
         Self(raw)
     }
 
+    pub fn receive(flow: Flow, buffer: Option<Buffer>) -> Self {
+        Meta {
+            buffer,
+            flow,
+            socket_nonempty: false,
+        }
+        .into()
+    }
+
     pub const fn bid(self) -> Buffer {
         Buffer((self.0 >> SHIFT) as u16)
     }
@@ -74,10 +83,6 @@ impl Buffer {
 
     pub fn advance(&mut self) {
         self.0 = self.0.wrapping_add(1);
-    }
-
-    pub fn is_within(self, capacity: num::NonZero<u16>) -> bool {
-        self.0 < capacity.get()
     }
 
     pub fn address(self, base: *const u8, stride: num::NonZero<u32>) -> *mut u8 {

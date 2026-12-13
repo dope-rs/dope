@@ -1,6 +1,6 @@
 use dope_core::driver::receive::Target;
 use {
-    crate::common::{Buffer, contract::Pair},
+    crate::common::Buffer,
     dope_core::driver::{self, Seed, route::Identity, schedule::clock},
     dope_manifold::{
         app::receive::{Borrowed, Delivery, Outcome},
@@ -17,7 +17,7 @@ use {
     },
     dope_test::harness::{observe::Trace, signals::Gate},
     o3::buffer::{bytes::TryRetain, resident, storage, write::Sink as _},
-    std::{convert, mem, pin::Pin, rc::Rc, task::Poll},
+    std::{array, convert, mem, pin::Pin, rc::Rc, task::Poll},
 };
 
 pub const OUTPUT: &[u8] = b"<<CONTROL>>";
@@ -45,7 +45,7 @@ pub struct Recv;
 
 impl receive::Policy<Control> for Recv {
     type Batch<'a>
-        = Pair<&'a [u8]>
+        = array::IntoIter<&'a [u8], 2>
     where
         Control: 'a;
     type Cursor<'w, 'd>
@@ -77,7 +77,7 @@ impl receive::Policy<Control> for Recv {
         wire.pending = Pending::Output;
         let bytes = &*bytes;
         let (left, right) = bytes.split_at(bytes.len() / 2);
-        Pair::new([left, right])
+        [left, right].into_iter()
     }
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
@@ -91,7 +91,7 @@ impl receive::Policy<Control> for Recv {
         'w: 'a,
     {
         wire.pending = Pending::Output;
-        Some(receive::Chunk::from_raw(bytes.into()))
+        Some(bytes.into())
     }
 }
 

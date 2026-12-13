@@ -1,17 +1,13 @@
 use std::{marker, mem, num::NonZero};
 
-use dope_sys::table::{
-    reclaim,
-    reclaim::{Item, Kind},
-    token::host,
-};
+use dope_sys::table::{reclaim::Kind, token::host};
 use o3::{
     base::{marker::ThreadBound, num},
     mem::{Lease, Return, lease::Open},
 };
 use resident::{
     Entry, Phase, Side,
-    retire::{Release, Retirement, Reuse},
+    retire::{Release, Retirement},
 };
 
 use crate::{
@@ -49,7 +45,7 @@ impl Completed {
 
 #[must_use = "a pending descriptor transaction must be submitted or left queued"]
 #[repr(transparent)]
-pub struct Pending<'d>(u64, marker::PhantomData<fn(&'d ()) -> &'d ()>, ThreadBound);
+pub(crate) struct Pending<'d>(u64, marker::PhantomData<fn(&'d ()) -> &'d ()>, ThreadBound);
 
 #[must_use = "a classified close must be submitted or left queued"]
 #[repr(transparent)]
@@ -59,9 +55,15 @@ pub struct Close<'d>(u64, marker::PhantomData<fn(&'d ()) -> &'d ()>, ThreadBound
 #[repr(transparent)]
 pub struct Retire<'d>(u64, marker::PhantomData<fn(&'d ()) -> &'d ()>, ThreadBound);
 
-#[must_use = "a submitted descriptor retirement must be recorded"]
-#[repr(transparent)]
-pub struct Flight<'d>(u64, marker::PhantomData<fn(&'d ()) -> &'d ()>, ThreadBound);
+pub(crate) enum Closed<'d> {
+    Ready(Echo<'d>),
+    Missing,
+    Class {
+        echo: Echo<'d>,
+        expected: handles::Retirement,
+        observed: handles::Retirement,
+    },
+}
 
 #[must_use = "a returned close echo must complete or retry its submitted retirement"]
 pub(crate) struct Echo<'d> {
@@ -144,10 +146,11 @@ impl View<'_> {
     }
 
     fn class(&self, inner: &Retirement) -> handles::Retirement {
-        let slot = handles::PhysicalSlot::from_index(inner.index());
-        if self.domain.accept.contains(SlotIndex::from(slot)) {
+        let index = inner.index();
+        if self.domain.accept.contains(index) {
             return handles::Retirement::Close;
         }
+        let slot = handles::PhysicalSlot::from_index(index);
         let state = self.domain.resident.lifecycle(slot).get();
         if state.owner().is_some() {
             handles::Retirement::Close
@@ -157,7 +160,7 @@ impl View<'_> {
     }
 }
 
-impl Pending<'_> {
+impl<'d> Pending<'d> {
     fn new(inner: Retirement, class: handles::Retirement) -> Self {
         let packed = pack(&inner)
             | if class == handles::Retirement::Standalone {
@@ -167,51 +170,45 @@ impl Pending<'_> {
             };
         Self(packed, marker::PhantomData, ThreadBound::NEW)
     }
-}
 
-impl<'d> From<Pending<'d>> for Kind<Close<'d>, Retire<'d>> {
-    fn from(pending: Pending<'d>) -> Self {
-        let raw = pending.0;
-        if raw & RETIRE_BIT == 0 {
-            Kind::Close(Close(raw, pending.1, pending.2))
+    pub(crate) fn into_parts(self) -> (SlotIndex, Kind<Close<'d>, Retire<'d>>) {
+        let slot = SlotIndex::from_field(self.0);
+        let item = if self.0 & RETIRE_BIT == 0 {
+            Kind::Close(Close(self.0, self.1, self.2))
         } else {
-            Kind::Retire(Retire(raw & ITEM_MASK, pending.1, pending.2))
-        }
+            Kind::Retire(Retire(self.0 & ITEM_MASK, self.1, self.2))
+        };
+        (slot, item)
     }
 }
 
-impl<'d> reclaim::Queue for View<'d> {
-    type Pending = Pending<'d>;
-    type Returned = Returned;
-    type Echo = Echo<'d>;
-    type Class = handles::Retirement;
-
-    fn pending(&self) -> Option<Self::Pending> {
+impl<'d> View<'d> {
+    pub(crate) fn pending(&self) -> Option<Pending<'d>> {
         let inner = self.domain.resident.pending()?;
         let class = self.class(&inner);
         Some(Pending::new(inner, class))
     }
 
-    fn has_inflight(&self) -> bool {
+    pub(crate) fn has_inflight(&self) -> bool {
         !self.domain.resident.inflight.get().is_empty()
     }
 
-    fn bind(self, returned: Self::Returned) -> host::Closed<Self::Echo, Self::Class> {
+    pub(crate) fn bind(self, returned: Returned) -> Closed<'d> {
         let raw = returned.0;
         if raw & !(ITEM_MASK | RETIRE_BIT) != 0 {
-            return host::Closed::Missing;
+            return Closed::Missing;
         }
         let inner = unpack(raw & ITEM_MASK);
         let store = &self.domain.resident;
         let Some(entry) = store.rows.get(inner.index()) else {
-            return host::Closed::Missing;
+            return Closed::Missing;
         };
         let meta = entry.words.meta().get();
         let expected = resident::INFLIGHT_MASK | side(inner.side());
         if meta & resident::RETIREMENT_MASK != expected
             || entry.generation.submitted() != inner.generation()
         {
-            return host::Closed::Missing;
+            return Closed::Missing;
         }
         entry.words.meta().set(meta | resident::BOUND_MASK);
         let observed = if raw & RETIRE_BIT == 0 {
@@ -229,29 +226,44 @@ impl<'d> reclaim::Queue for View<'d> {
             inner: Lease::open(Retry(self), Bound(pack(&inner) | class)),
         };
         if expected == observed {
-            host::Closed::Ready(echo)
+            Closed::Ready(echo)
         } else {
-            host::Closed::Class {
+            Closed::Class {
                 echo,
                 expected,
                 observed,
             }
         }
     }
-}
 
-impl<'d> reclaim::View for View<'d> {
-    type Slot = handles::PhysicalSlot;
-    type Flight = Flight<'d>;
-    type Close = Close<'d>;
-    type Retire = Retire<'d>;
-
-    fn submitted(&self, flight: Self::Flight) {
-        let token = flight.into_inner();
+    fn dequeue(&self, token: &Retirement) -> Entry<'d> {
         let store = &self.domain.resident;
-        let entry = store.rows.at(&token);
+        let entry = store.rows.at(token);
         let link = (entry.words.identity().get() & resident::LINK_MASK) as u32;
         store.pending.commit(token.side(), link);
+        entry
+    }
+
+    fn standalone(&self, entry: Entry<'_>, slot: handles::PhysicalSlot) {
+        entry.settle();
+        if !entry.is_exhausted() {
+            Outbound::from(self.domain).release_one(domain::Solo(slot));
+        }
+    }
+
+    pub(crate) fn commit(&self, retire: Retire<'d>) -> handles::PhysicalSlot {
+        let token = unpack(retire.0);
+        let slot = handles::PhysicalSlot::from_index(token.index());
+        self.standalone(self.dequeue(&token), slot);
+        slot
+    }
+
+    pub(crate) fn submitted(&self, pending: Kind<Close<'d>, Retire<'d>>) {
+        let token = match pending {
+            Kind::Close(Close(raw, ..)) | Kind::Retire(Retire(raw, ..)) => unpack(raw),
+        };
+        let entry = self.dequeue(&token);
+        let store = &self.domain.resident;
         store.inflight.set(store.inflight.get().submit());
         entry.generation.submit(token.generation());
         let meta = entry.words.meta().get() & !resident::RETIREMENT_MASK;
@@ -261,49 +273,11 @@ impl<'d> reclaim::View for View<'d> {
             .set(meta | resident::INFLIGHT_MASK | side(token.side()));
         entry.set_phase(Phase::InFlight);
     }
-
-    fn commit(self, item: Kind<Self::Close, Self::Retire>) {
-        let view = self;
-        match item {
-            Kind::Close(close) => {
-                let inner = unpack(close.0);
-                let slot = handles::PhysicalSlot::from_index(inner.index());
-                let store = &view.domain.resident;
-                let entry = store.rows.at(&inner);
-                entry.commit(store, inner.side());
-                if !view.domain.accept.contains(SlotIndex::from(slot)) {
-                    domain::Closures::from(view.domain).complete(slot);
-                }
-            }
-            Kind::Retire(retire) => {
-                let (inner, solo) = retire.into_parts();
-                let store = &view.domain.resident;
-                let entry = store.rows.at(&inner);
-                entry.commit(store, inner.side());
-                if let Reuse::Reusable = reuse(&entry) {
-                    domain::Outbound::from(view.domain).release_one(solo);
-                }
-            }
-        }
-    }
 }
 
 impl AsRef<u64> for Close<'_> {
     fn as_ref(&self) -> &u64 {
         &self.0
-    }
-}
-
-impl<'d> Item for Close<'d> {
-    type Slot = handles::PhysicalSlot;
-    type Flight = Flight<'d>;
-
-    fn slot(&self) -> Self::Slot {
-        slot(self.0)
-    }
-
-    fn submit(self) -> Self::Flight {
-        Flight(self.0, self.1, self.2)
     }
 }
 
@@ -313,45 +287,15 @@ impl host::Retire for Retire<'_> {
     }
 }
 
-impl<'d> Item for Retire<'d> {
-    type Slot = handles::PhysicalSlot;
-    type Flight = Flight<'d>;
-
-    fn slot(&self) -> Self::Slot {
-        slot(self.0)
-    }
-
-    fn submit(self) -> Self::Flight {
-        Flight(self.0, self.1, self.2)
-    }
-}
-
-impl Retire<'_> {
-    fn into_parts(self) -> (Retirement, domain::Solo) {
-        let inner = unpack(self.0);
-        let solo = domain::Solo(handles::PhysicalSlot::from_index(inner.index()));
-        (inner, solo)
-    }
-}
-
-impl Flight<'_> {
-    fn into_inner(self) -> Retirement {
-        unpack(self.0)
-    }
-}
-
-impl host::Echo for Echo<'_> {
-    fn complete(self) {
+impl Echo<'_> {
+    pub(crate) fn complete(self) -> handles::PhysicalSlot {
         let (Retry(view), Bound(raw)) = self.inner.into_parts();
         let inner = unpack(raw & ITEM_MASK);
         let slot = handles::PhysicalSlot::from_index(inner.index());
         if raw & RETIRE_BIT != 0 {
             let entry = view.domain.resident.consume(&inner);
-            entry.settle();
-            if let Reuse::Reusable = reuse(&entry) {
-                domain::Outbound::from(view.domain).release_one(domain::Solo(slot));
-            }
-            return;
+            view.standalone(entry, slot);
+            return slot;
         }
         let accepted = view.domain.accept.contains(inner.index());
         if accepted {
@@ -363,13 +307,13 @@ impl host::Echo for Echo<'_> {
             entry.settle();
         }
         entry.promote(store, inner.index());
-        if accepted {
-            return;
+        if !accepted {
+            domain::Closures::from(view.domain).complete(slot);
         }
-        domain::Closures::from(view.domain).complete(slot);
+        slot
     }
 
-    fn retry(self) {
+    pub(crate) fn retry(self) {
         drop(self);
     }
 }
@@ -411,10 +355,6 @@ fn unpack(raw: u64) -> Retirement {
     )
 }
 
-fn slot(raw: u64) -> handles::PhysicalSlot {
-    handles::PhysicalSlot::from_index(indices::SlotIndex::from_field(raw))
-}
-
 const _: () = {
     assert!(PRESENT_BIT & (ITEM_MASK | RETIRE_BIT) == 0);
     assert!(mem::size_of::<Completed>() == mem::size_of::<u64>());
@@ -429,9 +369,7 @@ const _: () = {
     assert!(mem::size_of::<Close<'_>>() == mem::size_of::<u64>());
     assert!(mem::size_of::<Retire<'_>>() == mem::size_of::<u64>());
     assert!(mem::size_of::<Kind<Close<'_>, Retire<'_>>>() == 2 * mem::size_of::<u64>());
-    assert!(mem::size_of::<Flight<'_>>() == mem::size_of::<u64>());
     assert!(mem::size_of::<Echo<'_>>() == mem::size_of::<(View<'_>, Retirement)>());
-    assert!(mem::size_of::<Option<Flight<'_>>>() == mem::size_of::<Option<u64>>());
     assert!(mem::size_of::<View<'_>>() == mem::size_of::<usize>());
 };
 
@@ -439,14 +377,6 @@ fn side(side: Side) -> u64 {
     match side {
         Side::Zero => 0,
         Side::One => resident::SIDE_MASK,
-    }
-}
-
-fn reuse(entry: &Entry<'_>) -> Reuse {
-    if entry.is_exhausted() {
-        Reuse::Exhausted
-    } else {
-        Reuse::Reusable
     }
 }
 

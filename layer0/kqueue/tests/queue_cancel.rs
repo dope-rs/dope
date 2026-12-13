@@ -4,25 +4,27 @@ use crate::common::slots::Slots;
 use dope_kqueue::reactor::watch;
 use dope_kqueue::store::table;
 
-use std::{num::NonZeroUsize, ops::ControlFlow, time::Duration};
+use std::{num::NonZeroUsize, time::Duration};
 
 use dope_kqueue::reactor::input;
-use dope_sys::{
-    Errno,
-    engine::admit,
-    io::{
-        reactor::{
-            complete::{Queue as _, Vacancy as _},
-            read,
-            ready::{Poll as _, delivery},
-        },
-        socket::accept,
+use dope_kqueue::{
+    reactor::{
+        read,
+        ready::{Poll as _, delivery},
     },
     table::{
         Files as _,
         change::{Changes as _, Interest as _},
-        closed,
     },
+};
+use dope_sys::{
+    Errno,
+    engine::admit,
+    io::{
+        reactor::complete::{Queue as _, Vacancy as _},
+        socket::accept,
+    },
+    table::closed,
 };
 use o3::mem::quota;
 
@@ -67,7 +69,7 @@ fn full_keeps_owner() {
 
     use delivery::Event as _;
     let quota = quota::Ledger::<()>::new(1);
-    let mut budget = quota::Lease::<()>::reserve_all(&quota);
+    let mut budget = quota.lease_up::<()>(usize::MAX);
     let mut storage = Poll::storage();
     pending.peer.write_all(b"x").expect("peer write");
     let mut events = pending
@@ -90,12 +92,8 @@ fn full_keeps_owner() {
 #[test]
 fn poll_keeps_owner() {
     let mut pending = Pending::try_new().expect("pending fixture");
-    assert_eq!(
-        pending
-            .poll
-            .execute(|| Err::<(), _>(Errno::BAD_DESCRIPTOR), Failure::System),
-        ControlFlow::Break(())
-    );
+    let fault = Failure::System(Errno::BAD_DESCRIPTOR);
+    assert_eq!(pending.poll.fail(fault), fault);
     assert!(matches!(
         Arm::new(&mut pending.files, &mut pending.reads, &mut pending.poll).try_cancel::<Failure>(
             NonZeroUsize::MIN,
@@ -107,10 +105,7 @@ fn poll_keeps_owner() {
         )))
     ));
     assert!(pending.is_pending());
-    assert_eq!(
-        pending.poll.check(),
-        Err(Failure::System(Errno::BAD_DESCRIPTOR))
-    );
+    assert_eq!(pending.poll.check(), Err(fault));
 }
 
 #[test]
@@ -171,7 +166,7 @@ fn cancels_unpublished_full() {
         .expect("pending read");
     assert!(pending.queue.vacant().is_none());
     let source = quota::Ledger::<()>::new(1);
-    let mut budget = quota::Lease::<()>::reserve_all(&source);
+    let mut budget = source.lease_up::<()>(usize::MAX);
     let mut storage = Poll::storage();
     assert!(
         pending
@@ -188,7 +183,7 @@ fn cancels_unpublished_full() {
             .is_none()
     );
     assert!(pending.files.changes().is_empty());
-    assert_eq!(budget.remaining(), 0);
+    assert_eq!(*budget.item(), 0);
     assert_eq!(pending.poll.check(), Ok(()));
     assert!(pending.queue.is_terminal(NonZeroUsize::MIN));
 }
@@ -197,7 +192,7 @@ fn cancels_unpublished_full() {
 fn cancels_persistent_read() {
     let mut pending = Pending::try_new().expect("pending fixture");
     let source = quota::Ledger::<()>::new(2);
-    let mut budget = quota::Lease::<()>::reserve_all(&source);
+    let mut budget = source.lease_up::<()>(usize::MAX);
     let mut storage = Poll::storage();
     let _ = pending
         .poll
@@ -276,7 +271,7 @@ fn receipts_keep_readiness() {
         .arm(libc::EV_ADD | libc::EV_DISPATCH, key);
     peer.write_all(b"x").expect("second peer write");
     let source = quota::Ledger::<()>::new(2);
-    let mut budget = quota::Lease::<()>::reserve_all(&source);
+    let mut budget = source.lease_up::<()>(usize::MAX);
     let mut storage = Poll::storage();
     assert!(
         poll.wait(
@@ -290,7 +285,7 @@ fn receipts_keep_readiness() {
         .next()
         .is_none()
     );
-    assert_eq!(budget.remaining(), 0);
+    assert_eq!(*budget.item(), 0);
     let mut events = poll
         .wait(
             &mut files,

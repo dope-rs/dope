@@ -1,3 +1,4 @@
+use dope_core::executor::root::Runner as _;
 use dope_core::executor::session::PROPAGATE;
 pub mod common;
 
@@ -91,7 +92,7 @@ fn shares_one_credit() {
                 let ((), allocs) = Tracker::usage(|| {
                     let mut bytes = [0; 2];
                     for expected in [1, 2, 3] {
-                        let result = app.drive(
+                        let result = app.run_turns(
                             Duration::from_secs(2),
                             group::Read {
                                 socket: &peer,

@@ -51,10 +51,6 @@ impl Pair {
     pub fn split(self) -> (Source, Trigger) {
         (self.source, self.trigger)
     }
-
-    pub fn run<R>(self, execute: impl FnOnce(Source) -> R) -> R {
-        execute(self.source)
-    }
 }
 
 impl executor::Source for Source {}

@@ -89,14 +89,14 @@ impl<N: native::Policy> Body<'_, N> {
             let before = conn.work().remaining();
             let mut backing = MaybeUninit::uninit();
             let usage = self.first_header.then(Tracker::begin);
-            let mut output = write::raw::Turn::try_admit::<true>(conn, driver, &mut backing)
+            let mut output = write::Turn::try_admit::<true>(conn, driver, &mut backing)
                 .map_err(Failure::Admission)?;
             if let Some(usage) = usage {
                 let turn = output.get_mut();
                 assert_eq!(turn.written().get(), 0);
                 turn.truncate(1);
-                let work = write::raw::Turn::finish(output, write::End::Open)
-                    .ok_or(Failure::MissingWork)?;
+                let work =
+                    write::Turn::finish(output, write::End::Open).ok_or(Failure::MissingWork)?;
                 drop(work);
                 let usage = usage.finish();
                 assert_eq!((usage.allocations, usage.allocated_bytes), (0, 0));
@@ -111,20 +111,27 @@ impl<N: native::Policy> Body<'_, N> {
             assert_eq!(conn.work().remaining(), before);
         }
         let mut backing = MaybeUninit::uninit();
-        let mut output = write::raw::Turn::try_admit::<true>(conn, driver, &mut backing)
+        let mut output = write::Turn::try_admit::<true>(conn, driver, &mut backing)
             .map_err(Failure::Admission)?;
         if !header.is_empty() || !self.first_header {
             let mut prefix = output.get_mut().header();
             assert_eq!(prefix.remaining(), write::HEADER_CAPACITY);
-            prefix.write_slice(header).map_err(Failure::Prefix)?;
+            let (first, rest) = header.split_at(header.len().min(1));
+            prefix.write_slice(first).map_err(Failure::Prefix)?;
+            if !rest.is_empty() {
+                output
+                    .get_mut()
+                    .header()
+                    .write_slice(rest)
+                    .map_err(Failure::Prefix)?;
+            }
         }
         *state = next;
         if let Some(body) = body {
-            let staged = write::raw::Turn::stage(output, body);
-            write::raw::Staged::try_publish(staged, (), write::End::Open)
-                .map_err(Failure::Publish)?;
+            let staged = write::Turn::stage(output, body);
+            write::Staged::try_publish(staged, (), write::End::Open).map_err(Failure::Publish)?;
         } else {
-            drop(write::raw::Turn::finish(output, write::End::Open));
+            drop(write::Turn::finish(output, write::End::Open));
         }
         Ok(())
     }
@@ -135,7 +142,7 @@ impl<N: native::Policy> Body<'_, N> {
         input: &[u8],
     ) -> Result<(), Failure> {
         let mut backing = MaybeUninit::uninit();
-        let mut output = write::raw::Turn::try_admit::<true>(conn, driver, &mut backing)
+        let mut output = write::Turn::try_admit::<true>(conn, driver, &mut backing)
             .map_err(Failure::Admission)?;
         if input == b"!" {
             output

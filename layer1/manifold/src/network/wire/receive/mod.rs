@@ -1,14 +1,13 @@
 use crate::network::conn::slot::recv;
 use dope_core::driver::receive::Target;
 use o3::buffer::{self, bytes, hold, storage::provided};
-use std::marker;
-use std::option;
+use std::{array, marker, num::NonZero, option};
 
 use dope_core::{
     driver::{receive::credit, route::Identity},
     io::transfer,
 };
-use o3::buffer::write::consume;
+use o3::buffer::write::consume::{self, scope};
 
 use crate::network::wire::{self, receive, terminal};
 
@@ -16,12 +15,81 @@ pub mod discard;
 pub mod eof;
 pub mod mode;
 pub mod publish;
-pub mod raw;
 pub mod reserve;
 pub mod scoped;
+mod sealed;
+pub(crate) use sealed::Sealed;
+
+pub trait Batch: ExactSizeIterator + Sealed {
+    const MAX_ITEMS: NonZero<usize>;
+}
+
+impl<T> Batch for option::IntoIter<T> {
+    const MAX_ITEMS: NonZero<usize> = NonZero::<usize>::MIN;
+}
+
+impl<T, const N: usize> Batch for array::IntoIter<T, N> {
+    const MAX_ITEMS: NonZero<usize> = {
+        assert!(N > 0 && N <= 32);
+        NonZero::<usize>::MIN.saturating_add(N - 1)
+    };
+}
+
+pub trait Cursor<'d>: consume::Consume + buffer::raw::Consume + transfer::Length + Sized {
+    fn select(&mut self) -> Result<Option<hold::raw::Selected<'_, Self>>, scope::Error> {
+        hold::raw::Selected::try_new(self)
+    }
+
+    fn successor(&mut self) -> Result<Option<hold::raw::Selected<'_, Self>>, scope::Error> {
+        Ok(None)
+    }
+}
+
+impl<'d, A: provided::raw::Bill> Cursor<'d> for crate::Shared<'d, A> {
+    fn select(&mut self) -> Result<Option<hold::raw::Selected<'_, Self>>, scope::Error> {
+        Ok(hold::raw::Selected::bounded(self))
+    }
+}
+
+impl<'d, A: provided::raw::Bill> Cursor<'d> for hold::raw::Staged<'_, 'd, A> {
+    fn select(&mut self) -> Result<Option<hold::raw::Selected<'_, Self>>, scope::Error> {
+        Ok(self.select())
+    }
+
+    fn successor(&mut self) -> Result<Option<hold::raw::Selected<'_, Self>>, scope::Error> {
+        Ok(self.successor())
+    }
+}
+
+pub struct Pair<'a, T> {
+    pub owned: Option<T>,
+    pub plain: Option<&'a [u8]>,
+}
+
+impl<'a, T> Iterator for Pair<'a, T> {
+    type Item = bytes::Source<'a, T>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(owned) = self.owned.take() {
+            return Some(bytes::Source::Owned(owned));
+        }
+        self.plain.take().map(bytes::Source::Borrowed)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = usize::from(self.owned.is_some()) + usize::from(self.plain.is_some());
+        (len, Some(len))
+    }
+}
+
+impl<T> ExactSizeIterator for Pair<'_, T> {}
+impl<T> Sealed for Pair<'_, T> {}
+impl<T> Batch for Pair<'_, T> {
+    const MAX_ITEMS: NonZero<usize> = NonZero::<usize>::MIN.saturating_add(1);
+}
 
 pub trait Source<'w, 'd: 'w> {
-    type Billed<A: provided::raw::Bill + 'w>: raw::Cursor<'d>
+    type Billed<A: provided::raw::Bill + 'w>: Cursor<'d>
         + hold::raw::Retain<'d, Payer = A::Payer>
         + 'w;
 
@@ -36,21 +104,27 @@ impl<'w, 'd: 'w> Source<'w, 'd> for crate::Shared<'d, provided::raw::Open> {
     }
 }
 
+impl<'w, 'd: 'w> Source<'w, 'd> for hold::raw::Staged<'w, 'd> {
+    type Billed<A: provided::raw::Bill + 'w> = hold::raw::Staged<'w, 'd, A>;
+
+    fn bill<A: provided::raw::Bill + 'w, G>(self, guard: G) -> (Self::Billed<A>, G) {
+        (self.bill(), guard)
+    }
+}
+
 /// Receive conversion selected by the wire.
 pub trait Policy<W: wire::Spec<Receive = Self>>: Sized {
     /// Native conversion leaves application observations unchanged during direct delivery.
     const PRESERVES_RECEIPT: bool = false;
 
-    type Batch<'input>: Iterator<Item: bytes::TryRetain + 'input> + raw::Batch
+    type Batch<'input>: Iterator<Item: bytes::TryRetain + 'input> + Batch
     where
         W: 'input;
     type Cursor<'w, 'd>: Source<'w, 'd, Billed<provided::raw::Open> = Self::Cursor<'w, 'd>>
     where
         W: 'w,
         'd: 'w;
-    type Native<'w, 'd>: raw::Cursor<'d>
-        + Into<Chunk<'w, 'd, W, provided::raw::Open, mode::Disabled>>
-        + 'w
+    type Native<'w, 'd>: Into<Chunk<'w, 'd, W, provided::raw::Open, mode::Disabled>> + 'w
     where
         W: 'w,
         'd: 'w;
@@ -153,6 +227,18 @@ pub struct Chunk<
     inner: (Billed<'w, 'd, W, A>, C::Guard<'d>),
 }
 
+impl<'w, 'd, W: wire::Spec + 'w, A: provided::raw::Bill + 'w, C: mode::Credit>
+    Chunk<'w, 'd, W, A, C>
+{
+    pub fn into_source(self) -> hold::raw::Guarded<Billed<'w, 'd, W, A>, C::Guard<'d>> {
+        hold::raw::Guarded::new(self.inner.0, self.inner.1)
+    }
+
+    pub fn view(&self) -> buffer::View<'_, Billed<'w, 'd, W, A>> {
+        buffer::View::new(&self.inner.0)
+    }
+}
+
 impl<'w, 'd, W: wire::Spec + 'w, A: provided::raw::Bill + 'w> Chunk<'w, 'd, W, A, mode::Disabled> {
     pub fn from_raw(inner: Billed<'w, 'd, W, A>) -> Self {
         Self { inner: (inner, ()) }
@@ -173,8 +259,9 @@ where
     W::Receive: Policy<W, Cursor<'w, 'd> = crate::Shared<'d, provided::raw::Open>>,
 {
     fn from(lease: crate::Received<'d>) -> Self {
+        use o3::buffer::raw::Freeze as _;
         Self {
-            inner: (lease.into(), ()),
+            inner: (lease.freeze(), ()),
         }
     }
 }

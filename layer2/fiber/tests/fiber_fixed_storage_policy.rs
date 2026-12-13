@@ -1,16 +1,9 @@
 use std::{num::NonZero, pin};
 
-use dope::core::driver::schedule::ready::task::owner;
-use dope::core::executor::task::{
-    Ready,
-    storage::{
-        Scope,
-        fixed::{
-            Slab,
-            local::Removal,
-            schedule::{Pool, queue::PrepareError},
-        },
-    },
+use dope::core::driver::schedule::ready::node::owner;
+use dope_fiber::task::{
+    Ready, storage::Scope, storage::fixed::Slab, storage::fixed::schedule::Pool,
+    storage::fixed::schedule::queue::PrepareError,
 };
 use dope_test::alloc::Tracker;
 use o3::{
@@ -28,10 +21,6 @@ static ALLOCATOR: Tracker = Tracker::new();
 #[test]
 fn direct_capacity() {
     capacity::<slab::Heap>();
-}
-
-#[test]
-fn lazy_direct_capacity() {
     capacity::<slab::Lazy>();
 }
 
@@ -47,9 +36,7 @@ where
         assert_eq!(alloc.0, usize::from(count != 0));
         let mut slots = pin::pin!(slots.expect("direct slots"));
         region::Seed::scope(&mut slots, |seed, source| {
-            let token = seed.token();
-            let source = source.as_mut();
-            let mut slots = Scope::new(source, token);
+            let mut slots = Scope::new(source.as_mut(), seed.token());
             let mut ids = Vec::with_capacity(count as usize);
             Tracker::no_alloc(|| {
                 assert_eq!(slots.admit().is_some(), count != 0);
@@ -67,7 +54,7 @@ where
                 if count != 0 {
                     let (id, member) = slots.admit().expect("returned capacity").insert(9);
                     drop(member);
-                    assert!(slots.remove(id) == Removal::Removed);
+                    slots.entry(&id).expect("reused slot").discard();
                 }
             });
         });

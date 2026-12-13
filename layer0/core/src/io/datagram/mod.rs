@@ -1,36 +1,49 @@
-use std::{cell, marker, mem, net, num};
+use std::{cell, marker, mem, net, num, os::fd};
 
-use dope_sys::io::socket::{addr, gso, msg::Flags, route};
+use dope_sys::io::socket::{
+    addr, gso, msg,
+    route::{self, count},
+};
 use gso::{Mode, Source};
 use o3::{
     base::num::bounded::Overflow,
-    buffer::{
-        bytes::{
-            bounded::{self, Value},
-            scope,
-        },
-        resident::Budget,
-        storage::provided,
-    },
+    buffer::{bytes::bounded, resident::Budget},
     mem::Rejected,
 };
 
 use crate::{
     Backend,
     driver::result,
-    io::{socket::msg, transfer},
+    io::{Received, transfer},
 };
 
 mod decoded;
 mod error;
 mod group;
 pub mod payload;
-pub mod raw;
+mod sealed;
 pub mod source;
 
 pub use decoded::Decoded;
 pub use error::Error;
 pub use group::Group;
+pub(crate) use sealed::Sealed;
+
+pub trait Steering: Sealed {
+    fn selection(self) -> (count::Count, Option<route::Plan>);
+}
+
+impl Steering for count::Count {
+    fn selection(self) -> (count::Count, Option<route::Plan>) {
+        (self, None)
+    }
+}
+
+impl Steering for route::Plan {
+    fn selection(self) -> (count::Count, Option<route::Plan>) {
+        (self.count(), Some(self))
+    }
+}
 
 /// Operating-system operation that failed while constructing a routed group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +54,7 @@ pub enum Operation {
     ProgramAttach,
     FilterAttach,
     Bind,
+    SendBuffer,
 }
 
 /// Exact reason a received datagram frame could not produce a packet.
@@ -76,72 +90,10 @@ pub enum ReceiveError {
 }
 
 /// Rejected receive storage together with its exact decode cause.
-type Received<'d> =
-    Value<provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, provided::raw::Open, ()>>>;
 type Failure<'d> = Rejected<Received<'d>, Cause>;
 
 const _: () = assert!(mem::size_of::<Cause>() == 3 * mem::size_of::<usize>());
 const _: () = assert!(mem::size_of::<Failure<'static>>() == 6 * mem::size_of::<usize>());
-
-pub(crate) enum Projection<'id> {
-    Packet {
-        source: net::SocketAddr,
-        payload: scope::Range<'id>,
-    },
-    Address(addr::Error),
-    Rejected(Cause),
-    Truncated(Cause),
-}
-
-impl<'id> Projection<'id> {
-    pub(crate) const PREFIX_LEN: usize = 4 * mem::size_of::<u32>();
-    pub(crate) const NAME_LEN: usize = addr::CAPACITY;
-    pub(crate) const MIN_LEN: usize = Self::PREFIX_LEN + Self::NAME_LEN;
-
-    pub(crate) fn parse(view: scope::View<'_, 'id>) -> Self {
-        let buffer = view.as_slice();
-        if buffer.len() < Self::MIN_LEN {
-            return Self::Rejected(Cause::Frame {
-                actual: buffer.len(),
-                required: Self::MIN_LEN,
-            });
-        }
-        let name_len = u32::from_ne_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]) as usize;
-        let data_len = u32::from_ne_bytes([buffer[8], buffer[9], buffer[10], buffer[11]]) as usize;
-        let flags = Flags::new(u32::from_ne_bytes([
-            buffer[12], buffer[13], buffer[14], buffer[15],
-        ]));
-        let stored = buffer.len() - Self::MIN_LEN;
-        if name_len > Self::NAME_LEN {
-            return Self::Truncated(Cause::Name {
-                actual: name_len,
-                capacity: Self::NAME_LEN,
-            });
-        }
-        if flags.is_truncated() {
-            return Self::Truncated(Cause::Flags {
-                actual: flags.raw(),
-                payload: data_len,
-                stored,
-            });
-        }
-        let payload = match view.try_get(Self::MIN_LEN..Self::MIN_LEN + data_len) {
-            Ok(payload) => payload,
-            Err(_) => {
-                return Self::Rejected(Cause::Payload {
-                    actual: data_len,
-                    stored,
-                });
-            }
-        };
-        let name = &buffer[Self::PREFIX_LEN..Self::PREFIX_LEN + name_len];
-        let source = match addr::Internet::try_parse(name) {
-            Ok(source) => source,
-            Err(error) => return Self::Address(error),
-        };
-        Self::Packet { source, payload }
-    }
-}
 
 #[derive(Clone, Copy)]
 #[repr(transparent)]
@@ -237,7 +189,7 @@ impl GsoControl {
 
 /// One affine socket lease from an installed routed group.
 pub struct Lease<'g> {
-    socket: <Backend as route::Source>::Lease<'g>,
+    socket: fd::BorrowedFd<'g>,
     local: &'g net::SocketAddr,
     thread: marker::PhantomData<cell::Cell<()>>,
 }
@@ -247,10 +199,7 @@ impl<'g> Lease<'g> {
         *self.local
     }
 
-    pub fn shorten<'a>(self) -> Lease<'a>
-    where
-        'g: 'a,
-    {
+    pub fn reborrow(&mut self) -> Lease<'_> {
         Lease {
             socket: self.socket,
             local: self.local,
@@ -258,7 +207,14 @@ impl<'g> Lease<'g> {
         }
     }
 
-    pub(crate) fn into_parts(self) -> (<Backend as route::Source>::Lease<'g>, net::SocketAddr) {
+    pub fn shorten<'a>(self) -> Lease<'a>
+    where
+        'g: 'a,
+    {
+        self
+    }
+
+    pub(crate) fn into_parts(self) -> (fd::BorrowedFd<'g>, net::SocketAddr) {
         let local = self.local_addr();
         (self.socket, local)
     }

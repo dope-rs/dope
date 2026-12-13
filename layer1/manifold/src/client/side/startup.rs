@@ -50,7 +50,7 @@ impl<'d, ID: Identity + 'd> Startup<'d, ID> for side::Disabled {
 
 impl<'d, ID: Identity + 'd, I> Startup<'d, ID> for side::Enabled<&registry::Table<'d, I, ID>>
 where
-    I: data::raw::StableOwner<'d> + 'd,
+    I: data::StableOwner<'d> + 'd,
 {
     fn prepare<P>(
         self,

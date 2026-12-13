@@ -1,23 +1,32 @@
-use std::{mem::ManuallyDrop, ptr};
-
 use dope_core::{
-    dope_sys::io::reactor::event::{Connect, Entry, Report, kind},
+    dope_sys::io::reactor::event::{Connect, Report, kind},
     driver::{
         self,
         life::{self, finish},
         result,
         retained::flight,
-        route::{self, Identity, lease, table::conn::Capacity},
+        route::{
+            self, Identity, lease,
+            table::{self, conn::Capacity},
+        },
         schedule::{self, ready},
     },
+    io::event::Entry,
     io::{
         event::{Member, net::socket},
         fd::{handles, outbound::Reserved},
-        socket::{Prepared as _, pending::Cause},
+        socket::{Prepared as _, option, pending::Cause},
     },
 };
-use o3::{depot::arena::slab, mem::slot};
+use dope_net::{ConfigError, Resource};
+use o3::{
+    alloc::array,
+    depot::{arena::slab, capacity},
+    mem::slot,
+};
+use std::mem::MaybeUninit;
 
+use crate::client::conn::engine::Bundle;
 use crate::{
     app::env,
     client::{
@@ -36,15 +45,14 @@ use crate::{
     },
     network::{
         conn::{
-            egress::{credit, reserve::demand, storage::Lease},
+            egress::{reserve::demand, storage::Lease},
             event,
             pool::{
                 self,
                 change::{self, close::finish_recv},
-                outbound,
             },
-            setup,
-            slot::types,
+            setup::{self, Native as _, Phase, Setup},
+            slot::types::{self, Access as _},
         },
         wire::{
             self,
@@ -54,6 +62,7 @@ use crate::{
 };
 
 type Peer<E> = <<E as env::Spec>::Transport as dope_net::Transport>::Prepared;
+type Addresses<E> = array::raw::Block<MaybeUninit<Peer<E>>, capacity::Count>;
 type Connections<'w, 'd, ID, N, W> = pool::Connections<
     'w,
     'd,
@@ -65,10 +74,10 @@ type Connections<'w, 'd, ID, N, W> = pool::Connections<
     (),
     { client::IOV_CAP },
     demand::Fallible,
-    Option<Lease<'d, { client::IOV_CAP }>>,
+    Option<Lease<'d, ID, { client::IOV_CAP }>>,
     engine::Receipt<'w, 'd, ID, N, W>,
 >;
-type Prepared<'w, 'd, ID, N, W> = change::raw::Prepared<
+type Prepared<'w, 'd, ID, N, W> = change::Prepared<
     'w,
     'd,
     ID,
@@ -79,16 +88,12 @@ type Prepared<'w, 'd, ID, N, W> = change::raw::Prepared<
     (),
     { client::IOV_CAP },
     demand::Fallible,
-    Option<Lease<'d, { client::IOV_CAP }>>,
+    Option<Lease<'d, ID, { client::IOV_CAP }>>,
     engine::Receipt<'w, 'd, ID, N, W>,
 >;
 type Completion<'event, 'd, K> =
-    Member<'event, 'd, Entry<flight::Complete<'d>, kind::Connect, Result<(), Connect>>, K>;
-type Destination<'a, 'w, 'd, ID, N, E> = (
-    &'a Reserved<'d, ID>,
-    &'a Peer<E>,
-    &'a engine::Record<'w, 'd, ID, N, <E as env::Spec>::Wire>,
-);
+    Member<'event, 'd, Entry<'d, kind::Connect, Result<(), Connect>>, K>;
+type Destination<'a, 'd, ID, E> = (&'a Reserved<'d, ID>, &'a Peer<E>, &'a option::Set);
 type Opening<'a, 'w, 'd, ID, N, W> =
     open::Attempt<&'a mut engine::Slot<'w, 'd, ID, N, W>, Error<'w, W>>;
 
@@ -98,9 +103,9 @@ where
     E::Wire: wire::Spec + 'd,
     N: app::Application<'w, 'd, E::Wire, ID>,
 {
-    pub(crate) pool: ManuallyDrop<Connections<'w, 'd, ID, N, E::Wire>>,
+    pub(crate) pool: Connections<'w, 'd, ID, N, E::Wire>,
     outbound: Reserved<'d, ID>,
-    addresses: pool::raw::AddressTable<'d, ID, Peer<E>>,
+    addresses: Addresses<E>,
     pub(crate) primary: Capacity,
 }
 
@@ -110,36 +115,56 @@ where
     E::Wire: wire::Spec + 'd,
     N: app::Application<'w, 'd, E::Wire, ID>,
 {
-    pub(in crate::client::conn::engine) fn bind(
-        bound: outbound::Prepared<'d, ID, Peer<E>, Prepared<'w, 'd, ID, N, E::Wire>>,
+    pub(in crate::client::conn::engine) fn try_new(
+        prepared: Prepared<'w, 'd, ID, N, E::Wire>,
+        flights: flight::Need<ID>,
         route: lease::Claim<'d, ID>,
         primary: Capacity,
-    ) -> Self {
-        let outbound::Prepared {
-            prepared,
-            flights,
-            reservation: outbound,
-            addresses: peers,
-        } = bound;
-        let pool = prepared.bind(route, flights);
-        Self {
-            pool: ManuallyDrop::new(pool),
+        files: table::Capacity,
+        driver: &mut driver::Local<'d>,
+    ) -> Result<Self, Resource> {
+        let logical = prepared.capacity();
+        if files.count().get() < logical.count().get() {
+            return Err(Resource::Config(ConfigError::PhysicalBelowLogical {
+                logical,
+                physical: files,
+            }));
+        }
+        let peers =
+            array::raw::Block::try_new(logical.count(), ()).map_err(Resource::Allocation)?;
+        let outbound = Reserved::try_new(driver, files).map_err(Resource::Descriptor)?;
+        let flights = driver
+            .storage()
+            .try_flights(flights)
+            .map_err(Resource::Allocation)?
+            .slots();
+        let (pool, _) = prepared.bind(route, flights);
+        Ok(Self {
+            pool,
             outbound,
             addresses: peers,
             primary,
-        }
+        })
+    }
+
+    fn peer<'a>(
+        peers: &'a Addresses<E>,
+        fields: &types::Fields<'w, 'd, ID, E::Wire>,
+    ) -> &'a Peer<E> {
+        let index = fields.key.index().into_usize();
+        unsafe { (*peers.as_ptr().add(index)).assume_init_ref() }
     }
 
     pub(in crate::client) fn destination(
         &self,
-        key: pool::Key<'d, ID>,
-    ) -> Option<Destination<'_, 'w, 'd, ID, N, E>> {
-        let entry = self.pool.slab.get(key.parts())?;
-        if entry.control.io().is_connected() {
+        key: pool::Parsed<'d, ID>,
+    ) -> Option<Destination<'_, 'd, ID, E>> {
+        let (control, (state, _)) = self.pool.slab.get(key.parts())?;
+        if control.0.is_connected() {
             Some((
                 &self.outbound,
-                self.addresses.prepared(&entry.control),
-                &entry.state,
+                Self::peer(&self.addresses, control.fields()),
+                &state.options,
             ))
         } else {
             None
@@ -153,21 +178,19 @@ where
         driver: &mut driver::Local<'d>,
     ) -> Opening<'_, 'w, 'd, ID, N, E::Wire> {
         use open::Attempt::{Deferred, Failed, Submitted};
-        let pool = &mut *self.pool;
-        let lease = match pool.pending.grant(&mut pool.slab.slab, self.primary) {
-            Ok(grant) => grant.reserve(),
-            Err(slab::Vacancy::Full) => return Deferred(open::Deferred::Capacity),
-            Err(slab::Vacancy::IdentityExhausted) => {
-                return Failed(open::Failure::IdentityExhausted);
-            }
+        let denied = |cause| match cause {
+            slab::Vacancy::Full => Deferred(open::Deferred::Capacity),
+            slab::Vacancy::NoIdentity => Failed(open::Failure::IdentityExhausted),
         };
-        let key = pool.keys.bind_table(lease.key());
+        let pool = &mut self.pool;
+        let lease = match pool.slab.grant(&pool.pending, self.primary) {
+            Ok(grant) => grant.reserve(pool.keys),
+            Err(cause) => return denied(cause),
+        };
+        let key = lease.key();
         let fd = match self.outbound.bind(key.target()) {
             Ok(fd) => fd,
-            Err(slab::Vacancy::Full) => return Deferred(open::Deferred::Capacity),
-            Err(slab::Vacancy::IdentityExhausted) => {
-                return Failed(open::Failure::IdentityExhausted);
-            }
+            Err(cause) => return denied(cause),
         };
         let (wire, send) = match pool.runtime.try_open() {
             Ok(Some(opened)) => opened,
@@ -180,7 +203,8 @@ where
                 Err(error) => {
                     let outcome = match error.cause() {
                         result::SubmitCause::Full => Deferred(open::Deferred::Submission(error)),
-                        result::SubmitCause::IdentityExhausted => {
+                        result::SubmitCause::IdentityExhausted
+                        | result::SubmitCause::Reactor(_) => {
                             Failed(open::Failure::Submission(error))
                         }
                     };
@@ -191,41 +215,37 @@ where
             };
         let state = conn::State::opening(side::Primary::new(attempt), plan.options);
         // SAFETY: the resident vacancy and address table share this Links owner's extent.
-        unsafe { self.addresses.write(key, plan.peer) };
-        let setup = setup::Setup::Creating(open);
-        setup.ready_handle().set_target(key.target().dispatch());
-        let entry = lease.stage(ManuallyDrop::new(types::Entry::new(
-            setup, wire, send, key, state,
-        )));
-        Submitted(entry.publish().into_mut())
+        unsafe {
+            self.addresses
+                .as_mut_ptr()
+                .add(key.index().into_usize())
+                .write(MaybeUninit::new(plan.peer));
+        }
+        open.ready_handle().set_target(key.target().dispatch());
+        let setup = Setup::new(Phase::Creating(open));
+        let control = types::Fields::control(setup, wire, send, key);
+        Submitted(lease.insert((control, (state, None))))
     }
 
     pub(in crate::client) fn socket<S, X, F>(
         &mut self,
-        state: &mut engine::State<'w, 'd, ID, N, S, E, X, F>,
+        state: &mut engine::State<'w, 'd, Bundle<ID, N, S, E, X, F>>,
         target: ready::Target<'d>,
         done: slot::Occupied<
             '_,
-            Entry<
-                flight::Complete<'d>,
-                kind::Socket,
-                Result<handles::CreatedSlot<'d>, socket::Failure>,
-            >,
+            Entry<'d, kind::Socket, Result<handles::CreatedSlot<'d>, socket::Failure>>,
         >,
         turn: schedule::Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) where
         S: attempt::Retire<'d, E::Transport, ID>,
-        N::Failure: fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>,
-        S::Error: attempt::Report<'w, 'd, E::Wire, ID, N, S::Receipt>,
-        S::Mode: close::Finalize<'w, 'd, E::Wire, ID, N, S, E::Transport>,
+        S: close::Finalize<'w, 'd, Bundle<ID, N, S, E, X, F>>,
         X: liveness::Schedule<'d, ID, Peer<E>>,
     {
         use dope_core::io::event::net::socket::Failure;
 
-        let (token, done) = Entry::<_, _, Result<_, _>>::consume(done);
-        let keys = self.pool.keys;
-        let key = match keys.parse(token) {
+        let (token, done) = Entry::<_, Result<_, _>>::consume(done);
+        let key = match self.pool.keys.parse(token) {
             Ok(parsed) => parsed.connection(),
             Err(_) => return,
         };
@@ -238,36 +258,57 @@ where
             Err(Failure::Create(error)) => Err(error),
             Err(Failure::Retired) => return,
         };
-        let slot = &mut **row.get_mut();
-        let owner = slot.state.owner.attempt();
-        let opts = slot.state.options();
+        let (control, (local, _)) = row.get_mut();
+        let owner = local.owner.attempt();
         let cause = match done {
             Err(error) => event::ConnectError::Create(error),
             Ok(made) => {
-                let addr = self.addresses.prepared(&slot.control);
+                let (native, (_, fields)) = control;
+                let Some((phase, space)) = native.take() else {
+                    return;
+                };
+                let joined = match phase {
+                    Phase::Creating(creating) => {
+                        handles::CreatedSlot::join(made, creating, token).map_err(Phase::Creating)
+                    }
+                    stale => Err(stale),
+                };
+                let fd = match joined {
+                    Ok(fd) => fd,
+                    Err(stale) => {
+                        space.insert(stale);
+                        return;
+                    }
+                };
+                let addr = Self::peer(&self.addresses, fields);
                 // SAFETY: Links owns this generation's address cell and descriptor until retirement.
                 let result = unsafe {
-                    setup::raw::created(
-                        &mut slot.control,
-                        made,
-                        token,
-                        &opts,
-                        addr,
-                        io.flights,
+                    io.flights.try_connect(
                         driver.context(),
+                        fields.key.target(),
+                        fd,
+                        &local.options,
+                        addr,
                     )
                 };
                 match result {
-                    setup::Submission::Pending => return,
-                    setup::Submission::Failed(cause) => match cause {
-                        Cause::Submit(error) => event::ConnectError::Admission(error),
-                        Cause::Option(error) => event::ConnectError::Option(error),
-                    },
+                    Ok(owner) => {
+                        space.insert(Phase::Connecting(owner));
+                        return;
+                    }
+                    Err(error) => {
+                        let (fd, cause) = error.into_parts();
+                        space.insert(Phase::Idle(fd));
+                        match cause {
+                            Cause::Submit(error) => event::ConnectError::Admission(error),
+                            Cause::Option(error) => event::ConnectError::Option(error),
+                        }
+                    }
                 }
             }
         };
-        let (resident, recv) = row.select(keys);
-        <N::Failure as fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>>::fail(
+        let (resident, recv) = row.select();
+        <S as fail::Fail<'w, 'd, Bundle<ID, N, S, E, X, F>, N::Failure>>::fail(
             &mut state.controller,
             &mut state.app,
             owner,
@@ -287,19 +328,24 @@ where
 
     pub(in crate::client) fn try_connect<'event, K: route::Selection, S, X, F>(
         &mut self,
-        state: &mut engine::State<'w, 'd, ID, N, S, E, X, F>,
+        state: &mut engine::State<'w, 'd, Bundle<ID, N, S, E, X, F>>,
         drive: &engine::Drive<'d, ID>,
         done: Completion<'event, 'd, K>,
         turn: schedule::Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) -> Result<(), Completion<'event, 'd, K>>
     where
-        N::Requests: send::Policy<'w, 'd, E::Wire, ID, N>,
-        N::Failure: fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>,
-        S::Error: attempt::Report<'w, 'd, E::Wire, ID, N, S::Receipt>,
-        S::Mode: close::Finalize<'w, 'd, E::Wire, ID, N, S, E::Transport>,
+        N::Requests: send::Policy<'w, 'd, Bundle<ID, N, S, E, X, F>>,
+        S: close::Finalize<'w, 'd, Bundle<ID, N, S, E, X, F>>,
         X: liveness::Schedule<'d, ID, Peer<E>>,
-        N: app::Connected<'w, 'd, E::Wire, ID, S::Receipt, S::Target>,
+        N: app::Connected<
+                'w,
+                'd,
+                E::Wire,
+                ID,
+                <S as attempt::Contract<'d, ID>>::Receipt,
+                S::Target,
+            >,
         S: attempt::Connected<
                 'd,
                 E::Transport,
@@ -319,22 +365,25 @@ where
             Ok(pair) => pair,
             Err(_) => return Err(done),
         };
-        let slot = &mut **resident.get_mut();
-        let closing = slot.control.engine.lifecycle.is_closing();
-        let cause = match setup::raw::connected(&mut slot.control.engine.establish, done.get()) {
+        let slot = resident.get_mut();
+        let control = &mut slot.0;
+        let closing = control.fields().engine.lifecycle.is_closing();
+        let cause = match setup::connected(&mut control.0, done.get()) {
             setup::Completion::Stale => return Err(done),
             setup::Completion::Ready if !closing => {
                 state
                     .liveness
-                    .cancel(&slot.control, target, deadline::Kind::Connect);
-                let owner = slot.state.owner.attempt();
+                    .cancel(control, target, deadline::Kind::Connect);
+                let (local, _) = &slot.1;
+                let owner = local.owner.attempt();
                 match recv.rearm.submit(slot, io.flights, driver.context()) {
                     Ok(()) => {
+                        let peer = Self::peer(&self.addresses, slot.0.fields());
                         phase::connected(
                             state,
                             target,
                             (resident, recv),
-                            (&self.addresses, drive, owner, now),
+                            (peer, drive, owner, now),
                             io,
                             turn,
                             driver,
@@ -347,7 +396,7 @@ where
             setup::Completion::Failed(error) => {
                 state
                     .liveness
-                    .cancel(&slot.control, target, deadline::Kind::Connect);
+                    .cancel(control, target, deadline::Kind::Connect);
                 match error {
                     Connect::Option(error) => event::ConnectError::Option(error),
                     Connect::Connect(error) => event::ConnectError::Connect(error),
@@ -366,8 +415,9 @@ where
                 return Ok(());
             }
         };
-        let owner = slot.state.owner.attempt();
-        <N::Failure as fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>>::fail(
+        let (local, _) = &slot.1;
+        let owner = local.owner.attempt();
+        <S as fail::Fail<'w, 'd, Bundle<ID, N, S, E, X, F>, N::Failure>>::fail(
             &mut state.controller,
             &mut state.app,
             owner,
@@ -391,14 +441,13 @@ where
         app: &mut N,
         finish: &mut finish::Finish<'_, 'd, impl Report<Event = crate::Reported>>,
     ) {
-        let pool = &mut *self.pool;
+        let pool = &mut self.pool;
         let Some(cap) = pool.slab.finish(finish.credit()) else {
             return;
         };
         for index in cap {
             let Some((resident, mut recv)) = finish_recv::<ID, E::Wire, _, engine::Input, _, _>(
                 &mut pool.slab,
-                pool.keys,
                 index,
                 &mut pool.runtime,
                 finish,
@@ -408,55 +457,24 @@ where
             let key = recv.rearm.key();
             {
                 let (lane, queue) = pool.egress.lanes.bind_mut(key);
-                credit::Lane::new(queue).cancel(finish.region_token());
-                drop(lane.take());
+                queue.row.account().cancel(finish.region_token());
+                let _ = pool.egress.flights.reclaim(lane);
                 let (native, region) = finish.regions();
-                while let Some(body) = queue.pop_front(native) {
+                while let Some(head) = queue.front(native) {
+                    let body = head.pop();
                     app::cancel::<_, ID>(app.send_events(), body.split().0, region);
                 }
             }
             recv.rearm.remove();
-            let mut backing = resident.into_entry().retire().into_uninit();
-            // SAFETY: finish_recv drained the matching receive owner; backing retains the slot.
-            drop(unsafe {
-                change::raw::finish::<ID, E::Wire, _, engine::Input, _, _>(
-                    backing.get_mut(),
+            resident.into_entry().retire().split(|row| {
+                drop(change::finish::<ID, E::Wire, _, engine::Input, _, _>(
+                    row,
                     recv,
                     &pool.pending,
                     &mut pool.runtime,
                     finish,
-                )
+                ));
             });
-        }
-    }
-}
-
-impl<'w, 'd, ID: Identity + 'd, N, E> Drop for Links<'w, 'd, ID, N, E>
-where
-    E: env::Spec,
-    E::Wire: wire::Spec + 'd,
-    N: app::Application<'w, 'd, E::Wire, ID>,
-{
-    fn drop(&mut self) {
-        let pool::Connections {
-            flights,
-            slab,
-            egress,
-            runtime,
-            pending,
-            ..
-        } = &mut *self.pool;
-        // SAFETY: the pool is ManuallyDrop. Its disjoint fields and each live entry
-        // are destroyed once, with the flight directory released before the residents.
-        unsafe {
-            ptr::drop_in_place(flights);
-            for entry in slab.slab.iter_mut() {
-                ManuallyDrop::drop(entry);
-            }
-            ptr::drop_in_place(slab);
-            ptr::drop_in_place(egress);
-            ptr::drop_in_place(runtime);
-            ptr::drop_in_place(pending);
         }
     }
 }

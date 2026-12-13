@@ -4,11 +4,11 @@ use std::{
 };
 
 use libc::nfds_t;
-use o3::base::marker::ThreadBound;
+use o3::{alloc, base::marker::ThreadBound};
 
 use crate::{Errno, io::poll, kernel::errno};
 
-pub mod raw;
+mod sealed;
 
 /// One native poll registration and the events the kernel reported for it.
 #[derive(Clone, Copy, Debug)]
@@ -20,7 +20,7 @@ pub struct Entry<'fd>(
 
 impl<'fd> Entry<'fd> {
     /// Whether this registration count is representable by native poll.
-    pub const fn is_valid_len(count: usize) -> bool {
+    const fn is_valid_len(count: usize) -> bool {
         count as nfds_t as usize == count
     }
 
@@ -81,14 +81,33 @@ impl<'a, 'fd> Events<'a, 'fd> {
     }
 }
 
+pub struct Entries<'fd>(Vec<Entry<'fd>>);
+
+impl<'fd> Entries<'fd> {
+    pub fn try_new(entries: Vec<Entry<'fd>>) -> Result<Self, alloc::Error> {
+        if !Entry::is_valid_len(entries.len()) {
+            return Err(alloc::Error::Overflow);
+        }
+        Ok(Self(entries))
+    }
+
+    pub fn wait<S: errno::Source>(
+        &mut self,
+        timeout: i32,
+    ) -> Result<Option<&mut [Entry<'fd>]>, Errno> {
+        let count = sealed::wait::<S, Errno>(&mut self.0, timeout)?;
+        Ok((count != 0).then_some(&mut self.0))
+    }
+}
+
 /// Native polling against a caller-owned, bounded descriptor collection.
 pub trait Poll: errno::Source {
-    fn wait<'a, 'fd: 'a, T: poll::raw::Entries<'fd>, E: From<Errno>>(
-        owner: &'a mut T,
+    fn wait<'a, 'fd: 'a, const N: usize, E: From<Errno>>(
+        entries: &'a mut [Entry<'fd>; N],
         timeout: i32,
     ) -> Result<poll::Events<'a, 'fd>, E> {
-        let entries = owner.entries();
-        let count = raw::wait::<Self, E>(entries, timeout)?;
+        const { assert!(Entry::is_valid_len(N)) };
+        let count = sealed::wait::<Self, E>(entries, timeout)?;
         Ok(poll::Events { entries, count })
     }
 }

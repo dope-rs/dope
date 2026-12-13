@@ -1,4 +1,4 @@
-use std::{cell, mem};
+use std::mem;
 
 use crate::{
     driver::{
@@ -144,7 +144,7 @@ const _: () = {
     assert!(mem::size_of::<Creation>() == mem::size_of::<handles::OutboundSlot>());
     assert!(mem::align_of::<Creation>() == mem::align_of::<handles::OutboundSlot>());
     assert!(mem::size_of::<Closures<'_>>() == mem::size_of::<&Domain>());
-    assert!(mem::size_of::<cell::Cell<Index>>() == mem::size_of::<cell::Cell<u32>>());
+    assert!(mem::size_of::<Index>() == mem::size_of::<u32>());
     assert!(mem::size_of::<Solo>() == mem::size_of::<handles::PhysicalSlot>());
     assert!(
         mem::size_of::<Solo<identity::Identity<'_>>>() == mem::size_of::<identity::Identity<'_>>()

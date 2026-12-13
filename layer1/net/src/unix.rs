@@ -1,10 +1,4 @@
-use dope_core::{
-    driver,
-    io::{
-        fd::handles,
-        socket::{self, install::Install, option},
-    },
-};
+use dope_core::io::socket::{self, option};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct StreamConfig {
@@ -32,25 +26,7 @@ impl crate::Transport for Unix {
     }
 }
 
-impl crate::Listen for Unix {
-    type ListenerConfig = ();
-    type BoundListener = socket::Listener<socket::Unix>;
-
-    fn bind<'d>(
-        driver: &mut driver::Local<'d>,
-        addr: &socket::Unix,
-        cap: socket::Backlog,
-        config: &(),
-        options: &mut option::Set,
-    ) -> Result<(handles::Descriptor<'d>, socket::Unix), crate::BindingError> {
-        Install::bind_stream(&mut *driver, addr, cap, config, options)
-            .map_err(crate::BindingError::Bootstrap)
-    }
-
-    fn adopt<'d>(
-        driver: &mut driver::Local<'d>,
-        bound: socket::Listener<socket::Unix>,
-    ) -> Result<(handles::Descriptor<'d>, socket::Unix), crate::BindingError> {
-        Install::adopt_bound(&mut *driver, bound).map_err(crate::BindingError::Bootstrap)
-    }
+impl crate::Builtin for Unix {
+    type Policy = ();
+    type Native<'a> = &'a Self::Prepared;
 }

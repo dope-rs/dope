@@ -1,7 +1,7 @@
 use std::{mem, ptr};
 
 use dope_sys::io::{reactor::complete, socket};
-use o3::{base::marker::ThreadBound, buffer::bytes::Prefix};
+use o3::{base::marker::ThreadBound, buffer::bytes::bounded::Value};
 
 use crate::reactor::{
     op::{self, buffers, controls, messages, sockets},
@@ -11,7 +11,7 @@ use crate::reactor::{
 
 #[derive(Clone, Debug)]
 #[repr(transparent)]
-pub struct Entry(Fields, ThreadBound);
+pub(crate) struct Entry(Fields, ThreadBound);
 
 #[derive(Clone, Debug, Default)]
 #[repr(C)]
@@ -57,7 +57,7 @@ impl Entry {
         )
     }
 
-    pub(super) fn file<T: complete::raw::Token>(
+    pub(super) fn file<T: complete::Token>(
         &mut self,
         opcode: op::Code,
         fd: i32,
@@ -75,10 +75,10 @@ impl Entry {
         };
     }
 
-    pub(super) fn send<T: complete::raw::Token>(
+    pub(super) fn send<T: complete::Token>(
         &mut self,
         fd: sq::Descriptor,
-        input: Prefix<'_, { i32::MAX as usize }>,
+        input: Value<&[u8]>,
         token: T,
     ) {
         let bytes = input.as_slice();
@@ -98,11 +98,7 @@ impl Entry {
         };
     }
 
-    pub(super) fn cancel<const ALL: bool, T: complete::raw::Token>(
-        &mut self,
-        target: T,
-        complete: T,
-    ) {
+    pub(super) fn cancel<const ALL: bool, T: complete::Token>(&mut self, target: T, complete: T) {
         self.0 = Fields {
             command: Command {
                 opcode: controls::CANCEL.raw(),
@@ -126,15 +122,15 @@ impl Entry {
         self
     }
 
-    pub(crate) fn user_data<T: complete::raw::Token>(self, token: T) -> sq::Owned<T> {
+    pub(crate) fn user_data<T: complete::Token>(self, token: T) -> sq::Owned<T> {
         sq::Owned::new(self.with_token(token))
     }
 
-    pub(crate) fn bind<'a, T: complete::raw::Token>(self, token: T) -> sq::Submit<'a, T> {
+    pub(crate) fn bind<'a, T: complete::Token>(self, token: T) -> sq::Submit<'a, T> {
         sq::Submit::new(self.with_token(token))
     }
 
-    pub(super) fn with_token<T: complete::raw::Token>(mut self, token: T) -> Self {
+    pub(super) fn with_token<T: complete::Token>(mut self, token: T) -> Self {
         self.0.user_data = token.encode();
         self
     }

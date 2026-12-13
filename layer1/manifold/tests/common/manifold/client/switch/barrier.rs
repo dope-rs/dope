@@ -1,10 +1,13 @@
-use crate::common::manifold::client::Case;
+use crate::common::{manifold::client::Case, scenario::case::Connector};
 use dope_manifold::client::{Destination, app::SendEvents};
 use dope_manifold::network::conn::egress::metadata::Queue;
 use std::{
     cell::{Cell, RefCell},
+    net::Ipv4Addr,
     num::NonZero,
     rc::Rc,
+    task::Poll,
+    time::Duration,
 };
 
 use dope_core::{
@@ -26,7 +29,9 @@ use dope_manifold::{
     network::wire,
 };
 use dope_test::harness::{
+    GUARD,
     observe::Trace,
+    peer,
     signals::{self, Progress as _},
 };
 use o3::{
@@ -51,18 +56,40 @@ pub enum Mode {
     Blocked,
 }
 
-#[derive(Clone)]
-pub struct Bytes<'d> {
-    pub(crate) suffix: Rc<Cell<*const u8>>,
-    pub(crate) raw: Rc<RefCell<Vec<u8>>>,
-    pub(crate) expected: &'d [u8],
+impl Barrier<'_> {
+    pub fn try_listen<'a>() -> Result<(peer::TcpAcceptor<'a>, Connector<1>), peer::Error> {
+        let listener = peer::TcpAcceptor::bind((Ipv4Addr::LOCALHOST, 0).into())?;
+        let setup = Connector::new(
+            listener.local_addr()?,
+            Duration::from_millis(10),
+            Duration::from_millis(100),
+        );
+        Ok((listener, setup))
+    }
+
+    pub fn try_accept<'a>(
+        listener: &peer::TcpAcceptor<'a>,
+    ) -> Result<peer::Stream<'a>, peer::Error> {
+        let stream = listener.accept_in(Some(GUARD))?;
+        stream.set_nodelay(true)?;
+        stream.read_wait(Some(GUARD))?;
+        stream.write_wait(Some(GUARD))?;
+        Ok(stream)
+    }
 }
 
+#[derive(Default)]
+pub(crate) struct Output<'d, I> {
+    pub(crate) target: Cell<Option<ready::Target<'d>>>,
+    pub(crate) input: Cell<I>,
+}
+
+#[derive(Default)]
 pub struct Gates<'d> {
-    pub(crate) target: Rc<Cell<Option<ready::Target<'d>>>>,
-    pub(crate) settlements: Rc<Cell<usize>>,
-    pub(crate) input: Rc<Cell<[Option<session::Input>; 2]>>,
-    pub(crate) receipts: Rc<Trace<(u32, bool), 2>>,
+    pub(crate) mode: Cell<Option<bool>>,
+    pub(crate) raw: RefCell<Vec<u8>>,
+    pub(crate) output: Output<'d, [Option<session::Input>; 2]>,
+    pub(crate) receipts: Trace<(u32, bool), 2>,
     pub(crate) head: signals::Gate,
     pub(crate) duplex: signals::Gate,
     pub(crate) quarantine: signals::Gate,
@@ -72,21 +99,22 @@ pub struct Gates<'d> {
 pub struct Barrier<'d> {
     pub(crate) decode: Decode,
     pub(crate) attempt: Cell<Option<attempt::Id<'d, KeyTag<0>>>>,
-    pub(crate) mode: Rc<Cell<Option<bool>>>,
-    pub(crate) bytes: Bytes<'d>,
-    pub(crate) gates: Gates<'d>,
+    pub(crate) suffix: *const u8,
+    pub(crate) expected: &'d [u8],
+    pub(crate) settlements: Rc<Cell<usize>>,
+    pub(crate) gates: Rc<Gates<'d>>,
     pub(crate) behavior: Mode,
     pub(crate) pending: bool,
 }
 
 impl<'d> app::Prepare<'d, (), Shared> for &mut Case<Barrier<'d>> {
     fn prepare(self, out: app::Output<'_, 'd, (), Shared>) {
-        let mut seen = self.state.gates.input.get();
+        let mut seen = self.state.gates.output.input.get();
         seen[0] = Some(out.input);
         if self.state.pending && seen[1].is_none() {
             seen[1] = Some(out.input);
         }
-        self.state.gates.input.set(seen);
+        self.state.gates.output.input.set(seen);
         self.audit
             .prepared(self.state.attempt.get().is_some(), &out.queue);
         if self.state.pending && matches!(self.state.behavior, Mode::Yield | Mode::Blocked) {
@@ -134,10 +162,10 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Case<Barrie
         if self.state.attempt.get().is_none() {
             self.audit.faults.record(Switch(Error::Unregistered));
         }
-        let bytes = self.state.bytes.raw.borrow();
-        let settled = self.state.gates.settlements.get();
+        let bytes = self.state.gates.raw.borrow();
+        let settled = self.state.settlements.get();
         if match self.state.behavior {
-            Mode::Duplex => bytes.as_slice() != self.state.bytes.expected,
+            Mode::Duplex => bytes.as_slice() != self.state.expected,
             Mode::Yield | Mode::Blocked => !bytes.is_empty() || settled != 2,
         } {
             self.audit.faults.record(Switch(Error::Retired {
@@ -152,7 +180,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Case<Barrie
 impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Connected<'w, 'd, W> for Case<Barrier<'d>> {
     fn register(&self, active: &conn::Activation<'_, 'd, KeyTag<0>>) -> app::Admission {
         self.state.attempt.set(Some(active.attempt()));
-        self.state.gates.target.set(Some(active.ready()));
+        self.state.gates.output.target.set(Some(active.ready()));
         app::Admission::Attached
     }
 
@@ -164,13 +192,11 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Connected<'w, 'd, W> for Case<Barrier<
         _: Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
     ) {
-        let (attempt, _, _, ready) = active.into_parts();
-        if self.state.attempt.get() != Some(attempt.id()) {
+        if self.state.attempt.get() != Some(active.attempt()) {
             self.audit.faults.record(Switch(Error::AttemptMismatch));
         }
-        if self.state.gates.target.get() != Some(ready) {
-            self.audit.faults.record(Switch(Error::TargetMismatch));
-        }
+        self.audit
+            .connected(self.state.gates.output.target.get(), active.ready());
     }
 }
 
@@ -215,8 +241,9 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W> for Case<Barrier
             region::Token<region::Identity<'d, 1>>,
         ),
     ) {
-        let framed = self.state.mode.get() == Some(false);
-        let duplex = self.state.mode.get() == Some(true);
+        let mode = self.state.gates.mode.get();
+        let framed = mode == Some(false);
+        let duplex = mode == Some(true);
         if match self.state.behavior {
             Mode::Duplex => !duplex,
             Mode::Yield | Mode::Blocked => !framed || !self.state.pending,
@@ -248,8 +275,8 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W> for Case<Barrier
         close: &conn::Closing,
         _: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
-        let Some(duplex) = self.state.mode.get() else {
-            *input.parts().3 = response::raw::Pending::InputBlocked;
+        let Some(duplex) = self.state.gates.mode.get() else {
+            *input.parts().3 = response::Pending::InputBlocked;
             return Ok(false);
         };
         if !input.next(work, duplex)? {
@@ -259,22 +286,22 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W> for Case<Barrier
         let (storage, state, _, pending) = input.parts();
         if duplex {
             let source = &mut storage.source;
-            if source.as_ref().as_ptr() != self.state.bytes.suffix.get() {
+            if source.as_ref().as_ptr() != self.state.suffix {
                 self.audit.faults.record(Switch(Error::Suffix {
                     actual: source.as_ref().as_ptr(),
-                    expected: self.state.bytes.suffix.get(),
+                    expected: self.state.suffix,
                 }));
             }
             let Some(count) = NonZero::new(source.as_ref().len()) else {
                 self.audit.faults.record(Switch(Error::EmptyDuplex));
-                *pending = response::raw::Pending::InputBlocked;
+                *pending = response::Pending::InputBlocked;
                 return Ok(false);
             };
             let selected = buffer::raw::Input::from(source)
                 .try_prefix::<{ transfer::MAX_BYTES as u32 }>(0, count)
                 .map_err(receive::Failure::Input)?;
             self.state
-                .bytes
+                .gates
                 .raw
                 .borrow_mut()
                 .extend_from_slice(selected.as_parts().0.as_ref());
@@ -292,12 +319,13 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W> for Case<Barrier
         self.state.pending = true;
         let pending = Pending {
             head,
-            settlements: Rc::clone(&self.state.gates.settlements),
+            settlements: Rc::clone(&self.state.settlements),
         };
-        *target = match self.state.behavior {
-            Mode::Duplex | Mode::Yield => response::raw::Pending::Ready(pending),
-            Mode::Blocked => response::raw::Pending::Blocked(pending),
+        let poll = match self.state.behavior {
+            Mode::Duplex | Mode::Yield => Poll::Ready(()),
+            Mode::Blocked => Poll::Pending,
         };
+        *target = response::Pending::Value(poll, pending);
         Ok(true)
     }
 
@@ -310,17 +338,14 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W> for Case<Barrier
         close: &impl close::Request,
         _: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
-        Ok(self
-            .state
-            .decode
-            .finish(input, work, close, &self.audit)
-            .is_ready())
+        let poll = self.state.decode.finish(input, work, close, &self.audit);
+        Ok(poll.is_ready())
     }
 }
 
 impl<'d> response::Resume<'d, Case<Barrier<'d>>, (), KeyTag<0>> for Pending {
     fn resume<A: work::Admission>(
-        mut pending: response::raw::Ready<'_, Self>,
+        mut pending: response::Ready<'_, Self>,
         app: &mut Case<Barrier<'d>>,
         _: &mut (),
         _: conn::Id<'d, KeyTag<0>>,
@@ -347,8 +372,8 @@ impl<'d> response::Resume<'d, Case<Barrier<'d>>, (), KeyTag<0>> for Pending {
             }
         }
         app.state.pending = false;
-        app.state.bytes.suffix.set(current.head.suffix);
-        app.state.mode.set(None);
+        app.state.suffix = current.head.suffix;
+        app.state.gates.mode.set(None);
         app.state.gates.head.hit();
         pending.input();
     }

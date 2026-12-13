@@ -1,5 +1,4 @@
 use dope_core::io::{fs, transfer};
-use o3::buffer::storage::Zero;
 
 #[test]
 fn reports_overflow() {
@@ -27,12 +26,4 @@ fn reports_underflow() {
         offset.checked_sub(transfer::Len::fixed::<3>()),
         Ok(fs::Offset::fixed::<0>())
     );
-}
-
-#[test]
-fn refines_length() {
-    assert!(transfer::NonZero::try_from(transfer::Len::ZERO) == Err(Zero));
-    let len = transfer::Len::fixed::<7>();
-    let nonzero = transfer::NonZero::try_from(len).expect("seven bytes are nonzero");
-    assert!(transfer::Len::from_nonzero(nonzero) == len);
 }

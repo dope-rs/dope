@@ -1,37 +1,24 @@
+use dope::core::Errno;
 use dope::core::dope_sys::io::reactor::{
     complete::flags::Flow,
-    event::{Kind, Reclaimed, Report},
+    event::{Reclaimed, Report},
 };
+use dope::core::io::event::Kind;
 use o3::{base::num::Epoch, depot::arena::slab::external};
 use std::{
     cell::Cell,
     net::{SocketAddr, TcpListener},
-    ops::ControlFlow,
     pin::Pin,
     task::Poll,
 };
 
 use dope::core::driver::{
-    self, life,
-    route::{self, kind},
-    schedule::{self, ready::task::owner},
-    settings::{self, claim, errors},
+    self,
+    schedule::{app::Work, ready::node::owner},
 };
-use dope::core::executor::task::{
-    Fiber,
-    context::wake::RootWaker,
-    storage::{
-        Scope,
-        fixed::{
-            Id,
-            local::Removal,
-            schedule::{Pool, queue, result::Selection},
-        },
-    },
-};
-use dope::core::executor::{self, root};
+use dope::core::executor::root;
 use dope::core::io::{
-    event::{Dispatch, net::accept::Failure},
+    event::net::accept::Failure,
     fd::handles,
     socket::{self, install::Install, option::Set},
 };
@@ -39,10 +26,19 @@ use dope::manifold::network::wire::Identity;
 use dope::net;
 use dope::net::tcp::Tcp;
 use dope_fiber::net::server::{self, accept::Accept};
-use dope_test::harness::{peer, scenario};
-use o3::{alloc, base::Either};
+use dope_fiber::task::{
+    Fiber, context::wake::RootWaker, storage::Scope, storage::fixed::Id,
+    storage::fixed::schedule::Pool, storage::fixed::schedule::queue,
+    storage::fixed::schedule::result::Selection,
+};
+use dope_test::{
+    harness::{peer, scenario},
+    setup::support::Drain as _,
+    turn::replay::Direct,
+};
+use o3::base::Either;
 
-use crate::common::storage::policies::{self, owner::Tasks};
+use crate::common::storage::policies::owner::Tasks;
 
 pub struct Native;
 
@@ -100,139 +96,62 @@ impl net::Listen for Native {
     }
 }
 
-#[pin_project::pin_project]
-pub struct App<'a, L> {
-    #[pin]
-    inner: L,
-    seen: &'a Cell<u8>,
-    failure: &'a Cell<Option<Error>>,
-    accepted: Option<&'a Cell<bool>>,
-}
-
-impl<'a, L> App<'a, L> {
-    pub fn new(
-        inner: L,
-        seen: &'a Cell<u8>,
-        failure: &'a Cell<Option<Error>>,
-        accepted: Option<&'a Cell<bool>>,
-    ) -> Self {
-        Self {
-            inner,
-            seen,
-            failure,
-            accepted,
-        }
-    }
+#[derive(Default)]
+pub struct Probe<'a> {
+    pub seen: Cell<u8>,
+    pub failure: Cell<Option<Error>>,
+    pub accepted: Option<&'a Cell<bool>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     Accept,
     Tuning,
+    Rejected(Errno),
 }
 
-impl<'d, L: executor::raw::Layout<'d>> executor::raw::Layout<'d> for App<'_, L> {
-    type Scope = L::Scope;
-    type ParkPlan = L::ParkPlan;
-}
+impl<'d> Direct<'d> for &Probe<'_> {
+    type Mark = (u8, Option<bool>, Option<Errno>);
 
-// SAFETY: the fixture retains and forwards the same pinned installed listener.
-// Dispatch consumes scheduler credits once before forwarding each completion kind.
-unsafe impl<'d, L: executor::raw::App<'d>> executor::raw::App<'d> for App<'_, L> {
-    const ROUTES: settings::Routes = L::ROUTES;
-    const DISPATCH_ROUTES: settings::Routes = L::DISPATCH_ROUTES;
-    const WAKE_ROUTES: settings::Routes = L::WAKE_ROUTES;
-    const COORDS: usize = L::COORDS;
-    const PARK: bool = L::PARK;
-
-    fn census(app: Pin<&Self>, counts: &mut executor::raw::Census) -> Result<(), alloc::Overflow> {
-        L::census(app.project_ref().inner, counts)
-    }
-
-    unsafe fn sweep<'app, 'driver, 'turn>(
-        app: Pin<&'app mut Self>,
-        sweep: &mut schedule::raw::Sweep<
-            'driver,
-            'turn,
-            'd,
-            impl Report<Event = crate::common::Reported>,
-        >,
-    ) where
-        'd: 'driver + 'turn,
-    {
-        // SAFETY: this is the same pinned owner visited by census.
-        unsafe { L::sweep(app.project().inner, sweep) };
-    }
-
-    fn child(app: Pin<&mut Self>) -> Option<Pin<&mut impl executor::raw::App<'d>>> {
-        Some(app.project().inner)
-    }
-
-    fn admit(app: Pin<&Self>, needs: &mut claim::Needs) -> Result<(), errors::Claim> {
-        L::admit(app.project_ref().inner, needs)
-    }
-
-    unsafe fn activate<'app, 'driver, 'turn>(
-        app: Pin<&'app mut Self>,
-        target: route::Erased<'d, kind::Any>,
-        turn: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
-    ) -> ControlFlow<()>
-    where
-        'd: 'driver + 'turn,
-    {
-        // SAFETY: the declared routes and original installed owner are unchanged.
-        unsafe { L::activate(app.project().inner, target, turn, driver) }
-    }
-
-    fn has_receiver(app: Pin<&Self>, route: route::Route) -> bool {
-        L::has_receiver(app.project_ref().inner, route)
-    }
-
-    fn progress<const STOP: bool>(
-        app: Pin<&Self>,
-        view: executor::raw::Progress<'_, '_, 'd>,
-        state: Option<&mut schedule::Waits<'d>>,
-    ) -> ControlFlow<()> {
-        L::progress::<STOP>(app.project_ref().inner, view, state)
-    }
-
-    fn dispatch<'event>(
-        owner: Pin<&mut Self>,
-        done: Dispatch<'event, 'd, Self::Scope>,
-        turn: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
-    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
-        let (bit, deferred) = match done.as_ref() {
-            Kind::Accept(done) => (1, done.data().is_ok()),
-            Kind::Tuning(done) => (2, done.outcome().is_ok()),
-            _ => (0, false),
+    fn select(&self, event: &Kind<'d>, work: Work<'_, 'd>) -> Self::Mark {
+        let (bit, deferred, rejected) = match event {
+            Kind::Accept(done) => (1, done.data().is_ok(), None),
+            Kind::Tuning(done) => {
+                let rejected = done.outcome().err();
+                (2, rejected.is_none(), rejected)
+            }
+            _ => return (0, None, None),
         };
-        let this = owner.project();
-        let blocked = this.seen.get() & bit == 0 && bit != 0;
-        if blocked {
-            this.seen.set(this.seen.get() | bit);
-            while turn.app().permit().is_some() {}
+        let seen = self.seen.get();
+        let first = seen & bit == 0;
+        if first {
+            self.seen.set(seen | bit);
+            work.drain_count();
         }
-        let result = L::dispatch(this.inner, done, turn, driver);
-        if blocked
-            && matches!(&result, ControlFlow::Break(_)) != deferred
-            && this.failure.get().is_none()
-        {
-            this.failure.set(Some(if bit == 1 {
-                Error::Accept
-            } else {
-                Error::Tuning
-            }));
+        (bit, first.then_some(deferred), rejected)
+    }
+
+    fn applied(&self, (bit, expected, rejected): Self::Mark, deferred: bool) {
+        if self.failure.get().is_none() {
+            if let Some(expected) = expected
+                && deferred != expected
+            {
+                self.failure.set(Some(if bit == 1 {
+                    Error::Accept
+                } else {
+                    Error::Tuning
+                }));
+            } else if let Some(error) = rejected {
+                self.failure.set(Some(Error::Rejected(error)));
+            }
         }
         if bit == 1
-            && !blocked
-            && matches!(&result, ControlFlow::Continue(()))
-            && let Some(accepted) = this.accepted
+            && expected.is_none()
+            && !deferred
+            && let Some(accepted) = self.accepted
         {
             accepted.set(true);
         }
-        result
     }
 }
 
@@ -263,9 +182,9 @@ impl<'a, 'w, 'd> root::Root<'d> for CancelFirst<'_, 'a, 'w, 'd> {
         if this.accepted.get()
             && let Some(first) = this.first.take()
         {
-            assert!(
-                matches!(this.tasks.remove(first), Removal::Removed),
-                "cancel woken accept"
+            assert_eq!(
+                this.tasks.entry(&first).map(|task| task.discard()),
+                Some(false)
             );
         }
         let fresh = this.peer.is_none();
@@ -289,10 +208,10 @@ impl<'a, 'w, 'd> root::Root<'d> for CancelFirst<'_, 'a, 'w, 'd> {
                 .as_mut()
                 .select(owner::Scope::Exact(this.owner), work)
             {
-                Selection::Ready(item) => policies::poll(item, driver),
+                Selection::Ready(item) => item.poll(driver),
                 Selection::Idle | Selection::Yielded => break,
             };
-            this.tasks.as_mut().wake(owner::Scope::Exact(this.owner));
+            this.tasks.try_wake(owner::Scope::Exact(this.owner));
             match outcome {
                 (target, Poll::Pending) => {
                     pending |= 1 << u8::from(target);

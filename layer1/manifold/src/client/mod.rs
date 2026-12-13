@@ -8,16 +8,12 @@ pub mod conn;
 pub mod deadline;
 pub mod port;
 
-use crate::network::conn::egress::{
-    self, credit,
-    metadata::{Queue, pool::Pool},
-    reserve::demand,
-};
+use crate::network::conn::egress::{self, metadata::Queue};
 use dope_core::driver::{
     route::{Identity, KeyTag},
     schedule::ready,
 };
-use dope_net::link::egress::{data, lane::Lane};
+use dope_net::link::egress::data;
 
 use o3::{base::num::bounded, depot::arena::slab::key, mem::Rejected};
 
@@ -25,29 +21,26 @@ type AttemptKey<'d, ID> =
     key::Handle<attempt::Tag<'d, ID>, { u32::MAX }, bounded::raw::U32<0, { u32::MAX - 1 }>>;
 type AttemptError<'d, ID> = Rejected<AttemptKey<'d, ID>, key::Observation>;
 
-pub struct Destination<'a, 'd, B: data::raw::Payload<'d>, ID: Identity = KeyTag<0>> {
+pub struct Destination<'a, 'd, B: data::Payload<'d>, ID: Identity = KeyTag<0>> {
     id: conn::Id<'d, ID>,
     pub ready: ready::Target<'d>,
-    pool: &'a Pool<'d, B, (), credit::Ready<'d>, demand::Fallible, B::Position>,
+    queue: Queue<'a, 'd, B>,
 }
 
-impl<'d, B: data::raw::Payload<'d>, ID: Identity> Copy for Destination<'_, 'd, B, ID> {}
-impl<'d, B: data::raw::Payload<'d>, ID: Identity> Clone for Destination<'_, 'd, B, ID> {
+impl<'d, B: data::Payload<'d>, ID: Identity> Copy for Destination<'_, 'd, B, ID> {}
+impl<'d, B: data::Payload<'d>, ID: Identity> Clone for Destination<'_, 'd, B, ID> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<'a, 'd, B: data::raw::Payload<'d>, ID: Identity> Destination<'a, 'd, B, ID> {
+impl<'a, 'd, B: data::Payload<'d>, ID: Identity> Destination<'a, 'd, B, ID> {
     pub const fn id(&self) -> conn::Id<'d, ID> {
         self.id
     }
 
-    pub fn queue(&self) -> Queue<'a, 'd, B> {
-        Queue {
-            pool: self.pool,
-            lane: Lane::from_slot(self.id.key().lane()),
-        }
+    pub const fn queue(&self) -> Queue<'a, 'd, B> {
+        self.queue
     }
 }
 

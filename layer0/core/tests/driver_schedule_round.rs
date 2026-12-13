@@ -1,6 +1,6 @@
+use dope_core::executor::root::Runner as _;
 pub mod common;
 
-use o3::base::num::Epoch;
 use std::{cell::Cell, time::Duration};
 
 use dope_core::{
@@ -12,10 +12,10 @@ use dope_core::{
 };
 use dope_test::harness::Executor;
 
-use common::{
-    driver::support::Configure as _,
-    rt::profile,
-    wake::{Action, Ready, Seen},
+use common::wake::{Action, Ready, Seen, Storm};
+use dope_test::setup::{
+    profile,
+    support::{Configure as _, Targets as _},
 };
 
 #[test]
@@ -30,6 +30,15 @@ fn ready_turn_contracts() {
             (0..=schedule::LIMIT).collect(),
         ),
         (Action::Unlink, 3, 3, vec![0, 2]),
+        (
+            Action::Storm(3 * schedule::LIMIT),
+            schedule::LIMIT,
+            schedule::LIMIT,
+            (0..schedule::LIMIT)
+                .cycle()
+                .take(4 * schedule::LIMIT)
+                .collect(),
+        ),
         (
             Action::None,
             schedule::LIMIT + 1,
@@ -51,54 +60,92 @@ fn ready_turn_contracts() {
                 let driver = core.driver().driver_ref();
                 let slots = (0..size)
                     .map(|index| {
-                        let target = driver
-                            .targets::<KeyTag<0>>()
-                            .bind(
-                                SlotIndex::try_from(index).expect("slot index"),
-                                Epoch::INITIAL,
-                            )
-                            .dispatch();
+                        let slot = SlotIndex::try_from(index).expect("slot index");
+                        let target = driver.tuned_target::<KeyTag<0>>(slot).dispatch();
                         Some(driver.ready().make_slot(target).expect("ready slot"))
                     })
                     .collect::<Vec<_>>();
                 for slot in &slots[..initial] {
                     slot.as_ref().expect("installed slot").activate();
                 }
-                let mut seen = Vec::with_capacity(expected.len());
+                let state = core.driver().state_token();
+                let seen = state.bind(Vec::with_capacity(expected.len()));
                 let count = Cell::new(0);
 
-                let first = session::PROPAGATE
-                    .run(
+                let result = {
+                    let slots = state.bind(slots);
+                    session::PROPAGATE.run(
                         core,
                         Ready {
-                            slots,
+                            slots: &slots,
                             action,
-                            seen: &mut seen,
+                            seen: &seen,
                             count: &count,
                         },
                         (),
                         |app| {
-                            app.drive(Duration::from_secs(5), Seen::new(&count, expected.len()))
-                                .expect("ready owner drive")
+                            let timeout = Duration::from_secs(5);
+                            if let Action::Storm(until) = action {
+                                let storm = Storm {
+                                    count: &count,
+                                    alarm: driver.timer().try_alarm().expect("poll timer"),
+                                    next: schedule::LIMIT,
+                                    until,
+                                };
+                                assert_eq!(app.run_turns(timeout, storm).expect("storm"), until);
+                                assert!(driver.ready().has_ready(), "shutdown owes the last round");
+                            } else {
+                                let first = app
+                                    .run_turns(timeout, Seen::new(&count, expected.len()))
+                                    .expect("ready owner drive");
+                                assert!((1..=schedule::LIMIT).contains(&first));
+                                if matches!(action, Action::Defer) {
+                                    assert!(first < expected.len(), "deferred readiness");
+                                }
+                            }
                         },
                     )
-                    .expect("ready owner retirement");
-                assert_eq!(
-                    seen,
-                    expected
-                        .iter()
-                        .map(|&index| SlotIndex::try_from(index).expect("expected slot"))
-                        .collect::<Vec<_>>()
+                };
+                result.expect("ready owner retirement");
+                assert!(
+                    seen.into_inner()
+                        .into_iter()
+                        .map(|slot| slot.index().into_usize())
+                        .eq(expected)
                 );
-                assert!(first > 0 && first <= schedule::LIMIT);
-                if matches!(action, Action::Defer) {
-                    assert!(
-                        first < expected.len(),
-                        "bounded first turn retains deferred readiness"
-                    );
-                }
                 assert!(!driver.ready().has_ready());
             })
             .expect("native retirement");
     }
+}
+
+#[test]
+fn refunds_stay_local() {
+    let config = settings::Config::for_profile::<profile::Datagram<2, 8>>();
+    Executor((), config)
+        .try_clean(|core, _: &mut (), _| {
+            let (_, driver, schedule) = core.split();
+            let mut active = schedule.begin();
+            let (reactor, turn) = active.split();
+            let app = turn.app().lease().expect("app lease");
+            let maint = turn.maint().lease().expect("maintenance lease");
+            let mut coord = turn.coord();
+            for _ in 0..schedule::LIMIT {
+                coord.take().expect("coordinator credit");
+            }
+            assert!(active.is_exhausted());
+            let _commit = driver.commit(reactor).expect("empty reactor");
+            assert!(!active.is_exhausted());
+            drop(app);
+            assert_eq!(turn.app().remaining(), schedule::LIMIT);
+            assert_eq!(turn.maint().remaining(), schedule::LIMIT - 1);
+            drop(maint);
+            assert_eq!(turn.maint().remaining(), schedule::LIMIT);
+            assert!(coord.take().is_err());
+            assert!(active.is_exhausted());
+            let next = schedule.begin();
+            assert!(!next.is_exhausted());
+            assert_eq!(next.turn().coord().remaining(), schedule::LIMIT);
+        })
+        .expect("native retirement");
 }

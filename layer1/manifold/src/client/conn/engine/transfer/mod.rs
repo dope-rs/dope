@@ -1,3 +1,4 @@
+use crate::client::conn::engine::Bundle;
 use crate::client::conn::engine::ops::close::{gate, sealed::close_entry};
 use crate::network::conn::Cause;
 use crate::{
@@ -8,10 +9,7 @@ use crate::{
         close::{Directive, Reason, Request as _},
         conn::{
             self, claim,
-            engine::{
-                Peers, liveness,
-                ops::{close, fail},
-            },
+            engine::{Peers, liveness, ops::close},
         },
         deadline,
     },
@@ -40,7 +38,7 @@ pub(in crate::client::conn::engine) mod receiver;
 pub(in crate::client) mod send;
 
 pub(in crate::client) fn complete<'w, 'd: 'w, ID: Identity + 'd, N, S, E, X, F>(
-    peers: &mut Peers<'w, 'd, ID, N, S, E, X, F>,
+    peers: &mut Peers<'w, 'd, Bundle<ID, N, S, E, X, F>>,
     target: ready::Target<'d>,
     token: route::Erased<'d, kind::Send, impl route::Selection>,
     result: Result<Len, Errno>,
@@ -51,39 +49,47 @@ pub(in crate::client) fn complete<'w, 'd: 'w, ID: Identity + 'd, N, S, E, X, F>(
     E::Wire: wire::Spec + 'd,
     N: app::Application<'w, 'd, E::Wire, ID>,
     S: attempt::Retire<'d, E::Transport, ID>,
-    N::Requests: send::Policy<'w, 'd, E::Wire, ID, N>,
-    N::Failure: fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>,
-    S::Error: attempt::Report<'w, 'd, E::Wire, ID, N, S::Receipt>,
-    S::Mode: close::Finalize<'w, 'd, E::Wire, ID, N, S, E::Transport>,
+    N::Requests: send::Policy<'w, 'd, Bundle<ID, N, S, E, X, F>>,
+    S: close::Finalize<'w, 'd, Bundle<ID, N, S, E, X, F>>,
     X: liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
 {
-    use crate::network::conn::pool::send::{done::Done, sealed};
+    use crate::network::conn::pool::send::sealed;
+    use crate::network::conn::slot::types::Access as _;
     let Peers { links, state } = peers;
     let Ok(parsed) = links.pool.keys.parse(token) else {
         return;
     };
     let (slab, io) = links.pool.parts();
-    let key = parsed.connection();
-    let Ok((mut resident, recv)) = slab.try_entry(key) else {
+    let Ok((mut resident, recv)) = slab.try_entry(parsed.connection()) else {
         return;
     };
+    let key = recv.rearm.key();
     let reason = 'reason: {
-        let slot = &mut **resident.get_mut();
-        let Some(mut done) = Done::select(&mut slot.control, token) else {
+        let slot = resident.get_mut();
+        let (control, (local, phase)) = slot;
+        let (lane, queue) = io.egress.lanes.bind_mut(key);
+        let Some((outcome, space)) = sealed::complete(
+            control,
+            token,
+            io.flights,
+            (lane, &io.egress.flights),
+            result,
+            driver.context(),
+            |native| {
+                matches!(
+                    gate::requested::<ID, E::Wire, N>(&state.app, native, key, &mut local.closing),
+                    Some((_, claim::Urgency::Immediate))
+                )
+                .then(|| local.closing.cause())
+            },
+        ) else {
             return;
         };
-        if let Some((_, claim::Urgency::Immediate)) =
-            gate::requested(&state.app, done.control(), &mut slot.state.closing)
-        {
-            done.discard(slot.state.closing.cause());
-        }
-        let (lane, queue) = io.egress.lanes.bind_mut(key);
-        let (outcome, space) = sealed::complete(done, io.flights, lane, result, driver.context());
         if let SendOutcome::Queued(prefix) = outcome {
             send::release(queue, prefix, driver.context());
         }
         let handle = io.pending.bound(key);
-        handle.wait_send::<E::Wire>(slot.send_status().is_waiting());
+        handle.wait_send::<E::Wire>(control.send_status().is_waiting());
         <<<E::Wire as wire::Spec>::Receive as Policy<E::Wire>>::Reserve as Kind<E::Wire>>::release::<
             ID,
         >(space, io.runtime);
@@ -93,41 +99,39 @@ pub(in crate::client) fn complete<'w, 'd: 'w, ID: Identity + 'd, N, S, E, X, F>(
         let failure = match outcome {
             SendOutcome::Terminal | SendOutcome::Queued(_) | SendOutcome::Settled => {
                 let terminal = matches!(outcome, SendOutcome::Terminal);
-                if (terminal || slot.state.phase.is_some())
+                if (terminal || phase.is_some())
                     && !matches!(
-                        slot.state.closing.status(),
+                        local.closing.status(),
                         conn::CloseStatus::Closing(
                             conn::ClosePhase::Finalized | conn::ClosePhase::Claimed,
                             _
                         ),
                     )
                 {
-                    if slot.state.work.has_requests() && !terminal {
+                    if local.work.has_requests() && !terminal {
                         state.liveness.arm_after(
-                            &slot.control,
+                            control,
                             target,
                             deadline::Fixed::Send,
                             driver.driver_ref().clock().now(),
                             <E::Timing as timing::Policy>::SEND_DEADLINE,
                         );
                     } else {
-                        state
-                            .liveness
-                            .cancel(&slot.control, target, deadline::Kind::Send);
+                        state.liveness.cancel(control, target, deadline::Kind::Send);
                     }
                 }
                 if terminal {
-                    state.finish_send(slot, io.flights, handle, target, driver.context());
+                    state.finish_send::<true>(slot, io.flights, handle, target, driver.context());
                 } else {
                     let queued = recv.storage.has_queued();
-                    if let Some(active) = &mut slot.state.phase {
+                    if let Some(active) = phase {
                         if let Some(observer) = state.app.send_events() {
-                            let pending =
-                                if queue.is_empty() && !slot.control.send_status().is_closing() {
-                                    egress::Pending::Absent
-                                } else {
-                                    egress::Pending::Present
-                                };
+                            let pending = if queue.is_empty() && !control.send_status().is_closing()
+                            {
+                                egress::Pending::Absent
+                            } else {
+                                egress::Pending::Present
+                            };
                             app::SendEvents::<N::Send, ID>::sent(
                                 observer,
                                 conn::Id::from_key(key),
@@ -140,8 +144,8 @@ pub(in crate::client) fn complete<'w, 'd: 'w, ID: Identity + 'd, N, S, E, X, F>(
                         )
                         .is_ready()
                         {
-                            if !slot.state.closing.is_closing() {
-                                slot.state.work.request_next();
+                            if !local.closing.is_closing() {
+                                local.work.request_next();
                             }
                             handle.wake();
                         }
@@ -171,21 +175,21 @@ pub(in crate::client) fn complete<'w, 'd: 'w, ID: Identity + 'd, N, S, E, X, F>(
             }
             SendOutcome::Rejected { failure } => {
                 conn::Closing::record(
-                    &mut slot.state.closing.transmit,
-                    &mut slot.state.closing.transmit_pending,
+                    &mut local.closing.transmit,
+                    &mut local.closing.transmit_pending,
                     conn::Transmit::Rejected(failure),
                 );
                 let error = state
                     .controller
-                    .rejected(slot.state.owner.attempt(), failure.into_error());
+                    .rejected(local.owner.attempt(), failure.into_error());
                 let rule = Directive::from_submit(error);
-                conn::Closing::apply(slot.state.closing.state.get_mut(), rule);
+                conn::Closing::apply(local.closing.state.get_mut(), rule);
                 break 'reason rule.reason();
             }
             SendOutcome::Failed { failure } => conn::Transmit::Io(failure),
             SendOutcome::Invalid { error } => conn::Transmit::Invalid(error),
             SendOutcome::Direct { .. } | SendOutcome::DirectClosed => {
-                slot.discard(Cause::Transport);
+                control.discard(Cause::Transport);
                 break 'reason Reason::Transport;
             }
             SendOutcome::Close => break 'reason Reason::Transport,
@@ -195,7 +199,7 @@ pub(in crate::client) fn complete<'w, 'd: 'w, ID: Identity + 'd, N, S, E, X, F>(
             }
             SendOutcome::Pending => return,
         };
-        let closing = &mut slot.state.closing;
+        let closing = &mut local.closing;
         conn::Closing::record(
             &mut closing.transmit,
             &mut closing.transmit_pending,

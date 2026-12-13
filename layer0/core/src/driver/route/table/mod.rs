@@ -7,17 +7,19 @@ mod capacity;
 pub mod conn;
 pub mod entries;
 mod key;
-mod sealed;
+mod slab;
 
 use std::{hash, marker};
 
-use o3::depot::arena::slab::external;
+use o3::depot::arena::slab::{external, sibling};
 
 use crate::driver::route;
 
 const PARTITIONS: usize = 2;
+const MAX: u32 = route::SLOT_MASK as u32;
 
 type Storage<T, Tag> = external::Exclusive<T, route::Epoch, Tag, PARTITIONS>;
+type Paired<'d, P, F, C> = (F, (sibling::Shared<'d, P, MAX>, C));
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Invalid {
@@ -83,7 +85,7 @@ impl<Tag: route::Tag> hash::Hash for Parts<Tag> {
 
 pub use capacity::Capacity;
 pub use key::Key;
-pub use sealed::slab::Slab;
+pub use slab::Slab;
 
 const _: () = {
     assert!(std::mem::size_of::<Parts<route::KeyTag<1>>>() == 2 * std::mem::size_of::<u64>());

@@ -1,11 +1,7 @@
 use dope_core::driver::receive::Target;
 use {
-    crate::common::Buffer,
-    dope_core::driver::{
-        self, Seed,
-        receive::credit,
-        route::{Identity, table::conn::Capacity},
-    },
+    crate::common::{Buffer, RegistrationError},
+    dope_core::driver::{self, Seed, receive::credit, route::Identity},
     dope_manifold::{
         app::receive::{Borrowed, Delivery, Failure, Outcome},
         network::{
@@ -23,10 +19,7 @@ use {
         observe::VecCellExt as _,
         signals::{Gate, Progress as _},
     },
-    o3::{
-        buffer::{bytes::TryRetain, resident, storage::Shared},
-        depot::queue::tagged::entry,
-    },
+    o3::buffer::{bytes::TryRetain, resident, storage::Shared},
     std::{cell::Cell, convert, option, pin::Pin, rc::Rc, task::Poll},
 };
 
@@ -65,7 +58,7 @@ impl<'d, ID: Identity> reserve::Wait<'d, ID> for Wait {
     fn register(
         self,
         credit: credit::Pending<'d, ID>,
-    ) -> Result<Self::Registration, entry::Error<Capacity>> {
+    ) -> Result<Self::Registration, RegistrationError> {
         Ok(Retry(credit))
     }
 }
@@ -77,9 +70,9 @@ impl<ID: Identity> reserve::Registration for Retry<'_, ID> {
 }
 
 impl reserve::Kind<Wire> for Recv {
-    type Store<M: storage::raw::Mode> = mode::Enabled;
+    type Store<M: storage::Mode> = mode::Enabled;
     type Failure<'w> = terminal::Error<'w, Wire>;
-    type Block<'a, 'w, 'd, ID: Identity + 'w, M: storage::raw::Mode>
+    type Block<'a, 'w, 'd, ID: Identity + 'w, M: storage::Mode>
         = reserve::Waiting<Wait>
     where
         Wire: 'w,
@@ -92,7 +85,7 @@ impl reserve::Kind<Wire> for Recv {
         'd: 'w,
         'w: 'a;
 
-    fn reserve<'a, 'w, 'd, ID: Identity + 'w, M: storage::raw::Mode>(
+    fn reserve<'a, 'w, 'd, ID: Identity + 'w, M: storage::Mode>(
         wire: &'a mut Wire,
         _: Option<&'a mut Buffer<64>>,
         _: &'a mut Rc<State>,
@@ -154,7 +147,7 @@ impl receive::Policy<Wire> for Recv {
         'w: 'a,
     {
         wire.0.seen.push(Seen::Data(bytes.as_ref().len()));
-        Some(receive::Chunk::from_raw(bytes.into()))
+        Some(bytes.into())
     }
 }
 

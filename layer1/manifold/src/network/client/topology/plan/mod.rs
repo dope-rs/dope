@@ -3,7 +3,7 @@ use std::{marker, mem};
 use crate::network::conn::pool::change;
 use dope_core::driver::{
     self,
-    route::{Identity, KeyTag},
+    route::{Identity, KeyTag, lease},
     settings::{self, claim, errors},
 };
 use dope_net::Transport;
@@ -22,7 +22,7 @@ use crate::{
     },
     network::{client, wire},
     service,
-    service::{discover, sync},
+    service::{discover, health, sync},
 };
 
 mod layout;
@@ -66,11 +66,59 @@ type Domains<A> = (
     <<A as Input>::Staging as staging::Seal>::Domains,
 );
 
-type Grant<'d, ID, A> = (
-    <<A as Input>::Authority as origin::Policy>::Seed<'d, <ID as Identity>::Path>,
-    region::Seed<'d, (<ID as Identity>::Path, ())>,
-    &'d mut Domains<A>,
-);
+type Path<ID> = (<ID as Identity>::Path, ());
+type Replies<'d, ID> = region::Seed<'d, (Path<ID>, (((),),))>;
+
+pub struct Grant<'d, ID: Identity, A: origin::Policy = origin::Local> {
+    pub origin: A::Seed<'d, ID::Path>,
+    pub route: lease::Claim<'d, ID>,
+    pub stage: region::Seed<'d, Path<ID>, ((((),),),)>,
+    pub(in crate::network::client) members: region::Seed<'d, (Path<ID>, ((),))>,
+}
+
+impl<'d, ID: Identity, A: origin::Policy> Grant<'d, ID, A> {
+    fn split(
+        origin: A::Seed<'d, ID::Path>,
+        leaf: region::Seed<'d, Path<ID>>,
+    ) -> (Self, Replies<'d, ID>) {
+        let (route, stage) = lease::Claim::new(leaf);
+        let (stage, members) = stage.split();
+        let (stage, replies) = stage.split();
+        (
+            Self {
+                origin,
+                route,
+                stage,
+                members,
+            },
+            replies,
+        )
+    }
+}
+
+impl<'d, ID: Identity> Grant<'d, ID> {
+    pub fn new(seed: region::Seed<'d, ID::Path>) -> (Self, Replies<'d, ID>) {
+        let (origin, leaf) = seed.split();
+        Self::split(origin, leaf)
+    }
+}
+
+impl<'d, ID: Identity> From<region::Seed<'d, ID::Path>> for Grant<'d, ID> {
+    fn from(seed: region::Seed<'d, ID::Path>) -> Self {
+        Self::new(seed).0
+    }
+}
+
+impl<'d, ID: Identity> From<region::Seed<'d, Path<ID>>> for Grant<'d, ID, origin::External> {
+    fn from(leaf: region::Seed<'d, Path<ID>>) -> Self {
+        Self::split((), leaf).0
+    }
+}
+
+type Binding<'d, ID, A> = (Grant<'d, ID, <A as Input>::Authority>, &'d mut Domains<A>);
+
+type Bound<'d, ID, const MAX: usize, M, A, W> =
+    Plan<ID, MAX, M, A, client::Config<W, Binding<'d, ID, A>>>;
 
 pub trait Mode: Copy {
     const SIDE_SOCKETS: bool;
@@ -108,10 +156,9 @@ impl<ID: Identity, const MAX: usize, M, A: Input> Plan<ID, MAX, M, A> {
         self,
         wire: W,
         hash: random::HashState<'d>,
-        origin: <A::Authority as origin::Policy>::Seed<'d, ID::Path>,
-        leaf: region::Seed<'d, (ID::Path, ())>,
+        grant: impl Into<Grant<'d, ID, A::Authority>>,
         domains: &'d mut Domains<A>,
-    ) -> Plan<ID, MAX, M, A, client::Config<W, Grant<'d, ID, A>>> {
+    ) -> Bound<'d, ID, MAX, M, A, W> {
         Plan {
             state: client::Config {
                 caps: self.layout.sockets.capacities(),
@@ -119,10 +166,23 @@ impl<ID: Identity, const MAX: usize, M, A: Input> Plan<ID, MAX, M, A> {
                 wire,
                 egress: self.state.egress,
                 ttl: self.state.ttl,
-                grant: (origin, leaf, domains),
+                grant: (grant.into(), domains),
             },
             layout: self.layout,
         }
+    }
+}
+
+impl<ID: Identity, const MAX: usize, M, P: staging::Policy> Plan<ID, MAX, M, Local<P>> {
+    pub fn bind_local<'d, W>(
+        self,
+        wire: W,
+        driver: &driver::Local<'d>,
+        grant: impl Into<Grant<'d, ID>>,
+        domains: &'d mut Domains<Local<P>>,
+    ) -> Bound<'d, ID, MAX, M, Local<P>, W> {
+        let hash = random::HashState::new(driver, health::Domain::for_id(ID::ID.raw()));
+        self.bind(wire, hash, grant, domains)
     }
 }
 
@@ -148,9 +208,7 @@ impl<T, const MAX: usize> From<()> for Initial<(), T, MAX> {
     }
 }
 
-impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W>
-    Plan<ID, MAX, Standard, A, client::Config<W, Grant<'d, ID, A>>>
-{
+impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W> Bound<'d, ID, MAX, Standard, A, W> {
     pub fn prepare<'w, N, F, H, R, I, E, const ENDPOINTS: usize>(
         self,
         limits: ingress::Plan<impl Source<'d, ID, Authority = A::Authority>>,
@@ -228,9 +286,7 @@ impl<ID: Identity, const MAX: usize, A: Input> Plan<ID, MAX, Side, A> {
     }
 }
 
-impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W>
-    Plan<ID, MAX, Side, A, client::Config<W, Grant<'d, ID, A>>>
-{
+impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W> Bound<'d, ID, MAX, Side, A, W> {
     pub fn prepare<N, S, H, G, R, I, E, const ENDPOINTS: usize>(
         self,
         limits: ingress::Plan<S>,

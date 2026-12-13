@@ -22,7 +22,7 @@ use dope_manifold::{
     service::bindings::failures::start,
 };
 use dope_net::tcp::Tcp;
-use dope_test::harness::signals::{Gate, LocalGateRef};
+use dope_test::harness::signals::{Gate, LocalGateRef, Progress as _};
 use o3::{base::cell::region, buffer::storage::Shared, mem::slot};
 
 use crate::common::{
@@ -193,49 +193,44 @@ trait State: Sized {
     const POLICY: close::Policy = close::Policy::Reconnect;
     const SIGNAL_EXHAUSTION: bool = false;
 
-    fn connected(app: &Probe<'_, Self>);
-    fn prepared(app: &Probe<'_, Self>);
-    fn cleared(app: &Probe<'_, Self>);
-    fn retired(app: &Probe<'_, Self>);
-
-    fn received(app: &Probe<'_, Self>) {
-        app.audit.faults.record(Error::Received.into());
-    }
-}
-
-#[derive(Default)]
-pub struct Failed {
-    pub(crate) received: Cell<usize>,
-    pub(crate) connected: Cell<usize>,
-    pub(crate) prepared: Cell<usize>,
-    pub(crate) closed: Cell<usize>,
-    pub(crate) drained: Cell<usize>,
-}
-
-impl State for &Failed {
-    type Wire = Wire;
-    const POLICY: close::Policy = close::Policy::ImmediatePermanent;
-    const SIGNAL_EXHAUSTION: bool = true;
+    const REJECT: Option<close::Reason> = None;
 
     fn connected(app: &Probe<'_, Self>) {
-        app.state.connected.set(app.state.connected.get() + 1);
+        app.audit.faults.record(Error::Connected(false).into());
     }
 
     fn prepared(app: &Probe<'_, Self>) {
-        app.state.prepared.set(app.state.prepared.get() + 1);
+        app.audit
+            .faults
+            .record(Error::Prepared(app.gate.hits()).into());
     }
 
     fn cleared(app: &Probe<'_, Self>) {
-        app.state.closed.set(app.state.closed.get() + 1);
+        app.audit
+            .faults
+            .record(Error::Closed(app.gate.hits()).into());
     }
 
     fn retired(app: &Probe<'_, Self>) {
-        app.state.drained.set(app.state.drained.get() + 1);
+        app.audit
+            .faults
+            .record(Error::Drained(app.gate.hits()).into());
     }
+}
 
-    fn received(app: &Probe<'_, Self>) {
-        app.state.received.set(app.state.received.get() + 1);
-    }
+impl State for Wire {
+    type Wire = Self;
+    const POLICY: close::Policy = close::Policy::ImmediatePermanent;
+    const SIGNAL_EXHAUSTION: bool = true;
+}
+
+pub struct Rejected;
+
+impl State for Rejected {
+    type Wire = wire::Identity;
+    const POLICY: close::Policy = close::Policy::Permanent;
+    const REJECT: Option<close::Reason> =
+        Some(close::Reason::Local(close::LocalOrigin::ResourceFailure));
 }
 
 impl<'d, ID: Identity + 'd, S: State> app::Prepare<'d, (), Shared, ID> for &Probe<'_, S> {
@@ -317,7 +312,7 @@ impl<'w, 'd: 'w, ID: Identity + 'd, W: wire::Spec + 'd, S: State<Wire = W>>
         chunk: Chunk<'w, 'd, W, crate::common::Open>,
         _: &mut region::Token<region::Identity<'d>>,
     ) -> Result<(), receive::Failure> {
-        S::received(self);
+        self.audit.faults.record(Error::Received.into());
         drop(chunk);
         Ok(())
     }
@@ -328,6 +323,14 @@ type Source<'a, 'd, ID> = &'a mailbox::Domain<'d, Tcp, (), (), ID>;
 impl<'w, 'd: 'w, ID: Identity + 'd, W: wire::Spec + 'd, S: State<Wire = W>>
     app::Connected<'w, 'd, W, ID, Source<'_, 'd, ID>> for Probe<'_, S>
 {
+    fn register(&self, _: &conn::Activation<'_, 'd, ID, Source<'_, 'd, ID>>) -> app::Admission {
+        let Some(reason) = S::REJECT else {
+            return app::Admission::Attached;
+        };
+        self.gate.hit();
+        app::Admission::Rejected(close::Directive::cut_final(reason))
+    }
+
     fn connect(
         &mut self,
         opened: conn::Activation<'_, 'd, ID, Source<'_, 'd, ID>>,
@@ -374,7 +377,7 @@ impl<'w, 'd: 'w, ID: Identity + 'd, W: wire::Spec + 'd, S: State<Wire = W>>
 }
 
 impl<'w, 'd: 'w, ID: Identity> start::Sink<'w, 'd, Wire, ID, failure::Possible, Source<'_, 'd, ID>>
-    for Probe<'_, &Failed>
+    for Probe<'_, Wire>
 {
     fn fail(
         &self,

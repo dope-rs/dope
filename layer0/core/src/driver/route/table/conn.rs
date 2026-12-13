@@ -1,6 +1,6 @@
 use std::num;
 
-use o3::{base::num::bounded, depot, depot::capacity};
+use o3::{base::num::bounded, depot::capacity};
 
 use crate::driver::{route, route::table};
 
@@ -67,15 +67,6 @@ impl From<num::NonZero<u16>> for Capacity {
 
 impl From<Capacity> for table::Capacity {
     fn from(capacity: Capacity) -> Self {
-        Self(capacity::Count::new(capacity.0.get()))
-    }
-}
-
-// SAFETY: the retained nonzero connection domain is bounded by SLOT_MASK, which is one immutable u32 extent.
-unsafe impl depot::raw::Count for Capacity {
-    const MAX: u32 = route::SLOT_MASK as u32;
-
-    fn count(self) -> capacity::Count {
-        capacity::Count::new(self.0.get())
+        Self(capacity.entries())
     }
 }

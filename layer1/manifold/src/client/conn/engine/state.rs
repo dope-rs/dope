@@ -1,11 +1,11 @@
 use crate::client::conn::engine::ops::close::{gate, sealed::close_entry};
 use crate::client::conn::engine::{
-    Input, Queue, Slot, Storage, liveness,
-    ops::{close, fail},
+    Bundle, Input, Queue, Ready, Slot, Spec, Storage, liveness,
+    ops::close,
     shutdown::state,
     transfer::{
         receiver,
-        send::{self, Deadline, Policy as _},
+        send::{self, Policy as _},
     },
 };
 use crate::network::conn::Cause;
@@ -16,15 +16,15 @@ use crate::{
         app::{self, request::Mode as _, resume},
         attempt,
         close::{Directive, Reason, Request as _},
-        conn, session,
-        side::mode::Mode,
+        conn, deadline, session,
     },
     network::{
         conn::{
             pool::{pending, recv::storage::queue::Ops as _},
+            setup::Native as _,
             slot::{
                 transmit::{self, outcome::Retention},
-                types,
+                types::{self, Access as _},
             },
         },
         wire,
@@ -42,25 +42,18 @@ use dope_core::{
 };
 use o3::base::time::Positive;
 
-pub(crate) struct State<'w, 'd: 'w, ID: Identity + 'd, N, S, E, X, F>
-where
-    E: env::Spec,
-    E::Wire: wire::Spec + 'd,
-    N: app::Application<'w, 'd, E::Wire, ID>,
-    X: Mode<'d, ID>,
-{
-    pub(crate) liveness:
-        liveness::State<'d, ID, <E::Transport as dope_net::Transport>::Prepared, X>,
-    pub(crate) app: N,
-    pub(crate) failure: F,
-    pub(crate) ingress: Storage<'w, 'd, ID, N, E::Wire>,
-    pub(crate) controller: S,
-    pub(in crate::client) side: X,
+pub(crate) struct State<'w, 'd: 'w, P: Spec<'w, 'd>> {
+    pub(crate) liveness: liveness::State<'d, P::Id, Ready<'w, 'd, P>, P::Side>,
+    pub(crate) app: P::App,
+    pub(crate) failure: P::Feed,
+    pub(crate) ingress: Storage<'w, 'd, P::Id, P::App, P::Wire>,
+    pub(crate) controller: P::Attempt,
+    pub(in crate::client) side: P::Side,
     pub(in crate::client) shutdown: state::State,
-    pub(super) connection_lifetime: Option<Positive>,
+    pub(super) ttl: Option<Positive>,
 }
 
-impl<'w, 'd, ID: Identity + 'd, N, S, E, X, F> State<'w, 'd, ID, N, S, E, X, F>
+impl<'w, 'd, ID: Identity + 'd, N, S, E, X, F> State<'w, 'd, Bundle<ID, N, S, E, X, F>>
 where
     E: env::Spec,
     E::Wire: wire::Spec + 'd,
@@ -75,22 +68,20 @@ where
         turn: schedule::Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) where
-        N::Requests: send::Policy<'w, 'd, E::Wire, ID, N>,
-        N::Failure: fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>,
-        S::Error: attempt::Report<'w, 'd, E::Wire, ID, N, S::Receipt>,
-        S::Mode: close::Finalize<'w, 'd, E::Wire, ID, N, S, E::Transport>,
+        N::Requests: send::Policy<'w, 'd, Bundle<ID, N, S, E, X, F>>,
+        S: close::Finalize<'w, 'd, Bundle<ID, N, S, E, X, F>>,
     {
-        let pool = &mut *links.pool;
-        let keys = pool.keys;
+        let pool = &mut links.pool;
         let (slab, mut io) = pool.parts();
         let Some(mut round) =
-            pending::Round::<ID, E::Wire, _, Input, _>::new(io.pending, slab, keys, io.runtime)
+            pending::Round::<ID, E::Wire, _, Input, _>::new(io.pending, slab, io.runtime)
         else {
             return;
         };
         'round: while let Some((mut resident, mut recv)) = round.next(turn.reborrow().maint()) {
             let key = recv.rearm.key();
-            if N::Requests::ENABLED.is_some() && resident.get().state.work.has_drain() {
+            let (_, (local, _)) = resident.get();
+            if N::Requests::ENABLED.is_some() && local.work.has_drain() {
                 let (_, queue) = io.egress.lanes.bind_mut(key);
                 self.drain(
                     resident.get_mut(),
@@ -101,19 +92,13 @@ where
                     driver.context(),
                 );
             }
-            let reason = if resident.get().demand() == types::Demand::Discard {
-                Some(
-                    resident
-                        .get()
-                        .state
-                        .closing
-                        .reason()
-                        .unwrap_or(Reason::Transport),
-                )
+            let (control, (local, _)) = resident.get();
+            let reason = if control.fields().demand() == types::Demand::Discard {
+                Some(local.closing.reason().unwrap_or(Reason::Transport))
             } else {
                 'resume: {
                     if !<N::Continuation as resume::Mode<'w, 'd, E::Wire, N, ID>>::RESUMABLE
-                        || !resident.get().state.work.has_next()
+                        || !local.work.has_next()
                     {
                         break 'resume;
                     }
@@ -121,10 +106,11 @@ where
                         io.pending.bound(key).wake();
                         break 'resume;
                     };
-                    let conn = &mut **resident.get_mut();
-                    conn.state.work.clear_next();
+                    let conn = resident.get_mut();
+                    let (control, (local, phase)) = conn;
+                    local.work.clear_next();
                     if matches!(
-                        conn.state.closing.status(),
+                        local.closing.status(),
                         conn::CloseStatus::Closing(
                             conn::ClosePhase::Finalized | conn::ClosePhase::Claimed,
                             _
@@ -133,18 +119,18 @@ where
                         break 'resume;
                     }
                     let id = conn::Id::from_key(key);
-                    let ready = conn.control.io().wake_target();
-                    let Some(active) = &mut conn.state.phase else {
-                        conn.state.work.request_next();
+                    let ready = control.0.wake_target();
+                    let Some(active) = phase else {
+                        local.work.request_next();
                         break 'resume;
                     };
                     let queued = recv.storage.has_queued();
                     let done = <N::Continuation as resume::Mode<'w, 'd, E::Wire, N, ID>>::resume(
                         (&mut self.app, &self.ingress, &mut active.conn),
                         (
-                            &mut conn.control,
-                            &mut conn.state.closing,
-                            &mut conn.state.work,
+                            control,
+                            &mut local.closing,
+                            &mut local.work,
                             &mut recv.rearm,
                             io.pending.bound(key),
                             queued,
@@ -154,15 +140,15 @@ where
                         Destination {
                             id,
                             ready,
-                            pool: &io.egress.lanes.pool,
+                            queue: io.egress.lanes.queue(key),
                         },
                         driver.context(),
                     );
-                    let urgency = gate::take_urgency(&mut conn.control, &mut conn.state.closing);
-                    conn.state.work.resumed();
+                    let urgency = gate::take_urgency(control, &mut local.closing);
+                    local.work.resumed();
                     let outcome = match done {
                         Err(cause) => receive::Outcome::Failed(cause),
-                        Ok(()) if conn.state.closing.is_closing() => receive::Outcome::CloseAfter,
+                        Ok(()) if local.closing.is_closing() => receive::Outcome::CloseAfter,
                         Ok(()) => receive::Outcome::Continue,
                     };
                     let paused = matches!(outcome, receive::Outcome::Continue)
@@ -200,18 +186,19 @@ where
                     }
                     let reason = match outcome {
                         receive::Outcome::Continue => {
-                            gate::ready(&self.app, &**resident.get(), driver.context())
+                            gate::ready(&self.app, resident.get(), driver.context())
                         }
                         receive::Outcome::Failed(error) => {
                             let rule = Directive::cut_retry(error.into());
-                            let conn = &mut **resident.get_mut();
-                            let (claimed, _) =
-                                gate::apply(&mut conn.control, &mut conn.state.closing, rule);
+                            let (control, (local, _)) = resident.get_mut();
+                            let (claimed, _) = gate::apply(control, &mut local.closing, rule);
                             if claimed { None } else { Some(rule.reason()) }
                         }
                         receive::Outcome::CloseAfter => {
-                            resident.get_mut().close_after(Cause::Handler);
-                            gate::ready(&self.app, &**resident.get(), driver.context())
+                            let conn = resident.get_mut();
+                            let ((_, (_, fields)), _) = conn;
+                            fields.close_after(Cause::Handler);
+                            gate::ready(&self.app, conn, driver.context())
                         }
                     };
                     if let Some(reason) = reason {
@@ -229,10 +216,11 @@ where
                         (resident, recv) = pair;
                     }
                 }
-                let conn = &**resident.get();
-                match conn.demand() {
-                    types::Demand::Terminal if !conn.state.work.has_next() => {
-                        self.finish_send(
+                let (control, (local, _)) = resident.get();
+                let fields = control.fields();
+                match fields.demand() {
+                    types::Demand::Terminal if !local.work.has_next() => {
+                        self.finish_send::<false>(
                             resident.get_mut(),
                             io.flights,
                             io.pending.bound(key),
@@ -243,7 +231,7 @@ where
                     }
                     types::Demand::Barrier | types::Demand::Terminal => None,
                     demand => {
-                        let status = conn.send_status();
+                        let status = control.send_status();
                         let (lane, queue) = io.egress.lanes.bind_mut(key);
                         let queued = !queue.is_empty();
                         if demand == types::Demand::Continue
@@ -273,15 +261,15 @@ where
                             || status.retention() != Retention::Clear
                             || status.is_closing()
                             || status.is_waiting()
-                            || conn.state.work.has_next()
-                            || conn.control.terminal.kind().is_some()
+                            || local.work.has_next()
+                            || fields.terminal.kind().is_some()
                         {
                             None
                         } else {
-                            match conn.state.closing.reason() {
+                            match local.closing.reason() {
                                 Some(Reason::Remote)
                                     if demand == types::Demand::Continue
-                                        && conn.io().is_draining() =>
+                                        && fields.engine.is_draining() =>
                                 {
                                     None
                                 }
@@ -293,7 +281,7 @@ where
             };
             let reason = match reason {
                 Some(reason) => Some(reason),
-                None => gate::ready(&self.app, &**resident.get(), driver.context()),
+                None => gate::ready(&self.app, resident.get(), driver.context()),
             };
             if let Some(reason) = reason {
                 drop(close_entry::<true, _, _, _, _, _, _>(
@@ -318,54 +306,59 @@ where
         turn: schedule::Turn<'_, 'd>,
         driver: &mut driver::Local<'d>,
     ) where
-        N::Requests: send::Policy<'w, 'd, E::Wire, ID, N>,
+        N::Requests: send::Policy<'w, 'd, Bundle<ID, N, S, E, X, F>>,
     {
         if let Some(request) = N::Requests::ENABLED {
-            request.drain::<E, X, S, F>(self, slot, (handle, queue), target, turn, driver);
+            request.drain(self, slot, (handle, queue), target, turn, driver);
         }
     }
 
-    pub(super) fn finish_send(
+    pub(super) fn finish_send<const COMPLETED: bool>(
         &mut self,
-        slot: &mut Slot<'w, 'd, ID, N, E::Wire>,
+        (control, (local, _)): &mut Slot<'w, 'd, ID, N, E::Wire>,
         flights: &flight::raw::Slots<'d, ID>,
         handle: pending::Handle<'_, 'd, ID>,
         target: ready::Target<'d>,
         driver: &mut driver::Local<'d>,
     ) {
-        let _ = gate::request(&self.app, &mut slot.control, &mut slot.state.closing);
-        let done = transmit::finish(&mut slot.control, flights, driver);
-        handle.wait_send::<E::Wire>(slot.send_status().is_waiting());
-        let update = match done {
-            transmit::Finalize::Armed(()) => Deadline::Ensure,
-            transmit::Finalize::Settled | transmit::Finalize::Abandoned => Deadline::Cancel,
+        let _ = gate::request(&self.app, control, &mut local.closing);
+        let armed = match transmit::commit(control, flights, handle, driver) {
+            transmit::Finalize::Armed(()) => true,
+            transmit::Finalize::Settled | transmit::Finalize::Abandoned => false,
             transmit::Finalize::Rejected(failure) => {
                 conn::Closing::record(
-                    &mut slot.state.closing.transmit,
-                    &mut slot.state.closing.transmit_pending,
+                    &mut local.closing.transmit,
+                    &mut local.closing.transmit_pending,
                     conn::Transmit::Rejected(failure),
                 );
                 let error = self
                     .controller
-                    .rejected(slot.state.owner.attempt(), failure.into_error());
-                conn::Closing::apply(
-                    slot.state.closing.state.get_mut(),
-                    Directive::from_submit(error),
-                );
-                Deadline::Cancel
+                    .rejected(local.owner.attempt(), failure.into_error());
+                conn::Closing::apply(local.closing.state.get_mut(), Directive::from_submit(error));
+                false
             }
         };
-        if !matches!(
-            slot.state.closing.status(),
-            conn::CloseStatus::Closing(conn::ClosePhase::Finalized | conn::ClosePhase::Claimed, _),
-        ) {
-            update.apply(
-                &mut self.liveness,
-                &slot.control,
+        if COMPLETED && !armed
+            || matches!(
+                local.closing.status(),
+                conn::CloseStatus::Closing(
+                    conn::ClosePhase::Finalized | conn::ClosePhase::Claimed,
+                    _
+                ),
+            )
+        {
+            return;
+        }
+        if armed {
+            self.liveness.ensure_after(
+                control,
                 target,
+                deadline::Fixed::Send,
                 driver.driver_ref().clock().now(),
                 <E::Timing as timing::Policy>::SEND_DEADLINE,
             );
+        } else {
+            self.liveness.cancel(control, target, deadline::Kind::Send);
         }
     }
 }

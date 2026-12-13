@@ -34,11 +34,7 @@ impl Layout {
         self,
         index: ready::DynamicIndex,
     ) -> Option<indices::SlotIndex> {
-        if index.get() >= self.descriptors.count().get() {
-            return None;
-        }
-        // SAFETY: the native descriptor prefix was admitted against the slot ABI bound.
-        Some(unsafe { indices::SlotIndex::encode(index.raw()) })
+        self.descriptors.into_iter().nth(index.get())
     }
 
     pub(in crate::driver::schedule::ready) fn available(
@@ -58,8 +54,6 @@ impl Layout {
     }
 
     fn free_index(index: u32) -> ready::FreeIndex {
-        // SAFETY: callers supply an index below the admitted capacity, at most u32::MAX.
-        let code = unsafe { num::NonZero::<u32>::new_unchecked(index + 1) };
-        ready::FreeIndex::from_code(code)
+        ready::FreeIndex::from_code(num::NonZero::<u32>::MIN.saturating_add(index))
     }
 }

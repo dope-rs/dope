@@ -1,9 +1,9 @@
 use crate::reactor::register::owned;
 use dope_sys::{
-    io::{Close, Retry as _},
-    kernel, memory,
+    io::{Close, Retry as _, reactor::complete},
+    kernel,
+    memory::{self, buffer},
     ring::map::{Storage, Unmap},
-    table::token,
 };
 use o3::mem::slot;
 
@@ -20,17 +20,17 @@ use crate::{
 type Occupied<T, L> = Session<T, Canary<L>, owned::Occupied>;
 type Closed<T, L> = <Occupied<T, L> as Close>::State;
 
-pub struct Released<T: token::Codec, L: memory::raw::Canary, P> {
+pub struct Released<T: complete::Token, L: buffer::Canary, P> {
     primary: P,
     state: State<T, L>,
 }
 
-enum State<T: token::Codec, L: memory::raw::Canary> {
+enum State<T: complete::Token, L: buffer::Canary> {
     Raw(Held<ring::Closing<T>, owned::Occupied>),
     Session(Closed<T, L>),
 }
 
-impl<T: token::Codec, L: memory::raw::Canary, P: Copy> Released<T, L, P> {
+impl<T: complete::Token, L: buffer::Canary, P: Copy> Released<T, L, P> {
     pub fn raw(ring: Ring<T>, file: owned::Occupied, primary: P) -> Result<(P, sq::Fixed), Self> {
         let slot = file.slot();
         match ring.try_close() {
@@ -57,7 +57,7 @@ impl<T: token::Codec, L: memory::raw::Canary, P: Copy> Released<T, L, P> {
     }
 }
 
-impl<T: token::Codec, L: memory::raw::Canary, P: Copy> memory::Cleanup<(P, sq::Fixed)>
+impl<T: complete::Token, L: buffer::Canary, P: Copy> memory::Cleanup<(P, sq::Fixed)>
     for Released<T, L, P>
 {
     type Error = Storage<kernel::Errno<error::Unmap>>;
@@ -79,27 +79,24 @@ impl<T: token::Codec, L: memory::raw::Canary, P: Copy> memory::Cleanup<(P, sq::F
 
     fn try_close<'p>(
         state: slot::Occupied<'p, Self>,
-        mut report: impl FnMut(Self::Error),
     ) -> Result<(P, sq::Fixed), slot::Occupied<'p, Self>> {
         let (Self { primary, state }, slot) = state.take();
         match state {
-            State::Raw(state) => Self::finish(state, primary, State::Raw, &mut report),
-            State::Session(state) => Self::finish(state, primary, State::Session, &mut report),
+            State::Raw(state) => Self::finish(state, primary, State::Raw),
+            State::Session(state) => Self::finish(state, primary, State::Session),
         }
         .map_err(|state| slot.insert(state))
     }
 }
 
-impl<T: token::Codec, L: memory::raw::Canary, P: Copy> Released<T, L, P> {
+impl<T: complete::Token, L: buffer::Canary, P: Copy> Released<T, L, P> {
     fn finish<S: Unmap<Error = kernel::Errno<error::Unmap>>>(
         state: Held<S, owned::Occupied>,
         primary: P,
         retain: impl FnOnce(Held<S, owned::Occupied>) -> State<T, L>,
-        report: &mut impl FnMut(Storage<kernel::Errno<error::Unmap>>),
     ) -> Result<(P, sq::Fixed), Self> {
         let slot = state.slot();
-        let (owner, cause) = state.recover().into_parts();
-        report(cause.into());
+        let (owner, _) = state.recover().into_parts();
         let state = match owner.try_close() {
             Ok(()) => return Ok((primary, slot)),
             Err(state) => state,

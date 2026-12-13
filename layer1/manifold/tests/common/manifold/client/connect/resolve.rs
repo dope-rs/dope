@@ -6,7 +6,11 @@ use dope_core::{
     io::socket::{self, option},
 };
 use dope_manifold::{
-    client::{app, close::Reason, conn},
+    client::{
+        app::{self, request},
+        close::Reason,
+        conn,
+    },
     network::wire,
 };
 use dope_net::Transport;
@@ -60,6 +64,9 @@ impl<'d> app::Prepare<'d, (), Shared> for &Case<State<'_>> {
 }
 
 impl client::Retire for Case<State<'_>> {
+    type Payload = Shared;
+    type Mode = request::Disabled;
+
     fn retired(&self, _: &Reason) {
         let ready = self.state.ready.hits();
         let peers = self.state.peers.values().map(|peers| peers.len());

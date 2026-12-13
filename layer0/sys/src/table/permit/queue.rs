@@ -1,4 +1,7 @@
-use o3::{base::num::Step, depot};
+use o3::{
+    base::num::Step,
+    depot::{self, queue::resident::fifo::State},
+};
 
 use crate::table::permit;
 
@@ -15,18 +18,14 @@ pub trait Queue: Sized {
         permit: &Self::Capability,
         index: Self::Index,
         epoch: Self::Generation,
-    ) -> Result<(), permit::State>;
+    ) -> Result<(), State>;
     fn cancel(
         &self,
         permit: &Self::Capability,
         index: Self::Index,
         epoch: Self::Generation,
-    ) -> permit::State;
-    fn take(
-        &self,
-        permit: &Self::Capability,
-        index: Self::Index,
-        epoch: Self::Generation,
-    ) -> permit::State;
+    ) -> State;
+    fn take(&self, permit: &Self::Capability, index: Self::Index, epoch: Self::Generation)
+    -> State;
     fn grant_one(&self, permit: &Self::Capability) -> Option<(Self::Index, Self::Generation)>;
 }

@@ -1,13 +1,13 @@
 use dope_sys::{
+    engine::admit,
     io::request,
-    probe,
     table::{token, token::host},
 };
+use o3::depot::arena::flight::Wire;
 
 use crate::{
     driver::{
-        result,
-        retained::flight::{self, storage},
+        retained::flight,
         route,
         route::{indices, kind},
     },
@@ -16,6 +16,12 @@ use crate::{
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Context;
+
+impl admit::Context for Context {
+    type Native = crate::Backend;
+    type Inputs = Self;
+    type Key = crate::Token;
+}
 
 impl request::Context for Context {
     type Target = handles::PhysicalSlot;
@@ -40,26 +46,10 @@ impl host::Context for Context {
     type Close<'d> = retire::Close<'d>;
     type Retire<'d> = retire::Retire<'d>;
     type Returned = Returned;
-    type Probe = result::Probe;
 
     fn read_key(raw: u64) -> Option<Self::Key> {
-        Some(flight::Echo::from_inner(storage::Echo::from_exposed(raw)?))
+        Some(flight::Echo::from_inner(Wire::from_exposed(raw)?))
     }
-}
-
-impl probe::Context for Context {
-    const RING: Self::Probe = result::Probe::Ring;
-    const SOCKET: Self::Probe = result::Probe::DirectSocket;
-    const OPTION: Self::Probe = result::Probe::SocketOption;
-    const CLOSE: Self::Probe = result::Probe::CloseDirectSocket;
-    const RECEIVE: Self::Probe = result::Probe::Receive;
-    const MESSAGE: Self::Probe = result::Probe::ReceiveMessage;
-    const LISTENER: Self::Probe = result::Probe::RegisterAcceptListener;
-    const ACCEPT: Self::Probe = result::Probe::DirectAccept;
-    const MULTISHOT: Self::Probe = result::Probe::DirectAcceptMultishot;
-    const ACCEPT_CLOSE: Self::Probe = result::Probe::CloseDirectAccept;
-    const MULTI_CLOSE: Self::Probe = result::Probe::CloseDirectAcceptMultishot;
-    const RELEASE: Self::Probe = result::Probe::ReleaseAcceptListener;
 }
 
 const _: () = {

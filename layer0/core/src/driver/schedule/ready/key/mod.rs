@@ -29,10 +29,10 @@ pub(in crate::driver::schedule::ready) struct DispatchKey<'d, const STREAM: bool
 pub(super) struct Staged<'d>(ready::Key<'d>);
 
 #[repr(transparent)]
-pub(in crate::driver::schedule::ready) struct TaskKey<'d>(ready::Key<'d>);
+pub(in crate::driver::schedule::ready) struct NodeKey<'d>(ready::Key<'d>);
 
 pub(in crate::driver::schedule::ready) struct Detached<'d> {
-    pub(in crate::driver::schedule::ready) task: ReservedKey<'d>,
+    pub(in crate::driver::schedule::ready) node: ReservedKey<'d>,
     pub(in crate::driver::schedule::ready) root: Option<ReservedKey<'d>>,
 }
 
@@ -45,7 +45,7 @@ pub(in crate::driver::schedule::ready) struct FreeIndex(num::NonZero<u32>);
 
 #[derive(Clone, Copy)]
 #[repr(transparent)]
-pub(in crate::driver::schedule::ready) struct TaskIndex(num::NonZero<u32>);
+pub(in crate::driver::schedule::ready) struct NodeIndex(num::NonZero<u32>);
 
 #[derive(Clone, Copy)]
 #[repr(transparent)]
@@ -86,8 +86,8 @@ impl Index for RootIndex {
     }
 }
 
-impl Index for TaskIndex {
-    type State = state::Task;
+impl Index for NodeIndex {
+    type State = state::Node;
 
     fn code(self) -> num::NonZero<u32> {
         self.0
@@ -118,8 +118,8 @@ impl Index for &ReservedKey<'_> {
     }
 }
 
-impl Index for &TaskKey<'_> {
-    type State = state::Task;
+impl Index for &NodeKey<'_> {
+    type State = state::Node;
 
     fn code(self) -> num::NonZero<u32> {
         self.0.raw().index_code()
@@ -226,12 +226,12 @@ impl<'d> Return for TopologyKey<'d> {
 }
 
 impl<'d> Staged<'d> {
-    pub(super) fn attach(self) -> TaskKey<'d> {
-        TaskKey(self.0)
+    pub(super) fn attach(self) -> NodeKey<'d> {
+        NodeKey(self.0)
     }
 }
 
-impl<'d> TaskKey<'d> {
+impl<'d> NodeKey<'d> {
     pub(in crate::driver::schedule::ready) fn key(&self) -> ready::Key<'d> {
         self.0
     }
@@ -244,9 +244,10 @@ impl<'d> TaskKey<'d> {
         self,
         slots: &'d ready::Slots,
     ) -> Detached<'d> {
-        let root = ready::Root::detach(slots, &self);
-        let task = slots.untask(self);
-        Detached { task, root }
+        let node = slots.resident(&self);
+        let root = ready::Root::detach(slots, node);
+        let node = node.unnode(self);
+        Detached { node, root }
     }
 }
 
@@ -274,11 +275,7 @@ impl FreeIndex {
     }
 }
 
-impl TaskIndex {
-    pub(super) fn new(key: &TaskKey<'_>) -> Self {
-        Self(key.key().raw().index_code())
-    }
-
+impl NodeIndex {
     pub(in crate::driver::schedule::ready) const fn from_code(code: num::NonZero<u32>) -> Self {
         Self(code)
     }
@@ -297,13 +294,13 @@ const _: () = {
     assert!(mem::size_of::<ReservedKey<'static>>() == mem::size_of::<Stored>());
     assert!(mem::size_of::<DispatchKey<'static>>() == mem::size_of::<Stored>());
     assert!(mem::size_of::<Staged<'static>>() == mem::size_of::<Stored>());
-    assert!(mem::size_of::<TaskKey<'static>>() == mem::size_of::<Stored>());
+    assert!(mem::size_of::<NodeKey<'static>>() == mem::size_of::<Stored>());
     assert!(mem::size_of::<TopologyKey<'static>>() == mem::size_of::<Stored>());
     assert!(mem::size_of::<Option<DispatchKey<'static>>>() == mem::size_of::<Stored>());
     assert!(mem::size_of::<Option<TopologyKey<'static>>>() == mem::size_of::<Stored>());
     assert!(mem::size_of::<FreeIndex>() == mem::size_of::<u32>());
-    assert!(mem::size_of::<TaskIndex>() == mem::size_of::<u32>());
+    assert!(mem::size_of::<NodeIndex>() == mem::size_of::<u32>());
     assert!(mem::size_of::<RootIndex>() == mem::size_of::<u32>());
     assert!(mem::size_of::<Local>() == mem::size_of::<u32>());
-    assert!(mem::size_of::<Option<TaskIndex>>() == mem::size_of::<u32>());
+    assert!(mem::size_of::<Option<NodeIndex>>() == mem::size_of::<u32>());
 };

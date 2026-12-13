@@ -9,13 +9,13 @@ static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
 fn accepts_endpoint_limit() {
-    let snap = Snapshot::<_, { service::MAX_ENDPOINTS }>::from_vec(
-        Revision::new(1),
-        array::Vec::from_fn(array::Len::MAX, |slot| {
-            let index = slot.index();
-            Endpoint::new(index, index)
-        }),
-    );
+    let mut peers = array::Vec::<_, { service::MAX_ENDPOINTS }>::new();
+    let mut fill = peers.fill(array::Len::MAX);
+    while let Some((slot, out)) = fill.row() {
+        let index = slot.index();
+        out.insert(Endpoint::new(index, index));
+    }
+    let snap = Snapshot::from_vec(Revision::new(1), peers);
 
     assert_eq!(snap.endpoints().len(), service::MAX_ENDPOINTS);
 }
@@ -25,17 +25,13 @@ fn snapshot_no_alloc() {
     let first = SocketAddr::from(([127, 0, 0, 1], 10_016));
     let second = SocketAddr::from(([127, 0, 0, 1], 10_017));
 
-    let (single, one_mem) =
-        Tracker::usage(|| Snapshot::<_>::from_one(Revision::new(1), Endpoint::new(first, first)));
-    let (pair, pair_mem) = Tracker::usage(|| {
-        Snapshot::from_vec(
-            Revision::new(1),
-            array::Vec::from([Endpoint::new(first, first), Endpoint::new(second, second)]),
-        )
-    });
-
-    assert_eq!(one_mem, (0, 0));
+    let revision = Revision::new(1);
+    let single =
+        Tracker::no_alloc(|| Snapshot::<_>::from_one(revision, Endpoint::new(first, first)));
     assert_eq!(single.endpoints().len(), 1);
-    assert_eq!(pair_mem, (0, 0));
+    let pair = Tracker::no_alloc(|| {
+        let peers = [first, second].map(|addr| Endpoint::new(addr, addr));
+        Snapshot::from_vec(revision, array::Vec::from(peers))
+    });
     assert_eq!(pair.endpoints().len(), 2);
 }

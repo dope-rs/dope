@@ -1,21 +1,26 @@
 use std::marker;
 
-use dope_sys::table::change::{self, Filter, Id as _};
-use o3::{alloc, depot::index::set, mem::quota};
+use crate::table::change::{self, Id as _};
+use dope_sys::table::change::{Filter, Index};
+use o3::{
+    alloc,
+    depot::{self, capacity, index::set},
+    mem::{Lease, quota},
+};
 
 use crate::store::change::{
     Delete, Id, Interest, Tail,
     sealed::{self, rows::Rows},
 };
 
-pub struct Changes<S: change::raw::Slots> {
+pub struct Changes<S: change::Slots> {
     pub(super) rows: Rows,
     pub(super) staged: Vec<libc::kevent>,
     pub(super) first_delete: usize,
     slots: marker::PhantomData<S::Capacity>,
 }
 
-impl<S: change::raw::Slots> change::Changes for Changes<S> {
+impl<S: change::Slots> change::Changes for Changes<S> {
     type Slots = S;
     type Id = Id<S::Physical>;
     type Read<'a>
@@ -36,11 +41,11 @@ impl<S: change::raw::Slots> change::Changes for Changes<S> {
         Self: 'a;
 
     fn try_new(capacity: S::Capacity) -> Result<Self, alloc::Error> {
-        const { assert!(S::MAX <= libc::c_int::MAX as usize / 2) };
-        let events = S::count(capacity) * 2;
+        const { assert!(<S::Capacity as depot::raw::Compact>::MAX <= libc::c_int::MAX as u32 / 2) };
+        let pairs = capacity::Count::new(depot::raw::Compact::into_raw(capacity));
         Ok(Self {
-            rows: Rows::try_new(events as u32)?,
-            staged: alloc::VecExt::try_new(events)?,
+            rows: Rows::try_new(pairs)?,
+            staged: alloc::Global.try_vec(pairs.get() * 2)?,
             first_delete: usize::MAX,
             slots: marker::PhantomData,
         })
@@ -56,16 +61,16 @@ impl<S: change::raw::Slots> change::Changes for Changes<S> {
 
     fn try_delete(
         &mut self,
-        entries: impl Iterator<Item = Result<Option<(Self::Id, Filter)>, change::Index<S::Index>>>,
-    ) -> Result<Self::Deletion<'_>, change::Index<S::Index>> {
+        entries: impl Iterator<Item = Result<Option<(Self::Id, Filter)>, Index<S::Index>>>,
+    ) -> Result<Self::Deletion<'_>, Index<S::Index>> {
         self.rows.clear_plan();
         for entry in entries {
             let Some((id, filter)) = entry? else { continue };
             let index = id.slot().into();
             let row = self
                 .rows
-                .entry(S::offset(index), filter)
-                .ok_or_else(|| change::Index::new(index, filter))?;
+                .entry(depot::raw::Compact::into_raw(index) as usize, filter)
+                .ok_or_else(|| Index::new(index, filter))?;
             row.record.planned.set(id.fd());
             row.pending.set(set::Id::at::<1>());
         }
@@ -80,8 +85,8 @@ impl<S: change::raw::Slots> change::Changes for Changes<S> {
         self.rows.len()
     }
 
-    fn batch<Tag>(&mut self, budget: &mut quota::Lease<'_, Tag>) -> Self::Tail<'_> {
-        let granted = self.rows.events(budget.remaining()).map_while(|update| {
+    fn batch<Tag>(&mut self, budget: &mut Lease<quota::Return<'_, Tag, usize>>) -> Self::Tail<'_> {
+        let granted = self.rows.events(*budget.item()).map_while(|update| {
             budget.take()?.commit();
             Some(update)
         });
@@ -95,7 +100,7 @@ impl<S: change::raw::Slots> change::Changes for Changes<S> {
     }
 }
 
-impl<S: change::raw::Slots> Changes<S> {
+impl<S: change::Slots> Changes<S> {
     pub(crate) fn interest<const FILTER: i16>(
         &mut self,
         id: Id<S::Physical>,
@@ -103,7 +108,10 @@ impl<S: change::raw::Slots> Changes<S> {
     ) -> Option<Interest<'_, S, FILTER>> {
         Some(Interest {
             id,
-            entry: self.rows.entry(S::offset(id.slot().into()), filter)?,
+            entry: self.rows.entry(
+                <S::Index as depot::raw::Compact>::into_raw(id.slot().into()) as usize,
+                filter,
+            )?,
         })
     }
 

@@ -1,10 +1,11 @@
-use std::mem;
-
-use dope_sys::io::reactor::complete::message::{self, Cut};
+use dope_sys::{
+    io::reactor::complete::message::{self, Cut},
+    memory::Receive,
+};
 
 use crate::reactor::cq::message::{Capacity, Error, Length, Span};
 
-const PREFIX: usize = 4 * mem::size_of::<u32>();
+const PREFIX: usize = Receive::PREFIX;
 
 pub struct Output<'a, const NAME: usize, const CONTROL: usize> {
     name: Span<'a>,

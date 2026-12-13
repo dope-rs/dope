@@ -47,7 +47,7 @@ impl<'d, ID: Identity, B: buffer::raw::Source, M: send::Mode> Prepared<'d, ID, B
         self,
         source: impl Into<Source<'g>>,
         driver: &mut driver::Local<'d>,
-    ) -> Result<socket::raw::State<'d, ID, B, M>, creation::Error> {
+    ) -> Result<socket::State<'d, ID, B, M>, creation::Error> {
         let bound = match source.into() {
             Source::Bind(addr) => Install::bind_udp(
                 driver,
@@ -69,17 +69,17 @@ impl<'d, ID: Identity, B: buffer::raw::Source, M: send::Mode> Prepared<'d, ID, B
             .map_err(creation::Error::Allocation)?;
         let (recv, send) = flights.split();
         let receive = socket::Receive::new(target, &binding);
-        Ok(socket::raw::State {
+        Ok(socket::State {
             receive,
             retention: self.retention,
             recv_flights: recv,
-            sender: socket::raw::Sender::new(
+            sender: socket::Sender::new(
                 self.pending,
                 self.capacity,
                 self.bytes,
                 self.space,
                 send,
-                self.route,
+                self.route.into_seed().split().1,
             ),
             binding,
             bound_addr: addr,

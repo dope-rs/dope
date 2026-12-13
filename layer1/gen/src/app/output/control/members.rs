@@ -63,9 +63,9 @@ impl Member<'_> {
         }
     }
 
-    pub(super) fn initializer(&self, spec: &Spec) -> proc_macro2::TokenStream {
-        let [vfield, vowner, vproj] =
-            ["__field", "__owner", "__projection"].map(|name| spec.brand.ident(name));
+    pub(super) fn initializer(&self, spec: &Spec, vproj: &syn::Ident) -> proc_macro2::TokenStream {
+        let vfield = &spec.brand.field;
+        let vowner = &spec.brand.owner;
         let core = &spec.core;
         let lifetime = spec.brand.lifetime();
         match self {

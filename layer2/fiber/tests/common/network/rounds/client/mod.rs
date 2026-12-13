@@ -1,20 +1,12 @@
 //! Fiber client round-trip scenarios.
 use dope::{
-    core::driver::{
-        route::Id,
-        settings::{claim::Needs, errors::Claim},
-    },
+    core::driver::settings::{Config, Resource, claim::Needs, errors::Claim},
     manifold::{
         network::wire::{Spec, terminal},
         timing::Balanced,
     },
-    net::tcp::Tcp,
 };
-use dope_fiber::net::{
-    client::Plan,
-    error::{self, read},
-};
-use dope_test::{harness::Executor, reclaim::Reports};
+use dope_fiber::net::error::{self, read};
 use o3::buffer::write::consume;
 
 pub mod fault;
@@ -23,15 +15,13 @@ pub mod shutdown;
 
 pub const MAX_CONN: usize = 8;
 
-pub struct Runtime(pub Executor<()>, pub Reports<1>);
+pub trait Runtime {
+    fn try_config(&self) -> Result<Config, Claim>;
+}
 
-impl Runtime {
-    pub fn try_new<W: Spec>(plan: &Plan<Tcp, W>) -> Result<Self, Claim> {
-        let config = Needs::from_tree(plan)?.resolve::<Balanced>()?;
-        Ok(Self(
-            Executor((), config),
-            Reports::new(config, [Id::fixed::<0>()]),
-        ))
+impl<R: Resource> Runtime for R {
+    fn try_config(&self) -> Result<Config, Claim> {
+        Needs::from_tree(self)?.resolve::<Balanced>()
     }
 }
 

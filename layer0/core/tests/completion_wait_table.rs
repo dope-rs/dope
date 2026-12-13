@@ -1,4 +1,4 @@
-use o3::base::num::Epoch;
+use common::wake::Ready;
 use std::time::Instant;
 
 pub mod common;
@@ -7,7 +7,6 @@ pub mod common;
 static ALLOCATOR: Tracker = Tracker::new();
 
 use dope_core::driver::{
-    route::{KeyTag, indices::SlotIndex},
     schedule::{
         clock::Sample,
         ready::{Readiness, wake, wake::table},
@@ -31,26 +30,20 @@ fn rearm_is_affine() {
         .try_clean(|scope, _: &mut (), _| {
             let (_, context, schedule) = scope.split();
             let turn = schedule.begin_at(Sample::new(Instant::now()));
-            let driver = context.context();
-            let driver = driver.driver_ref();
-            let targets = driver.targets::<KeyTag<0>>();
-            let target_a = targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch();
-            let target_b = targets
-                .bind(SlotIndex::from(1_u16), Epoch::INITIAL)
-                .dispatch();
-            let slot_a = (driver.ready().make_slot(target_a)).expect("first ready slot");
-            let slot_b = (driver.ready().make_slot(target_b)).expect("second ready slot");
+            let driver = context.driver_ref();
+            let [(slot_a, wake_a), (slot_b, wake_b)] =
+                [0, 1].map(|i| Ready::try_slot(driver, i).expect("ready slot"));
             let (registry, build) =
                 Tracker::counts(|| table::Table::try_new(driver, 2).expect("exact table registry"));
             assert_eq!(build, [1, 0]);
             assert!(matches!(
                 registry.try_slot(2),
-                Err(bounds) if bounds.index == 2 && bounds.len == 2
+                Err(bounds) if bounds.index == 2 && bounds.capacity == 2
             ));
             let first = registry.try_slot(0).expect("first table slot");
             let second = registry.try_slot(1).expect("second table slot");
-            let wake_a = wake::Waker::from(slot_a.target());
-            let wake_b = wake::Waker::from(slot_b.target());
+            let source = table::Table::try_new(driver, 1).expect("source table");
+            let source = source.try_slot(0).expect("source slot");
 
             Tracker::no_alloc(|| {
                 let mut wait = None;
@@ -87,55 +80,25 @@ fn rearm_is_affine() {
                 first
                     .try_keep(&mut occupied, &wake_a)
                     .expect("reuse after release");
-            });
+                assert!(slot_a.take() == Readiness::Ready);
+                assert!(slot_b.take() == Readiness::Ready);
+                assert!(!driver.ready().has_ready());
 
-            assert!(matches!(slot_a.take(), Readiness::Ready));
-            assert!(matches!(slot_b.take(), Readiness::Ready));
-            assert!(!driver.ready().has_ready());
+                let mut foreign = None;
+                source
+                    .try_keep(&mut foreign, &wake_b)
+                    .expect("initial owner");
+                assert!(matches!(
+                    first.try_keep(&mut foreign, &wake_a),
+                    Err(table::Error::Active { .. })
+                ));
+                assert!(source.wake() == wake::Once::Woke);
+                assert!(slot_b.take() == Readiness::Ready);
+                assert!(slot_a.take() == Readiness::Idle);
+                assert!(!driver.ready().has_ready());
+            });
             let ((), release) = Tracker::counts(move || assert!(!registry.has_waiters()));
             assert_eq!(release, [0, 1]);
-        })
-        .expect("native lifecycle");
-}
-
-#[test]
-fn foreign_keeps_owner() {
-    Executor((), CONFIG)
-        .try_clean(|scope, _: &mut (), _| {
-            let (_, context, schedule) = scope.split();
-            let _turn = schedule.begin_at(Sample::new(Instant::now()));
-            let driver = context.context();
-            let driver = driver.driver_ref();
-            let targets = driver.targets::<KeyTag<0>>();
-            let old = targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch();
-            let full = targets
-                .bind(SlotIndex::from(1_u16), Epoch::INITIAL)
-                .dispatch();
-            let old_slot = (driver.ready().make_slot(old)).expect("original ready slot");
-            let busy = (driver.ready().make_slot(full)).expect("occupied ready slot");
-            let source = (table::Table::try_new(driver, 1)).expect("source table");
-            let dst = table::Table::try_new(driver, 2).expect("exact table");
-            let source = source.try_slot(0).expect("source slot");
-            let dst = dst.try_slot(0).expect("destination slot");
-            let mut wait = None;
-            let mut occupied = None;
-            let next = wake::Waker::from(busy.target());
-            source
-                .try_keep(&mut wait, &wake::Waker::from(old_slot.target()))
-                .expect("initial owner");
-            dst.try_keep(&mut occupied, &next)
-                .expect("occupied destination");
-            assert!(matches!(
-                dst.try_keep(&mut wait, &next),
-                Err(table::Error::Active { .. })
-            ));
-            assert!(
-                matches!(source.wake(), wake::Once::Woke),
-                "failed move must retain the source",
-            );
-            assert!(matches!(old_slot.take(), Readiness::Ready));
-            assert!(matches!(busy.take(), Readiness::Idle));
-            assert!(!driver.ready().has_ready());
         })
         .expect("native lifecycle");
 }

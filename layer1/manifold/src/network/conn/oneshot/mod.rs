@@ -1,7 +1,12 @@
-use dope_core::driver::{result, route::table::bounds};
+use dope_core::driver::{
+    result,
+    route::{self, table::bounds},
+};
 use o3::{
-    alloc,
-    depot::{arena::slab::external::errors, capacity, heap},
+    depot::{
+        arena::slab::external::{self, errors},
+        heap::keyed,
+    },
     mem::slot,
 };
 use std::time;
@@ -31,7 +36,7 @@ pub enum Progress<A> {
 
 pub enum Rejection {
     Busy(Busy),
-    Rejected(result::SubmitError),
+    Rejected(Error),
     Outside(bounds::Excluded),
     Exhausted(errors::Exhausted),
 }
@@ -45,8 +50,6 @@ pub enum Busy {
 pub mod raw;
 mod routes;
 
-type Deadlines<'d> = alloc::raw::Block<
-    heap::raw::Capacity<(routes::Index, routes::Due<'d>), u32, (), capacity::Count, true>,
-    u32,
->;
+type Index = external::Address<{ route::SLOT_MASK as u32 + 1 }>;
+type Deadlines<'d> = keyed::raw::Table<Index, routes::Due<'d>>;
 type Submission<'a, R> = Result<(), (slot::Occupied<'a, R>, Rejection)>;

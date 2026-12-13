@@ -32,6 +32,7 @@ impl storage::Plan for Failing<'_> {
 pub struct Pinned<'a> {
     address: Cell<Option<NonNull<Self>>>,
     dropped: &'a Cell<Option<bool>>,
+    polls: Cell<u8>,
     _pin: marker::PhantomPinned,
 }
 
@@ -40,12 +41,14 @@ impl<'a> Pinned<'a> {
         Self {
             address: Cell::new(None),
             dropped,
+            polls: Cell::new(0),
             _pin: marker::PhantomPinned,
         }
     }
 
-    pub fn record(&self) {
+    pub fn record(&self) -> &Cell<u8> {
         self.address.set(Some(NonNull::from(self)));
+        &self.polls
     }
 }
 

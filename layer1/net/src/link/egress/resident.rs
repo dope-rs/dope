@@ -1,4 +1,5 @@
 use crate::link::egress::{self, lane};
+use o3::buffer::segments::assembly::Overflow;
 
 /// Exact resident-byte credit independent of metadata-entry credit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -24,10 +25,13 @@ impl Resident {
         Self(self.0 / lanes.position().get())
     }
 
-    pub const fn checked_add(self, added: Self) -> Result<Self, egress::Overflow<Self>> {
+    pub const fn checked_add(self, added: Self) -> Result<Self, Overflow<Self>> {
         match self.0.checked_add(added.0) {
             Some(total) => Ok(Self(total)),
-            None => Err(egress::Overflow::new(self, added)),
+            None => Err(Overflow {
+                current: self,
+                added,
+            }),
         }
     }
 

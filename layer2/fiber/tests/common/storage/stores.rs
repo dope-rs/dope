@@ -1,28 +1,13 @@
-use std::{cell::Cell, convert::Infallible, mem, pin::Pin, ptr, ptr::NonNull, rc::Rc, task::Poll};
+use std::{cell::Cell, mem, pin::Pin, ptr::NonNull, rc::Rc, task::Poll};
 
-use dope::core::executor::task::{Fiber, Stream, context::PollCall};
+use dope_fiber::task::{Fiber, Stream, context::PollCall};
 
 pub struct Domain;
 
 #[pin_project::pin_project(PinnedDrop, !Unpin)]
 pub struct Pinned {
-    pub(crate) address: Cell<Option<ptr::NonNull<Self>>>,
+    pub(crate) address: Cell<Option<NonNull<Self>>>,
     pub(crate) observed: Rc<Cell<(usize, bool)>>,
-}
-
-impl Stream<'_> for Pinned {
-    type Item = Infallible;
-
-    fn poll_next(call: PollCall<'_, '_, '_, Self>) -> Poll<Option<Self::Item>> {
-        let fiber = call.into_fiber();
-        let address = NonNull::from(fiber.as_ref().get_ref());
-        let this = fiber.project();
-        if let Some(bound) = this.address.replace(Some(address)) {
-            let (drops, stable) = this.observed.get();
-            this.observed.set((drops, stable && bound == address));
-        }
-        Poll::Pending
-    }
 }
 
 #[pin_project::pinned_drop]
@@ -72,7 +57,7 @@ impl Fiber<'_> for Complete {
 
 #[pin_project::pin_project(project = DeferredProjection)]
 pub enum Deferred {
-    Live(#[pin] Complete),
+    Live(#[pin] Option<Complete>),
     Head(Option<DropOutput>),
 }
 
@@ -84,8 +69,7 @@ impl Stream<'_> for Deferred {
         let DeferredProjection::Live(fiber) = this.as_mut().project() else {
             return Poll::Ready(Some(Err(())));
         };
-        // SAFETY: the Live arm retains the pinned child and replaces it on completion.
-        match unsafe { admit.invoke(fiber) }.0 {
+        match admit.poll_slot(fiber) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(output) => {
                 this.set(Self::Head(Some(output)));

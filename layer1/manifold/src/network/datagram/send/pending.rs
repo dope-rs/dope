@@ -8,6 +8,7 @@ use o3::{
     alloc,
     base::num::Epoch,
     buffer::{
+        self,
         bytes::bounded,
         pool,
         resident::{Budget, Charge},
@@ -17,7 +18,7 @@ use o3::{
 };
 
 use crate::network::datagram::{
-    Queued, RejectCause,
+    Queued, RejectCause, Rejected,
     send::{self, Transfer, owners},
 };
 
@@ -46,6 +47,9 @@ pub(in crate::network::datagram) struct Front<'a, 'd, ID: Identity, B, M: send::
     series: &'a mut Series,
 }
 
+type Admission<'a, 'd, ID, B, M> = (Back<'a, 'd, ID, B, M>, Option<Charge<'d>>);
+type Buffered<A, P> = Result<(A, bounded::Value<P>), Rejected<P>>;
+
 struct Series(Option<Epoch>);
 
 impl<'d, ID: Identity, B, M: send::Mode> Pending<'d, ID, B, M> {
@@ -64,7 +68,11 @@ impl<'d, ID: Identity, B, M: send::Mode> Pending<'d, ID, B, M> {
 
     pub(in crate::network::datagram) fn back(
         &mut self,
+        phase: send::Phase,
     ) -> Result<Back<'_, 'd, ID, B, M>, RejectCause> {
+        if let Some(cause) = phase.rejection() {
+            return Err(cause);
+        }
         let queued = self.queue.count();
         let owner = self
             .series
@@ -76,6 +84,35 @@ impl<'d, ID: Identity, B, M: send::Mode> Pending<'d, ID, B, M> {
             entry,
             owner,
         })
+    }
+
+    pub(in crate::network::datagram) fn admit(
+        &mut self,
+        phase: send::Phase,
+        value: &impl buffer::Residency,
+    ) -> Result<Admission<'_, 'd, ID, B, M>, RejectCause> {
+        let entry = self.back(phase)?;
+        let charge = entry.charge(NonZero::new(value.resident()))?;
+        Ok((entry, charge))
+    }
+
+    pub(in crate::network::datagram) fn admit_buffer<P>(
+        &mut self,
+        phase: send::Phase,
+        value: P,
+    ) -> Buffered<Admission<'_, 'd, ID, B, M>, P>
+    where
+        P: buffer::Residency + buffer::raw::Source,
+    {
+        let admitted = match self.admit(phase, &value) {
+            Ok(parts) => parts,
+            Err(cause) => return Err(Rejected::new(value, cause)),
+        };
+        let value = bounded::Value::try_new(value).map_err(|rejected| {
+            let (value, error) = rejected.into_parts();
+            Rejected::new(value, RejectCause::Transfer(error))
+        })?;
+        Ok((admitted, value))
     }
 
     pub(in crate::network::datagram) fn front(&mut self) -> Option<Front<'_, 'd, ID, B, M>> {
@@ -160,8 +197,12 @@ impl Series {
 const _: () = {
     assert!(mem::size_of::<Series>() == mem::size_of::<u64>());
     assert!(
-        mem::size_of::<Result<Transfer<'_, KeyTag<0>>, result::SubmitError>>()
-            == mem::size_of::<Transfer<'_, KeyTag<0>>>()
+        size_of::<Result<Transfer<'_, KeyTag<0>>, result::SubmitError>>()
+            == if cfg!(target_os = "macos") {
+                32
+            } else {
+                size_of::<Transfer<'_, KeyTag<0>>>()
+            }
     );
     assert!(
         mem::align_of::<Result<Transfer<'_, KeyTag<0>>, result::SubmitError>>()

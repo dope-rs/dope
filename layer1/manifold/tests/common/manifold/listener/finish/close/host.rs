@@ -13,6 +13,7 @@ use dope_manifold::{
     network::listener::{
         self, conn,
         handler::{self, events, failures},
+        topology,
     },
     timing::Throughput,
 };
@@ -89,8 +90,12 @@ impl<'w, 'd: 'w> events::Closing<'w, 'd, KeyTag<0>, Self> for App<'d> {
 pub struct Host<'watch, 'd: 'watch> {
     #[pin]
     #[app(control)]
-    pub(crate) listener:
-        listener::Listener<'watch, 'd, 'd, KeyTag<0>, App<'d>, Bundle<Tcp, Identity, Throughput>>,
+    pub(crate) listener: listener::Listener<
+        'watch,
+        'd,
+        'd,
+        topology::Bundle<KeyTag<0>, App<'d>, Bundle<Tcp, Identity, Throughput>>,
+    >,
     #[dispatcher(state)]
     pub(crate) id: Rc<Cell<Option<conn::Id<'d, KeyTag<0>>>>>,
     #[dispatcher(state)]

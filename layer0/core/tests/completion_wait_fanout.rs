@@ -1,14 +1,11 @@
 use dope_core::driver::settings;
 pub mod common;
 
-use dope_core::driver::{
-    route::{KeyTag, indices::SlotIndex},
-    schedule::ready::{
-        Readiness, wake,
-        wake::{Drain, fanout},
-    },
+use common::wake::Ready;
+use dope_core::driver::schedule::ready::{
+    Readiness,
+    wake::{Drain, fanout},
 };
-use o3::base::num::Epoch;
 
 use dope_test::harness::Executor;
 
@@ -18,53 +15,31 @@ fn reuse_is_bounded() {
         .try_clean(|core, _: &mut (), _| {
             let (_, life, schedule) = core.split();
             let turn = schedule.begin();
-            let driver = life.context();
-
-            let driver = driver.driver_ref();
-            let targets = driver.targets::<KeyTag<0>>();
-            let target_a = targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch();
-            let target_b = targets
-                .bind(SlotIndex::from(1_u16), Epoch::INITIAL)
-                .dispatch();
-            let slot_a = (driver.ready().make_slot(target_a)).expect("first ready slot");
-            let slot_b = (driver.ready().make_slot(target_b)).expect("second ready slot");
-
-            let registry = (fanout::Set::try_new(driver, 2)).expect("fanout registry");
-            let mut first = fanout::Registration::new();
-            let mut second = fanout::Registration::new();
-            let mut overflow = fanout::Registration::new();
-
-            assert!(matches!(
-                registry.try_register(&mut first, &wake::Waker::from(slot_a.target())),
-                Ok(())
-            ));
-            assert!(matches!(
-                registry.try_register(&mut second, &wake::Waker::from(slot_b.target())),
-                Ok(())
-            ));
-            assert!((registry.drain_one(turn.turn().app())) == (Drain::Empty));
+            let driver = life.driver_ref();
+            let [(slot_a, a), (slot_b, b)] =
+                [0, 1].map(|i| Ready::try_slot(driver, i).expect("ready slot"));
+            let registry = fanout::Set::try_new(driver, 2).expect("fanout registry");
+            let [mut first, mut second, mut overflow] = [const { fanout::Registration::new() }; 3];
+            let work = turn.turn().app();
+            registry.try_register(&mut first, &a).expect("first");
+            registry.try_register(&mut second, &b).expect("second");
+            assert!(registry.drain_one(work) == Drain::Empty);
 
             registry.publish();
-            assert!((registry.drain_one(turn.turn().app())) == (Drain::Woke));
+            assert!((registry.drain_one(work)) == (Drain::Woke));
             second.clear();
-            assert!((registry.drain_one(turn.turn().app())) == (Drain::Empty));
+            assert!((registry.drain_one(work)) == (Drain::Empty));
 
             assert!(matches!(slot_a.take(), Readiness::Ready));
             assert!(matches!(slot_b.take(), Readiness::Idle));
             assert!(!driver.ready().has_ready());
 
-            assert!(matches!(
-                registry.try_register(&mut first, &wake::Waker::from(slot_a.target())),
-                Ok(())
-            ));
-            assert!(matches!(
-                registry.try_register(&mut overflow, &wake::Waker::from(slot_b.target())),
-                Ok(())
-            ));
+            registry.try_register(&mut first, &a).expect("rearm");
+            registry.try_register(&mut overflow, &b).expect("reuse");
             registry.publish();
-            assert!((registry.drain_one(turn.turn().app())) == (Drain::Woke));
-            assert!((registry.drain_one(turn.turn().app())) == (Drain::Woke));
-            assert!((registry.drain_one(turn.turn().app())) == (Drain::Empty));
+            assert!((registry.drain_one(work)) == (Drain::Woke));
+            assert!((registry.drain_one(work)) == (Drain::Woke));
+            assert!((registry.drain_one(work)) == (Drain::Empty));
 
             assert!(matches!(slot_a.take(), Readiness::Ready));
             assert!(matches!(slot_b.take(), Readiness::Ready));

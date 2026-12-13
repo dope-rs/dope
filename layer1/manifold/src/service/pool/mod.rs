@@ -14,42 +14,38 @@ use dope_core::{
 use o3::{
     base::cell::region,
     buffer::hold,
-    depot::{arena::slab::key, capacity},
+    depot::{capacity, heap::keyed},
 };
 
 use crate::{
     app::{env, receive},
     client::{
         app::{self, connect},
-        attempt::{self, mode},
-        close,
+        attempt, close,
         conn::{self, Activation, Lifetime, engine::liveness, open},
         deadline,
         side::mode::Mode,
     },
     network::{
-        conn::{event, pool, slot::types},
+        conn::event,
         wire::{self, open::Error},
     },
     service::{self, discover, health, sync},
 };
-use dials::sealed::requeue;
 use discover::{Access as _, Feedback as _};
 use sync::State as _;
 
 mod dialer;
 mod dials;
 mod members;
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::service) enum Member {}
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(transparent)]
-pub(super) struct MemberKey(key::Handle<Member>);
+type Path<ID> = ((<ID as Identity>::Path, ()), ((),));
+type Brand<'d, ID> = region::Identity<'d, 0, Path<ID>>;
+type MemberKey<B> = keyed::Ticket<B>;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Target {
-    member: MemberKey,
+#[derive(Clone, Copy)]
+pub(super) struct Target<B> {
+    member: MemberKey<B>,
     health: health::Generation,
 }
 
@@ -91,6 +87,7 @@ where
         retry: health::Backoff,
         opts: option::Set,
         feedback: F::Feedback,
+        seed: region::Seed<'d, Path<ID>>,
     ) -> Result<Self, service::Error> {
         let () = service::Limit::<N>::BOUNDED;
         const {
@@ -99,7 +96,7 @@ where
         let preserve = !<R::State>::AUTHORITATIVE;
         let retained = if preserve { cap.entries().raw() } else { 0 };
         let limit = capacity::Count::new(N as u32 + retained);
-        let members = members::Set::try_new(limit)?;
+        let members = members::Set::try_new(limit, seed)?;
         let dials = dials::Dials::try_new(cap).map_err(service::Error::Allocation)?;
         Ok(Self {
             dialer: dialer::Dialer {
@@ -143,7 +140,7 @@ where
                     .members
                     .reconcile(held.target, feedback, driver.state_token())
         {
-            dialer.dials.ready = held.released(update);
+            dialer.dials.release(update);
         }
         dialer.poll(links, liveness, now, target, driver, feedback)
     }
@@ -161,7 +158,8 @@ where
         if <R::State>::AUTHORITATIVE
             && let dials::Queue::Deferred(held) = &self.dialer.dials.ready
         {
-            self.dialer.dials.ready = held.released(self.dialer.members.cancel(held.target));
+            let update = self.dialer.members.cancel(held.target);
+            self.dialer.dials.release(update);
         }
         if change.retired != 0
             && let Some(scan) = self.retirements.scan()
@@ -207,7 +205,7 @@ where
 
         let present = self.is_present();
         let mut cause = None;
-        let Some((target, dial)) = self.dialer.dials.retiring(key) else {
+        let Some(target) = self.dialer.dials.retire(key, present) else {
             return;
         };
         let update = 'update: {
@@ -239,7 +237,6 @@ where
             }
             update
         };
-        requeue(dial, present);
         if let members::Update::Exhausted = update {
             self.dialer.reject(key, open::Exhaustion::Identity);
         }
@@ -259,7 +256,7 @@ where
         F::Feedback: discover::Feedback,
     {
         let update = if let event::ConnectError::Admission(error) = cause
-            && error.cause() == result::SubmitCause::IdentityExhausted
+            && error.cause() != result::SubmitCause::Full
         {
             let Some(update) = self
                 .dialer
@@ -270,15 +267,12 @@ where
             update
         } else {
             let present = self.is_present();
-            let Some((target, dial)) = self.dialer.dials.retiring(key) else {
+            let Some(target) = self.dialer.dials.retire(key, present) else {
                 return;
             };
-            let update = self
-                .dialer
+            self.dialer
                 .members
-                .fail(target, &mut self.dialer.backoff, now);
-            requeue(dial, present);
-            update
+                .fail(target, &mut self.dialer.backoff, now)
         };
         if let members::Update::Applied = update
             && let Some(target) = self.feedback.cause_mut()
@@ -347,7 +341,6 @@ where
     I: Eq,
     F: discover::Driver<'d>,
 {
-    type Mode = mode::Service;
     type Discovery = F;
     const WAKE_ON_INSTALL: bool = <F::Feedback as discover::Access>::WAKE_ON_INSTALL;
     type Error = convert::Infallible;
@@ -369,14 +362,16 @@ where
     I: Eq,
     F: discover::Driver<'d>,
 {
+    fn is_retiring(&self) -> bool {
+        self.retirements.is_pending()
+    }
+
     fn rejected(
         &mut self,
         key: attempt::Id<'d, ID>,
         error: result::SubmitError,
     ) -> result::SubmitError {
-        if error.cause() == result::SubmitCause::IdentityExhausted
-            && self.dialer.dials.active(key).is_some()
-        {
+        if error.cause() != result::SubmitCause::Full && self.dialer.dials.active(key).is_some() {
             self.dialer.reject(key, open::Exhaustion::Submission(error));
         }
         error
@@ -430,23 +425,17 @@ where
         })
     }
 
-    fn activation<'source, 'w, W>(
+    fn activation<'source>(
         &'source self,
         key: attempt::Id<'d, ID>,
         (): (),
-        control: &types::Control<'w, 'd, ID, W>,
-        addrs: &'source pool::raw::AddressTable<'d, ID, T::Prepared>,
+        address: &'source T::Prepared,
         lifetime: Lifetime<'d, ID>,
         ready: ready::Target<'d>,
-    ) -> Activation<'source, 'd, ID, Self::Receipt>
-    where
-        'd: 'w,
-        ID: 'w,
-        W: wire::Spec + 'w,
-    {
+    ) -> Activation<'source, 'd, ID, Self::Receipt> {
         Activation::new(
             attempt::Issue::reported(self, key),
-            socket::Prepared::view(addrs.prepared(control)),
+            socket::Prepared::view(address),
             lifetime,
             ready,
         )
@@ -478,20 +467,14 @@ where
         })
     }
 
-    fn activation<'source, 'w, W>(
+    fn activation<'source>(
         &'source self,
         _: attempt::Id<'d, ID>,
         target: Self::Target,
-        _: &types::Control<'w, 'd, ID, W>,
-        _: &'source pool::raw::AddressTable<'d, ID, T::Prepared>,
+        _: &'source T::Prepared,
         lifetime: Lifetime<'d, ID>,
         ready: ready::Target<'d>,
-    ) -> (I, conn::Id<'d, ID>, ready::Target<'d>)
-    where
-        'd: 'w,
-        ID: 'w,
-        W: wire::Spec + 'w,
-    {
+    ) -> (I, conn::Id<'d, ID>, ready::Target<'d>) {
         (target, lifetime.connection(), ready)
     }
 }

@@ -134,6 +134,7 @@ impl Directive {
     pub(crate) fn from_submit(error: result::SubmitError) -> Self {
         match error.cause() {
             result::SubmitCause::Full => Self::reconnect(Reason::Capacity(Capacity::Transport)),
+            result::SubmitCause::Reactor(_) => Self::cut_final(Reason::Transport),
             result::SubmitCause::IdentityExhausted => {
                 Self::cut_final(Reason::Capacity(Capacity::IdentityExhausted))
             }

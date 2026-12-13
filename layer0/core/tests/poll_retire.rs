@@ -1,4 +1,4 @@
-use std::{iter, os::fd::AsFd};
+use std::{os::fd::AsFd, ptr};
 
 use dope_core::{Backend, Errno, platform::poll::Set};
 use dope_sys::io::{fd::Fd as _, pipe::Pipe as _};
@@ -7,24 +7,17 @@ use dope_sys::io::{fd::Fd as _, pipe::Pipe as _};
 fn retire_keeps_indices() {
     let (first, closed) = Backend::nonblocking().expect("first pipe");
     let (second, sender) = Backend::nonblocking().expect("second pipe");
-    let mut set = Set::try_new(iter::once(first.as_fd()), iter::once(second.as_fd()))
-        .expect("poll registrations");
-    assert_eq!(
-        set.poll(0).expect("idle poll").map(|ready| ready.index()),
-        None
-    );
+    let parents = [second];
+    let mut set = Set::try_new([first.as_fd()], &parents, AsFd::as_fd).expect("registrations");
+    assert!(set.poll(0).expect("idle poll").is_none());
     drop(closed);
     Backend::write::<Errno>(sender.as_fd(), &[1]).expect("second notification");
     let ready = set
         .poll(0)
         .expect("closed readiness")
         .expect("closed entry");
-    assert_eq!(ready.index(), 0);
+    assert!(ready.parent().is_none());
     ready.retire();
-    assert_eq!(
-        set.poll(0)
-            .expect("remaining readiness")
-            .map(|ready| ready.index()),
-        Some(1)
-    );
+    let ready = set.poll(0).expect("worker readiness").expect("worker");
+    assert!(ptr::eq(ready.parent().expect("parent"), &parents[0]));
 }

@@ -1,7 +1,7 @@
 use crate::client::conn::engine::{
-    Peers,
+    Bundle, Peers,
     liveness::turn,
-    ops::{close, fail, opens},
+    ops::{close, opens},
     transfer::send,
 };
 use crate::{
@@ -111,7 +111,7 @@ impl<'d, ID: Identity> Drive<'d, ID> {
 
     pub(super) fn run<'w, N, S, E, X, F>(
         &mut self,
-        peers: &mut Peers<'w, 'd, ID, N, S, E, X, F>,
+        peers: &mut Peers<'w, 'd, Bundle<ID, N, S, E, X, F>>,
         work: schedule::Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
         mut active: bool,
@@ -121,16 +121,15 @@ impl<'d, ID: Identity> Drive<'d, ID> {
         E: env::Spec,
         E::Wire: wire::Spec + 'd,
         N: app::Application<'w, 'd, E::Wire, ID>,
-        N::Requests: send::Policy<'w, 'd, E::Wire, ID, N>,
-        N::Failure: fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>,
+        N::Requests: send::Policy<'w, 'd, Bundle<ID, N, S, E, X, F>>,
         S: attempt::Retire<'d, E::Transport, ID>,
-        S::Error: attempt::Report<'w, 'd, E::Wire, ID, N, S::Receipt>,
-        S::Mode: close::Finalize<'w, 'd, E::Wire, ID, N, S, E::Transport>,
+        S: close::Finalize<'w, 'd, Bundle<ID, N, S, E, X, F>>,
         X: Complete<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
-        Peers<'w, 'd, ID, N, S, E, X, F>: opens::Phase<'d, ID>,
+        Peers<'w, 'd, Bundle<ID, N, S, E, X, F>>: opens::Phase<'d, ID>,
     {
-        let cancel = <Peers<'w, 'd, ID, N, S, E, X, F> as opens::Phase<'d, ID>>::CANCEL;
-        let count = if cancel.is_some() || X::SIDE.is_some() {
+        let cancel = <Peers<'w, 'd, Bundle<ID, N, S, E, X, F>> as opens::Phase<'d, ID>>::CANCEL;
+        let side = X::SIDE;
+        let count = if cancel.is_some() || side.is_some() {
             5
         } else {
             4
@@ -149,9 +148,9 @@ impl<'d, ID: Identity> Drive<'d, ID> {
             match step {
                 0 => state.flush(&mut peers.links, self.target(), work.reborrow(), driver),
                 1 if count == 5 => {
-                    if let Some(side) = X::SIDE {
+                    if let Some(open) = side {
                         state.side.poll::<true, _, _>(
-                            side,
+                            open,
                             &mut state.liveness,
                             self.target(),
                             &mut peers.links,
@@ -164,9 +163,9 @@ impl<'d, ID: Identity> Drive<'d, ID> {
                     }
                 }
                 index if index == count - 3 => {
-                    if let Some(side) = X::SIDE {
+                    if let Some(open) = side {
                         state.side.poll::<false, _, _>(
-                            side,
+                            open,
                             &mut state.liveness,
                             self.target(),
                             &mut peers.links,
@@ -195,8 +194,6 @@ impl<'d, ID: Identity> Drive<'d, ID> {
                     .pool
                     .egress
                     .lanes
-                    .pool
-                    .credit
                     .maintain(driver.context().region_token(), work.reborrow().maint()),
             }
         }
@@ -204,7 +201,7 @@ impl<'d, ID: Identity> Drive<'d, ID> {
 
     fn poll_dials<'w, N, S, E, X, F>(
         &mut self,
-        peers: &mut Peers<'w, 'd, ID, N, S, E, X, F>,
+        peers: &mut Peers<'w, 'd, Bundle<ID, N, S, E, X, F>>,
         turn: schedule::Turn<'_, 'd>,
         driver: &mut driver::Local<'d>,
     ) -> Poll<()>
@@ -216,7 +213,7 @@ impl<'d, ID: Identity> Drive<'d, ID> {
         N: app::Application<'w, 'd, E::Wire, ID>,
         S: attempt::Control<'d, E::Transport, ID>,
         X: Mode<'d, ID>,
-        Peers<'w, 'd, ID, N, S, E, X, F>: opens::Phase<'d, ID>,
+        Peers<'w, 'd, Bundle<ID, N, S, E, X, F>>: opens::Phase<'d, ID>,
     {
         use opens::Step;
         let now = driver.driver_ref().clock().now();

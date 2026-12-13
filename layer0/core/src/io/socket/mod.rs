@@ -16,10 +16,8 @@ use dope_sys::{
 };
 
 use crate::{Backend, io::fd::handles::Descriptor};
-use o3::mem::slot;
 
-type Completion<'slot, 'd, P, V> =
-    Result<(slot::Occupied<'slot, Descriptor<'d>>, V), slot::Occupied<'slot, P>>;
+type Completion<'d, K, V> = Result<(Descriptor<'d>, V), pending::Owner<'d, K>>;
 
 mod addr;
 
@@ -29,6 +27,8 @@ pub mod option;
 pub mod peer;
 pub mod pending;
 pub mod raw;
+mod sealed;
+pub(crate) use sealed::Sealed;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
@@ -48,9 +48,9 @@ pub enum Reuse {
 }
 
 #[derive(Clone, Copy)]
-pub struct Config<const UNFRAGMENTED: bool = false> {
+pub struct Config<const UNFRAGMENTED: bool = false, Fast = Option<Backlog>> {
     pub reuse: Option<Reuse>,
-    pub(crate) fast_open: Option<Backlog>,
+    fast_open: Fast,
 }
 
 impl Default for Config {
@@ -63,10 +63,10 @@ impl Default for Config {
 }
 
 impl<const UNFRAGMENTED: bool> Config<UNFRAGMENTED> {
-    pub const fn for_datagram(reuse: Option<Reuse>) -> Self {
-        Self {
+    pub const fn for_datagram(reuse: Option<Reuse>) -> Config<UNFRAGMENTED, ()> {
+        Config {
             reuse,
-            fast_open: None,
+            fast_open: (),
         }
     }
 
@@ -78,18 +78,6 @@ impl<const UNFRAGMENTED: bool> Config<UNFRAGMENTED> {
             reuse,
             fast_open: fast,
         }
-    }
-
-    pub(crate) const fn fast_open(&self) -> Option<Backlog> {
-        self.fast_open
-    }
-
-    pub(crate) const fn has_addr(&self) -> bool {
-        matches!(self.reuse, Some(Reuse::Address | Reuse::Port))
-    }
-
-    pub(crate) const fn has_port(&self) -> bool {
-        matches!(self.reuse, Some(Reuse::Port))
     }
 }
 
@@ -122,21 +110,19 @@ impl Handle {
     pub(crate) fn listen(&self, backlog: i32) -> Result<(), Errno> {
         Backend::listen(self.fd.as_fd(), backlog)
     }
-
 }
 
-pub(crate) fn try_reuse<const UNFRAGMENTED: bool>(
-    fd: fd::BorrowedFd<'_>,
-    config: &Config<UNFRAGMENTED>,
-) -> Result<(), (Reuse, Errno)> {
-    if config.has_addr() {
-        Backend::set_reuse::<Errno>(fd, socket::Reuse::Address)
-            .map_err(|error| (Reuse::Address, error))?;
-    }
-    if !config.has_port() {
+fn try_reuse(fd: fd::BorrowedFd<'_>, reuse: Option<Reuse>) -> Result<(), (Reuse, Errno)> {
+    let Some(reuse) = reuse else {
         return Ok(());
+    };
+    Backend::set_reuse::<Errno>(fd, socket::Reuse::Address)
+        .map_err(|error| (Reuse::Address, error))?;
+    if reuse == Reuse::Port {
+        Backend::set_reuse::<Errno>(fd, socket::Reuse::Port)
+            .map_err(|error| (Reuse::Port, error))?;
     }
-    Backend::set_reuse::<Errno>(fd, socket::Reuse::Port).map_err(|error| (Reuse::Port, error))
+    Ok(())
 }
 
 const _: () = {

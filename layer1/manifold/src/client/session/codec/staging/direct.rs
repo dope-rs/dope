@@ -3,10 +3,14 @@ use std::num;
 use crate::app::creation;
 use dope_core::driver::route::table::conn;
 use o3::base::cell::region;
-use o3::buffer::resident::{self, staging};
+use o3::buffer::{
+    hold,
+    resident::{self, staging},
+};
+use o3::mem::rc;
 
 use crate::client::session::{
-    codec::staging::{Empty, Policy, Seal},
+    codec::staging::{Policy, Seal},
     ingress,
 };
 
@@ -14,12 +18,20 @@ use crate::client::session::{
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Direct;
 
+impl<P> TryFrom<&Direct> for hold::raw::Empty<'_, P> {
+    type Error = rc::Error;
+
+    fn try_from(_: &Direct) -> Result<Self, Self::Error> {
+        Ok(Self::NEW)
+    }
+}
+
 impl Seal for Direct {
     type Domains = ();
 
     type Layout = ();
     type Pool<'d, P: resident::Payer> = Self;
-    type Buf<'d, P: resident::Payer> = Empty<'d, P>;
+    type Buf<'d, P: resident::Payer> = hold::raw::Empty<'d, P>;
 
     fn layout(
         _: Self,
@@ -58,3 +70,5 @@ impl Policy for Direct {
 }
 
 const _: () = assert!(size_of::<Direct>() == 0);
+
+const _: () = assert!(size_of::<hold::raw::Empty<'static, ()>>() == 0);

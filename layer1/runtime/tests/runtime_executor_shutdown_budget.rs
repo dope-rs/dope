@@ -1,5 +1,5 @@
 use dope_core::executor::session::PROPAGATE;
-use dope_test::{harness::Executor, reclaim::Events};
+use dope_test::harness::Executor;
 pub mod common;
 
 use std::{thread, time};
@@ -9,14 +9,12 @@ use crate::common::{runtime::executor::shutdown::budget::*, scenario::rt::QUIC};
 #[test]
 fn starts_after_call() {
     for manual in [false, true] {
-        let mut reports = Events::default();
         Executor((), QUIC)
-            .try_run(&mut reports, |sess, _: &mut (), _| {
+            .try_clean(|sess, _: &mut (), _| {
                 let timeout = time::Duration::from_millis(50);
                 let app = Quiesce::default();
                 let result = if manual {
                     let start = sess
-                        .driver()
                         .driver_ref()
                         .clock()
                         .now()
@@ -32,7 +30,6 @@ fn starts_after_call() {
                 );
             })
             .expect("executor completion");
-        reports.assert_empty();
     }
 }
 

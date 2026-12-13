@@ -1,7 +1,6 @@
 mod cursor;
 pub mod fast;
 mod step;
-pub mod tuning;
 mod value;
 
 pub use cursor::Cursor;

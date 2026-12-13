@@ -7,18 +7,23 @@ use dope_kqueue::{
     output::{self, pending, state},
     store::done,
 };
+use dope_kqueue::{
+    reactor::{
+        ready::Poll as _,
+        retry::{self, State as _},
+    },
+    table::{Files as _, change},
+};
 use dope_sys::{
     Errno,
     io::reactor::{
         self,
         complete::{self, Queue as _},
-        ready::Poll as _,
-        retry::{self, State as _},
     },
-    memory,
-    table::{self, Files as _, change},
+    memory::buffer::Extent,
+    table::Install,
 };
-use o3::{alloc, buffer::bytes, depot::map::Plan};
+use o3::{alloc, buffer::bytes::bounded::Value, depot::map::Plan};
 
 use crate::common::{
     Files, Poll,
@@ -30,12 +35,10 @@ use crate::common::{
     socket,
 };
 
-type Length = <Context as memory::raw::Extent>::Length;
-type Index = <Slots as change::raw::Slots>::Index;
+type Index = <Slots as change::Slots>::Index;
 
-type State = state::State<pending::Pending<Context>>;
-type Retry<'a> = output::raw::Retry<'a, Context, Write, Poll>;
-type Data = output::Data<Context>;
+type State<'a> = state::State<pending::Pending<&'a Context>>;
+type Retry<'s, 'a> = output::Retry<'s, &'a Context, Write, Poll>;
 type Queue = done::Queue<Write, NonZero<u32>>;
 
 static PAYLOAD: [u8; 4096] = [43; 4096];
@@ -44,14 +47,14 @@ static PAYLOAD: [u8; 4096] = [43; 4096];
 pub enum Error {
     Allocation(alloc::Error),
     Socket(socket::Error),
-    Install(table::Install<Index>),
+    Install(Install<Index>),
     Poll(reactor::Create),
     Vacancy,
 }
 
-pub struct Blocked {
+pub struct Blocked<'a> {
     pub files: Files,
-    pub state: State,
+    pub state: State<'a>,
     pub poll: Poll,
     pub queue: Queue,
     pub peer: socket::Peer,
@@ -59,9 +62,9 @@ pub struct Blocked {
     pub buffered: NonZeroUsize,
 }
 
-impl Blocked {
+impl Blocked<'_> {
     pub fn try_new() -> Result<Self, Error> {
-        use retry::raw::Send as _;
+        use dope_sys::io::socket::Pending;
 
         let mut files = Files::try_new(Layout).map_err(Error::Allocation)?;
         let mut state = State::try_new(Plan::fixed::<2>()).map_err(Error::Allocation)?;
@@ -73,15 +76,12 @@ impl Blocked {
             .install(Physical::at::<1>(), socket)
             .map_err(Error::Install)?;
         let vacant = queue.vacant().ok_or(Error::Vacancy)?;
-        // SAFETY: the retained pending write points to immutable static storage.
-        unsafe {
-            Retry::new(&mut files, &mut state, &mut poll).send(
-                NonZeroUsize::MIN,
-                Physical::at::<1>(),
-                Data::bytes(bytes::Prefix::new(&PAYLOAD)),
-                vacant,
-            );
-        }
+        Retry::new(&mut files, &mut state, &mut poll).send(
+            Key::Active,
+            Physical::at::<1>(),
+            Pending::<()>::bytes(Value::prefix(&PAYLOAD)),
+            vacant,
+        );
         Ok(Self {
             files,
             state,
@@ -94,21 +94,41 @@ impl Blocked {
     }
 }
 
+type Length = <() as Extent>::Length;
+
 #[derive(Debug)]
 pub enum Outcome {
     Sent(Result<Length, Errno>),
     Connected(Result<(), Errno>),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Key {
+    Active,
+    Other,
+}
+
+impl From<Key> for usize {
+    fn from(_: Key) -> Self {
+        1
+    }
+}
+
+impl From<Key> for NonZeroUsize {
+    fn from(key: Key) -> Self {
+        Self::MIN.saturating_add(key as usize)
+    }
+}
+
 #[derive(Debug)]
 pub struct Write {
-    pub key: NonZeroUsize,
+    pub key: Key,
     pub result: Outcome,
 }
 
 impl complete::Event for Write {
-    type Key = NonZeroUsize;
-    fn token(&self) -> Option<NonZeroUsize> {
+    type Key = Key;
+    fn token(&self) -> Option<Key> {
         Some(self.key)
     }
     fn is_terminal(&self) -> bool {
@@ -116,14 +136,14 @@ impl complete::Event for Write {
     }
 }
 
-impl retry::Complete<Context> for Write {
-    fn sent(key: NonZeroUsize, result: Result<Length, Errno>) -> Self {
+impl retry::Complete<&Context> for Write {
+    fn sent(key: Key, result: Result<Length, Errno>) -> Self {
         Self {
             key,
             result: Outcome::Sent(result),
         }
     }
-    fn connected(key: NonZeroUsize, result: Result<(), Errno>) -> Self {
+    fn connected(key: Key, result: Result<(), Errno>) -> Self {
         Self {
             key,
             result: Outcome::Connected(result),

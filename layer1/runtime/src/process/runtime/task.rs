@@ -2,19 +2,18 @@ use crate::{
     process::{
         self,
         control::{self, Mode},
-        failure::{bus::Event, execute},
+        failure::execute,
         gate,
-        runtime::{Builder, Output, sealed::Parent},
+        runtime::{Builder, Output, workers::Parent},
+        watch::Failure,
     },
     random::{Namespace, derive_seed},
 };
 use dope_core::{
+    dope_sys::thread,
     driver::Seed,
     executor::Requested,
-    platform::{
-        affinity::{self, Binding},
-        thread,
-    },
+    platform::affinity::{Binding, Cpu},
 };
 use std::marker;
 
@@ -77,13 +76,8 @@ impl<E> Mode for Gated<E> {
 
 const RANDOM_NAMESPACE: Namespace = Namespace::new(*b"\0worker\0");
 
-pub(super) enum Failure<X> {
-    Affinity(affinity::Error),
-    Entry(X),
-}
-
 pub(super) struct Task<I, E, X> {
-    cpu: affinity::Cpu,
+    cpu: Cpu,
     input: I,
     peer: control::Worker,
     seed: Seed,
@@ -93,8 +87,8 @@ pub(super) struct Task<I, E, X> {
 
 impl<I, E, X> Task<I, E, X> {
     pub(super) fn push<S, F>(
-        values: &mut Builder<I, E, X>,
-        cpu: affinity::Cpu,
+        values: &mut Builder<'_, I, E, X>,
+        cpu: Cpu,
         input: I,
         seed: &Seed,
         index: usize,
@@ -103,6 +97,7 @@ impl<I, E, X> Task<I, E, X> {
         let (main, peer) = control::Main::try_pair()
             .map_err(|source| execute::Cause::WorkerBus { cpu, source })?;
         values
+            .tasks
             .try_push(
                 Self {
                     cpu,
@@ -112,13 +107,13 @@ impl<I, E, X> Task<I, E, X> {
                     entry,
                     output: marker::PhantomData,
                 },
-                Parent::new(cpu, main),
+                Parent::new(cpu, values.live.member(main)),
             )
             .map_err(execute::Cause::Allocation)
     }
 }
 
-impl<I: Send, E: Entry<I, X>, X: Send> thread::Task for Task<I, E, X> {
+impl<I: Send, E: Entry<I, X>, X: Send> thread::Entry for Task<I, E, X> {
     type Output = Output<X>;
 
     fn run(self) -> Self::Output {
@@ -134,7 +129,7 @@ impl<I: Send, E: Entry<I, X>, X: Send> thread::Task for Task<I, E, X> {
             let affinity = match Binding::bind(cpu) {
                 Ok(affinity) => affinity,
                 Err(error) => {
-                    let _ = shutdown.source.send(Event::Failed);
+                    shutdown.source.failed();
                     return Err(Failure::Affinity(error));
                 }
             };

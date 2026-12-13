@@ -1,3 +1,4 @@
+use crate::network::conn::pool::send::{Complete, Output};
 use crate::network::wire::receive::Transparent;
 use crate::network::wire::send::{progress, reclaim};
 use dope_core::driver::receive::Target;
@@ -60,21 +61,17 @@ pub trait Spec: Sized {
 
     fn after_send<'a, 'turn, 'w, 'd, ID: route::Identity + 'w>(
         _: &mut Self::Connection<'w, ID>,
-        done: send::Complete<'a, Self::SendStorage<'w>>,
+        done: Complete<'a, Self::SendStorage<'w>>,
         _: terminal::Send<'turn, 'd, terminal::Error<'w, Self>, impl Target<'d>>,
     ) -> (
         Option<terminal::Failed<'turn>>,
         send::Availability,
-        Option<send::raw::Output<'a, Self::SendStorage<'w>>>,
+        Option<Output<'a, Self::SendStorage<'w>>>,
     )
     where
         Self: 'w,
     {
-        (
-            None,
-            send::Availability::Unchanged,
-            send::raw::Output::complete(done),
-        )
+        (None, send::Availability::Unchanged, done.output())
     }
 
     fn settle_send<'w, ID: route::Identity + 'w>(

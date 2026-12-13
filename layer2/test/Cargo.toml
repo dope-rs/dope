@@ -10,7 +10,7 @@ authors.workspace = true
 description = "Integration support for the dope runtime"
 
 [dependencies]
-clap = { version = "4.6.10", default-features = false, features = ["std"] }
+clap = { version = "4.6.10", default-features = false, features = ["std", "env"] }
 libc.workspace = true
 dope-core.workspace = true
 dope-runtime.workspace = true

@@ -1,6 +1,6 @@
 use std::{cell::Cell, option, rc::Rc};
 
-use crate::common::Received;
+use crate::common::{Received, network::Cursor};
 use dope::core::io::transfer;
 use dope::core::io::transfer::Length;
 use dope::manifold::network::wire;
@@ -9,17 +9,7 @@ use dope::manifold::network::wire::terminal::Terminal;
 use dope::manifold::network::wire::{failure, open, receive, terminal};
 use dope_core::driver::{receive::Target, route::Identity};
 use dope_test::harness::signals;
-use o3::{
-    buffer,
-    buffer::{
-        hold,
-        storage::provided,
-        write::{
-            consume,
-            consume::{Consume, scope},
-        },
-    },
-};
+use o3::buffer::storage::provided;
 
 #[derive(Default)]
 pub struct Probe {
@@ -41,12 +31,7 @@ impl Drop for Wire {
     }
 }
 
-pub struct Cursor<'d, A: provided::raw::Bill = provided::raw::Open> {
-    probe: Release,
-    view: Received<'d, A>,
-}
-
-struct Release(Rc<Probe>);
+pub struct Release(Rc<Probe>);
 
 impl Drop for Release {
     fn drop(&mut self) {
@@ -54,68 +39,17 @@ impl Drop for Release {
     }
 }
 
-impl<'w, 'd: 'w> receive::Source<'w, 'd> for Cursor<'d> {
-    type Billed<A: provided::raw::Bill + 'w> = Cursor<'d, A>;
+impl<'w, 'd: 'w> receive::Source<'w, 'd> for Cursor<Received<'d>, Release> {
+    type Billed<A: provided::raw::Bill + 'w> = Cursor<Received<'d, A>, Release, A>;
 
-    fn bill<A: provided::raw::Bill + 'w, G>(self, guard: G) -> (Cursor<'d, A>, G) {
-        (
-            Cursor {
-                probe: self.probe,
-                view: self.view.bill(),
-            },
-            guard,
-        )
+    fn bill<A: provided::raw::Bill + 'w, G>(self, guard: G) -> (Self::Billed<A>, G) {
+        (Cursor::new(self.view.bill(), self.guard), guard)
     }
 }
 
-// SAFETY: the default admits the Lease slice; consumption preserves its exact suffix.
-unsafe impl<'d, A: provided::raw::Bill> receive::raw::Cursor<'d> for Cursor<'d, A> {}
-
-impl<A: provided::raw::Bill> transfer::Length for Cursor<'_, A> {
+impl<A: provided::raw::Bill> transfer::Length for Cursor<Received<'_, A>, Release, A> {
     fn len(&self) -> transfer::Len {
         Length::len(&self.view)
-    }
-}
-
-impl<A: provided::raw::Bill> buffer::Residency for Cursor<'_, A> {
-    fn resident(&self) -> usize {
-        0
-    }
-}
-
-// SAFETY: the cursor exposes the same borrowed slice; default retention only copies it.
-unsafe impl<'d, A: provided::raw::Bill> hold::raw::Retain<'d> for Cursor<'d, A> {
-    type Payer = A::Payer;
-}
-
-impl<A: provided::raw::Bill> AsRef<[u8]> for Cursor<'_, A> {
-    fn as_ref(&self) -> &[u8] {
-        self.view.as_ref()
-    }
-}
-
-// SAFETY: all cursor views expose this same driver's exclusive receive range.
-unsafe impl<A: provided::raw::Bill> buffer::raw::Consume for Cursor<'_, A> {
-    fn consume<const MAX: u32>(prefix: buffer::raw::Input<&mut Self, scope::Prefix<MAX>>) {
-        let (owner, end) = prefix.into_parts();
-        // SAFETY: projection preserves the exact admitted owner, range and end.
-        <Received<'_, A> as buffer::raw::Consume>::consume(unsafe {
-            buffer::raw::Input::from_parts(&mut owner.view, end)
-        });
-    }
-}
-
-impl<A: provided::raw::Bill> consume::Consume for Cursor<'_, A> {
-    fn remaining(&self) -> usize {
-        Consume::remaining(&self.view)
-    }
-
-    fn try_consume(&mut self, amount: usize) -> Result<(), consume::Error> {
-        self.view.try_consume(amount)
-    }
-
-    fn consume_max(&mut self, max: usize) -> usize {
-        self.view.consume_max(max)
     }
 }
 
@@ -127,7 +61,7 @@ impl receive::Policy<Wire> for Recv {
     where
         Self: 'a;
     type Cursor<'w, 'd>
-        = Cursor<'d>
+        = Cursor<Received<'d>, Release>
     where
         'd: 'w;
     type Native<'w, 'd>
@@ -174,10 +108,7 @@ impl receive::Policy<Wire> for Recv {
             wire.probe.established.hit();
             return None;
         }
-        let held = Cursor {
-            view: bytes,
-            probe: Release(Rc::clone(&wire.probe)),
-        };
+        let held = Cursor::new(bytes, Release(Rc::clone(&wire.probe)));
         wire.probe.retained.hit();
         Some(receive::Chunk::from_raw(held))
     }

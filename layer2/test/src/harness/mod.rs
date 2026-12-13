@@ -15,6 +15,7 @@ use o3::base::cell::region;
 use crate::reclaim::{Events, Reports};
 
 pub mod scenario;
+mod sealed;
 pub mod server;
 pub mod signals;
 
@@ -22,6 +23,8 @@ pub const GUARD: time::Duration = time::Duration::from_secs(5);
 pub mod observe;
 pub mod peer;
 pub mod support;
+
+pub use sealed::{action::Interrupt, native::Native};
 
 pub struct Executor<B>(pub B, pub Config);
 

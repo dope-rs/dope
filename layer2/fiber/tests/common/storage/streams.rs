@@ -1,17 +1,19 @@
 use std::{cell::Cell, ops::ControlFlow, pin::Pin, ptr::NonNull, task::Poll};
 
 use dope::core::driver;
-use dope::core::executor::task::{
-    Ready, Stream,
-    context::{self, PollCall, wake::Waker},
-    storage::fixed::schedule,
+use dope_fiber::task::{
+    Ready, Stream, context, context::PollCall, context::wake::Waker,
+    storage::fixed::schedule::entry,
 };
+
+use crate::common::storage::policies::owner::Tasks;
 
 #[derive(Debug, Eq, PartialEq)]
 pub struct Failure(pub u8);
 
 type Item = Result<u8, Failure>;
 
+#[derive(Debug, Eq, PartialEq)]
 pub enum Done {
     Fixed,
     Stream,
@@ -92,58 +94,43 @@ impl PinnedDrop for Producer<'_, '_> {
 
 #[pin_project::pin_project(project = MixedProjection)]
 pub enum Mixed<'a, 'd> {
-    Fixed(#[pin] Ready<()>),
+    Fixed(#[pin] Option<Ready<()>>),
     Stream {
         #[pin]
-        producer: Producer<'a, 'd>,
+        producer: Option<Producer<'a, 'd>>,
         held: bool,
     },
-    End,
 }
 
-impl<'d> Mixed<'_, 'd> {
-    pub fn step<'plane, 'turn, T: Copy, Source: 'plane>(
-        selected: schedule::raw::Item<'plane, 'turn, 'd, Self, T, Source>,
+impl<'a, 'd> Mixed<'a, 'd> {
+    pub fn stream(state: &'a State<'d>, pending: bool, value: u8) -> Self {
+        Self::Stream {
+            producer: Some(Producer::new(state, pending, value)),
+            held: false,
+        }
+    }
+
+    pub fn step(
+        selected: entry::Item<'_, '_, 'd, Self, u8, Tasks>,
         driver: &mut driver::Local<'d>,
-    ) -> (T, Poll<ControlFlow<Done, Item>>) {
-        let (mut state, context, permit) = selected.into_parts(driver);
-        let (result, requeue) = {
-            let mut context = context;
-            let admit = context.admitted(permit);
-            let mut this = state.parts_mut().0.value();
-            let result = match this.as_mut().project() {
-                MixedProjection::Fixed(fiber) => {
-                    // SAFETY: Ready replaces this child before its owner can poll again.
-                    match unsafe { admit.invoke(fiber) }.0 {
-                        Poll::Pending => Poll::Pending,
-                        Poll::Ready(()) => {
-                            this.set(Mixed::End);
-                            Poll::Ready(ControlFlow::Break(Done::Fixed))
-                        }
-                    }
+    ) -> (u8, Poll<ControlFlow<Done, Item>>) {
+        let (mut state, mut context, permit) = selected.into_parts(driver);
+        let admit = context.admitted(permit);
+        let result = match state.parts_mut().0.value().project() {
+            MixedProjection::Fixed(fiber) => admit
+                .poll_slot(fiber)
+                .map(|()| ControlFlow::Break(Done::Fixed)),
+            MixedProjection::Stream { held, .. } if *held => Poll::Pending,
+            MixedProjection::Stream { producer, held } => match admit.poll_stream(producer) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(Some(item)) => {
+                    *held = true;
+                    Poll::Ready(ControlFlow::Continue(item))
                 }
-                MixedProjection::Stream { producer, held } => {
-                    if *held {
-                        Poll::Pending
-                    } else {
-                        // SAFETY: held gates items; EOF replaces the pinned child.
-                        match unsafe { admit.advance(producer) } {
-                            Poll::Pending => Poll::Pending,
-                            Poll::Ready(Some(item)) => {
-                                *held = true;
-                                Poll::Ready(ControlFlow::Continue(item))
-                            }
-                            Poll::Ready(None) => {
-                                this.set(Mixed::End);
-                                Poll::Ready(ControlFlow::Break(Done::Stream))
-                            }
-                        }
-                    }
-                }
-                MixedProjection::End => Poll::Ready(ControlFlow::Break(Done::Stream)),
-            };
-            (result, context.into_requeue())
+                Poll::Ready(None) => Poll::Ready(ControlFlow::Break(Done::Stream)),
+            },
         };
+        let requeue = context.into_requeue();
         let state = state.into_parts().0;
         let target = match &result {
             Poll::Ready(ControlFlow::Break(_)) => state.discard(),
@@ -153,11 +140,7 @@ impl<'d> Mixed<'_, 'd> {
         (target, result)
     }
 
-    pub fn resume<'slot, T: Copy, Source: 'slot>(
-        entry: Option<
-            schedule::raw::Record<'slot, 'd, Self, T, schedule::raw::Attached<'slot, 'd, Source>>,
-        >,
-    ) -> ControlFlow<()> {
+    pub fn resume(entry: Option<entry::Record<'_, 'd, Self, u8, Tasks>>) -> ControlFlow<()> {
         let Some(mut entry) = entry else {
             return ControlFlow::Break(());
         };

@@ -1,29 +1,29 @@
-use std::{cell::Cell, convert::Infallible, pin, ptr, time::Duration};
+use std::{cell::Cell, convert::Infallible, num::NonZero, pin, ptr, time::Duration};
 
+use common::scenario::rt::Shutdown;
 use dope_core::{
     Errno,
     driver::{route, schedule},
 };
 use dope_core::{
     executor::{
-        InstallError, drive,
-        session::{Error, PROPAGATE, Session},
+        self, InstallError, drive,
+        session::{Error, Install, PROPAGATE},
     },
     topology::lending,
 };
-use dope_runtime::shutdown;
 use dope_test::{harness::Executor, reclaim::Reports};
 
 pub mod common;
 
 use crate::common::runtime::{
-    executor::disarm::{Child, Observer, Output},
+    executor::disarm::{Child, Observer, Output, Restore},
     topology::PROFILE_CONFIG,
 };
 
 #[test]
 fn install_retains_disarm() {
-    use dope_core::driver::{life::domain, storage::Roots};
+    use dope_core::driver::life::domain;
     use o3::buffer::{resident, storage::provided};
     use std::num::NonZeroU32;
 
@@ -40,7 +40,7 @@ fn install_retains_disarm() {
         .scope(
             &mut arena,
             upload,
-            |upload, Roots(root), session, domain: &mut resident::Domain, seed| {
+            |upload, provided::Roots(root), session, domain: &mut resident::Domain, seed| {
                 let budget = domain.try_budget(6, seed).expect("budget");
                 let loan = root
                     .vacant()
@@ -128,9 +128,8 @@ fn lending_disarm_drop() {
     let mut reports = Reports::new::<route::Route>(PROFILE_CONFIG, []);
     let events = Cell::new(0);
     let cause = Errno::try_from(libc::EPERM).expect("permission errno");
-    let (source, trigger) = shutdown::Pair::new().expect("shutdown source").split();
-    trigger.fire().expect("request shutdown");
-    Executor(source, PROFILE_CONFIG)
+    Executor::try_stopped(PROFILE_CONFIG)
+        .expect("shutdown")
         .try_run(&mut reports, |session, _: &mut (), _| {
             let owner = Observer::<0> {
                 events: &events,
@@ -140,7 +139,7 @@ fn lending_disarm_drop() {
             let (result, ()) = PROPAGATE.lend(session, owner, |core, head| {
                 let client = head.root_client();
                 let state = pin::pin!(client);
-                let complete = match Session::admit(core, head, ()) {
+                let complete = match Install::admit(core, head, ()) {
                     Ok(session) => session.with_app::<_, Infallible, _, _>(
                         Child {
                             client: state.as_ref(),
@@ -168,4 +167,49 @@ fn lending_disarm_drop() {
         })
         .expect("lifecycle domain");
     reports.events().expect("valid reclaim observations");
+}
+
+#[test]
+fn resume_failure_output() {
+    let count = NonZero::new(schedule::LIMIT + 1).expect("excess");
+    for failure in [
+        executor::raw::ParkError::Overflow,
+        executor::raw::ParkError::Excess(count),
+    ] {
+        Executor((), PROFILE_CONFIG)
+            .try_clean(|core, _: &mut (), _| {
+                let events = Cell::new(0);
+                let cause = Errno::try_from(libc::EPERM).expect("permission errno");
+                let parent = Restore {
+                    owner: Observer {
+                        events: &events,
+                        stalled: false,
+                        cause: Errno::try_from(libc::EIO).expect("io errno"),
+                    },
+                    failure,
+                };
+                let (result, ()) = PROPAGATE.lend(core, parent, |core, head| {
+                    let child = Observer::<0> {
+                        events: &events,
+                        stalled: false,
+                        cause,
+                    };
+                    let done = match Install::admit(core, head, ()) {
+                        Ok(session) => session.with_app::<_, Infallible, _, _>(child, |_| 37u8),
+                        Err(done) => done,
+                    };
+                    (done, ())
+                });
+                assert!(
+                    matches!(&result, Err(lending::Error::Run(Error::Quiesce {
+                        output: 37,
+                        drive: drive::Error::ResumePlan(plan),
+                        disarm: Some(first),
+                    })) if *plan == failure && *first == cause),
+                    "{result:?}"
+                );
+                assert_eq!(events.get() & 0xfffff, 0x34734);
+            })
+            .expect("resume failure cleanup");
+    }
 }

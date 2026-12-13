@@ -1,12 +1,15 @@
-use crate::network::{conn::pool, listener::runtime::accept::Admission};
+use crate::network::{Physical, listener::runtime::accept::Admission};
 use dope_core::driver::route::{Identity, KeyTag, table::conn::Capacity};
 use dope_runtime::random;
 use o3::{
     alloc,
     base::cell::region,
-    depot::map::{
-        self,
-        keyed::{self, linked},
+    depot::{
+        capacity,
+        map::{
+            self,
+            keyed::{self, linked},
+        },
     },
 };
 use std::{hash::BuildHasher as _, mem, net, num};
@@ -52,7 +55,7 @@ impl<'d, ID: Identity> Peers<'d, ID> {
         match self.table.entry(key) {
             Ok(map::Entry::Occupied(mut row)) => row.seat(self.limit).map(Admission).ok_or(Full),
             Ok(map::Entry::Vacant(row)) => Ok(Admission(row.seat(()))),
-            Err(keyed::Full) => Err(Full),
+            Err(capacity::Full) => Err(Full),
         }
     }
 }
@@ -71,24 +74,17 @@ impl<'d, ID: Identity> Book<'d, ID> for Peers<'d, ID> {
 
 const _: () = assert!(
     mem::size_of::<Option<Admission<'static, KeyTag<0>>>>()
-        == mem::size_of::<pool::Physical<'static, KeyTag<0>>>()
+        == mem::size_of::<Physical<'static, KeyTag<0>>>()
 );
 
 struct Peer {
     hash: u64,
     ip: net::IpAddr,
-    seats: linked::Seats,
 }
 
 impl keyed::Cell for Peer {
     fn home(&self) -> u64 {
         self.hash
-    }
-}
-
-impl AsMut<linked::Seats> for Peer {
-    fn as_mut(&mut self) -> &mut linked::Seats {
-        &mut self.seats
     }
 }
 
@@ -115,7 +111,6 @@ impl keyed::Key<Peer> for ByIp {
         Peer {
             hash: self.hash,
             ip: self.ip,
-            seats: linked::Seats::default(),
         }
     }
 }

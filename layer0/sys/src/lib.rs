@@ -1,6 +1,6 @@
 use std::{convert, mem, num};
 
-use o3::{base::time::Positive, buffer};
+use o3::base::time::Positive;
 
 use crate::{io::fd, thread::timer};
 
@@ -198,12 +198,3 @@ impl Timer for convert::Infallible {
 }
 
 pub mod probe;
-
-/// A native receive lease whose slot returns to its pool on drop.
-pub trait Buffer: Sized {
-    fn output(&mut self) -> buffer::raw::Output<'_>;
-    fn len(&self) -> usize;
-    fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-}

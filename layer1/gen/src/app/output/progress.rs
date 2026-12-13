@@ -1,15 +1,11 @@
 use crate::app::{Spec, output::project::Project};
 
 pub(crate) fn generate(app: &Spec) -> proc_macro2::TokenStream {
-    let [root, view, waits, phase, clock, deadline] = [
-        "__app",
-        "__progress",
-        "__waits",
-        "__STOP",
-        "__clock",
-        "__deadline",
-    ]
-    .map(|name| app.brand.ident(name));
+    let root = &app.brand.app;
+    let recv = &app.brand.owner;
+    let [view, waits, phase, clock, deadline] =
+        ["__progress", "__waits", "__STOP", "__clock", "__deadline"]
+            .map(|name| app.brand.ident(name));
     let core = &app.core;
     let life = app.brand.lifetime();
     let mut limits = proc_macro2::TokenStream::new();
@@ -39,12 +35,10 @@ pub(crate) fn generate(app: &Spec) -> proc_macro2::TokenStream {
     let owners = app.owners.iter().map(|owner| {
         let inner = owner.inner();
         let project = Project::new(owner, app);
-        project.shared(|recv| {
-            quote::quote! {
-                <#inner as #core::executor::raw::App<#life>>::progress::<#phase>(
-                    #recv, #view, #waits.as_deref_mut(),
-                )?;
-            }
+        project.shared(quote::quote! {
+            <#inner as #core::executor::raw::App<#life>>::progress::<#phase>(
+                #recv, #view, #waits.as_deref_mut(),
+            )?;
         })
     });
     quote::quote! {

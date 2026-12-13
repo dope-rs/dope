@@ -1,3 +1,4 @@
+use dope_core::executor::root::Runner as _;
 use dope_core::executor::session::PROPAGATE;
 pub mod common;
 
@@ -8,19 +9,14 @@ use common::{
     scenario::rt::QUIC,
 };
 use dope_core::executor::drive;
-use dope_test::{
-    harness::{Executor, scenario::TIMEOUT},
-    reclaim::Events,
-};
+use dope_test::harness::{Executor, scenario::TIMEOUT};
 
 #[test]
 fn deadline_preserves_reuse() {
     let mut polls = Some(0);
-    let mut reports = Events::default();
     Executor((), QUIC)
-        .try_run(&mut reports, |session, _: &mut (), _| {
+        .try_clean(|session, _: &mut (), _| {
             let alarm = session
-                .driver()
                 .driver_ref()
                 .timer()
                 .try_alarm()
@@ -28,16 +24,16 @@ fn deadline_preserves_reuse() {
             PROPAGATE
                 .run(session, App { value: 0 }, (), |app| {
                     let (due, now) = app
-                        .drive(TIMEOUT, Alarm { alarm, due: None })
+                        .run_turns(TIMEOUT, Alarm { alarm, due: None })
                         .expect("future alarm drive")
                         .expect("future alarm deadline");
                     assert!(now >= due);
                     assert!(matches!(
-                        app.drive(Duration::from_millis(1), Pending),
+                        app.run_turns(Duration::from_millis(1), Pending),
                         Err(drive::Error::Timeout)
                     ));
                     assert_eq!(
-                        app.drive((), Immediate(7, &mut polls))
+                        app.run_turns((), Immediate(7, &mut polls))
                             .expect("drive after timeout"),
                         7
                     );
@@ -50,5 +46,4 @@ fn deadline_preserves_reuse() {
         })
         .expect("executor completion");
     assert_eq!(polls, Some(1));
-    reports.assert_empty();
 }

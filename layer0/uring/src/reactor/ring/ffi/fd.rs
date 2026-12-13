@@ -1,15 +1,16 @@
 use std::{
     marker, mem, num,
-    os::fd::{AsRawFd as _, OwnedFd, RawFd},
+    os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd},
+    ptr,
 };
 
-use dope_sys::{io::fd, kernel, ring::register::Unregister};
+use dope_sys::{kernel, ring::register::Unregister};
 use libc::c_int;
 use o3::base::num::bounded;
 
 use crate::{
     Backend, error,
-    reactor::{register, ring, sq},
+    reactor::{register, ring, ring::enter::Timeout, sq},
 };
 
 const _: () = assert!(mem::size_of::<libc::c_long>() == mem::size_of::<libc::ssize_t>());
@@ -23,6 +24,14 @@ pub(crate) struct Binding<'a> {
     raw: u32,
     base: u8,
     owner: marker::PhantomData<&'a ()>,
+}
+
+#[repr(C)]
+struct Arguments {
+    signal_mask: u64,
+    signal_mask_size: u32,
+    minimum_wait_microseconds: u32,
+    timespec: u64,
 }
 
 impl Fd {
@@ -44,16 +53,16 @@ impl Fd {
     ) -> Result<Self, kernel::Errno<error::Setup>> {
         // SAFETY: params names initialized writable storage of the exact
         // io_uring_params ABI type for the complete syscall.
-        let result = unsafe {
-            libc::syscall(
+        unsafe {
+            let raw = libc::syscall(
                 libc::SYS_io_uring_setup,
                 entries.get() as libc::c_long,
                 params as *mut _ as usize as libc::c_long,
-            )
-        };
-        // SAFETY: io_uring_setup returns -1 or transfers one live c_int descriptor;
-        // failure reads its unchanged errno before any other native call.
-        unsafe { <OwnedFd as fd::raw::Adopt>::try_adopt::<Backend, _>(result as RawFd) }.map(Self)
+            );
+            let value = kernel::raw::Status::new(raw as RawFd)
+                .try_value::<Backend, kernel::Errno<error::Setup>>()?;
+            Ok(Self(OwnedFd::from_raw_fd(value.get())))
+        }
     }
 
     pub(crate) fn register<P, const VALUE: c_int, const COUNT: u32, const OPCODE: u32>(
@@ -61,39 +70,33 @@ impl Fd {
         op: ring::ffi::Register<P, ring::ffi::Exact<VALUE>, COUNT, OPCODE>,
         payload: &mut P,
     ) -> Result<(), kernel::Errno<error::Register<OPCODE>>> {
-        self.try_register(op, payload, |status| {
-            // SAFETY: op admits exactly VALUE or -1, retaining the syscall's errno.
-            unsafe { status.admit_exact::<VALUE>().try_admit::<Backend, _>() }
-        })
+        self.try_register(op, payload)?;
+        Ok(())
     }
 
-    fn try_register<P, O, T, const COUNT: u32, const OPCODE: u32>(
+    fn try_register<P, O, const COUNT: u32, const OPCODE: u32>(
         &self,
         op: ring::ffi::Register<P, O, COUNT, OPCODE>,
         payload: &mut P,
-        decode: impl Fn(
-            kernel::raw::Status<-1, { i32::MAX }>,
-        ) -> Result<T, kernel::Errno<error::Register<OPCODE>>>,
-    ) -> Result<T, kernel::Errno<error::Register<OPCODE>>> {
+    ) -> Result<kernel::raw::Count, kernel::Errno<error::Register<OPCODE>>> {
         let opcode = op.opcode();
         loop {
             // SAFETY: op owns P's exact ABI and the exclusive borrow keeps
             // its storage live for the complete syscall.
             let result = unsafe {
-                libc::syscall(
+                let raw = libc::syscall(
                     libc::SYS_io_uring_register,
                     self.0.as_raw_fd() as libc::c_long,
                     opcode as libc::c_long,
                     payload as *mut P as usize as libc::c_long,
                     COUNT as libc::c_long,
-                )
+                );
+                kernel::raw::Status::from_count(raw as libc::ssize_t)
+                    .try_count::<Backend, kernel::Errno<error::Register<OPCODE>>>()
             };
-            // SAFETY: these io_uring_register operations return -1 or a c_int count.
-            let status = unsafe { kernel::raw::Status::from_count(result as libc::ssize_t) };
-            match decode(status) {
-                Ok(value) => return Ok(value),
+            match result {
                 Err(errno) if errno.is_code(dope_sys::Errno::INTERRUPTED) => continue,
-                Err(errno) => return Err(errno),
+                outcome => return outcome,
             }
         }
     }
@@ -128,53 +131,59 @@ impl Fd {
         &self,
         payload: &mut ring::ffi::SyncCancel,
     ) -> Result<bounded::raw::U32<0, { i32::MAX as u32 }>, kernel::Errno<error::Register<24>>> {
-        self.try_register(ring::ffi::REGISTER_SYNC_CANCEL, payload, |status| {
-            // SAFETY: synchronous cancel returns a c_int count or -1 with unchanged errno.
-            let count =
-                unsafe { status.try_count::<Backend, kernel::Errno<error::Register<24>>>() }?;
-            Ok(count.bounded())
-        })
+        Ok(self
+            .try_register(ring::ffi::REGISTER_SYNC_CANCEL, payload)?
+            .bounded())
     }
+}
 
-    pub(crate) fn try_enter(
-        binding: Binding<'_>,
+impl<'a> Binding<'a> {
+    pub(crate) fn try_enter<const WAIT: bool>(
+        self,
         submit: sq::Pending,
-        complete: u32,
-        flags: u32,
-        args: *const libc::c_void,
-        size: usize,
+        progress: bool,
+        timeout: Option<&Timeout>,
     ) -> Result<(), kernel::Errno<error::Enter>> {
+        use crate::reactor::ring::ffi;
+
         let submit: bounded::raw::U32<0, { u32::MAX }> = submit.into();
         let submit = submit.get();
-        let Binding {
-            raw: target,
-            base,
-            owner: marker::PhantomData,
-        } = binding;
-        let flags = flags | u32::from(base);
+        let target = self.raw;
+        let mut flags = u32::from(self.base);
+        if WAIT || progress {
+            flags |= ffi::ENTER_GETEVENTS;
+        }
+        let ext;
+        let (args, size) = if WAIT && let Some(timeout) = timeout {
+            flags |= ffi::ENTER_EXT_ARG;
+            ext = Arguments {
+                signal_mask: 0,
+                signal_mask_size: 0,
+                minimum_wait_microseconds: 0,
+                timespec: ptr::from_ref(&timeout.0) as u64,
+            };
+            (ptr::from_ref(&ext), mem::size_of::<Arguments>())
+        } else {
+            (ptr::null(), mem::size_of::<libc::sigset_t>())
+        };
         // SAFETY: target identifies this ring or its registered index and args
         // names size readable bytes for io_uring_enter.
-        let result = unsafe {
-            libc::syscall(
+        unsafe {
+            let result = libc::syscall(
                 libc::SYS_io_uring_enter,
                 target as libc::c_long,
                 submit as libc::c_long,
-                complete as libc::c_long,
+                WAIT as libc::c_long,
                 flags as libc::c_long,
                 args as usize as libc::c_long,
                 size as libc::c_long,
-            )
-        };
-        // SAFETY: io_uring_enter consumes at most the `submit` submissions it was given.
-        unsafe {
+            );
             kernel::raw::Status::from_count(result as libc::ssize_t)
                 .try_count::<Backend, kernel::Errno<error::Enter>>()
         }?;
         Ok(())
     }
-}
 
-impl<'a> Binding<'a> {
     pub(crate) const fn registered(auth: &'a register::Authority) -> Self {
         Self {
             raw: auth.index(),
@@ -185,6 +194,7 @@ impl<'a> Binding<'a> {
 }
 
 const _: () = {
+    assert!(mem::size_of::<Arguments>() == 24);
     assert!(mem::size_of::<Fd>() == mem::size_of::<RawFd>());
     assert!(mem::size_of::<Binding<'static>>() == 2 * mem::size_of::<u32>());
 };

@@ -1,23 +1,30 @@
 use dope_core::{
     dope_sys::io::reactor::{
         complete::flags::Flow,
-        event::{self, Entry, kind},
+        event::{self, kind},
     },
+    io::event::Entry,
     io::event::Selected,
 };
 use std::{
-    cell::Cell, marker::PhantomData, mem, net::SocketAddr, ops::ControlFlow, pin::Pin, task::Poll,
+    cell::Cell, marker::PhantomData, mem::MaybeUninit, net::SocketAddr, ops::ControlFlow, pin::Pin,
+    task::Poll, time::Duration,
 };
 
 use dope_core::{
-    Errno,
+    Backend, Errno,
     driver::{
         self, life,
+        result::{SubmitCause, SubmitError, poll::Commit},
         retained::flight,
-        route::{self, Identity},
-        schedule, settings,
+        route::{self, Identity, KeyTag, indices::SlotIndex},
+        schedule,
     },
-    executor::{self, root},
+    executor::{
+        self, drive,
+        root::{self, Runner as _},
+        session::{self, PROPAGATE, Permit},
+    },
     io::{
         datagram,
         event::{Dispatch, net::socket},
@@ -26,25 +33,27 @@ use dope_core::{
             install::{self, Install, slot::Error},
             pending,
         },
+        transfer::View,
     },
 };
-use o3::{alloc, mem::slot};
+use o3::{
+    alloc,
+    base::num::{self, Epoch},
+    depot::queue::links::Index,
+    mem::slot,
+};
 
-use crate::common::{self, contract::submit, file::Inspect};
+use crate::common::{self, contract::submit, wake::Seen};
 
 pub mod accept;
-pub mod support;
-pub mod task;
 pub mod tuning;
 
-pub struct Open;
+pub const FIRST: Index = <Index as num::raw::Word>::ZERO;
 
-impl Inspect for Open {
-    fn contains(&self, fd: libc::c_int) -> bool {
-        // SAFETY: F_GETFD only queries the integer descriptor and writes no memory.
-        unsafe { libc::fcntl(fd, libc::F_GETFD) >= 0 }
-    }
-}
+pub const SYNC_CLOSE: bool = {
+    use dope_core::dope_sys::engine::raw::Native as _;
+    Backend::SYNC_CLOSE
+};
 
 /// Native fixture operations preserving the borrowed driver and turn.
 pub trait Native<'d> {
@@ -107,21 +116,12 @@ pub struct Received<'a, 'd, const N: usize> {
     pub count: &'a Cell<usize>,
 }
 
-impl<'d, const N: usize> executor::raw::Layout<'d> for Received<'_, 'd, N> {
+impl<'d, const N: usize> executor::Observer<'d> for Received<'_, 'd, N> {
     type Scope = PhantomData<route::KeyTag<1>>;
-    type ParkPlan = ();
-}
 
-// SAFETY: the exact native descriptors remain owned by the installed receiver.
-// The observation slot retains each delivered lease before the next poll.
-unsafe impl<'d, const N: usize> executor::raw::App<'d> for Received<'_, 'd, N> {
-    const ROUTES: settings::Routes = settings::Routes::singleton::<route::KeyTag<1>>();
-
-    fn dispatch<'event>(
-        this: Pin<&mut Self>,
+    fn receive<'event>(
+        this: Pin<&Self>,
         event: Dispatch<'event, 'd, Self::Scope>,
-        _: schedule::Turn<'_, 'd>,
-        _: &mut life::Lifecycle<'d, impl event::Report<Event = crate::common::Reported>>,
     ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         match event.select() {
             Selected::RecvData(member) => {
@@ -145,7 +145,7 @@ unsafe impl<'d, const N: usize> executor::raw::App<'d> for Received<'_, 'd, N> {
 }
 
 type SocketCompletion<'d> =
-    Entry<flight::Complete<'d>, kind::Socket, Result<handles::CreatedSlot<'d>, socket::Failure>>;
+    Entry<'d, kind::Socket, Result<handles::CreatedSlot<'d>, socket::Failure>>;
 
 pub struct Socket<'a, 'd> {
     pub target: route::Operation<'d, route::KeyTag<7>, kind::Socket>,
@@ -153,21 +153,12 @@ pub struct Socket<'a, 'd> {
     pub count: &'a Cell<usize>,
 }
 
-impl<'d> executor::raw::Layout<'d> for Socket<'_, 'd> {
+impl<'d> executor::Observer<'d> for Socket<'_, 'd> {
     type Scope = PhantomData<route::KeyTag<7>>;
-    type ParkPlan = ();
-}
 
-// SAFETY: the original generation retains live or abandoned creation authority;
-// this installed observer returns its exact completion for the ownership join or drop.
-unsafe impl<'d> executor::raw::App<'d> for Socket<'_, 'd> {
-    const ROUTES: settings::Routes = settings::Routes::singleton::<route::KeyTag<7>>();
-
-    fn dispatch<'event>(
-        this: Pin<&mut Self>,
+    fn receive<'event>(
+        this: Pin<&Self>,
         event: Dispatch<'event, 'd, Self::Scope>,
-        _: schedule::Turn<'_, 'd>,
-        _: &mut life::Lifecycle<'d, impl event::Report<Event = crate::common::Reported>>,
     ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let member = match event.select() {
             Selected::Socket(member) => member,
@@ -183,44 +174,37 @@ unsafe impl<'d> executor::raw::App<'d> for Socket<'_, 'd> {
 
 pub struct Blocked<'a, 'd> {
     pub socket: handles::Descriptor<'d>,
-    pub spare: Option<handles::Descriptor<'d>>,
+    pub spare: Cell<Option<handles::Descriptor<'d>>>,
     pub buffer: &'a Cell<Option<crate::common::Received<'d>>>,
     pub count: &'a Cell<usize>,
 }
 
-impl<'d> executor::raw::Layout<'d> for Blocked<'_, 'd> {
+impl<'d> executor::Observer<'d> for Blocked<'_, 'd> {
     type Scope = PhantomData<route::KeyTag<1>>;
-    type ParkPlan = ();
-}
 
-// SAFETY: both native descriptors remain with this exact installed owner;
-// returning the occupied event keeps its buffer in the executor until replay.
-unsafe impl<'d> executor::raw::App<'d> for Blocked<'_, 'd> {
-    const ROUTES: settings::Routes = settings::Routes::singleton::<route::KeyTag<1>>();
-
-    fn dispatch<'event>(
-        this: Pin<&mut Self>,
+    fn delivered<'event, 'i>(
+        this: Pin<&Self>,
         event: Dispatch<'event, 'd, Self::Scope>,
         _: schedule::Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl event::Report<Event = crate::common::Reported>>,
-    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
-        let this = this.get_mut();
+        _: Permit<'i, 'd>,
+    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>>
+    where
+        Self: 'i,
+    {
         this.count.set(this.count.get() + 1);
         if let Some(spare) = this.spare.take() {
             driver.release(spare);
             let event = event.dispatch();
             let route = event.route();
-            let foreign = event.scoped::<PhantomData<route::KeyTag<0>>>();
-            assert!(foreign.is_err(), "foreign route returns its event");
-            if let Err(event) = foreign {
-                assert_eq!(event.route(), route);
-                let receive = event.scoped::<PhantomData<route::KeyTag<1>>>();
-                assert!(receive.is_ok(), "receive route");
-                if let Ok(event) = receive {
-                    return ControlFlow::Break(event);
-                }
-            }
-            return ControlFlow::Continue(());
+            let Err(event) = event.scoped::<PhantomData<route::KeyTag<0>>>() else {
+                unreachable!("foreign")
+            };
+            assert_eq!(event.route(), route);
+            let Ok(event) = event.scoped::<Self::Scope>() else {
+                unreachable!("receive")
+            };
+            return ControlFlow::Break(event);
         }
         let member = match event.select() {
             Selected::RecvData(member) => member,
@@ -237,47 +221,31 @@ unsafe impl<'d> executor::raw::App<'d> for Blocked<'_, 'd> {
 pub struct Shutdown<'a, 'd, const N: usize> {
     pub socket: handles::Descriptor<'d>,
     pub targets: [route::Target<'d, route::KeyTag<7>>; N],
-    pub seen: &'a mut [bool; N],
+    pub seen: &'a [Cell<bool>; N],
     pub total: &'a Cell<usize>,
 }
 
-impl<'d, const N: usize> executor::raw::Layout<'d> for Shutdown<'_, 'd, N> {
+impl<'d, const N: usize> executor::Observer<'d> for Shutdown<'_, 'd, N> {
     type Scope = PhantomData<route::KeyTag<7>>;
-    type ParkPlan = ();
-}
 
-// SAFETY: all terminal requests retain this exact descriptor and disjoint
-// target generations until the installed application finishes.
-unsafe impl<'d, const N: usize> executor::raw::App<'d> for Shutdown<'_, 'd, N> {
-    const ROUTES: settings::Routes = settings::Routes::singleton::<route::KeyTag<7>>();
-
-    fn dispatch<'event>(
-        this: Pin<&mut Self>,
+    fn receive<'event>(
+        this: Pin<&Self>,
         event: Dispatch<'event, 'd, Self::Scope>,
-        _: schedule::Turn<'_, 'd>,
-        _: &mut life::Lifecycle<'d, impl event::Report<Event = crate::common::Reported>>,
     ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         let member = match event.select() {
             Selected::Send(member) => member,
             other => return ControlFlow::Break(other.dispatch()),
         };
-        let this = this.get_mut();
-        let found = this.targets.iter().enumerate().any(|(index, target)| {
-            if !target
-                .operation::<kind::Send>()
-                .matches(member.get().token())
-            {
-                return false;
-            }
-            assert!(!mem::replace(&mut this.seen[index], true));
-            let valid = match member.get().outcome() {
-                Ok(length) => length.into_raw() == 0,
-                Err(errno) => index != 0 && errno.code().get() == libc::ENOTCONN,
-            };
-            assert!(valid, "shutdown success or repeated shutdown failure");
-            true
-        });
-        assert!(found, "shutdown completion retains its target");
+        let done = member.get();
+        let token = done.token();
+        let index = token.slot().index().into_usize();
+        assert!(this.targets[index].operation::<kind::Send>().matches(token));
+        assert!(!this.seen[index].replace(true));
+        let valid = match done.outcome() {
+            Ok(length) => length.into_raw() == 0,
+            Err(errno) => index != 0 && errno.code().get() == libc::ENOTCONN,
+        };
+        assert!(valid, "shutdown success or repeated shutdown failure");
         this.total.set(this.total.get() + 1);
         ControlFlow::Continue(())
     }
@@ -294,28 +262,18 @@ pub struct Datagrams<'a, 'd> {
     pub events: &'a Cell<usize>,
 }
 
-impl<'d> executor::raw::Layout<'d> for Datagrams<'_, 'd> {
+impl<'d> executor::Observer<'d> for Datagrams<'_, 'd> {
     type Scope = PhantomData<route::KeyTag<7>>;
-    type ParkPlan = ();
-}
-
-// SAFETY: one original socket and receive flight stay installed across all
-// datagrams; retained buffers and cancellation refer to that exact flight.
-unsafe impl<'d> executor::raw::App<'d> for Datagrams<'_, 'd> {
-    const ROUTES: settings::Routes = settings::Routes::singleton::<route::KeyTag<7>>();
     const PARK: bool = true;
 
-    unsafe fn park<'app, 'driver, 'turn>(
-        this: Pin<&'app mut Self>,
-        _: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut life::Lifecycle<
-            'd,
-            impl event::Report<Event = crate::common::Reported>,
-        >,
+    fn parked<'i>(
+        this: Pin<&Self>,
+        _: schedule::Turn<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl event::Report<Event = crate::common::Reported>>,
+        _: Permit<'i, 'd>,
     ) where
-        'd: 'driver + 'turn,
+        Self: 'i,
     {
-        let this = this.get_mut();
         if this.cancel.replace(false) {
             assert!(
                 this.flight.try_cancel(driver.context()).is_ok(),
@@ -324,11 +282,9 @@ unsafe impl<'d> executor::raw::App<'d> for Datagrams<'_, 'd> {
         }
     }
 
-    fn dispatch<'event>(
-        this: Pin<&mut Self>,
+    fn receive<'event>(
+        this: Pin<&Self>,
         event: Dispatch<'event, 'd, Self::Scope>,
-        _: schedule::Turn<'_, 'd>,
-        _: &mut life::Lifecycle<'d, impl event::Report<Event = crate::common::Reported>>,
     ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         match event.select() {
             Selected::RecvData(member) => {
@@ -366,64 +322,172 @@ pub struct Retired<'a, 'd> {
     pub observed: &'a Cell<usize>,
 }
 
-impl<'d> executor::raw::Layout<'d> for Retired<'_, 'd> {
+impl<'d> executor::Observer<'d> for Retired<'_, 'd> {
     type Scope = PhantomData<route::KeyTag<7>>;
-    type ParkPlan = ();
-}
 
-// SAFETY: this exact original socket and flight stay owned until native
-// terminal completion; its classified result is reclaimed exactly once.
-unsafe impl<'d> executor::raw::App<'d> for Retired<'_, 'd> {
-    const ROUTES: settings::Routes = settings::Routes::singleton::<route::KeyTag<7>>();
-
-    fn dispatch<'event>(
-        this: Pin<&mut Self>,
+    fn delivered<'event, 'i>(
+        this: Pin<&Self>,
         event: Dispatch<'event, 'd, Self::Scope>,
         _: schedule::Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl event::Report<Event = crate::common::Reported>>,
-    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
+        _: Permit<'i, 'd>,
+    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>>
+    where
+        Self: 'i,
+    {
         let member = match event.select() {
             Selected::RecvCancelled(member) => member,
             other => return ControlFlow::Break(other.dispatch()),
         };
-        assert!(this.flight.matches(member.get().token()));
-        assert_eq!(member.get().flow(), Flow::Last);
-        driver.received(
-            member.get().token(),
-            member.get().flow(),
-            Err(Errno::CANCELED),
-        );
+        let token = member.get().token();
+        let flow = member.get().flow();
+        assert!(this.flight.matches(token));
+        assert_eq!(flow, Flow::Last);
+        driver.received(token, flow, Err(Errno::CANCELED));
         this.observed.set(this.observed.get() + 1);
         ControlFlow::Continue(())
     }
 }
 
-pub struct FullQueue<'a, 'd> {
+pub struct FullQueue<'d> {
     pub sockets: [handles::Datagram<'d>; 8],
-    pub receives: flight::raw::Slots<'d, route::KeyTag<0>>,
-    pub sends: flight::raw::Slots<'d, route::KeyTag<0>>,
-    pub events: &'a Cell<usize>,
+    pub receives: flight::raw::Slots<'d, KeyTag<0>>,
+    pub sends: flight::raw::Slots<'d, KeyTag<0>>,
 }
 
-impl<'d> executor::raw::Layout<'d> for FullQueue<'_, 'd> {
+type SessionError = session::Error<Result<usize, drive::Error>>;
+
+#[derive(Debug)]
+pub enum RetryError<'e> {
+    Submit(SubmitError),
+    Drive(drive::Error),
+    Session(slot::Occupied<'e, SessionError>),
+}
+
+struct Retry<'a, 'd> {
+    owner: &'a FullQueue<'d>,
+    target: route::Target<'d, KeyTag<0>>,
+    retry: bool,
+    events: &'a Cell<usize>,
+}
+
+impl<'d> FullQueue<'d> {
+    pub fn try_run<'e>(
+        &self,
+        core: &mut life::Core<'_, 'd, (), impl event::Report<Event = common::Reported>>,
+        wait: bool,
+        error: &'e mut MaybeUninit<SessionError>,
+    ) -> Result<(usize, usize), RetryError<'e>> {
+        let events = Cell::new(0);
+        let targets = core.driver_ref().targets::<KeyTag<0>>();
+        let queue = Retry {
+            owner: self,
+            target: targets.bind(SlotIndex::fixed::<8>(), Epoch::INITIAL),
+            retry: wait && SYNC_CLOSE,
+            events: &events,
+        };
+        let (_, driver, schedule) = core.split();
+        let mut turn = schedule.begin();
+        for (index, socket) in (0_u16..8).zip(&self.sockets) {
+            let target = targets.bind(SlotIndex::from(index), Epoch::INITIAL);
+            drop(
+                self.receives
+                    .recv(driver.context(), socket, target)
+                    .map_err(RetryError::Submit)?,
+            );
+        }
+        let mut admitted = 0;
+        for _ in 0..17 {
+            match queue.try_send(driver.context()) {
+                Ok(()) => admitted += 1,
+                Err(cause) => {
+                    assert_eq!(cause.cause(), SubmitCause::Full);
+                    break;
+                }
+            }
+        }
+        assert!(admitted < 17, "native queue fills before flight storage");
+        if wait {
+            if let Err(cause) = driver.wait(turn.reactor(), None) {
+                core.quiesce();
+                return Err(RetryError::Drive(cause.into()));
+            }
+            if !SYNC_CLOSE && let Err(cause) = queue.try_send(driver.context()) {
+                core.quiesce();
+                return Err(RetryError::Submit(cause));
+            }
+        } else {
+            assert!(matches!(driver.commit(turn.reactor()), Ok(Commit::Pending)));
+        }
+        assert!(matches!(driver.commit(turn.reactor()), Ok(Commit::Drained)));
+        assert_eq!(
+            self.receives
+                .recv(driver.context(), &self.sockets[0], queue.target)
+                .err()
+                .map(|cause| cause.cause()),
+            Some(SubmitCause::Full)
+        );
+        assert!(
+            matches!(driver.commit(turn.reactor()), Ok(Commit::Drained)),
+            "flight capacity exhaustion does not request publication retry"
+        );
+        let expected = admitted + usize::from(wait);
+        let result = PROPAGATE.run(core, queue, (), |app| {
+            app.run_turns(Duration::from_secs(1), Seen::new(&events, expected))
+        });
+        if let Err(session::Error::Drive(_)) = result {
+            core.quiesce();
+        }
+        result
+            .map_err(|cause| RetryError::Session(slot::Vacant::new(error).insert(cause)))?
+            .map_err(RetryError::Drive)?;
+        Ok((admitted, events.get()))
+    }
+}
+
+impl<'d> Retry<'_, 'd> {
+    fn try_send(&self, driver: &mut driver::Local<'d>) -> Result<(), SubmitError> {
+        use dope_core::io::socket::raw::Endpoint as _;
+
+        unsafe {
+            self.owner.sockets[0].submit_send(
+                driver.into(),
+                &self.owner.sends,
+                self.target,
+                View::prefix(b"retry"),
+            )
+        }
+        .map(drop)
+    }
+}
+
+impl<'d> executor::Observer<'d> for Retry<'_, 'd> {
     type Scope = PhantomData<route::KeyTag<0>>;
-    type ParkPlan = ();
-}
 
-// SAFETY: all submitted static payloads, sockets and flight groups remain with
-// this installed owner through native completion or final quiescence.
-unsafe impl<'d> executor::raw::App<'d> for FullQueue<'_, 'd> {
-    const ROUTES: settings::Routes = settings::Routes::singleton::<route::KeyTag<0>>();
-    fn dispatch<'event>(
-        this: Pin<&mut Self>,
+    fn delivered<'event, 'i>(
+        this: Pin<&Self>,
         event: Dispatch<'event, 'd, Self::Scope>,
         _: schedule::Turn<'_, 'd>,
-        _: &mut life::Lifecycle<'d, impl event::Report<Event = crate::common::Reported>>,
-    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
-        match event.select() {
-            Selected::Send(_) => this.events.set(this.events.get() + 1),
+        driver: &mut life::Lifecycle<'d, impl event::Report<Event = crate::common::Reported>>,
+        _: Permit<'i, 'd>,
+    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>>
+    where
+        Self: 'i,
+    {
+        let member = match event.select() {
+            Selected::Send(member) => member,
             other => return ControlFlow::Break(other.dispatch()),
+        };
+        assert!(
+            this.target
+                .operation::<kind::Send>()
+                .matches(member.get().token())
+        );
+        let count = this.events.get();
+        if this.retry && count == 0 {
+            assert!(this.try_send(driver.context()).is_ok());
         }
+        this.events.set(count + 1);
         ControlFlow::Continue(())
     }
 }
@@ -431,59 +495,62 @@ unsafe impl<'d> executor::raw::App<'d> for FullQueue<'_, 'd> {
 pub struct CancelQueue<'a, 'd> {
     pub sockets: [handles::Datagram<'d>; 16],
     pub flights: Vec<flight::Flight<'d, kind::Recv>>,
+    pub stopped: usize,
     pub events: &'a Cell<usize>,
 }
 
-impl<'d> executor::raw::Layout<'d> for CancelQueue<'_, 'd> {
-    type Scope = PhantomData<route::KeyTag<0>>;
-    type ParkPlan = ();
+impl<'d> CancelQueue<'_, 'd> {
+    pub(crate) fn retry_cancel(&self, driver: &mut driver::Local<'d>) {
+        assert!(matches!(
+            self.flights[self.stopped].try_cancel(driver),
+            Ok(dope_core::dope_sys::engine::admit::Cancelled::Submitted)
+        ));
+    }
 }
 
-// SAFETY: the original sockets and each cancellable flight stay installed
-// through every native terminal response and final quiescence.
-unsafe impl<'d> executor::raw::App<'d> for CancelQueue<'_, 'd> {
-    const ROUTES: settings::Routes = settings::Routes::singleton::<route::KeyTag<0>>();
-    fn dispatch<'event>(
-        this: Pin<&mut Self>,
+impl<'d> executor::Observer<'d> for CancelQueue<'_, 'd> {
+    type Scope = PhantomData<route::KeyTag<0>>;
+
+    fn delivered<'event, 'i>(
+        this: Pin<&Self>,
         event: Dispatch<'event, 'd, Self::Scope>,
         _: schedule::Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl event::Report<Event = crate::common::Reported>>,
-    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
+        _: Permit<'i, 'd>,
+    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>>
+    where
+        Self: 'i,
+    {
         let member = match event.select() {
             Selected::RecvCancelled(member) => member,
             other => return ControlFlow::Break(other.dispatch()),
         };
-        driver.received(
-            member.get().token(),
-            member.get().flow(),
-            Err(Errno::CANCELED),
-        );
-        this.events.set(this.events.get() + 1);
+        let token = member.get().token();
+        let index = token.slot().index().into_usize();
+        assert!(index <= this.stopped && this.flights[index].matches(token));
+        driver.received(token, member.get().flow(), Err(Errno::CANCELED));
+        let count = this.events.get();
+        if SYNC_CLOSE && count == 0 {
+            this.retry_cancel(driver.context());
+        }
+        this.events.set(count + 1);
         ControlFlow::Continue(())
     }
 }
 
-pub struct SocketQueue<'a, 'place, 'd> {
+pub struct SocketQueue<'a, 'd> {
     pub idle: [handles::Datagram<'d>; 8],
-    pub started: &'a mut Vec<slot::Occupied<'place, pending::raw::Owner<'d, kind::Connect, ()>>>,
+    pub started: &'a mut [pending::Owner<'d, kind::Connect>],
     pub socket: handles::Descriptor<'d>,
     pub events: &'a Cell<usize>,
 }
 
-impl<'d> executor::raw::Layout<'d> for SocketQueue<'_, '_, 'd> {
+impl<'d> executor::Observer<'d> for SocketQueue<'_, 'd> {
     type Scope = PhantomData<route::KeyTag<1>>;
-    type ParkPlan = ();
-}
 
-// SAFETY: the same original connection slots, descriptors and fixed addresses
-// remain owned while this observer drains their actual native completion routes.
-unsafe impl<'d> executor::raw::App<'d> for SocketQueue<'_, '_, 'd> {
-    const ROUTES: settings::Routes = settings::Routes::singleton::<route::KeyTag<1>>();
-    fn dispatch<'event>(
-        this: Pin<&mut Self>,
+    fn receive<'event>(
+        this: Pin<&Self>,
         event: Dispatch<'event, 'd, Self::Scope>,
-        _: schedule::Turn<'_, 'd>,
-        _: &mut life::Lifecycle<'d, impl event::Report<Event = crate::common::Reported>>,
     ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
         match event.select() {
             Selected::Connect(_) => this.events.set(this.events.get() + 1),

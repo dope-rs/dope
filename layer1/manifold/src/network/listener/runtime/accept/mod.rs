@@ -20,31 +20,39 @@ use o3::{
 };
 
 use crate::{
-    app::{
-        creation,
-        env::{self, quota},
-    },
-    network::listener::{self, AcceptError, Watch, handler, native},
+    app::{creation, env::quota},
+    network::listener::{self, AcceptError, Watch, handler, native, topology},
 };
 use capture::Capture;
+use sealed::peers::Book;
 
 pub(in crate::network::listener) mod capture;
 pub(in crate::network::listener) mod mode;
 pub(in crate::network::listener) mod open;
-pub(in crate::network::listener) mod raw;
 pub(in crate::network::listener) mod sealed;
+pub(in crate::network::listener) use sealed::{Complete, Control, NoPeer, Scratch, Source};
 
 type Offered<S, P, E, X> = Result<(S, Result<P, X>), E>;
 type Tuned<C, B> = Result<(C, Poll<Result<(), Cause>>), (B, dope_core::Errno)>;
 
-type Slots<'d, ID, N> = flight::raw::Slots<'d, <N as raw::Source>::Route<ID>>;
+type Slots<'d, ID, N, C> =
+    flight::raw::Slots<'d, <N as Source>::Route<ID>, <N as Source>::Output<'d, C>>;
 type Binding<'n, 'd, ID, N, C> = (
     Accept<'n, 'd, ID, N, C, ()>,
-    flight::Need<<N as raw::Source>::Route<ID>>,
+    flight::Need<<N as Source>::Route<ID>, 1, <N as Source>::Output<'d, C>>,
 );
 
 #[repr(transparent)]
 pub struct Admission<'d, ID: Identity>(linked::Seat<crate::Lane<'d, ID>>);
+
+fn release<'d, ID: Identity>(
+    quota: &mut Option<impl Book<'d, ID>>,
+    admit: Option<Admission<'d, ID>>,
+) {
+    if let (Some(book), Some(admit)) = (quota, admit) {
+        book.release(admit);
+    }
+}
 
 const RETRY_DELAY: Positive = Positive::from_millis::<10>();
 
@@ -55,7 +63,7 @@ pub(in crate::network::listener) struct Accept<
     ID: Identity,
     N: native::Policy,
     C: Capture,
-    F = Slots<'d, ID, N>,
+    F = Slots<'d, ID, N, C>,
 > {
     fd: Option<N::Listener<'d, ID>>,
     flights: F,
@@ -129,7 +137,7 @@ impl<'d, ID: Identity + 'd, N: native::Policy, Q> Prepared<'d, ID, N, Q> {
 impl<'n, 'd, ID: Identity, N: native::Policy, C: Capture> Accept<'n, 'd, ID, N, C, ()> {
     pub(in crate::network::listener) fn commit(
         self,
-        flights: Slots<'d, ID, N>,
+        flights: Slots<'d, ID, N, C>,
     ) -> Accept<'n, 'd, ID, N, C> {
         let Self {
             fd,
@@ -163,7 +171,7 @@ impl<'d, ID: Identity, N: native::Policy, C: Capture> Accept<'_, 'd, ID, N, C> {
     ) {
         let this = self.as_mut().project();
         *this.retry = None;
-        raw::Control::stop(this.mode, driver);
+        Control::stop(this.mode, driver);
         self.retire(driver);
     }
 
@@ -171,7 +179,7 @@ impl<'d, ID: Identity, N: native::Policy, C: Capture> Accept<'_, 'd, ID, N, C> {
         self: Pin<&mut Self>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) {
-        if raw::Control::is_stopped(&self.mode) && !raw::Control::is_active(&self.mode) {
+        if Control::is_stopped(&self.mode) && !Control::is_active(&self.mode) {
             let this = self.project();
             if let Some(fd) = this.fd.take()
                 && let Some(error) = N::close::<ID>(fd)
@@ -186,7 +194,7 @@ impl<'d, ID: Identity, N: native::Policy, C: Capture> Accept<'_, 'd, ID, N, C> {
         now: clock::Moment<'d>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) {
-        if !raw::Control::is_stopped(&self.mode) {
+        if !Control::is_stopped(&self.mode) {
             *self.as_mut().project().retry = Some(now.clamp_add(RETRY_DELAY));
             self.pause(driver);
         }
@@ -196,13 +204,13 @@ impl<'d, ID: Identity, N: native::Policy, C: Capture> Accept<'_, 'd, ID, N, C> {
         self: Pin<&mut Self>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) {
-        if let Some(arm) = raw::Control::multishot(self.project().mode) {
+        if let Some(arm) = Control::multishot(self.project().mode) {
             arm.stop(driver);
         }
     }
 
     pub(in crate::network::listener) fn is_active(&self) -> bool {
-        raw::Control::is_active(&self.mode)
+        Control::is_active(&self.mode)
     }
 
     pub(in crate::network::listener) fn finish(
@@ -212,7 +220,7 @@ impl<'d, ID: Identity, N: native::Policy, C: Capture> Accept<'_, 'd, ID, N, C> {
     ) {
         let this = self.project();
         *this.retry = None;
-        raw::Control::finish(this.mode, proof);
+        Control::finish(this.mode, proof);
         if let Some(fd) = this.fd.take()
             && let Some(error) = N::close::<ID>(fd)
         {
@@ -220,12 +228,11 @@ impl<'d, ID: Identity, N: native::Policy, C: Capture> Accept<'_, 'd, ID, N, C> {
         }
     }
 
-    pub(in crate::network::listener) fn release(self: Pin<&mut Self>, admit: Admission<'d, ID>) {
-        use sealed::peers::Book;
-
-        if let Some(book) = self.project().quota {
-            book.release(admit);
-        }
+    pub(in crate::network::listener) fn release(
+        self: Pin<&mut Self>,
+        admit: Option<Admission<'d, ID>>,
+    ) {
+        release(self.project().quota, admit);
     }
 
     pub(in crate::network::listener) fn progress(
@@ -236,7 +243,7 @@ impl<'d, ID: Identity, N: native::Policy, C: Capture> Accept<'_, 'd, ID, N, C> {
         if self.fd.is_none() {
             return ControlFlow::Continue(false);
         }
-        raw::Control::progress(&self.mode, room, self.retry.is_some(), driver)
+        Control::progress(&self.mode, room, self.retry.is_some(), driver)
     }
 
     fn is_due(self: Pin<&mut Self>, clock: clock::Clock<'_, 'd>) -> bool {
@@ -252,16 +259,11 @@ impl<'d, ID: Identity, N: native::Policy, C: Capture> Accept<'_, 'd, ID, N, C> {
     }
 }
 
-fn submit_failed<'w, 'd: 'w, ID, A, E>(
-    mut root: Pin<&mut listener::Listener<'_, 'w, 'd, ID, A, E>>,
+fn submit_failed<'w, 'd: 'w, P: topology::Spec<'w, 'd>>(
+    mut root: Pin<&mut listener::Listener<'_, 'w, 'd, P>>,
     error: SubmitError,
     driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-) where
-    ID: Identity + 'd,
-    A: handler::Application<'w, 'd, ID>,
-    E: env::Spec<Wire = A::Wire>,
-    A::Peer: handler::For<listener::Socket<E>>,
-{
+) {
     root.as_mut()
         .project()
         .accept

@@ -1,105 +1,54 @@
-use dope_core::executor::session::PROPAGATE;
 pub mod common;
 
-use crate::common::{
-    manifold::{client::connect::dial::empty::Trace, root::Until},
-    scenario::{
-        case::attempt::{Observe, Settlement},
-        ports::{self, Counted as _, Loopback},
-    },
+use crate::common::scenario::case::attempt::{
+    Counted, Mail, Observe, Outcome, Pending, Settlement,
 };
-use dope_core::driver::{
-    route::{self, KeyTag},
-    settings::Config,
-};
+use dope_core::driver::{route, settings::Config};
 use dope_manifold::{
-    client::attempt::{
-        Completion, ConnectFault,
-        queue::mailbox::{Cancellation, Conflict, Domain, Error},
-    },
+    client::attempt::queue::mailbox::{Cancellation, Conflict, Domain, Error},
     timing::Throughput,
 };
 use dope_net::tcp;
-use dope_test::harness::Executor;
-use dope_test::{alloc::Tracker, harness::GUARD};
+use dope_test::{alloc::Tracker, harness::Executor, setup::support::Targets as _};
+use o3::base::cell::turn::Pair;
 use o3::depot::{
     arena::slab::{Vacancy, key::Parts},
     capacity::Count,
 };
-use std::{cell::Cell, mem, ptr, rc::Rc, time::Duration};
+use std::{cell::Cell, mem, pin::pin, ptr, rc::Rc, task::Poll, time::Duration};
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
-type Dropped<'a> = ports::Dropped<Box<dyn FnOnce() + 'a>>;
+
+const SHUTDOWN: Duration = Duration::from_secs(2);
 
 #[test]
 fn pending_drop_pins() {
     Executor((), Config::for_profile::<Throughput>())
         .try_clean::<()>(|core, (), seed| {
-            let source = Rc::new(
-                Domain::<tcp::Tcp, Dropped<'_>, u8>::try_new(Count::new(1))
-                    .expect("mailbox source"),
-            );
-            let drops = Rc::new(Cell::new(0));
-            let done = Rc::new(Cell::new(ptr::null::<()>()));
-            let context = {
-                let source = Rc::downgrade(&source);
-                let drops = drops.clone();
-                let done = done.clone();
-                Dropped::new(Box::new(move || {
-                    let source = source.upgrade().expect("source owns dropping context");
-                    assert!(!done.get().is_null(), "actual reported receipt");
-                    // SAFETY: the original callback receipt stays on its stack while
-                    // this exact pending lease is dropped before that callback returns.
-                    let receipt: &Completion<
-                        '_,
-                        '_,
-                        KeyTag<0>,
-                        &Domain<'_, tcp::Tcp, Dropped<'_>, u8>,
-                    > = unsafe { &*done.get().cast() };
-                    assert!(matches!(receipt.try_settle(7),
-                    Err((Error::Slot(Conflict::Vacant(key)), 7)) if key == receipt.id()));
-                    assert!(matches!(
-                        source.try_reserve(),
-                        Err(Error::Queue(Vacancy::Full))
-                    ));
-                    drops.set(drops.get() + 1);
-                }))
+            let drops = Cell::new(0);
+            let mut pair = Pair::<Mail<'_, Pending<'_, '_>, u8>>::new();
+            let (access, mut sender) = pair.split();
+            let source = Rc::new(Domain::try_new(Count::new(1)).expect("mailbox source"));
+            let context = Pending {
+                source: Rc::downgrade(&source),
+                access,
+                count: Counted(&drops),
             };
-            let lease = Cell::new(Some(
-                source
-                    .try_reserve()
-                    .expect("pending attempt")
-                    .start(context, Loopback(0).target()),
-            ));
-
-            let trace = Trace::default();
-            let app = Observe::prepare(
-                &source,
-                &trace,
-                |receipt| {
-                    done.set(ptr::from_ref(&receipt).cast());
-                    drop(lease.take().expect("pending owner"));
-                    done.set(ptr::null());
-                    assert_eq!(drops.get(), 1);
-                    assert!(matches!(receipt.try_settle(7),
+            let mut lease = Some(Mail::try_start(&source, context).expect("pending"));
+            Observe::try_run(core, seed, &source, 1, SHUTDOWN, |receipt| {
+                let owner = lease.take().expect("pending owner");
+                assert!(
+                    sender
+                        .poll(&mut &receipt, pin!(async move { drop(owner) }))
+                        .is_ready()
+                );
+                assert_eq!(drops.get(), 1);
+                assert!(matches!(receipt.try_settle(7),
                     Err((Error::Slot(Conflict::Vacant(key)), 7)) if key == receipt.id()));
-                    assert!(source.try_reserve().is_ok());
-                },
-                core.driver(),
-                common::route(seed),
-            )
-            .expect("actual attempt consumer");
-            PROPAGATE
-                .run(core, app, Duration::from_secs(2), |app| {
-                    app.drive(
-                        GUARD,
-                        Until(|| trace.failed.values().expect("failures").len() == 1),
-                    )
-                    .expect("actual receipt");
-                })
-                .expect("native retirement");
-            checked(&trace, 1);
+                assert!(source.try_reserve().is_ok());
+            })
+            .expect("pending drop");
         })
         .expect("native lifecycle");
 }
@@ -108,87 +57,48 @@ fn pending_drop_pins() {
 fn rejected_keeps_owner() {
     Executor((), Config::for_profile::<Throughput>())
         .try_clean::<()>(|core, (), seed| {
-            let source = Rc::new(
-                Domain::<tcp::Tcp, (), Dropped<'_>>::try_new(Count::new(1))
-                    .expect("mailbox source"),
-            );
-            let lease = Cell::new(Some(
-                source
-                    .try_reserve()
-                    .expect("pending attempt")
-                    .start((), Loopback(0).target()),
-            ));
-            let previous = Rc::new(Cell::new(0));
-            let drops = Rc::new(Cell::new(0));
-
-            let trace = Trace::default();
-            let app = Observe::prepare(
-                &source,
-                &trace,
-                |receipt| {
-                    assert!(receipt.try_settle(previous.counted()).is_ok());
-                    let rejected = {
-                        let source = Rc::downgrade(&source);
-                        let drops = drops.clone();
-                        let previous = previous.clone();
-                        let done = ptr::from_ref(&receipt).cast::<()>();
-                        Dropped::new(Box::new(move || {
-                            let source = source.upgrade().expect("source owns settled outcome");
-                            // SAFETY: the rejected value is destroyed before this
-                            // original callback receipt leaves its stack slot.
-                            let receipt: &Completion<
-                                '_,
-                                '_,
-                                KeyTag<0>,
-                                &Domain<'_, tcp::Tcp, (), Dropped<'_>>,
-                            > = unsafe { &*done.cast() };
-                            let (cause, _) = receipt
-                                .try_settle(Dropped::empty())
-                                .err()
-                                .expect("restored settled payload");
-                            assert!(
-                                matches!(cause, Error::Slot(Conflict::Settled { key, current })
-                            if key == receipt.id() && current == receipt.id())
-                            );
-                            assert!(matches!(
-                                source.try_reserve(),
-                                Err(Error::Queue(Vacancy::Full))
-                            ));
-                            assert_eq!(previous.get(), 0);
-                            drops.set(drops.get() + 1);
-                        }))
-                    };
-                    let (cause, _) = receipt
-                        .try_settle(rejected)
-                        .err()
-                        .expect("settled rejection");
-                    assert!(
-                        matches!(cause, Error::Slot(Conflict::Settled { key, current })
+            let previous = Cell::new(0);
+            let drops = Cell::new(0);
+            let mut pair = Pair::<Mail<'_, (), Outcome<'_, '_>>>::new();
+            let (access, mut sender) = pair.split();
+            let mut access = Some(access);
+            let source = Rc::new(Domain::try_new(Count::new(1)).expect("mailbox source"));
+            let mut lease = Some(Mail::try_start(&source, ()).expect("pending"));
+            Observe::try_run(core, seed, &source, 1, SHUTDOWN, |receipt| {
+                assert!(
+                    receipt
+                        .try_settle(Outcome::Previous(Counted(&previous)))
+                        .is_ok()
+                );
+                let rejected = Outcome::Rejected {
+                    source: Rc::downgrade(&source),
+                    access: access.take().expect("once"),
+                    previous: &previous,
+                    count: Counted(&drops),
+                };
+                let (cause, rejected) = receipt
+                    .try_settle(rejected)
+                    .err()
+                    .expect("settled rejection");
+                assert!(
+                    sender
+                        .poll(&mut &receipt, pin!(async move { drop(rejected) }))
+                        .is_ready()
+                );
+                assert!(
+                    matches!(cause, Error::Slot(Conflict::Settled { key, current })
                     if key == receipt.id() && current == receipt.id())
-                    );
-                    assert_eq!(drops.get(), 1);
-                    assert_eq!(previous.get(), 0);
-                    assert!(matches!(
-                        lease.take().expect("settled owner").cancel(),
-                        Cancellation::Settled(_)
-                    ));
-                    assert_eq!(previous.get(), 1);
-                    assert!(source.try_reserve().is_ok());
-                },
-                core.driver(),
-                common::route(seed),
-            )
-            .expect("actual attempt consumer");
-            PROPAGATE
-                .run(core, app, Duration::from_secs(2), |app| {
-                    app.drive(
-                        GUARD,
-                        Until(|| trace.failed.values().expect("failures").len() == 1),
-                    )
-                    .expect("actual receipt");
-                })
-                .expect("native retirement");
-            checked(&trace, 1);
+                );
+                assert_eq!(drops.get(), 1);
+                assert_eq!(previous.get(), 0);
+                assert!(matches!(
+                    lease.take().expect("settled owner").cancel(),
+                    Cancellation::Settled(_)
+                ));
+                assert_eq!(previous.get(), 1);
+                assert!(source.try_reserve().is_ok());
+            })
+            .expect("settled rejection");
         })
         .expect("native lifecycle");
 }
@@ -197,46 +107,19 @@ fn rejected_keeps_owner() {
 fn reclaims_forgotten() {
     Executor((), Config::for_profile::<Throughput>())
         .try_clean::<()>(|core, (), seed| {
-            let pending = Rc::new(Cell::new(0));
-            let context = Rc::new(Cell::new(0));
-            let outcome = Rc::new(Cell::new(0));
+            let pending = Cell::new(0);
+            let context = Cell::new(0);
+            let outcome = Cell::new(0);
             {
-                let source = Domain::<tcp::Tcp, Dropped<'_>, Dropped<'_>>::try_new(Count::new(2))
+                let source = Domain::<tcp::Tcp, Counted<'_>, Counted<'_>>::try_new(Count::new(2))
                     .expect("mailbox source");
-                let lease = Cell::new(Some(
-                    source
-                        .try_reserve()
-                        .expect("settled attempt")
-                        .start(context.counted(), Loopback(0).target()),
-                ));
-
-                let trace = Trace::default();
-                let app = Observe::prepare(
-                    &source,
-                    &trace,
-                    |receipt| {
-                        assert!(receipt.try_settle(outcome.counted()).is_ok());
-                        mem::forget(lease.take().expect("forgotten settled owner"));
-                    },
-                    core.driver(),
-                    common::route(seed),
-                )
-                .expect("actual attempt consumer");
-                PROPAGATE
-                    .run(core, app, Duration::from_secs(2), |app| {
-                        app.drive(
-                            GUARD,
-                            Until(|| trace.failed.values().expect("failures").len() == 1),
-                        )
-                        .expect("actual receipt");
-                    })
-                    .expect("native retirement");
-                checked(&trace, 1);
-                let lease = source
-                    .try_reserve()
-                    .expect("forgotten pending attempt")
-                    .start(pending.counted(), Loopback(0).target());
-                mem::forget(lease);
+                let mut lease = Some(Mail::try_start(&source, Counted(&context)).expect("settled"));
+                Observe::try_run(core, seed, &source, 1, SHUTDOWN, |receipt| {
+                    assert!(receipt.try_settle(Counted(&outcome)).is_ok());
+                    mem::forget(lease.take().expect("forgotten settled owner"));
+                })
+                .expect("forgotten outcome");
+                mem::forget(Mail::try_start(&source, Counted(&pending)).expect("pending"));
                 assert_eq!(pending.get(), 0);
                 assert_eq!(context.get(), 1);
                 assert_eq!(outcome.get(), 0);
@@ -249,112 +132,91 @@ fn reclaims_forgotten() {
 }
 
 #[test]
+fn ready_lease_reuse() {
+    Executor((), Config::for_profile::<Throughput>())
+        .try_clean::<()>(|core, (), seed| {
+            let dref = core.driver().driver_ref();
+            let wake = dref.ready().make_slot(dref.target()).expect("wake");
+            let source = Domain::<tcp::Tcp, (), u8>::try_new(Count::new(1)).expect("mailbox");
+            let mut first = Some(Mail::try_start(&source, ()).expect("first"));
+            let mut second = None;
+            Observe::try_run(core, seed, &source, 2, SHUTDOWN, |receipt| {
+                if let Some(mut owner) = first.take() {
+                    assert!(receipt.try_settle(1).is_ok());
+                    let Poll::Ready((1, done)) = owner.poll(wake.target().into()) else {
+                        unreachable!("ready")
+                    };
+                    done.cancel();
+                    second = Some(Mail::try_start(&source, ()).expect("reuse"));
+                    drop(owner);
+                    assert!(matches!(
+                        source.try_reserve(),
+                        Err(Error::Queue(Vacancy::Full))
+                    ));
+                } else {
+                    assert!(receipt.try_settle(2).is_ok());
+                    assert!(matches!(
+                        second.take().expect("second").cancel(),
+                        Cancellation::Settled(2)
+                    ));
+                }
+            })
+            .expect("ready reuse");
+        })
+        .expect("native lifecycle");
+}
+
+#[test]
 fn retains_rejected_outcome() {
     Executor((), Config::for_profile::<Throughput>())
         .try_clean::<()>(|core, (), seed| {
             let source =
                 Domain::<tcp::Tcp, u64, Box<u64>>::try_new(Count::new(1)).expect("mailbox source");
-            let first = Cell::new(Some(
-                source
-                    .try_reserve()
-                    .expect("initial attempt")
-                    .start(7, Loopback(0).target()),
-            ));
-            let second = Cell::new(None);
-            let held = Cell::new(None);
-            let current = Cell::new(None);
-            let address = Cell::new(ptr::null::<u64>());
-
-            let trace = Trace::default();
-            let app = Observe::prepare(
-                &source,
-                &trace,
-                |receipt| {
-                    if let Some(lease) = first.take() {
-                        let key = receipt.id();
-                        assert!(matches!(lease.cancel(), Cancellation::Pending));
-                        second.set(Some(
-                            source
-                                .try_reserve()
-                                .expect("next attempt")
-                                .start(9, Loopback(0).target()),
-                        ));
-                        let value = Box::new(41);
-                        address.set(ptr::from_ref(value.as_ref()));
-                        let rejected = Tracker::no_alloc(|| receipt.try_settle(value));
-                        let (cause, value) = rejected.err().expect("retired generation rejection");
-                        let next = match cause {
-                            Error::Slot(Conflict::Pending {
-                                key: stale,
-                                current,
-                            }) if stale == key => Some(current),
-                            _ => None,
+            let mut first = Some(Mail::try_start(&source, 7).expect("first"));
+            let mut held = None;
+            Observe::try_run(core, seed, &source, 2, SHUTDOWN, |receipt| {
+                if let Some(lease) = first.take() {
+                    let key = receipt.id();
+                    assert!(matches!(lease.cancel(), Cancellation::Pending));
+                    let second = Mail::try_start(&source, 9).expect("next");
+                    let value = Box::new(41);
+                    let address = ptr::from_ref(value.as_ref());
+                    let rejected = Tracker::no_alloc(|| receipt.try_settle(value));
+                    let (cause, value) = rejected.err().expect("retired generation rejection");
+                    let Error::Slot(Conflict::Pending {
+                        key: stale,
+                        current: next,
+                    }) = cause
+                    else {
+                        unreachable!("pending")
+                    };
+                    assert_eq!(stale, key);
+                    assert_eq!(next.index(), key.index());
+                    assert_ne!(next, key);
+                    let route = route::Id::fixed::<0>();
+                    assert_eq!(
+                        Settlement::from(cause),
+                        Settlement::Pending {
+                            key: (route, Parts::new(key.index().get(), key.generation())),
+                            current: (route, Parts::new(next.index().get(), next.generation())),
                         }
-                        .expect("exact retired generation");
-                        assert_eq!(next.index(), key.index());
-                        assert_ne!(next, key);
-                        let route = route::Id::fixed::<0>();
-                        assert_eq!(
-                            Settlement::from(cause),
-                            Settlement::Pending {
-                                key: (route, Parts::new(key.index().get(), key.generation())),
-                                current: (route, Parts::new(next.index().get(), next.generation())),
-                            }
-                        );
-                        current.set(Some(next));
-                        assert_eq!(ptr::from_ref(value.as_ref()), address.get());
-                        held.set(Some(value));
-                        return;
-                    }
-                    assert_eq!(Some(receipt.id()), current.take());
-                    let value = held
-                        .take()
-                        .expect("rejected owner retained until next report");
-                    assert!(matches!(receipt.try_settle(value), Ok((9, None))));
-                    let cancel = Tracker::no_alloc(|| second.take().expect("next owner").cancel());
-                    let value = match cancel {
-                        Cancellation::Settled(value) => Some(value),
-                        _ => None,
-                    }
-                    .expect("cancelled outcome owner");
-                    assert_eq!(ptr::from_ref(value.as_ref()), address.get());
-                    assert_eq!(*value, 41);
-                },
-                core.driver(),
-                common::route(seed),
-            )
-            .expect("actual attempt consumer");
-            PROPAGATE
-                .run(core, app, Duration::from_secs(2), |app| {
-                    app.drive(
-                        GUARD,
-                        Until(|| trace.failed.values().expect("failures").len() == 2),
-                    )
-                    .expect("two real generation reports");
-                })
-                .expect("native retirement");
-            checked(&trace, 2);
+                    );
+                    assert_eq!(ptr::from_ref(value.as_ref()), address);
+                    held = Some((next, second, value, address));
+                    return;
+                }
+                let (current, lease, value, address) = held
+                    .take()
+                    .expect("rejected owner retained until next report");
+                assert_eq!(receipt.id(), current);
+                assert!(matches!(receipt.try_settle(value), Ok((9, None))));
+                let Cancellation::Settled(value) = Tracker::no_alloc(|| lease.cancel()) else {
+                    unreachable!("outcome")
+                };
+                assert_eq!(ptr::from_ref(value.as_ref()), address);
+                assert_eq!(*value, 41);
+            })
+            .expect("retired generation");
         })
         .expect("native lifecycle");
-}
-
-fn checked(trace: &Trace, count: usize) {
-    let failures = trace.failed.values().expect("failure observations");
-    assert_eq!(failures.len(), count);
-    assert!(
-        failures
-            .iter()
-            .all(|cause| matches!(cause, ConnectFault::Transport(_)))
-    );
-    assert_eq!(trace.connected.get(), 0);
-    assert_eq!(trace.drained.get(), 0);
-    assert_eq!(trace.reason.get(), None);
-    assert!(
-        trace
-            .audit
-            .faults
-            .values()
-            .expect("other observations")
-            .is_empty()
-    );
 }

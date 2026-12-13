@@ -222,16 +222,14 @@ impl Decode {
         close: &impl close::Request,
         audit: &Report,
     ) -> Poll<()> {
-        if input.admit(work).is_pending() {
-            return Poll::Pending;
-        }
-        if let Err(cause) = self.check(input.parts().1) {
-            audit.faults.record(client::Error::Decode(cause));
-            input.clear(self);
-            close.request(close::Directive::reconnect(close::Reason::Protocol));
-        } else {
-            input.clear(self);
-        }
-        Poll::Ready(())
+        input.admit(work).map(|()| {
+            if let Err(cause) = self.check(input.parts().1) {
+                audit.faults.record(client::Error::Decode(cause));
+                input.clear(self);
+                close.request(close::Directive::reconnect(close::Reason::Protocol));
+            } else {
+                input.clear(self);
+            }
+        })
     }
 }

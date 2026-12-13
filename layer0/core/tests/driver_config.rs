@@ -1,9 +1,9 @@
 use dope_core::io::datagram::payload::Wire as _;
 use dope_core::{driver::route::KeyTag, io::socket::install::Install};
 use dope_test::harness::Executor;
-use o3::buffer::storage::Zero;
+use o3::base::Zero;
 
-use crate::common::rt::profile::{self, Receive, StreamOnly};
+use dope_test::setup::profile::{self, Receive, StreamOnly};
 pub mod common;
 
 use std::net::SocketAddr;
@@ -26,23 +26,23 @@ use dope_core::{
 fn resolves_file_demand() {
     let claim = Claim::new(settings::Routes::EMPTY)
         .files(Files::accept(Accept::from(Slots::fixed::<112>())));
-    let result = Needs::new()
+    let config = Needs::new()
         .include(claim)
-        .and_then(|reqs| reqs.resolve::<Receive>());
-    let config = result.expect("topology resources fit the driver representation");
-    assert_eq!(config.file_slots().accept().count().get(), 112);
-    assert_eq!(config.file_slots().outbound().count().get(), 16);
-    assert_eq!(config.file_slots().capacity().count().get(), 128);
-    assert!((config.receive()) == (Receive::RECEIVE));
+        .and_then(|reqs| reqs.resolve::<Receive>())
+        .expect("file demand");
+    let files = config.file_slots();
+    assert_eq!(files.accept().count().get(), 112);
+    assert_eq!(files.outbound().count().get(), 16);
+    assert_eq!(files.capacity().count().get(), 128);
+    assert!(config.receive() == Receive::RECEIVE);
 }
 
 #[test]
-fn invalid_receive() {
+fn receive_layout() {
     use settings::Receive;
 
-    let [one, two, three, many] = [1_usize, 2, 3, 1024].map(|count| {
-        Entries::try_from(count).expect("fixture entry counts must fit their representation")
-    });
+    let [one, two, three, many] =
+        [1_usize, 2, 3, 1024].map(|count| Entries::try_from(count).expect("entry count"));
 
     assert!(
         Receive::exact(demands::Receive::new(one, transfer::Len::fixed::<4096>()))
@@ -62,39 +62,30 @@ fn invalid_receive() {
         Receive::exact(demands::Receive::new(many, transfer::Len::fixed::<0>()))
             == Err(errors::Claim::Layout(errors::Config::ReceiveBuffer(Zero)))
     );
-    assert!(matches!(
-        Receive::exact(demands::Receive::new(two, transfer::Len::fixed::<1>())),
-        Ok(layout) if layout.buffer_len() == transfer::NonZero::fixed::<1>()
-    ));
-    assert!(matches!(
-        Receive::exact(demands::Receive::new(
-            two, transfer::Len::MAX,
-        )),
-        Ok(layout) if layout.buffer_len().into_nonzero().get() as usize == transfer::MAX_BYTES
-    ));
+    for len in [transfer::Len::fixed::<1>(), transfer::Len::MAX] {
+        let layout = Receive::exact(demands::Receive::new(two, len)).expect("buffer length");
+        assert_eq!(transfer::Len::from_nonzero(layout.buffer_len()), len);
+    }
     let prefix = Receive::MIN_DATAGRAM_SLOT.into_nonzero().get() - 1;
-    assert!(
-        payload::Len::try_from(transfer::MAX_BYTES as u32)
-            == Err(payload::Error::TooLarge {
-                payload: transfer::MAX_BYTES as u32,
-                prefix,
-                actual: u64::from(prefix) + transfer::MAX_BYTES as u64,
-                maximum: transfer::MAX_BYTES as u32,
-            })
+    let maximum = transfer::MAX_BYTES as u32;
+    assert_eq!(
+        payload::Len::try_from(maximum).err(),
+        Some(payload::Error::TooLarge {
+            payload: maximum,
+            prefix,
+            actual: u64::from(prefix) + u64::from(maximum),
+            maximum,
+        })
     );
-    assert!(
-        payload::Len::try_from(0)
-            == Err(payload::Error::Empty {
-                actual: 0,
-                minimum: 1,
-            })
+    assert_eq!(
+        payload::Len::try_from(0).err(),
+        Some(payload::Error::Empty {
+            actual: 0,
+            minimum: 1,
+        })
     );
     let udp = settings::Config::for_profile::<profile::Datagram<2, 8>>();
-    assert!(
-        (udp.receive().buffer_len())
-            == (transfer::NonZero::fixed::<{ Receive::MIN_DATAGRAM_SLOT.into_nonzero().get() + 7 }>(
-            ))
-    );
+    assert_eq!(udp.receive().buffer_len().into_nonzero().get(), prefix + 8);
 }
 
 #[test]
@@ -135,20 +126,21 @@ fn physical_wire_extent() {
 fn datagram_layout() {
     use std::num::NonZero;
 
+    let prefix = settings::Receive::MIN_DATAGRAM_SLOT.into_nonzero().get() - 1;
+    let sizes = [NonZero::<u16>::MIN, NonZero::<u16>::MAX].map(|bytes| {
+        let payload = payload::Len::from(bytes);
+        let width = u32::from(bytes.get());
+        assert!(payload::Len::try_from(width) == Ok(payload));
+        (payload, prefix + width)
+    });
     for demand in [2_u32, 3, 16_385, 32_768] {
         let buffers = settings::Buffers::try_from(demand).expect("receive demand");
         assert_eq!(u32::from(buffers.into_nonzero().get()), demand);
-        for bytes in [NonZero::<u16>::MIN, NonZero::<u16>::MAX] {
-            let payload = payload::Len::from(bytes);
-            assert!(payload::Len::try_from(u32::from(bytes.get())) == Ok(payload));
-            let len = settings::Receive::MIN_DATAGRAM_SLOT.into_nonzero().get()
-                + u32::from(bytes.get())
-                - 1;
-            let datagram = settings::Datagram::new(buffers, payload);
-            let receive = datagram.receive();
+        for (payload, len) in sizes {
+            let receive = settings::Datagram::new(buffers, payload).receive();
             let claim = demands::Receive::from(receive);
             assert!(settings::Receive::exact(claim) == Ok(receive));
-            assert_eq!(receive.buffer_len().into_nonzero().get(), len,);
+            assert_eq!(receive.buffer_len().into_nonzero().get(), len);
         }
     }
     for actual in [0, 1, 32_769, u32::MAX] {
@@ -206,12 +198,14 @@ fn failed_merge_is_atomic() {
             .files(Files::accept(Accept::from(Slots::fixed::<1>())))
             .schedule(settings::Schedule::new(Slots::MAX, Slots::ZERO)),
     );
-    let error = (result).err().expect("late scheduler overflow");
     let sum = Slots::fixed::<1>()
         .checked_add(Slots::MAX)
         .err()
-        .map(errors::Claim::SchedulerReadyOverflow);
-    assert!(sum == Some(error));
+        .expect("overflow");
+    assert_eq!(
+        result.err(),
+        Some(errors::Claim::SchedulerReadyOverflow(sum))
+    );
 
     assert!(
         claims

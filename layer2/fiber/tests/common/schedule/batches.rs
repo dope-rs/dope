@@ -3,18 +3,14 @@
 use std::{cell::Cell, task::Poll};
 
 use dope::core::driver::schedule::ready::wake;
-use dope::core::executor::task::{
-    Fiber,
-    context::PollCall,
-    wait::{self, Waiter},
-};
+use dope_fiber::task::{Fiber, context::PollCall, wait, wait::Waiter};
 
 pub struct FanIn<'cells, 'd, const N: usize> {
     pub(crate) index: usize,
     pub(crate) first: usize,
     pub(crate) polls: &'cells Cell<Option<usize>>,
     pub(crate) ready: &'cells Cell<bool>,
-    pub(crate) wakes: &'cells Cell<Vec<wake::Waker<'d>>>,
+    pub(crate) wakes: &'cells Cell<Vec<wake::Address<'d>>>,
 }
 
 impl<'d, const N: usize> Fiber<'d> for FanIn<'_, 'd, N> {

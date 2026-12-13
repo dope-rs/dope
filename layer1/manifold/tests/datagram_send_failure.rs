@@ -19,9 +19,9 @@ use {
         send::Outcome,
     },
     dope_test::{
-        fibers,
         harness::signals::{Gate, Progress as _},
         reclaim::Reports,
+        turn,
     },
     std::{cell::Cell, net, rc::Rc, time::Duration},
 };
@@ -64,14 +64,8 @@ fn settles_exact_owner() {
                     handler::State::Failing(FailingSend {
                         addr,
                         pending: expected.clone().into(),
-                        active: Owners {
-                            queued: None,
-                            flight: None,
-                        },
-                        prior: Owners {
-                            queued: None,
-                            flight: None,
-                        },
+                        active: Owners::default(),
+                        prior: Owners::default(),
                         accepted: None,
                         settled: settled.clone(),
                         received: received.clone(),
@@ -117,7 +111,7 @@ fn settles_exact_owner() {
                 },
                 Duration::from_secs(2),
                 |app| {
-                    let progress = fibers::TEST.try_wait(app, &settled, 3);
+                    let progress = turn::TEST.try_wait(app, &settled, 3);
                     assert_eq!(errors.take(), []);
                     assert_eq!(
                         rejected.get(),

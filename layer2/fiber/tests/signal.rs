@@ -1,56 +1,46 @@
-use o3::base::Either;
-use std::{convert::Infallible, task::Poll};
+use std::{convert::Infallible, ops::ControlFlow};
 
 use dope::core::{
     dope_sys::thread::signal::Source,
-    driver::{life::domain::Place, settings::Config},
+    driver::settings::Config,
     executor::{
-        self,
         session::PROPAGATE,
-        task::{PollFn, Race, Ready, batch},
+        signal::{self, Signal},
     },
-    signal::{self, Signal},
 };
-use dope_test::reclaim::Events;
+use dope_fiber::{
+    session::Drive as _,
+    task::{Race, Ready, batch},
+};
+use dope_test::harness::{Executor, scenario::Signal::Terminate};
+use o3::base::Either;
 
 pub mod common;
-use common::runtime::profile::Tasks;
-
-fn terminate() {
-    // SAFETY: this single-threaded executable owns its SIGTERM receiver.
-    assert_eq!(unsafe { libc::kill(libc::getpid(), libc::SIGTERM) }, 0);
-}
+use common::{poll::Yield, runtime::profile::Tasks};
 
 fn main() {
     for phase in 0..4 {
         Source::scope(|source| {
             let mut signal = Signal::new(source);
             for round in 0..2 {
-                let mut reports = Events::default();
-                let result = executor::Build::try_build(
-                    &mut signal,
-                    Config::for_profile::<Tasks>(),
-                    &mut Place::default(),
-                )
-                .map_err(|error| format!("{:?}", error.kind()))
-                .expect("signal registration")
-                .run(
-                    (),
-                    (),
-                    |(), _, scope, _: &mut (), _| {
+                Executor(&mut signal, Config::for_profile::<Tasks>())
+                    .try_clean::<()>(|scope, (), _| {
                         if round == 0 && phase != 0 {
                             PROPAGATE
                                 .run(scope, (), (), |app| {
-                                    terminate();
+                                    Terminate.try_send().expect("deliver SIGTERM");
                                     if phase == 1 {
                                         let _request = app.run(()).expect("ordinary shutdown");
                                     } else if phase == 3 {
-                                        app.drive((), Ready::new(())).expect("completed root");
+                                        assert!(matches!(
+                                            app.drive_until((), app.bind(Ready::new(()))),
+                                            Ok(ControlFlow::Break(()))
+                                        ));
                                     }
                                 })
                                 .expect("earlier application");
                         }
-                        PROPAGATE
+                        let value = PROPAGATE
                             .run(scope, (), (), |app| {
                                 signal::App::with(app, |mut app, mut signal| {
                                     let root = dope_fiber::fiber!('_ => async move {
@@ -59,7 +49,7 @@ fn main() {
                                                 Race::new(&mut signal, Ready::new(())).await,
                                                 Either::Right(())
                                             ));
-                                            terminate();
+                                            Terminate.try_send().expect("deliver SIGTERM");
                                         }
                                         let mut pool = batch::Pool::<1>::acquire()
                                             .await
@@ -70,31 +60,15 @@ fn main() {
                                             .next()
                                             .expect("signal output")
                                             .expect("termination read");
-                                        let mut yielded = false;
-                                        PollFn::new(|context| {
-                                            if yielded {
-                                                Poll::Ready(())
-                                            } else {
-                                                yielded = true;
-                                                context.wake();
-                                                Poll::Pending
-                                            }
-                                        }).await;
+                                        Yield::new().await;
                                         42
                                     });
                                     app.drive((), root).expect("cleanup drive")
                                 })
                             })
-                            .map(|value| assert_eq!(value, 42))
                             .expect("signal application");
-                    },
-                    &mut reports,
-                );
-                if let Some(event) = reports.0.first() {
-                    panic!("reclaimed: {event:?}");
-                }
-                result
-                    .map_err(|error| format!("{:?}", error.cause()))
+                        assert_eq!(value, 42);
+                    })
                     .expect("generation");
                 assert!(matches!(signal.result(), Some(Ok(()))));
             }

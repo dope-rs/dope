@@ -1,13 +1,8 @@
 use crate::network::conn::pool::change;
-use dope_core::driver::{
-    self,
-    route::{Identity, lease},
-};
+use dope_core::driver::{self, route::Identity};
 use dope_net::{Transport, link::egress};
-use o3::{
-    base::{cell::region, time::Positive},
-    buffer::resident,
-};
+use o3::base::time::Positive;
+use topology::plan::Grant;
 
 use crate::{
     Pooled,
@@ -26,9 +21,7 @@ use crate::{
     service::{self, discover, health, sync},
 };
 
-pub(crate) mod cycle;
 pub mod topology;
-pub(crate) mod work;
 
 type Preparation<'w, 'd, ID, N, E, R, I, const ENDPOINTS: usize, F, X, H> =
     Result<Pooled<'w, 'd, ID, N, E, R, I, ENDPOINTS, F, X, H>, creation::Error>;
@@ -42,8 +35,10 @@ pub struct Config<W, G> {
     grant: G,
 }
 
-impl<'d, W, O, P: resident::Payer, A, B> Config<W, (O, region::Seed<'d, (P, ())>, &'d mut (A, B))> {
-    fn prepare<'w, N, R, I, E, const ENDPOINTS: usize, F, X, S, H, ID>(
+impl<'d, W, ID: Identity + 'd, A: origin::Policy, B>
+    Config<W, (Grant<'d, ID, A>, &'d mut (A::Domains, B))>
+{
+    fn prepare<'w, N, R, I, E, const ENDPOINTS: usize, F, X, S, H>(
         self,
         limits: ingress::Plan<S>,
         (failure, app): (H, N),
@@ -56,11 +51,9 @@ impl<'d, W, O, P: resident::Payer, A, B> Config<W, (O, region::Seed<'d, (P, ())>
     ) -> Preparation<'w, 'd, ID, N, E, R, I, ENDPOINTS, F, X, H>
     where
         'd: 'w,
-        ID: Identity<Path = P> + 'd,
         N: session::Parser<'w, 'd, E::Wire, ID>,
         <N::Codec as codec::Codec>::Staging: staging::Seal<Domains = B>,
-        S: ingress::Source<'d, ID>,
-        S::Authority: origin::Policy<Domains = A, Seed<'d, P> = O>,
+        S: ingress::Source<'d, ID, Authority = A>,
         E: env::Spec,
         E::Wire: wire::Spec + 'd,
         I: Eq,
@@ -75,17 +68,25 @@ impl<'d, W, O, P: resident::Payer, A, B> Config<W, (O, region::Seed<'d, (P, ())>
             wire,
             egress,
             ttl,
-            grant: (origin, leaf, domains),
+            grant:
+                (
+                    Grant {
+                        origin,
+                        route,
+                        stage,
+                        members,
+                    },
+                    domains,
+                ),
         } = self;
         let cap = caps.primary();
         let opts = <E::Transport as Transport>::options(Default::default());
-        let mut ctl =
-            service::Pool::try_new(cap, retry, opts, feedback).map_err(creation::Error::Pool)?;
+        let mut ctl = service::Pool::try_new(cap, retry, opts, feedback, members)
+            .map_err(creation::Error::Pool)?;
         if let Some(set) = snapshot {
             ctl.try_sync(&mut set.into(), cap.into())
                 .map_err(creation::Error::Service)?;
         }
-        let (route, stage) = lease::Claim::new(leaf);
         let ingress = match staging::Storage::try_new::<ID, S, _, _>(
             app.codec(),
             limits,

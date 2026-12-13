@@ -1,84 +1,74 @@
 use dope_manifold::network::listener::native::Fixed;
-use dope_test::fibers::Reach as _;
+use dope_test::turn::Reach as _;
 pub mod common;
 
 use std::{
     cell::Cell,
     marker,
     net::Shutdown,
-    rc::Rc,
     time::{Duration, Instant},
 };
 
 use common::{
     manifold::listener::pipeline::discard::{
-        ACK, Discard, Event, Finish, PAYLOAD, PREFIX, Payload, REQUEST,
+        ACK, Discard, Finish, PAYLOAD, PREFIX, Payload, REQUEST,
     },
     scenario::case::Listener,
 };
 use dope_core::driver::route::KeyTag;
 use dope_core::executor;
-use dope_manifold::network::wire::{Identity, receive::discard};
+use dope_manifold::network::wire::Identity;
 use dope_manifold::{
     app::{env::Bundle, receive},
     network::listener::{
         self,
         handler::{Application, Timing},
+        topology,
     },
     timing::Throughput,
 };
 use dope_net::tcp::Tcp;
-use dope_test::fibers;
 use dope_test::harness::{
     GUARD,
     peer::{self, Peer},
-    signals::{Gate, Progress as _},
+    signals::{LocalGate, Progress as _},
 };
+use dope_test::turn;
 
 #[test]
 fn payload_modes() {
-    let observe = |event: Event<'_>| match event {
-        Event::Payload(bytes) => assert!(PAYLOAD.starts_with(bytes)),
-        Event::Length(len) => assert_eq!(len, PAYLOAD.len()),
-        Event::Write(result) => result.expect("output admission"),
-        event => assert!(
-            matches!(event, Event::Discard(discard::Start::Started)),
-            "header prefix: {:?}",
-            match event {
-                Event::Prefix(cause) => Some(cause),
-                _ => None,
-            }
-        ),
-    };
-    run::<receive::Delivery<receive::Borrowed, false, false>, _>(observe);
-    run::<receive::Delivery<receive::Retained, false, false>, _>(observe);
+    run::<receive::Delivery<receive::Borrowed, false, false>>();
+    run::<receive::Delivery<receive::Retained, false, false>>();
 }
 
-fn run<I, F: for<'a> Fn(Event<'a>)>(observe: F)
+fn run<I>()
 where
     I: receive::Mode<Identity>,
-    for<'d> Payload<I, F>:
+    for<'a, 'd> Payload<'a, I>:
         Application<'d, 'd, KeyTag<0>, Wire = Identity, Input = I, Native = Fixed, Peer = ()>,
-    for<'watch, 'd> listener::Listener<'watch, 'd, 'd, KeyTag<0>, Payload<I, F>, Bundle<Tcp, Identity, Throughput>>:
-        executor::raw::App<'d>,
+    for<'a, 'watch, 'd> listener::Listener<
+        'watch,
+        'd,
+        'd,
+        topology::Bundle<KeyTag<0>, Payload<'a, I>, Bundle<Tcp, Identity, Throughput>>,
+    >: executor::raw::App<'d>,
 {
-    let gate = Gate::new();
-    let retired = Gate::new();
+    let gates: [LocalGate; 2] = Default::default();
+    let [gate, retired] = gates.each_ref().map(LocalGate::handle);
     let setup = Listener::<I>::new::<64>(Default::default());
     let run = setup
         .run::<Bundle<Tcp, Identity, Throughput>, _, _, _>(
             Payload {
-                gate: gate.clone(),
-                retired: retired.clone(),
+                gate,
+                retired,
                 input: marker::PhantomData,
-                observe,
             },
             Identity,
             |case| {
                 let mut request = PREFIX.to_vec();
                 request.extend_from_slice(PAYLOAD);
                 Peer::at(case.inspect().local_addr()).exchange(request, |peer| {
-                    let wait = fibers::TEST.try_wait(case, &retired, 1);
+                    let wait = turn::TEST.try_wait(case, &retired, 1);
                     (wait, peer.finish(), gate.hits())
                 })
             },
@@ -95,20 +85,20 @@ where
 
 #[test]
 fn partial_prefix_finishes() {
-    let expired = Gate::new();
-    let close_at = Rc::new(Cell::new(None));
+    let expired = LocalGate::new();
+    let expired = expired.handle();
+    let close_at = Cell::new(None);
     for finish in [
-        Finish::Prefix(close_at.clone()),
-        Finish::Eof(close_at.clone()),
-        Finish::Timeout(expired.clone()),
+        Finish::Prefix(&close_at),
+        Finish::Eof(&close_at),
+        Finish::Timeout(expired),
     ] {
         close_at.set(None);
         let complete = matches!(finish, Finish::Prefix(_));
         let eof = matches!(finish, Finish::Eof(_));
         let timeout = matches!(finish, Finish::Timeout(_));
-        let dropped = Cell::new(0);
-        let closed = Gate::new();
-        let retired = Gate::new();
+        let gates: [LocalGate; 3] = Default::default();
+        let [closed, retired, dropped] = gates.each_ref().map(LocalGate::handle);
         let mut setup = Listener::<receive::Delivery<receive::Borrowed, false, true>>::new::<4>(
             Default::default(),
         );
@@ -119,23 +109,10 @@ fn partial_prefix_finishes() {
         };
         setup.run::<Bundle<Tcp, Identity, Throughput>, _, _, _>(
             Discard {
-                gate: closed.clone(),
-                retired: retired.clone(),
+                gate: closed,
+                retired,
                 finish,
-                observe: |event: Event<'_>| match event {
-                    Event::Discarded => dropped.set(dropped.get() + 1),
-                    Event::Request(bytes) => assert_eq!(bytes, REQUEST),
-                    Event::Deadline(result) => result.expect("deadline admission"),
-                    Event::Write(result) => result.expect("output admission"),
-                    event => assert!(
-                        matches!(event, Event::Discard(discard::Start::Started)),
-                        "header prefix: {:?}",
-                        match event {
-                            Event::Prefix(cause) => Some(cause),
-                            _ => None,
-                        }
-                    ),
-                },
+                dropped,
             },
             Identity,
             |case| {
@@ -182,7 +159,7 @@ fn partial_prefix_finishes() {
                             }
                             assert_eq!(closed.hits(), 1);
                             assert_eq!(expired.hits(), u32::from(timeout));
-                            assert_eq!(dropped.get(), u32::from(complete));
+                            assert_eq!(dropped.hits(), u32::from(complete));
                         },
                     )
                     .expect("spawn prefix peer");

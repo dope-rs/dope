@@ -19,7 +19,7 @@ impl option::Cursor for Cursor<'_> {
         let kind = self.next;
         let step = match self.rest.pop_first() {
             Some(next) => {
-                self.next = next;
+                self.next = next.into();
                 ops::ControlFlow::Continue(kind)
             }
             None => ops::ControlFlow::Break(kind),

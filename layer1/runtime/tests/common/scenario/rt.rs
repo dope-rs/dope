@@ -1,4 +1,7 @@
 use dope_core::driver::settings;
+use dope_runtime::shutdown;
+use dope_test::harness::Executor;
+use o3::base::Either;
 
 pub const THROUGHPUT: settings::Config = settings::Config::for_profile::<Profile>();
 pub const QUIC: settings::Config = settings::Config::new(
@@ -8,6 +11,20 @@ pub const QUIC: settings::Config = settings::Config::new(
     settings::Datagram::fixed::<2, 8>().receive(),
     settings::Progress::Prompt,
 );
+
+type Failure = Either<shutdown::CreateError, shutdown::FireError>;
+
+pub trait Shutdown: Sized {
+    fn try_stopped(config: settings::Config) -> Result<Self, Failure>;
+}
+
+impl Shutdown for Executor<shutdown::Source> {
+    fn try_stopped(config: settings::Config) -> Result<Self, Failure> {
+        let (source, trigger) = shutdown::Pair::new()?.split();
+        trigger.fire().map_err(Either::Right)?;
+        Ok(Executor(source, config))
+    }
+}
 
 struct Profile;
 

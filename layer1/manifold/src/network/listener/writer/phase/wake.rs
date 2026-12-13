@@ -1,12 +1,16 @@
 use crate::client::conn::Transmit;
 use crate::network::conn::Cause;
+use crate::network::listener::sealed::{acknowledge, release_body};
 use crate::network::listener::{Send, handler::events::Sent as _};
 use crate::network::{
     conn::{
         egress::{self, storage},
         event,
         pool::send::sealed,
-        slot::transmit::{self, graceful, outcome},
+        slot::{
+            transmit::{self, graceful, outcome},
+            types::Access as _,
+        },
     },
     listener::{
         self, conn, handler,
@@ -14,7 +18,6 @@ use crate::network::{
     },
 };
 use dope_core::driver::{self, route::Identity};
-use o3::depot::arena::pool::recycle;
 use std::{ops::ControlFlow, pin};
 
 #[derive(Clone, Copy)]
@@ -30,14 +33,15 @@ impl Wake {
         mut app: pin::Pin<&mut A>,
         app_conn: &mut A::Conn,
         mut scope: listener::Context<'scope, 'w, 'd, ID, A>,
-        slots: &recycle::Store<storage::Entry<'d, { listener::IOV_CAP }>>,
+        slots: &storage::Flights<'d, ID, { listener::IOV_CAP }>,
         driver: &mut driver::Local<'d>,
     ) -> Option<flow::Flow>
     where
         ID: Identity + 'd,
         A: handler::Application<'w, 'd, ID>,
     {
-        let key = scope.egress.native.source.key();
+        let fields = scope.egress.native.source.fields();
+        let key = fields.key;
         let result = 'send: {
             let flow = match self {
                 Self::Maintenance(flow) => {
@@ -57,7 +61,7 @@ impl Wake {
                             driver.driver_ref().clock().now(),
                         );
                     }
-                    if scope.egress.native.source.io().is_closing() {
+                    if fields.engine.is_closing() {
                         break 'send Ok(None);
                     }
                     flow::current(
@@ -71,9 +75,12 @@ impl Wake {
             let inflight = match flow {
                 flow::Flow::Inflight => return Some(flow),
                 flow::Flow::Done => break 'send Ok(Some(flow)),
-                flow::Flow::Plain => {
-                    memory::raw::DirectSlot::resume(&mut scope.egress.native, driver).is_break()
-                }
+                flow::Flow::Plain => memory::DirectSlot::resume(
+                    &mut scope.egress.native,
+                    scope.egress.writes,
+                    driver,
+                )
+                .is_break(),
                 flow::Flow::Stalled | flow::Flow::Held | flow::Flow::Clear => {
                     let from = scope.egress.native.state.send.source();
                     let progress = graceful::flush::<false, _, _>(
@@ -109,18 +116,18 @@ impl Wake {
                     let done = match sealed::submit_queue(
                         scope.egress.native.source,
                         &mut scope.egress.native.state.send.descriptor,
-                        scope.egress.queue,
+                        (scope.egress.queue, &scope.egress.writes.headers),
                         slots,
                         scope.egress.native.slots,
                         driver,
                     ) {
                         ControlFlow::Break(done) => done,
-                        ControlFlow::Continue((head, bytes)) => {
-                            listener::raw::acknowledge(
+                        ControlFlow::Continue(bytes) => {
+                            acknowledge(
                                 app.as_mut(),
                                 key,
                                 scope.egress.queue,
-                                (head, bytes),
+                                bytes,
                                 &scope.egress.writes.headers,
                                 driver,
                             );
@@ -146,6 +153,9 @@ impl Wake {
                         transmit::Attempt::Rejected(failure, _) => {
                             Err(conn::Transmit::Send(Transmit::Rejected(failure)))
                         }
+                        transmit::Attempt::Invalid(error) => {
+                            Err(conn::Transmit::Send(Transmit::Invalid(error)))
+                        }
                     };
                 }
             };
@@ -162,13 +172,12 @@ impl Wake {
         let result = match result {
             Ok(result) => result,
             Err(failure) => {
-                let (kind, body) = scope
-                    .egress
-                    .native
-                    .state
-                    .send
-                    .retire(Some(failure), scope.egress.writes);
-                listener::raw::release_body(app.as_mut(), key, body, kind);
+                let (kind, body) = scope.egress.native.state.send.retire(
+                    Some(failure),
+                    scope.egress.writes,
+                    driver.state_token(),
+                );
+                release_body(app.as_mut(), key, body, kind);
                 None
             }
         };
@@ -182,14 +191,15 @@ impl Wake {
         match result {
             Some(flow::Flow::Done) => {
                 phase::cancel_send(&mut scope.schedule, scope.egress.native.source);
-                let (kind, body) = memory::raw::DirectSlot::release::<_, false>(
+                let (kind, body) = memory::DirectSlot::release(
                     &mut scope.egress.native.state.send,
                     scope.egress.writes,
                     handler::Disposition::Sent,
+                    driver.state_token(),
                 );
-                listener::raw::release_body(app.as_mut(), key, body, kind);
+                release_body(app.as_mut(), key, body, kind);
                 if let Some(work) = Send::<ID, A>::select(app_conn) {
-                    Send::<ID, A>::resume(work, app, app_conn, scope, driver);
+                    Send::<ID, A>::resume(work, app, scope, driver);
                 }
                 None
             }

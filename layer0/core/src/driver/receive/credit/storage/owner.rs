@@ -1,13 +1,13 @@
-use std::{marker, num, ops, ptr};
+use std::{marker, num, ops};
 
-use o3::{alloc, alloc::tail, base::marker::ThreadBound, depot::arena::linked::chain};
+use o3::{alloc, alloc::tail, base::marker::ThreadBound, depot::arena::linked::chain, mem};
 
 use crate::{
     driver,
     driver::{
         receive::{
             credit,
-            credit::{sealed::groups, storage, storage::Entry},
+            credit::{storage, storage::Entry},
         },
         route::table::conn,
         schedule::ready,
@@ -18,8 +18,8 @@ use crate::{
 /// Owner of exact reusable linear retention groups.
 pub struct Owner<T: Copy, S: Copy, C> {
     context: C,
-    groups: chain::List<storage::Group<C>, Entry<T, S, C>>,
-    thread: marker::PhantomData<ThreadBound>,
+    groups: chain::List<tail::raw::Block<credit::Header<S>, Entry<S>>>,
+    thread: marker::PhantomData<(ThreadBound, storage::Invariant<T, C>)>,
 }
 
 impl<T: Copy, S: Copy, C> Owner<T, S, C> {
@@ -39,46 +39,50 @@ impl<T: Copy, S: Copy, C> Owner<T, S, C> {
         &self,
         capacity: num::NonZero<u32>,
     ) -> Result<storage::Slots<'_, T, S, C>, alloc::Error> {
+        Ok(storage::Slots {
+            block: self.try_block(capacity)?,
+            context: &self.context,
+            invariant: marker::PhantomData,
+        })
+    }
+
+    fn try_block(&self, capacity: num::NonZero<u32>) -> Result<credit::Block<'_, S>, alloc::Error> {
         let count = capacity.get() as usize;
-        let mut selected: Option<tail::raw::View<'_, _, _>> = None;
+        let mut selected: Option<(usize, credit::Block<'_, S>)> = None;
         for raw in self.groups.iter() {
-            if !raw.header().value.available.get() || raw.len() < count {
+            if !raw.header().value.available.get() {
                 continue;
             }
-            if selected.is_none_or(|current| raw.len() < current.len()) {
-                selected = Some(raw);
+            let Some(block) = tail::raw::Portion::try_new(raw, capacity) else {
+                continue;
+            };
+            let len = raw.len();
+            if selected.as_ref().is_none_or(|other| len < other.0) {
+                selected = Some((len, block));
             }
-            if raw.len() == count {
+            if len / 2 < count {
                 break;
             }
         }
-        if let Some(block) = selected {
-            let slots = storage::Slots { block, capacity };
+        if let Some((_, block)) = selected {
             let group = &block.header().value;
             group.available.set(false);
-            group.context.set(ptr::NonNull::from(&self.context));
-            for entry in groups::entries(&slots) {
+            for entry in block.as_slice() {
                 entry.state.set(storage::State::Idle);
             }
             group.attachment.set(storage::Attachment::Active);
-            return Ok(slots);
+            return Ok(block);
         }
         let extent = count.checked_next_power_of_two().ok_or(alloc::Overflow)?;
         let memory = tail::Plan::try_new(extent)?.try_allocate()?;
-        let mut fill = memory.fill(chain::Node::new(storage::Group::new(&self.context)));
+        let mut fill = memory.fill(credit::Header::new(storage::Group::new()));
         let block = loop {
             fill = match fill.next() {
-                ops::ControlFlow::Continue(vacant) => {
-                    let entry = Entry::new(&vacant.header().value);
-                    vacant.insert(entry)
-                }
+                ops::ControlFlow::Continue(vacant) => vacant.insert(Entry::new()),
                 ops::ControlFlow::Break(block) => break block,
             };
         };
-        Ok(storage::Slots {
-            block: self.groups.push(block),
-            capacity,
-        })
+        tail::raw::Portion::try_new(self.groups.push(block), capacity).ok_or(alloc::Error::Overflow)
     }
 }
 
@@ -91,9 +95,15 @@ impl Owner<ready::Stored, credit::Wake, ready::Arena> {
         &'d self,
         cap: conn::Capacity,
         driver: driver::Invariant<'d>,
-    ) -> Result<credit::Storage<'d>, alloc::Error> {
-        let entries = self.try_slots(cap.count())?;
-        Ok(credit::Storage { entries, driver })
+    ) -> Result<mem::Lease<credit::Storage<'d>>, alloc::Error> {
+        let block = self.try_block(cap.count())?;
+        Ok(mem::Lease::new(
+            credit::Storage {
+                context: &self.context,
+                driver,
+            },
+            block,
+        ))
     }
 }
 

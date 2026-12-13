@@ -1,20 +1,21 @@
-use std::{marker::PhantomData, num::NonZero};
+use std::{marker::PhantomData, ops::ControlFlow};
 
-use dope_core::io::transfer;
-use o3::{
-    base::num::bounded,
-    buffer::{self, resident, storage::provided, write::consume::scope::Error},
+use o3::buffer::{
+    self, hold, resident,
+    storage::{self, provided},
+    write::consume::scope::Error,
 };
 
 use crate::network::wire::{
     self,
-    receive::{self, Chunk, mode::Disabled, scoped::Pending},
+    receive::{Billed, Chunk, Cursor as _, mode::Disabled, scoped::Pending},
 };
+
+type Input<'w, 'd, W, P> = Billed<'w, 'd, W, provided::raw::Paid<P>>;
 
 /// An exclusive loan of one admitted, contiguous head.
 pub struct Head<'s, 'w, 'd: 'w, W: wire::Spec + 'w, P: resident::Payer + 'w> {
-    chunk: &'s mut Chunk<'w, 'd, W, provided::raw::Paid<P>, Disabled>,
-    len: transfer::NonZero,
+    head: hold::raw::Selected<'s, Input<'w, 'd, W, P>>,
     budget: &'s resident::Budget<'d, P>,
     pending: Pending<'s>,
 }
@@ -24,17 +25,19 @@ impl<'s, 'w, 'd, W: wire::Spec + 'w, P: resident::Payer + 'w> Head<'s, 'w, 'd, W
         chunk: &'s mut Chunk<'w, 'd, W, provided::raw::Paid<P>, Disabled>,
         budget: &'s resident::Budget<'d, P>,
     ) -> Result<Option<Self>, Error> {
-        use receive::raw::Cursor as _;
-        Ok(chunk.head_len()?.map(|len| Self {
-            chunk,
-            len,
+        Ok(chunk.inner.0.select()?.map(|head| Self {
+            head,
             budget,
             pending: Pending(PhantomData),
         }))
     }
 
-    pub fn input(&self) -> &Chunk<'w, 'd, W, provided::raw::Paid<P>, Disabled> {
-        self.chunk
+    pub fn input(&self) -> &Input<'w, 'd, W, P> {
+        self.head.source()
+    }
+
+    pub fn view(&self) -> storage::NonEmpty<buffer::View<'_, Input<'w, 'd, W, P>>> {
+        self.head.view()
     }
 
     pub const fn budget(&self) -> &'s resident::Budget<'d, P> {
@@ -50,33 +53,15 @@ impl<'s, 'w, 'd, W: wire::Spec + 'w, P: resident::Payer + 'w> Head<'s, 'w, 'd, W
     }
 
     pub fn finish(self) -> Result<Option<Self>, Error> {
-        use receive::raw::Cursor as _;
-        Ok(self.chunk.successor()?.map(|len| Self { len, ..self }))
+        let head = self.head.into_inner().successor()?;
+        Ok(head.map(|head| Self { head, ..self }))
     }
 
     pub fn consume_max(self, count: usize) -> Result<Option<Self>, Error> {
-        let len = self.len.into_nonzero().get() as usize;
-        if count >= len {
-            return self.finish();
-        }
-        let Some(used) = NonZero::new(count) else {
-            return Ok(Some(self));
+        let head = match self.head.consume_max(count) {
+            ControlFlow::Continue(head) => Some(head),
+            ControlFlow::Break(source) => source.successor()?,
         };
-        // SAFETY: both positive counts fit the admitted length of this unchanged head.
-        let (prefix, left) = unsafe {
-            let used = NonZero::new_unchecked(used.get() as u32);
-            (
-                buffer::raw::Input::from(&mut *self.chunk)
-                    .prefix::<{ transfer::MAX_BYTES as u32 }>(0, used),
-                bounded::raw::NonZeroU32::<1, { transfer::MAX_BYTES as u32 }>::from_proven(
-                    NonZero::new_unchecked((len - count) as u32),
-                ),
-            )
-        };
-        prefix.commit();
-        Ok(Some(Self {
-            len: transfer::NonZero::from_bound(left),
-            ..self
-        }))
+        Ok(head.map(|head| Self { head, ..self }))
     }
 }

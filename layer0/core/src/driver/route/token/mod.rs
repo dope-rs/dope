@@ -18,9 +18,9 @@ const fn metadata(route: Route, kind: kind::Code, slot: SlotIndex) -> u64 {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(C)]
 pub struct Token {
-    pub(super) epoch: num::NonZero<u64>,
-    pub(super) thread: ThreadBound,
-    pub(super) meta: u64,
+    epoch: num::NonZero<u64>,
+    thread: ThreadBound,
+    meta: u64,
 }
 
 impl hash::Hash for Token {
@@ -31,6 +31,23 @@ impl hash::Hash for Token {
 }
 
 impl Token {
+    pub(crate) const fn words(self, state: u64) -> [u64; 2] {
+        let meta = (self.meta & !route::AUX_MASK) | (state & route::AUX_MASK);
+        [self.epoch.get(), meta]
+    }
+
+    pub(crate) const fn from_words(
+        epoch: num::NonZero<u64>,
+        meta: u64,
+        thread: ThreadBound,
+    ) -> Self {
+        Self {
+            epoch,
+            thread,
+            meta: meta & !route::AUX_MASK,
+        }
+    }
+
     pub(crate) const fn from_flight(
         epoch: route::Epoch,
         slot: indices::SlotIndex,
@@ -109,6 +126,12 @@ impl<'d, Tag> Brand<'d, Tag> {
 }
 
 const _: () = {
+    assert!(
+        mem::size_of::<Option<route::Target<'_, route::KeyTag<1>>>>() == mem::size_of::<Token>()
+    );
+    assert!(
+        mem::align_of::<Option<route::Target<'_, route::KeyTag<1>>>>() == mem::align_of::<Token>()
+    );
     assert!(mem::size_of::<Token>() == 2 * mem::size_of::<u64>());
     assert!(mem::size_of::<Option<Token>>() == mem::size_of::<Token>());
 };

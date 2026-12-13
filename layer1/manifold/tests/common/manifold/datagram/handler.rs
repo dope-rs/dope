@@ -8,19 +8,20 @@ use {
         },
         expected,
         owners::{Event, FailingSend, Sequence},
+        receive,
     },
     dope_core::{
         dope_sys::io::reactor::event::Report,
         driver::{
             self,
             life::{self, finish},
-            route::{self, KeyTag, Tag, kind},
+            route::{self, KeyTag, kind},
             schedule::{self, app, clock},
             settings,
         },
-        executor,
+        executor::{self, session::Permit},
         io::{
-            datagram::{self, ReceiveError},
+            datagram::{ReceiveError, payload},
             event::Dispatch,
         },
         topology::lending,
@@ -75,7 +76,7 @@ pub enum State<'a, 'd, const ID: u8 = 0> {
 #[pin_project::pin_project]
 pub struct Handler<'a, 'd, const ID: u8 = 0> {
     #[pin]
-    socket: socket::raw::State<'d, KeyTag<ID>, Vec<u8>>,
+    socket: socket::State<'d, KeyTag<ID>, Vec<u8>>,
     state: State<'a, 'd, ID>,
     errors: &'a Cell<Vec<Error>>,
 }
@@ -123,21 +124,25 @@ impl<'d, const ID: u8> executor::raw::Layout<'d> for Handler<'_, 'd, ID> {
     type ParkPlan = ();
 }
 
-// SAFETY: the socket remains pinned until terminal completion or native quiescence.
-unsafe impl<'d, const ID: u8> lending::raw::Resume<'d> for Handler<'_, 'd, ID> {}
+impl<'d, const ID: u8> lending::Resume<'d> for Handler<'_, 'd, ID> {}
 
 // SAFETY: this root owns the exact socket and its submitted storage through finish.
 unsafe impl<'d, const ID: u8> executor::raw::App<'d> for Handler<'_, 'd, ID> {
+    type Access = ();
     const ROUTES: settings::Routes = settings::Routes::singleton::<KeyTag<ID>>();
     const WAKE_ROUTES: settings::Routes = Self::ROUTES;
     const PARK: bool = true;
 
-    fn dispatch<'event>(
+    fn dispatch<'event, 'i>(
         owner: Pin<&mut Self>,
         event: Dispatch<'event, 'd, Self::Scope>,
         _: schedule::Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
-    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
+        _: Permit<'i, 'd>,
+    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>>
+    where
+        Self: 'i,
+    {
         let mut this = owner.project();
         match this.socket.as_mut().receive().dispatch(event, driver) {
             socket::Event::Receive(packet) => {
@@ -161,19 +166,16 @@ unsafe impl<'d, const ID: u8> executor::raw::App<'d> for Handler<'_, 'd, ID> {
         ControlFlow::Continue(())
     }
 
-    unsafe fn park<'app, 'driver, 'turn>(
-        owner: Pin<&'app mut Self>,
-        turn: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
-    ) where
-        'd: 'driver + 'turn,
-    {
+    fn parked(
+        owner: Pin<&mut Self>,
+        turn: schedule::Turn<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
+    ) -> ControlFlow<()> {
         let now = driver.driver_ref().clock().now();
         let mut this = owner.project();
-        if !this.socket.sender().is_accepting() {
-            while let Some((owner, outcome, payload)) =
-                this.socket.as_mut().sender_mut().retire(turn.maint())
-            {
+        let sender = this.socket.as_mut().sender_mut();
+        if !sender.is_accepting() {
+            while let Some((owner, outcome, payload)) = sender.retire(turn.maint()) {
                 if let Err(error) =
                     this.state
                         .settle(send::Owner::Queued(owner), outcome, payload, now)
@@ -181,27 +183,24 @@ unsafe impl<'d, const ID: u8> executor::raw::App<'d> for Handler<'_, 'd, ID> {
                     this.errors.push(error);
                 }
             }
-            if let Err(error) = this.state.produce(this.socket.as_mut(), now, turn.app()) {
+            if let Err(error) = this.state.produce(sender, now, turn.app()) {
                 this.errors.push(error);
             }
             this.socket.receive().retry_stop(&mut *driver);
-            return;
+            return ControlFlow::Break(());
         }
         for step in this.socket.as_mut().steps(turn.app()) {
             let result = match step {
                 Step::Application => {
-                    if let Err(error) = this.state.produce(this.socket.as_mut(), now, turn.app()) {
+                    let sender = this.socket.as_mut().sender_mut();
+                    if let Err(error) = this.state.produce(sender, now, turn.app()) {
                         this.errors.push(error);
                     }
                     Ok(())
                 }
-                Step::Receive => {
-                    // SAFETY: the installed root retains this pinned socket through finish.
-                    unsafe { this.socket.as_mut().arm(turn.app(), &mut *driver) }
-                }
+                Step::Receive => this.socket.as_mut().arm(turn.app(), &mut *driver),
                 Step::Send => loop {
-                    // SAFETY: submitted owners remain in this socket until terminal CQ or finish.
-                    match unsafe { this.socket.as_mut().send(turn.app(), &mut *driver) } {
+                    match this.socket.as_mut().send(turn.app(), &mut *driver) {
                         Ok(Some(transfer)) => this.state.transfer(transfer),
                         Ok(None) => break Ok(()),
                         Err(error) => break Err(error),
@@ -215,9 +214,10 @@ unsafe impl<'d, const ID: u8> executor::raw::App<'d> for Handler<'_, 'd, ID> {
                 {
                     this.errors.push(error);
                 }
-                return;
+                break;
             }
         }
+        ControlFlow::Break(())
     }
 
     fn progress<const STOP: bool>(
@@ -233,27 +233,23 @@ unsafe impl<'d, const ID: u8> executor::raw::App<'d> for Handler<'_, 'd, ID> {
         }
     }
 
-    unsafe fn activate<'app, 'driver, 'turn>(
-        owner: Pin<&'app mut Self>,
+    fn observed(
+        owner: Pin<&mut Self>,
         target: route::Erased<'d, kind::Any>,
-        _: schedule::Turn<'turn, 'd>,
-        _: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
-    ) -> ControlFlow<()>
-    where
-        'd: 'driver + 'turn,
-    {
-        if target.route() != <KeyTag<ID> as Tag>::ROUTE {
-            return ControlFlow::Continue(());
-        }
-        owner.project().socket.receive().resume();
-        ControlFlow::Break(())
+        _: schedule::Turn<'_, 'd>,
+        _: &mut region::Cells<region::Identity<'d, 1>>,
+    ) -> ControlFlow<()> {
+        receive::activate(owner.project().socket.receive(), target)
     }
 
-    fn shutdown(
+    fn shutdown<'i>(
         owner: Pin<&mut Self>,
         turn: schedule::Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
-    ) {
+        _: Permit<'i, 'd>,
+    ) where
+        Self: 'i,
+    {
         let mut this = owner.project();
         this.socket.as_mut().stop(&mut *driver);
         this.state.stop();
@@ -276,8 +272,8 @@ unsafe impl<'d, const ID: u8> executor::raw::App<'d> for Handler<'_, 'd, ID> {
         proof: &mut finish::Finish<'_, 'd, impl Report<Event = crate::common::Reported>>,
     ) {
         let mut this = owner.project();
-        let mut sends = this.socket.as_mut().sender_mut().finish(proof);
         let now = proof.clock().now();
+        let mut sends = this.socket.as_mut().sender_mut().finish(proof.split().0);
         while let Some((owner, outcome, payload)) = sends.pop() {
             if let Err(error) = this.state.settle(owner, outcome, payload, now) {
                 this.errors.push(error);
@@ -291,7 +287,7 @@ impl<'d, const ID: u8> State<'_, 'd, ID> {
     fn packet<'turn>(
         &mut self,
         received: Result<(SocketAddr, Packet<'turn, 'd, ID>), ReceiveError>,
-        socket: Pin<&mut socket::raw::State<'d, KeyTag<ID>, Vec<u8>>>,
+        socket: Pin<&mut socket::State<'d, KeyTag<ID>, Vec<u8>>>,
     ) -> Result<(), Error> {
         use o3::buffer::raw::Freeze as _;
 
@@ -403,7 +399,7 @@ impl<'d, const ID: u8> State<'_, 'd, ID> {
 
     fn produce(
         &mut self,
-        mut socket: Pin<&mut socket::raw::State<'d, KeyTag<ID>, Vec<u8>>>,
+        sender: &mut socket::Sender<'d, KeyTag<ID>, Vec<u8>>,
         now: clock::Moment<'d>,
         work: app::Work<'_, 'd>,
     ) -> Result<(), Error> {
@@ -420,7 +416,7 @@ impl<'d, const ID: u8> State<'_, 'd, ID> {
                             break;
                         }
                         let payload = mem::take(&mut this.pending[this.next]);
-                        match socket.as_mut().queue_to(payload, this.addr) {
+                        match sender.queue_to(payload, this.addr) {
                             Ok(_) => this.next += 1,
                             Err(rejected) => {
                                 let (payload, cause) = rejected.into_parts();
@@ -440,7 +436,7 @@ impl<'d, const ID: u8> State<'_, 'd, ID> {
                 let stage = mem::replace(&mut this.stage, Stage::Done);
                 match stage {
                     Stage::Initial(first, second) => {
-                        let outcome = socket.as_mut().queue_to(first, this.addr);
+                        let outcome = sender.queue_to(first, this.addr);
                         assert!(
                             outcome.is_ok(),
                             "first datagram fits resident budget: {:?}",
@@ -448,7 +444,7 @@ impl<'d, const ID: u8> State<'_, 'd, ID> {
                         );
                         let owner = second.as_ref().as_ptr();
                         let resident = second.resident();
-                        let result = socket.as_mut().queue_to(second, this.addr);
+                        let result = sender.queue_to(second, this.addr);
                         let rejected = result.err().ok_or(Error::Accepted)?;
                         let (second, cause) = rejected.into_parts();
                         assert_eq!(second.as_ref().as_ptr(), owner);
@@ -462,7 +458,7 @@ impl<'d, const ID: u8> State<'_, 'd, ID> {
                     Stage::Waiting(payload) => {
                         let owner = payload.as_ref().as_ptr();
                         let resident = payload.resident();
-                        if let Err(rejected) = socket.as_mut().queue_to(payload, this.addr) {
+                        if let Err(rejected) = sender.queue_to(payload, this.addr) {
                             let (payload, cause) = rejected.into_parts();
                             assert_eq!(payload.as_ref().as_ptr(), owner);
                             assert_eq!(payload.as_ref(), [2]);
@@ -489,7 +485,7 @@ impl<'d, const ID: u8> State<'_, 'd, ID> {
                 let _permit = lease.commit();
                 {
                     for payload in payloads {
-                        let outcome = socket.as_mut().queue_to(payload, this.addr);
+                        let outcome = sender.queue_to(payload, this.addr);
                         assert!(
                             outcome.is_ok(),
                             "shutdown fixture queue capacity: {:?}",
@@ -510,20 +506,15 @@ impl<'d, const ID: u8> State<'_, 'd, ID> {
                     return Ok(());
                 };
                 let owner = if GSO_LIMITS.is_some() && this.prior.flight.is_some() {
-                    let payload = datagram::raw::Payload::try_gso(
-                        payload,
-                        NonZero::<u16>::MIN.saturating_add(999),
-                    )
-                    .map_err(Rejected::discard)
-                    .map_err(Error::Gso)?;
-                    socket
-                        .as_mut()
-                        .sender_mut()
+                    let payload =
+                        payload::Payload::try_gso(payload, NonZero::<u16>::MIN.saturating_add(999))
+                            .map_err(Rejected::discard)
+                            .map_err(Error::Gso)?;
+                    sender
                         .payload(payload, this.addr)
                         .map_err(|error| error.cause())
                 } else {
-                    socket
-                        .as_mut()
+                    sender
                         .queue_to(payload, this.addr)
                         .map_err(|error| error.cause())
                 }
@@ -535,7 +526,7 @@ impl<'d, const ID: u8> State<'_, 'd, ID> {
             Self::Sequence(this) if this.is_ready() => {
                 let empty = this.last && this.settled.hits() == 1;
                 if !empty {
-                    let first = socket.as_mut().queue_to(vec![1], this.addr);
+                    let first = sender.queue_to(vec![1], this.addr);
                     assert!(first.is_ok(), "last identity must remain usable");
                     let owner = first.map_err(|error| Error::Rejected(error.cause()))?;
                     assert!(!this.queued.contains(&owner), "queued identity reused");
@@ -545,8 +536,7 @@ impl<'d, const ID: u8> State<'_, 'd, ID> {
                 if this.last {
                     for _ in 0..=usize::from(empty) {
                         assert!(matches!(
-                            socket
-                                .as_mut()
+                            sender
                                 .queue_to(vec![2], this.addr)
                                 .map_err(|error| error.into_parts().1),
                             Err(RejectCause::IdentityExhausted)

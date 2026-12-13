@@ -2,8 +2,6 @@ use dope_core::driver::settings;
 use dope_test::harness::Executor;
 use o3::depot::queue::resident;
 
-pub mod common;
-
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
 
@@ -20,30 +18,23 @@ fn registries_use_backing() {
     const CAPACITY: usize = 257;
     const LANE_COUNT: usize = 17;
     const LANES: num::NonZero<usize> = num::NonZero::<usize>::MIN.saturating_add(LANE_COUNT - 1);
-    const BROADCAST_ENTRY_BYTES: usize = 24;
-    const QUEUE_ENTRY_BYTES: usize = 16;
-    const TABLE_ENTRY_BYTES: usize = 16;
-    const HANDOFF_ENTRY_BYTES: usize = 16;
-    const LANE_BYTES: usize = 16;
+    const ENTRIES: usize = CAPACITY * 16;
+    const LANES_BYTES: usize = LANE_COUNT * 16;
 
     Executor((), settings::Config::default())
         .try_clean(|core, _: &mut (), _| {
-            let driver = core.driver();
-            let driver = driver.driver_ref();
+            let driver = core.driver_ref();
             let (fanout, alloc) = Tracker::usage(|| Set::try_new(driver, CAPACITY));
-            let fanout = { (fanout).expect("fanout registry must allocate") };
-            assert_eq!(alloc, (1, CAPACITY * BROADCAST_ENTRY_BYTES));
+            let fanout = fanout.expect("fanout registry");
+            assert_eq!(alloc, (1, CAPACITY * 24));
 
             let (queued, alloc) =
                 Tracker::usage(|| queue::Queue::<_>::try_new(driver, CAPACITY, LANES));
-            let queued = { (queued).expect("queue registry must allocate") };
-            assert_eq!(
-                alloc,
-                (1, CAPACITY * QUEUE_ENTRY_BYTES + LANE_COUNT * LANE_BYTES,),
-            );
+            let queued = queued.expect("queue registry");
+            assert_eq!(alloc, (1, ENTRIES + LANES_BYTES));
             let (exact, alloc) = Tracker::usage(|| table::Table::try_new(driver, CAPACITY));
-            let exact = { (exact).expect("exact table registry must allocate") };
-            assert_eq!(alloc, (1, CAPACITY * TABLE_ENTRY_BYTES));
+            let exact = exact.expect("table registry");
+            assert_eq!(alloc, (1, ENTRIES));
             let (handoff, alloc) = Tracker::usage(|| {
                 queue::Queue::<_, u64, usize>::try_new(
                     driver,
@@ -51,11 +42,8 @@ fn registries_use_backing() {
                     resident::Fixed::<LANE_COUNT>,
                 )
             });
-            let handoff = { (handoff).expect("handoff registry must allocate") };
-            assert_eq!(
-                alloc,
-                (1, CAPACITY * HANDOFF_ENTRY_BYTES + LANE_COUNT * LANE_BYTES)
-            );
+            let handoff = handoff.expect("handoff registry");
+            assert_eq!(alloc, (1, ENTRIES + LANES_BYTES));
             assert!(!fanout.has_pending());
             assert!(!queued.has_waiters());
             assert!(matches!(
@@ -66,7 +54,7 @@ fn registries_use_backing() {
                 queued.try_wake_one(LANE_COUNT),
                 Err(bounds)
                     if bounds.index == LANE_COUNT
-                        && bounds.len.get() as usize == LANE_COUNT
+                        && bounds.capacity.get() as usize == LANE_COUNT
             ));
             assert!(!exact.has_waiters());
             assert!(handoff.is_empty::<{ LANE_COUNT - 1 }>());
@@ -75,7 +63,7 @@ fn registries_use_backing() {
                 queue::Queue::<_, u64, usize>::try_new(driver, CAPACITY, resident::Fixed::<2>)
             });
             let fixed = (fixed).expect("fixed handoff registry must allocate");
-            assert_eq!(alloc, (1, CAPACITY * HANDOFF_ENTRY_BYTES + 2 * LANE_BYTES));
+            assert_eq!(alloc, (1, ENTRIES + 2 * 16));
             assert!(fixed.is_empty::<0>());
             assert!(fixed.is_empty::<1>());
         })

@@ -1,4 +1,4 @@
-use crate::driver::route::{indices::SlotIndex, table::conn};
+use crate::driver::route::{indices::sealed::index::SlotIndex, table::conn};
 
 /// The first position after a nonempty route segment.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -13,11 +13,9 @@ impl Edge {
     /// Both raw positions retain 0..=SLOT_MASK; after the lower-bound guard,
     /// 0 <= slot - base <= slot <= SLOT_MASK.
     pub const fn offset(self, slot: SlotIndex) -> Option<SlotIndex> {
-        if slot.raw() < self.raw() {
-            None
-        } else {
-            // SAFETY: subtracting the smaller route index preserves the slot bound.
-            Some(unsafe { SlotIndex::encode(slot.raw() - self.raw()) })
+        match slot.index().checked_sub(self.0.index()) {
+            Some(local) => Some(SlotIndex(local.position())),
+            None => None,
         }
     }
 
@@ -32,7 +30,6 @@ impl Edge {
 
 impl From<conn::Capacity> for Edge {
     fn from(capacity: conn::Capacity) -> Self {
-        // SAFETY: the admitted connection count reserves this following route slot.
-        Self(unsafe { SlotIndex::encode(capacity.raw()) })
+        Self(SlotIndex::from(capacity.bounded().widen()))
     }
 }

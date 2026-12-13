@@ -1,14 +1,12 @@
 use crate::store::change::Id;
-use dope_sys::{io::reactor::retry::Context, table::change};
+use crate::{reactor::retry::Context, table::change};
 
-mod data;
 pub mod pending;
-pub mod raw;
+mod retry;
 pub mod state;
 
-pub use data::Data;
-pub(crate) use data::Payload;
+pub use retry::Retry;
 
 pub(crate) const ARM: u16 = libc::EV_ADD | libc::EV_CLEAR | libc::EV_ONESHOT;
 
-type File<C> = Id<<<C as Context>::Slots as change::raw::Slots>::Physical>;
+type File<C> = Id<<<C as Context>::Slots as change::Slots>::Physical>;

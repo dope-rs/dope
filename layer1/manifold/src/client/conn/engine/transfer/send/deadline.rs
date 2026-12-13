@@ -11,7 +11,7 @@ use o3::base::time::Positive;
 
 use crate::{
     client::{conn::engine::liveness, deadline},
-    network::{conn::slot::types, wire},
+    network::wire,
 };
 
 #[derive(Clone, Copy)]
@@ -26,7 +26,7 @@ impl Deadline {
     pub(in crate::client::conn::engine) fn apply<'w, 'd: 'w, ID: Identity + 'w, W, P, X>(
         self,
         state: &mut liveness::State<'d, ID, P, X>,
-        source: &types::Control<'w, 'd, ID, W>,
+        source: &crate::Control<'w, 'd, ID, W>,
         target: ready::Target<'d>,
         now: clock::Moment<'d>,
         window: Positive,

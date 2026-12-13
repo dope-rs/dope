@@ -1,65 +1,75 @@
 use std::os::fd;
 
-use dope_sys::io::{poll, poll::Poll as _};
-use o3::alloc::{self, VecExt};
+use dope_sys::io::poll;
+use o3::alloc;
 
 use crate::{Backend, Errno};
 
 /// Owns readiness storage while borrowing every registered descriptor.
-pub struct Set<'fd> {
-    entries: Vec<poll::Entry<'fd>>,
+pub struct Set<'fd, P, const PREFIX: usize> {
+    entries: poll::Entries<'fd>,
+    parents: &'fd [P],
 }
 
-impl<'fd> Set<'fd> {
+impl<'fd, P, const PREFIX: usize> Set<'fd, P, PREFIX> {
     pub fn try_new(
-        first: impl Iterator<Item = fd::BorrowedFd<'fd>>,
-        second: impl Iterator<Item = fd::BorrowedFd<'fd>>,
+        prefix: [fd::BorrowedFd<'fd>; PREFIX],
+        parents: &'fd [P],
+        source: impl FnMut(&'fd P) -> fd::BorrowedFd<'fd>,
     ) -> Result<Self, alloc::Error> {
-        let sources = first.chain(second);
-        let mut entries = Vec::try_new(sources.size_hint().0)?;
-        for source in sources {
-            alloc::VecExt::try_vacant::<true>(&mut entries)?.insert(poll::Entry::readable(source));
-        }
-        if !poll::Entry::is_valid_len(entries.len()) {
-            return Err(alloc::Error::Overflow);
-        }
-        Ok(Self { entries })
+        let sources = prefix.into_iter().chain(parents.iter().map(source));
+        let mut entries = alloc::Global.try_vec(sources.size_hint().0)?;
+        entries.extend(sources.map(poll::Entry::readable));
+        Ok(Self {
+            entries: poll::Entries::try_new(entries)?,
+            parents,
+        })
     }
 
-    /// Borrows the exact first ready registration for handling or retirement.
-    pub fn poll(&mut self, timeout: i32) -> Result<Option<Ready<'_, 'fd>>, Errno> {
-        if Backend::wait::<_, Errno>(self, timeout)?.count() == 0 {
+    pub const fn len(&self) -> usize {
+        self.parents.len()
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.parents.is_empty()
+    }
+
+    pub fn poll(&mut self, timeout: i32) -> Result<Option<Ready<'_, 'fd, P>>, Errno> {
+        let Some(entries) = self.entries.wait::<Backend>(timeout)? else {
             return Ok(None);
+        };
+        let mut entries = entries.iter_mut();
+        for entry in entries.by_ref().take(PREFIX) {
+            if entry.is_ready() {
+                return Ok(Some(Ready {
+                    entry,
+                    parent: None,
+                }));
+            }
         }
-        Ok(self
-            .entries
-            .iter_mut()
-            .enumerate()
-            .find_map(|(index, entry)| entry.is_ready().then_some(Ready { index, entry })))
+        for (entry, parent) in entries.zip(self.parents) {
+            if entry.is_ready() {
+                return Ok(Some(Ready {
+                    entry,
+                    parent: Some(parent),
+                }));
+            }
+        }
+        unreachable!("ready")
     }
 }
 
-/// Exclusive handling authority for one ready registration in its original set.
-pub struct Ready<'set, 'fd> {
-    index: usize,
+pub struct Ready<'set, 'fd, P> {
     entry: &'set mut poll::Entry<'fd>,
+    parent: Option<&'fd P>,
 }
 
-impl Ready<'_, '_> {
-    pub const fn index(&self) -> usize {
-        self.index
+impl<'fd, P> Ready<'_, 'fd, P> {
+    pub const fn parent(&self) -> Option<&'fd P> {
+        self.parent
     }
 
-    /// Retires this registration without changing any other registration's index.
     pub fn retire(self) {
         self.entry.retire();
-    }
-}
-
-// SAFETY: Set construction rejects any length exceeding nfds_t and its private
-// storage cannot grow after construction.
-unsafe impl<'fd> poll::raw::Entries<'fd> for Set<'fd> {
-    fn entries(&mut self) -> &mut [poll::Entry<'fd>] {
-        &mut self.entries
     }
 }

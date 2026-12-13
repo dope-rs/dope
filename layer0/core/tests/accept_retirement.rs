@@ -1,25 +1,17 @@
-use crate::common::rt::profile;
-use dope_core::driver::settings::Config;
 use std::env::consts::OS;
-use {
-    dope_core::dope_sys::io::reactor::{complete::flags::Flow, event::kind},
-    o3::base::num::Epoch,
-};
 
 use dope_core::{
+    dope_sys::io::reactor::{complete::flags::Flow, event::kind},
     driver::{
-        retained::{accept, arm, flight},
+        retained::{accept, arm},
         route::{KeyTag, Tag, indices::SlotIndex},
-        settings,
+        settings::{Config, FileSlots},
     },
     executor::{
         drive,
         session::{Cause, PROPAGATE},
     },
-    io::{
-        event::net::accept::Failure,
-        socket::{Listener, install::Install},
-    },
+    io::{event::net::accept::Failure, socket::install::Install},
 };
 use dope_sys::{
     Nonblock,
@@ -27,10 +19,19 @@ use dope_sys::{
     table::registry,
 };
 
-use dope_test::harness::Executor;
-use dope_test::reclaim::Reports;
+use dope_test::{
+    harness::Executor,
+    reclaim::Reports,
+    setup::{profile, support::Targets as _},
+};
 
 pub mod common;
+use common::driver::accept::{Capture, Next, Owner};
+
+type Route = KeyTag<0, kind::Accept>;
+
+const CONFIG: Config =
+    Config::for_profile::<profile::Datagram<2, 8>>().with_files(FileSlots::fixed::<1, 16>());
 
 #[test]
 fn failure_provenance() {
@@ -77,16 +78,11 @@ fn failure_provenance() {
 
 #[test]
 fn pending_accept_identity() {
-    let config = Config::for_profile::<profile::Datagram<2, 8>>()
-        .with_files(settings::FileSlots::fixed::<1, 16>());
-    let mut reports = Reports::new(config, [<KeyTag<0, kind::Accept> as Tag>::ROUTE]);
-    Executor((), config)
+    let mut reports = Reports::new(CONFIG, [Route::ROUTE]);
+    Executor((), CONFIG)
         .try_run(&mut reports, |core, _: &mut (), _| {
             let driver = core.split().1;
-            let target = driver
-                .driver_ref()
-                .targets::<KeyTag<0, kind::Accept>>()
-                .bind(SlotIndex::ZERO, Epoch::INITIAL);
+            let target = driver.driver_ref().tuned_target::<Route>(SlotIndex::ZERO);
             let logical = target.dispatch().erase_route();
             {
                 let mut state = arm::State::new(target);
@@ -96,26 +92,15 @@ fn pending_accept_identity() {
                 assert!(state.begin().is_none());
                 assert!(state.begin_retry().is_some());
             }
-            let listener = Listener::bind(common::LOCALHOST).expect("listener");
-            let (listener, _) =
-                Install::adopt_bound(driver.context(), listener).expect("install listener");
-            let flights = driver
-                .context()
-                .storage()
-                .try_flights(flight::Need::<KeyTag<0, kind::Accept>>::new(
-                    flight::Capacity::fixed::<1>(),
-                ))
-                .expect("accept flight")
-                .slots();
-            let mut lanes = accept::Slots::new(vec![accept::Lane::new(target)].into_boxed_slice());
+            let (listener, _) = Owner::listen(driver.context()).expect("listen");
+            let mut flights = Owner::try_peers::<1>(driver.context()).expect("accept flight");
+            let mut lanes = accept::Slots::new(Box::new([accept::Lane::new(target)]));
 
             if OS == "linux" {
                 let failure =
                     Failure::Syscall(dope_core::Errno::try_from(libc::ENFILE).expect("errno"));
                 assert!(!failure.can_defer(driver));
-                let retiring = Listener::bind(common::LOCALHOST).expect("retiring listener");
-                let (retiring, _) = Install::adopt_bound(driver.context(), retiring)
-                    .expect("install retiring listener");
+                let (retiring, _) = Owner::listen(driver.context()).expect("retiring listener");
                 drop(retiring);
                 assert!(failure.can_defer(driver));
                 assert!(
@@ -149,9 +134,8 @@ fn pending_accept_identity() {
                         .expect("accept lane")
                         .begin()
                         .expect("idle lane");
-                    // SAFETY: the pinned lane and listener remain live until quiescence.
                     assert!(matches!(
-                        unsafe { arming.submit(driver.context(), &flights, &listener) },
+                        arming.submit(driver.context(), &flights, &listener),
                         arm::Submission::Deferred
                     ));
                     assert_eq!(lanes.active(), 0);
@@ -161,30 +145,21 @@ fn pending_accept_identity() {
             }
 
             for _ in 0..2 {
-                let driver = core.driver();
-                let arming = lanes
-                    .get_mut(0)
-                    .expect("accept lane")
-                    .begin()
-                    .expect("idle lane");
-                // SAFETY: lanes and listener remain live at their submitted
-                // addresses until this iteration's native quiescence completes.
-                assert!(matches!(
-                    unsafe { arming.submit(driver, &flights, &listener) },
-                    arm::Submission::Armed
-                ));
-                assert!(matches!(
-                    lanes.get_mut(0).expect("accept lane").retire(logical),
-                    accept::Retire::Stale
-                ));
-                assert_eq!(lanes.active(), 1);
-
-                core.quiesce();
-                assert!(matches!(
-                    lanes.get_mut(0).expect("accept lane").retire(logical),
-                    accept::Retire::Stale
-                ));
-                lanes = accept::Slots::new(vec![accept::Lane::new(target)].into_boxed_slice());
+                Owner::arm(core.driver(), &mut lanes, &flights, &listener);
+                for quiesce in [false, true] {
+                    if quiesce {
+                        core.quiesce();
+                    }
+                    assert!(matches!(
+                        lanes
+                            .get_mut(0)
+                            .expect("lane")
+                            .retire(logical, &mut flights),
+                        accept::Retire::Stale
+                    ));
+                    assert_eq!(lanes.active(), 1);
+                }
+                lanes = accept::Slots::new(Box::new([accept::Lane::new(target)]));
                 {
                     let pending = flights
                         .accept(core.driver(), &listener, target.operation::<kind::Accept>())
@@ -207,19 +182,17 @@ fn pending_accept_identity() {
                 arm::Submission::Armed
             ));
             state.stop(core.split().1);
-            assert!(matches!(
-                state.complete(logical, Flow::Last),
-                arm::Disposition::Discard
-            ));
-            state.restart();
-            assert!(state.begin().is_none());
-            core.quiesce();
-            assert!(matches!(
-                state.complete(logical, Flow::Last),
-                arm::Disposition::Discard
-            ));
-            state.restart();
-            assert!(state.begin().is_none());
+            for quiesce in [false, true] {
+                if quiesce {
+                    core.quiesce();
+                }
+                assert!(matches!(
+                    state.complete(logical, Flow::Last),
+                    arm::Disposition::Discard
+                ));
+                state.restart();
+                assert!(state.begin().is_none());
+            }
             core.split().1.release(listener);
         })
         .expect("native retirement");
@@ -228,86 +201,43 @@ fn pending_accept_identity() {
 
 #[test]
 fn terminal_accept_identity() {
-    use common::driver::accept::{Capture, Next};
+    use dope_core::io::fd::handles::Descriptor;
     use std::cell::Cell;
 
-    let config = Config::for_profile::<profile::Datagram<2, 8>>()
-        .with_files(settings::FileSlots::fixed::<1, 16>());
-    let mut reports = Reports::new(config, [<KeyTag<0, kind::Accept> as Tag>::ROUTE]);
-    Executor((), config)
+    enum Round {
+        First,
+        Accepted,
+        Spare,
+        Stop,
+    }
+
+    let mut reports = Reports::new(CONFIG, [Route::ROUTE]);
+    Executor((), CONFIG)
         .try_run(&mut reports, |core, _: &mut (), _| {
             let driver = core.driver();
-            let target = driver
-                .driver_ref()
-                .targets::<KeyTag<0, kind::Accept>>()
-                .bind(SlotIndex::ZERO, Epoch::INITIAL);
-            let listener = Listener::bind(common::LOCALHOST).expect("listener");
-            let (listener, address) =
-                Install::adopt_bound(driver, listener).expect("install listener");
-            let flights = driver
-                .storage()
-                .try_flights(flight::Need::<KeyTag<0, kind::Accept>>::new(
-                    flight::Capacity::fixed::<1>(),
-                ))
-                .expect("accept flight")
-                .slots();
-            let mut lanes = accept::Slots::new(vec![accept::Lane::new(target)].into_boxed_slice());
+            let target = driver.driver_ref().tuned_target::<Route>(SlotIndex::ZERO);
+            let (listener, address) = Owner::listen(driver).expect("listen");
+            let mut flights = Owner::try_peers::<1>(driver).expect("accept flight");
+            let mut lanes = accept::Slots::new(Box::new([accept::Lane::new(target)]));
             let observed = Cell::new(None);
             let failure =
                 Failure::Syscall(dope_core::Errno::try_from(libc::ENFILE).expect("errno"));
-            {
-                let driver = core.driver();
-                let arming = lanes.get_mut(0).expect("lane").begin().expect("idle");
-                // SAFETY: the lane and listener remain pinned until the terminal below.
-                assert!(matches!(
-                    unsafe { arming.submit(driver, &flights, &listener) },
-                    arm::Submission::Armed
-                ));
-            }
-            let (peer, captured) = PROPAGATE
-                .run(
-                    core,
-                    Capture {
-                        flights: &flights,
-                        done: &observed,
-                    },
-                    (),
-                    |app| Next(&observed).connect(app, address).expect("accept peer"),
-                )
-                .ok()
-                .expect("accept session");
-            let (mut retired, flow, outcome) = captured.into_batch();
-            assert_eq!(flow, Flow::Last);
-            let accepted = outcome.expect("accepted slot");
-            let mut fd = Some(accepted);
             let capacity = Failure::Capacity { close: Ok(()) };
-            assert!(!capacity.can_defer(core.split().1));
-            let spare = Listener::bind(common::LOCALHOST).expect("outbound listener");
-            let (spare, _) = Install::adopt_bound(core.driver(), spare).expect("outbound install");
-            drop(spare);
-            assert!(!capacity.can_defer(core.split().1));
-            assert!(PROPAGATE.run(core, (), (), |_| ()).is_ok());
-            assert!(matches!(
-                lanes.get_mut(0).expect("lane").retire(retired),
-                accept::Retire::Done(accept::Retired::Terminal(_))
-            ));
-            for _ in 0..2 {
-                {
-                    let driver = core.driver();
-                    let arming = lanes.get_mut(0).expect("lane").begin().expect("idle");
-                    // SAFETY: the lane and listener remain pinned until quiescence below.
+            let mut previous = None;
+            let mut held: Option<Descriptor<'_>> = None;
+            let mut first = None;
+            for round in [Round::First, Round::Accepted, Round::Spare, Round::Stop] {
+                Owner::arm(core.driver(), &mut lanes, &flights, &listener);
+                if let Some(token) = previous.take() {
                     assert!(matches!(
-                        unsafe { arming.submit(driver, &flights, &listener) },
-                        arm::Submission::Armed
+                        lanes.get_mut(0).expect("lane").retire(token, &mut flights),
+                        accept::Retire::Stale
                     ));
+                    assert_eq!(lanes.active(), 1);
                 }
-                assert!(matches!(
-                    lanes.get_mut(0).expect("lane").retire(retired),
-                    accept::Retire::Stale
-                ));
-                assert_eq!(lanes.active(), 1);
-                let changed = match fd.take() {
-                    Some(fd) => {
+                match round {
+                    Round::Accepted => {
+                        let fd = held.take().expect("accepted slot");
                         assert_eq!(fd.index(), SlotIndex::ZERO);
                         drop(fd);
                         assert_eq!(capacity.can_defer(core.split().1), OS == "macos");
@@ -317,17 +247,14 @@ fn terminal_accept_identity() {
                             }
                             .can_defer(core.split().1)
                         );
-                        true
                     }
-                    None => {
-                        let spare = Listener::bind(common::LOCALHOST).expect("spare");
-                        let (spare, _) =
-                            Install::adopt_bound(core.driver(), spare).expect("spare install");
+                    Round::Spare => {
+                        let (spare, _) = Owner::listen(core.driver()).expect("spare");
                         core.split().1.release(spare);
-                        false
                     }
-                };
-                let (next, captured) = PROPAGATE
+                    Round::First | Round::Stop => {}
+                }
+                let (peer, captured) = PROPAGATE
                     .run(
                         core,
                         Capture {
@@ -341,59 +268,49 @@ fn terminal_accept_identity() {
                     .expect("accept session");
                 let (token, flow, outcome) = captured.into_batch();
                 assert_eq!(flow, Flow::Last);
-                let accepted = outcome.expect("accepted slot");
-                assert!(!failure.can_defer(core.split().1));
-                let done = match lanes.get_mut(0).expect("lane").retire(token) {
-                    accept::Retire::Done(accept::Retired::Terminal(done)) => Some(done),
-                    _ => None,
+                if matches!(round, Round::Stop) {
+                    lanes.stop(core.split().1);
+                    assert_eq!(lanes.active(), 1);
+                    assert!(matches!(
+                        lanes.get_mut(0).expect("lane").retire(token, &mut flights),
+                        accept::Retire::Done(accept::Retired::Cancelled)
+                    ));
+                    assert_eq!(lanes.active(), 0);
+                    drop(outcome);
+                } else {
+                    let accepted = outcome.expect("accepted slot");
+                    if matches!(round, Round::First) {
+                        assert!(!capacity.can_defer(core.split().1));
+                        let (spare, _) = Owner::listen(core.driver()).expect("spare");
+                        drop(spare);
+                        assert!(!capacity.can_defer(core.split().1));
+                        assert!(PROPAGATE.run(core, (), (), |_| ()).is_ok());
+                    } else {
+                        assert!(!failure.can_defer(core.split().1));
+                    }
+                    let accept::Retire::Done(accept::Retired::Terminal(done)) =
+                        lanes.get_mut(0).expect("lane").retire(token, &mut flights)
+                    else {
+                        unreachable!("terminal");
+                    };
+                    if matches!(round, Round::First) {
+                        first = Some(peer);
+                        held = Some(accepted);
+                        previous = Some(token);
+                        continue;
+                    }
+                    let changed = matches!(round, Round::Accepted);
+                    assert_eq!(done.can_defer(&failure, core.split().1), changed);
+                    drop(accepted);
+                    assert_eq!(done.can_defer(&capacity, core.split().1), OS == "macos");
+                    previous = changed.then_some(token);
                 }
-                .expect("terminal lane");
-                assert_eq!(
-                    done.can_defer(&failure, core.split().1),
-                    changed && OS == "linux"
-                );
-                drop(accepted);
-                assert_eq!(done.can_defer(&capacity, core.split().1), OS == "macos");
-                retired = token;
-                drop(next);
+                drop(peer);
                 assert!(PROPAGATE.run(core, (), (), |_| ()).is_ok());
+                if matches!(round, Round::Spare) {
+                    drop(first.take());
+                }
             }
-            drop(peer);
-
-            {
-                let driver = core.driver();
-                let arming = lanes.get_mut(0).expect("lane").begin().expect("idle");
-                // SAFETY: the lane and listener remain pinned through retirement below.
-                assert!(matches!(
-                    unsafe { arming.submit(driver, &flights, &listener) },
-                    arm::Submission::Armed
-                ));
-            }
-            let (peer, captured) = PROPAGATE
-                .run(
-                    core,
-                    Capture {
-                        flights: &flights,
-                        done: &observed,
-                    },
-                    (),
-                    |app| Next(&observed).connect(app, address).expect("accept peer"),
-                )
-                .ok()
-                .expect("accept session");
-            let (token, flow, outcome) = captured.into_batch();
-            assert_eq!(flow, Flow::Last);
-            lanes.stop(core.split().1);
-            assert_eq!(lanes.active(), 1);
-            assert!(matches!(
-                lanes.get_mut(0).expect("lane").retire(token),
-                accept::Retire::Done(accept::Retired::Cancelled)
-            ));
-            assert_eq!(lanes.active(), 0);
-            drop(outcome);
-            drop(peer);
-            assert!(PROPAGATE.run(core, (), (), |_| ()).is_ok());
-
             core.split().1.release(listener);
         })
         .expect("native retirement");
@@ -404,36 +321,20 @@ fn terminal_accept_identity() {
 fn installed_owner_retires() {
     use std::time::Duration;
 
-    let config = Config::for_profile::<profile::Datagram<2, 8>>()
-        .with_files(settings::FileSlots::fixed::<1, 16>());
-    let mut reports = Reports::new(config, [<KeyTag<0, kind::Accept> as Tag>::ROUTE]);
-    Executor((), config)
+    let mut reports = Reports::new(CONFIG, [Route::ROUTE]);
+    Executor((), CONFIG)
         .try_run(&mut reports, |core, _: &mut (), _| {
             let driver = core.driver();
             let [first, second] = [0_u16, 1].map(|index| {
                 driver
                     .driver_ref()
-                    .targets::<KeyTag<0, kind::Accept>>()
-                    .bind(SlotIndex::from(index), Epoch::INITIAL)
+                    .tuned_target::<Route>(SlotIndex::from(index))
             });
-            let listener = Listener::bind(common::LOCALHOST).expect("listener");
-            let (listener, _) = Install::adopt_bound(driver, listener).expect("install listener");
-            let flights = driver
-                .storage()
-                .try_flights(flight::Need::<KeyTag<0, kind::Accept>>::new(
-                    flight::Capacity::fixed::<2>(),
-                ))
-                .expect("accept flights")
-                .slots();
-            let mut lanes = accept::Slots::new(vec![accept::Lane::new(first)].into_boxed_slice());
+            let (listener, _) = Owner::listen(driver).expect("listen");
+            let flights = Owner::try_peers::<2>(driver).expect("accept flights");
+            let mut lanes = accept::Slots::new(Box::new([accept::Lane::new(first)]));
             let mut state = arm::State::new(second);
-            let arming = lanes.get_mut(0).expect("lane").begin().expect("idle lane");
-            // SAFETY: the boxed lane and listener remain at their original addresses
-            // through the installed owner's forced native quiescence.
-            assert!(matches!(
-                unsafe { arming.submit(driver, &flights, &listener) },
-                arm::Submission::Armed
-            ));
+            Owner::arm(driver, &mut lanes, &flights, &listener);
             assert!(matches!(
                 state
                     .begin()
@@ -449,7 +350,7 @@ fn installed_owner_retires() {
                 PROPAGATE
                     .run(
                         core,
-                        common::driver::accept::Owner {
+                        Owner {
                             lanes: &mut lanes,
                             state: &mut state
                         },
@@ -470,4 +371,100 @@ fn installed_owner_retires() {
         })
         .expect("native retirement");
     assert!(reports.events().is_ok(), "{reports:?}");
+}
+
+#[test]
+fn retires_partial_request() {
+    use common::{
+        contract::reclaim::Canceled,
+        driver::{Native as _, Received, accept::Accepted},
+        rt::thread::STACK,
+        wake::Seen,
+    };
+    use dope_core::executor::{root::Runner as _, session};
+    use dope_sys::thread::Join;
+    use std::{
+        cell::Cell,
+        io::{Read as _, Write as _},
+        net::{TcpListener, TcpStream},
+        time::Duration,
+    };
+
+    let listener = TcpListener::bind(common::LOCALHOST).expect("listener");
+    let address = listener.local_addr().expect("listen address");
+    let timeout = Duration::from_secs(1);
+    let mut peer = TcpStream::connect_timeout(&address, timeout).expect("connect");
+    peer.write_all(b"G").expect("request prefix");
+    Join::scope(
+        move || {
+            let config = CONFIG.with_files(FileSlots::fixed::<1, 2>());
+            let mut reports = Reports::new(config, [common::FRAMEWORK]);
+            Executor((), config)
+                .try_run(&mut reports, |core, _: &mut (), _| {
+                    let driver = core.driver();
+                    let (listener, _) =
+                        Install::adopt_stream(driver, listener.into()).expect("adopt listener");
+                    let target = driver
+                        .driver_ref()
+                        .tuned_target::<KeyTag<2, kind::Accept>>(SlotIndex::ZERO);
+                    let slots = driver
+                        .try_slots::<KeyTag<2, kind::Accept>, 1>()
+                        .expect("accept slot");
+                    let flight = slots
+                        .accept(driver, &listener, target.operation())
+                        .expect("submit accept");
+                    let accepted = Cell::new(None);
+                    let count = Cell::new(0);
+                    PROPAGATE
+                        .run(
+                            core,
+                            Accepted {
+                                listener,
+                                flight,
+                                result: &accepted,
+                                count: &count,
+                            },
+                            (),
+                            |app| app.run_turns(timeout, Seen::new(&count, 1)),
+                        )
+                        .expect("accept retirement")
+                        .expect("accept completion");
+                    let fd = accepted.take().expect("accepted stream");
+                    let target = core.driver_ref().tuned_target::<KeyTag<1>>(SlotIndex::ZERO);
+                    core.driver().submit_recv(&fd, target).expect("receive");
+                    let buffer = Cell::new(None);
+                    let count = Cell::new(0);
+                    let result = PROPAGATE.run(
+                        core,
+                        Received {
+                            sockets: [fd],
+                            targets: [target.operation()],
+                            buffer: &buffer,
+                            count: &count,
+                        },
+                        Duration::ZERO,
+                        |app| {
+                            app.run_turns(timeout, Seen::new(&count, 1))
+                                .expect("receive prefix");
+                            buffer.take().expect("request prefix")
+                        },
+                    );
+                    assert!(matches!(
+                        result,
+                        Err(session::Error::Quiesce {
+                            output,
+                            drive: drive::Error::QuiescenceTimeout,
+                            disarm: None,
+                        }) if output.as_ref() == b"G"
+                    ));
+                })
+                .expect("worker retirement");
+            Canceled.network(reports.events().expect("native reclamation"));
+        },
+        STACK,
+        |join| join.finish(),
+    )
+    .expect("worker join");
+    peer.set_read_timeout(Some(timeout)).expect("EOF deadline");
+    assert_eq!(peer.read(&mut [0]).expect("closed connection"), 0);
 }

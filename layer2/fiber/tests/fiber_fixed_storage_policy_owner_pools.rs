@@ -1,20 +1,15 @@
 use dope::core::executor::session::PROPAGATE;
+use dope_core::executor::root::Runner as _;
 use std::{cell::Cell, num::NonZero, pin, rc::Rc};
 
 use dope::core::driver::{
     route::{KeyTag, indices::SlotIndex},
-    schedule::ready::task::owner,
+    schedule::ready::node::owner,
     settings::Config,
 };
-use dope::core::executor::task::{
-    context::wake::RootWaker,
-    storage::{
-        Scope,
-        fixed::{
-            local::Removal,
-            schedule::{Pool, result::Selection},
-        },
-    },
+use dope_fiber::task::{
+    context::wake::RootWaker, storage::Scope, storage::fixed::schedule::Pool,
+    storage::fixed::schedule::result::Selection,
 };
 use dope_test::harness::Executor;
 use dope_test::{alloc::Tracker, harness::scenario::TIMEOUT};
@@ -27,10 +22,7 @@ pub mod common;
 use common::{
     runtime::profile,
     schedule::tasks::fixtures::WakeProbe,
-    storage::policies::{
-        self,
-        owner::{Parents, Resumed, Stamp, Tasks},
-    },
+    storage::policies::owner::{Parents, Resumed, Stamp, Tasks},
 };
 
 #[global_allocator]
@@ -95,7 +87,7 @@ fn transfer_rearms_parent() {
                             Selection::Idle | Selection::Yielded => None,
                         }
                         .expect("initial task");
-                        let _ = policies::poll(item, driver);
+                        let _ = item.poll(driver);
                     }
                     for root in &roots {
                         let _ = root.take();
@@ -105,16 +97,16 @@ fn transfer_rearms_parent() {
                 for wake in &wakes[..3] {
                     wake.take().expect("task wake").wake();
                 }
-                let mut parents = Parents {
-                    plane,
+                let parents = Parents {
+                    plane: Cell::new(Some(&mut plane)),
                     routes,
                     owners,
-                    first: Ok(true),
+                    first: Cell::new(Ok(true)),
                 };
                 let (observed, alloc) = PROPAGATE
-                    .run(session, &mut parents, (), |app| {
+                    .run(session, &parents, (), |app| {
                         Tracker::usage(|| {
-                            app.drive(
+                            app.run_turns(
                                 TIMEOUT,
                                 Resumed {
                                     first: true,
@@ -124,7 +116,7 @@ fn transfer_rearms_parent() {
                         })
                     })
                     .expect("parent application");
-                assert_eq!(parents.first, Ok(false), "first parent activation");
+                assert_eq!(parents.first.get(), Ok(false), "first parent activation");
                 assert_eq!(alloc, (0, 0));
                 assert_eq!(
                     observed.expect("bounded parent activation"),
@@ -132,11 +124,11 @@ fn transfer_rearms_parent() {
                     "foreign parent must dispatch after its ingress moved"
                 );
                 for id in ids {
-                    assert!(matches!(parents.plane.remove(id), Removal::Removed));
+                    plane.entry(&id).expect("parent task").discard();
                 }
                 for owner in owners {
                     assert!(
-                        parents.plane.as_ref().owners().try_retire(owner).is_ok(),
+                        plane.as_ref().owners().try_retire(owner).is_ok(),
                         "retirement"
                     );
                 }

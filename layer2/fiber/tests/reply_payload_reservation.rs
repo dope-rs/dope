@@ -1,32 +1,36 @@
-use dope_fiber::reply::retain::Reservation;
-use dope_fiber::reply::{self, raw::Receiver};
-use dope_fiber::reply::{layout, recv::Accepted, usage};
-use o3::base::cell::{brand, region};
+use dope_fiber::reply::{
+    layout,
+    recv::Accepted,
+    retain::Reservation,
+    store::{Arena, LaneIndex, Push},
+    usage,
+};
+use o3::base::cell::region;
 use std::{num::NonZero, task::Poll};
 
 pub mod common;
-use common::storage::replies::support::{Counted, Drops, capacity};
+use common::storage::replies::{
+    builds::Span,
+    support::{Counted, Drops, Setup, capacity},
+};
 
 #[test]
 fn holds_until_snapshot() {
     let drops = Drops::new();
-    let layout = layout::Layout::bounded(capacity(1, 1, 2, 4, 4)).expect("reply layout");
+    let layout = layout::Layout::bounded(capacity(1, 1, 2, 4, 4)).expect("layout");
     let reserved = usage::Usage::new(usage::Bytes::new(4), 4);
     region::Seed::scope(&mut (), |seed, ()| {
-        let (_, (mut token, mut issue)) = brand::Identity::claim(seed);
-        let arena = reply::raw::Storage::try_new(layout, token.proof())
-            .expect("reply storage")
-            .try_arena::<Counted<'_>, ()>()
-            .expect("reply arena");
-        let lane = arena
-            .try_lane(reply::raw::LaneIndex::ZERO)
-            .expect("reply lane");
+        let Setup(mut token, mut issue, seed) = Setup::new(seed);
+        let arena =
+            Arena::<Counted<'_>, usage::Usage>::try_new(layout, &issue, seed).expect("reply arena");
+        let lane = arena.try_lane(LaneIndex::ZERO).expect("reply lane");
         let owner = Reservation::try_new(lane, reserved).expect("payload");
-        let response = Receiver::try_new(lane, &mut token, &mut issue, [Accepted::Collected], ())
+        let response = lane
+            .try_register(&mut token, &mut issue, [Accepted::Collected], ((), None))
             .expect("reply");
         assert!(response.poll_unit(&mut token, None).is_pending());
         assert!(matches!(
-            reply::raw::Push::new(lane, &mut token).try_push(Counted::mixed(&drops)),
+            Push::new(lane, &mut token).try_push(Counted::mixed(&drops)),
             Err(usage::InsertError::Capacity {
                 cause: usage::Capacity::Unavailable(_),
                 ..
@@ -35,7 +39,7 @@ fn holds_until_snapshot() {
         assert_eq!(owner.usage(), reserved);
         drop(owner);
         assert!(
-            reply::raw::Push::new(lane, &mut token)
+            Push::new(lane, &mut token)
                 .try_push(Counted::mixed(&drops))
                 .is_ok()
         );
@@ -43,7 +47,7 @@ fn holds_until_snapshot() {
             Reservation::try_new(lane, reserved),
             Err(usage::Capacity::Unavailable(_))
         ));
-        reply::raw::Push::new(lane, &mut token).complete();
+        Push::new(lane, &mut token).complete();
         assert!(matches!(
             response.poll_unit(&mut token, None),
             Poll::Ready(Ok(()))
@@ -66,33 +70,47 @@ fn retires_acknowledgement() {
     )
     .expect("reply layout");
     region::Seed::scope(&mut (), |seed, ()| {
-        let (_, (mut token, mut issue)) = brand::Identity::claim(seed);
+        let Setup(mut token, mut issue, seed) = Setup::new(seed);
         let arena =
-            reply::raw::Storage::<(), usage::Counted, true, 0>::try_new(layout, token.proof())
-                .expect("reply storage")
-                .try_arena::<(), ()>()
+            Arena::<Span<'_>, usage::Counted, (), (), true, 0>::try_new(layout, &issue, seed)
                 .expect("reply arena");
-        let lane = arena
-            .try_lane(reply::raw::LaneIndex::ZERO)
-            .expect("reply lane");
-        let first = Receiver::try_new(lane, &mut token, &mut issue, [], ()).expect("first reply");
+        let lane = arena.try_lane(LaneIndex::ZERO).expect("reply lane");
+        let first = lane
+            .try_register(&mut token, &mut issue, [], ((), None))
+            .expect("first reply");
         let cutoff = lane.cutoff(&token);
-        let next = Receiver::try_new(lane, &mut token, &mut issue, [], ()).expect("next reply");
+        let next = lane
+            .try_register(&mut token, &mut issue, [], ((), None))
+            .expect("next reply");
         let usage = usage::Counted::new(9, NonZero::<u32>::MIN);
         assert!(matches!(
-            reply::raw::Push::new(lane, &mut token).ack(usage, Some(cutoff)),
+            Push::new(lane, &mut token).ack(usage, Some(cutoff)),
             Ok((_, true))
         ));
         assert!(matches!(
-            reply::raw::Push::new(lane, &mut token).ack(usage, None),
+            Push::new(lane, &mut token).ack(usage, None),
             Err(usage::InsertError::Backpressure { .. })
         ));
         assert!(first.retire_in(&mut token).is_some());
-        assert!(
-            reply::raw::Push::new(lane, &mut token)
-                .ack(usage, None)
-                .is_ok()
-        );
+        assert!(Push::new(lane, &mut token).ack(usage, None).is_ok());
+        let last = lane
+            .try_register(&mut token, &mut issue, [], ((), None))
+            .expect("last reply");
+        let cutoff = lane.cutoff(&token);
+        let bytes = b"published".as_slice();
+        let mut record = Span(bytes, NonZero::<u32>::MIN);
+        assert!(matches!(
+            Push::new(lane, &mut token).try_complete(&mut record, Some(cutoff)),
+            Err(usage::InsertError::Backpressure { cause, .. })
+                if cause.into_parts() == (usage::Resource::Bytes, bytes.len(), 0)
+        ));
+        assert_eq!(record.0, bytes);
         assert!(next.retire_in(&mut token).is_some());
+        assert!(matches!(
+            Push::new(lane, &mut token).try_complete(&mut record, Some(cutoff)),
+            Ok((_, true))
+        ));
+        assert!(record.0.is_empty());
+        assert!(last.retire_in(&mut token).is_some());
     });
 }

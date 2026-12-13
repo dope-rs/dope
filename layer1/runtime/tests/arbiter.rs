@@ -1,53 +1,37 @@
-use o3::mem::quota;
 pub mod common;
-use std::{array, mem};
 
-use dope_core::executor::work;
-
-use crate::common::work::Slot;
+use crate::common::work::{Slot, SlotGraph};
 
 #[test]
 fn round_robin() {
-    assert_eq!(mem::size_of::<work::Arbiter<Slot>>(), 1);
-
-    const READY: [Slot; 3] = [Slot::Zero, Slot::One, Slot::Two];
-    let mut arb = work::Arbiter::<Slot>::new();
-    let got = array::from_fn::<_, 7, _>(|turn| arb.select(|slot| slot <= READY[turn.min(2)]));
-    assert!(
-        got == [
-            Some(Slot::Zero),
-            Some(Slot::One),
-            Some(Slot::Two),
-            Some(Slot::Zero),
-            Some(Slot::One),
-            Some(Slot::Two),
-            Some(Slot::Zero)
-        ]
-    );
+    let ready = [Slot::Zero, Slot::One, Slot::Two];
+    let mut arb = SlotGraph::new();
+    for (turn, expected) in ready.into_iter().cycle().take(7).enumerate() {
+        let last = ready[turn.min(2)];
+        let source = arb.find(|slot| slot <= last).expect("ready");
+        assert!(source == expected);
+        arb.account(source);
+    }
 }
 
 #[test]
 fn skips_idle() {
-    let mut arb = work::Arbiter::<Slot>::new();
-    assert!(arb.select(|slot| slot == Slot::Two) == Some(Slot::Two));
+    let mut arb = SlotGraph::new();
     arb.account(Slot::Zero);
-    assert!(arb.select(|slot| slot > Slot::Three).is_none());
-    assert!(arb.select(|slot| matches!(slot, Slot::One | Slot::Three)) == Some(Slot::One));
-    assert!(arb.select(|slot| matches!(slot, Slot::One | Slot::Three)) == Some(Slot::Three));
+    let ready = |slot| matches!(slot, Slot::One | Slot::Three);
+    let source = arb.find(ready).expect("ready");
+    assert!(source == Slot::One);
+    arb.account(source);
+    assert!(arb.find(ready) == Some(Slot::Three));
+    assert!(arb.take() == Slot::Two);
 }
 
 #[test]
 fn accounts_source() {
-    let mut arb = work::Arbiter::<Slot>::new();
-    let got = arb.admit(|source| match source {
-        Slot::Two => quota::Admission::Item(7),
-        Slot::Zero | Slot::One | Slot::Three => quota::Admission::Empty,
-    });
-    assert!(matches!(got, quota::Admission::Item(7)));
-    let full = arb.admit::<()>(|source| match source {
-        Slot::Zero | Slot::One | Slot::Two | Slot::Three => quota::Admission::Exhausted,
-    });
-    assert!(matches!(full, quota::Admission::Exhausted));
+    let mut arb = SlotGraph::new();
+    let source = arb.find(|slot| slot == Slot::Two).expect("ready");
+    arb.account(source);
+    assert!(arb.find(|_| false).is_none());
     assert!(arb.take() == Slot::Three);
     assert!(arb.take() == Slot::Zero);
 }

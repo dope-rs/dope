@@ -1,8 +1,18 @@
-use std::{cell::Cell, rc::Rc};
+use std::{cell::Cell, pin::Pin, rc::Rc};
 
+use dope_core::{driver::route::Id, executor::raw::App};
 use dope_test::harness::observe::{Error, Trace};
 
 pub mod common;
+
+#[test]
+fn excludes_completions() {
+    let trace = Trace::<_, 1>::new();
+    assert!(!App::has_receiver(
+        Pin::new(&&trace),
+        Id::fixed::<0>().into()
+    ));
+}
 
 #[test]
 fn retains_rejected_owner() {

@@ -8,7 +8,7 @@ use {
                 Error::Membership,
                 close::observe::{Events, Session},
             },
-            side::Limited,
+            side::driver::Driver,
         },
     },
     dope_core::{
@@ -23,7 +23,7 @@ use {
     },
     dope_manifold::{
         app::env::Bundle,
-        client::conn::engine::Machine,
+        client::conn::engine,
         network::wire::Identity,
         service::{
             self, Endpoint, Revision, Snapshot,
@@ -38,10 +38,7 @@ use {
         signals::{Gate, Progress as _},
     },
     o3::base::cell::region,
-    std::{
-        cell::Cell, convert::Infallible, net::SocketAddr, num::NonZero, pin::Pin, rc::Rc,
-        task::Poll,
-    },
+    std::{cell::Cell, convert::Infallible, net::SocketAddr, num::NonZero, rc::Rc, task::Poll},
 };
 
 type Peers<const N: usize = 1> = Snapshot<Endpoint<u32, SocketAddr>, N>;
@@ -131,13 +128,15 @@ impl<'d, const N: usize> observe::Failure<'d, u32, SocketAddr, Source<N>, N> for
     }
 }
 
-type Connection<'d, R> = Machine<
+type Connection<'d, R> = engine::Machine<
     'd,
     'd,
-    KeyTag<0>,
-    Session<'d, codec::Outbound>,
-    service::Pool<'d, KeyTag<0>, Tcp, R, u32, 2, discover::Refreshing<'d, Source<2>, Watch>>,
-    Bundle<Tcp, Identity, Balanced>,
+    engine::Bundle<
+        KeyTag<0>,
+        Session<'d, codec::Outbound>,
+        service::Pool<'d, KeyTag<0>, Tcp, R, u32, 2, discover::Refreshing<'d, Source<2>, Watch>>,
+        Bundle<Tcp, Identity, Balanced>,
+    >,
 >;
 
 #[derive(Debug)]
@@ -154,44 +153,57 @@ pub enum Failure {
     Epoch,
 }
 
-pub struct Check<'step, 'd: 'step, R: sync::Policy>(Pin<&'step mut Limited<Connection<'d, R>>>);
-
-// SAFETY: the view keeps installed storage private and only checks admission.
-unsafe impl<'d, R: sync::Policy> control::raw::Project<'d> for Limited<Connection<'d, R>> {
+impl<'d, R: sync::Policy> control::Project<'d> for Driver<Connection<'d, R>> {
     type View<'step>
-        = Check<'step, 'd, R>
+        = &'step Connection<'d, R>
     where
         Self: 'step,
         'd: 'step;
 
-    unsafe fn root<'step>(owner: Pin<&'step mut Self>) -> Self::View<'step>
+    fn project<'step>(owner: control::Loan<'step, 'd, Self>) -> Self::View<'step>
     where
         'd: 'step,
     {
-        Check(owner)
+        &owner.inspect().get_ref().inner
     }
 }
 
-impl<R: sync::Policy> Check<'_, '_, R> {
-    fn try_check(
-        &mut self,
-        changes: &Trace<Notice, 16>,
-        checked: &Gate,
-        removed: SocketAddr,
-    ) -> Result<(), Failure> {
-        let session = self.0.as_ref().project_ref().inner.get_ref().session();
-        if !session
-            .audit
-            .faults
-            .values()
-            .is_ok_and(|faults| faults.is_empty())
+#[pin_project::pin_project]
+#[derive(dope_gen::Application)]
+#[dispatcher(core = ::dope_core)]
+#[coordinate]
+pub struct Admission<'d, R: sync::Policy> {
+    #[pin]
+    #[app(control)]
+    pub(crate) pool: Driver<Connection<'d, R>>,
+    #[dispatcher(state)]
+    pub(crate) changes: Rc<Trace<Notice, 16>>,
+    #[dispatcher(state)]
+    pub(crate) checked: Gate,
+    #[dispatcher(state)]
+    pub(crate) removed: SocketAddr,
+}
+
+impl<'d, R: sync::Policy> Admission<'d, R> {
+    fn coordinate(this: admission_coord::Fields<'_, 'd, R>) -> control::Flow {
+        let session = this.pool.session();
+        if !session.log.has_faults()
+            && let Err(cause) = Self::try_check(&this, session)
         {
-            return Ok(());
+            session.log.audit.faults.record(Finish(Membership(cause)));
         }
-        let pass = checked.hits();
+        control::Flow::Idle
+    }
+
+    fn try_check(
+        this: &admission_coord::Fields<'_, 'd, R>,
+        session: &Session<'d, codec::Outbound>,
+    ) -> Result<(), Failure> {
+        let pass = this.checked.hits();
         match pass {
             0 => {
-                if !changes
+                if !this
+                    .changes
                     .values()
                     .map_err(Failure::Trace)?
                     .iter()
@@ -203,36 +215,42 @@ impl<R: sync::Policy> Check<'_, '_, R> {
                 }
             }
             1 if <R::State>::AUTHORITATIVE => {}
-            2 if !<R::State>::AUTHORITATIVE => {
-                let held = {
-                    let session = self.0.as_ref().project_ref().inner.get_ref().session();
-                    let observed = Events::snapshot(&session.events);
-                    let held = *observed
-                        .conn
-                        .iter()
-                        .find(|id| id.index().get() == 1)
-                        .ok_or(Failure::Lane)?;
-                    if observed.quarantined.iter().any(|(id, _, _)| *id == held) {
-                        return Err(Failure::Quarantined);
-                    }
-                    if observed.closed.iter().any(|(id, _)| *id == held) {
-                        return Err(Failure::Closed);
-                    }
-                    held
-                };
-                if self.0.as_mut().project().inner.conn_mut(held).is_none() {
-                    return Err(Failure::Inactive);
-                }
-                checked.hit();
-                return Ok(());
-            }
+            2 if !<R::State>::AUTHORITATIVE => {}
             _ => return Ok(()),
         }
-        let session = self.0.as_ref().project_ref().inner.get_ref().session();
-        let observed = Events::snapshot(&session.events);
+        let mut observed = session.log.events.take();
+        let result = Self::try_observe(this, session, pass, &mut observed);
+        session.log.events.set(observed);
+        result
+    }
+
+    fn try_observe(
+        this: &admission_coord::Fields<'_, 'd, R>,
+        session: &Session<'d, codec::Outbound>,
+        pass: u32,
+        observed: &mut Events<'d>,
+    ) -> Result<(), Failure> {
+        if pass == 2 {
+            let held = *observed
+                .conn
+                .iter()
+                .find(|id| id.index().get() == 1)
+                .ok_or(Failure::Lane)?;
+            if observed.quarantined.iter().any(|(id, _, _)| *id == held) {
+                return Err(Failure::Quarantined);
+            }
+            if observed.closed.iter().any(|(id, _)| *id == held) {
+                return Err(Failure::Closed);
+            }
+            if !this.pool.is_active(held) {
+                return Err(Failure::Inactive);
+            }
+            this.checked.hit();
+            return Ok(());
+        }
         let mut old = None;
         for (index, peer) in observed.peers[..2].iter().enumerate() {
-            if peer.into_std().map_err(Failure::Address)? == removed {
+            if peer.into_std().map_err(Failure::Address)? == *this.removed {
                 old = Some(observed.conn[index]);
                 break;
             }
@@ -243,9 +261,7 @@ impl<R: sync::Policy> Check<'_, '_, R> {
             if hits != 0 {
                 return Err(Failure::Withdrawal(hits));
             }
-            let mut observed = session.events.take();
             observed.replies = Some(1);
-            session.events.set(observed);
         } else {
             let Some(&new) = observed.conn[2..]
                 .iter()
@@ -257,45 +273,8 @@ impl<R: sync::Policy> Check<'_, '_, R> {
                 return Err(Failure::Epoch);
             }
         }
-        checked.hit();
+        this.checked.hit();
         Ok(())
-    }
-}
-
-#[pin_project::pin_project]
-#[derive(dope_gen::Application)]
-#[dispatcher(core = ::dope_core)]
-#[coordinate]
-pub struct Admission<'d, R: sync::Policy> {
-    #[pin]
-    #[app(control)]
-    pub(crate) pool: Limited<Connection<'d, R>>,
-    #[dispatcher(state)]
-    pub(crate) changes: Rc<Trace<Notice, 16>>,
-    #[dispatcher(state)]
-    pub(crate) checked: Gate,
-    #[dispatcher(state)]
-    pub(crate) removed: SocketAddr,
-}
-
-impl<'d, R: sync::Policy> Admission<'d, R> {
-    fn coordinate(mut this: admission_coord::Fields<'_, 'd, R>) -> control::Flow {
-        if let Err(cause) = this
-            .pool
-            .try_check(this.changes, this.checked, *this.removed)
-        {
-            this.pool
-                .0
-                .as_ref()
-                .project_ref()
-                .inner
-                .get_ref()
-                .session()
-                .audit
-                .faults
-                .record(Finish(Membership(cause)));
-        }
-        control::Flow::Idle
     }
 }
 

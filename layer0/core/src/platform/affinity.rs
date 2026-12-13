@@ -3,7 +3,7 @@ use std::iter;
 use dope_sys::thread::{Thread as _, affinity};
 use o3::base::marker::ThreadBound;
 
-use crate::{Backend, Errno};
+use crate::Backend;
 
 /// Result of binding the calling thread to one logical CPU.
 ///
@@ -16,8 +16,8 @@ pub struct Binding {
 }
 
 impl Binding {
-    pub fn bind(cpu: Cpu) -> Result<Self, Error> {
-        Backend::bind(cpu.0).map_err(Error::from_native)?;
+    pub fn bind(cpu: Cpu) -> Result<Self, affinity::Error> {
+        Backend::bind(cpu.0)?;
         Ok(Self {
             cpu,
             thread: ThreadBound::NEW,
@@ -42,11 +42,9 @@ pub struct Cpu(affinity::raw::Cpu);
 impl Cpu {
     pub fn current() -> Result<
         impl DoubleEndedIterator<Item = Self> + ExactSizeIterator + iter::FusedIterator,
-        Error,
+        affinity::Error,
     > {
-        Backend::current()
-            .map(|cpus| cpus.map(Self))
-            .map_err(Error::from_native)
+        Ok(Backend::current()?.map(Self))
     }
     pub const fn raw(self) -> u16 {
         self.0.raw()
@@ -69,34 +67,5 @@ pub struct Index(u16);
 impl From<u16> for Index {
     fn from(index: u16) -> Self {
         Self(index)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Error {
-    DiscoveryUnsupported,
-    BindingUnsupported { cpu: Cpu },
-    BindingRange { cpu: Cpu, maximum: u16 },
-    Current(Errno),
-    Bind { cpu: Cpu, fault: Errno },
-}
-
-impl Error {
-    fn from_native(error: affinity::Error) -> Self {
-        match error {
-            affinity::Error::DiscoveryUnsupported => Self::DiscoveryUnsupported,
-            affinity::Error::BindingUnsupported { cpu } => {
-                Self::BindingUnsupported { cpu: Cpu(cpu) }
-            }
-            affinity::Error::BindingRange { cpu, maximum } => Self::BindingRange {
-                cpu: Cpu(cpu),
-                maximum,
-            },
-            affinity::Error::Current(error) => Self::Current(error),
-            affinity::Error::Bind { cpu, fault } => Self::Bind {
-                cpu: Cpu(cpu),
-                fault,
-            },
-        }
     }
 }

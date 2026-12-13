@@ -23,7 +23,7 @@ use {
             storage,
             write::Sink as _,
         },
-        mem::{self, slot},
+        mem,
     },
     std::{cell::Cell, convert::Infallible, mem::MaybeUninit, pin::Pin, rc::Rc},
 };
@@ -43,10 +43,10 @@ pub enum Admission {
     Rejected(egress::Reject),
 }
 
-impl<B> From<Result<(), mem::Rejected<B, body::Error>>> for Admission {
-    fn from(admitted: Result<(), mem::Rejected<B, body::Error>>) -> Self {
+impl<A, B> From<Result<A, mem::Rejected<B, body::Error>>> for Admission {
+    fn from(admitted: Result<A, mem::Rejected<B, body::Error>>) -> Self {
         match admitted {
-            Ok(()) => Self::Committed,
+            Ok(_) => Self::Committed,
             Err(rejected) => match rejected.into_parts().1 {
                 body::Error::Deferred(cause) => Self::Deferred(cause),
                 body::Error::Closed => Self::Closed,
@@ -112,8 +112,8 @@ impl<'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for Prefi
         if *state == State::Fresh {
             if conn.id().index().into_usize() == 0 {
                 let body = egress::NonEmpty::<_, bound::AtMost<0>>::from_array(&QUEUED_BODY);
-                let mut place = MaybeUninit::uninit();
-                let body = slot::Vacant::new(&mut place).insert((body, ()));
+                let mut place = mem::raw::Storage::new(());
+                let body = place.insert((body, ()));
                 let admitted = conn.try_send(body, driver).into();
                 let event = (admitted, conn.pending());
                 let mut seen = self.seen.take();
@@ -143,8 +143,7 @@ impl<'w, 'd: 'w, ID: route::Identity> events::Activity<'w, 'd, ID, Self> for Pre
             let measure = Tracker::begin();
             let cancel = conn.id().index().into_usize() == 1;
             let mut backing = MaybeUninit::uninit();
-            let result = match write::raw::Turn::try_admit::<false>(&mut conn, driver, &mut backing)
-            {
+            let result = match write::Turn::try_admit::<false>(&mut conn, driver, &mut backing) {
                 Ok(mut output) => {
                     assert!(output.get_mut().header().write_byte(b'B').is_ok());
                     *state = State::Done;
@@ -152,8 +151,8 @@ impl<'w, 'd: 'w, ID: route::Identity> events::Activity<'w, 'd, ID, Self> for Pre
                         drop(output);
                     } else {
                         assert!(
-                            write::raw::Staged::try_publish(
-                                write::raw::Turn::stage(
+                            write::Staged::try_publish(
+                                write::Turn::stage(
                                     output,
                                     storage::Shared::<resident::State<'_>>::from(&b"C"[..])
                                 ),

@@ -1,10 +1,8 @@
 mod app;
-mod fiber;
 mod manifold;
 mod work;
 
 pub(crate) use app::{App, Setting};
-pub(crate) use fiber::Fiber;
 pub(crate) use manifold::Manifold;
 use proc_macro2::{Span, TokenStream};
 use syn::spanned;
@@ -17,7 +15,6 @@ pub(crate) enum Failure {
 
 pub(crate) enum Kind {
     App(App),
-    Fiber(Fiber),
     Manifold(Manifold),
     Work(Work),
 }
@@ -60,7 +57,6 @@ impl Kind {
     fn tokens(self, span: Span) -> TokenStream {
         let code = match &self {
             Self::App(kind) => kind.code(),
-            Self::Fiber(kind) => kind.code(),
             Self::Manifold(kind) => kind.code(),
             Self::Work(kind) => kind.code(),
         };

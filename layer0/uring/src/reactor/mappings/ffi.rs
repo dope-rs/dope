@@ -12,21 +12,20 @@ pub(super) fn map<const FLAGS: libc::c_int>(
 ) -> Result<*mut libc::c_void, Errno> {
     const { assert!(FLAGS & !libc::MAP_NORESERVE == 0) };
     // SAFETY: mmap validates this nonempty anonymous mapping request.
-    let addr = unsafe {
-        libc::mmap(
+    unsafe {
+        let addr = libc::mmap(
             ptr::null_mut(),
             bytes.get(),
             libc::PROT_READ | libc::PROT_WRITE,
             libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | FLAGS,
             -1,
             0,
-        )
-    };
-    if addr == libc::MAP_FAILED {
-        // SAFETY: mmap just failed on this thread.
-        Err(unsafe { kernel::raw::Code::last::<Backend>().into() })
-    } else {
-        Ok(addr)
+        );
+        if addr == libc::MAP_FAILED {
+            Err(kernel::raw::Code::last::<Backend>().into())
+        } else {
+            Ok(addr)
+        }
     }
 }
 

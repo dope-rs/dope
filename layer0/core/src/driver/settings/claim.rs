@@ -55,7 +55,7 @@ impl Claim {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Needs {
     claim: Claim,
-    streams: [u32; route::CAPACITY],
+    streams: [u32; route::Id::COUNT],
 }
 
 impl Default for Needs {
@@ -68,7 +68,7 @@ impl Needs {
     pub const fn new() -> Self {
         Self {
             claim: Claim::new(settings::Routes::EMPTY),
-            streams: [0; route::CAPACITY],
+            streams: [0; route::Id::COUNT],
         }
     }
 

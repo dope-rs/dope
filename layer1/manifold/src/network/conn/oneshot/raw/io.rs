@@ -1,33 +1,31 @@
 use crate::network::conn::oneshot::{self, Error, Progress, routes};
 use dope_core::{
     Errno,
-    dope_sys::io::reactor::event::{self, Connect, Report, kind},
+    dope_sys::io::reactor::event::{Connect, Report, kind},
     driver::{
         life, result,
-        retained::flight,
         route::{self, Identity},
     },
+    io::event::Entry,
     io::{
         event::{Member, net::socket::Failure},
         fd::handles,
-        socket::{self, pending},
-        transfer,
+        socket, transfer,
     },
 };
 use dope_net::link::egress::data;
 use o3::{
-    depot::{arena::slab::external::errors, heap},
+    depot::{arena::slab::external::errors, map},
     mem::slot,
 };
-use std::ptr;
+use std::mem;
 
-type Completion<'event, 'd, C, O, K> =
-    Member<'event, 'd, event::Entry<flight::Complete<'d>, C, O>, K>;
+type Completion<'event, 'd, C, O, K> = Member<'event, 'd, Entry<'d, C, O>, K>;
 
 /// Retained operations on one exact installed pool and its driver turn.
 pub struct Io<'a, 'd, ID: Identity, A: 'd, P: socket::Prepared, B: 'd, R>
 where
-    B: data::raw::StableOwner<'d>,
+    B: data::StableOwner<'d>,
 {
     pool: &'a mut oneshot::raw::Pool<'d, ID, A, P, B>,
     driver: &'a mut life::Lifecycle<'d, R>,
@@ -35,7 +33,7 @@ where
 
 impl<'a, 'd, ID: Identity, A: 'd, P: socket::Prepared, B: 'd, R> Io<'a, 'd, ID, A, P, B, R>
 where
-    B: data::raw::StableOwner<'d>,
+    B: data::StableOwner<'d>,
     R: Report<Event = crate::Reported>,
 {
     /// # Safety
@@ -52,11 +50,7 @@ where
         &mut self,
         done: slot::Occupied<
             '_,
-            event::Entry<
-                flight::Complete<'d>,
-                kind::Socket,
-                Result<handles::CreatedSlot<'d>, Failure>,
-            >,
+            Entry<'d, kind::Socket, Result<handles::CreatedSlot<'d>, Failure>>,
         >,
     ) -> Progress<A> {
         let Some(mut entry) = oneshot::raw::Entry::for_event(self.pool, done.token()) else {
@@ -65,32 +59,33 @@ where
         };
         let driver = &mut *self.driver;
         let cell = entry.current.get_mut();
-        if !matches!(cell.phase.kind, oneshot::raw::Phase::Creating) {
-            return Progress::Idle;
-        }
-        // SAFETY: Creating retains the original native field and unchanged Config.
-        let socket = unsafe { &mut *cell.phase.native.creating };
-        let (token, outcome) = event::Entry::<_, _, Result<_, _>>::consume(done);
-        let socket = unsafe { slot::raw::Adopt::occupied(ptr::from_mut(socket)) };
+        let (socket, config) = match mem::take(&mut cell.phase) {
+            oneshot::raw::State::Creating(socket, config) => (socket, config),
+            other => {
+                cell.phase = other;
+                return Progress::Idle;
+            }
+        };
+        let (token, outcome) = Entry::<_, Result<_, _>>::consume(done);
         let fd = match outcome {
             Ok(made) => match handles::CreatedSlot::join(made, socket, token) {
                 Ok(fd) => fd,
                 Err(socket) => {
-                    socket.into_uninit();
+                    cell.phase = oneshot::raw::State::Creating(socket, config);
                     return Progress::Idle;
                 }
             },
             Err(cause) => {
                 if !socket.matches(token) {
-                    socket.into_uninit();
+                    cell.phase = oneshot::raw::State::Creating(socket, config);
                     return Progress::Idle;
                 }
-                handles::Creation::detach(socket);
+                socket.detach();
                 let result = Err(match cause {
                     Failure::Create(error) => Error::Socket(error),
                     Failure::Retired => Error::Abandoned,
                 });
-                return match entry.take::<false>() {
+                return match entry.take() {
                     Some(owner) => Progress::Complete {
                         authority: owner,
                         result,
@@ -99,21 +94,10 @@ where
                 };
             }
         };
-        fd.into_uninit();
         if cell.authority.is_none() {
-            return entry.finish(Err(Error::Abandoned), driver);
+            return entry.release(Err(Error::Abandoned), fd, driver);
         }
-        // SAFETY: the exclusive Current retains both native payload and address.
-        let result = unsafe {
-            oneshot::raw::Entry::<ID, A, P, B>::dial(
-                &mut cell.phase,
-                &cell.address,
-                entry.local.physical(),
-                entry.flights,
-                driver.context(),
-            )
-        };
-        entry.dialled(result, driver).unwrap_or(Progress::Pending)
+        entry.dial(fd, config, driver).unwrap_or(Progress::Pending)
     }
 
     pub fn connect<'event, K: route::Selection>(
@@ -126,58 +110,44 @@ where
         let driver = &mut *self.driver;
         let now = driver.driver_ref().clock().now();
         let cell = entry.current.get_mut();
-        let phase = &raw mut cell.phase.kind;
-        if !matches!(cell.phase.kind, oneshot::raw::Phase::Connecting) {
-            return Err(done);
-        }
-        // SAFETY: the selected phase owns Connection and the original Config.
-        let pending = unsafe { &mut *cell.phase.native.connecting };
-        let window = unsafe { cell.phase.detail.connect.send_window };
-        // SAFETY: Current owns this exact initialized native field.
-        let pending = unsafe { slot::raw::Adopt::occupied(ptr::from_mut(pending)) };
-        let (fd, outcome) = match pending::raw::Owner::complete(pending, done.get()) {
-            Ok(done) => done,
-            Err(pending) => {
-                pending.into_uninit();
+        let (pending, window) = match mem::take(&mut cell.phase) {
+            oneshot::raw::State::Connecting(pending, window) => (pending, window),
+            other => {
+                cell.phase = other;
                 return Err(done);
             }
         };
-        if let Err(error) = outcome {
-            fd.into_uninit();
-            return Ok(entry.finish(Err(error.into()), driver));
-        }
+        let (fd, outcome) = match pending.complete(done.get()) {
+            Ok(done) => done,
+            Err(pending) => {
+                cell.phase = oneshot::raw::State::Connecting(pending, window);
+                return Err(done);
+            }
+        };
         if cell.authority.is_none() {
-            fd.into_uninit();
-            return Ok(entry.finish(Err(Error::Abandoned), driver));
+            return Ok(entry.release(Err(Error::Abandoned), fd, driver));
+        }
+        if let Err(error) = outcome {
+            return Ok(entry.finish(Err(error.into()), fd, driver));
         }
         let until = match now.try_add(window) {
             Ok(until) => until,
             Err(error) => {
-                fd.into_uninit();
-                return Ok(entry.finish(Err(Error::SendDeadlineOverflow(error)), driver));
+                return Ok(entry.finish(Err(Error::SendDeadlineOverflow(error)), fd, driver));
             }
         };
-        let sent = oneshot::raw::Entry::<ID, A, P, B>::transmit(
-            &cell.payload,
-            cell.offset,
-            &fd,
-            entry.local.physical(),
-            entry.flights,
-            driver.context(),
-        );
-        fd.into_uninit();
-        unsafe { phase.write(oneshot::raw::Phase::SendRetry) };
         let epoch = entry.local.parts().epoch();
-        // SAFETY: authority is still present, so this Current retains its original
-        // connect deadline. Cancellation or expiry removes it before taking authority.
-        let position = unsafe { entry.deadlines.position(entry.local.index()) };
-        unsafe {
-            heap::raw::View::new(entry.deadlines).replace(
-                position,
-                (entry.local.index(), routes::Due::Send { epoch, at: until }),
-            );
-        }
-        Ok(entry.submitted(sent, driver).unwrap_or(Progress::Pending))
+        let row = match entry.deadlines.try_entry(entry.local.index()) {
+            Ok(map::Entry::Occupied(row)) => row,
+            Ok(map::Entry::Vacant(_)) => {
+                return Ok(entry.release(Err(Error::Abandoned), fd, driver));
+            }
+            Err(error) => {
+                return Ok(entry.release(Err(Error::Deadline(error)), fd, driver));
+            }
+        };
+        row.replace(routes::Due::Send { epoch, at: until });
+        Ok(entry.transmit(fd, 0, driver).unwrap_or(Progress::Pending))
     }
 
     pub fn send<'event, K: route::Selection>(
@@ -190,27 +160,25 @@ where
         };
         let driver = &mut *self.driver;
         let cell = entry.current.get_mut();
-        let phase = &raw mut cell.phase.kind;
-        if !matches!(cell.phase.kind, oneshot::raw::Phase::Sending) {
-            return Err(done);
-        }
-        // SAFETY: Sending owns its descriptor/Flight and initialized byte count.
-        let sending = unsafe { &mut *cell.phase.native.sending };
-        if !sending.flight.matches(done.get().token()) {
-            return Err(done);
-        }
-        let fd = &sending.fd;
-        let bound = unsafe { cell.phase.detail.bytes };
-        // SAFETY: the matching terminal completion ends this original Flight;
-        // the descriptor prefix stays initialized and owned by SendRetry.
-        unsafe {
-            ptr::drop_in_place(&raw mut sending.flight);
-            phase.write(oneshot::raw::Phase::SendRetry);
+        let (fd, bound, offset) = match mem::take(&mut cell.phase) {
+            oneshot::raw::State::Sending(fd, flight, bound, offset)
+                if flight.matches(done.get().token()) =>
+            {
+                drop(flight);
+                (fd, bound, offset)
+            }
+            other => {
+                cell.phase = other;
+                return Err(done);
+            }
+        };
+        if cell.authority.is_none() {
+            return Ok(entry.release(Err(Error::Abandoned), fd, driver));
         }
         let bytes = match done.get().outcome() {
             Ok(bytes) => bytes,
             Err(error) => {
-                return Ok(entry.finish(Err(Error::Send(error)), driver));
+                return Ok(entry.finish(Err(Error::Send(error)), fd, driver));
             }
         };
         if bytes.is_zero() || bytes > transfer::Len::from_nonzero(bound) {
@@ -219,32 +187,27 @@ where
                     observed: bytes,
                     submitted: bound,
                 }),
+                fd,
                 driver,
             ));
         }
-        cell.offset += bytes.into_raw();
-        if cell.authority.is_none() {
-            return Ok(entry.finish(Err(Error::Abandoned), driver));
-        }
-        // SAFETY: the same native prefix is initialized and retained by Current.
-        let sent = oneshot::raw::Entry::<ID, A, P, B>::transmit(
-            &cell.payload,
-            cell.offset,
-            fd,
-            entry.local.physical(),
-            entry.flights,
-            driver.context(),
-        );
-        Ok(entry.submitted(sent, driver).unwrap_or(Progress::Pending))
+        Ok(entry
+            .transmit(fd, offset + bytes.into_raw(), driver)
+            .unwrap_or(Progress::Pending))
     }
 
     /// Retries one operation; a full submission queue retains it for a later turn.
     pub fn retry_one(&mut self) -> Result<Progress<A>, result::SubmitError> {
-        let Some(local) = self.pool.retries.pop_front() else {
+        let Some((row, local)) = self.pool.slots.pop() else {
             return Ok(Progress::Idle);
         };
-        // SAFETY: this exact Pool's retry queue retained the admitted position.
-        let access = unsafe { oneshot::raw::Access::new(self.pool, local.index()) };
+        let access = oneshot::raw::Access::from_row(
+            row,
+            local.index(),
+            &self.pool.routes,
+            &self.pool.flights,
+            &mut self.pool.deadlines,
+        );
         match oneshot::raw::Entry::try_new(access, local.parts().epoch()) {
             Ok(entry) => entry.retry(self.driver),
             Err(errors::Lookup::Physical { .. } | errors::Lookup::Generation { .. }) => {

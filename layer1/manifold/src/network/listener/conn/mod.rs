@@ -5,7 +5,10 @@ use crate::network::{
     Setup,
     conn::{Cause, Stated, setup::Native},
 };
-use std::mem::{align_of, size_of};
+use std::{
+    mem::{align_of, size_of},
+    task::Poll,
+};
 
 use dope_core::{
     driver::{
@@ -13,14 +16,17 @@ use dope_core::{
         retained::flight,
         route,
         route::{Identity, KeyTag, indices},
-        schedule::{app, clock, ready::task::owner},
+        schedule::{
+            app, clock,
+            ready::{self, node::owner},
+        },
     },
     io::transfer,
 };
 use dope_net::link::egress::data;
 use o3::{
     base::num::bounded,
-    mem::{self, Rejected, slot::Occupied},
+    mem::{self, Rejected, slot},
 };
 
 use crate::network::{
@@ -28,26 +34,56 @@ use crate::network::{
         egress::{self, exec},
         event, identity,
         pool::{self, pending},
-        slot::types,
+        slot::types::Access as _,
     },
     listener::{
-        self, Queue,
+        Queue,
         runtime::accept,
+        sealed::Arena,
         writer::{flow, state, timers::Schedule},
     },
     wire::{self, receive::discard},
 };
 
-mod bundle;
 pub mod deadline;
-mod spec;
 pub mod write;
-pub use bundle::Bundle;
-pub use spec::Spec;
 use write::body;
 
-type Tagged<'a, S, G, K> = Occupied<'a, (egress::NonEmpty<S, G>, K)>;
-type Sent<T> = Result<(), Rejected<T, body::Error>>;
+pub trait Spec<'d>: Sized + crate::Sealed {
+    type Id: Identity;
+    type Wire: wire::Spec + 'd;
+    type Body: data::Payload<'d>;
+    type Tag: Copy;
+    type Mode: exec::Mode;
+    type Native: Native<'d>;
+}
+
+pub struct Bundle<'d, ID, W, B, K = (), M = exec::Fallible, N = Setup<'d>>(
+    crate::Family<(&'d (), ID, W, B, K, M, N)>,
+);
+
+impl<'d, ID, W, B, K, M, N> crate::Sealed for Bundle<'d, ID, W, B, K, M, N> {}
+
+impl<'d, ID, W, B, K, M, N> Spec<'d> for Bundle<'d, ID, W, B, K, M, N>
+where
+    ID: Identity,
+    W: wire::Spec + 'd,
+    B: data::Payload<'d>,
+    K: Copy,
+    M: exec::Mode,
+    N: Native<'d>,
+{
+    type Id = ID;
+    type Wire = W;
+    type Body = B;
+    type Tag = K;
+    type Mode = M;
+    type Native = N;
+}
+
+type Tagged<'a, S, G, K> = slot::Occupied<'a, (egress::NonEmpty<S, G>, K), (), slot::Tagged>;
+type Vacant<'a, S, G, K> = slot::Vacant<'a, (egress::NonEmpty<S, G>, K), (), slot::Tagged>;
+type Sent<'a, S, G, K> = Result<Vacant<'a, S, G, K>, Rejected<Tagged<'a, S, G, K>, body::Error>>;
 
 pub enum Failure {
     Option(dope_core::Errno),
@@ -127,37 +163,45 @@ impl<ID: Identity> identity::Identity for Id<'_, ID> {
     }
 }
 
-pub(in crate::network::listener) struct State<'d, ID: Identity, C> {
-    pub(in crate::network::listener) conn: C,
-    pub(in crate::network::listener) admission: Option<accept::Admission<'d, ID>>,
-}
-
 pub struct Ref<'a, 'w, 'd: 'w, ID: Identity, W: wire::Spec + 'w + 'd, N: Native<'d> = Setup<'d>> {
-    control: &'a types::Control<'w, 'd, ID, W, N>,
+    control: &'a crate::Control<'w, 'd, ID, W, N>,
 }
 
 impl<'a, 'w, 'd, ID: Identity, W: wire::Spec + 'w + 'd, N: Native<'d>> Ref<'a, 'w, 'd, ID, W, N> {
-    pub(super) fn new(control: &'a types::Control<'w, 'd, ID, W, N>) -> Self {
+    pub(super) fn new(control: &'a crate::Control<'w, 'd, ID, W, N>) -> Self {
         Self { control }
     }
 
     pub fn id(&self) -> Id<'d, ID> {
-        Id(self.control.key())
+        Id(self.control.fields().key)
     }
 
     pub fn is_terminal(&self) -> bool {
-        self.control.terminal.is_done()
+        self.control.fields().terminal.is_done()
+    }
+
+    pub fn protocol(self) -> Poll<Option<&'a [u8]>> {
+        self.control.fields().protocol()
+    }
+
+    pub fn is_closing(&self) -> bool {
+        self.control.fields().is_closing()
+    }
+
+    pub fn wake_target(&self) -> ready::Target<'d> {
+        self.control.0.wake_target()
     }
 }
 
 pub struct Drained<'a, 'w, 'd: 'w, ID: Identity, W: wire::Spec + 'w + 'd, N: Native<'d> = Setup<'d>>
 {
-    control: &'a mut types::Control<'w, 'd, ID, W, N>,
+    control: &'a mut crate::Control<'w, 'd, ID, W, N>,
 }
 
 impl<'w, 'd, ID: Identity, W: wire::Spec + 'w + 'd, N: Native<'d>> Drained<'_, 'w, 'd, ID, W, N> {
     pub fn close_after(&mut self) {
-        self.control.close_after(Cause::Drain);
+        let (_, (_, fields)) = self.control;
+        fields.close_after(Cause::Drain);
     }
 }
 
@@ -225,9 +269,8 @@ type Drain<'a, 'w, 'd, X> =
 
 pub(in crate::network::listener) struct Egress<'a, 'w, 'd: 'w, X: Spec<'d>> {
     pub(in crate::network::listener) native: Lane<'a, 'w, 'd, X>,
-    pub(in crate::network::listener) writes:
-        &'a mut listener::raw::Arena<'d, X::Id, X::Body, X::Tag, X::Native>,
-    pub(in crate::network::listener) queue: Queue<'a, 'd, X::Body, X::Tag, X::Mode>,
+    pub(in crate::network::listener) writes: &'a mut Arena<'d, X::Id, X::Body, X::Tag, X::Native>,
+    pub(in crate::network::listener) queue: Queue<'a, 'd, X::Id, X::Body, X::Tag, X::Mode>,
 }
 
 pub(in crate::network::listener) struct NativeEgress<
@@ -236,19 +279,19 @@ pub(in crate::network::listener) struct NativeEgress<
     'd: 'w,
     ID: Identity,
     W: wire::Spec + 'w + 'd,
-    B: data::raw::Payload<'d>,
+    B: data::Payload<'d>,
     K: Copy,
     N: Native<'d>,
 > {
-    pub(in crate::network::listener) source: &'a mut types::Control<'w, 'd, ID, W, N>,
-    pub(in crate::network::listener) state: &'a mut Control<'d, B, K>,
+    pub(in crate::network::listener) source: &'a mut crate::Control<'w, 'd, ID, W, N>,
+    pub(in crate::network::listener) state: &'a mut Control<'d, ID, B, K>,
     pub(in crate::network::listener) slots: &'a flight::raw::Slots<'d, ID>,
     pub(in crate::network::listener) pending: pending::Handle<'a, 'd, ID>,
 }
 
 impl<'a, 'w, 'd, X: Spec<'d>> Ctx<'a, 'w, 'd, X> {
     pub(in crate::network::listener) fn progress(&mut self, driver: &driver::Local<'d>) {
-        if self.egress.native.source.terminal.has_send() {
+        if self.egress.native.source.fields().terminal.has_send() {
             self.egress.native.pending.wake();
         }
         if let Some(schedule) = self.schedule.as_deref_mut() {
@@ -257,11 +300,11 @@ impl<'a, 'w, 'd, X: Spec<'d>> Ctx<'a, 'w, 'd, X> {
     }
 
     pub fn id(&self) -> Id<'d, X::Id> {
-        Id(self.egress.native.source.key())
+        Id(self.egress.native.source.fields().key)
     }
 
-    pub fn control(&self) -> &types::Control<'w, 'd, X::Id, X::Wire, X::Native> {
-        self.egress.native.source
+    pub fn control(&self) -> Ref<'_, 'w, 'd, X::Id, X::Wire, X::Native> {
+        Ref::new(self.egress.native.source)
     }
 
     pub fn pending(&self) -> egress::Pending {
@@ -284,15 +327,18 @@ impl<'a, 'w, 'd, X: Spec<'d>> Ctx<'a, 'w, 'd, X> {
     }
 
     pub fn close_after(&mut self, cause: Stated) {
-        self.egress.native.source.close_after(cause.into());
+        let (_, (_, fields)) = &mut *self.egress.native.source;
+        fields.close_after(cause.into());
     }
 
     pub fn shutdown(&mut self) {
-        self.egress.native.source.shutdown();
+        let (_, (_, fields)) = &mut *self.egress.native.source;
+        fields.shutdown();
     }
 
     pub fn try_discard(&mut self, prefix: transfer::NonZero) -> discard::Start {
-        self.egress.native.source.try_discard(prefix)
+        let (_, (_, fields)) = &mut *self.egress.native.source;
+        fields.try_discard(prefix)
     }
 
     pub fn work(&self) -> app::Work<'a, 'd> {
@@ -300,7 +346,8 @@ impl<'a, 'w, 'd, X: Spec<'d>> Ctx<'a, 'w, 'd, X> {
     }
 
     pub fn reject(&mut self, cause: Failure) {
-        self.egress.native.source.close_after(cause.cause());
+        let (_, (_, fields)) = &mut *self.egress.native.source;
+        fields.close_after(cause.cause());
         self.egress.native.state.fail(cause);
     }
 
@@ -347,13 +394,21 @@ impl<'a, 'w, 'd, X: Spec<'d>> Ctx<'a, 'w, 'd, X> {
         &mut self,
         value: Tagged<'body, S, <X::Mode as exec::Mode>::Bound, X::Tag>,
         driver: &mut driver::Local<'d>,
-    ) -> Sent<Tagged<'body, S, <X::Mode as exec::Mode>::Bound, X::Tag>>
+    ) -> Sent<'body, S, <X::Mode as exec::Mode>::Bound, X::Tag>
     where
         X::Body: 'd,
         X::Tag: 'd,
         S: mem::raw::Convert<X::Body, BRANCH> + 'd,
     {
-        write::raw::send(self, value, driver)
+        let Some(work) = self.work.lease() else {
+            return Err(write::defer(value, self.control().wake_target()));
+        };
+        let geometry = value.get().0.geometry();
+        let writer = match write::Writer::reserve(self, driver, geometry) {
+            Ok(writer) => writer,
+            Err(cause) => return Err(Rejected::new(value, cause)),
+        };
+        writer.commit::<S, BRANCH, false>(value, geometry, work)
     }
 
     pub fn try_drain(self) -> Result<Drain<'a, 'w, 'd, X>, Self> {
@@ -377,17 +432,17 @@ const _: () = assert!(
 );
 
 const _: () = {
-    type Stored<'d> = State<'d, KeyTag<0>, ()>;
+    type Stored<'d> = ((), Option<accept::Admission<'d, KeyTag<0>>>);
     let fields = size_of::<()>() + size_of::<Option<accept::Admission<'_, KeyTag<0>>>>();
     assert!(size_of::<Stored<'_>>() == fields.next_multiple_of(align_of::<Stored<'_>>()));
 };
 
-pub(crate) struct Control<'d, B: data::raw::Payload<'d>, K: Copy> {
-    pub(in crate::network::listener) send: state::Send<'d, B, K>,
+pub(crate) struct Control<'d, ID: Identity, B: data::Payload<'d>, K: Copy> {
+    pub(in crate::network::listener) send: state::Send<'d, ID, B, K>,
     pub(in crate::network::listener) failure: Option<Failure>,
 }
 
-impl<'d, B: data::raw::Payload<'d>, K: Copy> Default for Control<'d, B, K> {
+impl<'d, ID: Identity, B: data::Payload<'d>, K: Copy> Default for Control<'d, ID, B, K> {
     fn default() -> Self {
         Self {
             send: state::Send::new(None),
@@ -396,7 +451,7 @@ impl<'d, B: data::raw::Payload<'d>, K: Copy> Default for Control<'d, B, K> {
     }
 }
 
-impl<'d, B: data::raw::Payload<'d>, K: Copy> Control<'d, B, K> {
+impl<'d, ID: Identity, B: data::Payload<'d>, K: Copy> Control<'d, ID, B, K> {
     pub(in crate::network::listener) fn fail(&mut self, failure: Failure) {
         self.failure.get_or_insert(failure);
     }

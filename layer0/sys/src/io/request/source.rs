@@ -1,7 +1,10 @@
-use crate::io::request::Context;
+use crate::io::{reactor::submit::Target, request::Context};
 
 /// Selects native requests and converts their proven input representations.
 pub trait Source<C: Context> {
-    type Target;
-    fn target(slot: C::Target) -> Self::Target;
+    type Target: Target;
+
+    fn target(slot: C::Target) -> Self::Target {
+        Self::Target::from_le(slot.into())
+    }
 }

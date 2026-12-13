@@ -2,8 +2,11 @@ use std::{iter, mem};
 
 use crate::{Errno, kernel::errno};
 
+mod sealed;
 pub mod signal;
 pub mod timer;
+
+pub use sealed::workers::{Builder, Entry, Error, Finished, Join, Slot, Workers};
 
 pub mod affinity;
 pub mod raw;
@@ -32,7 +35,7 @@ pub trait Thread: errno::Source {
         + ExactSizeIterator
         + iter::FusedIterator;
     type Timer: crate::Timer;
-    type Receiver: signal::raw::Receiver;
+    type Receiver: signal::Receiver;
 
     fn current() -> Result<Self::Cpus, affinity::Error>;
     fn bind(cpu: affinity::raw::Cpu) -> Result<(), affinity::Error>;

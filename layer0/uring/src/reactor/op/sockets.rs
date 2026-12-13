@@ -1,9 +1,7 @@
-use std::{mem, ptr};
-
-use dope_sys::io;
+use std::{cell::Cell, mem, ptr};
 
 use dope_sys::io::socket::{
-    How,
+    How, msg,
     option::{Kind, Source as _},
 };
 
@@ -46,7 +44,7 @@ pub(crate) fn shutdown(file: sq::Descriptor, how: How) -> sq::Entry {
     entry
 }
 
-pub(crate) fn send_msg<'a>(file: sq::Descriptor, message: impl io::raw::Message<'a>) -> sq::Entry {
+pub(crate) fn send_msg(file: sq::Descriptor, message: msg::Message<'_>) -> sq::Entry {
     output(
         messages::SEND,
         file,
@@ -64,29 +62,33 @@ fn output(op: op::Code, file: sq::Descriptor, address: u64, length: u32) -> sq::
     entry
 }
 
-pub(crate) fn set_option(file: sq::Fixed, option: Kind, value: &libc::c_int) -> sq::Borrowed<'_> {
-    sq::Borrowed::new(option_entry(file, option, value))
+pub(crate) fn set_option(
+    file: sq::Fixed,
+    option: Kind,
+    value: &Cell<libc::c_int>,
+) -> sq::Borrowed<'_> {
+    sq::Borrowed::new(option_entry(file, option, value.as_ptr()))
 }
 
 pub(crate) fn keep_alive(file: sq::Fixed) -> sq::Entry {
     const ENABLED: &libc::c_int = &1;
-    option_entry(file, Kind::KeepAlive, ENABLED)
+    option_entry(file, Kind::KEEP_ALIVE, ENABLED)
 }
 
-fn option_entry(file: sq::Fixed, option: Kind, value: &libc::c_int) -> sq::Entry {
+fn option_entry(file: sq::Fixed, option: Kind, value: *const libc::c_int) -> sq::Entry {
     use crate::reactor::ring::ffi;
 
     let (level, name) = Backend::option(option);
     let mut entry = command(file, ffi::SOCKET_SETSOCKOPT, level, name);
     let fields = entry.fields();
     fields.index = mem::size_of::<libc::c_int>() as u32;
-    fields.address3 = ptr::from_ref(value) as u64;
+    fields.address3 = value as u64;
     entry
 }
 
 pub(crate) fn peer_uid<const N: usize>(
     file: sq::Fixed,
-    output: &mut [libc::c_int; N],
+    output: &[Cell<libc::c_int>; N],
 ) -> sq::Borrowed<'_> {
     const {
         assert!(N >= 3);
@@ -102,7 +104,7 @@ pub(crate) fn peer_uid<const N: usize>(
         libc::SO_PEERCRED,
     );
     entry.fields().index = mem::size_of::<libc::ucred>() as u32;
-    entry.fields().address3 = output.as_mut_ptr() as u64;
+    entry.fields().address3 = ptr::from_ref(output) as u64;
     sq::Borrowed::new(entry)
 }
 

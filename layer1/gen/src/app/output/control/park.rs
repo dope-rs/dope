@@ -1,22 +1,15 @@
-use crate::app::{Spec, output::control::members};
+use crate::app::Spec;
 
 pub(super) fn emit(
     spec: &Spec,
     helper: &syn::Ident,
-    seal: &syn::Ident,
-    root: &syn::Ident,
+    vproj: &syn::Ident,
+    values: &proc_macro2::TokenStream,
 ) -> proc_macro2::TokenStream {
-    let [vapp, vflow, vturn, vdriver, vproj, vstep] = [
-        "__app",
-        "__flow",
-        "__turn",
-        "__driver",
-        "__projection",
-        "__step",
-    ]
-    .map(|name| spec.brand.ident(name));
+    let vapp = &spec.brand.app;
+    let [vflow, vturn, vdriver, vstep] =
+        ["__flow", "__turn", "__driver", "__step"].map(|name| spec.brand.ident(name));
     let core = &spec.core;
-    let fields = members::iter(spec).map(|member| member.initializer(spec));
 
     quote::quote! {
         loop {
@@ -25,9 +18,8 @@ pub(super) fn emit(
             };
             let #vproj = #vapp.as_mut().project();
             let #vflow = Self::coordinate(#helper {
-                #(#fields,)*
                 step: #vstep,
-                #root: #seal::new(),
+                #values
             });
             if ::core::matches!(#vflow, #core::control::Flow::Idle) {
                 break;

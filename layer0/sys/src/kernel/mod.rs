@@ -1,4 +1,4 @@
-use std::{fmt, io::stderr, marker, mem, num, os::fd::AsFd as _, process};
+use std::{fmt, marker, mem, num, process};
 
 use crate::io::fd;
 
@@ -7,6 +7,7 @@ pub use source::Source;
 pub mod errno;
 pub mod raw;
 
+mod sealed;
 mod source;
 
 /// Exact value observed in the thread-local errno slot after a rejected syscall.
@@ -65,7 +66,6 @@ impl Value {
 pub enum Fatal<'a> {
     Join(crate::Errno),
     TimerDelete(crate::Errno),
-    TimerRefresh(crate::Errno),
     /// Native retirement failed while borrowed driver storage remains live.
     Retirement(fmt::Arguments<'a>),
 }
@@ -75,8 +75,7 @@ impl Fatal<'_> {
     #[cold]
     pub fn terminate(self) -> ! {
         let message = format!("fatal native: {self:?}\n");
-        let stderr = stderr();
-        let _ = fd::raw::write(stderr.as_fd(), message.as_bytes());
+        fd::Output::Stderr.report(message.as_bytes());
         process::abort()
     }
 }

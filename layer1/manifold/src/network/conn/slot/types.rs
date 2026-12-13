@@ -1,13 +1,11 @@
-use std::{ops, task::Poll};
+use std::task::Poll;
 
-use dope_core::{
-    driver::{route::Identity, schedule::ready},
-    io::transfer,
-};
+use dope_core::{driver::route::Identity, io::transfer};
 use receive::discard;
 
+use crate::Control;
 use crate::network::conn::slot::transmit::direct;
-use crate::network::conn::{Cause, Duplex, Setup, pool, setup::Native, state::Closing};
+use crate::network::conn::{Cause, Duplex, pool, setup::Native, state::Closing};
 use crate::network::wire;
 use crate::network::wire::{receive, terminal};
 
@@ -39,27 +37,36 @@ pub enum CloseGate {
 
 const _: () = assert!(std::mem::size_of::<CloseGate>() == 1);
 
-pub struct Control<'w, 'd, ID: Identity + 'w, W: wire::Spec + 'w, N = Setup<'d>>
+pub struct Fields<'w, 'd, ID: Identity + 'w, W: wire::Spec + 'w>
 where
     'd: 'w,
 {
-    pub(crate) engine: Duplex<'d, <W::Receive as receive::Policy<W>>::Discard, N>,
+    pub(crate) engine: Duplex<'d, <W::Receive as receive::Policy<W>>::Discard>,
     /// Wire terminal state retained until both directions settle.
     pub(crate) terminal: terminal::State<terminal::Error<'w, W>>,
     pub(crate) wire: W::Connection<'w, ID>,
-    pub(crate) send: W::SendStorage<'w>,
     pub(crate) key: pool::Key<'d, ID>,
 }
 
-pub struct Entry<'w, 'd, ID: Identity + 'w, W: wire::Spec + 'w, S, N = Setup<'d>>
-where
-    'd: 'w,
-{
-    pub(crate) control: Control<'w, 'd, ID, W, N>,
-    pub state: S,
-}
+impl<'w, 'd: 'w, ID: Identity + 'w, W: wire::Spec + 'w> Fields<'w, 'd, ID, W> {
+    pub(crate) fn new(wire: W::Connection<'w, ID>, key: pool::Key<'d, ID>) -> Self {
+        Self {
+            engine: Duplex::new(),
+            terminal: terminal::State::open(),
+            wire,
+            key,
+        }
+    }
 
-impl<'w, 'd, ID: Identity + 'w, W: wire::Spec + 'w, N: Native<'d>> Control<'w, 'd, ID, W, N> {
+    pub(crate) fn control<N>(
+        setup: N,
+        wire: W::Connection<'w, ID>,
+        send: W::SendStorage<'w>,
+        key: pool::Key<'d, ID>,
+    ) -> Control<'w, 'd, ID, W, N> {
+        (setup, (send, Self::new(wire, key)))
+    }
+
     pub(crate) fn can_replay(&self) -> bool {
         !self.terminal.has_eof() && (!self.engine.recv.is_paused() || self.terminal.is_read_done())
     }
@@ -70,10 +77,6 @@ impl<'w, 'd, ID: Identity + 'w, W: wire::Spec + 'w, N: Native<'d>> Control<'w, '
 
     pub fn protocol(&self) -> Poll<Option<&[u8]>> {
         W::protocol::<ID>(&self.wire)
-    }
-
-    pub fn wake_target(&self) -> ready::Target<'d> {
-        self.engine.wake_target()
     }
 
     pub fn is_closing(&self) -> bool {
@@ -89,15 +92,6 @@ impl<'w, 'd, ID: Identity + 'w, W: wire::Spec + 'w, N: Native<'d>> Control<'w, '
                 ))
             && self.engine.active.get().is_none();
         Some((mode, ready))
-    }
-
-    pub(crate) fn discard(&mut self, cause: Cause) {
-        self.engine.lifecycle.discard::<W>(
-            &mut self.engine.recv,
-            &mut self.terminal,
-            self.engine.establish.receiver(),
-            cause,
-        );
     }
 
     /// Classifies the next connection-owned control operation.
@@ -129,19 +123,8 @@ impl<'w, 'd, ID: Identity + 'w, W: wire::Spec + 'w, N: Native<'d>> Control<'w, '
         self.engine.lifecycle.close.shutdown();
     }
 
-    /// Borrows the connection's readiness and lifecycle capabilities.
-    pub(crate) fn io(&self) -> &Duplex<'d, <W::Receive as receive::Policy<W>>::Discard, N> {
-        &self.engine
-    }
-}
-
-impl<'w, 'd, ID: Identity + 'w, W: wire::Spec + 'w, N: Native<'d>> Control<'w, 'd, ID, W, N> {
     pub(crate) fn key(&self) -> pool::Key<'d, ID> {
         self.key
-    }
-
-    pub(crate) fn send_status(&self) -> direct::Status<'_, 'w, 'd, ID, W, false, N> {
-        direct::Status::new(self)
     }
 
     /// Starts discarding receive bytes when the wire policy supports it.
@@ -156,40 +139,31 @@ impl<'w, 'd, ID: Identity + 'w, W: wire::Spec + 'w, N: Native<'d>> Control<'w, '
     }
 }
 
-impl<'w, 'd, ID: Identity + 'w, W: wire::Spec + 'w, S, N> Entry<'w, 'd, ID, W, S, N> {
-    pub(crate) fn new(
-        setup: N,
-        wire: W::Connection<'w, ID>,
-        send: W::SendStorage<'w>,
-        key: pool::Key<'d, ID>,
-        state: S,
-    ) -> Self {
-        Self {
-            control: Control {
-                engine: Duplex::new(setup),
-                terminal: terminal::State::open(),
-                wire,
-                send,
-                key,
-            },
-            state,
-        }
-    }
+pub(crate) trait Access<'w, 'd: 'w, ID: Identity + 'w, W: wire::Spec + 'w, N: Native<'d>> {
+    fn fields(&self) -> &Fields<'w, 'd, ID, W>;
+    fn discard(&mut self, cause: Cause);
+    fn send_status(&self) -> direct::Status<'_, 'w, 'd, ID, W, false, N>;
 }
 
-impl<'w, 'd, ID: Identity + 'w, W: wire::Spec + 'w, S, N> ops::Deref
-    for Entry<'w, 'd, ID, W, S, N>
+impl<'w, 'd: 'w, ID: Identity + 'w, W: wire::Spec + 'w, N: Native<'d>> Access<'w, 'd, ID, W, N>
+    for Control<'w, 'd, ID, W, N>
 {
-    type Target = Control<'w, 'd, ID, W, N>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.control
+    fn fields(&self) -> &Fields<'w, 'd, ID, W> {
+        &self.1.1
     }
-}
 
-impl<'w, ID: Identity + 'w, W: wire::Spec + 'w, S, N> ops::DerefMut for Entry<'w, '_, ID, W, S, N> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.control
+    fn discard(&mut self, cause: Cause) {
+        let (native, (_, fields)) = self;
+        fields.engine.lifecycle.discard::<W>(
+            &mut fields.engine.recv,
+            &mut fields.terminal,
+            native.receiver(),
+            cause,
+        );
+    }
+
+    fn send_status(&self) -> direct::Status<'_, 'w, 'd, ID, W, false, N> {
+        direct::Status::new(self)
     }
 }
 

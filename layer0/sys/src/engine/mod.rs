@@ -1,117 +1,70 @@
-use std::{ops::ControlFlow, task};
+use o3::mem::quota;
+use std::{convert::Infallible, fmt::Debug, mem, os::fd::OwnedFd, task, time};
 
-use o3::{alloc, buffer, mem::slot::Occupied};
+use o3::{base::num::bounded, depot::capacity, mem::slot::Occupied};
 
 use crate::{
-    io::reactor::event::{self, fault},
-    memory,
-    table::token::host,
+    io::{
+        reactor::complete,
+        socket::{self, accept},
+    },
+    memory::buffer,
+    ring::{cqe, enter},
+    table,
 };
 
 pub mod admit;
-mod cancel;
-mod install;
 pub mod raw;
 pub mod register;
 pub mod ring;
 pub mod shutdown;
-pub use cancel::Cancel;
-pub use install::Install;
 
-/// Exact completed receive ownership and its original projection context.
-pub trait Buffer {
-    type Layout: memory::raw::Layout;
-    type Token;
-    type Context: memory::Context<Layout = Self::Layout> + buffer::raw::Fixed<Self::Token>;
-    type Retained;
-    type Arena<C>;
-    type Root<'d, C>: Copy
-    where
-        C: 'd,
-        Self::Retained: 'd;
+pub enum Rejected<'p, P, D, C, R> {
+    Refused(P),
+    Removed(D),
+    Cleanup(Occupied<'p, C>),
+    Release(Occupied<'p, R>),
 }
 
-/// Selects the native backend owner for its host's typed contracts.
-pub trait Source<C> {
-    type Backend: shutdown::Shutdown;
-}
-
-/// Selects retained construction and fixed-file removal owners.
-pub trait Storage<C, L>: Removal {
-    type Primary: Copy;
-    type Removed: Copy;
-    type Cleanup: memory::Cleanup<Self::Primary>;
-    type Release: memory::Cleanup<(Self::Removed, Self::Slot)>;
-}
-
-pub enum Rejected<F, C, R> {
-    Refused(F),
-    Cleanup(C),
-    Release(R),
-}
-
-impl<'p, F, P: Into<F>, C, R> From<Result<P, Occupied<'p, C>>>
-    for Rejected<F, Occupied<'p, C>, Occupied<'p, R>>
-{
+impl<'p, P, D, C, R> From<Result<P, Occupied<'p, C>>> for Rejected<'p, P, D, C, R> {
     fn from(result: Result<P, Occupied<'p, C>>) -> Self {
         match result {
-            Ok(cause) => Self::Refused(cause.into()),
+            Ok(cause) => Self::Refused(cause),
             Err(state) => Self::Cleanup(state),
         }
     }
 }
 
-impl<F: From<alloc::Error>, C, R> From<alloc::Error> for Rejected<F, C, R> {
-    fn from(cause: alloc::Error) -> Self {
-        Self::Refused(cause.into())
+pub trait Inputs: Copy {
+    fn now(self) -> time::Instant;
+    fn civil(self) -> time::SystemTime;
+    fn fill<const N: usize>(
+        self,
+        dst: &mut mem::MaybeUninit<[u8; N]>,
+    ) -> Result<&mut [u8; N], crate::Errno>;
+}
+
+impl<T: crate::thread::Thread + Copy> Inputs for T {
+    fn now(self) -> time::Instant {
+        time::Instant::now()
+    }
+
+    fn civil(self) -> time::SystemTime {
+        time::SystemTime::now()
+    }
+
+    fn fill<const N: usize>(
+        self,
+        dst: &mut mem::MaybeUninit<[u8; N]>,
+    ) -> Result<&mut [u8; N], crate::Errno> {
+        Self::entropy(dst)
     }
 }
 
-/// Selects the native fixed-file target retained by a failed removal.
-pub trait Removal {
-    type Slot: Copy + Eq;
-}
+pub trait Install<S, H> {
+    type Error;
 
-/// Driver-local work that must be drained before blocking.
-pub trait Pending {
-    fn has_deferred(&self) -> bool;
-}
-
-/// Runs the active application's phase after each native loan has ended.
-pub trait Mode<'d, Q = (), O = ()>: Sized {
-    type Flight: host::Flight;
-    type Held;
-    type Work: Copy;
-    type Pending<'p>
-    where
-        'd: 'p;
-
-    fn replay<'p>(
-        &mut self,
-        work: Self::Work,
-        pending: &mut Self::Pending<'p>,
-    ) -> ControlFlow<Self::Held>
-    where
-        'd: 'p;
-
-    fn emit<'p>(
-        &mut self,
-        event: event::raw::Delivery<'_, 'd, Self::Flight>,
-        work: Self::Work,
-        pending: &mut Self::Pending<'p>,
-    ) -> ControlFlow<Self::Held>
-    where
-        'd: 'p;
-
-    fn park(&mut self);
-    fn observed(observer: &O) -> ControlFlow<()>;
-}
-
-/// Exact failure from native dispatch or completion decoding.
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
-pub enum Failure<P, F> {
-    Native(P),
-    Completion(fault::Dispatch<F>),
+    fn install(&mut self, slot: S, handle: H) -> Result<(), Self::Error>;
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
@@ -130,4 +83,142 @@ impl From<task::Poll<()>> for Drain {
             task::Poll::Pending => Self::Pending,
         }
     }
+}
+
+pub enum Local {
+    Packet,
+    Terminal,
+    File(OwnedFd),
+    Accept(accept::Error),
+    Socket([u8; 3], Result<(), socket::Create>),
+    Install([u8; 3], table::Install<u32>),
+}
+
+impl From<Infallible> for Local {
+    fn from(never: Infallible) -> Self {
+        match never {}
+    }
+}
+
+pub struct Receipt<T, X> {
+    pub raw: cqe::Cqe<T>,
+    pub local: Option<complete::Dequeued<X>>,
+}
+
+pub trait Publish {
+    /// Acquires the kernel's published tail without driving I/O after a failed submission.
+    fn snapshot(&mut self);
+    fn publish(&mut self);
+    fn flush(&mut self);
+}
+
+impl Publish for Infallible {
+    fn snapshot(&mut self) {
+        match *self {}
+    }
+
+    fn publish(&mut self) {
+        match *self {}
+    }
+
+    fn flush(&mut self) {
+        match *self {}
+    }
+}
+
+pub trait Port<T: complete::Token>: buffer::Release {
+    type Output: Publish;
+    type Extra: Into<Local>;
+    type Retirement: Default + Into<Retirement>;
+    type Reject: Copy + Eq + Debug;
+    type Rest: IntoIterator<Item = Option<Self::Error>>;
+    type Slot: Copy + Eq;
+    type Error;
+    type Queue<'a>: Queue<'a, T, Slot = Self::Slot, Reject = Self::Reject, Retirement = Self::Retirement>
+    where
+        Self: 'a;
+
+    fn is_terminal(_: &Self::Extra) -> bool {
+        false
+    }
+    fn acquire(&mut self) -> Result<(), Self::Reject>;
+    fn pop(&mut self) -> Option<Receipt<T, Self::Extra>>;
+    fn refresh(&mut self) -> Result<bounded::raw::U32<0, { u32::MAX }>, Self::Reject>;
+    fn output(&mut self) -> Option<&mut Self::Output>;
+    fn submission(&mut self) -> Self::Queue<'_>;
+    fn submit(&mut self) -> Result<(), Self::Error> {
+        self.commit()
+    }
+    fn commit(&mut self) -> Result<(), Self::Error>;
+    fn advance(&mut self) -> Result<enter::Progress, Self::Error>;
+    fn try_wait(&mut self, timeout: Option<time::Duration>) -> Result<(), Self::Error>;
+    fn enter_turn<Tag>(
+        &mut self,
+        timeout: Option<time::Duration>,
+        commit: bool,
+        _: &quota::Ledger<Tag>,
+    ) -> Result<(), Self::Error> {
+        if commit {
+            self.commit()
+        } else {
+            self.try_wait(timeout)
+        }
+    }
+    fn try_idle(
+        &mut self,
+    ) -> Result<Option<<Self::Queue<'_> as Queue<'_, T>>::Vacancy>, Self::Error>;
+    fn cancel_all(&mut self) -> Result<(), (Self::Error, Self::Rest)>;
+    fn can_accept(&self) -> bool;
+}
+
+#[derive(Default)]
+pub enum Retirement {
+    #[default]
+    Submitted,
+    Closed(Option<crate::Errno>),
+}
+
+impl From<()> for Retirement {
+    fn from((): ()) -> Self {
+        Self::Submitted
+    }
+}
+
+pub trait Queue<'a, T: complete::Token>: Sized {
+    type Slot: Copy + Eq;
+    type Reject: Copy;
+    type Vacancy: admit::Service<T, Slot = Self::Slot, Reject = Self::Reject>;
+    type Chain<const N: usize>: admit::Chain<T, N, Slot = Self::Slot>;
+    type Entry;
+    type Retirement: Default + Into<Retirement>;
+
+    fn try_retire(
+        self,
+        _: Self::Slot,
+        entry: Self::Entry,
+    ) -> Result<task::Poll<Self::Retirement>, admit::Error<Self::Reject>> {
+        self.try_submit(&[entry])
+    }
+
+    fn try_submit<const N: usize>(
+        self,
+        entries: &[Self::Entry; N],
+    ) -> Result<task::Poll<Self::Retirement>, admit::Error<Self::Reject>> {
+        self.try_push(entries)
+            .map(|()| task::Poll::Ready(Self::Retirement::default()))
+    }
+
+    fn is_empty(&self) -> bool;
+    fn try_one(self) -> Result<Self::Vacancy, admit::Error<Self::Reject>>;
+    fn try_acquire(self) -> Result<Self::Vacancy, admit::Error<Self::Reject>> {
+        self.try_one()
+    }
+    fn try_reserve<const N: usize>(
+        self,
+        limit: capacity::Limit<N>,
+    ) -> Result<Self::Chain<N>, admit::Error<Self::Reject>>;
+    fn try_push<const N: usize>(
+        self,
+        entries: &[Self::Entry; N],
+    ) -> Result<(), admit::Error<Self::Reject>>;
 }

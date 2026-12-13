@@ -2,6 +2,7 @@ use dope_sys::io::reactor::{
     complete::flags::Flow,
     event::{Report, kind},
 };
+use dope_sys::io::socket::addr;
 use o3::base::num::Epoch;
 use std::{mem, ops::ControlFlow};
 
@@ -47,10 +48,10 @@ pub struct Arming<'a, 'd, Tag: route::Tag> {
 }
 
 impl<'d, Tag: route::Tag> Arming<'_, 'd, Tag> {
-    pub fn accept(
+    pub fn accept<B: Copy + 'd>(
         self,
         driver: &mut driver::Local<'d>,
-        slots: &flight::raw::Slots<'d, Tag>,
+        slots: &flight::raw::Slots<'d, Tag, B>,
         fd: &handles::Descriptor<'d>,
     ) -> Submission
     where
@@ -83,7 +84,7 @@ impl<'d, Tag: route::Tag> Arming<'_, 'd, Tag> {
 const _: () = {
     type Route = route::KeyTag<1, kind::Recv>;
     assert!(mem::size_of::<Arming<'static, 'static, Route>>() == mem::size_of::<usize>());
-    assert!(mem::size_of::<Submission>() == 1);
+    assert!(mem::size_of::<Submission>() == mem::size_of::<result::SubmitError>());
 };
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -103,6 +104,16 @@ enum Active {
     Cancelling,
 }
 
+impl Active {
+    fn outcome(self) -> (Vacant, Disposition) {
+        match self {
+            Self::Armed => (Vacant::Ready, Disposition::Deliver),
+            Self::Probing => (Vacant::Ready, Disposition::Probe),
+            Self::CancelDeferred | Self::Cancelling => (Vacant::Idle, Disposition::Retiring),
+        }
+    }
+}
+
 /// Only an active phase owns a retained flight.
 #[repr(u8)]
 enum Phase<F> {
@@ -118,13 +129,13 @@ impl<F> Phase<F> {
     }
 }
 
-pub struct State<'d, Tag: route::Tag> {
+pub struct State<'d, Tag: route::Tag, B: Copy + 'd = ()> {
     epoch: Epoch,
     driver: route::Brand<'d, Tag>,
-    phase: Phase<flight::Flight<'d, Tag::Class>>,
+    phase: Phase<flight::Flight<'d, Tag::Class, B>>,
 }
 
-impl<'d, Tag: route::Tag> State<'d, Tag> {
+impl<'d, Tag: route::Tag, B: Copy> State<'d, Tag, B> {
     pub fn new(target: route::Target<'d, Tag>) -> Self {
         Self {
             epoch: target.epoch(),
@@ -162,7 +173,7 @@ impl<'d, Tag: route::Tag> State<'d, Tag> {
 
     pub(crate) fn apply(
         &mut self,
-        flight: Result<flight::Flight<'d, Tag::Class>, result::SubmitError>,
+        flight: Result<flight::Flight<'d, Tag::Class, B>, result::SubmitError>,
     ) -> Submission {
         let probing = matches!(self.phase, Phase::Vacant(Vacant::ProbeDeferred, _));
         let slot = self.phase.slot();
@@ -186,7 +197,7 @@ impl<'d, Tag: route::Tag> State<'d, Tag> {
                     self.phase = Phase::Vacant(mode, slot);
                     Submission::Deferred
                 }
-                result::SubmitCause::IdentityExhausted => {
+                result::SubmitCause::IdentityExhausted | result::SubmitCause::Reactor(_) => {
                     self.phase = Phase::Vacant(Vacant::Idle, slot);
                     Submission::Failed(error)
                 }
@@ -225,7 +236,9 @@ impl<'d, Tag: route::Tag> State<'d, Tag> {
             flight.finish(proof);
         }
     }
+}
 
+impl<'d, Tag: route::Tag> State<'d, Tag> {
     pub fn begin(&mut self) -> Option<Arming<'_, 'd, Tag>> {
         if self.prepare().is_break() {
             return None;
@@ -278,11 +291,7 @@ impl<'d, Tag: route::Tag> State<'d, Tag> {
         if !flight.matches(token) {
             return Disposition::Discard;
         }
-        let (next, outcome) = match mode {
-            Active::Armed => (Vacant::Ready, Disposition::Deliver),
-            Active::Probing => (Vacant::Ready, Disposition::Probe),
-            Active::CancelDeferred | Active::Cancelling => (Vacant::Idle, Disposition::Retiring),
-        };
+        let (next, outcome) = mode.outcome();
         if flow == Flow::Last {
             if flight.is_pending() {
                 return Disposition::Discard;
@@ -290,6 +299,33 @@ impl<'d, Tag: route::Tag> State<'d, Tag> {
             self.phase = Phase::Vacant(next, *slot);
         }
         outcome
+    }
+}
+
+impl<'d, Tag: route::Tag<Class = kind::Accept>> State<'d, Tag, addr::Storage> {
+    pub(super) fn take<'a>(
+        &mut self,
+        token: route::Erased<'d, kind::Accept>,
+        slots: &'a mut flight::raw::Slots<'d, Tag, addr::Storage>,
+    ) -> Option<(Disposition, &'a addr::Storage)> {
+        let Phase::Active(mode, slot, flight) = &self.phase else {
+            return None;
+        };
+        if !flight.matches(token) {
+            return None;
+        }
+        let (next, outcome) = mode.outcome();
+        let next = Phase::Vacant(next, *slot);
+        let Phase::Active(mode, slot, flight) = mem::replace(&mut self.phase, next) else {
+            unreachable!("phase")
+        };
+        match flight.take(slots) {
+            Ok(peer) => Some((outcome, peer)),
+            Err(flight) => {
+                self.phase = Phase::Active(mode, slot, flight);
+                None
+            }
+        }
     }
 }
 

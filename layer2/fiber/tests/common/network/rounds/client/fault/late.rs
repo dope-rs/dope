@@ -5,7 +5,7 @@ use dope::manifold::network::wire::receive::{eof, mode, publish};
 use dope::manifold::network::wire::terminal::Terminal;
 use dope::manifold::network::wire::{failure, open, receive, terminal};
 use dope_core::driver::{receive::Target, route::Identity};
-use dope_test::harness::{signals, signals::Gate};
+use dope_test::harness::signals::Gate;
 use o3::buffer::storage::provided;
 
 use crate::common::network::rounds::client::fault::Error;
@@ -13,24 +13,7 @@ use crate::common::network::rounds::client::fault::Error;
 #[derive(Default)]
 pub struct State {
     pub(crate) done: Cell<bool>,
-    pub(crate) retired: signals::Gate,
-}
-
-impl State {
-    pub fn new() -> Self {
-        Self {
-            done: Cell::new(false),
-            retired: Gate::new(),
-        }
-    }
-
-    pub fn finish(&self) {
-        self.done.set(true);
-    }
-
-    pub fn is_done(&self) -> bool {
-        self.done.get()
-    }
+    pub(crate) retired: Gate,
 }
 
 pub struct Wire;
@@ -39,7 +22,7 @@ pub struct Conn(pub(crate) Rc<State>);
 
 impl Drop for Conn {
     fn drop(&mut self) {
-        if self.0.is_done() {
+        if self.0.done.get() {
             self.0.retired.hit();
         }
     }
@@ -73,13 +56,11 @@ impl receive::Policy<Wire> for Recv {
         'd: 'w,
         'w: 'a + 'input,
     {
-        {
-            let output = Some(&*bytes).into_iter();
-            end.terminal(Terminal::Failed(terminal::Error::from_cause(
-                Error::Protocol("late failure"),
-            )));
-            output
-        }
+        let output = Some(&*bytes).into_iter();
+        end.terminal(Terminal::Failed(terminal::Error::from_cause(
+            Error::Protocol("late failure"),
+        )));
+        output
     }
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
@@ -92,13 +73,11 @@ impl receive::Policy<Wire> for Recv {
         'd: 'w,
         'w: 'a,
     {
-        {
-            let output = Some(bytes.into());
-            end.terminal(Terminal::Failed(terminal::Error::from_cause(
-                Error::Protocol("late failure"),
-            )));
-            output.map(receive::Chunk::from_raw)
-        }
+        let output = receive::Chunk::from(bytes);
+        end.terminal(Terminal::Failed(terminal::Error::from_cause(
+            Error::Protocol("late failure"),
+        )));
+        Some(output)
     }
 }
 
@@ -109,7 +88,7 @@ impl eof::Eof<Wire> for Recv {
     ) where
         Wire: 'w,
     {
-        wire.0.finish();
+        wire.0.done.set(true);
         end.terminal(Terminal::Failed(terminal::Error::from_cause(
             Error::Truncated("late EOF"),
         )))
@@ -146,7 +125,7 @@ impl wire::Spec for Wire {
     where
         Self: 'w,
     {
-        wire.0.finish();
+        wire.0.done.set(true);
         Poll::Ready(Err(terminal::Error::from_cause(Error::Protocol(
             "late graceful-close failure",
         ))))

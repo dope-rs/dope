@@ -1,43 +1,24 @@
 pub mod poll;
 
-use dope_sys::{engine::register, io::reactor::Full};
+use dope_sys::{
+    engine::{admit::Error, register},
+    io::reactor::Full,
+};
 use o3::{alloc, depot::arena::slab::Vacancy};
 
 use crate::driver::settings::errors;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum Probe {
-    Ring = 0,
-    DirectSocket = 1,
-    SocketOption = 2,
-    CloseDirectSocket = 3,
-    Receive = 4,
-    ReceiveMessage = 5,
-    DirectAccept = 6,
-    CloseDirectAccept = 7,
-    DirectAcceptMultishot = 8,
-    CloseDirectAcceptMultishot = 9,
-    RegisterAcceptListener = 10,
-    ReleaseAcceptListener = 11,
-}
-
-impl From<Probe> for u64 {
-    fn from(probe: Probe) -> Self {
-        probe as Self
-    }
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(transparent)]
 pub struct SubmitError(SubmitCause);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SubmitCause {
+pub enum SubmitCause<F = crate::Reject> {
     /// Queue or flight capacity can become available after existing work retires.
     Full,
     /// Every identity in the retained flight group has been permanently consumed.
     IdentityExhausted,
+    Reactor(F),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -52,6 +33,21 @@ impl SubmitError {
     }
 }
 
+impl From<Error<crate::Reject>> for SubmitError {
+    fn from(error: Error<crate::Reject>) -> Self {
+        Self(error.into())
+    }
+}
+
+impl<F> From<Error<F>> for SubmitCause<F> {
+    fn from(error: Error<F>) -> Self {
+        match error {
+            Error::Full(_) => Self::Full,
+            Error::Rejected(cause) => Self::Reactor(cause),
+        }
+    }
+}
+
 impl From<Full> for SubmitError {
     fn from(_: Full) -> Self {
         Self(SubmitCause::Full)
@@ -62,7 +58,7 @@ impl From<Vacancy> for SubmitError {
     fn from(error: Vacancy) -> Self {
         Self(match error {
             Vacancy::Full => SubmitCause::Full,
-            Vacancy::IdentityExhausted => SubmitCause::IdentityExhausted,
+            Vacancy::NoIdentity => SubmitCause::IdentityExhausted,
         })
     }
 }
@@ -75,19 +71,7 @@ pub enum Refused {
     Entropy(crate::Errno),
     Native(crate::Primary),
     Removal(crate::ReleasePrimary),
-    Register(register::Error),
-}
-
-impl From<crate::Primary> for Refused {
-    fn from(cause: crate::Primary) -> Self {
-        Self::Native(cause)
-    }
-}
-
-impl From<crate::ReleasePrimary> for Refused {
-    fn from(cause: crate::ReleasePrimary) -> Self {
-        Self::Removal(cause)
-    }
+    Register(register::Error<crate::Reject>),
 }
 
 impl From<alloc::Error> for Refused {

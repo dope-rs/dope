@@ -1,37 +1,53 @@
-use crate::network::conn::egress::credit::Access as _;
-use std::{mem, num::NonZero};
+use std::{
+    mem::{self, MaybeUninit},
+    task::{Poll, ready},
+};
 
-use dope_core::io::transfer;
-use dope_net::link::egress::{self, Resident, data::position};
-use o3::{base::cell::region, buffer::resident::bound};
+use dope_core::{driver::schedule::ready, io::transfer};
+use dope_net::link::egress::{self, Resident};
+use o3::{base::cell::region, buffer::resident::bound, depot::arena::linked::row};
 
-use crate::network::conn::egress::{credit, metadata, metadata::pool::store::index::Index};
+use crate::network::conn::egress::{credit, metadata};
 
 pub mod demand;
 pub mod error;
 pub mod exact;
 mod geometry;
-mod reserved;
 
 pub use geometry::Geometry;
 use geometry::sealed;
-pub use reserved::Reserved;
+pub(in crate::network) use geometry::sealed::Slots;
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-#[repr(u32)]
-pub enum Entries {
-    One = 1,
-    Two,
-}
+type Lane<'q, 'd, T, K, D> = metadata::Queue<'q, 'd, T, K, credit::Ready<'d>, D>;
+type Book<'d> = <credit::Ready<'d> as credit::Access<'d>>::Book;
+type One<'q, 'd, T, K, D> = row::One<'q, 'd, T, MaybeUninit<K>, transfer::NonZero, Book<'d>, D>;
+type Pair<'q, 'd, T, K, D> = row::Pair<'q, 'd, T, MaybeUninit<K>, transfer::NonZero, Book<'d>, D>;
 
-impl Entries {
-    pub(crate) const fn into_credit(self) -> egress::Entries {
-        egress::Entries::new(self as u32)
-    }
+fn admit<'d, T, K: Copy, D: demand::Mode, S>(
+    queue: Lane<'_, 'd, T, K, D>,
+    amount: [u32; 2],
+    result: Poll<Result<S, row::Failure>>,
+) -> Poll<Result<S, error::Full>> {
+    let failure = match ready!(result) {
+        Ok(slots) => return Poll::Ready(Ok(slots)),
+        Err(cause) => cause,
+    };
+    let lane = queue.lane();
+    let cause = match failure {
+        row::Failure::Tickets(_) => egress::Admission::Tickets {
+            lane,
+            cause: egress::Tickets,
+        },
+        row::Failure::Storage(free) => egress::Admission::Storage {
+            lane,
+            requested: credit::balance(amount),
+            available: egress::Entries::new(free),
+        },
+    };
+    Poll::Ready(Err(error::Full::Admission(cause)))
 }
 
 const _: () = {
-    assert!(mem::size_of::<Entries>() == mem::size_of::<u32>());
     assert!(mem::size_of::<Capacity<1>>() == mem::size_of::<u32>());
     assert!(mem::size_of::<Option<Capacity<1>>>() == mem::size_of::<Capacity<1>>());
 };
@@ -47,8 +63,6 @@ impl<const BYTES: usize> Prefix<BYTES> {
 }
 
 impl<const BYTES: usize> Geometry for Prefix<BYTES> {
-    const CHECK_LANE: bool = true;
-    const ENTRIES: Entries = Entries::One;
     const PREFIX: Resident = Resident::new(BYTES as u32);
 
     fn resident(self) -> Resident {
@@ -57,40 +71,23 @@ impl<const BYTES: usize> Geometry for Prefix<BYTES> {
 }
 
 impl<const BYTES: usize> sealed::Slots for Prefix<BYTES> {
-    type Slots<'d> = Reserved<Index<'d>>;
+    type Slots<'q, 'd: 'q, T: 'q, K: Copy + 'q, D: demand::Mode + 'q> = One<'q, 'd, T, K, D>;
 
-    fn last<'d>(slots: &Self::Slots<'d>) -> Index<'d> {
-        slots.0
-    }
-
-    fn take<'queue, 'd, T, K: Copy, D: demand::Mode, P: position::State>(
+    fn poll<'q, 'd, T, K: Copy, D: demand::Mode>(
         self,
-        queue: metadata::Queue<'queue, 'd, T, K, credit::Ready<'d>, D, P>,
-        token: &mut region::Token<region::Identity<'d>>,
-        _: credit::Charged<'d>,
-    ) -> Result<Self::Slots<'d>, egress::Entries> {
-        queue
-            .pool
-            .store
-            .take_one(token)
-            .map(|slot| Reserved(slot.into_parts().0))
-            .ok_or(egress::Entries::new(0))
-    }
-
-    fn rollback<'queue, 'd, T, K: Copy, D: demand::Mode, P: position::State>(
-        Reserved(first): Self::Slots<'d>,
-        queue: metadata::Queue<'queue, 'd, T, K, credit::Ready<'d>, D, P>,
-        token: &mut region::Token<region::Identity<'d>>,
-    ) {
-        queue.rollback_one(token, first, Resident::new(BYTES as u32));
-    }
-
-    fn prefix<'queue, 'd, T, K: Copy, D: demand::Mode, P: position::State>(
-        Reserved(first): Self::Slots<'d>,
-        _: metadata::Queue<'queue, 'd, T, K, credit::Ready<'d>, D, P>,
-        _: &mut region::Token<region::Identity<'d>>,
-    ) -> Index<'d> {
-        first
+        queue: Lane<'q, 'd, T, K, D>,
+        cells: &mut region::Cells<region::Identity<'d>>,
+        target: ready::Target<'d>,
+    ) -> Poll<Result<Self::Slots<'q, 'd, T, K, D>, error::Full>> {
+        let amount = [1, BYTES as u32];
+        if !queue.row.account().fits(amount) {
+            return Poll::Ready(Err(error::Full::Lane(credit::balance(amount))));
+        }
+        admit(
+            queue,
+            amount,
+            queue.row.poll_one(cells, BYTES as u32, target.key()),
+        )
     }
 }
 
@@ -103,75 +100,46 @@ impl<D: demand::Mode, const N: usize> From<&D> for Prefix<N> {
 /// Compact queue-capacity proof for one bounded body and copied prefix.
 #[derive(Clone, Copy)]
 #[repr(transparent)]
-pub struct Capacity<const PREFIX: usize>(NonZero<u32>);
+pub struct Capacity<const PREFIX: usize>(row::Charge<PREFIX>);
 
 impl<const PREFIX: usize> Capacity<PREFIX> {
     const fn for_bound<G: bound::Bound>() -> Option<(Self, G::Finite)> {
-        let prefix = transfer::NonZero::fixed_size::<PREFIX>().into_nonzero();
+        let prefix = transfer::NonZero::fixed_size::<PREFIX>();
         let bound::Limit::AtMost(body, proof) = G::LIMIT else {
             return None;
         };
-        if body > transfer::MAX_BYTES - PREFIX {
+        if body > transfer::MAX_BYTES - prefix.widen().get() {
             return None;
         }
-        Some((Self(prefix.saturating_add(body as u32)), proof))
-    }
-
-    pub(crate) const fn body(self) -> u32 {
-        self.0.get() - PREFIX as u32
+        match row::Charge::try_new(body) {
+            Some(charge) => Some((Self(charge), proof)),
+            None => None,
+        }
     }
 }
 
 impl<const BYTES: usize> Geometry for Capacity<BYTES> {
-    const CHECK_LANE: bool = false;
-    const ENTRIES: Entries = Entries::Two;
     const PREFIX: Resident = Resident::new(BYTES as u32);
 
     fn resident(self) -> Resident {
-        Resident::new(self.0.get())
+        Resident::new(self.0.total().get())
     }
 }
 
 impl<const BYTES: usize> sealed::Slots for Capacity<BYTES> {
-    type Slots<'d> = Reserved<(Index<'d>, Index<'d>, Self)>;
+    type Slots<'q, 'd: 'q, T: 'q, K: Copy + 'q, D: demand::Mode + 'q> = Pair<'q, 'd, T, K, D>;
 
-    fn last<'d>(slots: &Self::Slots<'d>) -> Index<'d> {
-        slots.0.1
-    }
-
-    fn take<'queue, 'd, T, K: Copy, D: demand::Mode, P: position::State>(
+    fn poll<'q, 'd, T, K: Copy, D: demand::Mode>(
         self,
-        queue: metadata::Queue<'queue, 'd, T, K, credit::Ready<'d>, D, P>,
-        token: &mut region::Token<region::Identity<'d>>,
-        _: credit::Charged<'d>,
-    ) -> Result<Self::Slots<'d>, egress::Entries> {
-        let (first, second) = queue.pool.store.take_pair(token)?;
-        Ok(Reserved((first, second, self)))
-    }
-
-    fn rollback<'queue, 'd, T, K: Copy, D: demand::Mode, P: position::State>(
-        Reserved((first, second, capacity)): Self::Slots<'d>,
-        queue: metadata::Queue<'queue, 'd, T, K, credit::Ready<'d>, D, P>,
-        token: &mut region::Token<region::Identity<'d>>,
-    ) {
-        queue.pool.store.recycle(token, second);
-        queue.pool.store.recycle(token, first);
-        let lane = credit::Lane::new(queue);
-        credit::Ready::refund(
-            token,
-            lane,
-            lane.account(),
-            credit::Amount::new(egress::Entries::new(2), capacity.resident()),
-        );
-    }
-
-    fn prefix<'queue, 'd, T, K: Copy, D: demand::Mode, P: position::State>(
-        Reserved((first, second, capacity)): Self::Slots<'d>,
-        queue: metadata::Queue<'queue, 'd, T, K, credit::Ready<'d>, D, P>,
-        token: &mut region::Token<region::Identity<'d>>,
-    ) -> Index<'d> {
-        queue.rollback_one(token, second, Resident::new(capacity.body()));
-        first
+        queue: Lane<'q, 'd, T, K, D>,
+        cells: &mut region::Cells<region::Identity<'d>>,
+        target: ready::Target<'d>,
+    ) -> Poll<Result<Self::Slots<'q, 'd, T, K, D>, error::Full>> {
+        admit(
+            queue,
+            [2, self.0.total().get()],
+            queue.row.poll_pair(cells, self.0, target.key()),
+        )
     }
 }
 

@@ -23,8 +23,8 @@ pub struct RecordSize {
 }
 
 #[derive(Debug)]
-pub struct Startup {
-    pub cpu: affinity::Cpu,
+pub struct Startup<C = affinity::Cpu> {
+    pub cpu: C,
     pub event: Event,
     pub workers: NonZeroU32,
     pub installed: u32,
@@ -33,22 +33,22 @@ pub struct Startup {
 }
 
 #[derive(Debug)]
-pub struct Drain {
-    pub cause: DrainCause,
+pub struct Drain<C = affinity::Cpu> {
+    pub cause: DrainCause<C>,
     pub workers: NonZeroU32,
     pub drained: u32,
     pub done: u32,
 }
 
 #[derive(Debug)]
-pub enum DrainCause {
-    Event { cpu: affinity::Cpu, event: Event },
+pub enum DrainCause<C = affinity::Cpu> {
+    Event { cpu: C, event: Event },
     Order,
 }
 
 #[derive(Debug)]
-pub struct Shutdown {
-    pub cpu: affinity::Cpu,
+pub struct Shutdown<C = affinity::Cpu> {
+    pub cpu: C,
     pub event: Event,
     pub workers: NonZeroU32,
     pub done: u32,

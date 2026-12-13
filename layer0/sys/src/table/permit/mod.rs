@@ -21,12 +21,3 @@ pub trait Empty: Queue {
 /// The selected backend has no provided-buffer receive registration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Absent;
-
-/// The exact registration phase observed by a removal attempt.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum State {
-    Gone,
-    Waiting,
-    Granted,
-    Stale,
-}

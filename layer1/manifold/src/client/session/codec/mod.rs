@@ -3,11 +3,10 @@ use o3::buffer::resident;
 use std::num;
 use storage::Access as _;
 
-pub(in crate::client) use sealed::Received;
-pub use sealed::source::Source;
+pub(super) use source::Source;
 
 mod bytes;
-mod sealed;
+mod source;
 pub mod staging;
 pub mod storage;
 

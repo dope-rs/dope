@@ -3,50 +3,52 @@ use std::marker;
 use dope_sys::{
     engine::admit::{self, Guard},
     io::{
-        reactor::event::{
-            Report,
-            kind::{self, Native, Send},
-        },
+        reactor::event::kind::{self, Native, Send},
         request::Source,
         socket::{accept, addr},
     },
 };
-use o3::{alloc, depot::arena::slab, mem::slot};
+use o3::{
+    alloc,
+    base::{cell::region, num::Epoch},
+    depot::arena::slab,
+    mem::slot,
+};
 
 use crate::{
-    Backend,
+    Backend, Vacancy,
     driver::{
         self,
-        life::{
-            finish::Finish,
-            native::{self, host::Host},
-        },
+        life::native::Context,
         result,
-        retained::flight::{self, GENERATION_BITS, INDEX_BITS, Submission, Target, storage},
-        route::{self, indices::SlotIndex, kind::Class},
+        retained::{
+            Authority, Granted, Permit,
+            flight::{self, Target, Terminal},
+        },
+        route::{
+            self,
+            indices::SlotIndex,
+            kind::{Any, Class},
+        },
     },
     io::{
         event::{Member, net::Owned},
         fd::handles,
-        socket::{self, msg, option, peer, pending},
-        transfer,
+        fs,
+        socket::{self, option, peer, pending},
     },
+    ring::sealed::host,
 };
 
 /// Prepares this driver's arena while retaining its exclusive preparation loan.
-pub(in crate::driver) fn prepare<'a, 'd, Tags, const GROUPS: usize, B>(
+pub(in crate::driver) fn prepare<'a, 'd, Tags, const GROUPS: usize, B: 'd>(
     local: &'a mut driver::Local<'d>,
     need: flight::Need<Tags, GROUPS, B>,
 ) -> Result<flight::Prepared<'a, 'd, Tags, GROUPS, B>, alloc::Error> {
-    // SAFETY: this consumed Context exclusively lends preparation for 'a.
-    // Its arena already lives for 'd; Prepared retains the short loan while
-    // topology mutation remains inside the original directory's UnsafeCell.
-    let prepared = unsafe {
-        local
-            .flights
-            .0
-            .try_batch::<GROUPS, B>(need.into_caps().map(flight::Capacity::get))?
-    };
+    let prepared = local
+        .flights
+        .builder
+        .try_batch::<GROUPS, B>(need.into_caps().map(flight::Capacity::get))?;
     Ok(flight::Prepared {
         prepared,
         driver: local.driver.brand,
@@ -56,69 +58,85 @@ pub(in crate::driver) fn prepare<'a, 'd, Tags, const GROUPS: usize, B>(
 
 #[doc(hidden)]
 #[repr(transparent)]
-pub struct Slots<'d, Tag: route::Tag> {
-    slots: storage::raw::Slots<'d, Target, INDEX_BITS, GENERATION_BITS>,
+pub struct Slots<'d, Tag: route::Tag, B = ()> {
+    pub(super) slots: flight::Slots<'d, B>,
     driver: driver::Invariant<'d>,
     tag: marker::PhantomData<Tag>,
 }
 
-pub(crate) struct Front<'slot, 'd, Tag: route::Tag, C: Class> {
-    slot: storage::raw::Front<'slot, 'd, Target, INDEX_BITS, GENERATION_BITS>,
-    target: Target,
-    driver: driver::Invariant<'d>,
-    class: marker::PhantomData<(Tag, C)>,
+#[must_use = "a reserved flight must be committed or released"]
+pub(crate) struct Reserved<'q, 'd, C: Class = Any> {
+    pub(super) reservation: flight::Reserved<'q, 'd>,
+    authority: Authority,
+    pub(super) driver: driver::Invariant<'d>,
+    class: marker::PhantomData<C>,
 }
 
-impl<'d, Tag: route::Tag, C: Class> From<Front<'_, 'd, Tag, C>> for flight::Reserved<'d, C> {
-    fn from(front: Front<'_, 'd, Tag, C>) -> Self {
-        Self {
-            reservation: front.slot.reserve(front.target),
-            driver: front.driver,
+type Issued<'a, A> = admit::Issued<Vacancy<'a>, crate::Token, A>;
+
+impl<C: kind::Flight> From<&Reserved<'_, '_, C>> for crate::Token {
+    fn from(reserved: &Reserved<'_, '_, C>) -> Self {
+        Self::issued(flight::Echo::from(reserved), C::FLIGHT)
+    }
+}
+
+impl<C: kind::Flight> Reserved<'_, '_, C> {
+    pub(crate) fn retain<'a, A>(&self, grant: fs::Grant<'a, A>) -> (Issued<'a, A>, Authority) {
+        let (native, args) = grant.into_parts();
+        let issued = Granted(native, self.into(), args).issue(&self.authority);
+        (issued, self.authority)
+    }
+
+    pub(crate) fn issue<'a, A>(
+        &self,
+        native: Vacancy<'a>,
+        grant: socket::raw::Grant<A>,
+    ) -> Issued<'a, A> {
+        Granted(native, self.into(), grant.into_inner()).issue(&self.authority)
+    }
+}
+
+impl<'d, Tag: route::Tag, B: Copy + 'd> Slots<'d, Tag, B> {
+    fn occupy<'q, C: kind::Flight>(
+        &self,
+        front: flight::Vacant<'_, 'd, B>,
+        target: route::Operation<'d, Tag, C>,
+        flights: &'q flight::Installed<'d>,
+    ) -> Reserved<'q, 'd, C> {
+        Reserved {
+            reservation: front.reserve(Target::new(target), &flights.port),
+            authority: flights.authority,
+            driver: self.driver,
             class: marker::PhantomData,
         }
     }
-}
 
-impl<'d, Tag: route::Tag> Slots<'d, Tag> {
-    /// # Safety
-    /// No access to this group's free list may occur before this loan ends.
-    pub(crate) unsafe fn front<C: kind::Flight>(
+    pub(crate) fn try_reserve<'q, C: kind::Flight>(
         &self,
         target: route::Operation<'d, Tag, C>,
-    ) -> Result<Front<'_, 'd, Tag, C>, slab::Vacancy> {
-        Ok(Front {
-            // SAFETY: the caller retains exclusive admission until reserve.
-            slot: unsafe { self.slots.front()? },
-            target: Target::new(target),
-            driver: self.driver,
-            class: marker::PhantomData,
-        })
-    }
-    /// # Safety
-    /// No access to the group's free list may occur before the returned front's loan ends.
-    pub(crate) unsafe fn preflight<'a, C: kind::Flight>(
-        &self,
-        driver: &'a mut driver::Local<'d>,
-        target: route::Operation<'d, Tag, C>,
-    ) -> Result<(driver::Admission<'a>, Front<'_, 'd, Tag, C>), result::SubmitError> {
-        // SAFETY: the native queue admission cannot reenter the flight free list.
-        let front = unsafe { self.front(target) }?;
-        let native = driver.try_admit()?;
-        Ok((native, front))
+        flights: &'q flight::Installed<'d>,
+    ) -> Result<Reserved<'q, 'd, C>, result::SubmitError> {
+        Ok(self.occupy(self.slots.try_vacancy()?, target, flights))
     }
 
     pub(crate) fn admit<'a, C: kind::Flight>(
         &self,
-        driver: &'a mut driver::Local<'d>,
+        driver: impl Into<driver::Sender<'a, 'd>>,
         target: route::Operation<'d, Tag, C>,
-    ) -> Result<(driver::Admission<'a>, flight::Reserved<'d, C>), result::SubmitError> {
-        // SAFETY: the returned front is consumed before any other group access.
-        let (native, front) = unsafe { self.preflight(driver, target) }?;
-        Ok((native, front.into()))
+    ) -> Result<(Vacancy<'a>, Reserved<'a, 'd, C>), result::SubmitError>
+    where
+        'd: 'a,
+    {
+        let driver = driver.into();
+        let front = self.slots.try_vacancy()?;
+        let (native, flights) = driver.try_admit()?;
+        Ok((native, self.occupy(front, target, flights)))
     }
+}
 
+impl<'d, Tag: route::Tag, B> Slots<'d, Tag, B> {
     pub(in crate::driver::retained::flight) fn new(
-        slots: storage::raw::Slots<'d, Target, INDEX_BITS, GENERATION_BITS>,
+        slots: flight::Slots<'d, B>,
         driver: driver::Invariant<'d>,
     ) -> Self {
         Self {
@@ -136,7 +154,7 @@ impl<'d, Tag: route::Tag + route::Select<kind::Recv>> Slots<'d, Tag> {
         target: route::Target<'d, Tag>,
     ) -> Result<flight::Flight<'d, kind::Recv>, result::SubmitError> {
         let (native, reserved) = self.admit(driver, target.operation::<kind::Recv>())?;
-        Guard::<Host>::recv(native, fd.slot(), flight::Echo::from(&reserved));
+        Guard::<Context>::recv(native, fd.slot(), (&reserved).into());
         Ok(reserved.into())
     }
 }
@@ -149,12 +167,12 @@ impl<'d, Tag: route::Tag> Slots<'d, Tag> {
         target: route::Operation<'d, Tag, kind::Recv>,
     ) -> Result<flight::Flight<'d, kind::Recv>, result::SubmitError> {
         let (native, reserved) = self.admit(driver, target)?;
-        Guard::<Host>::recv_msg(native, fd, flight::Echo::from(&reserved));
+        Guard::<Context>::recv_msg(native, fd, (&reserved).into());
         Ok(reserved.into())
     }
 }
 
-impl<'d, Tag: route::Tag> Slots<'d, Tag> {
+impl<'d, Tag: route::Tag, B: Copy + 'd> Slots<'d, Tag, B> {
     pub fn accept(
         &self,
         driver: &mut driver::Local<'d>,
@@ -162,120 +180,60 @@ impl<'d, Tag: route::Tag> Slots<'d, Tag> {
         target: route::Operation<'d, Tag, kind::Accept>,
     ) -> Result<flight::Flight<'d, kind::Accept>, result::SubmitError> {
         let (native, reserved) = self.admit(driver, target)?;
-        Guard::<Host>::accept_multi(native, fd.slot(), flight::Echo::from(&reserved));
+        Guard::<Context>::accept_multi(native, fd.slot(), (&reserved).into());
+        Ok(reserved.into())
+    }
+}
+
+impl<'d, Tag: route::Tag + route::Select<kind::Send>> Slots<'d, Tag> {
+    pub fn shutdown(
+        &self,
+        driver: &mut driver::Local<'d>,
+        fd: &handles::Descriptor<'d>,
+        target: route::Target<'d, Tag>,
+    ) -> Result<flight::Flight<'d, kind::Send>, result::SubmitError> {
+        let (native, reserved) = self.admit(driver, target.operation::<kind::Send>())?;
+        Guard::<Context>::shutdown(native, fd.slot(), (&reserved).into());
         Ok(reserved.into())
     }
 }
 
 impl<'d, Tag: route::Tag> Slots<'d, Tag> {
-    /// # Safety
-    /// Descriptor, target and slots belong to this driver. Keep the descriptor alive and the
-    /// bytes fixed and immutable through terminal completion or quiescence.
-    pub unsafe fn try_send<'r, const NONEMPTY: bool>(
-        &self,
-        context: &mut driver::Local<'d>,
-        fd: &'r handles::Descriptor<'d>,
-        buffer: transfer::View<'r, NONEMPTY>,
-        target: route::Target<'d, Tag>,
-    ) -> Result<flight::Flight<'d, kind::Send>, result::SubmitError>
-    where
-        'd: 'r,
-        Tag: route::Select<kind::Send>,
-    {
-        let (native, reserved) = self.admit(context, target.operation::<kind::Send>())?;
-        // SAFETY: the caller retains this descriptor and immutable prefix.
-        unsafe {
-            admit::raw::Retain::<Host>::send(
-                native,
-                <Backend as Source<native::Context>>::target(fd.slot()),
-                buffer.into_prefix(),
-                flight::Echo::from(&reserved),
-            );
-        }
-        Ok(reserved.into())
-    }
-
-    /// # Safety
-    /// Descriptor, target and slots belong to this driver. Keep the descriptor alive and the
-    /// message graph fixed and immutable through terminal completion or quiescence.
-    pub unsafe fn try_send_msg<'r>(
-        &self,
-        context: &mut driver::Local<'d>,
-        fd: &'r handles::Descriptor<'d>,
-        message: msg::Message<'r>,
-        target: route::Target<'d, Tag>,
-    ) -> Result<flight::Flight<'d, kind::Send>, result::SubmitError>
-    where
-        'd: 'r,
-        Tag: route::Select<kind::Send>,
-    {
-        let (native, reserved) = self.admit(context, target.operation::<kind::Send>())?;
-        // SAFETY: the caller retains this descriptor and immutable message graph.
-        unsafe {
-            admit::raw::Retain::<Host>::send_msg(
-                native,
-                <Backend as Source<native::Context>>::target(fd.slot()),
-                message,
-                flight::Echo::from(&reserved),
-            );
-        }
-        Ok(reserved.into())
-    }
-
-    /// # Safety
-    /// Listener, target and slots belong to this driver. Keep the listener alive and the
-    /// exclusive peer output fixed through terminal completion or quiescence.
-    pub(in crate::driver::retained) unsafe fn try_accept(
-        &self,
-        context: &mut driver::Local<'d>,
-        fd: &handles::Descriptor<'d>,
-        peer: &mut addr::Storage,
-        target: route::Operation<'d, Tag, kind::Accept>,
-    ) -> Result<flight::Flight<'d, kind::Accept>, result::SubmitError> {
-        let (native, reserved) = self.admit(context, target)?;
-        // SAFETY: the caller retains this listener and exclusive peer output.
-        unsafe {
-            admit::raw::Retain::<Host>::accept(
-                native,
-                <Backend as Source<native::Context>>::target(fd.slot()),
-                peer,
-                flight::Echo::from(&reserved),
-            );
-        }
-        Ok(reserved.into())
-    }
-
-    /// # Safety
-    /// Retain this driver's listener through terminal completion or quiescence.
-    pub unsafe fn accept_fd<const MULTI: bool>(
+    pub fn accept_fd<const MULTI: bool>(
         &self,
         driver: &mut driver::Local<'d>,
         listener: &handles::Descriptor<'d>,
         target: route::Operation<'d, Tag, kind::AcceptFd>,
     ) -> Result<flight::Flight<'d, kind::AcceptFd>, result::OwnedAccept> {
-        let slot = <Backend as Source<native::Context>>::target(listener.slot());
-        let request = <Backend as accept::Owned<native::Context>>::accept_fd::<MULTI>(&slot)
-            .ok_or(result::OwnedAccept::Unsupported)?;
-        // SAFETY: the caller retains the listening slot through the owned-fd completion.
-        unsafe { self.try_submit(driver, Submission::bind(request, target)) }
-            .map_err(result::OwnedAccept::Submit)
+        let permit = <Backend as accept::Batch>::batch().ok_or(result::OwnedAccept::Unsupported)?;
+        let (native, reserved) = self
+            .admit(driver, target)
+            .map_err(result::OwnedAccept::Submit)?;
+        Guard::<Context>::accept_fd::<MULTI>(native, permit, listener.slot(), (&reserved).into());
+        Ok(reserved.into())
     }
+}
 
-    /// # Safety
-    /// Target and slots belong to this driver. Retain every request borrow through completion or quiescence.
-    pub unsafe fn try_submit<'r, C: kind::Flight>(
+impl<'d, Tag: route::Tag<Class = kind::Accept>> Slots<'d, Tag, addr::Storage> {
+    pub(in crate::driver::retained) fn try_accept(
         &self,
         context: &mut driver::Local<'d>,
-        entry: Submission<'r, 'd, Tag, C>,
-    ) -> Result<flight::Flight<'d, C>, result::SubmitError>
-    where
-        'd: 'r,
-    {
-        let Submission { raw, target } = entry;
-        let (native, reserved) = self.admit(context, target)?;
-        // SAFETY: the caller retains every request borrow through completion.
-        unsafe { admit::raw::Retain::<Host>::submit(native, raw, flight::Echo::from(&reserved)) };
-        Ok(reserved.into())
+        fd: &handles::Descriptor<'d>,
+        target: route::Operation<'d, Tag, kind::Accept>,
+    ) -> Result<flight::Flight<'d, kind::Accept, addr::Storage>, result::SubmitError> {
+        let front = self.slots.try_vacancy()?;
+        let (native, flights) = driver::Sender::from(context).try_admit()?;
+        let target = Target::new(target);
+        let mut staged = front.fill(target, addr::Storage::empty(), &flights.port);
+        let key = crate::Token::issued(flight::Echo::from_inner(staged.wire()), target.kind);
+        let slot = <Backend as Source<Context>>::target(fd.slot());
+        let grant = Granted(native, key, (slot, staged.backing()));
+        admit::Retain::<Context>::accept(grant.issue(&flights.authority));
+        Ok(flight::Flight {
+            flight: staged.ticket(),
+            driver: self.driver,
+            class: marker::PhantomData,
+        })
     }
 }
 
@@ -290,19 +248,12 @@ impl<'d, Tag: route::Tag> Slots<'d, Tag> {
     where
         Tag: route::Select<kind::Tuning>,
     {
-        let slot = fd.slot();
-        // SAFETY: the submitted descriptor and its branded flight stay owned through completion.
-        // The native queue cannot reenter the free list or relocate its pinned option values.
-        unsafe {
-            admit::raw::Socket::<Host, _, { option::MAX_STREAM_OPTIONS }>::tune(
-                &mut *driver.backend,
-                (self, target.operation::<kind::Tuning>()),
-                (fd, driver.driver.brand),
-                slot,
-                options.map(option::Plan::cursor),
-                &mut driver.retry,
-            )
-        }
+        host::tune(
+            driver,
+            (self, target.operation::<kind::Tuning>()),
+            fd,
+            options,
+        )
     }
 
     pub fn peer(
@@ -314,16 +265,7 @@ impl<'d, Tag: route::Tag> Slots<'d, Tag> {
     where
         Tag: route::Select<kind::Tuning>,
     {
-        let slot = fd.slot();
-        unsafe {
-            admit::raw::Socket::<Host, _, { option::MAX_STREAM_OPTIONS }>::peer(
-                &mut *driver.backend,
-                (self, target.operation::<kind::Tuning>()),
-                (fd, driver.driver.brand),
-                slot,
-                &mut driver.retry,
-            )
-        }
+        host::peer(driver, (self, target.operation::<kind::Tuning>()), fd)
     }
 
     /// # Safety
@@ -333,124 +275,107 @@ impl<'d, Tag: route::Tag> Slots<'d, Tag> {
         &self,
         context: &mut driver::Local<'d>,
         target: route::Target<'d, Tag>,
-        fd: &handles::Descriptor<'d>,
+        fd: handles::Descriptor<'d>,
         options: &option::Set,
         address: &A,
-    ) -> Result<flight::Flight<'d, kind::Connect>, pending::Cause>
+    ) -> Result<pending::Owner<'d, kind::Connect>, pending::Rejection<'d>>
     where
         Tag: route::Select<kind::Connect>,
         A: socket::Prepared,
     {
-        // SAFETY: the caller retains the original descriptor and address for this
-        // driver's typed flight. Native submission borrows both without relocation.
-        unsafe {
-            admit::raw::Socket::<Host, _, { option::MAX_STREAM_OPTIONS }>::connect(
-                &mut *context.backend,
-                (self, target.operation::<kind::Connect>()),
-                fd.slot(),
-                options.non_empty(),
-                address.view().native(),
-                &mut context.retry,
-            )
+        let grant = Granted(
+            (self, target.operation::<kind::Connect>()),
+            fd.slot(),
+            address.view().native(),
+        );
+        match host::connect(context, grant, options.non_empty()) {
+            Ok(flight) => Ok(pending::Owner::new(fd, flight)),
+            Err(cause) => Err(((fd, self.driver), cause).into()),
         }
     }
 }
 
-/// Owns initialized operation backing in the same physical native flight cells.
-pub struct Backing<'d, Tag: route::Tag, B> {
-    slots: storage::raw::Slots<'d, Target, INDEX_BITS, GENERATION_BITS>,
-    driver: driver::Invariant<'d>,
-    owner: marker::PhantomData<(Tag, B)>,
+pub struct Backing<'d, Tag: route::Tag, B: 'd> {
+    slots: flight::Cells<'d, B>,
+    tag: marker::PhantomData<Tag>,
 }
 
-impl<'d, Tag: route::Tag, B> Backing<'d, Tag, B> {
-    pub(super) fn new(
-        slots: storage::raw::Slots<'d, Target, INDEX_BITS, GENERATION_BITS>,
-        driver: driver::Invariant<'d>,
-    ) -> Self {
+type Pair<'s, 'd, Tag, B, J> = (Place<'s, 'd, Tag, B, J>, slot::Vacant<'s, B, J>);
+
+impl<'d, Tag: route::Tag, B: 'd> Backing<'d, Tag, B> {
+    pub(super) fn new(slots: flight::Cells<'d, B>) -> Self {
         Self {
             slots,
-            driver,
-            owner: marker::PhantomData,
+            tag: marker::PhantomData,
         }
     }
 
-    pub fn front(&mut self) -> Result<Vacant<'_, 'd, Tag, B>, slab::Vacancy> {
-        Ok(Vacant {
-            // SAFETY: this exclusive typed owner loan excludes group access.
-            slot: unsafe { self.slots.front()? },
-            owner: marker::PhantomData,
-        })
+    pub fn place<'s, 'j, Q, N>(
+        &'s mut self,
+        seed: region::Seed<'j, Q, N>,
+    ) -> Result<Pair<'s, 'd, Tag, B, region::Identity<'j, 0, Q>>, slab::Vacancy> {
+        let (place, slot) = self.slots.place(seed)?;
+        Ok((Place(place, marker::PhantomData), slot))
+    }
+
+    pub(crate) fn take(
+        &mut self,
+        done: Terminal<'d>,
+    ) -> Result<Option<slot::Occupied<'_, B>>, Terminal<'d>> {
+        match self.slots.take(done.inner) {
+            Ok(value) => Ok(value),
+            Err(inner) => Err(Terminal {
+                inner,
+                driver: done.driver,
+            }),
+        }
     }
 
     pub fn complete<'slot, 'event, S: route::Selection>(
         &'slot mut self,
         done: Member<'event, 'd, Owned<'d>, S>,
-    ) -> Result<
-        Option<slot::Occupied<'slot, storage::raw::Retiring<B, true>>>,
-        Member<'event, 'd, Owned<'d>, S>,
-    > {
-        match done.get().completion.sink().attachment(&self.slots) {
-            Some(true) => {}
-            Some(false) => return Ok(None),
-            None => return Err(done),
-        }
-        let (complete, ()) = done.take().0.completion.into_parts();
-        // SAFETY: same-group admission proves B's allocation layout; ATTACHED
-        // retains initialization after any intervening quiescent Finish.
-        Ok(Some(unsafe {
-            storage::raw::Retiring::occupy(complete.into_pointer())
-        }))
-    }
-
-    pub fn finish<'slot>(
-        &'slot mut self,
-        proof: &Finish<'_, 'd, impl Report<Event = crate::Reported>>,
-    ) -> storage::raw::Drain<'slot, B> {
-        self.driver = proof.brand();
-        // SAFETY: the matching driver is quiescent. The mutable group loan
-        // transfers only each backing's authority, preserving held completion loans.
-        unsafe { storage::raw::Drain::new(&mut self.slots) }
-    }
-}
-
-impl<Tag: route::Tag, B> Drop for Backing<'_, Tag, B> {
-    fn drop(&mut self) {
-        // SAFETY: unsafe native submission requires retaining this entire graph
-        // through terminal completion or quiescence. No loan survives this owner.
-        for entry in unsafe { storage::raw::Drain::<B>::new(&mut self.slots) } {
-            drop(entry);
+    ) -> Result<Option<slot::Occupied<'slot, B>>, Member<'event, 'd, Owned<'d>, S>> {
+        let (done, slot, route) = done.split();
+        match self.take(done.completion) {
+            Ok(value) => Ok(value),
+            Err(other) => Err(Member::restore(Owned::new(other, done.result), slot, route)),
         }
     }
+
+    pub fn finish<'s>(&'s mut self, proof: &'s flight::Stopped<'_, 'd>) -> Drain<'s, 'd, B> {
+        Drain(self.slots.retire(&proof.0))
+    }
 }
 
-pub struct Vacant<'slot, 'd, Tag: route::Tag, B> {
-    pub(super) slot: storage::raw::Front<'slot, 'd, Target, INDEX_BITS, GENERATION_BITS>,
-    pub(super) owner: marker::PhantomData<(&'slot mut B, Tag)>,
+pub struct Drain<'s, 'd, B: 'd>(flight::Retire<'s, 'd, B>);
+
+impl<'s, 'd, B: 'd> Iterator for Drain<'s, 'd, B> {
+    type Item = (SlotIndex, Epoch, slot::Occupied<'s, B>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (target, slot) = self.0.next()?;
+        Some((target.slot, target.epoch, slot))
+    }
 }
 
-impl<'slot, 'd, Tag: route::Tag, B> Vacant<'slot, 'd, Tag, B> {
+pub struct Place<'s, 'd, Tag: route::Tag, B: 'd, J>(
+    flight::Grant<'s, 'd, B, J>,
+    marker::PhantomData<Tag>,
+);
+
+impl<'s, 'd, Tag: route::Tag, B: 'd, J> Place<'s, 'd, Tag, B, J> {
     pub fn slot(&self) -> SlotIndex {
-        // SAFETY: the admitted native index is bounded by the same SLOT_BITS.
-        unsafe { SlotIndex::encode(self.slot.index()) }
+        SlotIndex::from(self.0.index())
     }
 
-    pub fn as_mut_ptr(&mut self) -> *mut B {
-        // SAFETY: the matching Prepared admitted this Cell<B> layout, and the
-        // mutable Retained loan excludes every other claim of this free cell.
-        unsafe { self.slot.backing::<B>() }
-    }
-
-    /// # Safety
-    /// This front's backing must be fully initialized; no raw access may remain.
-    pub unsafe fn occupy(
+    pub(in crate::driver::retained) fn send<'q>(
         self,
         target: route::Operation<'d, Tag, Send>,
-    ) -> slot::Occupied<'slot, storage::raw::Retiring<B, true>> {
+        filled: slot::Occupied<'s, B, J>,
+        issuer: &Permit<'q, 'd>,
+    ) -> flight::Ready<'s, 'q, 'd, B, J> {
         let mut target = Target::new(target);
         target.kind = Native::SendOwned;
-        let pointer = self.slot.occupy(target);
-        // SAFETY: the caller initialized this exact backing before publication.
-        unsafe { storage::raw::Retiring::occupy(pointer) }
+        self.0.stage(target, filled, issuer)
     }
 }

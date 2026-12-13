@@ -409,10 +409,4 @@ impl Entry<'_> {
             self.recycle();
         }
     }
-
-    pub(super) fn commit(&self, store: &Store, side: Side) {
-        let link = (self.words.identity().get() & LINK_MASK) as u32;
-        store.pending.commit(side, link);
-        self.settle();
-    }
 }

@@ -1,5 +1,5 @@
 pub mod indices;
-use core::{convert::Infallible, hash, marker, mem};
+use core::{convert::Infallible, fmt, hash, marker, mem};
 
 pub use erased::Erased;
 use indices::SlotIndex;
@@ -18,7 +18,6 @@ use crate::driver::route;
 
 mod erased;
 pub mod lease;
-pub mod raw;
 pub mod table;
 mod token;
 
@@ -47,6 +46,7 @@ pub struct Route(u8);
 
 pub trait Selection: kind::Sealed + Copy {
     const FIXED: Option<Route>;
+    const EMPTY: bool = false;
     fn select(route: Route) -> Option<Self>;
     fn into_route(self) -> Route;
 }
@@ -73,6 +73,7 @@ impl Selection for Route {
 
 impl Selection for Infallible {
     const FIXED: Option<Route> = None;
+    const EMPTY: bool = true;
 
     fn select(_: Route) -> Option<Self> {
         None
@@ -96,6 +97,12 @@ impl<R: App> Selection for marker::PhantomData<R> {
 }
 
 impl Id {
+    pub(in crate::driver) const COUNT: usize = FRAMEWORK as usize;
+
+    pub(in crate::driver) fn all() -> impl ExactSizeIterator<Item = Self> {
+        (0..FRAMEWORK).map(Self)
+    }
+
     pub(crate) const fn for_tag<Tag: route::Tag>() -> Self {
         const { assert!(Tag::ROUTE.raw() != FRAMEWORK) };
         Self(Tag::ROUTE.raw())
@@ -182,7 +189,7 @@ impl<const ROUTE: u8> Select<Connect> for KeyTag<ROUTE, Connect> {}
 impl<const ROUTE: u8> Select<kind::Shutdown> for KeyTag<ROUTE, kind::Shutdown> {}
 impl<const ROUTE: u8> Select<Open> for KeyTag<ROUTE, Open> {}
 impl<const ROUTE: u8> Select<kind::OneShot> for KeyTag<ROUTE, kind::OneShot> {}
-impl<const ROUTE: u8> Select<kind::TaskQueue> for KeyTag<ROUTE, kind::TaskQueue> {}
+impl<const ROUTE: u8> Select<kind::ReadyQueue> for KeyTag<ROUTE, kind::ReadyQueue> {}
 impl<const ROUTE: u8> Select<Tuning> for KeyTag<ROUTE, Tuning> {}
 impl<const ROUTE: u8> Select<Write> for KeyTag<ROUTE, Write> {}
 impl<const ROUTE: u8> Select<Sync> for KeyTag<ROUTE, Sync> {}
@@ -195,7 +202,7 @@ impl Select<Connect> for FrameworkTag<Connect> {}
 impl Select<kind::Shutdown> for FrameworkTag<kind::Shutdown> {}
 impl Select<Open> for FrameworkTag<Open> {}
 impl Select<kind::OneShot> for FrameworkTag<kind::OneShot> {}
-impl Select<kind::TaskQueue> for FrameworkTag<kind::TaskQueue> {}
+impl Select<kind::ReadyQueue> for FrameworkTag<kind::ReadyQueue> {}
 impl Select<Tuning> for FrameworkTag<Tuning> {}
 impl Select<Write> for FrameworkTag<Write> {}
 impl Select<Sync> for FrameworkTag<Sync> {}
@@ -223,13 +230,13 @@ pub trait Identity:
     + Materialize<kind::Shutdown>
     + Materialize<Open>
     + Materialize<kind::OneShot>
-    + Materialize<kind::TaskQueue>
+    + Materialize<kind::ReadyQueue>
     + Materialize<Tuning>
     + Materialize<Write>
     + Materialize<Sync>
     + Materialize<Read>
 {
-    type Path: resident::Payer;
+    type Path: resident::Payer + fmt::Debug;
 }
 
 /// One route identity materialized as a specific operation class.
@@ -368,7 +375,7 @@ const _: () = {
 };
 
 /// Zero-sized constructor branding table identities with one driver.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Space<'d, Tag: route::Tag> {
     pub(in crate::driver) driver: route::Brand<'d, Tag>,
 }
@@ -401,7 +408,6 @@ impl<'d, Tag: route::Tag> Space<'d, Tag> {
 const _: () = assert!(mem::size_of::<Space<'static, route::KeyTag<1>>>() == 0);
 
 /// One generation-checked target branded by its driver lifetime and route.
-///
 #[derive(Clone, Copy, Debug)]
 #[repr(transparent)]
 pub struct Target<'d, Tag: route::Tag> {
@@ -410,6 +416,11 @@ pub struct Target<'d, Tag: route::Tag> {
 }
 
 impl<'d, Tag: route::Tag> Target<'d, Tag> {
+    pub const fn space(self) -> Space<'d, Tag> {
+        let Self { driver, .. } = self;
+        Space { driver }
+    }
+
     pub const fn parts(self) -> table::Parts<Tag> {
         self.parts
     }

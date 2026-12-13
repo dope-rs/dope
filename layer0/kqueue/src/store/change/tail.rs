@@ -1,20 +1,21 @@
+use o3::depot;
 use std::marker;
 
-use dope_sys::{io::reactor::ready::RECEIPTS, table::change};
+use crate::{reactor::ready::RECEIPTS, table::change};
 
 use crate::store::change::Changes;
 
 #[must_use = "a successful kqueue submission must commit its changelist"]
 #[repr(transparent)]
-pub struct Tail<'a, S: change::raw::Slots>(pub(super) &'a mut Changes<S>);
+pub struct Tail<'a, S: change::Slots>(pub(super) &'a mut Changes<S>);
 
 /// A subslice retaining its original bounded changelist borrow.
-pub(crate) struct Batch<'a, S: change::raw::Slots> {
+pub(crate) struct Batch<'a, S: change::Slots> {
     events: &'a mut [libc::kevent],
     slots: marker::PhantomData<fn() -> S>,
 }
 
-impl<S: change::raw::Slots> Tail<'_, S> {
+impl<S: change::Slots> Tail<'_, S> {
     pub(crate) fn changes(&mut self) -> Batch<'_, S> {
         Batch::new(&mut self.0.staged)
     }
@@ -37,7 +38,7 @@ impl<S: change::raw::Slots> Tail<'_, S> {
     }
 }
 
-impl<'a, S: change::raw::Slots> Batch<'a, S> {
+impl<'a, S: change::Slots> Batch<'a, S> {
     fn new(events: &'a mut [libc::kevent]) -> Self {
         Self {
             events,
@@ -55,7 +56,7 @@ impl<'a, S: change::raw::Slots> Batch<'a, S> {
     }
 }
 
-impl<S: change::raw::Slots> change::Tail for Tail<'_, S> {
+impl<S: change::Slots> change::Tail for Tail<'_, S> {
     fn as_mut_slice(&mut self) -> &mut [libc::kevent] {
         self.0.first_delete = 0;
         &mut self.0.staged
@@ -66,22 +67,20 @@ impl<S: change::raw::Slots> change::Tail for Tail<'_, S> {
     }
 }
 
-// SAFETY: staging emits at most two changes per slot of the bounded table.
-unsafe impl<S: change::raw::Slots> change::raw::Batch for Tail<'_, S> {
+impl<S: change::Slots> change::Batch for Tail<'_, S> {
     type Event = libc::kevent;
 
-    const MAX: usize = 2 * S::MAX;
+    const MAX: usize = 2 * <S::Capacity as depot::raw::Compact>::MAX as usize;
 
     fn as_slice(&self) -> &[libc::kevent] {
         &self.0.staged
     }
 }
 
-// SAFETY: only subslices of the exclusively borrowed, bounded Tail are admitted.
-unsafe impl<S: change::raw::Slots> change::raw::Batch for Batch<'_, S> {
+impl<S: change::Slots> change::Batch for Batch<'_, S> {
     type Event = libc::kevent;
 
-    const MAX: usize = 2 * S::MAX;
+    const MAX: usize = 2 * <S::Capacity as depot::raw::Compact>::MAX as usize;
 
     fn as_slice(&self) -> &[libc::kevent] {
         self.events

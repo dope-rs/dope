@@ -1,17 +1,15 @@
 use std::{mem, task, time};
 
-use o3::mem::{Lease, Return, lease, quota};
+use o3::{
+    buffer::storage::provided::native::timer::Ticket, depot::heap::leased::State, mem::quota,
+};
 
 use crate::{
     driver,
-    driver::schedule::{
-        clock,
-        ready::{wake, wake::resident::slot},
-    },
-    executor::task::time::sleep,
+    driver::schedule::{clock, ready, ready::wake},
 };
 
-pub mod heap;
+pub mod delay;
 mod resolve;
 pub(in crate::driver::schedule::clock::timer) use resolve::Resolve;
 
@@ -38,22 +36,41 @@ impl<'d> Timer<'d> {
         Self { driver }
     }
 
-    pub fn sleep(&self, duration: time::Duration) -> Result<sleep::Sleep<'d>, sleep::Error> {
-        sleep::Sleep::new(*self, duration)
+    pub fn try_delay(self, duration: time::Duration) -> Result<Alarm<'d>, delay::Error> {
+        if duration > delay::MAXIMUM_DURATION {
+            return Err(delay::Error::Duration { actual: duration });
+        }
+        Ok(self.try_alarm()?)
     }
 
     pub fn earliest(self) -> Option<clock::Deadline<'d>> {
-        heap::raw::command(self, |cmd| cmd.peek().copied())
+        self.driver
+            .shared
+            .earliest()
             .map(|at| self.driver.clock().deadline_at(at))
     }
 
     pub fn try_alarm(self) -> Result<Alarm<'d>, Exhausted> {
-        let slot = heap::raw::command(self, |mut cmd| {
-            let vacancy = cmd.vacancy()?;
-            Some(vacancy.lease(slot::Slot::default()))
+        Ok(Alarm {
+            ticket: self.driver.shared.reserve().ok_or(Exhausted::Slots)?,
+            brand: self.driver.brand,
         })
-        .ok_or(Exhausted::Slots)?;
-        Ok(Alarm::new(Access(self), slot))
+    }
+
+    pub(in crate::driver) fn expire(self, ledger: &quota::Ledger<Tag>) {
+        let now = self.driver.clock().now().into_raw();
+        if let Some((mut key, mut budget)) = self.driver.shared.first_due(now, ledger) {
+            loop {
+                self.driver
+                    .ready()
+                    .activate(ready::Key::from_stored(key, self.driver.brand));
+                let Some(permit) = budget.take() else { break };
+                let Some(next) = self.driver.shared.next_due(now, permit) else {
+                    break;
+                };
+                key = next;
+            }
+        }
     }
 }
 
@@ -62,67 +79,25 @@ const _: () = {
     assert!(mem::align_of::<Timer<'static>>() == mem::align_of::<usize>());
 };
 
-#[derive(Clone, Copy)]
-#[repr(transparent)]
-pub(super) struct Access<'d>(Timer<'d>);
-
-/// Linear access to one timer store for the duration of one sealed command.
-type Command<'turn, 'd> = heap::Min<'turn, 'd, time::Instant, slot::Slot, Tag>;
-
 /// A resident alarm tied to one exact driver generation.
 ///
 pub struct Alarm<'d, const STARTED: bool = false> {
-    lease: Lease<Access<'d>, lease::Open>,
-}
-
-impl Timer<'_> {
-    pub(in crate::driver) fn expire(self, ledger: &quota::Ledger<Tag>) {
-        let now = self.driver.clock().now().into_raw();
-        heap::raw::command(self, |mut cmd| {
-            let Some(first) = cmd.due(now) else { return };
-            let mut budget = quota::Lease::<Tag>::reserve_all(ledger);
-            let Some(mut take) = budget.take() else {
-                return;
-            };
-            let mut minimum = first;
-            loop {
-                take.commit();
-                minimum.fire().wake_once(self.driver);
-                let Some(permit) = budget.take() else {
-                    break;
-                };
-                let Some(next) = cmd.due(now) else { break };
-                take = permit;
-                minimum = next;
-            }
-        });
-    }
+    ticket: Ticket<'d, (crate::Pool, driver::Shared), ready::Stored>,
+    brand: driver::Invariant<'d>,
 }
 
 impl<'d> Alarm<'d> {
-    const fn new(access: Access<'d>, slot: heap::Lease<'d, Tag>) -> Self {
-        Self {
-            lease: Lease::open(access, slot),
-        }
-    }
-
     pub fn is_armed(&self) -> bool {
-        heap::raw::command(self.lease.sink().0, |cmd| {
-            cmd.state(self.lease.item()) != heap::State::Idle
-        })
+        self.ticket.is_armed()
     }
 
-    pub fn arm(&self, due: clock::Deadline<'d>, target: wake::Waker<'d>) {
-        heap::raw::command(self.lease.sink().0, |mut cmd| {
-            cmd.arm_alarm::<true>(self.lease.item(), due.into_raw(), &target)
-        });
+    pub fn arm(&self, due: clock::Deadline<'d>, target: wake::Address<'d>) {
+        self.ticket.set::<true>(due.into_raw(), target.key().raw());
     }
 
     /// Keeps an armed deadline and updates its waker. Idle or fired alarms start at `due`.
-    pub fn arm_once(&self, due: clock::Deadline<'d>, target: wake::Waker<'d>) {
-        heap::raw::command(self.lease.sink().0, |mut cmd| {
-            cmd.arm_alarm::<false>(self.lease.item(), due.into_raw(), &target)
-        });
+    pub fn arm_once(&self, due: clock::Deadline<'d>, target: wake::Address<'d>) {
+        self.ticket.set::<false>(due.into_raw(), target.key().raw());
     }
 
     /// Replaces this deadline and polls it in one command, retaining the slot.
@@ -130,33 +105,34 @@ impl<'d> Alarm<'d> {
         &self,
         due: clock::Deadline<'d>,
         now: clock::Moment<'d>,
-        target: wake::Waker<'d>,
+        target: wake::Address<'d>,
     ) -> task::Poll<()> {
-        heap::raw::command(self.lease.sink().0, |mut cmd| {
-            if due <= now {
-                cmd.clear_alarm(self.lease.item());
-                task::Poll::Ready(())
-            } else {
-                cmd.arm_alarm::<true>(self.lease.item(), due.into_raw(), &target);
-                task::Poll::Pending
-            }
-        })
+        if due <= now {
+            self.clear();
+            task::Poll::Ready(())
+        } else {
+            self.arm(due, target);
+            task::Poll::Pending
+        }
     }
 
     pub fn pending_in(
         self,
         delay: &time::Duration,
         now: clock::Moment<'d>,
-        target: wake::Waker<'d>,
+        target: wake::Address<'d>,
     ) -> Option<Alarm<'d, true>> {
         if self.poll_start(delay, now, target).is_pending() {
-            Some(Alarm { lease: self.lease })
+            Some(Alarm {
+                ticket: self.ticket,
+                brand: self.brand,
+            })
         } else {
             None
         }
     }
 
-    pub fn poll(&self, now: clock::Moment<'d>, target: wake::Waker<'d>) -> task::Poll<()> {
+    pub fn poll(&self, now: clock::Moment<'d>, target: wake::Address<'d>) -> task::Poll<()> {
         self.poll_start(&(), now, target)
     }
 
@@ -164,58 +140,58 @@ impl<'d> Alarm<'d> {
         &self,
         start: &impl Start<'d>,
         now: clock::Moment<'d>,
-        target: wake::Waker<'d>,
+        target: wake::Address<'d>,
     ) -> task::Poll<()> {
-        heap::raw::command(self.lease.sink().0, |mut cmd| {
-            cmd.poll_alarm(self.lease.item(), now, &target, start)
-        })
+        self.ticket
+            .poll(now.into_raw(), target.key().raw(), start.input())
     }
 
     pub fn clear(&self) {
-        heap::raw::command(self.lease.sink().0, |mut cmd| {
-            cmd.clear_alarm(self.lease.item())
-        });
+        self.ticket.clear();
     }
 
     /// Observes expiration at the driver's current turn and disarms the alarm, retaining its slot.
     pub fn poll_clear(&self) -> task::Poll<()> {
-        let timer = self.lease.sink().0;
-        heap::raw::command(timer, |mut cmd| {
-            cmd.poll_clear(self.lease.item(), timer.driver.clock())
-        })
+        match self.ticket.clear() {
+            State::Idle => task::Poll::Pending,
+            State::Fired => task::Poll::Ready(()),
+            State::Armed(due) => {
+                let driver = driver::Reference {
+                    shared: self.ticket.owner(),
+                    brand: self.brand,
+                };
+                if due <= driver.clock().now().into_raw() {
+                    task::Poll::Ready(())
+                } else {
+                    task::Poll::Pending
+                }
+            }
+        }
     }
 }
 
 impl<'d, const STARTED: bool> Alarm<'d, STARTED> {
     /// Returns the timer and any remaining deadline, releasing this resident slot.
     pub fn into_parts(self) -> (Timer<'d>, Option<clock::Deadline<'d>>) {
-        let (Access(timer), slot) = self.lease.into_parts();
-        let due = heap::raw::command(timer, |mut cmd| cmd.remove(slot).1);
+        let (shared, due) = self.ticket.remove();
+        let timer = Timer::new(driver::Reference {
+            shared,
+            brand: self.brand,
+        });
         (timer, due.map(|at| timer.driver.clock().deadline_at(at)))
     }
 }
 
 impl<'d> From<Alarm<'d, true>> for Alarm<'d> {
     fn from(alarm: Alarm<'d, true>) -> Self {
-        Self { lease: alarm.lease }
-    }
-}
-
-impl<'d> Return for Access<'d> {
-    type Item = heap::Lease<'d, Tag>;
-
-    fn return_item(self, slot: Self::Item) {
-        heap::raw::command(self.0, |mut cmd| {
-            cmd.release(slot);
-        });
+        Self {
+            ticket: alarm.ticket,
+            brand: alarm.brand,
+        }
     }
 }
 
 const _: () = {
-    assert!(mem::size_of::<heap::Lease<'static, Tag>>() == mem::size_of::<u32>());
-    assert!(mem::align_of::<heap::Lease<'static, Tag>>() == mem::align_of::<u32>());
-    assert!(mem::size_of::<Access<'static>>() == mem::size_of::<usize>());
-    assert!(mem::size_of::<Command<'static, 'static>>() == mem::size_of::<usize>());
     assert!(mem::size_of::<Alarm<'static>>() == 2 * mem::size_of::<usize>());
     assert!(mem::align_of::<Alarm<'static>>() == mem::align_of::<usize>());
 };

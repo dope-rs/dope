@@ -1,5 +1,7 @@
-use dope_core::dope_sys::io::socket::record;
-use dope_core::{Errno, platform::thread};
+use dope_core::{
+    Errno,
+    dope_sys::{io::socket::record, thread},
+};
 use dope_runtime::process::{control, failure::bus};
 
 use crate::harness::scenario::process::deadline;

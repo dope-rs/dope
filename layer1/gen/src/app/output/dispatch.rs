@@ -24,7 +24,11 @@ impl<'a> Dispatch<'a> {
         }
     }
 
-    pub(crate) fn generate(&self, report: &TokenStream) -> (TokenStream, TokenStream) {
+    pub(crate) fn generate(
+        &self,
+        report: &TokenStream,
+        issued: &syn::Lifetime,
+    ) -> (TokenStream, TokenStream) {
         let app = self.application;
         let core = &app.core;
         let life = app.brand.lifetime();
@@ -35,17 +39,18 @@ impl<'a> Dispatch<'a> {
                 quote::quote!(const ROUTES: #routes = #routes::EMPTY;),
             );
         }
-        let [root, event, route, turn, driver, needs, set, span] = [
-            "__app", "__event", "__route", "__turn", "__driver", "__needs", "__set", "__span",
+        let root = &app.brand.app;
+        let recv = &app.brand.owner;
+        let permit = &issued.ident;
+        let [event, route, turn, driver, needs, set, span] = [
+            "__event", "__route", "__turn", "__driver", "__needs", "__set", "__span",
         ]
         .map(|name| app.brand.ident(name));
         let mut admit = TokenStream::new();
         for owner in &app.owners {
             let inner = owner.inner();
-            admit.extend(Project::new(owner, app).shared(|recv| {
-                quote::quote! {
-                    <#inner as #core::executor::raw::App<#life>>::admit(#recv, #needs)?;
-                }
+            admit.extend(Project::new(owner, app).shared(quote::quote! {
+                <#inner as #core::executor::raw::App<#life>>::admit(#recv, #needs)?;
             }));
         }
         let mut members = TokenStream::new();
@@ -57,20 +62,16 @@ impl<'a> Dispatch<'a> {
                 let inner = owner.inner();
                 let child = quote::quote!(<#inner as #core::executor::raw::App<#life>>);
                 let project = Project::new(owner, app);
-                present.extend(project.shared(|recv| {
-                    let call = quote::quote!(#child::has_receiver(#recv, #route));
-                    if owner.is_optional() {
-                        quote::quote!(return #call;)
-                    } else {
-                        call
-                    }
-                }));
+                let call = quote::quote!(#child::has_receiver(#recv, #route));
                 if owner.is_optional() {
+                    present.extend(project.shared(quote::quote!(return #call;)));
                     present.extend(quote::quote!(false));
+                } else {
+                    present.extend(project.shared(call));
                 }
-                calls.extend(project.map(
+                calls.extend(project.exclusive(
                     quote::quote!(::core::ops::ControlFlow::Break(#event)),
-                    |recv| quote::quote!(#child::dispatch(#recv, #event, #turn, #driver)),
+                    quote::quote!(#child::dispatch(#recv, #event, #turn, #driver, #permit)),
                 ));
                 (
                     quote::quote!(#child::ROUTES),
@@ -112,24 +113,21 @@ impl<'a> Dispatch<'a> {
                             ::core::option::Option::None => Self::#key.0.has_route(#route),
                         }
                     };
-                    let receiver = project.shared(|recv| {
-                        quote::quote! {
-                            if #fixed || #child::has_receiver(#recv, #route) {
-                                return true;
-                            }
+                    let receiver = project.shared(quote::quote! {
+                        if #fixed || #child::has_receiver(#recv, #route) {
+                            return true;
                         }
                     });
                     present.extend(quote::quote!(if #contains { #receiver }));
-                    let send = project.map(quote::quote!(#event.dispatch()), |recv| {
-                        let deliver = quote::quote! {
-                            return match #child::dispatch(#recv, #event, #turn, #driver) {
-                                ::core::ops::ControlFlow::Continue(()) =>
-                                    ::core::ops::ControlFlow::Continue(()),
-                                ::core::ops::ControlFlow::Break(#event) =>
-                                    ::core::ops::ControlFlow::Break(#event.dispatch()),
-                            };
+                    let deliver = quote::quote! {
+                        return match #child::dispatch(#recv, #event, #turn, #driver, #permit) {
+                            ::core::ops::ControlFlow::Continue(()) =>
+                                ::core::ops::ControlFlow::Continue(()),
+                            ::core::ops::ControlFlow::Break(#event) =>
+                                ::core::ops::ControlFlow::Break(#event.dispatch()),
                         };
-                        let Some(next) = later else { return deliver };
+                    };
+                    let send = if let Some(next) = later {
                         quote::quote! {
                             let #set = const { Self::#key.0.intersection(Self::#next.2) };
                             if #fixed || ::core::matches!(#set, #routes::EMPTY)
@@ -140,7 +138,10 @@ impl<'a> Dispatch<'a> {
                             }
                             #event.dispatch()
                         }
-                    });
+                    } else {
+                        deliver
+                    };
+                    let send = project.exclusive(quote::quote!(#event.dispatch()), send);
                     calls.extend(quote::quote! {
                         if #fixed || #contains {
                             #event = match #event.scoped::<#scope>() {
@@ -175,12 +176,14 @@ impl<'a> Dispatch<'a> {
                 #present
             }
 
-            fn dispatch<#event_lt>(
+            fn dispatch<#event_lt, #issued>(
                 mut #root: ::core::pin::Pin<&mut Self>,
                 #mutable #event: #core::io::event::Dispatch<#event_lt, #life, Self::Scope>,
                 #turn: #core::driver::schedule::Turn<'_, #life>,
                 #driver: &mut #core::driver::life::Lifecycle<#life, impl #report>,
-            ) -> ::core::ops::ControlFlow<#core::io::event::Dispatch<#event_lt, #life, Self::Scope>> {
+                #permit: #core::executor::session::Permit<#issued, #life>,
+            ) -> ::core::ops::ControlFlow<#core::io::event::Dispatch<#event_lt, #life, Self::Scope>>
+            where Self: #issued {
                 #calls
             }
         };
@@ -190,44 +193,47 @@ impl<'a> Dispatch<'a> {
     pub(crate) fn wakes(
         &self,
         life: &syn::Lifetime,
-    ) -> (proc_macro2::TokenStream, proc_macro2::TokenStream) {
+        permit: &syn::Ident,
+    ) -> (TokenStream, TokenStream) {
         let [vtarget, vroute, vturn, vdriver] = ["__target", "__route", "__turn", "__driver"]
             .map(|name| self.application.brand.ident(name));
         let app = self.application;
         let core = &app.core;
-        let mut calls = proc_macro2::TokenStream::new();
-        let mut joins = proc_macro2::TokenStream::new();
+        let recv = &app.brand.owner;
+        let mut calls = TokenStream::new();
+        let mut joins = TokenStream::new();
+        let mut watchdog = quote::quote!(false);
         for owner in &app.owners {
             let inner = owner.inner();
-            let view = Project::new(owner, app);
-            let (routes, call) = {
-                let child = quote::quote! { <#inner as #core::executor::raw::App<#life>> };
-                let call = view.map(
-                    quote::quote! { ::core::ops::ControlFlow::Continue(()) },
-                    |recv| {
-                        quote::quote! {
-                            /// SAFETY: the selected route, pinned child, and activation
-                            /// operation belong to this exact receiver root.
-                            unsafe {
-                                #child::activate(
-                                    #recv, #vtarget, #vturn.reborrow(), &mut *#vdriver,
-                                )
-                            }
-                        }
-                    },
-                );
-                (quote::quote! { #child::WAKE_ROUTES }, call)
-            };
+            let child = quote::quote! { <#inner as #core::executor::raw::App<#life>> };
+            let routes = quote::quote! { #child::WAKE_ROUTES };
+            let call = Project::new(owner, app).exclusive(
+                quote::quote! { ::core::ops::ControlFlow::Continue(()) },
+                quote::quote! {
+                    /// SAFETY: the selected route, pinned child, and activation
+                    /// operation belong to this exact receiver root.
+                    unsafe {
+                        #child::activate(
+                            #recv, #vtarget, #vturn.reborrow(), &mut *#vdriver, #permit,
+                        )
+                    }
+                },
+            );
             calls.extend(quote::quote! {
                 if #routes.has_route(#vroute) && (#call).is_break() {
                     return ::core::ops::ControlFlow::Break(());
                 }
             });
             joins.extend(quote::quote! { .join(#routes) });
+            watchdog.extend(quote::quote!(|| #child::WATCHDOG));
         }
         (
             calls,
-            quote::quote! { #core::driver::settings::Routes::EMPTY #joins },
+            quote::quote! {
+                const WAKE_ROUTES: #core::driver::settings::Routes =
+                    #core::driver::settings::Routes::EMPTY #joins;
+                const WATCHDOG: ::core::primitive::bool = #watchdog;
+            },
         )
     }
 }

@@ -8,10 +8,7 @@ pub trait Cleanup<P>: Sized {
 
     fn primary(&self) -> P;
     fn failure(&self) -> Self::Error;
-    fn try_close<'p>(
-        state: Occupied<'p, Self>,
-        report: impl FnMut(Self::Error),
-    ) -> Result<P, Occupied<'p, Self>>;
+    fn try_close<'p>(state: Occupied<'p, Self>) -> Result<P, Occupied<'p, Self>>;
 }
 
 impl<P> Cleanup<P> for Infallible {
@@ -25,10 +22,7 @@ impl<P> Cleanup<P> for Infallible {
         match *self {}
     }
 
-    fn try_close<'p>(
-        state: Occupied<'p, Self>,
-        _: impl FnMut(Self::Error),
-    ) -> Result<P, Occupied<'p, Self>> {
+    fn try_close<'p>(state: Occupied<'p, Self>) -> Result<P, Occupied<'p, Self>> {
         match *state {}
     }
 }

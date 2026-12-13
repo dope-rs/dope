@@ -1,17 +1,23 @@
-use crate::harness::scenario::process::{Error, Resource};
+use crate::harness::scenario::process::Error;
+use crate::harness::sealed::native::{self, Handler};
 
-#[derive(Debug)]
-pub(super) struct State<R: Resource> {
-    limit: R::Limits,
-    handler: R::Handler,
+const SIZE: u8 = libc::RLIMIT_FSIZE as u8;
+
+pub(super) struct State {
+    limit: libc::rlimit,
+    handler: Handler,
 }
 
-impl<R: Resource> State<R> {
+impl State {
     pub(super) fn try_zero() -> Result<Self, Error> {
-        let limit = R::limits().map_err(Error::Limit)?;
-        let handler = R::ignore().map_err(Error::Signal)?;
-        if let Err(limit) = R::soft(&limit, 0) {
-            return Err(match R::signal(handler) {
+        let limit = native::try_get_size().map_err(Error::Limit)?;
+        let handler = Handler::try_ignore().map_err(Error::Signal)?;
+        let capped = libc::rlimit {
+            rlim_cur: 0,
+            ..limit
+        };
+        if let Err(limit) = native::try_set(SIZE, &capped) {
+            return Err(match handler.try_restore() {
                 Ok(()) => Error::Limit(limit),
                 Err(signal) => Error::Both { limit, signal },
             });
@@ -20,8 +26,8 @@ impl<R: Resource> State<R> {
     }
 
     pub(super) fn try_reset(self) -> Result<(), Error> {
-        let limit = R::restore(&self.limit);
-        let signal = R::signal(self.handler);
+        let limit = native::try_set(SIZE, &self.limit);
+        let signal = self.handler.try_restore();
         match (limit, signal) {
             (Ok(()), Ok(())) => Ok(()),
             (Err(error), Ok(())) => Err(Error::Limit(error)),

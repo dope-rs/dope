@@ -13,6 +13,10 @@ const _: () = {
 };
 
 impl Ready {
+    pub(in crate::driver) const fn count(self) -> num::NonZero<u32> {
+        self.0
+    }
+
     pub(crate) const fn raw(self) -> u32 {
         self.0.get()
     }

@@ -1,19 +1,20 @@
-use dope::core::driver::schedule;
-use dope::core::driver::settings::Config;
-use dope_fiber::reply::{self, raw::Receiver};
-use dope_fiber::reply::{Work, layout, recv};
+use dope::core::driver::{schedule, settings::Config};
+use dope_fiber::reply::{
+    Progress, Work, layout,
+    recv::Accepted,
+    store::{Arena, LaneIndex, Pending, Push},
+    usage::{Bytes, Usage},
+};
 use dope_test::harness::Executor;
 use o3::mem::slot;
-use std::mem::MaybeUninit;
-
-use std::task::Poll;
+use std::{mem::MaybeUninit, task::Poll};
 
 pub mod common;
 use common::{
     runtime::profile,
     storage::replies::{
         builds::{SCALAR, Scalar},
-        support::{Cause, Counted, Drops, Error, capacity, limit},
+        support::{Cause, Counted, Drops, Error, Maintenance, Setup, capacity},
     },
 };
 
@@ -22,73 +23,52 @@ fn retire_lanes_fairly() {
     let drops = Drops::new();
     let failures = Drops::new();
     Executor((), Config::for_profile::<profile::Tasks>())
-        .try_clean::<()>(|scope, (), _| {
+        .try_clean::<()>(|scope, (), seed| {
             let (_, context, control) = scope.split();
             let (token, issue) = context.context().regions_mut();
-            let layout = layout::Layout::new(capacity(2, 2, 10, 10, 10), limit(8, 8, 8))
-                .expect("reply layout");
-            {
-                let arena = reply::raw::Storage::<_, _>::try_new(layout, token.proof())
-                    .expect("reply storage")
-                    .try_arena::<Counted<'_>, ()>()
-                    .expect("reply arena");
-                let lane = arena
-                    .try_lane(reply::raw::LaneIndex::ZERO)
-                    .expect("batch lane");
-                let other = arena
-                    .try_lane(reply::raw::LaneIndex::new::<1>())
-                    .expect("other lane");
-                let batch = {
-                    let source =
-                        Receiver::try_new(lane, token, issue, [recv::Accepted::Complete], ())
-                            .expect("reply registration");
-                    for _ in 0..8 {
-                        assert!(
-                            reply::raw::Push::new(lane, token)
-                                .try_push(Counted::mixed(&drops))
-                                .is_ok()
-                        );
-                    }
-                    reply::raw::Push::new(lane, token).complete();
-                    match unsafe { source.poll_all(token, None) } {
-                        Poll::Ready(Ok(batch)) => batch,
-                        _ => panic!("completed batch"),
-                    }
-                };
-                let pending = Receiver::try_new(other, token, issue, [recv::Accepted::Payload], ())
-                    .expect("reply registration");
+            let arena = Setup::try_arena::<Counted<'_>>(issue, seed, [2, 2], [[10; 3], [8; 3]])
+                .expect("arena");
+            let lane = arena.try_lane(LaneIndex::ZERO).expect("batch lane");
+            let other = arena.try_lane(LaneIndex::new::<1>()).expect("other lane");
+            let source = lane
+                .try_register(token, issue, [Accepted::Complete], ((), None))
+                .expect("reply registration");
+            for _ in 0..8 {
                 assert!(
-                    reply::raw::Push::new(other, token)
-                        .try_push(Counted::data(&drops))
+                    Push::new(lane, token)
+                        .try_push(Counted::mixed(&drops))
                         .is_ok()
                 );
-                assert!(
-                    reply::raw::Push::new(other, token)
-                        .try_fail(Counted::from(&Cause::new(7, &failures)))
-                        .is_ok()
-                );
-                drop(batch);
-                pending.retire();
-                let mut released = false;
-                for _ in 0..10 {
-                    let before = drops.count() + failures.count();
-                    let turn = control.begin();
-                    {
-                        let work = turn.turn().app();
-                        let _share = work.share::<{ schedule::LIMIT }>();
-                        if let Some(lane) = arena.maintain(work, token)
-                            && lane.index() == reply::raw::LaneIndex::new::<1>()
-                        {
-                            assert_eq!(failures.count(), 1);
-                            assert!(drops.count() < 9);
-                            released = true;
-                        }
-                    }
-                    assert_eq!(drops.count() + failures.count(), before + 1);
-                }
-                assert!(released);
-                assert_eq!(arena.inflight().get(), 0);
+            }
+            Push::new(lane, token).complete();
+            let Poll::Ready(Ok(batch)) = Pending::from(source).poll_all(token, None) else {
+                panic!("completed batch")
             };
+            let pending = Counted::try_receiver(other, token, issue).expect("reply registration");
+            assert!(
+                Push::new(other, token)
+                    .try_push(Counted::data(&drops))
+                    .is_ok()
+            );
+            assert!(
+                Push::new(other, token)
+                    .try_fail(Counted::from(&Cause::new(7, &failures)))
+                    .is_ok()
+            );
+            drop(batch);
+            pending.retire();
+            let mut released = false;
+            for _ in 0..10 {
+                let before = drops.count() + failures.count();
+                if Maintenance::step(control, token, &arena) == Some(other.index().get()) {
+                    assert_eq!(failures.count(), 1);
+                    assert!(drops.count() < 9);
+                    released = true;
+                }
+                assert_eq!(drops.count() + failures.count(), before + 1);
+            }
+            assert!(released);
+            assert_eq!(arena.inflight().get(), 0);
         })
         .expect("native lifecycle");
 }
@@ -97,135 +77,102 @@ fn retire_lanes_fairly() {
 fn retained_order_release() {
     let drops = Drops::new();
     Executor((), Config::for_profile::<profile::Tasks>())
-        .try_clean::<()>(|scope, (), _| {
+        .try_clean::<()>(|scope, (), seed| {
+            let (_, context, control) = scope.split();
+            let (token, issue) = context.context().regions_mut();
+            let layout =
+                layout::Layout::bounded(capacity(1, 1, 1, SCALAR.len(), 1)).expect("layout");
+            let (single, stream) = seed.split();
             {
-                let (_, context, control) = scope.split();
-                let (token, issue) = context.context().regions_mut();
-                let layout = layout::Layout::bounded(capacity(1, 1, 1, SCALAR.len(), 1))
-                    .expect("reply layout");
+                let arena = Arena::<Scalar<'_>, Bytes, Counted<'_>, (), false, 1, _>::try_new(
+                    layout, issue, stream,
+                )
+                .expect("reply arena");
+                let lane = arena.try_lane(LaneIndex::ZERO).expect("reply lane");
                 for (failed, settled) in
                     [(false, false), (true, false), (false, true), (true, true)]
                 {
-                    {
-                        let arena = reply::raw::Storage::<_, _>::try_new(layout, token.proof())
-                            .expect("reply storage")
-                            .try_arena::<Counted<'_>, ()>()
-                            .expect("reply arena");
-                        let lane = arena
-                            .try_lane(reply::raw::LaneIndex::ZERO)
-                            .expect("reply lane");
-                        let source =
-                            Receiver::try_new(lane, token, issue, [recv::Accepted::Payload], ())
-                                .expect("reply registration");
-                        assert!(
-                            reply::raw::Push::new(lane, token)
-                                .try_push(Scalar {
-                                    bytes: SCALAR,
-                                    drops: &drops
-                                })
-                                .is_ok()
-                        );
-                        let Poll::Ready(Ok(Some(value))) = source.poll_stream::<Error>(token, None)
-                        else {
-                            panic!("available row")
-                        };
-                        source.retire();
-                        let mut row = Some(value);
-                        let turn = control.begin();
-                        {
-                            let work = turn.turn().app();
-                            let _share = work.share::<{ schedule::LIMIT }>();
-                            assert!(arena.maintain(work, token).is_none());
-                        }
-                        assert!(matches!(arena.work(), Work::Idle));
-                        assert_eq!(arena.inflight().get(), 1);
-                        if settled {
-                            drop(row.take());
-                            let turn = control.begin();
-                            {
-                                let work = turn.turn().app();
-                                let _share = work.share::<{ schedule::LIMIT }>();
-                                assert!(arena.maintain(work, token).is_none());
-                            }
-                        }
-                        if failed {
-                            let turn = control.begin();
-                            {
-                                let work = turn.turn().app();
-                                let _share = work.share::<{ schedule::LIMIT }>();
-                                let progress = lane.fail(work, token, &Cause::new(7, &drops));
-                                let (reply::Progress::Complete(depth)
-                                | reply::Progress::Pending(depth)) = progress;
-                                assert_eq!(depth.get(), 0);
-                            }
-                        } else {
-                            assert_eq!(reply::raw::Push::new(lane, token).complete().get(), 0);
-                        }
-                        drop(row.take());
-                        for _ in 0..3 {
-                            if arena.inflight().get() == 0 {
-                                break;
-                            }
-                            let turn = control.begin();
-                            {
-                                let work = turn.turn().app();
-                                let _share = work.share::<{ schedule::LIMIT }>();
-                                arena.maintain(work, token);
-                            }
-                        }
-                        assert_eq!(arena.inflight().get(), 0);
-                        assert!(
-                            matches!(arena.work(), Work::Idle),
-                            "released entry must not leave a second retirement queued"
-                        );
-                        drop(row);
+                    let source = lane
+                        .try_register(token, issue, [Accepted::Payload], ((), None))
+                        .expect("reply registration");
+                    let value = Scalar {
+                        bytes: SCALAR,
+                        drops: &drops,
                     };
-                }
-                {
-                    let arena =
-                        reply::raw::Storage::<Counted<'_>, _>::try_new(layout, token.proof())
-                            .expect("reply storage")
-                            .try_arena::<Counted<'_>, ()>()
-                            .expect("reply arena");
-                    let lane = arena
-                        .try_lane(reply::raw::LaneIndex::ZERO)
-                        .expect("reply lane");
-                    let source =
-                        Receiver::try_new(lane, token, issue, [recv::Accepted::Payload], ())
-                            .expect("reply");
-                    assert!(
-                        reply::raw::Push::new(lane, token)
-                            .try_push(Counted::from(&Cause::new(7, &drops)))
-                            .is_ok()
-                    );
-                    reply::raw::Push::new(lane, token).complete();
-                    let mut place = MaybeUninit::uninit();
-                    let Poll::Ready(Ok(Some(row))) =
-                        source.poll_held::<Error>(token, None, slot::Vacant::new(&mut place))
+                    assert!(Push::new(lane, token).try_push(value).is_ok());
+                    let Poll::Ready(Ok(Some(value))) = source.poll_stream::<Error>(token, None)
                     else {
-                        panic!("zero footprint row")
+                        panic!("available row")
                     };
+                    let mut row = Some(value);
                     source.retire();
-                    let (value, held) = row.into_inner().into_parts();
-                    let (bytes, values) = held.into_parts();
-                    assert!(bytes.is_none() && values.is_none());
-                    for _ in 0..3 {
-                        if arena.inflight().get() == 0 {
-                            break;
-                        }
-                        let turn = control.begin();
-                        {
-                            let work = turn.turn().app();
-                            let _share = work.share::<{ schedule::LIMIT }>();
-                            arena.maintain(work, token);
-                        }
-                    }
-                    assert_eq!(arena.inflight().get(), 0);
+                    assert!(Maintenance::step(control, token, &arena).is_none());
                     assert!(matches!(arena.work(), Work::Idle));
-                    assert_eq!(value.failure, Some(7));
-                    drop(value);
+                    assert_eq!(arena.inflight().get(), 1);
+                    if settled {
+                        drop(row.take());
+                        assert!(Maintenance::step(control, token, &arena).is_none());
+                    }
+                    let depth = if failed {
+                        let turn = control.begin();
+                        let work = turn.turn().app();
+                        let _share = work.share::<{ schedule::LIMIT }>();
+                        match lane.fail(work, token, &Cause::new(7, &drops)) {
+                            Progress::Complete(depth) | Progress::Pending(depth) => depth,
+                        }
+                    } else {
+                        Push::new(lane, token).complete()
+                    };
+                    assert_eq!(depth.get(), 0);
+                    drop(row);
+                    Maintenance::reclaim(control, token, &arena);
                 }
+            }
+            let bytes = layout.limit().bytes();
+            let layout = layout::Layout::one(
+                layout::Lanes::new(1),
+                layout::Entries::new(1),
+                bytes,
+                1,
+                bytes,
+                1,
+            )
+            .expect("single reply layout");
+            let arena =
+                Arena::<Counted<'_>, Usage, Counted<'_>, (), true>::try_new(layout, issue, single)
+                    .expect("reply arena");
+            let lane = arena.try_lane(LaneIndex::ZERO).expect("reply lane");
+            let source = lane
+                .try_register(token, issue, [Accepted::Payload], ((), None))
+                .expect("reply");
+            assert!(
+                Push::new(lane, token)
+                    .try_push(Counted::from(&Cause::new(7, &drops)))
+                    .is_ok()
+            );
+            Push::new(lane, token).complete();
+            let mut place = MaybeUninit::uninit();
+            let Poll::Ready(Ok(Some(row))) =
+                source.poll_held::<Error>(token, None, slot::Vacant::new(&mut place))
+            else {
+                panic!("zero footprint row")
             };
+            source.retire();
+            Maintenance::reclaim(control, token, &arena);
+            let next = lane
+                .try_register(token, issue, [Accepted::Payload], ((), None))
+                .expect("reuse sole entry");
+            assert!(
+                Push::new(lane, token)
+                    .try_push(Counted::data(&drops))
+                    .is_ok()
+            );
+            Push::new(lane, token).complete();
+            assert!(next.retire_in(token).is_some());
+            let (value, held) = row.into_inner().into_parts();
+            assert!(held.bytes.is_none() && held.values.is_none());
+            assert_eq!(value.failure, Some(7));
+            drop(value);
         })
         .expect("native lifecycle");
 }

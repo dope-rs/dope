@@ -1,15 +1,16 @@
 use std::ptr;
 
-use dope_sys::table::change::{self, Filter, Id as _};
+use crate::table::change::{self, Id as _};
+use dope_sys::table::change::Filter;
 
 use crate::store::change::{Entry, Id, entry::Update};
 
-pub struct Interest<'a, S: change::raw::Slots, const FILTER: i16> {
+pub struct Interest<'a, S: change::Slots, const FILTER: i16> {
     pub(super) id: Id<S::Physical>,
     pub(super) entry: Entry<'a>,
 }
 
-impl<S: change::raw::Slots, const FILTER: i16> change::Interest for Interest<'_, S, FILTER> {
+impl<S: change::Slots, const FILTER: i16> change::Interest for Interest<'_, S, FILTER> {
     type Id = Id<S::Physical>;
     type Data = S::Data;
 
@@ -30,7 +31,7 @@ impl<S: change::raw::Slots, const FILTER: i16> change::Interest for Interest<'_,
     }
 }
 
-impl<S: change::raw::Slots> change::Write for Interest<'_, S, { libc::EVFILT_WRITE }> {
+impl<S: change::Slots> change::Write for Interest<'_, S, { libc::EVFILT_WRITE }> {
     fn cancel(self) {
         if self.entry.get().is_none() {
             self.upsert(libc::EV_DELETE, ptr::null_mut());
@@ -40,7 +41,7 @@ impl<S: change::raw::Slots> change::Write for Interest<'_, S, { libc::EVFILT_WRI
     }
 }
 
-impl<S: change::raw::Slots, const FILTER: i16> Interest<'_, S, FILTER> {
+impl<S: change::Slots, const FILTER: i16> Interest<'_, S, FILTER> {
     pub(crate) const KIND: Filter = if FILTER == libc::EVFILT_READ {
         Filter::Read
     } else {

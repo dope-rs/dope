@@ -1,6 +1,6 @@
 use o3::depot::capacity;
 
-use crate::driver::{route::table::conn, schedule::ready::task::owner, settings::demands};
+use crate::driver::{route::table::conn, schedule::ready::node::owner, settings::demands};
 
 /// Scheduler-owned index capacity matching ready and timer slot indices.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

@@ -18,7 +18,7 @@ pub struct Outcome<T, P> {
     probe: P,
 }
 
-impl<T: complete::raw::Token, P: Copy> Outcome<T, P> {
+impl<T: complete::Token, P: Copy> Outcome<T, P> {
     pub fn new(parts: Observed<T>, probe: P) -> Result<Self, Failure<P, Observed<T>>> {
         let meta = match parts.flags.decode() {
             Ok(meta) => meta,

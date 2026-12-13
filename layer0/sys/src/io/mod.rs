@@ -7,7 +7,6 @@ use std::convert;
 
 use o3::mem::Rejected;
 
-pub mod raw;
 pub mod reactor;
 pub mod request;
 

@@ -3,4 +3,5 @@ pub trait Target: Copy + Eq {
     const ZERO: Self;
 
     fn from_le(bytes: [u8; 3]) -> Self;
+    fn index(self) -> u32;
 }

@@ -11,7 +11,7 @@ pub struct Poll<'a, T> {
     entry: sq::Submit<'a, T>,
 }
 
-impl<'a, T: complete::raw::Token> submit::Poll<'a, T> for Poll<'a, T> {
+impl<'a, T: complete::Token> submit::Poll<'a, T> for Poll<'a, T> {
     type Entry = sq::Submit<'a, T>;
 
     fn new(source: register::Source<'a>, token: T) -> Self {
@@ -20,11 +20,9 @@ impl<'a, T: complete::raw::Token> submit::Poll<'a, T> for Poll<'a, T> {
     }
 
     fn multi(file: fd::BorrowedFd<'a>, token: T) -> Self {
-        let entry = controls::poll::<true>(register::Source {
-            fd: file,
-            interest: register::Interest::Readable,
-        })
-        .user_data(token);
+        let entry =
+            controls::poll::<true>(register::Source::new(file, register::Interest::Readable))
+                .user_data(token);
         Self { entry }
     }
 

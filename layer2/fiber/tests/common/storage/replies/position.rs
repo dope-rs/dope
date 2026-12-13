@@ -12,15 +12,16 @@ use dope::manifold::network::conn::egress;
 use dope::manifold::network::wire::{Identity, receive::Chunk};
 use dope::net::tcp::Tcp;
 use dope_fiber::reply::{
-    self, layout,
+    layout,
     recv::{Accepted, attach},
+    store::{self, Arena, LaneIndex},
     usage::Usage,
 };
 use dope_test::harness::{observe::Trace, signals::Gate};
 use o3::buffer::storage::provided;
 use o3::{alloc, base::cell::region, buffer::storage::Shared, mem::slot};
 
-use crate::common::storage::replies::support;
+use crate::common::{Path, storage::replies::support};
 
 #[derive(Debug)]
 pub enum Error<'d> {
@@ -31,14 +32,28 @@ pub enum Error<'d> {
     Storage(alloc::Error),
     Register(attach::Error),
     Settle(mailbox::Error<'d>),
+    Duplicate,
     Input,
     Send,
 }
 
 pub struct Session<'a, 'd> {
     pub connected: &'a Gate,
-    pub checked: &'a Cell<bool>,
+    pub pending: &'a Cell<Option<region::Seed<'d, Path, ((),)>>>,
     pub errors: &'a Trace<Error<'d>, 4>,
+}
+
+type Source<'d> = Domain<'d, Tcp, (), ()>;
+type Ticket<'a, 'd, 's> = attempt::Completion<'a, 'd, KeyTag<0>, &'s Source<'d>>;
+
+impl<'d> Session<'_, 'd> {
+    fn settle(&self, key: &Ticket<'_, 'd, '_>) {
+        match key.try_settle(()) {
+            Ok(((), Some(waiter))) => waiter.wake(),
+            Ok(((), None)) => {}
+            Err((cause, ())) => self.errors.record(Error::Settle(cause)),
+        }
+    }
 }
 
 impl<'d> SendEvents<'d, Shared, KeyTag<0>> for &mut Session<'_, 'd> {
@@ -104,13 +119,52 @@ impl<'w, 'd: 'w> app::Owned<'w, 'd, Identity> for Session<'_, 'd> {
     }
 }
 
-impl<'source, 'w, 'd: 'w>
-    app::Connected<'w, 'd, Identity, KeyTag<0>, &'source Domain<'d, Tcp, (), (), KeyTag<0>>>
+fn try_lane<'d, P, N>(
+    index: LaneIndex,
+    lanes: usize,
+    seed: region::Seed<'d, P, N>,
+    driver: &mut driver::Local<'d>,
+) -> Result<(), Error<'d>> {
+    let (token, issue) = driver.regions_mut();
+    let layout = support::layout(lanes, lanes, [[lanes; 3], [1; 3]]).map_err(Error::Layout)?;
+    let arena = Arena::<(), Usage, (), (), false, 1, P>::try_new(layout, issue, seed)
+        .map_err(Error::Storage)?;
+    match arena.try_lane(index) {
+        Err(error) => {
+            assert_eq!(lanes, 1);
+            assert_eq!(
+                error,
+                store::Error::Lane {
+                    index: LaneIndex::new::<1>(),
+                    capacity: NonZero::<u32>::MIN,
+                }
+            );
+        }
+        Ok(lane) => {
+            assert_eq!(lanes, 2);
+            lane.activate();
+            let response = lane
+                .try_register(token, issue, [Accepted::Payload], ((), None))
+                .map_err(Error::Register)?;
+            assert_eq!(lane.depth(token).get(), 1);
+            assert_eq!(
+                arena
+                    .try_lane(LaneIndex::ZERO)
+                    .map(|first| first.depth(token).get()),
+                Ok(0)
+            );
+            response.retire();
+        }
+    }
+    Ok(())
+}
+
+impl<'source, 'w, 'd: 'w> app::Connected<'w, 'd, Identity, KeyTag<0>, &'source Source<'d>>
     for Session<'_, 'd>
 {
     fn connect(
         &mut self,
-        opened: conn::Activation<'_, 'd, KeyTag<0>, &'source Domain<'d, Tcp, (), (), KeyTag<0>>>,
+        opened: conn::Activation<'_, 'd, KeyTag<0>, &'source Source<'d>>,
         _: &mut (),
         _: &conn::Closing,
         _: Queue<'_, 'd, Shared>,
@@ -119,107 +173,50 @@ impl<'source, 'w, 'd: 'w>
         let (key, _, lifetime, _) = opened.into_parts();
         let conn = lifetime.connection();
         if conn.index().into_usize() == 1 {
-            let (token, issue) = driver.regions_mut();
-            for lanes in [1, 2] {
-                let layout = match support::layout(lanes, lanes, [[lanes; 3], [1; 3]]) {
-                    Ok(layout) => layout,
-                    Err(cause) => {
-                        self.errors.record(Error::Layout(cause));
-                        continue;
-                    }
-                };
-                let arena = match reply::raw::Storage::<(), Usage>::try_new(layout, token.proof())
-                    .and_then(reply::raw::Storage::try_arena::<(), ()>)
-                {
-                    Ok(arena) => arena,
-                    Err(cause) => {
-                        self.errors.record(Error::Storage(cause));
-                        continue;
-                    }
-                };
-                match arena.try_lane(reply::raw::LaneIndex::from_conn(conn.lane())) {
-                    Err(error) => {
-                        assert_eq!(lanes, 1);
-                        assert_eq!(
-                            error,
-                            reply::raw::Error::Lane {
-                                index: reply::raw::LaneIndex::new::<1>(),
-                                capacity: NonZero::<u32>::MIN,
-                            }
-                        );
-                    }
-                    Ok(lane) => {
-                        assert_eq!(lanes, 2);
-                        lane.activate();
-                        let response = match reply::raw::Receiver::try_new(
-                            lane,
-                            token,
-                            issue,
-                            [Accepted::Payload],
-                            (),
-                        ) {
-                            Ok(response) => response,
-                            Err(cause) => {
-                                self.errors.record(Error::Register(cause));
-                                continue;
-                            }
-                        };
-                        assert_eq!(lane.depth(token).get(), 1);
-                        assert_eq!(
-                            arena
-                                .try_lane(reply::raw::LaneIndex::ZERO)
-                                .map(|first| first.depth(token).get()),
-                            Ok(0)
-                        );
-                        response.retire();
+            if let Some(seed) = self.pending.take() {
+                let index = LaneIndex::from_conn(conn.lane());
+                let (one, two) = seed.split();
+                for result in [
+                    try_lane(index, 1, one, driver),
+                    try_lane(index, 2, two, driver),
+                ] {
+                    if let Err(cause) = result {
+                        self.errors.record(cause);
                     }
                 }
+            } else {
+                self.errors.record(Error::Duplicate);
             }
-            self.checked.set(true);
         }
         self.connected.hit();
-        match key.try_settle(()) {
-            Ok(((), Some(waiter))) => waiter.wake(),
-            Ok(((), None)) => {}
-            Err((cause, ())) => self.errors.record(Error::Settle(cause)),
-        }
+        self.settle(&key);
     }
 }
 
-impl<'source, 'w, 'd: 'w>
-    app::Exhausted<'w, 'd, Identity, KeyTag<0>, &'source Domain<'d, Tcp, (), (), KeyTag<0>>>
+impl<'source, 'w, 'd: 'w> app::Exhausted<'w, 'd, Identity, KeyTag<0>, &'source Source<'d>>
     for Session<'_, 'd>
 {
     fn exhaust(
         &mut self,
-        key: attempt::Completion<'_, 'd, KeyTag<0>, &'source Domain<'d, Tcp, (), (), KeyTag<0>>>,
+        key: Ticket<'_, 'd, 'source>,
         cause: open::Exhaustion,
         _: &mut driver::Local<'d>,
     ) {
         self.errors.record(Error::Exhausted(cause));
-        match key.try_settle(()) {
-            Ok(((), Some(waiter))) => waiter.wake(),
-            Ok(((), None)) => {}
-            Err((cause, ())) => self.errors.record(Error::Settle(cause)),
-        }
+        self.settle(&key);
     }
 }
 
-impl<'source, 'w, 'd: 'w>
-    app::Failed<'w, 'd, Identity, KeyTag<0>, &'source Domain<'d, Tcp, (), (), KeyTag<0>>>
+impl<'source, 'w, 'd: 'w> app::Failed<'w, 'd, Identity, KeyTag<0>, &'source Source<'d>>
     for Session<'_, 'd>
 {
     fn failed(
         &mut self,
-        key: attempt::Completion<'_, 'd, KeyTag<0>, &'source Domain<'d, Tcp, (), (), KeyTag<0>>>,
+        key: Ticket<'_, 'd, 'source>,
         cause: attempt::ConnectFault,
         _: &mut driver::Local<'d>,
     ) {
         self.errors.record(Error::Connect(cause));
-        match key.try_settle(()) {
-            Ok(((), Some(waiter))) => waiter.wake(),
-            Ok(((), None)) => {}
-            Err((cause, ())) => self.errors.record(Error::Settle(cause)),
-        }
+        self.settle(&key);
     }
 }

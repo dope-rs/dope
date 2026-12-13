@@ -1,3 +1,5 @@
+use std::array;
+
 use dope_core::{
     driver,
     driver::route::{Identity, KeyTag},
@@ -12,18 +14,21 @@ use dope_core::{
 use dope_test::harness::Executor;
 use o3::depot::arena::slab::Vacancy;
 
-use crate::common::driver::support::Targets as _;
-
 pub mod common;
 
 use dope_core::driver::{
     result::poll::Commit,
-        route::{indices::SlotIndex, table::Capacity},
+    route::{indices::SlotIndex, table::Capacity},
     settings,
 };
 
-use crate::common::{driver::support::ROUTE, rt::profile};
+use dope_test::setup::{
+    profile,
+    support::{ROUTE, Targets as _},
+};
 
+type Route = KeyTag<ROUTE>;
+const BASE: settings::Config = settings::Config::for_profile::<profile::Datagram<2, 8>>();
 const EMPTY: Capacity = settings::FileSlots::fixed::<0, 1>().accept();
 const ONE: Capacity = settings::FileSlots::fixed::<0, 1>().outbound();
 const TWO: Capacity = settings::FileSlots::fixed::<0, 2>().outbound();
@@ -31,307 +36,224 @@ const THREE: Capacity = settings::FileSlots::fixed::<0, 3>().outbound();
 const EIGHT: Capacity = settings::FileSlots::fixed::<0, 8>().outbound();
 const THREE_HUNDRED: Capacity = settings::FileSlots::fixed::<0, 300>().outbound();
 
-fn assert_capacity<'d, ID: Identity>(
+fn assert_capacity<'d, ID: Identity, const N: usize>(
     held: &Reserved<'d, ID>,
     driver: driver::Reference<'d>,
-    capacity: Capacity,
 ) {
-    let mut bound = Vec::new();
-    for index in capacity.into_iter() {
-        let owner = driver.tuned_target::<ID>(index);
-        let slot = (held.bind(owner)).expect("reserved outbound slot");
+    let _bound = array::from_fn::<_, N, _>(|index| {
+        let owner = driver.tuned_target::<ID>(SlotIndex::try_from(index).expect("slot index"));
+        let slot = held.bind(owner).expect("reserved outbound slot");
         assert!(matches!(held.bind(owner), Err(Vacancy::Full)));
-        bound.push(slot);
-    }
-    assert_eq!(bound.len(), capacity.count().get());
+        slot
+    });
 }
 
 #[test]
 fn reclaims_unused() {
-    Executor(
-        (),
-        settings::Config::for_profile::<profile::Datagram<2, 8>>()
-            .with_files(settings::FileSlots::fixed::<2, 1>()),
-    )
-    .try_clean(|core, _: &mut (), _| {
-        let (_, driver, control) = core.split();
-        let mut turn = control.begin();
-        {
-            let access = driver.context();
-            assert!(matches!(
-                Reserved::<KeyTag<ROUTE>>::try_new(access, EMPTY),
-                Err(Error::Empty)
-            ));
-            assert!(matches!(
-                Reserved::<KeyTag<ROUTE>>::try_new(access, TWO),
-                Err(Error::Capacity {
-                    requested: 2,
-                    available: 1,
-                })
-            ));
-            let first = Reserved::<KeyTag<ROUTE>>::try_new(access, ONE).expect("first reservation");
-            assert_capacity(&first, access.driver_ref(), ONE);
-        }
-        assert!(
-            matches!(
-                driver::life::Lifecycle::commit(driver, turn.reactor()),
-                Ok(Commit::Drained)
-            ),
-            "reclaim dropped reservation"
-        );
+    let config = BASE.with_files(settings::FileSlots::fixed::<2, 1>());
+    Executor((), config)
+        .try_clean(|core, _: &mut (), _| {
+            let (_, driver, control) = core.split();
+            let mut turn = control.begin();
+            {
+                let access = driver.context();
+                assert!(matches!(
+                    Reserved::<Route>::try_new(access, EMPTY),
+                    Err(Error::Empty)
+                ));
+                assert!(matches!(
+                    Reserved::<Route>::try_new(access, TWO),
+                    Err(Error::Capacity {
+                        requested: 2,
+                        available: 1,
+                    })
+                ));
+                let first = Reserved::<Route>::try_new(access, ONE).expect("first reservation");
+                let driver = access.driver_ref();
+                let outside = driver.tuned_target::<Route>(SlotIndex::from(1_u16));
+                assert!(matches!(first.bind(outside), Err(Vacancy::Full)));
+                for _ in 0..2 {
+                    assert_capacity::<_, 1>(&first, driver);
+                }
+            }
+            assert!(
+                matches!(driver.commit(turn.reactor()), Ok(Commit::Drained)),
+                "reclaim dropped reservation"
+            );
 
-        let access = driver.context();
-        let second = Reserved::<KeyTag<ROUTE>>::try_new(access, ONE)
-            .expect("reactor turn must reclaim the dropped reservation");
-        assert_capacity(&second, access.driver_ref(), ONE);
-    })
-    .expect("native retirement");
+            let access = driver.context();
+            let second = Reserved::<Route>::try_new(access, ONE)
+                .expect("reactor turn must reclaim the dropped reservation");
+            assert_capacity::<_, 1>(&second, access.driver_ref());
+        })
+        .expect("native retirement");
 }
 
 #[test]
 fn waits_for_last_fd() {
-    Executor(
-        (),
-        settings::Config::for_profile::<profile::Datagram<2, 8>>()
-            .with_files(settings::FileSlots::fixed::<2, 3>()),
-    )
-    .try_clean(|core, _: &mut (), _| {
-        let (_, driver, control) = core.split();
-        let mut turn = control.begin();
-        let access = driver.context();
-        let [first, middle, last] = {
-            let held =
-                Reserved::<KeyTag<ROUTE>>::try_new(access, THREE).expect("first reservation");
-            [0_u16, 1, 2].map(|index| {
-                let owner = access
-                    .driver_ref()
-                    .tuned_target::<KeyTag<ROUTE>>(SlotIndex::from(index));
-                held.bind(owner).expect("bound descriptor")
-            })
-        };
-        for fd in [last, first, middle] {
+    let config = BASE.with_files(settings::FileSlots::fixed::<2, 3>());
+    Executor((), config)
+        .try_clean(|core, _: &mut (), _| {
+            let (_, driver, control) = core.split();
+            let mut turn = control.begin();
+            let access = driver.context();
+            let [first, middle, last] = {
+                let held = Reserved::<Route>::try_new(access, THREE).expect("first reservation");
+                [0_u16, 1, 2].map(|index| {
+                    let owner = access
+                        .driver_ref()
+                        .tuned_target::<Route>(SlotIndex::from(index));
+                    held.bind(owner).expect("bound descriptor")
+                })
+            };
+            for fd in [last, first, middle] {
+                assert!(
+                    matches!(
+                        Reserved::<KeyTag<{ ROUTE + 1 }>>::try_new(access, ONE),
+                        Err(Error::Retiring {
+                            requested: 1,
+                            available: 0,
+                        })
+                    ),
+                    "the range must remain retiring until its last descriptor returns"
+                );
+                drop(fd);
+            }
             assert!(
-                matches!(
-                    Reserved::<KeyTag<{ ROUTE + 1 }>>::try_new(access, ONE),
-                    Err(Error::Retiring {
-                        requested: 1,
-                        available: 0,
-                    })
-                ),
-                "the range must remain retiring until its last descriptor returns"
+                matches!(driver.commit(turn.reactor()), Ok(Commit::Drained)),
+                "reclaim dropped descriptor slots"
             );
-            drop(fd);
-        }
-        assert!(
-            matches!(
-                driver::life::Lifecycle::commit(driver, turn.reactor()),
-                Ok(Commit::Drained)
-            ),
-            "reclaim dropped descriptor slots"
-        );
 
-        let access = driver.context();
-        let next = Reserved::<KeyTag<ROUTE>>::try_new(access, THREE)
-            .expect("reactor turn must reclaim the last descriptor's slots");
-        assert_capacity(&next, access.driver_ref(), THREE);
-    })
-    .expect("native retirement");
+            let access = driver.context();
+            let next = Reserved::<Route>::try_new(access, THREE)
+                .expect("reactor turn must reclaim the last descriptor's slots");
+            assert_capacity::<_, 3>(&next, access.driver_ref());
+        })
+        .expect("native retirement");
 }
 
 #[test]
 fn releases_unsubmitted() {
-    Executor(
-        (),
-        settings::Config::for_profile::<profile::Datagram<2, 8>>()
-            .with_files(settings::FileSlots::fixed::<2, 300>()),
-    )
-    .try_clean(|core, _: &mut (), _| {
-        let access = core.driver();
-        let held = Reserved::<KeyTag<ROUTE>>::try_new(access, THREE_HUNDRED)
-            .expect("outbound reservation");
-        for local in 0_u16..300 {
-            let owner = access
-                .driver_ref()
-                .tuned_target::<KeyTag<ROUTE>>(SlotIndex::from(local));
-            let slot = held.bind(owner);
-            assert!(slot.is_ok(), "bind outbound slot");
-            assert!(matches!(held.bind(owner), Err(Vacancy::Full)));
-        }
-        let last = held.bind(
-            access
-                .driver_ref()
-                .tuned_target::<KeyTag<ROUTE>>(SlotIndex::from(299_u16)),
-        );
-        assert!(last.is_ok(), "unsubmitted slot must release synchronously");
-        assert!(matches!(
-            held.bind(
-                access
-                    .driver_ref()
-                    .tuned_target::<KeyTag<ROUTE>>(SlotIndex::from(299_u16))
-            ),
-            Err(Vacancy::Full)
-        ));
-    })
-    .expect("native retirement");
-}
-
-#[test]
-fn enforces_slot_authority() {
-    Executor(
-        (),
-        settings::Config::for_profile::<profile::Datagram<2, 8>>()
-            .with_files(settings::FileSlots::fixed::<2, 1>()),
-    )
-    .try_clean(|core, _: &mut (), _| {
-        let access = core.driver();
-        let held = Reserved::<KeyTag<ROUTE>>::try_new(access, ONE).expect("outbound reservation");
-        let driver = access.driver_ref();
-        assert!(matches!(
-            held.bind(driver.tuned_target::<KeyTag<ROUTE>>(SlotIndex::from(1_u16))),
-            Err(Vacancy::Full)
-        ));
-        let owner = driver.tuned_target::<KeyTag<ROUTE>>(SlotIndex::ZERO);
-        {
-            let first = held.bind(owner);
-            assert!(first.is_ok(), "first slot authority");
-            assert!(matches!(held.bind(owner), Err(Vacancy::Full)));
-        }
-        let second = held.bind(owner);
-        assert!(
-            second.is_ok(),
-            "slot must be reusable after authority release"
-        );
-        assert!(matches!(held.bind(owner), Err(Vacancy::Full)));
-    })
-    .expect("native retirement");
+    let config = BASE.with_files(settings::FileSlots::fixed::<2, 300>());
+    Executor((), config)
+        .try_clean(|core, _: &mut (), _| {
+            let access = core.driver();
+            let held =
+                Reserved::<Route>::try_new(access, THREE_HUNDRED).expect("outbound reservation");
+            let driver = access.driver_ref();
+            for local in (0_u16..300).chain([299]) {
+                let owner = driver.tuned_target::<Route>(SlotIndex::from(local));
+                let _bound = held.bind(owner).expect("unsubmitted slot");
+                assert!(matches!(held.bind(owner), Err(Vacancy::Full)));
+            }
+        })
+        .expect("native retirement");
 }
 
 #[test]
 fn enforces_route_domain() {
-    Executor(
-        (),
-        settings::Config::for_profile::<profile::Datagram<2, 8>>()
-            .with_files(settings::FileSlots::fixed::<2, 2>()),
-    )
-    .try_clean(|core, _: &mut (), _| {
-        let access = core.driver();
-        {
-            let first = Reserved::<KeyTag<ROUTE>>::try_new(access, ONE).expect("first domain");
-            assert!(
-                matches!(
-                    Reserved::<KeyTag<ROUTE>>::try_new(access, ONE),
-                    Err(Error::Occupied)
-                ),
-                "one route cannot own two outbound domains"
-            );
-            assert_capacity(&first, access.driver_ref(), ONE);
-        }
-        let reused = Reserved::<KeyTag<ROUTE>>::try_new(access, ONE).expect("reused domain");
-        assert_capacity(&reused, access.driver_ref(), ONE);
-    })
-    .expect("native retirement");
+    let config = BASE.with_files(settings::FileSlots::fixed::<2, 2>());
+    Executor((), config)
+        .try_clean(|core, _: &mut (), _| {
+            let access = core.driver();
+            {
+                let first = Reserved::<Route>::try_new(access, ONE).expect("first domain");
+                assert!(
+                    matches!(
+                        Reserved::<Route>::try_new(access, ONE),
+                        Err(Error::Occupied)
+                    ),
+                    "one route cannot own two outbound domains"
+                );
+                assert_capacity::<_, 1>(&first, access.driver_ref());
+            }
+            let reused = Reserved::<Route>::try_new(access, ONE).expect("reused domain");
+            assert_capacity::<_, 1>(&reused, access.driver_ref());
+        })
+        .expect("native retirement");
 }
 
 #[test]
 fn reuses_released_groups() {
-    Executor(
-        (),
-        settings::Config::for_profile::<profile::Datagram<2, 8>>()
-            .with_files(settings::FileSlots::fixed::<2, 8>()),
-    )
-    .try_clean(|core, _: &mut (), _| {
-        let access = core.driver();
-        let (first, third) = {
-            let first = Reserved::<KeyTag<ROUTE>>::try_new(access, THREE).expect("first");
-            let second = Reserved::<KeyTag<{ ROUTE + 1 }>>::try_new(access, TWO).expect("second");
-            let third = Reserved::<KeyTag<{ ROUTE + 2 }>>::try_new(access, ONE).expect("third");
-            assert_capacity(&first, access.driver_ref(), THREE);
-            assert_capacity(&second, access.driver_ref(), TWO);
-            assert_capacity(&third, access.driver_ref(), ONE);
-            (first, third)
-        };
-
-        let high = Reserved::<KeyTag<{ ROUTE + 1 }>>::try_new(access, ONE).expect("high");
-        let low = Reserved::<KeyTag<{ ROUTE + 3 }>>::try_new(access, ONE).expect("low");
-        assert_capacity(&high, access.driver_ref(), ONE);
-        assert_capacity(&low, access.driver_ref(), ONE);
-        assert_capacity(&first, access.driver_ref(), THREE);
-        assert_capacity(&third, access.driver_ref(), ONE);
-    })
-    .expect("native retirement");
+    let config = BASE.with_files(settings::FileSlots::fixed::<2, 8>());
+    for middle in [true, false] {
+        Executor((), config)
+            .try_clean(|core, _: &mut (), _| {
+                let access = core.driver();
+                let driver = access.driver_ref();
+                let first = Reserved::<Route>::try_new(access, THREE).expect("first");
+                let second =
+                    Reserved::<KeyTag<{ ROUTE + 1 }>>::try_new(access, TWO).expect("second");
+                let third = Reserved::<KeyTag<{ ROUTE + 2 }>>::try_new(access, ONE).expect("third");
+                assert_capacity::<_, 3>(&first, driver);
+                if middle {
+                    assert_capacity::<_, 2>(&second, driver);
+                    assert_capacity::<_, 1>(&third, driver);
+                    drop(second);
+                    let high =
+                        Reserved::<KeyTag<{ ROUTE + 1 }>>::try_new(access, ONE).expect("high");
+                    let low = Reserved::<KeyTag<{ ROUTE + 3 }>>::try_new(access, ONE).expect("low");
+                    assert_capacity::<_, 1>(&high, driver);
+                    assert_capacity::<_, 1>(&low, driver);
+                    assert_capacity::<_, 3>(&first, driver);
+                    assert_capacity::<_, 1>(&third, driver);
+                } else {
+                    drop(first);
+                    assert_capacity::<_, 2>(&second, driver);
+                    drop(second);
+                    assert_capacity::<_, 1>(&third, driver);
+                    drop(third);
+                    let all = Reserved::<Route>::try_new(access, EIGHT).expect("fully reclaimed");
+                    for _ in 0..2 {
+                        assert_capacity::<_, 8>(&all, driver);
+                    }
+                }
+            })
+            .expect("native retirement");
+    }
 }
 
 #[test]
 fn reuses_fragmented_groups() {
-    Executor(
-        (),
-        settings::Config::for_profile::<profile::Datagram<2, 8>>()
-            .with_files(settings::FileSlots::fixed::<2, 10>()),
-    )
-    .try_clean(|core, _: &mut (), _| {
-        let (solo, _) =
-            Install::bind_udp(core.driver(), common::LOCALHOST, common::DATAGRAM).expect("socket");
-        let physical = solo.index();
-        let access = core.driver();
-        let (upper, lowest, lower) = {
-            let highest = Reserved::<KeyTag<ROUTE>>::try_new(access, TWO).expect("highest");
-            let upper =
-                Reserved::<KeyTag<{ ROUTE + 1 }>>::try_new(access, TWO).expect("upper live");
-            let lowest = Reserved::<KeyTag<{ ROUTE + 2 }>>::try_new(access, TWO).expect("lowest");
-            let lower =
-                Reserved::<KeyTag<{ ROUTE + 3 }>>::try_new(access, TWO).expect("lower live");
-            assert_capacity(&highest, access.driver_ref(), TWO);
-            assert_capacity(&upper, access.driver_ref(), TWO);
-            assert_capacity(&lowest, access.driver_ref(), TWO);
-            assert_capacity(&lower, access.driver_ref(), TWO);
-            (upper, lowest, lower)
-        };
-        assert_capacity(&lowest, access.driver_ref(), TWO);
-        drop(lowest);
+    let config = BASE.with_files(settings::FileSlots::fixed::<2, 10>());
+    Executor((), config)
+        .try_clean(|core, _: &mut (), _| {
+            let (solo, _) = Install::bind_udp(core.driver(), common::LOCALHOST, common::DATAGRAM)
+                .expect("socket");
+            let physical = solo.index();
+            let access = core.driver();
+            let (upper, lowest, lower) = {
+                let highest = Reserved::<Route>::try_new(access, TWO).expect("highest");
+                let upper =
+                    Reserved::<KeyTag<{ ROUTE + 1 }>>::try_new(access, TWO).expect("upper live");
+                let lowest =
+                    Reserved::<KeyTag<{ ROUTE + 2 }>>::try_new(access, TWO).expect("lowest");
+                let lower =
+                    Reserved::<KeyTag<{ ROUTE + 3 }>>::try_new(access, TWO).expect("lower live");
+                assert_capacity::<_, 2>(&highest, access.driver_ref());
+                assert_capacity::<_, 2>(&upper, access.driver_ref());
+                assert_capacity::<_, 2>(&lowest, access.driver_ref());
+                assert_capacity::<_, 2>(&lower, access.driver_ref());
+                (upper, lowest, lower)
+            };
+            assert_capacity::<_, 2>(&lowest, access.driver_ref());
+            drop(lowest);
 
-        let first = Reserved::<KeyTag<ROUTE>>::try_new(access, ONE).expect("first singleton");
-        let second =
-            Reserved::<KeyTag<{ ROUTE + 2 }>>::try_new(access, ONE).expect("second singleton");
-        let hole = Reserved::<KeyTag<{ ROUTE + 4 }>>::try_new(access, TWO).expect("high hole");
-        assert_capacity(&first, access.driver_ref(), ONE);
-        assert_capacity(&second, access.driver_ref(), ONE);
-        assert_capacity(&hole, access.driver_ref(), TWO);
-        assert_capacity(&upper, access.driver_ref(), TWO);
-        assert_capacity(&lower, access.driver_ref(), TWO);
-        core.split().1.release(Descriptor::from(solo));
-        core.quiesce();
-        let (reused, _) =
-            Install::bind_udp(core.driver(), common::LOCALHOST, common::DATAGRAM).expect("reuse");
-        assert_eq!(reused.index(), physical);
-        core.split().1.release(Descriptor::from(reused));
-    })
-    .expect("native retirement");
-}
-
-#[test]
-fn collects_free_slots() {
-    Executor(
-        (),
-        settings::Config::for_profile::<profile::Datagram<2, 8>>()
-            .with_files(settings::FileSlots::fixed::<2, 8>()),
-    )
-    .try_clean(|core, _: &mut (), _| {
-        let access = core.driver();
-        let (second, third) = {
-            let first = Reserved::<KeyTag<ROUTE>>::try_new(access, THREE).expect("first");
-            let second = Reserved::<KeyTag<{ ROUTE + 1 }>>::try_new(access, TWO).expect("second");
-            let third = Reserved::<KeyTag<{ ROUTE + 2 }>>::try_new(access, ONE).expect("third");
-            assert_capacity(&first, access.driver_ref(), THREE);
-            (second, third)
-        };
-        assert_capacity(&second, access.driver_ref(), TWO);
-        drop(second);
-        assert_capacity(&third, access.driver_ref(), ONE);
-        drop(third);
-
-        let held = Reserved::<KeyTag<ROUTE>>::try_new(access, EIGHT).expect("fully reclaimed");
-        assert_capacity(&held, access.driver_ref(), EIGHT);
-        assert_capacity(&held, access.driver_ref(), EIGHT);
-    })
-    .expect("native retirement");
+            let first = Reserved::<Route>::try_new(access, ONE).expect("first singleton");
+            let second =
+                Reserved::<KeyTag<{ ROUTE + 2 }>>::try_new(access, ONE).expect("second singleton");
+            let hole = Reserved::<KeyTag<{ ROUTE + 4 }>>::try_new(access, TWO).expect("high hole");
+            assert_capacity::<_, 1>(&first, access.driver_ref());
+            assert_capacity::<_, 1>(&second, access.driver_ref());
+            assert_capacity::<_, 2>(&hole, access.driver_ref());
+            assert_capacity::<_, 2>(&upper, access.driver_ref());
+            assert_capacity::<_, 2>(&lower, access.driver_ref());
+            core.split().1.release(Descriptor::from(solo));
+            core.quiesce();
+            let (reused, _) = Install::bind_udp(core.driver(), common::LOCALHOST, common::DATAGRAM)
+                .expect("reuse");
+            assert_eq!(reused.index(), physical);
+            core.split().1.release(Descriptor::from(reused));
+        })
+        .expect("native retirement");
 }

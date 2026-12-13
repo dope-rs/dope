@@ -1,62 +1,51 @@
 use dope_core::driver::settings;
 use dope_test::harness::Executor;
-use std::pin;
 
 use dope_core::driver::schedule::{
     self, app,
-    ready::{
-        task,
-        task::{raw, topology},
-    },
+    ready::node::{self, topology},
 };
 
-use crate::common::{
-    contract::reclaim::Reported,
-    driver::{support::Targets as _, task::Index},
-    rt::profile,
-};
+use crate::common::driver::FIRST;
+use dope_test::setup::{profile, support::Targets as _};
 
 pub mod common;
 
 #[test]
 fn drain_carries_admission() {
-    let mut reported = Reported(false);
     Executor(
         (),
         settings::Config::for_profile::<profile::Datagram<2, 8>>(),
     )
-    .try_run(&mut reported, |core, _: &mut (), _| {
+    .try_clean(|core, _: &mut (), _| {
         let driver = core.driver().driver_ref();
         let slot = driver
             .ready()
             .make_slot(driver.target())
             .expect("root slot");
-        let parent = task::Parent::from(slot.target());
-        let ready = pin::pin!(topology::Slot::new());
-        // SAFETY: the admitted parent and pinned topology remain live until binding drop.
-        let binding = unsafe {
-            raw::Root::bind(
-                parent.try_admit().expect("task slot"),
-                ready.try_attach(parent, Index(0)).expect("topology"),
-            )
-        };
+        let parent = node::Parent::from(slot.target());
+        let ready = topology::Slot::new();
+        let binding = parent
+            .try_admit()
+            .expect("task slot")
+            .try_bind(&ready, FIRST)
+            .expect("topology");
         binding.poll().1.wake();
         let (_, _, schedule) = core.split();
         {
             let turn = schedule.begin();
             let work = turn.turn().app();
             let mut drain = ready.drain().expect("ready drain");
-            let _permit = match drain.next(work) {
-                app::Next::Item(_, permit) => Some(permit),
-                _ => None,
-            }
-            .expect("admission");
+            let app::Next::Item(_, _permit) = drain.next(work) else {
+                panic!("admission");
+            };
             assert_eq!(work.remaining(), schedule::LIMIT - 1);
             assert!(matches!(drain.next(work), app::Next::Empty));
             assert_eq!(work.remaining(), schedule::LIMIT - 1);
             drop(drain);
             binding.poll().1.wake();
-            while work.permit().is_some() {}
+            let _share = work.share::<{ schedule::LIMIT }>();
+            assert!(work.permit().is_some());
             let mut drain = ready.drain().expect("next drain");
             assert!(matches!(drain.next(work), app::Next::Exhausted(_)));
             assert!(drain.peek().is_some());
@@ -64,15 +53,12 @@ fn drain_carries_admission() {
         {
             let turn = schedule.begin();
             let mut drain = ready.drain().expect("retained candidate");
-            let _permit = match drain.next(turn.turn().app()) {
-                app::Next::Item(_, permit) => Some(permit),
-                _ => None,
-            }
-            .expect("retained admission");
+            let app::Next::Item(_, _permit) = drain.next(turn.turn().app()) else {
+                panic!("retained admission");
+            };
         }
     })
     .expect("native retirement");
-    assert!(!reported.0);
 }
 
 #[test]
@@ -104,7 +90,7 @@ fn stream_root_wakes_once() {
     ));
     let config = claim::Needs::new()
         .include(
-            claim::Claim::new(settings::Routes::singleton::<KeyTag<1>>())
+            claim::Claim::new(settings::Routes::singleton::<KeyTag<254>>())
                 .streams(Slots::fixed::<1>()),
         )
         .expect("second listener")
@@ -114,16 +100,15 @@ fn stream_root_wakes_once() {
         Slots::fixed::<4>(),
         config.schedule().timers(),
     ));
-    let mut reported = Reported(false);
     Executor((), config)
-        .try_run(&mut reported, |core, _: &mut (), _| {
+        .try_clean(|core, _: &mut (), _| {
             let driver = core.driver().driver_ref();
             let span = Range::<KeyTag<0>>::get(driver).expect("stream range");
-            let other = Range::<KeyTag<1>>::get(driver).expect("second stream range");
+            let other = Range::<KeyTag<254>>::get(driver).expect("second stream range");
             let other = Lease::try_new(
                 other,
                 driver
-                    .targets::<KeyTag<1>>()
+                    .targets::<KeyTag<254>>()
                     .bind(SlotIndex::ZERO, Epoch::INITIAL)
                     .dispatch(),
             )
@@ -136,15 +121,13 @@ fn stream_root_wakes_once() {
             let root = lease.try_root().expect("task root");
             drop(full);
             assert!(lease.try_root().is_ok_and(|same| same == root));
-            let parent = task::Parent::from(root);
-            let ready = pin::pin!(topology::Slot::new());
-            // SAFETY: the stream lease and pinned topology own this child's admitted binding.
-            let binding = unsafe {
-                raw::Root::bind(
-                    parent.try_admit().expect("task"),
-                    ready.try_attach(parent, Index(0)).expect("topology"),
-                )
-            };
+            let parent = node::Parent::from(root);
+            let ready = topology::Slot::new();
+            let binding = parent
+                .try_admit()
+                .expect("task")
+                .try_bind(&ready, FIRST)
+                .expect("topology");
             lease.target().wake().expect("stream wake");
             binding.poll().1.wake();
             assert_eq!(
@@ -152,18 +135,19 @@ fn stream_root_wakes_once() {
                     .drain()
                     .and_then(|mut drain| drain.pop())
                     .map(|wake| wake.local()),
-                Some(Index(0))
+                Some(FIRST)
             );
 
-            let mut seen = Vec::new();
+            let slots = core.driver().state_token().bind(Vec::new());
+            let seen = core.driver().state_token().bind(Vec::new());
             let count = Cell::new(0);
             PROPAGATE
                 .run(
                     core,
                     Ready {
-                        slots: Vec::new(),
+                        slots: &slots,
                         action: Action::None,
-                        seen: &mut seen,
+                        seen: &seen,
                         count: &count,
                     },
                     (),
@@ -172,7 +156,7 @@ fn stream_root_wakes_once() {
                     },
                 )
                 .expect("session");
-            assert_eq!(seen, [SlotIndex::ZERO]);
+            assert_eq!(seen.into_inner(), [SlotIndex::ZERO]);
 
             drop(lease);
             let epoch = Epoch::INITIAL.checked_add(1 << 32).expect("new epoch");
@@ -190,5 +174,4 @@ fn stream_root_wakes_once() {
             assert!(!driver.ready().has_ready());
         })
         .expect("native retirement");
-    assert!(!reported.0);
 }

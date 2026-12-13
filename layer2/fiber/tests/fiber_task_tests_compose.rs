@@ -1,8 +1,8 @@
-use dope_test::{fibers::Harness, harness::Executor};
-use o3::base::Either;
+use dope_test::{harness::Executor, turn::Harness};
+use o3::{base::Either, mem::slot};
 use std::{
-    array,
     cell::Cell,
+    ops::ControlFlow,
     pin::{Pin, pin},
     ptr,
     rc::Rc,
@@ -11,14 +11,14 @@ use std::{
 
 use dope::core::driver::{
     self,
-    schedule::{self, ready::Capacity},
+    schedule::{self, app::PollResult},
     settings::Config,
 };
-use dope::core::executor::task::{
-    Fiber, Join, PollFn, Race, Ready, Task,
-    context::{Context, PollResult},
-};
 use dope::manifold::timing::Throughput;
+use dope_fiber::task::{
+    Fiber, Join, PollFn, Race, Ready, Task,
+    context::{Child, Context},
+};
 use dope_test::{alloc, alloc::Tracker};
 
 use crate::common::storage::{
@@ -62,21 +62,21 @@ fn poll_twice<'d, F>(
     mut fiber: Pin<&mut Task<F>>,
     turn: schedule::Turn<'_, 'd>,
     driver: &mut driver::Local<'d>,
-) -> Result<(usize, [Option<bool>; 2], bool), Capacity>
-where
+) where
     F: Fiber<'d>,
 {
-    let admitted = (0..schedule::LIMIT - 3)
-        .filter(|_| turn.app().permit().is_some())
-        .count();
-    let root = Harness::try_root(driver.driver_ref())?;
-    let polls = {
-        let mut context = Context::new(root.target(), turn.app(), &mut *driver);
-        array::from_fn(|_| {
-            Polled::polled(context.try_poll(fiber.as_mut())).map(|poll| poll.is_pending())
-        })
-    };
-    Ok((admitted, polls, turn.app().permit().is_none()))
+    let work = turn.app();
+    let _share = work.share::<{ schedule::LIMIT.div_ceil(3) }>();
+    assert_eq!(work.remaining(), 3);
+    let root = Harness::try_root(driver.driver_ref()).expect("ready slot");
+    let mut context = Context::new(root.target(), work, driver);
+    for _ in 0..2 {
+        assert!(matches!(
+            context.try_poll(fiber.as_mut()),
+            PollResult::Polled(Poll::Pending)
+        ));
+    }
+    assert!(work.permit().is_none());
 }
 
 #[test]
@@ -85,46 +85,67 @@ fn awaits_share_ceiling() {
         .try_clean::<()>(|session, (), _| {
             let (_, context, control) = session.split();
             let turn = control.begin();
+            let work = turn.turn().app();
             let driver = context.context();
+            {
+                let root = Harness::try_root(driver.driver_ref()).expect("ready slot");
+                let done = Cell::new(0);
+                let observed = &done;
+                let mut fiber = pin!(Task::new(dope_fiber::fiber!('_ => async move {
+                    loop {
+                        async { Ready::new(()).await }.await;
+                        observed.set(observed.get() + 1);
+                    }
+                })));
+                assert!(matches!(
+                    Context::new(root.target(), work, driver).try_poll(fiber.as_mut()),
+                    PollResult::Polled(Poll::Pending)
+                ));
+                assert_eq!(done.get(), schedule::LIMIT);
+                assert!(work.permit().is_none());
+            }
             let root = Harness::try_root(driver.driver_ref()).expect("ready slot");
-            let target = root.target();
-            let done = Rc::new(Cell::new(0));
-            let observed = Rc::clone(&done);
-            let mut fiber = pin!(Task::new(dope_fiber::fiber!('_ => async move {
-                loop {
-                    async { Ready::new(()).await }.await;
-                    observed.set(observed.get() + 1);
-                }
+            let mut context = Context::new(root.target(), work, driver);
+            let built = Cell::new(0);
+            let observed = &built;
+            let mut lazy = pin!(Task::new(dope_fiber::fiber!('_ => async move {
+                observed.set(observed.get() + 1);
+                Ready::new(()).await
             })));
-
-            assert!({
-                let mut context = Context::new(target, turn.turn().app(), &mut *driver);
-                Polled::polled(context.try_poll(fiber.as_mut()))
-                    .expect("poll budget")
-                    .is_pending()
-            });
-            assert_eq!(
-                done.get(),
-                schedule::LIMIT,
-                "entry admits the first descent and subsequent awaits consume credits"
-            );
-            assert!(turn.turn().app().permit().is_none());
+            assert!(matches!(
+                context.try_poll(lazy.as_mut()),
+                PollResult::Exhausted
+            ));
+            assert_eq!(built.get(), 0);
+            let entered = Cell::new(0);
+            let retained = Rc::new(());
+            let mut lexical = pin!(Task::new(lexical_scope(
+                false,
+                &entered,
+                Rc::clone(&retained),
+            )));
+            assert!(matches!(
+                context.try_poll(lexical.as_mut()),
+                PollResult::Exhausted
+            ));
+            assert_eq!(entered.get(), 0);
+            assert_eq!(Rc::strong_count(&retained), 2);
+            assert!(work.permit().is_none());
         })
         .expect("native lifecycle");
 }
 
 #[test]
-fn returns_keep_admission() {
-    for failed in [false, true] {
-        Executor((), Config::for_profile::<Throughput>())
-            .try_clean::<()>(|session, (), _| {
-                let (_, context, control) = session.split();
+fn last_credit_admits() {
+    Executor((), Config::for_profile::<Throughput>())
+        .try_clean::<()>(|session, (), _| {
+            let (_, context, control) = session.split();
+            let driver = context.context();
+            let root = Harness::try_root(driver.driver_ref()).expect("ready slot");
+            for (failed, expected) in [(false, Ok(41)), (true, Err(7))] {
                 let turn = control.begin();
-                let driver = context.context();
-                for _ in 1..schedule::LIMIT {
-                    assert!(turn.turn().app().permit().is_some());
-                }
-                let root = Harness::try_root(driver.driver_ref()).expect("ready slot");
+                let work = turn.turn().app();
+                let _share = work.share::<{ schedule::LIMIT }>();
                 let entered = Cell::new(0);
                 let mapped = Cell::new(0);
                 let retained = Rc::new(());
@@ -140,68 +161,34 @@ fn returns_keep_admission() {
                         outcome.map(|()| 41)
                     })
                 })));
-                let outcome = {
-                    let mut context = Context::new(root.target(), turn.turn().app(), driver);
-                    context.poll(fiber.as_mut())
-                };
-                assert_eq!(outcome, Poll::Ready(if failed { Err(7) } else { Ok(41) }));
+                let outcome = Context::new(root.target(), work, driver).poll(fiber.as_mut());
+                assert_eq!(outcome, Poll::Ready(expected));
                 assert_eq!(mapped.get(), 1);
                 assert_eq!(entered.get(), 2);
                 assert_eq!(Rc::strong_count(&retained), 1);
-                assert!(turn.turn().app().permit().is_none());
-            })
-            .expect("native lifecycle");
-    }
-}
-
-#[test]
-fn lazy_waits_for_admission() {
-    Executor((), Config::for_profile::<Throughput>())
-        .try_clean::<()>(|session, (), _| {
-            let (_, context, control) = session.split();
-            let turn = control.begin();
-            let driver = context.context();
-            for _ in 0..schedule::LIMIT {
-                assert!(turn.turn().app().permit().is_some());
+                assert!(work.permit().is_none());
             }
-            let root = Harness::try_root(driver.driver_ref()).expect("ready slot");
-            let built = Rc::new(Cell::new(0));
-            let observed = Rc::clone(&built);
-            let mut lazy = pin!(Task::new(dope_fiber::fiber!('_ => async move {
-                observed.set(observed.get() + 1);
-                Ready::new(()).await
-            })));
-            assert!({
-                let mut context = Context::new(root.target(), turn.turn().app(), &mut *driver);
-                matches!(context.try_poll(lazy.as_mut()), PollResult::Exhausted)
-            });
-            assert_eq!(built.get(), 0);
-            let entered = Cell::new(0);
-            let retained = Rc::new(());
-            let mut lexical = pin!(Task::new(lexical_scope(
-                false,
-                &entered,
-                Rc::clone(&retained),
-            )));
-            assert!({
-                let mut context = Context::new(root.target(), turn.turn().app(), &mut *driver);
-                matches!(context.try_poll(lexical.as_mut()), PollResult::Exhausted)
-            });
-            assert_eq!(entered.get(), 0);
-            assert_eq!(Rc::strong_count(&retained), 2);
-            assert!(turn.turn().app().permit().is_none());
+            let turn = control.begin();
+            let work = turn.turn().app();
+            let _share = work.share::<{ schedule::LIMIT }>();
+            let mut fiber = pin!(Task::new(Ready::new(7)));
+            let mut borrowed = pin!(Task::new(fiber.as_mut()));
+            let mut context = Context::new(root.target(), work, driver);
+            assert_eq!(context.poll(borrowed.as_mut()), Poll::Ready(7));
         })
         .expect("native lifecycle");
 }
 
 #[test]
 fn owned_retains_state() {
-    for complete in [false, true] {
-        Executor((), Config::for_profile::<Throughput>())
-            .try_clean::<()>(|session, (), _| {
-                let (_, context, control) = session.split();
+    Executor((), Config::for_profile::<Throughput>())
+        .try_clean::<()>(|session, (), _| {
+            let (_, context, control) = session.split();
+            let driver = context.context();
+            for complete in [false, true] {
                 let turn = control.begin();
-                let driver = context.context();
+                let work = turn.turn().app();
+                let share = work.share::<{ schedule::LIMIT }>();
                 let root = Harness::try_root(driver.driver_ref()).expect("ready slot");
                 let polls = Cell::new(0);
                 let drops = Cell::new(0);
@@ -212,56 +199,82 @@ fn owned_retains_state() {
                         pending: true,
                         value: 41,
                     }));
-                    {
-                        let mut context =
-                            Context::new(root.target(), turn.turn().app(), &mut *driver);
+                    let mut context = Context::new(root.target(), work, driver);
+                    assert_eq!(context.poll(task.as_mut()), Poll::Pending);
+                    assert_eq!((polls.get(), drops.get()), (1, 0));
+                    if complete {
+                        drop(share);
+                        assert_eq!(context.poll(task.as_mut()), Poll::Ready(41));
+                        assert_eq!((polls.get(), drops.get()), (2, 1));
                         assert_eq!(context.poll(task.as_mut()), Poll::Pending);
-                        assert_eq!((polls.get(), drops.get()), (1, 0));
-                        if complete {
-                            assert_eq!(context.poll(task.as_mut()), Poll::Ready(41));
-                            assert_eq!((polls.get(), drops.get()), (2, 1));
-                            assert_eq!(context.poll(task.as_mut()), Poll::Pending);
-                            assert_eq!((polls.get(), drops.get()), (2, 1));
-                        }
-                    };
-                    if !complete {
-                        for _ in 1..schedule::LIMIT {
-                            assert!(turn.turn().app().permit().is_some());
-                        }
-                        {
-                            let mut context =
-                                Context::new(root.target(), turn.turn().app(), &mut *driver);
-                            assert!(matches!(
-                                context.try_poll(task.as_mut()),
-                                PollResult::Exhausted
-                            ));
-                        };
+                        assert_eq!((polls.get(), drops.get()), (2, 1));
+                    } else {
+                        assert!(matches!(
+                            context.try_poll(task.as_mut()),
+                            PollResult::Exhausted
+                        ));
                         assert_eq!((polls.get(), drops.get()), (1, 0));
                     }
                 }
                 assert_eq!(drops.get(), 1);
-            })
-            .expect("native lifecycle");
-    }
+            }
+        })
+        .expect("native lifecycle");
 }
 
 #[test]
-fn pins_preserve_admission() {
+fn selected_children_retire() {
     Executor((), Config::for_profile::<Throughput>())
         .try_clean::<()>(|session, (), _| {
             let (_, context, control) = session.split();
             let turn = control.begin();
             let driver = context.context();
-            for _ in 1..schedule::LIMIT {
-                assert!(turn.turn().app().permit().is_some());
-            }
             let root = Harness::try_root(driver.driver_ref()).expect("ready slot");
-            let mut fiber = pin!(Task::new(Ready::new(7)));
-            let mut borrowed = pin!(Task::new(fiber.as_mut()));
-            {
-                let mut context = Context::new(root.target(), turn.turn().app(), driver);
-                assert_eq!(context.poll(borrowed.as_mut()), Poll::Ready(7));
+            let work = turn.turn().app();
+            let before = work.remaining();
+            let mut cx = Context::new(root.target(), work, driver);
+            let ready = Cell::new(false);
+            let capture = Capture::default();
+            let mut future = pin!(slot::Sum::<slot::Leaf<_>>::new::<()>(Child {
+                child: CaptureReady {
+                    state: &capture,
+                    ready: &ready,
+                    output: 7,
+                },
+                metadata: 11,
+            }));
+            for expected in [Poll::Pending, Poll::Ready((7, 11))] {
+                ready.set(expected.is_ready());
+                let admit = cx.admitted(work.permit().expect("future credit"));
+                let selected = future.as_mut().select().expect("live future");
+                assert_eq!(admit.invoke(selected), expected);
+                assert_eq!(capture.drops.get(), usize::from(expected.is_ready()));
+            }
+
+            let state = State::default();
+            let mut stream = pin!(slot::Sum::<slot::Leaf<_>>::new::<()>(Child {
+                child: Producer::new(&state, true, 5),
+                metadata: 8,
+            }));
+            let admit = cx.admitted(work.permit().expect("stream credit"));
+            let selected = stream.as_mut().select().expect("live stream");
+            assert!(admit.advance(selected).is_pending());
+            let admit = cx.admitted(work.permit().expect("item credit"));
+            let selected = stream.as_mut().select().expect("pending stream");
+            let Poll::Ready(ControlFlow::Continue((Ok(item), mut selected))) =
+                admit.advance(selected)
+            else {
+                unreachable!("item")
             };
+            *selected.value().metadata_mut() -= item;
+            assert_eq!(state.drops.get(), 0);
+            let admit = cx.admitted(work.permit().expect("end credit"));
+            assert!(matches!(
+                admit.advance(selected),
+                Poll::Ready(ControlFlow::Break(3))
+            ));
+            assert_eq!(state.drops.get(), 1);
+            assert_eq!(work.remaining(), before - 6);
         })
         .expect("native lifecycle");
 }
@@ -315,15 +328,15 @@ fn nested_completion() {
             let turn = control.begin();
             let driver = context.context();
             let root = Harness::try_root(driver.driver_ref()).expect("ready slot");
-            let drops = Rc::new(Cell::new(0));
-            let polls = Rc::new(Cell::new(0));
-            let right = Rc::new(Cell::new(0));
-            let pending = PendingCount(Rc::clone(&right));
+            let state = Capture::default();
+            let right = Cell::new(0);
+            let pending = Probe {
+                polls: &right,
+                ready: &Cell::new(None::<()>),
+            };
             let leaf = CaptureReady {
-                wake: Rc::new(Cell::new(None)),
-                drops: Rc::clone(&drops),
-                polls: Rc::clone(&polls),
-                ready: Rc::new(Cell::new(true)),
+                state: &state,
+                ready: &Cell::new(true),
                 output: 7,
             };
             let mut fiber = pin!(Task::new(nested(nested(nested(nested(
@@ -331,61 +344,55 @@ fn nested_completion() {
                     Race::new(leaf, pending).await
                 })
             ))))));
-            {
-                let work = turn.turn().app();
-                let _share = work.share::<{ schedule::LIMIT }>();
-                {
-                    let mut context = Context::new(root.target(), work, &mut *driver);
-                    assert!(matches!(
-                        context.poll(fiber.as_mut()),
-                        Poll::Ready(Either::Left(7))
-                    ));
-                };
-            }
-            assert_eq!(drops.get(), 1);
-            for _ in 1..schedule::LIMIT {
-                assert!(turn.turn().app().permit().is_some());
-            }
-            assert!(turn.turn().app().permit().is_none());
-            {
-                let mut context = Context::new(root.target(), turn.turn().app(), driver);
-                assert!(matches!(
-                    context.try_poll(fiber.as_mut()),
-                    PollResult::Polled(Poll::Pending)
-                ));
-            };
-            assert_eq!(polls.get(), 1);
-            assert_eq!(drops.get(), 1);
+            let work = turn.turn().app();
+            let share = work.share::<{ schedule::LIMIT }>();
+            let mut context = Context::new(root.target(), work, driver);
+            assert!(matches!(
+                context.poll(fiber.as_mut()),
+                Poll::Ready(Either::Left(7))
+            ));
+            assert_eq!(state.drops.get(), 1);
+            assert!(work.permit().is_none());
+            assert!(matches!(
+                context.try_poll(fiber.as_mut()),
+                PollResult::Polled(Poll::Pending)
+            ));
+            drop(share);
+            assert_eq!(work.remaining(), schedule::LIMIT - 1);
+            assert_eq!(state.polls.get(), 1);
+            assert_eq!(state.drops.get(), 1);
             assert_eq!(right.get(), 0);
         })
         .expect("native lifecycle");
 }
 
 #[test]
-fn race_restores_left() {
-    let left = Rc::new(Cell::new(0));
-    let right = Rc::new(Cell::new(0));
+fn pending_order() {
+    for (join, expected) in [(false, (2, 1)), (true, (1, 2))] {
+        let left = Cell::new(0);
+        let right = Cell::new(0);
+        Executor((), Config::for_profile::<Throughput>())
+            .try_clean::<()>(|session, (), _| {
+                let (_, context, control) = session.split();
+                let turn = control.begin();
+                let driver = context.context();
+                let ready = Cell::new(None::<()>);
+                let [a, b] = [&left, &right].map(|polls| Probe {
+                    polls,
+                    ready: &ready,
+                });
+                if join {
+                    let task = pin!(Task::new(Join::new(a, b)));
+                    poll_twice(task, turn.turn(), driver);
+                } else {
+                    let task = pin!(Task::new(Race::new(a, b)));
+                    Tracker::no_alloc(|| poll_twice(task, turn.turn(), driver));
+                }
+            })
+            .expect("native lifecycle");
 
-    Executor((), Config::for_profile::<Throughput>())
-        .try_clean::<()>(|session, (), _| {
-            let (_, context, control) = session.split();
-            let turn = control.begin();
-            let driver = context.context();
-            let mut race = pin!(Task::new(Race::new(
-                PendingCount(Rc::clone(&left)),
-                PendingCount(Rc::clone(&right)),
-            )));
-            let (observed, activity) =
-                Tracker::usage(|| poll_twice(race.as_mut(), turn.turn(), driver));
-            assert_eq!(
-                observed.expect("ready slot"),
-                (schedule::LIMIT - 3, [Some(true); 2], true)
-            );
-            assert_eq!(activity, (0, 0));
-        })
-        .expect("native lifecycle");
-
-    assert_eq!((left.get(), right.get()), (2, 1));
+        assert_eq!((left.get(), right.get()), expected);
+    }
 }
 
 #[test]
@@ -396,50 +403,37 @@ fn race_resumes_skipped() {
                 let (_, context, control) = scope.split();
                 let root = Harness::try_root(context.driver_ref()).expect("ready slot");
                 let driver = context.context();
-                let left = Rc::new(Cell::new(0));
-                let right = Rc::new(Cell::new(0));
+                let left = Cell::new(0);
+                let right = Cell::new(0);
+                let pending = Cell::new(None::<usize>);
+                let ready = Cell::new(Some(1_usize));
                 let mut race = pin!(Task::new(Race::new(
                     Probe {
-                        polls: Rc::clone(&left),
-                        ready: false,
+                        polls: &left,
+                        ready: &pending,
                     },
                     Probe {
-                        polls: Rc::clone(&right),
-                        ready: true,
+                        polls: &right,
+                        ready: &ready,
                     },
                 )));
-
-                {
+                for resumed in [false, true] {
                     let turn = control.begin();
-                    assert!({
-                        let work = turn.turn().app();
-                        let _share = work.share::<{ schedule::LIMIT }>();
-                        {
-                            let mut context = Context::new(root.target(), work, &mut *driver);
-                            Polled::polled(context.try_poll(race.as_mut()))
-                                .expect("poll budget")
-                                .is_pending()
-                        }
-                    });
-                    assert_eq!((left.get(), right.get()), (1, 0));
-                }
-
-                {
-                    let turn = control.begin();
-                    assert!(matches!(root.take(), schedule::ready::Readiness::Ready));
-                    assert!(matches!(
-                        {
-                            let work = turn.turn().app();
-                            let _share = work.share::<{ schedule::LIMIT }>();
-                            {
-                                let mut context = Context::new(root.target(), work, &mut *driver);
-                                Polled::polled(context.try_poll(race.as_mut()))
-                                    .expect("poll budget")
-                            }
-                        },
-                        Poll::Ready(Either::Right(1))
-                    ));
-                    assert_eq!((left.get(), right.get()), (1, 1));
+                    if resumed {
+                        assert!(matches!(root.take(), schedule::ready::Readiness::Ready));
+                    }
+                    let work = turn.turn().app();
+                    let _share = work.share::<{ schedule::LIMIT }>();
+                    let poll = Context::new(root.target(), work, driver).try_poll(race.as_mut());
+                    if resumed {
+                        assert!(matches!(
+                            poll,
+                            PollResult::Polled(Poll::Ready(Either::Right(1)))
+                        ));
+                    } else {
+                        assert!(matches!(poll, PollResult::Polled(Poll::Pending)));
+                    }
+                    assert_eq!((left.get(), right.get()), (1, usize::from(resumed)));
                 }
             };
         })
@@ -448,10 +442,11 @@ fn race_resumes_skipped() {
 
 #[test]
 fn nested_race_restores() {
-    let recv = Rc::new(Cell::new(0));
-    let tick = Rc::new(Cell::new(0));
-    let back = Rc::new(Cell::new(0));
-    let ready = Rc::new(Cell::new(false));
+    let recv = Cell::new(0);
+    let tick = Cell::new(0);
+    let back = Cell::new(0);
+    let ready = Cell::new(None);
+    let pending = Cell::new(None::<usize>);
 
     Executor((), Config::for_profile::<Throughput>())
         .try_clean::<()>(|session, (), _| {
@@ -461,66 +456,38 @@ fn nested_race_restores() {
             let root = Harness::try_root(driver.driver_ref()).expect("ready slot");
             let mut race = pin!(Task::new(Race::new(
                 Race::new(
-                    StateProbe {
-                        polls: Rc::clone(&recv),
-                        ready: Rc::clone(&ready),
-                        output: 1,
+                    Probe {
+                        polls: &recv,
+                        ready: &ready,
                     },
-                    StateProbe {
-                        polls: Rc::clone(&tick),
-                        ready: Rc::new(Cell::new(false)),
-                        output: 2,
+                    Probe {
+                        polls: &tick,
+                        ready: &pending,
                     },
                 ),
-                StateProbe {
-                    polls: Rc::clone(&back),
-                    ready: Rc::new(Cell::new(false)),
-                    output: 3,
+                Probe {
+                    polls: &back,
+                    ready: &pending,
                 },
             )));
 
             {
                 let mut context = Context::new(root.target(), turn.turn().app(), &mut *driver);
-                assert!(
-                    Polled::polled(context.try_poll(race.as_mut()))
-                        .expect("poll budget")
-                        .is_pending()
-                );
+                assert!(matches!(
+                    context.try_poll(race.as_mut()),
+                    PollResult::Polled(Poll::Pending)
+                ));
                 assert_eq!((recv.get(), tick.get(), back.get()), (1, 1, 1));
 
-                ready.set(true);
+                ready.set(Some(1_usize));
                 assert!(matches!(
-                    Polled::polled(context.try_poll(race.as_mut())).expect("poll budget"),
-                    Poll::Ready(Either::Left(Either::Left(1)))
+                    context.try_poll(race.as_mut()),
+                    PollResult::Polled(Poll::Ready(Either::Left(Either::Left(1))))
                 ));
                 assert_eq!((recv.get(), tick.get(), back.get()), (2, 1, 1));
             };
         })
         .expect("native lifecycle");
-}
-
-#[test]
-fn join_rotates_first() {
-    let left = Rc::new(Cell::new(0));
-    let right = Rc::new(Cell::new(0));
-
-    Executor((), Config::for_profile::<Throughput>())
-        .try_clean::<()>(|session, (), _| {
-            let (_, context, control) = session.split();
-            let turn = control.begin();
-            let driver = context.context();
-            let mut join = pin!(Task::new(Join::new(
-                PendingCount(Rc::clone(&left)),
-                PendingCount(Rc::clone(&right)),
-            )));
-            assert_eq!(
-                poll_twice(join.as_mut(), turn.turn(), driver).expect("ready slot"),
-                (schedule::LIMIT - 3, [Some(true); 2], true)
-            );
-        })
-        .expect("native lifecycle");
-
-    assert_eq!((left.get(), right.get()), (1, 2));
 }
 
 #[test]
@@ -532,19 +499,16 @@ fn join_retains_completion() {
             let driver = context.context();
             let root = Harness::try_root(driver.driver_ref()).expect("ready slot");
             let released = Rc::new(Cell::new(0));
-            let polls = Rc::new(Cell::new(0));
-            let drops = Rc::new(Cell::new(0));
-            let ready = Rc::new(Cell::new(false));
+            let state = Capture::default();
+            let ready = Cell::new(false);
             {
                 let mut join = pin!(Task::new(Join::new(
                     Ready::new(DropOutput {
                         drops: Rc::clone(&released),
                     }),
                     CaptureReady {
-                        wake: Rc::new(Cell::new(None)),
-                        drops: Rc::clone(&drops),
-                        polls: Rc::clone(&polls),
-                        ready: Rc::clone(&ready),
+                        state: &state,
+                        ready: &ready,
                         output: 9,
                     },
                 )));
@@ -553,18 +517,24 @@ fn join_retains_completion() {
                     let mut context = Context::new(root.target(), turn.turn().app(), driver);
                     assert!(context.poll(join.as_mut()).is_pending());
                     assert_eq!(turn.turn().app().remaining(), before - 2);
-                    assert_eq!((polls.get(), drops.get(), released.get()), (1, 0, 0));
+                    assert_eq!(
+                        (state.polls.get(), state.drops.get(), released.get()),
+                        (1, 0, 0)
+                    );
                     ready.set(true);
                     let Poll::Ready((output, value)) = context.poll(join.as_mut()) else {
                         panic!("joined output");
                     };
                     assert_eq!(value, 9);
                     assert_eq!(turn.turn().app().remaining(), before - 3);
-                    assert_eq!((polls.get(), drops.get(), released.get()), (2, 1, 0));
+                    assert_eq!(
+                        (state.polls.get(), state.drops.get(), released.get()),
+                        (2, 1, 0)
+                    );
                     drop(output);
                 };
             }
-            assert_eq!((drops.get(), released.get()), (1, 1));
+            assert_eq!((state.drops.get(), released.get()), (1, 1));
         })
         .expect("native lifecycle");
 }

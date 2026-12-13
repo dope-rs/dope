@@ -1,7 +1,6 @@
-use std::{marker, mem, ptr, time};
+use std::{marker, mem, time};
 
 use dope_sys::{kernel, ring::enter};
-use o3::base::num::bounded;
 
 use crate::{
     Ring, error,
@@ -9,21 +8,8 @@ use crate::{
 };
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-#[repr(C)]
-/// A validated relative wait duration for io_uring.
-pub struct Timeout {
-    seconds: bounded::U64<0, { i64::MAX as u64 }>,
-    nanoseconds: bounded::U64<0, 999_999_999>,
-}
-
-impl Timeout {
-    fn into_raw(self) -> ring::ffi::Timespec {
-        ring::ffi::Timespec {
-            seconds: self.seconds.get() as i64,
-            nanoseconds: self.nanoseconds.get() as i64,
-        }
-    }
-}
+#[repr(transparent)]
+pub struct Timeout(pub(crate) ring::ffi::Timespec);
 
 #[must_use = "an enter snapshot must be submitted, waited, or committed exactly once"]
 pub struct Enter<'a, T> {
@@ -33,31 +19,21 @@ pub struct Enter<'a, T> {
     sq_flags: u32,
 }
 
-#[repr(C)]
-struct Arguments {
-    signal_mask: u64,
-    signal_mask_size: u32,
-    minimum_wait_microseconds: u32,
-    timespec: u64,
-}
-
 impl TryFrom<time::Duration> for Timeout {
     type Error = enter::Overflow;
 
     fn try_from(value: time::Duration) -> Result<Self, Self::Error> {
-        let Some(seconds) = bounded::U64::new(value.as_secs()) else {
-            return Err(enter::Overflow::new(value));
-        };
-        let nanos = bounded::U64::<0, 999_999_999>::clamp(u64::from(value.subsec_nanos()));
-        Ok(Self {
+        let seconds =
+            i64::try_from(value.as_secs()).map_err(|_error| enter::Overflow::new(value))?;
+        Ok(Self(ring::ffi::Timespec {
             seconds,
-            nanoseconds: nanos,
-        })
+            nanoseconds: i64::from(value.subsec_nanos()),
+        }))
     }
 }
 
 impl<'a, T> Enter<'a, T> {
-    pub(crate) fn new(queue: &'a mut sq::raw::State, binding: ring::ffi::Binding<'a>) -> Self {
+    pub(crate) fn new(queue: &'a mut sq::State, binding: ring::ffi::Binding<'a>) -> Self {
         let submit = publish(queue);
         let sq_flags = queue.flags();
         Self {
@@ -71,11 +47,14 @@ impl<'a, T> Enter<'a, T> {
 
 impl<T> Enter<'_, T> {
     pub fn try_submit(self) -> Result<(), kernel::Errno<error::Enter>> {
-        self.try_enter(0)
+        use crate::reactor::ring::ffi;
+
+        let overflow = self.sq_flags & ffi::SQ_CQ_OVERFLOW != 0;
+        self.binding.try_enter::<false>(self.submit, overflow, None)
     }
 
-    pub fn try_wait(self, timeout: Option<Timeout>) -> Result<(), kernel::Errno<error::Enter>> {
-        wait(self.binding, self.submit, timeout)
+    pub fn try_wait(self, timeout: Option<&Timeout>) -> Result<(), kernel::Errno<error::Enter>> {
+        self.binding.try_enter::<true>(self.submit, false, timeout)
     }
 
     pub fn try_commit(self) -> Result<enter::Progress, kernel::Errno<error::Enter>> {
@@ -85,75 +64,15 @@ impl<T> Enter<'_, T> {
         if self.submit.is_zero() && !progress {
             return Ok(enter::Progress::Idle);
         }
-        let flags = if progress { ffi::ENTER_GETEVENTS } else { 0 };
-        self.try_enter(flags)?;
+        self.binding
+            .try_enter::<false>(self.submit, progress, None)?;
         Ok(enter::Progress::Entered)
     }
 }
 
-impl<T> Enter<'_, T> {
-    const fn has_overflow(&self) -> bool {
-        use crate::reactor::ring::ffi;
-
-        self.sq_flags & ffi::SQ_CQ_OVERFLOW != 0
-    }
-
-    fn try_enter(self, mut flags: u32) -> Result<(), kernel::Errno<error::Enter>> {
-        use crate::reactor::ring::ffi;
-
-        if self.has_overflow() {
-            flags |= ffi::ENTER_GETEVENTS;
-        }
-        ffi::Fd::try_enter(
-            self.binding,
-            self.submit,
-            0,
-            flags,
-            ptr::null(),
-            mem::size_of::<libc::sigset_t>(),
-        )
-    }
-}
-
-pub(crate) fn publish(queue: &mut sq::raw::State) -> sq::Pending {
+pub(crate) fn publish(queue: &mut sq::State) -> sq::Pending {
     queue.publish();
     queue.pending()
-}
-
-pub(crate) fn wait(
-    binding: ring::ffi::Binding<'_>,
-    submit: sq::Pending,
-    timeout: Option<Timeout>,
-) -> Result<(), kernel::Errno<error::Enter>> {
-    use crate::reactor::ring::ffi;
-
-    match timeout {
-        Some(timeout) => {
-            let timespec = timeout.into_raw();
-            let args = Arguments {
-                signal_mask: 0,
-                signal_mask_size: 0,
-                minimum_wait_microseconds: 0,
-                timespec: ptr::from_ref(&timespec) as u64,
-            };
-            ffi::Fd::try_enter(
-                binding,
-                submit,
-                1,
-                ffi::ENTER_GETEVENTS | ffi::ENTER_EXT_ARG,
-                ptr::from_ref(&args).cast(),
-                mem::size_of::<Arguments>(),
-            )
-        }
-        None => ffi::Fd::try_enter(
-            binding,
-            submit,
-            1,
-            ffi::ENTER_GETEVENTS,
-            ptr::null(),
-            mem::size_of::<libc::sigset_t>(),
-        ),
-    }
 }
 
 const _: () = {
@@ -161,7 +80,6 @@ const _: () = {
     assert!(mem::align_of::<Timeout>() == 8);
     assert!(mem::size_of::<ring::ffi::Timespec>() == mem::size_of::<Timeout>());
     assert!(mem::align_of::<ring::ffi::Timespec>() == mem::align_of::<Timeout>());
-    assert!(mem::size_of::<Arguments>() == 24);
     assert!(mem::size_of::<Enter<'static, ()>>() == 16);
     assert!(mem::align_of::<Enter<'static, ()>>() == 4);
 };

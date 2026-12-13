@@ -3,7 +3,11 @@ use std::time::Duration;
 
 use dope_core::driver::{self, route::KeyTag, settings};
 use dope_manifold::{
-    client::{app, close::Reason, conn},
+    client::{
+        app::{self, request},
+        close::Reason,
+        conn,
+    },
     network::wire,
     timing::Policy,
 };
@@ -54,6 +58,9 @@ impl<'d> app::Prepare<'d, (), Shared> for &Case<Lifetime<'_>> {
 }
 
 impl client::Retire for Case<Lifetime<'_>> {
+    type Payload = Shared;
+    type Mode = request::Disabled;
+
     fn retired(&self, reason: &Reason) {
         self.state.events.record(Event::Closed(*reason));
     }

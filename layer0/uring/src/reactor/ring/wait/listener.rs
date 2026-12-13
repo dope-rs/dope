@@ -1,44 +1,44 @@
 use crate::reactor::register::owned;
 use dope_sys::{
     Errno,
-    io::{fd::Fd, reactor::submit::Control},
-    memory, probe,
-    probe::{Context as _, accept},
-    table::token,
+    io::{
+        fd::Fd,
+        reactor::{complete, submit::Control},
+    },
+    memory::buffer,
+    probe,
+    probe::accept,
 };
 use o3::mem::slot;
 
 use crate::{
-    Backend, Identity, ProbeFault, Ring,
+    Backend, Probe, ProbeFault, Ring,
     reactor::{
         op::sockets,
         ring::{
             Stored,
             teardown::Resources,
-            wait::{self, Range, recovery::Recover},
+            wait::{self, Range, recovery::Recovery},
         },
         sq,
     },
     sockets::probe::Loopback,
 };
 
-pub(crate) struct Listener<T: token::Codec> {
+pub(crate) struct Listener<T: complete::Token> {
     pub(in crate::reactor::ring) ring: Ring<T>,
     pub(in crate::reactor::ring) link: Loopback,
     pub(in crate::reactor::ring) range: Range,
     pub(in crate::reactor::ring) file: owned::Occupied,
 }
 
-impl<T: token::Codec> Listener<T>
-where
-    T::Context: probe::Context,
-{
+impl<T: complete::Token> Listener<T> {
     pub(in crate::reactor::ring) fn direct<P>(&mut self) -> Result<(), P>
     where
         P: Copy
             + From<ProbeFault<T>>
-            + From<probe::Syscall<Identity<T>, dope_sys::Errno>>
-            + From<accept::Check<Identity<T>>>,
+            + From<probe::Syscall<Probe, dope_sys::Errno>>
+            + From<accept::Check<Probe>>,
     {
         const {
             assert!(size_of::<Self>() == size_of::<(Ring<T>, Loopback, Range, owned::Occupied)>());
@@ -46,12 +46,13 @@ where
                 align_of::<Self>() == align_of::<(Ring<T>, Loopback, Range, owned::Occupied)>()
             );
         }
-        let probe = T::Context::ACCEPT;
+        let probe = Probe::DirectAccept;
         let client = self
             .link
             .connect()
             .map_err(|error| probe::Syscall { probe, error })?;
-        let entry = sockets::accept::<true, false>(self.range.fixed()).user_data(T::probe(probe));
+        let entry =
+            sockets::accept::<true, false>(self.range.fixed()).user_data(probe.token::<T>());
         let done = wait::run(&mut self.ring, &entry, probe)?;
         <Backend as Fd>::close::<Errno>(client).map_err(|error| probe::Syscall { probe, error })?;
         let result = done.success().map_err(ProbeFault::<T>::Check)?;
@@ -59,25 +60,25 @@ where
             .range
             .accepted(result)
             .map_err(|cause| accept::Check::Outside { probe, cause })?;
-        self.close(slot, T::Context::ACCEPT_CLOSE).map_err(P::from)
+        self.close(slot, Probe::CloseDirectAccept).map_err(P::from)
     }
 
     pub(in crate::reactor::ring) fn close(
         &mut self,
         slot: sq::Fixed,
-        probe: Identity<T>,
+        probe: Probe,
     ) -> Result<(), ProbeFault<T>> {
-        let entry = <Backend as Control>::close(slot, T::probe(probe));
+        let entry = <Backend as Control>::close(slot, probe.token::<T>());
         wait::run(&mut self.ring, &entry, probe)?
             .zero()
             .map_err(ProbeFault::<T>::Check)
     }
 
-    pub(in crate::reactor::ring) fn fail<'p, L: memory::raw::Canary, P: Copy>(
+    pub(in crate::reactor::ring) fn fail<'p, L: buffer::Canary, P: Copy>(
         self,
         primary: P,
         slot: slot::Vacant<'p, Resources<T, L, P>>,
     ) -> Stored<'p, T, L, P> {
-        Recover::file(self.ring, primary, self.file, slot)
+        Recovery::file(self.ring, primary, self.file, slot)
     }
 }

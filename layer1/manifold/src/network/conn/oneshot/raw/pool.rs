@@ -1,5 +1,5 @@
 use crate::network::conn::oneshot::{
-    self, Busy, Cancellation, Deadlines, Progress, Rejection, Request, Submission, routes,
+    self, Busy, Cancellation, Deadlines, Error, Progress, Rejection, Request, Submission, routes,
 };
 use dope_core::{
     dope_sys::io::reactor::event::Report,
@@ -25,32 +25,30 @@ use o3::{
     depot::{
         arena::slab::{
             self,
-            external::{Vacant, errors, shared},
+            external::{Paired, Vacant, errors},
             lookup,
         },
-        heap,
-        queue::indexed::fifo,
+        map,
     },
 };
 
 use o3::mem::slot;
-use std::{mem::ManuallyDrop, ptr};
 
 pub struct Pool<'d, ID: Identity, A: 'd, Address: socket::Prepared, B: 'd>
 where
-    B: data::raw::StableOwner<'d>,
+    B: data::StableOwner<'d>,
 {
     pub(super) routes: routes::Routes<'d, ID>,
     pub(super) flights: flight::raw::Slots<'d, ID>,
-    pub(super) slots: shared::Storage<oneshot::raw::Cell<'d, A, Address, B>, Epoch, ID>,
-    pub(super) retries: fifo::List<routes::Local<'d, ID>, indices::SlotIndex>,
+    pub(super) slots:
+        Paired<oneshot::raw::Cell<'d, A, Address, B>, Epoch, ID, routes::Local<'d, ID>>,
     pub(super) deadlines: Deadlines<'d>,
 }
 
 impl<'d, ID: Identity, A: 'd, Address, B: 'd> Pool<'d, ID, A, Address, B>
 where
     Address: socket::Prepared,
-    B: data::raw::StableOwner<'d>,
+    B: data::StableOwner<'d>,
 {
     pub fn prepare(
         base: indices::Edge,
@@ -58,12 +56,8 @@ where
         driver: &mut driver::Local<'d>,
     ) -> Result<Self, dope_net::Resource> {
         let routes = routes::Routes::try_new(base, cap, driver)?;
-        let slots =
-            shared::Storage::try_new(cap.count()).map_err(dope_net::Resource::Allocation)?;
-        let retries = fifo::List::try_count(cap).map_err(dope_net::Resource::Allocation)?;
-        let shape = heap::raw::Capacity::<_, u32, (), _, true>::try_new(cap.count())
-            .map_err(dope_net::Resource::Heap)?;
-        let times = shape.allocate().map_err(dope_net::Resource::Heap)?;
+        let slots = Paired::try_new(cap.count()).map_err(dope_net::Resource::Allocation)?;
+        let times = Deadlines::try_new(cap.count()).map_err(dope_net::Resource::Heap)?;
         let flights = driver
             .storage()
             .try_flights(flight::Need::<ID>::new(flight::Capacity::table(cap)))
@@ -73,13 +67,11 @@ where
             routes,
             flights,
             slots,
-            retries,
             deadlines: times,
         })
     }
     pub fn earliest(&self) -> Option<clock::Deadline<'d>> {
-        // SAFETY: this Pool retains the initialized deadline prefix.
-        Some(unsafe { self.deadlines.heap_first() }?.1.at())
+        Some(self.deadlines.first_ref()?.1.at())
     }
 
     /// Returns one consumed deadline, including a stale owner, or no due work.
@@ -88,15 +80,14 @@ where
         now: clock::Moment<'d>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) -> Option<Progress<A>> {
-        // SAFETY: the original prefix retains its initialized minimum.
-        let entry = unsafe { self.deadlines.heap_first() }?;
-        if entry.1.at() > now {
+        let head = self.deadlines.minimum()?;
+        if head.priority().at() > now {
             return None;
         }
-        // SAFETY: removal consumes this exact minimum and updates the same reverse map.
-        let (index, due) = unsafe { heap::raw::View::new(&mut self.deadlines).remove(0) };
-        // SAFETY: this exact Pool's heap retained the admitted physical position.
-        let access = unsafe { oneshot::raw::Access::new(self, index) };
+        let (index, due) = head.remove();
+        let Some(access) = oneshot::raw::Access::new(self, index) else {
+            return Some(Progress::Idle);
+        };
         Some(match oneshot::raw::Entry::try_new(access, due.epoch()) {
             Ok(entry) => entry.cancel(due.timeout(now), driver),
             Err(errors::Lookup::Physical { .. } | errors::Lookup::Generation { .. }) => {
@@ -112,42 +103,37 @@ where
         stored: slot::Occupied<'req, Request<'d, A, Address, B>>,
         driver: &mut driver::Local<'d>,
     ) -> Submission<'req, Request<'d, A, Address, B>> {
-        let mut source = ManuallyDrop::new(stored);
-        let request = source.get_mut();
-        let fields = Request {
-            address: &request.address,
-            options: request.options,
-            authority: ptr::NonNull::from(&mut request.authority),
-            payload: ptr::NonNull::from(&mut request.payload),
-            connect_deadline: request.connect_deadline,
-            send_window: request.send_window,
-        };
-        // SAFETY: these fields are disjoint and exclusively owned by the request.
-        match unsafe { self.submit(fds, local, fields, driver) } {
-            Ok(()) => Ok(()),
-            Err(cause) => Err((ManuallyDrop::into_inner(source), cause)),
-        }
+        self.submit(
+            fds,
+            local,
+            stored,
+            driver,
+            |request| request.address.stream_spec(),
+            slot::Occupied::into_inner,
+        )
     }
 
-    /// # Safety
-    /// Authority and payload are initialized, disjoint, and exclusively owned.
-    /// Success consumes both fields. Rejection leaves both with the caller.
-    pub(crate) unsafe fn submit(
+    pub(crate) fn submit<S>(
         &mut self,
         fds: &outbound::Reserved<'d, ID>,
         index: indices::SlotIndex,
-        request: Request<'d, ptr::NonNull<A>, &Address, ptr::NonNull<B>>,
+        source: S,
         driver: &mut driver::Local<'d>,
-    ) -> Result<(), Rejection> {
+        spec: impl FnOnce(&S) -> socket::StreamSpec,
+        take: impl FnOnce(S) -> Request<'d, A, Address, B>,
+    ) -> Result<(), (S, Rejection)> {
         use crate::network::conn::oneshot::raw::cell;
 
-        let oneshot::raw::Access { slot, position } =
-            self.try_access(index).map_err(Rejection::Outside)?;
+        let oneshot::raw::Access { slot, position } = match self.try_access(index) {
+            Ok(Some(access)) => access,
+            Ok(None) => return Err((source, Rejection::Rejected(Error::Position(index)))),
+            Err(cause) => return Err((source, Rejection::Outside(cause))),
+        };
         let vacant = match Vacant::allocated(slot) {
             Ok(vacant) => vacant,
-            Err(slab::Vacancy::Full) => return Err(Rejection::Busy(Busy::Slot)),
-            Err(slab::Vacancy::IdentityExhausted) => {
-                return Err(Rejection::Exhausted(errors::Exhausted));
+            Err(slab::Vacancy::Full) => return Err((source, Rejection::Busy(Busy::Slot))),
+            Err(slab::Vacancy::NoIdentity) => {
+                return Err((source, Rejection::Exhausted(errors::Exhausted)));
             }
         };
         let local = position
@@ -155,34 +141,44 @@ where
             .bind(position.index, vacant.key().generation());
         let fd = match fds.bind(local.physical()) {
             Ok(fd) => fd,
-            Err(slab::Vacancy::Full) => return Err(Rejection::Busy(Busy::Descriptor)),
-            Err(slab::Vacancy::IdentityExhausted) => {
-                return Err(Rejection::Exhausted(errors::Exhausted));
+            Err(slab::Vacancy::Full) => return Err((source, Rejection::Busy(Busy::Descriptor))),
+            Err(slab::Vacancy::NoIdentity) => {
+                return Err((source, Rejection::Exhausted(errors::Exhausted)));
             }
         };
-        let open =
-            handles::Creation::try_new(driver, position.flights, fd, request.address.stream_spec())
-                .map_err(|error| match error.cause() {
+        let row = match position.deadlines.try_entry(position.index) {
+            Ok(map::Entry::Vacant(row)) => row,
+            Ok(map::Entry::Occupied(_)) => return Err((source, Rejection::Busy(Busy::Slot))),
+            Err(error) => return Err((source, Rejection::Rejected(Error::Deadline(error)))),
+        };
+        let open = match handles::Creation::try_new(driver, position.flights, fd, spec(&source)) {
+            Ok(open) => open,
+            Err(error) => {
+                let cause = match error.cause() {
                     result::SubmitCause::Full => Rejection::Busy(Busy::Submit(error)),
-                    result::SubmitCause::IdentityExhausted => Rejection::Rejected(error),
-                })?;
-        // SAFETY: only an empty pool slot reaches this point. Prior releases removed
-        // its deadline and the paired heap has exactly the slot allocation's capacity.
-        unsafe {
-            heap::raw::View::new(position.deadlines).append((
-                position.index,
-                routes::Due::Connect {
-                    epoch: local.parts().epoch(),
-                    at: request.connect_deadline,
-                },
-            ));
-        }
+                    result::SubmitCause::IdentityExhausted | result::SubmitCause::Reactor(_) => {
+                        Rejection::Rejected(Error::Submit(error))
+                    }
+                };
+                return Err((source, cause));
+            }
+        };
+        let request = take(source);
+        row.insert(routes::Due::Connect {
+            epoch: local.parts().epoch(),
+            at: request.connect_deadline,
+        });
         vacant.insert(oneshot::raw::Cell {
-            authority: Some(unsafe { request.authority.as_ptr().read() }),
-            address: *request.address,
-            phase: cell::State::new(open, request.send_window, request.options),
-            payload: unsafe { request.payload.as_ptr().read() },
-            offset: 0,
+            authority: Some(request.authority),
+            address: request.address,
+            phase: cell::State::Creating(
+                open,
+                cell::Config {
+                    send_window: request.send_window,
+                    options: request.options,
+                },
+            ),
+            payload: request.payload,
         });
         Ok(())
     }
@@ -192,7 +188,9 @@ where
         local: indices::SlotIndex,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) -> Result<Progress<A>, bounds::Excluded> {
-        let access = self.try_access(local)?;
+        let Some(access) = self.try_access(local)? else {
+            return Ok(Progress::Idle);
+        };
         Ok(Self::cancel_at(access, driver))
     }
 
@@ -213,7 +211,10 @@ where
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) -> Progress<A> {
         match oneshot::raw::Entry::try_at(access) {
-            Ok(entry) => entry.cancel(Cancellation::Cancelled, driver),
+            Ok(mut entry) => {
+                entry.clear_due();
+                entry.cancel(Cancellation::Cancelled, driver)
+            }
             Err(
                 lookup::Error::Busy { .. }
                 | lookup::Error::Free { .. }
@@ -227,10 +228,9 @@ where
     fn try_access(
         &mut self,
         local: indices::SlotIndex,
-    ) -> Result<oneshot::raw::Access<'_, 'd, ID, A, Address, B>, bounds::Excluded> {
+    ) -> Result<Option<oneshot::raw::Access<'_, 'd, ID, A, Address, B>>, bounds::Excluded> {
         let index = self.routes.try_index(local)?;
-        // SAFETY: this admission pairs the selected index with its original Pool.
-        Ok(unsafe { oneshot::raw::Access::new(self, index) })
+        Ok(oneshot::raw::Access::new(self, index))
     }
 
     fn next_access(
@@ -239,12 +239,11 @@ where
     ) -> Option<oneshot::raw::Access<'_, 'd, ID, A, Address, B>> {
         let index = self.routes.indices().nth(*cursor as usize)?;
         *cursor += 1;
-        // SAFETY: this Pool's own segment iterator produces the admitted position.
-        Some(unsafe { oneshot::raw::Access::new(self, index) })
+        oneshot::raw::Access::new(self, index)
     }
 
     pub fn has_retries(&self) -> bool {
-        !self.retries.is_empty()
+        self.slots.has_retries()
     }
 
     pub fn has_io(&self) -> bool {

@@ -7,14 +7,14 @@ use dope_core::io::fd::outbound;
 use o3::{
     alloc,
     buffer::pool::{GrowingError, LayoutError},
-    depot::{heap, queue::pool},
+    depot::{self, heap, queue::pool},
 };
 
 pub mod link;
 pub mod tcp;
 pub mod unix;
 
-use std::result;
+use std::borrow::Borrow;
 
 use dope_core::{
     driver::{
@@ -24,7 +24,11 @@ use dope_core::{
     },
     io::{
         fd::handles,
-        socket::{self, install::Error, option},
+        socket::{
+            self,
+            install::{Error, Install},
+            option,
+        },
     },
 };
 
@@ -53,6 +57,7 @@ pub enum Resource {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ConfigError {
     ReceiveLayout(pool::Error),
+    ReceiveWidth(depot::Bounds),
     PhysicalBelowLogical {
         logical: table::Capacity,
         physical: table::Capacity,
@@ -116,12 +121,48 @@ pub trait Listen: Transport {
         cap: socket::Backlog,
         config: &Self::ListenerConfig,
         options: &mut option::Set,
-    ) -> result::Result<(handles::Descriptor<'d>, Local<Self>), BindingError>;
+    ) -> Result<(handles::Descriptor<'d>, Local<Self>), BindingError>;
 
     fn adopt<'d>(
         driver: &mut driver::Local<'d>,
         bound: Self::BoundListener,
-    ) -> result::Result<(handles::Descriptor<'d>, Local<Self>), BindingError>;
+    ) -> Result<(handles::Descriptor<'d>, Local<Self>), BindingError>;
 }
 
 type Local<T> = <<T as Transport>::Prepared as socket::Prepared>::Local;
+
+trait Builtin: Transport {
+    type Policy;
+    type Native<'a>: From<&'a Self::Addr> + Borrow<Self::Prepared>
+    where
+        Self::Addr: 'a;
+}
+
+impl<T, P> Listen for T
+where
+    T: Builtin<Policy = P>,
+    T::Prepared: socket::Bind<P>,
+    P: Default + Clone,
+{
+    type ListenerConfig = P;
+    type BoundListener = socket::Listener<T::Prepared>;
+
+    fn bind<'d>(
+        driver: &mut driver::Local<'d>,
+        addr: &Self::Addr,
+        cap: socket::Backlog,
+        config: &P,
+        options: &mut option::Set,
+    ) -> Result<(handles::Descriptor<'d>, Local<Self>), BindingError> {
+        let native = T::Native::from(addr);
+        Install::bind_stream::<T::Prepared, P>(driver, native.borrow(), cap, config, options)
+            .map_err(BindingError::Bootstrap)
+    }
+
+    fn adopt<'d>(
+        driver: &mut driver::Local<'d>,
+        bound: Self::BoundListener,
+    ) -> Result<(handles::Descriptor<'d>, Local<Self>), BindingError> {
+        Install::adopt_bound(driver, bound).map_err(BindingError::Bootstrap)
+    }
+}

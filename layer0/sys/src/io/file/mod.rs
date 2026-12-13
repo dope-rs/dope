@@ -1,33 +1,29 @@
-use std::{
-    mem::MaybeUninit,
-    os::fd::{BorrowedFd, OwnedFd},
-};
+use std::os::fd::{AsRawFd as _, BorrowedFd, OwnedFd};
 
 use o3::{
     alloc,
     base::num::bounded::{self, U64},
-    buffer::bytes::{
-        self,
-        bounded::{MAX, Value},
+    buffer::{
+        bytes::bounded::{MAX, Value},
+        write,
     },
 };
 
-use crate::{
-    Errno,
-    kernel::{self, errno},
-};
+use crate::{Errno, io::fd::sealed::fstat, kernel::errno};
 
 mod kind;
 pub mod metadata;
 mod mode;
+pub mod native;
 mod open;
-pub mod raw;
+mod sealed;
 mod sync;
 pub mod watch;
 
 pub use kind::Kind;
 pub use mode::Mode;
 pub use open::Open;
+pub use sealed::complete::Complete;
 pub use sync::Sync;
 
 use metadata::Metadata;
@@ -63,26 +59,30 @@ impl Offset {
         }
     }
 
+    pub fn read_spare<E: From<Errno>>(
+        self,
+        file: BorrowedFd<'_>,
+        output: &mut Vec<u8>,
+        limit: usize,
+    ) -> Result<usize, E> {
+        let mut stage = write::Reserved::from(output).into_staged();
+        let view = write::raw::Slice::from((&mut stage, limit));
+        sealed::read::<E>(file, view, self)?;
+        Ok(stage.commit().len())
+    }
+
     pub fn read_count<S: errno::Source + ?Sized, E: From<Errno>>(
         self,
         file: BorrowedFd<'_>,
-        output: Value<&mut [MaybeUninit<u8>]>,
+        output: Value<&mut write::Output>,
     ) -> Result<bounded::raw::U32<0, { MAX as u32 }>, E> {
-        raw::read_count::<S, E>(file, output, self)
-    }
-
-    pub fn read<'a, S: kernel::raw::Source + ?Sized, E: From<Errno>>(
-        self,
-        file: BorrowedFd<'_>,
-        output: &'a mut [MaybeUninit<u8>],
-    ) -> Result<&'a mut [u8], E> {
-        raw::read::<S, E>(file, output, self)
+        Ok(sealed::read_count::<S, E>(file, output, self)?.bounded())
     }
 }
 
 /// A native directory stream whose descriptor and buffered entries have one owner.
 #[repr(transparent)]
-pub struct Dir<S: raw::Directory>(S::Stream);
+pub struct Dir<S: native::Dir>(S::Stream);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpenError<E> {
@@ -100,12 +100,13 @@ impl<S: File> Dir<S> {
     }
 
     pub fn entries(&mut self) -> (BorrowedFd<'_>, Entries<'_, S>) {
-        raw::entries::<S>(&mut self.0)
+        let (file, cursor) = S::entries(&mut self.0);
+        (file, Entries(cursor))
     }
 }
 
 #[repr(transparent)]
-pub struct Entries<'a, S: raw::Directory>(&'a mut S::Stream);
+pub struct Entries<'a, S: native::Dir>(S::Cursor<'a>);
 
 /// One name and the file kind already supplied by its native directory record.
 #[derive(Clone, Copy, Debug)]
@@ -114,31 +115,31 @@ pub struct Entry<'a> {
     pub kind: Option<Kind>,
 }
 
-impl<S: raw::Directory> Entries<'_, S> {
+impl<S: native::Dir> Entries<'_, S> {
     /// The next read requires the previous name's borrow to end.
     pub fn try_next(&mut self) -> Result<Option<Entry<'_>>, Errno> {
-        S::next(self.0)
+        S::next(&mut self.0)
     }
 }
 
 /// Native file operations and retained storage.
-pub trait File: errno::Source + raw::Directory {
+pub trait File: native::Dir {
     type Options;
     type Metadata;
     fn open<E: From<Errno>>(path: &std::ffi::CStr, flags: Open, mode: Mode) -> Result<OwnedFd, E> {
-        raw::open::<Self, E>(None, path, flags, mode)
+        sealed::open::<Self, E>(None, path, flags, mode)
     }
 
     fn metadata<E: From<Errno>>(file: BorrowedFd<'_>) -> Result<Metadata, E> {
-        raw::metadata::<Self, E>(file)
+        fstat::<Self, E, _>(file.as_raw_fd())
     }
 
     fn stat<E: From<Errno>>(path: &std::ffi::CStr) -> Result<Metadata, E> {
-        raw::stat::<Self, E, false>(None, path)
+        sealed::stat::<Self, E, false>(None, path)
     }
 
     fn mkdir<E: From<Errno>>(path: &std::ffi::CStr, mode: Mode) -> Result<(), E> {
-        raw::mkdir::<Self, E>(path, mode)
+        sealed::mkdir::<Self, E>(path, mode)
     }
 
     /// Classifies the named entry itself while retaining its parent directory.
@@ -146,39 +147,39 @@ pub trait File: errno::Source + raw::Directory {
         dir: Option<BorrowedFd<'_>>,
         name: &std::ffi::CStr,
     ) -> Result<Metadata, E> {
-        raw::stat::<Self, E, true>(dir, name)
+        sealed::stat::<Self, E, true>(dir, name)
     }
 
     fn unlink<E: From<Errno>>(path: &std::ffi::CStr) -> Result<(), E> {
-        raw::unlink_at::<Self, E>(None, path, 0)
+        sealed::unlink_at::<Self, E>(None, path, 0)
     }
 
     fn rename<E: From<Errno>>(from: &std::ffi::CStr, to: &std::ffi::CStr) -> Result<(), E> {
-        raw::rename::<Self, E>(None, from, to)
+        sealed::rename::<Self, E>(None, from, to)
     }
 
     /// Attempts an exclusive advisory lock without waiting for its current owner.
     fn try_lock<E: From<Errno>>(file: BorrowedFd<'_>) -> Result<(), E> {
-        raw::try_lock::<Self, E>(file)
+        sealed::try_lock::<Self, E>(file)
     }
 
     fn sync<E: From<Errno>>(file: BorrowedFd<'_>) -> Result<(), E> {
-        raw::sync::<Self, E>(file)
+        sealed::sync::<Self, E>(file)
     }
 
     fn truncate<E: From<Errno>>(file: BorrowedFd<'_>, len: i64) -> Result<(), E> {
-        raw::truncate::<Self, E>(file, len)
+        sealed::truncate::<Self, E>(file, len)
     }
 
     fn unlink_at<E: From<Errno>>(dir: BorrowedFd<'_>, name: &std::ffi::CStr) -> Result<(), E> {
-        raw::unlink_at::<Self, E>(Some(dir), name, 0)
+        sealed::unlink_at::<Self, E>(Some(dir), name, 0)
     }
 
     fn rmdir_at<E: From<Errno>>(
         dir: Option<BorrowedFd<'_>>,
         name: &std::ffi::CStr,
     ) -> Result<(), E> {
-        raw::unlink_at::<Self, E>(dir, name, libc::AT_REMOVEDIR)
+        sealed::unlink_at::<Self, E>(dir, name, libc::AT_REMOVEDIR)
     }
 
     fn open_at<E: From<Errno>>(
@@ -187,7 +188,7 @@ pub trait File: errno::Source + raw::Directory {
         flags: Open,
         mode: Mode,
     ) -> Result<OwnedFd, E> {
-        raw::open::<Self, E>(Some(dir), name, flags, mode)
+        sealed::open::<Self, E>(Some(dir), name, flags, mode)
     }
 
     fn rename_at<E: From<Errno>>(
@@ -195,7 +196,7 @@ pub trait File: errno::Source + raw::Directory {
         old: &std::ffi::CStr,
         new: &std::ffi::CStr,
     ) -> Result<(), E> {
-        raw::rename::<Self, E>(Some(dir), old, new)
+        sealed::rename::<Self, E>(Some(dir), old, new)
     }
 
     /// Reads one prefix without changing the descriptor's current position.
@@ -204,14 +205,14 @@ pub trait File: errno::Source + raw::Directory {
         output: &'a mut [u8],
         offset: Offset,
     ) -> Result<&'a mut [u8], E> {
-        raw::read_at::<Self, E>(file, output, offset)
+        sealed::read::<E>(file, write::raw::Slice::new(output), offset)
     }
 
     fn write_at<E: From<Errno>>(
         file: BorrowedFd<'_>,
-        input: bytes::Prefix<'_, MAX>,
+        input: Value<&[u8]>,
         offset: Offset,
     ) -> Result<bounded::raw::U32<0, { MAX as u32 }>, E> {
-        raw::write_at::<Self, E>(file, input, offset)
+        Ok(sealed::write_at::<Self, E>(file, input, offset)?.bounded())
     }
 }

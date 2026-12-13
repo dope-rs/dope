@@ -53,11 +53,11 @@ fn receive_domains() {
 fn datagram_domains() {
     let recv = plan::Config::new(1, 0, 1).expect("one receive slot");
     let send = plan::Config::new(1, 1, 1).expect("one send slot");
-    for (config, domain, expected) in [
-        (recv, 0, (false, false)),
-        (recv.retain_slots(NonZero::<usize>::MIN), 1, (true, false)),
-        (send, 1, (false, true)),
-        (send.retain_slots(NonZero::<usize>::MIN), 2, (true, true)),
+    for (config, expected) in [
+        (recv, (false, false)),
+        (recv.retain_slots(NonZero::<usize>::MIN), (true, false)),
+        (send, (false, true)),
+        (send.retain_slots(NonZero::<usize>::MIN), (true, true)),
     ] {
         let plan = plan::Plan::<KeyTag<0>>::new(config);
         let config = Needs::new()
@@ -77,11 +77,10 @@ fn datagram_domains() {
                     .expect("datagram bind");
                 let addr = socket.local_addr();
                 let receive = socket.retainer().residency().is_some();
-                let queued = pin!(socket).queue_to(vec![1], addr);
+                let queued = pin!(socket).sender_mut().queue_to(vec![1], addr);
                 if let Err(rejected) = &queued {
                     assert_eq!(rejected.cause(), RejectCause::BudgetMissing { required: 1 });
                 }
-                assert!(usize::from(receive) + usize::from(queued.is_ok()) == domain);
                 assert_eq!((receive, queued.is_ok()), expected);
             },
         );

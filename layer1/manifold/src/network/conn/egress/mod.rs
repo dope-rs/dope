@@ -5,7 +5,6 @@ use reserve::{error::Full, exact};
 pub mod credit;
 pub mod exec;
 pub mod metadata;
-pub mod pair;
 pub mod reserve;
 mod seal;
 mod sealed;

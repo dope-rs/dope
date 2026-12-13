@@ -2,8 +2,10 @@ use std::marker;
 
 use dope_sys::{
     io::{Close, Retry},
-    memory,
-    memory::{Error, Failure, buffer::provided},
+    memory::{
+        Error, Failure,
+        buffer::{Receive, provided},
+    },
 };
 use o3::mem::Rejected;
 
@@ -89,7 +91,7 @@ impl<L> From<mappings::Open> for Open<L> {
     }
 }
 
-impl<L: memory::raw::Receive> provided::Failure for Open<L> {
+impl<L: Receive> provided::Failure for Open<L> {
     type Cleanup = Cleanup;
 
     fn into_parts(self) -> (Error, Option<Self::Cleanup>) {
@@ -97,10 +99,10 @@ impl<L: memory::raw::Receive> provided::Failure for Open<L> {
     }
 }
 
-impl<L: memory::raw::Receive> provided::Open for Open<L> {
-    type Context = buffers::raw::Context<L>;
+impl<L: Receive> provided::Open for Open<L> {
+    type Context = buffers::Context<L>;
 
-    fn close(self, context: buffers::raw::Context<L>) -> Create {
+    fn close(self, context: buffers::Context<L>) -> Create {
         let context = context.into_region();
         match self.state {
             mappings::Open::Failure(primary) => Create {

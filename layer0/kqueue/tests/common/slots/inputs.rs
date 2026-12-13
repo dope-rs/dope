@@ -1,26 +1,6 @@
-use std::{array::IntoIter, iter::Take, os::fd};
+use std::os::fd;
 
-use o3::base::num::bounded;
-
-type Index = bounded::raw::U32<0, 3>;
-#[derive(Clone, Copy, Debug)]
-pub struct Capacity(pub(super) bounded::raw::U32<0, 4>);
-
-impl IntoIterator for Capacity {
-    type Item = Index;
-    type IntoIter = Take<IntoIter<Index, 4>>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        [
-            Index::exact::<0>(),
-            Index::exact::<1>(),
-            Index::exact::<2>(),
-            Index::exact::<3>(),
-        ]
-        .into_iter()
-        .take(self.0.get() as usize)
-    }
-}
+use crate::common::slots::{Capacity, Index};
 
 #[derive(Debug)]
 pub struct Accepted(Physical);
@@ -47,12 +27,12 @@ pub enum Missing {
     },
 }
 
-impl TryFrom<(Index, Capacity)> for Accepted {
-    type Error = (Index, Capacity);
+impl TryFrom<(u32, Capacity)> for Accepted {
+    type Error = (u32, Capacity);
 
-    fn try_from((index, capacity): (Index, Capacity)) -> Result<Self, Self::Error> {
-        if index.get() < capacity.0.get() {
-            Ok(Self(Physical(index)))
+    fn try_from((index, capacity): (u32, Capacity)) -> Result<Self, Self::Error> {
+        if index < capacity.get() {
+            Ok(Self(Physical(Index::new(index).ok_or((index, capacity))?)))
         } else {
             Err((index, capacity))
         }
@@ -64,10 +44,7 @@ pub struct Layout;
 
 impl From<Layout> for (Capacity, Capacity) {
     fn from(_: Layout) -> Self {
-        (
-            Capacity(bounded::raw::U32::exact::<2>()),
-            Capacity(bounded::raw::U32::exact::<1>()),
-        )
+        (Capacity::exact::<2>(), Capacity::exact::<1>())
     }
 }
 

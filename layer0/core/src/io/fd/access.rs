@@ -1,13 +1,12 @@
 use std::mem;
 
-use dope_sys::{io::reactor::event::kind::Socket, table::Slots};
+use dope_sys::io::reactor::event::kind::Socket;
 use o3::{depot::arena::slab::Vacancy, mem::Lease};
 
 use crate::{
-    driver,
     driver::{
-        retained::flight,
-        route::{self, indices, table},
+        self,
+        route::{self, indices},
     },
     io::{
         event::net::{accept, socket},
@@ -67,34 +66,13 @@ impl<'d> Access<'d> {
     pub(crate) fn domain(self) -> &'d domain::Domain {
         self.0.ready().arena().descriptors()
     }
-}
 
-impl<'d> AsRef<driver::Reference<'d>> for Access<'d> {
-    fn as_ref(&self) -> &driver::Reference<'d> {
-        &self.0
-    }
-}
-
-impl<'d> Slots<flight::Complete<'d>> for Access<'d> {
-    type Index = indices::SlotIndex;
-    type Capacity = table::Capacity;
-    type Physical = handles::PhysicalSlot;
-    type Outbound = handles::OutboundSlot;
-    type Creation = domain::Creation;
-    type Accepted = handles::Accepted;
-    type Reclaimed = handles::Reclaimed;
-    type Retirement = retire::View<'d>;
-
-    fn accept_cap(&self) -> Self::Capacity {
-        self.domain().accept_cap()
-    }
-
-    fn creation(&self, target: route::Erased<'d, Socket>) -> Option<Self::Creation> {
+    pub(crate) fn creation(&self, target: route::Erased<'d, Socket>) -> Option<domain::Creation> {
         let key = target.route().app()?;
         domain::Outbound::from(self.domain()).creation(key, target.slot())
     }
 
-    fn fail_create(&self, creation: Self::Creation) {
+    pub(crate) fn fail_create(&self, creation: domain::Creation) {
         let domain = self.domain();
         let slot = *creation.as_ref();
         let owner = slot.owner();
@@ -106,9 +84,9 @@ impl<'d> Slots<flight::Complete<'d>> for Access<'d> {
         }
     }
 
-    fn created(
+    pub(crate) fn created(
         &self,
-        creation: Self::Creation,
+        creation: domain::Creation,
     ) -> Result<handles::CreatedSlot<'d>, socket::Failure> {
         let slot = *creation.as_ref();
         match domain::Outbound::from(self.domain()).created(creation) {
@@ -119,9 +97,9 @@ impl<'d> Slots<flight::Complete<'d>> for Access<'d> {
         }
     }
 
-    fn accepted(
+    pub(crate) fn accepted(
         &self,
-        accepted: Self::Accepted,
+        accepted: handles::Accepted,
     ) -> Result<handles::Descriptor<'d>, accept::Failure> {
         let slot = accepted.physical();
         let Some(id) = self.domain().claim(slot) else {
@@ -132,12 +110,12 @@ impl<'d> Slots<flight::Complete<'d>> for Access<'d> {
         })
     }
 
-    fn abandon(&self, accepted: Self::Accepted) -> Self::Reclaimed {
+    pub(crate) fn abandon(&self, accepted: handles::Accepted) -> handles::Reclaimed {
         self.0.ready().arena().unqueue_fd(&accepted);
         self.domain().retire().abandon(accepted)
     }
 
-    fn reclaim(&self, creation: Self::Creation) {
+    pub(crate) fn reclaim(&self, creation: domain::Creation) {
         let slot = *creation.as_ref();
         if matches!(
             domain::Outbound::from(self.domain()).created(creation),
@@ -147,8 +125,14 @@ impl<'d> Slots<flight::Complete<'d>> for Access<'d> {
         }
     }
 
-    fn retirement(&self) -> Self::Retirement {
+    pub(crate) fn retirement(&self) -> retire::View<'d> {
         self.domain().retire()
+    }
+}
+
+impl<'d> AsRef<driver::Reference<'d>> for Access<'d> {
+    fn as_ref(&self) -> &driver::Reference<'d> {
+        &self.0
     }
 }
 

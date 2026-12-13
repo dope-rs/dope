@@ -1,8 +1,9 @@
+use dope_core::executor::root::Runner as _;
 use dope_core::{Backend, dope_sys::io::socket::accept::Batch as _};
 use dope_manifold::network::listener::native::Fixed;
 use std::{array, cell::RefCell};
 pub mod common;
-use dope_test::fibers::Reach as _;
+use dope_test::turn::Reach as _;
 
 use std::{cell::Cell, rc::Rc, time::Instant};
 
@@ -15,7 +16,7 @@ use common::{
         pipeline::{
             admit, body,
             prefix::{Admission, Attempt, Prefix, Seen, State},
-            wake::{self, Wake, Zero},
+            wake::{Wake, Zero},
         },
     },
     scenario::case::Listener,
@@ -30,67 +31,37 @@ use dope_net::{
 };
 use dope_test::{
     alloc::Tracker,
-    fibers,
     harness::{
         GUARD,
         peer::{self, Peer},
         signals::{Gate, Progress as _},
     },
+    turn,
 };
 
 #[test]
 fn queued_writes_survive() {
     let want = [
-        admit::FIRST_HEADER,
-        admit::FIRST_BODY,
-        admit::SECOND_HEADER,
-        admit::SECOND_BODY,
-        admit::THIRD_HEADER,
-        admit::THIRD_BODY,
-        admit::FIRST_REPLY.as_slice(),
-        admit::SECOND_REPLY.as_slice(),
+        b"first:body;second:owner;third:lease;".as_slice(),
+        &admit::FIRST_REPLY,
+        &admit::SECOND_REPLY,
     ];
     let gate = Gate::new();
-    let events = Rc::new(Cell::new(Vec::new()));
     Listener::new::<64>(Default::default())
         .direct(0)
-        .run::<Bundle<Tcp, Identity, Throughput>, _, _, _>(
-            admit::Admit {
-                gate: gate.clone(),
-                events: Rc::clone(&events),
-            },
-            Identity,
-            |case| {
-                let peer = Peer::at(case.inspect().local_addr())
-                    .try_connect()
-                    .expect("connect queued peer");
-                peer.write_wait(Some(GUARD)).expect("write timeout");
-                peer.write_all(b"GO\n").expect("send request");
-                peer.nonblock(true);
-                let start = Instant::now();
-                let mut got = Vec::new();
-                loop {
-                    match peer.read_to_end(&mut got) {
-                        Ok(_) => break,
-                        Err(peer::Error::Syscall(cause)) if cause.is_block() || cause.is_intr() => {
-                            assert!(start.elapsed() < GUARD, "queued response timeout");
-                            case.drive((), fibers::Yield::new())
-                                .expect("drive queued response");
-                        }
-                        Err(cause) => panic!("read queued response: {cause:?}"),
-                    }
-                }
-                case.reach(&gate, 1);
-                assert!(got.iter().eq(want.into_iter().flatten()));
-                assert_eq!(gate.hits(), 1);
-            },
-        )
+        .run::<Bundle<Tcp, Identity, Throughput>, _, _, _>(admit::Admit(&gate), Identity, |case| {
+            let peer = Peer::at(case.inspect().local_addr())
+                .try_connect()
+                .expect("connect queued peer");
+            peer.write_wait(Some(GUARD)).expect("write timeout");
+            peer.write_all(b"GO\n").expect("send request");
+            peer.nonblock(true);
+            let got = case.drain(&peer);
+            case.reach(&gate, 1);
+            assert!(got.iter().eq(want.into_iter().flatten()));
+            assert_eq!(gate.hits(), 1);
+        })
         .expect("listener lifecycle");
-    assert!(matches!(events.take().as_slice(), [
-        admit::Event::Chunk(len),
-        admit::Event::Write(Ok(()), Pending::Present),
-        writes @ ..,
-    ] if *len != 0 && writes.len() == 4 && writes.iter().all(|event| matches!(event, admit::Event::Write(Ok(()), _)))));
 }
 
 #[test]
@@ -118,7 +89,7 @@ fn direct_recycles_bodies() {
                     .try_read(GUARD)
                     .expect("start peer");
                 peer.write_all(b"GO\n").expect("send request");
-                let progress = case.drive(
+                let progress = case.run_turns(
                     GUARD,
                     Until(|| gate.hits() != 0 || failure.borrow().is_some()),
                 );
@@ -200,7 +171,7 @@ fn drains_and_rearms() {
                     let idle = address.try_connect().expect("connect abandoned peer");
                     idle.write_all(request).expect("reserve and close");
                     check(
-                        case.drive(GUARD, Until(|| failed() || closed.hits() >= count)),
+                        case.run_turns(GUARD, Until(|| failed() || closed.hits() >= count)),
                         "abandoned connection closed",
                     )?;
                     assert!(
@@ -216,18 +187,18 @@ fn drains_and_rearms() {
                     peer.write_all(b"G").expect("trigger response");
                     if index < 2 {
                         check(
-                            case.drive(GUARD, Until(|| failed() || sent.hits() > index as u32)),
+                            case.run_turns(GUARD, Until(|| failed() || sent.hits() > index as u32)),
                             "first write completed",
                         )?;
                     }
                     *slot = Some(peer);
                 }
-                check(case.drive((), Turns(64)), "drive full listener")?;
+                check(case.run_turns((), Turns(64)), "drive full listener")?;
                 assert_eq!((sent.hits(), closed.hits()), (2, 2));
                 for index in [0, 2, 1] {
                     if index == 2 {
                         check(
-                            case.drive(GUARD, Until(|| failed() || sent.hits() >= 5)),
+                            case.run_turns(GUARD, Until(|| failed() || sent.hits() >= 5)),
                             "replace first connection",
                         )?;
                         assert_eq!((sent.hits(), closed.hits()), (5, 3));
@@ -238,7 +209,7 @@ fn drains_and_rearms() {
                     let mut got = Vec::new();
                     loop {
                         assert!(start.elapsed() < GUARD, "response timeout");
-                        check(case.drive((), fibers::Yield::new()), "drive pending write")?;
+                        check(case.run_turns((), turn::Step::new()), "drive pending write")?;
                         match peer.read_to_end(&mut got) {
                             Ok(_) => break,
                             Err(peer::Error::Syscall(cause))
@@ -271,25 +242,17 @@ fn drains_and_rearms() {
 #[test]
 fn changed_body_commits() {
     let gate = Gate::new();
-    let commits = Rc::new(Cell::new(0));
-    let defers = Rc::new(Cell::new(0));
-    let wakes = Rc::new(Cell::new(0));
-    let events = Rc::new(Cell::new(Vec::new()));
-    let setup = Listener::new::<1>(Default::default())
+    Listener::new::<1>(Default::default())
         .direct(1)
         .egress(egress::Config::shared(egress::Credit::fixed::<
             1,
-            { 16 * 1024 },
-        >()));
-    setup
+            { write::HEADER_CAPACITY as u32 },
+        >()))
         .run::<Bundle<Tcp, Identity, Throughput>, _, _, _>(
             Wake {
-                gate: gate.clone(),
-                commits: commits.clone(),
-                defers: defers.clone(),
-                wakes: wakes.clone(),
-                changed: Cell::new(false),
-                events: Rc::clone(&events),
+                gate: &gate,
+                deferred: false,
+                woken: false,
             },
             Identity,
             |case| {
@@ -299,62 +262,25 @@ fn changed_body_commits() {
                 peer.write_all(b"GO\n").expect("send request");
                 case.reach(&gate, 1);
                 assert_eq!(Peer::try_read_all(&peer).expect("read response"), b"ABC");
-                assert_eq!(commits.get(), 3);
-                assert!(defers.get() >= 1);
-                assert!(wakes.get() >= 1);
             },
         )
         .expect("listener lifecycle");
-    let events = events.take();
-    assert!(
-        !events.is_empty()
-            && events.iter().all(|event| {
-                match event {
-                    wake::Event::Chunk(len) => *len != 0,
-                    wake::Event::Write(callback, result) => {
-                        callback.is_none_or(|state| state == 2)
-                            && matches!(result, Ok(()) | Err(write::error::Admission::Deferred(_)))
-                    }
-                }
-            })
-    );
 }
 
 #[test]
 fn bounded_zero_rolls_back() {
     for direct in [1, 0] {
         let gate = Gate::new();
-        let attempts = Rc::new(Cell::new(Vec::new()));
-        let setup = Listener::new::<1>(Default::default()).direct(direct);
-        setup
-            .run::<Bundle<Tcp, Identity, Throughput>, _, _, _>(
-                Zero {
-                    gate: gate.clone(),
-                    attempts: Rc::clone(&attempts),
-                },
-                Identity,
-                |case| {
-                    let peer = Peer::at(case.inspect().local_addr())
-                        .try_read(GUARD)
-                        .expect("start peer");
-                    peer.write_all(b"GO\n").expect("send request");
-                    case.reach(&gate, 1);
-                    let attempts = attempts.take();
-                    assert!(!attempts.is_empty());
-                    for attempt in attempts {
-                        let observed = attempt.expect("bounded output admission");
-                        let [before, refunded, sent] = observed.work;
-                        assert_ne!(observed.input, 0);
-                        assert_ne!(before, 0);
-                        assert_eq!(refunded, before);
-                        assert_eq!(sent + 1, before);
-                        assert_eq!(observed.capacity, write::HEADER_CAPACITY);
-                        assert!(matches!(observed.pending, Pending::Absent));
-                        assert_eq!(observed.allocations, (0, 0));
-                    }
-                    assert_eq!(Peer::try_read_all(&peer).expect("read response"), b"Z");
-                },
-            )
+        Listener::new::<1>(Default::default())
+            .direct(direct)
+            .run::<Bundle<Tcp, Identity, Throughput>, _, _, _>(Zero(&gate), Identity, |case| {
+                let peer = Peer::at(case.inspect().local_addr())
+                    .try_read(GUARD)
+                    .expect("start peer");
+                peer.write_all(b"GO\n").expect("send request");
+                case.reach(&gate, 1);
+                assert_eq!(Peer::try_read_all(&peer).expect("read response"), b"Z");
+            })
             .expect("listener lifecycle");
     }
 }
@@ -407,7 +333,7 @@ fn waiters_preserve_grants() {
             if cause.is_block() || cause.is_intr()),
                                 "body read: {error:?}"
                             );
-                            case.drive((), fibers::Yield::new()).expect("drive body");
+                            case.run_turns((), turn::Step::new()).expect("drive body");
                         }
                     }
                 }

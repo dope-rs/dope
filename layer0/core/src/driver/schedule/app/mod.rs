@@ -1,10 +1,13 @@
-use std::{marker, mem::size_of, num::NonZero};
+use std::{marker, mem::size_of, num::NonZero, task::Poll};
 
-use mem::{lease, quota};
-use o3::mem;
+use mem::{
+    lease,
+    quota::{Admission, Ledger, Return},
+};
+use o3::{depot::queue::links::wait, mem};
 use state::lanes;
 
-use crate::driver::schedule::{self, Domain, clock, state};
+use crate::driver::schedule::{self, Domain, clock, ready::wake::Address, state};
 
 pub mod step;
 
@@ -17,7 +20,7 @@ pub struct Work<'turn, 'd> {
 #[must_use]
 #[repr(transparent)]
 pub struct Reservation<'turn, 'd> {
-    quota: quota::Lease<'turn, Domain<'d>>,
+    quota: mem::Lease<Return<'turn, Domain<'d>, usize>>,
 }
 
 impl<'d> Reservation<'_, 'd> {
@@ -34,7 +37,7 @@ pub struct Permit<'turn, 'd> {
 
 #[must_use = "dropping an uncommitted application lease returns its turn"]
 pub struct Lease<'turn, 'd> {
-    inner: mem::Lease<quota::Return<'turn, state::AppLane>, lease::Open>,
+    inner: mem::Lease<Return<'turn, state::AppLane>, lease::Open>,
     driver: marker::PhantomData<fn(&'d ()) -> &'d ()>,
 }
 
@@ -43,6 +46,16 @@ pub enum Next<'turn, 'd, T, C = T> {
     Item(T, Permit<'turn, 'd>),
     Empty,
     Exhausted(C),
+}
+
+impl<'turn, 'd> Next<'turn, 'd, Address<'d>, ()> {
+    fn popped(head: Admission<Address<'d>>) -> Self {
+        match head {
+            Admission::Item(wake) => Self::Item(wake, Permit::new()),
+            Admission::Empty => Self::Empty,
+            Admission::Exhausted => Self::Exhausted(()),
+        }
+    }
 }
 
 impl<'turn, 'd> Work<'turn, 'd> {
@@ -64,6 +77,13 @@ impl<'turn, 'd> Work<'turn, 'd> {
         Some(Permit::new())
     }
 
+    pub fn try_pop(
+        self,
+        queue: &impl wait::Endpoint<Address<'d>>,
+    ) -> Next<'turn, 'd, Address<'d>, ()> {
+        Next::popped(queue.try_pop(&self.state.lanes.app))
+    }
+
     pub fn lease(self) -> Option<Lease<'turn, 'd>> {
         Some(Lease {
             inner: self.state.lanes.app.open()?,
@@ -75,8 +95,10 @@ impl<'turn, 'd> Work<'turn, 'd> {
         self,
         limit: NonZero<usize>,
         debit: bool,
-    ) -> schedule::Capacity<mem::raw::Shared<'turn, Domain<'d>, lease::Open>> {
-        match mem::raw::Shared::reserve(&self.state.lanes.app, limit, debit) {
+    ) -> schedule::Capacity<
+        mem::Lease<Return<'turn, Domain<'d>, Ledger<Domain<'d>>>, mem::raw::Batch>,
+    > {
+        match self.state.lanes.app.reserve(limit, debit) {
             Some(quota) => schedule::Capacity::Available(quota),
             None => schedule::Capacity::Exhausted,
         }
@@ -85,7 +107,7 @@ impl<'turn, 'd> Work<'turn, 'd> {
     pub fn share<const N: usize>(self) -> Reservation<'turn, 'd> {
         let ledger = &self.state.lanes.app;
         Reservation {
-            quota: quota::Lease::reserve_up(ledger, lanes::share::<N>(ledger.remaining(), 0)),
+            quota: ledger.lease_up(lanes::share::<N>(ledger.remaining(), 0)),
         }
     }
 }
@@ -115,4 +137,15 @@ const _: () = {
     assert!(size_of::<Permit<'static, 'static>>() == 0);
     assert!(size_of::<Lease<'static, 'static>>() == word);
     assert!(size_of::<Next<'static, 'static, usize>>() == 2 * word);
+};
+
+/// Result of polling one child with the current application budget.
+#[must_use = "a poll either carries its result or reports exhaustion"]
+pub enum PollResult<T> {
+    Polled(Poll<T>),
+    Exhausted,
+}
+
+const _: () = {
+    assert!(size_of::<PollResult<()>>() == size_of::<Option<Poll<()>>>());
 };

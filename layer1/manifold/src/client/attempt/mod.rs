@@ -5,16 +5,12 @@ use crate::client::{
     conn::{self, open},
 };
 use crate::network::conn::event::ConnectError;
-use crate::network::{
-    conn::{pool, slot::types},
-    wire,
-};
 use crate::service::{self, discover, sync};
 pub(crate) use contract::Contract;
 use dope_core::{
     driver::{
         result,
-        route::{Identity, KeyTag, indices},
+        route::{Identity, KeyTag},
         schedule::ready,
     },
     io::socket::option,
@@ -24,17 +20,12 @@ use o3::{
     base::{cell::region, num::bounded},
     depot::{arena::slab::key, capacity},
 };
-pub(crate) use report::Report;
 
 use crate::client::AttemptKey;
 
-/// Attempt ownership classifiers used by connector control implementations.
-pub mod mode;
 pub mod queue;
 
 mod contract;
-
-mod report;
 
 #[derive(Clone, Copy, Debug)]
 pub enum ConnectFault {
@@ -58,17 +49,13 @@ pub struct Id<'d, ID: Identity = KeyTag<0>> {
     handle: AttemptKey<'d, ID>,
 }
 
-impl<ID: Identity> Id<'_, ID> {
-    pub(crate) fn from_epoch(slot: indices::SlotIndex, epoch: key::Generation) -> Self {
-        Self {
-            handle: key::Handle::from_index(bounded::raw::U32::from_one(slot.into()), epoch),
-        }
+impl<'d, ID: Identity> Id<'d, ID> {
+    pub(crate) const fn from_handle(handle: AttemptKey<'d, ID>) -> Self {
+        Self { handle }
     }
 
-    pub(crate) fn next(self) -> Option<Self> {
-        Some(Self {
-            handle: key::Handle::from_index(self.index(), self.generation().checked_add(1)?),
-        })
+    pub(crate) const fn handle(self) -> AttemptKey<'d, ID> {
+        self.handle
     }
 
     pub const fn generation(self) -> key::Generation {
@@ -122,7 +109,6 @@ pub struct ResizeError {
 /// This SPI is sealed so target retries and terminal transitions stay
 /// owned by the built-in queue or service pool.
 pub trait Control<'d, T: dope_net::Transport, ID: Identity = KeyTag<0>>: Contract<'d, ID> {
-    type Mode: mode::Mode;
     type Discovery;
     const WAKE_ON_INSTALL: bool = false;
     type Error;
@@ -155,6 +141,10 @@ where
 pub(crate) trait Retire<'d, T: dope_net::Transport, ID: Identity>:
     Control<'d, T, ID> + Issue<'d, ID>
 {
+    fn is_retiring(&self) -> bool {
+        false
+    }
+
     /// Records terminal admission for a live owner and returns its exact error.
     /// The owner remains active until its actual retirement.
     fn rejected(&mut self, key: Id<'d, ID>, error: result::SubmitError) -> result::SubmitError;
@@ -177,19 +167,14 @@ where
         token: &region::Token<region::Identity<'d, 1>>,
     ) -> Result<Connection<Self::Target>, Self::Error>;
 
-    fn activation<'source, 'w, W>(
+    fn activation<'source>(
         &'source self,
         key: Id<'d, ID>,
         target: Self::Target,
-        control: &types::Control<'w, 'd, ID, W>,
-        peers: &'source pool::raw::AddressTable<'d, ID, T::Prepared>,
+        address: &'source T::Prepared,
         lifetime: conn::Lifetime<'d, ID>,
         ready: ready::Target<'d>,
-    ) -> M::Activation<'source, 'd, ID, Self::Receipt, Self::Target>
-    where
-        'd: 'w,
-        ID: 'w,
-        W: wire::Spec + 'w;
+    ) -> M::Activation<'source, 'd, ID, Self::Receipt, Self::Target>;
 }
 
 const _: () = {

@@ -21,7 +21,7 @@ use crate::{
     network::wire::{self, open::Error},
     service::{
         self, discover, health,
-        pool::{dials, members},
+        pool::{Brand, dials, members},
         sync,
     },
     timing,
@@ -29,7 +29,7 @@ use crate::{
 use sync::State as _;
 
 pub(super) struct Dialer<'d, ID: Identity, T: dope_net::Transport, R: sync::Policy, I> {
-    pub(super) members: members::Set<'d, I, T::Addr, R>,
+    pub(super) members: members::Set<'d, I, T::Addr, R, Brand<'d, ID>>,
     pub(super) dials: dials::Dials<'d, ID, T>,
     pub(super) options: option::Set,
     pub(super) backoff: health::Backoff,
@@ -54,25 +54,20 @@ impl<'d, ID: Identity, T: dope_net::Transport, R: sync::Policy, I> Dialer<'d, ID
         X: Mode<'d, ID> + liveness::Schedule<'d, ID, T::Prepared>,
         F: discover::Eligibility<'d, I>,
     {
-        use dials::{Held, Queue, sealed};
+        use dials::{Held, Queue, Stage};
         use service::Opening;
         let present = !self.members.is_empty();
-        let Some((dial, deferred)) = sealed::front(&mut self.dials) else {
+        let Some((dial, deferred)) = self.dials.front() else {
             self.dials.needs_poll = false;
             return self.dials.terminal();
         };
-        let chain = dial.chain;
-        let key = chain.first();
+        let key = attempt::Id::from_handle(dial.key());
         let fresh;
         let (member, plan) = match deferred {
             Some(held) => (held.target, &held.plan),
             None => {
                 let members = &mut self.members;
-                if members
-                    .queue
-                    .try_promote(&mut members.records, now)
-                    .is_err()
-                {
+                if members::try_promote(&mut members.records, &mut members.queue, now).is_err() {
                     self.reject(key, open::Exhaustion::Identity);
                     return self.dials.terminal();
                 }
@@ -82,7 +77,7 @@ impl<'d, ID: Identity, T: dope_net::Transport, R: sync::Policy, I> Dialer<'d, ID
                         let Some(turn) = members.records.turn() else {
                             break;
                         };
-                        if let Some(selected) = members::Set::<I, T::Addr, R>::choose(
+                        if let Some(selected) = members::Set::<I, T::Addr, R, _>::choose(
                             turn,
                             feedback,
                             driver.state_token(),
@@ -93,7 +88,8 @@ impl<'d, ID: Identity, T: dope_net::Transport, R: sync::Policy, I> Dialer<'d, ID
                     self.dials.needs_poll = false;
                     return members
                         .queue
-                        .retry_at()
+                        .first()
+                        .copied()
                         .map_or(Opening::Idle, Opening::Backoff);
                 };
                 fresh = attempt::StreamTarget::new(addr, self.options);
@@ -101,24 +97,23 @@ impl<'d, ID: Identity, T: dope_net::Transport, R: sync::Policy, I> Dialer<'d, ID
             }
         };
         match links.open(key, plan, driver) {
-            open::Attempt::Submitted(slot) => {
+            open::Attempt::Submitted((control, _)) => {
                 liveness.arm_after(
-                    &slot.control,
+                    control,
                     target,
                     deadline::Fixed::Connect,
                     now,
                     <E::Timing as timing::Policy>::CONNECT_DEADLINE,
                 );
-                let next = sealed::submit(dial, member);
+                let next = dial.insert(member, Stage::Submitted);
                 self.dials.active += 1;
                 self.dials.needs_poll = present && next.is_some();
-                self.dials.ready = Queue::Open(next);
+                self.dials.ready = Queue::Open;
                 Opening::Submitted
             }
             open::Attempt::Deferred(cause) => {
                 if deferred.is_none() {
                     self.dials.ready = Queue::Deferred(Held {
-                        chain,
                         target: member,
                         plan: attempt::StreamTarget {
                             peer: plan.peer,
@@ -188,7 +183,7 @@ impl<'d, ID: Identity, T: dope_net::Transport, R: sync::Policy, I> Dialer<'d, ID
             ..
         } = &mut self.members;
         let result =
-            members::Set::<I, T::Addr, R>::recover(records, queue, connect, feedback, token);
+            members::Set::<I, T::Addr, R, _>::recover(records, queue, connect, feedback, token);
         if let attempt::Connection::Applied(_) = result {
             let present = feedback.is_enabled()
                 && (*desired != 0 || (!R::State::AUTHORITATIVE && self.dials.is_deferred()));

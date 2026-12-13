@@ -73,7 +73,7 @@ impl<const EOF: bool> receive::Policy<Clean<EOF>> for Ingress<EOF> {
         'd: 'w,
         'w: 'a,
     {
-        let output = Some(receive::Chunk::from_raw(bytes.into()));
+        let output = Some(bytes.into());
         wire.finish::<EOF, _>(end);
         output
     }

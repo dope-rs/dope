@@ -1,13 +1,11 @@
 use dope_core::dope_sys::io::reactor::event::Report;
-use dope_core::io::event::Dispatch;
-use std::{cell, marker::PhantomData, ops::ControlFlow, pin::Pin};
+use std::{cell, convert::Infallible, ops::ControlFlow, pin::Pin};
 
 use dope_core::executor::{self, session};
 use dope_core::{
     driver::{
         life,
-        route::{self, KeyTag, kind},
-        schedule, settings,
+        route::{self, Id, kind},
     },
     executor::session::PROPAGATE,
 };
@@ -124,36 +122,13 @@ impl<'d, const N: usize> Trace<route::Erased<'d, kind::Any>, N> {
     }
 }
 
-impl<'d, const N: usize> executor::raw::Layout<'d> for &Trace<route::Erased<'d, kind::Any>, N> {
-    type Scope = PhantomData<KeyTag<0>>;
-    type ParkPlan = ();
-}
+impl<'d, const N: usize> executor::Observer<'d> for &Trace<route::Erased<'d, kind::Any>, N> {
+    type Scope = Infallible;
 
-// SAFETY: the borrowed trace has no pinned owners or operation authorities.
-unsafe impl<'d, const N: usize> executor::raw::App<'d> for &Trace<route::Erased<'d, kind::Any>, N> {
-    const ROUTES: settings::Routes = settings::Routes::singleton::<KeyTag<0>>();
-    const WAKE_ROUTES: settings::Routes = Self::ROUTES;
-    fn dispatch<'event>(
-        _: Pin<&mut Self>,
-        _: Dispatch<'event, 'd, Self::Scope>,
-        _: schedule::Turn<'_, 'd>,
-        _: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
-        ControlFlow::Continue(())
-    }
+    const WAKE: Option<Id> = Some(Id::fixed::<0>());
 
-    /// # Safety
-    /// The runtime supplies this exact pinned reference and route-zero event.
-    unsafe fn activate<'app, 'driver, 'turn>(
-        app: Pin<&'app mut Self>,
-        target: route::Erased<'d, kind::Any>,
-        _: schedule::Turn<'turn, 'd>,
-        _: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) -> ControlFlow<()>
-    where
-        'd: 'driver + 'turn,
-    {
-        app.get_mut().record(target);
+    fn wake(this: Pin<&Self>, target: route::Erased<'d, kind::Any>) -> ControlFlow<()> {
+        this.record(target);
         ControlFlow::Break(())
     }
 }

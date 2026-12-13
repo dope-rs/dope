@@ -1,34 +1,92 @@
 //! Fixed, exclusively owned UDP sockets sharing one bounded send queue.
 
 use o3::base::num::Epoch;
-use std::{marker, net, num::NonZero};
+use std::{marker, net, num::NonZero, ops::ControlFlow};
 
 use dope_core::{
+    control,
     driver::{
         self,
         retained::flight,
         route::{self, Identity, indices::SlotIndex, table},
         settings::{self, claim, demands},
     },
+    executor,
     io::{
         fd::handles,
         socket::{Config, Reuse, install::Install},
     },
+    topology::lending,
 };
 use o3::{
-    alloc::VecExt as _,
     base::{cell::region, num::bounded},
-    buffer::{pool, resident},
-    depot::{capacity, queue::indexed::fifo},
+    buffer::resident,
+    depot::{capacity, queue::indexed::fifo::forward},
 };
 
 use crate::app::creation;
 use crate::network::datagram::{
-    Billed, plan, send,
+    Received, Routed, plan, send,
     socket::{self, Receive},
 };
 
-pub mod raw;
+mod sealed;
+pub mod state;
+use state::{Queue, State};
+
+pub trait Handler<'d, ID: Identity> {
+    fn packet(
+        &mut self,
+        queue: Queue<'_, 'd, ID>,
+        received: Received<'_, 'd, ID::Path>,
+        source: SlotIndex,
+    );
+
+    fn sent(&mut self, outcome: send::Outcome);
+}
+
+#[pin_project::pin_project]
+pub struct App<'d, ID: Identity, H> {
+    handler: H,
+    #[pin]
+    sockets: State<'d, ID>,
+}
+
+impl<'d, ID: Identity, H: Handler<'d, ID>> App<'d, ID, H> {
+    pub fn new(sockets: State<'d, ID>, handler: H) -> Self {
+        Self { handler, sockets }
+    }
+
+    pub fn handler(&self) -> &H {
+        &self.handler
+    }
+
+    pub fn sockets(&self) -> &State<'d, ID> {
+        &self.sockets
+    }
+}
+
+impl<'d, ID: Identity, H> executor::raw::Layout<'d> for App<'d, ID, H> {
+    type Scope = marker::PhantomData<ID>;
+    type ParkPlan = ();
+}
+
+impl<'d, ID: Identity, H: Handler<'d, ID>> lending::Resume<'d> for App<'d, ID, H> {}
+
+impl<'d, ID: Identity, H: Handler<'d, ID>> control::Project<'d> for App<'d, ID, H> {
+    type View<'step>
+        = &'step H
+    where
+        Self: 'step,
+        'd: 'step;
+
+    fn project<'step>(owner: control::Loan<'step, 'd, Self>) -> Self::View<'step>
+    where
+        'd: 'step,
+    {
+        owner.inspect().get_ref().handler()
+    }
+}
 
 /// One route with a fixed set of exclusively owned datagram sockets.
 #[must_use = "a datagram group plan must be declared and consumed once"]
@@ -69,11 +127,11 @@ impl<ID: Identity> Plan<ID> {
         driver: &mut driver::Local<'d>,
         seed: region::Seed<'d, ID::Path>,
         domains: &'d mut (resident::Domain, resident::Domain),
-    ) -> Result<raw::State<'d, ID>, creation::Error> {
+    ) -> Result<State<'d, ID>, creation::Error> {
         members.set_port(0);
         let slots = table::Capacity::from(self.sockets);
-        let prepared = plan::Plan::<ID, send::Routed>::new(self.config)
-            .prepare_for::<Payload<'d, ID::Path>>(
+        let prepared = plan::Plan::<ID, send::Routed<'d, ID>>::new(self.config)
+            .prepare_for::<Routed<'d, ID::Path>>(
                 flight::Capacity::table(slots),
                 driver,
                 seed,
@@ -85,54 +143,43 @@ impl<ID: Identity> Plan<ID> {
             .try_flights(prepared.flights)
             .map_err(creation::Error::Allocation)?;
         let (flights, send) = flights.split();
-        let ready = fifo::List::try_with(self.sockets.nonzero(), SlotIndex::ZERO)
-            .map_err(creation::Error::Allocation)?;
-        let mut storage = Vec::try_new(self.capacity()).map_err(creation::Error::Allocation)?;
-        for slot in slots {
-            let addr = if slot == SlotIndex::ZERO {
-                first
-            } else {
-                members
+        let (seed, route) = prepared.route.into_seed().split();
+        let mut storage =
+            forward::Store::try_fill(self.sockets, seed).map_err(creation::Error::Allocation)?;
+        let mut members = loop {
+            let place = match storage.next() {
+                ControlFlow::Continue(place) => place,
+                ControlFlow::Break(store) => break store,
             };
-            let config = Config::<false>::for_datagram(
-                (slot == SlotIndex::ZERO && addr.port() != 0).then_some(Reuse::Port),
-            );
+            let slot = SlotIndex::from_index(place.position().into_index());
+            let (addr, reuse) = if slot == SlotIndex::ZERO {
+                (first, (first.port() != 0).then_some(Reuse::Port))
+            } else {
+                (members, None)
+            };
+            let config = Config::<false>::for_datagram(reuse);
             let (fd, addr) = Install::bind_udp(driver, addr, config)
                 .map_err(dope_net::BindingError::Bootstrap)
                 .map_err(creation::Error::Binding)?;
             let target = fd.driver().targets().bind(slot, Epoch::INITIAL);
             let receive = Receive::new(target, &fd);
-            storage.push(Member { receive, fd, addr });
-        }
-        Ok(raw::State {
-            members: storage.into_boxed_slice(),
-            sender: socket::raw::Sender::new(
+            storage = place.insert(Member { receive, fd, addr }, ());
+        };
+        members.first().mark();
+        Ok(State {
+            members,
+            sender: socket::Sender::new(
                 prepared.pending,
                 prepared.capacity,
                 prepared.bytes,
                 prepared.space,
                 send,
-                prepared.route,
+                route,
             ),
             flights,
-            ready,
             deferred: false,
             send_first: false,
         })
-    }
-}
-
-pub enum Payload<'d, P: resident::Payer> {
-    Pooled(pool::Cursor),
-    Packet(Billed<'d, P>),
-}
-
-impl<P: resident::Payer> AsRef<[u8]> for Payload<'_, P> {
-    fn as_ref(&self) -> &[u8] {
-        match self {
-            Self::Pooled(value) => value.as_ref(),
-            Self::Packet(value) => value.as_ref(),
-        }
     }
 }
 

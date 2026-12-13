@@ -1,13 +1,14 @@
+use dope_core::executor::root::Runner as _;
 use std::{net, task::Poll, time::Duration};
 
 use dope_core::{
     driver::settings,
-    executor::{drive, session::PROPAGATE, task::PollFn},
+    executor::{drive, root, session::PROPAGATE},
 };
 use dope_test::harness::{
     Executor,
     observe::Trace,
-    peer::{AcceptScript, Error, Peer, TcpAcceptor, TcpScript},
+    peer::{AcceptScript, Error, Peer, Stream, TcpAcceptor, TcpScript},
     scenario::process::Deadline,
 };
 use dope_test::reclaim::Events;
@@ -77,13 +78,7 @@ fn native_is_not_cancelled() {
                         let trace = Trace::<_, 0>::new();
                         PROPAGATE
                             .run(core, &trace, (), |app| {
-                                let result = app.drive(
-                                    (),
-                                    PollFn::new(|_| {
-                                        socket.shutdown(net::Shutdown::Write).expect("EOF");
-                                        Poll::<()>::Pending
-                                    }),
-                                );
+                                let result = app.run_turns((), Shutdown(&socket));
                                 assert!(matches!(result, Err(drive::Error::Shutdown)));
                             })
                             .expect("application cleanup");
@@ -120,4 +115,18 @@ fn standalone_accept_peek() {
     let mut bytes = [0; 4];
     server.read_exact(&mut bytes).expect("unconsumed input");
     assert_eq!(&bytes, b"peek");
+}
+
+struct Shutdown<'a>(&'a Stream<'a>);
+impl<'d> root::Root<'d> for Shutdown<'_> {
+    type Output = ();
+    const ADMITTED: bool = true;
+    fn poll(call: root::Context<'_, 'd, Self>) -> Poll<()> {
+        call.into_parts()
+            .0
+            .0
+            .shutdown(net::Shutdown::Write)
+            .expect("EOF");
+        Poll::Pending
+    }
 }

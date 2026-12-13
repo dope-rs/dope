@@ -80,6 +80,10 @@ pub struct Dispatch<F> {
 }
 
 impl<F> Dispatch<F> {
+    pub fn pending(fault: F) -> Self {
+        Self::new(crate::engine::Drain::Pending, fault)
+    }
+
     pub const fn new(drain: crate::engine::Drain, fault: F) -> Self {
         Self { drain, fault }
     }

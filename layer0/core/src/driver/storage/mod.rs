@@ -12,11 +12,6 @@ use crate::{
 };
 
 pub mod path;
-pub mod raw;
-
-/// Roots of an application arena that outlives this driver generation.
-#[repr(transparent)]
-pub struct Roots<'d, A: raw::Arenas + 'd>(pub A::Roots<'d>);
 
 /// Projects one exact leaf from a generative storage build output.
 pub trait Path<Root, Leaf>: Copy
@@ -78,7 +73,7 @@ impl<'a, 'd> Context<'a, 'd> {
     }
 
     /// Stages fixed submission groups without changing the live flight arena.
-    pub fn try_flights<Tags, const GROUPS: usize, B>(
+    pub fn try_flights<Tags, const GROUPS: usize, B: 'd>(
         self,
         need: flight::Need<Tags, GROUPS, B>,
     ) -> Result<flight::Prepared<'a, 'd, Tags, GROUPS, B>, alloc::Error> {

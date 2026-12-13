@@ -17,8 +17,8 @@ pin-project.workspace = true
 
 [dev-dependencies]
 dope-gen.workspace = true
-dope-net = { path = "../net" }
-dope-manifold = { path = "../manifold" }
+dope-net = { path = "../net", version = "0.79.0" }
+dope-manifold = { path = "../manifold", version = "0.79.0" }
 dope-test.workspace = true
 libc.workspace = true
 

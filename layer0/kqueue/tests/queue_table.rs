@@ -8,13 +8,18 @@ use std::{
     os::fd::{AsFd as _, AsRawFd as _},
 };
 
-use dope_sys::table::{
+use dope_kqueue::table::{
     self, Files as _,
-    change::{self, Changes as _, Interest as _, Tail as _, raw::Batch as _},
+    change::{self, Batch as _, Changes as _, Interest as _, Tail as _},
+};
+use dope_sys::table::{
+    Install,
+    change::{Filter, Index},
     closed::File,
 };
 
 use crate::common::{
+    Native,
     slots::{
         Slots,
         inputs::{Layout, Missing, Physical},
@@ -25,6 +30,89 @@ use crate::common::{
 type Table = Files<Slots>;
 
 type ChangeId = <<Table as table::Files<Slots>>::Changes as change::Changes>::Id;
+
+#[test]
+fn admits_whole_groups() {
+    use dope_core::driver::life::native::Context;
+    use dope_kqueue::{Backend, ring::Slot};
+    use dope_sys::{
+        Errno,
+        engine::{Install as _, Port as _, Queue as _, admit},
+        io::{
+            Close as _,
+            reactor::{
+                Full,
+                complete::Token as _,
+                ready::Fault,
+                submit::{Control as _, Target as _},
+            },
+            socket::{
+                Prepare as _,
+                option::{Kind, Source as _, Value},
+            },
+        },
+        table::token::Encoded,
+    };
+    use o3::depot::capacity::Limit;
+    use std::{
+        cell::Cell,
+        net::{Ipv4Addr, UdpSocket},
+    };
+
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("datagram socket");
+    let mut options = common::Options {
+        taken: 0,
+        value: Value::new(4096),
+    };
+    let errno = Backend::set(socket.as_fd(), Kind::KEEP_ALIVE_IDLE, &options.value)
+        .err()
+        .expect("TCP option on UDP");
+    let values = [const { Cell::new(0) }; 3];
+    let mut owner = Native::try_new::<3>().expect("kqueue");
+    let ring = &mut owner.ring;
+    let handle = Backend::adopt(socket.into()).expect("adopt datagram socket");
+    ring.install(Slot::ZERO, handle).expect("install");
+    let [first, close, last] = [1, 2, 3].map(Encoded::<Context>::decode);
+    let group = [
+        Backend::nop(first),
+        Backend::close(Slot::ZERO, close),
+        Backend::nop(last),
+    ];
+    let count = Limit::<3>::fixed::<3>();
+    ring.try_push(&[Backend::nop(first)]).expect("prefix");
+    assert_eq!(ring.try_push(&group), Err(admit::Error::Full(Full)));
+    assert_eq!(
+        ring.try_reserve(count).err(),
+        Some(admit::Error::Full(Full))
+    );
+    assert_eq!(ring.pop().expect("prefix").raw.into_parts().token, first);
+
+    let ring = owner
+        .submit(&values, &mut options, first)
+        .expect("exact capacity");
+    assert_eq!(options.taken, 2);
+    for expected in [Ok(()), Err(errno), Err(Errno::CANCELED)] {
+        let parts = ring.pop().expect("option completion").raw.into_parts();
+        assert_eq!(parts.token, first);
+        assert_eq!(parts.outcome.unit().expect("option result"), expected);
+    }
+
+    ring.try_push(&group).expect("exact close capacity");
+    let fault = admit::Error::Rejected(Fault::Missing(Errno::BAD_DESCRIPTOR));
+    let entry = Backend::close(Slot::ZERO, close);
+    assert_eq!(ring.try_retire(Slot::ZERO, entry).err(), Some(fault));
+    assert_eq!(ring.try_one().err(), Some(fault));
+    for expected in [first, close, last] {
+        let parts = ring.pop().expect("admitted control").raw.into_parts();
+        assert_eq!(parts.token, expected);
+        assert!(parts.outcome.is_zero());
+    }
+    assert_eq!(ring.try_one().err(), Some(fault));
+    assert_eq!(ring.try_reserve(count).err(), Some(fault));
+    assert_eq!(ring.try_push(&group), Err(fault));
+    assert!(ring.pop().is_none());
+    owner.ring.try_close().expect("kqueue close");
+}
 
 #[test]
 fn owns_successful_install() {
@@ -63,8 +151,8 @@ fn rejects_replacement() {
 
         let outside = Physical::at::<2>();
         for (target, error) in [
-            (slot, table::Install::Occupied(slot.index())),
-            (outside, table::Install::Index(outside.index())),
+            (slot, Install::Occupied(slot.index())),
+            (outside, Install::Index(outside.index())),
         ] {
             let (handle, mut rejected) = try_pair().expect("socket pair");
             assert_eq!(files.install(target, handle), Err(error));
@@ -246,7 +334,7 @@ fn commits_staged_changes() {
 
 #[test]
 fn counts_pending_changes() {
-    use change::{Delete as _, Filter, Write as _};
+    use change::{Delete as _, Write as _};
 
     let mut files = Table::try_new(Layout).expect("file table");
     let slot = Physical::at::<1>();
@@ -307,7 +395,7 @@ fn counts_pending_changes() {
 
 #[test]
 fn rejects_plan_reuse() {
-    use change::{Delete as _, Filter, Id as _};
+    use change::{Delete as _, Id as _};
 
     let mut files = Table::try_new(Layout).expect("file table");
     let id = ChangeId::new(Physical::at::<1>(), 41);
@@ -316,7 +404,7 @@ fn rejects_plan_reuse() {
         .read(id)
         .expect("represented cell")
         .arm(libc::EV_ADD, NonZeroUsize::MIN);
-    let error = change::Index::new(Physical::at::<3>().index(), Filter::Read);
+    let error = Index::new(Physical::at::<3>().index(), Filter::Read);
     assert!(matches!(
         files.edit().try_delete([Ok(Some((id, Filter::Read))), Err(error)].into_iter()),
         Err(actual) if actual == error
@@ -334,7 +422,7 @@ fn rejects_plan_reuse() {
 
 #[test]
 fn abandons_plan_reuse() {
-    use change::{Delete as _, Filter, Id as _};
+    use change::{Delete as _, Id as _};
 
     let mut files = Table::try_new(Layout).expect("file table");
     let id = ChangeId::new(Physical::at::<1>(), 41);

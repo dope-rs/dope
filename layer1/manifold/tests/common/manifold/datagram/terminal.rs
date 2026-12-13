@@ -1,7 +1,7 @@
 use dope_core::io::event::Dispatch;
 use dope_core::{
-    dope_sys::io::reactor::event::{Kind, Report, kind},
-    driver::route::kind::Any,
+    dope_sys::io::reactor::event::{Report, kind},
+    io::event::Kind,
     io::event::net::Owned,
 };
 use std::{
@@ -15,24 +15,24 @@ use std::{
 };
 
 use dope_core::{
-    dope_sys::io::socket::msg::{Header, Iovec},
+    dope_sys::io::socket::msg::{self, Header, Iovec},
     driver::{
         life::{self, finish},
         result::SubmitError,
         retained::{self, flight},
-        route::{self, KeyTag},
+        route::KeyTag,
         schedule, settings,
     },
-    executor,
+    executor::{self, session::Permit},
     io::{
         event::{Retained, Selected},
         fd::handles,
-        socket::{self, msg},
+        socket,
     },
     topology::lending,
 };
 use dope_test::harness::signals::Gate;
-use o3::{buffer::bytes::bounded, mem::slot};
+use o3::{base::cell::region, buffer::bytes::bounded, mem::slot};
 
 use crate::common::manifold::datagram::handler::Handler;
 
@@ -42,6 +42,17 @@ pub struct Backing<'a> {
     iovecs: MaybeUninit<[Iovec; 1]>,
     addr: socket::Inet,
     payload: MaybeUninit<bounded::Value<[u8; 1]>>,
+}
+
+impl Backing<'_> {
+    fn message(&mut self) -> msg::Message<'_> {
+        let mut builder = msg::Builder::new(&mut self.header);
+        builder.name(&self.addr);
+        builder.finish(
+            &mut self.iovecs,
+            self.payload.write(bounded::Value::new([1])),
+        )
+    }
 }
 
 impl Drop for Backing<'_> {
@@ -80,45 +91,20 @@ impl<'d> executor::raw::Layout<'d> for Observed<'_, 'd> {
     type ParkPlan = ();
 }
 
-// SAFETY: only terminal completions are retained outside the unchanged pinned socket.
-unsafe impl<'d> lending::raw::Resume<'d> for Observed<'_, 'd> {}
+impl<'d> lending::Resume<'d> for Observed<'_, 'd> {}
 
 // SAFETY: both installed owners remain fixed; native quiescence precedes reclamation.
 unsafe impl<'d> executor::raw::App<'d> for Observed<'_, 'd> {
+    type Access = ();
     const ROUTES: settings::Routes = Handler::<0>::ROUTES;
     const WAKE_ROUTES: settings::Routes = Handler::<0>::WAKE_ROUTES;
     const PARK: bool = true;
 
-    unsafe fn park<'app, 'driver, 'turn>(
-        owner: Pin<&'app mut Self>,
-        turn: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
-    ) where
-        'd: 'driver + 'turn,
-    {
-        // SAFETY: projection retains the exact installed endpoint and its storage.
-        unsafe { Handler::park(owner.project().endpoint, turn, &mut *driver) };
-    }
-
-    unsafe fn activate<'app, 'driver, 'turn>(
-        owner: Pin<&'app mut Self>,
-        target: route::Erased<'d, Any>,
-        turn: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
-    ) -> ControlFlow<()>
+    fn child<'i>(owner: Pin<&mut Self>) -> Option<Pin<&mut (impl executor::raw::App<'d> + 'i)>>
     where
-        'd: 'driver + 'turn,
+        Self: 'i,
     {
-        // SAFETY: projection preserves the installed endpoint's activation authority.
-        unsafe { Handler::activate(owner.project().endpoint, target, turn, &mut *driver) }
-    }
-
-    fn shutdown(
-        owner: Pin<&mut Self>,
-        turn: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
-    ) {
-        Handler::shutdown(owner.project().endpoint, turn, &mut *driver);
+        Some(owner.project().endpoint)
     }
 
     fn progress<const STOP: bool>(
@@ -136,36 +122,43 @@ unsafe impl<'d> executor::raw::App<'d> for Observed<'_, 'd> {
     ) {
         let this = owner.project();
         Handler::finish(this.endpoint, install, proof);
-        for mut backing in this.retained.finish(proof) {
-            let drops = backing.get_mut().backing().drops;
+        for (_, _, backing) in this.retained.finish(proof.split().0) {
+            let drops = backing.drops;
             assert_eq!(drops.get(), 0);
             drop(backing);
             assert_eq!(drops.get(), 1);
         }
         if let Some(held) = this.held.take() {
-            assert!(
-                this.retained.front().is_err(),
-                "held completion retains its slot"
-            );
-            drop(held);
-            assert!(
-                this.retained.front().is_ok(),
-                "last completion releases its slot"
-            );
+            region::Seed::scope(this.retained, |seed, owner| {
+                let (before, after) = seed.split();
+                assert!(
+                    owner.place(before).is_err(),
+                    "held completion retains its slot"
+                );
+                drop(held);
+                assert!(
+                    owner.place(after).is_ok(),
+                    "last completion releases its slot"
+                );
+            });
         }
     }
 
-    fn dispatch<'event>(
+    fn dispatch<'event, 'i>(
         owner: Pin<&mut Self>,
         event: Dispatch<'event, 'd, Self::Scope>,
         turn: schedule::Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
-    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>> {
+        permit: Permit<'i, 'd>,
+    ) -> ControlFlow<Dispatch<'event, 'd, Self::Scope>>
+    where
+        Self: 'i,
+    {
         let mut this = owner.project();
-        if matches!(event.as_ref(), Kind::SendOwned(_))
+        if matches!(&*event, Kind::SendOwned(_))
             && (!matches!(this.stage, Stage::Prepare { .. }) || this.rejected.get().is_some())
         {
-            let event = match Handler::dispatch(this.endpoint.as_mut(), event, turn, &mut *driver) {
+            let event = match Handler::dispatch(this.endpoint, event, turn, driver, permit) {
                 ControlFlow::Continue(()) => return ControlFlow::Continue(()),
                 ControlFlow::Break(event) => event,
             };
@@ -180,10 +173,8 @@ unsafe impl<'d> executor::raw::App<'d> for Observed<'_, 'd> {
                 other => ControlFlow::Break(other.dispatch()),
             };
         }
-        if this.rejected.get().is_some()
-            || !matches!(event.as_ref(), Kind::Send(_) | Kind::SendOwned(_))
-        {
-            return Handler::dispatch(this.endpoint, event, turn, &mut *driver);
+        if this.rejected.get().is_some() || !matches!(&*event, Kind::Send(_) | Kind::SendOwned(_)) {
+            return Handler::dispatch(this.endpoint, event, turn, driver, permit);
         }
         let member = match event.select() {
             Selected::SendOwned(mut member) => {
@@ -194,41 +185,22 @@ unsafe impl<'d> executor::raw::App<'d> for Observed<'_, 'd> {
                     _ => return ControlFlow::Break(member.dispatch()),
                 };
                 let error = 'prepare: {
-                    let mut front = match this.retained.front() {
-                        Ok(front) => front,
-                        Err(error) => break 'prepare SubmitError::from(error),
-                    };
-                    let native = match retained::raw::Admission::try_new(driver.context()) {
-                        Ok(native) => native,
-                        Err(error) => break 'prepare SubmitError::from(error),
-                    };
-                    // SAFETY: this front exclusively owns the uninitialized fixture B.
-                    let mut owned = unsafe {
-                        front.as_mut_ptr().write(Backing {
+                    if let Err(error) = region::Seed::scope(this.retained, |seed, owner| {
+                        let (place, slot) = owner.place(seed).map_err(SubmitError::from)?;
+                        let native = retained::Admission::try_new(driver.context())?;
+                        let filled = slot.insert(Backing {
                             drops,
                             header: MaybeUninit::uninit(),
                             iovecs: MaybeUninit::uninit(),
                             addr: socket::Inet::from(&addr),
                             payload: MaybeUninit::uninit(),
                         });
-                        front.occupy(target)
-                    };
-                    *this.stage = Stage::Drain;
-                    let echo = owned.echo();
-                    let Backing {
-                        header,
-                        iovecs,
-                        addr,
-                        payload,
-                        ..
-                    } = owned.get_mut().backing();
-                    let mut builder = msg::Builder::new(header);
-                    builder.name(addr);
-                    let message = builder.finish(iovecs, payload.write(bounded::Value::new([1])));
-                    // SAFETY: this installed owner retains the descriptor and original
-                    // typed cell's complete message graph through completion and Finish.
-                    unsafe { native.send_msg(this.socket, message, echo) };
-                    let _ = owned.into_uninit();
+                        *this.stage = Stage::Drain;
+                        native.send_msg(this.socket, place, target, filled, Backing::message);
+                        Ok(())
+                    }) {
+                        break 'prepare error;
+                    }
                     member = match this.retained.complete(member) {
                         Err(member) => member,
                         Ok(backing) => {
@@ -238,24 +210,20 @@ unsafe impl<'d> executor::raw::App<'d> for Observed<'_, 'd> {
                         }
                     };
                     assert_eq!(ptr::from_ref(member.get()), original);
-                    // SAFETY: the installed endpoint owns the socket through shutdown completion.
-                    let flight = match unsafe {
-                        socket::raw::Endpoint::shutdown(
-                            &**this.socket,
-                            driver.context(),
-                            this.flights,
-                            (&target).into(),
-                        )
-                    } {
-                        Ok(flight) => flight,
-                        Err(error) => break 'prepare error,
-                    };
+                    let flight =
+                        match this
+                            .flights
+                            .shutdown(driver.context(), this.socket, (&target).into())
+                        {
+                            Ok(flight) => flight,
+                            Err(error) => break 'prepare error,
+                        };
                     let (saved, _) = member.dispatch().retain();
                     *this.stage = Stage::Shutdown { flight, saved };
                     return ControlFlow::Continue(());
                 };
                 this.rejected.set(Some(Err(error)));
-                return Handler::dispatch(this.endpoint, member.dispatch(), turn, driver);
+                return Handler::dispatch(this.endpoint, member.dispatch(), turn, driver, permit);
             }
             Selected::Send(member) => member,
             other => return ControlFlow::Break(other.dispatch()),
@@ -277,11 +245,12 @@ unsafe impl<'d> executor::raw::App<'d> for Observed<'_, 'd> {
             this.endpoint.as_mut(),
             done.dispatch(slot::Vacant::new(&mut output)),
             turn,
-            &mut *driver,
+            driver,
+            permit,
         );
         this.rejected.set(Some(Ok(result.is_break())));
         drop(result);
         drop(flight);
-        Handler::dispatch(this.endpoint, saved.dispatch(vacant), turn, &mut *driver)
+        Handler::dispatch(this.endpoint, saved.dispatch(vacant), turn, driver, permit)
     }
 }

@@ -1,14 +1,9 @@
 use dope_core::driver::receive::Target;
 use dope_manifold::network::conn::pool::recv::storage;
 use {
-    crate::common::contract::Pair,
     dope_core::{
         dope_sys::io::socket::addr,
-        driver::{
-            self, Seed,
-            receive::credit,
-            route::{Identity, table::conn::Capacity},
-        },
+        driver::{self, Seed, receive::credit, route::Identity},
     },
     dope_manifold::{
         app::receive::{self, limits::Budget},
@@ -26,11 +21,8 @@ use {
         observe::Trace,
         signals::{Gate, Progress as _},
     },
-    o3::{
-        buffer::{bytes::TryRetain, hold::limits, resident, storage::Shared},
-        depot::queue::tagged::entry,
-    },
-    std::{cell::Cell, convert::Infallible, marker::PhantomData, pin::Pin, ptr},
+    o3::buffer::{bytes::TryRetain, hold::limits, resident, storage::Shared},
+    std::{array::IntoIter, cell::Cell, convert::Infallible, marker::PhantomData, pin::Pin, ptr},
 };
 
 pub struct State {
@@ -86,7 +78,6 @@ pub struct Cause<'w>(pub(crate) &'w u8);
 
 pub struct Wire;
 pub struct Receive;
-pub enum Transaction {}
 pub struct Wait<'a>(&'a State);
 pub struct Registration<'d, ID: Identity>(credit::Pending<'d, ID>);
 
@@ -102,31 +93,31 @@ impl<'d, ID: Identity> reserve::Wait<'d, ID> for Wait<'_> {
     fn register(
         self,
         pending: credit::Pending<'d, ID>,
-    ) -> Result<Self::Registration, entry::Error<Capacity>> {
+    ) -> Result<Self::Registration, super::RegistrationError> {
         self.0.registered.set(self.0.registered.get() + 1);
         Ok(Registration(pending))
     }
 }
 
 impl reserve::Kind<Wire> for Receive {
-    type Store<M: storage::raw::Mode> = mode::Enabled;
+    type Store<M: storage::Mode> = mode::Enabled;
     type Failure<'w> = terminal::Error<'w, Wire>;
-    type Block<'a, 'w, 'd, ID: Identity + 'w, M: storage::raw::Mode>
+    type Block<'a, 'w, 'd, ID: Identity + 'w, M: storage::Mode>
         = reserve::Waiting<Wait<'a>>
     where
         'd: 'w,
         'w: 'a;
     type Transaction<'a, 'w, 'd, ID: Identity + 'w>
-        = Transaction
+        = Infallible
     where
         'd: 'w,
         'w: 'a;
 
-    fn reserve<'a, 'w, 'd, ID: Identity + 'w, M: storage::raw::Mode>(
+    fn reserve<'a, 'w, 'd, ID: Identity + 'w, M: storage::Mode>(
         _: &'a mut wire::Identity,
         _: Option<&'a mut ()>,
         state: &'a mut &'w State,
-    ) -> reserve::Outcome<Transaction, reserve::Waiting<Wait<'a>>, terminal::Error<'w, Wire>>
+    ) -> reserve::Outcome<Infallible, reserve::Waiting<Wait<'a>>, terminal::Error<'w, Wire>>
     where
         'd: 'w,
         'w: 'a,
@@ -165,7 +156,7 @@ impl<'d, ID: Identity> reserve::Resources<'d, ID> for &State {
 }
 
 impl Policy<Wire> for Receive {
-    type Batch<'input> = Pair<&'input [u8]>;
+    type Batch<'input> = IntoIter<&'input [u8], 2>;
     type Cursor<'w, 'd>
         = crate::common::Shared<'d>
     where
@@ -181,7 +172,7 @@ impl Policy<Wire> for Receive {
     type Publication = publish::Decoded;
 
     fn process<'a, 'input, 'w, 'd, ID: Identity + 'w>(
-        txn: Transaction,
+        txn: Infallible,
         _: &'input mut [u8],
         _: terminal::Both<'_, 'd, terminal::Error<'w, Wire>, impl Target<'d>>,
     ) -> Self::Batch<'input>
@@ -193,7 +184,7 @@ impl Policy<Wire> for Receive {
     }
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
-        txn: Transaction,
+        txn: Infallible,
         _: crate::common::Received<'d>,
         _: terminal::Both<'_, 'd, terminal::Error<'w, Wire>, impl Target<'d>>,
     ) -> Option<Self::Native<'w, 'd>>

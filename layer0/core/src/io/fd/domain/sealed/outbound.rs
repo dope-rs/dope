@@ -1,11 +1,10 @@
+use std::num::NonZero;
+
 use crate::{
     driver::route::{self, indices, table::Capacity},
     io::{
         fd::{
-            domain::{
-                Create, Creation, Domain, Index, Solo,
-                sealed::{Lease, Prefix, State},
-            },
+            domain::{Create, Creation, Domain, Index, Solo, resident},
             handles, identity,
             outbound::Error,
             states,
@@ -13,8 +12,7 @@ use crate::{
         socket::install::slot,
     },
 };
-use o3::depot::arena::slab::Vacancy;
-use std::{num::NonZero, ptr};
+use o3::depot::{arena::slab::Vacancy, array};
 
 #[derive(Clone, Copy)]
 #[repr(transparent)]
@@ -64,16 +62,8 @@ impl Outbound<'_> {
             .resident
             .lifecycle(slot.into())
             .set(states::SlotState::route(states::Phase::MAPPED, owner));
-        let cell = &self.0.outbound.routes[owner.raw() as usize];
-        if let Some(mut lease) = cell.get()
-            && let State::Retired(left) = lease.state
-        {
-            if let Some(left) = NonZero::new(left.get() - 1) {
-                lease.state = State::Retired(left);
-                cell.set(Some(lease));
-            } else {
-                self.reclaim(owner, lease);
-            }
+        if let Some(left) = self.0.retiring[owner.raw() as usize].get() {
+            self.settle(owner, left.get() - 1);
         }
     }
 
@@ -82,8 +72,7 @@ impl Outbound<'_> {
         owner: route::Id,
         local: indices::SlotIndex,
     ) -> Option<handles::OutboundSlot> {
-        let table = &self.0.outbound;
-        let index = table.get::<false>(owner, local)?;
+        let index = self.0.outbound.get(owner.raw(), local.raw())?;
         Some(handles::OutboundSlot::new(index.0, owner))
     }
 }
@@ -93,18 +82,13 @@ impl Outbound<'_> {
 impl<'a> Outbound<'a> {
     /// Admits one mapping entry before extending the allocated prefix.
     pub(crate) fn try_reserve(self) -> Result<Solo<identity::Identity<'a>>, slot::Error> {
-        let table = &self.0.outbound;
-        let mut prefix = table.mapping.state().get();
-        let Some(entry) = table.mapping.get(prefix.allocated as usize) else {
-            return Err(if self.has_retiring(prefix) {
+        let Some(index) = self.0.outbound.reserve() else {
+            return Err(if self.has_retiring() {
                 slot::Error::Retiring { available: 0 }
             } else {
                 slot::Error::Capacity { available: 0 }
             });
         };
-        let index = entry.get();
-        prefix.allocated += 1;
-        table.mapping.state().set(prefix);
         let physical = handles::PhysicalSlot::from_index(index.0);
         let version = self.0.resident.claim(index, states::SlotState::STANDALONE);
         Ok(Solo(identity::Identity::new(physical, version)))
@@ -112,18 +96,14 @@ impl<'a> Outbound<'a> {
 
     /// Consumes one still-counted admission from this driver's retained owner.
     pub(crate) fn release_one(&self, released: Solo) {
-        let table = &self.0.outbound;
-        let mut prefix = table.mapping.state().get();
-        prefix.allocated -= 1;
-        // SAFETY: the consumed admission belongs to this Domain's allocated
-        // prefix, so its final position is inside the immutable mapping extent.
-        let entry = unsafe { table.mapping.get_unchecked(prefix.allocated as usize) };
-        entry.set(Index(released.0.into()));
-        table.mapping.state().set(prefix);
-        self.0
-            .resident
-            .lifecycle(released.0)
-            .set(states::SlotState::FREE);
+        self.restore(released.0.into(), self.0.resident.lifecycle(released.0));
+    }
+
+    fn restore(&self, index: Index, state: resident::Lifecycle<'_>) {
+        let Ok(()) = self.0.outbound.try_restore(index) else {
+            unreachable!("retire")
+        };
+        state.set(states::SlotState::FREE);
     }
 
     /// Admits a disjoint nonempty interval and both bounded prefix successors.
@@ -135,55 +115,31 @@ impl<'a> Outbound<'a> {
         let Some(len) = count.span() else {
             return Err(Error::Empty);
         };
-        let table = &self.0.outbound;
-        let route = &table.routes[owner.raw() as usize];
-        if route.get().is_some() {
-            return Err(Error::Occupied);
-        }
-        let prefix = table.mapping.state().get();
-        let avail = table.capacity().raw() - prefix.allocated;
-        if len.get() > avail {
-            return Err(if self.has_retiring(prefix) {
-                Error::Retiring {
-                    requested: len.get() as usize,
-                    available: avail as usize,
-                }
-            } else {
-                Error::Capacity {
-                    requested: len.get() as usize,
-                    available: avail as usize,
-                }
-            });
-        }
-        let lease = Lease {
-            start: prefix.mapped,
-            len,
-            state: State::Live,
-        };
-        let next = Prefix {
-            mapped: prefix.mapped + len.get(),
-            allocated: prefix.allocated + len.get(),
-        };
-        if prefix.mapped != prefix.allocated {
-            let mapping = table.mapping.as_ptr();
-            // SAFETY: both intervals fit the admitted allocation. Only their Cell contents
-            // move, and the intervening standalone slots own their indices independently.
-            unsafe {
-                ptr::copy(
-                    mapping.add(prefix.allocated as usize),
-                    mapping.cast_mut().add(prefix.mapped as usize),
-                    len.get() as usize,
-                );
+        let rows = match self.0.outbound.try_insert(owner.raw(), len) {
+            Ok(rows) => rows,
+            Err(array::raw::GroupError::Occupied) => return Err(Error::Occupied),
+            Err(array::raw::GroupError::Capacity { available: avail }) => {
+                let need = len.get() as usize;
+                let avail = avail as usize;
+                return Err(if self.has_retiring() {
+                    Error::Retiring {
+                        requested: need,
+                        available: avail,
+                    }
+                } else {
+                    Error::Capacity {
+                        requested: need,
+                        available: avail,
+                    }
+                });
             }
-        }
-        for entry in table.span(lease.start, next.mapped) {
+        };
+        for index in rows {
             self.0
                 .resident
-                .mapped(entry.get())
+                .mapped(index)
                 .set(states::SlotState::route(states::Phase::MAPPED, owner));
         }
-        route.set(Some(lease));
-        table.mapping.state().set(next);
         Ok(())
     }
 
@@ -192,11 +148,17 @@ impl<'a> Outbound<'a> {
         owner: route::Id,
         local: indices::SlotIndex,
     ) -> Result<identity::Identity<'a, handles::OutboundSlot>, Vacancy> {
-        let table = &self.0.outbound;
-        let index = table.get::<true>(owner, local).ok_or(Vacancy::Full)?;
+        if self.0.retiring[owner.raw() as usize].get().is_some() {
+            return Err(Vacancy::Full);
+        }
+        let index = self
+            .0
+            .outbound
+            .get(owner.raw(), local.raw())
+            .ok_or(Vacancy::Full)?;
         let state = self.0.resident.mapped(index);
         if state.is_exhausted() {
-            return Err(Vacancy::IdentityExhausted);
+            return Err(Vacancy::NoIdentity);
         }
         if !state.get().is_state(states::Phase::MAPPED, owner) {
             return Err(Vacancy::Full);
@@ -212,82 +174,38 @@ impl<'a> Outbound<'a> {
     }
 
     pub(crate) fn retire(&self, owner: route::Id) {
-        let table = &self.0.outbound;
-        let cell = &table.routes[owner.raw() as usize];
-        let Some(mut lease) = cell.get() else {
-            return;
-        };
-        let slots = lease.range();
-        let left = table
-            .span(slots.start, slots.end)
-            .iter()
-            .filter(|entry| {
-                let state = self.0.resident.mapped(entry.get());
-                !state.get().is_state(states::Phase::MAPPED, owner)
-            })
-            .count();
-        if let Some(left) = NonZero::new(left as u32) {
-            lease.state = State::Retired(left);
-            cell.set(Some(lease));
-        } else {
-            self.reclaim(owner, lease);
+        if let Some(rows) = self.0.outbound.entries(owner.raw()) {
+            let left = rows
+                .filter(|&index| {
+                    let state = self.0.resident.mapped(index);
+                    !state.get().is_state(states::Phase::MAPPED, owner)
+                })
+                .count();
+            self.settle(owner, left as u32);
+        }
+    }
+
+    fn settle(&self, owner: route::Id, left: u32) {
+        self.0.retiring[owner.raw() as usize].set(NonZero::new(left));
+        if left == 0 {
+            let Some(rows) = self.0.outbound.remove(owner.raw()) else {
+                unreachable!("route")
+            };
+            for index in rows {
+                let state = self.0.resident.mapped(index);
+                if state.is_exhausted() {
+                    state.set(states::SlotState::STANDALONE);
+                } else {
+                    self.restore(index, state);
+                }
+            }
         }
     }
 
     #[cold]
-    fn has_retiring(&self, prefix: Prefix) -> bool {
-        prefix.mapped != 0
-            && self.0.outbound.routes.iter().any(|route| {
-                route
-                    .get()
-                    .is_some_and(|lease| matches!(lease.state, State::Retired(_)))
-            })
-            || prefix.mapped < prefix.allocated && self.0.resident.rows.has_retiring(self.0.accept)
-    }
-
-    /// Removes a retired interval; backward compaction preserves unread entries.
-    /// Exhausted slots retain anonymous allocations; only reusable slots enter the free suffix.
-    fn reclaim(&self, owner: route::Id, removed: Lease) {
-        let table = &self.0.outbound;
-        let cell = &table.routes[owner.raw() as usize];
-        let slots = removed.range();
-        let prefix = table.mapping.state().get();
-        let mut next = Prefix {
-            mapped: prefix.mapped - removed.len.get(),
-            allocated: prefix.allocated,
-        };
-        table.rotate(slots.start, slots.end, prefix.mapped);
-        let released = table.span(next.mapped, prefix.mapped);
-        let reusable = released.iter().rev().filter_map(|entry| {
-            let index = entry.get();
-            let state = self.0.resident.mapped(index);
-            if state.is_exhausted() {
-                state.set(states::SlotState::STANDALONE);
-                None
-            } else {
-                state.set(states::SlotState::FREE);
-                Some(index)
-            }
-        });
-        let suffix = table.span(prefix.allocated - removed.len.get(), prefix.allocated);
-        for (entry, index) in suffix.iter().rev().zip(reusable) {
-            entry.set(index);
-            next.allocated -= 1;
-        }
-        let tail = table.span(next.allocated, prefix.allocated);
-        let (first, last) = tail.split_at(tail.len() / 2);
-        for (left, right) in first.iter().zip(last.iter().rev()) {
-            left.swap(right);
-        }
-        for cell in &table.routes {
-            if let Some(mut lease) = cell.get()
-                && lease.start > removed.start
-            {
-                lease.start -= removed.len.get();
-                cell.set(Some(lease));
-            }
-        }
-        cell.set(None);
-        table.mapping.state().set(next);
+    fn has_retiring(&self) -> bool {
+        let (mapped, solo) = self.0.outbound.counts();
+        mapped != 0 && self.0.retiring.iter().any(|left| left.get().is_some())
+            || solo != 0 && self.0.resident.rows.has_retiring(self.0.accept)
     }
 }

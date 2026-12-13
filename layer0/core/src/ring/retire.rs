@@ -1,83 +1,64 @@
-use crate::ring::{Engine, Identity, Key};
-use dope_uring::Backend;
+use std::task::Poll;
+
 use dope_sys::{
-    engine::{admit::Context, ring},
-    io::{
-        reactor::{Full, submit::Control},
-        request,
+    engine::Retirement,
+    io::reactor::{
+        event::{Reclaimed, Report},
+        submit::Target,
     },
-    table::{
-        self,
-        reclaim::{Item, Kind, View},
-        token::{Close as _, Codec, host},
-    },
+    table::{closed::File, reclaim::Kind},
 };
-use std::{convert::Infallible, iter, task};
 
-/// A queued retirement remains owned until the tuning terminal clears its state.
-/// Cancellation replies may permit retries; only that retirement can request
-/// them. Native close cannot recycle the slot before the terminal clears it.
-impl<'d, C, V, const N: usize> table::Retire<'d, V> for Engine<C>
-where
-    C: ring::Context<Tuning = dope_uring::driver::raw::Table<Key<<C as ring::Context>::Token>, N>>
-        + Context<Native = Backend>,
-    V: View<
-            Slot = <C::Inputs as request::Context>::Target,
-            Close = <Identity<C> as host::Context>::Close<'d>,
-            Retire = <Identity<C> as host::Context>::Retire<'d>,
-        >,
-    <Identity<C> as host::Context>::Close<'d>: Item<Slot = V::Slot, Flight = V::Flight>,
-    <Identity<C> as host::Context>::Retire<'d>: Item<Slot = V::Slot, Flight = V::Flight>,
-{
-    type Output = iter::Empty<Infallible>;
+use crate::{
+    io::fd::domain::retire::{Close, Pending, Retire, View},
+    ring::Engine,
+};
 
-    fn retire<'a>(
-        &'a mut self,
-        pending: Kind<V::Close, V::Retire>,
-        view: V,
-    ) -> task::Poll<Self::Output>
-    where
-        'd: 'a,
-    {
-        let slot = match &pending {
-            Kind::Close(item) => item.slot(),
-            Kind::Retire(item) => item.slot(),
-        };
-        let target = <Backend as request::Source<C::Inputs>>::target(slot);
-        match self.tuning.retirement(target) {
-            dope_uring::driver::raw::Retirement::Ready => {}
-            dope_uring::driver::raw::Retirement::Pending => return task::Poll::Pending,
-            dope_uring::driver::raw::Retirement::Cancel(chain) => {
-                return match chain.try_submit(self.ring.submission()) {
-                    Ok(()) | Err(Full) => task::Poll::Pending,
-                };
+pub(crate) fn submit<'d>(
+    engine: &mut Engine,
+    pending: Pending<'d>,
+    view: View<'d>,
+    report: &mut impl Report<Event = crate::Reported>,
+) -> Result<Poll<()>, crate::Reject> {
+    let (slot, item) = pending.into_parts();
+    let slot = Target::from_le(slot.into_le24());
+    let result = engine.tuning.retire(&mut engine.ring, slot, &item)?;
+    Ok(result.map(|state| settle(view, item, state, report)))
+}
+
+fn settle<'d>(
+    view: View<'d>,
+    item: Kind<Close<'d>, Retire<'d>>,
+    state: impl Into<Retirement>,
+    report: &mut impl Report<Event = crate::Reported>,
+) {
+    match (state.into(), item) {
+        (Retirement::Submitted, item) => view.submitted(item),
+        (Retirement::Closed(error), Kind::Retire(retire)) => {
+            let slot = view.commit(retire);
+            if let Some(errno) = error {
+                report.report(Reclaimed::Close {
+                    slot,
+                    file: File::Closed(Err(errno)),
+                    reactor: Ok(()),
+                });
             }
         }
-        match pending {
-            Kind::Close(item) => {
-                let token = C::Token::close(<C::Token as Codec>::Close::new(&item));
-                let entries = [
-                    Backend::shutdown(target, C::Token::prepare()),
-                    Backend::close(target, token),
-                ];
-                let ready = match self.ring.submission().prepare(&entries) {
-                    Ok(ready) => ready,
-                    Err(Full) => return task::Poll::Pending,
-                };
-                ready.push();
-                view.submitted(item.submit());
-            }
-            Kind::Retire(item) => {
-                let token = C::Token::close(<C::Token as Codec>::Close::retire(&item));
-                let entry = Backend::close(target, token);
-                let ready = match self.ring.submission().try_one() {
-                    Ok(ready) => ready,
-                    Err(Full) => return task::Poll::Pending,
-                };
-                ready.prepare(&entry).push();
-                view.submitted(item.submit());
-            }
-        }
-        task::Poll::Ready(iter::empty())
+        (Retirement::Closed(_), Kind::Close(_)) => unreachable!("retirement"),
     }
+}
+
+pub(crate) fn drain<'d>(
+    engine: &mut Engine,
+    view: View<'d>,
+    mut pending: Option<Pending<'d>>,
+    report: &mut impl Report<Event = crate::Reported>,
+) -> Result<(), crate::Reject> {
+    while let Some(entry) = pending {
+        if submit(engine, entry, view, report)?.is_pending() {
+            break;
+        }
+        pending = view.pending();
+    }
+    Ok(())
 }

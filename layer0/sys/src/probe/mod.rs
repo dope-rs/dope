@@ -1,4 +1,4 @@
-use crate::io::socket::addr;
+use crate::io::{reactor::complete, socket::addr};
 pub mod accept;
 mod check;
 pub mod cleanup;
@@ -33,22 +33,38 @@ pub struct Syscall<P, E> {
     pub probe: P,
     pub error: E,
 }
-use crate::table::token::host;
 
-/// Stable host identities used by native capability checks.
-pub trait Context: host::Context {
-    const RING: Self::Probe;
-    const SOCKET: Self::Probe;
-    const OPTION: Self::Probe;
-    const CLOSE: Self::Probe;
-    const RECEIVE: Self::Probe;
-    const MESSAGE: Self::Probe;
-    const LISTENER: Self::Probe;
-    const ACCEPT: Self::Probe;
-    const MULTISHOT: Self::Probe;
-    const ACCEPT_CLOSE: Self::Probe;
-    const MULTI_CLOSE: Self::Probe;
-    const RELEASE: Self::Probe;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Probe {
+    Ring = 0,
+    DirectSocket = 1,
+    SocketOption = 2,
+    CloseDirectSocket = 3,
+    Receive = 4,
+    ReceiveMessage = 5,
+    DirectAccept = 6,
+    CloseDirectAccept = 7,
+    DirectAcceptMultishot = 8,
+    CloseDirectAcceptMultishot = 9,
+    RegisterAcceptListener = 10,
+    ReleaseAcceptListener = 11,
+}
+
+impl From<Probe> for u64 {
+    fn from(probe: Probe) -> Self {
+        probe as Self
+    }
+}
+
+impl Probe {
+    pub fn token<T: complete::Token>(self) -> T {
+        T::decode(u64::from(self))
+    }
+
+    pub fn cancel<T: complete::Token>(self) -> T {
+        T::decode((248_u64 << 56) | u64::from(self))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

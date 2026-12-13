@@ -1,15 +1,15 @@
 use std::mem::MaybeUninit;
 
 use dope_core::{
-    dope_sys::io::socket::msg::{Header, Iovec},
-    io::socket::{self, msg},
+    dope_sys::io::socket::msg::{self, Header, Iovec},
+    io::socket,
 };
 use o3::{buffer::resident, mem::slot};
 
 use crate::network::datagram::{Flight, send};
 
 pub(in crate::network::datagram) struct Message<'d> {
-    pub(in crate::network::datagram) charge: Option<resident::Charge<'d>>,
+    pub(in crate::network::datagram) _charge: Option<resident::Charge<'d>>,
     pub(in crate::network::datagram) addr: socket::Inet,
     pub(in crate::network::datagram) iovs: MaybeUninit<[Iovec; 1]>,
     pub(in crate::network::datagram) msg: MaybeUninit<Header>,

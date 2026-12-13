@@ -1,9 +1,10 @@
 use std::{
     os::{fd::BorrowedFd, unix},
-    path::Path,
+    path::{Path, PathBuf},
     process, time,
 };
 
+use clap::{Command, arg, value_parser};
 use dope_core::{
     Backend, Errno,
     dope_sys::io::file::{self, Dir, File as _, Mode, Open},
@@ -14,7 +15,34 @@ use o3::{alloc, base::marker::ThreadBound};
 const CREATE_ATTEMPTS: u8 = 64;
 
 #[derive(Debug)]
+pub struct Root(PathBuf);
+
+impl Root {
+    pub const ENV: &str = "CARGO_TARGET_TMPDIR";
+
+    pub fn try_new() -> Result<Self, Error> {
+        let Ok(mut config) = Command::new("dope-test")
+            .arg(
+                arg!([root])
+                    .env(Self::ENV)
+                    .value_parser(value_parser!(PathBuf)),
+            )
+            .try_get_matches_from(["dope-test"])
+        else {
+            return Err(Error::EmptyRoot);
+        };
+        Ok(Self(config.remove_one("root").ok_or(Error::MissingRoot)?))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+#[derive(Debug)]
 pub enum Error {
+    MissingRoot,
+    EmptyRoot,
     Syscall(Errno),
     Path(path::CopyError),
     Allocation(alloc::Exhausted),
@@ -30,6 +58,10 @@ pub struct Directory<F: FnOnce(Result<(), Error>)> {
 }
 
 impl<F: FnOnce(Result<(), Error>)> Directory<F> {
+    pub fn try_new(tag: &str, report: F) -> Result<Self, Error> {
+        Self::try_with(Root::try_new()?.path(), tag, report)
+    }
+
     pub fn try_with(base: &Path, tag: &str, report: F) -> Result<Self, Error> {
         let nonce = time::SystemTime::now()
             .duration_since(time::UNIX_EPOCH)

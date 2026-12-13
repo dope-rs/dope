@@ -1,10 +1,11 @@
-use crate::io::transfer::{self, progress::Exceeded, sealed};
-use o3::buffer;
+use crate::io::transfer::{self, progress::Exceeded};
+use o3::buffer::{self, segments::scatter};
+use std::ops::ControlFlow;
 
 /// Monotonic committed prefix of one bounded transfer.
 pub struct State {
     limit: transfer::Len,
-    pub(in crate::io::transfer::progress) remaining: transfer::Len,
+    remaining: transfer::Len,
 }
 
 impl State {
@@ -42,31 +43,30 @@ impl State {
 
     #[must_use]
     pub const fn len(&self) -> transfer::Len {
-        // SAFETY: construction and progress keep the suffix within the extent.
-        unsafe { sealed::subtract(self.limit, self.remaining) }
+        self.limit.abs_diff(self.remaining)
     }
 
     pub fn scatter<'a>(
         &mut self,
         cursor: &mut impl buffer::raw::Scatter<'a>,
     ) -> Option<buffer::raw::Chunk<'a, { transfer::MAX_BYTES }>> {
-        let cap = transfer::Len::prefix(cursor.remaining(), self.remaining).nonzero()?;
-        // SAFETY: cap is within both the current cursor and the budget.
-        Some(Self::take(unsafe {
-            buffer::raw::Input::from_parts((self, cursor), cap)
-        }))
+        let chunk = scatter::Take::new(cursor, self.remaining.into_raw()).next()?;
+        let used = transfer::Len::from_count(chunk.len().into_count());
+        self.remaining = self.remaining.abs_diff(used);
+        Some(chunk)
     }
 
-    /// The input retains a prefix admitted by both exclusive loans.
-    pub fn take<'a, C: buffer::raw::Scatter<'a>>(
-        input: buffer::raw::Input<(&mut Self, &mut C), transfer::NonZero>,
-    ) -> buffer::raw::Chunk<'a, { transfer::MAX_BYTES }> {
-        let ((state, cursor), cap) = input.into_parts();
-        let chunk = unsafe { cursor.advance(cap.widen()) };
-        let consumed = transfer::Len::from_count(chunk.len().into_count());
-        // SAFETY: exact advancement consumed at most cap from this same budget.
-        state.remaining = unsafe { sealed::subtract(state.remaining, consumed) };
-        chunk
+    /// A final completion retires the cursor without storing another suffix.
+    pub fn try_advance(&mut self, bytes: transfer::Len) -> Result<ControlFlow<()>, Exceeded> {
+        if bytes.is_zero() {
+            return Ok(ControlFlow::Continue(()));
+        }
+        let next = self.try_extend(bytes)?;
+        if next.is_empty() {
+            return Ok(ControlFlow::Break(()));
+        }
+        self.remaining = next.remaining;
+        Ok(ControlFlow::Continue(()))
     }
 
     /// Prepares an exact extended state when the whole amount fits.

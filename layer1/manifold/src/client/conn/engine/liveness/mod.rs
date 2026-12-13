@@ -2,14 +2,11 @@ use dope_core::dope_sys::io::reactor::event::Report;
 use dope_net::link::egress::data;
 use std::{convert::Infallible, task};
 
-use crate::network::{
-    conn::{oneshot, slot::types},
-    wire,
-};
+use crate::network::{conn::oneshot, wire};
 use dope_core::{
     driver::{
         life::{self, finish::Finish},
-        route::{Identity, table},
+        route::{self, Identity, table},
         schedule::{
             clock::{self, timer},
             maint,
@@ -80,11 +77,12 @@ where
 {
     pub(in crate::client::conn::engine) fn try_new(
         capacity: table::Capacity,
+        space: route::Space<'d, ID>,
         io: X::Transport<P>,
         timer: timer::Timer<'d>,
     ) -> Result<Self, creation::Error> {
         Ok(Self {
-            book: book::Book::try_new(capacity).map_err(creation::Error::Heap)?,
+            book: book::Book::try_new(capacity, space).map_err(creation::Error::Heap)?,
             alarm: timer.try_alarm().map_err(creation::Error::Timer)?,
             io,
         })
@@ -98,7 +96,7 @@ where
 {
     pub(crate) fn arm_after<'w, W: wire::Spec + 'w + 'd>(
         &mut self,
-        source: &types::Control<'w, 'd, ID, W>,
+        source: &crate::Control<'w, 'd, ID, W>,
         target: ready::Target<'d>,
         kind: deadline::Fixed,
         now: clock::Moment<'d>,
@@ -112,7 +110,7 @@ where
 
     pub(in crate::client) fn ensure_after<'w, W: wire::Spec + 'w + 'd>(
         &mut self,
-        source: &types::Control<'w, 'd, ID, W>,
+        source: &crate::Control<'w, 'd, ID, W>,
         target: ready::Target<'d>,
         kind: deadline::Fixed,
         now: clock::Moment<'d>,
@@ -128,7 +126,7 @@ where
 
     pub(in crate::client) fn cancel<'w, W: wire::Spec + 'w + 'd>(
         &mut self,
-        source: &types::Control<'w, 'd, ID, W>,
+        source: &crate::Control<'w, 'd, ID, W>,
         target: ready::Target<'d>,
         kind: deadline::Kind,
     ) where
@@ -145,7 +143,7 @@ where
 
     pub(in crate::client) fn arm_inbound<'w, W: wire::Spec + 'w + 'd>(
         &mut self,
-        source: &types::Control<'w, 'd, ID, W>,
+        source: &crate::Control<'w, 'd, ID, W>,
         target: ready::Target<'d>,
         now: clock::Moment<'d>,
         seen: Option<clock::Moment<'d>>,
@@ -160,7 +158,7 @@ where
     }
     pub(in crate::client) fn clear<'w, W: wire::Spec + 'w + 'd>(
         &mut self,
-        source: &types::Control<'w, 'd, ID, W>,
+        source: &crate::Control<'w, 'd, ID, W>,
         target: ready::Target<'d>,
     ) where
         'd: 'w,
@@ -173,7 +171,7 @@ where
 
     pub(in crate::client) fn closing<'w, W: wire::Spec + 'w + 'd>(
         &mut self,
-        source: &types::Control<'w, 'd, ID, W>,
+        source: &crate::Control<'w, 'd, ID, W>,
         target: ready::Target<'d>,
         now: clock::Moment<'d>,
         window: Positive,
@@ -188,7 +186,7 @@ where
 
     pub(in crate::client) fn arm_at<'w, W: wire::Spec + 'w + 'd>(
         &mut self,
-        source: &types::Control<'w, 'd, ID, W>,
+        source: &crate::Control<'w, 'd, ID, W>,
         target: ready::Target<'d>,
         kind: deadline::Fixed,
         at: clock::Deadline<'d>,
@@ -220,7 +218,7 @@ where
     fn set(&mut self, deadline: Option<clock::Deadline<'d>>, target: ready::Target<'d>) {
         match deadline {
             Some(deadline) => {
-                let wake = wake::Waker::from(target);
+                let wake = wake::Address::from(target);
                 self.alarm.arm(deadline, wake);
             }
             None => self.alarm.clear(),
@@ -272,7 +270,7 @@ impl<'r, 'd, ID: Identity + 'd, P, I> Schedule<'d, ID, P>
     for side::Enabled<&'r registry::Table<'d, I, ID>>
 where
     P: socket::Prepared,
-    I: data::raw::StableOwner<'d> + 'd,
+    I: data::StableOwner<'d> + 'd,
 {
     type Side = ();
     const SIDE: Option<Self::Side> = Some(());
@@ -344,7 +342,7 @@ where
 impl<'d, ID: Identity + 'd, P, I> State<'d, ID, P, side::Enabled<&registry::Table<'d, I, ID>>>
 where
     P: socket::Prepared,
-    I: data::raw::StableOwner<'d> + 'd,
+    I: data::StableOwner<'d> + 'd,
 {
     pub(in crate::client) fn retry_ready(
         &mut self,

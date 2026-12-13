@@ -1,46 +1,101 @@
 use std::{hash, marker, mem};
-use {
-    dope_core::{
-        dope_sys::io::reactor::event::kind,
-        driver::route::kind::{Any, Class},
+
+use crate::network::{MAX, Physical, conn::pool};
+use dope_core::{
+    dope_sys::io::reactor::event::kind,
+    driver::{
+        self,
+        route::{
+            self, Identity, KeyTag, indices,
+            kind::{Any, Class},
+            table,
+        },
     },
-    o3::base::num::Epoch,
+};
+use o3::{
+    base::num::{Epoch, bounded},
+    depot::queue::indexed::lanes::entry,
 };
 
-use dope_core::driver::{
-    self,
-    route::{self, Identity, KeyTag, indices, lease, table},
-};
-use o3::base::num::bounded;
-
-/// Exact-generation connection authority bound to its driver lifetime and route.
 #[derive(Clone, Copy, Debug)]
+pub struct Key<'d, ID: Identity> {
+    space: route::Space<'d, ID>,
+    physical: Physical<'d, ID>,
+    epoch: Epoch,
+}
+
+#[derive(Clone, Copy)]
 #[repr(transparent)]
-pub struct Key<'d, ID: Identity, C: Class = Any> {
+pub(crate) struct Parsed<'d, ID: Identity, C: Class = Any> {
     target: route::Target<'d, ID>,
     class: marker::PhantomData<C>,
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct Keyspace<'d, ID: Identity> {
-    space: route::Space<'d, ID>,
-}
+pub(crate) struct Keyspace<'d, ID: Identity>(route::Space<'d, ID>);
 
-impl<ID: Identity, C: Class> PartialEq for Key<'_, ID, C> {
+impl<ID: Identity> PartialEq for Key<'_, ID> {
     fn eq(&self, other: &Self) -> bool {
-        self.target == other.target
+        self.epoch == other.epoch && self.physical.position() == other.physical.position()
     }
 }
 
-impl<ID: Identity, C: Class> Eq for Key<'_, ID, C> {}
+impl<ID: Identity> Eq for Key<'_, ID> {}
 
-impl<ID: Identity, C: Class> hash::Hash for Key<'_, ID, C> {
+impl<ID: Identity> hash::Hash for Key<'_, ID> {
     fn hash<H: hash::Hasher>(&self, state: &mut H) {
-        self.target.hash(state);
+        self.target().hash(state);
     }
 }
 
 impl<'d, ID: Identity> Key<'d, ID> {
+    pub(crate) const fn stamp(self) -> pool::Stamp {
+        entry::raw::Stamp(self.index(), self.epoch)
+    }
+
+    pub const fn physical(self) -> Physical<'d, ID> {
+        self.physical
+    }
+
+    pub const fn target(self) -> route::Target<'d, ID> {
+        self.space.bind(self.lane(), self.epoch)
+    }
+
+    pub const fn parts(self) -> table::Parts<ID> {
+        self.target().parts()
+    }
+
+    pub const fn lane(self) -> indices::SlotIndex {
+        indices::SlotIndex::from_index(self.physical.position().into_index())
+    }
+
+    pub const fn index(self) -> bounded::raw::U32<0, MAX> {
+        self.physical.position().into_index()
+    }
+
+    pub const fn epoch(self) -> Epoch {
+        self.epoch
+    }
+}
+
+impl<'d, ID: Identity> From<Key<'d, ID>> for Parsed<'d, ID> {
+    fn from(key: Key<'d, ID>) -> Self {
+        Self {
+            target: key.target(),
+            class: marker::PhantomData,
+        }
+    }
+}
+
+impl<'d, ID: Identity> Parsed<'d, ID> {
+    pub(crate) const fn stamp(self) -> pool::Stamp {
+        entry::raw::Stamp(self.lane().index(), self.epoch())
+    }
+
+    pub(crate) fn from_stamp(space: route::Space<'d, ID>, stamp: pool::Stamp) -> Self {
+        Self::from_target(space.bind(stamp.0.into(), stamp.1))
+    }
+
     pub(crate) const fn from_target(target: route::Target<'d, ID>) -> Self {
         Self {
             target,
@@ -49,92 +104,75 @@ impl<'d, ID: Identity> Key<'d, ID> {
     }
 }
 
-impl<'d, ID: Identity, C: Class> Key<'d, ID, C> {
-    pub(crate) const fn connection(&self) -> Key<'d, ID> {
-        Key {
-            target: self.target,
-            class: marker::PhantomData,
-        }
+impl<'d, ID: Identity, C: Class> Parsed<'d, ID, C> {
+    pub(crate) const fn connection(self) -> Parsed<'d, ID> {
+        Parsed::from_target(self.target)
     }
 
-    pub const fn target(self) -> route::Target<'d, ID> {
+    pub(crate) const fn target(self) -> route::Target<'d, ID> {
         self.target
     }
 
-    pub const fn parts(self) -> table::Parts<ID> {
+    pub(crate) const fn parts(self) -> table::Parts<ID> {
         self.target.parts()
     }
 
-    pub const fn lane(self) -> indices::SlotIndex {
+    pub(crate) const fn lane(self) -> indices::SlotIndex {
         self.target.slot()
     }
 
-    pub const fn index(self) -> bounded::raw::U32<0, { route::SLOT_MASK as u32 }> {
-        self.lane().index()
-    }
-
-    pub const fn epoch(self) -> Epoch {
+    pub(crate) const fn epoch(self) -> Epoch {
         self.target.epoch()
     }
 }
 
 impl<'d, ID: Identity> Keyspace<'d, ID> {
-    pub(in crate::network::conn) fn from_claim(
-        _: lease::Claim<'d, ID>,
-        driver: driver::Reference<'d>,
-    ) -> Self {
-        Self {
-            space: driver.targets(),
-        }
+    pub(super) fn new(space: route::Space<'d, ID>) -> Self {
+        Self(space)
     }
 
     pub(crate) fn parse<C: Class>(
         self,
         target: route::Erased<'d, C, impl route::Selection>,
-    ) -> Result<Key<'d, ID, C>, route::Mismatch<'d, ID, C>> {
-        let op = self.space.parse(target)?;
-        Ok(Key {
+    ) -> Result<Parsed<'d, ID, C>, route::Mismatch<'d, ID, C>> {
+        let op = self.0.parse(target)?;
+        Ok(Parsed {
             target: route::Target::from(&op),
             class: marker::PhantomData,
         })
     }
 
-    pub(crate) const fn bind_table(self, key: table::Key<ID>) -> Key<'d, ID> {
-        Key::from_target(self.space.bind(key.slot(), key.epoch()))
+    pub(super) const fn bind(self, physical: Physical<'d, ID>, epoch: Epoch) -> Key<'d, ID> {
+        Key {
+            space: self.0,
+            physical,
+            epoch,
+        }
     }
 }
 
-const _: () = assert!(mem::size_of::<Key<'static, KeyTag<0>>>() == mem::size_of::<route::Token>());
-const _: () =
-    assert!(mem::align_of::<Key<'static, KeyTag<0>>>() == mem::align_of::<route::Token>());
-const _: () = assert!(mem::size_of::<Keyspace<'static, KeyTag<0>>>() == 0);
-const _: () = assert!(
-    mem::size_of::<(driver::Reference<'_>, Keyspace<'_, KeyTag<0>>)>()
-        == mem::size_of::<driver::Reference<'_>>()
-);
-
 const _: () = {
+    type Id = KeyTag<0>;
+    assert!(mem::size_of::<Key<'static, Id>>() == mem::size_of::<route::Token>());
+    assert!(mem::align_of::<Key<'static, Id>>() == mem::align_of::<route::Token>());
+    assert!(mem::size_of::<Keyspace<'static, Id>>() == 0);
+    assert!(mem::size_of::<Option<Key<'static, Id>>>() == mem::size_of::<Key<'static, Id>>());
     assert!(
-        mem::size_of::<Key<'static, KeyTag<0>, kind::Send>>()
-            == mem::size_of::<Key<'static, KeyTag<0>>>()
+        mem::size_of::<Parsed<'static, Id, kind::Send>>() == mem::size_of::<Key<'static, Id>>()
     );
     assert!(
-        mem::size_of::<Key<'static, KeyTag<0>, kind::Recv>>()
-            == mem::size_of::<Key<'static, KeyTag<0>>>()
+        mem::size_of::<Parsed<'static, Id, kind::Recv>>() == mem::size_of::<Key<'static, Id>>()
     );
     assert!(
-        mem::size_of::<Option<Key<'static, KeyTag<0>, kind::Send>>>()
-            == mem::size_of::<Option<Key<'static, KeyTag<0>>>>()
+        mem::size_of::<Option<Parsed<'static, Id, kind::Send>>>()
+            == mem::size_of::<Key<'static, Id>>()
     );
     assert!(
-        mem::size_of::<Option<Key<'static, KeyTag<0>, kind::Recv>>>()
-            == mem::size_of::<Option<Key<'static, KeyTag<0>>>>()
+        mem::size_of::<Option<Parsed<'static, Id, kind::Recv>>>()
+            == mem::size_of::<Key<'static, Id>>()
     );
-};
-
-const _: () = {
     assert!(
-        mem::size_of::<Option<Key<'static, KeyTag<0>>>>()
-            == mem::size_of::<Key<'static, KeyTag<0>>>()
+        mem::size_of::<(driver::Reference<'_>, Keyspace<'_, Id>)>()
+            == mem::size_of::<driver::Reference<'_>>()
     );
 };

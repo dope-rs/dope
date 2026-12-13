@@ -1,4 +1,3 @@
-pub mod raw;
 mod sealed;
 
 pub use sealed::state::State;

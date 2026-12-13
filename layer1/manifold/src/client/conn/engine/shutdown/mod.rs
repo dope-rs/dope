@@ -16,20 +16,17 @@ use crate::{
         close::{LocalOrigin, Reason},
         conn::engine::{
             self, liveness,
-            ops::{
-                close::{Finalize, sealed::close_entry},
-                fail,
-            },
+            ops::close::{Finalize, sealed::close_entry},
         },
         side::{self, mode::Mode, registry},
     },
-    network::conn::{oneshot, pool::recv::storage::tail},
+    network::conn::{oneshot, pool::recv::storage::Row},
     network::wire,
 };
 
 pub(in crate::client) mod state;
 
-fn settle<'d, I: data::raw::StableOwner<'d> + 'd, ID: Identity + 'd>(
+fn settle<'d, I: data::StableOwner<'d> + 'd, ID: Identity + 'd>(
     registry: &registry::Table<'d, I, ID>,
     done: oneshot::Progress<side::Ticket<'d, ID>>,
 ) {
@@ -41,6 +38,9 @@ fn settle<'d, I: data::raw::StableOwner<'d> + 'd, ID: Identity + 'd>(
     }
 }
 
+type Instance<'w, 'd, ID, N, S, E, X, F> =
+    engine::Machine<'w, 'd, engine::Bundle<ID, N, S, E, X, F>>;
+
 pub(crate) trait Drain<'d> {
     fn stop(self: pin::Pin<&mut Self>);
     fn drain(
@@ -51,13 +51,11 @@ pub(crate) trait Drain<'d> {
 }
 
 impl<'w, 'd, ID: Identity + 'd, A, S, E, F> Drain<'d>
-    for engine::Machine<'w, 'd, ID, A, S, E, side::Disabled, F>
+    for Instance<'w, 'd, ID, A, S, E, side::Disabled, F>
 where
     A: app::Application<'w, 'd, E::Wire, ID>,
-    A::Failure: fail::Fail<'w, 'd, E::Wire, ID, A, S, E::Transport>,
-    S: attempt::Retire<'d, E::Transport, ID>,
-    S::Error: attempt::Report<'w, 'd, E::Wire, ID, A, S::Receipt>,
-    S::Mode: Finalize<'w, 'd, E::Wire, ID, A, S, E::Transport>,
+    S: attempt::Retire<'d, E::Transport, ID>
+        + Finalize<'w, 'd, engine::Bundle<ID, A, S, E, side::Disabled, F>>,
     E: env::Spec,
     E::Wire: wire::Spec + 'd,
 {
@@ -93,17 +91,19 @@ where
     }
 }
 
-impl<'w, 'd, ID: Identity + 'd, A, S, E, I, F> Drain<'d>
-    for engine::Machine<'w, 'd, ID, A, S, E, side::Enabled<&registry::Table<'d, I, ID>>, F>
+impl<'r, 'w, 'd, ID: Identity + 'd, A, S, E, I, F> Drain<'d>
+    for Instance<'w, 'd, ID, A, S, E, side::Enabled<&'r registry::Table<'d, I, ID>>, F>
 where
     A: app::Application<'w, 'd, E::Wire, ID>,
-    A::Failure: fail::Fail<'w, 'd, E::Wire, ID, A, S, E::Transport>,
-    S: attempt::Retire<'d, E::Transport, ID>,
-    S::Error: attempt::Report<'w, 'd, E::Wire, ID, A, S::Receipt>,
-    S::Mode: Finalize<'w, 'd, E::Wire, ID, A, S, E::Transport>,
+    S: attempt::Retire<'d, E::Transport, ID>
+        + Finalize<
+            'w,
+            'd,
+            engine::Bundle<ID, A, S, E, side::Enabled<&'r registry::Table<'d, I, ID>>, F>,
+        >,
     E: env::Spec,
     E::Wire: wire::Spec + 'd,
-    I: data::raw::StableOwner<'d> + 'd,
+    I: data::StableOwner<'d> + 'd,
 {
     fn stop(self: pin::Pin<&mut Self>) {
         let target = self.as_ref().get_ref().drive.target();
@@ -167,7 +167,7 @@ where
 }
 
 fn retire<'w, 'd: 'w, ID, N, S, E, X, F>(
-    machine: pin::Pin<&mut engine::Machine<'w, 'd, ID, N, S, E, X, F>>,
+    machine: pin::Pin<&mut Instance<'w, 'd, ID, N, S, E, X, F>>,
     lane: indices::SlotIndex,
     turn: schedule::Turn<'_, 'd>,
     driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
@@ -176,17 +176,13 @@ fn retire<'w, 'd: 'w, ID, N, S, E, X, F>(
     E: env::Spec,
     E::Wire: wire::Spec + 'd,
     N: app::Application<'w, 'd, E::Wire, ID>,
-    N::Failure: fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>,
-    S: attempt::Retire<'d, E::Transport, ID>,
-    S::Error: attempt::Report<'w, 'd, E::Wire, ID, N, S::Receipt>,
-    S::Mode: Finalize<'w, 'd, E::Wire, ID, N, S, E::Transport>,
+    S: attempt::Retire<'d, E::Transport, ID> + Finalize<'w, 'd, engine::Bundle<ID, N, S, E, X, F>>,
     X: Mode<'d, ID> + liveness::Schedule<'d, ID, <E::Transport as Transport>::Prepared>,
 {
     let this = machine.project();
-    let pool = &mut *this.peers.links.pool;
-    let keys = pool.keys;
+    let pool = &mut this.peers.links.pool;
     let (slab, io) = pool.parts();
-    let Some((resident, recv)) = tail::Slot::at(slab, keys, lane) else {
+    let Some((resident, recv)) = Row::at(slab, lane) else {
         return;
     };
     drop(close_entry::<true, _, _, _, _, _, _>(

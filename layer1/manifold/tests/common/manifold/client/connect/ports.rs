@@ -5,16 +5,13 @@ use std::{cell::Cell, rc::Rc};
 
 use dope_core::driver::{self, route::KeyTag};
 use dope_manifold::{
-    app::receive::{self, limits::Retention},
     client::{
         app::{self, connect::Full, failure::Observed, request, resume},
         close, conn, deadline, session,
     },
-    network::{
-        conn::egress::{self, pair},
-        wire::{Identity, receive::Chunk},
-    },
+    network::{conn::egress, wire::Identity},
 };
+use dope_net::link::egress::data::pair;
 use dope_test::harness::signals::Gate;
 use o3::{base::cell::region, buffer::storage, mem::slot};
 
@@ -77,19 +74,7 @@ impl<'w, 'd: 'w> app::Application<'w, 'd, Identity> for Case<App> {
     }
 }
 
-impl<'w, 'd: 'w> app::Owned<'w, 'd, Identity> for Case<App> {
-    const RETENTION: Retention = Retention::NONE;
-
-    fn chunk(
-        &mut self,
-        _: conn::Id<'d, KeyTag<0>>,
-        chunk: Chunk<'w, 'd, Identity, crate::common::Open>,
-        _: &mut region::Token<region::Identity<'d>>,
-    ) -> Result<(), receive::Failure> {
-        drop(chunk);
-        Ok(())
-    }
-}
+impl client::Discard for App {}
 
 impl<'w, 'd: 'w> app::Requests<'w, 'd, Identity> for Case<App> {
     fn drain(

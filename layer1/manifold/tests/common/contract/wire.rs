@@ -22,63 +22,44 @@ use {
     },
     dope_test::{
         alloc::Tracker,
-        harness::signals::{Gate, Progress as _},
+        harness::signals::{LocalGateRef, Progress as _},
     },
-    o3::{buffer::bytes::TryRetain, mem::slot},
-    std::{
-        array::IntoIter, cell::Cell, convert::Infallible, iter::Enumerate, mem::MaybeUninit,
-        pin::Pin, rc::Rc, task::Poll,
+    o3::{
+        buffer::bytes::TryRetain,
+        mem::{self, slot},
     },
+    std::{convert::Infallible, pin::Pin, ptr, task::Poll},
 };
 
-pub struct Output<'body, const N: usize, const COPY: bool, const REJECT: bool> {
-    pub inputs: Enumerate<IntoIter<NonEmpty<&'body [u8]>, N>>,
-    pub expected: [&'body [u8]; N],
-    pub returned: Gate,
-    pub retired: Gate,
-    pub cause: Rc<Cell<Option<u8>>>,
+pub struct Output<'a, 'body, const COPY: bool, const REJECT: bool> {
+    pub inputs: &'a [NonEmpty<&'body [u8]>],
+    pub returned: LocalGateRef<'a>,
+    pub retired: LocalGateRef<'a>,
+    pub failed: LocalGateRef<'a>,
 }
 
-impl<const N: usize, const COPY: bool, const REJECT: bool> failure::Errors<failure::Terminal>
-    for Output<'_, N, COPY, REJECT>
+pub struct Wire<const COPY: bool, const REJECT: bool>;
+
+impl<const COPY: bool, const REJECT: bool> failure::Errors<failure::Terminal>
+    for Wire<COPY, REJECT>
 {
-    type Error<'d>
-        = u8
-    where
-        Self: 'd;
+    type Error<'d> = u8;
 }
 
-impl<'body: 'w, 'w, 'd: 'w, ID: Identity + 'w, const N: usize, const COPY: bool, const REJECT: bool>
-    open::Runtime<'w, 'd, Output<'body, N, COPY, REJECT>, ID> for ()
+impl<'w, 'd: 'w, ID: Identity + 'w, const COPY: bool, const REJECT: bool>
+    open::Runtime<'w, 'd, Wire<COPY, REJECT>, ID> for ()
 {
-    fn try_open(
-        &mut self,
-    ) -> Result<Option<((), Buffer<8>)>, open::Error<'w, Output<'body, N, COPY, REJECT>>> {
+    fn try_open(&mut self) -> Result<Option<((), Buffer<8>)>, open::Error<'w, Wire<COPY, REJECT>>> {
         Ok(Some(((), Buffer::default())))
     }
 }
 
-impl<const N: usize, const COPY: bool, const REJECT: bool> wire::Spec
-    for Output<'_, N, COPY, REJECT>
-{
-    type Connection<'d, ID: Identity + 'd>
-        = ()
-    where
-        Self: 'd;
+impl<const COPY: bool, const REJECT: bool> wire::Spec for Wire<COPY, REJECT> {
+    type Connection<'d, ID: Identity + 'd> = ();
     type Storage<ID: Identity> = ();
-    type Binding<'d, ID: Identity + 'd>
-        = ()
-    where
-        Self: 'd;
-    type Runtime<'w, 'd, ID: Identity + 'w>
-        = ()
-    where
-        Self: 'w,
-        'd: 'w;
-    type SendStorage<'d>
-        = Buffer<8>
-    where
-        Self: 'd;
+    type Binding<'d, ID: Identity + 'd> = ();
+    type Runtime<'w, 'd: 'w, ID: Identity + 'w> = ();
+    type SendStorage<'d> = Buffer<8>;
     type OpenFailure = failure::Never;
     type TerminalFailure = failure::Possible;
     type Bootstrap = ();
@@ -104,18 +85,17 @@ impl<const N: usize, const COPY: bool, const REJECT: bool> wire::Spec
             }
             Ok(())
         };
-        let activity = measured.finish();
-        assert_eq!((activity.allocations, activity.deallocations), (0, 0));
+        assert_eq!(measured.finish(), Default::default());
         Poll::Ready(result)
     }
 }
 
-impl<'body: 'd, 'w, 'd: 'w, ID: Identity, const N: usize, const COPY: bool, const REJECT: bool>
-    handler::Application<'w, 'd, ID> for Output<'body, N, COPY, REJECT>
+impl<'body: 'd, 'w, 'd: 'w, ID: Identity, const COPY: bool, const REJECT: bool>
+    handler::Application<'w, 'd, ID> for Output<'_, 'body, COPY, REJECT>
 {
     type Conn = ();
     type Build = Infallible;
-    type Wire = Self;
+    type Wire = Wire<COPY, REJECT>;
     type Native = crate::common::Fixed;
     type WireFailure = Self;
     type Activity = ();
@@ -141,9 +121,9 @@ impl<'body: 'd, 'w, 'd: 'w, ID: Identity, const N: usize, const COPY: bool, cons
         'w: 'call,
     {
         assert_eq!(input.as_ref(), b"x");
-        for (index, body) in self.get_mut().inputs.by_ref() {
-            let mut place = MaybeUninit::uninit();
-            let value = slot::Vacant::new(&mut place).insert((body, index));
+        for (index, &body) in self.inputs.iter().enumerate() {
+            let mut place = mem::raw::Storage::new(());
+            let value = place.insert((body, index));
             assert!(conn.try_send(value, driver).is_ok());
         }
         if COPY && !REJECT {
@@ -155,45 +135,35 @@ impl<'body: 'd, 'w, 'd: 'w, ID: Identity, const N: usize, const COPY: bool, cons
     fn released(
         self: Pin<&mut Self>,
         _: conn::Id<'d, ID>,
-        owner: slot::Occupied<'_, &'body [u8]>,
+        owner: slot::Occupied<'_, Self::Egress>,
         index: usize,
         cause: handler::Disposition,
     ) {
         assert_eq!(index, self.returned.hits() as usize);
-        let expected = self.expected[index];
-        let bytes = *owner;
-        assert_eq!(
-            (bytes.as_ptr(), bytes.len()),
-            (expected.as_ptr(), expected.len())
-        );
-        assert!(
-            cause
-                == if REJECT {
-                    handler::Disposition::Closed
-                } else {
-                    handler::Disposition::Sent
-                }
-        );
+        assert!(ptr::eq(*owner, *self.inputs[index].as_inner()));
+        match cause {
+            handler::Disposition::Closed => assert!(REJECT),
+            handler::Disposition::Sent => assert!(!REJECT),
+        }
         self.returned.hit();
     }
 }
 
-impl<'body: 'd, 'w, 'd: 'w, ID: Identity, const N: usize, const COPY: bool, const REJECT: bool>
-    events::Closing<'w, 'd, ID, Self> for Output<'body, N, COPY, REJECT>
+impl<'body: 'd, 'w, 'd: 'w, ID: Identity, const COPY: bool, const REJECT: bool>
+    events::Closing<'w, 'd, ID, Self> for Output<'_, 'body, COPY, REJECT>
 {
     fn closing(self: Pin<&mut Self>, _: &mut (), end: events::End<'_, 'd, ID>) {
         if let events::End::Retired(_) = end {
-            assert_eq!(self.returned.hits() as usize, N);
+            assert_eq!(self.returned.hits() as usize, self.inputs.len());
             self.retired.hit();
         }
     }
 }
 
-impl<'body: 'd, 'w, 'd: 'w, ID: Identity, const N: usize, const COPY: bool, const REJECT: bool>
-    failures::Policy<'w, 'd, Output<'body, N, COPY, REJECT>, ID>
-    for Output<'body, N, COPY, REJECT>
+impl<'body: 'd, 'w, 'd: 'w, ID: Identity, const COPY: bool, const REJECT: bool>
+    failures::Policy<'w, 'd, Self, ID> for Output<'_, 'body, COPY, REJECT>
 {
-    fn open_failed(_: Pin<&mut Self>, cause: failures::Open<'w, Self>) {
+    fn open_failed(_: Pin<&mut Self>, cause: failures::Open<'w, Wire<COPY, REJECT>>) {
         if let failures::Open::Wire(cause) = cause {
             cause.eliminate()
         }
@@ -203,10 +173,9 @@ impl<'body: 'd, 'w, 'd: 'w, ID: Identity, const N: usize, const COPY: bool, cons
         app: Pin<&mut Self>,
         _: &mut (),
         _: crate::common::Context<'_, 'w, 'd, ID, Self>,
-        cause: terminal::Error<'w, Self>,
+        cause: terminal::Error<'w, Wire<COPY, REJECT>>,
     ) {
         assert_eq!(cause.into_parts(), (7, None));
-        assert!(REJECT);
-        assert_eq!(app.cause.replace(Some(7)), None);
+        app.failed.hit();
     }
 }

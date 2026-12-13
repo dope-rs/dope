@@ -5,14 +5,15 @@ use dope::manifold::network::wire;
 use dope::manifold::network::wire::receive::mode;
 use dope::manifold::network::wire::{failure, open, receive};
 use dope::net::tcp::Tcp;
-use dope_core::{
-    driver::route::{Identity, KeyTag},
-    executor::task::{Fiber, Task, context, context::PollResult},
+use dope_core::driver::{
+    route::{Identity, KeyTag},
+    schedule::app::PollResult,
 };
 use dope_fiber::net::{
     Io,
     client::{Connect, ConnectError},
 };
+use dope_fiber::task::{Fiber, Task, context};
 
 #[derive(Debug)]
 pub struct Error<'d>(pub &'d str);

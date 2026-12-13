@@ -4,7 +4,7 @@ use dope_core::driver::schedule::clock;
 use o3::base::cell::region;
 
 use crate::{
-    network::client::work::WorkGraph,
+    client::conn::engine::ops::work::WorkGraph,
     service::{self, health},
 };
 

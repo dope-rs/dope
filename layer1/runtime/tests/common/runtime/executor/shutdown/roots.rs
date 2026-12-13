@@ -1,43 +1,22 @@
-use std::{cell::Cell, rc::Rc, task};
+use std::{cell::Cell, task};
 
 use dope_core::executor::root;
 
-pub struct Dropped {
-    pub dropped: Rc<Cell<bool>>,
-    pub valid: Rc<Cell<bool>>,
-}
+pub struct Dropped<'a>(pub &'a Cell<bool>, pub task::Poll<bool>);
 
-impl Drop for Dropped {
+impl Drop for Dropped<'_> {
     fn drop(&mut self) {
-        self.dropped.set(true);
+        assert!(!self.0.replace(true));
     }
 }
 
-impl<'d> root::Root<'d> for Dropped {
-    type Output = ();
-
-    fn poll(ctx: root::Context<'_, 'd, Self>) -> task::Poll<Self::Output> {
-        let (root, _, _, _) = ctx.into_parts();
-        let this = root.as_ref().get_ref();
-        this.valid.set(this.valid.get() && !this.dropped.get());
-        task::Poll::Pending
-    }
-}
-
-pub struct ReadyDrop(pub Rc<Cell<bool>>);
-
-impl Drop for ReadyDrop {
-    fn drop(&mut self) {
-        self.0.set(true);
-    }
-}
-
-impl<'d> root::Root<'d> for ReadyDrop {
+impl<'d> root::Root<'d> for Dropped<'_> {
     type Output = bool;
 
     fn poll(ctx: root::Context<'_, 'd, Self>) -> task::Poll<Self::Output> {
         let (root, _, _, _) = ctx.into_parts();
-        task::Poll::Ready(!root.as_ref().get_ref().0.get())
+        assert!(!root.0.get(), "root is alive whenever polled");
+        root.1
     }
 }
 

@@ -1,3 +1,4 @@
+use dope_core::executor::root::Runner as _;
 use dope_core::executor::session::PROPAGATE;
 use o3::base::num::Epoch;
 pub mod common;
@@ -17,60 +18,47 @@ use common::{
     scenario::Runtime,
 };
 use dope_core::{
-    dope_sys::io::socket::msg::source,
     driver::route::KeyTag,
     io::datagram::{
         GsoError,
-        raw::Payload,
+        payload::Payload,
         source::{Segmented, Source},
     },
 };
 use dope_manifold::network::datagram::{self, plan, plan::Config, send};
 use dope_test::{
-    fibers,
-    harness::{
-        Executor,
-        peer::udp,
-        signals::{Gate, Progress as _},
-    },
+    harness::{Executor, peer::udp, signals::Gate},
     reclaim::Events,
+    turn,
 };
 use o3::{buffer::bytes::bounded, mem::Rejected};
 
 #[test]
 fn admission_keeps_owner() {
-    let total = if datagram::GSO_LIMITS.is_some() {
-        63_500
-    } else {
-        1_500
-    };
-    run_case::<send::Plain>(total, NonZero::new(1000), Ipv4Addr::LOCALHOST, Ok);
-}
-
-#[test]
-fn keeps_selected_source() {
-    for (total, size) in [(777, None), (2500, NonZero::new(1000))] {
-        if size.is_some() && datagram::GSO_LIMITS.is_none() {
-            break;
-        }
-        run_case::<send::Sourced<Segmented>>(total, size, Ipv4Addr::UNSPECIFIED, |peer| {
-            Source::try_new((Ipv4Addr::LOCALHOST, 0).into(), peer)
-        });
+    let local = (Ipv4Addr::LOCALHOST, 0).into();
+    let peer = udp::Socket::bind(local).expect("UDP peer");
+    peer.nonblock(true);
+    let addr = peer.local_addr().expect("bound peer");
+    let size = NonZero::new(1000);
+    let gso = datagram::GSO_LIMITS.is_some();
+    let total = if gso { 63_500 } else { 1_500 };
+    run_case::<send::Plain>(&peer, addr, total, size, Ipv4Addr::LOCALHOST);
+    let source = Source::try_new(local, addr).expect("selected datagram source");
+    run_case::<send::Sourced<Segmented>>(&peer, source, 777, None, Ipv4Addr::UNSPECIFIED);
+    if gso {
+        run_case::<send::Sourced<Segmented>>(&peer, source, 2500, size, Ipv4Addr::UNSPECIFIED);
     }
 }
 
 fn run_case<M: send::Segmented>(
+    peer: &udp::Socket<'_>,
+    address: M::Address,
     total: usize,
     size: Option<NonZero<u16>>,
     bind: Ipv4Addr,
-    address: impl FnOnce(SocketAddr) -> Result<M::Address, source::Error>,
 ) where
     M::Address: Copy + Unpin,
 {
-    let peer = udp::Socket::bind((Ipv4Addr::LOCALHOST, 0).into()).expect("UDP peer");
-    peer.nonblock(true);
-    let address =
-        address(peer.local_addr().expect("bound peer")).expect("selected datagram source");
     let want = Pattern(total).bytes();
     let payload = want.clone();
     let (payload, size) = match size {
@@ -98,7 +86,7 @@ fn run_case<M: send::Segmented>(
     });
 
     let queued = Gate::new();
-    let received = Gate::new();
+    let received = Cell::new(false);
     let errors = Cell::new(Vec::new());
     let timeout = Duration::from_secs(2);
     let runtime = Runtime::quic::<4096, 2048>();
@@ -114,7 +102,7 @@ fn run_case<M: send::Segmented>(
                 (bind, 0).into(),
                 senders::State::<M> {
                     queued: queued.clone(),
-                    received: received.clone(),
+                    received: &received,
                     pending: Some((payload, retry, address)),
                     errors: &errors,
                 },
@@ -123,16 +111,16 @@ fn run_case<M: send::Segmented>(
             .expect("sender bind");
             let origin = SocketAddr::from((Ipv4Addr::LOCALHOST, sender.local_addr().port()));
             let outcome = PROPAGATE.run(session, sender, timeout, |app| {
-                let progress = fibers::TEST.try_wait(app, &queued, 1);
+                let progress = turn::TEST.try_wait(app, &queued, 1);
                 assert_eq!(errors.take(), []);
                 progress.expect("queue admission");
                 let mut buffer = [0; 2048];
                 for segment in want.chunks(size.map_or(total, |size| usize::from(size.get()))) {
                     let (len, source, _) = app
-                        .drive(
+                        .run_turns(
                             timeout,
                             group::Read {
-                                socket: &peer,
+                                socket: peer,
                                 bytes: &mut buffer,
                                 credits: NonZero::<usize>::MAX,
                             },
@@ -147,5 +135,5 @@ fn run_case<M: send::Segmented>(
             outcome.expect("application teardown");
         })
         .expect("native lifecycle");
-    assert_eq!(received.hits(), 0, "send-only endpoint received a packet");
+    assert!(!received.get(), "send-only endpoint received a packet");
 }

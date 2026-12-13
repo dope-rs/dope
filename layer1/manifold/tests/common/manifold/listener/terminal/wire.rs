@@ -1,9 +1,11 @@
 use dope_core::driver::receive::Target;
+use dope_manifold::network::conn::pool::send::{Complete, Output};
+use dope_manifold::network::listener::{conn, handler::events};
 use {
     crate::common::Buffer,
     dope_core::{
         dope_sys::io::socket::addr,
-        driver::{route::Identity, schedule::ready::task::owner},
+        driver::{route::Identity, schedule::ready::node::owner},
     },
     dope_manifold::{
         app::receive::Failure,
@@ -15,7 +17,7 @@ use {
         },
     },
     dope_test::harness::{observe::VecCellExt as _, signals::Gate},
-    o3::buffer::write::{Sink as _, consume},
+    o3::buffer::write::{Sink as _, consume::scope},
     std::{cell::Cell, option, rc::Rc, task::Poll},
 };
 
@@ -28,6 +30,8 @@ pub enum Fault {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
+    Empty,
+    Finish(scope::Error),
     Peer(addr::Error),
     Chunk(Vec<u8>),
     Deferred(Vec<u8>),
@@ -81,34 +85,28 @@ pub struct Probe {
     mode: Mode,
     pub(crate) eof: Cell<usize>,
     pub(crate) chunk: Gate,
-    pub(crate) events: Rc<Cell<Vec<Event>>>,
-    pub(crate) writes: Cell<Vec<Result<(), consume::Error>>>,
-    pub(crate) admissions: Cell<Vec<Control>>,
+    pub(crate) close: Gate,
+    pub(crate) retired: Gate,
+    pub(crate) events: Cell<Vec<Event>>,
+    pub(crate) writes: Cell<usize>,
 }
 
 impl Probe {
-    pub fn new(events: Rc<Cell<Vec<Event>>>, mode: Mode) -> Self {
-        Self {
+    pub fn new(mode: Mode) -> Rc<Self> {
+        Rc::new(Self {
             mode,
             eof: Cell::new(0),
             chunk: Gate::new(),
-            events,
-            writes: Cell::new(Vec::new()),
-            admissions: Cell::new(Vec::new()),
-        }
+            close: Gate::new(),
+            retired: Gate::new(),
+            events: Cell::default(),
+            writes: Cell::new(0),
+        })
     }
 
-    pub fn check(&self) {
-        let writes = self.writes.take();
-        assert!(
-            writes.iter().all(Result::is_ok),
-            "wire buffer writes: {:?}",
-            writes
-        );
-        assert!(
-            !self.admissions.take().contains(&Control::Fail),
-            "a failed closing operation cannot obtain another admission"
-        );
+    fn write(&self, store: &mut Buffer<64>, bytes: &[u8]) {
+        assert_eq!(store.bytes.write_slice(bytes), Ok(()));
+        self.writes.set(self.writes.get() + 1);
     }
 
     pub(crate) fn observe_eof(&self) {
@@ -121,6 +119,22 @@ impl Probe {
 
     pub(crate) fn observe(&self, event: Event) {
         self.events.push(event);
+    }
+
+    pub(crate) fn end<ID: Identity>(&self, end: events::End<'_, '_, ID>) {
+        match end {
+            events::End::Closing { .. } => {
+                self.observe(Event::Close);
+                self.close.hit();
+            }
+            events::End::Retired(conn) => {
+                if let Some(conn::Failure::Application(cause)) = conn.failure() {
+                    self.observe(Event::Application(*cause));
+                }
+                self.observe(Event::Retired);
+                self.retired.hit();
+            }
+        }
     }
 }
 
@@ -142,6 +156,20 @@ pub struct Wire {
 }
 
 impl Wire {
+    fn prepare(&mut self, store: &mut Buffer<64>) -> Control {
+        if !self.terminal_control {
+            return Control::None;
+        }
+        let control = self.probe.mode.control();
+        if control != Control::Stall {
+            self.probe.write(store, b"!");
+            self.terminal_control = false;
+            self.terminal_inflight = true;
+            self.probe.observe(Event::ControlPrepared);
+        }
+        control
+    }
+
     fn sent(&mut self, store: &Buffer<64>) {
         if self.terminal_inflight && store.bytes.is_empty() {
             self.terminal_inflight = false;
@@ -216,7 +244,7 @@ impl receive::Policy<Wire> for Ingress {
     {
         let bytes = bytes.into();
         wire.receive(end);
-        Some(receive::Chunk::from_raw(bytes))
+        Some(bytes)
     }
 }
 
@@ -278,37 +306,25 @@ impl wire::Spec for Wire {
     {
         let limit = store.bytes.available();
         for part in input.take(limit) {
-            wire.probe
-                .writes
-                .push(store.bytes.write_slice(part.bytes()));
+            wire.probe.write(store, part.bytes());
         }
         Poll::Ready(Ok(()))
     }
 
     fn after_send<'a, 'turn, 'w, 'd, ID: Identity + 'w>(
         wire: &mut Self::Connection<'w, ID>,
-        done: send::Complete<'a, Self::SendStorage<'w>>,
+        mut done: Complete<'a, Self::SendStorage<'w>>,
         _: terminal::Send<'turn, 'd, terminal::Error<'w, Self>, impl Target<'d>>,
     ) -> (
         Option<terminal::Failed<'turn>>,
         send::Availability,
-        Option<send::raw::Output<'a, Self::SendStorage<'w>>>,
+        Option<Output<'a, Self::SendStorage<'w>>>,
     )
     where
         Self: 'w,
     {
-        use send::Store as _;
-        let store = Buffer::consume(done);
-        wire.sent(store);
-        (
-            None,
-            send::Availability::Unchanged,
-            // SAFETY: this projects the full output of the store from the completion.
-            store
-                .view()
-                .nonempty()
-                .map(|view| unsafe { send::raw::Output::new(view) }),
-        )
+        wire.sent(done.get_mut());
+        (None, send::Availability::Unchanged, done.output())
     }
 
     fn settle_send<'w, ID: Identity + 'w>(
@@ -320,7 +336,7 @@ impl wire::Spec for Wire {
         Self: 'w,
     {
         if end.is_some() {
-            wire.probe.admissions.push(wire.probe.mode.control());
+            assert!(wire.probe.mode.control() != Control::Fail);
         }
         wire.sent(store);
         (Poll::Ready(()), send::Availability::Unchanged)
@@ -333,12 +349,7 @@ impl wire::Spec for Wire {
     where
         Self: 'w,
     {
-        if wire.terminal_control && wire.probe.mode.control() != Control::Stall {
-            wire.probe.writes.push(store.bytes.write_slice(b"!"));
-            wire.terminal_control = false;
-            wire.terminal_inflight = true;
-            wire.probe.observe(Event::ControlPrepared);
-        }
+        wire.prepare(store);
         Poll::Ready(Ok(()))
     }
 
@@ -350,16 +361,10 @@ impl wire::Spec for Wire {
     where
         Self: 'w,
     {
-        if wire.terminal_control && wire.probe.mode.control() != Control::Stall {
-            wire.probe.writes.push(store.bytes.write_slice(b"!"));
-            wire.terminal_control = false;
-            wire.terminal_inflight = true;
-            wire.probe.observe(Event::ControlPrepared);
-            if wire.probe.mode.control() == Control::Fail {
-                match end {
-                    Some(end) => end.fail(Fault::Closing),
-                    None => wire.probe.observe(Event::MissingAdmission),
-                }
+        if wire.prepare(store) == Control::Fail {
+            match end {
+                Some(end) => end.fail(Fault::Closing),
+                None => wire.probe.observe(Event::MissingAdmission),
             }
         }
         Poll::Ready(())

@@ -1,3 +1,4 @@
+use crate::common::manifold::listener::awaken;
 use std::mem::MaybeUninit;
 use {
     dope_core::driver::{self, Seed, route::Identity},
@@ -60,14 +61,14 @@ impl App {
         let body = storage::Shared::<resident::State<'_>>::from(&BODY[..]);
         let measure = Tracker::begin();
         let mut backing = MaybeUninit::uninit();
-        let result = match write::raw::Turn::try_admit::<false>(&mut conn, driver, &mut backing) {
+        let result = match write::Turn::try_admit::<false>(&mut conn, driver, &mut backing) {
             Ok(mut output) => {
                 let mut prefix = output.get_mut().header();
                 *state = State::Done;
                 assert!(prefix.write_byte(b'R').is_ok());
                 assert!(
-                    write::raw::Staged::try_publish(
-                        write::raw::Turn::stage(output, body),
+                    write::Staged::try_publish(
+                        write::Turn::stage(output, body),
                         (),
                         write::End::Close
                     )
@@ -114,8 +115,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App {
         _: &mut State,
         conn: crate::common::Context<'_, 'w, 'd, ID, Self>,
     ) -> Outcome {
-        conn.control().wake_target().wake();
-        Outcome::Continue
+        awaken(conn.control().wake_target())
     }
 
     fn close_gate(

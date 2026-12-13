@@ -1,89 +1,81 @@
-use dope_fiber::reply::usage::Usage;
 use dope_fiber::reply::{
-    self, layout, order,
-    raw::Receiver,
+    layout::Layout,
+    order,
     recv::{Accepted, attach},
+    store::{Arena, LaneIndex, Pending, Push, Receiver},
+    usage::Usage,
 };
-use o3::base::cell::{brand, region};
+use o3::{
+    base::cell::region,
+    depot::{arena::slab::Vacancy, queue::pool::fair::credit::Receipt},
+};
 use std::array;
 use std::mem::{self, MaybeUninit};
 
 pub mod common;
-use common::storage::replies::support::{Counted, Drops, capacity};
+use common::storage::replies::support::{Counted, Drops, Setup, capacity};
 
 #[test]
 fn admission_is_atomic() {
     const COMMANDS: usize = 257;
     const CAPACITY: usize = COMMANDS + 4;
-    let layout = layout::Layout::bounded(capacity(3, CAPACITY, CAPACITY, CAPACITY, CAPACITY))
-        .expect("reply layout");
     region::Seed::scope(&mut (), |seed, ()| {
-        let (_, (mut token, mut issue)) = brand::Identity::claim(seed);
-        let arena = reply::raw::Storage::<(), Usage>::try_new(layout, token.proof())
-            .expect("reply storage")
-            .try_arena::<(), usize>()
-            .expect("reply arena");
-        let first = arena
-            .try_lane(reply::raw::LaneIndex::ZERO)
-            .expect("first lane");
-        let second = arena
-            .try_lane(reply::raw::LaneIndex::new::<1>())
-            .expect("second lane");
-        let third = arena
-            .try_lane(reply::raw::LaneIndex::new::<2>())
-            .expect("third lane");
+        let layout =
+            Layout::bounded(capacity(3, CAPACITY, CAPACITY, CAPACITY, CAPACITY)).expect("layout");
+        let (mut token, mut issue, arena, queues) = Setup::try_pair(seed, layout).expect("pair");
+        let first = arena.try_lane(LaneIndex::ZERO).expect("first lane");
+        let second = arena.try_lane(LaneIndex::new::<1>()).expect("second lane");
+        let third = arena.try_lane(LaneIndex::new::<2>()).expect("third lane");
         first.activate();
         third.activate();
-        {
-            assert!(matches!(
-                first.reserve::<{ COMMANDS + 2 }>(&mut issue),
-                Err(attach::Error::Oversized { requested, capacity })
-                    if requested.get() == COMMANDS + 3 && capacity.get() == COMMANDS + 2
-            ));
-        }
+        assert!(matches!(
+            first.reserve::<{ COMMANDS + 2 }>(&mut issue),
+            Err(attach::Error::Oversized { requested, capacity })
+                if requested.get() == COMMANDS + 3 && capacity.get() == COMMANDS + 2
+        ));
         let held = array::from_fn::<_, 2, _>(|_| {
-            Receiver::try_new(second, &mut token, &mut issue, [Accepted::Unit], 20)
+            second
+                .try_register(&mut token, &mut issue, [Accepted::Unit], (20, None))
                 .expect("held reply")
         });
-        {
-            assert!(matches!(
-                first.reserve::<{ COMMANDS + 1 }>(&mut issue),
-                Err(attach::Error::Capacity { .. })
-            ));
-        }
+        assert!(matches!(
+            first.reserve::<{ COMMANDS + 1 }>(&mut issue),
+            Err(attach::Error::Capacity { .. })
+        ));
         assert_eq!(arena.inflight().get(), 2);
-        assert_eq!(
-            reply::raw::Push::new(first, &mut token).front(),
-            order::Front::Empty
-        );
-        let mut output = MaybeUninit::uninit();
-        let group = first
+        assert_eq!(Push::new(first, &mut token).front(), order::Front::Empty);
+        let mut group = Pending::new();
+        first
             .reserve::<COMMANDS>(&mut issue)
             .expect("group")
-            .publish(
+            .publish_into(
                 &mut token,
-                &mut output,
+                &mut group,
                 (array::from_fn(|i| i + 11).into(), [Accepted::Unit]),
                 (COMMANDS + 11, [Accepted::Unit], None),
             );
         assert_eq!(arena.inflight().get(), COMMANDS + 3);
+        let mut ready = arena.try_ready(&mut issue).expect("vacant reply");
         for _ in 0..2 {
-            let selected = arena.pick_active(&mut token).expect("reserved lane");
-            assert!(selected.admission().is_ok());
+            let (selected, _permit) = ready
+                .select(&queues)
+                .expect("request credit")
+                .expect("reserved lane");
+            assert_eq!(LaneIndex::from(selected.key().index()), third.index());
+            assert!(third.admission().is_ok());
+            ready = selected.cancel();
         }
         for tag in 11..=COMMANDS + 11 {
             assert_eq!(first.front_tag(&token).copied(), Some(tag));
-            reply::raw::Push::new(first, &mut token).complete();
+            Push::new(first, &mut token).complete();
         }
-        assert_eq!(
-            reply::raw::Push::new(first, &mut token).front(),
-            order::Front::Empty
-        );
-        let other = Receiver::try_new(third, &mut token, &mut issue, [Accepted::Unit], 21)
+        assert_eq!(Push::new(first, &mut token).front(), order::Front::Empty);
+        let other = third
+            .try_register(&mut token, &mut issue, [Accepted::Unit], (21, None))
             .expect("reserved lane");
         assert_eq!(arena.inflight().get(), CAPACITY);
-        assert!(arena.pick_active(&mut token).is_none());
-        Receiver::retire_group(group);
+        assert!(matches!(arena.try_ready(&mut issue), Err(Vacancy::Full)));
+        group.retire_group();
         for reply in held {
             reply.retire();
         }
@@ -94,47 +86,42 @@ fn admission_is_atomic() {
 #[test]
 fn rejection_returns_owners() {
     let drops = Drops::new();
-    let layout = layout::Layout::bounded(capacity(1, 4, 4, 4, 4)).expect("reply layout");
     region::Seed::scope(&mut (), |seed, ()| {
-        let (_, (mut token, mut issue)) = brand::Identity::claim(seed);
-        let arena = reply::raw::Storage::<(), Usage>::try_new(layout, token.proof())
-            .expect("reply storage")
-            .try_arena::<(), Counted<'_>>()
+        let Setup(mut token, mut issue, seed) = Setup::new(seed);
+        let layout = Layout::bounded(capacity(1, 4, 4, 4, 4)).expect("layout");
+        let arena = Arena::<(), Usage, (), Counted<'_>>::try_new(layout, &issue, seed)
             .expect("reply arena");
-        let lane = arena.try_lane(reply::raw::LaneIndex::ZERO).expect("lane");
-        let held = Receiver::try_new(
-            lane,
-            &mut token,
-            &mut issue,
-            [Accepted::Unit],
-            Counted::data(&drops),
-        )
-        .expect("held reply");
-        let [first, second] = array::from_fn::<_, 2, _>(|_| Counted::data(&drops));
+        let lane = arena.try_lane(LaneIndex::ZERO).expect("lane");
+        let held = lane
+            .try_register(
+                &mut token,
+                &mut issue,
+                [Accepted::Unit],
+                (Counted::data(&drops), None),
+            )
+            .expect("held reply");
+        let commands = array::from_fn::<_, 2, _>(|_| Counted::data(&drops));
         let tag = Counted::data(&drops);
-        {
-            assert!(matches!(
-                lane.reserve::<3>(&mut issue),
-                Err(attach::Error::Full { .. })
-            ));
-        }
+        assert!(matches!(
+            lane.reserve::<3>(&mut issue),
+            Err(attach::Error::Full { .. })
+        ));
         assert_eq!(arena.inflight().get(), 1);
         assert_eq!(drops.count(), 0);
         let mut output = MaybeUninit::uninit();
         let group = lane.reserve::<2>(&mut issue).expect("group retry").publish(
             &mut token,
             &mut output,
-            ([first, second].into(), [Accepted::Unit]),
+            (commands.into(), [Accepted::Unit]),
             (tag, [Accepted::Unit], None),
         );
-        let (terminal, commands) = Receiver::split(group);
+        let (terminal, commands) = Receipt::split(group);
         assert_eq!(lane.depth(&token).get(), 4);
         assert_eq!(arena.inflight().get(), 4);
         assert_eq!(drops.count(), 0);
-        for reply in commands {
-            reply.retire();
+        for reply in commands.into_iter().chain([terminal]) {
+            Receiver::<&Arena<'_, (), Usage, (), Counted<'_>>>::from(reply).retire();
         }
-        terminal.retire();
         held.retire();
     });
     assert_eq!(drops.count(), 4);
@@ -143,29 +130,32 @@ fn rejection_returns_owners() {
 #[test]
 fn reuse_abandoned_credit() {
     region::Seed::scope(&mut (), |seed, ()| {
-        let (_, (mut token, mut issue)) = brand::Identity::claim(seed);
-        let [held, arena] = [1, 3].map(|n| {
-            let layout = layout::Layout::bounded(capacity(1, n, n, n, n)).expect("reply layout");
-            Counted::try_arena(layout, token.proof()).expect("reply arena")
-        });
-        let [occupied, lane] =
-            [&held, &arena].map(|arena| arena.try_lane(reply::raw::LaneIndex::ZERO).expect("lane"));
+        let Setup(mut token, mut issue, seed) = Setup::new(seed);
+        let (held, seed) = seed.split();
+        let [one, three] =
+            [1, 3].map(|n| Layout::bounded(capacity(1, n, n, n, n)).expect("layout"));
+        let held = Arena::<(), Usage>::try_new(one, &issue, held).expect("single reply");
+        let arena = Arena::<(), Usage, (), (), false, 1, _>::try_new(three, &issue, seed)
+            .expect("reply arena");
+        let occupied = held.try_lane(LaneIndex::ZERO).expect("occupied lane");
+        let lane = arena.try_lane(LaneIndex::ZERO).expect("reply lane");
         occupied.activate();
         mem::forget(occupied.reserve::<0>(&mut issue).expect("single slot"));
-        assert!(held.pick_active(&mut token).is_none());
+        assert!(matches!(held.try_ready(&mut issue), Err(Vacancy::Full)));
         drop(lane.reserve::<2>(&mut issue).expect("group"));
         assert_eq!(arena.inflight().get(), 0);
         assert_eq!(lane.depth(&token).get(), 0);
-        let mut output = MaybeUninit::uninit();
+        let mut output = Pending::new();
         let group = lane
             .reserve::<2>(&mut issue)
             .expect("full capacity restored");
-        Receiver::retire_group(group.publish(
+        group.publish_into(
             &mut token,
             &mut output,
             ([(); 2].into(), [Accepted::Unit]),
             ((), [Accepted::Unit], None),
-        ));
+        );
+        output.retire_group();
         assert!(
             matches!(occupied.reserve::<0>(&mut issue), Err(attach::Error::Full { len, capacity })
             if len.get() == 0 && capacity.get() == 1)
@@ -175,48 +165,31 @@ fn reuse_abandoned_credit() {
 
 #[test]
 fn skip_full_queue() {
-    use dope_fiber::reply::recv::groups::raw::Registration;
-    use o3::depot::{queue::pool::fair, raw::Proof};
-
-    let layout = layout::Layout::bounded(capacity(3, 3, 3, 3, 3)).expect("reply layout");
     region::Seed::scope(&mut (), |seed, ()| {
-        let (_, (mut token, mut issue)) = brand::Identity::claim(seed);
-        let arena = reply::raw::Storage::<(), Usage>::try_new(layout, token.proof())
-            .expect("reply storage")
-            .try_arena::<(), usize>()
-            .expect("reply arena");
-        let plan = fair::Plan::new(3, 3).expect("queue plan");
-        let queue = fair::Lanes::<()>::try_new(plan, &token).expect("request queues");
-        let bind = |index| queue.bind(index).expect("request queue");
-        let _held = bind(0).reserve().expect("fill first queue");
-        let [left, right] = [
-            reply::raw::LaneIndex::ZERO,
-            reply::raw::LaneIndex::new::<2>(),
-        ]
-        .map(|index| arena.try_lane(index).expect("reply lane"));
+        let layout = Layout::bounded(capacity(3, 3, 3, 3, 3)).expect("layout");
+        let (mut token, mut issue, arena, queue) =
+            Setup::try_pair::<usize>(seed, layout).expect("pair");
+        let first = arena.try_key(LaneIndex::ZERO).expect("first lane");
+        let _held = queue.binding(first).reserve().expect("fill first queue");
+        let left = arena.lane(first);
+        let right = arena.try_lane(LaneIndex::new::<2>()).expect("right lane");
         left.activate();
         right.activate();
         drop(right.reserve::<0>(&mut issue).expect("reply credit"));
-        let ready = Registration::try_new(&arena, &mut issue).expect("vacant reply");
-        // SAFETY: the two layouts above use the same three lanes.
-        let pair = unsafe { Proof::new((ready, &queue)) };
-        let (next, slot) = Registration::select(pair)
-            .expect("queue")
-            .expect("second lane");
+        let ready = arena.try_ready(&mut issue).expect("vacant reply");
+        let (next, slot) = ready.select(&queue).expect("queue").expect("second lane");
         assert_eq!(arena.inflight().get(), 0);
         let reply = next.register(&mut token, [Accepted::Unit], (7, None));
         slot.insert::<false, 0>(&mut token, ());
         assert_eq!(left.depth(&token).get(), 0);
         assert_eq!(right.front_tag(&token), Some(&7));
         assert_eq!(arena.inflight().get(), 1);
-        reply::raw::Push::new(right, &mut token).complete();
+        Push::new(right, &mut token).complete();
         assert!(reply.retire_in(&mut token).is_some());
         assert_eq!(arena.inflight().get(), 0);
-        let ready = Registration::try_new(&arena, &mut issue).expect("vacant reply");
-        // SAFETY: the arena and its paired request queues keep the same lane extent.
-        let pair = unsafe { Proof::new((ready, &queue)) };
+        let ready = arena.try_ready(&mut issue).expect("vacant reply");
         assert!(matches!(
-            Registration::select(pair),
+            ready.select(&queue),
             Err(o3::mem::credit::fair::Cause::Exhausted {
                 required: 1,
                 available: 0,

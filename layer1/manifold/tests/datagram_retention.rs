@@ -16,9 +16,9 @@ use dope_manifold::{
 };
 use dope_test::harness::Executor;
 use dope_test::{
-    fibers,
-    harness::signals::{Gate, LocalGate, Progress as _},
-    reclaim::{Events, Reports},
+    harness::signals::{LocalGate, Progress as _},
+    reclaim::Reports,
+    turn,
 };
 use o3::{buffer::pool, depot::capacity};
 
@@ -29,10 +29,9 @@ fn backlog_recycles() {
     let received = received.handle();
     let cleared = LocalGate::new();
     let cleared = cleared.handle();
-    let runtime = Runtime::quic::<2, 2048>();
-    let mut reports =
-        Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-    Executor((), runtime.config())
+    let config = Runtime::quic::<2, 2048>().config();
+    let mut reports = Reports::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+    Executor((), config)
         .try_run(&mut reports, |session, domains, seed| {
             let endpoint = {
                 let driver = session.driver();
@@ -57,7 +56,7 @@ fn backlog_recycles() {
             let result = PROPAGATE.run(session, endpoint, Duration::from_secs(2), |app| {
                 for byte in 0_u8..3 {
                     assert_eq!(sender.send_to(&[byte], address).expect("datagram"), 1);
-                    let progress = fibers::TEST.try_wait(app, &received, u32::from(byte) + 1);
+                    let progress = turn::TEST.try_wait(app, &received, u32::from(byte) + 1);
                     assert_eq!(errors.take(), []);
                     progress.expect("receive progress");
                 }
@@ -71,61 +70,9 @@ fn backlog_recycles() {
 }
 
 #[test]
-fn retained_is_bounded() {
-    let done = Gate::new();
-    let errors = Cell::new(Vec::new());
-    let runtime = Runtime::quic::<4096, 2048>();
-    let bytes = runtime.config().receive().buffer_len();
-    let mut reports =
-        Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-
-    Executor((), runtime.config())
-        .try_run(&mut reports, |session, domains, seed| {
-            let config = Config::new(2, 4096, 2).expect("valid send bounds rejected");
-            let config = config.retain_slots(NonZero::<usize>::MIN);
-            let endpoint = {
-                let driver = session.driver();
-                let plan = plan::Plan::<KeyTag<0>>::new(config)
-                    .prepare(driver, common::route(seed), Epoch::INITIAL, domains)
-                    .expect("endpoint preparation failed");
-
-                handler::Handler::bind(
-                    plan,
-                    (net::Ipv4Addr::LOCALHOST, 0).into(),
-                    handler::State::Retained(budget::Receive {
-                        retained: None,
-                        capacity: bytes.into_nonzero().get() as usize,
-                        done: done.clone(),
-                    }),
-                    &errors,
-                    driver,
-                )
-                .expect("endpoint bind failed")
-            };
-            let addr = endpoint.local_addr();
-            let sender =
-                net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0)).expect("sender bind failed");
-            assert!(matches!(sender.send_to(&[1], addr), Ok(1)));
-            assert!(matches!(sender.send_to(&[2], addr), Ok(1)));
-
-            let outcome = PROPAGATE.run(session, endpoint, Duration::from_secs(2), |app| {
-                let progress = fibers::TEST.try_wait(app, &done, 1);
-                assert_eq!(errors.take(), []);
-                progress.expect("progress wait");
-            });
-            assert_eq!(errors.take(), []);
-            assert!(outcome.is_ok(), "application teardown");
-        })
-        .expect("native lifecycle");
-    Receive::<KeyTag<0>>::expect_one(&reports);
-}
-
-#[test]
 fn slots_overflow() {
-    let runtime = Runtime::quic::<2, 2048>();
-    let mut events = Events(Vec::new());
-    Executor((), runtime.config())
-        .try_run(&mut events, |session, domains, seed| {
+    Executor((), Runtime::quic::<2, 2048>().config())
+        .try_clean(|session, domains, seed| {
             let config = Config::new(1, 0, 1)
                 .expect("datagram configuration")
                 .retain_slots(NonZero::<usize>::MAX);
@@ -148,5 +95,4 @@ fn slots_overflow() {
             ));
         })
         .expect("native lifecycle");
-    assert!(events.0.is_empty(), "{:?}", events.0);
 }

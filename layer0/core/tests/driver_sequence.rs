@@ -1,11 +1,15 @@
 use dope_core::driver::settings;
-use std::{collections::HashSet, num::NonZero};
+use std::{
+    collections::HashSet,
+    hash::{BuildHasherDefault, DefaultHasher},
+    num::NonZero,
+};
 
-use dope_core::driver::{Binding, schedule::ready::task::owner};
+use dope_core::driver::{Binding, schedule::ready::node::owner};
 use dope_test::harness::Executor;
 
 pub mod common;
-use common::rt::profile;
+use dope_test::setup::profile;
 
 #[test]
 fn interleaves_issuance() {
@@ -16,7 +20,8 @@ fn interleaves_issuance() {
     .try_clean(|core, _: &mut (), _| {
         let driver = core.driver().driver_ref();
         let binding = Binding::new(driver.timer(), owner::Capacity::new(NonZero::<u32>::MIN));
-        let mut issued = HashSet::new();
+        let mut issued =
+            HashSet::with_capacity_and_hasher(33, BuildHasherDefault::<DefaultHasher>::new());
         for _ in 0..3 {
             assert!(issued.insert(driver.try_next_id().expect("singleton")));
             let first = binding.sequence();

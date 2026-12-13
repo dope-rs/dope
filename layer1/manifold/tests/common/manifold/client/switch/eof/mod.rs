@@ -2,7 +2,7 @@ use crate::common::manifold::client::Case;
 use dope_manifold::app::{Maintain, Park};
 use dope_manifold::client::{Destination, app::SendEvents};
 use dope_manifold::network::conn::egress::metadata::Queue;
-use std::{cell::Cell, ops::ControlFlow, rc::Rc};
+use std::{cell::Cell, ops::ControlFlow, rc::Rc, task::Poll};
 
 use dope_core::driver::{
     self,
@@ -264,7 +264,7 @@ impl<'w, 'd: 'w> session::Parser<'w, 'd, Identity> for Case<Eof<'d>> {
             }));
         }
         self.state.stages.commit.hit();
-        *target = response::raw::Pending::Ready(());
+        *target = response::Pending::Value(Poll::Ready(()), ());
         Ok(true)
     }
 }
@@ -283,16 +283,14 @@ impl<'w, 'd: 'w> app::Connected<'w, 'd, Identity> for Case<Eof<'d>> {
         _: Queue<'_, 'd, Self::Send>,
         _: &mut driver::Local<'d>,
     ) {
-        let (_, _, _, ready) = active.into_parts();
-        if self.state.target.get() != Some(ready) {
-            self.audit.faults.record(Switch(Error::TargetMismatch));
-        }
+        self.audit
+            .connected(self.state.target.get(), active.ready());
     }
 }
 
 impl<'d> response::Resume<'d, Case<Eof<'d>>, (), KeyTag<0>> for () {
     fn resume<A: work::Admission>(
-        pending: response::raw::Ready<'_, Self>,
+        pending: response::Ready<'_, Self>,
         app: &mut Case<Eof<'d>>,
         _: &mut (),
         _: conn::Id<'d, KeyTag<0>>,

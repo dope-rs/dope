@@ -1,4 +1,4 @@
-use std::{net, ops, os::fd};
+use std::{net, num::NonZero, ops, os::fd};
 
 use dope_core::{
     Backend, Errno,
@@ -7,7 +7,7 @@ use dope_core::{
 use dope_runtime::process::control::Control;
 use fd::AsFd as _;
 
-use crate::harness::{GUARD, peer, peer::scripts};
+use crate::harness::{GUARD, peer, peer::scripts, sealed::request};
 
 /// A borrowing view of one scoped UDP peer.
 #[must_use = "call finish or stop to observe the script outcome"]
@@ -48,6 +48,12 @@ impl<T> Script<'_, T> {
     }
 }
 
+#[derive(Debug)]
+pub enum MtuError {
+    Syscall(Errno),
+    Invalid(i32),
+}
+
 pub struct Socket<'a>(peer::Socket<'a>);
 
 impl<'a> Socket<'a> {
@@ -67,6 +73,14 @@ impl<'a> Socket<'a> {
             None,
             control.and(Some(GUARD)),
         ))
+    }
+
+    pub fn loop_mtu(&self) -> Result<NonZero<u32>, MtuError> {
+        let mtu = request::loop_mtu(self.as_fd()).map_err(MtuError::Syscall)?;
+        u32::try_from(mtu)
+            .ok()
+            .and_then(NonZero::new)
+            .ok_or(MtuError::Invalid(mtu))
     }
 
     pub fn recv(&self, output: &mut [u8]) -> Result<usize, peer::Error> {

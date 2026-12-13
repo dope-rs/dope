@@ -31,13 +31,9 @@ impl Cleanup {
         Self { fd, failure, maps }
     }
 
-    pub(in crate::reactor::ring) fn retry(
-        self,
-        mut report: impl FnMut(Unmap),
-    ) -> Result<Cause, Self> {
+    pub(in crate::reactor::ring) fn retry(self) -> Result<Cause, Self> {
         let Self { fd, failure, maps } = self;
-        let (maps, cause) = maps.recover().into_parts();
-        report(cause);
+        let (maps, _) = maps.recover().into_parts();
         match maps.try_close() {
             Ok(()) => Ok(failure),
             Err(maps) => Err(Self { fd, failure, maps }),
@@ -55,11 +51,8 @@ impl memory::Cleanup<Cause> for Cleanup {
         self.maps.failure()
     }
 
-    fn try_close<'p>(
-        state: Occupied<'p, Self>,
-        report: impl FnMut(Unmap),
-    ) -> Result<Cause, Occupied<'p, Self>> {
+    fn try_close<'p>(state: Occupied<'p, Self>) -> Result<Cause, Occupied<'p, Self>> {
         let (state, slot) = state.take();
-        state.retry(report).map_err(|state| slot.insert(state))
+        state.retry().map_err(|state| slot.insert(state))
     }
 }

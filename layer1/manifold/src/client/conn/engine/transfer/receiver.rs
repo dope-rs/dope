@@ -3,6 +3,7 @@ use crate::client::conn::engine::ops::close::{gate, sealed::close_entry};
 use crate::client::session::Observation as _;
 use dope_core::dope_sys::io::reactor::event::Report;
 
+use crate::client::conn::engine::Bundle;
 use crate::{
     app::{env, receive},
     client::{
@@ -12,13 +13,7 @@ use crate::{
         close::Reason,
         conn::{
             self, claim,
-            engine::{
-                self,
-                drive::policy::finish,
-                liveness,
-                ops::{close, fail},
-                transfer::send,
-            },
+            engine::{self, drive::policy::finish, liveness, ops::close, transfer::send},
         },
         side::mode,
     },
@@ -29,6 +24,8 @@ use crate::{
                 self,
                 recv::{delivery, storage::queue::Ops as _},
             },
+            setup::Native as _,
+            slot::types::Access as _,
         },
         wire::{
             self,
@@ -64,7 +61,7 @@ pub(in crate::client::conn::engine) fn read<
     X,
     F,
 >(
-    state: &mut engine::State<'w, 'd, ID, N, S, E, X, F>,
+    state: &mut engine::State<'w, 'd, Bundle<ID, N, S, E, X, F>>,
     target: ready::Target<'d>,
     (mut resident, mut recv): engine::Selected<'a, 'w, 'd, ID, N, E::Wire>,
     (bytes, receipt, arm): Delivery<'bytes, 'w, 'd, ID, N, E::Wire>,
@@ -78,18 +75,16 @@ pub(in crate::client::conn::engine) fn read<
     N: app::Application<'w, 'd, E::Wire, ID>,
     <<E::Wire as wire::Spec>::Receive as Policy<E::Wire>>::Credit:
         delivery::Ownership<E::Wire, engine::RecvStore<E::Wire>>,
-    N::Requests: send::Policy<'w, 'd, E::Wire, ID, N>,
-    N::Failure: fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>,
+    N::Requests: send::Policy<'w, 'd, Bundle<ID, N, S, E, X, F>>,
     S: attempt::Retire<'d, E::Transport, ID>,
-    S::Error: attempt::Report<'w, 'd, E::Wire, ID, N, S::Receipt>,
-    S::Mode: close::Finalize<'w, 'd, E::Wire, ID, N, S, E::Transport>,
+    S: close::Finalize<'w, 'd, Bundle<ID, N, S, E, X, F>>,
     X: mode::Mode<'d, ID>
         + liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
     F: failures::Source<N>,
     F::Sink: end::Sink<'w, 'd, E::Wire, ID>,
 {
     let key = recv.rearm.key();
-    let flow = &resident.get().control.engine.recv;
+    let flow = &resident.get().0.fields().engine.recv;
     let paused = flow.is_paused();
     let cancel = flow.has_cancel();
     let done = 'receive: {
@@ -113,7 +108,8 @@ pub(in crate::client::conn::engine) fn read<
             };
             break 'receive Err(event::Disposition::Parked(parked));
         }
-        let conn = &mut **resident.get_mut();
+        let conn = resident.get_mut();
+        let (control, (local, phase)) = conn;
         let mut output = MaybeUninit::uninit();
         let (input, receipt) = match delivery::read_native::<
             ID,
@@ -123,7 +119,7 @@ pub(in crate::client::conn::engine) fn read<
             <<E::Wire as wire::Spec>::Receive as Policy<E::Wire>>::Credit,
             _,
         >(
-            &mut conn.control,
+            control,
             &mut recv,
             bytes,
             receipt,
@@ -134,14 +130,15 @@ pub(in crate::client::conn::engine) fn read<
             Ok((input, receipt)) => (input.into_inner(), receipt),
             Err(cause) => break 'receive Err(cause),
         };
-        conn.state.record_recv(driver.driver_ref().clock().now());
-        let Some(active) = conn.state.phase.as_mut().filter(|_phase| {
-            !matches!(
-                conn.state.closing.state.get(),
+        let Some(active) = phase.as_mut().and_then(|active| {
+            active.last_recv = turn.clock().now();
+            (!matches!(
+                local.closing.state.get(),
                 Some(packed) if matches!(
                     packed.phase, conn::ClosePhase::Finalized | conn::ClosePhase::Claimed,
                 ),
-            )
+            ))
+            .then_some(active)
         }) else {
             drop(input);
             drop(receipt);
@@ -149,7 +146,7 @@ pub(in crate::client::conn::engine) fn read<
         };
         let queued = recv.storage.has_queued();
         let id = conn::Id::from_key(key);
-        let ready = conn.control.io().wake_target();
+        let ready = control.0.wake_target();
         let receipt =
             match <<E::Wire as wire::Spec>::Receive as Policy<E::Wire>>::Publication::OBSERVE {
                 Some(observe) => observe.publish(receipt),
@@ -166,9 +163,9 @@ pub(in crate::client::conn::engine) fn read<
         let result = <N::Continuation as Mode<'w, 'd, E::Wire, N, ID>>::receive::<FRESH>(
             (&mut state.app, &state.ingress, &mut active.conn),
             (
-                &mut conn.control,
-                &mut conn.state.closing,
-                &mut conn.state.work,
+                control,
+                &mut local.closing,
+                &mut local.work,
                 &mut recv.rearm,
                 io.pending.bound(key),
                 queued,
@@ -179,16 +176,16 @@ pub(in crate::client::conn::engine) fn read<
             Destination {
                 id,
                 ready,
-                pool: &io.egress.lanes.pool,
+                queue: io.egress.lanes.queue(key),
             },
             driver.context(),
         );
         let done = match result {
             Err(error) => receive::Outcome::Failed(error),
-            Ok(()) if conn.state.closing.is_closing() => receive::Outcome::CloseAfter,
+            Ok(()) if local.closing.is_closing() => receive::Outcome::CloseAfter,
             Ok(()) => receive::Outcome::Continue,
         };
-        let urgency = gate::take_urgency(&mut conn.control, &mut conn.state.closing);
+        let urgency = gate::take_urgency(control, &mut local.closing);
         if let Some(reason) = after_app(
             state,
             target,
@@ -217,7 +214,7 @@ pub(in crate::client::conn::engine) fn read<
 }
 
 pub(in crate::client::conn::engine) fn after_app<'w, 'd: 'w, ID, N, S, E, X, F>(
-    state: &mut engine::State<'w, 'd, ID, N, S, E, X, F>,
+    state: &mut engine::State<'w, 'd, Bundle<ID, N, S, E, X, F>>,
     target: ready::Target<'d>,
     (conn, key): (&mut engine::Slot<'w, 'd, ID, N, E::Wire>, pool::Key<'d, ID>),
     (urgency, outcome, queued): (claim::Urgency, &receive::Outcome, bool),
@@ -230,11 +227,9 @@ where
     E: env::Spec,
     E::Wire: wire::Spec + 'd,
     N: app::Application<'w, 'd, E::Wire, ID>,
-    N::Requests: send::Policy<'w, 'd, E::Wire, ID, N>,
-    N::Failure: fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>,
+    N::Requests: send::Policy<'w, 'd, Bundle<ID, N, S, E, X, F>>,
     S: attempt::Retire<'d, E::Transport, ID>,
-    S::Error: attempt::Report<'w, 'd, E::Wire, ID, N, S::Receipt>,
-    S::Mode: close::Finalize<'w, 'd, E::Wire, ID, N, S, E::Transport>,
+    S: close::Finalize<'w, 'd, Bundle<ID, N, S, E, X, F>>,
     X: mode::Mode<'d, ID>
         + liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
 {

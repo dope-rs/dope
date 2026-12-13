@@ -9,12 +9,11 @@ use dope_core::{
             self,
             clock::{self, watchdog},
         },
-        settings,
     },
     executor,
 };
 use o3::base::time::Positive;
-use std::{convert::Infallible, mem, ops::ControlFlow, pin};
+use std::{cell::Cell, convert::Infallible, mem, ops::ControlFlow, pin};
 
 #[derive(Clone, Copy)]
 pub struct Config {
@@ -43,7 +42,7 @@ pub struct Watchdog<'d, ID: Identity> {
     route: timer::Timer<'d, ID>,
     kernel: watchdog::Timer<'d>,
     period: Positive,
-    next: Option<clock::Deadline<'d>>,
+    next: Cell<Option<clock::Deadline<'d>>>,
 }
 
 impl<'d, ID: Identity> Watchdog<'d, ID> {
@@ -62,7 +61,7 @@ impl<'d, ID: Identity> Watchdog<'d, ID> {
             route,
             kernel,
             period,
-            next: Some(next),
+            next: Cell::new(Some(next)),
         })
     }
 }
@@ -79,38 +78,30 @@ const _: () = {
     );
 };
 
-impl<'d, ID: Identity> executor::raw::Layout<'d> for Watchdog<'d, ID> {
+impl<'d, ID: Identity> executor::Observer<'d> for Watchdog<'d, ID> {
     type Scope = Infallible;
-    type ParkPlan = ();
-}
 
-// SAFETY: the pinned timer registration and kernel timer remain owned by the
-// exact installed application through shutdown and finalization.
-unsafe impl<'d, ID: Identity> executor::raw::App<'d> for Watchdog<'d, ID> {
-    const ROUTES: settings::Routes = settings::Routes::singleton::<ID>();
-    const DISPATCH_ROUTES: settings::Routes = settings::Routes::EMPTY;
-    const WAKE_ROUTES: settings::Routes = Self::ROUTES;
+    const WAKE: Option<route::Id> = Some(ID::ID);
+    const WATCHDOG: bool = true;
 
-    fn install(app: pin::Pin<&mut Self>, _: life::Install<'_, 'd>) {
-        let this = app.project();
-        if let Some(deadline) = *this.next {
-            this.route.as_ref().arm(deadline);
+    fn installed(app: executor::Stage<'_, 'd, Self, true>) {
+        let app = app.inspect();
+        if let Some(deadline) = app.next.get() {
+            app.route.arm(deadline);
         }
     }
 
-    fn shutdown(
-        app: pin::Pin<&mut Self>,
+    fn stopping(
+        app: pin::Pin<&Self>,
         _: schedule::Turn<'_, 'd>,
         _: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) {
-        let this = app.project();
-        this.route.as_ref().cancel();
-        *this.next = None;
+        app.route.cancel();
+        app.next.set(None);
     }
 
-    fn finish(
+    fn finished(
         app: pin::Pin<&mut Self>,
-        _: life::Install<'_, 'd>,
         finish: &mut finish::Finish<'_, 'd, impl Report<Event = crate::Reported>>,
     ) {
         if let Err(cause) = app.project().kernel.try_disarm(finish) {
@@ -118,44 +109,43 @@ unsafe impl<'d, ID: Identity> executor::raw::App<'d> for Watchdog<'d, ID> {
         }
     }
 
-    fn progress<const STOP: bool>(
+    fn waiting<const STOP: bool>(
         app: pin::Pin<&Self>,
         _: executor::raw::Progress<'_, '_, 'd>,
         state: Option<&mut schedule::Waits<'d>>,
     ) -> ControlFlow<()> {
         if let Some(waits) = state
-            && let Some(deadline) = *app.project_ref().next
+            && let Some(deadline) = app.next.get()
         {
             waits.until(deadline);
         }
         ControlFlow::Continue(())
     }
 
-    unsafe fn activate<'app, 'driver, 'turn>(
-        app: pin::Pin<&'app mut Self>,
-        _: route::Erased<'d, kind::Any>,
-        _: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) -> ControlFlow<()>
-    where
-        'd: 'driver + 'turn,
-    {
-        let this = app.project();
-        let Some(deadline) = this.next else {
-            return ControlFlow::Break(());
-        };
-        let now = driver.context().driver_ref().clock().now();
-        if this.route.as_ref().poll(now).is_pending() {
+    fn activated(
+        app: pin::Pin<&Self>,
+        target: route::Erased<'d, kind::Any>,
+        turn: schedule::Turn<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
+    ) -> ControlFlow<()> {
+        if app.next.get().is_none() {
             return ControlFlow::Break(());
         }
-        this.kernel.refresh();
-        let next = now.clamp_add(*this.period);
+        let now = turn.clock().now();
+        if app.route.poll(now).is_pending() {
+            return ControlFlow::Break(());
+        }
+        if app.kernel.try_refresh(driver, target).is_err() {
+            app.next.set(None);
+            return ControlFlow::Break(());
+        }
+        let next = now.clamp_add(app.period);
         if next <= now {
-            *this.next = None;
+            app.next.set(None);
             return ControlFlow::Break(());
         }
-        *deadline = next;
-        this.route.as_ref().arm(next);
+        app.next.set(Some(next));
+        app.route.arm(next);
         ControlFlow::Break(())
     }
 }

@@ -40,21 +40,32 @@ impl Flow {
 
 pub(in crate::network::listener) fn current<'w, 'd: 'w, ID, W, B, K, const OPEN: bool>(
     sending: &Status<'_, 'w, 'd, ID, W, OPEN, impl Native<'d>>,
-    send: &state::Send<'d, B, K>,
+    send: &state::Send<'d, ID, B, K>,
     pending: egress::Pending,
 ) -> Flow
 where
     ID: Identity + 'w,
     W: wire::Spec + 'w + 'd,
-    B: data::raw::Payload<'d>,
+    B: data::Payload<'d>,
     K: Copy,
+{
+    classify(sending, &send.state, pending)
+}
+
+pub(in crate::network::listener) fn classify<'w, 'd: 'w, ID, W, B, K, const OPEN: bool>(
+    sending: &Status<'_, 'w, 'd, ID, W, OPEN, impl Native<'d>>,
+    state: &State<'d, ID, B, K>,
+    pending: egress::Pending,
+) -> Flow
+where
+    ID: Identity + 'w,
+    W: wire::Spec + 'w + 'd,
 {
     if sending.is_inflight() {
         return Flow::Inflight;
     }
-    match &send.state {
+    match state {
         State::Idle | State::Failed(_) => idle(sending, pending),
-        State::Sent { .. } => Flow::Done,
         State::Direct(direct) => match &direct.progress {
             Err(_) => Flow::Held,
             Ok(active) if active.sent.is_empty() => Flow::Done,

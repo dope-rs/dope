@@ -91,13 +91,7 @@ impl Failure {
         ) -> (Result<P, Occupied<'p, C>>, C::Error) {
             assert!(state.primary() == *primary);
             let failure = state.failure();
-            let mut reports = 0;
-            let result = C::try_close(state, |reported| {
-                assert!(reported == failure);
-                reports += 1;
-            });
-            assert_eq!(reports, 1);
-            (result, failure)
+            (C::try_close(state), failure)
         }
         let (next, first) = attempt(state, &primary);
         let next = match next {

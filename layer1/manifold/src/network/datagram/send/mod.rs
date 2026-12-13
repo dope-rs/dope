@@ -1,20 +1,20 @@
-use dope_core::dope_sys::io::reactor::event::kind::Send;
+use dope_core::dope_sys::io::{reactor::event::kind::Send, socket::msg};
 use std::{borrow::Borrow, marker, mem, net};
 
 use dope_core::{
     Errno,
     driver::{
         result,
-        route::{self, Identity, indices},
+        route::{self, Identity},
     },
-    io::{datagram, datagram::source, socket::msg, transfer},
+    io::{datagram, datagram::source, transfer},
 };
 use o3::{
     buffer::{bytes::bounded, pool},
     mem::slot,
 };
 
-use crate::network::datagram::{RejectCause, Tag};
+use crate::network::datagram::{Key, RejectCause, Tag};
 
 pub(super) mod flights;
 pub mod owners;
@@ -121,19 +121,19 @@ const _: () = assert!(
 );
 
 const _: () = {
-    assert!(mem::size_of::<Outcome>() == 8);
+    assert!(size_of::<Outcome>() == if cfg!(target_os = "macos") { 24 } else { 8 });
 };
 
 pub struct Plain;
 pub struct Sourced<G = ()>(marker::PhantomData<fn() -> G>);
-#[non_exhaustive]
-pub struct Routed;
+pub struct Routed<'d, ID: Identity>(marker::PhantomData<Key<'d, ID>>);
 
 pub trait Mode: Sealed {
     type Queued;
+    type Selector;
     type Flight;
 
-    fn prepare(control: Self::Queued) -> Self::Flight;
+    fn prepare(control: Self::Queued) -> (Self::Selector, Self::Flight);
     fn attach<'a>(control: &'a mut Self::Flight, message: msg::Builder<'a>) -> msg::Builder<'a>;
 
     fn failed(_: Self::Flight, error: Errno) -> Outcome {
@@ -142,17 +142,18 @@ pub trait Mode: Sealed {
 }
 
 /// Destinations that preserve optional segmentation through queue admission.
-pub trait Segmented: Mode {
+pub trait Segmented: Mode<Selector = ()> {
     type Address: Borrow<net::SocketAddr>;
     fn control(address: Self::Address, segment: Option<datagram::GsoSegment>) -> Self::Queued;
 }
 
 impl Mode for Plain {
     type Queued = Option<datagram::GsoSegment>;
+    type Selector = ();
     type Flight = Option<datagram::GsoControl>;
 
-    fn prepare(control: Self::Queued) -> Self::Flight {
-        control.map(datagram::GsoControl::new)
+    fn prepare(control: Self::Queued) -> ((), Self::Flight) {
+        ((), control.map(datagram::GsoControl::new))
     }
 
     fn failed(control: Self::Flight, error: Errno) -> Outcome {
@@ -173,12 +174,13 @@ impl Mode for Plain {
     }
 }
 
-impl Mode for Routed {
-    type Queued = indices::SlotIndex;
-    type Flight = indices::SlotIndex;
+impl<'d, ID: Identity> Mode for Routed<'d, ID> {
+    type Queued = Key<'d, ID>;
+    type Selector = Self::Queued;
+    type Flight = ();
 
-    fn prepare(control: Self::Queued) -> Self::Flight {
-        control
+    fn prepare(key: Self::Queued) -> (Self::Selector, ()) {
+        (key, ())
     }
 
     fn attach<'a>(_: &'a mut Self::Flight, message: msg::Builder<'a>) -> msg::Builder<'a> {
@@ -188,10 +190,11 @@ impl Mode for Routed {
 
 impl Mode for Sourced {
     type Queued = source::Control;
+    type Selector = ();
     type Flight = source::Control;
 
-    fn prepare(control: Self::Queued) -> Self::Flight {
-        control
+    fn prepare(control: Self::Queued) -> ((), Self::Flight) {
+        ((), control)
     }
 
     fn attach<'a>(
@@ -205,10 +208,11 @@ impl Mode for Sourced {
 
 impl Mode for Sourced<source::Segmented> {
     type Queued = (source::Control, Option<datagram::GsoSegment>);
+    type Selector = ();
     type Flight = source::Segmented;
 
-    fn prepare((source, segment): Self::Queued) -> Self::Flight {
-        source::Segmented::new(source, segment)
+    fn prepare((source, segment): Self::Queued) -> ((), Self::Flight) {
+        ((), source::Segmented::new(source, segment))
     }
 
     fn failed(control: Self::Flight, error: Errno) -> Outcome {
@@ -244,7 +248,7 @@ impl Segmented for Sourced<source::Segmented> {
 }
 
 impl Sealed for Plain {}
-impl Sealed for Routed {}
+impl<ID: Identity> Sealed for Routed<'_, ID> {}
 impl Sealed for Sourced {}
 impl Sealed for Sourced<source::Segmented> {}
 

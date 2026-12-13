@@ -6,22 +6,19 @@ use dope_core::{
         self, life,
         route::{self, Identity, kind},
         schedule::{self, clock},
-        settings,
     },
-    executor,
+    executor::{self, session::Permit},
     topology::lending,
 };
-use std::{convert::Infallible, mem, ops::ControlFlow, pin, time};
+use std::{cell::Cell, convert::Infallible, mem, ops::ControlFlow, pin, time};
 
 const PERIOD: time::Duration = time::Duration::from_secs(1);
 
 /// A generation-safe, cadence-preserving one-second timer route.
-#[pin_project::pin_project]
 pub struct Interval<'d, ID: Identity> {
-    #[pin]
     route: timer::Timer<'d, ID>,
-    cadence: Cadence<'d>,
-    tick: Tick,
+    cadence: Cell<Cadence<'d>>,
+    tick: Cell<Tick>,
 }
 
 #[derive(Clone, Copy)]
@@ -44,14 +41,13 @@ pub struct Control<'step, 'd, ID: Identity>
 where
     'd: 'step,
 {
-    inner: pin::Pin<&'step mut Interval<'d, ID>>,
+    inner: pin::Pin<&'step Interval<'d, ID>>,
 }
 
 impl<ID: Identity> Control<'_, '_, ID> {
     /// Consumes the coalesced tick recorded by the latest activation.
     pub fn take_tick(&mut self) -> Tick {
-        let tick = self.inner.as_mut().project().tick;
-        mem::replace(tick, Tick::Empty)
+        self.inner.tick.replace(Tick::Empty)
     }
 }
 
@@ -59,8 +55,8 @@ impl<'d, ID: Identity> Interval<'d, ID> {
     pub fn every_second(driver: &mut driver::Local<'d>) -> Result<Self, creation::Error> {
         Ok(Self {
             route: timer::Timer::new(driver)?,
-            cadence: Cadence::Starting,
-            tick: Tick::Empty,
+            cadence: Cell::new(Cadence::Starting),
+            tick: Cell::new(Tick::Empty),
         })
     }
 
@@ -78,105 +74,94 @@ impl<'d, ID: Identity> Interval<'d, ID> {
 
 const _: () = assert!(mem::size_of::<Tick>() == 1);
 
-// SAFETY: Control only consumes a coalesced tick and keeps the owner pinned.
-unsafe impl<'d, ID: Identity> control::raw::Project<'d> for Interval<'d, ID> {
+impl<'d, ID: Identity> control::Project<'d> for Interval<'d, ID> {
     type View<'step>
         = Control<'step, 'd, ID>
     where
         Self: 'step,
         'd: 'step;
 
-    unsafe fn root<'step>(owner: pin::Pin<&'step mut Self>) -> Self::View<'step>
+    fn project<'step>(owner: control::Loan<'step, 'd, Self>) -> Self::View<'step>
     where
         'd: 'step,
     {
-        Control { inner: owner }
+        Control {
+            inner: owner.inspect(),
+        }
     }
 }
 
-impl<'d, ID: Identity> executor::raw::Layout<'d> for Interval<'d, ID> {
+impl<'d, ID: Identity> executor::Observer<'d> for Interval<'d, ID> {
     type Scope = Infallible;
-    type ParkPlan = ();
-}
 
-// SAFETY: Registration owns all timer linkage and ready is generation checked.
-unsafe impl<'d, ID: Identity> executor::raw::App<'d> for Interval<'d, ID> {
-    const ROUTES: settings::Routes = settings::Routes::singleton::<ID>();
-    const DISPATCH_ROUTES: settings::Routes = settings::Routes::EMPTY;
-    const WAKE_ROUTES: settings::Routes = Self::ROUTES;
+    const WAKE: Option<route::Id> = Some(ID::ID);
     const PARK: bool = true;
 
-    unsafe fn park<'app, 'driver, 'turn>(
-        app: pin::Pin<&'app mut Self>,
-        _: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
+    fn parked<'i>(
+        app: pin::Pin<&Self>,
+        turn: schedule::Turn<'_, 'd>,
+        _: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
+        _: Permit<'i, 'd>,
     ) where
-        'd: 'driver + 'turn,
+        Self: 'i,
     {
-        let this = app.project();
-        let deadline = match *this.cadence {
+        let deadline = match app.cadence.get() {
             Cadence::Next(deadline) => deadline,
             Cadence::Starting => {
-                let now = driver.context().driver_ref().clock().now();
+                let now = turn.clock().now();
                 let deadline = now.clamp_add(PERIOD);
                 if deadline <= now {
-                    *this.cadence = Cadence::Stopped;
+                    app.cadence.set(Cadence::Stopped);
                     return;
                 }
                 deadline
             }
             Cadence::Waiting(_) | Cadence::Stopped => return,
         };
-        this.route.as_ref().arm(deadline);
-        *this.cadence = Cadence::Waiting(deadline);
+        app.route.arm(deadline);
+        app.cadence.set(Cadence::Waiting(deadline));
     }
 
-    fn shutdown(
-        app: pin::Pin<&mut Self>,
+    fn stopping(
+        app: pin::Pin<&Self>,
         _: schedule::Turn<'_, 'd>,
         _: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) {
-        let this = app.project();
-        this.route.as_ref().cancel();
-        *this.tick = Tick::Empty;
-        *this.cadence = Cadence::Stopped;
+        app.route.cancel();
+        app.tick.set(Tick::Empty);
+        app.cadence.set(Cadence::Stopped);
     }
 
-    fn progress<const STOP: bool>(
+    fn waiting<const STOP: bool>(
         app: pin::Pin<&Self>,
         _: executor::raw::Progress<'_, '_, 'd>,
         state: Option<&mut schedule::Waits<'d>>,
     ) -> ControlFlow<()> {
         if let Some(waits) = state
-            && let Cadence::Next(deadline) | Cadence::Waiting(deadline) = *app.project_ref().cadence
+            && let Cadence::Next(deadline) | Cadence::Waiting(deadline) = app.cadence.get()
         {
             waits.until(deadline);
         }
         ControlFlow::Continue(())
     }
 
-    unsafe fn activate<'app, 'driver, 'turn>(
-        app: pin::Pin<&'app mut Self>,
+    fn activated(
+        app: pin::Pin<&Self>,
         _: route::Erased<'d, kind::Any>,
-        _: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) -> ControlFlow<()>
-    where
-        'd: 'driver + 'turn,
-    {
-        let this = app.project();
-        let Cadence::Waiting(previous) = *this.cadence else {
+        turn: schedule::Turn<'_, 'd>,
+        _: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
+    ) -> ControlFlow<()> {
+        let Cadence::Waiting(previous) = app.cadence.get() else {
             return ControlFlow::Break(());
         };
-        let now = driver.context().driver_ref().clock().now();
-        if this.route.as_ref().poll(now).is_ready() {
-            *this.tick = Tick::Ready;
-            *this.cadence = Self::next(previous, now).map_or(Cadence::Stopped, Cadence::Next);
+        let now = turn.clock().now();
+        if app.route.poll(now).is_ready() {
+            app.tick.set(Tick::Ready);
+            app.cadence
+                .set(Self::next(previous, now).map_or(Cadence::Stopped, Cadence::Next));
         }
         ControlFlow::Break(())
     }
 }
 
-// SAFETY: shutdown cancels the timer registration and clears the tick before
-// reporting quiescence; no retained native operation belongs to the interval.
-unsafe impl<'d, ID: Identity> lending::raw::Resume<'d> for Interval<'d, ID> {}
+impl<'d, ID: Identity> lending::Resume<'d> for Interval<'d, ID> {}

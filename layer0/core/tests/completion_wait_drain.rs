@@ -1,25 +1,21 @@
 use std::num::NonZero;
 
 use dope_core::driver::settings;
-use o3::base::num::Epoch;
 use o3::depot::queue::resident;
 
 pub mod common;
 
-use dope_core::driver::{
-    route::{KeyTag, indices::SlotIndex},
-    schedule::{
-        self,
-        ready::{
-            Readiness, wake,
-            wake::{Drain, fanout, queue, table},
-        },
+use dope_core::driver::schedule::{
+    self,
+    ready::{
+        Readiness,
+        wake::{Drain, fanout, queue, table},
     },
 };
 
 use dope_test::harness::Executor;
 
-use crate::common::wake::{FOUR_LANES, MANY_LANES};
+use crate::common::wake::{FOUR_LANES, MANY_LANES, Ready};
 
 #[test]
 fn exhaustion_keeps_owner() {
@@ -29,13 +25,8 @@ fn exhaustion_keeps_owner() {
         .try_clean(|core, _: &mut (), _| {
             let (_, driver, schedule) = core.split();
             let driver = driver.driver_ref();
-            let targets = driver.targets::<KeyTag<0>>();
-            let [q_slot, q_next, x_slot, f_slot] = [0_u16, 1, 2, 3].map(|slot| {
-                let target = targets
-                    .bind(SlotIndex::from(slot), Epoch::INITIAL)
-                    .dispatch();
-                driver.ready().make_slot(target).expect("ready slot")
-            });
+            let [(q_slot, q), (q_next, next), (x_slot, x), (f_slot, f)] =
+                [0, 1, 2, 3].map(|i| Ready::try_slot(driver, i).expect("ready slot"));
             let queued =
                 (queue::Queue::<_>::try_new(driver, 2, FOUR_LANES)).expect("queue registry");
             let exact = (table::Table::try_new(driver, 1)).expect("exact registry");
@@ -45,25 +36,15 @@ fn exhaustion_keeps_owner() {
             let mut x_wait = None;
             let mut f_wait = [const { fanout::Registration::new() }; COUNT];
 
-            assert!(matches!(
-                q_wait.try_register(&queued, 3, &wake::Waker::from(q_slot.target())),
-                Ok(())
-            ));
-            assert!(matches!(
-                q_second.try_register(&queued, 3, &wake::Waker::from(q_next.target())),
-                Ok(())
-            ));
-            assert!(matches!(
-                exact
-                    .try_slot(0)
-                    .expect("exact slot")
-                    .try_keep(&mut x_wait, &wake::Waker::from(x_slot.target())),
-                Ok(())
-            ));
+            q_wait.try_register(&queued, 3, &q).expect("first");
+            q_second.try_register(&queued, 3, &next).expect("second");
+            exact
+                .try_slot(0)
+                .expect("exact slot")
+                .try_keep(&mut x_wait, &x)
+                .expect("keep");
             for slot in &mut f_wait {
-                fanout
-                    .try_register(slot, &wake::Waker::from(f_slot.target()))
-                    .expect("fanout subscription");
+                fanout.try_register(slot, &f).expect("fanout subscription");
             }
             queued.begin_drain();
             exact.begin_drain();
@@ -131,9 +112,7 @@ fn empty_costs_no_budget() {
         .try_clean(|core, _: &mut (), _| {
             let (_, life, schedule) = core.split();
             let turn = schedule.begin();
-            let driver = life.context();
-
-            let driver = driver.driver_ref();
+            let driver = life.driver_ref();
             let registry =
                 (queue::Queue::<_>::try_new(driver, 0, MANY_LANES)).expect("queue registry");
             let exact = (table::Table::try_new(driver, 4_096)).expect("exact table registry");

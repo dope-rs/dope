@@ -2,19 +2,18 @@ use crate::network::conn::Cause;
 use crate::network::conn::setup::Native;
 use crate::network::{
     conn::{
-        Active, Inflight, Source,
+        Active, Inflight, Source, Submission,
         egress::{
-            credit,
-            metadata::{self, pool::store::index::Index},
+            credit, metadata,
             reserve::demand,
-            storage::{self, Entry, Lease},
+            storage::{self, Lease},
         },
         event::{self, SendFailure, SendOutcome, SendSource},
-        pool::send::{done::Done, wake},
+        pool::send::{Complete, wake},
         send_buffered, send_input,
         slot::{
             transmit::{self, Attempt, graceful, outcome, outcome::Progress},
-            types,
+            types::Access as _,
         },
         state,
     },
@@ -28,21 +27,18 @@ use crate::network::{
     },
 };
 use dope_core::{
+    dope_sys::io::reactor::event::kind,
     driver::{
         self,
         retained::flight,
         route::{self, Identity},
     },
     io::{
-        socket,
-        transfer::{self, progress},
+        socket::{self, msg},
+        transfer,
     },
 };
 use dope_net::link::egress::data;
-use o3::{
-    depot::{arena::pool::recycle, array},
-    mem,
-};
 use std::{ops::ControlFlow, task::Poll};
 
 pub(in crate::network::conn) fn publish<
@@ -52,13 +48,13 @@ pub(in crate::network::conn) fn publish<
     const CLOSE: bool,
     ID: Identity,
 >(
-    (active, state): (mem::raw::Vacant<'_, Active<'d>>, &mut state::Lifecycle),
+    (active, state): Submission<'_, '_, 'd>,
     fd: &impl socket::raw::Endpoint<'d>,
     slots: &flight::raw::Slots<'d, ID>,
     target: route::Target<'d, ID>,
     source: Source,
-    output: Option<impl send::raw::Payload<'input>>,
-    driver: &mut driver::Local<'d>,
+    output: Option<impl msg::Payload<'input>>,
+    driver: driver::Sender<'_, 'd>,
 ) -> Progress {
     state.wait_send::<W>(false);
     let mut progress = if CLOSE {
@@ -66,16 +62,19 @@ pub(in crate::network::conn) fn publish<
     } else {
         Progress::Idle
     };
-    if let Some(payload) = output {
+    if let Some(payload) = output
+        && let Some(bytes) = payload.nonzero()
+    {
         // SAFETY: the caller retains the payload and descriptor through the submitted flight.
-        match unsafe { payload.submit(fd, target, slots, driver) } {
-            Ok(Some(submit)) => {
-                active.insert(Active::data(submit, source));
-                progress = Progress::Submitted;
-            }
-            Ok(None) => {}
+        let flight = match unsafe { fd.submit_send(driver, slots, target, payload) } {
+            Ok(flight) => flight,
             Err(error) => return Progress::Rejected(error),
-        }
+        };
+        active.insert(Active {
+            inflight: Inflight::Data { bytes, source },
+            flight,
+        });
+        progress = Progress::Submitted;
     }
     if CLOSE {
         state.close(Cause::Handler);
@@ -83,23 +82,41 @@ pub(in crate::network::conn) fn publish<
     progress
 }
 
-pub(crate) fn complete<'w, 'd: 'w, ID: Identity + 'w, W: wire::Spec + 'w + 'd, const IOV: usize>(
-    done: Done<'_, 'w, 'd, ID, W, impl Native<'d>>,
+pub(crate) fn complete<'w, 'd: 'w, ID, W, N, const IOV: usize>(
+    conn: &mut crate::Control<'w, 'd, ID, W, N>,
+    token: route::Erased<'d, kind::Send, impl route::Selection>,
     flights: &flight::raw::Slots<'d, ID>,
-    lane: &mut Option<Lease<'d, IOV>>,
+    (lane, buffers): (
+        &mut Option<Lease<'d, ID, IOV>>,
+        &storage::Flights<'d, ID, IOV>,
+    ),
     result: Result<transfer::Len, dope_core::Errno>,
     driver: &mut driver::Local<'d>,
-) -> (
-    SendOutcome<'d, <W::SendStorage<'w> as Proof>::Completed>,
+    before: impl FnOnce(&N) -> Option<Cause>,
+) -> Option<(
+    SendOutcome<<W::SendStorage<'w> as Proof>::Completed>,
     send::Availability,
-) {
-    use progress::raw::Confirmed;
-    use reclaim::raw::Completion as _;
+)>
+where
+    ID: Identity + 'w,
+    W: wire::Spec + 'd,
+    N: Native<'d>,
+{
+    use reclaim::Completion as _;
 
-    let conn = done.0;
-    // SAFETY: the selected flight remains occupied under the exclusive completion loan.
-    // The only permitted mutation requests discard without changing the active slot.
-    let active = unsafe { conn.engine.active.occupy() };
+    let (native, (send, fields)) = conn;
+    let active = fields.engine.active.occupied()?;
+    if !active.get().matches(token) {
+        return None;
+    }
+    if let Some(cause) = before(native) {
+        fields.engine.lifecycle.discard::<W>(
+            &mut fields.engine.recv,
+            &mut fields.terminal,
+            native.receiver(),
+            cause,
+        );
+    }
     let (flight, active) = active.take();
     let (origin, limit) = match flight.retire() {
         Inflight::Data { bytes, source } => (Some(source), transfer::Len::from_nonzero(bytes)),
@@ -117,13 +134,17 @@ pub(crate) fn complete<'w, 'd: 'w, ID: Identity + 'w, W: wire::Spec + 'w + 'd, c
                     };
                 }
             };
-            let Some(fd) = conn.engine.establish.fd() else {
+            let Some(fd) = native.fd() else {
                 conn.discard(Cause::Transport);
                 break 'wire SendOutcome::Close;
             };
-            let Some((credit, left)) = Confirmed::within(bytes, limit) else {
+            let accepted = match origin {
+                Some(_) => send.try_advance(bytes, limit).is_ok(),
+                None => bytes.is_zero(),
+            };
+            if !accepted {
                 conn.discard(Cause::Transport);
-                drop(lane.take());
+                let _ = buffers.reclaim(lane);
                 break 'settled SendOutcome::Invalid {
                     error: transmit::Invalid::Excess {
                         actual: bytes,
@@ -131,43 +152,42 @@ pub(crate) fn complete<'w, 'd: 'w, ID: Identity + 'w, W: wire::Spec + 'w + 'd, c
                         source: origin.into(),
                     },
                 };
-            };
+            }
             let Some(source) = origin else {
-                conn.engine.lifecycle.close.finish_write();
+                fields.engine.lifecycle.close.finish_write();
                 wake(conn, None);
                 break 'settled SendOutcome::Settled;
             };
-            let target = conn.key.target();
-            let discard = conn.engine.lifecycle.close.is_discarded();
+            let target = fields.key.target();
+            let state = &mut fields.engine.lifecycle;
+            let discard = state.close.is_discarded();
             let end = if discard {
                 terminal::Admission::Closed
             } else {
-                conn.terminal
-                    .send(&mut conn.engine.recv, socket::raw::Endpoint::receiver(fd))
+                fields
+                    .terminal
+                    .send(&mut fields.engine.recv, socket::raw::Endpoint::receiver(fd))
             };
-            let state = &mut conn.engine.lifecycle;
-            // SAFETY: the selected native flight used this unchanged store view.
-            // The active flight barred output mutation and bounds this completion.
-            let done = unsafe { send::Complete::new(&mut conn.send, bytes, left.nonzero()) };
             let (submit, free) = match end {
                 terminal::Admission::Open(end) => {
-                    let (failed, free, output) = W::after_send::<ID>(&mut conn.wire, done, end);
+                    let (failed, free, output) =
+                        W::after_send::<ID>(&mut fields.wire, Complete(send), end);
                     let output = output.map(|output| output.into_view());
-                    let entry = (active, state);
+                    let entry = (active, &mut *state);
+                    let (_, sender) = driver.sender();
                     let progress = match failed {
                         None => publish::<W, false, _>(
-                            entry, fd, flights, target, source, output, driver,
+                            entry, fd, flights, target, source, output, sender,
                         ),
                         Some(_) => publish::<W, true, _>(
-                            entry, fd, flights, target, source, output, driver,
+                            entry, fd, flights, target, source, output, sender,
                         ),
                     };
                     (progress, free)
                 }
                 terminal::Admission::Closed => {
-                    let send = W::SendStorage::consume(done);
                     let (resume, free) =
-                        W::settle_send::<ID>(&mut conn.wire, send, conn.terminal.drain());
+                        W::settle_send::<ID>(&mut fields.wire, send, fields.terminal.drain());
                     let progress = if discard {
                         outcome::Progress::Discarded
                     } else {
@@ -192,9 +212,7 @@ pub(crate) fn complete<'w, 'd: 'w, ID: Identity + 'w, W: wire::Spec + 'w + 'd, c
             };
             space = free;
             let progress = match submit {
-                outcome::Progress::Idle | outcome::Progress::Ended
-                    if conn.engine.lifecycle.close.can_seal() =>
-                {
+                outcome::Progress::Idle | outcome::Progress::Ended if state.close.can_seal() => {
                     graceful::flush::<true, _, _>(conn, flights, driver, target, source)
                 }
                 other => other,
@@ -205,7 +223,7 @@ pub(crate) fn complete<'w, 'd: 'w, ID: Identity + 'w, W: wire::Spec + 'w + 'd, c
                 outcome::Progress::Rejected(error) => {
                     if source == Source::Queued
                         && lane.is_none()
-                        && conn.engine.lifecycle.close.can_retry(error)
+                        && conn.fields().engine.lifecycle.close.can_retry(error)
                     {
                         break 'settled SendOutcome::Deferred;
                     }
@@ -216,21 +234,21 @@ pub(crate) fn complete<'w, 'd: 'w, ID: Identity + 'w, W: wire::Spec + 'w + 'd, c
                 }
                 outcome::Progress::Idle | outcome::Progress::Ended => {}
             }
-            if conn.engine.lifecycle.is_waiting::<W>() {
+            if conn.fields().engine.lifecycle.is_waiting::<W>() {
                 break 'settled SendOutcome::Pending;
             }
             wake(conn, origin);
             break 'settled match source {
-                Source::Direct if lane.is_some() => {
-                    drop(lane.take());
+                Source::Direct if buffers.reclaim(lane) == send::Availability::Released => {
                     conn.discard(Cause::Transport);
                     SendOutcome::Close
                 }
                 Source::Direct => SendOutcome::Direct {
-                    completed: <W::SendStorage<'w> as Proof>::Completed::completed(credit),
+                    completed: <W::SendStorage<'w> as Proof>::Completed::completed(bytes),
                 },
                 Source::Queued => match lane.take() {
-                    Some(lease) => storage::raw::release::<W::SendStorage<'w>, IOV>(lease, bytes)
+                    Some(lease) => buffers
+                        .release::<W::SendStorage<'w>>(lease, bytes)
                         .map_or(SendOutcome::Settled, SendOutcome::Queued),
                     None if !W::SendStorage::<'w>::RETAINS_DIRECT_INPUT => SendOutcome::Settled,
                     None => {
@@ -245,10 +263,12 @@ pub(crate) fn complete<'w, 'd: 'w, ID: Identity + 'w, W: wire::Spec + 'w + 'd, c
         };
         match (origin, failure) {
             (Some(Source::Queued), failure) => {
-                drop(lane.take());
+                let _ = buffers.reclaim(lane);
                 failure
             }
-            (Some(Source::Direct), failure) if lane.take().is_some() => {
+            (Some(Source::Direct), failure)
+                if buffers.reclaim(lane) == send::Availability::Released =>
+            {
                 if matches!(failure, SendOutcome::Close) {
                     conn.discard(Cause::Transport);
                 }
@@ -259,35 +279,38 @@ pub(crate) fn complete<'w, 'd: 'w, ID: Identity + 'w, W: wire::Spec + 'w + 'd, c
             (_, failure) => failure,
         }
     };
-    (event, space)
+    Some((event, space))
 }
 
 pub(crate) fn submit_queue<'w, 'd: 'w, ID, W, T, K, D, const IOV: usize>(
-    conn: &mut types::Control<'w, 'd, ID, W, impl Native<'d>>,
-    lane: &mut Option<Lease<'d, IOV>>,
-    queue: metadata::Queue<'_, 'd, T, K, credit::Ready<'d>, D, T::Position>,
-    buffers: &recycle::Store<Entry<'d, IOV>>,
+    conn: &mut crate::Control<'w, 'd, ID, W, impl Native<'d>>,
+    lane: &mut Option<Lease<'d, ID, IOV>>,
+    (queue, source): (
+        metadata::Queue<'_, 'd, T, K, credit::Ready<'d>, D>,
+        &impl super::Resume<'d, T>,
+    ),
+    buffers: &storage::Flights<'d, ID, IOV>,
     flights: &flight::raw::Slots<'d, ID>,
     driver: &mut driver::Local<'d>,
-) -> ControlFlow<Attempt, (Index<'d>, transfer::NonZero)>
+) -> ControlFlow<Attempt, transfer::NonZero>
 where
     ID: Identity + 'w,
     W: wire::Spec + 'w + 'd,
-    T: data::raw::Payload<'d>,
     K: Copy,
     D: demand::Mode,
 {
     use std::ops::ControlFlow::{Break, Continue};
 
-    let target = conn.key().target();
     if lane.is_some() {
         return Break(Attempt::Waiting);
     }
-    let Some(active) = conn.engine.active.vacant() else {
+    let (native, (send, fields)) = conn;
+    let Some(active) = fields.engine.active.vacant() else {
         return Break(Attempt::Waiting);
     };
-    let Some(head) = queue.state().links.head() else {
-        drop(active);
+    let target = fields.key.target();
+    let (token, sender) = driver.sender();
+    let Some(prefix) = queue.row.cursor(token) else {
         let attempt =
             match graceful::flush::<false, _, _>(conn, flights, driver, target, Source::Queued) {
                 outcome::Progress::Submitted => Attempt::Waiting,
@@ -299,22 +322,23 @@ where
                 | outcome::Progress::Discarded => shutdown(conn, flights, driver, target),
             };
         if let Attempt::Rejected(failure, _) = attempt {
-            if conn.engine.lifecycle.close.can_retry(failure.into_error()) {
+            let close = &conn.fields().engine.lifecycle.close;
+            if close.can_retry(failure.into_error()) {
                 return Break(Attempt::Runnable);
             }
             conn.discard(Cause::Capacity);
         }
         return Break(attempt);
     };
-    if conn.engine.lifecycle.close.is_discarded() {
+    if fields.engine.lifecycle.close.is_discarded() {
         return Break(Attempt::Waiting);
     }
-    let Some(fd) = conn.engine.establish.fd() else {
+    let Some(fd) = native.fd() else {
         return Break(Attempt::Waiting);
     };
-    let end = match conn
+    let end = match fields
         .terminal
-        .send(&mut conn.engine.recv, socket::raw::Endpoint::receiver(fd))
+        .send(&mut fields.engine.recv, socket::raw::Endpoint::receiver(fd))
     {
         terminal::Admission::Open(end) => end,
         terminal::Admission::Closed => return Break(Attempt::Waiting),
@@ -322,54 +346,46 @@ where
     let Some(mut buffer) = buffers.take() else {
         return Break(Attempt::Waiting);
     };
-    let mut entry = buffer.get_mut();
+    let entry = buffers.pin(&mut buffer).project();
     let input = {
-        // SAFETY: only descriptor contents change while this pool entry stays pinned.
-        let flight = unsafe { entry.as_mut().get_unchecked_mut() };
-        let token = &mut driver.regions_mut().0;
-        let mut bytes = progress::State::new(transfer::Len::MAX);
-        let mut index = head;
-        let mut count = array::Len::<IOV>::ZERO;
-        'prefix: loop {
-            let node = queue.pool.store.node(index);
-            {
-                let mut cursor = node.chunks(token);
-                loop {
-                    let Some(vacant) = count.vacancy() else {
-                        break 'prefix;
-                    };
-                    let Some(chunk) = bytes.scatter(&mut cursor) else {
-                        if bytes.is_empty() {
-                            break 'prefix;
-                        }
-                        break;
-                    };
-                    count = flight.message.insert(vacant, chunk);
-                }
+        let mut message = entry.message.prefix(transfer::Len::MAX);
+        let (mut body, wire, left, mut next) = prefix.split();
+        let mut offset =
+            transfer::Len::from_nonzero(wire).abs_diff(transfer::Len::from_nonzero(left));
+        loop {
+            let Some(chunks) = source.resume(body, data::Offset::from_len(offset)) else {
+                buffers.recycle(buffer);
+                conn.discard(Cause::Transport);
+                return Break(Attempt::Invalid(transmit::Invalid::Cursor { offset }));
+            };
+            if message.append(chunks).is_break() {
+                break;
             }
-            let Some(next) = token.borrow(&node.cell).next else {
+            let Some(tail) = next else {
                 break;
             };
-            index = next;
+            (body, _, _, next) = tail.split();
+            offset = transfer::Len::ZERO;
         }
-        // SAFETY: this exact prefix and its byte owners stay pinned until retirement.
-        unsafe { flight.message.retain(count, bytes.len()) }
+        message.finish()
     };
     let (progress, consumed) = send_input::<ID, W, _, _>(
-        (active, &mut conn.engine.lifecycle),
+        (active, &mut fields.engine.lifecycle),
         (fd, flights, target),
         Source::Queued,
-        (&mut conn.wire, &mut conn.send),
+        (&mut fields.wire, send),
         end,
         input,
-        driver,
+        sender,
     )
     .into_parts();
-    match progress {
+    let result = match progress {
         outcome::Progress::Submitted => {
-            // SAFETY: the queue and this native descriptor stay pinned until completion or quiescence.
-            *lane = Some(unsafe { storage::raw::retain(buffer, head, consumed) });
-            Break(Attempt::Waiting)
+            if !W::SendStorage::<'w>::RETAINS_DIRECT_INPUT {
+                *entry.completion = consumed.into_len();
+            }
+            *lane = Some(buffer);
+            return Break(Attempt::Waiting);
         }
         outcome::Progress::Rejected(error) => {
             conn.discard(Cause::Capacity);
@@ -380,47 +396,50 @@ where
         }
         outcome::Progress::Ended | outcome::Progress::Discarded => Break(Attempt::Waiting),
         outcome::Progress::Idle => match consumed.into_len().nonzero() {
-            Some(bytes) => Continue((head, bytes)),
+            Some(bytes) => Continue(bytes),
             None => Break(Attempt::Quiescent),
         },
-    }
+    };
+    buffers.recycle(buffer);
+    result
 }
 
 pub(super) fn shutdown<'w, 'd: 'w, ID: Identity + 'w, W: wire::Spec + 'w>(
-    slot: &mut types::Control<'w, 'd, ID, W, impl Native<'d>>,
+    slot: &mut crate::Control<'w, 'd, ID, W, impl Native<'d>>,
     slots: &flight::raw::Slots<'d, ID>,
     driver: &mut driver::Local<'d>,
     target: route::Target<'d, ID>,
 ) -> Attempt {
-    if !slot.engine.lifecycle.close.is_shutting() {
+    let (_, (_, fields)) = slot;
+    let close = &mut fields.engine.lifecycle.close;
+    if !close.is_shutting() {
         return Attempt::Quiescent;
     }
-    match slot.engine.lifecycle.close.request() {
+    match close.request() {
         state::Request::Ready | state::Request::Duplicate => {}
         state::Request::Discarded => return Attempt::Quiescent,
     }
-    if slot.engine.establish.fd().is_none() {
-        return Attempt::Waiting;
-    }
-    if slot.engine.lifecycle.close.can_seal()
+    if close.can_seal()
         && let outcome::Progress::Rejected(error) =
             graceful::flush::<true, _, _>(slot, slots, driver, target, Source::Queued)
     {
         return Attempt::Rejected(event::SendFailure::Queued(error), reclaim::Advance::Idle);
     }
-    let Some(active) = slot.engine.active.vacant() else {
+    let (native, (send, fields)) = slot;
+    let Some(fd) = native.fd() else {
         return Attempt::Waiting;
     };
-    if slot.engine.lifecycle.is_waiting::<W>() {
+    let Some(active) = fields.engine.active.vacant() else {
+        return Attempt::Waiting;
+    };
+    if fields.engine.lifecycle.is_waiting::<W>() {
         return Attempt::Waiting;
     }
-    if !slot.send.view().len().is_zero() {
+    if !send.view().len().is_zero() {
         return Attempt::Runnable;
     }
-    let Some(fd) = slot.engine.establish.fd() else {
-        return Attempt::Waiting;
-    };
-    match slot.engine.lifecycle.close.take_write() {
+    let close = &mut fields.engine.lifecycle.close;
+    match close.take_write() {
         state::Shutdown::Pending | state::Shutdown::Submitted => return Attempt::Waiting,
         state::Shutdown::Complete => return Attempt::Quiescent,
         state::Shutdown::Ready => {}
@@ -439,6 +458,6 @@ pub(super) fn shutdown<'w, 'd: 'w, ID: Identity + 'w, W: wire::Spec + 'w>(
         inflight: Inflight::Shutdown,
         flight,
     });
-    slot.engine.lifecycle.close.arm_write();
+    close.arm_write();
     Attempt::Waiting
 }

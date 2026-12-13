@@ -4,7 +4,11 @@ mod attempt;
 mod cleanup;
 pub(crate) use attempt::Attempt;
 pub(crate) use cleanup::Cleanup;
-use dope_sys::{io::reactor::complete, kernel, ring::register};
+use dope_sys::{
+    io::reactor::{complete, submit::Target as _},
+    kernel,
+    ring::register,
+};
 pub mod owned;
 mod probe;
 
@@ -115,7 +119,7 @@ impl<T> Register<'_, T> {
         token: T,
     ) -> Result<bounded::raw::U32<0, { i32::MAX as u32 }>, kernel::Errno<error::Register<24>>>
     where
-        T: complete::raw::Token,
+        T: complete::Token,
     {
         let mut payload = Self::prepare(token.encode(), 1);
         self.fd.cancel(&mut payload)
@@ -153,11 +157,18 @@ impl<T> Register<'_, T> {
         slot: sq::Fixed,
         file: fd::BorrowedFd<'_>,
     ) -> Result<(), kernel::Errno<error::Register<6>>> {
+        self.update(slot, Some(file))
+    }
+    fn update(
+        &mut self,
+        slot: sq::Fixed,
+        file: Option<fd::BorrowedFd<'_>>,
+    ) -> Result<(), kernel::Errno<error::Register<6>>> {
         use fd::AsRawFd as _;
 
         use crate::reactor::ring::ffi;
 
-        let raw = file.as_raw_fd();
+        let raw = file.map_or(-1, |file| file.as_raw_fd());
         let mut payload = ffi::FilesUpdate {
             offset: slot.index(),
             reserved: 0,
@@ -174,17 +185,7 @@ impl<T> Register<'_, T> {
         Ok(owned::Occupied::new(slot))
     }
     pub fn try_remove(&mut self, file: owned::Occupied) -> Result<(), Remove> {
-        use crate::reactor::ring::ffi;
-
-        let raw = -1;
-        let mut payload = ffi::FilesUpdate {
-            offset: file.slot().index(),
-            reserved: 0,
-            files: ptr::from_ref(&raw) as u64,
-        };
-        match self.fd.register(ffi::REGISTER_FILES_UPDATE, &mut payload) {
-            Ok(()) => Ok(()),
-            Err(failure) => Err(Remove { file, failure }),
-        }
+        self.update(file.slot(), None)
+            .map_err(|failure| Remove { file, failure })
     }
 }

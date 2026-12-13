@@ -1,11 +1,7 @@
-use dope::core::{
-    driver::settings::claim::Needs,
-    executor::{
-        session::PROPAGATE,
-        task::{PollFn, Task, context::Continue},
-    },
-};
+use dope::core::executor::session::PROPAGATE;
 use dope_core::driver::route::KeyTag;
+use dope_fiber::session::Drive as _;
+use dope_fiber::task::{PollFn, Task, context::Continue};
 use dope_test::harness::{Executor, peer::TcpScript, scenario};
 
 pub mod common;
@@ -15,12 +11,10 @@ use std::{array, task::Poll};
 use dope::core::driver::route::Id;
 use dope::core::driver::route::table::conn::Capacity;
 use dope::manifold::network::wire::Identity;
-use dope::manifold::timing::Balanced;
 use dope::net::tcp::Tcp;
 use dope_fiber::net::{client::Plan, error::Write};
-use dope_test::reclaim::Reports;
 
-use crate::common::network::rounds::client::shutdown::*;
+use crate::common::network::rounds::client::{Runtime as _, shutdown::*};
 
 #[test]
 fn shutdown_preserves_write() {
@@ -40,12 +34,11 @@ fn shutdown_preserves_write() {
                 Plan::<Tcp, Identity, KeyTag<0>>::new(Capacity::fixed::<1>(), Identity),
                 Plan::<Tcp, Identity, KeyTag<1>>::new(Capacity::fixed::<257>(), Identity),
             );
-            let runtime = Needs::from_tree(&plans)
-                .and_then(|needs| needs.resolve::<Balanced>())
-                .expect("runtime configuration");
-            let mut reports = Reports::<_>::new(runtime, [Id::fixed::<0>(), Id::fixed::<1>()]);
-            Executor((), runtime)
-                .try_run(&mut reports, |sess, _: &mut (), seed| {
+            let runtime = plans.try_config().expect("runtime configuration");
+            Executor::audit(
+                runtime,
+                [Id::fixed::<0>(), Id::fixed::<1>()],
+                |sess, _: &mut (), seed| {
                     let (routes, one) = seed.split().1.split();
                     let (_, two) = routes.split();
                     let first = plans
@@ -108,11 +101,8 @@ fn shutdown_preserves_write() {
                                     (writer, second)
                                 },
                             );
-                            assert!(
-                                held.is_ok(),
-                                "shutdown completes with both domains retained"
-                            );
-                            let (mut writer, _second) = held.ok().expect("shutdown");
+                            let (mut writer, _second) =
+                                held.ok().expect("shutdown with both domains retained");
                             let wrote = PROPAGATE
                                 .run(sess, (), (), |app| app.drive((), writer.as_mut()))
                                 .ok()
@@ -127,9 +117,8 @@ fn shutdown_preserves_write() {
                         }
                     }
                     server.finish().expect("shutdown peers finish");
-                })
-                .expect("native lifecycle");
-            reports.assert_empty();
+                },
+            );
         },
     )
     .expect("shutdown peers");

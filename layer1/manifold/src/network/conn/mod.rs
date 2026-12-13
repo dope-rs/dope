@@ -4,18 +4,23 @@ use std::{
     task::Poll,
 };
 
-use crate::network::Setup;
+use crate::Setup;
 use dope_core::{
     driver::{
         self,
         receive::{Absent, Registration, Stale},
         retained::flight,
         route::{self, Identity},
-        schedule::ready,
     },
     io::{socket, transfer},
 };
-use o3::mem;
+use egress::credit;
+use o3::depot::arena::{linked::row, slab::sibling};
+use o3::mem::{
+    self,
+    slot::{Tagged, Vacant},
+};
+use std::mem::MaybeUninit;
 
 use crate::network::wire::{
     self,
@@ -34,6 +39,18 @@ use slot::recv::Receive;
 pub mod setup;
 pub mod slot;
 pub mod state;
+
+type Columns<'d, B, K, D, O> = sibling::Table<
+    row::Slab<
+        'd,
+        B,
+        MaybeUninit<K>,
+        transfer::NonZero,
+        <credit::Ready<'d> as credit::Access<'d>>::Book,
+        D,
+    >,
+    Box<[O]>,
+>;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
@@ -121,15 +138,14 @@ impl Consumed {
 
 const _: () = assert!(size_of::<Consumed>() == size_of::<transfer::Len>());
 
-pub struct Duplex<'d, D: discard::Policy = mode::Disabled, N = Setup<'d>> {
+pub struct Duplex<'d, D: discard::Policy = mode::Disabled> {
     pub(crate) recv: Receive<'d>,
     pub(crate) lifecycle: state::Lifecycle,
     pub(crate) active: mem::raw::Storage<Active<'d>>,
     pub(crate) discard: D::State,
-    pub(crate) establish: N,
 }
 
-impl<'d, D: discard::Policy, N: setup::Native<'d>> Duplex<'d, D, N> {
+impl<'d, D: discard::Policy> Duplex<'d, D> {
     pub fn is_closing(&self) -> bool {
         self.lifecycle.is_closing()
     }
@@ -144,23 +160,12 @@ impl<'d, D: discard::Policy, N: setup::Native<'d>> Duplex<'d, D, N> {
         self.recv.is_app_held()
     }
 
-    pub fn is_connected(&self) -> bool {
-        self.establish.is_connected()
-    }
-
     pub fn is_discarded(&self) -> bool {
         self.lifecycle.close.is_discarded()
     }
 
     pub fn is_draining(&self) -> bool {
         self.lifecycle.is_draining()
-    }
-
-    /// Returns the generation-checked readiness target for this connection.
-    /// It retains the driver lifetime and becomes a no-op once its ready slot
-    /// is released.
-    pub fn wake_target(&self) -> ready::Target<'d> {
-        self.establish.wake_target()
     }
 
     /// Marks this connection's lifecycle as closing.
@@ -172,8 +177,11 @@ impl<'d, D: discard::Policy, N: setup::Native<'d>> Duplex<'d, D, N> {
         self.lifecycle.cause()
     }
 
-    pub(in crate::network::conn) fn settle_probe(&mut self) -> Result<(), Stale> {
-        let result = match Registration::try_acquire(self.receiver()) {
+    pub(in crate::network::conn) fn settle_probe(
+        &mut self,
+        native: &impl setup::Native<'d>,
+    ) -> Result<(), Stale> {
+        let result = match Registration::try_acquire(native.receiver()) {
             Ok(reg) => reg.cancel(),
             Err(Absent) => Ok(()),
         };
@@ -181,33 +189,25 @@ impl<'d, D: discard::Policy, N: setup::Native<'d>> Duplex<'d, D, N> {
         result
     }
 
-    pub(crate) fn receiver(&self) -> <N::Fd as socket::raw::Endpoint<'d>>::Receiver {
-        self.establish.receiver()
-    }
-}
-
-impl<'d, D: discard::Policy, N> Duplex<'d, D, N> {
-    fn new(setup: N) -> Self {
+    fn new() -> Self {
         Self {
             recv: Receive::new(),
             lifecycle: state::Lifecycle::new(),
             active: mem::raw::Storage::new(()),
             discard: D::STATE,
-            establish: setup,
         }
     }
 }
 
 const _: () = {
-    let setup = size_of::<Setup<'_>>();
     let native = size_of::<Receive<'_>>()
         + size_of::<state::Lifecycle>()
         + size_of::<mem::raw::Storage<Active<'_>>>();
-    let disabled = native + size_of::<<mode::Disabled as discard::Policy>::State>() + setup;
+    let disabled = native + size_of::<<mode::Disabled as discard::Policy>::State>();
     let align = align_of::<Duplex<'_>>();
     assert!(size_of::<Duplex<'_>>() == disabled.div_ceil(align) * align);
 
-    let enabled = native + size_of::<<mode::Enabled as discard::Policy>::State>() + setup;
+    let enabled = native + size_of::<<mode::Enabled as discard::Policy>::State>();
     let align = align_of::<Duplex<'_, mode::Enabled>>();
     assert!(size_of::<Duplex<'_, mode::Enabled>>() == enabled.div_ceil(align) * align);
 };
@@ -250,16 +250,6 @@ pub(crate) struct Active<'d> {
 }
 
 impl<'d> Active<'d> {
-    fn data(submit: socket::raw::Submitted<'d>, source: Source) -> Self {
-        Self {
-            inflight: Inflight::Data {
-                bytes: submit.remaining,
-                source,
-            },
-            flight: submit.flight,
-        }
-    }
-
     pub(crate) fn matches(
         &self,
         target: route::Erased<'d, kind::Send, impl route::Selection>,
@@ -272,14 +262,16 @@ impl<'d> Active<'d> {
     }
 }
 
+type Submission<'a, 's, 'd> = (Vacant<'a, Active<'d>, (), Tagged>, &'s mut state::Lifecycle);
+
 fn send_input<'input, 'w, 'd, ID, W, I, F>(
-    entry: (mem::raw::Vacant<'_, Active<'d>>, &mut state::Lifecycle),
+    entry: Submission<'_, '_, 'd>,
     (fd, slots, target): (&F, &flight::raw::Slots<'d, ID>, route::Target<'d, ID>),
     source: Source,
     (wire, storage): (&mut W::Connection<'w, ID>, &mut W::SendStorage<'w>),
     end: terminal::Send<'_, 'd, terminal::Error<'w, W>, F::Receiver>,
     input: I,
-    driver: &mut driver::Local<'d>,
+    driver: driver::Sender<'_, 'd>,
 ) -> Handoff<<W::SendStorage<'w> as Proof>::Credit>
 where
     'd: 'w + 'input,
@@ -317,7 +309,7 @@ where
 }
 
 fn send_buffered<'w, 'd, ID: Identity, W: wire::Spec + 'w, const CLOSE: bool>(
-    entry: (mem::raw::Vacant<'_, Active<'d>>, &mut state::Lifecycle),
+    entry: Submission<'_, '_, 'd>,
     fd: &impl socket::raw::Endpoint<'d>,
     slots: &flight::raw::Slots<'d, ID>,
     target: route::Target<'d, ID>,
@@ -334,7 +326,7 @@ where
     } else {
         storage.view().nonempty()
     };
-    sealed::publish::<W, CLOSE, _>(entry, fd, slots, target, source, output, driver)
+    sealed::publish::<W, CLOSE, _>(entry, fd, slots, target, source, output, driver.into())
 }
 
 const _: () = {

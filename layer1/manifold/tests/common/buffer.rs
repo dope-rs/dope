@@ -22,13 +22,17 @@ impl<const CAP: usize> send::Store for Buffer<CAP> {
     fn release(_: slot::Occupied<'_, Self>) -> send::Availability {
         send::Availability::Unchanged
     }
-    fn consume(done: send::Complete<'_, Self>) -> &mut Self {
-        let (store, sent, left) = done.into_parts();
-        let used = sent.into_raw();
-        let left = left.map_or(0, |len| len.widen().get());
-        store.bytes.backing_mut().copy_within(used..used + left, 0);
-        store.bytes.truncate(left);
-        store
+    fn try_advance(
+        &mut self,
+        sent: transfer::Len,
+        limit: transfer::Len,
+    ) -> Result<(), send::Excess> {
+        let left = limit.checked_sub(sent).ok_or(send::Excess)?;
+        self.bytes
+            .backing_mut()
+            .copy_within(sent.into_raw()..limit.into_raw(), 0);
+        self.bytes.truncate(left.into_raw());
+        Ok(())
     }
 }
 

@@ -3,7 +3,7 @@ mod owner;
 mod parser;
 mod state;
 
-use output::{control::Control, runtime};
+use output::{control, runtime};
 pub(super) use owner::Owner;
 pub(super) use state::State;
 
@@ -25,9 +25,8 @@ pub(crate) fn try_expand(
     source: proc_macro2::TokenStream,
 ) -> Result<proc_macro::TokenStream, Failure> {
     let spec = parser::parse(input, source)?;
-    let control = Control::new(&spec);
-    let (fields, view) = control.fields()?;
-    let runtime = runtime::generate(&spec, &control);
+    let (fields, view, park) = control::generate(&spec)?;
+    let runtime = runtime::generate(&spec, park);
     Ok(quote::quote! {
         #fields
         const _: () = {

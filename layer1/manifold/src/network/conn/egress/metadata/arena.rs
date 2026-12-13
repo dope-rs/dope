@@ -1,36 +1,32 @@
-use dope_core::driver::{self, route::Identity};
+use dope_core::io::transfer;
 use dope_net::link::egress::{
-    Config, create,
-    data::position,
+    Config,
     lane::{Capacity, Count, Lane},
 };
 use o3::{
-    alloc::{self, array},
+    alloc,
     base::cell::region,
-};
-use std::{array::from_fn, cell, num, ops};
-
-use crate::network::conn::{
-    egress::{
-        credit,
-        metadata::{self, lane, pool::Pool, sealed::slots::Slots},
-        reserve::demand,
+    depot::{
+        arena::{
+            linked::row,
+            slab::sibling::{States, Table},
+        },
+        queue::pool::fair::credit::Accounts,
     },
-    pool,
+};
+use std::{iter, marker::PhantomData, num};
+
+use crate::network::conn::egress::{
+    metadata::{Local, Queue},
+    reserve::demand,
 };
 
-pub struct Arena<
-    'd,
-    T,
-    K: Copy = (),
-    S = (),
-    M = metadata::Local,
-    O = (),
-    D: demand::Mode = demand::Fallible,
-    P: position::State = (),
-> {
-    pub(crate) pool: Pool<'d, T, K, M, D, P>,
-    slots: Slots<'d, S, O>,
+type Slab<'d, T, K> = row::Slab<'d, T, K, transfer::NonZero, Accounts<row::Ends>, demand::Fallible>;
+
+pub struct Arena<'d, T, K: Copy = (), S = ()> {
+    table: Table<Slab<'d, T, K>, Box<[S]>>,
+    config: Config,
+    count: Capacity,
 }
 
 impl<'d, T, K: Copy, S> Arena<'d, T, K, S> {
@@ -41,81 +37,38 @@ impl<'d, T, K: Copy, S> Arena<'d, T, K, S> {
     where
         S: Default,
     {
-        let slots = Slots::try_new(credits.count)?;
-        let pool = Pool::try_new(token, credits)?;
-        Ok(Self { pool, slots })
+        let table = States::try_states(credits.accounts, iter::empty())?.try_slab(
+            token,
+            credits.config.entries().raw(),
+            demand::Fallible,
+        )?;
+        Ok(Self {
+            table,
+            config: credits.config,
+            count: credits.count,
+        })
     }
-}
 
-impl<'d, T, K: Copy, S, O, D: demand::Mode, P: position::State>
-    Arena<'d, T, K, S, credit::Ready<'d>, O, D, P>
-{
-    pub(crate) fn try_driver(
-        token: &region::Token<region::Identity<'d>>,
-        mode: D,
-        credits: Store<'d>,
-        owner: driver::Reference<'d>,
-    ) -> Result<Self, create::Error>
-    where
-        S: Default,
-    {
-        let slots = Slots::try_new(credits.count).map_err(create::Error::Allocation)?;
-        let pool = Pool::try_driver(token, mode, credits, owner)?;
-        Ok(Self { pool, slots })
-    }
-}
-
-impl<'d, T, K: Copy, S, M, O, D: demand::Mode, P: position::State> Arena<'d, T, K, S, M, O, D, P> {
     pub fn len(&self) -> Capacity {
-        self.pool.credit.store.count
+        self.count
     }
 
     pub fn config(&self) -> Config {
-        self.pool.credit.store.config
+        self.config
     }
 
-    pub fn get(&self, lane: Lane) -> Option<Slot<'_, 'd, T, K, S, M, D, P>> {
-        let state = self.slots.get(lane)?;
+    pub fn get(&self, lane: Lane) -> Option<Slot<'_, 'd, T, K, S>> {
+        let (state, row) = self.table.get(lane.index().into_usize())?;
         Some(Slot {
-            pool: &self.pool,
             state,
-            lane,
+            queue: Queue { row },
         })
     }
 }
 
-impl<'d, T, K: Copy, S, M, D: demand::Mode, ID: Identity, P: position::State>
-    Arena<'d, T, K, S, M, ID, D, P>
-{
-    pub(crate) fn bind_mut(
-        &mut self,
-        key: pool::Key<'d, ID>,
-    ) -> (&mut S, metadata::Queue<'_, 'd, T, K, M, D, P>) {
-        let lane = Lane::from_slot(key.lane());
-        let state = self.slots.bind(key);
-        (
-            state,
-            metadata::Queue {
-                pool: &self.pool,
-                lane,
-            },
-        )
-    }
-}
-
-pub struct Slot<
-    'a,
-    'd,
-    T,
-    K: Copy,
-    S,
-    M = metadata::Local,
-    D: demand::Mode = demand::Fallible,
-    P: position::State = (),
-> {
-    pool: &'a Pool<'d, T, K, M, D, P>,
+pub struct Slot<'a, 'd, T, K: Copy, S> {
     state: &'a S,
-    lane: Lane,
+    queue: Queue<'a, 'd, T, K, Local>,
 }
 
 #[derive(Debug)]
@@ -124,37 +77,29 @@ pub enum CreateError {
     Allocation(alloc::Error),
 }
 
-impl<T, K: Copy, S, M, D: demand::Mode, P: position::State> Copy
-    for Slot<'_, '_, T, K, S, M, D, P>
-{
-}
+impl<T, K: Copy, S> Copy for Slot<'_, '_, T, K, S> {}
 
-impl<T, K: Copy, S, M, D: demand::Mode, P: position::State> Clone
-    for Slot<'_, '_, T, K, S, M, D, P>
-{
+impl<T, K: Copy, S> Clone for Slot<'_, '_, T, K, S> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<'a, 'd, T, K: Copy, S, M, D: demand::Mode, P: position::State> Slot<'a, 'd, T, K, S, M, D, P> {
+impl<'a, 'd, T, K: Copy, S> Slot<'a, 'd, T, K, S> {
     pub fn state(self) -> &'a S {
         self.state
     }
 
-    pub fn queue(self) -> metadata::Queue<'a, 'd, T, K, M, D, P> {
-        metadata::Queue {
-            pool: self.pool,
-            lane: self.lane,
-        }
+    pub fn queue(self) -> Queue<'a, 'd, T, K, Local> {
+        self.queue
     }
 }
 
 pub struct Store<'d> {
-    pub(crate) shared: cell::Cell<[u32; 2]>,
-    pub(crate) config: Config,
-    pub(crate) count: Capacity,
-    pub(crate) lanes: Box<[lane::Lane<'d>]>,
+    pub(crate) accounts: Accounts<row::Ends>,
+    config: Config,
+    count: Capacity,
+    brand: PhantomData<region::Identity<'d>>,
 }
 
 impl Store<'_> {
@@ -167,27 +112,16 @@ impl Store<'_> {
     /// fits beside the shared portion and the remainder goes to the first lanes.
     pub fn try_lanes(config: Config, lanes: Capacity) -> Result<Self, alloc::Error> {
         let reserved = config.reserved();
-        let reserved = [reserved.entries().raw(), reserved.resident().raw()];
-        let count = lanes.position().get();
-        let reserve = reserved.map(|amount| amount / count);
-        let extra = reserved.map(|amount| amount % count);
-        let mut fill = array::raw::Fill::new(array::raw::Block::try_new(count as usize, ())?);
-        let states = loop {
-            fill = match fill.next() {
-                ops::ControlFlow::Continue(vacant) => {
-                    let index = vacant.index();
-                    let reserve =
-                        from_fn(|axis| reserve[axis] + u32::from((index as u32) < extra[axis]));
-                    vacant.insert(lane::Lane::new(reserve))
-                }
-                ops::ControlFlow::Break(block) => break block.into_boxed(),
-            };
-        };
+        let accounts = Accounts::try_new(
+            lanes.position(),
+            config.shared_limit(),
+            [reserved.entries().raw(), reserved.resident().raw()],
+        )?;
         Ok(Self {
-            shared: cell::Cell::new(config.shared_limit()),
+            accounts,
             config,
             count: lanes,
-            lanes: states,
+            brand: PhantomData,
         })
     }
 }

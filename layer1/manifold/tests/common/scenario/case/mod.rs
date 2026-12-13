@@ -1,11 +1,11 @@
-use crate::common::Reported;
+use crate::common::{Reported, manifold::client::side::Storage, route};
 use dope_test::reclaim;
 use std::{net, time};
 
 use dope_core::{
     driver::{
         self,
-        route::Identity,
+        route::{Identity, KeyTag, table::conn::Capacity},
         settings::{self, claim::Needs, errors},
     },
     executor::session::Error,
@@ -15,21 +15,22 @@ use dope_manifold::network::wire::domain::Local;
 use dope_manifold::{
     app::{creation, env},
     client::{
-        conn::engine::Machine,
+        conn::engine::{Bundle, Machine},
         session::{
             self,
             codec::{Codec, staging::Buffered},
             ingress,
         },
+        side::{Enabled, registry},
     },
     network::client::topology::plan,
     service::{self, bindings::failures, discover, health, sync},
+    timing::Balanced,
 };
 use dope_net::{link::egress::Config, tcp};
-use dope_runtime::random;
 use o3::{
     base::{cell::region, time::Positive},
-    buffer::resident,
+    buffer::{resident, storage::Shared},
 };
 
 pub mod attempt;
@@ -52,9 +53,23 @@ pub enum PrepareError {
     Retry(health::Error),
 }
 
-type Catalog = service::Snapshot<service::Endpoint<net::SocketAddr, net::SocketAddr>, 1>;
-type Pool<'d, ID, const MAX: usize> =
-    service::Pool<'d, ID, tcp::Tcp, sync::Preserve, net::SocketAddr, 1, discover::Silent<MAX>>;
+type Catalog<const N: usize = 1> =
+    service::Snapshot<service::Endpoint<net::SocketAddr, net::SocketAddr>, N>;
+type Pool<'d, ID, const MAX: usize, const N: usize = 1> =
+    service::Pool<'d, ID, tcp::Tcp, sync::Preserve, net::SocketAddr, N, discover::Silent<MAX>>;
+type Client<'d, ID, N, E, const MAX: usize> = Machine<'d, 'd, Bundle<ID, N, Pool<'d, ID, MAX>, E>>;
+
+fn catalog<const N: usize>(address: net::SocketAddr) -> Catalog<N> {
+    service::Snapshot::from_one(
+        service::Revision::new(1),
+        service::Endpoint::new(address, address),
+    )
+}
+
+pub struct Side<const MAX: usize> {
+    address: net::SocketAddr,
+    plan: plan::Plan<KeyTag<0>, MAX, plan::Side>,
+}
 
 pub struct Connector<const MAX: usize> {
     address: net::SocketAddr,
@@ -85,14 +100,42 @@ impl<const MAX: usize> Connector<MAX> {
         self
     }
 
-    fn plan<ID: Identity>(&self) -> Result<plan::Plan<ID, MAX>, PrepareError> {
+    pub const fn local(address: net::SocketAddr) -> Self {
+        Self::new(
+            address,
+            time::Duration::from_millis(10),
+            time::Duration::from_secs(1),
+        )
+    }
+
+    fn spec(&self) -> Result<plan::Spec, PrepareError> {
         let mut spec = plan::Spec::new(self.base, self.max)
             .map_err(PrepareError::Retry)?
             .with_egress(self.egress);
         if let Some(life) = self.life {
             spec = spec.with_ttl(life);
         }
-        plan::Plan::new(MAX, spec).map_err(PrepareError::Geometry)
+        Ok(spec)
+    }
+
+    pub fn prepare_side(
+        self,
+        baseline: settings::Config,
+    ) -> Result<(settings::Config, Storage, Side<MAX>), PrepareError> {
+        let plan = plan::Plan::<KeyTag<0>, MAX, plan::Side>::try_new(MAX, self.spec()?)
+            .map_err(PrepareError::Geometry)?;
+        let layout = Storage(Capacity::fixed::<MAX>());
+        let storage = Needs::from_tree(&layout).map_err(PrepareError::Config)?;
+        let needs = settings::Resource::include_in(&plan, storage).map_err(PrepareError::Config)?;
+        let config = needs.apply_to(baseline).map_err(PrepareError::Config)?;
+        Ok((
+            config,
+            layout,
+            Side {
+                address: self.address,
+                plan,
+            },
+        ))
     }
 
     pub fn prepare<ID: Identity, E>(
@@ -101,11 +144,8 @@ impl<const MAX: usize> Connector<MAX> {
     where
         E: env::Spec<Transport = tcp::Tcp>,
     {
-        let catalog = service::Snapshot::from_one(
-            service::Revision::new(1),
-            service::Endpoint::new(self.address, self.address),
-        );
-        let plan = self.plan()?;
+        let catalog = catalog(self.address);
+        let plan = plan::Plan::new(MAX, self.spec()?).map_err(PrepareError::Geometry)?;
         let runtime = Needs::from_tree(&plan)
             .map_err(PrepareError::Config)?
             .resolve::<E::Driver>()
@@ -120,7 +160,7 @@ impl<const MAX: usize> Connector<MAX> {
         driver: &mut driver::Local<'d>,
         seed: region::Seed<'d, ID::Path>,
         domains: &'d mut (resident::Domain, resident::Domain),
-    ) -> Result<Machine<'d, 'd, ID, N, Pool<'d, ID, MAX>, E>, creation::Error>
+    ) -> Result<Client<'d, ID, N, E, MAX>, creation::Error>
     where
         N: session::Parser<'d, 'd, E::Wire, ID, Codec: Codec<Staging = Buffered>>,
         E::Wire: wire::Spec + 'd,
@@ -128,14 +168,45 @@ impl<const MAX: usize> Connector<MAX> {
         <E::Wire as wire::Spec>::Runtime<'d, 'd, ID>: Default,
     {
         let wire: <E::Wire as wire::Spec>::Runtime<'d, 'd, ID> = Default::default();
-        let hash = random::HashState::new(driver, health::Domain::for_id(ID::ID.raw()));
-        let (origin, leaf) = seed.split();
-        plan.bind(Local::new(wire), hash, origin, leaf, domains)
+        plan.bind_local(Local::new(wire), driver, seed, domains)
             .prepare::<_, _, _, sync::Preserve, _, E, 1>(
                 ingress::Plan::none(),
                 failures::Root,
                 app,
                 catalog,
+                driver,
+            )
+    }
+}
+
+type SideEnv = env::Bundle<tcp::Tcp, wire::Identity, Balanced>;
+type Registry<'a, 'd> = &'a registry::Table<'d, Shared>;
+type SideClient<'a, 'd, N, const MAX: usize> = Machine<
+    'd,
+    'd,
+    Bundle<KeyTag<0>, N, Pool<'d, KeyTag<0>, MAX, 16>, SideEnv, Enabled<Registry<'a, 'd>>>,
+>;
+
+impl<const MAX: usize> Side<MAX> {
+    pub fn build<'a, 'd, N>(
+        self,
+        registry: Registry<'a, 'd>,
+        app: N,
+        driver: &mut driver::Local<'d>,
+        seed: region::Seed<'d, ((), ())>,
+        domains: &'d mut (resident::Domain, resident::Domain),
+    ) -> Result<SideClient<'a, 'd, N, MAX>, creation::Error>
+    where
+        N: session::Parser<'d, 'd, wire::Identity, KeyTag<0>, Codec: Codec<Staging = Buffered>>,
+    {
+        self.plan
+            .bind_local(wire::Identity, driver, route(seed), domains)
+            .prepare::<_, _, _, _, sync::Preserve, _, SideEnv, 16>(
+                ingress::Plan::none(),
+                failures::Root,
+                app,
+                Enabled::new(registry),
+                catalog(self.address),
                 driver,
             )
     }

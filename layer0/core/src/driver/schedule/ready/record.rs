@@ -1,14 +1,20 @@
+use o3::depot::queue::links;
+
 use crate::driver::schedule::ready;
 
 #[derive(Clone, Copy)]
 pub(in crate::driver::schedule::ready) struct Record {
     parent: ready::Stored,
     topology: ready::RootIndex,
-    local: u32,
+    local: links::Index,
 }
 
 impl Record {
-    pub(super) const fn new(parent: ready::Stored, topology: ready::RootIndex, local: u32) -> Self {
+    pub(super) const fn new(
+        parent: ready::Stored,
+        topology: ready::RootIndex,
+        local: links::Index,
+    ) -> Self {
         Self {
             parent,
             topology,
@@ -20,7 +26,7 @@ impl Record {
         self.topology
     }
 
-    pub(super) const fn local(self) -> u32 {
+    pub(super) const fn local(self) -> links::Index {
         self.local
     }
 

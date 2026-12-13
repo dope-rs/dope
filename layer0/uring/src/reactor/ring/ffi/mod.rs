@@ -8,7 +8,7 @@ mod map;
 use std::{marker, mem};
 
 pub(crate) use fd::{Binding, Fd};
-pub(crate) use map::Map;
+pub(crate) use map::{Map, Mapped};
 
 use crate::reactor::register::Probe;
 
@@ -93,7 +93,7 @@ impl<P, O, const COUNT: u32, const OPCODE: u32> Register<P, O, COUNT, OPCODE> {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
 #[repr(C, align(8))]
 pub(crate) struct Timespec {
     pub(crate) seconds: i64,

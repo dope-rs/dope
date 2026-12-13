@@ -1,16 +1,17 @@
+use crate::common::manifold::listener::try_reply;
 use dope_core::driver::Seed;
 use dope_manifold::network::conn::egress::exec::Fallible;
 use o3::buffer::resident;
-use o3::buffer::write::{
-    Sink as _,
-    consume::{self, scope},
-};
 pub mod eof;
 pub mod wire;
 
-use std::{cell::Cell, convert, mem::MaybeUninit, pin::Pin, rc::Rc};
+use std::{cell::Cell, convert, pin::Pin};
 
-use dope_core::driver::{self, route::Identity};
+use dope_core::{
+    driver::{self, result, route::Identity, settings},
+    io::socket::install,
+    ring::{Engine, Spec},
+};
 use dope_manifold::network::conn::egress;
 use dope_manifold::network::conn::slot::types::CloseGate;
 use dope_manifold::network::wire::receive::scoped;
@@ -18,10 +19,7 @@ use dope_manifold::network::wire::terminal;
 use dope_manifold::{
     app::receive::{self, Outcome, limits::Budget},
     network::listener::{
-        conn::{
-            self, deadline,
-            write::{self, body, error},
-        },
+        conn::{self, write},
         handler::{self, Application, events, failures},
     },
 };
@@ -29,41 +27,16 @@ use dope_test::harness::{
     observe::VecCellExt as _,
     signals::{Gate, Progress as _},
 };
+use o3::alloc;
 use o3::buffer::bytes::TryRetain;
 use o3::buffer::hold::limits;
 use o3::buffer::storage::Shared;
-use o3::mem::{Rejected, slot};
+use o3::mem::{self, slot};
 use wire::{Event, Wire};
 
-pub struct Probe<F, const GATED: bool = false> {
-    pub(crate) close: Gate,
-    pub(crate) retired: Gate,
-    pub(crate) events: Rc<Cell<Vec<Event>>>,
+pub struct Probe<'a, const GATED: bool = false> {
+    pub(crate) wire: &'a wire::Probe,
     pub(crate) ingress: Ingress,
-    pub(crate) observe: F,
-}
-
-pub enum Observation<'d> {
-    Deadline(Result<(), deadline::Error>),
-    Write(Result<(), error::Admission>),
-    Prefix(consume::Error),
-    Empty,
-    Finish(scope::Error),
-    Owned(Result<(), &'d body::Error>),
-    Replay,
-    Failure(Option<&'d conn::Failure>),
-}
-
-impl Ingress {
-    pub fn success(event: Observation<'_>) {
-        assert!(matches!(
-            event,
-            Observation::Deadline(Ok(()))
-                | Observation::Write(Ok(()))
-                | Observation::Owned(Ok(()))
-                | Observation::Replay
-        ));
-    }
 }
 
 pub enum Ingress {
@@ -73,7 +46,8 @@ pub enum Ingress {
     Close,
     Reply,
     Owned(Option<egress::NonEmpty<Shared>>),
-    Armed(Rc<wire::Probe>),
+    Saturate(Option<egress::NonEmpty<Shared>>, Gate),
+    Armed,
     Hold,
     Held,
     HalfClose(Gate),
@@ -88,15 +62,84 @@ pub const OWNED_REPLY: &[u8] = concat!(
 )
 .as_bytes();
 
+#[derive(Debug)]
+pub enum FillError {
+    Socket(install::Error),
+    Storage(alloc::Error),
+    Receive(result::SubmitError),
+    Cancel(<Engine as Spec>::Reject),
+    Completed,
+    Available,
+}
+
+pub struct Pressure;
+
+impl settings::Profile for Pressure {
+    const QUEUES: settings::QueueLayout = settings::QueueLayout::fixed::<{ Self::LIMIT }, 64>();
+}
+
+impl Pressure {
+    const LIMIT: u32 = 8;
+
+    fn fill<ID: Identity>(driver: &mut driver::Local<'_>) -> Result<(), FillError> {
+        use dope_core::{
+            dope_sys::engine::admit,
+            driver::{retained::flight, route::indices::SlotIndex},
+            io::socket::{Config, install::Install},
+        };
+        use o3::base::num::Epoch;
+
+        let (socket, _) = Install::bind_udp(
+            driver,
+            ([127, 0, 0, 1], 0).into(),
+            Config::<false>::for_datagram(None),
+        )
+        .map_err(FillError::Socket)?;
+        let slots = driver
+            .storage()
+            .try_flights(flight::Need::<ID>::new(flight::Capacity::fixed::<1>()))
+            .map_err(FillError::Storage)?
+            .slots();
+        let target = driver
+            .driver_ref()
+            .targets::<ID>()
+            .bind(SlotIndex::MAX, Epoch::INITIAL);
+        let recv = slots
+            .recv(driver, &socket, target)
+            .map_err(FillError::Receive)?;
+        for _ in 0..Self::LIMIT {
+            match recv.try_cancel(driver) {
+                Ok(admit::Cancelled::Submitted) => {}
+                Ok(admit::Cancelled::Completed) => return Err(FillError::Completed),
+                Err(admit::Error::Full(_)) => return Ok(()),
+                Err(admit::Error::Rejected(error)) => return Err(FillError::Cancel(error)),
+            }
+        }
+        Err(FillError::Available)
+    }
+}
+
 pub enum Scope {
     First,
     Repeat,
 }
 
 pub struct Failure;
-impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const GATED: bool>
-    Application<'w, 'd, ID> for Probe<F, GATED>
-{
+
+impl Failure {
+    fn open(events: &Cell<Vec<Event>>, cause: failures::Open<'_, Wire>) {
+        match cause {
+            failures::Open::Wire(cause) => cause.eliminate(),
+            failures::Open::Peer(cause) => events.push(Event::Peer(cause)),
+        }
+    }
+
+    fn wire(events: &Cell<Vec<Event>>, cause: terminal::Error<'_, Wire>, index: usize) {
+        let (cause, closing) = cause.into_parts();
+        events.push(Event::Wire(cause, closing, index));
+    }
+}
+impl<'w, 'd: 'w, ID: Identity, const GATED: bool> Application<'w, 'd, ID> for Probe<'_, GATED> {
     type Conn = ();
     type Build = convert::Infallible;
     type Wire = Wire;
@@ -131,7 +174,7 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const GAT
         _: conn::Ref<'_, 'w, 'd, ID, Wire>,
         pending: egress::Pending,
     ) -> bool {
-        GATED && matches!(&self.get_ref().ingress, Ingress::Armed(probe) if probe.chunk.hits() != 0)
+        GATED && matches!(self.ingress, Ingress::Armed) && self.wire.chunk.hits() != 0
             || matches!(pending, egress::Pending::Present)
     }
 
@@ -144,12 +187,12 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const GAT
         let this = self.get_mut();
         match &this.ingress {
             Ingress::HalfClose(peer) => {
-                let events = this.events.take();
+                let events = this.wire.events.take();
                 let sent = events.contains(&Event::ControlSent);
-                this.events.set(events);
+                this.wire.events.set(events);
                 if sent {
                     this.ingress = Ingress::Shutting(peer.clone());
-                    this.events.push(Event::ShutdownRequested);
+                    this.wire.observe(Event::ShutdownRequested);
                     conn.shutdown();
                     conn.control().wake_target().wake();
                 }
@@ -163,30 +206,21 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const GAT
                         driver.driver_ref().clock().now(),
                     ));
                 }
-                this.events.push(Event::PeerEof);
+                this.wire.observe(Event::PeerEof);
                 this.ingress = Ingress::Released;
                 conn.control().wake_target().wake();
                 return handler::Timeout::Continue(handler::Deadline::Clear);
             }
             _ => {}
         }
-        this.events.push(Event::Timeout);
+        this.wire.observe(Event::Timeout);
         match &mut this.ingress {
-            ingress @ (Ingress::Armed(_) | Ingress::Held) => {
+            ingress @ (Ingress::Armed | Ingress::Held) => {
                 *ingress = Ingress::Released;
                 conn.control().wake_target().wake();
                 handler::Timeout::Continue(handler::Deadline::Clear)
             }
-            Ingress::Fail
-            | Ingress::AcceptFailure(_)
-            | Ingress::Rejected(_)
-            | Ingress::Close
-            | Ingress::Reply
-            | Ingress::Owned(_)
-            | Ingress::Hold
-            | Ingress::HalfClose(_)
-            | Ingress::Shutting(_)
-            | Ingress::Released => handler::Timeout::Discard,
+            _ => handler::Timeout::Discard,
         }
     }
 
@@ -212,13 +246,11 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const GAT
         'w: 'call,
     {
         let this = self.get_mut();
-        this.events.push(Event::Chunk(chunk.as_ref().to_vec()));
+        this.wire.observe(Event::Chunk(chunk.as_ref().to_vec()));
         match &mut this.ingress {
-            Ingress::Armed(probe) => {
-                (this.observe)(Observation::Deadline(
-                    conn.try_ensure(driver.driver_ref().clock().now()),
-                ));
-                probe.chunk.hit();
+            Ingress::Armed => {
+                assert!(conn.try_ensure(driver.driver_ref().clock().now()).is_ok());
+                this.wire.chunk.hit();
                 Outcome::Continue
             }
             Ingress::Fail => Outcome::Failed(receive::Failure::Contract),
@@ -234,43 +266,49 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const GAT
                 Outcome::Continue
             }
             Ingress::Reply => {
-                let mut backing = MaybeUninit::uninit();
-                let result = match write::raw::Turn::try_prefix(&mut conn, driver, &mut backing) {
-                    Ok(mut output) => {
-                        if let Err(cause) = output.get_mut().header().write_slice(b"reply") {
-                            (this.observe)(Observation::Prefix(cause));
-                            return Outcome::Failed(receive::Failure::Contract);
-                        }
-                        drop(write::raw::Turn::finish(output, write::End::Open));
-                        Ok(())
-                    }
-                    Err(cause) => Err(cause),
-                };
-                (this.observe)(Observation::Write(result));
+                let result = try_reply(&mut conn, driver, b"reply", write::End::Open);
+                assert!(result.is_ok(), "{result:?}");
                 Outcome::Continue
             }
-            Ingress::Owned(body) => {
-                this.events.push(Event::Owned(
+            Ingress::Owned(body) | Ingress::Saturate(body, _) => {
+                this.wire.observe(Event::Owned(
                     body.as_ref().map(|body| body.as_inner().as_ref().len()),
                 ));
                 let Some(body) = body.take() else {
                     return Outcome::Failed(receive::Failure::Contract);
                 };
-                let mut place = MaybeUninit::uninit();
-                let body = slot::Vacant::new(&mut place).insert((body, ()));
+                let mut place = mem::raw::Storage::new(());
+                let body = place.insert((body, ()));
                 let sent = conn.try_send(body, driver);
-                (this.observe)(Observation::Owned(
-                    sent.as_ref().map_err(Rejected::error).copied(),
-                ));
+                assert!(sent.is_ok());
+                if matches!(this.ingress, Ingress::Saturate(..)) {
+                    let filled = Pressure::fill::<ID>(driver);
+                    assert!(filled.is_ok(), "{filled:?}");
+                    return Outcome::Failed(receive::Failure::Contract);
+                }
                 Outcome::Continue
             }
             Ingress::Close | Ingress::Released => Outcome::CloseAfter,
         }
     }
+
+    fn released(
+        self: Pin<&mut Self>,
+        _: conn::Id<'d, ID>,
+        body: slot::Occupied<'_, Self::Egress>,
+        (): (),
+        cause: handler::Disposition,
+    ) {
+        if let Ingress::Saturate(_, released) = &self.ingress {
+            assert_eq!(body.as_ref(), b"unsent");
+            assert!(cause == handler::Disposition::Closed);
+            released.hit();
+        }
+    }
 }
 
-impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const GATED: bool>
-    events::Activity<'w, 'd, ID, Self> for Probe<F, GATED>
+impl<'w, 'd: 'w, ID: Identity, const GATED: bool> events::Activity<'w, 'd, ID, Self>
+    for Probe<'_, GATED>
 {
     fn wake(
         self: Pin<&mut Self>,
@@ -281,80 +319,70 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const GAT
     ) {
         if let events::Wake::Eof(_) = reason {
             let this = self.get_mut();
-            this.events.push(Event::Eof);
+            this.wire.observe(Event::Eof);
             if matches!(this.ingress, Ingress::Hold | Ingress::HalfClose(_)) {
                 if matches!(this.ingress, Ingress::Hold) {
                     this.ingress = Ingress::Held;
                 }
-                (this.observe)(Observation::Deadline(
-                    conn.try_ensure(driver.driver_ref().clock().now()),
-                ));
+                assert!(conn.try_ensure(driver.driver_ref().clock().now()).is_ok());
             }
         }
     }
 }
 
-impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const GATED: bool>
-    events::Closing<'w, 'd, ID, Self> for Probe<F, GATED>
+impl<'w, 'd: 'w, ID: Identity, const GATED: bool> events::Closing<'w, 'd, ID, Self>
+    for Probe<'_, GATED>
 {
     fn closing(self: Pin<&mut Self>, _: &mut (), end: events::End<'_, 'd, ID>) {
-        match end {
-            events::End::Closing { .. } => {
-                let this = self.get_mut();
-                this.events.push(Event::Close);
-                this.close.hit();
-            }
-            events::End::Retired(conn) => {
-                let this = self.get_mut();
-                if let Some(conn::Failure::Application(cause)) = conn.failure() {
-                    this.events.push(Event::Application(*cause));
-                }
-                if matches!(this.ingress, Ingress::Rejected(_)) {
+        use dope_core::driver::result::SubmitCause;
+        use dope_manifold::{client::conn::Transmit, network::conn::event::SendFailure};
+
+        if let events::End::Retired(conn) = &end {
+            match &self.ingress {
+                Ingress::Rejected(_) => {
                     assert!(conn.failure().map(conn::Failure::cause) == Some(conn.cause()));
-                    (this.observe)(Observation::Failure(conn.failure()));
+                    assert!(matches!(
+                        conn.failure(),
+                        Some(conn::Failure::Write(egress::Failure::Capacity(
+                            egress::Reject::Header
+                        )))
+                    ));
                 }
-                this.events.push(Event::Retired);
-                this.retired.hit();
+                Ingress::Saturate(_, released) => {
+                    assert!(matches!(
+                        conn.transmit(),
+                        Some(conn::Transmit::Send(Transmit::Rejected(SendFailure::Terminal(error))))
+                            if error.cause() == SubmitCause::Full
+                    ));
+                    assert_eq!(released.hits(), 1);
+                }
+                _ => {}
             }
         }
+        self.wire.end(end);
     }
 }
 
-impl<'w, 'd: 'w, ID: Identity, F, const GATED: bool> failures::Policy<'w, 'd, Probe<F, GATED>, ID>
+impl<'w, 'd: 'w, ID: Identity, const GATED: bool> failures::Policy<'w, 'd, Probe<'_, GATED>, ID>
     for Failure
-where
-    F: for<'v> Fn(Observation<'v>) + Unpin,
 {
-    fn open_failed(app: Pin<&mut Probe<F, GATED>>, cause: failures::Open<'w, Wire>) {
-        match cause {
-            failures::Open::Wire(cause) => cause.eliminate(),
-            failures::Open::Peer(cause) => app.get_mut().events.push(Event::Peer(cause)),
-        }
+    fn open_failed(app: Pin<&mut Probe<'_, GATED>>, cause: failures::Open<'w, Wire>) {
+        Self::open(&app.wire.events, cause);
     }
 
     fn wire_failed<'e>(
-        app: Pin<&mut Probe<F, GATED>>,
+        app: Pin<&mut Probe<'_, GATED>>,
         _: &mut (),
-        conn: crate::common::Context<'e, 'w, 'd, ID, Probe<F, GATED>>,
+        conn: crate::common::Context<'e, 'w, 'd, ID, Probe<'_, GATED>>,
         cause: terminal::Error<'w, Wire>,
     ) {
-        let this = app.get_mut();
-        let (cause, closing) = cause.into_parts();
-        this.events
-            .push(Event::Wire(cause, closing, conn.id().index().into_usize()));
+        Self::wire(&app.wire.events, cause, conn.id().index().into_usize());
     }
 }
 
-pub struct Scoped<F> {
-    pub(crate) close: Gate,
-    pub(crate) retired: Gate,
-    pub(crate) events: Rc<Cell<Vec<Event>>>,
-    pub(crate) observe: F,
-}
+pub struct Scoped<'a>(pub(crate) &'a wire::Probe);
 
-impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin> Application<'w, 'd, ID>
-    for Scoped<F>
-{
+impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for Scoped<'_> {
     type Conn = Scope;
     type Build = convert::Infallible;
     type Wire = Wire;
@@ -391,13 +419,11 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin> Applicati
     where
         'w: 's,
     {
-        let this = self.get_mut();
         let Some(head) = chunk else {
-            (this.observe)(Observation::Empty);
+            self.0.observe(Event::Empty);
             return Ok(Outcome::Failed(receive::Failure::Contract));
         };
-        this.events
-            .push(Event::Chunk(head.input().as_ref().to_vec()));
+        self.0.observe(Event::Chunk(head.input().as_ref().to_vec()));
         match state {
             Scope::First => {
                 *state = Scope::Repeat;
@@ -407,60 +433,34 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin> Applicati
                 let next = match head.finish() {
                     Ok(next) => next,
                     Err(cause) => {
-                        (this.observe)(Observation::Finish(cause));
+                        self.0.observe(Event::Finish(cause));
                         return Ok(Outcome::Failed(receive::Failure::Contract));
                     }
                 };
                 scoped::Head::settle(next)?;
-                (this.observe)(Observation::Replay);
                 Ok(Outcome::Continue)
             }
         }
     }
 }
 
-impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin>
-    events::Closing<'w, 'd, ID, Self> for Scoped<F>
-{
+impl<'w, 'd: 'w, ID: Identity> events::Closing<'w, 'd, ID, Self> for Scoped<'_> {
     fn closing(self: Pin<&mut Self>, _: &mut Scope, end: events::End<'_, 'd, ID>) {
-        match end {
-            events::End::Closing { .. } => {
-                let this = self.get_mut();
-                this.events.push(Event::Close);
-                this.close.hit();
-            }
-            events::End::Retired(conn) => {
-                let this = self.get_mut();
-                if let Some(conn::Failure::Application(cause)) = conn.failure() {
-                    this.events.push(Event::Application(*cause));
-                }
-                this.events.push(Event::Retired);
-                this.retired.hit();
-            }
-        }
+        self.0.end(end);
     }
 }
 
-impl<'w, 'd: 'w, ID: Identity, F> failures::Policy<'w, 'd, Scoped<F>, ID> for Failure
-where
-    F: for<'v> Fn(Observation<'v>) + Unpin,
-{
-    fn open_failed(app: Pin<&mut Scoped<F>>, cause: failures::Open<'w, Wire>) {
-        match cause {
-            failures::Open::Wire(cause) => cause.eliminate(),
-            failures::Open::Peer(cause) => app.get_mut().events.push(Event::Peer(cause)),
-        }
+impl<'w, 'd: 'w, ID: Identity> failures::Policy<'w, 'd, Scoped<'_>, ID> for Failure {
+    fn open_failed(app: Pin<&mut Scoped<'_>>, cause: failures::Open<'w, Wire>) {
+        Self::open(&app.0.events, cause);
     }
 
     fn wire_failed<'e>(
-        app: Pin<&mut Scoped<F>>,
+        app: Pin<&mut Scoped<'_>>,
         _: &mut Scope,
-        conn: crate::common::Context<'e, 'w, 'd, ID, Scoped<F>>,
+        conn: crate::common::Context<'e, 'w, 'd, ID, Scoped<'_>>,
         cause: terminal::Error<'w, Wire>,
     ) {
-        let this = app.get_mut();
-        let (cause, closing) = cause.into_parts();
-        this.events
-            .push(Event::Wire(cause, closing, conn.id().index().into_usize()));
+        Self::wire(&app.0.events, cause, conn.id().index().into_usize());
     }
 }

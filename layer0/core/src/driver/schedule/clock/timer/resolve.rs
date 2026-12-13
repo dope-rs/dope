@@ -1,31 +1,27 @@
 use std::time::Duration;
 
+use o3::buffer::storage::provided::native::timer;
+
 use crate::driver::schedule::clock;
 
 pub trait Resolve<'d> {
-    const RELATIVE: bool = false;
-
-    fn delay(&self) -> &Duration {
-        unreachable!("relative")
-    }
-
-    fn deadline(&self) -> Option<clock::Deadline<'d>> {
-        None
-    }
+    fn input(&self) -> impl timer::Start;
 }
 
-impl<'d> Resolve<'d> for Duration {
-    const RELATIVE: bool = true;
-
-    fn delay(&self) -> &Duration {
-        self
+impl Resolve<'_> for Duration {
+    fn input(&self) -> impl timer::Start {
+        *self
     }
 }
 
 impl<'d> Resolve<'d> for clock::Deadline<'d> {
-    fn deadline(&self) -> Option<Self> {
-        Some(*self)
+    fn input(&self) -> impl timer::Start {
+        self.0.at
     }
 }
 
-impl<'d> Resolve<'d> for () {}
+impl Resolve<'_> for () {
+    fn input(&self) -> impl timer::Start {
+        *self
+    }
+}

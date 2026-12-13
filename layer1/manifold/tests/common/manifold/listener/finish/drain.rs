@@ -1,4 +1,4 @@
-use std::mem::MaybeUninit;
+use crate::common::manifold::listener::try_reply;
 use {
     dope_core::driver::{self, Seed, route},
     dope_manifold::{
@@ -13,16 +13,16 @@ use {
         },
     },
     dope_test::harness::signals::Gate,
-    o3::buffer::{bytes::TryRetain, resident, storage, write::Sink as _},
+    o3::buffer::{bytes::TryRetain, resident, storage},
     std::{convert, pin::Pin},
 };
 
-pub struct Drain {
-    pub(crate) payload: Vec<u8>,
+pub struct Drain<'a> {
+    pub(crate) payload: &'a [u8],
     pub(crate) gate: Gate,
 }
 
-impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Drain {
+impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Drain<'_> {
     type Build = convert::Infallible;
     type Conn = ();
     type Wire = Identity;
@@ -51,24 +51,13 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Drain {
         'w: 'call,
     {
         assert!(!chunk.as_ref().is_empty());
-        let payload = &self.as_ref().get_ref().payload;
-        let mut backing = MaybeUninit::uninit();
-        assert!(
-            match write::raw::Turn::try_prefix(&mut conn, driver, &mut backing) {
-                Ok(mut output) => {
-                    assert!(output.get_mut().header().write_slice(payload).is_ok());
-                    drop(write::raw::Turn::finish(output, write::End::Close));
-                    true
-                }
-                Err(_) => false,
-            },
-            "prefix admission"
-        );
+        let result = try_reply(&mut conn, driver, self.payload, write::End::Close);
+        assert!(result.is_ok(), "{result:?}");
         Outcome::Continue
     }
 }
 
-impl<'w, 'd: 'w, ID: route::Identity> events::Closing<'w, 'd, ID, Self> for Drain {
+impl<'w, 'd: 'w, ID: route::Identity> events::Closing<'w, 'd, ID, Self> for Drain<'_> {
     fn closing(self: Pin<&mut Self>, _: &mut (), end: events::End<'_, 'd, ID>) {
         if let events::End::Closing { .. } = end {
             self.as_ref().get_ref().gate.hit();

@@ -21,11 +21,11 @@ use crate::{
 };
 
 use codec::{
-    Codec as _,
+    Codec as _, Source as _,
     staging::{self, Buffer as _},
     storage::Access as _,
 };
-use response::work;
+use response::{Pending, work};
 
 pub mod codec;
 pub mod ingress;
@@ -44,14 +44,14 @@ where
         <N::Continuation as resume::Mode<'w, 'd, W, N, ID>>::Pending,
 }
 
-impl<'w, 'd, ID, N, W> AsMut<N::ConnState> for Connection<'w, 'd, ID, N, W>
+impl<'w, 'd, ID, N, W> AsMut<N::ConnState> for conn::Attached<'d, Connection<'w, 'd, ID, N, W>>
 where
     ID: Identity + 'd,
     W: wire::Spec + 'd,
     N: app::Application<'w, 'd, W, ID>,
 {
     fn as_mut(&mut self) -> &mut N::ConnState {
-        &mut self.conn_state
+        &mut self.conn.conn_state
     }
 }
 
@@ -163,7 +163,7 @@ type Parts<'a, 'd, C, S, A, P> = (
     &'a mut <C as codec::Codec>::Storage<S>,
     &'a mut <C as codec::Codec>::State<'d, <S as hold::raw::Retain<'d>>::Payer>,
     &'a mut A,
-    &'a mut response::raw::Pending<P>,
+    &'a mut Pending<P>,
 );
 
 impl<'w, 'd, ID, N, W> Connection<'w, 'd, ID, N, W>
@@ -194,12 +194,12 @@ where
         self.input.0.source().stage.limit()
     }
 
-    pub fn direct(&mut self) -> &mut response::raw::Pending<N::Pending> {
+    pub fn direct(&mut self) -> &mut Pending<N::Pending> {
         self.input.0.edit().0.direct();
         &mut self.continuation
     }
 
-    pub fn restart(&mut self, codec: &N::Codec) -> &mut response::raw::Pending<N::Pending> {
+    pub fn restart(&mut self, codec: &N::Codec) -> &mut Pending<N::Pending> {
         let (storage, state) = &mut self.input;
         codec.restart::<_, ID::Path>(storage, state).0.direct();
         &mut self.continuation
@@ -209,8 +209,8 @@ where
         let source = self.input.0.source();
         source.as_ref().is_empty()
             && !matches!(
-                &source.received,
-                codec::Received::Staged { pending: Some(chunk), .. }
+                &source.choice,
+                hold::raw::Choice::Staged { pending: Some(chunk), .. }
                     if !chunk.as_ref().is_empty()
             )
     }
@@ -218,24 +218,24 @@ where
     pub(in crate::client) fn discard(&mut self, codec: &N::Codec) {
         let (storage, state) = &mut self.input;
         let source = if matches!(
-            (*storage).source().received,
-            codec::Received::Chunk { active: true, .. }
+            (*storage).source().choice,
+            hold::raw::Choice::Chunk { active: true, .. }
         ) {
             codec.restart::<_, ID::Path>(storage, state)
         } else {
             storage.edit()
         };
-        match &mut source.0.received {
-            codec::Received::Staged { pending, .. } => *pending = None,
-            codec::Received::Vacant(_) => {}
-            received => *received = codec::Received::Vacant(&[]),
+        match &mut source.0.choice {
+            hold::raw::Choice::Staged { pending, .. } => *pending = None,
+            hold::raw::Choice::Vacant(_) => {}
+            choice => *choice = hold::raw::Choice::Vacant(&[]),
         }
     }
 
-    pub fn clear(&mut self, codec: &N::Codec) -> &mut response::raw::Pending<N::Pending> {
+    pub fn clear(&mut self, codec: &N::Codec) -> &mut Pending<N::Pending> {
         let (storage, state) = &mut self.input;
         let source = codec.restart::<_, ID::Path>(storage, state).0;
-        source.received = codec::Received::Vacant(&[]);
+        source.choice = hold::raw::Choice::Vacant(&[]);
         if let Some(stage) = source.stage.buffered() {
             stage.clear();
         }
@@ -257,7 +257,7 @@ where
         duplex: bool,
     ) -> Result<bool, Failure> {
         let source = self.input.0.edit().0;
-        if duplex && let codec::Received::Staged { target, .. } = &mut source.received {
+        if duplex && let hold::raw::Choice::Staged { target, .. } = &mut source.choice {
             *target = None;
         }
         if !source.prepare()? {
@@ -269,7 +269,7 @@ where
     pub fn admit<A: work::Admission>(&mut self, work: &mut A) -> task::Poll<()> {
         let grant = work.admit();
         if grant.is_pending() {
-            self.continuation = response::raw::Pending::InputReady;
+            self.continuation = Pending::InputReady;
         }
         grant
     }

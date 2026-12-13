@@ -1,12 +1,12 @@
 use std::time;
 
-use dope_core::{Errno, platform::thread};
+use dope_core::{Errno, dope_sys::thread};
 use dope_runtime::process::{
     STACK,
     control::{Main, Outcome, WaitError},
 };
 
-use crate::harness::scenario::sealed;
+use crate::harness::sealed;
 
 pub mod deadline;
 mod state;
@@ -71,23 +71,11 @@ pub enum Error {
     Both { limit: Errno, signal: Errno },
 }
 
-/// Native resource operations supplied by the consuming platform fixture.
-pub trait Resource {
-    type Limits;
-    type Handler: Copy;
-
-    fn limits() -> Result<Self::Limits, Errno>;
-    fn soft(limits: &Self::Limits, value: u64) -> Result<(), Errno>;
-    fn restore(limits: &Self::Limits) -> Result<(), Errno>;
-    fn ignore() -> Result<Self::Handler, Errno>;
-    fn signal(handler: Self::Handler) -> Result<(), Errno>;
-}
-
 /// A process-local file-size ceiling for an isolated test child.
 #[must_use = "keep the process resource limit active until the guarded operation ends"]
-pub struct Limit<R: Resource, F: FnOnce(Result<(), Error>)>(Option<(state::State<R>, F)>);
+pub struct Limit<F: FnOnce(Result<(), Error>)>(Option<(state::State, F)>);
 
-impl<R: Resource, F: FnOnce(Result<(), Error>)> Limit<R, F> {
+impl<F: FnOnce(Result<(), Error>)> Limit<F> {
     pub fn try_zero(report: F) -> Result<Self, Error> {
         Ok(Self(Some((state::State::try_zero()?, report))))
     }
@@ -100,7 +88,7 @@ impl<R: Resource, F: FnOnce(Result<(), Error>)> Limit<R, F> {
     }
 }
 
-impl<R: Resource, F: FnOnce(Result<(), Error>)> Drop for Limit<R, F> {
+impl<F: FnOnce(Result<(), Error>)> Drop for Limit<F> {
     fn drop(&mut self) {
         if let Some((state, report)) = self.0.take() {
             report(state.try_reset());

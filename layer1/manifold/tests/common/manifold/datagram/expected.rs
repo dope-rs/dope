@@ -11,3 +11,9 @@ pub struct Exhaustion<'d, const ID: u8 = 0> {
     pub retained: Option<super::Retained<'d, ID>>,
     pub done: Gate,
 }
+
+pub enum Check {
+    Payload,
+    Recycle,
+    Budget,
+}

@@ -5,7 +5,7 @@ use dope_sys::{
     io::{Close, Retry},
     memory::{Error, Failure},
 };
-use o3::{base::marker::ThreadBound, mem::Rejected};
+use o3::{base::marker::ThreadBound, buffer::storage::provided::native, mem::Rejected};
 
 mod ffi;
 
@@ -104,6 +104,15 @@ impl<T> Buffer<T> {
 }
 
 impl Region {
+    pub(crate) fn mapped<L>(mapping: native::raw::Mapped<L>) -> Self {
+        let (ptr, bytes) = mapping.into_parts();
+        Self {
+            ptr: ptr.as_ptr().cast(),
+            bytes,
+            thread: ThreadBound::NEW,
+        }
+    }
+
     pub(in crate::reactor) fn reserve<const FLAGS: libc::c_int>(
         bytes: num::NonZero<usize>,
     ) -> Result<Self, Errno> {

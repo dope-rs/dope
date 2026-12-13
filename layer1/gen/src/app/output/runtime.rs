@@ -2,33 +2,36 @@ use proc_macro2::TokenStream;
 
 use crate::app::{
     Owner, Spec,
-    output::{bounds, control, dispatch::Dispatch, progress, project::Project},
+    output::{bounds, dispatch::Dispatch, progress, project::Project},
 };
 
-pub(crate) fn generate(app: &Spec, ctl: &control::Control<'_>) -> proc_macro2::TokenStream {
-    let [vtarget, vapp, vdriver, vroute, vturn] =
-        ["__target", "__app", "__driver", "__route", "__turn"].map(|name| app.brand.ident(name));
+pub(crate) fn generate(app: &Spec, park: Option<TokenStream>) -> TokenStream {
+    let vapp = &app.brand.app;
+    let [vtarget, vdriver, vroute, vturn] =
+        ["__target", "__driver", "__route", "__turn"].map(|name| app.brand.ident(name));
     let name = &app.name;
     let core = &app.core;
     let report = quote::quote!(#core::dope_sys::io::reactor::event::Report<Event =
-        <#core::driver::retained::flight::Arena as #core::dope_sys::table::token::host::raw::Drain>::Reported
+        <#core::ring::Engine as #core::ring::Spec>::Reported
     >);
     let life = app.brand.lifetime();
     let args = app.generics.split_for_impl().1;
     let app_life = app.brand.fresh("__app");
     let driver = app.brand.fresh("__driver");
     let turn = app.brand.fresh("__turn");
-    let bound = app.brand.generics(&bounds::lifecycle(app));
+    let issued = app.brand.fresh("__permit");
+    let permit = &issued.ident;
+    let bound = bounds::lifecycle(app, app.coordinate);
     let (head, _, clause) = bound.split_for_impl();
-    let layout = app.brand.generics(&bounds::layout(app));
+    let layout = bounds::layout(app);
     let (params, _, bounds) = layout.split_for_impl();
     let router = Dispatch::new(app);
     let scope = router.scope();
-    let (members, dispatch) = router.generate(&report);
+    let (members, dispatch) = router.generate(&report, &issued);
     let members = (!members.is_empty()).then(|| {
         quote::quote! { impl #head #name #args #clause { #members } }
     });
-    let (wcall, wake_set) = router.wakes(life);
+    let (wcall, wakes) = router.wakes(life, permit);
     let plan = match (app.coordinate, app.owners.as_slice()) {
         (false, [owner]) => {
             let inner = owner.inner();
@@ -44,22 +47,23 @@ pub(crate) fn generate(app: &Spec, ctl: &control::Control<'_>) -> proc_macro2::T
         quote::quote!(false #( || <#children as #core::executor::raw::App<#life>>::PARK )*)
     };
     let progress = progress::generate(app);
-    let park = app.coordinate.then(|| {
-        let body = ctl.park();
+    let park = park.map(|body| {
         quote::quote! {
-            unsafe fn park<#app_life, #driver, #turn>(
+            unsafe fn park<#app_life, #driver, #turn, #issued>(
                 mut #vapp: ::core::pin::Pin<&#app_life mut Self>,
                 #vturn: #core::driver::schedule::Turn<#turn, #life>,
                 #vdriver: &#driver mut #core::driver::life::Lifecycle<#life, impl #report>,
+                _: #core::executor::session::Permit<#issued, #life>,
             ) where
+                Self: #issued,
                 #life: #driver + #turn,
             {
                 #body
             }
         }
     });
-    let visit = traversal(app, &report);
-    let stages = stages(app, &report);
+    let visit = traversal(app, &report, &issued);
+    let stages = stages(app, &report, &issued);
 
     quote::quote! {
         #members
@@ -77,7 +81,9 @@ pub(crate) fn generate(app: &Spec, ctl: &control::Control<'_>) -> proc_macro2::T
         unsafe impl #head #core::executor::raw::App<#life>
             for #name #args #clause
         {
-            const WAKE_ROUTES: #core::driver::settings::Routes = #wake_set;
+            type Access = ();
+
+            #wakes
 
             #stages
 
@@ -93,13 +99,15 @@ pub(crate) fn generate(app: &Spec, ctl: &control::Control<'_>) -> proc_macro2::T
 
             /// # Safety
             /// The operation and selected route belong to this exact installed pinned root.
-            unsafe fn activate<#app_life, #driver, #turn>(
+            unsafe fn activate<#app_life, #driver, #turn, #issued>(
                 mut #vapp: ::core::pin::Pin<&#app_life mut Self>,
                 #vtarget: #core::driver::route::Erased<#life, #core::driver::route::kind::Any>,
                 mut #vturn: #core::driver::schedule::Turn<#turn, #life>,
                 #vdriver: &#driver mut #core::driver::life::Lifecycle<#life, impl #report>,
+                #permit: #core::executor::session::Permit<#issued, #life>,
             ) -> ::core::ops::ControlFlow<()>
             where
+                Self: #issued,
                 #life: #driver + #turn,
             {
                 let #vroute = #vtarget.route();
@@ -110,10 +118,10 @@ pub(crate) fn generate(app: &Spec, ctl: &control::Control<'_>) -> proc_macro2::T
     }
 }
 
-fn stages(app: &Spec, report: &TokenStream) -> TokenStream {
-    let [vapp, vdriver, vfinish, vinstall, vturn] =
-        ["__app", "__driver", "__finish", "__install", "__turn"].map(|name| app.brand.ident(name));
+fn stages(app: &Spec, report: &TokenStream, issued: &syn::Lifetime) -> TokenStream {
+    let vapp = &app.brand.app;
     let life = app.brand.lifetime();
+    let permit = &issued.ident;
     let core = &app.core;
     match app.owners.as_slice() {
         [] => return TokenStream::new(),
@@ -125,57 +133,61 @@ fn stages(app: &Spec, report: &TokenStream) -> TokenStream {
                 quote::quote!(::core::option::Option::Some(#vapp.project().#field))
             };
             return quote::quote! {
-                fn child(#vapp: ::core::pin::Pin<&mut Self>) -> ::core::option::Option<
-                    ::core::pin::Pin<&mut impl #core::executor::raw::App<#life>>
-                > {
+                fn child<#issued>(#vapp: ::core::pin::Pin<&mut Self>) -> ::core::option::Option<
+                    ::core::pin::Pin<&mut (impl #core::executor::raw::App<#life> + #issued)>
+                > where Self: #issued {
                     #child
                 }
             };
         }
         _ => {}
     }
-    let mut setup = proc_macro2::TokenStream::new();
-    let mut shutdown = proc_macro2::TokenStream::new();
-    let mut finish = proc_macro2::TokenStream::new();
-    let mut released = proc_macro2::TokenStream::new();
+    let [vdriver, vfinish, vinstall, vturn] =
+        ["__driver", "__finish", "__install", "__turn"].map(|name| app.brand.ident(name));
+    let recv = &app.brand.owner;
+    let mut setup = TokenStream::new();
+    let mut shutdown = TokenStream::new();
+    let mut finish = TokenStream::new();
+    let mut released = TokenStream::new();
     for (index, owner) in app.owners.iter().enumerate() {
         let inner = owner.inner();
-        let [install, stop, mut end] = lifecycle(app, owner);
-        setup.extend(install);
+        let child = quote::quote!(<#inner as #core::executor::raw::App<#life>>);
+        let view = Project::new(owner, app);
+        setup.extend(view.exclusive(
+            TokenStream::new(),
+            quote::quote! {
+                #child::install(#recv, #vinstall.reborrow());
+            },
+        ));
+        let stop = view.exclusive(
+            TokenStream::new(),
+            quote::quote! {
+                #child::shutdown(#recv, #vturn.reborrow(), &mut *#vdriver, #permit);
+            },
+        );
+        let end = view.exclusive(
+            TokenStream::new(),
+            quote::quote! {
+                #child::finish(#recv, #vinstall.reborrow(), #vfinish);
+            },
+        );
+        let release = view.exclusive(
+            TokenStream::new(),
+            quote::quote! {
+                // SAFETY: this unchanged pinned field has the same ended-client authority.
+                unsafe { #child::released(#recv) };
+            },
+        );
         if app.lending {
-            if index == 0 {
-                let release = Project::new(owner, app).map(TokenStream::new(), |recv| {
-                    quote::quote! {
-                        // SAFETY: reverse finish traversal already destroyed this provider's dependents.
-                        unsafe { <#inner as #core::executor::raw::App<#life>>::released(#recv) };
-                    }
-                });
-                end = quote::quote! { #release #end };
-            } else {
-                let field = owner.name();
-                end = quote::quote! {
-                    #end
-                    // SAFETY: native retirement ended every use of this dependent.
-                    unsafe {
-                        #core::topology::lending::raw::Project::release(
-                            #vapp.as_mut().project().#field,
-                        );
-                    }
-                };
+            if index != 0 {
+                released.extend(release);
+                finish = quote::quote! { #end #finish };
             }
             shutdown = quote::quote! { #stop #shutdown };
-            finish = quote::quote! { #end #finish };
         } else {
             shutdown.extend(stop);
             finish.extend(end);
-        }
-        if !(app.lending && index == 0) {
-            released.extend(Project::new(owner, app).map(TokenStream::new(), |recv| {
-                quote::quote! {
-                    // SAFETY: this unchanged pinned field has the same ended-client authority.
-                    unsafe { <#inner as #core::executor::raw::App<#life>>::released(#recv) };
-                }
-            }));
+            released.extend(release);
         }
     }
 
@@ -193,11 +205,12 @@ fn stages(app: &Spec, report: &TokenStream) -> TokenStream {
             #setup
         }
 
-        fn shutdown(
+        fn shutdown<#issued>(
             mut #vapp: ::core::pin::Pin<&mut Self>,
             mut #vturn: #core::driver::schedule::Turn<'_, #life>,
             #vdriver: &mut #core::driver::life::Lifecycle<#life, impl #report>,
-        ) {
+            #permit: #core::executor::session::Permit<#issued, #life>,
+        ) where Self: #issued {
             #shutdown
         }
 
@@ -211,11 +224,13 @@ fn stages(app: &Spec, report: &TokenStream) -> TokenStream {
     }
 }
 
-fn traversal(app: &Spec, report: &TokenStream) -> TokenStream {
+fn traversal(app: &Spec, report: &TokenStream, issued: &syn::Lifetime) -> TokenStream {
     if !app.coordinate && app.owners.is_empty() {
         return TokenStream::new();
     }
-    let [root, counts, sweep] = ["__app", "__counts", "__sweep"].map(|name| app.brand.ident(name));
+    let root = &app.brand.app;
+    let recv = &app.brand.owner;
+    let [counts, sweep] = ["__counts", "__sweep"].map(|name| app.brand.ident(name));
     let core = &app.core;
     let life = app.brand.lifetime();
     let app_life = app.brand.fresh("__app");
@@ -227,21 +242,22 @@ fn traversal(app: &Spec, report: &TokenStream) -> TokenStream {
         census.extend(quote::quote!(#counts.coordinate()?;));
         visit.extend(quote::quote! {
             // SAFETY: this root owns the coordinate counted in the same census.
-            unsafe { #sweep.coordinate::<Self>(#root.as_mut()) };
+            unsafe { #sweep.park::<false, Self>(#root.as_mut()) };
         });
     }
     for owner in &app.owners {
         let inner = owner.inner();
         let child = quote::quote!(<#inner as #core::executor::raw::App<#life>>);
         let project = Project::new(owner, app);
-        let count = project.shared(|recv| quote::quote!(#child::census(#recv, #counts)?;));
+        let count = project.shared(quote::quote!(#child::census(#recv, #counts)?;));
         census.extend(quote::quote!(if #child::PARK { #count }));
-        let call = project.map(TokenStream::new(), |recv| {
+        let call = project.exclusive(
+            TokenStream::new(),
             quote::quote! {
                 // SAFETY: the census admitted this unchanged pinned child's presence.
                 unsafe { #child::sweep(#recv, #sweep) };
-            }
-        });
+            },
+        );
         visit.extend(quote::quote!(if #child::PARK { #call }));
     }
     quote::quote! {
@@ -253,43 +269,14 @@ fn traversal(app: &Spec, report: &TokenStream) -> TokenStream {
             ::core::result::Result::Ok(())
         }
 
-        unsafe fn sweep<#app_life, #driver, #turn>(
+        unsafe fn sweep<#app_life, #driver, #turn, #issued>(
             mut #root: ::core::pin::Pin<&#app_life mut Self>,
-            #sweep: &mut #core::driver::schedule::raw::Sweep<#driver, #turn, #life, impl #report>,
+            #sweep: &mut #core::driver::schedule::raw::Sweep<#driver, #turn, #issued, #life, impl #report>,
         ) where
+            Self: #issued,
             #life: #driver + #turn,
         {
             #visit
         }
     }
-}
-
-fn lifecycle(app: &Spec, owner: &Owner) -> [proc_macro2::TokenStream; 3] {
-    let [driver, finish, install, turn] =
-        ["__driver", "__finish", "__install", "__turn"].map(|name| app.brand.ident(name));
-    let core = &app.core;
-    let life = app.brand.lifetime();
-    let inner = owner.inner();
-    let view = Project::new(owner, app);
-    [
-        view.map(TokenStream::new(), |recv| {
-            quote::quote! {
-                <#inner as #core::executor::raw::App<#life>>::install(#recv, #install.reborrow());
-            }
-        }),
-        view.map(TokenStream::new(), |recv| {
-            quote::quote! {
-                <#inner as #core::executor::raw::App<#life>>::shutdown(
-                    #recv, #turn.reborrow(), &mut *#driver,
-                );
-            }
-        }),
-        view.map(TokenStream::new(), |recv| {
-            quote::quote! {
-                <#inner as #core::executor::raw::App<#life>>::finish(
-                    #recv, #install.reborrow(), #finish,
-                );
-            }
-        }),
-    ]
 }

@@ -4,21 +4,21 @@ use o3::{alloc, base::num::Epoch};
 
 use crate::{
     driver::{
-        receive::credit,
         route,
         schedule::ready::{
-            self, Access, DynamicIndex, Key, QueueIndex, Retained, Stale, TaskParent,
-            key::{self, Detached, DispatchKey, TaskKey},
+            self, Access, DynamicIndex, Key, NodeParent, QueueIndex, Retained, Stale,
+            key::{self, Detached, DispatchKey, NodeKey},
+            node,
             sealed::Set,
-            task,
+            state::State,
             wake::stream,
         },
         settings,
     },
     io::fd::{domain, identity},
 };
+use node::topology::Root;
 use sealed::{Entry, Layout, Renewal, Table};
-use task::topology::Root;
 
 pub(in crate::driver::schedule::ready) mod pool;
 pub(in crate::driver::schedule::ready) mod sealed;
@@ -71,13 +71,7 @@ impl Arena {
         if index.raw() < header.dynamic {
             return self.streams.is_root(key).then_some(Entry::dispatch(index));
         }
-        if index.raw() >= header.capacity.raw() {
-            return None;
-        }
-        self.entries
-            .slots
-            .resident(key::Local(index.0))
-            .resolve(key)
+        self.entries.slots.lookup(key::Local(index.0))?.resolve(key)
     }
 
     pub(super) fn free_route<'d, const STREAM: bool>(&'d self, key: DispatchKey<'d, STREAM>) {
@@ -89,37 +83,36 @@ impl Arena {
         self.entries.pool.recycle(&self.entries.slots, held);
     }
 
-    pub(super) fn reclaim_task<'d>(&'d self, key: TaskKey<'d>) -> Renewal<'d> {
-        let Detached { task, root } = key.detach(&self.entries.slots);
+    pub(super) fn reclaim_node<'d>(&'d self, key: NodeKey<'d>) -> Renewal<'d> {
+        let Detached { node, root } = key.detach(&self.entries.slots);
         if let Some(root) = root {
             self.entries.pool.recycle(&self.entries.slots, root);
         }
-        self.entries.slots.renew(task)
+        self.entries.slots.renew(node)
     }
 
-    pub(super) fn task_parent<'a, 'd>(
+    pub(super) fn node_parent<'a, 'd>(
         &'a self,
         access: Access<'a, 'd>,
         key: Key<'d>,
-    ) -> TaskParent<'d>
+    ) -> NodeParent<'d>
     where
         'd: 'a,
     {
         let Some(entry) = self.resolve(key.raw()) else {
-            return TaskParent::Stale;
+            return NodeParent::Stale;
         };
-        match entry.task() {
-            Some(task) => TaskParent::Task(access.bind(task.record().parent())),
-            None => TaskParent::Root,
+        match entry.node() {
+            Some(node) => NodeParent::Node(Key::from_stored(
+                State::load(node).record().parent(),
+                access.driver,
+            )),
+            None => NodeParent::Root,
         }
     }
 
-    pub(in crate::driver) fn credit_ready(&self, proof: credit::Proof<'_>) {
-        let _ = self.try_wake(proof.key());
-    }
-
-    pub(in crate::driver) fn try_wake(&self, key: ready::Stored) -> Result<(), Stale> {
-        self.ready.insert(self.try_index(key).ok_or(Stale)?);
+    pub(in crate::driver) fn try_wake<'d>(&'d self, key: Key<'d>) -> Result<(), Stale> {
+        self.ready.insert(self.try_index(key.raw()).ok_or(Stale)?);
         Ok(())
     }
 
@@ -146,21 +139,21 @@ impl Arena {
             .wake(self, index, epoch)
     }
 
-    /// Activates a completion key that may name a dispatch or nested task.
+    /// Activates a completion key that may name a dispatch or nested node.
     pub(super) fn complete<'a, 'd>(&'a self, access: Access<'a, 'd>, key: Retained<'d>)
     where
         'd: 'a,
     {
         let mut key = key.0;
         while let Some(entry) = self.resolve(key.raw()) {
-            let Some(task) = entry.task() else {
+            let Some(node) = entry.node() else {
                 self.ready.insert(entry.index);
                 break;
             };
-            let Some(parent) = Root::activate(&self.entries.slots, task) else {
+            let Some(parent) = Root::activate(&self.entries.slots, node) else {
                 break;
             };
-            key = access.bind(parent);
+            key = Key::from_stored(parent, access.driver);
         }
     }
 
@@ -178,6 +171,6 @@ impl Arena {
 
     fn try_index(&self, key: ready::Stored) -> Option<DynamicIndex> {
         let entry = self.resolve(key)?;
-        entry.task().is_none().then_some(entry.index)
+        entry.node().is_none().then_some(entry.index)
     }
 }

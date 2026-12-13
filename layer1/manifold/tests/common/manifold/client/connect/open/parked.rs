@@ -1,9 +1,10 @@
 use dope_core::driver::receive::Target;
 use std::{cell::Cell, convert::Infallible, option, rc::Rc};
 
+use crate::common::RegistrationError;
 use dope_core::driver::{
     receive::credit,
-    route::{Identity, table::conn::Capacity},
+    route::{Identity, indices::SlotIndex, table::conn::Capacity},
 };
 use dope_manifold::network::{
     conn::pool::{change, recv::storage},
@@ -16,7 +17,7 @@ use dope_manifold::network::{
     },
 };
 use dope_test::harness::signals::Progress as _;
-use o3::depot::queue::tagged::entry;
+use o3::depot::Bounds;
 
 use crate::common::manifold::client::{
     Report,
@@ -32,7 +33,6 @@ pub struct Wire {
 }
 pub struct Wait;
 pub struct Receive;
-pub enum Reservation {}
 pub struct Runtime {
     pub(crate) limits: Limits,
     pub(crate) recv: usize,
@@ -59,34 +59,31 @@ impl Drop for Runtime {
 impl<'d, ID: Identity> reserve::Wait<'d, ID> for Wait {
     type Registration = Infallible;
 
-    fn register(
-        self,
-        _: credit::Pending<'d, ID>,
-    ) -> Result<Self::Registration, entry::Error<Capacity>> {
-        Err(entry::Error::Index {
-            index: 1,
-            capacity: Capacity::fixed::<1>(),
-        })
+    fn register(self, _: credit::Pending<'d, ID>) -> Result<Self::Registration, RegistrationError> {
+        Err(RegistrationError::Index(Bounds {
+            index: SlotIndex::fixed::<1>().index().into(),
+            capacity: Capacity::fixed::<1>().bounded(),
+        }))
     }
 }
 
 impl reserve::Kind<Wire> for Receive {
-    type Store<M: storage::raw::Mode> = mode::Enabled;
+    type Store<M: storage::Mode> = mode::Enabled;
     type Failure<'w> = terminal::Error<'w, Wire>;
-    type Block<'a, 'w, 'd, ID: Identity + 'w, M: storage::raw::Mode>
+    type Block<'a, 'w, 'd, ID: Identity + 'w, M: storage::Mode>
         = reserve::Waiting<Wait>
     where
         Wire: 'w,
         'd: 'w,
         'w: 'a;
     type Transaction<'a, 'w, 'd, ID: Identity + 'w>
-        = Reservation
+        = Infallible
     where
         Wire: 'w,
         'd: 'w,
         'w: 'a;
 
-    fn reserve<'a, 'w, 'd, ID: Identity + 'w, M: storage::raw::Mode>(
+    fn reserve<'a, 'w, 'd, ID: Identity + 'w, M: storage::Mode>(
         _: &'a mut wire::Identity,
         _: Option<&'a mut ()>,
         _: &'a mut Runtime,
@@ -150,7 +147,7 @@ impl Policy<Wire> for Receive {
     type Publication = publish::Decoded;
 
     fn process<'a, 'input, 'w, 'd, ID: Identity + 'w>(
-        txn: Reservation,
+        txn: Infallible,
         _: &'input mut [u8],
         _: terminal::Both<'_, 'd, terminal::Error<'w, Wire>, impl Target<'d>>,
     ) -> Self::Batch<'input>
@@ -162,7 +159,7 @@ impl Policy<Wire> for Receive {
     }
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
-        txn: Reservation,
+        txn: Infallible,
         _: crate::common::Received<'d>,
         _: terminal::Both<'_, 'd, terminal::Error<'w, Wire>, impl Target<'d>>,
     ) -> Option<Self::Native<'w, 'd>>

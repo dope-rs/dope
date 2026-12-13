@@ -1,6 +1,6 @@
-use dope_sys::io::reactor::event::{Entry, kind};
+use dope_sys::io::reactor::event::kind;
+use o3::depot::array::{Index, bits};
 use o3::depot::capacity::Limit;
-use o3::{depot::array::bits, mem::slot};
 use std::{mem, num::NonZero, time};
 
 use dope_sys::io::socket::option::{Kind, Value};
@@ -8,10 +8,8 @@ use dope_sys::io::socket::option::{Kind, Value};
 use crate::{
     Errno,
     driver::{self, retained::flight},
-    io::{
-        fd::handles,
-        socket::{Completion, pending},
-    },
+    io::event::Entry,
+    io::{fd::handles, socket::pending},
 };
 
 mod kinds;
@@ -19,9 +17,8 @@ mod kinds;
 /// Maximum number of distinct options represented by a stream-option set.
 pub(crate) const MAX_STREAM_OPTIONS: usize = Kind::COUNT;
 
-type Mask = bits::Set<Kind, MAX_STREAM_OPTIONS>;
-const FIRST_SCALAR: usize = Kind::RecvBuffer as usize;
-const SCALARS: usize = MAX_STREAM_OPTIONS - FIRST_SCALAR;
+type Mask = bits::Set<Index<MAX_STREAM_OPTIONS>, MAX_STREAM_OPTIONS>;
+const SCALARS: usize = MAX_STREAM_OPTIONS - Kind::RECV_BUFFER.bit_index().index();
 
 /// An explicit binary socket-option command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,12 +123,12 @@ impl Default for Set {
 }
 
 /// Result of submitting a strongly ordered socket-tuning plan.
-pub enum Tuning<'d, P = pending::raw::Owner<'d, kind::Tuning>> {
+pub enum Tuning<'d> {
     /// All options were applied synchronously.
     Applied(handles::Descriptor<'d>),
     /// The descriptor and its exact completion/cancellation authority remain
     /// indivisible until the operation resolves.
-    Pending(P),
+    Pending(pending::Owner<'d, kind::Tuning>),
 }
 
 impl Set {
@@ -147,25 +144,25 @@ impl Set {
     ) -> Self {
         let mut set = Self::EMPTY;
         if let Some(value) = recv {
-            set.set(Kind::RecvBuffer, value.value());
+            set.set(Kind::RECV_BUFFER, value.value());
         }
         if let Some(value) = send {
-            set.set(Kind::SendBuffer, value.value());
+            set.set(Kind::SEND_BUFFER, value.value());
         }
         if let Some(value) = no_delay {
-            set.set(Kind::NoDelay, value.value());
+            set.set(Kind::NO_DELAY, value.value());
         }
         if let Some(value) = alive {
-            set.set(Kind::KeepAlive, value.value());
+            set.set(Kind::KEEP_ALIVE, value.value());
         }
         if let Some(value) = idle {
-            set.set(Kind::KeepAliveIdle, value.value());
+            set.set(Kind::KEEP_ALIVE_IDLE, value.value());
         }
         if let Some(value) = interval {
-            set.set(Kind::KeepAliveInterval, value.value());
+            set.set(Kind::KEEP_ALIVE_INTERVAL, value.value());
         }
         if let Some(value) = retries {
-            set.set(Kind::KeepAliveRetries, value.value());
+            set.set(Kind::KEEP_ALIVE_RETRIES, value.value());
         }
         set
     }
@@ -177,13 +174,15 @@ impl Set {
     };
 
     pub(super) fn no_delay(&self) -> Option<Value> {
-        self.present
-            .contains(Kind::NoDelay)
-            .then(|| self.value(Kind::NoDelay))
+        if self.present.contains(Kind::NO_DELAY.bit_index()) {
+            Some(self.value(Kind::NO_DELAY))
+        } else {
+            None
+        }
     }
 
     pub(super) fn clear_delay(&mut self) {
-        self.present.remove(Kind::NoDelay);
+        self.present.remove(Kind::NO_DELAY.bit_index());
     }
 
     pub fn prepare(self) -> Option<Plan> {
@@ -199,36 +198,34 @@ impl Set {
     }
 
     pub(crate) fn non_empty(&self) -> Option<(Limit<MAX_STREAM_OPTIONS>, kinds::Cursor<'_>)> {
-        let mut rest = self.present;
-        let next = rest.pop_first()?;
-        let count = Limit::from_len(self.present.len())?;
+        let (next, rest, count) = Limit::take_first(self.present)?;
         Some((
             count,
             kinds::Cursor {
                 options: self,
                 rest,
-                next,
+                next: next.into(),
             },
         ))
     }
 
-    fn scalar(kind: Kind) -> Option<usize> {
-        (kind as usize).checked_sub(FIRST_SCALAR)
+    fn scalar(kind: Kind) -> Option<Index<SCALARS>> {
+        kind.bit_index().previous::<{ SCALARS + 1 }>()?.previous()
     }
 
     fn value(&self, kind: Kind) -> Value {
         match Self::scalar(kind) {
-            Some(index) => self.values[index],
-            None => Value::from_enabled(self.enabled.contains(kind)),
+            Some(index) => *index.get(&self.values),
+            None => Value::from_enabled(self.enabled.contains(kind.bit_index())),
         }
     }
 
     fn set(&mut self, kind: Kind, value: Value) {
-        self.present.insert(kind);
+        self.present.insert(kind.bit_index());
         if let Some(index) = Self::scalar(kind) {
-            self.values[index] = value;
+            *index.get_mut(&mut self.values) = value;
         } else if !value.is_zero() {
-            self.enabled.insert(kind);
+            self.enabled.insert(kind.bit_index());
         }
     }
 }
@@ -283,11 +280,11 @@ const _: () = {
 };
 
 impl<'d> Tuning<'d> {
-    pub fn complete<'slot>(
-        owner: slot::Occupied<'slot, pending::raw::Owner<'d, kind::Tuning>>,
-        done: &Entry<flight::Complete<'d>, kind::Tuning, Result<u32, Errno>>,
-    ) -> Completion<'slot, 'd, pending::raw::Owner<'d, kind::Tuning>, Result<(), Errno>> {
-        let (fd, result) = pending::raw::Owner::complete(owner, done)?;
+    pub fn complete(
+        owner: pending::Owner<'d, kind::Tuning>,
+        done: &Entry<'d, kind::Tuning, Result<u32, Errno>>,
+    ) -> super::Completion<'d, kind::Tuning, Result<(), Errno>> {
+        let (fd, result) = owner.complete(done)?;
         Ok((fd, result.and(Ok(()))))
     }
 }
@@ -298,20 +295,18 @@ impl<'d> From<(handles::Descriptor<'d>, driver::Invariant<'d>)> for Tuning<'d> {
     }
 }
 
-impl<'d, P>
+impl<'d>
     From<(
         (handles::Descriptor<'d>, driver::Invariant<'d>),
         flight::Flight<'d, kind::Tuning>,
-        P,
-    )> for Tuning<'d, pending::raw::Owner<'d, kind::Tuning, P>>
+    )> for Tuning<'d>
 {
     fn from(
-        ((fd, _), flight, permit): (
+        ((fd, _), flight): (
             (handles::Descriptor<'d>, driver::Invariant<'d>),
             flight::Flight<'d, kind::Tuning>,
-            P,
         ),
     ) -> Self {
-        Self::Pending(pending::raw::Owner::new(fd, flight, permit))
+        Self::Pending(pending::Owner::new(fd, flight))
     }
 }

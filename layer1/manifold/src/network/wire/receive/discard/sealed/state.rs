@@ -1,4 +1,4 @@
-use dope_core::io::{transfer, transfer::Length as _};
+use dope_core::io::transfer;
 use o3::buffer;
 
 /// Remaining raw-prefix discard owned by one connection.
@@ -12,21 +12,10 @@ impl State {
         bytes: &mut crate::Received<'_>,
         limit: transfer::NonZero,
     ) -> Option<bool> {
-        let len = bytes.len();
-        if let Some(left) = transfer::Len::from_nonzero(limit).checked_sub(len) {
-            // SAFETY: the empty range is valid for this exact owner.
-            buffer::raw::Store::project(unsafe { buffer::raw::Input::from_parts(bytes, 0..0) });
-            self.remaining = left.nonzero();
-            Some(left.is_zero())
-        } else {
-            // SAFETY: the bounded discard is a strict prefix of this exact owner.
-            let prefix = unsafe {
-                buffer::raw::Input::from(bytes)
-                    .prefix::<{ transfer::MAX_BYTES as u32 }>(0, limit.into_nonzero())
-            };
-            prefix.commit();
-            self.remaining = None;
-            None
-        }
+        let left = buffer::raw::Input::from(bytes)
+            .discard(transfer::Len::from_nonzero(limit).into())
+            .map(transfer::Len::from);
+        self.remaining = left.and_then(transfer::Len::nonzero);
+        left.map(transfer::Len::is_zero)
     }
 }

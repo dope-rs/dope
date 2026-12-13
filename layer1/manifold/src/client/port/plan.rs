@@ -91,7 +91,7 @@ impl<B> Plan<B> {
         token: &region::Token<region::Identity<'d>>,
     ) -> Result<Port<'d, B, ID>, alloc::Error>
     where
-        B: data::raw::Payload<'d>,
+        B: data::Payload<'d>,
     {
         let store = arena::Store::try_lanes(self.retained, self.lanes)?;
         Port::try_new(store, token)

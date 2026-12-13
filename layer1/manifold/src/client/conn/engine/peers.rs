@@ -1,9 +1,9 @@
 use crate::client::conn::engine::ops::close::{gate, sealed::close_entry};
 use crate::client::conn::engine::{
-    Input, RecvStore, State,
+    Bundle, Input, RecvStore, Spec, State,
     drive::policy::finish,
     liveness::{self, Links},
-    ops::{close, fail},
+    ops::close,
     transfer::{receiver, send},
 };
 use crate::client::session::Observation as _;
@@ -27,6 +27,7 @@ use crate::{
                     storage::{self, queue::Ops as _},
                 },
             },
+            slot::types::Access as _,
         },
         wire::{
             self,
@@ -36,30 +37,24 @@ use crate::{
     service::bindings::failures::{self, end},
 };
 use dope_core::{
-    dope_sys::io::reactor::event::{Entry, Item, Report, kind},
+    dope_sys::io::reactor::event::{Report, kind},
     driver::{
         life,
-        retained::flight,
         route::{self, Identity},
         schedule::{self, ready},
     },
     io::event::Member,
+    io::event::{Entry, Item},
 };
 use o3::mem::slot;
 use std::{mem::MaybeUninit, ops::ControlFlow};
 
-pub(crate) struct Peers<'w, 'd: 'w, ID: Identity + 'd, N, S, E, X, F>
-where
-    E: env::Spec,
-    E::Wire: wire::Spec + 'd,
-    N: app::Application<'w, 'd, E::Wire, ID>,
-    X: mode::Mode<'d, ID>,
-{
-    pub(crate) links: Links<'w, 'd, ID, N, E>,
-    pub(crate) state: State<'w, 'd, ID, N, S, E, X, F>,
+pub(in crate::client) struct Peers<'w, 'd: 'w, P: Spec<'w, 'd>> {
+    pub(super) links: Links<'w, 'd, P::Id, P::App, P::Env>,
+    pub(super) state: State<'w, 'd, P>,
 }
 
-impl<'w, 'd, ID: Identity + 'd, N, S, E, X, F> Peers<'w, 'd, ID, N, S, E, X, F>
+impl<'w, 'd, ID: Identity + 'd, N, S, E, X, F> Peers<'w, 'd, Bundle<ID, N, S, E, X, F>>
 where
     E: env::Spec,
     E::Wire: wire::Spec + 'd,
@@ -72,15 +67,15 @@ where
         turn: schedule::Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) {
-        let pool = &mut *self.links.pool;
-        if let Err(((mut resident, recv), cause)) = storage::raw::flush(
+        let pool = &mut self.links.pool;
+        if let Err(((mut resident, recv), cause)) = storage::flush(
             &mut pool.slab,
             &pool.flights,
             &mut pool.runtime,
             turn,
             driver,
         ) {
-            let state = &mut resident.get_mut().state;
+            let (_, (state, _)) = resident.get_mut();
             let error = self.state.controller.rejected(state.owner.attempt(), cause);
             conn::Closing::apply(
                 state.closing.state.get_mut(),
@@ -91,33 +86,31 @@ where
     }
 }
 
-impl<'w, 'd, ID: Identity + 'd, N, S, E, X, F> Peers<'w, 'd, ID, N, S, E, X, F>
+impl<'w, 'd, ID: Identity + 'd, N, S, E, X, F> Peers<'w, 'd, Bundle<ID, N, S, E, X, F>>
 where
     E: env::Spec,
     E::Wire: wire::Spec + 'd,
     N: app::Application<'w, 'd, E::Wire, ID>,
     S: attempt::Retire<'d, E::Transport, ID>,
     X: mode::Mode<'d, ID>,
-    S::Error: attempt::Report<'w, 'd, E::Wire, ID, N, S::Receipt>,
+    S: close::Finalize<'w, 'd, Bundle<ID, N, S, E, X, F>>,
+    N::Requests: send::Policy<'w, 'd, Bundle<ID, N, S, E, X, F>>,
     X: liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
     F: failures::Source<N>,
     F::Sink: end::Sink<'w, 'd, E::Wire, ID>,
     <<E::Wire as wire::Spec>::Receive as Policy<E::Wire>>::Credit:
         delivery::Ownership<E::Wire, RecvStore<E::Wire>>,
 {
-    pub(super) fn control<'event, const EOF: bool, T, K: route::Selection>(
+    pub(super) fn control<'event, T, K: route::Selection>(
         &mut self,
         target: ready::Target<'d>,
-        member: Member<'event, 'd, Entry<flight::Complete<'d>, kind::Recv, Item<T>>, K>,
+        member: Member<'event, 'd, Entry<'d, kind::Recv, Item<T>>, K>,
         turn: schedule::Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) where
-        T: Control<'d, EOF>,
-        N::Requests: send::Policy<'w, 'd, E::Wire, ID, N>,
-        N::Failure: fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>,
-        S::Mode: close::Finalize<'w, 'd, E::Wire, ID, N, S, E::Transport>,
+        T: Control<'d>,
     {
-        let (token, flow, value) = member.into_slot().into_inner().into_batch();
+        let (token, flow, value) = member.take().0.into_batch();
         let keys = self.links.pool.keys;
         let (slab, io) = self.links.pool.parts();
         let entry = keys
@@ -128,8 +121,8 @@ where
             driver.received(token, flow, value.result());
             return;
         };
-        if let Some(next) = controls::control::<true, EOF, ID, E::Wire, Input, _, T>(
-            (&mut resident.get_mut().control, &mut recv, io.pending),
+        if let Some(next) = controls::control::<true, ID, E::Wire, Input, _, T>(
+            (&mut resident.get_mut().0, &mut recv, io.pending),
             (token, flow, value),
             driver,
         ) {
@@ -148,19 +141,10 @@ where
     pub(super) fn data<'event, K: route::Selection>(
         &mut self,
         target: ready::Target<'d>,
-        member: Member<
-            'event,
-            'd,
-            Entry<flight::Complete<'d>, kind::Recv, Item<crate::Received<'d>>>,
-            K,
-        >,
+        member: Member<'event, 'd, Entry<'d, kind::Recv, Item<crate::Received<'d>>>, K>,
         turn: schedule::Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) where
-        N::Requests: send::Policy<'w, 'd, E::Wire, ID, N>,
-        N::Failure: fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>,
-        S::Mode: close::Finalize<'w, 'd, E::Wire, ID, N, S, E::Transport>,
-    {
+    ) {
         let (token, flow, bytes) = member.consume();
         let keys = self.links.pool.keys;
         let (slab, io) = self.links.pool.parts();
@@ -173,8 +157,7 @@ where
             drop(bytes);
             return;
         };
-        let arm = match reserve::observe(&mut resident.get_mut().control, token.erase_route(), flow)
-        {
+        let arm = match reserve::observe(&mut resident.get_mut().0, token.erase_route(), flow) {
             Ok(arm) => arm,
             Err(cause) => {
                 drop(bytes);
@@ -183,9 +166,10 @@ where
                 return;
             }
         };
+        let (_, (_, phase)) = resident.get();
         let receipt = match (
             <<E::Wire as wire::Spec>::Receive as Policy<E::Wire>>::Publication::OBSERVE,
-            &resident.get().state.phase,
+            phase,
         ) {
             (Some(observe), Some(active)) => {
                 observe.observe(
@@ -216,15 +200,11 @@ where
         target: route::Target<'d, ID>,
         turn: schedule::Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) where
-        N::Requests: send::Policy<'w, 'd, E::Wire, ID, N>,
-        N::Failure: fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>,
-        S::Mode: close::Finalize<'w, 'd, E::Wire, ID, N, S, E::Transport>,
-    {
+    ) {
         let Ok(ready) = self.links.pool.resume_recv(target) else {
             return;
         };
-        let key = pool::Key::from_target(target);
+        let key = pool::Parsed::from_target(target);
         let mut first = true;
         loop {
             let (slab, io) = self.links.pool.parts();
@@ -232,7 +212,7 @@ where
             let Ok((mut resident, mut recv)) = slab.try_entry(key) else {
                 break;
             };
-            if resident.get().control.can_replay()
+            if resident.get().0.fields().can_replay()
                 && let Some(front) = recv.storage.prepare_pop()
             {
                 if !first && turn.app().permit().is_none() {
@@ -243,7 +223,7 @@ where
                 first = false;
                 let next = match item {
                     event::Completion::Data(data) => {
-                        let arm = match reserve::replay(&resident.get().control) {
+                        let arm = match reserve::replay(&resident.get().0) {
                             Ok(arm) => arm,
                             Err(cause) => {
                                 drop(data);
@@ -268,7 +248,7 @@ where
                         continue;
                     }
                     event::Completion::Control(value) => controls::replay::<ID, E::Wire, Input, _>(
-                        &mut resident.get_mut().control,
+                        &mut resident.get_mut().0,
                         &mut recv,
                         io.pending,
                         value,
@@ -280,7 +260,7 @@ where
                 }
                 continue;
             }
-            if resident.get().control.terminal.is_pending() {
+            if resident.get().0.fields().terminal.is_pending() {
                 let done = Err(event::Disposition::Control(event::ControlRecv::NoChunk));
                 if let ControlFlow::Continue(()) =
                     finish(state, wake, (resident, recv), done, io, turn, driver)
@@ -300,24 +280,21 @@ where
         wake: ready::Target<'d>,
         turn: schedule::Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) where
-        N::Requests: send::Policy<'w, 'd, E::Wire, ID, N>,
-        N::Failure: fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>,
-        S::Mode: close::Finalize<'w, 'd, E::Wire, ID, N, S, E::Transport>,
-    {
+    ) {
         self.resume(wake, target, turn.reborrow(), driver);
         let (slab, io) = self.links.pool.parts();
         let state = &mut self.state;
-        let key = pool::Key::from_target(target);
-        let Ok((mut resident, recv)) = slab.try_entry(key) else {
+        let Ok((mut resident, recv)) = slab.try_entry(pool::Parsed::from_target(target)) else {
             return;
         };
-        let slot = &mut **resident.get_mut();
-        if let Some(active) = &mut slot.state.phase
+        let key = recv.rearm.key();
+        let slot = resident.get_mut();
+        let (local, phase) = &mut slot.1;
+        if let Some(active) = phase
             && <N::Continuation as Mode<'w, 'd, E::Wire, N, ID>>::wake(&mut active.conn).is_ready()
-            && !slot.state.closing.is_closing()
+            && !local.closing.is_closing()
         {
-            slot.state.work.request_next();
+            local.work.request_next();
         }
         let pending = io.pending.bound(key);
         pending.wake();

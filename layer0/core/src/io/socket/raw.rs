@@ -1,8 +1,4 @@
-use std::{
-    mem::MaybeUninit,
-    os::fd::{self, AsFd, BorrowedFd, OwnedFd},
-    ptr,
-};
+use std::os::fd::{self, AsFd, BorrowedFd, OwnedFd};
 
 use dope_sys::{
     Errno, Nonblock,
@@ -10,16 +6,20 @@ use dope_sys::{
     io::{
         fd::Fd as _,
         reactor::event::kind,
-        socket::{Kind, Prepare as _, Setup, accept::Batch, addr, option::Cursor as _},
+        request::Source,
+        socket::{Prepare as _, Setup, accept::Batch, addr, option::Cursor as _},
     },
 };
-use o3::{base::marker::ThreadBound, mem::slot};
+use o3::{
+    base::{Either, marker::ThreadBound},
+    mem::slot,
+};
 
 use crate::{
-    Backend, Engine,
+    Backend,
     driver::{
         self,
-        life::native::host::Host,
+        life::native::Context,
         receive,
         result::SubmitError,
         retained::{arm, flight},
@@ -28,12 +28,30 @@ use crate::{
     },
     io::{
         fd::handles,
-        socket::{self, Backlog, install, msg, option},
-        transfer,
+        socket::{self, Backlog, install, msg::Payload, option},
     },
 };
 
 type Permit = <Backend as Batch>::Permit;
+
+pub(crate) struct Grant<A>(A);
+
+impl<A> Grant<A> {
+    pub(crate) fn into_inner(self) -> A {
+        self.0
+    }
+}
+
+fn submit<'a, 'd: 'a, Tag: route::Tag, C: kind::Flight>(
+    driver: impl Into<driver::Sender<'a, 'd>>,
+    slots: &flight::raw::Slots<'d, Tag>,
+    target: route::Operation<'d, Tag, C>,
+    request: Grant<<Backend as Batch>::Request<'_>>,
+) -> Result<flight::Flight<'d, C>, SubmitError> {
+    let (native, flight) = slots.admit(driver, target)?;
+    admit::Retain::<Context>::submit(flight.issue(native, request));
+    Ok(flight.into())
+}
 
 #[derive(Debug)]
 pub enum BindError {
@@ -53,13 +71,6 @@ impl From<install::Error> for BindError {
     fn from(error: install::Error) -> Self {
         Self::Bind(error)
     }
-}
-
-/// The exact outstanding byte count and its native send flight.
-#[must_use]
-pub struct Submitted<'d> {
-    pub remaining: transfer::NonZero,
-    pub flight: flight::Flight<'d, kind::Send>,
 }
 
 pub struct Accepted {
@@ -87,45 +98,15 @@ impl AsFd for Stream<'_> {
 
 impl<'d> Stream<'d> {
     pub fn close(self) -> Result<(), Errno> {
-        Self::retire(slot::Vacant::new(&mut MaybeUninit::uninit()).insert(self))
+        self.socket.close()
     }
 
-    pub fn retire(owner: slot::Occupied<'_, Self>) -> Result<(), Errno> {
-        let place = owner.into_uninit().get_mut().as_mut_ptr();
-        // SAFETY: the occupied stream transfers both field destructors exactly once.
-        unsafe {
-            let result = (&raw mut (*place).socket).read().close();
-            ptr::drop_in_place(&raw mut (*place).ready);
-            result
-        }
+    pub fn retire<B>(owner: slot::Occupied<'_, Self, B>) -> Result<(), Errno> {
+        owner.into_inner().close()
     }
 
     pub fn try_root(&mut self) -> Result<Target<'d>, Capacity> {
         self.ready.try_root()
-    }
-
-    pub fn try_root_in(&mut self, place: &mut MaybeUninit<Target<'d>>) -> Result<(), Capacity> {
-        self.ready.try_root_in(place)
-    }
-
-    unsafe fn push<'r, const NONEMPTY: bool>(
-        &self,
-        fd: BorrowedFd<'r>,
-        input: transfer::View<'r, NONEMPTY>,
-        native: <Engine as admit::Admit<Host>>::Admission<'_>,
-        flight: flight::Reserved<'d, kind::Send>,
-    ) -> flight::Flight<'d, kind::Send> {
-        // SAFETY: the submission owner retains this descriptor and input.
-        unsafe {
-            admit::raw::Retain::<Host>::send_fd(
-                native,
-                self.socket.permit,
-                fd,
-                input.into_prefix(),
-                flight::Echo::from(&flight),
-            )
-        };
-        flight.into()
     }
 }
 
@@ -146,11 +127,10 @@ impl<'d, Tag: route::App> Listener<'d, Tag> {
         mut options: option::Set,
     ) -> Result<(Self, A::Local), BindError> {
         let permit = Backend::batch().ok_or(BindError::Unsupported)?;
-        let handle = install::bound(addr, Kind::Stream, policy)?;
-        if install::listen(&handle, depth, &options)? {
+        let (handle, local, inherit) = install::listening(addr, depth, policy, &options)?;
+        if inherit {
             options.clear_delay();
         }
-        let local = install::local(addr, &handle)?;
         let fd = Backend::into_fd(handle.into_inner());
         Ok((Self::new(permit, fd, range, options)?, local))
     }
@@ -195,9 +175,7 @@ impl<'d, Tag: route::App> Listener<'d, Tag> {
         Tag: route::Materialize<kind::Poll>,
     {
         let request = Backend::poll(self.permit, self.fd.as_fd());
-        let request = flight::Submission::bind(request, poll.state.operation());
-        // SAFETY: the caller retains this listener through native retirement.
-        let flight = unsafe { slots.try_submit(driver, request) };
+        let flight = submit(driver, slots, poll.state.operation(), Grant(request));
         poll.state.apply(flight)
     }
 
@@ -206,7 +184,11 @@ impl<'d, Tag: route::App> Listener<'d, Tag> {
         target: route::Operation<'d, Tag>,
         peer: addr::Output<'_>,
     ) -> Result<Stream<'d>, AcceptError> {
-        let vacant = self.range.admit(target).map_err(AcceptError::Ready)?;
+        let (ready, socket) = self.range.try_accept(target, self, peer)?;
+        Ok(Stream { socket, ready })
+    }
+
+    pub(crate) fn try_tuned(&self, peer: addr::Output<'_>) -> Result<Accepted, AcceptError> {
         let socket = self.accept(peer).map_err(AcceptError::Io)?;
         if let Err(option) = self.apply(&socket) {
             return Err(match socket.close() {
@@ -214,9 +196,7 @@ impl<'d, Tag: route::App> Listener<'d, Tag> {
                 Err(close) => AcceptError::Cleanup { option, close },
             });
         }
-        // SAFETY: native accept and tuning cannot access the admitted row.
-        let ready = unsafe { vacant.publish() };
-        Ok(Stream { socket, ready })
+        Ok(socket)
     }
 
     pub fn accept(&self, peer: addr::Output<'_>) -> Result<Accepted, Errno> {
@@ -227,14 +207,14 @@ impl<'d, Tag: route::App> Listener<'d, Tag> {
         })
     }
 
-    pub fn try_install<'p>(
+    pub fn try_install<'p, B>(
         &self,
         socket: Accepted,
         target: route::Operation<'d, Tag>,
-        place: &'p mut MaybeUninit<Stream<'d>>,
-    ) -> Result<slot::Occupied<'p, Stream<'d>>, (stream::Error, Accepted)> {
+        place: slot::Vacant<'p, Stream<'d>, B>,
+    ) -> Result<slot::Occupied<'p, Stream<'d>, B>, (stream::Error, Accepted)> {
         match stream::Lease::try_new(self.range, target) {
-            Ok(ready) => Ok(slot::Vacant::new(place).insert(Stream { socket, ready })),
+            Ok(ready) => Ok(place.insert(Stream { socket, ready })),
             Err(error) => Err((error, socket)),
         }
     }
@@ -255,9 +235,7 @@ impl<'d, Tag: route::App> Listener<'d, Tag> {
     }
 }
 
-/// # Safety
-/// Each submission publishes only the supplied descriptor, target and payload.
-pub unsafe trait Endpoint<'d> {
+pub trait Endpoint<'d>: socket::Sealed {
     type Receiver: receive::Target<'d>;
 
     fn receiver(&self) -> Self::Receiver;
@@ -281,38 +259,24 @@ pub unsafe trait Endpoint<'d> {
     ) -> Result<flight::Flight<'d, kind::Send>, SubmitError>;
 
     /// # Safety
-    /// Retain the descriptor and bytes through completion or quiescence.
-    unsafe fn submit_send<'r, Tag, const NONEMPTY: bool>(
-        &'r self,
-        driver: &mut driver::Local<'d>,
-        slots: &flight::raw::Slots<'d, Tag>,
-        target: route::Target<'d, Tag>,
-        bytes: transfer::View<'r, NONEMPTY>,
-    ) -> Result<flight::Flight<'d, kind::Send>, SubmitError>
-    where
-        'd: 'r,
-        Tag: route::Tag + route::Select<kind::Send>;
-
-    /// # Safety
     /// Retain the descriptor and message graph through completion or quiescence.
-    unsafe fn submit_msg<'r, Tag>(
-        &'r self,
-        driver: &mut driver::Local<'d>,
+    unsafe fn submit_send<'r, Tag>(
+        &self,
+        driver: driver::Sender<'_, 'd>,
         slots: &flight::raw::Slots<'d, Tag>,
         target: route::Target<'d, Tag>,
-        msg: msg::Message<'r>,
+        input: impl Payload<'r>,
     ) -> Result<flight::Flight<'d, kind::Send>, SubmitError>
     where
         'd: 'r,
         Tag: route::Tag + route::Select<kind::Send>;
 }
 
-// SAFETY: all operations use this fixed descriptor and preserve the supplied input.
-unsafe impl<'d> Endpoint<'d> for handles::Descriptor<'d> {
+impl<'d> Endpoint<'d> for handles::Descriptor<'d> {
     type Receiver = ready::Handle<'d>;
 
     fn receiver(&self) -> Self::Receiver {
-        self.ready_handle()
+        self.driver().ready().handle(self.identity())
     }
 
     unsafe fn submit_recv<Tag: route::Tag + route::Select<kind::Recv>>(
@@ -330,44 +294,35 @@ unsafe impl<'d> Endpoint<'d> for handles::Descriptor<'d> {
         slots: &flight::raw::Slots<'d, Tag>,
         target: route::Target<'d, Tag>,
     ) -> Result<flight::Flight<'d, kind::Send>, SubmitError> {
-        let (native, reserved) = slots.admit(driver, target.operation::<kind::Send>())?;
-        admit::Guard::<Host>::shutdown(native, self.slot(), flight::Echo::from(&reserved));
-        Ok(reserved.into())
+        slots.shutdown(driver, self, target)
     }
 
-    unsafe fn submit_send<'r, Tag, const NONEMPTY: bool>(
-        &'r self,
-        driver: &mut driver::Local<'d>,
+    unsafe fn submit_send<'r, Tag>(
+        &self,
+        driver: driver::Sender<'_, 'd>,
         slots: &flight::raw::Slots<'d, Tag>,
         target: route::Target<'d, Tag>,
-        bytes: transfer::View<'r, NONEMPTY>,
+        input: impl Payload<'r>,
     ) -> Result<flight::Flight<'d, kind::Send>, SubmitError>
     where
         'd: 'r,
         Tag: route::Tag + route::Select<kind::Send>,
     {
-        // SAFETY: the caller retains this descriptor and the immutable input.
-        unsafe { slots.try_send(driver, self, bytes, target) }
-    }
-
-    unsafe fn submit_msg<'r, Tag>(
-        &'r self,
-        driver: &mut driver::Local<'d>,
-        slots: &flight::raw::Slots<'d, Tag>,
-        target: route::Target<'d, Tag>,
-        msg: msg::Message<'r>,
-    ) -> Result<flight::Flight<'d, kind::Send>, SubmitError>
-    where
-        'd: 'r,
-        Tag: route::Tag + route::Select<kind::Send>,
-    {
-        // SAFETY: the caller retains this descriptor and the immutable message graph.
-        unsafe { slots.try_send_msg(driver, self, msg, target) }
+        let (native, flight) = slots.admit(driver, target.operation::<kind::Send>())?;
+        let slot = <Backend as Source<Context>>::target(self.slot());
+        match input.prepare() {
+            Either::Left(bytes) => {
+                admit::Retain::<Context>::send(flight.issue(native, Grant((slot, bytes))))
+            }
+            Either::Right(msg) => {
+                admit::Retain::<Context>::send_msg(flight.issue(native, Grant((slot, msg))))
+            }
+        }
+        Ok(flight.into())
     }
 }
 
-// SAFETY: all operations use this owned descriptor and preserve the supplied input.
-unsafe impl<'d> Endpoint<'d> for Stream<'d> {
+impl<'d> Endpoint<'d> for Stream<'d> {
     type Receiver = stream::Target<'d>;
 
     fn receiver(&self) -> Self::Receiver {
@@ -381,13 +336,7 @@ unsafe impl<'d> Endpoint<'d> for Stream<'d> {
         target: route::Target<'d, Tag>,
     ) -> Result<flight::Flight<'d, kind::Recv>, SubmitError> {
         let request = Backend::recv(self.socket.permit, self.socket.fd.as_fd());
-        // SAFETY: the caller retains the owned descriptor through retirement.
-        unsafe {
-            slots.try_submit(
-                driver,
-                flight::Submission::bind(request, target.operation()),
-            )
-        }
+        submit(driver, slots, target.operation(), Grant(request))
     }
 
     unsafe fn shutdown<Tag: route::Tag + route::Select<kind::Send>>(
@@ -397,49 +346,32 @@ unsafe impl<'d> Endpoint<'d> for Stream<'d> {
         target: route::Target<'d, Tag>,
     ) -> Result<flight::Flight<'d, kind::Send>, SubmitError> {
         let request = Backend::shutdown(self.socket.permit, self.socket.fd.as_fd());
-        // SAFETY: the caller retains the owned descriptor through retirement.
-        unsafe {
-            slots.try_submit(
-                driver,
-                flight::Submission::bind(request, target.operation()),
-            )
-        }
+        submit(driver, slots, target.operation(), Grant(request))
     }
 
-    unsafe fn submit_send<'r, Tag, const NONEMPTY: bool>(
-        &'r self,
-        driver: &mut driver::Local<'d>,
+    unsafe fn submit_send<'r, Tag>(
+        &self,
+        driver: driver::Sender<'_, 'd>,
         slots: &flight::raw::Slots<'d, Tag>,
         target: route::Target<'d, Tag>,
-        bytes: transfer::View<'r, NONEMPTY>,
+        input: impl Payload<'r>,
     ) -> Result<flight::Flight<'d, kind::Send>, SubmitError>
     where
         'd: 'r,
         Tag: route::Tag + route::Select<kind::Send>,
     {
         let (native, flight) = slots.admit(driver, target.operation::<kind::Send>())?;
-        // SAFETY: the caller retains this process descriptor and the immutable input.
-        Ok(unsafe { self.push(self.socket.fd.as_fd(), bytes, native, flight) })
-    }
-
-    unsafe fn submit_msg<'r, Tag>(
-        &'r self,
-        driver: &mut driver::Local<'d>,
-        slots: &flight::raw::Slots<'d, Tag>,
-        target: route::Target<'d, Tag>,
-        msg: msg::Message<'r>,
-    ) -> Result<flight::Flight<'d, kind::Send>, SubmitError>
-    where
-        'd: 'r,
-        Tag: route::Tag + route::Select<kind::Send>,
-    {
-        let request = Backend::send_msg(self.socket.permit, self.socket.fd.as_fd(), msg);
-        // SAFETY: the caller retains this descriptor and the immutable message graph.
-        unsafe {
-            slots.try_submit(
-                driver,
-                flight::Submission::bind(request, target.operation()),
-            )
+        let fd = self.socket.fd.as_fd();
+        let permit = self.socket.permit;
+        match input.prepare() {
+            Either::Left(bytes) => {
+                admit::Retain::<Context>::send_fd(flight.issue(native, Grant((permit, fd, bytes))))
+            }
+            Either::Right(msg) => {
+                let request = Backend::send_msg(permit, fd, msg);
+                admit::Retain::<Context>::submit(flight.issue(native, Grant(request)));
+            }
         }
+        Ok(flight.into())
     }
 }

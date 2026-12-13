@@ -8,7 +8,7 @@ use o3::{
     mem::Rejected,
 };
 
-use crate::network::datagram::{Billed, Native, packet::Packet};
+use crate::network::datagram::{Billed, Native, packet::Dispatch};
 
 /// Bounded custody of original native datagrams awaiting dispatch.
 pub struct Backlog<'d, P: resident::Payer> {
@@ -33,13 +33,13 @@ impl<'d, P: resident::Payer> Backlog<'d, P> {
             Ok(vacant) => vacant,
             Err(cause) => return Err(Rejected::new(packet, cause)),
         };
-        vacant.push_back((source, packet.into_lease()));
+        vacant.push_back((source, packet.into_inner(Dispatch(()))));
         Ok(())
     }
 
     pub fn pop_front(&mut self) -> Option<(net::SocketAddr, Native<'_, 'd, P>)> {
         let (source, lease) = self.queue.pop_front()?;
-        Some((source, Packet::new(lease)))
+        Some((source, Native::new(lease, Dispatch(()))))
     }
 
     pub fn is_empty(&self) -> bool {

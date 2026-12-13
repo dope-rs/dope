@@ -1,54 +1,75 @@
 use std::{
-    convert, iter, num,
+    convert, iter,
+    mem::MaybeUninit,
+    num,
     os::fd::{AsFd, BorrowedFd, OwnedFd},
 };
 
 use dope_sys::{
-    Cloexec, Errno, Nonblock, engine,
-    engine::admit,
+    Cloexec, Errno, Nonblock,
+    engine::admit::Issued,
     io::{
-        self,
         fd::Fd as _,
-        file::File,
-        pipe,
-        reactor::{
-            complete::Observe,
-            read, ready,
-            ready::delivery::entry,
-            ready::store::{Create, Layout, config},
-        },
-        request, socket,
-        socket::{Setup, accept, addr, gso, option, option::fast, record, route},
+        file::{File, Kind, Offset, metadata},
+        pipe, request, socket,
+        socket::{Setup, accept, addr, gso, msg, option, option::fast, record, route},
     },
-    kernel::{self, errno},
-    table::{self, change, permit},
+    kernel,
+    ring::cqe::outcome::Returned,
+    table::{Install, permit},
     thread::{Thread, affinity},
 };
-use o3::{base::num::Step, buffer::storage::provided::native, depot};
+use o3::{base::num::Step, depot};
 
 use crate::{
     file::Options,
-    reactor::{State, Trace},
+    ring::{Slot, sealed::slots::Slots},
     sockets::Handle,
     store::permit::Queue,
+    table::change,
 };
 
-type Slots<C> = <<C as entry::Context>::Reader as read::Context>::Slots;
-type Key<C> = <<C as entry::Context>::Reader as read::Context>::Key;
-type Slot<C> = <Slots<C> as change::raw::Slots>::Physical;
-
+mod sealed;
 mod sockets;
 
 pub mod file;
 
 pub mod reactor;
 
+pub mod ring;
+
 pub mod output;
 
 pub mod store;
+pub mod table;
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Backend;
+
+#[repr(transparent)]
+pub struct Metadata(MaybeUninit<metadata::Metadata>);
+
+impl Metadata {
+    pub const UNINIT: Self = Self(MaybeUninit::uninit());
+
+    pub fn try_kind_len(issued: Issued<(), (), &Self>) -> Result<(Kind, Offset), metadata::Error> {
+        Self::kind_len(sealed::completed(issued))
+    }
+
+    pub fn try_result(
+        issued: Issued<(), (), &Self>,
+    ) -> Result<(Kind, Offset, Option<metadata::Identity>), metadata::Error> {
+        let value = sealed::completed(issued);
+        let (kind, len) = Self::kind_len(value)?;
+        Ok((kind, len, Some(value.identity())))
+    }
+
+    fn kind_len(value: &metadata::Metadata) -> Result<(Kind, Offset), metadata::Error> {
+        let size = value.size();
+        let len = Offset::new(size as u64).ok_or(metadata::Error::Negative(size))?;
+        Ok((value.kind(), len))
+    }
+}
 
 /// Failure to query one socket's listening state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,11 +79,11 @@ pub enum Listening {
 }
 
 impl Backend {
-    /// kqueue uses ordinary descriptors without a separate fixed-file registration limit.
-    pub const REGISTERED_FILE_LIMIT: usize = usize::MAX;
+    /// The slot table bounds ordinary descriptors before the process file limit applies.
+    pub const REGISTERED_FILE_LIMIT: usize = <Slots as change::Slots>::MAX;
 
     pub fn try_crc32() -> Result<bool, Errno> {
-        Self::crc32().map_or_else(raw::crc32, Ok)
+        Self::crc32().map_or_else(sealed::crc32, Ok)
     }
 
     /// Fresh native descriptors need only the close-on-exec assignment.
@@ -100,7 +121,7 @@ impl Backend {
 }
 
 impl accept::Source for Backend {
-    type Failure<F: From<Errno>> = F;
+    type Failure<F: From<Errno>> = Errno;
 
     const MAX_IN_FLIGHT: num::NonZero<usize> = num::NonZero::<usize>::MIN;
 
@@ -118,13 +139,8 @@ impl accept::Source for Backend {
 #[non_exhaustive]
 pub enum Unsupported {}
 
-impl<C: request::Context> accept::Owned<C> for Backend {
-    fn accept_fd<const MULTI: bool>(_: &C::Target) -> Option<Unsupported> {
-        None
-    }
-}
-
 impl accept::Batch for Backend {
+    type Request<'a> = Unsupported;
     type Select<Enabled, Disabled> = Disabled;
     type Permit = Unsupported;
 
@@ -148,11 +164,7 @@ impl accept::Batch for Backend {
         match permit {}
     }
 
-    fn send_msg<'a>(
-        permit: Unsupported,
-        _: BorrowedFd<'a>,
-        _: impl io::raw::Message<'a>,
-    ) -> Unsupported {
+    fn send_msg<'a>(permit: Unsupported, _: BorrowedFd<'a>, _: msg::Message<'a>) -> Unsupported {
         match permit {}
     }
 
@@ -161,29 +173,9 @@ impl accept::Batch for Backend {
     }
 }
 
-impl<C: Layout> ready::Source<C> for Backend {
-    const LAYOUT: () = State::<C>::LAYOUT;
-}
-
-impl<C: ready::Driver> engine::Source<C> for Backend {
-    type Backend = reactor::Engine<C>;
-}
-
-impl<C, L> engine::Storage<C, L> for Backend {
-    type Primary = Create;
-    type Removed = convert::Infallible;
-    type Cleanup = convert::Infallible;
-    type Release = convert::Infallible;
-}
-
-impl engine::Removal for Backend {
-    type Slot = convert::Infallible;
-}
-
 impl route::Source for Backend {
     type Storage = [u8; 0];
     type Install<'a> = convert::Infallible;
-    type Ready = convert::Infallible;
     type Lease<'a> = sockets::Handle;
 
     const STORAGE: Self::Storage = [];
@@ -191,12 +183,12 @@ impl route::Source for Backend {
     fn try_prepare(
         _: &mut Self::Storage,
         plan: route::Plan,
-    ) -> Result<(Self::Install<'_>, Self::Ready), route::Plan> {
+    ) -> Result<Self::Install<'_>, route::Plan> {
         Err(plan)
     }
 
-    fn lease<'a>(ready: &convert::Infallible, _: BorrowedFd<'a>) -> Self::Lease<'a> {
-        match *ready {}
+    fn try_lease(socket: BorrowedFd<'_>) -> Result<Self::Lease<'_>, Errno> {
+        Self::duplicate(socket).map(Handle)
     }
 }
 
@@ -204,39 +196,29 @@ impl gso::Source for Backend {
     type Mode = convert::Infallible;
 }
 
-impl<T: Copy + Eq, S: Copy + Eq, F: Copy + Eq> Observe<T, S, F> for Backend {
-    type Observation = Trace<T, S, F>;
-}
-
 impl kernel::Source for Backend {
-    type Install<S: Copy + Eq> = table::Install<S>;
-    type Returned = convert::Infallible;
+    type Install<S: Copy + Eq> = Install<S>;
+    type Returned = Returned;
     type Unmap = convert::Infallible;
 }
 
 impl Thread for Backend {
     type Timer = convert::Infallible;
-    type Receiver = raw::Receiver;
-    type Cpus = iter::Empty<affinity::raw::Cpu>;
+    type Receiver = sealed::Receiver;
+    type Cpus = iter::Empty<affinity::Cpu>;
 
     fn current() -> Result<Self::Cpus, affinity::Error> {
         Err(affinity::Error::DiscoveryUnsupported)
     }
 
-    fn bind(cpu: affinity::raw::Cpu) -> Result<(), affinity::Error> {
+    fn bind(cpu: affinity::Cpu) -> Result<(), affinity::Error> {
         Err(affinity::Error::BindingUnsupported { cpu })
-    }
-}
-
-impl errno::Source for Backend {
-    fn clear() {
-        raw::clear_errno();
     }
 }
 
 impl pipe::Pipe for Backend {
     fn open() -> Result<(OwnedFd, OwnedFd), pipe::Error> {
-        let (read, write) = raw::pipe()?;
+        let (read, write) = sealed::pipe()?;
         for (file, end) in [(&read, pipe::End::Read), (&write, pipe::End::Write)] {
             Self::cloexec(AsFd::as_fd(file))
                 .map_err(|failure| pipe::Error::CloseOnExec { end, failure })?;
@@ -258,7 +240,7 @@ impl pipe::Pipe for Backend {
 
 impl File for Backend {
     type Options = Options;
-    type Metadata = raw::Metadata;
+    type Metadata = Metadata;
 }
 
 impl permit::Source for Backend {
@@ -276,7 +258,7 @@ impl socket::Socket for Backend {
     }
 
     fn pair() -> Result<(OwnedFd, OwnedFd), record::Error> {
-        let (left, right) = <Self as socket::raw::Source>::try_pair(libc::SOCK_STREAM)?;
+        let (left, right) = <Self as socket::Source>::try_pair(libc::SOCK_STREAM)?;
         for (file, end) in [
             (left.as_fd(), record::End::Left),
             (right.as_fd(), record::End::Right),
@@ -285,27 +267,6 @@ impl socket::Socket for Backend {
             Backend::nosigpipe(file).map_err(|error| record::Error::Sigpipe { end, error })?;
         }
         Ok((left, right))
-    }
-}
-
-impl option::Source for Backend {
-    type Listening = Listening;
-
-    const KEEP_IDLE: libc::c_int = libc::TCP_KEEPALIVE;
-    const INHERIT_NODELAY: bool = false;
-    const CHECK_EMPTY_TUNING: bool = true;
-
-    fn dont_frag(file: BorrowedFd<'_>, ipv6: bool) -> Result<(), Errno> {
-        let (level, option) = if ipv6 {
-            (libc::IPPROTO_IPV6, libc::IPV6_DONTFRAG)
-        } else {
-            (libc::IPPROTO_IP, libc::IP_DONTFRAG)
-        };
-        Self::set_option(file, level, option, &1)
-    }
-
-    fn is_listening(file: BorrowedFd<'_>) -> Result<bool, Listening> {
-        raw::is_listening(file)
     }
 }
 
@@ -358,18 +319,5 @@ impl socket::Prepare for Backend {
 }
 
 impl<C: request::Context> request::Source<C> for Backend {
-    type Target = C::Target;
-
-    fn target(slot: C::Target) -> C::Target {
-        slot
-    }
+    type Target = Slot;
 }
-
-impl admit::Native for Backend {
-    type Request<'a> = Unsupported;
-    type Selection = native::raw::Index;
-    type Permit = convert::Infallible;
-    type Error<F> = F;
-}
-
-pub mod raw;

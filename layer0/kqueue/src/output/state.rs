@@ -1,21 +1,26 @@
-use std::{mem, num::NonZero, os::fd};
+use std::{num::NonZero, os::fd};
 
-use dope_sys::{io::reactor::retry, table::change::Id as _};
+use crate::{reactor::retry, table::change::Id as _};
 use o3::{
     alloc,
     depot::map::{
         self, Plan,
-        keyed::{Cell, Dense, Homes, Key, Probe, linked},
+        keyed::{Cell, Dense, Homes, Key, Probe, linked, pool::Owner as _},
     },
 };
 
 use crate::{output::pending::Pending, store::hash};
 
 type Links = Box<[Option<linked::Link>]>;
-type Table<E> = linked::Table<Dense<Row<E>>, Links, (), 1>;
 
 pub struct State<E: retry::Entry> {
-    table: Table<E>,
+    table: linked::Table<Dense<Row<E>>, Links, (), 1>,
+}
+
+impl<E: retry::Entry> State<E> {
+    pub(crate) fn has_fd(&self, raw: fd::RawFd) -> bool {
+        self.table.get(Fd(raw)).is_some()
+    }
 }
 
 struct Row<E: retry::Entry> {
@@ -47,8 +52,7 @@ impl<E: retry::Entry> Probe<Row<E>> for Target<E::Target> {
     }
 
     fn same(self, item: &Row<E>) -> Option<&Row<E>> {
-        let key: usize = self.0.into();
-        (item.target.into() == key).then_some(item)
+        (item.target == self.0).then_some(item)
     }
 }
 
@@ -84,9 +88,6 @@ impl<E: retry::Entry> retry::State<E> for State<E> {
         Self: 'a;
 
     fn try_new(plan: Plan) -> Result<Self, alloc::Error> {
-        const {
-            assert!(mem::size_of::<Self>() == mem::size_of::<Table<E>>());
-        }
         Ok(Self {
             table: linked::Table::try_new(plan)?,
         })
@@ -113,15 +114,15 @@ impl<E: retry::Entry> retry::State<E> for State<E> {
     }
 
     fn files(&self) -> impl Iterator<Item = E::File> {
-        self.table.pool().rows().iter().map(|row| E::file(&row.record))
+        self.table
+            .pool()
+            .rows()
+            .iter()
+            .map(|row| E::file(&row.record))
     }
 
     fn first(&self) -> Option<E::Target> {
         self.table.pool().rows().first().map(|row| row.target)
-    }
-
-    fn clear(&mut self) {
-        self.table.clear();
     }
 }
 

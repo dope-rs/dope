@@ -41,10 +41,10 @@ impl<'run> Shutdown<'run> {
         seed: impl TryInto<Seed, Error: Into<Errno>>,
         place: &'p mut domain::Place<Self>,
     ) -> Result<domain::Generation<'p, Self>, executor::Error<'p>> {
-        let terminal = self.terminal();
+        let source = self.source;
         let built = domain::Generation::try_bind(config, seed, self, Interest::Readable, place);
         if built.is_err() {
-            let _ = terminal.fail();
+            source.failed();
         }
         built
     }
@@ -77,11 +77,11 @@ impl executor::Startup for Shutdown<'_> {
     }
 
     fn installed(&self) -> Result<(), Self::Error> {
-        self.source.installed()
+        self.source.send(bus::Event::Installed)
     }
 
     fn failed(target: &Self::Target) {
-        let _ = target.terminal().fail();
+        target.source.failed();
     }
 }
 

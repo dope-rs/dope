@@ -42,8 +42,16 @@ pub(crate) fn pair() -> Result<(Main, fd::OwnedFd), record::Error> {
 #[derive(Debug)]
 pub struct Main(fd::OwnedFd, marker::PhantomData<cell::Cell<()>>);
 
-pub struct Worker {
-    socket: fd::OwnedFd,
+pub struct Worker(Reports<Native>);
+
+struct Native(fd::OwnedFd);
+
+pub trait Publish {
+    fn record(&self, event: bus::Event) -> Result<(), bus::Fault>;
+}
+
+pub struct Reports<S> {
+    sink: S,
     phase: cell::Cell<Phase>,
 }
 
@@ -66,7 +74,10 @@ enum Phase {
 
 #[derive(Clone, Copy)]
 #[repr(transparent)]
-pub(in crate::process) struct Tx<'a>(&'a Worker, marker::PhantomData<fn(&'a ()) -> &'a ()>);
+pub(in crate::process) struct Tx<'a>(
+    &'a Reports<Native>,
+    marker::PhantomData<fn(&'a ()) -> &'a ()>,
+);
 
 /// Selects the worker event sequence from its `Plain` or `Gated` entry type.
 pub(in crate::process) trait Mode {
@@ -84,13 +95,7 @@ pub(in crate::process) enum Readiness {
 impl Main {
     pub fn try_pair() -> Result<(Self, Worker), record::Error> {
         let (main, right) = pair()?;
-        Ok((
-            main,
-            Worker {
-                socket: right,
-                phase: cell::Cell::new(Phase::New),
-            },
-        ))
+        Ok((main, Worker(Reports::new(Native(right)))))
     }
 
     pub(in crate::process) fn recv(&self) -> Result<bus::Event, bus::Read> {
@@ -103,62 +108,8 @@ impl Main {
                         None => Err(bus::Read::Closed),
                     };
                 }
-                Err(error) if error.is_intr() => {}
+                Err(error) if error.is_intr() => continue,
                 Err(error) => return Err(bus::Read::Syscall(error)),
-            }
-        }
-    }
-
-    pub(in crate::process) fn handoff<M: Mode>(&self, ready: Readiness) -> Option<bus::Read> {
-        use bus::Event;
-
-        let mut failure = None;
-        let mut previous = None;
-        loop {
-            match self.recv() {
-                Err(bus::Read::Closed) => return failure,
-                Ok(event) => {
-                    if failure.is_none() {
-                        let valid = match (previous, event) {
-                            (None, _) if M::GATED => true,
-                            (None, Event::Installed | Event::Done | Event::Failed) => true,
-                            (None, Event::Ready | Event::Drain) => false,
-                            (Some(Event::Installed), Event::Ready) => M::GATED,
-                            (Some(Event::Installed), Event::Done) => {
-                                !M::GATED || matches!(ready, Readiness::Cancelled)
-                            }
-                            (Some(Event::Installed), Event::Failed) => true,
-                            (Some(Event::Installed), Event::Installed | Event::Drain) => false,
-                            (Some(Event::Ready), Event::Drain | Event::Failed) => M::GATED,
-                            (Some(Event::Ready), Event::Installed | Event::Ready | Event::Done) => {
-                                false
-                            }
-                            (Some(Event::Drain), Event::Done | Event::Failed) => M::GATED,
-                            (
-                                Some(Event::Drain),
-                                Event::Installed | Event::Ready | Event::Drain,
-                            ) => false,
-                            (Some(Event::Done | Event::Failed), _) => false,
-                        };
-                        if !valid {
-                            failure = Some(bus::Read::Sequence(bus::Sequence {
-                                gated: M::GATED,
-                                previous,
-                                event,
-                            }));
-                        }
-                    }
-                    previous = Some(event);
-                }
-                Err(source) => {
-                    let terminal = matches!(&source, bus::Read::Syscall(_));
-                    if failure.is_none() {
-                        failure = Some(source);
-                    }
-                    if terminal {
-                        return failure;
-                    }
-                }
             }
         }
     }
@@ -168,7 +119,7 @@ impl Main {
     }
 
     pub fn request(&self) -> Result<(), Errno> {
-        shutdown(self.0.as_fd()).map_or(Ok(()), Err)
+        shutdown(self.0.as_fd())
     }
 
     pub fn stop(self) -> Result<Self, Errno> {
@@ -227,17 +178,16 @@ fn wait(
     started: time::Instant,
     timeout: time::Duration,
 ) -> Result<(), WaitError> {
+    let mut entries = [poll::Entry::readable(fd)];
+    let mut elapsed = started.elapsed();
     loop {
-        let left = timeout.saturating_sub(started.elapsed());
+        let left = timeout.saturating_sub(elapsed);
         let millis = left.as_millis() + u128::from(!left.subsec_nanos().is_multiple_of(1_000_000));
-        let mut entries = [poll::Entry::readable(fd)];
         match Backend::wait::<_, Errno>(&mut entries, millis.min(i32::MAX as u128) as i32) {
             Ok(events) if events.count() != 0 => return Ok(()),
-            Ok(_) => {}
-            Err(error) if error.is_intr() => {}
-            Err(error) => return Err(WaitError::Poll(error)),
+            Err(error) if !error.is_intr() => return Err(WaitError::Poll(error)),
+            Ok(_) | Err(_) => elapsed = started.elapsed(),
         }
-        let elapsed = started.elapsed();
         if elapsed >= timeout {
             return Err(WaitError::Timeout { timeout, elapsed });
         }
@@ -284,12 +234,11 @@ impl fd::AsFd for Control<'_> {
     }
 }
 
-fn shutdown(socket: fd::BorrowedFd<'_>) -> Option<dope_core::Errno> {
+fn shutdown(socket: fd::BorrowedFd<'_>) -> Result<(), Errno> {
     loop {
         match Backend::shutdown::<Errno>(socket, How::WRITE) {
-            Ok(()) => return None,
-            Err(errno) if errno.is_intr() => {}
-            Err(errno) => return Some(errno),
+            Err(error) if error.is_intr() => continue,
+            result => return result,
         }
     }
 }
@@ -300,38 +249,61 @@ impl Worker {
         run: impl for<'a> FnOnce(process::Shutdown<'a>) -> Result<T, E>,
     ) -> Outcome<T, E> {
         let output = run(process::Shutdown::new(self.tx()));
+        self.0.finish(output)
+    }
+
+    pub(in crate::process) const fn tx(&self) -> Tx<'_> {
+        Tx(&self.0, marker::PhantomData)
+    }
+}
+
+impl<S: Publish> Reports<S> {
+    pub fn new(sink: S) -> Self {
+        Self {
+            sink,
+            phase: cell::Cell::new(Phase::New),
+        }
+    }
+
+    pub fn finish<T, E>(self, output: Result<T, E>) -> Outcome<T, E> {
         let event = if output.is_ok() {
             bus::Event::Done
         } else {
             bus::Event::Failed
         };
-        let report = match self.send(event) {
-            Ok(()) => bus::Report::Clean,
-            Err(fault) => bus::Report::Failed(fault),
-        };
-        match (output, report) {
-            (Ok(value), bus::Report::Clean) if !matches!(self.phase.get(), Phase::Failed) => {
-                Outcome::Done(value)
-            }
-            (output, report) => Outcome::Failed { output, report },
+        self.publish(event);
+        match (output, self.phase.get()) {
+            (Ok(value), Phase::New | Phase::Installed) => Outcome::Done(value),
+            (output, phase) => Outcome::Failed {
+                output,
+                report: match phase {
+                    Phase::Fault(fault) => bus::Report::Failed(fault),
+                    Phase::New | Phase::Installed | Phase::Failed => bus::Report::Clean,
+                },
+            },
         }
     }
 
-    pub(in crate::process) const fn tx(&self) -> Tx<'_> {
-        Tx(self, marker::PhantomData)
-    }
+    /// Publishes worker installation once across every session of this exact peer.
+    pub fn publish(&self, event: bus::Event) {
+        use bus::Event;
 
-    fn send(&self, event: bus::Event) -> Result<(), bus::Fault> {
-        match self.phase.get() {
-            Phase::Fault(failure) => return Err(failure),
-            Phase::Failed => return Ok(()),
-            Phase::New | Phase::Installed => {}
+        match (self.phase.get(), event) {
+            (Phase::Failed | Phase::Fault(_), _) | (Phase::Installed, Event::Installed) => return,
+            (Phase::New, Event::Installed) => self.phase.set(Phase::Installed),
+            (_, Event::Failed) => self.phase.set(Phase::Failed),
+            (_, Event::Ready | Event::Drain | Event::Done) => {}
         }
-        if event == bus::Event::Failed {
-            self.phase.set(Phase::Failed);
+        if let Err(fault) = self.sink.record(event) {
+            self.phase.set(Phase::Fault(fault));
         }
+    }
+}
+
+impl Publish for Native {
+    fn record(&self, event: bus::Event) -> Result<(), bus::Fault> {
         let result = loop {
-            match Backend::send_quiet::<Errno>(self.socket.as_fd(), &[event.encode()]) {
+            match Backend::send_quiet::<Errno>(self.0.as_fd(), &[event.encode()]) {
                 Ok([_]) => break Ok(()),
                 Ok(bytes) => {
                     break Err(bus::Write::Record(bus::RecordSize {
@@ -339,12 +311,12 @@ impl Worker {
                         actual: bytes.len(),
                     }));
                 }
-                Err(error) if error.is_intr() => {}
+                Err(error) if error.is_intr() => continue,
                 Err(error) => break Err(bus::Write::Syscall(error)),
             }
         };
         let shutdown = if result.is_err() || event == bus::Event::Failed {
-            shutdown(self.socket.as_fd())
+            shutdown(self.0.as_fd()).err()
         } else {
             None
         };
@@ -353,32 +325,25 @@ impl Worker {
             (Ok(()), Some(error)) => (bus::Write::Shutdown(error), None),
             (Err(failure), shutdown) => (failure, shutdown),
         };
-        let fault = bus::Fault {
+        Err(bus::Fault {
             event,
             failure,
             shutdown,
-        };
-        self.phase.set(Phase::Fault(fault));
-        Err(fault)
+        })
     }
 }
 
 impl<'a> Tx<'a> {
-    /// Publishes worker installation once across every session of this exact peer.
-    pub(in crate::process) fn installed(self) -> Result<(), bus::Fault> {
-        let peer = self.0;
-        match peer.phase.get() {
-            Phase::Fault(failure) => return Err(failure),
-            Phase::Installed | Phase::Failed => return Ok(()),
-            Phase::New => {}
-        }
-        peer.send(bus::Event::Installed)?;
-        peer.phase.set(Phase::Installed);
-        Ok(())
+    pub(in crate::process) fn failed(self) {
+        self.0.publish(bus::Event::Failed);
     }
 
     pub(in crate::process) fn send(self, event: bus::Event) -> Result<(), bus::Fault> {
-        self.0.send(event)
+        self.0.publish(event);
+        match self.0.phase.get() {
+            Phase::Fault(fault) => Err(fault),
+            Phase::New | Phase::Installed | Phase::Failed => Ok(()),
+        }
     }
 
     pub(in crate::process) fn terminal(
@@ -393,7 +358,7 @@ impl<'a> Tx<'a> {
     }
 
     pub(in crate::process) fn as_fd(&self) -> fd::BorrowedFd<'a> {
-        self.0.socket.as_fd()
+        self.0.sink.0.as_fd()
     }
 }
 

@@ -11,7 +11,7 @@ use crate::store::done::{Entry, Vacancy};
 /// Owns completion resources until draining binds them to a driver lifetime.
 #[repr(transparent)]
 pub struct Queue<E: Event, C: depot::raw::Count> {
-    pending: ring::Fifo<Entry<E>>,
+    pub(super) pending: ring::Fifo<Entry<E>>,
     capacity: marker::PhantomData<C>,
 }
 
@@ -64,5 +64,11 @@ impl<E: Event, C: depot::raw::Count> complete::Queue for Queue<E, C> {
         (&self.pending)
             .into_iter()
             .any(|entry| entry.event.token() == Some(target) && entry.event.is_terminal())
+    }
+}
+
+impl<E: Event, C: depot::raw::Count> Queue<E, C> {
+    pub(crate) fn len(&self) -> usize {
+        self.pending.len()
     }
 }

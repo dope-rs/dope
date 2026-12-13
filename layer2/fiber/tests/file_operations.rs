@@ -1,5 +1,6 @@
+use crate::common::poll::{Probe as _, Yield};
 use dope::core::dope_sys::io::reactor::event::Reclaimed;
-use dope::core::{driver::settings::claim::Needs, executor::session::PROPAGATE};
+use dope::core::executor::session::PROPAGATE;
 pub mod common;
 use common::First;
 
@@ -7,12 +8,10 @@ use std::{
     cell::Cell,
     fs::{File, create_dir, rename, write},
     io,
-    num::NonZero,
     os::{
         fd::{AsFd as _, AsRawFd as _},
         unix::fs::symlink,
     },
-    path::Path,
     pin::Pin,
     task::Poll,
     time::Duration,
@@ -21,11 +20,9 @@ use std::{
 use dope::{
     core::{
         Errno,
-        driver::route::KeyTag,
-        executor::task::{PollFn, Task},
         io::{
             fs::{
-                self, Dir, Len, Offset,
+                self, Dir, Len, Offset, OpenRequest,
                 open::{Access, Options},
                 path::Component,
             },
@@ -34,31 +31,30 @@ use dope::{
     },
     manifold::file::read::{self, Operation},
 };
+use dope_fiber::task::{PollFn, Task};
 use dope_test::harness::Executor;
 use dope_test::{
-    fibers,
-    harness::{scenario, support::file::Directory},
+    harness::{scenario, signals::LocalGate, support::file::Directory},
     reclaim::Events,
+    turn::{self, Reach as _, replay::Observed},
 };
 use o3::{
     buffer::{
         pool::{Pool, state::Initialized},
+        raw::SizeError,
         resident,
         storage::Owned,
     },
+    depot::queue::indexed::fifo::resident::Admission,
     mem::{Lease, Rejected},
 };
 
-use common::file::{Capture, Completion, Observed, Profile};
+use common::file::{Capture, Completion, Probe, Profile};
 
 #[test]
 fn relative_pooled_read() -> io::Result<()> {
-    let dir = Directory::try_with(
-        Path::new(env!("CARGO_TARGET_TMPDIR")),
-        "fiber_file_pool",
-        |result| result.expect("remove fixture"),
-    )
-    .expect("file fixture");
+    let dir = Directory::try_new("fiber_file_pool", |result| result.expect("remove fixture"))
+        .expect("file fixture");
     let assets = dir.path().join("assets");
     create_dir(&assets)?;
     write(assets.join("data.br"), b"abc")?;
@@ -68,14 +64,8 @@ fn relative_pooled_read() -> io::Result<()> {
     let root = Dir::open(dir.path()).expect("directory owner");
     let suffix = Component::parse_bytes(b".br").expect("suffix");
     let pool = Pool::<Initialized>::try_new(1, 8).expect("file pool");
-    let layout = read::Layout::<KeyTag<0>>::try_new(NonZero::<u32>::MIN).expect("one request");
-
-    Executor(
-        (),
-        Needs::from_tree(&layout)
-            .and_then(|needs| needs.resolve::<Profile>())
-            .expect("file layout"),
-    )
+    let (layout, config) = Profile::try_setup().expect("file setup");
+    Executor((), config)
     .try_clean::<()>(|core, (), seed| {
             let output =
                 Lease::open(read::Release::default(), pool.acquire().expect("file slot"));
@@ -85,7 +75,7 @@ fn relative_pooled_read() -> io::Result<()> {
                 .expect("installed reader");
             let port = storage.port();
             let done = PROPAGATE.run(core, reader, scenario::TIMEOUT, |app| {
-                fibers::TEST
+                turn::TEST
                 .try_run(
                     app,
                     dope_fiber::fiber!('_ => async move {
@@ -94,19 +84,22 @@ fn relative_pooled_read() -> io::Result<()> {
                             let path = fs::path::Relative::parse(name).expect("relative path");
                             let open = path.open(&root, Some(suffix), options).expect("open request");
                             let result = read::Opening::new(port, open).await.expect("open admission");
-                            assert!(matches!(result.finish(&mut None), Err(read::OpenError::Open(read::Error::System(Errno::SYMLINK_LOOP)))));
+                            assert_eq!(
+                                result.finish().err(),
+                                Some(read::OpenError::Open(read::Error::System(Errno::SYMLINK_LOOP))),
+                                "symlink rejection for {name:?}"
+                            );
                         }
                         let path = fs::path::Relative::parse(b"assets/data").expect("relative path");
                         let gzip = Component::parse_bytes(b".gz").expect("suffix");
                         let open = path.open(&root, Some(gzip), options).expect("open request");
                         drop(root);
-                        let mut retry = None;
                         let result = read::Opening::new(port, open).await.expect("open admission");
-                        assert!(result.finish(&mut retry).expect("missing sidecar").is_none());
-                        let mut open = retry.expect("reusable name");
+                        let mut open = result.finish_retry().expect("missing sidecar")
+                            .break_value().expect("reusable name");
                         open.try_suffix(None).expect("identity path");
                         let result = read::Opening::new(port, open).await.expect("open admission");
-                        let (file, kind, len) = result.finish(&mut None).expect("open").expect("opened file");
+                        let (file, kind, len) = result.finish().expect("opened file");
                         assert!(kind.is_regular());
                         assert_eq!(Offset::from(len), Offset::fixed::<3>());
                         let mut request = read::Read::try_new(
@@ -145,12 +138,8 @@ fn relative_pooled_read() -> io::Result<()> {
 
 #[test]
 fn returns_charged_owner() -> io::Result<()> {
-    let dir = Directory::try_with(
-        Path::new(env!("CARGO_TARGET_TMPDIR")),
-        "fiber_file_read",
-        |result| result.expect("remove fixture"),
-    )
-    .expect("file fixture");
+    let dir = Directory::try_new("fiber_file_read", |result| result.expect("remove fixture"))
+        .expect("file fixture");
     write(dir.path().join("data"), b"abc")?;
     let bundle = dir.path().join("bundle");
     let retired = dir.path().join("retired");
@@ -159,12 +148,9 @@ fn returns_charged_owner() -> io::Result<()> {
     let root = Dir::open(dir.path()).expect("directory owner");
     let data = Component::parse_os("data".as_ref()).expect("file name");
     let name = Component::parse_os("bundle".as_ref()).expect("bundle name");
-    let request = fs::raw::OpenRequest::directory(root.confine_name(name).expect("bundle path"));
-    let layout = read::Layout::<KeyTag<0>>::try_new(NonZero::<u32>::MIN).expect("request capacity");
-
-    Executor((), Needs::from_tree(&layout)
-            .and_then(|needs| needs.resolve::<Profile>())
-            .expect("file layout")).try_clean(|core, domain: &mut resident::Domain, seed| {
+    let request = OpenRequest::directory(root.confine_name(name).expect("bundle path"));
+    let (layout, config) = Profile::try_setup().expect("file setup");
+    Executor((), config).try_clean(|core, domain: &mut resident::Domain, seed| {
             let (payer, key) = First::route(seed).split();
             let storage = layout.try_storage().expect("request slots");
             let (reader, _) = read::Reader::try_new(&storage, core.driver(), key)
@@ -177,7 +163,7 @@ fn returns_charged_owner() -> io::Result<()> {
             );
             let address = output.item().as_ref().as_ptr();
             let done = PROPAGATE.run(core, reader, scenario::TIMEOUT, |app| {
-                fibers::TEST.try_run(app, dope_fiber::fiber!('_ => async move {
+                turn::TEST.try_run(app, dope_fiber::fiber!('_ => async move {
                             let (path, result) =
                                 Operation::new(port, request)
                                     .await.map_err(Rejected::discard).expect("directory admission");
@@ -186,7 +172,7 @@ fn returns_charged_owner() -> io::Result<()> {
                             rename(&bundle, &retired).expect("retire directory name");
                             create_dir(&bundle).expect("replacement directory");
                             write(bundle.join("data"), b"wrong").expect("replacement contents");
-                            let request = fs::raw::OpenRequest::directory(
+                            let request = OpenRequest::directory(
                                 root.confine_name(data).expect("confined file"),
                             );
                             let (_, result) =
@@ -194,7 +180,7 @@ fn returns_charged_owner() -> io::Result<()> {
                                     .await.map_err(Rejected::discard).expect("directory error admission");
                             assert!(matches!(result, Err(read::Error::System(Errno::NOT_DIRECTORY))));
                             let (request, result) =
-                                Operation::new(port, fs::raw::OpenRequest::new(
+                                Operation::new(port, OpenRequest::new(
                                     root.confine_name(data).expect("confined path"),
                                     Options::new(Access::Read),
                                 ))
@@ -234,9 +220,9 @@ fn returns_charged_owner() -> io::Result<()> {
                             }
                             let (request, cause) = request.try_append(Offset::fixed::<0>())
                                 .err().expect("full suffix").into_parts();
-                            assert_eq!(cause, read::SizeError::Empty);
+                            assert_eq!(cause, SizeError::Empty);
                             let (_, result) = Operation::new(
-                                port, fs::raw::OpenRequest::new(
+                                port, OpenRequest::new(
                                     root.confine_name(
                                         Component::parse_os("absent".as_ref()).expect("absent name"),
                                     ).expect("confined path"),
@@ -244,7 +230,7 @@ fn returns_charged_owner() -> io::Result<()> {
                                 ),
                             ).await.ok().expect("error admission");
                             assert!(matches!(result, Err(read::Error::System(Errno::NOT_FOUND))));
-                            let next = fs::raw::OpenRequest::new(
+                            let next = OpenRequest::new(
                                 root.confine_name(data).expect("confined path"),
                                 Options::new(Access::Read),
                             );
@@ -254,7 +240,7 @@ fn returns_charged_owner() -> io::Result<()> {
                             let rejected = port.try_request(request, None)
                                 .err().expect("full read admission");
                             let (request, cause) = rejected.into_parts();
-                            assert_eq!(cause, read::Admission::Full);
+                            assert_eq!(cause, Admission::Full);
                             assert_eq!(request.output().as_ref(), b"abcabcab");
                             drop(occupied);
                             (request, fd)
@@ -268,7 +254,7 @@ fn returns_charged_owner() -> io::Result<()> {
                 .err()
                 .expect("closed read admission");
             let (request, cause) = rejected.into_parts();
-            assert_eq!(cause, read::Admission::Closed);
+            assert_eq!(cause, Admission::Closed);
             let (file, output, _) = request.into_parts();
             assert_eq!(output.item().as_ref(), b"abcabcab");
             assert_eq!(file.as_fd().as_raw_fd(), fd);
@@ -282,119 +268,169 @@ fn returns_charged_owner() -> io::Result<()> {
 
 #[test]
 fn cancel_preserves_owners() -> io::Result<()> {
-    let dir = Directory::try_with(
-        Path::new(env!("CARGO_TARGET_TMPDIR")),
-        "fiber_file_cancel",
-        |result| result.expect("remove fixture"),
-    )
+    let dir = Directory::try_new("fiber_file_cancel", |result| {
+        result.expect("remove fixture")
+    })
     .expect("file fixture");
-    write(dir.path().join("data"), b"abc")?;
     let path = dir.path().join("data");
-    let layout = read::Layout::<KeyTag<0>>::try_new(NonZero::<u32>::MIN).expect("one request");
-    for active in [false, true] {
+    write(&path, b"abc")?;
+    let (layout, config) = Profile::try_setup().expect("file setup");
+    for (retained, active) in [(false, false), (false, true), (true, false), (true, true)] {
+        let forced = active && !retained;
         let mut reports = Events::default();
-        Executor(
-            (),
-            Needs::from_tree(&layout)
-                .and_then(|needs| needs.resolve::<Profile>())
-                .expect("file layout"),
-        )
-        .try_run(&mut reports, |core, domain: &mut resident::Domain, seed| {
-            let returned = Cell::new(None);
-            let (payer, key) = First::route(seed).split();
-            let storage = layout.try_storage().expect("request slots");
-            let (reader, _) = read::Reader::try_new(&storage, core.driver(), key).expect("reader");
-            let port = storage.port();
-            let budget = domain.try_budget(8, payer).expect("resident budget").any();
-            let request = read::Read::try_new(
-                File::open(&path).expect("file").into(),
-                Lease::open(
-                    Capture(&returned),
-                    Owned::try_allocate(budget, 8).expect("charged output"),
-                ),
-                Offset::fixed::<0>(),
-            )
-            .ok()
-            .expect("nonempty read");
-            let sent = Cell::new(false);
-            let finished = Cell::new(false);
-            let observed = Observed {
-                reader,
-                submitted: &sent,
-                completion: Completion::Read(&finished),
-            };
-            let timeout = if active {
-                Duration::ZERO
-            } else {
-                scenario::TIMEOUT
-            };
-            let done = PROPAGATE.run(core, observed, timeout, |app| {
-                if active {
-                    let mut op = Task::new(Operation::new(port, request));
-                    assert!(
-                        fibers::TEST
-                            .try_run(app, fibers::TEST.poll_once(Pin::new(&mut op)))
-                            .expect("first poll")
-                            .is_none()
-                    );
-                    assert!(sent.get(), "the original native read owns the buffer");
-                    drop(op);
-                    assert!(returned.take().is_none());
-                    return None;
-                }
-                drop(port.try_request(request, None).ok().expect("first request"));
-                assert!(returned.take().is_none());
-                fibers::TEST
-                    .try_run(app, fibers::Yield::new())
-                    .expect("bounded cleanup turn");
-                assert!(
-                    !sent.get(),
-                    "queued cancellation never entered native submission"
-                );
-                let output = returned.take().expect("queued owner returned");
-                assert_eq!(output.as_ref(), &[0; 8]);
+        Executor((), config)
+            .try_run(&mut reports, |core, domain: &mut resident::Domain, seed| {
+                let returned = Cell::new(None);
+                let (payer, key) = First::route(seed).split();
+                let storage = layout.try_storage().expect("request slots");
+                let (reader, _) =
+                    read::Reader::try_new(&storage, core.driver(), key).expect("reader");
+                let port = storage.port();
+                let budget = domain.try_budget(8, payer).expect("resident budget").any();
+                let file = File::open(&path).expect("file");
+                let fd = file.as_raw_fd();
+                let output = Owned::try_allocate(budget, 8).expect("charged output");
+                let address = output.as_ref().as_ptr();
                 let request = read::Read::try_new(
-                    File::open(&path).expect("file").into(),
+                    file.into(),
                     Lease::open(Capture(&returned), output),
                     Offset::fixed::<0>(),
                 )
-                .ok()
-                .expect("reused output");
-                let ticket = port
-                    .try_request(request, None)
-                    .ok()
-                    .expect("reused read slot");
-                fibers::TEST
-                    .try_run(
-                        app,
-                        PollFn::new(|context| {
-                            if finished.get() {
-                                Poll::Ready(())
-                            } else {
-                                context.wake();
-                                Poll::Pending
-                            }
-                        }),
-                    )
-                    .expect("read completes without polling its ticket");
-                Some(ticket)
-            });
-            if active {
-                assert!(done.is_err(), "zero quiesce window forces native finish");
-            } else {
-                let Ok(ticket) = done else {
-                    panic!("uncollected completion permits normal finish")
+                .map_err(Rejected::discard)
+                .expect("nonempty read");
+                let sent = Cell::new(false);
+                let finished = LocalGate::new();
+                let probe = Probe {
+                    submitted: &sent,
+                    completion: if retained {
+                        Completion::None
+                    } else {
+                        Completion::Read(finished.handle())
+                    },
                 };
-                assert!(returned.take().is_none());
-                drop(ticket);
-            }
-            let output = returned.take().expect("quiescent owner returned");
-            assert_eq!(output.as_ref(), &[0; 8]);
-            drop(output);
-            assert_eq!(budget.resident(), 0);
-        })
-        .expect("driver lifecycle");
-        if active {
+                let observed = Observed::direct(reader, probe);
+                let timeout = if forced {
+                    Duration::ZERO
+                } else {
+                    scenario::TIMEOUT
+                };
+                let done = PROPAGATE.run(core, observed, timeout, |app| {
+                    if retained {
+                        let mut ticket = Some(
+                            port.try_request(request, None)
+                                .map_err(Rejected::discard)
+                                .expect("admitted read"),
+                        );
+                        if active {
+                            let first = PollFn::new(|_| {
+                                match ticket.take().expect("original ticket").poll::<false>(None) {
+                                    read::Poll::Pending(pending) => {
+                                        ticket = Some(pending);
+                                        Poll::Pending
+                                    }
+                                    read::Poll::Ready(_) => Poll::Ready(()),
+                                }
+                            });
+                            assert!(
+                                turn::TEST
+                                    .try_run(app, turn::TEST.poll_once(first))
+                                    .expect("submission turn")
+                                    .is_none()
+                            );
+                            assert!(sent.get());
+                        }
+                        let done = turn::TEST
+                            .try_run(
+                                app,
+                                PollFn::new(|context| {
+                                    assert!(returned.take().is_none());
+                                    match ticket
+                                        .take()
+                                        .expect("retained ticket")
+                                        .poll::<true>(Some(context.completion()))
+                                    {
+                                        read::Poll::Pending(pending) => {
+                                            ticket = Some(pending);
+                                            Poll::Pending
+                                        }
+                                        read::Poll::Ready(done) => Poll::Ready(done),
+                                    }
+                                }),
+                            )
+                            .expect("terminal receipt wakes the original waiter");
+                        let (request, result) = done;
+                        if active {
+                            assert!(
+                                result.map(transfer::Len::into_raw) == Ok(3)
+                                    || result == Err(read::Error::System(Errno::CANCELED))
+                            );
+                        } else {
+                            assert_eq!(result, Err(read::Error::Cancelled));
+                            assert!(!sent.get());
+                        }
+                        let (file, output, _) = request.into_parts();
+                        assert_eq!(file.as_fd().as_raw_fd(), fd);
+                        assert_eq!(output.item().as_ref().as_ptr(), address);
+                        assert_eq!(budget.resident(), 8);
+                        drop((file, output));
+                        return None;
+                    }
+                    if active {
+                        let mut op = Task::new(Operation::new(port, request));
+                        assert!(
+                            turn::TEST
+                                .try_run(app, turn::TEST.poll_once(Pin::new(&mut op)))
+                                .expect("first poll")
+                                .is_none()
+                        );
+                        assert!(sent.get(), "the original native read owns the buffer");
+                        drop(op);
+                        assert!(returned.take().is_none());
+                        return None;
+                    }
+                    drop(port.try_request(request, None).ok().expect("first request"));
+                    assert!(returned.take().is_none());
+                    turn::TEST
+                        .try_run(app, Yield::new())
+                        .expect("bounded cleanup turn");
+                    assert!(
+                        !sent.get(),
+                        "queued cancellation never entered native submission"
+                    );
+                    let output = returned.take().expect("queued owner returned");
+                    assert_eq!(output.as_ref(), &[0; 8]);
+                    let request = read::Read::try_new(
+                        File::open(&path).expect("file").into(),
+                        Lease::open(Capture(&returned), output),
+                        Offset::fixed::<0>(),
+                    )
+                    .ok()
+                    .expect("reused output");
+                    let ticket = port
+                        .try_request(request, None)
+                        .ok()
+                        .expect("reused read slot");
+                    app.reach(&finished.handle(), 1);
+                    Some(ticket)
+                });
+                if forced {
+                    assert!(done.is_err(), "zero quiesce window forces native finish");
+                } else {
+                    let Ok(ticket) = done else {
+                        panic!("normal native finish")
+                    };
+                    if !retained {
+                        assert!(returned.take().is_none());
+                        drop(ticket.expect("uncollected completion"));
+                    }
+                }
+                let output = returned.take().expect("quiescent owner returned");
+                assert_eq!(output.as_ref(), &[0; 8]);
+                drop(output);
+                assert_eq!(budget.resident(), 0);
+            })
+            .expect("driver lifecycle");
+        if forced {
             assert!(
                 reports
                     .0
@@ -411,183 +447,49 @@ fn cancel_preserves_owners() -> io::Result<()> {
 }
 
 #[test]
-fn cancel_returns_request() -> io::Result<()> {
-    let dir = Directory::try_with(
-        Path::new(env!("CARGO_TARGET_TMPDIR")),
-        "fiber_file_retained_cancel",
-        |result| result.expect("remove fixture"),
-    )
-    .expect("file fixture");
-    write(dir.path().join("data"), b"abc")?;
-    let path = dir.path().join("data");
-    let layout = read::Layout::<KeyTag<0>>::try_new(NonZero::<u32>::MIN).expect("one request");
-    for active in [false, true] {
-        Executor(
-            (),
-            Needs::from_tree(&layout)
-                .and_then(|needs| needs.resolve::<Profile>())
-                .expect("file layout"),
-        )
-        .try_clean(|core, domain: &mut resident::Domain, seed| {
-            let returned = Cell::new(None);
-            let (payer, key) = First::route(seed).split();
-            let storage = layout.try_storage().expect("request slots");
-            let (reader, _) = read::Reader::try_new(&storage, core.driver(), key).expect("reader");
-            let port = storage.port();
-            let budget = domain.try_budget(8, payer).expect("resident budget").any();
-            let file = File::open(&path).expect("file");
-            let fd = file.as_raw_fd();
-            let output = Owned::try_allocate(budget, 8).expect("charged output");
-            let address = output.as_ref().as_ptr();
-            let request = read::Read::try_new(
-                file.into(),
-                Lease::open(Capture(&returned), output),
-                Offset::fixed::<0>(),
-            )
-            .map_err(Rejected::discard)
-            .expect("nonempty read");
-            let sent = Cell::new(false);
-            let observed = Observed {
-                reader,
-                submitted: &sent,
-                completion: Completion::None,
-            };
-            PROPAGATE
-                .run(core, observed, scenario::TIMEOUT, |app| {
-                    let mut ticket = Some(
-                        port.try_request(request, None)
-                            .map_err(Rejected::discard)
-                            .expect("admitted read"),
-                    );
-                    if active {
-                        let first = PollFn::new(|_| {
-                            match ticket.take().expect("original ticket").poll::<false>(None) {
-                                read::Poll::Pending(pending) => {
-                                    ticket = Some(pending);
-                                    Poll::Pending
-                                }
-                                read::Poll::Ready(_) => Poll::Ready(()),
-                            }
-                        });
-                        assert!(
-                            fibers::TEST
-                                .try_run(app, fibers::TEST.poll_once(first))
-                                .expect("submission turn")
-                                .is_none()
-                        );
-                        assert!(sent.get());
-                    }
-                    let done = fibers::TEST
-                        .try_run(
-                            app,
-                            PollFn::new(|context| {
-                                assert!(returned.take().is_none());
-                                match ticket
-                                    .take()
-                                    .expect("retained ticket")
-                                    .poll::<true>(Some(context.completion()))
-                                {
-                                    read::Poll::Pending(pending) => {
-                                        ticket = Some(pending);
-                                        Poll::Pending
-                                    }
-                                    read::Poll::Ready(done) => Poll::Ready(done),
-                                }
-                            }),
-                        )
-                        .expect("terminal receipt wakes the original waiter");
-                    let (request, result) = done;
-                    if active {
-                        assert!(
-                            result.map(transfer::Len::into_raw) == Ok(3)
-                                || result == Err(read::Error::System(Errno::CANCELED))
-                        );
-                    } else {
-                        assert_eq!(result, Err(read::Error::Cancelled));
-                        assert!(!sent.get());
-                    }
-                    let (file, output, _) = request.into_parts();
-                    assert_eq!(file.as_fd().as_raw_fd(), fd);
-                    assert_eq!(output.item().as_ref().as_ptr(), address);
-                    assert_eq!(budget.resident(), 8);
-                    drop((file, output));
-                })
-                .expect("normal native finish");
-            drop(returned.take().expect("caller reclaims the original lease"));
-            assert_eq!(budget.resident(), 0);
-        })
-        .expect("native lifecycle");
-    }
-    Ok(())
-}
-
-#[test]
 fn cancel_reclaims_open() -> io::Result<()> {
-    let dir = Directory::try_with(
-        Path::new(env!("CARGO_TARGET_TMPDIR")),
-        "fiber_file_late_open",
-        |result| result.expect("remove fixture"),
-    )
+    let dir = Directory::try_new("fiber_file_late_open", |result| {
+        result.expect("remove fixture")
+    })
     .expect("file fixture");
     write(dir.path().join("data"), b"abc")?;
     let root = Dir::open(dir.path()).expect("directory owner");
     let data = Component::parse_os("data".as_ref()).expect("file name");
-    let layout = read::Layout::<KeyTag<0>>::try_new(NonZero::<u32>::MIN).expect("one request");
+    let (layout, config) = Profile::try_setup().expect("file setup");
+    Executor((), config)
+        .try_clean::<()>(|core, (), seed| {
+            let storage = layout.try_storage().expect("request slots");
+            let (reader, _) =
+                read::Reader::try_new(&storage, core.driver(), First::key(seed)).expect("reader");
+            let port = storage.port();
+            let sent = Cell::new(false);
+            let ticket = Cell::new(None);
+            let stopped = LocalGate::new();
+            let probe = Probe {
+                submitted: &sent,
+                completion: Completion::Open(&ticket, stopped.handle()),
+            };
+            let observed = Observed::direct(reader, probe);
+            let done = PROPAGATE.run(core, observed, scenario::TIMEOUT, |app| {
+                let open = OpenRequest::new(
+                    root.confine_name(data).expect("confined path"),
+                    Options::new(Access::Read),
+                );
+                ticket.set(Some(
+                    port.try_request(open, None).ok().expect("open admission"),
+                ));
+                app.reach(&stopped.handle(), 1);
+                assert!(sent.get(), "the original Open flight was submitted");
+                assert!(ticket.take().is_none(), "the exact ticket was cancelled");
 
-    Executor(
-        (),
-        Needs::from_tree(&layout)
-            .and_then(|needs| needs.resolve::<Profile>())
-            .expect("file layout"),
-    )
-    .try_clean::<()>(|core, (), seed| {
-        let storage = layout.try_storage().expect("request slots");
-        let (reader, _) =
-            read::Reader::try_new(&storage, core.driver(), First::key(seed)).expect("reader");
-        let port = storage.port();
-        let sent = Cell::new(false);
-        let ticket = Cell::new(None);
-        let stopped = Cell::new(false);
-        let observed = Observed {
-            reader,
-            submitted: &sent,
-            completion: Completion::Open(&ticket, &stopped),
-        };
-        let done = PROPAGATE.run(core, observed, scenario::TIMEOUT, |app| {
-            let open = fs::raw::OpenRequest::new(
-                root.confine_name(data).expect("confined path"),
-                Options::new(Access::Read),
-            );
-            ticket.set(Some(
-                port.try_request(open, None).ok().expect("open admission"),
-            ));
-            fibers::TEST
-                .try_run(
-                    app,
-                    PollFn::new(|context| {
-                        if stopped.get() {
-                            Poll::Ready(())
-                        } else {
-                            context.wake();
-                            Poll::Pending
-                        }
-                    }),
-                )
-                .expect("successful detached Open dispatch");
-            assert!(sent.get(), "the original Open flight was submitted");
-            assert!(
-                stopped.get(),
-                "the successful Open cancelled its exact ticket"
-            );
-
-            let open = fs::raw::OpenRequest::new(
-                root.confine_name(data).expect("confined path"),
-                Options::new(Access::Read),
-            );
-            drop(port.try_request(open, None).ok().expect("reused admission"));
-        });
-        assert!(done.is_ok(), "late open cancellation drains");
-    })
-    .expect("native lifecycle");
+                let open = OpenRequest::new(
+                    root.confine_name(data).expect("confined path"),
+                    Options::new(Access::Read),
+                );
+                drop(port.try_request(open, None).ok().expect("reused admission"));
+            });
+            assert!(done.is_ok(), "late open cancellation drains");
+        })
+        .expect("native lifecycle");
     Ok(())
 }

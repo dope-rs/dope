@@ -1,119 +1,111 @@
-use std::{
-    mem::{ManuallyDrop, MaybeUninit},
-    time,
+use o3::{
+    buffer::storage::provided::native,
+    mem::slot::{self, Fork},
 };
-
-use o3::mem::{self, slot};
+use std::mem::MaybeUninit;
 
 use crate::{
-    engine::{Buffer, Rejected, Source, register},
-    io::reactor::event,
-    table::token::host,
+    engine::{Install, Port, Rejected, ring::config::Build, shutdown},
+    io::{
+        Close,
+        reactor::{complete, submit::Target},
+        socket::{Prepare, route},
+    },
+    memory::{self, buffer},
 };
 
-type Rejection<'p, F, C, R> = Rejected<F, slot::Occupied<'p, C>, slot::Occupied<'p, R>>;
+type Setup<S, T, L, Q> = Recovery<<S as Native>::Kept<T, L>, <S as Native>::Freed<T, L>, Q>;
 
-type Opened<'p, S, C, G, F> = Result<
+type Opened<'p, S, T, L, Q> = Result<
     (
-        <S as Source<C>>::Backend,
-        <<S as Source<C>>::Backend as Buffer>::Context,
-        <S as Create<C, G, F>>::Receive,
+        <S as Native>::Ring<T, L>,
+        <S as Native>::Pool<L>,
+        slot::Vacant<'p, Q>,
     ),
-    Rejection<'p, F, <S as Create<C, G, F>>::Cleanup, <S as Create<C, G, F>>::Release>,
+    Rejected<
+        'p,
+        <S as Native>::Refuse<T, L>,
+        (<S as Native>::Removed, <S as Native>::Slot),
+        <S as Native>::Kept<T, L>,
+        <S as Native>::Freed<T, L>,
+    >,
 >;
 
 /// Backing for the one recovery owner a native construction can return.
-pub union Recovery<C, R> {
-    cleanup: ManuallyDrop<MaybeUninit<C>>,
-    release: ManuallyDrop<MaybeUninit<R>>,
-}
+#[repr(transparent)]
+pub struct Recovery<C, R, Q = ()>(MaybeUninit<Fork<C, Fork<R, Q>>>);
 
-impl<C, R> Default for Recovery<C, R> {
+impl<C, R, Q> Default for Recovery<C, R, Q> {
     fn default() -> Self {
-        Self {
-            cleanup: ManuallyDrop::new(MaybeUninit::uninit()),
-        }
+        Self(MaybeUninit::uninit())
     }
 }
 
-impl<C, R> Recovery<C, R> {
+impl<C, R, Q> Recovery<C, R, Q> {
+    pub fn ready(&mut self) -> slot::Vacant<'_, Q> {
+        slot::Vacant::new(&mut self.0).after::<(), Q>()
+    }
+
     pub fn cleanup_slot(&mut self) -> slot::Vacant<'_, C> {
-        // SAFETY: this arm is uninitialized backing and the slot keeps the exclusive loan.
-        slot::Vacant::new(unsafe { &mut *self.cleanup })
+        slot::Vacant::new(&mut self.0).after::<(), C>()
     }
 
-    pub fn release_slot(&mut self) -> slot::Vacant<'_, R> {
-        // SAFETY: this arm is uninitialized backing and the slot keeps the exclusive loan.
-        slot::Vacant::new(unsafe { &mut *self.release })
-    }
-
-    pub fn cleanup<F>(&mut self, state: C) -> Rejection<'_, F, C, R> {
+    pub fn cleanup<P, D>(&mut self, state: C) -> Rejected<'_, P, D, C, R> {
         Rejected::Cleanup(self.cleanup_slot().insert(state))
     }
 
-    pub fn release<F>(&mut self, state: R) -> Rejection<'_, F, C, R> {
-        Rejected::Release(self.release_slot().insert(state))
+    pub fn release<P, D>(&mut self, state: R) -> Rejected<'_, P, D, C, R> {
+        Rejected::Release(
+            slot::Vacant::new(&mut self.0)
+                .after::<(), R>()
+                .insert(state),
+        )
     }
 }
 
-/// Arms a shutdown source owned outside the native engine.
-pub trait Register {
-    /// # Safety
-    /// Retain the source's exact descriptor until engine quiescence or destruction,
-    /// including when a submission is published before this method returns an error.
-    unsafe fn register(&mut self, source: register::Source<'_>) -> Result<(), register::Error>;
-}
+pub trait Native: Prepare + route::Source {
+    const SYNC_CLOSE: bool;
 
-/// Commits and waits while the host retains the registered operation owners.
-pub trait Poll {
-    type Context;
-    type Error: Copy + Eq;
-
-    /// # Safety
-    /// Registered storage and kernel identities remain valid for this driver's flights.
-    unsafe fn wait<'a, Tag>(
-        &'a mut self,
-        quota: mem::raw::Shared<'_, Tag>,
-        timeout: Option<time::Duration>,
-        busy: bool,
-    ) -> Result<(), Self::Error>
-    where
-        Self::Context: 'a;
-}
-
-/// Creates the native runtime and its external receive owners in backend order.
-pub trait Create<C, G, F>: Source<C> {
-    type Receive;
-    type Cleanup;
-    type Release;
+    type Ring<T: complete::Token, L: buffer::Receive>: Port<T, Slot = Self::Slot, Error = Self::Poll>
+        + Install<Self::Slot, Self::Handle, Error = Self::Update>
+        + for<'a> Install<Self::Slot, Self::Lease<'a>, Error = Self::Update>
+        + Close;
+    type Slot: Target;
+    type Poll;
+    type Update;
+    type Pool<L: buffer::Receive>: memory::Context<Layout = L> + native::raw::Context;
+    type Refuse<T: complete::Token, L: buffer::Canary>: Copy;
+    type Removed: Copy;
+    type Kept<T: complete::Token, L: buffer::Canary>: memory::Cleanup<Self::Refuse<T, L>>;
+    type Freed<T: complete::Token, L: buffer::Canary>: memory::Cleanup<(Self::Removed, Self::Slot)>;
+    type Stopped<T: complete::Token, L: buffer::Receive, S>: shutdown::Cleanup;
 
     /// # Safety
     /// Retain the returned buffer context alongside the backend until native
     /// quiescence and destruction, including every returned partial cleanup owner.
-    unsafe fn try_new<'p>(
-        config: &G,
-        recovery: &'p mut Recovery<Self::Cleanup, Self::Release>,
-    ) -> Opened<'p, Self, C, G, F>;
-}
+    unsafe fn try_new<'p, T, L, Q>(
+        config: Build<L>,
+        recovery: &'p mut Setup<Self, T, L, Q>,
+    ) -> Opened<'p, Self, T, L, Q>
+    where
+        T: complete::Token,
+        L: buffer::Canary;
 
-/// # Safety
-/// Keep every returned part paired with this engine through native completion and reclamation.
-pub unsafe trait Owner<'d, N, F, D>
-where
-    F: host::raw::Drain + 'd,
-{
-    type Report: event::Report<Event = F::Reported>;
+    fn try_stop<T: complete::Token, L: buffer::Receive, S>(
+        ring: Self::Ring<T, L>,
+        context: Self::Pool<L>,
+        keep: Box<[S]>,
+    ) -> Result<(), Self::Stopped<T, L, S>>;
 
     /// # Safety
-    /// Keep the parts paired and end this loan before application I/O re-entry.
-    unsafe fn parts(
-        &mut self,
-    ) -> (
-        &mut N,
-        &'d F,
-        D,
-        &mut Self::Report,
-        &mut Option<register::Source<'d>>,
-        &mut bool,
-    );
+    /// The joined worker must be this slot's sole issuer. Keep its original ring,
+    /// context and tuning storage together until all user-address loans have ended.
+    unsafe fn try_end<T: complete::Token, L: buffer::Receive, S>(
+        ring: Self::Ring<T, L>,
+        context: Self::Pool<L>,
+        keep: Box<[S]>,
+        _: crate::thread::raw::Ended,
+    ) -> Result<(), Self::Stopped<T, L, S>> {
+        Self::try_stop(ring, context, keep)
+    }
 }

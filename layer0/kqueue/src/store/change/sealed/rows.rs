@@ -1,12 +1,10 @@
 use std::{cell::Cell, iter};
 
-use dope_sys::table::change::{self, Filter};
+use crate::table::change;
+use dope_sys::table::change::Filter;
 use o3::{
-    alloc, depot,
-    depot::{
-        capacity,
-        index::{self, bitmap, set},
-    },
+    alloc,
+    depot::{capacity, index::set},
 };
 
 use crate::store::change::{
@@ -15,19 +13,14 @@ use crate::store::change::{
 };
 
 pub(in crate::store::change) struct Rows {
-    records: Box<[Record]>,
-    members: set::State<(), usize, 2>,
+    pairs: set::Pairs<Record, 2>,
     count: Cell<usize>,
 }
 
 impl Rows {
-    pub(in crate::store::change) fn try_new(events: u32) -> Result<Self, alloc::Error> {
+    pub(in crate::store::change) fn try_new(pairs: capacity::Count) -> Result<Self, alloc::Error> {
         Ok(Self {
-            records: alloc::BoxSliceExt::try_default(events as usize)?,
-            members: set::State::try_new(
-                capacity::Count::new(events).into(),
-                [bitmap::Fill::Empty; 2],
-            )?,
+            pairs: set::Pairs::try_new(pairs)?,
             count: Cell::new(0),
         })
     }
@@ -36,50 +29,33 @@ impl Rows {
         self.count.get()
     }
 
-    fn first(&self, offset: usize) -> Option<usize> {
-        let slots = self.records.len() / 2;
-        if offset >= slots {
-            return None;
-        }
-        Some((slots - 1 - offset) * 2)
-    }
-
     pub(in crate::store::change) fn entry(
         &self,
         offset: usize,
         filter: Filter,
     ) -> Option<Entry<'_>> {
-        let ordinal = self.first(offset)? + usize::from(filter == Filter::Read);
-        // SAFETY: first admitted the pair; both filter ordinals are in this same set.
-        Some(unsafe { self.at(ordinal) })
+        let pair = self.pairs.rev_pair(offset)?;
+        Some(self.project(pair.entry(filter == Filter::Read)))
     }
 
     pub(in crate::store::change) fn discard(&self, offset: usize) {
-        if let Some(first) = self.first(offset) {
-            for ordinal in first..first + 2 {
-                // SAFETY: first admitted both ordinals of this slot.
-                unsafe { self.at(ordinal) }.set(None);
+        if let Some(pair) = self.pairs.rev_pair(offset) {
+            for second in [false, true] {
+                self.project(pair.entry(second)).set(None);
             }
         }
     }
 
-    unsafe fn at(&self, ordinal: usize) -> Entry<'_> {
-        // SAFETY: the caller supplies an admitted ordinal in the fixed records/set domain.
-        let position =
-            unsafe { depot::raw::Proof::new((&self.members, index::Ordinal::new(ordinal))) };
-        self.project(position.into())
-    }
-
     fn project<'a>(
         &'a self,
-        row: set::Entry<&'a set::State<(), usize, 2>, (), usize, 2>,
+        (record, pending): (
+            &'a Record,
+            set::Entry<&'a set::State<(), usize, 2>, (), usize, 2>,
+        ),
     ) -> Entry<'a> {
-        // SAFETY: each caller selects this row from self.members. Both allocations
-        // have the same immutable extent and the records use bitmap ordinal order.
-        let record = unsafe { self.records.get_unchecked(row.index().raw()) };
         Entry {
             record,
-            pending: row,
+            pending,
             count: &self.count,
         }
     }
@@ -90,9 +66,9 @@ impl Rows {
     ) -> impl Iterator<Item = Update> + '_ {
         let mut next = 0;
         iter::from_fn(move || {
-            let row = self.members.get::<0>().find(index::Ordinal::new(next))?;
+            let (record, row) = self.pairs.find(set::Id::at::<0>(), next)?;
             next = row.index().raw() + 1;
-            self.project(row).get()
+            record.value.get()
         })
         .take(limit.min(self.len()))
     }
@@ -100,11 +76,9 @@ impl Rows {
     fn drain<const PLANE: usize>(&self) -> impl Iterator<Item = Entry<'_>> {
         let mut next = 0;
         iter::from_fn(move || {
-            let row = self
-                .members
-                .take_from(set::Id::at::<PLANE>(), index::Ordinal::new(next))?;
-            next = row.index().raw() + 1;
-            Some(self.project(row.into_entry()))
+            let pair = self.pairs.take_from(set::Id::at::<PLANE>(), next)?;
+            next = pair.1.index().raw() + 1;
+            Some(self.project(pair))
         })
     }
 

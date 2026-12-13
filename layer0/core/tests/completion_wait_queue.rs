@@ -1,10 +1,8 @@
 use std::num::NonZero;
 
 use dope_core::driver::settings;
-use o3::base::num::Epoch;
 use o3::{
     base::cell::region,
-    depot,
     depot::queue::resident::{self, fifo::Scope},
 };
 
@@ -13,115 +11,57 @@ pub mod common;
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
 
-use dope_core::driver::{
-    route::{KeyTag, indices::SlotIndex},
-    schedule::ready::{Readiness, wake, wake::queue},
+use dope_core::driver::schedule::ready::{
+    Readiness,
+    wake::{self, queue},
 };
 use dope_test::alloc::Tracker;
 use dope_test::harness::Executor;
 
-use crate::common::wake::{ONE_LANE, THREE_LANES, TWO_LANES};
-
-#[test]
-fn cancel_wakes_successor() {
-    Executor((), settings::Config::default())
-        .try_clean(|core, _: &mut (), _| {
-            let driver = core.driver();
-
-            let driver = driver.driver_ref();
-            let targets = driver.targets::<KeyTag<0>>();
-            let target_a = targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch();
-            let target_b = targets
-                .bind(SlotIndex::from(1_u16), Epoch::INITIAL)
-                .dispatch();
-            let ready_a = driver
-                .ready()
-                .make_slot(target_a)
-                .expect("first ready slot");
-            let ready_b = driver
-                .ready()
-                .make_slot(target_b)
-                .expect("second ready slot");
-            region::Seed::scope(&mut (), |seed, ()| {
-                let queue = queue::Queue::try_new(driver, 2, Scope::new(seed, TWO_LANES))
-                    .expect("scoped queue");
-                let lane = queue.try_index(1).expect("second lane");
-                assert!(matches!(
-                    queue.try_index(2),
-                    Err(resident::Bounds { index: 2, len }) if len.get() == 2
-                ));
-                let mut first = queue::Registration::<Scope<'_>>::new();
-                let mut second = queue::Registration::<Scope<'_>>::new();
-                first
-                    .try_register(&queue, lane, &wake::Waker::from(ready_a.target()))
-                    .expect("first registration");
-                second
-                    .try_register(&queue, lane, &wake::Waker::from(ready_b.target()))
-                    .expect("second registration");
-                assert!(matches!(queue.wake_one(lane), wake::Once::Woke));
-                assert!(matches!(ready_a.take(), Readiness::Ready));
-                assert!(matches!(ready_b.take(), Readiness::Idle));
-                assert!(matches!(queue.cancel(&mut first), wake::Once::Woke));
-                assert!(matches!(ready_b.take(), Readiness::Ready));
-                assert!(matches!(queue.cancel(&mut first), wake::Once::Empty));
-                assert!(matches!(queue.cancel(&mut second), wake::Once::Empty));
-                assert!(!driver.ready().has_ready());
-            });
-        })
-        .expect("native retirement");
-}
+use crate::common::wake::{ONE_LANE, Ready, THREE_LANES, TWO_LANES};
 
 #[test]
 fn lanes_keep_fifo() {
     Executor((), settings::Config::default())
         .try_clean(|core, _: &mut (), _| {
-            let driver = core.driver();
-
-            let driver = driver.driver_ref();
-            let targets = driver.targets::<KeyTag<0>>();
-            let ready = [0_u16, 1, 2].map(|index| {
-                let target = targets
-                    .bind(SlotIndex::from(index), Epoch::INITIAL)
-                    .dispatch();
-                let slot = (driver.ready().make_slot(target)).expect("ready slot");
-                (target, slot)
-            });
-            let registry =
-                (queue::Queue::<_>::try_new(driver, 3, TWO_LANES)).expect("queue registry");
-            let mut first = queue::Registration::<NonZero<usize>>::new();
-            let mut second = queue::Registration::<NonZero<usize>>::new();
-            let mut peer = queue::Registration::<NonZero<usize>>::new();
-            assert!(matches!(
-                first.try_keep(
-                    // SAFETY: this exact queue was constructed with TWO_LANES.
-                    unsafe { depot::raw::Proof::new((&registry, 1)) },
-                    &wake::Waker::from(ready[0].1.target()),
-                ),
-                Ok(())
-            ));
-            assert!(matches!(
-                second.try_register(&registry, 1, &wake::Waker::from(ready[1].1.target())),
-                Ok(())
-            ));
-            assert!(matches!(
-                peer.try_register(&registry, 0, &wake::Waker::from(ready[2].1.target())),
-                Ok(())
-            ));
-
-            assert!(matches!(registry.wake_first(), wake::Once::Woke));
-            assert!(matches!(ready[2].1.take(), Readiness::Ready));
-            assert!(!driver.ready().has_ready());
-            assert!(matches!(registry.wake_first(), wake::Once::Empty));
-
-            for index in [0, 1] {
-                // SAFETY: the original queue retains its immutable TWO_LANES extent.
-                let lane = unsafe { depot::raw::Proof::new((&registry, 1)) };
-                assert!(matches!(
-                    queue::Queue::<NonZero<usize>>::wake_one(lane),
-                    wake::Once::Woke
-                ));
-                assert!(matches!(ready[index].1.take(), Readiness::Ready));
-                assert!(!driver.ready().has_ready());
+            let driver = core.driver_ref();
+            let [(slot_a, a), (slot_b, b), (control, c)] =
+                [0, 1, 2].map(|i| Ready::try_slot(driver, i).expect("ready slot"));
+            for (capacity, cancel) in [(2, true), (3, false)] {
+                region::Seed::scope(&mut (), |seed, ()| {
+                    let queue =
+                        queue::Queue::try_new(driver, capacity, Scope::new(TWO_LANES, seed))
+                            .expect("scoped queue");
+                    let lane = queue.try_index(1).expect("second lane");
+                    let [mut first, mut second, mut peer] =
+                        [const { queue::Registration::<Scope<'_>>::new() }; 3];
+                    first.try_register(&queue, lane, &a).expect("first");
+                    second.try_register(&queue, lane, &b).expect("second");
+                    if !cancel {
+                        let zero = queue.try_index(0).expect("control lane");
+                        peer.try_register(&queue, zero, &c).expect("control");
+                        assert!(queue.wake_first() == wake::Once::Woke);
+                        assert!(control.take() == Readiness::Ready);
+                        assert!(!driver.ready().has_ready());
+                        assert!(queue.wake_first() == wake::Once::Empty);
+                    }
+                    assert!(queue.wake_one(lane) == wake::Once::Woke);
+                    assert!(slot_a.take() == Readiness::Ready);
+                    assert!(slot_b.take() == Readiness::Idle);
+                    assert!(!driver.ready().has_ready());
+                    let next = if cancel {
+                        queue.cancel(&mut first)
+                    } else {
+                        queue.wake_one(lane)
+                    };
+                    assert!(next == wake::Once::Woke);
+                    assert!(slot_b.take() == Readiness::Ready);
+                    if cancel {
+                        assert!(queue.cancel(&mut first) == wake::Once::Empty);
+                        assert!(queue.cancel(&mut second) == wake::Once::Empty);
+                    }
+                    assert!(!driver.ready().has_ready());
+                });
             }
         })
         .expect("native retirement");
@@ -131,41 +71,20 @@ fn lanes_keep_fifo() {
 fn next_is_round_robin() {
     Executor((), settings::Config::default())
         .try_clean(|core, _: &mut (), _| {
-            let driver = core.driver();
-
-            let driver = driver.driver_ref();
-            let targets = driver.targets::<KeyTag<0>>();
-            let bound = [0_u16, 1, 2].map(|index| {
-                let target = targets
-                    .bind(SlotIndex::from(index), Epoch::INITIAL)
-                    .dispatch();
-                let slot = (driver.ready().make_slot(target)).expect("ready slot");
-                (target, slot)
-            });
-
-            let registry =
-                (queue::Queue::<_>::try_new(driver, 3, THREE_LANES)).expect("queue registry");
-            let mut first = queue::Registration::<NonZero<usize>>::new();
-            let mut second = queue::Registration::<NonZero<usize>>::new();
-            let mut peer = queue::Registration::<NonZero<usize>>::new();
-            assert!(matches!(
-                first.try_register(&registry, 2, &wake::Waker::from(bound[0].1.target())),
-                Ok(())
-            ));
-            assert!(matches!(
-                second.try_register(&registry, 2, &wake::Waker::from(bound[1].1.target())),
-                Ok(())
-            ));
-            assert!(matches!(
-                peer.try_register(&registry, 0, &wake::Waker::from(bound[2].1.target())),
-                Ok(())
-            ));
+            let driver = core.driver_ref();
+            let bound = [0, 1, 2].map(|i| Ready::try_slot(driver, i).expect("ready slot"));
+            let registry = queue::Queue::try_new(driver, 3, THREE_LANES).expect("queue registry");
+            let mut waiters = [const { queue::Registration::<NonZero<usize>>::new() }; 3];
+            for ((wait, (_, address)), lane) in waiters.iter_mut().zip(&bound).zip([2, 2, 0]) {
+                wait.try_register(&registry, lane, address)
+                    .expect("register");
+            }
 
             Tracker::no_alloc(|| {
                 assert!(registry.has_waiters());
                 for index in [0, 2, 1] {
                     assert!(matches!(registry.wake_next(), wake::Once::Woke));
-                    assert!(matches!(bound[index].1.take(), Readiness::Ready));
+                    assert!(matches!(bound[index].0.take(), Readiness::Ready));
                     assert!(!driver.ready().has_ready());
                 }
                 assert!(matches!(registry.wake_next(), wake::Once::Empty));
@@ -179,96 +98,41 @@ fn next_is_round_robin() {
 fn wake_reserves_rearm() {
     Executor((), settings::Config::default())
         .try_clean(|core, _: &mut (), _| {
-            let driver = core.driver();
-
-            let driver = driver.driver_ref();
-            let targets = driver.targets::<KeyTag<0>>();
-            let target_a = targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch();
-            let target_b = targets
-                .bind(SlotIndex::from(1_u16), Epoch::INITIAL)
-                .dispatch();
-            let slot_a = (driver.ready().make_slot(target_a)).expect("first ready slot");
-            let slot_b = (driver.ready().make_slot(target_b)).expect("second ready slot");
-            let registry =
-                (queue::Queue::<_>::try_new(driver, 1, TWO_LANES)).expect("queue registry");
-            let mut wait = queue::Registration::<NonZero<usize>>::new();
-            let mut overflow = queue::Registration::<NonZero<usize>>::new();
-
-            assert!(matches!(
-                wait.try_register(&registry, 0, &wake::Waker::from(slot_a.target())),
-                Ok(())
-            ));
+            let driver = core.driver_ref();
+            let [(slot_a, a), (slot_b, b), (_next, next)] =
+                [0, 1, 2].map(|i| Ready::try_slot(driver, i).expect("ready slot"));
+            let registry = queue::Queue::try_new(driver, 1, TWO_LANES).expect("queue registry");
+            let filled = queue::Queue::try_new(driver, 1, ONE_LANE).expect("destination");
+            let [mut wait, mut overflow] =
+                [const { queue::Registration::<NonZero<usize>>::new() }; 2];
+            wait.try_register(&registry, 0, &a).expect("register");
             Tracker::no_alloc(|| {
-                assert!(matches!(
-                    wait.try_register(&registry, 1, &wake::Waker::from(slot_a.target())),
-                    Ok(())
-                ));
+                wait.try_register(&registry, 1, &a).expect("move");
                 assert!(matches!(registry.try_wake_one(0), Ok(wake::Once::Empty)));
                 assert!(matches!(registry.try_wake_one(1), Ok(wake::Once::Woke)));
             });
             assert!(wait.is_active());
             assert!(matches!(
-                overflow.try_register(&registry, 0, &wake::Waker::from(slot_b.target())),
+                overflow.try_register(&registry, 0, &b),
                 Err(queue::Error::Full { .. })
             ));
 
             assert!(matches!(slot_a.take(), Readiness::Ready));
             assert!(!driver.ready().has_ready());
 
-            assert!(matches!(
-                wait.try_register(&registry, 1, &wake::Waker::from(slot_b.target())),
-                Ok(())
-            ));
+            wait.try_register(&registry, 1, &b).expect("retarget");
             assert!(matches!(registry.try_wake_one(1), Ok(wake::Once::Woke)));
             assert!(matches!(slot_b.take(), Readiness::Ready));
             assert!(!driver.ready().has_ready());
 
             wait.clear();
+            overflow.try_register(&registry, 0, &a).expect("released");
+            wait.try_register(&filled, 0, &b).expect("occupied");
             assert!(matches!(
-                overflow.try_register(&registry, 0, &wake::Waker::from(slot_a.target())),
-                Ok(())
-            ));
-        })
-        .expect("native retirement");
-}
-
-#[test]
-fn failed_move_keeps_owner() {
-    Executor((), settings::Config::default())
-        .try_clean(|core, _: &mut (), _| {
-            let driver = core.driver();
-
-            let driver = driver.driver_ref();
-            let targets = driver.targets::<KeyTag<0>>();
-            let target_a = targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch();
-            let full = targets
-                .bind(SlotIndex::from(1_u16), Epoch::INITIAL)
-                .dispatch();
-            let next = targets
-                .bind(SlotIndex::from(2_u16), Epoch::INITIAL)
-                .dispatch();
-            let slot_a = (driver.ready().make_slot(target_a)).expect("first ready slot");
-            let busy = (driver.ready().make_slot(full)).expect("occupied ready slot");
-            let new_slot = (driver.ready().make_slot(next)).expect("replacement ready slot");
-            let original =
-                (queue::Queue::<_>::try_new(driver, 1, ONE_LANE)).expect("original queue");
-            let filled = (queue::Queue::<_>::try_new(driver, 1, ONE_LANE)).expect("filled queue");
-            let mut wait = queue::Registration::<NonZero<usize>>::new();
-            let mut occupied = queue::Registration::<NonZero<usize>>::new();
-            assert!(matches!(
-                wait.try_register(&original, 0, &wake::Waker::from(slot_a.target())),
-                Ok(())
-            ));
-            assert!(matches!(
-                occupied.try_register(&filled, 0, &wake::Waker::from(busy.target())),
-                Ok(())
-            ));
-            assert!(matches!(
-                wait.try_register(&filled, 0, &wake::Waker::from(new_slot.target())),
+                overflow.try_register(&filled, 0, &next),
                 Err(queue::Error::Active { .. })
             ));
-            assert!(matches!(original.try_wake_one(0), Ok(wake::Once::Woke)));
-
+            assert!(matches!(registry.try_wake_one(0), Ok(wake::Once::Woke)));
             assert!(matches!(slot_a.take(), Readiness::Ready));
             assert!(!driver.ready().has_ready());
         })
@@ -279,20 +143,14 @@ fn failed_move_keeps_owner() {
 fn hot_path_has_no_alloc() {
     Executor((), settings::Config::default())
         .try_clean(|core, _: &mut (), _| {
-            let driver = core.driver();
-
-            let driver = driver.driver_ref();
-            let target = driver
-                .targets::<KeyTag<0>>()
-                .bind(SlotIndex::ZERO, Epoch::INITIAL)
-                .dispatch();
-            let ready = (driver.ready().make_slot(target)).expect("ready slot");
-            let registry = queue::Queue::<_>::try_new(driver, 1, resident::Fixed::<1>)
-                .expect("queue registry");
+            let driver = core.driver_ref();
+            let (ready, address) = Ready::try_slot(driver, 0).expect("ready slot");
+            let registry =
+                queue::Queue::try_new(driver, 1, resident::Fixed::<1>).expect("queue registry");
             let mut wait = queue::Registration::<resident::Fixed<1>>::new();
 
             Tracker::no_alloc(|| {
-                wait.try_register::<0>(&registry, &wake::Waker::from(ready.target()))
+                wait.try_register::<0>(&registry, &address)
                     .expect("wake registration");
                 assert!(matches!(registry.wake_one::<0>(), wake::Once::Woke));
                 wait.clear();

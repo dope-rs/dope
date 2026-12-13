@@ -1,22 +1,18 @@
-use std::{
-    cell::Cell, mem::MaybeUninit, os::unix::net::UnixStream, path::Path, task::Poll,
-    time::Duration,
-};
+use std::{cell::Cell, os::unix::net::UnixStream, time::Duration};
 
 use dope_core::{
+    Backend,
     dope_sys::io::reactor::{
         complete::flags::Flow,
-        event::{Kind, Reclaimed, kind},
+        event::{Reclaimed, kind},
     },
     driver::{
-        retained::flight,
-        route::{self, KeyTag, Tag, indices::SlotIndex},
+        route::{KeyTag, Tag, indices::SlotIndex},
         settings::{Config, FileSlots},
     },
-    executor::{root, session::PROPAGATE},
+    executor::{root::Runner as _, session::PROPAGATE},
     io::{
-        event::net::accept::Failure,
-        fd::handles::Descriptor,
+        event::{Kind, net::accept::Failure},
         socket::{
             Backlog, Unix,
             install::{self, Install},
@@ -26,67 +22,25 @@ use dope_core::{
     },
 };
 use dope_test::{
-    harness::{Executor, support::file::Directory},
+    harness::{Executor, Native as _, support::file::Directory},
     reclaim::Reports,
+    setup::profile,
 };
-use o3::{base::num::Epoch, mem::slot};
+use o3::base::num::Epoch;
 
-use common::{
-    driver::accept::{Capture, Eof, Next, Ready},
-    rt::profile,
+use common::driver::{
+    Native as _,
+    accept::{Ask, Capture, Eof, Next, Ready},
 };
 
 pub mod common;
 
-type Answer<'d> = Result<Query<'d>, pending::Rejection<'d>>;
-
-struct Ask<'a, 'd> {
-    flights: &'a flight::raw::Slots<'d, KeyTag<0>>,
-    target: route::Target<'d, KeyTag<0>>,
-    fd: Option<Descriptor<'d>>,
-    probe: Option<&'a mut Option<Descriptor<'d>>>,
-    abandon: bool,
-}
-
-impl<'d> root::Root<'d> for Ask<'_, 'd> {
-    type Output = (Option<Answer<'d>>, Option<Answer<'d>>);
-
-    fn poll(context: root::Context<'_, 'd, Self>) -> Poll<Self::Output> {
-        let (this, _, _, driver) = context.into_parts();
-        let this = this.get_mut();
-        let result = match this.fd.take() {
-            Some(fd) => Some(this.flights.peer(driver, this.target, fd)),
-            None => None,
-        };
-        let probe = if matches!(&result, Some(Ok(Query::Pending(_)))) {
-            match this.probe.as_deref_mut().and_then(Option::take) {
-                Some(listener) => Some(this.flights.peer(driver, this.target, listener)),
-                None => None,
-            }
-        } else {
-            None
-        };
-        let result = match result {
-            Some(Ok(Query::Pending(pending))) if this.abandon => {
-                drop(pending);
-                None
-            }
-            result => result,
-        };
-        Poll::Ready((result, probe))
-    }
-}
-
 #[test]
 fn accepts_reports_uid() {
-    let root = Directory::try_with(Path::new(env!("CARGO_TARGET_TMPDIR")), "peer", |result| {
-        result.expect("fixture directory cleanup")
-    })
-    .expect("socket directory");
+    let root = Directory::try_new("peer", Result::unwrap).expect("socket directory");
     let path = root.path().join("admin");
     let address = Unix::from_path(&path).expect("Unix address");
-    // SAFETY: geteuid has no preconditions.
-    let expected = unsafe { libc::geteuid() };
+    let expected = Backend::euid();
     let wait = Duration::from_secs(1);
 
     let config =
@@ -124,12 +78,8 @@ fn accepts_reports_uid() {
                 .targets::<KeyTag<0>>()
                 .bind(SlotIndex::ZERO, Epoch::INITIAL);
             let flights = driver
-                .storage()
-                .try_flights(flight::Need::<KeyTag<0>>::new(
-                    flight::Capacity::fixed::<2>(),
-                ))
-                .expect("native flight storage")
-                .slots();
+                .try_slots::<KeyTag<0>, 2>()
+                .expect("native flight storage");
             let accept = flights
                 .accept(
                     driver,
@@ -147,14 +97,14 @@ fn accepts_reports_uid() {
                 (),
                 |app| {
                     for (round, abandon) in [false, true, false].into_iter().enumerate() {
-                        app.drive(wait, Ready).expect("armed accept");
+                        app.run_turns(wait, Ready).expect("armed accept");
                         let mut peer = UnixStream::connect(&path).expect("Unix peer");
                         peer.set_nonblocking(true).expect("peer nonblocking");
-                        let done = match app.drive(wait, Next(&events)).expect("accept event") {
-                            Kind::Accept(done) => Some(done),
-                            _ => None,
-                        }
-                        .expect("accept completion");
+                        let Kind::Accept(done) =
+                            app.run_turns(wait, Next(&events)).expect("accept event")
+                        else {
+                            panic!("accept")
+                        };
                         let (token, _, outcome) = done.into_batch();
                         assert!(accept.matches(token));
                         let fd = outcome.expect("accepted descriptor");
@@ -163,14 +113,10 @@ fn accepts_reports_uid() {
                             flights: &flights,
                             target,
                             fd: Some(fd),
-                            probe: if round == 0 {
-                                Some(&mut listener)
-                            } else {
-                                None
-                            },
+                            probe: (round == 0).then_some(&mut listener),
                             abandon,
                         };
-                        let (query, probe) = app.drive(wait, ask).expect("peer query progress");
+                        let (query, probe) = app.run_turns(wait, ask).expect("peer query progress");
                         if round == 0 && matches!(&query, Some(Ok(Query::Pending(_)))) {
                             let error = probe
                                 .expect("probe query")
@@ -185,7 +131,7 @@ fn accepts_reports_uid() {
                             None => {
                                 assert!(abandon);
                                 let done = app
-                                    .drive(wait, Next(&events))
+                                    .run_turns(wait, Next(&events))
                                     .expect("abandoned query terminal");
                                 assert!(matches!(done, Kind::Tuning(_)));
                             }
@@ -199,17 +145,12 @@ fn accepts_reports_uid() {
                                         fd
                                     }
                                     Query::Pending(pending) => {
-                                        let mut place = MaybeUninit::uninit();
-                                        let pending =
-                                            slot::Vacant::new(&mut place).insert(pending);
-                                        let done = match app
-                                            .drive(wait, Next(&events))
+                                        let Kind::Tuning(done) = app
+                                            .run_turns(wait, Next(&events))
                                             .expect("query event")
-                                        {
-                                            Kind::Tuning(done) => Some(done),
-                                            _ => None,
-                                        }
-                                        .expect("query completion");
+                                        else {
+                                            panic!("query")
+                                        };
                                         let (fd, uid) = Query::complete(pending, &done)
                                             .map_err(|_| {
                                                 let token = done.token();
@@ -217,7 +158,7 @@ fn accepts_reports_uid() {
                                             })
                                             .expect("exact query flight");
                                         assert_eq!(uid, Ok(Some(expected)));
-                                        slot::Occupied::into_inner(fd)
+                                        fd
                                     }
                                 };
                                 assert_eq!(fd.index(), index);
@@ -225,7 +166,7 @@ fn accepts_reports_uid() {
                             }
                         }
                         assert_eq!(
-                            app.drive(wait, Eof(&mut peer))
+                            app.run_turns(wait, Eof(&mut peer))
                                 .expect("retirement progress")
                                 .expect("peer EOF"),
                             0,

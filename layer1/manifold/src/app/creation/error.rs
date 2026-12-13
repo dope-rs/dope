@@ -4,11 +4,11 @@ use dope_core::{
     driver::schedule::{clock::timer::Exhausted, ready, sequence},
     io::{fd::outbound, socket},
 };
-use dope_net::link::egress::create;
+use dope_net::{Resource, link::egress::create};
 use o3::{
     alloc,
     buffer::{
-        pool::GrowingError,
+        pool,
         resident::{AllocError, Reuse, staging},
     },
     depot::{
@@ -48,7 +48,7 @@ pub enum Error {
     Stream(stream::Error),
     DatagramSource(source::Error),
     BufferLayout(dope_net::BufferLayout),
-    BufferPool(GrowingError),
+    BufferPool(pool::GrowingError),
     Egress(create::Error),
     Service(service::Reconcile),
     Pool(service::Error),
@@ -56,20 +56,20 @@ pub enum Error {
     Watchdog(timer::Error),
 }
 
-impl From<dope_net::Resource> for Error {
-    fn from(error: dope_net::Resource) -> Self {
-        match error {
-            dope_net::Resource::Config(error) => Self::Network(error),
-            dope_net::Resource::Descriptor(error) => Self::Descriptor(error),
-            dope_net::Resource::Binding(error) => Self::Binding(error),
-            dope_net::Resource::BufferLayout(error) => Self::BufferLayout(error),
-            dope_net::Resource::Pool(error) => Self::BufferPool(error),
-            dope_net::Resource::Allocation(error) => Self::Allocation(error),
-            dope_net::Resource::Queue(error) => Self::Queue(tagged::Error::Allocation(error)),
-            dope_net::Resource::Heap(error) => Self::Heap(error),
-            dope_net::Resource::Exhausted(error) => Self::Exhausted(error),
-            dope_net::Resource::Credit(error) => Self::Credit(error),
-            dope_net::Resource::Egress(error) => Self::Egress(error),
+impl From<Resource> for Error {
+    fn from(resource: Resource) -> Self {
+        match resource {
+            Resource::Config(cause) => Self::Network(cause),
+            Resource::Descriptor(cause) => Self::Descriptor(cause),
+            Resource::Binding(cause) => Self::Binding(cause),
+            Resource::BufferLayout(cause) => Self::BufferLayout(cause),
+            Resource::Pool(cause) => Self::BufferPool(cause),
+            Resource::Allocation(cause) => Self::Allocation(cause),
+            Resource::Queue(cause) => Self::Queue(cause.into()),
+            Resource::Heap(cause) => Self::Heap(cause),
+            Resource::Exhausted(cause) => Self::Exhausted(cause),
+            Resource::Credit(cause) => Self::Credit(cause),
+            Resource::Egress(cause) => Self::Egress(cause),
         }
     }
 }

@@ -1,7 +1,7 @@
 use std::{cell, mem::size_of};
 
 use dope_sys::io::reactor::event::Report;
-use o3::mem::{self, quota};
+use o3::mem::{Lease, quota};
 
 use crate::{
     driver,
@@ -48,16 +48,29 @@ impl Cursor {
 }
 
 pub(super) struct Lanes {
-    pub(super) ready: quota::Ledger<ready::Lane>,
+    reactor: quota::Ledger<ReactorLane>,
+    ready: quota::Ledger<ready::Lane>,
     pub(super) coord: quota::Ledger<CoordLane>,
     pub(super) app: quota::Ledger<AppLane>,
-    pub(super) timers: quota::Ledger<timer::Tag>,
+    timers: quota::Ledger<timer::Tag>,
     pub(super) maint: quota::Ledger<MaintLane>,
+}
+
+impl Lanes {
+    const fn new() -> Self {
+        Self {
+            reactor: quota::Ledger::new(schedule::LIMIT),
+            ready: quota::Ledger::new(schedule::LIMIT),
+            coord: quota::Ledger::new(schedule::LIMIT),
+            app: quota::Ledger::new(schedule::LIMIT),
+            timers: quota::Ledger::new(schedule::LIMIT),
+            maint: quota::Ledger::new(schedule::LIMIT),
+        }
+    }
 }
 
 pub struct Core<'d> {
     pub(super) driver: driver::Reference<'d>,
-    pub(super) reactor: quota::Ledger<ReactorLane>,
     cursor: cell::Cell<Cursor>,
     pub(super) lanes: Lanes,
     pub(super) deferred: cell::Cell<bool>,
@@ -67,32 +80,15 @@ impl<'d> Core<'d> {
     pub(in crate::driver) fn new(driver: driver::Reference<'d>) -> Self {
         Self {
             driver,
-            reactor: quota::Ledger::new(schedule::LIMIT),
             cursor: cell::Cell::new(Cursor::First),
-            lanes: Lanes {
-                ready: quota::Ledger::new(schedule::LIMIT),
-                coord: quota::Ledger::new(schedule::LIMIT),
-                app: quota::Ledger::new(schedule::LIMIT),
-                timers: quota::Ledger::new(schedule::LIMIT),
-                maint: quota::Ledger::new(schedule::LIMIT),
-            },
+            lanes: Lanes::new(),
             deferred: cell::Cell::new(false),
         }
     }
 
-    pub(super) fn reset(&mut self) {
-        self.deferred.set(false);
-        self.reactor.reset(schedule::LIMIT);
-        self.lanes.ready.reset(schedule::LIMIT);
-        self.lanes.coord.reset(schedule::LIMIT);
-        self.lanes.app.reset(schedule::LIMIT);
-        self.lanes.timers.reset(schedule::LIMIT);
-        self.lanes.maint.reset(schedule::LIMIT);
-    }
-
     pub(super) fn is_exhausted(&self) -> bool {
         self.deferred.get()
-            || self.reactor.remaining() == 0
+            || self.lanes.reactor.remaining() == 0
             || self.lanes.ready.remaining() == 0
             || self.lanes.app.remaining() == 0
             || self.lanes.timers.remaining() == 0
@@ -109,7 +105,8 @@ pub struct Guard<'turn, 'd> {
 
 #[must_use = "reactor authority must be consumed by Poll or Source"]
 pub struct Reactor<'turn, 'd> {
-    pub(crate) quota: mem::raw::Shared<'turn, schedule::Domain<'d>>,
+    pub(crate) quota:
+        Lease<quota::Return<'turn, schedule::Domain<'d>, quota::Ledger<schedule::Domain<'d>>>>,
     pub(in crate::driver::schedule) cursor: Cursor,
 }
 
@@ -129,7 +126,8 @@ impl<'d> Core<'d> {
     }
 
     pub fn begin(&mut self) -> Guard<'_, 'd> {
-        self.reset();
+        self.deferred.set(false);
+        self.lanes = Lanes::new();
         Guard { state: self }
     }
 }
@@ -140,20 +138,11 @@ impl<'turn, 'd> Guard<'turn, 'd> {
     }
 
     pub fn reactor(&mut self) -> Reactor<'_, 'd> {
-        self.split().0
+        Reactor::new(self.state)
     }
 
     pub fn split(&mut self) -> (Reactor<'turn, 'd>, schedule::Turn<'turn, 'd>) {
-        let state = self.state;
-        let cursor = state.cursor.get();
-        state.cursor.set(cursor.next());
-        (
-            Reactor {
-                quota: mem::raw::Shared::reserve_all(&state.reactor),
-                cursor,
-            },
-            schedule::Turn::new(state),
-        )
+        (Reactor::new(self.state), self.turn())
     }
 
     /// Runs every timer that has expired at the current turn sample.
@@ -168,12 +157,21 @@ impl<'turn, 'd> Guard<'turn, 'd> {
 
     pub(in crate::driver::schedule) fn ready_budget(
         &self,
-    ) -> quota::Lease<'_, schedule::Domain<'d, ready::Lane>> {
-        quota::Lease::reserve_all(&self.state.lanes.ready)
+    ) -> Lease<quota::Return<'_, schedule::Domain<'d, ready::Lane>, usize>> {
+        self.state.lanes.ready.lease_up(usize::MAX)
     }
 }
 
-impl<'d> Reactor<'_, 'd> {
+impl<'turn, 'd> Reactor<'turn, 'd> {
+    fn new(state: &'turn Core<'d>) -> Self {
+        let cursor = state.cursor.get();
+        state.cursor.set(cursor.next());
+        Self {
+            quota: state.lanes.reactor.share_up(usize::MAX),
+            cursor,
+        }
+    }
+
     /// Returns native buffers and notifies current receive waiters.
     pub(crate) fn reclaim(
         &self,
@@ -185,7 +183,7 @@ impl<'d> Reactor<'_, 'd> {
             assert!(REACTORS < usize::MAX);
         }
         sealed::reclaim(&mut ctx.local, schedule::LIMIT);
-        let total = self.quota.remaining();
+        let total = self.quota.item().remaining();
         let base = total / REACTORS;
         let extra = total % REACTORS;
         let span = (1 + REACTORS - (self.cursor() % REACTORS)) % REACTORS;
@@ -201,8 +199,8 @@ impl<'d> Reactor<'_, 'd> {
     pub(crate) fn budget<'budget, Lane>(
         &'budget self,
         limit: usize,
-    ) -> quota::Lease<'budget, schedule::Domain<'d, Lane>> {
-        self.quota.lease_up_to(limit)
+    ) -> Lease<quota::Return<'budget, schedule::Domain<'d, Lane>, usize>> {
+        self.quota.item().lease_up(limit)
     }
 }
 

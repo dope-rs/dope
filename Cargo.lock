@@ -177,7 +177,7 @@ dependencies = [
 
 [[package]]
 name = "dope"
-version = "0.77.0"
+version = "0.79.0"
 dependencies = [
  "dope-core",
  "dope-gen",
@@ -188,7 +188,7 @@ dependencies = [
 
 [[package]]
 name = "dope-core"
-version = "0.77.0"
+version = "0.79.0"
 dependencies = [
  "dope-gen",
  "dope-kqueue",
@@ -202,7 +202,7 @@ dependencies = [
 
 [[package]]
 name = "dope-dns"
-version = "0.77.0"
+version = "0.79.0"
 dependencies = [
  "dope",
  "dope-fiber",
@@ -214,11 +214,11 @@ dependencies = [
 
 [[package]]
 name = "dope-fiber"
-version = "0.77.0"
+version = "0.79.0"
 dependencies = [
  "dope",
  "dope-core",
- "dope-gen",
+ "dope-fiber-gen",
  "dope-test",
  "libc",
  "o3",
@@ -226,8 +226,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "dope-gen"
-version = "0.77.0"
+name = "dope-fiber-gen"
+version = "0.79.0"
 dependencies = [
  "dope",
  "dope-fiber",
@@ -239,19 +239,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "dope-gen"
+version = "0.79.0"
+dependencies = [
+ "dope",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "dope-kqueue"
-version = "0.78.0"
+version = "0.79.0"
 dependencies = [
  "dope-core",
  "dope-sys",
- "dope-test",
  "libc",
  "o3",
 ]
 
 [[package]]
 name = "dope-manifold"
-version = "0.77.0"
+version = "0.79.0"
 dependencies = [
  "dope-core",
  "dope-gen",
@@ -265,7 +274,7 @@ dependencies = [
 
 [[package]]
 name = "dope-net"
-version = "0.77.0"
+version = "0.79.0"
 dependencies = [
  "dope-core",
  "dope-test",
@@ -275,7 +284,7 @@ dependencies = [
 
 [[package]]
 name = "dope-quic"
-version = "0.78.0"
+version = "0.79.0"
 dependencies = [
  "aws-lc-rs",
  "clap",
@@ -292,7 +301,7 @@ dependencies = [
 
 [[package]]
 name = "dope-runtime"
-version = "0.77.0"
+version = "0.79.0"
 dependencies = [
  "dope-core",
  "dope-gen",
@@ -306,7 +315,7 @@ dependencies = [
 
 [[package]]
 name = "dope-sys"
-version = "0.78.0"
+version = "0.79.0"
 dependencies = [
  "libc",
  "o3",
@@ -314,7 +323,7 @@ dependencies = [
 
 [[package]]
 name = "dope-test"
-version = "0.77.0"
+version = "0.79.0"
 dependencies = [
  "clap",
  "dope-core",
@@ -326,7 +335,7 @@ dependencies = [
 
 [[package]]
 name = "dope-tls"
-version = "0.77.0"
+version = "0.79.0"
 dependencies = [
  "dope",
  "dope-fiber",
@@ -340,7 +349,7 @@ dependencies = [
 
 [[package]]
 name = "dope-uring"
-version = "0.77.0"
+version = "0.79.0"
 dependencies = [
  "dope",
  "dope-sys",
@@ -476,7 +485,7 @@ dependencies = [
 
 [[package]]
 name = "o3"
-version = "0.63.0"
+version = "0.64.0"
 
 [[package]]
 name = "oid-registry"

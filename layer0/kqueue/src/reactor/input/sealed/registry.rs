@@ -1,20 +1,24 @@
-use dope_sys::{
-    Errno,
-    io::reactor::read,
+use crate::{
+    reactor::read,
     table::{
         Files as _,
         change::{self, Id as _, Interest as _},
-        registry::{self, Entry as _, Failure, Query},
+        registry::{self, Entry as _, Query},
     },
+};
+use dope_sys::{
+    Errno,
+    table::{change::Index, registry::Failure},
 };
 use o3::{
     alloc,
     depot::{
+        capacity::Full,
         map::{
             self, Plan,
-            keyed::{self, Dense, Probe, linked},
+            keyed::{Dense, Probe, linked, pool::Owner as _},
         },
-        queue::indexed::fifo::store::Store,
+        queue::indexed::fifo,
     },
 };
 use std::{num::NonZero, os::fd};
@@ -27,7 +31,7 @@ use crate::{
 type Links = Box<[Option<linked::Link>]>;
 type Table<C> = linked::Table<Dense<Slot<C>>, Links, (), 1>;
 type Row<'a, C> = linked::Occupied<'a, Dense<Slot<C>>, Links, (), 1>;
-type Resume = Store<Key, (), 2, ()>;
+type Resume = fifo::raw::Store<Key, (), 2, ()>;
 
 pub struct Reads<C: read::Context> {
     table: Table<C>,
@@ -123,7 +127,7 @@ impl<C: read::Context> Reads<C> {
         let vacant = match self.table.entry(slot) {
             Ok(map::Entry::Vacant(vacant)) => vacant,
             Ok(map::Entry::Occupied(_)) => return Err((slot, Failure::TargetOccupied)),
-            Err(keyed::Full) => return Err((slot, Failure::TargetFull)),
+            Err(Full) => return Err((slot, Failure::TargetFull)),
         };
         if vacant.get(Fd(slot.file().fd())).is_some() {
             return Err((slot, Failure::FileOccupied));
@@ -148,7 +152,7 @@ impl<C: read::Context> Reads<C> {
         &mut self,
         raw: fd::RawFd,
         owner: &mut Files<C::Slots>,
-    ) -> Result<Option<C::Key>, change::Index<<C::Slots as change::raw::Slots>::Index>> {
+    ) -> Result<Option<C::Key>, Index<<C::Slots as change::Slots>::Index>> {
         let Some(slot) = by_fd(&mut self.table, raw) else {
             return Ok(None);
         };
@@ -160,15 +164,6 @@ impl<C: read::Context> Reads<C> {
         Ok(Some(slot.echo()))
     }
 
-    pub fn operation(&self, id: Key) -> Option<Slot<C>> {
-        self.get(Query::Exact(id)).copied()
-    }
-
-    pub fn resolve(&self, echo: C::Key) -> Option<(Key, Slot<C>)> {
-        let slot = self.get(Query::Echo(echo))?;
-        Some((slot.id(), *slot))
-    }
-
     pub fn find(
         &self,
         echo: C::Key,
@@ -178,21 +173,11 @@ impl<C: read::Context> Reads<C> {
         Some(slot.file())
     }
 
-    pub fn queue_resume(&mut self, id: Key) {
-        if let Some(slot) = self.get(Query::Exact(id)) {
-            self.enqueue::<0>(slot.index(), id);
-        }
-    }
-
-    pub fn pop_resume(&mut self) -> Option<Key> {
-        self.resume.queue::<0>().pop_front().map(|item| item.2)
-    }
-
     pub(crate) fn next(&mut self, free: bool) -> Option<Key> {
         if free && let Some((_, _, key)) = self.resume.queue::<1>().pop_front() {
             return Some(key);
         }
-        self.pop_resume()
+        self.resume.queue::<0>().pop_front().map(|item| item.2)
     }
 
     pub(crate) fn can_resume(&self, free: bool) -> bool {
@@ -202,15 +187,21 @@ impl<C: read::Context> Reads<C> {
     pub fn files(&self) -> impl Iterator<Item = <Slot<C> as registry::Entry>::File> {
         self.table.pool().rows().iter().map(Slot::<C>::file)
     }
-
-    pub fn clear(&mut self) {
-        self.table.clear();
-        while self.next(true).is_some() {}
-    }
 }
 
 impl<C: read::Context> Reads<C> {
-    pub(crate) fn get(&self, query: Query<Slot<C>>) -> Option<&Slot<C>> {
+    pub(crate) fn by_token(&mut self, key: C::Key) -> Option<Occupied<'_, C>> {
+        Some(Occupied {
+            slot: self.table.occupied(Echo(key))?,
+            resume: &mut self.resume,
+        })
+    }
+
+    pub(crate) fn has_fd(&self, raw: fd::RawFd) -> bool {
+        self.table.get(Fd(raw)).is_some()
+    }
+
+    pub fn get(&self, query: Query<Slot<C>>) -> Option<&Slot<C>> {
         match query {
             Query::Exact(id) => self.table.get(Exact(id)),
             Query::Echo(echo) => self.table.get(Echo(echo)),

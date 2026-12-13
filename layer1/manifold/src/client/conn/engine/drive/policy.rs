@@ -1,3 +1,4 @@
+use crate::client::conn::engine::Bundle;
 use crate::client::conn::engine::ops::close::{gate, sealed::close_entry};
 use crate::network::conn::Cause;
 use crate::{
@@ -7,16 +8,12 @@ use crate::{
         close::{Directive, LocalOrigin, Reason},
         conn::{
             self, ClosePhase, claim,
-            engine::{
-                self, liveness,
-                ops::{close, fail},
-                transfer::send,
-            },
+            engine::{self, liveness, ops::close, transfer::send},
         },
         side::mode::Mode,
     },
     network::{
-        conn::event,
+        conn::{event, setup::Native as _, slot::types::Access as _},
         wire::{self, terminal},
     },
     service::bindings::failures::{self, end},
@@ -30,7 +27,7 @@ use dope_core::driver::{
 use std::{cell::Cell, ops::ControlFlow};
 
 pub(in crate::client::conn::engine) fn finish<'a, 'w, 'd: 'w, ID, N, S, E, X, F>(
-    state: &mut engine::State<'w, 'd, ID, N, S, E, X, F>,
+    state: &mut engine::State<'w, 'd, Bundle<ID, N, S, E, X, F>>,
     target: ready::Target<'d>,
     (mut resident, recv): engine::Selected<'a, 'w, 'd, ID, N, E::Wire>,
     done: Result<receive::Outcome, event::Disposition>,
@@ -43,11 +40,9 @@ where
     E: env::Spec,
     E::Wire: wire::Spec + 'd,
     N: app::Application<'w, 'd, E::Wire, ID>,
-    N::Requests: send::Policy<'w, 'd, E::Wire, ID, N>,
-    N::Failure: fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>,
+    N::Requests: send::Policy<'w, 'd, Bundle<ID, N, S, E, X, F>>,
     S: attempt::Retire<'d, E::Transport, ID>,
-    S::Error: attempt::Report<'w, 'd, E::Wire, ID, N, S::Receipt>,
-    S::Mode: close::Finalize<'w, 'd, E::Wire, ID, N, S, E::Transport>,
+    S: close::Finalize<'w, 'd, Bundle<ID, N, S, E, X, F>>,
     X: Mode<'d, ID> + liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
     F: failures::Source<N>,
     F::Sink: end::Sink<'w, 'd, E::Wire, ID>,
@@ -70,12 +65,12 @@ where
                 ) => return ControlFlow::Break(()),
                 Err(Disposition::Parked(ParkRecv::Closing)) => break 'reason Reason::Transport,
                 Err(Disposition::Control(ControlRecv::Failed(error))) => {
-                    let link = &mut **resident.get_mut();
+                    let (control, (local, phase)) = resident.get_mut();
                     let packed = conn::Closing::apply(
-                        link.state.closing.state.get_mut(),
+                        local.closing.state.get_mut(),
                         Directive::reconnect(Reason::Transport),
                     );
-                    let ready = link.control.io().wake_target();
+                    let ready = control.0.wake_target();
                     let retiring = match packed.phase {
                         ClosePhase::Claimed => return ControlFlow::Break(()),
                         ClosePhase::Finalized => {
@@ -84,7 +79,7 @@ where
                         }
                         _ => false,
                     };
-                    let urgency = match &mut link.state.phase {
+                    let urgency = match phase {
                         Some(active) => {
                             state.app.io_fail(
                                 *error,
@@ -101,47 +96,48 @@ where
                         ready.wake();
                     }
                     if matches!(urgency, claim::Urgency::Immediate) {
-                        link.control.discard(packed.rule.reason().cause());
+                        control.discard(packed.rule.reason().cause());
                     }
                     break 'reason Reason::Transport;
                 }
                 Err(Disposition::Control(ControlRecv::Credit(cause))) => {
                     let rule = Directive::from_receive(event::ParkError::Credit(*cause));
-                    conn::Closing::apply(resident.get_mut().state.closing.state.get_mut(), rule);
+                    let (_, (local, _)) = resident.get_mut();
+                    conn::Closing::apply(local.closing.state.get_mut(), rule);
                     break 'reason rule.reason();
                 }
                 Ok(Outcome::Continue | Outcome::CloseAfter) => {}
                 _ => {
-                    if resident.get().control.terminal.has_send() {
+                    if resident.get().0.fields().terminal.has_send() {
                         io.pending.bound(key).wake();
                     }
                 }
             }
             let terminal = {
-                let control = &mut resident.get_mut().control;
-                if control.terminal.is_pending() && control.io().is_app_held() {
+                let ((_, (_, fields)), _) = resident.get_mut();
+                if fields.terminal.is_pending() && fields.engine.is_app_held() {
                     Receive::Pending
                 } else {
-                    control.terminal.finish_recv()
+                    fields.terminal.finish_recv()
                 }
             };
             if matches!(terminal, Receive::Idle | Receive::Ended(_)) {
                 match &done {
                     Ok(Outcome::Failed(error)) => {
-                        resident.get_mut().control.discard(Cause::Application);
+                        resident.get_mut().0.discard(Cause::Application);
                         break 'reason (*error).into();
                     }
                     Err(Disposition::Parked(ParkRecv::Failed(error))) => {
-                        let link = &mut **resident.get_mut();
-                        link.control.discard(Cause::Capacity);
+                        let (control, (local, _)) = resident.get_mut();
+                        control.discard(Cause::Capacity);
                         let error = match *error {
                             event::ParkError::Submit(error) => event::ParkError::Submit(
-                                state.controller.rejected(link.state.owner.attempt(), error),
+                                state.controller.rejected(local.owner.attempt(), error),
                             ),
                             error => error,
                         };
                         let rule = Directive::from_receive(error);
-                        conn::Closing::apply(link.state.closing.state.get_mut(), rule);
+                        conn::Closing::apply(local.closing.state.get_mut(), rule);
                         break 'reason rule.reason();
                     }
                     _ => {}
@@ -149,9 +145,9 @@ where
             }
             let end = match terminal {
                 Receive::Failed(cause) => {
-                    let link = &mut **resident.get_mut();
-                    let packed = link.state.closing.failed(Reason::Transport);
-                    let ready = link.control.io().wake_target();
+                    let (control, (local, phase)) = resident.get_mut();
+                    let packed = local.closing.failed(Reason::Transport);
+                    let ready = control.0.wake_target();
                     let retiring = match packed.phase {
                         ClosePhase::Claimed => return ControlFlow::Break(()),
                         ClosePhase::Finalized => {
@@ -160,7 +156,7 @@ where
                         }
                         _ => false,
                     };
-                    let urgency = if link.state.phase.is_some() {
+                    let urgency = if phase.is_some() {
                         end::Sink::fail(
                             failures::Source::get(&state.failure, &state.app),
                             id,
@@ -175,7 +171,7 @@ where
                         ready.wake();
                     }
                     if matches!(urgency, claim::Urgency::Immediate) {
-                        link.control.discard(Cause::Wire);
+                        control.discard(Cause::Wire);
                     }
                     break 'reason Reason::Transport;
                 }
@@ -186,7 +182,7 @@ where
                 Receive::Pending => {
                     if matches!(done, Ok(Outcome::Continue | Outcome::CloseAfter))
                         && let Some(reason) =
-                            gate::ready(&state.app, &**resident.get(), driver.context())
+                            gate::ready(&state.app, resident.get(), driver.context())
                     {
                         break 'reason reason;
                     }
@@ -196,14 +192,15 @@ where
                     match done {
                         Ok(Outcome::Continue) => {}
                         Ok(Outcome::CloseAfter) => {
-                            resident.get_mut().control.close_after(Cause::Handler);
+                            let ((_, (_, fields)), _) = resident.get_mut();
+                            fields.close_after(Cause::Handler);
                         }
                         Ok(Outcome::Failed(_)) | Err(Disposition::Parked(ParkRecv::Failed(_))) => {
                             return ControlFlow::Break(());
                         }
                         Err(Disposition::Control(ControlRecv::Eof)) => {
-                            let control = &resident.get().control;
-                            if control.io().is_discarded() || control.terminal.is_done() {
+                            let fields = resident.get().0.fields();
+                            if fields.engine.is_discarded() || fields.terminal.is_done() {
                                 break 'reason Reason::Transport;
                             }
                             break 'idle terminal::End::Read;
@@ -214,10 +211,9 @@ where
                         Err(Disposition::Control(
                             ControlRecv::NoChunk | ControlRecv::Discarded { .. },
                         )) => {
-                            resident
-                                .get_mut()
-                                .state
-                                .record_recv(driver.driver_ref().clock().now());
+                            if let (_, (_, Some(active))) = resident.get_mut() {
+                                active.last_recv = turn.clock().now();
+                            }
                             break 'submit;
                         }
                         Err(
@@ -227,36 +223,35 @@ where
                             | Disposition::Stale(_),
                         ) => return ControlFlow::Break(()),
                     }
-                    let Some(reason) = gate::ready(&state.app, &**resident.get(), driver.context())
+                    let Some(reason) = gate::ready(&state.app, resident.get(), driver.context())
                     else {
                         return ControlFlow::Break(());
                     };
                     break 'reason reason;
                 }
             };
-            if resident.get().control.io().is_discarded() {
+            let (control, (local, phase)) = resident.get_mut();
+            let (_, (_, fields)) = &mut *control;
+            if fields.engine.is_discarded() {
                 break 'reason Reason::Transport;
             }
-            let link = &mut **resident.get_mut();
             let packed = conn::Closing::apply(
-                link.state.closing.state.get_mut(),
+                local.closing.state.get_mut(),
                 Directive::reconnect(Reason::Remote),
             );
             let reason = packed.rule.reason();
-            link.control.close_after(Cause::PeerEof);
+            fields.close_after(Cause::PeerEof);
             if matches!(packed.phase, ClosePhase::Finalized | ClosePhase::Claimed) {
                 break 'reason reason;
             }
-            let keep = match &mut link.state.phase {
-                Some(active) => {
-                    state
-                        .app
-                        .eof(id, &mut active.conn.conn_state, &link.state.closing, end)
-                }
+            let keep = match phase {
+                Some(active) => state
+                    .app
+                    .eof(id, &mut active.conn.conn_state, &local.closing, end),
                 None => ControlFlow::Break(()),
             };
             if matches!(
-                gate::take_urgency(&mut link.control, &mut link.state.closing),
+                gate::take_urgency(control, &mut local.closing),
                 claim::Urgency::Immediate
             ) {
                 break 'reason reason;
@@ -282,8 +277,8 @@ where
             turn,
             driver.context(),
         );
-        let Some(reason) = gate::ready(&state.app, &**resident.get(), driver.context()) else {
-            if flow.is_continue() && resident.get().control.terminal.has_send() {
+        let Some(reason) = gate::ready(&state.app, resident.get(), driver.context()) else {
+            if flow.is_continue() && resident.get().0.fields().terminal.has_send() {
                 io.pending.bound(key).wake();
             }
             return flow;
@@ -300,7 +295,7 @@ where
         driver,
     ) {
         Some((resident, _)) => {
-            if flow.is_continue() && resident.get().control.terminal.has_send() {
+            if flow.is_continue() && resident.get().0.fields().terminal.has_send() {
                 io.pending.bound(key).wake();
             }
             flow

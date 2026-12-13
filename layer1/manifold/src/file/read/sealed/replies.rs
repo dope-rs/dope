@@ -1,21 +1,23 @@
-use std::{marker, mem, task};
+use std::{mem, ops::ControlFlow, task};
 
-use dope_core::{
-    dope_sys::io::file::Kind,
-    driver::schedule::ready::wake,
-    executor::task::{Fiber, context},
-    io::fs,
-};
+use dope_core::{Errno, dope_sys::io::file::Kind, driver::schedule::ready::wake, io::fs};
 use o3::{
+    base::Either,
     buffer,
+    depot::queue::indexed::fifo::resident::{self, Admission},
     mem::{Rejected, Return},
 };
 
-use crate::file::read::{self, Admission, Buffer, OpenError, Port, Release, Request, Slot, WORK};
+use crate::file::read::{
+    self, Buffer, Domain, Input, OpenError, OpenResult, Port, Release, Request, Size,
+};
 
+type Terminal<'p, 'd, O, R> = resident::Terminal<'p, Domain<'d, R>, <O as Input<R>>::Path>;
+
+#[pin_project::pin_project]
 enum Stage<'p, 'd, O: Request<R>, R: Return> {
     Request { port: &'p Port<'d, R>, request: O },
-    Ticket(Option<Ticket<'p, 'd, O, R>>),
+    Ticket(#[pin] Option<resident::Ticket<'p, Domain<'d, R>, O::Path>>),
 }
 
 #[must_use = "an operation does nothing unless it is driven"]
@@ -31,10 +33,8 @@ impl<'p, 'd, O: Request<R>, R: Return> Operation<'p, 'd, O, R> {
     }
 }
 
-impl<O: Request<R>, R: Return> Unpin for Operation<'_, '_, O, R> {}
-
 #[repr(transparent)]
-pub(in crate::file::read) struct Inspect(pub(in crate::file::read) fs::raw::OpenRequest);
+pub(in crate::file::read) struct Inspect(pub(in crate::file::read) fs::OpenRequest);
 
 /// Opens a confined file and obtains metadata from that same descriptor.
 pub struct Opening<'p, 'd, R: Return = Release<Buffer<'d>>> {
@@ -42,11 +42,11 @@ pub struct Opening<'p, 'd, R: Return = Release<Buffer<'d>>> {
 }
 
 pub struct Opened<'p, 'd, R: Return = Release<Buffer<'d>>> {
-    ticket: Ticket<'p, 'd, Inspect, R>,
+    ticket: Terminal<'p, 'd, Inspect, R>,
 }
 
 impl<'p, 'd, R: Return> Opening<'p, 'd, R> {
-    pub fn new(port: &'p Port<'d, R>, request: fs::raw::OpenRequest) -> Self {
+    pub fn new(port: &'p Port<'d, R>, request: fs::OpenRequest) -> Self {
         Self {
             stage: Stage::Request {
                 port,
@@ -56,39 +56,57 @@ impl<'p, 'd, R: Return> Opening<'p, 'd, R> {
     }
 }
 
+type Inspected = (fs::File, Kind, fs::Len);
+
 impl<R: Return> Opened<'_, '_, R> {
+    fn opened((file, result): (fs::File, Size)) -> Result<Inspected, OpenError> {
+        let (kind, length) = result.map_err(OpenError::Metadata)?;
+        Ok((file, kind, length))
+    }
+
+    fn error(result: OpenResult) -> OpenError {
+        match result {
+            Ok(_) => OpenError::Closed,
+            Err(cause) => OpenError::Open(cause),
+        }
+    }
+
+    pub fn finish(self) -> Result<Inspected, OpenError> {
+        match self.ticket.take() {
+            Either::Left((_, result)) => Err(Self::error(result)),
+            Either::Right(done) => Self::opened(done),
+        }
+    }
+
     /// Returns no file only when the original request is available for retry.
-    pub fn finish(
-        self,
-        retry: &mut Option<fs::raw::OpenRequest>,
-    ) -> Result<Option<(fs::File, Kind, fs::Len)>, OpenError> {
-        // SAFETY: only this request's terminal ticket can construct Opened.
-        unsafe { read::raw::Entry::finish_open(self.ticket, retry) }
+    pub fn finish_retry(self) -> Result<ControlFlow<fs::OpenRequest, Inspected>, OpenError> {
+        match self.ticket.take() {
+            Either::Right(done) => Self::opened(done).map(ControlFlow::Continue),
+            Either::Left((request, Err(read::Error::System(Errno::NOT_FOUND))))
+                if request.has_suffix() =>
+            {
+                Ok(ControlFlow::Break(request))
+            }
+            Either::Left((_, result)) => Err(Self::error(result)),
+        }
     }
 }
 
-impl<'p, 'd, R: Return<Item: buffer::raw::Target>> Fiber<'d> for Opening<'p, 'd, R> {
-    type Output = Result<Opened<'p, 'd, R>, Admission>;
-
-    fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
-        let (this, context) = call.into_parts();
-        let stage = &mut this.get_mut().stage;
-        match task::ready!(stage.advance(context.completion())) {
-            Ok(ticket) => task::Poll::Ready(Ok(Opened { ticket })),
-            Err(error) => {
-                *stage = Stage::Ticket(None);
-                task::Poll::Ready(Err(error))
-            }
-        }
+impl<'p, 'd, R: Return<Item: buffer::raw::Target>> Opening<'p, 'd, R> {
+    pub fn poll(
+        &mut self,
+        wake: wake::Address<'d>,
+    ) -> task::Poll<Result<Opened<'p, 'd, R>, Admission>> {
+        let ticket = task::ready!(self.stage.advance(wake)).map_err(Rejected::discard)?;
+        task::Poll::Ready(Ok(Opened { ticket }))
     }
 }
 
 /// An affine reply registration; dropping it requests cancellation, not reclamation.
 #[must_use = "poll the operation or drop its ticket to cancel it"]
-pub struct Ticket<'p, 'd, O: Request<R>, R: Return = Release<Buffer<'d>>> {
-    pub(in crate::file::read) slot: Slot<'p, 'd, R>,
-    pub(in crate::file::read) operation: marker::PhantomData<fn() -> O>,
-}
+pub struct Ticket<'p, 'd, O: Request<R>, R: Return = Release<Buffer<'d>>>(
+    pub(in crate::file::read) resident::Ticket<'p, Domain<'d, R>, O::Path>,
+);
 
 #[must_use = "a pending operation retains its reply registration"]
 pub enum Poll<'p, 'd, O: Request<R>, R: Return = Release<Buffer<'d>>> {
@@ -96,90 +114,40 @@ pub enum Poll<'p, 'd, O: Request<R>, R: Return = Release<Buffer<'d>>> {
     Ready(O::Output),
 }
 
-impl<O: Request<R>, R: Return> Drop for Ticket<'_, '_, O, R> {
-    fn drop(&mut self) {
-        let slot = &self.slot;
-        let entry = slot.state();
-        entry.reply.set(read::raw::Reply::Detached);
-        if entry.is_done() {
-            read::raw::Entry::discard::<false>(slot, true);
-        } else {
-            slot.push::<WORK>(());
-        }
-    }
-}
-
 impl<'p, 'd, O: Request<R>, R: Return> Ticket<'p, 'd, O, R> {
-    pub fn poll<const CANCEL: bool>(self, waiter: Option<wake::Waker<'d>>) -> Poll<'p, 'd, O, R> {
-        if self.is_pending::<CANCEL>(waiter) {
-            Poll::Pending(self)
-        } else {
-            // SAFETY: this same ticket observed terminal completion; no driver call intervenes.
-            Poll::Ready(unsafe { read::raw::Entry::complete(self) })
-        }
-    }
-
-    fn is_pending<const CANCEL: bool>(&self, waiter: Option<wake::Waker<'d>>) -> bool {
-        let entry = self.slot.state();
-        if entry.is_done() {
-            return false;
-        }
-        if CANCEL && entry.reply.replace(read::raw::Reply::Cancelling) == read::raw::Reply::Waiting
-        {
-            self.slot.push::<{ WORK }>(());
-        }
-        entry.waiter.set(waiter);
-        true
-    }
-}
-
-impl<'d, O: Request<R>, R: Return<Item: buffer::raw::Target>> Fiber<'d>
-    for Operation<'_, 'd, O, R>
-{
-    type Output = Result<O::Output, Rejected<O, Admission>>;
-
-    fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
-        let (this, context) = call.into_parts();
-        let stage = &mut this.get_mut().stage;
-        match task::ready!(stage.advance(context.completion())) {
-            Ok(ticket) => {
-                // SAFETY: advance took the ticket only after its terminal reply.
-                task::Poll::Ready(Ok(unsafe { read::raw::Entry::complete(ticket) }))
-            }
-            Err(error) => task::Poll::Ready(Err(Rejected::new(stage.take_request(), error))),
+    pub fn poll<const CANCEL: bool>(self, waiter: Option<wake::Address<'d>>) -> Poll<'p, 'd, O, R> {
+        match self.0.poll::<CANCEL>(waiter) {
+            Ok(done) => Poll::Ready(O::complete(done.take())),
+            Err(ticket) => Poll::Pending(Self(ticket)),
         }
     }
 }
 
-impl<'p, 'd, O: Request<R>, R: Return> Stage<'p, 'd, O, R> {
-    fn take_request(&mut self) -> O {
-        match mem::replace(self, Self::Ticket(None)) {
-            Self::Request { request, .. } => request,
-            _ => unreachable!("request"),
-        }
+impl<'d, O: Request<R>, R: Return<Item: buffer::raw::Target>> Operation<'_, 'd, O, R> {
+    pub fn poll(
+        &mut self,
+        wake: wake::Address<'d>,
+    ) -> task::Poll<Result<O::Output, Rejected<O, Admission>>> {
+        let ticket = task::ready!(self.stage.advance(wake))?;
+        task::Poll::Ready(Ok(O::complete(ticket.take())))
     }
 }
 
 impl<'p, 'd, O: Request<R>, R: Return<Item: buffer::raw::Target>> Stage<'p, 'd, O, R> {
     fn advance(
         &mut self,
-        waiter: wake::Waker<'d>,
-    ) -> task::Poll<Result<Ticket<'p, 'd, O, R>, Admission>> {
-        match self {
-            Self::Request { port, .. } => {
-                let port = *port;
-                let slot = port.try_slot()?;
-                let request = self.take_request();
-                *self = Self::Ticket(Some(port.start(slot, request, Some(waiter))));
-            }
-            Self::Ticket(ticket) => {
-                if let Some(ticket) =
-                    ticket.take_if(|ticket| !ticket.is_pending::<false>(Some(waiter)))
-                {
-                    return task::Poll::Ready(Ok(ticket));
-                }
-            }
+        waiter: wake::Address<'d>,
+    ) -> task::Poll<Result<Terminal<'p, 'd, O, R>, Rejected<O, Admission>>> {
+        if let Self::Ticket(slot) = self {
+            return match resident::Ticket::poll_slot::<false>(slot, Some(waiter)) {
+                Some(done) => task::Poll::Ready(Ok(done)),
+                None => task::Poll::Pending,
+            };
         }
+        let Self::Request { port, request } = mem::replace(self, Self::Ticket(None)) else {
+            unreachable!("stage")
+        };
+        *self = Self::Ticket(Some(port.try_request(request, Some(waiter))?.0));
         task::Poll::Pending
     }
 }

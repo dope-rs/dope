@@ -1,7 +1,7 @@
 pub mod common;
-use dope_test::fibers::Reach as _;
+use dope_test::turn::Reach as _;
 
-use std::{cell::Cell, rc::Rc};
+use std::rc::Rc;
 
 use dope_manifold::network::conn::egress;
 use dope_manifold::{
@@ -9,15 +9,12 @@ use dope_manifold::{
     timing::Throughput,
 };
 use dope_net::tcp::Tcp;
-use dope_test::harness::{
-    peer::{self, Peer},
-    signals::Gate,
-};
+use dope_test::harness::peer::{self, Peer};
 use o3::buffer::storage;
 
 use crate::common::{
     manifold::listener::terminal::{
-        Ingress, OWNED_REPLY, Observation, Probe,
+        Ingress, OWNED_REPLY, Probe,
         wire::{self, Event, Mode, Wire},
     },
     scenario::case::Listener,
@@ -25,31 +22,20 @@ use crate::common::{
 
 #[test]
 fn resumes_owned_plaintext() {
-    let close = Gate::new();
-    let retired = Gate::new();
-    let events = Rc::new(Cell::new(Vec::new()));
-    let wire = Rc::new(wire::Probe::new(
-        Rc::clone(&events),
-        Mode::CleanOnEof { control: false },
-    ));
+    let wire = wire::Probe::new(Mode::CleanOnEof { control: false });
     let setup =
         Listener::<receive::Delivery<receive::Borrowed, false, true>>::new::<1>(Default::default())
             .direct(0);
     setup
         .run::<Bundle<Tcp, Wire, Throughput>, _, _, _>(
             Probe {
-                close: close.clone(),
-                retired: retired.clone(),
-                events: Rc::clone(&events),
+                wire: &wire,
                 ingress: Ingress::Owned(Some(
                     egress::NonEmpty::try_new(
                         storage::Shared::try_copy(OWNED_REPLY).expect("owned reply"),
                     )
                     .expect("nonempty owned reply"),
                 )),
-                observe: |event: Observation<'_>| {
-                    assert!(matches!(event, Observation::Owned(Ok(()))))
-                },
             },
             Rc::clone(&wire),
             |case| {
@@ -62,8 +48,8 @@ fn resumes_owned_plaintext() {
                             Ok(response)
                         },
                         |peer| {
-                            case.reach(&close, 1);
-                            case.reach(&retired, 1);
+                            case.reach(&wire.close, 1);
+                            case.reach(&wire.retired, 1);
                             assert_eq!(
                                 &peer.finish().expect("peer finish").expect("peer I/O"),
                                 OWNED_REPLY
@@ -74,44 +60,35 @@ fn resumes_owned_plaintext() {
             },
         )
         .expect("listener lifecycle");
-    wire.check();
-    assert!(
-        events.take().as_slice()
-            == [
-                Event::Chunk(b"x".to_vec()),
-                Event::Owned(Some(OWNED_REPLY.len())),
-                Event::Eof,
-                Event::Close,
-                Event::Retired,
-            ]
+    assert_eq!(
+        wire.events.take(),
+        [
+            Event::Chunk(b"x".to_vec()),
+            Event::Owned(Some(OWNED_REPLY.len())),
+            Event::Eof,
+            Event::Close,
+            Event::Retired,
+        ]
     );
 }
 
 #[test]
 fn retires_plaintext() {
-    let close = Gate::new();
-    let retired = Gate::new();
-    let events = Rc::new(Cell::new(Vec::new()));
-    let wire = Rc::new(wire::Probe::new(Rc::clone(&events), Mode::CleanOnData));
+    let wire = wire::Probe::new(Mode::CleanOnData);
     let setup =
         Listener::<receive::Delivery<receive::Borrowed, false, true>>::new::<1>(Default::default());
     setup
         .run::<Bundle<Tcp, Wire, Throughput>, _, _, _>(
             Probe {
-                close: close.clone(),
-                retired: retired.clone(),
-                events: events.clone(),
+                wire: &wire,
                 ingress: Ingress::Reply,
-                observe: |event: Observation<'_>| {
-                    assert!(matches!(event, Observation::Write(Ok(()))))
-                },
             },
             Rc::clone(&wire),
             |case| {
                 Peer::at(case.inspect().local_addr())
                     .exchange(b"terminal".to_vec(), |peer| {
-                        case.reach(&close, 1);
-                        case.reach(&retired, 1);
+                        case.reach(&wire.close, 1);
+                        case.reach(&wire.retired, 1);
                         assert!(
                             peer.finish()
                                 .expect("peer finish")
@@ -123,14 +100,13 @@ fn retires_plaintext() {
             },
         )
         .expect("listener lifecycle");
-    wire.check();
-    assert!(
-        events.take().as_slice()
-            == [
-                Event::Chunk(b"terminal".to_vec()),
-                Event::Eof,
-                Event::Close,
-                Event::Retired
-            ]
+    assert_eq!(
+        wire.events.take(),
+        [
+            Event::Chunk(b"terminal".to_vec()),
+            Event::Eof,
+            Event::Close,
+            Event::Retired
+        ]
     );
 }

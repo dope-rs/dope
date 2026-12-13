@@ -14,8 +14,15 @@ const EQUAL: u32 = libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K;
 const RETURN: u32 = libc::BPF_RET | libc::BPF_K;
 
 pub enum Filter {
+    Controls { enter: bool },
+    Interrupt,
+    Probe,
+    Files,
+    Range,
     Unregister,
+    Cancel,
     Timer,
+    Accept(libc::c_int),
     Populate,
     Wait(Errno),
 }
@@ -23,13 +30,26 @@ pub enum Filter {
 impl Filter {
     pub fn install(self) -> Result<(), Error> {
         match self {
+            Self::Controls { enter } => install(&mut [
+                instruction(LOAD, 0, 0, mem::offset_of!(libc::seccomp_data, nr) as u32),
+                instruction(EQUAL, 1, 0, libc::SYS_io_uring_register as u32),
+                instruction(EQUAL, u8::from(!enter), 1, libc::SYS_io_uring_enter as u32),
+                instruction(RETURN, 0, 0, libc::SECCOMP_RET_ERRNO | libc::EPERM as u32),
+                instruction(RETURN, 0, 0, libc::SECCOMP_RET_ALLOW),
+            ]),
+            Self::Interrupt => deny_argument(libc::SYS_io_uring_setup, 0, 2, libc::EINTR),
+            Self::Probe => deny_argument(libc::SYS_io_uring_register, 1, 8, 0),
+            Self::Files => deny_argument(libc::SYS_io_uring_register, 1, 13, libc::ENFILE),
+            Self::Range => deny_argument(libc::SYS_io_uring_register, 1, 25, libc::EOPNOTSUPP),
             Self::Unregister => deny_argument(libc::SYS_io_uring_register, 1, 21, libc::EPERM),
+            Self::Cancel => deny_argument(libc::SYS_io_uring_register, 1, 24, libc::EPERM),
             Self::Timer => install(&mut [
                 instruction(LOAD, 0, 0, mem::offset_of!(libc::seccomp_data, nr) as u32),
                 instruction(EQUAL, 0, 1, libc::SYS_timer_settime as u32),
                 instruction(RETURN, 0, 0, libc::SECCOMP_RET_ERRNO | libc::EPERM as u32),
                 instruction(RETURN, 0, 0, libc::SECCOMP_RET_ALLOW),
             ]),
+            Self::Accept(fd) => deny_argument(libc::SYS_accept4, 0, fd as u64, libc::EMFILE),
             Self::Populate => deny_argument(
                 libc::SYS_madvise,
                 2,

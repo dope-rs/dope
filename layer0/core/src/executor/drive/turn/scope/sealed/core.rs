@@ -1,13 +1,12 @@
-use std::{mem, ops::ControlFlow, time};
+use std::{ops::ControlFlow, time};
 
-use dope_sys::{engine, engine::Mode, engine::Pending as _, engine::register, io::reactor::event};
+use dope_sys::{engine, io::reactor::event};
 
 use crate::{
-    Engine, Reported, control,
+    control,
     driver::{
         life,
         result::poll,
-        retained::flight,
         schedule::{self, state},
     },
     executor::{
@@ -15,13 +14,10 @@ use crate::{
         drive::{
             self,
             clock::{Input, Time, Wall},
-            turn::modes,
+            turn::modes::{self, Handler},
         },
     },
-    io::{
-        event::{Dispatch, Retained},
-        fd::access::Access,
-    },
+    ring::sealed::dispatch,
     topology::lending,
 };
 
@@ -33,67 +29,34 @@ pub struct Core<'turn, 'd, M, Report> {
     pub(crate) mode: M,
 }
 
-// SAFETY: Only the active Core phases implement Mode and own this paired turn.
-unsafe impl<'d, M, R> engine::raw::Owner<'d, Engine, flight::Arena, Access<'d>>
-    for Core<'_, 'd, M, R>
-where
-    R: event::Report<Event = Reported>,
-    Self: Mode<'d>,
-{
-    type Report = R;
-
-    unsafe fn parts(
-        &mut self,
-    ) -> (
-        &mut Engine,
-        &'d flight::Arena,
-        Access<'d>,
-        &mut R,
-        &mut Option<register::Source<'d>>,
-        &mut bool,
-    ) {
-        // SAFETY: this core holds the same exclusive lifecycle and native generation.
-        unsafe { engine::raw::Owner::parts(&mut *self.driver) }
-    }
-}
-
 impl<'scope, 'd, M, Report: event::Report<Event = crate::Reported>> Core<'scope, 'd, M, Report> {
     pub(crate) fn dispatch<'p, Q, O>(
         &mut self,
-        mut pending: <Self as Mode<'d, Q, O>>::Pending<'p>,
+        mut pending: <Self as Handler<'d>>::Pending<'p>,
         observer: &O,
-    ) -> Result<Progress<<Self as Mode<'d, Q, O>>::Held>, drive::Error>
+    ) -> Result<Progress<<Self as Handler<'d>>::Held>, drive::Error>
     where
         'd: 'p,
-        Self: Mode<'d, Q, O, Flight = flight::Complete<'d>, Work = schedule::Turn<'scope, 'd>>
-            + engine::raw::Owner<'d, crate::Engine, flight::Arena, Access<'d>, Report = Report>,
+        Self: Handler<'d, Report = Report, Work = schedule::Turn<'scope, 'd>>,
         O: executor::Startup<Q>,
     {
         let (reactor, work) = self.turn.split();
-        if let ControlFlow::Break(value) =
-            <Self as Mode<'d, Q, O>>::replay(self, work, &mut pending)
-        {
+        if let ControlFlow::Break(value) = self.replay(work, &mut pending) {
             return Ok((ControlFlow::Break(value), ControlFlow::Continue(())));
         }
         reactor.reclaim(&mut *self.driver);
-        Ok(crate::Engine::dispatch(
-            self,
-            &reactor.quota,
-            work,
-            &mut pending,
-            observer,
-        )?)
+        dispatch::run::<Q, _, _, _>(self, &reactor.quota, work, &mut pending, observer)
     }
 
     pub(crate) fn park(
         &mut self,
-        events: ControlFlow<<Self as Mode<'d>>::Held, engine::Drain>,
+        events: ControlFlow<<Self as Handler<'d>>::Held, engine::Drain>,
         status: ControlFlow<()>,
     ) -> Result<ControlFlow<(), bool>, poll::Error>
     where
-        Self: Mode<'d>,
+        Self: Handler<'d>,
     {
-        <Self as Mode<'d>>::park(self);
+        <Self as Handler<'d>>::park(self);
         self.parked(events, status)
     }
 
@@ -143,28 +106,8 @@ impl<'app, 'd: 'app, D, P, S, Report: event::Report<Event = crate::Reported>>
     Core<'_, 'd, modes::App<'_, 'app, 'd, D, P, S>, Report>
 where
     D: executor::raw::App<'d>,
-    P: lending::raw::Project<App = D>,
+    P: lending::Project<D>,
 {
-    pub(in crate::executor::drive::turn) fn offer(
-        &mut self,
-        event: Dispatch<'_, 'd>,
-        work: schedule::Turn<'_, 'd>,
-        pending: &mut Option<Retained<'d>>,
-    ) -> ControlFlow<()> {
-        let app = lending::raw::Project::exclusive(
-            self.mode.token.pin_mut(self.mode.stored).project().app,
-        );
-        let event = match event.scoped::<D::Scope>() {
-            Ok(event) => match D::dispatch(app, event, work, &mut *self.driver) {
-                ControlFlow::Continue(()) => return ControlFlow::Continue(()),
-                ControlFlow::Break(event) => event.dispatch(),
-            },
-            Err(event) => event,
-        };
-        mem::forget(pending.replace(event.retain().0));
-        ControlFlow::Break(())
-    }
-
     pub(crate) fn progress<const STOP: bool>(
         &self,
         mut waits: Option<&mut schedule::Waits<'d>>,
@@ -178,7 +121,7 @@ where
             .project_ref()
             .app;
         D::progress::<STOP>(
-            lending::raw::Project::shared(app),
+            lending::Project::<D>::shared(app),
             view,
             waits.as_deref_mut(),
         )?;
@@ -221,9 +164,9 @@ where
         status: ControlFlow<()>,
     ) -> Result<ControlFlow<(), bool>, drive::Error>
     where
-        Self: Mode<'d, Held = ()>,
+        Self: Handler<'d, Held = ()>,
     {
-        <Self as Mode<'d>>::park(self);
+        <Self as Handler<'d>>::park(self);
         self.completed::<C>(events, status)
     }
 
@@ -260,7 +203,7 @@ where
 }
 
 impl<'turn, 'app, 'd: 'app, D, Report: event::Report<Event = crate::Reported>>
-    Core<'turn, 'd, modes::App<'turn, 'app, 'd, D, mem::ManuallyDrop<D>, Progress<()>>, Report>
+    Core<'turn, 'd, modes::App<'turn, 'app, 'd, D, D, Progress<()>>, Report>
 where
     D: executor::raw::App<'d>,
 {
@@ -268,12 +211,20 @@ where
     where
         D: control::raw::Project<'d>,
     {
-        let step = self.turn.turn().next_step(self.driver.context())?;
-        let owner = lending::raw::Project::exclusive(
-            self.mode.token.pin_mut(self.mode.stored).project().app,
-        );
-        // SAFETY: this is the exact installed pinned owner, borrowed only for this step.
-        Some((unsafe { D::root(owner) }, step))
+        let turn = self.turn.turn();
+        let work = turn.app();
+        let Some(grant) = self
+            .mode
+            .grant
+            .take()
+            .filter(|_grant| !D::PARK || work.remaining() != 0)
+        else {
+            work.defer();
+            return None;
+        };
+        let step = turn.next_step(self.driver.context())?;
+        let _permit = grant.commit();
+        Some((control::Installed::from_turn(&mut self.mode).view(), step))
     }
 
     pub fn wait<C: Input<'d>>(
@@ -284,7 +235,7 @@ where
         let source = source
             .admit(self.driver.driver_ref().clock())
             .map_err(Into::into)?;
-        let (events, status) = self.mode.state;
+        let (events, status) = self.mode.progress;
         executor::raw::Flat::run(&mut self);
         match self.parked(events, status)? {
             ControlFlow::Break(()) => Err(drive::Error::Shutdown),
@@ -299,7 +250,7 @@ where
     }
 
     pub fn finish(mut self) -> Result<bool, drive::Error> {
-        let (events, status) = self.mode.state;
+        let (events, status) = self.mode.progress;
         executor::raw::Flat::run(&mut self);
         match self.completed::<Wall>(events, status)? {
             ControlFlow::Break(()) => Err(drive::Error::Shutdown),

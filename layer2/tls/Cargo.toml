@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 description = "TCP TLS streams for dope runtime, rustls-backed"
 license.workspace = true
+authors.workspace = true
 repository.workspace = true
 readme = "README.md"
 

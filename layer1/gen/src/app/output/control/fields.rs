@@ -9,10 +9,12 @@ use crate::{
 
 pub(super) fn emit(
     spec: &Spec,
-    module: &syn::Ident,
     helper: &syn::Ident,
     seal: &syn::Ident,
     root: &syn::Ident,
+    project: bool,
+    view: &syn::Ident,
+    values: &proc_macro2::TokenStream,
 ) -> Result<(proc_macro2::TokenStream, proc_macro2::TokenStream), Failure> {
     let name = &spec.name;
     let core = &spec.core;
@@ -29,14 +31,20 @@ pub(super) fn emit(
         .make_where_clause()
         .predicates
         .extend(members::iter(spec).map(|member| member.bound(core, lifetime, &step)));
-    let params = &generics.params;
+    let params = generics.params.iter();
     let clause = &generics.where_clause;
     let (head, typeargs, _) = generics.split_for_impl();
     let fields = members::iter(spec).map(|member| member.declaration(core, lifetime, &step));
 
+    let mut mode = None;
     let coord = spec.coordinate.then(|| {
-        quote::quote! {
-            pub step: #core::control::Step<#step, #lifetime>,
+        let ty = quote::quote!(#core::control::Step<#step, #lifetime>);
+        if project {
+            let phase = spec.brand.ident("__Step");
+            mode = Some(quote::quote!(#phase = #ty));
+            quote::quote!(pub step: #phase,)
+        } else {
+            quote::quote!(pub step: #ty,)
         }
     });
     let mut decl = quote::quote! {
@@ -48,7 +56,7 @@ pub(super) fn emit(
             }
         }
 
-        pub struct #helper<#params> #clause {
+        pub struct #helper<#(#params,)* #mode> #clause {
             #(pub #fields,)*
             #coord
             #root: #seal::Seal<#name #args>,
@@ -56,34 +64,36 @@ pub(super) fn emit(
 
     };
 
-    if !spec.coordinate {
-        let mut bound = spec.brand.generics(&bounds::lifecycle(spec));
-        for owner in spec.owners.iter().filter(|owner| owner.is_control()) {
-            let inner = owner.inner();
-            bound
-                .make_where_clause()
-                .predicates
-                .push(syn::parse_quote! {
-                    #inner: #core::control::raw::Project<#lifetime>
-                });
-        }
+    if project {
+        let bound = bounds::lifecycle(spec, true);
         let (impls, _, bounds) = bound.split_for_impl();
-        let [owner, view] = ["__app", "__projection"].map(|name| spec.brand.ident(name));
-        let fields = members::iter(spec).map(|member| member.initializer(spec));
+        let owner = &spec.brand.app;
+        let (types, idle) = if spec.coordinate {
+            let names = generics.params.iter().map(|param| match param {
+                syn::GenericParam::Lifetime(p) => quote::ToTokens::to_token_stream(&p.lifetime),
+                syn::GenericParam::Type(p) => quote::ToTokens::to_token_stream(&p.ident),
+                syn::GenericParam::Const(p) => quote::ToTokens::to_token_stream(&p.ident),
+            });
+            (quote::quote!(<#(#names,)* ()>), quote::quote!(step: (),))
+        } else {
+            (quote::quote!(#typeargs), quote::quote!())
+        };
         decl.extend(quote::quote! {
             // SAFETY: only the unchanged pinned owner projects its exact fields.
             unsafe impl #impls #core::control::raw::Project<#lifetime> for #name #args #bounds {
-                type View<#step> = #helper #typeargs
+                type View<#step> = #helper #types
                 where Self: #step, #lifetime: #step;
 
                 unsafe fn root<#step>(#owner: ::core::pin::Pin<&#step mut Self>) -> Self::View<#step>
                 where #lifetime: #step,
                 {
                     let #view = #owner.project();
-                    #helper { #(#fields,)* #root: #seal::new() }
+                    #helper { #idle #values }
                 }
             }
         });
+    }
+    if !spec.coordinate {
         return Ok((quote::quote! {}, decl));
     }
 
@@ -98,9 +108,7 @@ pub(super) fn emit(
         kind: App::CoordinateHeader.into(),
     })?;
     check_path(&path)?;
-    let mut alias = generics.clone();
-    alias.where_clause = None;
-    for param in &mut alias.params {
+    for param in &mut generics.params {
         match param {
             syn::GenericParam::Lifetime(param) => {
                 param.colon_token = None;
@@ -123,7 +131,8 @@ pub(super) fn emit(
             }
         }
     }
-    let declargs = &alias.params;
+    let module = module(name);
+    let declargs = &generics.params;
     let alias = quote::quote! {
         mod #module {
             use super::*;
@@ -148,4 +157,23 @@ fn check_path(path: &syn::Path) -> Result<(), Failure> {
         return Err(Failure::new(path, App::CoordinateHeader));
     }
     Ok(())
+}
+
+fn module(name: &syn::Ident) -> syn::Ident {
+    let source = name.to_string();
+    let mut chars = source.chars().peekable();
+    let mut snake = String::with_capacity(source.len() + 6);
+    let mut previous: Option<char> = None;
+    while let Some(current) = chars.next() {
+        if current.is_uppercase()
+            && (previous.is_some_and(|value| value.is_lowercase() || value.is_numeric())
+                || previous.is_some_and(char::is_uppercase)
+                    && chars.peek().copied().is_some_and(char::is_lowercase))
+        {
+            snake.push('_');
+        }
+        snake.extend(current.to_lowercase());
+        previous = Some(current);
+    }
+    quote::format_ident!("{}_coord", snake)
 }

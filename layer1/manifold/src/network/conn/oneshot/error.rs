@@ -3,15 +3,18 @@ use std::time;
 
 use dope_core::{
     Errno,
-    driver::{result, schedule::clock},
+    driver::{result, route::indices::SlotIndex, schedule::clock},
     io::transfer,
 };
-use o3::base::time::Positive;
+use o3::{
+    base::time::Positive,
+    depot::{self, heap::keyed},
+};
 
-use crate::network::conn::oneshot::Cancellation;
+use crate::network::conn::oneshot::{Cancellation, Index};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Error<C = crate::CancelRejection> {
+pub enum Error<C = crate::CancelReject> {
     Submit(result::SubmitError),
     Socket(Create),
     Option(Errno),
@@ -21,6 +24,9 @@ pub enum Error<C = crate::CancelRejection> {
         observed: transfer::Len,
         submitted: transfer::NonZero,
     },
+    SendOffset(depot::Bounds),
+    Position(SlotIndex),
+    Deadline(keyed::Error<Index>),
     SendDeadlineOverflow(clock::Range<Positive>),
     ConnectTimeout {
         late_by: time::Duration,
@@ -35,7 +41,7 @@ pub enum Error<C = crate::CancelRejection> {
 
 const _: () = assert!(
     std::mem::size_of::<Error>()
-        == std::mem::size_of::<Result<clock::Range, (Cancellation, crate::CancelRejection)>>()
+        == std::mem::size_of::<Result<clock::Range, (Cancellation, crate::CancelReject)>>()
 );
 
 impl<C: Copy> From<(Cancellation, &C)> for Error<C> {

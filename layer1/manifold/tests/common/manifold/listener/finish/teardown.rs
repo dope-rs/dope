@@ -1,6 +1,6 @@
 //! Listener teardown and retained-credit integration coverage.
 
-use dope_core::driver::receive::Target;
+use crate::common::manifold::listener::RawReceive;
 use {
     dope_core::driver::{
         self, Seed,
@@ -19,68 +19,17 @@ use {
             listener::handler::{Application, failures},
             wire::{
                 self, Identity, failure, open,
-                receive::{self, Chunk, eof, mode, publish},
-                terminal,
+                receive::{Chunk, mode},
             },
         },
         timing::Throughput,
     },
     dope_test::harness::signals::LocalGateRef,
     o3::buffer::{bytes::TryRetain, resident, storage},
-    std::{cell::Cell, convert, option, pin::Pin},
+    std::{cell::Cell, convert, pin::Pin},
 };
 
 pub struct Teardown;
-
-pub struct Recv;
-
-impl receive::Policy<Teardown> for Recv {
-    type Batch<'a>
-        = option::IntoIter<&'a [u8]>
-    where
-        Teardown: 'a;
-    type Cursor<'w, 'd>
-        = crate::common::Shared<'d>
-    where
-        Teardown: 'w,
-        'd: 'w;
-    type Native<'w, 'd>
-        = Chunk<'w, 'd, Teardown, crate::common::Open, mode::Disabled>
-    where
-        Teardown: 'w,
-        'd: 'w;
-    type Eof = eof::Clean;
-    type Reserve = ();
-    type Credit = mode::Enabled;
-    type Discard = mode::Enabled;
-    type Publication = publish::Raw;
-
-    fn process<'a, 'input, 'w, 'd, ID: route::Identity + 'w>(
-        _: &'a mut Identity,
-        bytes: &'input mut [u8],
-        _: terminal::Both<'_, 'd, terminal::Error<'w, Teardown>, impl Target<'d>>,
-    ) -> Self::Batch<'input>
-    where
-        Teardown: 'w,
-        'd: 'w,
-        'w: 'a + 'input,
-    {
-        Some(&*bytes).into_iter()
-    }
-
-    fn read_lease<'a, 'w, 'd, ID: route::Identity + 'w>(
-        _: &'a mut Identity,
-        bytes: crate::common::Received<'d>,
-        _: terminal::Both<'_, 'd, terminal::Error<'w, Teardown>, impl Target<'d>>,
-    ) -> Option<Self::Native<'w, 'd>>
-    where
-        Teardown: 'w,
-        'd: 'w,
-        'w: 'a,
-    {
-        Some(Chunk::from_raw(bytes.into()))
-    }
-}
 
 impl<'w, 'd: 'w, ID: route::Identity + 'w> open::Runtime<'w, 'd, Teardown, ID> for Teardown {
     fn try_open(&mut self) -> Result<Option<(Identity, ())>, open::Error<'w, Teardown>> {
@@ -111,7 +60,7 @@ impl wire::Spec for Teardown {
     type TerminalFailure = failure::Never;
 
     type Bootstrap = Teardown;
-    type Receive = Recv;
+    type Receive = RawReceive<(), mode::Enabled>;
 }
 
 pub struct App<'w, 'd: 'w, W: wire::Spec + 'w = Teardown> {

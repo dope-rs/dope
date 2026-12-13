@@ -7,71 +7,64 @@ pub(crate) use key::Key;
 pub(in crate::reactor::input) use kind::Kind;
 pub use slot::Slot;
 
-use std::{num, ops::ControlFlow, os::fd::AsFd as _};
+use std::{ops::ControlFlow, os::fd::AsFd as _};
 
-use dope_sys::{
-    Errno,
-    io::{
-        fd::Fd as _,
-        reactor::{
-            complete::Vacancy,
-            read::{self, Complete as _, Enabled, Outcome},
-            ready::{self, Failure as _, delivery::entry},
-        },
-        socket::{Prepare as _, Socket as _, accept},
+use crate::{
+    reactor::{
+        read::{Complete as _, Enabled, Outcome},
+        ready::Poll as _,
     },
-    memory,
     table::{
         Files as _,
         registry::{Entry as _, Query},
     },
 };
+use dope_sys::{
+    Errno,
+    io::{
+        fd::Fd as _,
+        reactor::{
+            complete::{self, Vacancy, flags::Flow},
+            ready::{Failure as _, Fault},
+        },
+        socket::{Prepare as _, accept},
+    },
+    memory::buffer,
+};
 
 use crate::{
     Backend,
     reactor::{
-        entry::event::Event,
         input::{Arm, arm::fail},
+        watch,
     },
-    store::{
-        buffer::{Buffer, ReceivePool},
-        table::Files,
-    },
+    ring::{event::Event, sealed::slots::Slots},
+    store::buffer::ReceivePool,
 };
 
-pub struct Poll<'a, C: read::Context, L: memory::raw::Layout, E, P> {
-    arm: Arm<'a, C, E, P>,
+type Watch = watch::Poll<Slots, Fault>;
+
+pub(crate) struct Poll<'a, T, L> {
+    arm: Arm<'a, Slots, Event<T>, Watch>,
     pool: &'a mut ReceivePool<L>,
-    slot: Slot<C>,
+    slot: Slot<Slots>,
 }
 
-type Reader<X> = <X as entry::Context>::Reader;
-type Slots<X> = <Reader<X> as read::Context>::Slots;
-
-impl<'a, X, L, P> Poll<'a, Reader<X>, L, Event<X, Buffer>, P>
-where
-    X: entry::Context,
-    L: memory::raw::Layout,
-    P: ready::Poll<
-            Slots<X>,
-            Files = Files<Slots<X>>,
-            Failure: ready::Failure<Operation = <Reader<X> as read::Context>::Operation>,
-        >,
-{
+impl<'a, T: complete::Token, L: buffer::Layout> Poll<'a, T, L> {
     pub(crate) fn new(
-        arm: Arm<'a, Reader<X>, Event<X, Buffer>, P>,
+        arm: Arm<'a, Slots, Event<T>, Watch>,
         pool: &'a mut ReceivePool<L>,
-        query: Query<Slot<Reader<X>>>,
+        query: Query<Slot<Slots>>,
     ) -> Option<Self> {
         let slot = *arm.reads.get(query)?;
         Some(Self { arm, pool, slot })
     }
 
-    pub(crate) unsafe fn dispatch(
+    pub(crate) fn dispatch(
         mut self,
         filter: i16,
         error: Option<Errno>,
-        vacant: impl Vacancy<Event = Event<X, Buffer>>,
+        vacant: impl Vacancy<Event = Event<T>>,
     ) {
         let fault = if filter != libc::EVFILT_READ {
             Some(Errno::PROTOCOL)
@@ -83,90 +76,80 @@ where
             vacant.push(fail(self.slot.key, self.slot.family(), errno));
             return;
         }
-        // SAFETY: dispatch and resume have the same registered address and layout contract.
-        let _ = unsafe { self.resume(vacant) };
+        let _ = self.resume(vacant);
     }
 
-    pub(crate) unsafe fn resume(
-        self,
-        vacant: impl Vacancy<Event = Event<X, Buffer>>,
-    ) -> ControlFlow<()> {
+    pub(crate) fn resume(self, vacant: impl Vacancy<Event = Event<T>>) -> ControlFlow<()> {
         let Self {
             mut arm,
             pool,
             slot,
         } = self;
-        let outcome = arm.poll.execute(
-            || {
-                let file = arm.files.try_socket(slot.file)?;
-                let datagram = match slot.kind {
-                    Kind::Accept((addr, flow)) => {
-                        // SAFETY: the registered owner retains exclusive address storage through completion.
-                        let addr = addr.map(|mut addr| unsafe { addr.as_mut() });
-                        let (failure, flow) = match file.accept(addr) {
-                            Err(accept::Error::Syscall(errno)) if errno.is_block() => {
-                                return Ok(Outcome::Rearm);
-                            }
-                            Err(error) => (error, flow),
-                            Ok(accepted) => match arm.files.establish(accepted) {
-                                Ok(accepted) => {
-                                    vacant.push(Event::accepted(slot.key, accepted, flow));
-                                    return Ok(if flow == X::LAST {
-                                        Outcome::Terminal
-                                    } else {
-                                        Outcome::Yield
-                                    });
-                                }
-                                Err(accepted) => (
-                                    accept::Error::Capacity {
-                                        close: Backend::close(Backend::into_fd(accepted)),
-                                    },
-                                    X::LAST,
-                                ),
-                            },
-                        };
-                        vacant.push(Event::rejected(slot.key, failure, flow));
-                        return Ok(if flow == X::LAST {
-                            Outcome::Terminal
-                        } else {
-                            Outcome::Rearm
-                        });
-                    }
-                    Kind::Recv => false,
-                    Kind::Message => true,
-                };
-                let Some(mut lease) = pool.take() else {
-                    return Ok(Outcome::Blocked);
-                };
-                let file = file.as_fd();
-                let received = if datagram {
-                    // SAFETY: the registered datagram retains the admitted pool layout.
-                    unsafe { crate::raw::datagram(file, lease.as_mut_slice()) }.map(Some)
-                } else {
-                    Backend::recv::<0, Errno>(file, lease.as_mut_slice())
-                        .map(|bytes| num::NonZero::new(bytes.len()))
-                };
-                match received {
-                    Ok(Some(len)) => {
-                        vacant.push(Event::selected(slot.key, lease.complete(len), X::MORE));
-                        Ok(Outcome::Yield)
-                    }
-                    Ok(None) => {
-                        lease.cancel();
-                        vacant.push(Event::control(slot.key, Ok(()), X::LAST));
-                        Ok(Outcome::Terminal)
-                    }
-                    Err(errno) => {
-                        lease.cancel();
-                        if !errno.is_block() {
-                            vacant.push(Event::control(slot.key, Err(errno), X::MORE));
+        if arm.poll.is_failed() {
+            return ControlFlow::Break(());
+        }
+        let file = match arm.files.try_socket(slot.file) {
+            Ok(file) => file,
+            Err(cause) => {
+                arm.poll.fail(Fault::missing((), cause));
+                return ControlFlow::Break(());
+            }
+        };
+        let outcome = 'done: {
+            let datagram = match slot.kind {
+                Kind::Accept((addr, flow)) => {
+                    let (failure, flow) = match crate::sealed::Peer::accept(file, addr) {
+                        Err(accept::Error::Syscall(errno)) if errno.is_block() => {
+                            break 'done Outcome::Rearm;
                         }
-                        Ok(Outcome::Rearm)
-                    }
+                        Err(error) => (error, flow),
+                        Ok(accepted) => match arm.files.establish(accepted) {
+                            Ok(accepted) => {
+                                vacant.push(Event::accepted(slot.key, accepted, flow));
+                                break 'done if flow == Flow::Last {
+                                    Outcome::Terminal
+                                } else {
+                                    Outcome::Yield
+                                };
+                            }
+                            Err(accepted) => (
+                                accept::Error::Capacity {
+                                    close: Backend::close(Backend::into_fd(accepted)),
+                                },
+                                Flow::Last,
+                            ),
+                        },
+                    };
+                    vacant.push(Event::rejected(slot.key, failure, flow));
+                    break 'done if flow == Flow::Last {
+                        Outcome::Terminal
+                    } else {
+                        Outcome::Rearm
+                    };
                 }
-            },
-            |cause| P::Failure::missing(slot.kind.operation::<Reader<X>>(), cause),
-        )?;
+                Kind::Recv => None,
+                Kind::Message(ticket) => Some(ticket),
+            };
+            let Some(lease) = pool.take() else {
+                break 'done Outcome::Blocked;
+            };
+            match lease.receive(file.as_fd(), datagram) {
+                Ok(Some(buffer)) => {
+                    vacant.push(Event::selected(slot.key, buffer));
+                    Outcome::Yield
+                }
+                Ok(None) => {
+                    vacant.push(Event::control(slot.key, Ok(()), Flow::Last));
+                    Outcome::Terminal
+                }
+                Err(errno) => {
+                    if !errno.is_block() {
+                        vacant.push(Event::control(slot.key, Err(errno), Flow::More));
+                    }
+                    Outcome::Rearm
+                }
+            }
+        };
         match outcome {
             Outcome::Rearm => {
                 if matches!(arm.enable(slot.file, slot.key), Enabled::Stale) {

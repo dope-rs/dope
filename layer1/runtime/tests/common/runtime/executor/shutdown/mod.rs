@@ -1,7 +1,7 @@
 //! Runtime shutdown integration coverage.
 
 use dope_core::dope_sys::io::reactor::event::Report;
-use std::{cell::Cell, convert::Infallible, marker, ops::ControlFlow, pin, rc::Rc, thread, time};
+use std::{cell::Cell, convert::Infallible, ops::ControlFlow, pin, thread, time};
 
 use dope_core::driver::{
     life::{self, finish},
@@ -10,7 +10,10 @@ use dope_core::driver::{
     schedule::clock,
     settings,
 };
-use dope_core::executor;
+use dope_core::{
+    control,
+    executor::{self, drain, session::Permit},
+};
 use dope_runtime::shutdown;
 use o3::base::cell::region;
 
@@ -18,159 +21,136 @@ pub mod budget;
 pub mod roots;
 pub mod timeouts;
 
-type Flag = Rc<Cell<bool>>;
-
-pub struct Count {
-    pub stops: Rc<Cell<Option<usize>>>,
-    pub ends: Rc<Cell<Option<usize>>>,
-    pub root: Option<(Flag, Flag)>,
+#[derive(Default)]
+pub struct Count<'a> {
+    pub stops: Cell<usize>,
+    pub ends: Cell<usize>,
+    pub root: Option<&'a Cell<bool>>,
 }
 
-impl<'d> executor::raw::Layout<'d> for Count {
-    type Scope = marker::PhantomData<KeyTag<0>>;
-    type ParkPlan = ();
+impl Count<'_> {
+    pub fn assert_once(&self) {
+        assert_eq!((self.stops.get(), self.ends.get()), (1, 1));
+    }
+
+    fn check_drop(&self) {
+        if let Some(root) = self.root {
+            assert!(root.get(), "progress and shutdown follow root drop");
+        }
+    }
 }
 
-/// SAFETY: this owner only observes its own progress, shutdown, and finalization.
-unsafe impl<'d> executor::raw::App<'d> for Count {
-    const ROUTES: settings::Routes = settings::Routes::singleton::<KeyTag<0>>();
-    const DISPATCH_ROUTES: settings::Routes = settings::Routes::EMPTY;
+impl<'d> executor::Observer<'d> for &Count<'_> {
+    type Scope = Infallible;
+    const CLAIM: settings::Routes = settings::Routes::singleton::<KeyTag<0>>();
 
-    fn progress<const STOP: bool>(
+    fn waiting<const STOP: bool>(
         app: pin::Pin<&Self>,
         _: executor::raw::Progress<'_, '_, 'd>,
         _: Option<&mut schedule::Waits<'d>>,
     ) -> ControlFlow<()> {
-        if let Some((root, ordered)) = &app.root {
-            ordered.set(ordered.get() && root.get());
-        }
+        app.check_drop();
         ControlFlow::Continue(())
     }
 
-    fn shutdown(
-        app: pin::Pin<&mut Self>,
+    fn stopping(
+        app: pin::Pin<&Self>,
         _: schedule::Turn<'_, 'd>,
         _: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) {
-        if let Some((root, ordered)) = &app.root {
-            ordered.set(ordered.get() && root.get());
-        }
-        app.stops
-            .set(app.stops.get().and_then(|stops| stops.checked_add(1)));
+        app.check_drop();
+        app.stops.set(app.stops.get() + 1);
     }
 
-    fn finish(
+    fn finished(
         app: pin::Pin<&mut Self>,
-        _: life::Install<'_, 'd>,
         _: &mut finish::Finish<'_, 'd, impl Report<Event = crate::common::Reported>>,
     ) {
-        app.ends
-            .set(app.ends.get().and_then(|ends| ends.checked_add(1)));
+        app.ends.set(app.ends.get() + 1);
     }
 }
 
-pub struct Storm {
-    pub calls: Rc<Cell<Option<usize>>>,
-}
+pub struct Storm<'a>(pub &'a Cell<usize>);
 
-impl<'d> executor::raw::Layout<'d> for Storm {
+impl<'d> executor::Observer<'d> for Storm<'_> {
     type Scope = Infallible;
-    type ParkPlan = ();
-}
-
-unsafe impl<'d> executor::raw::App<'d> for Storm {
-    const ROUTES: settings::Routes = settings::Routes::EMPTY;
     const COORDS: usize = 1;
     const PARK: bool = true;
 
-    /// # Safety
-    /// The pinned Storm and prepared unit plan must belong to this installed
-    /// root; the supplied park authority bounds that root's coordinator work.
-    unsafe fn park<'app, 'driver, 'turn>(
-        mut app: pin::Pin<&'app mut Storm>,
-        turn: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
+    fn parked<'i>(
+        app: pin::Pin<&Self>,
+        turn: schedule::Turn<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
+        _: Permit<'i, 'd>,
     ) where
-        'd: 'driver + 'turn,
+        Self: 'i,
     {
         while turn.next_step(driver.context()).is_some() {
-            let this = app.as_mut().get_mut();
-            this.calls
-                .set(this.calls.get().and_then(|calls| calls.checked_add(1)));
+            app.0.set(app.0.get() + 1);
         }
     }
 
-    fn shutdown(
-        mut app: pin::Pin<&mut Self>,
+    fn stopping(
+        app: pin::Pin<&Self>,
         _: schedule::Turn<'_, 'd>,
         _: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) {
-        let calls = &app.as_mut().get_mut().calls;
-        calls.set(calls.get().map(|_| 0));
+        app.0.set(0);
     }
 }
 
-#[pin_project::pin_project]
-pub struct DrainProbe<'d> {
-    pub begun: Flag,
-    pub forced: Flag,
-    pub remaining: usize,
+pub struct DrainProbe<'a, 'd> {
+    pub begun: &'a Cell<bool>,
+    pub forced: &'a Cell<bool>,
+    pub remaining: Cell<usize>,
     pub deadline: Option<clock::Deadline<'d>>,
-    pub shutdown: Option<(shutdown::Trigger, time::Duration)>,
+    pub shutdown: Cell<Option<(shutdown::Trigger, time::Duration)>>,
 }
 
-impl<'d> executor::raw::Layout<'d> for DrainProbe<'d> {
+impl<'d> executor::Observer<'d> for DrainProbe<'_, 'd> {
     type Scope = Infallible;
-    type ParkPlan = ();
-}
-
-unsafe impl<'d> executor::raw::App<'d> for DrainProbe<'d> {
-    const ROUTES: settings::Routes = settings::Routes::EMPTY;
     const COORDS: usize = 1;
     const PARK: bool = true;
 
-    fn progress<const STOP: bool>(
+    fn waiting<const STOP: bool>(
         app: pin::Pin<&Self>,
         view: executor::raw::Progress<'_, '_, 'd>,
         waits: Option<&mut schedule::Waits<'d>>,
     ) -> ControlFlow<()> {
         if let Some(waits) = waits
             && !STOP
-            && app.remaining != 0
+            && app.remaining.get() != 0
         {
             waits.event(view.regions().0.proof());
         }
         ControlFlow::Continue(())
     }
-    /// # Safety
-    /// The pinned probe and prepared unit plan must belong to this installed
-    /// root; shutdown progress consumes only its supplied park authority.
-    unsafe fn park<'app, 'driver, 'turn>(
-        mut app: pin::Pin<&'app mut Self>,
-        turn: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
+
+    fn parked<'i>(
+        this: pin::Pin<&Self>,
+        turn: schedule::Turn<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
+        _: Permit<'i, 'd>,
     ) where
-        'd: 'driver + 'turn,
+        Self: 'i,
     {
-        let this = app.as_mut().project();
         if let Some((trigger, uptime)) = this.shutdown.take() {
             thread::sleep(uptime);
             assert!(trigger.fire().is_ok(), "shutdown notification");
         }
         if this.begun.get() && turn.next_step(driver.context()).is_some() {
-            *this.remaining = this.remaining.saturating_sub(1);
+            this.remaining.set(this.remaining.get().saturating_sub(1));
         }
     }
 }
 
-// SAFETY: the probe has no routed owners; drain changes only its progress flags.
-unsafe impl<'d> executor::raw::Drain<'d> for DrainProbe<'d> {
+impl<'d> drain::Drain<'d> for DrainProbe<'_, 'd> {
     fn begin(
-        self: pin::Pin<&mut Self>,
+        this: control::Installed<'_, 'd, Self>,
         _: schedule::Turn<'_, 'd>,
         _: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) {
-        self.project().begun.set(true);
+        this.inspect().begun.set(true);
     }
 
     fn progress(
@@ -178,7 +158,7 @@ unsafe impl<'d> executor::raw::Drain<'d> for DrainProbe<'d> {
         _: &region::Token<region::Identity<'d>>,
         state: Option<&mut schedule::Waits<'d>>,
     ) -> ControlFlow<()> {
-        if self.remaining != 0 {
+        if self.remaining.get() != 0 {
             match &self.deadline {
                 None => return ControlFlow::Break(()),
                 Some(deadline) => {
@@ -192,12 +172,12 @@ unsafe impl<'d> executor::raw::Drain<'d> for DrainProbe<'d> {
     }
 
     fn force(
-        self: pin::Pin<&mut Self>,
+        this: control::Installed<'_, 'd, Self>,
         _: schedule::Turn<'_, 'd>,
         _: &mut life::Lifecycle<'d, impl Report<Event = crate::common::Reported>>,
     ) {
-        let this = self.project();
+        let this = this.inspect();
         this.forced.set(true);
-        *this.remaining = 0;
+        this.remaining.set(0);
     }
 }

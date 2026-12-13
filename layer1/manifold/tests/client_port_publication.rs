@@ -1,47 +1,46 @@
-use crate::common::manifold::client::Report;
-use dope_core::executor::session::PROPAGATE;
-use dope_test::fibers::Reach as _;
 pub mod common;
 
 use std::{cell::Cell, rc::Rc, time::Duration};
 
-use dope_core::driver::settings;
+use dope_core::{driver::settings, executor::session::PROPAGATE};
 use dope_manifold::{
     app::env::Bundle,
     client::{attempt::queue::mailbox::Domain, close::Reason},
-    network::{conn::egress::pair::Source, wire::Identity},
+    network::{conn::egress::NonEmpty, wire::Identity},
     timing::Throughput,
 };
 use dope_net::tcp::Tcp;
 use dope_test::{
     harness::{Executor, GUARD, peer::TcpAcceptor, signals::Gate},
-    reclaim::Events,
+    turn::Reach as _,
 };
 use o3::{
     buffer::{pool, storage},
     depot::capacity,
 };
 
-use crate::common::{manifold::client::connect::ports::App, scenario::case::attempt::Attempt};
+use common::{
+    contract::chain::Fill as _,
+    manifold::client::{Report, connect::ports::App},
+    scenario::case::attempt::Attempt,
+};
 
 #[test]
 fn deadline_retires_queue() {
     let peer = TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("peer");
     let address = peer.local_addr().expect("address");
     let config = settings::Config::for_profile::<Throughput>();
-    let mut reports = Events(Vec::new());
     let audit = Rc::new(Report::default());
     let closed = Gate::new();
     let reason = Rc::new(Cell::new(None));
 
     Executor((), config)
-        .try_run(&mut reports, |core, _: &mut (), seed| {
+        .try_clean::<()>(|core, (), seed| {
             let source = &Domain::<Tcp, (), ()>::try_new(capacity::Count::new(1)).expect("mailbox");
             let buffers = pool::Pool::try_new(1, 8).expect("payload pool");
             let body = storage::Shared::try_copy(b"payload").expect("body");
-            let mut prefix = buffers.cursor().expect("header slot");
-            prefix.try_append(b"h").expect("header bytes").commit();
-            let payload = Source::try_new(prefix, body)
+            let prefix = buffers.try_cursor(b"h").expect("header slot");
+            let payload = NonEmpty::try_pair(prefix, body)
                 .map_err(|rejected| rejected.into_parts().2)
                 .expect("header and body");
             let (engine, attempt) = Attempt::new(address)
@@ -69,11 +68,6 @@ fn deadline_retires_queue() {
             let _ = attempt.cancel();
         })
         .expect("native lifecycle");
-    assert!(
-        reports.0.is_empty(),
-        "unexpected native reclaim: {:?}",
-        reports.0
-    );
     assert!(matches!(audit.values(),
         Ok((faults, [Some(0), Some(1)])) if faults.is_empty()
     ));

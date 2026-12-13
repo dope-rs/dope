@@ -1,8 +1,5 @@
 use dope_core::executor::session::PROPAGATE;
-use dope_test::{
-    harness::{Executor, scenario::TIMEOUT},
-    reclaim::Events,
-};
+use dope_test::harness::{Executor, scenario::TIMEOUT};
 pub mod common;
 
 use std::{cell::Cell, rc::Rc, time};
@@ -16,23 +13,22 @@ use crate::common::{
 
 #[test]
 fn timeout_reuses_session() {
-    let done = Rc::new(Cell::new(false));
-    let gone = Rc::new(Cell::new(false));
+    let done = Cell::new(false);
+    let gone = Cell::new(false);
     let out = Rc::new(Cell::new(false));
-    let mut reports = Events::default();
 
     Executor((), QUIC)
-        .try_run(&mut reports, |sess, _: &mut (), _| {
-            let clock = sess.driver().driver_ref().clock();
+        .try_clean(|sess, _: &mut (), _| {
+            let clock = sess.driver_ref().clock();
             let start = clock.now();
             {
                 let error = PROPAGATE
                     .run(
                         sess,
                         Stall {
-                            done: Rc::clone(&done),
-                            gone: Rc::clone(&gone),
-                            out: Rc::clone(&out),
+                            done: &done,
+                            gone: &gone,
+                            out: &out,
                         },
                         time::Duration::ZERO,
                         |_| {
@@ -70,5 +66,4 @@ fn timeout_reuses_session() {
             );
         })
         .expect("executor completion");
-    reports.assert_empty();
 }

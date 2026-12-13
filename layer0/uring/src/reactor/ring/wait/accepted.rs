@@ -1,7 +1,7 @@
-use dope_sys::{probe::Cause, table::token};
+use dope_sys::{io::reactor::complete, probe::Cause};
 
 use crate::{
-    Identity, ProbeFault, Ring,
+    Probe, ProbeFault, Ring,
     reactor::{
         ring::{Checked, wait},
         sq,
@@ -9,16 +9,16 @@ use crate::{
 };
 
 #[must_use = "a live accept canary must reach its terminal completion"]
-pub(in crate::reactor::ring) struct Accepted<'a, T: token::Codec> {
+pub(in crate::reactor::ring) struct Accepted<'a, T: complete::Token> {
     ring: &'a mut Ring<T>,
-    probe: Identity<T>,
+    probe: Probe,
 }
 
-impl<'a, T: token::Codec> Accepted<'a, T> {
+impl<'a, T: complete::Token> Accepted<'a, T> {
     pub(in crate::reactor::ring) fn submit(
         ring: &'a mut Ring<T>,
         entry: &sq::Owned<T>,
-        probe: Identity<T>,
+        probe: Probe,
     ) -> Result<(Self, Checked<T>), ProbeFault<T>> {
         let done = wait::run(ring, entry, probe)?;
         Ok((Self { ring, probe }, done))

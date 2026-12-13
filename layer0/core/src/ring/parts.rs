@@ -1,58 +1,43 @@
-use std::{marker::PhantomData, num};
+use std::num;
 
 use dope_sys::{
-    Errno,
-    engine::ring,
-    io::{
-        reactor::{complete::flags::Flow, event::fault},
-        socket::option::tuning::{Missing, Occupied as _, Table as _},
+    Errno, engine,
+    io::reactor::{
+        complete::flags::Flow,
+        event::{Reclaimed, Report, fault},
     },
     ring::cqe::outcome::Returned,
-    table::{
-        Slots,
-        reclaim::{self, Queue as _},
-        token::{
-            self, Codec, Tuning as _,
-            frame::{self, Decode as _},
-            host::{self, Echo as _},
-        },
+    table::closed::File,
+    table::token::{
+        Codec, Tuning as _,
+        frame::{self, Decode as _},
+        host::Cancel,
     },
 };
 
-use crate::ring::{
-    Decoded, NativeControl, NativeFault, NativeKey, NativeReturned, NativeSlot, Subject, Violation,
+use crate::{
+    Fault, Observed, Occupied, Token,
+    driver::{
+        receive,
+        retained::flight::{self, Complete},
+        route::Control,
+    },
+    io::{
+        fd::{self, access::Access, domain::retire::Closed},
+        transfer::Len,
+    },
+    ring::{Decoded, Subject, Table, Violation, tuning::Missing},
 };
-use dope_uring::Observed;
 
-type Tune<C> = <<C as ring::Context>::Token as token::Codec>::Tuning;
-type Frame<C> = <<C as ring::Context>::Token as token::Codec>::Frame;
+type Tune = <Token as Codec>::Tuning;
+type Frame = <Token as Codec>::Frame;
 
-pub(super) struct Parts<C: ring::Context, F: host::Flight> {
-    pub(super) raw: Observed<C::Token>,
-    flight: PhantomData<fn() -> F>,
+pub(super) struct Parts {
+    pub(super) raw: Observed,
 }
 
-impl<C: ring::Context, F: host::Flight> From<Observed<C::Token>> for Parts<C, F> {
-    fn from(raw: Observed<C::Token>) -> Self {
-        Self {
-            raw,
-            flight: PhantomData,
-        }
-    }
-}
-
-impl<C, F, S, N, H, J> Parts<C, F>
-where
-    C: ring::Context,
-    NativeSlot<C>: TryFrom<u32>,
-    F: host::Flight<Key = NativeKey<C>, Fault = NativeFault<C, F, S, N, H, J>>,
-    F::Observation: for<'a> From<&'a Observed<C::Token>>,
-{
-    pub(super) fn reject(
-        &self,
-        subject: Subject<C, F>,
-        cause: Violation<C, F, S, N, H, J>,
-    ) -> F::Fault {
+impl Parts {
+    pub(super) fn reject(&self, subject: Subject, cause: Violation) -> Fault {
         fault::Fault {
             observation: (&self.raw).into(),
             subject,
@@ -64,40 +49,50 @@ where
         self.raw.flags.meta().flow()
     }
 
-    fn is_plain(&self) -> bool {
-        self.raw.flags.0 == 0
-    }
-
-    pub(super) fn unbound(&self) -> F::Fault {
+    pub(super) fn unbound(&self) -> Fault {
         self.reject(fault::Subject::Unbound, fault::Violation::UserData)
     }
 
-    pub(super) fn frame(&self, control: Frame<C>) -> frame::Control<Tune<C>> {
-        if self.is_plain() {
+    pub(super) fn frame(&self, control: Frame) -> frame::Control<Tune> {
+        if self.plain().is_ok() {
             control.decode()
         } else {
             frame::Control::Unknown
         }
     }
 
-    pub(super) fn control(&self, frame: Frame<C>) -> F::Fault {
+    pub(super) fn control(&self, frame: Frame) -> Fault {
         self.reject(
             fault::Subject::Control(frame.control()),
             fault::Violation::Control,
         )
     }
 
-    pub(super) fn bytes(&self) -> Decoded<F::Length, C, F, S, N, H, J> {
+    pub(super) fn close_prep(
+        &self,
+        frame: Frame,
+        report: &mut impl Report<Event = crate::Reported>,
+    ) {
+        if let Err(cause) = self.raw.outcome.aborted() {
+            let fault = self.reject(
+                fault::Subject::Control(frame.control()),
+                fault::Violation::Outcome(cause),
+            );
+            report.report(Reclaimed::Fault(fault));
+        }
+    }
+
+    pub(super) fn bytes(&self) -> Decoded<Len> {
         self.plain()?;
         Ok(self
             .raw
             .outcome
             .bytes()
             .map_err(fault::Violation::Outcome)?
-            .map(F::Length::from))
+            .map(Len::from))
     }
 
-    pub(super) fn poll(&self) -> Decoded<num::NonZero<u32>, C, F, S, N, H, J> {
+    pub(super) fn poll(&self) -> Decoded<num::NonZero<u32>> {
         self.plain()?;
         let outcome = self
             .raw
@@ -112,23 +107,23 @@ where
         }
     }
 
-    pub(super) fn unit(&self) -> Decoded<(), C, F, S, N, H, J> {
+    pub(super) fn unit(&self) -> Decoded<()> {
         self.plain()?;
         self.raw.outcome.unit().map_err(fault::Violation::Outcome)
     }
 
-    pub(super) fn plain(&self) -> Result<(), Violation<C, F, S, N, H, J>> {
-        if !self.is_plain() {
+    pub(super) fn plain(&self) -> Result<(), Violation> {
+        if self.raw.flags.0 != 0 {
             return Err(fault::Violation::Result);
         }
         Ok(())
     }
 
-    pub(super) fn tuning_value<const OPTIONS: usize>(
+    pub(super) fn tuning_value(
         &self,
-        state: &dope_uring::driver::raw::Occupied<'_, NativeKey<C>, OPTIONS>,
-        control: NativeControl<C>,
-    ) -> Result<Result<u32, Errno>, F::Fault> {
+        state: &Occupied<'_>,
+        control: Control,
+    ) -> Result<Result<u32, Errno>, Fault> {
         let (expected, value) = state.output();
         let cause = match self.raw.outcome.bytes() {
             Ok(Ok(actual)) if actual.get() as usize == expected => return Ok(Ok(value)),
@@ -142,14 +137,13 @@ where
         ))
     }
 
-    pub(super) fn advance<'a, const OPTIONS: usize>(
+    pub(super) fn advance<'a>(
         &mut self,
-        table: &'a mut dope_uring::driver::raw::Table<NativeKey<C>, OPTIONS>,
-        tune: Tune<C>,
-        control: NativeControl<C>,
-    ) -> Result<Option<dope_uring::driver::raw::Occupied<'a, NativeKey<C>, OPTIONS>>, F::Fault> {
-        let slot: num::NonZero<u32> = tune.slot().into();
-        match table.complete(slot.get() - 1, &mut self.raw.outcome) {
+        table: &'a mut Table,
+        tune: Tune,
+        control: Control,
+    ) -> Result<Option<Occupied<'a>>, Fault> {
+        match table.complete(tune.slot().raw(), &mut self.raw.outcome) {
             Ok(state) => Ok(state),
             Err(missing) => {
                 let cause = match missing {
@@ -161,17 +155,17 @@ where
         }
     }
 
-    pub(super) fn reject_raw<A>(&self, fds: &A, cause: fault::Raw<S>) -> F::Fault
-    where
-        A: Slots<F>,
-        A::Retirement: reclaim::Queue<Returned = NativeReturned<C>, Class = J>,
-    {
+    pub(super) fn reject_raw(
+        &self,
+        fds: &Access<'_>,
+        cause: fault::Raw<receive::Selection>,
+    ) -> Fault {
         let closed = match self.raw.token.closed() {
             Some(returned) => fds.retirement().bind(returned),
-            None => host::Closed::Missing,
+            None => Closed::Missing,
         };
         let failure = match closed {
-            host::Closed::Class {
+            Closed::Class {
                 echo,
                 expected,
                 observed,
@@ -184,7 +178,7 @@ where
                 }
             }
             other => {
-                if let host::Closed::Ready(echo) = other {
+                if let Closed::Ready(echo) = other {
                     echo.retry();
                 }
                 fault::Violation::Raw(cause)
@@ -193,21 +187,32 @@ where
         self.reject(fault::Subject::Unbound, failure)
     }
 
-    pub(super) fn returned<A>(&self, returned: NativeReturned<C>, fds: &A) -> Result<(), F::Fault>
-    where
-        A: Slots<F>,
-        A::Retirement: reclaim::Queue<Returned = NativeReturned<C>, Class = J>,
-    {
+    pub(super) fn returned(
+        &self,
+        returned: fd::Returned,
+        fds: &Access<'_>,
+        report: &mut impl Report<Event = crate::Reported>,
+    ) -> Result<(), Fault> {
         let failure = match fds.retirement().bind(returned) {
-            host::Closed::Ready(echo) => {
-                if self.is_plain() && self.raw.outcome.is_zero() {
+            Closed::Ready(echo) => {
+                if self.plain().is_ok() && self.raw.outcome.is_zero() {
                     echo.complete();
+                    return Ok(());
+                }
+                if <crate::Backend as engine::raw::Native>::SYNC_CLOSE
+                    && let Ok(Err(errno)) = self.unit()
+                {
+                    report.report(Reclaimed::Close {
+                        slot: echo.complete(),
+                        file: File::Closed(Err(errno)),
+                        reactor: Ok(()),
+                    });
                     return Ok(());
                 }
                 echo.retry();
                 fault::Violation::Close
             }
-            host::Closed::Class {
+            Closed::Class {
                 echo,
                 expected,
                 observed,
@@ -215,29 +220,28 @@ where
                 echo.retry();
                 fault::Violation::Class { expected, observed }
             }
-            host::Closed::Missing => return Err(self.unbound()),
+            Closed::Missing => return Err(self.unbound()),
         };
         Err(self.reject(fault::Subject::Unbound, failure))
     }
 
-    pub(super) fn cancel<const OPTIONS: usize>(
+    pub(super) fn cancel(
         &self,
-        state: &mut dope_uring::driver::raw::Table<NativeKey<C>, OPTIONS>,
-        cancel: host::Cancel<NativeKey<C>, Tune<C>>,
-    ) -> Result<(), F::Fault> {
+        state: &mut Table,
+        cancel: Cancel<flight::Echo, Tune>,
+    ) -> Result<(), Fault> {
         let subject = match &cancel {
-            host::Cancel::Flight(echo) => fault::Subject::CancelFlight(fault::Echo::new(*echo)),
-            host::Cancel::Tuning(tune) => fault::Subject::CancelTuning(tune.slot()),
+            Cancel::Flight(echo) => fault::Subject::CancelFlight(fault::Echo::new(*echo)),
+            Cancel::Tuning(tune) => fault::Subject::CancelTuning(tune.slot()),
         };
-        if !self.is_plain() {
+        if self.plain().is_err() {
             return Err(self.reject(subject, fault::Violation::Control));
         }
         let outcome = self.raw.outcome;
         if outcome.is_error()
-            && let host::Cancel::Tuning(tune) = &cancel
+            && let Cancel::Tuning(tune) = &cancel
         {
-            let slot: num::NonZero<u32> = tune.slot().into();
-            state.retry_cancel(slot.get() - 1);
+            state.retry_cancel(tune.slot().raw());
         }
         match outcome.canceled() {
             Ok(()) => Ok(()),
@@ -245,7 +249,7 @@ where
         }
     }
 
-    pub(super) fn reject_bound(&self, flight: F, cause: Violation<C, F, S, N, H, J>) -> F::Fault {
+    pub(super) fn reject_bound(&self, flight: Complete<'_>, cause: Violation) -> Fault {
         let target = flight.reject(self.flow());
         self.reject(fault::Subject::Target(target), cause)
     }

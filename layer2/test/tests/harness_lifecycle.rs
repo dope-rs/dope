@@ -1,18 +1,27 @@
 use std::{cell::Cell, convert::Infallible, time};
 
-use dope_core::{executor::session::PROPAGATE, platform::thread};
-use dope_runtime::process::{STACK, control};
+use dope_core::{dope_sys::thread, executor::session::PROPAGATE};
+use dope_runtime::process::{STACK, Shutdown, control};
 use dope_test::harness::Executor;
-use dope_test::{
-    harness::{
-        scenario::{TIMEOUT, run},
-        server::Pair,
-    },
-    reclaim::Events,
+use dope_test::harness::{
+    scenario::{TIMEOUT, run},
+    server::Pair,
 };
 
 pub mod common;
 use common::harness::{CONFIG, E2E_DEADLINE, LateFailure, STARTUP_TIMEOUT};
+
+fn assert_clean(source: Shutdown<'_>) {
+    Executor(source, CONFIG)
+        .try_clean::<()>(|core, (), _| {
+            PROPAGATE
+                .run(core, (), TIMEOUT, |app| {
+                    let _request = app.run(()).expect("application shutdown");
+                })
+                .expect("application teardown");
+        })
+        .expect("server executor");
+}
 
 #[test]
 fn startup_timeout_wins() {
@@ -30,21 +39,7 @@ fn startup_timeout_wins() {
                 if failed {
                     return Err(LateFailure);
                 }
-                let mut reports = Events::default();
-                Executor(source, CONFIG)
-                    .try_run(&mut reports, |core, _: &mut (), _| {
-                        PROPAGATE
-                            .run(core, (), TIMEOUT, |app| {
-                                let _request = app.run(()).expect("application shutdown");
-                            })
-                            .expect("application teardown");
-                    })
-                    .expect("server executor");
-                assert!(
-                    reports.0.is_empty(),
-                    "unexpected reclamation: {:?}",
-                    reports.0
-                );
+                assert_clean(source);
                 Ok(())
             },
             |_| started.set(true),
@@ -71,22 +66,7 @@ fn watchdogs_are_isolated() {
                 || {
                     Pair::bind().expect("parallel harness").run_unbound(
                         |source| {
-                            let mut reports = Events::default();
-                            Executor(source, CONFIG)
-                                .try_run(&mut reports, |core, _: &mut (), _| {
-                                    PROPAGATE
-                                        .run(core, (), TIMEOUT, |app| {
-                                            let _request =
-                                                app.run(()).expect("application shutdown");
-                                        })
-                                        .expect("application teardown");
-                                })
-                                .expect("server executor");
-                            assert!(
-                                reports.0.is_empty(),
-                                "unexpected reclamation: {:?}",
-                                reports.0
-                            );
+                            assert_clean(source);
                             Ok::<_, Infallible>(())
                         },
                         |addr| addr.ip().is_loopback(),

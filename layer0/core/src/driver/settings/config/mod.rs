@@ -12,7 +12,7 @@ pub struct Config {
     schedule: settings::Schedule,
     files: settings::FileSlots,
     streams: Slots,
-    stream_routes: [u32; route::CAPACITY],
+    stream_routes: [u32; route::Id::COUNT],
     recv: settings::Receive,
     progress: settings::Progress,
 }
@@ -44,7 +44,7 @@ impl Config {
             schedule,
             files,
             streams: Slots::ZERO,
-            stream_routes: [0; route::CAPACITY],
+            stream_routes: [0; route::Id::COUNT],
             recv,
             progress,
         }
@@ -62,7 +62,7 @@ impl Config {
 
     pub(in crate::driver::settings) fn add_streams(
         mut self,
-        added: &[u32; route::CAPACITY],
+        added: &[u32; route::Id::COUNT],
         total: Slots,
     ) -> Result<Self, errors::Claim> {
         if total == Slots::ZERO {
@@ -73,12 +73,11 @@ impl Config {
             self.streams = total;
             return Ok(self);
         }
-        for (id, (current, &count)) in self.stream_routes.iter_mut().zip(added).enumerate() {
+        for (route, (current, &count)) in
+            route::Id::all().zip(self.stream_routes.iter_mut().zip(added))
+        {
             if count != 0 {
                 if *current != 0 {
-                    let Some(route) = route::Route::from_bits(id as u8).app() else {
-                        unreachable!("streamroute");
-                    };
                     return Err(errors::Claim::DuplicateRoute(route));
                 }
                 *current = count;
@@ -91,7 +90,7 @@ impl Config {
         Ok(self)
     }
 
-    pub(in crate::driver) const fn by_route(&self) -> &[u32; route::CAPACITY] {
+    pub(in crate::driver) const fn by_route(&self) -> &[u32; route::Id::COUNT] {
         &self.stream_routes
     }
 

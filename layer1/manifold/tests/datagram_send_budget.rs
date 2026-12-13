@@ -17,9 +17,9 @@ use {
         plan::{self, Config},
     },
     dope_test::{
-        fibers,
         harness::signals::{Gate, Progress as _},
         reclaim::Reports,
+        turn,
     },
     o3::buffer::storage::NonEmpty,
     std::{cell::Cell, net, num::NonZero, time::Duration},
@@ -61,19 +61,21 @@ fn charges_complete_slot() {
                     group::Case::Budget {
                         rejected: rejected.clone(),
                     },
-                    sent.clone(),
-                    Gate::new(),
+                    (sent.clone(), Gate::new()),
                     driver,
                     common::route(seed),
                     domains,
                 )
                 .expect("endpoint bind failed")
             };
-            let addr = endpoint.local_addr(SlotIndex::ZERO).expect("listener");
+            let addr = endpoint
+                .sockets()
+                .local_addr(SlotIndex::ZERO)
+                .expect("listener");
             assert!(matches!(sender.send_to(&[], addr), Ok(0)));
 
             let outcome = PROPAGATE.run(session, endpoint, Duration::from_secs(2), |app| {
-                let progress = fibers::TEST.try_wait(app, &rejected, 1);
+                let progress = turn::TEST.try_wait(app, &rejected, 1);
                 assert_eq!(errors.take(), []);
                 progress.expect("progress wait");
             });
@@ -129,7 +131,7 @@ fn completion_releases() {
             };
 
             let outcome = PROPAGATE.run(session, endpoint, Duration::from_secs(2), |app| {
-                let progress = fibers::TEST.try_wait(app, &released, 1);
+                let progress = turn::TEST.try_wait(app, &released, 1);
                 assert_eq!(errors.take(), []);
                 progress.expect("progress wait");
             });

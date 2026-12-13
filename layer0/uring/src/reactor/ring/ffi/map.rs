@@ -1,7 +1,6 @@
 use std::{
     marker, mem,
     num::{self, NonZero},
-    ptr,
     sync::atomic,
 };
 
@@ -23,6 +22,16 @@ use crate::{
         sq,
     },
 };
+
+type Indices = [*const atomic::AtomicU32; 2];
+
+pub(crate) struct Mapped<T>(Axis, Indices, T);
+
+impl<T> Mapped<T> {
+    pub(crate) fn into_inner(self) -> (Axis, Indices, T) {
+        (self.0, self.1, self.2)
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct Map {
@@ -148,7 +157,7 @@ impl Map {
         region: Region,
         offset: u32,
         count: num::NonZero<u32>,
-    ) -> Result<ptr::NonNull<T>, Layout> {
+    ) -> Result<*const T, Layout> {
         let end = Self::extent::<T>(region, offset, count)?.get();
         let start = offset as usize;
         let align = mem::align_of::<T>();
@@ -161,16 +170,10 @@ impl Map {
                 alignment: Self::size(align),
             });
         }
-        // SAFETY: the nonempty field lies in this mapping, aligned to its ABI type.
-        Ok(unsafe { self.rings.base().add(start).cast::<T>() })
+        Ok(self.rings.as_ptr().wrapping_add(start).cast())
     }
 
-    fn indices(
-        &self,
-        region: Region,
-        head: u32,
-        tail: u32,
-    ) -> Result<[ptr::NonNull<atomic::AtomicU32>; 2], Layout> {
+    fn indices(&self, region: Region, head: u32, tail: u32) -> Result<Indices, Layout> {
         Ok([
             self.at(region, head, num::NonZero::<u32>::MIN)?,
             self.at(region, tail, num::NonZero::<u32>::MIN)?,
@@ -182,7 +185,7 @@ impl Map {
         submit: Axis,
         complete: Axis,
         params: &ring::ffi::Parameters,
-    ) -> Result<(sq::raw::State, cq::raw::State), Layout> {
+    ) -> Result<(sq::State, cq::State), Layout> {
         let input = Region::Submission;
         let finish = Region::Completion;
         submit.check(input, params.sq_entries)?;
@@ -191,14 +194,9 @@ impl Map {
         let flags = self.at(input, params.sq_off.flags, NonZero::<u32>::MIN)?;
         let cq = self.indices(finish, params.cq_off.head, params.cq_off.tail)?;
         let entries = self.at(finish, params.cq_off.cqes, complete.entries())?;
-        // SAFETY: the SQE mapping starts on a page boundary and was allocated for this exact axis.
-        // Both rings' aligned fields and the entire CQ array are in the live shared mapping.
-        // The sole caller transfers both mappings with these states into the same exclusive Ring.
-        Ok(unsafe {
-            (
-                sq::raw::State::new(submit, sq, flags, self.entries.base().cast()),
-                cq::raw::State::new(complete, cq, entries),
-            )
-        })
+        Ok((
+            sq::State::new(Mapped(submit, sq, (flags, self.entries.base().cast()))),
+            cq::State::new(Mapped(complete, cq, entries)),
+        ))
     }
 }

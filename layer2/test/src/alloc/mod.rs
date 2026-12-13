@@ -1,6 +1,6 @@
 //! Thread-local observations of runtime transactions and injected allocation failure.
 
-use std::{array, cell::Cell};
+use std::{array, cell::Cell, marker::PhantomData, num::NonZero};
 
 use o3::base::marker::ThreadBound;
 
@@ -8,6 +8,7 @@ mod ffi;
 
 thread_local! {
     static REMAINING: Cell<Option<usize>> = const { Cell::new(None) };
+    static REFUSED: Cell<bool> = const { Cell::new(false) };
     static COUNTS: Cell<[usize; 4]> = const { Cell::new([0; 4]) };
 }
 
@@ -41,13 +42,36 @@ impl Measurement {
     }
 }
 
+pub trait Observe {
+    type Events;
+
+    extern "C" fn can_allocate(bytes: usize, align: usize, old: Option<NonZero<usize>>) -> bool;
+}
+
+impl Observe for () {
+    type Events = ();
+
+    extern "C" fn can_allocate(_: usize, _: usize, _: Option<NonZero<usize>>) -> bool {
+        true
+    }
+}
+
+pub trait Events {
+    extern "C" fn granted(address: NonZero<usize>, bytes: usize, align: usize);
+    extern "C" fn release(address: usize, bytes: usize);
+}
+
 /// System allocation with observation confined to the calling test thread.
 #[derive(Default)]
-pub struct Tracker;
+pub struct Tracker<O = ()>(PhantomData<fn() -> O>);
 
 impl Tracker {
     pub const fn new() -> Self {
-        Self
+        Self(PhantomData)
+    }
+
+    pub const fn observing<O: Observe>() -> Tracker<O> {
+        Tracker(PhantomData)
     }
 
     pub fn begin() -> Measurement {
@@ -99,6 +123,36 @@ impl Tracker {
         let output = run();
         REMAINING.with(|left| left.set(prior));
         output
+    }
+
+    /// Refuses the next allocation after `allows` admitted ones while the guard lives.
+    pub fn refuse(allows: usize) -> Refusal {
+        let prior = REMAINING.with(|left| left.replace(Some(allows)));
+        REFUSED.with(|hit| hit.set(false));
+        Refusal {
+            prior,
+            _bound: ThreadBound::NEW,
+        }
+    }
+}
+
+/// One scoped allocation refusal on its owning thread.
+pub struct Refusal {
+    prior: Option<usize>,
+    _bound: ThreadBound,
+}
+
+impl Refusal {
+    /// Reports and clears whether this guard's refusal was taken.
+    pub fn is_taken(&self) -> bool {
+        REFUSED.with(Cell::take)
+    }
+}
+
+impl Drop for Refusal {
+    fn drop(&mut self) {
+        REMAINING.with(|left| left.set(self.prior));
+        REFUSED.with(|hit| hit.set(false));
     }
 }
 

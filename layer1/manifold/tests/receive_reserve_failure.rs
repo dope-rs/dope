@@ -1,6 +1,6 @@
 use dope_core::executor::{self, session::PROPAGATE};
 use dope_manifold::network::listener::native::Fixed;
-use dope_test::fibers::Reach as _;
+use dope_test::turn::Reach as _;
 pub mod common;
 
 use std::time::Duration;
@@ -16,7 +16,7 @@ use dope_core::driver::{
 use dope_manifold::network::wire::domain;
 use dope_manifold::{
     app::{env::Bundle, receive},
-    network::listener::{self, handler::Application, topology::Layout},
+    network::listener::{self, handler::Application, topology},
     timing::Throughput,
 };
 use dope_net::tcp::Tcp;
@@ -25,12 +25,8 @@ use dope_test::harness::Executor;
 use dope_test::{harness::peer::Peer, reclaim::Reports};
 
 #[test]
-fn batched_keeps_cause() {
+fn delivery_keeps_cause() {
     keeps_cause::<receive::Delivery<receive::Borrowed, false, false>>();
-}
-
-#[test]
-fn scoped_keeps_cause() {
     keeps_cause::<receive::Delivery<receive::Scoped, false, false>>();
 }
 
@@ -38,11 +34,15 @@ fn keeps_cause<I: receive::Mode<Wire>>()
 where
     for<'d> App<'d, I>:
         Application<'d, 'd, KeyTag<0>, Wire = Wire, Input = I, Native = Fixed, Peer = ()>,
-    for<'watch, 'd> listener::Listener<'watch, 'd, 'd, KeyTag<0>, App<'d, I>, Bundle<Tcp, Wire, Throughput>>:
-        executor::raw::App<'d>,
+    for<'watch, 'd> listener::Listener<
+        'watch,
+        'd,
+        'd,
+        topology::Bundle<KeyTag<0>, App<'d, I>, Bundle<Tcp, Wire, Throughput>>,
+    >: executor::raw::App<'d>,
 {
     let config = One::config();
-    let layout = Layout::<KeyTag<0>, I>::new(config.connections);
+    let layout = topology::Layout::<KeyTag<0>, I>::new(config.connections);
     let runtime = claim::Needs::from_tree(&layout)
         .expect("driver needs")
         .resolve::<Throughput>()
@@ -55,17 +55,15 @@ where
                 let hash = HashState::new(scope.driver(), listener::Domain::DEFAULT);
                 {
                     let install =
-                        listener::Install::<KeyTag<0>, Bundle<Tcp, Wire, Throughput>, _>::new(
+                        topology::Install::<KeyTag<0>, Bundle<Tcp, Wire, Throughput>, _>::new(
                             config,
                             domain::Local::new(&state),
                         );
-                    let app = App::<I>::new(&state);
                     let watch = listener::Watch::new();
-                    let prepared = install
+                    let listener = install
                         .prepare::<_, _, _>(hash, scope.driver(), common::route(seed))
-                        .expect("install listener");
-                    let listener = prepared
-                        .build(app, &watch, scope.driver(), domains)
+                        .expect("prepare listener")
+                        .build(App::<I>::new(&state), &watch, scope.driver(), domains)
                         .expect("install listener");
 
                     let addr = listener.local_addr();
@@ -75,7 +73,7 @@ where
                         app.reach(&state.closed, 1);
                     });
                     assert!(result.is_ok(), "finish failed receive");
-                };
+                }
                 state.check();
             })
             .expect("native lifecycle");

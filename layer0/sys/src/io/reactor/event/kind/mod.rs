@@ -21,9 +21,11 @@ pub enum Native {
 mod sealed;
 pub(in crate::io::reactor::event) use sealed::Sealed;
 
-pub trait Flight: Sealed + Copy {
-    const FLIGHT: Native;
+pub trait Flight: Sealed {
+    const FLIGHT: Native = Self::NATIVE;
 }
+
+impl<K: Sealed> Flight for K {}
 
 #[derive(Clone, Copy)]
 pub enum Accept {}
@@ -52,59 +54,44 @@ pub enum Sync {}
 #[derive(Clone, Copy)]
 pub enum Read {}
 
-impl Sealed for Accept {}
-impl Sealed for AcceptFd {}
-impl Sealed for Poll {}
-impl Sealed for Recv {}
-impl Sealed for Send {}
-impl Sealed for SendOwned {}
-impl Sealed for Socket {}
-impl Sealed for Connect {}
-impl Sealed for Open {}
-impl Sealed for Tuning {}
-impl Sealed for Write {}
-impl Sealed for Sync {}
-impl Sealed for Read {}
-
-impl Flight for Accept {
-    const FLIGHT: Native = Native::Accept;
+impl Sealed for Accept {
+    const NATIVE: Native = Native::Accept;
 }
-impl Flight for AcceptFd {
-    const FLIGHT: Native = Native::AcceptFd;
+impl Sealed for AcceptFd {
+    const NATIVE: Native = Native::AcceptFd;
 }
-
-impl Flight for Poll {
-    const FLIGHT: Native = Native::Poll;
+impl Sealed for Poll {
+    const NATIVE: Native = Native::Poll;
 }
-impl Flight for Recv {
-    const FLIGHT: Native = Native::Recv;
+impl Sealed for Recv {
+    const NATIVE: Native = Native::Recv;
 }
-impl Flight for Send {
-    const FLIGHT: Native = Native::Send;
+impl Sealed for Send {
+    const NATIVE: Native = Native::Send;
 }
-impl Flight for SendOwned {
-    const FLIGHT: Native = Native::SendOwned;
+impl Sealed for SendOwned {
+    const NATIVE: Native = Native::SendOwned;
 }
-impl Flight for Socket {
-    const FLIGHT: Native = Native::Socket;
+impl Sealed for Socket {
+    const NATIVE: Native = Native::Socket;
 }
-impl Flight for Connect {
-    const FLIGHT: Native = Native::Connect;
+impl Sealed for Connect {
+    const NATIVE: Native = Native::Connect;
 }
-impl Flight for Open {
-    const FLIGHT: Native = Native::Open;
+impl Sealed for Open {
+    const NATIVE: Native = Native::Open;
 }
-impl Flight for Tuning {
-    const FLIGHT: Native = Native::Tuning;
+impl Sealed for Tuning {
+    const NATIVE: Native = Native::Tuning;
 }
-impl Flight for Write {
-    const FLIGHT: Native = Native::Write;
+impl Sealed for Write {
+    const NATIVE: Native = Native::Write;
 }
-impl Flight for Sync {
-    const FLIGHT: Native = Native::Sync;
+impl Sealed for Sync {
+    const NATIVE: Native = Native::Sync;
 }
-impl Flight for Read {
-    const FLIGHT: Native = Native::Read;
+impl Sealed for Read {
+    const NATIVE: Native = Native::Read;
 }
 
 #[derive(Clone, Copy)]
@@ -135,19 +122,19 @@ pub enum Shape {
 impl From<Native> for Shape {
     fn from(native: Native) -> Self {
         match native {
-            Native::Socket => Self::Socket(Witness::NEW),
-            Native::Open => Self::Open(Witness::NEW),
-            Native::Accept => Self::Accept(Witness::NEW),
-            Native::AcceptFd => Self::AcceptFd(Witness::NEW),
-            Native::Poll => Self::Poll(Witness::NEW),
-            Native::Recv => Self::Recv(Witness::NEW),
-            Native::Send => Self::Send(Witness::NEW),
-            Native::SendOwned => Self::SendOwned(Witness::NEW),
-            Native::Write => Self::Write(Witness::NEW),
-            Native::Read => Self::Read(Witness::NEW),
-            Native::Connect => Self::Connect(Witness::NEW),
-            Native::Sync => Self::Sync(Witness::NEW),
-            Native::Tuning => Self::Tuning(Witness::NEW),
+            Socket::FLIGHT => Self::Socket(Witness::NEW),
+            Open::FLIGHT => Self::Open(Witness::NEW),
+            Accept::FLIGHT => Self::Accept(Witness::NEW),
+            AcceptFd::FLIGHT => Self::AcceptFd(Witness::NEW),
+            Poll::FLIGHT => Self::Poll(Witness::NEW),
+            Recv::FLIGHT => Self::Recv(Witness::NEW),
+            Send::FLIGHT => Self::Send(Witness::NEW),
+            SendOwned::FLIGHT => Self::SendOwned(Witness::NEW),
+            Write::FLIGHT => Self::Write(Witness::NEW),
+            Read::FLIGHT => Self::Read(Witness::NEW),
+            Connect::FLIGHT => Self::Connect(Witness::NEW),
+            Sync::FLIGHT => Self::Sync(Witness::NEW),
+            Tuning::FLIGHT => Self::Tuning(Witness::NEW),
         }
     }
 }

@@ -1,7 +1,8 @@
 pub mod common;
 
 use common::rt::thread::STACK;
-use dope_core::{Backend, platform::thread::Join};
+use dope_core::Backend;
+use dope_sys::thread::Join;
 use dope_sys::thread::signal::{Acquire, Error, Source};
 
 #[test]

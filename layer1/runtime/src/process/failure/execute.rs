@@ -3,9 +3,12 @@ use std::{convert::Infallible, num::NonZeroUsize};
 
 use dope_core::{
     Backend,
-    dope_sys::{io::socket::record, thread::signal},
+    dope_sys::{
+        io::socket::record,
+        thread::{self, affinity, signal},
+    },
     executor::drive::clock,
-    platform::{affinity, thread},
+    platform::affinity::Cpu,
 };
 use o3::alloc;
 
@@ -13,9 +16,9 @@ use crate::process::failure::bus;
 
 /// One process-control failure observed before worker return completes.
 #[derive(Debug)]
-pub enum Cause<S, I = Infallible> {
+pub enum Cause<S, I = Infallible, C = Cpu> {
     Replica {
-        cpu: affinity::Cpu,
+        cpu: C,
         cause: I,
     },
     ResourceCount {
@@ -30,25 +33,25 @@ pub enum Cause<S, I = Infallible> {
     Signal(signal::Acquire),
     Entropy(dope_core::Errno),
     WorkerBus {
-        cpu: affinity::Cpu,
+        cpu: C,
         source: record::Error,
     },
     BusRead {
-        cpu: affinity::Cpu,
+        cpu: C,
         source: bus::Read,
     },
-    StartupEvent(bus::Startup),
+    StartupEvent(bus::Startup<C>),
     RuntimeEvent {
-        cpu: affinity::Cpu,
+        cpu: C,
         event: bus::Event,
     },
-    Drain(bus::Drain),
-    ShutdownEvent(bus::Shutdown),
+    Drain(bus::Drain<C>),
+    ShutdownEvent(bus::Shutdown<C>),
     WorkerFailed {
-        cpu: affinity::Cpu,
+        cpu: C,
     },
     WorkerSpawn {
-        cpu: affinity::Cpu,
+        cpu: C,
         source: thread::Error,
     },
     Poll(dope_core::Errno),
@@ -59,10 +62,10 @@ pub enum Cause<S, I = Infallible> {
     WatchDrain(S),
 }
 
-impl<S, I> Cause<S, I> {
+impl<S, I, C: Copy> Cause<S, I, C> {
     pub(in crate::process) fn received(
         result: Result<bus::Event, bus::Read>,
-        cpu: affinity::Cpu,
+        cpu: C,
     ) -> Result<bus::Event, Self> {
         match result {
             Ok(bus::Event::Failed) => Err(Self::WorkerFailed { cpu }),
@@ -84,53 +87,53 @@ pub enum Bus {
 
 /// Exact terminal failure produced by one returned worker.
 #[derive(Debug)]
-pub enum Worker<W> {
+pub enum Worker<W, C = Cpu> {
     Failed {
-        cpu: affinity::Cpu,
+        cpu: C,
         handoff: Option<bus::Read>,
     },
     Affinity {
-        cpu: affinity::Cpu,
+        cpu: C,
         source: affinity::Error,
         bus: bus::Report,
         handoff: Option<bus::Read>,
     },
     Entry {
-        cpu: affinity::Cpu,
+        cpu: C,
         source: W,
         bus: bus::Report,
         handoff: Option<bus::Read>,
     },
     Bus {
-        cpu: affinity::Cpu,
+        cpu: C,
         source: Bus,
     },
 }
 
 /// Every exact failure observed during one process run.
 #[derive(Debug)]
-pub enum Fault<S, W, I = Infallible> {
-    Control(Cause<S, I>),
+pub enum Fault<S, W, I = Infallible, C = Cpu> {
+    Control(Cause<S, I, C>),
     Stop(dope_core::Errno),
     Release(signal::Release<Backend>),
-    Worker(Worker<W>),
+    Worker(Worker<W, C>),
 }
 
 /// Affine owner of all failures from one completed process run.
 #[must_use = "every process failure must be consumed"]
 #[derive(Debug)]
-pub struct Error<S, W, I = Infallible> {
-    control: Option<Cause<S, I>>,
+pub struct Error<S, W, I = Infallible, C = Cpu> {
+    control: Option<Cause<S, I, C>>,
     stop: Option<dope_core::Errno>,
     release: Option<signal::Release<Backend>>,
-    workers: Vec<Worker<W>>,
+    workers: Vec<Worker<W, C>>,
 }
 
-impl<S, W, I> Error<S, W, I> {
+impl<S, W, I, C> Error<S, W, I, C> {
     pub(in crate::process) fn failed(
-        control: Cause<S, I>,
+        control: Cause<S, I, C>,
         stop: Option<dope_core::Errno>,
-        workers: Vec<Worker<W>>,
+        workers: Vec<Worker<W, C>>,
     ) -> Self {
         Self {
             control: Some(control),
@@ -142,7 +145,7 @@ impl<S, W, I> Error<S, W, I> {
 
     pub(in crate::process) fn finish(
         stop: Option<dope_core::Errno>,
-        workers: Vec<Worker<W>>,
+        workers: Vec<Worker<W, C>>,
     ) -> Result<(), Self> {
         if stop.is_none() && workers.is_empty() {
             return Ok(());
@@ -155,7 +158,7 @@ impl<S, W, I> Error<S, W, I> {
         })
     }
 
-    pub fn faults(self) -> impl Iterator<Item = Fault<S, W, I>> {
+    pub fn faults(self) -> impl Iterator<Item = Fault<S, W, I, C>> {
         self.control
             .into_iter()
             .map(Fault::Control)
@@ -165,20 +168,20 @@ impl<S, W, I> Error<S, W, I> {
     }
 }
 
-impl<S, W, I> From<Cause<S, I>> for Error<S, W, I> {
-    fn from(cause: Cause<S, I>) -> Self {
+impl<S, W, I, C> From<Cause<S, I, C>> for Error<S, W, I, C> {
+    fn from(cause: Cause<S, I, C>) -> Self {
         Self::failed(cause, None, Vec::new())
     }
 }
 
-impl<S, I> From<alloc::Error> for Cause<S, I> {
+impl<S, I, C> From<alloc::Error> for Cause<S, I, C> {
     fn from(error: alloc::Error) -> Self {
         Self::Allocation(error)
     }
 }
 
-impl<S, W, I> From<signal::Error<Backend, Error<S, W, I>>> for Error<S, W, I> {
-    fn from(error: signal::Error<Backend, Error<S, W, I>>) -> Self {
+impl<S, W, I, C> From<signal::Error<Backend, Error<S, W, I, C>>> for Error<S, W, I, C> {
+    fn from(error: signal::Error<Backend, Error<S, W, I, C>>) -> Self {
         match error {
             signal::Error::Acquire(error) => Self::failed(Cause::Signal(error), None, Vec::new()),
             signal::Error::AcquireRelease { acquire, release } => {

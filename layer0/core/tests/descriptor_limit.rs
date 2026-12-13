@@ -1,30 +1,20 @@
-pub mod common;
-
-use dope_core::driver::settings::Config;
-
-use crate::common::rt::profile;
+use dope_core::{
+    Backend, Errno,
+    driver::{Seed, life::domain, result::Refused, settings::Config},
+    executor::Error,
+};
+use dope_test::{harness::Native as _, setup::profile};
 
 #[test]
 fn reports_descriptor_limit() {
-    use dope_core::{
-        Errno,
-        driver::{Seed, life::domain, result::Refused},
-        executor::Error,
-    };
-
     let seed = Seed::acquire().expect("seed before descriptor limit");
     let config = Config::for_profile::<profile::Datagram<2, 8>>();
     let mut place = domain::Place::default();
-    let limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: the initialized limit belongs to this isolated test process.
-    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+    Backend::try_exhaust(libc::RLIMIT_NOFILE as u8).expect("descriptor limit");
     let result = domain::Generation::try_seed(config, seed, &mut place);
     assert!(matches!(
         result,
-        Err(Error::Refused(cause @ Refused::Native(_)))
+        Err(Error::Refused(Refused::Native(cause)))
             if format!("{cause:?}").contains(&format!("{:?}", Errno::TOO_MANY_FILES))
     ));
 }

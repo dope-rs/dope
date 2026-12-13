@@ -1,13 +1,14 @@
+use dope_core::executor::root::Runner as _;
 use dope_core::{driver::schedule::clock::Deadline, executor::session::PROPAGATE};
 pub mod common;
-use dope_test::fibers::Reach as _;
+use dope_test::turn::Reach as _;
 
-use std::{cell::Cell, net, rc::Rc, time::Duration};
+use std::{cell::Cell, mem, net, rc::Rc, time::Duration};
 
 use dope_core::{
     driver::{
         result::SubmitError,
-        route::{self, Id, KeyTag, lease},
+        route::{Id, KeyTag, lease},
         schedule,
     },
     io::socket::option,
@@ -19,7 +20,6 @@ use dope_manifold::{app::env::Bundle, timing::Throughput};
 use dope_net::tcp::{StreamConfig, Tcp};
 use dope_test::harness::Executor;
 use dope_test::{
-    fibers,
     harness::{
         GUARD,
         observe::Trace,
@@ -27,6 +27,7 @@ use dope_test::{
         signals::{Gate, LocalGate, Progress as _},
     },
     reclaim::Reports,
+    turn,
 };
 use o3::depot::arena::slab::Vacancy;
 
@@ -64,7 +65,7 @@ fn retained_input_progress() {
         parsed: None,
         closed: Gate::new(),
     };
-    let mut reports = Reports::new(config, [<KeyTag<0> as route::Tag>::ROUTE]);
+    let mut reports = Reports::new(config, [Id::fixed::<0>()]);
     let stream = Executor((), config)
         .try_run(&mut reports, |core, domains, seed| {
             let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>>(
@@ -79,10 +80,7 @@ fn retained_input_progress() {
             PROPAGATE
                 .run(core, host, Duration::from_secs(2), |app| {
                     app.reach(&conn, 1);
-                    let stream = peer
-                        .accept_for(GUARD)
-                        .expect("accept")
-                        .expect("connected peer");
+                    let stream = peer.accept_in(Some(GUARD)).expect("connected peer");
                     stream.write_all(b"x").expect("retained input");
                     app.reach(&burst.resumed.handle(), 1);
                     app.reach(&burst.drained.handle(), 1);
@@ -105,9 +103,8 @@ fn retained_input_progress() {
     );
     assert_eq!(burst.left.get(), 0);
     stream.read_wait(Some(GUARD)).expect("peer read deadline");
-    let mut sent = Vec::new();
-    stream.read_to_end(&mut sent).expect("request drain");
-    assert_eq!(sent, vec![b'x'; 3 * schedule::LIMIT]);
+    let sent = peer::Peer::try_read_all(&stream).expect("request drain");
+    assert_eq!(sent, [b'x'; 3 * schedule::LIMIT]);
 }
 
 #[test]
@@ -200,28 +197,33 @@ fn exhaustion_keeps_timeout() {
             )
             .expect("client session");
             {
-                let engine =
-                    engine::Machine::<_, _, _, Bundle<Tcp, First, Throughput>, _, _>::prepare(
-                        Local::new(Opening(true)),
-                        (ingress, failures::Root, app),
-                        source,
-                        side::Disabled,
-                        (side::Capacities::standard(Capacity::fixed::<{ schedule::LIMIT + 1 }>()), Default::default(), None),
-                        claim,
-                        core.driver(),
-                    )
-                    .expect("connector installation");
+                let engine = engine::Machine::<
+                    engine::Bundle<_, _, _, Bundle<Tcp, First, Throughput>>,
+                >::prepare(
+                    Local::new(Opening(true)),
+                    (ingress, failures::Root, app),
+                    source,
+                    side::Disabled,
+                    (
+                        side::Capacities::standard(Capacity::fixed::<{ schedule::LIMIT + 1 }>()),
+                        Default::default(),
+                        None,
+                    ),
+                    claim,
+                    core.driver(),
+                )
+                .expect("connector installation");
                 let now = core.driver().driver_ref().clock().now();
                 PROPAGATE
                     .run(core, engine, (now.into(), Duration::from_secs(2)), |app| {
-                        app.drive(
+                        app.run_turns(
                             (Deadline::from(now), Duration::from_secs(1)),
                             Until(|| live.handle().hits() == 1),
                         )
                         .expect("primary connected");
                         refill();
                         ready.get().expect("connection wake").wake();
-                        let result = app.drive(
+                        let result = app.run_turns(
                             (
                                 now.clamp_add(Duration::from_millis(20)),
                                 Duration::from_millis(150),
@@ -251,182 +253,105 @@ fn exhaustion_keeps_timeout() {
         },
     );
     audit.assert_idle();
-    let stream = server
-        .accept_for(GUARD)
-        .expect("accept held peer")
-        .expect("connected peer");
+    assert_eof(&server);
+}
+
+fn assert_eof(server: &peer::TcpAcceptor<'_>) {
+    let stream = server.accept_in(Some(GUARD)).expect("accept held peer");
     stream.read_wait(Some(GUARD)).expect("peer read deadline");
     assert_eq!(stream.read(&mut [0]).expect("close held connection"), 0);
 }
 
 #[test]
-fn exhaustion_waits() {
+fn close_controls_redial() {
+    redial::<1>(Mode::Reconnect);
+    redial::<1>(Mode::Permanent);
     for cause in [
-        open::Exhaustion::Submission(SubmitError::from(Vacancy::IdentityExhausted)),
+        open::Exhaustion::Submission(SubmitError::from(Vacancy::NoIdentity)),
         open::Exhaustion::Identity,
     ] {
-        let listener =
-            peer::TcpAcceptor::bind((net::Ipv4Addr::LOCALHOST, 0).into()).expect("listener");
-        let addr = listener.local_addr().expect("listener address");
-        let conn_g = LocalGate::new();
-        let conn = conn_g.handle();
-        let begin_g = LocalGate::new();
-        let step_g = LocalGate::new();
-        let close_g = LocalGate::new();
-        let closed = close_g.handle();
-        let notice_g = LocalGate::new();
-        let notice = notice_g.handle();
-        let events = Trace::<(open::Exhaustion, u32, u32), 2>::new();
-        let audit = Rc::new(Report::default());
-        let setup = Connector::<2>::new(addr, BACKOFF, BACKOFF);
-        let handler = Case {
-            state: Redial {
-                kind: Mode::Exhausted(cause),
-                conn,
-                begun: begin_g.handle(),
-                steps: step_g.handle(),
-                closed,
-                pending: Cell::new(false),
-            },
-            audit: Rc::clone(&audit),
-            exhaustion: (notice, &events),
-        };
-        let (config, layout, catalog) = setup
-            .prepare::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>>()
-            .expect("prepare two live connections");
-        Executor::audit(
-            config,
-            [<KeyTag<0> as route::Tag>::ROUTE],
-            |session, domains, seed| {
-                let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>>(
-                    layout,
-                    catalog,
-                    handler,
-                    session.driver(),
-                    common::route(seed),
-                    domains,
-                )
-                .expect("native preparation");
-                PROPAGATE
-                    .run(session, host, Duration::from_secs(2), |case| {
-                        let mut held = [const { None }; 2];
-                        for (index, slot) in held.iter_mut().enumerate() {
-                            case.reach(&conn, index as u32 + 1);
-                            *slot = Some(
-                                listener
-                                    .accept_for(GUARD)
-                                    .expect("accept")
-                                    .expect("connected peer"),
-                            );
-                        }
-                        case.reach(&closed, 1);
-                        fibers::TEST
-                            .try_pause(case, BACKOFF.saturating_mul(4))
-                            .expect("retain the healthy connection");
-                        assert_eq!((conn.hits(), closed.hits(), notice.hits()), (2, 1, 0));
-
-                        drop(held);
-                        case.reach(&notice, 1);
-                        fibers::TEST
-                            .try_pause(case, BACKOFF.saturating_mul(4))
-                            .expect("observe terminal admission");
-                    })
-                    .expect("application lifecycle")
-            },
-        );
-        assert!(matches!(audit.faults.values().as_deref(), Ok([])));
-        assert_eq!((conn.hits(), closed.hits(), notice.hits()), (2, 2, 1));
-        assert_eq!(
-            &*events.values().expect("exhaustion observation"),
-            &[(cause, 2, 2)]
-        );
-        assert!(listener.try_accept().expect("accept check").is_none());
+        redial::<2>(Mode::Exhausted(cause));
     }
 }
 
-#[test]
-fn close_controls_redial() {
-    for kind in [Mode::Reconnect, Mode::Permanent] {
-        let listener =
-            peer::TcpAcceptor::bind((net::Ipv4Addr::LOCALHOST, 0).into()).expect("listener");
-        let addr = listener.local_addr().expect("listener address");
-        let mut held = [const { None }; 2];
-        let conn_g = LocalGate::new();
-        let conn = conn_g.handle();
-        let begin_g = LocalGate::new();
-        let begun = begin_g.handle();
-        let step_g = LocalGate::new();
-        let steps = step_g.handle();
-        let close_g = LocalGate::new();
-        let closed = close_g.handle();
-        let audit = Rc::new(Report::default());
-
-        let setup = Connector::<1>::new(addr, BACKOFF, BACKOFF);
-        let handler = audit.case(Redial {
+fn redial<const N: usize>(kind: Mode) {
+    let listener = peer::TcpAcceptor::bind((net::Ipv4Addr::LOCALHOST, 0).into()).expect("listener");
+    let addr = listener.local_addr().expect("listener address");
+    let mut held = [None, None];
+    let gates = <[LocalGate; 5]>::default();
+    let [conn, begun, steps, closed, notice] = gates.each_ref().map(LocalGate::handle);
+    let events = Trace::<(open::Exhaustion, u32, u32), 2>::new();
+    let audit = Rc::new(Report::default());
+    let handler = Case {
+        state: Redial {
             kind,
             conn,
             begun,
             steps,
             closed,
             pending: Cell::new(false),
-        });
-        let (config, layout, catalog) = setup
-            .prepare::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>>()
-            .expect("prepare actual client layout");
-
-        Executor::audit(
-            config,
-            [<KeyTag<0> as route::Tag>::ROUTE],
-            |session, domains, seed| {
-                let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>>(
-                    layout,
-                    catalog,
-                    handler,
-                    session.driver(),
-                    common::route(seed),
-                    domains,
-                )
-                .expect("native preparation");
-                PROPAGATE
-                    .run(session, host, Duration::from_secs(2), |case| {
-                        case.reach(&conn, 1);
-                        held[0] = Some(
-                            listener
-                                .accept_for(GUARD)
-                                .expect("accept")
-                                .expect("connected peer"),
-                        );
+        },
+        audit: Rc::clone(&audit),
+        exhaustion: (notice, &events),
+    };
+    let (config, layout, catalog) = Connector::<N>::new(addr, BACKOFF, BACKOFF)
+        .prepare::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>>()
+        .expect("client layout");
+    let expected = if matches!(kind, Mode::Permanent) {
+        1
+    } else {
+        2
+    };
+    let pause = BACKOFF.saturating_mul(4);
+    Executor::audit(config, [Id::fixed::<0>()], |session, domains, seed| {
+        let host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>>(
+            layout,
+            catalog,
+            handler,
+            session.driver(),
+            common::route(seed),
+            domains,
+        )
+        .expect("native preparation");
+        PROPAGATE
+            .run(session, host, Duration::from_secs(2), |case| {
+                for (index, slot) in held.iter_mut().take(expected).enumerate() {
+                    case.reach(&conn, index as u32 + 1);
+                    *slot = Some(listener.accept_in(Some(GUARD)).expect("connected peer"));
+                    if index + 1 == N {
                         case.reach(&closed, 1);
-                        if matches!(kind, Mode::Reconnect) {
-                            case.reach(&conn, 2);
-                            held[1] = Some(
-                                listener
-                                    .accept_for(GUARD)
-                                    .expect("accept")
-                                    .expect("connected peer"),
-                            );
-                        } else {
-                            fibers::TEST
-                                .try_pause(case, BACKOFF.saturating_mul(4))
-                                .expect("runtime pause");
-                        }
-                    })
-                    .expect("application lifecycle")
-            },
+                    }
+                }
+                if !matches!(kind, Mode::Reconnect) {
+                    turn::TEST.try_pause(case, pause).expect("hold peers");
+                }
+                if matches!(kind, Mode::Exhausted(_)) {
+                    assert_eq!((conn.hits(), closed.hits(), notice.hits()), (2, 1, 0));
+                    drop(mem::take(&mut held));
+                    case.reach(&notice, 1);
+                    turn::TEST
+                        .try_pause(case, pause)
+                        .expect("observe terminal admission");
+                }
+            })
+            .expect("application lifecycle")
+    });
+    assert!(listener.try_accept().expect("accept check").is_none());
+    audit.assert_idle();
+    assert_eq!([conn.hits(), closed.hits()], [expected as u32; 2]);
+    if let Mode::Exhausted(cause) = kind {
+        assert_eq!(notice.hits(), 1);
+        assert_eq!(
+            &*events.values().expect("exhaustion observation"),
+            &[(cause, 2, 2)]
         );
-
-        let expected = usize::from(matches!(kind, Mode::Reconnect)) + 1;
-        let accepts = held.iter().flatten().count();
-        assert!(listener.try_accept().expect("accept check").is_none());
-        audit.assert_idle();
-        assert_eq!(conn.hits(), expected as u32);
+    } else {
+        assert_eq!(notice.hits(), 0);
+        assert_eq!(held.iter().flatten().count(), expected);
         assert_eq!(steps.hits(), begun.hits() + 1);
-        assert_eq!(closed.hits(), expected as u32);
-        assert_eq!(accepts, expected);
         if matches!(kind, Mode::Permanent) {
             assert_eq!((begun.hits(), steps.hits()), (1, 2));
         }
-        drop(held);
     }
 }
 
@@ -490,10 +415,5 @@ fn quiesce_before_retire() {
     audit.assert_idle();
     assert_eq!((conn.hits(), quiesced.hits(), retired.hits()), (1, 1, 1));
     assert_eq!(checks.get(), 2);
-    let stream = server
-        .accept_for(GUARD)
-        .expect("accept held peer")
-        .expect("connected peer");
-    stream.read_wait(Some(GUARD)).expect("peer read deadline");
-    assert_eq!(stream.read(&mut [0]).expect("wait for close"), 0);
+    assert_eof(&server);
 }

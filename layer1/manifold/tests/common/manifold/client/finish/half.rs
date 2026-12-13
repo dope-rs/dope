@@ -216,15 +216,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Case<Half> 
         _: &mut Option<conn::Transmit>,
         _: &mut driver::Local<'d>,
     ) {
-        self.state.closed.hit();
-        let conn = self.state.conn.hits();
-        let closed = self.state.closed.hits();
-        if closed > conn {
-            self.audit.faults.record(Finish(Error::Epoch {
-                connected: conn,
-                closed,
-            }));
-        }
+        self.audit.closed(&self.state.conn, &self.state.closed);
     }
 
     fn maintenance(&mut self) -> Option<impl Maintain<'d>> {
@@ -279,7 +271,7 @@ impl client::Input for Half {
         }
         let (source, _, _, pending) = input.parts();
         let Some(count) = NonZero::new(source.as_ref().len()) else {
-            *pending = response::raw::Pending::InputBlocked;
+            *pending = response::Pending::InputBlocked;
             return Ok(false);
         };
         let selected = buffer::raw::Input::from(source)
@@ -294,7 +286,7 @@ impl client::Input for Half {
         if matches!(self.action, Action::Timeout) {
             self.progress.parked.hit();
             drop(selected);
-            *pending = response::raw::Pending::InputBlocked;
+            *pending = response::Pending::InputBlocked;
             return Ok(false);
         }
         selected.commit();

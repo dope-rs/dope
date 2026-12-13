@@ -1,14 +1,10 @@
 use std::{convert::Infallible, num::NonZeroUsize};
 
+use dope_kqueue::reactor::read;
 use dope_sys::{
     Errno,
-    io::{
-        reactor::{complete, read},
-        socket::accept,
-    },
+    io::{reactor::complete, socket::accept},
 };
-
-use crate::common::cancel::Context;
 
 #[derive(Debug)]
 pub struct Event {
@@ -29,7 +25,6 @@ impl complete::Event for Event {
 
 impl read::Complete for Event {
     type Accepted = Infallible;
-    type Buffer = Context;
     type Flow = bool;
 
     const LAST: bool = false;
@@ -37,9 +32,6 @@ impl read::Complete for Event {
 
     fn accepted(_: NonZeroUsize, accepted: Infallible, _: bool) -> Self {
         match accepted {}
-    }
-    fn received(_: NonZeroUsize, buffer: Context, _: bool) -> Self {
-        match buffer {}
     }
     fn rejected(key: NonZeroUsize, cause: accept::Error, more: bool) -> Self {
         Self {

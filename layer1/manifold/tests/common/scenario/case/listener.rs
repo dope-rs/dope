@@ -21,7 +21,10 @@ use {
         },
         network::{
             conn::pool::change,
-            listener::{self, config, handler, native, topology::Layout},
+            listener::{
+                self, config, handler, native,
+                topology::{Bundle, Install, Layout},
+            },
             wire::domain,
         },
     },
@@ -44,8 +47,8 @@ pub struct Listener<
     input: marker::PhantomData<fn() -> I>,
 }
 
-impl<I> Listener<I> {
-    pub fn new<const COUNT: usize>(spec: socket::Config) -> Self {
+impl<I, T: dope_net::Listen<Addr = net::SocketAddr, Prepared = socket::Inet>> Listener<I, T> {
+    pub fn new<const COUNT: usize>(spec: T::ListenerConfig) -> Self {
         let conns = conn::Capacity::fixed::<COUNT>();
         Self {
             config: config::Prepared {
@@ -70,7 +73,7 @@ impl<I> Listener<I> {
         self
     }
 
-    pub fn stream(mut self, stream: tcp::StreamConfig) -> Self {
+    pub fn stream(mut self, stream: T::StreamConfig) -> Self {
         self.config.stream = stream;
         self
     }
@@ -131,12 +134,11 @@ impl<I, T: dope_net::Listen<Prepared: quota::Family>> Listener<I, T> {
     pub fn into_install<'w, ID: Identity, E, W>(
         self,
         wire: W,
-    ) -> listener::Install<'w, ID, E, domain::Local<W, E::Wire>>
+    ) -> Install<'w, ID, E, domain::Local<W, E::Wire>>
     where
         E: env::Spec<Transport = T>,
     {
-        let mut install = listener::Install::new(self.config, domain::Local::new(wire))
-            .with_bound(self.bound)
+        let mut install = Install::select(self.config, domain::Local::new(wire), self.bound)
             .with_timing(self.timing);
         if let Some(life) = self.connection_lifetime {
             install = install.with_life(life);
@@ -152,7 +154,7 @@ impl<I, T: dope_net::Listen<Prepared: quota::Family>> Listener<I, T> {
         driver: &mut driver::Local<'d>,
         seed: region::Seed<'d, ID::Path>,
         domains: &'d mut I::Domains,
-    ) -> Result<listener::Listener<'watch, 'd, 'd, ID, A, E>, creation::Error>
+    ) -> Result<listener::Listener<'watch, 'd, 'd, Bundle<ID, A, E>>, creation::Error>
     where
         E: env::Spec<Transport = T>,
         A: handler::Application<'d, 'd, ID, Input = I, Native = E::Native, Wire = E::Wire>,
@@ -177,7 +179,7 @@ impl<I, T: dope_net::Listen<Prepared: quota::Family>> Listener<I, T> {
                 'app,
                 'env,
                 'd,
-                listener::Listener<'watch, 'd, 'd, KeyTag<0>, A, E>,
+                listener::Listener<'watch, 'd, 'd, Bundle<KeyTag<0>, A, E>>,
                 Reports<1>,
             >,
         ) -> R,
@@ -190,7 +192,8 @@ impl<I, T: dope_net::Listen<Prepared: quota::Family>> Listener<I, T> {
         E::Native: native::Listen<T>,
         I: receive::Resources + receive::Mode<E::Wire>,
         for<'d> domain::Local<W, E::Wire>: change::Prepare<'d, 'd, KeyTag<0>, E::Wire>,
-        for<'watch, 'd> listener::Listener<'watch, 'd, 'd, KeyTag<0>, A, E>: executor::raw::App<'d>,
+        for<'watch, 'd> listener::Listener<'watch, 'd, 'd, Bundle<KeyTag<0>, A, E>>:
+            executor::raw::App<'d>,
     {
         let config = self.settings::<KeyTag<0>, E>().map_err(Failure::Layout)?;
         let mut reports = Reports::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);

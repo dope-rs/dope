@@ -3,15 +3,11 @@ use std::num;
 use dope_sys::{
     Errno,
     io::socket::{Create, Origin, Setup, addr, option},
-    kernel,
 };
 
-use crate::{
-    driver::route::indices::SlotIndex,
-    io::{
-        socket,
-        socket::install::{Operation, adopt, receive, slot},
-    },
+use crate::io::{
+    socket,
+    socket::install::{Operation, adopt, receive, slot},
 };
 
 /// Exact bootstrap failure with typed validation and numeric OS causes.
@@ -29,7 +25,7 @@ pub enum Error {
         operation: Operation,
         fault: crate::Errno,
     },
-    Fixed(<crate::Backend as kernel::Source>::Install<SlotIndex>),
+    Fixed(crate::Update),
 }
 
 impl From<addr::Error> for Error {

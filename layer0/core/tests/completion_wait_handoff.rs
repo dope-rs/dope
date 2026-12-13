@@ -1,5 +1,5 @@
+use common::wake::Ready;
 use dope_core::driver::settings;
-use o3::base::num::Epoch;
 use o3::depot::queue::resident::{
     self, Reject,
     handoff::{Cancel, Grant},
@@ -10,121 +10,63 @@ pub mod common;
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
 
-use dope_core::driver::{
-    route::{KeyTag, indices::SlotIndex},
-    schedule::ready::{
-        Readiness, wake,
-        wake::{Drain, queue},
-    },
+use dope_core::driver::schedule::ready::{
+    Readiness,
+    wake::{Drain, queue},
 };
 use dope_test::alloc::Tracker;
 use dope_test::harness::Executor;
+
+type Registry<'d> = queue::Queue<'d, resident::Fixed<1>, u32, usize>;
 
 #[test]
 fn fifo_cancel_and_alloc() {
     Executor((), settings::Config::default())
         .try_clean(|core, _: &mut (), _| {
-            let driver = core.driver();
-
-            let driver = driver.driver_ref();
-            let targets = driver.targets::<KeyTag<0>>();
-            let target_a = targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch();
-            let target_b = targets
-                .bind(SlotIndex::from(1_u16), Epoch::INITIAL)
-                .dispatch();
-            let target_c = targets
-                .bind(SlotIndex::from(2_u16), Epoch::INITIAL)
-                .dispatch();
-            let slot_a = (driver.ready().make_slot(target_a)).expect("first ready slot");
-            let slot_b = (driver.ready().make_slot(target_b)).expect("second ready slot");
-            let slot_c = (driver.ready().make_slot(target_c)).expect("third ready slot");
-            let registry =
-                (queue::Queue::<_, u32, usize>::try_new(driver, 3, resident::Fixed::<1>))
-                    .expect("handoff registry");
-            let mut first = queue::Grant::new();
-            let mut second = queue::Grant::new();
-            let mut third = queue::Grant::new();
+            let driver = core.driver_ref();
+            let slots = [0, 1, 2].map(|i| Ready::try_slot(driver, i).expect("ready slot"));
+            let registry = Registry::try_new(driver, 3, resident::Fixed).expect("handoff registry");
 
             Tracker::no_alloc(|| {
-                assert!(matches!(
-                    first.try_register::<0>(&registry, &wake::Waker::from(slot_a.target())),
-                    Ok(())
-                ));
-                assert!(matches!(
-                    second.try_register::<0>(&registry, &wake::Waker::from(slot_b.target())),
-                    Ok(())
-                ));
-                assert!(matches!(
-                    third.try_register::<0>(&registry, &wake::Waker::from(slot_c.target())),
-                    Ok(())
-                ));
+                let mut grants = [const { queue::Grant::new() }; 3];
+                for (grant, (_, address)) in grants.iter_mut().zip(&slots) {
+                    grant
+                        .try_register::<0>(&registry, address)
+                        .expect("register");
+                }
+                let [first, second, third] = &mut grants;
                 assert!(matches!(second.cancel(), Cancel::Wake));
 
-                assert!(matches!(registry.offer::<0>(41), queue::Offer::Woke));
-                assert!((first.take_grant()) == (Grant::Ready(41)));
-                assert!(matches!(first.cancel(), Cancel::Empty));
-
-                assert!(matches!(registry.offer::<0>(42), queue::Offer::Woke));
-                assert!((third.take_grant()) == (Grant::Ready(42)));
-                assert!(matches!(third.cancel(), Cancel::Empty));
+                for (grant, value) in [(first, 41), (third, 42)] {
+                    assert!(registry.offer::<0>(value) == queue::Offer::Woke);
+                    assert!(grant.take_grant() == Grant::Ready(value));
+                    assert!(matches!(grant.cancel(), Cancel::Empty));
+                }
+                assert!(registry.is_empty::<0>());
             });
-            assert!(registry.is_empty::<0>());
-
-            assert!(matches!(slot_a.take(), Readiness::Ready));
-            assert!(matches!(slot_b.take(), Readiness::Idle));
-            assert!(matches!(slot_c.take(), Readiness::Ready));
+            assert!(matches!(
+                slots.each_ref().map(|(slot, _)| slot.take()),
+                [Readiness::Ready, Readiness::Idle, Readiness::Ready]
+            ));
             assert!(!driver.ready().has_ready());
-        })
-        .expect("native retirement");
-}
+            drop(registry);
 
-#[test]
-fn foreign_keeps_owner() {
-    Executor((), settings::Config::default())
-        .try_clean(|core, _: &mut (), _| {
-            let driver = core.driver();
+            let [(old_slot, old), (busy, full), (new_slot, next)] = slots;
+            let [original, dst] = [(); 2]
+                .map(|()| Registry::try_new(driver, 1, resident::Fixed).expect("handoff registry"));
+            let [mut wait, mut occupied] = [const { queue::Grant::new() }; 2];
 
-            let driver = driver.driver_ref();
-            let targets = driver.targets::<KeyTag<0>>();
-            let old = targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch();
-            let full = targets
-                .bind(SlotIndex::from(1_u16), Epoch::INITIAL)
-                .dispatch();
-            let next = targets
-                .bind(SlotIndex::from(2_u16), Epoch::INITIAL)
-                .dispatch();
-            let old_slot = (driver.ready().make_slot(old)).expect("original ready slot");
-            let busy = (driver.ready().make_slot(full)).expect("occupied ready slot");
-            let new_slot = (driver.ready().make_slot(next)).expect("replacement ready slot");
-            let original =
-                (queue::Queue::<_, u32, usize>::try_new(driver, 1, resident::Fixed::<1>))
-                    .expect("original handoff registry");
-            let dst = (queue::Queue::<_, u32, usize>::try_new(driver, 1, resident::Fixed::<1>))
-                .expect("dst handoff registry");
-            let mut wait = queue::Grant::new();
-            let mut occupied = queue::Grant::new();
-
+            wait.try_register::<0>(&original, &old).expect("original");
+            occupied.try_register::<0>(&dst, &full).expect("occupied");
             assert!(matches!(
-                wait.try_register::<0>(&original, &wake::Waker::from(old_slot.target())),
-                Ok(())
-            ));
-            assert!(matches!(
-                occupied.try_register::<0>(&dst, &wake::Waker::from(busy.target())),
-                Ok(())
-            ));
-            assert!(matches!(
-                wait.try_register::<0>(&dst, &wake::Waker::from(new_slot.target())),
+                wait.try_register::<0>(&dst, &next),
                 Err(Reject::Active { .. })
             ));
             assert!(matches!(original.offer::<0>(71), queue::Offer::Woke));
-            assert!((wait.take_grant()) == (Grant::Ready(71)));
-            assert!(matches!(wait.cancel(), Cancel::Empty));
+            assert!(wait.take_grant() == Grant::Ready(71));
 
             assert!(matches!(occupied.cancel(), Cancel::Wake));
-            assert!(matches!(
-                wait.try_register::<0>(&dst, &wake::Waker::from(new_slot.target())),
-                Ok(())
-            ));
+            wait.try_register::<0>(&dst, &next).expect("released");
             assert!(matches!(dst.offer::<0>(72), queue::Offer::Woke));
             assert!(matches!(wait.cancel(), Cancel::Grant(72)));
 
@@ -142,38 +84,23 @@ fn drain_keeps_grants() {
         .try_clean(|core, _: &mut (), _| {
             let (_, life, schedule) = core.split();
             let turn = schedule.begin();
-            let driver = life.context();
+            let driver = life.driver_ref();
+            let [(slot_a, a), (slot_b, b)] =
+                [0, 1].map(|i| Ready::try_slot(driver, i).expect("ready slot"));
+            let registry = Registry::try_new(driver, 2, resident::Fixed).expect("handoff registry");
+            let [mut first, mut second] = [const { queue::Grant::new() }; 2];
 
-            let driver = driver.driver_ref();
-            let targets = driver.targets::<KeyTag<0>>();
-            let target_a = targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch();
-            let target_b = targets
-                .bind(SlotIndex::from(1_u16), Epoch::INITIAL)
-                .dispatch();
-            let slot_a = (driver.ready().make_slot(target_a)).expect("first ready slot");
-            let slot_b = (driver.ready().make_slot(target_b)).expect("second ready slot");
-            let registry =
-                (queue::Queue::<_, u32, usize>::try_new(driver, 2, resident::Fixed::<1>))
-                    .expect("handoff registry");
-            let mut first = queue::Grant::new();
-            let mut second = queue::Grant::new();
-
-            assert!(matches!(
-                first.try_register::<0>(&registry, &wake::Waker::from(slot_a.target())),
-                Ok(())
-            ));
-            assert!(matches!(
-                second.try_register::<0>(&registry, &wake::Waker::from(slot_b.target())),
-                Ok(())
-            ));
+            first.try_register::<0>(&registry, &a).expect("first");
+            second.try_register::<0>(&registry, &b).expect("second");
             assert!(matches!(registry.offer::<0>(73), queue::Offer::Woke));
             registry.begin_drain();
             assert!(matches!(
                 registry.offer::<0>(74),
                 queue::Offer::Draining(74)
             ));
-            assert!((registry.drain_one(turn.turn().app())) == (Drain::Woke));
-            assert!((registry.drain_one(turn.turn().app())) == (Drain::Empty));
+            let work = turn.turn().app();
+            assert!(registry.drain_one(work) == Drain::Woke);
+            assert!(registry.drain_one(work) == Drain::Empty);
             assert!(matches!(first.cancel(), Cancel::Grant(73)));
             assert!(matches!(second.cancel(), Cancel::Empty));
 

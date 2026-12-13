@@ -8,7 +8,7 @@ use crate::client::port::{self, batch::Error};
 
 pub struct Sender<'a, 'd, B, ID: Identity = KeyTag<0>>(pub(super) port::Bound<'a, 'd, B, (), ID>);
 
-impl<'a, 'd, B: data::raw::Payload<'d>, ID: Identity> Sender<'a, 'd, B, ID> {
+impl<'a, 'd, B: data::Payload<'d>, ID: Identity> Sender<'a, 'd, B, ID> {
     /// Read-only admission preflight for an exact atomic batch. This does not
     /// debit credits; callers must perform the actual transaction without
     /// yielding.

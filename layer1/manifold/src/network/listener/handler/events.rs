@@ -31,35 +31,35 @@ impl<A> Select<A> for () {
     }
 }
 
-pub trait Sent<'w, 'd: 'w, ID: Identity, A: Application<'w, 'd, ID>> {
+pub trait Sent<'w, 'd: 'w, ID: Identity, A: Application<'w, 'd, ID>, Loan> {
     type Work;
 
-    fn select(state: &A::Conn) -> Option<Self::Work>;
+    fn select(state: Loan) -> Option<Self::Work>;
 
     fn resume(
         work: Self::Work,
         app: Pin<&mut A>,
-        state: &mut A::Conn,
         ctx: Context<'_, 'w, 'd, ID, A>,
         driver: &mut driver::Local<'d>,
     );
 }
 
-impl<'w, 'd: 'w, ID: Identity, A: Application<'w, 'd, ID>> Sent<'w, 'd, ID, A> for () {
-    type Work = Wake;
+impl<'a, 'w, 'd: 'w, ID: Identity, A: Application<'w, 'd, ID>> Sent<'w, 'd, ID, A, &'a mut A::Conn>
+    for ()
+{
+    type Work = &'a mut A::Conn;
 
-    fn select(_: &A::Conn) -> Option<Self::Work> {
-        A::NOTIFY.then_some(Wake::Sent)
+    fn select(state: &'a mut A::Conn) -> Option<Self::Work> {
+        A::NOTIFY.then_some(state)
     }
 
     fn resume(
-        work: Self::Work,
+        state: Self::Work,
         app: Pin<&mut A>,
-        state: &mut A::Conn,
         ctx: Context<'_, 'w, 'd, ID, A>,
         driver: &mut driver::Local<'d>,
     ) {
-        work.dispatch::<ID, A>(app, state, ctx, driver);
+        Wake::Sent.dispatch::<ID, A>(app, state, ctx, driver);
     }
 }
 

@@ -1,8 +1,10 @@
-use std::{convert::Infallible, net::IpAddr};
+use std::{convert::Infallible, net};
 
 use dope_core::{
+    Backend,
     dope_sys::io::socket::addr,
     driver::route::{Identity, table::conn::Capacity},
+    io::socket,
 };
 use dope_runtime::random;
 use o3::{alloc, base::cell::region};
@@ -14,13 +16,17 @@ use crate::{
         runtime::accept::{
             self, Admission,
             mode::{Lanes, Mode, Multi},
-            sealed::peers::{Absent, Book, Full, Peers},
+            sealed::{
+                Invalid,
+                peers::{Absent, Book, Full, Peers},
+            },
         },
     },
 };
 
 pub struct Plain;
 pub struct Addressed;
+pub struct Local;
 pub struct Dynamic;
 
 type Admitted<'p, 'd, ID, C> = (
@@ -55,35 +61,43 @@ impl<'d, ID: Identity> Limits<'d, ID> {
 
 pub trait Capture: Sized {
     type Demand: handler::Demand;
-    type Peer;
-    type Invalid;
+    type Peer<'p>: Copy;
+    type Invalid: Invalid;
     type Select: Copy;
+    type Output<'d>: Copy + 'd;
     type Book<'d, ID: Identity>: Book<'d, ID>;
-    type Fixed<'d, ID: Identity>: accept::raw::Complete<'d, ID, Self::Peer, Self::Invalid, Select = Self::Select>;
-    type Scratch: accept::raw::Scratch<Self::Select, Self::Peer, Self::Invalid>;
+    type Fixed<'d, ID: Identity>: accept::Complete<'d, ID, Self, Select = Self::Select>;
+    type Scratch: for<'p> accept::Scratch<'p, Select = Self::Select>;
 
-    fn invalid(cause: Self::Invalid) -> addr::Error;
+    fn decode<'p, F>(
+        fd: F,
+        address: <Self::Scratch as accept::Scratch<'p>>::View,
+    ) -> (F, Result<Self::Peer<'p>, Self::Invalid>);
 
-    fn admit<'p, 'd, ID: Identity>(
+    fn admit<'p, 'a: 'p, 'd, ID: Identity>(
         quota: &mut Option<Self::Book<'d, ID>>,
-        peer: &'p Self::Peer,
+        peer: &'p Self::Peer<'a>,
     ) -> Result<Admitted<'p, 'd, ID, Self>, Full>;
 }
 
 impl Capture for Plain {
     type Demand = ();
-    type Peer = ();
+    type Peer<'p> = ();
     type Invalid = Infallible;
     type Select = ();
     type Book<'d, ID: Identity> = Absent;
     type Fixed<'d, ID: Identity> = Multi<'d, ID>;
-    type Scratch = accept::raw::NoPeer;
+    type Output<'d> = ();
+    type Scratch = accept::NoPeer;
 
-    fn invalid(cause: Infallible) -> addr::Error {
-        match cause {}
+    fn decode<'p, F>(
+        fd: F,
+        _: <Self::Scratch as accept::Scratch<'p>>::View,
+    ) -> (F, Result<Self::Peer<'p>, Self::Invalid>) {
+        (fd, Ok(()))
     }
 
-    fn admit<'p, 'd, ID: Identity>(
+    fn admit<'p, 'a: 'p, 'd, ID: Identity>(
         quota: &mut Option<Self::Book<'d, ID>>,
         (): &'p (),
     ) -> Result<Admitted<'p, 'd, ID, Self>, Full> {
@@ -94,25 +108,54 @@ impl Capture for Plain {
     }
 }
 
+impl Capture for Local {
+    type Demand = socket::Unix;
+    type Peer<'p> = addr::Peer<'p>;
+    type Invalid = addr::Error;
+    type Select = ();
+    type Book<'d, ID: Identity> = Absent;
+    type Fixed<'d, ID: Identity> = Lanes<'d, ID>;
+    type Output<'d> = addr::Storage;
+    type Scratch = addr::Storage;
+
+    fn decode<'p, F>(
+        fd: F,
+        address: <Self::Scratch as accept::Scratch<'p>>::View,
+    ) -> (F, Result<Self::Peer<'p>, Self::Invalid>) {
+        (fd, address.unix::<Backend>())
+    }
+
+    fn admit<'p, 'a: 'p, 'd, ID: Identity>(
+        _: &mut Option<Absent>,
+        peer: &'p addr::Peer<'a>,
+    ) -> Result<Admitted<'p, 'd, ID, Self>, Full> {
+        Ok((None, *peer))
+    }
+}
+
 impl Capture for Addressed {
-    type Demand = IpAddr;
-    type Peer = IpAddr;
+    type Demand = net::SocketAddr;
+    type Peer<'p> = net::SocketAddr;
     type Invalid = addr::Error;
     type Select = ();
     type Book<'d, ID: Identity> = Peers<'d, ID>;
     type Fixed<'d, ID: Identity> = Lanes<'d, ID>;
-    type Scratch = accept::raw::ReadIp;
+    type Output<'d> = addr::Storage;
+    type Scratch = addr::Storage;
 
-    fn invalid(cause: addr::Error) -> addr::Error {
-        cause
+    fn decode<'p, F>(
+        fd: F,
+        address: <Self::Scratch as accept::Scratch<'p>>::View,
+    ) -> (F, Result<Self::Peer<'p>, Self::Invalid>) {
+        (fd, address.to_std())
     }
 
-    fn admit<'p, 'd, ID: Identity>(
+    fn admit<'p, 'a: 'p, 'd, ID: Identity>(
         quota: &mut Option<Self::Book<'d, ID>>,
-        peer: &'p IpAddr,
+        peer: &'p net::SocketAddr,
     ) -> Result<Admitted<'p, 'd, ID, Self>, Full> {
         let admit = match quota {
-            Some(peers) => Some(peers.acquire(*peer)?),
+            Some(peers) => Some(peers.acquire(peer.ip())?),
             None => None,
         };
         Ok((admit, peer))
@@ -121,20 +164,28 @@ impl Capture for Addressed {
 
 impl Capture for Dynamic {
     type Demand = ();
-    type Peer = Option<IpAddr>;
+    type Peer<'p> = Option<net::IpAddr>;
     type Invalid = addr::Error;
     type Select = bool;
     type Book<'d, ID: Identity> = Peers<'d, ID>;
     type Fixed<'d, ID: Identity> = Mode<'d, ID>;
-    type Scratch = accept::raw::Chosen;
+    type Output<'d> = addr::Storage;
+    type Scratch = Option<addr::Storage>;
 
-    fn invalid(cause: addr::Error) -> addr::Error {
-        cause
+    fn decode<'p, F>(
+        fd: F,
+        address: <Self::Scratch as accept::Scratch<'p>>::View,
+    ) -> (F, Result<Self::Peer<'p>, Self::Invalid>) {
+        let peer = match address {
+            Some(address) => address.to_std().map(|peer| Some(peer.ip())),
+            None => Ok(None),
+        };
+        (fd, peer)
     }
 
-    fn admit<'p, 'd, ID: Identity>(
+    fn admit<'p, 'a: 'p, 'd, ID: Identity>(
         quota: &mut Option<Self::Book<'d, ID>>,
-        peer: &'p Option<IpAddr>,
+        peer: &'p Option<net::IpAddr>,
     ) -> Result<Admitted<'p, 'd, ID, Self>, Full> {
         match (peer, quota) {
             (Some(ip), Some(peers)) => Ok((Some(peers.acquire(*ip)?), ())),

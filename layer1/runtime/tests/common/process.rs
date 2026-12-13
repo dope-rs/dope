@@ -1,23 +1,9 @@
-use dope_core::dope_sys::io::reactor::event;
-use std::{cell, mem, ops, time};
+use std::{cell, ops, time};
 
-use dope_core::{
-    Backend, Errno,
-    dope_sys::kernel,
-    platform::affinity::{self, Cpu},
-};
+use dope_core::Errno;
 use dope_runtime::process::watch;
-use o3::{base::time::Positive, depot::array::init};
-
-pub struct Report(pub Option<crate::common::Reported>);
-
-impl event::Report for Report {
-    type Event = crate::common::Reported;
-
-    fn report(&mut self, event: crate::common::Reported) {
-        self.0.get_or_insert(event);
-    }
-}
+use dope_test::harness::scenario::Signal;
+use o3::base::time::Positive;
 
 pub struct Watch {
     heartbeat: bool,
@@ -31,13 +17,6 @@ impl Watch {
             pulsed: cell::Cell::new(false),
         }
     }
-
-    pub fn try_term() -> Result<(), Errno> {
-        // SAFETY: the isolated test process owns its installed SIGTERM receiver.
-        let result = unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
-        // SAFETY: kill returns zero or -1 with errno on this thread.
-        unsafe { kernel::raw::Status::new(result).try_zero::<Backend, Errno>() }
-    }
 }
 
 impl watch::Notify for Watch {
@@ -46,7 +25,7 @@ impl watch::Notify for Watch {
 
     fn ready(self) -> Result<Self, Error> {
         if !self.heartbeat {
-            Self::try_term().map_err(Error::Signal)?;
+            Signal::Terminate.try_send().map_err(Error::Signal)?;
         }
         Ok(self)
     }
@@ -63,7 +42,7 @@ impl watch::Heartbeat<Error> for Watch {
 
     fn pulse(&self) -> Result<(), Error> {
         if self.heartbeat && !self.pulsed.replace(true) {
-            Self::try_term().map_err(Error::Signal)?;
+            Signal::Terminate.try_send().map_err(Error::Signal)?;
         }
         Ok(())
     }
@@ -91,34 +70,8 @@ impl watch::Notify for ClosedWatch {
     }
 }
 
-pub trait Cpus: Sized {
-    fn try_current() -> Result<Self, Error>;
-}
-
-impl<const N: usize> Cpus for [Cpu; N] {
-    fn try_current() -> Result<Self, Error> {
-        let mut cpus = Cpu::current().map_err(Error::Discovery)?;
-        let actual = cpus.len();
-        let mut output = mem::MaybeUninit::uninit();
-        let mut guard = init::Guard::<_, N>::new(&mut output);
-        loop {
-            let vacant = match guard.next() {
-                ops::ControlFlow::Break(full) => return Ok(full.into_array()),
-                ops::ControlFlow::Continue(vacant) => vacant,
-            };
-            let cpu = cpus.next().ok_or(Error::Count {
-                actual,
-                required: N,
-            })?;
-            guard = vacant.insert(cpu);
-        }
-    }
-}
-
 #[derive(Debug)]
 pub enum Error {
-    Discovery(affinity::Error),
-    Count { actual: usize, required: usize },
     Ready,
     Signal(Errno),
 }

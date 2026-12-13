@@ -1,6 +1,11 @@
 use std::{cell, marker, mem, time};
 
-use o3::{alloc, base::cell::region, mem::quota};
+use dope_sys::engine::Inputs;
+use o3::{
+    alloc,
+    base::cell::region,
+    mem::{Lease, quota},
+};
 
 use crate::{
     driver,
@@ -66,7 +71,10 @@ impl<'turn, 'd> Turn<'turn, 'd> {
     pub fn next_step<'step>(
         self,
         driver: &'step mut driver::Local<'d>,
-    ) -> Option<crate::control::Step<'step, 'd>> {
+    ) -> Option<crate::control::Step<'step, 'd>>
+    where
+        'turn: 'step,
+    {
         self.coord().take().ok()?;
         Some(crate::control::Step::new(driver))
     }
@@ -124,10 +132,13 @@ pub(in crate::driver) struct State {
 }
 
 impl State {
-    pub(in crate::driver) fn try_new(plan: settings::Plan<'_>) -> Result<Self, alloc::Error> {
+    pub(in crate::driver) fn try_new(
+        plan: settings::Plan<'_>,
+        inputs: impl Inputs,
+    ) -> Result<Self, alloc::Error> {
         Ok(Self {
             owner: storage::Owner::try_new(plan)?,
-            clock: cell::Cell::new(time::Instant::now()),
+            clock: cell::Cell::new(inputs.now()),
         })
     }
 }
@@ -142,20 +153,22 @@ impl<'d> Context<'d> {
     }
 
     pub(in crate::driver) fn clock(self) -> clock::Clock<'d, 'd> {
-        clock::Clock::new(&self.0.shared.context().schedule.clock, self.0.brand)
+        clock::Clock::new(
+            &self.0.shared.context().state().1.schedule.clock,
+            self.0.brand,
+        )
     }
 
     pub(in crate::driver) fn set_turn_now(self, now: time::Instant) {
-        self.0.shared.context().schedule.clock.set(now);
+        self.0.shared.context().state().1.schedule.clock.set(now);
     }
 
     /// Allocates fixed retained-credit storage in this driver generation.
     pub fn try_storage(
         self,
         capacity: conn::Capacity,
-    ) -> Result<credit::Storage<'d>, alloc::Error> {
-        let shared: &'d driver::Shared = self.0.shared.context();
-        let owner = &shared.schedule.owner;
+    ) -> Result<Lease<credit::Storage<'d>>, alloc::Error> {
+        let owner = &self.0.shared.context().state().1.schedule.owner;
         owner.try_storage(capacity, self.0.brand)
     }
 }

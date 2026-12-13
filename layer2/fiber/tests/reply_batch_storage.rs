@@ -1,64 +1,53 @@
-use dope::core::driver::schedule::{clock, ready::Readiness};
+use dope::core::driver::schedule::ready::Readiness;
 use dope::core::driver::settings::Config;
-use dope::core::executor::task::context::Context;
 use dope::manifold::timing::Throughput;
 use dope_fiber::reply::retain::Reservation;
-use dope_fiber::reply::{self, raw::Receiver};
-use dope_fiber::reply::{Work, layout, recv::Accepted, usage};
+use dope_fiber::reply::{Work, layout::Layout, recv::Accepted, usage};
+use dope_fiber::reply::{
+    input::Target,
+    store::{Arena, LaneIndex, Pending, Push},
+};
+use dope_fiber::task::context::Context;
 use dope_test::harness::Executor;
-use dope_test::{fibers::Harness, reclaim::Events};
-use o3::base::cell::{brand, region};
-use std::{num::NonZero, task::Poll, time::Instant};
+use dope_test::turn::Harness;
+use o3::base::cell::region;
+use std::{num::NonZero, ptr, task::Poll};
 
 pub mod common;
 use common::storage::replies::{
-    builds::{SCALAR, Scalar, Span},
-    support::{Cause, Counted, Drops, capacity},
+    builds::{CopyRow, Refuse, SCALAR, Scalar, Span},
+    support::{Cause, Counted, Drops, Setup, capacity},
 };
 
 #[test]
 fn refunds_unpublished() {
-    use dope_fiber::reply::input::Target;
     let bytes = b"sample";
     region::Seed::scope(&mut (), |seed, ()| {
-        let (_, (mut token, mut issue)) = brand::Identity::claim(seed);
-        let layout =
-            layout::Layout::bounded(capacity(1, 1, 1, bytes.len(), 2)).expect("reply layout");
-        let arena = reply::raw::Storage::<Span<'_>, usage::Counted>::try_new(layout, token.proof())
-            .expect("reply storage")
-            .try_arena::<(), ()>()
+        let Setup(mut token, mut issue, seed) = Setup::new(seed);
+        let layout = Layout::bounded(capacity(1, 1, 1, bytes.len(), 2)).expect("layout");
+        let arena = Arena::<Span<'_>, usage::Counted, ()>::try_new(layout, &issue, seed)
             .expect("reply arena");
-        let lane = arena
-            .try_lane(reply::raw::LaneIndex::ZERO)
-            .expect("reply lane");
-        let mut batch = {
-            let reply = Receiver::try_new(lane, &mut token, &mut issue, [Accepted::Complete], ())
+        let lane = arena.try_lane(LaneIndex::ZERO).expect("reply lane");
+        let (mut batch, cutoff) = {
+            let reply = lane
+                .try_register(&mut token, &mut issue, [Accepted::Complete], ((), None))
                 .expect("reply");
-            let mut selected = reply::raw::Push::new(lane, &mut token);
+            let cutoff = lane.cutoff(&token);
+            assert!(!cutoff.is_empty());
+            let mut selected = Push::new(lane, &mut token);
             let Ok(Target::Collected(input)) = selected.input() else {
                 panic!("collected input")
             };
-            let plan = (bytes, NonZero::new(2).expect("two payload items"));
-            let amount = usage::Counted::new(bytes.len() as u32, plan.1);
-            let Ok(held) = input.reserve(amount) else {
-                panic!("collected reservation")
-            };
-            drop(held);
+            let mut plan = Span(bytes, NonZero::new(2).expect("two payload items"));
+            let amount = usage::Footprint::footprint(&plan);
+            assert!(matches!(input.try_record(Refuse(amount)), Ok(Err(()))));
             let Ok(Target::Collected(input)) = selected.input() else {
                 panic!("collected input")
             };
-            assert!(match input.reserve(amount) {
-                Ok(mut held) => {
-                    held.get_mut().write(Span(plan.0));
-                    // SAFETY: this original six-byte plan reserved two logical rows.
-                    unsafe { held.assume_init() };
-                    true
-                }
-                Err(_) => false,
-            });
+            assert!(matches!(input.try_record(&mut plan), Ok(Ok(()))));
             selected.complete();
-            match unsafe { reply.poll_all(&mut token, None) } {
-                Poll::Ready(Ok(batch)) => batch,
+            match Pending::from(reply).poll_all(&mut token, None) {
+                Poll::Ready(Ok(batch)) => (batch, cutoff),
                 _ => panic!("completed batch"),
             }
         };
@@ -67,137 +56,172 @@ fn refunds_unpublished() {
         assert_eq!(batch.usage(), usage);
         {
             let front = batch.front().expect("batch front");
-            assert!(std::ptr::eq(front.as_ref().0.as_slice(), bytes.as_slice()));
+            assert!(lane.saved_cutoff(cutoff, &token).is_empty());
+            assert!(ptr::eq(front.as_ref().0, bytes.as_slice()));
         }
+        let excess = usage::Usage::new(usage::Bytes::new(7), 2);
+        assert!(matches!(
+            Reservation::try_new(lane, excess),
+            Err(usage::Capacity::Unavailable(cause))
+                if cause.into_parts() == (usage::Resource::Bytes, 1, 0)
+        ));
         drop(Reservation::try_new(lane, usage).expect("returned group credit"));
     });
 }
 
 #[test]
-fn retains_terminal() {
-    let mut reports = Events::default();
+fn wakes_by_acceptance() {
+    use o3::buffer::{View, hold, resident, storage::Owned};
+    use o3::mem::rc;
+
     let values = Drops::new();
     let failures = Drops::new();
     Executor((), Config::for_profile::<Throughput>())
-        .try_run(&mut reports, |core, _: &mut (), _| {
-            let (values, failures) = (&values, &failures);
+        .try_clean(|core, domain: &mut resident::Domain, seed| {
+            let data = View::new(b"sample".as_slice());
+            let (seed, funds) = seed.split();
+            let (batches, first) = seed.split();
+            let budget = domain.try_budget(data.len(), funds).expect("budget").any();
+            let mut address = ptr::null();
+            let ready = Harness::try_root(core.driver_ref()).expect("reply wake slot");
+            let (token, issue) = core.driver().regions_mut();
+            let layout = Layout::bounded(capacity(1, 1, 1, data.len(), 1)).expect("layout");
+            let arena = Arena::<
+                Owned<resident::Budget<'_>>,
+                usage::Counted,
+                rc::Error,
+                (),
+                false,
+                1,
+                _,
+            >::try_new(layout, issue, first)
+            .expect("arena");
+            let lane = arena.try_lane(LaneIndex::ZERO).expect("lane");
+            let reply = lane
+                .try_register(token, issue, [Accepted::First], ((), None))
+                .expect("reply");
+            assert!(
+                reply
+                    .poll_stream::<rc::Error>(token, Some(ready.target().into()))
+                    .is_pending()
+            );
+            {
+                let mut push = Push::new(lane, token);
+                let Ok(Target::Single(input)) = push.input() else {
+                    panic!("first input")
+                };
+                let _charge = budget.try_charge(data.len()).expect("occupy budget");
+                assert!(matches!(
+                    input.try_record(CopyRow {
+                        data,
+                        budget,
+                        address: &mut address,
+                    }),
+                    Ok(Err(hold::Error::Resident(resident::AllocError::Budget(error))))
+                        if error.available == 0 && error.requested.get() == data.len()
+                ));
+            }
+            assert!(matches!(ready.take(), Readiness::Idle));
+            assert!(reply.poll_stream::<rc::Error>(token, None).is_pending());
+            let mut push = Push::new(lane, token);
+            let Ok(Target::Single(input)) = push.input() else {
+                panic!("lost first")
+            };
+            assert!(matches!(
+                input.try_record(CopyRow {
+                    data,
+                    budget,
+                    address: &mut address,
+                }),
+                Ok(Ok(()))
+            ));
+            assert!(matches!(ready.take(), Readiness::Ready));
+            assert!(matches!(push.input(), Ok(Target::Discard)));
+            push.complete();
+            assert!(matches!(ready.take(), Readiness::Idle));
+            let Poll::Ready(Ok(mut batch)) = Pending::from(reply).poll_all(token, None) else {
+                panic!("completed batch")
+            };
+            assert_eq!(batch.len().get(), 1);
+            assert_eq!(
+                batch.usage(),
+                usage::Usage::new(usage::Bytes::new(data.len()), 1)
+            );
+            let front = batch.front().expect("row");
+            assert!(ptr::eq(front.as_ref(), address));
+            assert_eq!(front.as_ref().as_ref(), data.as_slice());
+            drop(front);
+            assert_eq!(budget.resident(), 0);
+            drop(batch);
+            drop(arena);
             let (_, context, control) = core.split();
-            let turn = control.begin_at(clock::Sample::new(Instant::now()));
-            let driver = context.context();
-            let ready = Harness::try_root(driver.driver_ref()).expect("reply wake slot");
-            let layout = layout::Layout::bounded(capacity(1, 4, 3, 3 * SCALAR.len(), 3))
-                .expect("reply layout");
-            let arena = reply::raw::Storage::try_new(layout, driver.region_token().proof())
-                .expect("storage")
-                .try_arena::<Counted<'_>, ()>()
-                .expect("reply arena");
-            let lane = arena
-                .try_lane(reply::raw::LaneIndex::ZERO)
-                .expect("reply lane");
-            let batch = {
-                let (token, issue) = driver.regions_mut();
-                let response = Receiver::try_new(lane, token, issue, [Accepted::Complete], ())
+            let turn = control.begin();
+            let mut cx = Context::new(ready.target(), turn.turn().app(), context.context());
+            let wake = cx.completion();
+            let (token, issue) = cx.driver().regions_mut();
+            let layout = Layout::bounded(capacity(1, 4, 3, 3 * SCALAR.len(), 3)).expect("layout");
+            let arena =
+                Arena::<_, _, Counted<'_>>::try_new(layout, issue, batches).expect("reply arena");
+            let lane = arena.try_lane(LaneIndex::ZERO).expect("reply lane");
+            let mut held = None;
+            for failed in [false, true] {
+                let response = lane
+                    .try_register(token, issue, [Accepted::Complete], ((), None))
                     .expect("reply attachment");
-                {
-                    let mut cx = Context::new(ready.target(), turn.turn().app(), &mut *driver);
-                    let wake = cx.completion();
-                    assert!(
-                        unsafe { response.poll_all(cx.region_token(), Some(wake)) }.is_pending()
-                    );
+                let mut terminal = Pending::from(response);
+                assert!(terminal.poll_all(token, Some(wake)).is_pending());
+                assert!(matches!(ready.take(), Readiness::Idle));
+                let row = Scalar {
+                    bytes: SCALAR,
+                    drops: &values,
+                };
+                assert!(Push::new(lane, token).try_push(row).is_ok());
+                assert!(matches!(ready.take(), Readiness::Idle));
+                if failed {
+                    let cause = Counted::from(&Cause::new(17, &failures));
+                    assert!(Push::new(lane, token).try_fail(cause).is_ok());
+                } else {
+                    Push::new(lane, token).complete();
                 }
-                assert!(matches!(ready.take(), Readiness::Idle));
-                assert!(
-                    reply::raw::Push::new(lane, driver.region_token())
-                        .try_push(Scalar {
-                            bytes: SCALAR,
-                            drops: values
-                        })
-                        .is_ok()
-                );
-                assert!(matches!(ready.take(), Readiness::Idle));
-                reply::raw::Push::new(lane, driver.region_token()).complete();
                 assert!(matches!(ready.take(), Readiness::Ready));
-                let mut cx = Context::new(ready.target(), turn.turn().app(), &mut *driver);
-                let wake = cx.completion();
-                let Poll::Ready(result) =
-                    (unsafe { response.poll_all(cx.region_token(), Some(wake)) })
+                let Poll::Ready(result) = terminal.poll_all(token, (!failed).then_some(wake))
                 else {
                     panic!("completed reply")
                 };
-                result
+                if failed {
+                    assert!(matches!(result, Err(error) if error.failure == Some(17)));
+                    continue;
+                }
+                let batch = result
                     .map_err(|error| error.failure)
-                    .expect("completed batch")
-            };
-
-            assert!(matches!(arena.work(), Work::Idle));
-            assert_eq!(batch.iter().next().expect("retained row").bytes, SCALAR);
-            let (token, issue) = driver.regions_mut();
-            {
-                let empty =
-                    Receiver::try_new(lane, token, issue, [Accepted::Complete], ()).expect("empty");
-                reply::raw::Push::new(lane, token).complete();
+                    .expect("completed batch");
+                assert!(matches!(arena.work(), Work::Idle));
+                assert_eq!(batch.iter().next().expect("retained row").bytes, SCALAR);
+                held = Some(batch);
+                let empty = lane
+                    .try_register(token, issue, [Accepted::Complete], ((), None))
+                    .expect("empty");
+                Push::new(lane, token).complete();
                 assert!(matches!(
-                    unsafe { empty.poll_all(token, None) },
+                    Pending::from(empty).poll_all(token, None),
                     Poll::Ready(Ok(batch)) if batch.len().get() == 0
                 ));
             }
-            let error = {
-                let failed = Receiver::try_new(lane, token, issue, [Accepted::Complete], ())
-                    .expect("failed");
-                {
-                    let mut cx = Context::new(ready.target(), turn.turn().app(), &mut *driver);
-                    let wake = cx.completion();
-                    assert!(unsafe { failed.poll_all(cx.region_token(), Some(wake)) }.is_pending());
-                }
-                assert!(
-                    reply::raw::Push::new(lane, driver.region_token())
-                        .try_push(Scalar {
-                            bytes: SCALAR,
-                            drops: values
-                        })
-                        .is_ok()
-                );
-                assert!(matches!(ready.take(), Readiness::Idle));
-                assert!(
-                    reply::raw::Push::new(lane, driver.region_token())
-                        .try_fail(Counted::from(&Cause::new(17, failures)))
-                        .is_ok()
-                );
-                assert!(matches!(ready.take(), Readiness::Ready));
-                match unsafe { failed.poll_all(driver.region_token(), None) } {
-                    Poll::Ready(Err(error)) => error,
-                    _ => panic!("failed reply"),
-                }
-            };
-            assert_eq!(error.failure, Some(17));
-            drop(error);
             assert_eq!(values.count(), 0);
-            drop(batch);
-            let (token, issue) = driver.regions_mut();
-            let ordinary =
-                Receiver::try_new(lane, token, issue, [Accepted::Collected], ()).expect("ordinary");
-            {
-                let mut cx = Context::new(ready.target(), turn.turn().app(), &mut *driver);
-                let wake = cx.completion();
-                assert!(
-                    ordinary
-                        .poll_unit(cx.region_token(), Some(wake))
-                        .is_pending()
-                );
-            }
-            assert!(
-                reply::raw::Push::new(lane, driver.region_token())
-                    .try_push(Scalar {
-                        bytes: SCALAR,
-                        drops: values
-                    })
-                    .is_ok()
-            );
+            drop(held);
+            let ordinary = lane
+                .try_register(token, issue, [Accepted::Collected], ((), None))
+                .expect("ordinary");
+            assert!(ordinary.poll_unit(token, Some(wake)).is_pending());
+            let row = Scalar {
+                bytes: SCALAR,
+                drops: &values,
+            };
+            assert!(Push::new(lane, token).try_push(row).is_ok());
             assert!(matches!(ready.take(), Readiness::Ready));
             ordinary.retire();
         })
         .expect("driver lifecycle");
-    reports.assert_empty();
     assert_eq!((values.count(), failures.count()), (3, 1));
 }
 
@@ -206,28 +230,24 @@ fn drains_visited() {
     for stop in [2, 4] {
         let source = Drops::new();
         region::Seed::scope(&mut (), |seed, ()| {
-            let (_, (mut token, mut issue)) = brand::Identity::claim(seed);
-            let layout = layout::Layout::bounded(capacity(1, 1, 4, 4, 4)).expect("reply layout");
-            let arena = reply::raw::Storage::try_new(layout, token.proof())
-                .expect("reply storage")
-                .try_arena::<Counted<'_>, ()>()
-                .expect("reply arena");
-            let lane = arena
-                .try_lane(reply::raw::LaneIndex::ZERO)
-                .expect("reply lane");
+            let Setup(mut token, mut issue, seed) = Setup::new(seed);
+            let layout = Layout::bounded(capacity(1, 1, 4, 4, 4)).expect("layout");
+            let arena =
+                Arena::<_, _, Counted<'_>>::try_new(layout, &issue, seed).expect("reply arena");
+            let lane = arena.try_lane(LaneIndex::ZERO).expect("reply lane");
             let mut batch = {
-                let reply =
-                    Receiver::try_new(lane, &mut token, &mut issue, [Accepted::Complete], ())
-                        .expect("reply");
+                let reply = lane
+                    .try_register(&mut token, &mut issue, [Accepted::Complete], ((), None))
+                    .expect("reply");
                 for _ in 0..4 {
                     assert!(
-                        reply::raw::Push::new(lane, &mut token)
+                        Push::new(lane, &mut token)
                             .try_push(Counted::mixed(&source))
                             .is_ok()
                     );
                 }
-                reply::raw::Push::new(lane, &mut token).complete();
-                match unsafe { reply.poll_all(&mut token, None) } {
+                Push::new(lane, &mut token).complete();
+                match Pending::from(reply).poll_all(&mut token, None) {
                     Poll::Ready(Ok(batch)) => batch,
                     _ => panic!("completed batch"),
                 }

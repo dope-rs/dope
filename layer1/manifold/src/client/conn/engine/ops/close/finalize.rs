@@ -1,59 +1,69 @@
-use crate::client::AttemptError;
-use crate::client::attempt::Issue as _;
-use dope_core::driver::{self, route::Identity, schedule::clock};
+use dope_core::driver::{self, schedule::clock};
+use std::convert::Infallible;
 
 use crate::{
     client::{
-        app,
-        attempt::{self, mode, queue::mailbox},
-        close, deadline,
+        AttemptError, app,
+        attempt::{
+            self, Issue as _,
+            queue::{mailbox, storage},
+        },
+        close,
+        conn::engine::{Link, Spec, ops::fail::Fail},
+        deadline,
     },
-    network::wire,
     service::{self, discover, sync},
 };
 
-pub(in crate::client) trait Finalize<'w, 'd: 'w, W, ID: Identity + 'd, A, S, T>
-where
-    W: wire::Spec + 'd,
-    A: app::Application<'w, 'd, W, ID>,
-    S: attempt::Control<'d, T, ID>,
-    T: dope_net::Transport,
+type Failure<'w, 'd, P> = <<P as Spec<'w, 'd>>::App as app::Application<
+    'w,
+    'd,
+    <P as Spec<'w, 'd>>::Wire,
+    <P as Spec<'w, 'd>>::Id,
+>>::Failure;
+
+pub(in crate::client) trait Finalize<'w, 'd: 'w, P: Spec<'w, 'd>>:
+    attempt::Control<'d, Link<'w, 'd, P>, P::Id> + Fail<'w, 'd, P, Failure<'w, 'd, P>>
 {
     type Time;
 
     fn prepare(
-        ctrl: &mut S,
-        app: &mut A,
-        owner: attempt::Id<'d, ID>,
+        &mut self,
+        app: &mut P::App,
+        owner: attempt::Id<'d, P::Id>,
         reason: close::Reason,
         driver: &mut driver::Local<'d>,
     ) -> Self::Time;
 
     fn retry(
-        ctrl: &mut S,
-        owner: attempt::Id<'d, ID>,
+        &mut self,
+        owner: attempt::Id<'d, P::Id>,
         reason: close::Reason,
         time: Self::Time,
-    ) -> Result<(), S::Error>;
+    ) -> Result<(), Self::Error>;
+
+    fn report<const RETIRE: bool>(
+        &self,
+        error: Self::Error,
+        app: &mut P::App,
+        driver: &mut driver::Local<'d>,
+    );
 }
 
-impl<'source, 'w, 'd: 'w, W, ID: Identity + 'd, A, T, C, O>
-    Finalize<'w, 'd, W, ID, A, &'source mailbox::Domain<'d, T, C, O, ID>, T> for mode::Local
+impl<'w, 'd: 'w, P: Spec<'w, 'd>, C, O> Finalize<'w, 'd, P>
+    for &mailbox::Domain<'d, Link<'w, 'd, P>, C, O, P::Id>
 where
-    W: wire::Spec + 'd,
-    A: app::Application<'w, 'd, W, ID>
-        + app::Failed<'w, 'd, W, ID, &'source mailbox::Domain<'d, T, C, O, ID>>,
-    T: dope_net::Transport,
+    P::App: app::Failed<'w, 'd, P::Wire, P::Id, Self>,
 {
     type Time = ();
 
     fn prepare(
-        ctrl: &mut &'source mailbox::Domain<'d, T, C, O, ID>,
-        app: &mut A,
-        owner: attempt::Id<'d, ID>,
+        &mut self,
+        app: &mut P::App,
+        owner: attempt::Id<'d, P::Id>,
         reason: close::Reason,
         driver: &mut driver::Local<'d>,
-    ) -> Self::Time {
+    ) {
         let cause = match reason {
             close::Reason::Timeout(deadline::Kind::Connect) => {
                 attempt::ConnectFault::ConnectTimeout
@@ -63,36 +73,45 @@ where
             }
             _ => return,
         };
-        match ctrl.close(owner) {
-            Ok(Some(receipt)) => app.failed(receipt, cause, driver),
+        match self.close(owner) {
+            Ok(Some(receipt)) => app::Failed::failed(app, receipt, cause, driver),
             Ok(None) => {}
-            Err(error) => <AttemptError<'d, ID> as attempt::Report<
-                'w,
-                'd,
-                W,
-                ID,
-                A,
-                &'source mailbox::Domain<'d, T, C, O, ID>,
-            >>::retire(error, ctrl.reported(owner), app, driver),
+            Err(error) => <Self as Finalize<'w, 'd, P>>::report::<true>(self, error, app, driver),
         }
     }
 
     fn retry(
-        ctrl: &mut &'source mailbox::Domain<'d, T, C, O, ID>,
-        owner: attempt::Id<'d, ID>,
+        &mut self,
+        owner: attempt::Id<'d, P::Id>,
         _: close::Reason,
         _: (),
-    ) -> Result<(), AttemptError<'d, ID>> {
-        ctrl.disconnect(owner)
+    ) -> Result<(), AttemptError<'d, P::Id>> {
+        self.disconnect(owner)
+    }
+
+    fn report<const RETIRE: bool>(
+        &self,
+        error: AttemptError<'d, P::Id>,
+        app: &mut P::App,
+        driver: &mut driver::Local<'d>,
+    ) {
+        if RETIRE && storage::is_stale(&error) {
+            return;
+        }
+        let (id, cause) = storage::into_event(error);
+        app::Failed::failed(
+            app,
+            self.reported(id),
+            attempt::ConnectFault::Attempt(cause),
+            driver,
+        );
     }
 }
 
-impl<'w, 'd: 'w, W, ID: Identity + 'd, A, T, R, I, const N: usize, F>
-    Finalize<'w, 'd, W, ID, A, service::Pool<'d, ID, T, R, I, N, F>, T> for mode::Service
+impl<'w, 'd: 'w, P: Spec<'w, 'd>, R, I, const N: usize, F> Finalize<'w, 'd, P>
+    for service::Pool<'d, P::Id, Link<'w, 'd, P>, R, I, N, F>
 where
-    W: wire::Spec + 'd,
-    A: app::Application<'w, 'd, W, ID>,
-    T: dope_net::Transport,
+    Self: Fail<'w, 'd, P, Failure<'w, 'd, P>>,
     R: sync::Policy,
     I: Eq,
     F: discover::Driver<'d>,
@@ -101,9 +120,9 @@ where
     type Time = clock::Clock<'d, 'd>;
 
     fn prepare(
-        _: &mut service::Pool<'d, ID, T, R, I, N, F>,
-        _: &mut A,
-        _: attempt::Id<'d, ID>,
+        &mut self,
+        _: &mut P::App,
+        _: attempt::Id<'d, P::Id>,
         _: close::Reason,
         driver: &mut driver::Local<'d>,
     ) -> Self::Time {
@@ -111,13 +130,21 @@ where
     }
 
     fn retry(
-        ctrl: &mut service::Pool<'d, ID, T, R, I, N, F>,
-        owner: attempt::Id<'d, ID>,
+        &mut self,
+        owner: attempt::Id<'d, P::Id>,
         reason: close::Reason,
         time: Self::Time,
-    ) -> Result<(), <service::Pool<'d, ID, T, R, I, N, F> as attempt::Control<'d, T, ID>>::Error>
-    {
-        ctrl.disconnect(owner, reason, time.now());
+    ) -> Result<(), Infallible> {
+        self.disconnect(owner, reason, time.now());
         Ok(())
+    }
+
+    fn report<const RETIRE: bool>(
+        &self,
+        error: Infallible,
+        _: &mut P::App,
+        _: &mut driver::Local<'d>,
+    ) {
+        match error {}
     }
 }

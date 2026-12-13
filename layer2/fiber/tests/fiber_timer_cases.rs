@@ -1,18 +1,3 @@
-use dope::core::driver::settings::{Config, Schedule, demands::slots::Slots};
-use dope::core::executor::task::time::{
-    budget::{Budget, Elapsed},
-    sleep::{Error, Sleep},
-};
-use dope::core::executor::{
-    session::PROPAGATE,
-    task::{PollFn, Ready, Task},
-};
-use dope::manifold::timing::Throughput;
-use dope_test::harness::Executor;
-use dope_test::harness::scenario;
-
-pub mod common;
-
 use std::{
     convert::Infallible,
     pin::pin,
@@ -20,183 +5,109 @@ use std::{
     time::{Duration, Instant},
 };
 
-use dope::core::executor::task::time::{budget, clock::Clock};
+use dope::{
+    core::{
+        driver::{
+            schedule::clock::timer::delay::Error,
+            settings::{Config, Schedule, demands::slots::Slots},
+        },
+        executor::session::PROPAGATE,
+    },
+    manifold::timing::Throughput,
+};
+use dope_fiber::{
+    session::Drive as _,
+    task::{
+        PollFn, Ready, Task,
+        time::{
+            budget::{self, Budget, Elapsed},
+            clock::Clock,
+            sleep::Sleep,
+        },
+    },
+};
+use dope_test::harness::{Executor, scenario::TIMEOUT};
+
+pub mod common;
 
 #[test]
-fn rejects_long_sleep() {
-    Executor((), {
-        let config = Config::for_profile::<Throughput>();
-        config.set_schedule(Schedule::fixed::<0, 0>().resolve(Schedule::new(
-            config.schedule().ready(),
-            Slots::fixed::<1>(),
-        )))
-    })
-    .try_clean::<()>(|session, (), _| {
-        let timer = session.driver_ref().timer();
-        assert!(
-            matches!(
+fn timer_budget() {
+    const SECOND: Duration = Duration::from_secs(1);
+    const MINUTE: Duration = Duration::from_secs(60);
+    let config = Config::for_profile::<Throughput>();
+    let schedule = Schedule::new(config.schedule().ready(), Slots::fixed::<1>());
+    Executor((), config.set_schedule(Schedule::fixed::<0, 0>().resolve(schedule)))
+        .try_clean::<()>(|session, (), _| {
+            let timer = session.driver_ref().timer();
+            assert!(matches!(
                 Sleep::new(timer, Duration::MAX),
-                Err(Error::Duration {
-                    actual: Duration::MAX
-                })
-            ),
-            "an unrepresentable deadline must be rejected"
-        );
-    })
-    .expect("native lifecycle");
-}
-
-#[test]
-fn reuses_timer_slot() {
-    Executor((), {
-        let config = Config::for_profile::<Throughput>();
-        config.set_schedule(Schedule::fixed::<0, 0>().resolve(Schedule::new(
-            config.schedule().ready(),
-            Slots::fixed::<1>(),
-        )))
-    })
-    .try_clean::<()>(|session, (), _| {
-        let timer = session.driver_ref().timer();
-        let done =
-            PROPAGATE.run(session, (), scenario::TIMEOUT, |app| {
-                app.drive((), dope_fiber::fiber!('_ => async move {
+                Err(Error::Duration { actual: Duration::MAX })
+            ));
+            let root = dope_fiber::fiber!('_ => async move {
                 let started = Clock::now().await;
-                {
-                    let first = Budget::try_new(
-                        timer,
-                        started,
-                        Duration::from_secs(1),
-                    );
-                    assert!(first.is_ok(), "reserve the only timer slot");
-                    assert!(matches!(
-                        Budget::try_new(timer, started, Duration::from_secs(1)),
-                        Err(budget::Error::Capacity(_))
-                    ));
-                    assert!(matches!(
-                        Budget::try_new(timer, started, Duration::MAX),
-                        Err(budget::Error::Range(_))
-                    ));
-                }
+                let first = Budget::try_new(timer, started, SECOND).expect("reserve timer");
+                assert!(matches!(
+                    Budget::try_new(timer, started, SECOND),
+                    Err(budget::Error::Capacity(_))
+                ));
+                assert!(matches!(
+                    Budget::try_new(timer, started, Duration::MAX),
+                    Err(budget::Error::Range(_))
+                ));
+                drop(first);
 
-                let mut budget = (Budget::try_new(
-                    timer,
-                    started,
-                    Duration::from_secs(60),
-                )).expect("reuse the released timer slot");
+                let mut budget = Budget::try_new(timer, started, MINUTE).expect("reuse timer");
                 drop(budget.sleep(Duration::ZERO));
-                let first = budget.timeout(Ready::new(1_u8)).await;
-                assert!(matches!(first, Ok(1)));
+                assert_eq!(budget.timeout(Ready::new(1_u8)).await, Ok(1));
                 PollFn::new(|context| {
                     let pending = budget.timeout(PollFn::new(|_| Poll::<Infallible>::Pending));
                     let mut task = pin!(Task::new(pending));
                     assert!(context.poll(task.as_mut()).is_pending());
                     assert!(timer.earliest().is_some());
                     Poll::Ready(())
-                })
-                .await;
+                }).await;
                 assert!(timer.earliest().is_none());
                 let created = Clock::now().await;
-                let delay = Duration::from_secs(1);
-                let second = budget.timeout_for(delay, PollFn::new(|context| {
+                let second = budget.timeout_for(SECOND, PollFn::new(|context| {
                     let now = context.driver().driver_ref().clock().now();
-                    assert_eq!(timer.earliest(), Some(now.try_add(delay).expect("deadline")));
+                    assert_eq!(timer.earliest(), Some(now.try_add(SECOND).expect("deadline")));
                     Poll::Ready(2_u8)
                 }));
                 while Clock::now().await == created {
-                    dope_test::fibers::Yield::new().await;
+                    common::poll::Yield::new().await;
                 }
                 assert_eq!(second.await, Ok(2));
-            }))
-            });
-        assert!(matches!(done, Ok(Ok(()))), "application drive and teardown");
-    })
-    .expect("native lifecycle");
-}
+                drop(budget);
 
-#[test]
-fn checks_bound_first() {
-    Executor((), {
-            let config = Config::for_profile::<Throughput>();
-            config.set_schedule(Schedule::fixed::<0, 0>().resolve(Schedule::new(
-                config.schedule().ready(),
-                Slots::fixed::<1>(),
-            )))
-        }).try_clean::<()>(|session, (), _| {
-            let timer = session.driver_ref().timer();
-            let done = PROPAGATE.run(session, (), scenario::TIMEOUT, |app| {
-                app.drive((), dope_fiber::fiber!('_ => async move {
-                    let started = Clock::now().await;
-                    {
-                        let mut budget = (Budget::try_new(timer, started, Duration::ZERO)).expect("reserve timer slot");
-                        assert_eq!(
-                            budget.limit(started, Duration::ZERO).checkpoint().check(),
-                            Err(Elapsed::Budget),
-                        );
-                        assert_eq!(
-                            budget.scope(started, Duration::MAX).checkpoint().check(),
-                            Err(Elapsed::Budget),
-                        );
-                        let expired_timeout = budget.timeout(Ready::new(7_u8)).await;
-                        assert!(matches!(expired_timeout, Err(Elapsed::Budget)));
-                        for duration in [Duration::ZERO, Duration::MAX] {
-                            let expired_sleep = budget.sleep(duration).await;
-                            assert!(matches!(expired_sleep, Err(Elapsed::Budget)));
-                        }
+                let now = Clock::now().await;
+                let mut expired = Budget::try_new(timer, now, Duration::ZERO).expect("zero budget");
+                assert_eq!(expired.limit(now, Duration::ZERO).checkpoint().check(), Err(Elapsed::Budget));
+                assert_eq!(expired.scope(now, Duration::MAX).checkpoint().check(), Err(Elapsed::Budget));
+                assert_eq!(expired.timeout(Ready::new(7_u8)).await, Err(Elapsed::Budget));
+                for delay in [Duration::ZERO, Duration::MAX] {
+                    assert_eq!(expired.sleep(delay).await, Err(Elapsed::Budget));
+                }
+                drop(expired);
+
+                let mut live = Budget::try_new(timer, Clock::now().await, SECOND).expect("live budget");
+                {
+                    let mut scope = live.limit(Clock::now().await, Duration::ZERO);
+                    let pending = PollFn::new(|_| Poll::<Infallible>::Pending);
+                    assert_eq!(scope.timeout(pending).await, Err(Elapsed::Limit));
+                    for delay in [Duration::ZERO, Duration::MAX] {
+                        assert_eq!(scope.sleep(delay).await, Err(Elapsed::Limit));
                     }
+                }
+                assert_eq!(live.timeout(Ready::new(9_u8)).await, Ok(9));
+                assert_eq!(live.timeout_for(Duration::MAX, Ready::new(10_u8)).await, Ok(10));
+                assert_eq!(live.sleep(Duration::ZERO).await, Ok(()));
+                let pending = PollFn::new(|_| Poll::<Infallible>::Pending);
+                assert_eq!(live.timeout_for(Duration::ZERO, pending).await, Err(Elapsed::Limit));
+                drop(live);
 
-                    let mut budget = (Budget::try_new(
-                        timer,
-                        Clock::now().await,
-                        Duration::from_secs(1),
-                    )).expect("reserve timer slot");
-                    {
-                        let mut limited = budget.limit(Clock::now().await, Duration::ZERO);
-                        let limited_timeout =
-                            limited.timeout(PollFn::new(|_| Poll::<Infallible>::Pending)).await;
-                        assert!(matches!(limited_timeout, Err(Elapsed::Limit)));
-                        for duration in [Duration::ZERO, Duration::MAX] {
-                            let limited_sleep = limited.sleep(duration).await;
-                            assert!(matches!(limited_sleep, Err(Elapsed::Limit)));
-                        }
-                    }
-                    let active_timeout = budget.timeout(Ready::new(9_u8)).await;
-                    assert!(matches!(active_timeout, Ok(9)));
-                    let unlimited_timeout = budget
-                        .timeout_for(Duration::MAX, Ready::new(10_u8))
-                        .await;
-                    assert!(matches!(unlimited_timeout, Ok(10)));
-                    let active_sleep = budget.sleep(Duration::ZERO).await;
-                    assert!(matches!(active_sleep, Ok(())));
-                    let limited_timeout = budget
-                        .timeout_for(Duration::ZERO, PollFn::new(|_| Poll::<Infallible>::Pending))
-                        .await;
-                    assert!(matches!(limited_timeout, Err(Elapsed::Limit)));
-                }))
-            });
-            assert!(matches!(done, Ok(Ok(()))), "application drive and teardown");
-        })
-        .expect("native lifecycle");
-}
-
-#[test]
-fn checks_ready_child_time() {
-    Executor((), {
-        let config = Config::for_profile::<Throughput>();
-        config.set_schedule(Schedule::fixed::<0, 0>().resolve(Schedule::new(
-            config.schedule().ready(),
-            Slots::fixed::<1>(),
-        )))
-    })
-    .try_clean::<()>(|session, (), _| {
-        let done = PROPAGATE.run(session, (), scenario::TIMEOUT, |app| {
-            app.drive(
-                (),
                 PollFn::new(|context| {
-                    let driver = context.driver();
-                    let now = driver.driver_ref().clock().now();
-                    let timer = driver.driver_ref().timer();
-                    let mut budget = Budget::try_new(timer, now, Duration::from_secs(60))
-                        .expect("reserve the only timer slot");
+                    let now = context.driver().driver_ref().clock().now();
+                    let mut budget = Budget::try_new(timer, now, MINUTE).expect("timer");
                     let mut scope = budget.scope(now, Duration::from_nanos(1));
                     let check = scope.checkpoint();
                     let child = PollFn::new(move |_| {
@@ -205,22 +116,16 @@ fn checks_ready_child_time() {
                             if let Err(elapsed) = check.check() {
                                 break Poll::Ready(Err::<(), _>(elapsed));
                             }
-                            assert!(
-                                started.elapsed() < Duration::from_secs(1),
-                                "deadline check did not expire"
-                            );
+                            assert!(started.elapsed() < SECOND, "deadline check did not expire");
                         }
                     });
                     let mut timeout = pin!(Task::new(scope.timeout(child)));
-                    assert!(matches!(
-                        context.poll(timeout.as_mut()),
-                        Poll::Ready(Ok(Err(Elapsed::Limit)))
-                    ));
+                    assert_eq!(context.poll(timeout.as_mut()), Poll::Ready(Ok(Err(Elapsed::Limit))));
                     Poll::Ready(())
-                }),
-            )
-        });
-        assert!(matches!(done, Ok(Ok(()))), "application drive and teardown");
-    })
-    .expect("native lifecycle");
+                }).await;
+            });
+            let done = PROPAGATE.run(session, (), TIMEOUT, |app| app.drive((), root));
+            assert!(matches!(done, Ok(Ok(()))), "application drive and teardown");
+        })
+        .expect("native lifecycle");
 }

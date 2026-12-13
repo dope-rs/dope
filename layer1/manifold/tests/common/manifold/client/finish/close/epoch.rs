@@ -1,18 +1,17 @@
 use crate::common::manifold::client::Case;
-use dope_manifold::client::app::SendEvents;
 use dope_manifold::network::conn::egress::metadata::Queue;
 
 use dope_core::driver::{self, route::KeyTag};
 use dope_manifold::{
     client::{
-        app::{self, connect::Full, failure::Observed, request, resume},
-        close::{self, LocalOrigin, Reason},
-        conn::{self},
+        app::{self, request},
+        close::{LocalOrigin, Reason},
+        conn,
     },
     network::wire,
 };
 use dope_test::harness::signals::{Gate, Progress as _};
-use o3::{buffer::storage::Shared, mem::slot};
+use o3::buffer::storage::Shared;
 
 use crate::common::manifold::client::{
     self,
@@ -25,7 +24,7 @@ pub struct Epoch<const SHUTDOWN: bool = false> {
     pub(crate) closed: Gate,
 }
 
-impl<'d, const SHUTDOWN: bool> app::Prepare<'d, (), Shared> for &mut Case<Epoch<SHUTDOWN>> {
+impl<'d, const SHUTDOWN: bool> app::Prepare<'d, (), Shared> for &Case<Epoch<SHUTDOWN>> {
     fn prepare(self, out: app::Output<'_, 'd, (), Shared>) {
         if !out.queue.is_empty() {
             self.audit.faults.record(Finish(Error::Flush {
@@ -37,69 +36,22 @@ impl<'d, const SHUTDOWN: bool> app::Prepare<'d, (), Shared> for &mut Case<Epoch<
     }
 }
 
-impl<const SHUTDOWN: bool> app::Stop for &mut Case<Epoch<SHUTDOWN>> {
-    fn stop(self) {
+impl<const SHUTDOWN: bool> client::Retire for Case<Epoch<SHUTDOWN>> {
+    type Payload = Shared;
+    type Mode = request::Disabled;
+    const WATCH: bool = SHUTDOWN;
+
+    fn retired(&self, _: &Reason) {
+        self.audit.closed(&self.state.conn, &self.state.closed);
+    }
+
+    fn shutdown(&self) -> Option<client::Error> {
         let conn = self.state.conn.hits();
         let closed = self.state.closed.hits();
-        if conn != CONNECTIONS as u32 || closed != 0 {
-            self.audit.faults.record(Finish(Error::Shutdown {
-                connected: conn,
-                closed,
-            }));
-        }
-    }
-}
-
-impl<'w, 'd: 'w, W: wire::Spec + 'd, const SHUTDOWN: bool> app::Application<'w, 'd, W>
-    for Case<Epoch<SHUTDOWN>>
-{
-    type ConnState = ();
-    type Continuation = resume::Retained;
-    type Connect = Full;
-    type Failure = Observed;
-    type Send = Shared;
-    type Requests = request::Disabled;
-
-    fn output(&mut self) -> Option<impl app::Prepare<'d, Self::ConnState, Self::Send>> {
-        Some(self)
-    }
-
-    fn send_events(&mut self) -> Option<impl SendEvents<'d, Self::Send>> {
-        Some(self.audit.send_counts::<true>())
-    }
-
-    fn io_fail(
-        &mut self,
-        error: dope_core::Errno,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &mut (),
-        _: &impl close::Request,
-        _: &mut driver::Local<'d>,
-    ) {
-        self.audit.faults.record(client::Error::Receive(error));
-    }
-
-    fn disconnect(
-        &mut self,
-        _: conn::Retired<'d, KeyTag<0>, Self>,
-        _: slot::Occupied<'_, impl AsMut<Self::ConnState>>,
-        _: &Reason,
-        _: &mut Option<conn::Transmit>,
-        _: &mut driver::Local<'d>,
-    ) {
-        self.state.closed.hit();
-        let conn = self.state.conn.hits();
-        let closed = self.state.closed.hits();
-        if closed > conn {
-            self.audit.faults.record(Finish(Error::Epoch {
-                connected: conn,
-                closed,
-            }));
-        }
-    }
-
-    fn stopping(&mut self) -> Option<impl app::Stop> {
-        SHUTDOWN.then_some(self)
+        (conn != CONNECTIONS as u32 || closed != 0).then_some(Finish(Error::Shutdown {
+            connected: conn,
+            closed,
+        }))
     }
 }
 

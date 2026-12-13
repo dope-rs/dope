@@ -6,11 +6,11 @@ use crate::io::reactor::{
 /// Native control entries bound to the caller's exact completion tokens.
 pub trait Control {
     type Target: Target;
-    type Owned<T: complete::raw::Token>;
-    type Poll<'a, T: complete::raw::Token>: Poll<'a, T>;
+    type Owned<T: complete::Token>;
+    type Poll<'a, T: complete::Token>: Poll<'a, T>;
 
-    fn nop<T: complete::raw::Token>(complete: T) -> Self::Owned<T>;
-    fn close<T: complete::raw::Token>(slot: Self::Target, complete: T) -> Self::Owned<T>;
+    fn nop<T: complete::Token>(complete: T) -> Self::Owned<T>;
+    fn close<T: complete::Token>(slot: Self::Target, complete: T) -> Self::Owned<T>;
     /// First step of a hard-linked close, suppressing its successful completion.
-    fn shutdown<T: complete::raw::Token>(slot: Self::Target, complete: T) -> Self::Owned<T>;
+    fn shutdown<T: complete::Token>(slot: Self::Target, complete: T) -> Self::Owned<T>;
 }

@@ -1,107 +1,74 @@
-use o3::buffer::segments::scatter;
-use o3::buffer::storage;
-use std::{mem, pin};
+use crate::network::listener::sealed::Arena;
+use crate::network::{
+    conn::setup::Native,
+    listener::{self, handler::Disposition, writer::state},
+    wire::{
+        self,
+        send::reclaim::{Completion as _, Proof},
+    },
+};
+use dope_core::{driver::route::Identity, io::socket::msg};
+use dope_net::link::egress::data;
+use o3::base::cell::region;
+use std::{mem, ops::ControlFlow};
 
-use crate::network::listener;
-use dope_core::io::{socket::msg, transfer};
-use dope_net::link::egress::data::position;
-use o3::{base::num::bounded, buffer::resident};
-
+mod flights;
 pub(in crate::network::listener) mod geometry;
-pub(in crate::network::listener) mod raw;
+
+pub(in crate::network) use flights::Submission;
+pub(in crate::network::listener) use flights::{Direct, DirectSlot};
 
 pub(in crate::network::listener) const WRITE_BUF_CAP: usize = 16 * 1024;
 
-/// Byte length proven to fit one listener header owner.
-#[derive(Clone, Copy)]
-#[repr(transparent)]
-pub(in crate::network::listener) struct Len(transfer::Len);
-
-/// A positive length bounded by its fixed header owner.
-#[derive(Clone, Copy)]
-#[repr(transparent)]
-pub(in crate::network::listener) struct NonZero(transfer::NonZero);
-
-impl NonZero {
-    pub(in crate::network::listener) const fn transfer(self) -> transfer::NonZero {
-        self.0
-    }
-}
-
-impl Len {
-    pub(in crate::network::listener) const fn transfer(self) -> transfer::Len {
-        self.0
-    }
-
-    pub(in crate::network::listener) const fn nonempty(self) -> Option<NonZero> {
-        match self.0.nonzero() {
-            Some(len) => Some(NonZero(len)),
+pub(in crate::network::listener) fn complete<'a, 'w, 'd: 'w, ID, W, B, K>(
+    send: &mut state::Send<'d, ID, B, K>,
+    credit: <W::SendStorage<'w> as Proof>::Completed,
+    arena: &'a mut Arena<'d, ID, B, K, impl Native<'d>>,
+    token: &mut region::Token<region::Identity<'d, 1>>,
+) -> Option<(Disposition, Option<listener::Body<'a, B, K>>)>
+where
+    ID: Identity,
+    W: wire::Spec + 'w,
+    B: data::Payload<'d>,
+    K: Copy,
+{
+    let state::State::Direct(direct) = &mut send.state else {
+        return Some((Disposition::Closed, None));
+    };
+    let failure = match &mut direct.progress {
+        Ok(active) => match credit.direct() {
+            Some(bytes) => match active.sent.try_advance(bytes) {
+                Ok(ControlFlow::Continue(())) => return None,
+                Ok(ControlFlow::Break(())) => None,
+                Err(error) => Some(state::exceeded(&active.sent, error)),
+            },
+            None if !active.sent.is_empty() => return None,
             None => None,
-        }
+        },
+        Err(error) => Some(*error),
+    };
+    let kind = if failure.is_some() {
+        Disposition::Closed
+    } else {
+        Disposition::Sent
+    };
+    let result = DirectSlot::release(send, arena, kind, token);
+    if let Some(error) = failure {
+        send.state = state::State::Failed(error);
     }
-}
-
-impl From<bounded::raw::U32<0, { WRITE_BUF_CAP as u32 }>> for Len {
-    fn from(written: bounded::raw::U32<0, { WRITE_BUF_CAP as u32 }>) -> Self {
-        Self(transfer::Len::from(written.widen()))
-    }
-}
-
-/// One address-stable listener response header buffer.
-#[pin_project::pin_project(!Unpin)]
-pub(in crate::network::listener) struct Header {
-    pub(in crate::network::listener) bytes: [mem::MaybeUninit<u8>; WRITE_BUF_CAP],
-}
-
-impl Default for Header {
-    fn default() -> Self {
-        Self {
-            bytes: [mem::MaybeUninit::uninit(); WRITE_BUF_CAP],
-        }
-    }
-}
-
-impl Header {
-    pub(in crate::network::listener) fn as_slice(self: pin::Pin<&Self>) -> &[mem::MaybeUninit<u8>] {
-        &self.get_ref().bytes
-    }
-}
-
-/// Pinned retention for one active direct send.
-#[pin_project::pin_project(!Unpin)]
-pub(crate) struct Flight<B, K, P: position::State> {
-    #[pin]
-    pub(in crate::network::listener) header: Header,
-    pub(in crate::network::listener) source: mem::MaybeUninit<(B, mem::MaybeUninit<K>)>,
-    pub(in crate::network::listener) position: mem::MaybeUninit<P>,
-    pub(in crate::network::listener) message: msg::raw::Storage<{ listener::IOV_CAP }>,
-}
-
-impl<B, K, P: position::State> Default for Flight<B, K, P> {
-    fn default() -> Self {
-        Self {
-            header: Header::default(),
-            source: mem::MaybeUninit::uninit(),
-            position: mem::MaybeUninit::uninit(),
-            message: msg::raw::Storage::default(),
-        }
-    }
+    Some(result)
 }
 
 const _: () = {
+    use crate::network::listener::Prefix;
+    use dope_core::driver::route::KeyTag;
     assert!(
-        mem::size_of::<
-            Flight<storage::Shared<resident::State<'_>>, (), (scatter::raw::Position, ())>,
-        >() == mem::size_of::<Flight<storage::Shared<resident::State<'_>>, (), ()>>()
-            + mem::size_of::<(scatter::raw::Position, ())>()
+        mem::size_of::<listener::Frame>()
+            == WRITE_BUF_CAP
+                + mem::size_of::<usize>()
+                + mem::size_of::<msg::Storage<{ listener::IOV_CAP }>>()
     );
-    assert!(mem::size_of::<Len>() == mem::size_of::<transfer::Len>());
-    assert!(mem::size_of::<NonZero>() == mem::size_of::<Len>());
-    assert!(mem::size_of::<Option<NonZero>>() == mem::size_of::<Len>());
-    assert!(mem::size_of::<Header>() == WRITE_BUF_CAP);
-    assert!(mem::align_of::<Header>() == mem::align_of::<u8>());
-    assert!(mem::size_of::<listener::raw::Lease<Header>>() == mem::size_of::<usize>());
-    assert!(mem::size_of::<Option<listener::raw::Lease<Header>>>() == mem::size_of::<usize>());
-    assert!(mem::size_of::<listener::raw::Owned>() == 2 * mem::size_of::<usize>());
-    assert!(mem::size_of::<Option<listener::raw::Owned>>() == 2 * mem::size_of::<usize>());
+    assert!(mem::size_of::<Prefix<'_, KeyTag<0>>>() == mem::size_of::<usize>());
+    assert!(mem::size_of::<Option<Prefix<'_, KeyTag<0>>>>() == mem::size_of::<usize>());
+    assert!(mem::size_of::<listener::Inline>() == WRITE_BUF_CAP + mem::size_of::<usize>());
 };

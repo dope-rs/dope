@@ -21,11 +21,17 @@ pub struct Cqe<T> {
     marker: marker::PhantomData<fn(T) -> T>,
 }
 
-impl<T> Cqe<T> {
-    pub fn into_parts(self) -> Parts<T, Outcome, Flags>
-    where
-        T: complete::raw::Token,
-    {
+impl<T: complete::Token> Cqe<T> {
+    pub fn new(token: T, outcome: Outcome, flags: Flags) -> Self {
+        Self {
+            user_data: token.encode(),
+            result: outcome.0,
+            flags: flags.0,
+            marker: marker::PhantomData,
+        }
+    }
+
+    pub fn into_parts(self) -> Parts<T, Outcome, Flags> {
         Parts {
             token: T::decode(self.user_data),
             outcome: Outcome::new(self.result),

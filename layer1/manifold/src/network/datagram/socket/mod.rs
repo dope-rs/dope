@@ -1,5 +1,5 @@
-use dope_core::dope_sys::io::reactor::event::{Entry, Item, Report, Retryable, kind::Recv};
-use std::{convert::Infallible, marker::PhantomData, ops::ControlFlow, pin, task::Poll};
+use dope_core::dope_sys::io::reactor::event::{Report, kind::Recv};
+use std::{marker::PhantomData, ops::ControlFlow, pin, task::Poll};
 
 use dope_core::{
     driver::{
@@ -10,6 +10,7 @@ use dope_core::{
         route::{self, Identity},
         schedule::{self, app, ready},
     },
+    io::event::{Entry, Item, Retryable},
     io::{
         datagram::{Decoded, ReceiveError},
         event::{self, Dispatch, Selected, net::Owned},
@@ -17,19 +18,22 @@ use dope_core::{
         transfer::{self, Length as _},
     },
 };
-use o3::{base::cell::region, buffer::storage::provided};
+use o3::{base::cell::region, buffer::storage::provided, depot::queue::resident::fifo};
 
-use crate::network::datagram::{Delivery, Received, Tag, packet};
+use crate::network::datagram::{Received, Tag, packet};
 
 mod drain;
-pub mod raw;
+mod sender;
+mod state;
 mod step;
 
 pub use drain::Drain;
+pub use sender::Sender;
+pub use state::State;
 pub use step::Step;
 
 type Member<'event, 'd, ID, T> =
-    event::Member<'event, 'd, Entry<flight::Complete<'d>, Recv, Item<T>>, PhantomData<ID>>;
+    event::Member<'event, 'd, Entry<'d, Recv, Item<T>>, PhantomData<ID>>;
 
 pub enum Event<'event, 'd, ID: Identity, S = event::Member<'event, 'd, Owned<'d>, PhantomData<ID>>>
 {
@@ -46,35 +50,11 @@ pub struct Receive<'d, ID: Identity> {
 }
 
 pub trait Complete<'event, 'd, ID: Identity>: Sized {
-    fn complete<const EOF: bool>(
-        self,
-        receive: pin::Pin<&mut Receive<'d, ID>>,
-        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) -> Delivery<'event, 'd, ID, Received<'event, 'd, ID::Path>>;
-}
-
-trait Incoming<'event, 'd, ID: Identity>: Sized {
-    fn apply<const EOF: bool, S>(
+    fn apply<S>(
         self,
         receive: pin::Pin<&mut Receive<'d, ID>>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) -> Event<'event, 'd, ID, S>;
-}
-
-impl<'event, 'd, ID: Identity, T: Incoming<'event, 'd, ID>> Complete<'event, 'd, ID> for T {
-    fn complete<const EOF: bool>(
-        self,
-        receive: pin::Pin<&mut Receive<'d, ID>>,
-        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) -> Delivery<'event, 'd, ID, Received<'event, 'd, ID::Path>> {
-        match self.apply::<EOF, Infallible>(receive, driver) {
-            Event::Receive(packet) => ControlFlow::Continue(Some(packet)),
-            Event::Return(flow) => {
-                flow?;
-                ControlFlow::Continue(None)
-            }
-        }
-    }
 }
 
 impl<'d, ID: Identity> Receive<'d, ID> {
@@ -84,12 +64,12 @@ impl<'d, ID: Identity> Receive<'d, ID> {
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) -> Event<'event, 'd, ID> {
         match event.select() {
-            Selected::RecvData(member) => member.apply::<false, _>(self, driver),
-            Selected::RecvEof(member) => member.apply::<true, _>(self, driver),
-            Selected::RecvCancelled(member) => member.apply::<false, _>(self, driver),
-            Selected::RecvExhausted(member) => member.apply::<false, _>(self, driver),
-            Selected::RecvStarved(member) => member.apply::<false, _>(self, driver),
-            Selected::RecvFailed(member) => member.apply::<false, _>(self, driver),
+            Selected::RecvData(member) => member.apply(self, driver),
+            Selected::RecvEof(member) => member.apply(self, driver),
+            Selected::RecvCancelled(member) => member.apply(self, driver),
+            Selected::RecvExhausted(member) => member.apply(self, driver),
+            Selected::RecvStarved(member) => member.apply(self, driver),
+            Selected::RecvFailed(member) => member.apply(self, driver),
             Selected::SendOwned(member) => Event::Send(member),
             other => Event::Return(ControlFlow::Break(other.dispatch())),
         }
@@ -99,7 +79,9 @@ impl<'d, ID: Identity> Receive<'d, ID> {
         target: route::Target<'d, Tag<ID, Recv>>,
         fd: &handles::Datagram<'d>,
     ) -> Self {
-        let ready = fd.ready_handle();
+        use dope_core::io::socket::raw::Endpoint as _;
+
+        let ready = fd.receiver();
         ready.set_target(target.dispatch());
         Self {
             arm: arm::State::new(target),
@@ -149,7 +131,10 @@ impl<'d, ID: Identity> Receive<'d, ID> {
         member: Member<'event, 'd, ID, T>,
         result: Result<transfer::Len, dope_core::Errno>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) -> Event<'event, 'd, ID, S> {
+    ) -> Event<'event, 'd, ID, S>
+    where
+        event::Kind<'d>: From<Entry<'d, Recv, Item<T>>>,
+    {
         let this = self.project();
         let done = member.get();
         let target = done.token();
@@ -200,19 +185,20 @@ impl<'d, ID: Identity> Receive<'d, ID> {
 
     pub fn resume(self: pin::Pin<&mut Self>) {
         let this = self.project();
-        match receive::Registration::try_acquire(*this.ready) {
-            Ok(reg) => match reg.resume() {
-                Ok(Poll::Ready(retry)) => {
-                    if this.retry.is_none() && this.arm.resume() == arm::Resume::Resumed {
-                        *this.retry = Some(retry);
-                    }
+        match receive::Registration::try_acquire(*this.ready).map(receive::Registration::resume) {
+            Ok(Ok(Poll::Ready(retry))) => {
+                if this.retry.is_none() && this.arm.resume() == arm::Resume::Resumed {
+                    *this.retry = Some(retry);
                 }
-                Ok(Poll::Pending) => (),
-                Err(receive::Stale) => {
-                    this.arm.resume();
-                }
-            },
-            Err(receive::Absent) => {
+            }
+            Ok(Ok(Poll::Pending)) => (),
+            Ok(Err(
+                fifo::State::Gone
+                | fifo::State::Waiting
+                | fifo::State::Granted
+                | fifo::State::Stale,
+            ))
+            | Err(receive::Absent) => {
                 this.arm.resume();
             }
         }
@@ -236,10 +222,10 @@ impl<'d, ID: Identity> Receive<'d, ID> {
     }
 }
 
-impl<'event, 'd, ID: Identity> Incoming<'event, 'd, ID>
+impl<'event, 'd, ID: Identity> Complete<'event, 'd, ID>
     for Member<'event, 'd, ID, crate::Received<'d>>
 {
-    fn apply<const EOF: bool, S>(
+    fn apply<S>(
         self,
         receive: pin::Pin<&mut Receive<'d, ID>>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
@@ -268,7 +254,10 @@ impl<'event, 'd, ID: Identity> Incoming<'event, 'd, ID>
             return Event::Receive(match Decoded::decode(buffer.into_inner()) {
                 Decoded::Packet { source, payload } => Ok((
                     source,
-                    packet::Packet::new(payload.bill::<provided::raw::Paid<ID::Path>>()),
+                    provided::raw::Turn::new(
+                        payload.bill::<provided::raw::Paid<ID::Path>>(),
+                        packet::Dispatch(()),
+                    ),
                 )),
                 Decoded::Address { error, .. } => Err(ReceiveError::Address(error)),
                 Decoded::Rejected(failed) => Err(ReceiveError::Rejected(failed.discard())),
@@ -283,10 +272,10 @@ impl<'event, 'd, ID: Identity> Incoming<'event, 'd, ID>
     }
 }
 
-impl<'event, 'd, ID: Identity> Incoming<'event, 'd, ID>
+impl<'event, 'd, ID: Identity> Complete<'event, 'd, ID>
     for Member<'event, 'd, ID, receive::Exhausted<'d>>
 {
-    fn apply<const EOF: bool, S>(
+    fn apply<S>(
         self,
         receive: pin::Pin<&mut Receive<'d, ID>>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
@@ -328,10 +317,10 @@ impl<'event, 'd, ID: Identity> Incoming<'event, 'd, ID>
     }
 }
 
-impl<'event, 'd, ID: Identity> Incoming<'event, 'd, ID>
+impl<'event, 'd, ID: Identity> Complete<'event, 'd, ID>
     for Member<'event, 'd, ID, dope_core::Errno>
 {
-    fn apply<const EOF: bool, S>(
+    fn apply<S>(
         self,
         receive: pin::Pin<&mut Receive<'d, ID>>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
@@ -356,23 +345,22 @@ impl<'event, 'd, ID: Identity> Incoming<'event, 'd, ID>
     }
 }
 
-impl<'event, 'd, ID: Identity> Incoming<'event, 'd, ID> for Member<'event, 'd, ID, ()> {
-    fn apply<const EOF: bool, S>(
+impl<'event, 'd, ID: Identity, const EOF: bool> Complete<'event, 'd, ID>
+    for Member<'event, 'd, ID, event::Stop<EOF>>
+where
+    event::Kind<'d>: From<Entry<'d, Recv, Item<event::Stop<EOF>>>>,
+{
+    fn apply<S>(
         self,
         receive: pin::Pin<&mut Receive<'d, ID>>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) -> Event<'event, 'd, ID, S> {
-        let result = if EOF {
-            Ok(transfer::Len::ZERO)
-        } else {
-            Err(dope_core::Errno::CANCELED)
-        };
-        receive.control(self, result, driver)
+        receive.control(self, event::Stop::<EOF>::RESULT, driver)
     }
 }
 
-impl<'event, 'd, ID: Identity> Incoming<'event, 'd, ID> for Member<'event, 'd, ID, Retryable> {
-    fn apply<const EOF: bool, S>(
+impl<'event, 'd, ID: Identity> Complete<'event, 'd, ID> for Member<'event, 'd, ID, Retryable> {
+    fn apply<S>(
         self,
         receive: pin::Pin<&mut Receive<'d, ID>>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,

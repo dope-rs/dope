@@ -1,16 +1,34 @@
 use dope_manifold::network::conn::egress::metadata::Queue;
 use o3::mem::slot;
-use std::{marker, net};
+use std::{cell::Cell, marker, net, rc::Weak, time::Duration};
 
-use crate::common::manifold::client::{self, connect::dial::empty::Trace};
-use o3::{base::cell::region, buffer::storage::Shared};
+use crate::common::{
+    manifold::{
+        client::{self, connect::dial::empty::Trace},
+        root::Until,
+    },
+    scenario::{
+        case::{
+            self,
+            Failure::{Application, Install},
+        },
+        ports::Loopback,
+    },
+};
+use o3::{
+    base::cell::{region, turn},
+    buffer::storage::Shared,
+};
 
 use dope_core::driver::{
     self,
+    life::Core,
     route::{self, Identity, KeyTag, lease, table::conn::Capacity},
+    schedule::ready::wake,
     settings::{self, claim, errors},
     storage,
 };
+use dope_core::executor::{root::Runner as _, session::PROPAGATE};
 use dope_manifold::{
     app::{
         creation, env,
@@ -31,9 +49,12 @@ use dope_manifold::{
     timing::Throughput,
 };
 use dope_net::{Transport as _, link::egress::Config, tcp};
-use dope_test::harness::observe;
+use dope_test::{
+    harness::{GUARD, observe},
+    reclaim::Events,
+};
 use o3::depot::{
-    arena::slab::{self, key::Parts},
+    arena::slab::{self, Vacancy, key::Parts},
     capacity,
 };
 
@@ -44,7 +65,11 @@ pub enum Failure<'d, ID: Identity> {
 }
 
 type Client<'source, 'w, 'd, ID, N, C, O, E = env::Bundle<tcp::Tcp, wire::Identity, Throughput>> =
-    engine::Machine<'w, 'd, ID, N, &'source mailbox::Domain<'d, tcp::Tcp, C, O, ID>, E>;
+    engine::Machine<
+        'w,
+        'd,
+        engine::Bundle<ID, N, &'source mailbox::Domain<'d, tcp::Tcp, C, O, ID>, E>,
+    >;
 type Started<'source, 'w, 'd, ID, N, E> = (
     Client<'source, 'w, 'd, ID, N, (), (), E>,
     mailbox::Lease<'source, 'd, tcp::Tcp, (), (), ID>,
@@ -164,6 +189,100 @@ pub struct Observe<'a, F> {
 type Receipt<'a, 'source, 'd, C, O, ID = KeyTag<0>> =
     attempt::Completion<'a, 'd, ID, &'source mailbox::Domain<'d, tcp::Tcp, C, O, ID>>;
 
+pub struct Mail<'d, C, O>(marker::PhantomData<(&'d (), C, O)>);
+
+impl<'d, C, O> turn::Family for Mail<'d, C, O> {
+    type Input<'t>
+        = &'t Receipt<'t, 't, 'd, C, O>
+    where
+        Self: 't;
+}
+
+struct Settle<O>(O);
+
+impl<'d, C, O> turn::Step<Mail<'d, C, O>> for Settle<O> {
+    type Output = (
+        attempt::Id<'d>,
+        Result<(C, Option<wake::Address<'d>>), (mailbox::Error<'d>, O)>,
+    );
+
+    fn run<'s, 't: 's>(
+        self,
+        receipt: &'s mut &'t Receipt<'t, 't, 'd, C, O>,
+        _: bool,
+    ) -> Self::Output
+    where
+        Mail<'d, C, O>: 't,
+    {
+        (receipt.id(), receipt.try_settle(self.0))
+    }
+}
+
+pub struct Counted<'a>(pub &'a Cell<usize>);
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() + 1);
+    }
+}
+
+pub struct Pending<'p, 'd> {
+    pub source: Weak<mailbox::Domain<'d, tcp::Tcp, Self, u8>>,
+    pub access: turn::Access<'p, Mail<'d, Self, u8>>,
+    pub count: Counted<'p>,
+}
+
+impl Drop for Pending<'_, '_> {
+    fn drop(&mut self) {
+        assert!(
+            matches!(self.access.step(Settle(7)),
+            Some((id, Err((mailbox::Error::Slot(mailbox::Conflict::Vacant(key)), 7)))) if key == id),
+            "actual reported receipt"
+        );
+        assert!(
+            matches!(self.source.upgrade(), Some(owner)
+            if matches!(owner.try_reserve(), Err(mailbox::Error::Queue(Vacancy::Full)))),
+            "source owns dropping context"
+        );
+    }
+}
+
+pub enum Outcome<'p, 'd> {
+    Previous(Counted<'p>),
+    Rejected {
+        source: Weak<mailbox::Domain<'d, tcp::Tcp, (), Self>>,
+        access: turn::Access<'p, Mail<'d, (), Self>>,
+        previous: &'p Cell<usize>,
+        count: Counted<'p>,
+    },
+    Empty,
+}
+
+impl Drop for Outcome<'_, '_> {
+    fn drop(&mut self) {
+        if let Self::Rejected {
+            source,
+            access,
+            previous,
+            ..
+        } = self
+        {
+            assert!(
+                matches!(access.step(Settle(Self::Empty)),
+                Some((id, Err((mailbox::Error::Slot(mailbox::Conflict::Settled { key, current }), Self::Empty))))
+                if key == id && current == id),
+                "restored settled payload"
+            );
+            assert!(
+                matches!(source.upgrade(), Some(owner)
+                if matches!(owner.try_reserve(), Err(mailbox::Error::Queue(Vacancy::Full)))),
+                "source owns settled outcome"
+            );
+            assert_eq!(previous.get(), 0);
+        }
+    }
+}
+
 type Key = (route::Id, Parts);
 
 #[derive(Debug, PartialEq, Eq)]
@@ -238,25 +357,59 @@ where
     )
 }
 
-impl<'test, F> Observe<'test, F> {
-    pub fn prepare<'source: 'w, 'w, 'd: 'w, C, O>(
+impl<'d, C, O> Mail<'d, C, O> {
+    pub fn try_start<'s>(
+        source: &'s mailbox::Domain<'d, tcp::Tcp, C, O>,
+        context: C,
+    ) -> Result<mailbox::Lease<'s, 'd, tcp::Tcp, C, O>, mailbox::Error<'d>> {
+        Ok(source.try_reserve()?.start(context, Loopback(0).target()))
+    }
+}
+
+impl<F> Observe<'_, F> {
+    pub fn try_run<'source, 'd, C, O>(
+        core: &mut Core<'_, 'd, (), Events>,
+        seed: region::Seed<'d, ((), ())>,
         source: &'source mailbox::Domain<'d, tcp::Tcp, C, O>,
-        trace: &'test Trace,
+        count: usize,
+        timeout: Duration,
         invoke: F,
-        driver: &mut driver::Local<'d>,
-        seed: region::Seed<'d, crate::common::Path>,
-    ) -> Result<Client<'source, 'w, 'd, KeyTag<0>, Self, C, O>, creation::Error>
+    ) -> Result<(), case::Failure<()>>
     where
-        Self: 'w,
         F: for<'receipt> FnMut(Receipt<'receipt, 'source, 'd, C, O>),
     {
-        prepare(
+        let trace = Trace::default();
+        let app = prepare(
             source,
-            Self { invoke, trace },
+            Observe {
+                invoke,
+                trace: &trace,
+            },
             Capacity::fixed::<1>(),
-            driver,
-            seed,
+            core.driver(),
+            crate::common::route(seed),
         )
+        .map_err(Install)?;
+        PROPAGATE
+            .run(core, app, timeout, |app| {
+                let result = app.run_turns(
+                    GUARD,
+                    Until(|| !matches!(trace.failed.values(), Ok(seen) if seen.len() != count)),
+                );
+                assert!(result.is_ok(), "{result:?}");
+            })
+            .map_err(Application)?;
+        let failures = trace.failed.values();
+        assert_eq!(failures.as_deref().map(<[_]>::len), Ok(count));
+        assert!(
+            matches!(&failures, Ok(seen) if seen.iter().all(|cause| matches!(cause, attempt::ConnectFault::Transport(_)))),
+            "{failures:?}"
+        );
+        assert_eq!(trace.connected.get(), 0);
+        assert_eq!(trace.drained.get(), 0);
+        assert_eq!(trace.reason.get(), None);
+        trace.audit.assert_idle();
+        Ok(())
     }
 }
 

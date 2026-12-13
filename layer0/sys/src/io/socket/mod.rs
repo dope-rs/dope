@@ -5,6 +5,10 @@ use std::{
     os::fd::{AsFd, BorrowedFd, OwnedFd},
 };
 
+use o3::{
+    base::num::bounded,
+    buffer::bytes::bounded::{MAX, Value},
+};
 use option::fast;
 
 use crate::{Cloexec, Errno, Nonblock, kernel::errno};
@@ -14,7 +18,9 @@ pub mod addr;
 pub mod gso;
 pub mod msg;
 pub mod option;
-pub mod raw;
+mod sealed;
+
+pub use sealed::{Deferred, Pending, Source};
 pub mod record;
 pub mod route;
 
@@ -151,6 +157,7 @@ impl From<Cloexec> for Failure {
     }
 }
 
+#[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Stream,
@@ -293,16 +300,16 @@ pub trait Socket: errno::Source {
         kind: libc::c_int,
         protocol: libc::c_int,
     ) -> Result<OwnedFd, E> {
-        raw::open::<Self, E>(domain, kind, protocol)
+        sealed::open::<Self, E>(domain, kind, protocol)
     }
 
     fn listen<E: From<Errno>>(file: BorrowedFd<'_>, backlog: libc::c_int) -> Result<(), E> {
-        raw::listen::<Self, E>(file, backlog)
+        sealed::listen::<Self, E>(file, backlog)
     }
 
     /// Half-closes one socket in the requested direction.
     fn shutdown<E: From<Errno>>(file: BorrowedFd<'_>, how: How) -> Result<(), E> {
-        raw::shutdown::<Self, E>(file, how)
+        sealed::shutdown::<Self, E>(file, how)
     }
 
     /// Observes the connected peer into caller-owned native address storage.
@@ -310,7 +317,7 @@ pub trait Socket: errno::Source {
         file: BorrowedFd<'_>,
         address: &mut addr::Storage,
     ) -> Result<(), E> {
-        raw::name::<Self, E, true>(file, address)
+        sealed::name::<Self, E, true>(file, address)
     }
 
     /// Sends one byte string without raising the termination signal.
@@ -330,14 +337,21 @@ pub trait Socket: errno::Source {
         file: BorrowedFd<'_>,
         input: &'a [u8],
     ) -> Result<&'a [u8], E> {
-        raw::send::<Self, E, FLAGS>(file, input, None)
+        sealed::send::<E, FLAGS>(file, input, None)
     }
 
     fn recv<'a, const FLAGS: libc::c_int, E: From<Errno>>(
         file: BorrowedFd<'_>,
         output: &'a mut [u8],
     ) -> Result<&'a mut [u8], E> {
-        raw::recv::<Self, E, FLAGS>(file, output, None)
+        sealed::recv::<E, FLAGS>(file, output, None)
+    }
+
+    fn recv_bounded<E: From<Errno>>(
+        file: BorrowedFd<'_>,
+        output: Value<&mut [u8]>,
+    ) -> Result<bounded::raw::U32<0, { MAX as u32 }>, E> {
+        sealed::recv_bounded::<Self, E>(file, output)
     }
 
     fn recv_now<'a, E: From<Errno>>(
@@ -353,7 +367,7 @@ pub trait Socket: errno::Source {
         input: &'a [u8],
         address: addr::Addr<'_>,
     ) -> Result<&'a [u8], E> {
-        raw::send::<Self, E, { libc::MSG_NOSIGNAL }>(file, input, Some(address))
+        sealed::send::<E, { libc::MSG_NOSIGNAL }>(file, input, Some(address))
     }
 
     /// Receives one datagram and its source into caller-owned storage.
@@ -362,6 +376,6 @@ pub trait Socket: errno::Source {
         output: &'a mut [u8],
         address: &mut addr::Storage,
     ) -> Result<&'a mut [u8], E> {
-        raw::recv::<Self, E, 0>(file, output, Some(address))
+        sealed::recv::<E, 0>(file, output, Some(address))
     }
 }

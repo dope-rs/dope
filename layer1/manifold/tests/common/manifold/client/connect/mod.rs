@@ -4,8 +4,6 @@ use dope_test::harness::observe;
 pub mod dial;
 pub mod open;
 pub mod ports;
-mod rejected;
-pub use rejected::Rejected;
 pub mod resolve;
 
 #[derive(Debug)]

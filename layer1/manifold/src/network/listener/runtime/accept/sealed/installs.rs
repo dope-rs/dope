@@ -1,19 +1,18 @@
-use crate::network::Setup;
-use crate::network::conn::Cause;
+use crate::network::listener::sealed::finish;
 use std::{pin::Pin, task::Poll};
 
-use crate::{
-    app::env,
-    network::{
-        conn::slot::types,
-        listener::{
-            self, conn,
-            handler::{self, failures},
-            native,
-            writer::state,
-        },
-        wire::open::Runtime as _,
+use crate::network::{
+    Owned, Setup,
+    conn::{
+        Cause, setup,
+        slot::types::{self, Access as _},
     },
+    listener::{
+        self, conn,
+        handler::{Application as _, failures},
+        native, topology,
+    },
+    wire::open::Runtime as _,
 };
 use dope_core::{
     dope_sys::io::reactor::{
@@ -28,54 +27,71 @@ use dope_core::{
     },
     io::{event::net::accept::Failure, socket::pending},
 };
-use o3::depot::{arena::slab, capacity};
-
-use crate::network::listener::runtime::accept::{
-    self, capture::Capture, open, sealed::peers::Full,
+use o3::{
+    base::Either,
+    depot::{arena::slab, capacity},
 };
 
-pub(in crate::network::listener::runtime::accept) trait Offer<'d, ID: Identity>:
+use crate::network::listener::runtime::accept::{
+    self,
+    capture::Capture,
+    open,
+    sealed::{Invalid as _, Rejected, WireFailure, peers::Full},
+};
+
+type Placed<'p, 'd, N, B> = slot::Occupied<'p, <N as native::Policy>::Connection<'d>, B>;
+
+pub(in crate::network::listener::runtime::accept) trait Offer<'e, 'd, ID: Identity, C: Capture>:
     Sized
 {
     type Native: native::Policy;
     type Socket: Discard;
-    type Bound<'p>: Discard
+    type Bound<'p, B>: Discard
     where
         'd: 'p;
     type Error;
-    type Peer;
-    type Invalid;
+    type Ready<'p>;
 
-    fn take(
+    fn prepare<'p>(
         self,
-        source: &<Self::Native as accept::raw::Source>::Listener<'d, ID>,
-    ) -> accept::Offered<Self::Socket, Self::Peer, Self::Error, Self::Invalid>;
-
-    fn bind<'p>(
-        socket: Self::Socket,
-        source: &<Self::Native as accept::raw::Source>::Listener<'d, ID>,
-        target: route::Target<'d, ID>,
-        place: slot::Vacant<'p, <Self::Native as native::Policy>::Connection<'d>>,
+        mode: &'p mut <Self::Native as accept::Source>::State<'d, ID, C>,
+        flights: &'p mut accept::Slots<'d, ID, Self::Native, C>,
+        open: bool,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
-    ) -> Result<Self::Bound<'p>, listener::AcceptError>
+    ) -> Result<Self::Ready<'p>, Rejected<'e, 'd, C::Invalid>>;
+
+    fn take<'p>(
+        ready: Self::Ready<'p>,
+        source: &<Self::Native as accept::Source>::Listener<'d, ID>,
+    ) -> accept::Offered<Self::Socket, C::Peer<'p>, Self::Error, C::Invalid>
+    where
+        'e: 'p;
+
+    fn bind<'p, B>(
+        socket: Self::Socket,
+        source: &<Self::Native as accept::Source>::Listener<'d, ID>,
+        target: route::Target<'d, ID>,
+        place: slot::Vacant<'p, <Self::Native as native::Policy>::Connection<'d>, B>,
+        driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
+    ) -> Result<Self::Bound<'p, B>, listener::AcceptError>
     where
         'd: 'p;
 
-    fn tune<'p>(
-        socket: Self::Bound<'p>,
-        source: &<Self::Native as accept::raw::Source>::Listener<'d, ID>,
+    fn tune<'p, B>(
+        socket: Self::Bound<'p, B>,
+        source: &<Self::Native as accept::Source>::Listener<'d, ID>,
         target: route::Target<'d, ID>,
         flights: &flight::raw::Slots<'d, ID>,
         driver: &mut driver::Local<'d>,
-    ) -> accept::Tuned<
-        slot::Occupied<'p, <Self::Native as native::Policy>::Connection<'d>>,
-        Self::Bound<'p>,
-    >
+    ) -> accept::Tuned<Placed<'p, 'd, Self::Native, B>, Self::Bound<'p, B>>
     where
         'd: 'p;
 
-    fn decline(self, _: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>) {
-        drop(self)
+    fn decline(
+        ready: Self::Ready<'_>,
+        _: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
+    ) {
+        drop(ready)
     }
 }
 
@@ -87,65 +103,60 @@ pub(in crate::network::listener::runtime::accept) trait Discard {
     );
 }
 
-pub(in crate::network::listener::runtime::accept) fn install<'w, 'd: 'w, ID, A, E, I>(
-    mut root: Pin<&mut listener::Listener<'_, 'w, 'd, ID, A, E>>,
+pub(in crate::network::listener::runtime::accept) fn install<'e, 'w, 'd: 'w + 'e, P, I>(
+    mut root: Pin<&mut listener::Listener<'_, 'w, 'd, P>>,
     offer: I,
     turn: schedule::Turn<'_, 'd>,
     driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
 ) -> Result<bool, I::Error>
 where
-    ID: Identity + 'd,
-    A: handler::Application<'w, 'd, ID, Native = I::Native>,
-    E: env::Spec<Wire = A::Wire>,
-    A::Peer: handler::For<listener::Socket<E>>,
-    I: Offer<
-            'd,
-            ID,
-            Peer = <listener::Captured<'w, 'd, ID, A, E> as Capture>::Peer,
-            Invalid = <listener::Captured<'w, 'd, ID, A, E> as Capture>::Invalid,
-        >,
+    P: topology::Spec<'w, 'd>,
+    I: Offer<'e, 'd, P::Id, P::Capture, Native = listener::Native<'w, 'd, P>>,
 {
     let cause = 'install: {
         let this = root.as_mut().project();
         let keys = this.owner.pool.keys;
-        let (slab, egress, mut call) = listener::Dispatch::parts(this, turn);
+        let open = this.schedule.is_open();
+        let (slab, egress, mut call) = listener::Dispatch::parts(this, turn.reborrow());
+        let accept = call.accept.as_mut().project();
+        let ready = match offer.prepare(accept.mode, accept.flights, open, driver) {
+            Ok(ready) => ready,
+            Err(rejected) => break 'install Either::Left(rejected),
+        };
         let grant = {
-            let granted = slab.grant(call.writer.pending, call.accept.capacity);
+            let granted = slab.grant(call.writer.pending, *accept.capacity);
             match granted {
                 Ok(grant) => grant,
                 Err(slab::Vacancy::Full) => {
                     drop(granted);
-                    offer.decline(driver);
+                    I::decline(ready, driver);
                     if slab.available() == capacity::Count::EMPTY {
                         call.accept.pause(driver);
                     }
                     return Ok(false);
                 }
-                Err(slab::Vacancy::IdentityExhausted) => {
+                Err(slab::Vacancy::NoIdentity) => {
                     drop(granted);
-                    offer.decline(driver);
-                    break 'install listener::AcceptError::IdentityExhausted;
+                    I::decline(ready, driver);
+                    break 'install Either::Right(listener::AcceptError::IdentityExhausted);
                 }
             }
         };
-        let accept = call.accept.as_mut().project();
         let Some(source) = accept.fd.as_ref() else {
-            offer.decline(driver);
+            I::decline(ready, driver);
             return Ok(false);
         };
-        let (fd, peer) = offer.take(source)?;
+        let (fd, peer) = I::take(ready, source)?;
         let peer = match peer {
             Ok(peer) => peer,
             Err(cause) => {
                 fd.discard(
-                    accept::edge::<ID>(driver.driver_ref(), *accept.capacity),
+                    accept::edge::<P::Id>(driver.driver_ref(), *accept.capacity),
                     driver,
                 );
-                A::WireFailure::open_failed(
+                WireFailure::<'w, 'd, P>::open_failed(
                     call.app,
-                    failures::Open::Peer(
-                        <listener::Captured<'w, 'd, ID, A, E> as Capture>::invalid(cause),
-                    ),
+                    failures::Open::Peer(cause.cause()),
                 );
                 return Ok(true);
             }
@@ -154,26 +165,23 @@ where
             Ok(Some(opened)) => opened,
             Ok(None) => {
                 fd.discard(
-                    accept::edge::<ID>(driver.driver_ref(), *accept.capacity),
+                    accept::edge::<P::Id>(driver.driver_ref(), *accept.capacity),
                     driver,
                 );
                 return Ok(true);
             }
             Err(error) => {
                 fd.discard(
-                    accept::edge::<ID>(driver.driver_ref(), *accept.capacity),
+                    accept::edge::<P::Id>(driver.driver_ref(), *accept.capacity),
                     driver,
                 );
-                A::WireFailure::open_failed(call.app, failures::Open::Wire(error));
+                WireFailure::<'w, 'd, P>::open_failed(call.app, failures::Open::Wire(error));
                 return Ok(true);
             }
         };
-        let mut lease = grant.reserve(keys);
+        let lease = grant.reserve(keys);
         let key = lease.key();
-        let (admit, input) = match <listener::Captured<'w, 'd, ID, A, E> as Capture>::admit::<ID>(
-            accept.quota,
-            &peer,
-        ) {
+        let (admit, input) = match P::Capture::admit::<P::Id>(accept.quota, &peer) {
             Ok(admitted) => admitted,
             Err(Full) => {
                 fd.discard(key.target(), driver);
@@ -182,86 +190,82 @@ where
                 return Ok(true);
             }
         };
-        let (conn, native, fields) = accept::raw::Fields::split(lease.uninit());
-        let fd = match I::bind(fd, source, key.target(), native, driver) {
-            Ok(fd) => fd,
-            Err(cause) => {
-                if let Some(admit) = admit {
-                    call.accept.as_mut().release(admit);
+        let placed = lease.try_place(|row, seed| {
+            let (seed, control) = seed.split();
+            let (seed, state) = seed.split();
+            let (seed, fields) = seed.split();
+            let (head, record, entry) = row.split(seed);
+            let (native, rest, control) = head.split(control);
+            let (conn, permit, state) = record.split(state);
+            let fd = match I::bind(fd, source, key.target(), native, driver) {
+                Ok(fd) => fd,
+                Err(cause) => {
+                    accept::release(accept.quota, admit);
+                    call.runtime.retry(wire, send);
+                    return Err(Some(Either::Right(cause)));
                 }
-                call.runtime.retry(wire, send);
-                break 'install cause;
-            }
-        };
-        let app_conn = match call.app.as_ref().connection(
-            driver.driver_ref().random_seed(),
-            input,
-            call.authority,
-        ) {
-            Ok(value) => conn.insert(value),
-            Err(error) => {
-                if let Some(admit) = admit {
-                    call.accept.as_mut().release(admit);
+            };
+            let app_conn = match call.app.as_ref().connection(
+                driver.driver_ref().random_seed(),
+                input,
+                call.authority,
+            ) {
+                Ok(value) => conn.insert(value),
+                Err(error) => {
+                    accept::release(accept.quota, admit);
+                    fd.discard(key.target(), driver);
+                    call.runtime.retry(wire, send);
+                    return Err(Some(Either::Left(error)));
                 }
-                fd.discard(key.target(), driver);
-                drop(lease);
-                call.runtime.retry(wire, send);
+            };
+            let (setup, outcome) = match I::tune(
+                fd,
+                source,
+                key.target(),
+                call.writer.flights,
+                driver.context(),
+            ) {
+                Ok(tuned) => tuned,
+                Err((fd, error)) => {
+                    accept::release(accept.quota, admit);
+                    fd.discard(key.target(), driver);
+                    call.runtime.retry(wire, send);
+                    driver.accept_error(
+                        key.target().operation::<kind::Accept>().erase_route(),
+                        Failure::Option(error),
+                        Flow::Last,
+                    );
+                    return Err(None);
+                }
+            };
+            let (storage, target, pair) = rest.split(fields);
+            let rest = pair.insert(
+                storage.insert(send),
+                target.insert(types::Fields::new(wire, key)),
+            );
+            let control = control.insert(setup, rest);
+            let state = state.insert(app_conn, permit.insert(admit));
+            Ok((entry.insert(control, state), outcome))
+        });
+        let (mut resident, recv, outcome) = match placed {
+            Ok(placed) => placed,
+            Err(Some(Either::Right(cause))) => break 'install Either::Right(cause),
+            Err(Some(Either::Left(error))) => {
                 failures::Build::rejected(error, call.app);
                 return Ok(true);
             }
+            Err(None) => return Ok(true),
         };
-        let (setup, outcome) = match I::tune(
-            fd,
-            source,
-            key.target(),
-            call.writer.flights,
-            driver.context(),
-        ) {
-            Ok(tuned) => tuned,
-            Err((fd, error)) => {
-                if let Some(admit) = admit {
-                    call.accept.as_mut().release(admit);
-                }
-                fd.discard(key.target(), driver);
-                call.runtime.retry(wire, send);
-                driver.accept_error(
-                    key.target().operation::<kind::Accept>().erase_route(),
-                    Failure::Option(error),
-                    Flow::Last,
-                );
-                drop(app_conn);
-                return Ok(true);
-            }
-        };
-        // SAFETY: the grant selects a row in the same fixed extent as the writer arena.
-        let home = unsafe { call.writer.writes.home(key) };
-        let (output, queue) = egress.lanes.bind_mut(key);
-        *output = conn::Control {
-            send: state::Send::new(home),
-            failure: None,
-        };
-        fields.write(types::Entry::new(
-            (),
-            wire,
-            send,
-            key,
-            conn::State {
-                conn: (),
-                admission: admit,
-            },
-        ));
-        let _ = (app_conn.into_uninit(), setup.into_uninit());
-        // SAFETY: both initialized field owners transfer destruction here; write filled every other field.
-        let (mut resident, recv) = unsafe { lease.publish() };
         if resident.is_full() {
             call.accept.as_mut().pause(driver);
         }
         if let Poll::Ready(result) = outcome {
-            let recv = recv.into();
+            let recv = recv.bind();
+            let (output, queue) = egress.lanes.bind_mut(key);
             match result {
                 Ok(()) => open::finish(resident, recv, &mut call, output, queue, driver),
                 Err(cause) => {
-                    let conn = &mut **resident.get_mut();
+                    let (conn, _) = resident.get_mut();
                     match cause {
                         pending::Cause::Submit(error) => {
                             output.fail(conn::Failure::Submit(error));
@@ -271,7 +275,7 @@ where
                             output.fail(conn::Failure::Option(error));
                         }
                     }
-                    let _ = listener::raw::finish::<false, ID, A>(
+                    let _ = finish::<false, P::Id, P::App>(
                         resident,
                         recv,
                         (true, false),
@@ -285,14 +289,18 @@ where
         }
         return Ok(true);
     };
-    root.as_mut().project().accept.failed(cause);
-    root.seal(driver);
+    match cause {
+        Either::Left(rejected) => super::reject(root, rejected, turn, driver),
+        Either::Right(cause) => {
+            root.as_mut().project().accept.failed(cause);
+            root.seal(driver);
+        }
+    }
     Ok(false)
 }
 
 use failures::Policy as _;
 
-use crate::network::conn::setup;
 use dope_core::io::{fd::handles::Descriptor, socket};
 use o3::mem::slot;
 impl Discard for slot::Occupied<'_, Descriptor<'_>> {
@@ -317,22 +325,22 @@ impl Discard for socket::raw::Accepted {
     }
 }
 
-impl Discard for slot::Occupied<'_, setup::Owned<'_>> {
+impl<B> Discard for slot::Occupied<'_, Owned<'_>, B> {
     fn discard<'d, ID: Identity>(
         self,
         target: route::Target<'d, ID>,
         driver: &mut life::Lifecycle<'d, impl Report<Event = crate::Reported>>,
     ) {
-        if let Err(error) = setup::raw::close(self) {
+        if let Err(error) = setup::close(self) {
             driver.close_error(target, error);
         }
     }
 }
 
-impl Discard
+impl<B> Discard
     for (
         slot::Occupied<'_, Descriptor<'_>>,
-        slot::Vacant<'_, Setup<'_>>,
+        slot::Vacant<'_, Setup<'_>, B>,
     )
 {
     fn discard<'d, ID: Identity>(

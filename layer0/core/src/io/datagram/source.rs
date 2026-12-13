@@ -2,15 +2,15 @@ use std::{borrow::Borrow, net};
 
 use dope_sys::io::socket::{
     gso,
-    msg::source::{self, Source as _},
+    msg::{
+        self,
+        source::{self, Source as _},
+    },
 };
 
 use crate::{
     Backend,
-    io::{
-        datagram::{GsoControl, GsoSegment},
-        socket::msg,
-    },
+    io::datagram::{GsoControl, GsoSegment},
 };
 
 /// A destination and its once-selected source, retained for every datagram.

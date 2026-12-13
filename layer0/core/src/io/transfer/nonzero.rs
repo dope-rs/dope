@@ -1,17 +1,19 @@
 use std::{mem, num};
 
-use o3::{base::num::bounded, buffer::storage::Zero};
+use o3::base::{Zero, num::bounded};
 
 use crate::io::{datagram::payload, transfer};
+
+type Positive = bounded::raw::NonZeroU32<1, { transfer::MAX_BYTES as u32 }>;
 
 /// A positive byte count representable by every backend and completion ABI.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(transparent)]
-pub struct NonZero(num::NonZero<u32>);
+pub struct NonZero(Positive);
 
 impl NonZero {
     pub(super) const fn new(len: transfer::Len) -> Option<Self> {
-        match num::NonZero::new(len.into_raw() as u32) {
+        match len.0.nonzero() {
             Some(len) => Some(Self(len)),
             None => None,
         }
@@ -19,9 +21,9 @@ impl NonZero {
 
     /// Admits one nonzero byte count that fits the transfer ABI bound.
     pub const fn try_new(bytes: usize) -> Option<Self> {
-        match transfer::Len::try_new(bytes) {
-            Ok(len) => Self::new(len),
-            Err(_) => None,
+        match Positive::from_usize(bytes) {
+            Some(count) => Some(Self(count)),
+            None => None,
         }
     }
 
@@ -30,23 +32,24 @@ impl NonZero {
     }
 
     pub const fn from_bound<const MAX: u32>(bytes: bounded::raw::NonZeroU32<1, MAX>) -> Self {
-        const { assert!(MAX as usize <= transfer::MAX_BYTES) };
-        Self(bytes.nonzero())
+        Self(bytes.extend::<0, { transfer::MAX_BYTES as u32 }>())
     }
 
     pub const fn fixed<const BYTES: u32>() -> Self {
-        const { assert!(BYTES > 0 && BYTES <= transfer::MAX_BYTES as u32) };
-        Self(num::NonZero::<u32>::MIN.saturating_add(BYTES - 1))
+        Self(Positive::exact::<BYTES>())
     }
 
     pub const fn fixed_size<const BYTES: usize>() -> Self {
-        const { assert!(BYTES > 0 && BYTES <= transfer::MAX_BYTES) };
-        Self(num::NonZero::<u32>::MIN.saturating_add(BYTES as u32 - 1))
+        Self(Positive::fixed::<BYTES>())
+    }
+
+    pub const fn bound(self) -> Positive {
+        self.0
     }
 
     #[must_use]
     pub const fn into_nonzero(self) -> num::NonZero<u32> {
-        self.0
+        self.0.nonzero()
     }
 
     #[must_use]
@@ -59,11 +62,7 @@ impl NonZero {
         self,
         bytes: transfer::Len,
     ) -> Result<Self, bounded::Overflow<{ transfer::MAX_BYTES as u32 }>> {
-        let actual = self.0.get() as usize + bytes.into_raw();
-        let total = transfer::Len::try_new(actual)?;
-        Ok(Self(
-            num::NonZero::<u32>::MIN.saturating_add(total.into_raw() as u32 - 1),
-        ))
+        Self::try_from(self.widen().saturating_add(bytes.into_raw()))
     }
 }
 
@@ -71,10 +70,7 @@ impl TryFrom<num::NonZero<usize>> for NonZero {
     type Error = bounded::Overflow<{ transfer::MAX_BYTES as u32 }>;
 
     fn try_from(value: num::NonZero<usize>) -> Result<Self, Self::Error> {
-        let total = transfer::Len::try_new(value.get())?;
-        Ok(Self(
-            num::NonZero::<u32>::MIN.saturating_add(total.into_raw() as u32 - 1),
-        ))
+        Ok(Self(Positive::try_usize(value)?))
     }
 }
 
@@ -97,6 +93,6 @@ const _: () = {
 
 impl From<NonZero> for num::NonZero<u32> {
     fn from(bytes: NonZero) -> Self {
-        bytes.0
+        bytes.into_nonzero()
     }
 }

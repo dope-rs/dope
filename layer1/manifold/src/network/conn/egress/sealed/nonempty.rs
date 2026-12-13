@@ -1,14 +1,20 @@
 use crate::network::conn::egress::{Cause, Failure};
 use dope_core::io::transfer;
-use dope_net::link::egress::{Charge, Geometry, Resident, ResidentSize, WireBytes, data, load};
+use dope_net::link::egress::{
+    Charge, Geometry, Resident, ResidentSize, WireBytes, data, data::pair, load,
+};
 use o3::{
+    base::Zero,
     buffer::{
+        pool,
         resident::{self, bound},
-        storage::{self, Shared},
+        segments::scatter,
+        storage::Shared,
+        write::consume,
     },
     mem::{self, Rejected},
 };
-use std::{marker::PhantomData, mem::MaybeUninit, ptr};
+use std::{marker::PhantomData, mem::MaybeUninit};
 
 #[derive(Debug)]
 pub struct NonEmpty<B, G: bound::Bound = bound::Unbounded> {
@@ -20,7 +26,7 @@ pub struct NonEmpty<B, G: bound::Bound = bound::Unbounded> {
 impl<B> NonEmpty<B> {
     pub fn try_new<'d>(value: B) -> Result<Self, Rejected<B, load::Error>>
     where
-        B: data::raw::Payload<'d>,
+        B: data::Payload<'d>,
     {
         match value.extent::<true>().try_geometry() {
             Ok(geometry) => Ok(Self::new(value, geometry)),
@@ -29,12 +35,25 @@ impl<B> NonEmpty<B> {
     }
 }
 
+impl<C: scatter::Member> NonEmpty<pair::Source<C>> {
+    pub fn try_pair<'d>(prefix: pool::Cursor, body: C) -> Result<Self, pair::Rejected<C>>
+    where
+        C::Held: data::Payload<'d>,
+    {
+        let (source, geometry) = pair::Source::try_new(prefix, body)?;
+        Ok(Self::new(source, geometry))
+    }
+}
+
+const _: () =
+    assert!(size_of::<NonEmpty<pair::Source<Shared>>>() == size_of::<pair::Source<Shared>>() + 8);
+
 impl<'a> NonEmpty<&'a [u8]> {
     pub const fn try_slice(bytes: &'a [u8]) -> Result<Self, load::Error> {
         match transfer::Len::try_new(bytes.len()) {
             Ok(len) => match len.nonzero() {
                 Some(wire) => Ok(Self::new(bytes, Geometry::new(wire, Resident::ZERO))),
-                None => Err(load::Error::Empty(storage::Zero)),
+                None => Err(load::Error::Empty(Zero)),
             },
             Err(cause) => Err(load::Error::Transfer(cause)),
         }
@@ -43,6 +62,22 @@ impl<'a> NonEmpty<&'a [u8]> {
     pub const fn fixed<const N: usize>(bytes: &'a [u8; N]) -> Self {
         let wire = transfer::NonZero::fixed_size::<N>();
         Self::new(bytes, Geometry::new(wire, Resident::ZERO))
+    }
+
+    pub const fn borrowed<B>(self) -> NonEmpty<data::Body<'a, B>> {
+        NonEmpty::new(data::Body::Borrowed(self.value), self.geometry)
+    }
+
+    pub fn try_copy(
+        self,
+        pool: &pool::Pool,
+    ) -> Result<Option<NonEmpty<pool::Span>>, consume::Error> {
+        let Some(span) = pool.try_copy_mut(self.value)? else {
+            return Ok(None);
+        };
+        let resident = Resident::new(span.capacity().get());
+        let geometry = Geometry::new(self.geometry.wire(), resident);
+        Ok(Some(NonEmpty::new(span, geometry)))
     }
 }
 
@@ -57,7 +92,7 @@ impl Clone for NonEmpty<&[u8]> {
 impl<B, G: bound::Bound> NonEmpty<B, G> {
     pub fn try_bound<'d>(value: B) -> Result<Self, Rejected<B, Failure>>
     where
-        B: data::raw::Payload<'d>,
+        B: data::Payload<'d>,
     {
         let charge = value.extent::<true>();
         if let bound::Limit::AtMost(maximum, _) = G::LIMIT
@@ -96,6 +131,22 @@ impl<B, G: bound::Bound> NonEmpty<B, G> {
     pub const fn as_inner(&self) -> &B {
         &self.value
     }
+
+    pub fn owned<'d>(self) -> NonEmpty<data::Body<'d, B>, G> {
+        NonEmpty::new(data::Body::Owned(self.value), self.geometry)
+    }
+
+    pub fn with_return<R: mem::Return<Item = B>>(self, sink: R) -> NonEmpty<data::Frame<R>, G> {
+        NonEmpty::new(data::Frame::new(self.value, sink), self.geometry)
+    }
+
+    pub fn convert<T>(self) -> NonEmpty<T, G>
+    where
+        B: mem::raw::Convert<T>,
+    {
+        NonEmpty::new(mem::raw::Convert::<T>::into(self.value), self.geometry)
+    }
+
     pub fn into_inner(self) -> B {
         self.value
     }
@@ -110,30 +161,8 @@ impl<'d, G: bound::Bound> NonEmpty<Shared<resident::State<'d>>, G> {
     }
 }
 
-// SAFETY: Convert preserves the same owner, range, resident capacity, and lifetimes.
-// The admitted length, resident charge, and static bound remain unchanged.
-unsafe impl<B, T, G: bound::Bound> mem::raw::Convert<NonEmpty<T, G>, 1> for NonEmpty<B, G>
-where
-    B: mem::raw::Convert<T>,
-{
-    fn into(self) -> NonEmpty<T, G> {
-        NonEmpty::new(mem::raw::Convert::<T>::into(self.value), self.geometry)
-    }
-}
-
-// SAFETY: The same payload, range, resident capacity, and lifetimes are preserved.
-unsafe impl<B, G: bound::Bound> mem::raw::Convert<(B, MaybeUninit<()>)> for NonEmpty<B, G> {
-    fn into(self) -> (B, MaybeUninit<()>) {
-        (self.value, MaybeUninit::new(()))
-    }
-
-    unsafe fn take_into(source: *mut Self, target: &mut MaybeUninit<(B, MaybeUninit<()>)>) {
-        unsafe {
-            ptr::copy_nonoverlapping(
-                ptr::addr_of!((*source).value),
-                ptr::addr_of_mut!((*target.as_mut_ptr()).0),
-                1,
-            );
-        }
+impl<B> From<NonEmpty<B>> for (B, MaybeUninit<()>) {
+    fn from(load: NonEmpty<B>) -> Self {
+        (load.value, MaybeUninit::new(()))
     }
 }

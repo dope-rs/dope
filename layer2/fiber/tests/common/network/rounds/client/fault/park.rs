@@ -1,15 +1,18 @@
 use dope::manifold::network::conn::pool::recv::storage;
-use std::{cell::Cell, convert::Infallible, option};
+use std::{cell::Cell, convert::Infallible, num::NonZero, option};
 
 use dope::core::driver::receive::{Target, credit};
-use dope::core::driver::route::Identity;
-use dope::core::driver::route::table::conn::Capacity;
+use dope::core::driver::route::{self, Identity, table::conn::Capacity};
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::receive::{eof, mode, publish, reserve};
 use dope::manifold::network::wire::{failure, open, receive, terminal};
 use dope_test::harness::signals::LocalGate;
+use o3::base::num::bounded;
 use o3::buffer::storage::provided;
-use o3::depot::queue::tagged::entry;
+use o3::depot::{
+    Bounds,
+    queue::{links, tagged::entry},
+};
 
 pub struct Wire;
 pub struct Receive;
@@ -43,19 +46,20 @@ impl<'d, ID: Identity> reserve::Wait<'d, ID> for Wait<'_> {
     fn register(
         self,
         _: credit::Pending<'d, ID>,
-    ) -> Result<Self::Registration, entry::Error<Capacity>> {
+    ) -> Result<Self::Registration, entry::Error<bounded::raw::U32<1, { route::SLOT_MASK as u32 }>>>
+    {
         self.0.rejected.handle().hit();
-        Err(entry::Error::Index {
-            index: 1,
-            capacity: Capacity::fixed::<1>(),
-        })
+        Err(entry::Error::Index(Bounds {
+            index: links::Index::from(NonZero::<u32>::MIN.saturating_add(1)),
+            capacity: Capacity::fixed::<1>().bounded(),
+        }))
     }
 }
 
 impl reserve::Kind<Wire> for Receive {
-    type Store<M: storage::raw::Mode> = mode::Enabled;
+    type Store<M: storage::Mode> = mode::Enabled;
     type Failure<'w> = terminal::Error<'w, Wire>;
-    type Block<'a, 'w, 'd, ID: Identity + 'w, M: storage::raw::Mode>
+    type Block<'a, 'w, 'd, ID: Identity + 'w, M: storage::Mode>
         = reserve::Waiting<Wait<'w>>
     where
         'd: 'w,
@@ -66,7 +70,7 @@ impl reserve::Kind<Wire> for Receive {
         'd: 'w,
         'w: 'a;
 
-    fn reserve<'a, 'w, 'd, ID: Identity + 'w, M: storage::raw::Mode>(
+    fn reserve<'a, 'w, 'd, ID: Identity + 'w, M: storage::Mode>(
         wire: &'a mut Conn<'w>,
         _: Option<&'a mut ()>,
         _: &'a mut &'w State,
@@ -142,7 +146,7 @@ impl receive::Policy<Wire> for Receive {
         'w: 'a,
     {
         txn.complete();
-        Some(receive::Chunk::from_raw(bytes.into()))
+        Some(receive::Chunk::from(bytes))
     }
 }
 

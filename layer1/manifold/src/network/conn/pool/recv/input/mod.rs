@@ -8,7 +8,7 @@ use o3::buffer::{bytes, resident};
 
 pub trait Mode<W: wire::Spec> {
     type Kind: Kind<W>;
-    type Storage: storage::raw::Mode;
+    type Storage: storage::Mode;
 }
 
 pub trait Kind<W: wire::Spec>: Marker {

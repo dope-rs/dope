@@ -18,6 +18,7 @@ pub trait Source: errno::Source {
     type Listening;
 
     const KEEP_IDLE: libc::c_int;
+    const NOSIGPIPE: Option<libc::c_int> = None;
     const INHERIT_NODELAY: bool;
     const CHECK_EMPTY_TUNING: bool;
 
@@ -29,7 +30,7 @@ pub trait Source: errno::Source {
             assert!(mem::offset_of!(libc::linger, l_onoff) == 0);
             assert!(mem::offset_of!(libc::linger, l_linger) == size_of::<libc::c_int>());
         }
-        socket::raw::set_option::<Self, E, 2>(
+        socket::sealed::set_option::<Self, E, 2>(
             file.as_fd(),
             libc::SOL_SOCKET,
             libc::SO_LINGER,
@@ -44,7 +45,7 @@ pub trait Source: errno::Source {
 
     /// Clears the pending socket error and returns its positive errno, if any.
     fn take_error(file: BorrowedFd<'_>) -> Result<Option<Errno>, Errno> {
-        let error = socket::raw::get_option::<Self, Errno, { libc::SO_ERROR }>(file)?;
+        let error = socket::sealed::get_option::<Self, Errno, { libc::SO_ERROR }>(file)?;
         Ok(NonZero::new(error).map(Errno))
     }
 
@@ -62,10 +63,14 @@ pub trait Source: errno::Source {
 
     fn dont_frag(file: BorrowedFd<'_>, ipv6: bool) -> Result<(), Errno>;
 
+    fn send_room(_: BorrowedFd<'_>, _: NonZero<u16>) -> Result<(), Errno> {
+        Ok(())
+    }
+
     fn get_option<const OPTION: libc::c_int, E: From<Errno>>(
         file: BorrowedFd<'_>,
     ) -> Result<libc::c_int, E> {
-        socket::raw::get_option::<Self, E, OPTION>(file)
+        socket::sealed::get_option::<Self, E, OPTION>(file)
     }
 
     fn set_option<E: From<Errno>>(
@@ -74,19 +79,28 @@ pub trait Source: errno::Source {
         option: libc::c_int,
         value: &libc::c_int,
     ) -> Result<(), E> {
-        socket::raw::set_option::<Self, E, 1>(file, level, option, array::from_ref(value))
+        socket::sealed::set_option::<Self, E, 1>(file, level, option, array::from_ref(value))
     }
 
     fn option(kind: Kind) -> (libc::c_int, libc::c_int) {
-        match kind {
-            Kind::NoDelay => (libc::IPPROTO_TCP, libc::TCP_NODELAY),
-            Kind::KeepAlive => (libc::SOL_SOCKET, libc::SO_KEEPALIVE),
-            Kind::RecvBuffer => (libc::SOL_SOCKET, libc::SO_RCVBUF),
-            Kind::SendBuffer => (libc::SOL_SOCKET, libc::SO_SNDBUF),
-            Kind::KeepAliveIdle => (libc::IPPROTO_TCP, Self::KEEP_IDLE),
-            Kind::KeepAliveInterval => (libc::IPPROTO_TCP, libc::TCP_KEEPINTVL),
-            Kind::KeepAliveRetries => (libc::IPPROTO_TCP, libc::TCP_KEEPCNT),
-        }
+        *kind.bit_index().get(
+            &const {
+                [
+                    (libc::IPPROTO_TCP, libc::TCP_NODELAY),
+                    (libc::SOL_SOCKET, libc::SO_KEEPALIVE),
+                    (libc::SOL_SOCKET, libc::SO_RCVBUF),
+                    (libc::SOL_SOCKET, libc::SO_SNDBUF),
+                    (libc::IPPROTO_TCP, Self::KEEP_IDLE),
+                    (libc::IPPROTO_TCP, libc::TCP_KEEPINTVL),
+                    (libc::IPPROTO_TCP, libc::TCP_KEEPCNT),
+                ]
+            },
+        )
+    }
+
+    fn get<E: From<Errno>>(fd: fd::BorrowedFd<'_>, kind: Kind) -> Result<libc::c_int, E> {
+        let (level, name) = Self::option(kind);
+        socket::sealed::read_option::<Self, E>(fd, level, name)
     }
 
     fn set(fd: fd::BorrowedFd<'_>, kind: Kind, value: &Value) -> Result<(), Errno> {

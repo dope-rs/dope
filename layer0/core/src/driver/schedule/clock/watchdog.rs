@@ -1,13 +1,16 @@
 use dope_sys::io::reactor::event::Report;
 use std::mem;
 
-use dope_sys::{
-    kernel::Fatal,
-    thread::{Thread, timer},
-};
+use dope_sys::thread::{Thread, timer};
 use o3::base::time::Positive;
 
-use crate::{Backend, Reported, driver, driver::life::finish};
+use crate::{
+    Backend, Reported, driver,
+    driver::{
+        life::{Lifecycle, finish},
+        route::{self, kind},
+    },
+};
 
 /// Worker-local kernel deadline branded by its owning driver generation.
 #[repr(transparent)]
@@ -28,10 +31,16 @@ where
         })
     }
 
-    pub fn refresh(&self) {
-        if let Err(cause) = self.inner.try_refresh() {
-            Fatal::TimerRefresh(cause).terminate();
+    pub fn try_refresh(
+        &self,
+        driver: &mut Lifecycle<'d, impl Report<Event = Reported>>,
+        target: route::Erased<'d, kind::Any>,
+    ) -> Result<(), crate::Errno> {
+        let result = self.inner.try_refresh();
+        if let Err(cause) = result {
+            driver.refresh.get_or_insert((target.route(), cause));
         }
+        result
     }
 
     /// Disarms the timer after driver quiescence and returns the exact native error.

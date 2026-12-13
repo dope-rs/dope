@@ -2,24 +2,32 @@ use crate::process::{
     self, control,
     failure::{config, create, execute},
     gate, watch,
+    watch::Failure,
 };
-use dope_core::{
-    driver::Seed,
-    executor::Requested,
-    platform::{affinity, thread},
-};
-use o3::alloc;
+use dope_core::{dope_sys::thread, driver::Seed, executor::Requested, platform::affinity};
+use o3::{alloc, base::cell::region, mem};
 use std::{convert::Infallible, iter, num::NonZeroUsize};
 
-mod buses;
-mod sealed;
 mod task;
+mod workers;
 
-use sealed::Parent;
-use task::{Entry, Failure, Gated, Plain, Task};
+use task::{Entry, Gated, Plain, Task};
+use workers::Parent;
 
 type Output<X> = control::Outcome<(), Failure<X>>;
-type Builder<I, E, X> = thread::Builder<Task<I, E, X>, Output<X>, Parent>;
+struct Builder<'id, I, E, X> {
+    tasks: thread::Builder<Task<I, E, X>, Output<X>, Parent<'id>>,
+    live: mem::raw::Cohort<'id>,
+}
+
+impl<'id, I, E, X> Builder<'id, I, E, X> {
+    fn try_new(seed: region::Seed<'id>, count: usize) -> Result<Self, alloc::Error> {
+        Ok(Self {
+            tasks: thread::Builder::try_new(count)?,
+            live: mem::raw::Cohort::new(seed),
+        })
+    }
+}
 
 /// Owns workers through cooperative shutdown and joining.
 /// Enter on the original thread during single-threaded startup; entries must observe shutdown and return.
@@ -36,12 +44,12 @@ impl Runtime {
             return Err(create::Error::Config(config::Error::Empty));
         };
         let mut tail = Vec::new();
-        alloc::VecExt::try_reserve(&mut tail, cpus.size_hint().0)?;
+        alloc::Global.try_reserve(&mut tail, cpus.size_hint().0)?;
         for cpu in cpus {
             if cpu == head || tail.contains(&cpu) {
                 return Err(create::Error::Config(config::Error::DuplicateCpu(cpu)));
             }
-            alloc::VecExt::try_vacant::<true>(&mut tail)?.insert(cpu);
+            alloc::raw::Vacant::try_one::<true>(&mut tail)?.insert(cpu);
         }
         Ok(Self { head, tail })
     }
@@ -62,8 +70,10 @@ impl Runtime {
             + Send,
         X: Send,
     {
-        let values = self.prepare(items, Plain(entry))?;
-        sealed::plain(values)
+        region::Seed::scope(&mut (), |brand, ()| {
+            let values = self.prepare(brand, items, Plain(entry))?;
+            workers::plain(values)
+        })
     }
 
     /// Runs workers and supervises an explicit steady-state heartbeat.
@@ -84,8 +94,10 @@ impl Runtime {
             + Send,
         X: Send,
     {
-        let values = self.prepare(items, Plain(entry))?;
-        sealed::watched(values, notify)
+        region::Seed::scope(&mut (), |brand, ()| {
+            let values = self.prepare(brand, items, Plain(entry))?;
+            workers::watched(values, notify)
+        })
     }
 
     /// Runs gated workers and supervises an explicit steady-state heartbeat.
@@ -107,8 +119,10 @@ impl Runtime {
             + Send,
         X: Send,
     {
-        let values = self.prepare(items, Gated(entry))?;
-        sealed::watched(values, notify)
+        region::Seed::scope(&mut (), |brand, ()| {
+            let values = self.prepare(brand, items, Gated(entry))?;
+            workers::watched(values, notify)
+        })
     }
 
     /// Replicates prior inputs and moves the original owner into the final CPU.
@@ -116,14 +130,12 @@ impl Runtime {
         self,
         owner: O,
         items: R,
-        issue: impl Fn(&O, R::Item) -> Result<I, F>,
-        finish: impl FnOnce(O, R::Item) -> I,
         entry: E,
         notify: N,
     ) -> Result<(), execute::Error<N::Error, X, F>>
     where
         R: IntoIterator<IntoIter: ExactSizeIterator>,
-        I: Send,
+        I: Send + From<(O, R::Item)> + for<'a> TryFrom<(&'a O, R::Item), Error = F>,
         N: watch::Notify,
         E: for<'run> Fn(
                 I,
@@ -136,45 +148,50 @@ impl Runtime {
     {
         let count = self.count();
         let mut items = Input::new(items.into_iter(), count)?;
-        let mut values = Builder::try_new(count.get()).map_err(execute::Cause::Allocation)?;
-        let seed = Seed::acquire().map_err(execute::Cause::Entropy)?;
-        let entry = Gated(entry);
-        let mut last_cpu = self.head;
-        let mut last = items.next(0)?;
-        for (index, cpu) in self.tail.into_iter().enumerate() {
-            let next = items.next(index + 1)?;
-            let input = issue(&owner, last).map_err(|cause| execute::Cause::Replica {
-                cpu: last_cpu,
-                cause,
-            })?;
-            Task::push(&mut values, last_cpu, input, &seed, index, entry.clone())?;
-            last_cpu = cpu;
-            last = next;
-        }
-        items.finish()?;
-        Task::push(
-            &mut values,
-            last_cpu,
-            finish(owner, last),
-            &seed,
-            count.get() - 1,
-            entry,
-        )?;
-        sealed::watched(values, notify)
+        region::Seed::scope(&mut (), |brand, ()| {
+            let mut values =
+                Builder::try_new(brand, count.get()).map_err(execute::Cause::Allocation)?;
+            let seed = Seed::acquire().map_err(execute::Cause::Entropy)?;
+            let entry = Gated(entry);
+            let mut last_cpu = self.head;
+            let mut last = items.next(0)?;
+            for (index, cpu) in self.tail.into_iter().enumerate() {
+                let next = items.next(index + 1)?;
+                let input =
+                    I::try_from((&owner, last)).map_err(|cause| execute::Cause::Replica {
+                        cpu: last_cpu,
+                        cause,
+                    })?;
+                Task::push(&mut values, last_cpu, input, &seed, index, entry.clone())?;
+                last_cpu = cpu;
+                last = next;
+            }
+            items.finish()?;
+            Task::push(
+                &mut values,
+                last_cpu,
+                I::from((owner, last)),
+                &seed,
+                count.get() - 1,
+                entry,
+            )?;
+            workers::watched(values, notify)
+        })
     }
 
-    fn prepare<R, E, X, S>(
+    fn prepare<'id, R, E, X, S>(
         self,
+        brand: region::Seed<'id>,
         items: R,
         entry: E,
-    ) -> Result<Builder<R::Item, E, X>, execute::Cause<S>>
+    ) -> Result<Builder<'id, R::Item, E, X>, execute::Cause<S>>
     where
         R: IntoIterator<IntoIter: ExactSizeIterator>,
         E: Entry<R::Item, X>,
     {
         let count = self.count();
         let mut items = Input::new(items.into_iter(), count)?;
-        let mut values = Builder::try_new(count.get())?;
+        let mut values = Builder::try_new(brand, count.get())?;
         let seed = Seed::acquire().map_err(execute::Cause::Entropy)?;
         let cpus = iter::once(self.head).chain(self.tail);
         for (index, (cpu, entry)) in cpus.zip(iter::repeat_n(entry, count.get())).enumerate() {
