@@ -11,7 +11,7 @@ use dope::core::io::transfer;
 use dope::manifold::client::{close, conn::open};
 use dope::manifold::network::conn::event;
 use dope::manifold::network::datagram::RejectCause;
-use dope::manifold::service;
+use dope::manifold::service::{self, address::Set};
 use dope::net::link::egress::load;
 use dope::runtime::civil;
 use o3::{
@@ -19,16 +19,14 @@ use o3::{
     buffer::write::consume,
 };
 
-use crate::{
-    host,
-    net::stream::codec,
-    query::family,
-    storage::{queries::state, range::Range},
-};
+use crate::{host, net::stream::codec, query::family, storage::range::Range};
 
 #[derive(Debug)]
 pub struct Completion<const N: usize> {
-    answer: state::Answer<N>,
+    pub(crate) addresses: Set<net::IpAddr, N>,
+    pub(crate) started_at: Instant,
+    pub(crate) completed_at: Instant,
+    pub(crate) valid_until: Instant,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -269,30 +267,6 @@ impl<C> Error<C> {
             | Self::QueryClock { .. }
             | Self::Revision { .. } => None,
         }
-    }
-}
-
-impl<const N: usize> Completion<N> {
-    pub(super) const fn new(answer: state::Answer<N>) -> Self {
-        Self { answer }
-    }
-
-    pub fn addresses(&self) -> &[net::IpAddr] {
-        self.answer.addresses.as_slice()
-    }
-
-    pub const fn started_at(&self) -> Instant {
-        self.answer.started_at
-    }
-
-    pub const fn completed_at(&self) -> Instant {
-        self.answer.completed_at
-    }
-
-    pub fn ttl(&self) -> Duration {
-        self.answer
-            .valid_until
-            .saturating_duration_since(self.answer.completed_at)
     }
 }
 

@@ -247,21 +247,6 @@ impl<'id> Record<'id> {
             bytes: self.data.slice(packet),
         }
     }
-
-    pub(in crate::wire) fn name<'packet>(
-        self,
-        packet: Bound<'packet, 'id>,
-    ) -> Result<Name<'id>, error::Packet> {
-        let mut cursor = packet.cursor(self.data.start);
-        let name = cursor.name()?;
-        if cursor.position() != self.data.end {
-            return Err(error::Packet::RecordName {
-                actual: cursor.position().raw(),
-                expected: self.data.end.raw(),
-            });
-        }
-        Ok(name)
-    }
 }
 
 impl Labels<'_> {

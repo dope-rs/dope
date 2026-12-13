@@ -64,16 +64,9 @@ pub enum Error {
     },
 }
 
-/// A bounded resolver list whose numeric lookups return exact failures.
 #[derive(Clone, Copy)]
 pub struct Servers {
     values: copy::Vec<net::SocketAddr, MAX_SERVERS>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct IndexError {
-    pub index: usize,
-    pub count: usize,
 }
 
 impl Servers {
@@ -113,27 +106,13 @@ impl Servers {
         vacant.insert(server);
         Ok(())
     }
-}
 
-impl Servers {
     pub fn as_slice(&self) -> &[net::SocketAddr] {
         &self.values
     }
 
-    pub const fn len(&self) -> usize {
-        self.values.extent().get()
-    }
-
     pub const fn is_empty(&self) -> bool {
         self.values.extent().is_empty()
-    }
-
-    /// Borrows one configured address, retaining the successful selection.
-    pub fn try_get(&self, index: usize) -> Result<&net::SocketAddr, IndexError> {
-        self.as_slice().get(index).ok_or(IndexError {
-            index,
-            count: self.len(),
-        })
     }
 }
 

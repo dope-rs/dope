@@ -1,5 +1,4 @@
 use crate::common::Probe as _;
-pub mod common;
 use dope::core::driver::life::domain;
 
 use std::{
@@ -39,8 +38,6 @@ use crate::common::{
     },
 };
 
-#[global_allocator]
-static ALLOCATOR: Tracker = Tracker::new();
 
 type Answer = Result<Option<SocketAddr>, Error<error::Completion<1>>>;
 
@@ -155,6 +152,13 @@ fn response_scenarios() {
         ),
         (FILTER, Ok(1)),
         (ALIAS, Ok(2)),
+        (
+            Mode::Stream(Reply::Alias(None, b"\0\0")),
+            Err(Kind::Malformed(Malformed::Packet(Packet::RecordName {
+                actual: 42,
+                expected: 43,
+            }))),
+        ),
         (
             Mode::Reply(Reply::Alias(None, b"\0")),
             Err(Kind::Malformed(Malformed::Name(host::Error::NoLabels))),
@@ -400,69 +404,81 @@ fn resolve_configured<const LANES: usize>(
             plan,
             |plan, storage, core, domains, seed| {
                 let resolver = fixture::bind(plan, storage, core.driver(), domains, seed)?;
-                let now = (LANES == 2).then(|| core.driver().driver_ref().clock().now());
                 Ok::<_, creation::Error>(PROPAGATE.run(
                     core,
                     resolver,
                     TIMEOUT,
                     |app| -> Result<Answer, Run> {
                         let resolver = app.root_client();
-                        let target = dope_dns::Target::parse(target).map_err(Run::Target)?;
-                        let (mut query, _held) = if let Some(now) = now {
-                            let spare = target.try_clone().map_err(Run::Exhausted)?;
-                            let mut lane = resolver
-                                .discovery::<Transport>(app.state_token(), spare)
-                                .map_err(Run::Create)?;
-                            if lane.target() != target.as_ref() {
-                                return Err(Run::TargetClone);
-                            }
-                            let second = target.try_clone().map_err(Run::Exhausted)?;
-                            let mut second = resolver
-                                .discovery::<Transport>(app.state_token(), second)
-                                .map_err(Run::Create)?;
-                            let overflow = target.try_clone().map_err(Run::Exhausted)?;
-                            match resolver.discovery::<Transport>(app.state_token(), overflow) {
-                                Err(create::Error::LaneCapacity {
-                                    target: rejected,
-                                    capacity,
-                                }) if capacity == LANES && rejected.as_ref() == target.as_ref() => {
-                                }
-                                Err(error) => return Err(Run::Create(error)),
-                                Ok(_) => return Err(Run::LaneAdmission),
-                            }
-                            for query in [&mut lane, &mut second] {
-                                query.refresh_at(now, discover::Reason::Startup);
-                                if !matches!(
-                                    query.poll_at(app.state_token(), now, &mut None),
-                                    discover::Action::Pending { .. }
-                                ) {
-                                    return Err(Run::LaneAdmission);
-                                }
-                            }
-                            drop(lane);
-                            let reused = resolver
-                                .discovery::<Transport>(app.state_token(), target)
-                                .map_err(Run::Create)?;
-                            (second, Some(reused))
-                        } else {
-                            let query = resolver
-                                .discovery::<Transport>(app.state_token(), target)
-                                .map_err(Run::Create)?;
-                            (query, None)
-                        };
-                        let mut start = now.is_some();
+                        let mut queries = None;
                         turn::TEST
                             .try_run(
                                 app,
                                 PollFn::new(move |cx| {
-                                    let now = cx.driver().driver_ref().clock().now();
+                                    let driver = cx.driver();
+                                    let now = driver.driver_ref().clock().now();
+                                    let token = driver.state_token();
+                                    let (query, start) = if let Some((query, _)) = &mut queries {
+                                        (query, false)
+                                    } else {
+                                        let target =
+                                            dope_dns::Target::parse(target).map_err(Run::Target)?;
+                                        let pair = if LANES == 2 {
+                                            let spare =
+                                                target.try_clone().map_err(Run::Exhausted)?;
+                                            let mut lane = resolver
+                                                .discovery::<Transport>(token, spare)
+                                                .map_err(Run::Create)?;
+                                            if lane.target() != target.as_ref() {
+                                                return Poll::Ready(Err(Run::TargetClone));
+                                            }
+                                            let second =
+                                                target.try_clone().map_err(Run::Exhausted)?;
+                                            let mut second = resolver
+                                                .discovery::<Transport>(token, second)
+                                                .map_err(Run::Create)?;
+                                            let overflow =
+                                                target.try_clone().map_err(Run::Exhausted)?;
+                                            match resolver.discovery::<Transport>(token, overflow) {
+                                                Err(create::Error::LaneCapacity {
+                                                    target: rejected,
+                                                    capacity,
+                                                }) if capacity == LANES
+                                                    && rejected.as_ref() == target.as_ref() => {}
+                                                Err(error) => {
+                                                    return Poll::Ready(Err(Run::Create(error)));
+                                                }
+                                                Ok(_) => {
+                                                    return Poll::Ready(Err(Run::LaneAdmission));
+                                                }
+                                            }
+                                            for query in [&mut lane, &mut second] {
+                                                query.refresh_at(now, discover::Reason::Startup);
+                                                if !matches!(
+                                                    query.poll_at(token, now, &mut None),
+                                                    discover::Action::Pending { .. }
+                                                ) {
+                                                    return Poll::Ready(Err(Run::LaneAdmission));
+                                                }
+                                            }
+                                            drop(lane);
+                                            let reused = resolver
+                                                .discovery::<Transport>(token, target)
+                                                .map_err(Run::Create)?;
+                                            (second, Some(reused))
+                                        } else {
+                                            let query = resolver
+                                                .discovery::<Transport>(token, target)
+                                                .map_err(Run::Create)?;
+                                            (query, None)
+                                        };
+                                        (&mut queries.insert(pair).0, LANES != 2)
+                                    };
                                     let mut slot = None;
                                     let (action, count) = Tracker::count(|| {
-                                        if !start {
+                                        if start {
                                             query.refresh_at(now, discover::Reason::Startup);
-                                            start = true;
                                         }
-                                        let token = cx.driver().state_token();
                                         let action = query.poll_at(token, now, &mut slot);
                                         if matches!(action, discover::Action::Pending { .. })
                                             && !matches!(
@@ -477,11 +493,7 @@ fn resolve_configured<const LANES: usize>(
                                     if count != 0 {
                                         return Poll::Ready(Err(Run::Allocated(count)));
                                     }
-                                    let action = match action {
-                                        Ok(action) => action,
-                                        Err(error) => return Poll::Ready(Err(error)),
-                                    };
-                                    match action {
+                                    match action? {
                                         discover::Action::Pending { .. }
                                         | discover::Action::Stale { .. }
                                         | discover::Action::Expired { .. } => {}

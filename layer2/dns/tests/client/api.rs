@@ -1,6 +1,6 @@
-pub mod common;
+use crate::common;
 
-use std::{net, num::IntErrorKind, time::Duration};
+use std::{net, num::IntErrorKind, task::Poll, time::Duration};
 
 use dope::{
     core::{
@@ -26,6 +26,7 @@ use dope_dns::{
     },
     storage::{self, Plan, literal},
 };
+use dope_fiber::{session::Drive as _, task::PollFn};
 use dope_test::{
     alloc::Tracker,
     harness::{Executor, scenario::TIMEOUT},
@@ -35,8 +36,6 @@ use o3::base::{cell::region, time::Positive};
 
 use crate::common::fixture;
 
-#[global_allocator]
-static ALLOCATOR: Tracker = Tracker::new();
 
 fn local(attempts: u8) -> config::Config {
     let servers = config::Servers::try_new([fixture::SERVER]).expect("DNS server");
@@ -177,26 +176,6 @@ fn servers_are_bounded() {
             server
         })
     );
-}
-
-#[test]
-fn selection_reports_bounds() {
-    let empty = config::Servers::empty();
-    assert_eq!(
-        empty.try_get(0),
-        Err(config::IndexError { index: 0, count: 0 })
-    );
-    let addrs = [fixture::SERVER, net::SocketAddr::from(([127, 0, 0, 2], 53))];
-    let servers = config::Servers::try_new(addrs).expect("valid distinct resolver addresses");
-    for (index, address) in addrs.iter().enumerate() {
-        assert_eq!(servers.try_get(index), Ok(address));
-    }
-    for index in [2, usize::MAX] {
-        assert_eq!(
-            servers.try_get(index),
-            Err(config::IndexError { index, count: 2 })
-        );
-    }
 }
 
 fn rejects<const L: usize, const A: usize>(cfg: config::Config, expected: config::Error) {
@@ -433,12 +412,21 @@ fn stops_on_query_deadline() {
                 };
                 PROPAGATE
                     .run(core, resolver, TIMEOUT, |app| {
-                        let target = Target::parse("api.example:443").expect("named target");
                         let resolver = app.root_client();
-                        let mut lookup = resolver
-                            .discovery::<Transport>(app.state_token(), target)
-                            .expect("query lane");
-                        assert_stop(&mut lookup, app.state_token(), now, Kind::Deadline(range));
+                        app.drive(
+                            TIMEOUT,
+                            PollFn::new(|cx| {
+                                let token = cx.driver().state_token();
+                                let target =
+                                    Target::parse("api.example:443").expect("named target");
+                                let mut lookup = resolver
+                                    .discovery::<Transport>(token, target)
+                                    .expect("query lane");
+                                assert_stop(&mut lookup, token, now, Kind::Deadline(range));
+                                Poll::Ready(())
+                            }),
+                        )
+                        .expect("DNS query");
                     })
                     .expect("DNS shutdown");
             },

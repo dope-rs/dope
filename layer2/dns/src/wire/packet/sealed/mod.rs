@@ -11,8 +11,8 @@ pub(crate) use expanded::Expanded;
 
 #[derive(Clone, Copy)]
 pub(in crate::wire) struct Span<'id> {
-    pub(super) start: Offset,
-    pub(super) end: Offset,
+    start: Offset,
+    length: u16,
     packet: region::Identity<'id>,
 }
 
@@ -115,12 +115,15 @@ impl<'id> Span<'id> {
     pub(in crate::wire) fn slice<'packet>(self, packet: Bound<'packet, 'id>) -> &'packet [u8] {
         let Span {
             start,
-            end,
+            length,
             packet: _proof,
         } = self;
-        // SAFETY: record admission checked this range in the same branded,
-        // immutable packet; the retained Span preserves its ordered endpoints.
-        unsafe { packet.bytes().get_unchecked(start.get()..end.get()) }
+        let field = Field {
+            packet: packet.packet,
+            position: start,
+            mode: marker::PhantomData,
+        };
+        packet::validated(Validated::read(field, length)).bytes
     }
 }
 
@@ -228,7 +231,6 @@ impl<'packet, 'id, M: Mode> Cursor<'packet, 'id, M> {
         let length = self.u16()?;
         let start = self.field.position;
         self.bytes(length)?;
-        let end = self.field.position;
         Ok(Record {
             owner,
             kind,
@@ -236,7 +238,7 @@ impl<'packet, 'id, M: Mode> Cursor<'packet, 'id, M> {
             ttl,
             data: Span {
                 start,
-                end,
+                length,
                 packet: self.proof,
             },
         })
@@ -286,19 +288,24 @@ impl<'packet, 'id> Cursor<'packet, 'id> {
         count: u16,
         chain: Chain<'storage, 'id>,
     ) -> Result<(Answers<'id>, Result<Chain<'storage, 'id>, NonZero<u16>>), error::Packet> {
+        let mut scan = *self;
         let mut chain = Ok(chain);
         let mut answers = Answers {
             first: None,
-            rest: self.field.position..self.field.position,
+            rest: scan.position()..scan.position(),
         };
         for _ in 0..count {
-            let record = self.record()?;
+            let record = scan.record()?;
+            let end = scan.position();
             if record.is_in(records::Kind::CNAME) {
-                let packet = Bound {
-                    packet: self.field.packet,
-                    proof: self.proof,
-                };
-                let target = record.name(packet)?;
+                scan.field.position = record.data.start;
+                let target = scan.name()?;
+                if scan.position() != end {
+                    return Err(error::Packet::RecordName {
+                        actual: scan.position().raw(),
+                        expected: end.raw(),
+                    });
+                }
                 chain = match chain {
                     Ok(chain) => chain.push(record, target),
                     Err(actual) => Err(actual.saturating_add(1)),
@@ -306,11 +313,12 @@ impl<'packet, 'id> Cursor<'packet, 'id> {
             } else {
                 if answers.first.is_none() {
                     answers.first = Some(record);
-                    answers.rest.start = self.field.position;
+                    answers.rest.start = end;
                 }
-                answers.rest.end = self.field.position;
+                answers.rest.end = end;
             }
         }
+        self.field.position = scan.position();
         Ok((answers, chain))
     }
 }

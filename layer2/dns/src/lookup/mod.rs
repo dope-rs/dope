@@ -6,7 +6,7 @@ use dope::{
     runtime::civil,
 };
 use o3::base::cell::region;
-use storage::queries::state::{self, poll};
+use storage::queries::state::poll;
 
 use crate::{
     config,
@@ -113,7 +113,7 @@ where
         &mut self,
         now: clock::Moment<'d>,
         reason: Reason,
-        answer: state::Answer<ADDRESSES>,
+        answer: error::Completion<ADDRESSES>,
         times: range::Range,
         slot: &'out mut Option<Peers<ADDRESSES>>,
     ) -> Action<'d, 'out, ADDRESSES> {
@@ -291,7 +291,7 @@ where
                     Err(source) => {
                         let error = match result {
                             Ok(answer) => error::Error::AnswerClock {
-                                completion: error::Completion::new(answer),
+                                completion: answer,
                                 source,
                             },
                             Err(kind) => error::Error::QueryClock {

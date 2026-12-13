@@ -1,4 +1,3 @@
-pub mod common;
 use dope::core::driver::{life::domain, schedule::clock};
 
 use std::{cell::Cell, time::Duration};

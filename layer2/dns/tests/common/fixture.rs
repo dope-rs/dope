@@ -1,4 +1,7 @@
-use dope::core::dope_sys::io::reactor::{complete::flags::Flow, event::Reclaimed};
+use dope::core::dope_sys::io::reactor::{
+    complete::flags::Flow,
+    event::{Reclaimed, kind::Recv},
+};
 use std::{net, time};
 
 use dope::{
@@ -7,7 +10,7 @@ use dope::{
         dope_sys::table::closed::File,
         driver::{
             self,
-            route::{self, KeyTag, kind::Kind},
+            route::{self, KeyTag, table::Parts},
             settings::{self, claim, errors},
             storage::Loan,
         },
@@ -79,6 +82,11 @@ pub(crate) fn prepare<const OUTBOUND: usize, const LANES: usize, const ADDRESSES
 }
 
 pub(crate) fn reclaim<const RECEIVE: bool>(reports: Events) -> Result<(), super::Reported> {
+    fn is_recv<const ID: u8>(target: route::Token) -> bool {
+        let parts = Parts::<KeyTag<ID, Recv>>::new(target.slot(), target.epoch());
+        target == route::Token::from_parts(parts)
+    }
+
     for report in reports.0 {
         match report {
             Reclaimed::Shutdown
@@ -96,13 +104,7 @@ pub(crate) fn reclaim<const RECEIVE: bool>(reports: Events) -> Result<(), super:
                 target,
                 result: Err(Errno::CANCELED),
                 flow: Flow::Last,
-            } if RECEIVE
-                && target.kind() == Ok(Kind::Recv)
-                && [
-                    route::Id::fixed::<0>().into(),
-                    route::Id::fixed::<1>().into(),
-                ]
-                .contains(&target.route()) => {}
+            } if RECEIVE && (is_recv::<0>(target) || is_recv::<1>(target)) => {}
             report => return Err(report),
         }
     }

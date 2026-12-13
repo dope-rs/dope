@@ -51,7 +51,7 @@ impl<'s, const N: usize> Query<'s, N> {
     pub(in crate::storage::queries) fn complete(
         &self,
         now: Instant,
-    ) -> Option<Result<state::Answer<N>, error::Kind>> {
+    ) -> Option<Result<error::Completion<N>, error::Kind>> {
         use state::Branch::{Active, Done, Empty, Failed};
 
         let (four, six, until) = match (&self.four.value, &self.six.value) {
@@ -65,7 +65,7 @@ impl<'s, const N: usize> Query<'s, N> {
         };
         Some(
             Set::try_join(four, six)
-                .map(|addrs| state::Answer {
+                .map(|addrs| error::Completion {
                     addresses: addrs,
                     started_at: self.started_at,
                     completed_at: now,
