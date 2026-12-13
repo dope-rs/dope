@@ -215,6 +215,11 @@ where
         self.owner.storage.row(self.node).id
     }
 
+    pub(in crate::conn::stream) fn into_fields(self) -> (stream::Id, &'a mut Value, usize) {
+        let row = self.owner.storage.row_mut(self.node);
+        (row.id, &mut row.value, self.node.get())
+    }
+
     pub(in crate::conn) fn handle(&self) -> slot::Handle<Side> {
         slot::Handle::new(self.node, self.owner.storage.row(self.node).generation)
     }

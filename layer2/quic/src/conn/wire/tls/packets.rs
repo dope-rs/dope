@@ -46,26 +46,29 @@ impl<'key> Read<'key> {
         if advance {
             self.read.expire(now);
         }
-        let opened = self.read.current.unprotect(wire, next, |number, phase| {
-            let pn = number.get();
-            if phase == self.read.phase {
-                (Candidate::Current, self.read.current.packet_key())
-            } else if let Some(previous) = self.read.previous.as_ref()
-                && self.read.first_current_pn.is_none_or(|first| pn < first)
-            {
-                (Candidate::Previous, previous.generation.packet_key())
-            } else {
-                (Candidate::Next, self.read.next.packet_key())
-            }
-        });
-        let (key, opened) = match opened {
-            Ok(opened) => opened,
-            Err(rejected) => {
-                let (packet, error) = rejected.into_parts();
-                return Err(Rejected::new(packet, self.fails.reject(error).into()));
-            }
+        let mut reject = |err: Rejected<P, error::Error>| {
+            let (packet, cause) = err.into_parts();
+            let error = match self.fails.try_charge(&cause) {
+                Ok(()) => conn::Error::Crypto(cause),
+                Err(limit) => limit.into(),
+            };
+            Rejected::new(packet, error)
         };
-        let pn = opened.number().get();
+        let mut packet = self.read.current.unmask(wire, next).map_err(&mut reject)?;
+        let (number, phase) = packet.header();
+        let pn = number.get();
+        let key = if phase == self.read.phase {
+            Candidate::Current
+        } else if let Some(previous) = self.read.previous.as_ref()
+            && self.read.first_current_pn.is_none_or(|first| pn < first)
+        {
+            packet.select(&previous.generation);
+            Candidate::Previous
+        } else {
+            packet.select(&self.read.next);
+            Candidate::Next
+        };
+        let opened = packet.open().map_err(reject)?;
         if advance {
             let result = match key {
                 Candidate::Current => self.read.try_record(pn, now, pto),

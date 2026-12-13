@@ -21,7 +21,7 @@ pub(in crate::conn) struct Entry {
     pub(in crate::conn::stream) pending: varint::Span,
     pub(in crate::conn::stream) phase: Phase,
     pub(in crate::conn::stream) stop_error: Option<varint::Stored>,
-    pub(super) credit: queue::Credit<kind::StreamBlock>,
+    pub(in crate::conn::stream::state::transmit) credit: queue::Credit<kind::StreamBlock>,
     pub(in crate::conn::stream) delivery_group: Option<key::Handle<log::GroupTag>>,
 }
 
@@ -91,10 +91,6 @@ impl Entry {
             (Direction::Bidi, true) => flow.remote_bidi(),
             (Direction::Bidi, false) => flow.local_bidi(),
         }
-    }
-
-    pub(in crate::conn) fn credit(&self) -> &queue::Credit<kind::StreamBlock> {
-        &self.credit
     }
 
     pub(in crate::conn) fn is_deferred(&self) -> bool {

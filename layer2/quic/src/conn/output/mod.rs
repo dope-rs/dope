@@ -151,7 +151,7 @@ impl Datagram {
         &mut self,
         datagram: Vec<u8>,
     ) -> Result<(), errors::SendFailure<Vec<u8>>> {
-        if self.pending_datagrams.len() >= self.pending_datagrams_capacity.get() {
+        if self.len() >= self.pending_datagrams_capacity.get() {
             return Err(errors::SendFailure::Full(datagram));
         }
         let Some(next) = self.bytes.checked_add(datagram.len()) else {

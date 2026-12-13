@@ -35,10 +35,6 @@ impl Set {
         Count::new(self.limit.as_u32() - self.slots.capacity().raw() + self.slots.available().raw())
     }
 
-    pub(in crate::conn) fn bytes(&self) -> usize {
-        self.slots.capacity().get() * Table::SLOT_SIZE
-    }
-
     pub(in crate::conn::output::control) fn entry<Kind>(
         &self,
         owner: Option<owner::Key<Kind>>,

@@ -47,15 +47,23 @@ pub(crate) fn initial_key(
     Key::try_new(keys.remote).map_err(Error::Crypto)
 }
 
+pub(crate) fn initial(
+    mut wire: &mut [u8],
+) -> Result<long::Protected<kind::Initial, &mut [u8]>, Error> {
+    let packet = long::Sequence::first(&mut wire).map_err(Error::Header)?;
+    assert!(wire.is_empty());
+    match packet {
+        long::Parsed::Initial(packet) => Ok(packet),
+        long::Parsed::Handshake(_) => Err(Error::Epoch(Epoch::Handshake)),
+        long::Parsed::ZeroRtt(_) => Err(Error::Epoch(Epoch::Application)),
+    }
+}
+
 pub(crate) fn server_initial<'a>(
     wire: &'a mut [u8],
     key: &Key<kind::Initial, origin::Peer, op::Open>,
 ) -> Result<long::Decrypted<kind::Initial, &'a mut [u8]>, Error> {
-    match long::Parsed::parse(wire).map_err(Error::Header)? {
-        long::Parsed::Initial(packet) => packet.decrypt(key, 0).map_err(Error::Crypto),
-        long::Parsed::Handshake(_) => Err(Error::Epoch(Epoch::Handshake)),
-        long::Parsed::ZeroRtt(_) => Err(Error::Epoch(Epoch::Application)),
-    }
+    initial(wire)?.decrypt(key, 0).map_err(Error::Crypto)
 }
 
 #[derive(Debug)]
@@ -181,10 +189,9 @@ impl Session {
         }
         let mut packet = packet.into_inner();
         if let Some(initial) = packet.initial() {
-            let initial = initial.map_err(Error::Header)?;
-            let number = initial.number();
-            self.received[0] = self.received[0].max(number + 1);
-            self.read_frames::<true>(number, initial.body(), socket, remote, ticket)?;
+            let (number, body) = initial.map_err(Error::Header)?.into_bound();
+            self.received[0] = self.received[0].max(number.get() + 1);
+            self.read_frames::<true>(number.get(), body.as_slice(), socket, remote, ticket)?;
         }
         self.receive(packet.into_inner(), socket, remote, ticket)
     }
@@ -202,7 +209,7 @@ impl Session {
                 return Ok(Some(wire));
             }
             let packet = long::Sequence::first(&mut wire).map_err(Error::Header)?;
-            let source = packet.scid();
+            let source = packet.scid_ref().into_owned();
             self.receive_long(packet, first, source, socket, remote, ticket)?;
         }
         Ok(None)
@@ -220,12 +227,12 @@ impl Session {
         self.target = source;
         match packet {
             long::Parsed::Initial(packet) => {
-                let packet = packet
+                let (number, body) = packet
                     .decrypt(&self.initial.0, self.received[0])
-                    .map_err(Error::Crypto)?;
-                let number = packet.number();
-                self.received[0] = self.received[0].max(number + 1);
-                self.read_frames::<true>(number, packet.body(), socket, remote, ticket)?;
+                    .map_err(Error::Crypto)?
+                    .into_bound();
+                self.received[0] = self.received[0].max(number.get() + 1);
+                self.read_frames::<true>(number.get(), body.as_slice(), socket, remote, ticket)?;
             }
             long::Parsed::Handshake(packet) => {
                 let key = self
@@ -233,12 +240,12 @@ impl Session {
                     .read
                     .as_ref()
                     .ok_or(Error::Epoch(Epoch::Handshake))?;
-                let packet = packet
+                let (number, body) = packet
                     .decrypt(key, self.received[1])
-                    .map_err(Error::Crypto)?;
-                let number = packet.number();
-                self.received[1] = self.received[1].max(number + 1);
-                self.read_frames::<false>(number, packet.body(), socket, remote, ticket)?;
+                    .map_err(Error::Crypto)?
+                    .into_bound();
+                self.received[1] = self.received[1].max(number.get() + 1);
+                self.read_frames::<false>(number.get(), body.as_slice(), socket, remote, ticket)?;
             }
             long::Parsed::ZeroRtt(_) => return Err(Error::Header(decode::Error::Type { first })),
         }
@@ -319,22 +326,24 @@ impl Session {
 
     pub fn read_early(
         &mut self,
-        wire: &mut [u8],
+        mut wire: &mut [u8],
         key: &Key<kind::ZeroRtt, origin::Peer, op::Open>,
         expected: &[u8],
         taken: &mut usize,
     ) -> Result<u64, Error> {
-        let packet = match long::Parsed::parse(wire).map_err(Error::Header)? {
+        let packet = match long::Sequence::first(&mut wire).map_err(Error::Header)? {
             long::Parsed::ZeroRtt(packet) => packet,
             long::Parsed::Initial(_) => return Err(Error::Epoch(Epoch::Initial)),
             long::Parsed::Handshake(_) => return Err(Error::Epoch(Epoch::Handshake)),
         };
-        let packet = packet
+        assert!(wire.is_empty());
+        let (number, body) = packet
             .decrypt(key, self.received[2])
-            .map_err(Error::Crypto)?;
-        let number = packet.number();
+            .map_err(Error::Crypto)?
+            .into_bound();
+        let number = number.get();
         self.received[2] = self.received[2].max(number + 1);
-        let mut rest = packet.body();
+        let mut rest = body.as_slice();
         while let Some((&tag, tail)) = rest.split_first() {
             let mut cursor = Cursor::new(tail);
             match tag {
@@ -483,11 +492,12 @@ impl Session {
             .application
             .as_ref()
             .ok_or(Error::Epoch(Epoch::Application))?;
-        let packet = short::Protected::parse(packet, self.local.length())
+        let packet = short::Protected::parse(packet, self.local.as_ref_id().length())
             .map_err(Rejected::discard)
             .map_err(Error::Short)?;
         let packet = read
-            .decrypt(packet, self.received[2])
+            .unmask(packet, self.received[2])
+            .and_then(crypto::Unmasked::open)
             .map_err(Rejected::discard)
             .map_err(Error::Crypto)?;
         self.received[2] = self.received[2].max(packet.number().get() + 1);

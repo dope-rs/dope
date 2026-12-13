@@ -6,7 +6,7 @@ use o3::{
 use rustls::quic;
 use security::{
     crypto::{
-        KeyOperation, cipher,
+        KeyOperation, Plain, cipher,
         error::{Dimensions, Error},
         op,
     },
@@ -146,35 +146,42 @@ impl<K: kind::Long, O: qkdf::KeyOrigin> Key<K, O, op::Open> {
     }
 }
 
+pub struct Unmasked<'key, O: qkdf::KeyOrigin, P> {
+    plain: Plain<P>,
+    key: &'key cipher::Packet<op::Open>,
+    origin: marker::PhantomData<fn() -> O>,
+}
+
 impl<O: qkdf::KeyOrigin> Key<kind::OneRtt, O, op::Open> {
-    pub fn decrypt<P: long::Buffer>(
+    pub fn unmask<P: long::Buffer>(
         &self,
         sealed: Protected<P>,
         next: u64,
-    ) -> Result<Opened<P>, Rejected<P, Error>> {
-        let plain = self.cipher.unmask(sealed.into_header(), next)?;
-        self.cipher.packet.open(plain, 0x18).map(Opened::new)
-    }
-
-    pub(crate) fn unprotect<'key, P: long::Buffer, C>(
-        &'key self,
-        sealed: Protected<P>,
-        next: u64,
-        select: impl FnOnce(Number, bool) -> (C, &'key cipher::Packet<op::Open>),
-    ) -> Result<(C, Opened<P>), Rejected<P, Error>> {
-        let plain = self.cipher.unmask(sealed.into_header(), next)?;
-        let (selected, key) = select(plain.packet_number, plain.first & 0x04 != 0);
-        Ok((selected, Opened::new(key.open(plain, 0x18)?)))
-    }
-
-    pub(crate) fn packet_key(&self) -> &cipher::Packet<op::Open> {
-        &self.cipher.packet
+    ) -> Result<Unmasked<'_, O, P>, Rejected<P, Error>> {
+        Ok(Unmasked {
+            plain: self.cipher.unmask(sealed.into_header(), next)?,
+            key: &self.cipher.packet,
+            origin: marker::PhantomData,
+        })
     }
 }
 
-impl<O: qkdf::KeyOrigin> Generation<O, op::Open> {
-    pub(crate) fn packet_key(&self) -> &cipher::Packet<op::Open> {
-        &self.key
+impl<'key, O: qkdf::KeyOrigin, P: long::Buffer> Unmasked<'key, O, P> {
+    pub(crate) fn header(&self) -> (Number, bool) {
+        (self.plain.packet_number, self.plain.first & 0x04 != 0)
+    }
+
+    pub(crate) fn select(&mut self, next: &'key Generation<O, op::Open>) {
+        self.key = &next.key;
+    }
+
+    pub fn open(self) -> Result<Opened<P>, Rejected<P, Error>> {
+        let (number, packet, bits) = self.key.open(self.plain, 0x18)?;
+        Ok(Opened {
+            number,
+            packet,
+            bits,
+        })
     }
 }
 
@@ -192,14 +199,6 @@ pub struct Opened<P> {
 }
 
 impl<P> Opened<P> {
-    fn new((number, packet, bits): (Number, scope::Selection<P>, u8)) -> Self {
-        Self {
-            packet,
-            number,
-            bits,
-        }
-    }
-
     pub const fn number(&self) -> header::Number {
         self.number
     }
@@ -209,17 +208,11 @@ impl<P> Opened<P> {
         (self.number, packet, body)
     }
 
-    pub(crate) fn into_bound(self) -> (Number, scope::Selection<P>) {
+    pub fn into_bound(self) -> (Number, scope::Selection<P>) {
         (self.number, self.packet)
     }
 
     pub(crate) const fn is_valid(&self) -> bool {
         self.bits == 0
-    }
-}
-
-impl<P: buffer::raw::Source> Opened<P> {
-    pub fn body(&self) -> &[u8] {
-        self.packet.as_slice()
     }
 }

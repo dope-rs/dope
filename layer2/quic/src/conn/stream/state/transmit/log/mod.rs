@@ -80,12 +80,15 @@ struct Node {
 impl Node {
     fn replay<L: buffer::raw::Length>(
         &self,
-        owner: queue::Occupied<'_, '_>,
+        owner: queue::Handle,
+        map: &mut queue::Map<'_>,
         frames: &mut write::raw::Slice<'_, &mut L, L>,
     ) -> Result<(), consume::Error> {
         let offset = self.end.get() - u64::from(self.bytes);
         let start = varint::VarInt::from_bounded(bounded::U64::mask(offset));
-        emit::write::<true, _>(owner, start, self.bytes, self.boundary, frames)
+        let (core, lanes) = map.sources();
+        let sender = core.retained(owner.0).into_fields();
+        emit::write::<true, _>(sender, lanes, start, self.bytes, self.boundary, frames)
     }
 }
 
@@ -270,8 +273,7 @@ fn replay<const PROBE: bool, L: buffer::raw::Length, const N: usize>(
         if !PROBE || probe.is_some() {
             let size = usize::from(node.wire_len.get());
             if size <= free {
-                let sender = owner(scan.parent()).project(map);
-                if node.replay(sender, frames).is_err() {
+                if node.replay(owner(scan.parent()), map, frames).is_err() {
                     return;
                 }
                 vacant.insert(journal::Entry {

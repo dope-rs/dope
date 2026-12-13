@@ -127,10 +127,6 @@ impl Plan {
         })
     }
 
-    pub const fn connections(self) -> usize {
-        self.conns.get()
-    }
-
     pub(crate) const fn conns(self) -> capacity::Limit<{ mux::MAX_CONNECTIONS }> {
         self.conns
     }

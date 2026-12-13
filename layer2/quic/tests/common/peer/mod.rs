@@ -16,6 +16,7 @@ use dope_quic::{
     },
     errors::{Connect, SendFailure},
     proto::param,
+    security::{relay::Ticket, secrets::Retry},
     wire::{
         packet::{self, QUIC_V1},
         varint::{self, VarInt},
@@ -83,13 +84,28 @@ pub(crate) fn retry_token(
     token
 }
 
+pub(crate) fn validation(secret: [u8; 32], required: bool) -> options::Validation {
+    options::Validation {
+        secret: Retry::new(secret),
+        required,
+    }
+}
+
 pub(crate) fn address_token(
     secret: &[u8; 32],
     from: SocketAddrV4,
+    ticket: Option<Ticket>,
     expiry: u64,
     nonce: &[u8],
 ) -> Vec<u8> {
-    let mut mac = address_mac(secret, b"qnewtoken", from);
+    let mut mac = match ticket {
+        None => address_mac(secret, b"qnewtoken", from),
+        Some(ticket) => {
+            let mut mac = address_mac(secret, b"qnewtoken-relay", from);
+            mac.update(ticket.as_bytes());
+            mac
+        }
+    };
     let mut token = Vec::with_capacity(8 + nonce.len() + 16);
     token.extend_from_slice(&expiry.to_be_bytes());
     token.extend_from_slice(nonce);

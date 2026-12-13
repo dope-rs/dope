@@ -69,15 +69,11 @@ impl Mint for () {
 
 impl<R: Source> Mint for (Option<&options::Options>, &mut R) {
     fn is_enabled(&self) -> bool {
-        self.0
-            .is_some_and(|cfg| cfg.security.retry_token_secret.is_some())
+        self.0.is_some_and(|cfg| cfg.security.validation.is_some())
     }
 
     fn try_issue(&mut self, peer: &Peer) -> Result<Token, Admission> {
-        let Some(key) = self
-            .0
-            .and_then(|cfg| cfg.security.retry_token_secret.as_ref())
-        else {
+        let Some(policy) = self.0.and_then(|cfg| cfg.security.validation.as_ref()) else {
             unreachable!("issuer")
         };
         region::Seed::scope(&mut (), |seed, ()| {
@@ -88,7 +84,7 @@ impl<R: Source> Mint for (Option<&options::Options>, &mut R) {
                 .expire(secrets::ADDRESS_TOKEN_TTL)
                 .map_err(Admission::Expiry)?;
             let nonce = self.1.nonce().ok_or(Admission::ConnectionIdLimit)?;
-            Ok(secrets::Address(&key.0).issue(peer, expiry, nonce))
+            Ok(secrets::Address(&policy.secret.0).issue(peer, expiry, nonce))
         })
     }
 }

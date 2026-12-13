@@ -23,14 +23,6 @@ impl Origin {
         })
     }
 
-    #[doc(hidden)]
-    pub const fn from_raw(raw: u64) -> Option<Self> {
-        match num::NonZero::<u64>::new(raw) {
-            Some(raw) => Some(Self(id::Local::new(raw))),
-            None => None,
-        }
-    }
-
     pub(in crate::conn) const fn from_index(index: u64) -> Self {
         Self(id::Local::new(
             num::NonZero::<u64>::MIN.saturating_add(index),

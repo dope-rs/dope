@@ -27,7 +27,7 @@ pub struct Events<'d, const ID: u8> {
     pub packet: Cell<Option<(SocketAddr, usize, errors::Receive)>>,
     pub established: Cell<Vec<id::Handle<id::Driver<'d>, ID>>>,
     pub closed: Cell<Vec<id::Handle<id::Driver<'d>, ID>>>,
-    pub transmit: Cell<Vec<(errors::Transmit<id::Driver<'d>, ID>, usize)>>,
+    pub transmit: Cell<Vec<(id::Handle<id::Driver<'d>, ID>, usize)>>,
 }
 
 #[derive(Clone)]
@@ -240,11 +240,12 @@ impl<'event, 'd, const ID: u8> Observe<SocketEvent<'event, id::Driver<'d>, ID>>
     fn observe(self, event: SocketEvent<'event, id::Driver<'d>, ID>) {
         match event {
             SocketEvent::Transmit(error) => {
+                let (handle, cause) = error.into_parts();
                 let mut ledger = self.network.0.borrow_mut();
                 if matches!(&*ledger, Ledger::Open(_)) {
-                    *ledger = Ledger::Failed(Failure::Transmit(error.cause().clone()));
+                    *ledger = Ledger::Failed(Failure::Transmit(cause));
                 }
-                self.events.transmit.push((error, self.events.closed.len()));
+                self.events.transmit.push((handle, self.events.closed.len()));
             }
             SocketEvent::Receive(_, error) => {
                 let mut ledger = self.network.0.borrow_mut();

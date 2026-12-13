@@ -1,4 +1,4 @@
-use crate::common::{retry::traces::Immediate, runtime::Error};
+use crate::common::{retry::Zero, runtime::Error};
 use dope::core::driver::schedule::clock;
 use dope_quic::runtime::mux::{Disposition, handler::Change};
 use dope_quic::{
@@ -154,7 +154,7 @@ impl<'d, S: Streams<'d>, W: writable::Interest> protocol::Protocol<'d> for &mut 
     const STREAMS: handler::Delivery = S::MODE;
 
     fn connect<'scope>(self: Pin<&'scope mut Self>, slot: client::SlotScope<'scope>) {
-        let index = slot.id().index();
+        let index = slot.attempt_id().slot().index();
         assert!(index < u8::BITS);
         let bit = 1 << index;
         let this = self.get_mut();
@@ -162,7 +162,7 @@ impl<'d, S: Streams<'d>, W: writable::Interest> protocol::Protocol<'d> for &mut 
         this.connected |= bit;
     }
 
-    fn failed(self: Pin<&mut Self>, attempt: client::AttemptScope<'_, 'd>, error: errors::Connect) {
+    fn failed(self: Pin<&mut Self>, attempt: client::AttemptScope<'_>, error: errors::Connect) {
         self.get_mut().error.get_or_insert(Error::Attempt {
             attempt: attempt.id(),
             error,
@@ -239,7 +239,7 @@ impl<'d> protocol::Protocol<'d> for &mut StreamPush {
         this.connects.push(this.active.replace(slot.attempt_id()));
     }
 
-    fn failed(self: Pin<&mut Self>, _: client::AttemptScope<'_, 'd>, error: errors::Connect) {
+    fn failed(self: Pin<&mut Self>, _: client::AttemptScope<'_>, error: errors::Connect) {
         self.get_mut().error.get_or_insert(Error::Connect(error));
     }
 
@@ -315,7 +315,7 @@ pub struct DatagramApp<'events, 'd, 'pool, P: protocol::Protocol<'d> = &'events 
     pub server: crate::Host<'d, 0, &'events mut Server<'d, 0>>,
     #[pin]
     #[app(control)]
-    pub client: client::Dialer<'pool, 'd, 1, P, Immediate>,
+    pub client: client::Dialer<'pool, 'd, 1, P, Zero>,
 }
 
 #[pin_project::pin_project]
@@ -330,5 +330,5 @@ pub struct StreamApp<'events, 'd> {
     pub second: crate::Host<'d, 2, &'events mut Server<'d, 2>>,
     #[pin]
     #[app(control)]
-    pub client: client::Dialer<'d, 'd, 1, &'events mut Pull, Immediate>,
+    pub client: client::Dialer<'d, 'd, 1, &'events mut Pull, Zero>,
 }

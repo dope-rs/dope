@@ -25,7 +25,6 @@ pub struct Code(varint::VarInt);
 
 impl Code {
     pub const ZERO: Self = Self(varint::VarInt::ZERO);
-    pub const MAX: Self = Self(varint::VarInt::MAX_VALUE);
     pub const MAX_VALUE: u64 = varint::VarInt::MAX;
 
     pub const fn new(value: u64) -> Option<Self> {
@@ -145,14 +144,6 @@ impl ReportedPeer {
             (Some(ticket), net::SocketAddr::V6(addr)) => Self::RelayedV6(*ticket, addr),
         }
     }
-
-    pub const fn addr(self) -> net::SocketAddr {
-        match self {
-            Self::Direct(addr) => addr,
-            Self::RelayedV4(_, addr) => net::SocketAddr::V4(addr),
-            Self::RelayedV6(_, addr) => net::SocketAddr::V6(addr),
-        }
-    }
 }
 
 impl From<Infallible> for Connect {
@@ -232,19 +223,6 @@ impl Reconnect {
         Self(ReconnectState::Consumed(error))
     }
 
-    pub const fn error(&self) -> &Connect {
-        match &self.0 {
-            ReconnectState::Retained(error, _) => match error {
-                Preflight::AuthorityMismatch => &Connect::AuthorityMismatch,
-                Preflight::InvalidConfig => &Connect::InvalidConfig,
-                Preflight::Capacity => &Connect::Capacity,
-                Preflight::Closed => &Connect::Closed,
-                Preflight::IdentifierSpaceExhausted => &Connect::IdentifierSpaceExhausted,
-            },
-            ReconnectState::Consumed(error) => error,
-        }
-    }
-
     pub fn into_parts(self) -> (Connect, Option<life::Reconnect>) {
         match self.0 {
             ReconnectState::Retained(error, saved) => (error.into(), Some(saved)),
@@ -279,10 +257,6 @@ impl<I, const DOMAIN: u8> Transmit<I, DOMAIN> {
 
     pub const fn connection(&self) -> &id::Handle<I, DOMAIN> {
         &self.connection
-    }
-
-    pub const fn cause(&self) -> &transmit::Error {
-        &self.cause
     }
 
     pub fn into_parts(self) -> (id::Handle<I, DOMAIN>, transmit::Error) {

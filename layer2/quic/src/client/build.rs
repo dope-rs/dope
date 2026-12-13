@@ -2,25 +2,22 @@ use o3::{
     alloc,
     depot::{capacity, heap},
 };
-use std::net;
-use std::num;
+use std::{marker::PhantomData, net, num};
 
 use dope::core::{driver, executor};
 
 use crate::client;
-use crate::client::life;
 use crate::client::protocol;
 use crate::client::sealed::Store;
 use crate::conn::id;
-use crate::conn::life::tls::clients;
+use crate::conn::life::tls::{Pool, clients};
 use crate::runtime::endpoint;
-use crate::runtime::endpoint::{owner, udp};
+use crate::runtime::endpoint::owner;
 use crate::runtime::mux;
 use crate::runtime::mux::auth::{self, Mode, Owned};
 use crate::runtime::receive;
 use crate::runtime::routing::{self, lb};
 use endpoint::client::Plan;
-use life::topology;
 
 /// Exact failure while validating or binding a client topology.
 #[derive(Debug)]
@@ -71,7 +68,7 @@ impl<A> Dense<A> for routing::Plain {
     }
 }
 
-impl Dense<&clients::Pool> for routing::Count {
+impl Dense<&Pool<clients::Authority>> for routing::Count {
     type Route = routing::Shard;
 
     fn count(self) -> routing::Count {
@@ -79,7 +76,7 @@ impl Dense<&clients::Pool> for routing::Count {
     }
 }
 
-pub struct Routed<'tls>(pub &'tls clients::Pool);
+pub struct Routed<'tls>(pub &'tls Pool<clients::Authority>);
 
 impl Dense<Routed<'_>> for routing::Count {
     type Route = routing::Shard;
@@ -93,8 +90,26 @@ impl<'d, 'tls, const ID: u8> owner::Binding<'d, ID> for Routed<'tls> {
     type Mode = auth::Pooled<'tls, routing::Routed<routing::Direct, lb::Key>, id::Driver<'d>, true>;
 }
 
+pub(super) struct Topology<A, R> {
+    paths: Box<[net::SocketAddr]>,
+    auth: A,
+    layout: routing::Layout,
+    _route: PhantomData<R>,
+}
+
+impl<A, R: routing::PeerRoute> Topology<A, R> {
+    pub(super) fn peer(&self, index: usize) -> Option<(&net::SocketAddr, &A, R)> {
+        let first = R::from_shard(routing::Shard::from_index(0))?;
+        if first.shard().is_none() {
+            return Some((self.paths.get(index)?, &self.auth, first));
+        }
+        let (shard, path) = self.layout.resolve(index)?;
+        Some((self.paths.get(path)?, &self.auth, R::from_shard(shard)?))
+    }
+}
+
 pub struct Builder<P, A, B, C, R: routing::PeerRoute = routing::Plain> {
-    topology: topology::Topology<A, R>,
+    topology: Topology<A, R>,
     config_provider: C,
     protocol: P,
     backoff: B,
@@ -102,22 +117,6 @@ pub struct Builder<P, A, B, C, R: routing::PeerRoute = routing::Plain> {
 }
 
 impl<P, A, B, C> Builder<P, A, B, C, routing::Plain> {
-    pub fn flat(
-        peers: Vec<client::EndpointSpec<A>>,
-        configs: C,
-        protocol: P,
-        backoff: B,
-        config: client::Config,
-    ) -> Self {
-        Self::new(
-            topology::Topology::Flat(peers.into_boxed_slice(), routing::Plain),
-            configs,
-            protocol,
-            backoff,
-            config,
-        )
-    }
-
     pub fn dense<S: Dense<A>>(
         paths: Vec<net::SocketAddr>,
         auth: A,
@@ -127,34 +126,31 @@ impl<P, A, B, C> Builder<P, A, B, C, routing::Plain> {
         backoff: B,
         config: client::Config,
     ) -> Result<Builder<P, A, B, C, S::Route>, Error> {
-        let topology = topology::Topology::dense(paths, auth, shards)?;
-        Ok(Builder::new(topology, configs, protocol, backoff, config))
-    }
-}
-
-impl<P, A, B, C, R: routing::PeerRoute> Builder<P, A, B, C, R> {
-    fn new(
-        topology: topology::Topology<A, R>,
-        configs: C,
-        protocol: P,
-        backoff: B,
-        config: client::Config,
-    ) -> Self {
-        Self {
-            topology,
+        let layout = shards
+            .count()
+            .layout(paths.len())
+            .ok_or(Error::EmptyTopology)?;
+        Ok(Builder {
+            topology: Topology {
+                paths: paths.into_boxed_slice(),
+                auth,
+                layout,
+                _route: PhantomData,
+            },
             config_provider: configs,
             protocol,
             backoff,
             config,
-        }
+        })
     }
+}
 
+impl<P, A, B, C, R: routing::PeerRoute> Builder<P, A, B, C, R> {
     pub fn bind<'pool, 'd, const ID: u8>(
         self,
         endpoint: Plan<
             ID,
             impl receive::Policy<Buffer<'d> = P::Receive>,
-            udp::Off,
             impl routing::Socket<Route = <A::Mode as Mode<'d, ID>>::LocalRoute> + 'd,
         >,
         driver: &mut driver::Local<'d>,
@@ -172,10 +168,11 @@ impl<P, A, B, C, R: routing::PeerRoute> Builder<P, A, B, C, R> {
     {
         let work = WorkLimits::new(self.config.event_budget, self.config.retry_budget)?;
         let capacity = endpoint.capacity();
-        if capacity.get() != self.topology.len() {
+        let slots = self.topology.layout.capacity();
+        if capacity.get() != slots {
             return Err(Error::EndpointCount {
                 capacity,
-                endpoints: self.topology.len(),
+                endpoints: slots,
             });
         }
         let now = driver.driver_ref().clock().now().into_raw();

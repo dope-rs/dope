@@ -9,8 +9,9 @@ use crate::conn::stream::resident::{
     self,
     slot::{plane, store},
 };
-use crate::conn::stream::state::resident::{events, sides, table::Table};
-use crate::errors::detail;
+use crate::conn::stream::state::receive::credits::Flow;
+use crate::conn::stream::state::resident::{sides, table::Table};
+use crate::errors::{Code, detail};
 use crate::stream::Recv;
 use crate::wire::ranges::plan::{self, Plan};
 use crate::wire::{frame, stream, varint};
@@ -43,7 +44,7 @@ impl<B: Recv> Resolved<'_, B> {
 }
 
 pub(in crate::conn) enum Slot<'map, B: Recv> {
-    Occupied(Occupied<'map, B>),
+    Occupied(Attached<'map, B>),
     Vacant,
     Unavailable,
 }
@@ -54,6 +55,10 @@ pub(in crate::conn) struct Occupied<'map, B: Recv> {
 }
 
 impl<'map, B: Recv> Occupied<'map, B> {
+    fn row(&mut self) -> &mut Row<B> {
+        self.entry.owner.storage.row_mut(self.entry.node)
+    }
+
     pub(in crate::conn::stream) fn state(&self) -> &recv::State {
         &self.entry.get().state
     }
@@ -90,81 +95,9 @@ impl<'map, B: Recv> Occupied<'map, B> {
         ((held, eof), retired)
     }
 
-    pub(in crate::conn) fn observe(
-        &mut self,
-        offset: varint::VarInt,
-        record: plan::Record,
-        boundary: frame::Boundary,
-    ) -> u64 {
-        let state = &mut self.entry.get_mut().state;
-        let prior = state.high();
-        state.observe(offset, record, boundary);
-        state.high() - prior
-    }
-
-    pub(in crate::conn) fn reset(&mut self, end: u64) -> u64 {
-        let state = &mut self.entry.get_mut().state;
-        let prior = state.high();
-        state.reset(end);
-        end - prior
-    }
-
-    pub(in crate::conn) fn stop(&mut self, ctrl: &mut control::State, code: crate::errors::Code) {
-        let state = &mut self.entry.get_mut().state;
-        if state.is_reset() {
-            return;
-        }
-        ctrl.storage.remove(&mut state.max_stream_data);
-        state.clear_credit();
-        state.stop_sending.defer(ctrl, code);
-        self.activate();
-    }
-
-    pub(in crate::conn) fn push_read(
-        &mut self,
-        events: &mut queue::Permit<'_>,
-        registry: &mut Table,
-    ) {
-        let id = self.entry.id();
-        let position = self.entry.position_mut();
-        let Some((hold, event)) = events::State::<false>::new(registry).hold_id(id) else {
-            return;
-        };
-        if matches!(
-            events.push_read(hold, event.key(), position, id),
-            queue::Push::Rollback
-        ) {
-            event.release();
-        }
-    }
-
-    pub(in crate::conn) fn push_reset(
-        &mut self,
-        events: &mut queue::Permit<'_>,
-        registry: &mut Table,
-        code: crate::errors::Code,
-    ) {
-        let id = self.entry.id();
-        let position = self.entry.position_mut();
-        let Some((hold, event)) = events::State::<false>::new(registry).hold_id(id) else {
-            return;
-        };
-        if matches!(
-            events.push_reset(hold, event.key(), position, id, code),
-            queue::Push::Rollback
-        ) {
-            event.release();
-        }
-    }
-
-    pub(in crate::conn) fn activate(&mut self) {
-        self.entry.set_active(true);
-    }
-
     /// Retains the exact occupied epoch while admitting its retirement.
-    pub(in crate::conn) fn try_reclaim(mut self) -> Result<Reclaim<'map, B>, Self> {
-        let stream = &self.entry.get_mut().state;
-        if stream.credit.has_held(stream.delivered_to()) {
+    pub(in crate::conn) fn try_reclaim(self) -> Result<Reclaim<'map, B>, Self> {
+        if has_held(self.state()) {
             Err(self)
         } else {
             Ok(Reclaim { slot: self })
@@ -211,18 +144,99 @@ impl<'map, B: Recv> Occupied<'map, B> {
         if done {
             match self.try_reclaim() {
                 Ok(reclaim) => {
-                    reclaim.remove::<true>(table, ctrl, (!reset).then_some(events));
+                    reclaim.remove(table, ctrl, (!reset).then_some(events));
                     Some(id)
                 }
                 Err(_) => None,
             }
         } else {
             if credit {
-                self.activate();
+                self.entry.set_active(true);
             }
             None
         }
     }
+}
+
+pub(in crate::conn) struct Attached<'a, B: Recv> {
+    pub(super) slot: Occupied<'a, B>,
+    pub(super) side: sides::Side<'a, false, false>,
+}
+
+impl<B: Recv> Attached<'_, B> {
+    pub(in crate::conn) fn observe(
+        &mut self,
+        offset: varint::VarInt,
+        record: plan::Record,
+        boundary: frame::Boundary,
+        window: &mut Flow,
+        events: &mut queue::Permit<'_>,
+    ) {
+        let row = self.slot.row();
+        let state = &mut row.value.state;
+        let prior = state.high();
+        state.observe(offset, record, boundary);
+        window.advance(state.high() - prior);
+        if record.len() != 0 || matches!(boundary, frame::Boundary::End) {
+            Self::push(row, &mut self.side, events, None);
+        }
+    }
+
+    pub(in crate::conn) fn reset(
+        mut self,
+        end: u64,
+        code: Code,
+        window: &mut Flow,
+        events: &mut queue::Permit<'_>,
+        ctrl: &mut control::State,
+    ) -> Option<stream::Id> {
+        let row = self.slot.row();
+        let state = &mut row.value.state;
+        let prior = state.high();
+        state.reset(end);
+        window.advance(end - prior);
+        let id = row.id;
+        Self::push(row, &mut self.side, events, Some(code));
+        if has_held(&row.value.state) {
+            self.slot.retain(ctrl);
+            None
+        } else {
+            self.side.release();
+            Reclaim { slot: self.slot }.retire(ctrl);
+            Some(id)
+        }
+    }
+
+    pub(in crate::conn) fn stop(mut self, ctrl: &mut control::State, code: Code) {
+        let state = &mut self.slot.entry.get_mut().state;
+        if state.is_reset() {
+            return;
+        }
+        ctrl.storage.remove(&mut state.max_stream_data);
+        state.clear_credit();
+        state.stop_sending.defer(ctrl, code);
+        self.slot.entry.set_active(true);
+    }
+
+    fn push(
+        row: &mut Row<B>,
+        side: &mut sides::Side<'_, false, false>,
+        events: &mut queue::Permit<'_>,
+        reset: Option<Code>,
+    ) {
+        let (hold, key) = side.hold();
+        let result = match reset {
+            Some(code) => events.push_reset(hold, key, &mut row.auxiliary, row.id, code),
+            None => events.push_read(hold, key, &mut row.auxiliary, row.id),
+        };
+        if matches!(result, queue::Push::Rollback) {
+            side.refund();
+        }
+    }
+}
+
+fn has_held(state: &recv::State) -> bool {
+    state.credit.has_held(state.delivered_to())
 }
 
 pub(in crate::conn) struct Reclaim<'map, B: Recv> {
@@ -231,34 +245,36 @@ pub(in crate::conn) struct Reclaim<'map, B: Recv> {
 
 impl<B: Recv> Reclaim<'_, B> {
     /// Only an epoch with no outstanding receive credit can be recycled.
-    pub(in crate::conn) fn remove<const CANCEL: bool>(
-        self,
+    pub(in crate::conn) fn remove(
+        mut self,
         registry: &mut Table,
         ctrl: &mut control::State,
         events: Option<&mut queue::Pending>,
     ) {
-        let mut slot = self.slot;
-        let entry = &mut slot.entry;
-        let id = entry.id();
+        let index = self.slot.entry.node;
+        let node = self.slot.row();
+        let id = node.id;
         let Some(row) = registry.row(id) else {
             return;
         };
-        let cancel = if CANCEL && let Some(events) = events {
-            let position = entry.position_mut();
-            let pending = position.is_some();
-            if pending {
-                events.cancel_read(resident::Key(row.key()), position, id);
-            }
-            pending
+        let cancel = if let Some(events) = events
+            && node.auxiliary.is_some()
+        {
+            events.cancel_read(resident::Key(row.key()), &mut node.auxiliary, id);
+            true
         } else {
             false
         };
         if matches!(
-            sides::release_recv::<CANCEL>(row, entry.handle().index(), cancel),
+            sides::release_recv(row, index.raw(), cancel),
             sides::RecvRelease::Detached
         ) {
-            slot.borrow().clear();
-            slot.entry.retire(recycle::Recycle::new(ctrl));
+            self.retire(ctrl);
         }
+    }
+
+    fn retire(mut self, ctrl: &mut control::State) {
+        self.slot.borrow().clear();
+        self.slot.entry.retire(recycle::Recycle::new(ctrl));
     }
 }

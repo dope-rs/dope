@@ -21,10 +21,6 @@ impl<'conn, const ROLE: u8, Z> Identity<'conn, ROLE, Z> {
         Self(id, brand)
     }
 
-    pub const fn get(self) -> u64 {
-        self.0.get()
-    }
-
     pub const fn id(self) -> Id {
         self.0
     }

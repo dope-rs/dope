@@ -21,10 +21,7 @@ pub struct Table<'d, const DOMAIN: u8> {
 }
 
 impl<'d, const DOMAIN: u8> Table<'d, DOMAIN> {
-    pub(in crate::client) fn handle(
-        &self,
-        slot: client::SlotId,
-    ) -> Option<id::Handle<id::Driver<'d>, DOMAIN>> {
+    pub fn handle(&self, slot: client::SlotId) -> Option<id::Handle<id::Driver<'d>, DOMAIN>> {
         self.rows.get(slot.index() as usize)?.handle()
     }
 

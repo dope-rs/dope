@@ -3,7 +3,6 @@ pub mod domains;
 pub mod failure;
 pub mod sender;
 pub mod timing;
-pub mod traces;
 use dope::core::io::datagram::payload::Len;
 use dope_quic::errors::Code;
 use dope_quic::runtime::endpoint::config::Config;
@@ -14,11 +13,12 @@ use std::cell::Cell;
 use std::io;
 use std::marker::PhantomPinned;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::num::NonZero;
 use std::pin::Pin;
 use std::ptr;
 use std::time::Duration;
 
-use crate::common::{peer, retry::traces::Immediate, runtime::Error, suite::peers::tls};
+use crate::common::{peer, runtime::Error, suite::peers::tls};
 use dope::core::driver::schedule::clock;
 use dope::core::driver::settings;
 use dope::runtime::shutdown;
@@ -30,7 +30,10 @@ use dope_quic::client::SlotId;
 use dope_quic::client::protocol;
 use dope_quic::conn::{
     id,
-    life::{options, tls::clients},
+    life::{
+        options,
+        tls::{Pool, clients},
+    },
     scope,
     stream::Event,
     wire::ingress::events,
@@ -256,9 +259,9 @@ impl<'a> Events<'a> {
         }
     }
 
-    fn check_slot(&self, slot: &client::SlotScope<'_>) {
-        assert_eq!(slot.id(), SlotId::from_index(0));
-        assert_eq!(slot.generation(), self.observed.connects.get());
+    fn check_slot(&self, attempt: AttemptId) {
+        assert_eq!(attempt.slot(), SlotId::from_index(0));
+        assert_eq!(attempt.generation(), self.observed.connects.get());
     }
 }
 
@@ -267,7 +270,7 @@ impl<'d> protocol::Protocol<'d> for Events<'_> {
     const CLOSING: bool = true;
     type Receive = Vec<u8>;
 
-    fn failed(self: Pin<&mut Self>, _: AttemptScope<'_, 'd>, _: Connect) {
+    fn failed(self: Pin<&mut Self>, _: AttemptScope<'_>, _: Connect) {
         self.as_ref().observe();
     }
 
@@ -281,12 +284,12 @@ impl<'d> protocol::Protocol<'d> for Events<'_> {
         notice: protocol::Notice<'_, 'd, DOMAIN, Self::Receive>,
     ) {
         match notice {
-            protocol::Notice::Closing(slot, state) => {
+            protocol::Notice::Closing(slot, _) => {
+                let attempt = slot.attempt_id();
                 if self.connected {
-                    self.check_slot(&slot);
-                    assert!(state.tls().certs().is_some());
+                    self.check_slot(attempt);
                 }
-                assert_eq!(self.project().closing.replace(slot.attempt_id()), None);
+                assert_eq!(self.project().closing.replace(attempt), None);
             }
             protocol::Notice::Diagnostic { .. } => self.as_ref().observe(),
             _ => {}
@@ -307,10 +310,10 @@ impl<'d> protocol::Protocol<'d> for Events<'_> {
         self.as_ref().observe();
         let count = self.observed.connects.get() + 1;
         self.observed.connects.set(count);
-        self.check_slot(&slot);
-        assert_eq!(slot.attempt_id().generation(), slot.generation());
+        let attempt = slot.attempt_id();
+        self.check_slot(attempt);
         let this = self.as_mut().project();
-        *this.previous = this.current.replace(slot.attempt_id());
+        *this.previous = this.current.replace(attempt);
         *this.connected = true;
         if count == Self::CONNECTIONS {
             self.stop();
@@ -323,7 +326,7 @@ impl<'d> protocol::Protocol<'d> for Events<'_> {
         data: Vec<u8>,
     ) {
         self.as_ref().observe();
-        self.check_slot(&slot);
+        self.check_slot(slot.attempt_id());
         assert_eq!(data, [0x42]);
     }
 
@@ -359,15 +362,7 @@ pub struct Causal<'d, 'state> {
     pub server: crate::Host<'d, SERVER_ROUTE, Close<'state>>,
     #[pin]
     #[app(control)]
-    pub client: Dialer<
-        'd,
-        'd,
-        CLIENT_ROUTE,
-        Events<'state>,
-        traces::Backoff<'state>,
-        clients::Authority,
-        traces::Config<'state>,
-    >,
+    pub client: Dialer<'d, 'd, CLIENT_ROUTE, Events<'state>, timing::Backoff<'state, 1>>,
 }
 
 #[pin_project::pin_project]
@@ -379,7 +374,7 @@ pub struct Pooled<'d, 'tls> {
     pub server: crate::Host<'d, SERVER_ROUTE, Close<'tls, false>>,
     #[pin]
     #[app(control)]
-    pub client: Dialer<'d, 'd, CLIENT_ROUTE, Events<'tls>, Immediate, &'tls clients::Pool>,
+    pub client: Dialer<'d, 'd, CLIENT_ROUTE, Events<'tls>, Zero, &'tls Pool<clients::Authority>>,
 }
 
 pub struct Routed {
@@ -388,9 +383,9 @@ pub struct Routed {
 }
 
 impl client::ConfigSource for Routed {
-    fn config<'scope, 'd>(
+    fn config<'scope>(
         &'scope mut self,
-        attempt: client::AttemptScope<'scope, 'd>,
+        attempt: client::AttemptScope<'scope>,
     ) -> Option<options::Options> {
         if attempt.id().slot().index() == u32::from(self.route.index()) {
             client::ConfigSource::config(&mut self.options, attempt)
@@ -403,7 +398,7 @@ impl client::ConfigSource for Routed {
 pub struct Zero;
 
 impl client::Backoff for Zero {
-    fn retry_after<'scope>(&'scope self, _: client::RetryScope<'scope>) -> Duration {
+    fn retry_after(&self, _: NonZero<u32>) -> Duration {
         Duration::ZERO
     }
 }

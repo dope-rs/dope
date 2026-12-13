@@ -8,10 +8,10 @@ use crate::{
 };
 use o3::depot::capacity::Full;
 use o3::depot::map::{self, keyed::spool::sparse};
-use state::resident::{node, table};
+use state::resident::{events, node, table};
 
 pub(in crate::conn) enum Entry<'a, const SEND: bool> {
-    Occupied(Occupied),
+    Occupied(Side<'a, SEND, false>, u32),
     Vacant(Side<'a, SEND, true>),
     Unavailable,
 }
@@ -19,26 +19,10 @@ pub(in crate::conn) enum Entry<'a, const SEND: bool> {
 impl<const SEND: bool> Entry<'_, SEND> {
     pub(in crate::conn) fn key(&self) -> Option<Key> {
         match self {
-            Self::Occupied(entry) => Some(entry.key()),
+            Self::Occupied(entry, _) => Some(entry.key()),
             Self::Vacant(entry) => Some(entry.key()),
             Self::Unavailable => None,
         }
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(in crate::conn) struct Occupied {
-    key: Key,
-    slot: u32,
-}
-
-impl Occupied {
-    pub(in crate::conn) const fn key(self) -> Key {
-        self.key
-    }
-
-    pub(in crate::conn) const fn slot(self) -> u32 {
-        self.slot
     }
 }
 
@@ -46,18 +30,30 @@ pub(in crate::conn) struct Side<'a, const SEND: bool, const CLAIMED: bool> {
     entry: Row<'a>,
 }
 
-impl<const SEND: bool> Side<'_, SEND, true> {
-    pub(in crate::conn) fn key(&self) -> Key {
-        Key(self.entry.key())
-    }
-
-    pub(in crate::conn) fn bind<S>(mut self, slot: slot::Handle<S>) {
+impl<'a, const SEND: bool> Side<'a, SEND, true> {
+    pub(in crate::conn) fn bind<S>(mut self, slot: slot::Handle<S>) -> Side<'a, SEND, false> {
         let word = self.entry.get_mut().word_mut::<SEND>();
         *word = *word & node::EVENT | slot.index();
+        Side { entry: self.entry }
+    }
+}
+
+impl Side<'_, false, false> {
+    pub(in crate::conn::stream) fn hold(&mut self) -> (events::Hold, Key) {
+        let key = self.key();
+        (events::Hold::new(&mut self.entry.get_mut().receive), key)
+    }
+
+    pub(in crate::conn::stream) fn refund(&mut self) {
+        self.entry.get_mut().receive &= !node::EVENT;
     }
 }
 
 impl<const SEND: bool, const CLAIMED: bool> Side<'_, SEND, CLAIMED> {
+    fn key(&self) -> Key {
+        Key(self.entry.key())
+    }
+
     pub(in crate::conn) fn release(mut self) {
         let word = self.entry.get_mut().word_mut::<SEND>();
         *word = *word & node::EVENT | node::SLOT_NONE;
@@ -87,6 +83,20 @@ impl<'a, const SEND: bool> State<'a, SEND> {
     }
 }
 
+impl<'a> State<'a, false> {
+    pub(in crate::conn::stream) fn prepared(
+        self,
+        id: stream::Id,
+        key: Option<Key>,
+    ) -> Option<(Side<'a, false, false>, u32)> {
+        let Some(key) = key else {
+            return self.bound(id);
+        };
+        let (entry, slot) = self.table.recv_row(key, id)?;
+        Some((Side { entry }, slot))
+    }
+}
+
 type Lookup<'a> =
     Result<map::Entry<Row<'a>, sparse::Vacant<'a, node::Node, table::Hash, MAX_GENERATION>>, Full>;
 
@@ -106,10 +116,7 @@ pub(in crate::conn) trait Claim<'a>: Sized {
                 Entry::Vacant(Side { entry })
             }
             node::SLOT_CLAIMED => Entry::Unavailable,
-            slot => Entry::Occupied(Occupied {
-                key: Key(entry.key()),
-                slot,
-            }),
+            slot => Entry::Occupied(Side { entry }, slot),
         }
     }
 }
@@ -137,18 +144,14 @@ pub(in crate::conn::stream) enum RecvRelease {
     Unmatched,
 }
 
-pub(in crate::conn::stream) fn release_recv<const CANCEL: bool>(
+pub(in crate::conn::stream) fn release_recv(
     mut entry: Row<'_>,
     slot: u32,
     cancel: bool,
 ) -> RecvRelease {
     let word = entry.get_mut().word_mut::<false>();
     let owned = *word & node::SLOT_MASK == slot;
-    let next = if CANCEL && cancel {
-        *word & !node::EVENT
-    } else {
-        *word
-    };
+    let next = if cancel { *word & !node::EVENT } else { *word };
     if !owned {
         if next != *word {
             *word = next;
@@ -164,6 +167,5 @@ pub(in crate::conn::stream) fn release_recv<const CANCEL: bool>(
 const _: () = assert!(std::mem::size_of::<State<'static, true>>() == std::mem::size_of::<usize>());
 
 const _: () = {
-    assert!(std::mem::size_of::<Occupied>() == 2 * std::mem::size_of::<usize>());
     assert!(std::mem::size_of::<Side<'static, false, true>>() <= 3 * std::mem::size_of::<usize>());
 };

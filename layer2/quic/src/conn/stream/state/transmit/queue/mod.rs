@@ -99,6 +99,16 @@ struct Storage<'d> {
     data: Data,
 }
 
+pub(super) fn lane<'a, 'd>(
+    lanes: &'a mut lanes::Lanes<'d>,
+    index: usize,
+) -> lanes::Binding<'a, 'd> {
+    let Ok(lane) = lanes.try_bind_mut(index) else {
+        unreachable!("lane")
+    };
+    lane
+}
+
 #[repr(C)]
 pub(in crate::conn::stream) struct Data {
     pub(super) pending: usize,
@@ -116,9 +126,7 @@ pub(in crate::conn::stream) fn bind<'a, 'd, T: Target, const CREATE_LOCAL: bool>
 ) -> Result<Option<Occupied<'a, 'd>>, stream::Error> {
     let Map { core, storage } = map;
     let entry = match side {
-        sides::Entry::Occupied(resident) => core
-            .bind_at(resident.slot())
-            .ok_or(stream::Error::Capacity)?,
+        sides::Entry::Occupied(_, slot) => core.bind_at(slot).ok_or(stream::Error::Capacity)?,
         sides::Entry::Vacant(vacant) => {
             if !CREATE_LOCAL && relative.is_local() {
                 vacant.release();
@@ -296,11 +304,8 @@ impl<'d> Map<'d> {
         })
     }
 
-    pub(in crate::conn) fn occupied(&mut self, handle: Handle) -> Option<Occupied<'_, 'd>> {
-        self.core.occupied(handle.0).map(|entry| Occupied {
-            entry,
-            storage: &mut self.storage,
-        })
+    pub(super) fn sources(&mut self) -> (&mut Core, &mut lanes::Lanes<'d>) {
+        (&mut self.core, &mut self.storage.lanes)
     }
 
     pub(in crate::conn::stream) fn core(&self) -> &Core {

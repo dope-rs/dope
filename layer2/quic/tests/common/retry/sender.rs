@@ -1,6 +1,4 @@
-use crate::common::{
-    receive::client::Pull, retry::traces::Immediate, suite::mux::dispatch::Capture,
-};
+use crate::common::{receive::client::Pull, retry::Zero, suite::mux::dispatch::Capture};
 use dope_quic::{client::Dialer, runtime::receive::Copied};
 use std::marker::PhantomData;
 
@@ -15,5 +13,5 @@ pub struct App<'events, 'd, 'pool> {
     pub server: crate::Host<'d, 0, Capture<'d>>,
     #[pin]
     #[app(control)]
-    pub client: Dialer<'pool, 'd, 1, &'events mut Pull<PhantomData<Copied>>, Immediate>,
+    pub client: Dialer<'pool, 'd, 1, &'events mut Pull<PhantomData<Copied>>, Zero>,
 }

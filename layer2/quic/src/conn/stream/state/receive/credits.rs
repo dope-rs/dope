@@ -4,10 +4,8 @@ use std::num;
 
 use crate::conn::id;
 use crate::conn::stream::resident;
-use crate::conn::stream::resident::slot::store::recv;
 use crate::wire::stream::Direction;
 use crate::wire::varint;
-use recv::map;
 
 const FLAG_BITS: u32 = u8::BITS;
 const MAX_ORIGIN: u64 = u64::MAX >> FLAG_BITS;
@@ -174,40 +172,7 @@ impl Window {
     }
 }
 
-#[derive(Debug)]
-pub(in crate::conn) struct Receipt<T = map::Credit> {
-    origin: resident::Origin,
-    value: T,
-}
-
-impl<T> Receipt<T> {
-    pub(in crate::conn) const fn new(origin: resident::Origin, value: T) -> Self {
-        Self { origin, value }
-    }
-
-    pub(in crate::conn) fn belongs_to(&self, meta: &Meta) -> bool {
-        self.origin == meta.origin()
-    }
-
-    pub(in crate::conn) const fn origin(&self) -> resident::Origin {
-        self.origin
-    }
-
-    pub(in crate::conn) const fn value(&self) -> &T {
-        &self.value
-    }
-
-    pub(in crate::conn) fn value_mut(&mut self) -> &mut T {
-        &mut self.value
-    }
-
-    pub(in crate::conn) fn into_parts(self) -> (resident::Origin, T) {
-        (self.origin, self.value)
-    }
-}
-
 const _: () = assert!(std::mem::size_of::<Recorded>() == std::mem::size_of::<u64>());
 const _: () = assert!(std::mem::size_of::<Meta>() == std::mem::size_of::<u64>());
 const _: () = assert!(std::mem::size_of::<Flow>() == 3 * std::mem::size_of::<u64>());
 const _: () = assert!(std::mem::size_of::<Window>() == 2 * std::mem::size_of::<u64>());
-const _: () = assert!(std::mem::size_of::<Receipt>() == 3 * std::mem::size_of::<u64>());

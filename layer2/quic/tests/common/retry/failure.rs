@@ -44,10 +44,10 @@ impl<'d, W: writable::Interest, const N: usize> protocol::Protocol<'d> for &mut 
     fn connect<'scope>(self: Pin<&'scope mut Self>, slot: client::SlotScope<'scope>) {
         self.get_mut()
             .error
-            .get_or_insert(Error::Connected(slot.id()));
+            .get_or_insert(Error::Connected(slot.attempt_id().slot()));
     }
 
-    fn failed(self: Pin<&mut Self>, attempt: client::AttemptScope<'_, 'd>, error: errors::Connect) {
+    fn failed(self: Pin<&mut Self>, attempt: client::AttemptScope<'_>, error: errors::Connect) {
         self.get_mut().error.get_or_insert(Error::Attempt {
             attempt: attempt.id(),
             error,

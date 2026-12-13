@@ -45,7 +45,9 @@ impl<F> Install<F> for Direct {
 
     fn install(self, _: F, cfg: &Options) -> Result<Self::State, builder::Failure> {
         cfg.security
-            .require_address_validation
+            .validation
+            .as_ref()
+            .is_some_and(|policy| policy.required)
             .then(retry::Key::try_new)
             .transpose()
             .map_err(Failure::Retry)
@@ -136,18 +138,12 @@ where
         Some(self.binding.domain.handle(index.position(), epoch))
     }
 
-    pub fn deadline(&self, now: clock::Moment<'d>) -> Option<time::Instant> {
-        match self.schedule(now.into_raw()) {
-            ControlFlow::Break(at) => Some(at),
-            ControlFlow::Continue(at) => at,
-        }
-    }
-
     /// Stops at runnable work, retaining its exact deadline for observations.
-    pub(crate) fn schedule(
+    pub fn schedule(
         &self,
-        now: time::Instant,
+        now: clock::Moment<'d>,
     ) -> ControlFlow<time::Instant, Option<time::Instant>> {
+        let now = now.into_raw();
         let table = &self.table;
         if !table.registry.entries.state()[mux::NOTIFY_QUEUE].is_empty()
             || !table.registry.entries.state()[mux::REAP_QUEUE].is_empty()

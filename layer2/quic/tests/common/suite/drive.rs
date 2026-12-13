@@ -18,12 +18,12 @@ pub(crate) fn try_deadline(
     driver.clock().now().try_add(budget)
 }
 
-pub(crate) struct Step<'s, 'd: 's, D: control::raw::Project<'d> + 's>(
+pub(crate) struct Step<'s, 'd: 's, D: control::Project<'d> + 's>(
     pub D::View<'s>,
     pub control::Step<'s, 'd>,
 );
 
-pub(crate) fn once<'d, D: control::raw::Project<'d>, T>(
+pub(crate) fn once<'d, D: control::Project<'d>, T>(
     app: &mut App<'_, '_, 'd, D, impl Report<Event = Reported>, impl Startup>,
     source: impl Input<'d> + Copy,
     wait: Duration,
@@ -34,7 +34,7 @@ pub(crate) fn once<'d, D: control::raw::Project<'d>, T>(
     })
 }
 
-pub(crate) fn wait_for<'d, D: control::raw::Project<'d>>(
+pub(crate) fn wait_for<'d, D: control::Project<'d>>(
     app: &mut App<'_, '_, 'd, D, impl Report<Event = Reported>, impl Startup>,
     source: impl Input<'d> + Copy,
     wait: Duration,
@@ -43,7 +43,7 @@ pub(crate) fn wait_for<'d, D: control::raw::Project<'d>>(
     until(app, source, wait, |step| ready(step).then_some(()))
 }
 
-pub(crate) fn until<'d, D: control::raw::Project<'d>, T>(
+pub(crate) fn until<'d, D: control::Project<'d>, T>(
     app: &mut App<'_, '_, 'd, D, impl Report<Event = Reported>, impl Startup>,
     source: impl Input<'d> + Copy,
     wait: Duration,
@@ -55,7 +55,7 @@ pub(crate) fn until<'d, D: control::raw::Project<'d>, T>(
     })
 }
 
-pub(crate) fn run<'d, D: control::raw::Project<'d>, S, T>(
+pub(crate) fn run<'d, D: control::Project<'d>, S, T>(
     app: &mut App<'_, '_, 'd, D, impl Report<Event = Reported>, impl Startup>,
     source: impl Input<'d> + Copy,
     wait: Duration,

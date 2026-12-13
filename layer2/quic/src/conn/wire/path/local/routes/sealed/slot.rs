@@ -273,7 +273,7 @@ impl<'d, C, const DOMAIN: u8, B: stream::Recv, T> Slot<'d, C, DOMAIN, B, T> {
         if matches!(conn.peer.local, Initiator::Client)
             && conn.protocol.egress.lifecycle.state == conn::State::Handshaking
             && conn.protocol.path.origin.peer_first_scid.is_none()
-            && !conn.protocol.control.probe.is_retry()
+            && !conn.protocol.control.probe.retried
             && vn.dcid().as_ref() == conn.protocol.path.local.cid().as_ref()
             && vn.scid().as_ref() == conn.protocol.path.origin.original_dcid.as_slice()
             && !vn.contains(packet::QUIC_V1)

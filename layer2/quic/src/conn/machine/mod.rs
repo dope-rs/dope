@@ -201,7 +201,6 @@ impl<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize> Machine<'d, DO
             return Reset::Ignore;
         }
         let _ = self.drain();
-        self.protocol.control.probe.record_reset();
         Reset::Accept
     }
 

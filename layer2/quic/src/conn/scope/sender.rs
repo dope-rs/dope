@@ -86,7 +86,7 @@ impl<'a, 'conn, 'd, B: Recv, const TRACKED: usize, Z> Sender<'a, 'conn, 'd, B, T
         stream: id::Identity<'conn, 0, Z>,
         owner: W,
     ) -> admit::Outcome<W::Rejected, Error> {
-        emit::submit::<false, false, _, _, _, _, TRACKED>(
+        emit::submit::<false, _, _, _, _, TRACKED>(
             &mut self.streams.state,
             stream.id(),
             owner,
@@ -112,20 +112,6 @@ impl<'a, 'conn, 'd, B: Recv, const TRACKED: usize, Z> Sender<'a, 'conn, 'd, B, T
             .reset(stream.id(), code, sink, self.peer, self.ready, self.control)
     }
 
-    pub fn try_write<W: send::Batch<'d>>(
-        self,
-        handle: resident::Handle<'conn, Z>,
-        owner: W,
-    ) -> admit::Outcome<W::Rejected, resident::Error> {
-        emit::submit::<false, true, _, _, _, _, TRACKED>(
-            &mut self.streams.state,
-            handle.local(),
-            owner,
-            self.peer,
-            self.ready,
-        )
-    }
-
     pub fn try_write_at<W: send::Batch<'d>>(
         self,
         _: resident::Owner<'conn, Z>,
@@ -135,7 +121,7 @@ impl<'a, 'conn, 'd, B: Recv, const TRACKED: usize, Z> Sender<'a, 'conn, 'd, B, T
     ) -> admit::Outcome<W::Rejected, resident::Error> {
         let state = &mut self.streams.state;
         if let Some(key) = key {
-            return emit::submit::<true, true, _, _, _, _, TRACKED>(
+            return emit::submit::<true, _, _, _, _, TRACKED>(
                 state,
                 resident::Local::new(id, key),
                 owner,
@@ -149,7 +135,7 @@ impl<'a, 'conn, 'd, B: Recv, const TRACKED: usize, Z> Sender<'a, 'conn, 'd, B, T
                 error: error.into(),
             };
         }
-        emit::submit::<false, false, _, _, _, _, TRACKED>(state, id, owner, self.peer, self.ready)
+        emit::submit::<false, _, _, _, _, TRACKED>(state, id, owner, self.peer, self.ready)
     }
 
     pub fn try_reset<E: release::Sink>(

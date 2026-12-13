@@ -66,7 +66,7 @@ impl<'a, 'turn, 'd, T: provided::Mutable<'d>> Sequence for &'a mut Packet<'turn,
     }
 }
 
-impl<'a> Sequence for &'a mut &mut [u8] {
+impl<'a> Sequence for &mut &'a mut [u8] {
     type First = &'a mut [u8];
 
     fn take(self, len: NonZero<usize>) -> Result<Self::First, decode::Error> {
@@ -375,26 +375,7 @@ impl Read {
 }
 
 impl<P: buffer::raw::Source> Parsed<P> {
-    pub fn parse(packet: P) -> Result<Self, decode::Error> {
-        let input = packet.as_ref();
-        let read = Read::first(input)?;
-        let wire = input.len();
-        let total = read.len;
-        if total.get() != wire {
-            consume::Error::check(total.get(), wire).map_err(decode::Error::Packet)?;
-            return Err(decode::Error::Trailing {
-                packet: total,
-                datagram: wire,
-            });
-        }
-        Ok(read.bind(packet))
-    }
-
-    pub fn scid(&self) -> cid::Id {
-        self.scid_ref().into_owned()
-    }
-
-    pub(crate) fn scid_ref(&self) -> cid::Ref<'_> {
+    pub fn scid_ref(&self) -> cid::Ref<'_> {
         match self {
             Self::Initial(packet) => packet.scid_ref(),
             Self::ZeroRtt(packet) => packet.scid_ref(),
@@ -446,21 +427,8 @@ pub struct Decrypted<K: kind::Long, P> {
     marker: marker::PhantomData<fn() -> K>,
 }
 
-impl<K: kind::Long, P: buffer::raw::Source> Decrypted<K, P> {
-    pub fn number(&self) -> u64 {
-        self.packet_number.get()
-    }
-
-    pub fn body(&self) -> &[u8] {
-        self.packet.as_slice()
-    }
-
-    pub fn into_parts(self) -> (u64, P, ops::Range<usize>) {
-        let (packet, body) = self.packet.into_parts();
-        (self.packet_number.get(), packet, body)
-    }
-
-    pub(crate) fn into_bound(self) -> (header::Number, scope::Selection<P>) {
+impl<K: kind::Long, P> Decrypted<K, P> {
+    pub fn into_bound(self) -> (header::Number, scope::Selection<P>) {
         (self.packet_number, self.packet)
     }
 }

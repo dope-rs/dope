@@ -53,28 +53,12 @@ impl Ids {
 pub struct Authority<const DOMAIN: u8 = 0> {
     options: options::Options,
     config: RefCell<Arc<ServerConfig>>,
-    capacity: capacity::Limit<{ early::CAPACITY }>,
     _bound: ThreadBound,
 }
 
 impl<const DOMAIN: u8> Authority<DOMAIN> {
     pub fn new(config: ServerConfig, opts: options::Options) -> Result<Self, errors::Connect> {
         Self::from_parts(config, opts, None)
-    }
-
-    pub fn with_early(
-        config: ServerConfig,
-        opts: options::Options,
-        capacity: capacity::Limit<{ early::CAPACITY }>,
-    ) -> Result<Self, errors::Connect> {
-        Self::from_parts(config, opts, Some(capacity))
-    }
-
-    /// Future handshakes receive a fresh session domain for this policy.
-    pub fn reconfigure(&self, config: ServerConfig) -> Result<(), errors::Connect> {
-        let config = Self::prepare(config, self.capacity)?;
-        self.config.replace(config);
-        Ok(())
     }
 
     /// Rejects early data while retaining valid tickets for resumption.
@@ -93,7 +77,7 @@ impl<const DOMAIN: u8> Authority<DOMAIN> {
         &self.options
     }
 
-    pub(crate) fn from_parts(
+    pub fn from_parts(
         mut config: ServerConfig,
         opts: options::Options,
         cap: Option<capacity::Limit<{ early::CAPACITY }>>,
@@ -108,19 +92,6 @@ impl<const DOMAIN: u8> Authority<DOMAIN> {
             }
             None => capacity::Limit::<{ early::CAPACITY }>::fixed::<256>(),
         };
-        Ok(Self {
-            options: opts,
-            config: RefCell::new(Self::prepare(config, capacity)?),
-            capacity,
-            _bound: ThreadBound::NEW,
-        })
-    }
-
-    /// Bounds native session retention by the admitted replay quota.
-    fn prepare(
-        mut config: ServerConfig,
-        capacity: capacity::Limit<{ early::CAPACITY }>,
-    ) -> Result<Arc<ServerConfig>, errors::Connect> {
         if !matches!(config.max_early_data_size, 0 | u32::MAX) || config.ticketer.enabled() {
             return Err(errors::Connect::InvalidConfig);
         }
@@ -129,7 +100,11 @@ impl<const DOMAIN: u8> Authority<DOMAIN> {
         } else {
             ServerSessionMemoryCache::new(capacity.get())
         };
-        Ok(Arc::new(config))
+        Ok(Self {
+            options: opts,
+            config: RefCell::new(Arc::new(config)),
+            _bound: ThreadBound::NEW,
+        })
     }
 }
 

@@ -91,7 +91,7 @@ pub(in crate::conn) fn next_probe<const DOMAIN: u8, B: stream::Recv, const TRACK
 pub(super) fn can_pool<const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
     conn: &conn::Machine<'_, DOMAIN, B, TRACKED>,
 ) -> bool {
-    conn.protocol.egress.datagrams.pending_datagrams.is_empty() && is_isolated(conn)
+    conn.protocol.egress.datagrams.is_empty() && is_isolated(conn)
 }
 
 pub(super) fn pooled<'a>(
@@ -283,7 +283,7 @@ pub(crate) fn has_pending<const DOMAIN: u8, B: stream::Recv, const TRACKED: usiz
     }
     keys.has_write()
         && (conn.receive.packet_numbers.has_ack::<kind::OneRtt>()
-            || !egress.datagrams.pending_datagrams.is_empty()
+            || !egress.datagrams.is_empty()
             || egress.derived.is_pending()
             || conn.protocol.control.probe.has_work()
             || conn.streams.state.receive.has_ctrl(&conn.protocol.control)

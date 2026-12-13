@@ -77,7 +77,7 @@ impl Reset {
 }
 
 #[derive(Clone)]
-pub(crate) struct Retry(pub(crate) [u8; 32]);
+pub struct Retry(pub(crate) [u8; 32]);
 
 impl Drop for Retry {
     fn drop(&mut self) {
@@ -86,6 +86,10 @@ impl Drop for Retry {
 }
 
 impl Retry {
+    pub const fn new(secret: [u8; 32]) -> Self {
+        Self(secret)
+    }
+
     const FIXED_LEN: usize = 8 + 1 + TOKEN_TAG_LEN;
     pub(crate) const MIN_ODCID: usize = 8;
     pub(crate) const MAX_LEN: usize = Self::FIXED_LEN + cid::Id::MAX_LEN;

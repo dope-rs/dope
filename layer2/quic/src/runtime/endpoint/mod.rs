@@ -16,19 +16,21 @@ use dope::manifold::{
 use dope_sys::io::socket::route::selector::PrefixPlan;
 use o3::{
     base::{Either, marker::ThreadBound, num::Epoch},
-    buffer::{self, pool::borrowed::Frozen, storage::Tagged},
+    buffer::{self, pool::borrowed::Frozen},
     mem::quota,
 };
 use std::{
     convert, marker,
     mem::{align_of, size_of},
-    net, num, pin, time,
+    net, num,
+    ops::ControlFlow,
+    pin, time,
 };
 
 use crate::{
     conn::{
         id,
-        life::{accept, status, tls::servers},
+        life::{accept, status, tls::Pool},
     },
     errors,
     proto::{cid::Rotation, datagram::Size},
@@ -55,7 +57,6 @@ mod native;
 pub mod owner;
 pub(in crate::runtime) mod sealed;
 pub mod server;
-pub mod udp;
 pub use control::{Control, sender::Sender};
 pub use native::{Native, idle::Idle, run::Run, spec::Spec};
 
@@ -71,9 +72,8 @@ type Split<'view, 'd, const ID: u8, H, B, M> = (
     &'view mut router::State<'d, M, <H as handler::Handler<'d, ID, B>>::Connection, ID, B>,
 );
 
-type Packet<U> = Tagged<<U as udp::Protocol>::Buffer, <U as udp::Protocol>::Receipt>;
-type Wire<Q, U> = Either<Output, Either<Q, Packet<U>>>;
-type SocketState<'d, const ID: u8, Q, U> = socket::State<'d, route::KeyTag<ID>, Wire<Q, U>>;
+type Wire<Q> = Either<Output, Q>;
+type SocketState<'d, const ID: u8, Q> = socket::State<'d, route::KeyTag<ID>, Wire<Q>>;
 
 pub(in crate::runtime) struct Destination {
     pub(in crate::runtime) addr: net::SocketAddr,
@@ -81,14 +81,14 @@ pub(in crate::runtime) struct Destination {
     pub(in crate::runtime) _bound: ThreadBound,
 }
 
-const _: () = assert!(size_of::<Wire<Frozen<'static>, udp::Off>>() == 4 * size_of::<usize>());
+const _: () = assert!(size_of::<Wire<Frozen<'static>>>() == 4 * size_of::<usize>());
 
 /// Binding retains the selected receive storage, packet residency, and exact failure.
-type Bound<'d, const ID: u8, H, R, A = Idle, M = owner::Owned, Q = Frozen<'d>, U = udp::Off> =
-    Result<Host<'d, ID, H, <R as receive::Policy>::Buffer<'d>, A, M, Q, U>, BindError>;
+type Bound<'d, const ID: u8, H, R, A = Idle, M = owner::Owned, Q = Frozen<'d>> =
+    Result<Host<'d, ID, H, <R as receive::Policy>::Buffer<'d>, A, M, Q>, BindError>;
 
-type Prepared<'d, const ID: u8, H, R, M, Q, U> =
-    Result<owner::Socket<'d, ID, H, <R as receive::Policy>::Buffer<'d>, M, Q, U>, BindError>;
+type Prepared<'d, const ID: u8, H, R, M, Q> =
+    Result<owner::Socket<'d, ID, H, <R as receive::Policy>::Buffer<'d>, M, Q>, BindError>;
 
 /// Failure while validating an owned endpoint plan.
 #[derive(Debug)]
@@ -249,7 +249,7 @@ impl<const ID: u8, R: receive::Policy> Plan<ID, R> {
     pub fn bind<'tls, 'pool: 'd, 'd, S, H>(
         self,
         socket: S,
-        pool: &'tls servers::Pool<ID>,
+        pool: &'tls Pool<accept::Authority<ID>>,
         events: H,
         driver: &mut driver::Local<'d>,
         seed: Seed<'d, ID>,
@@ -271,9 +271,8 @@ impl<const ID: u8, R: receive::Policy> Plan<ID, R> {
         config.cap_udp(self.packet);
         let routing::Parts(source, route) = socket.into_parts();
         let server = auth::PooledServer { config, pool };
-        let socket = self.open::<H, owner::Pooled<'tls, S::Route>, _, _>(
+        let socket = self.open::<H, owner::Pooled<'tls, S::Route>, _>(
             source,
-            udp::Off,
             driver,
             route,
             Some(server),
@@ -282,21 +281,19 @@ impl<const ID: u8, R: receive::Policy> Plan<ID, R> {
         Ok(Endpoint::new(socket, events, Idle::new()))
     }
 
-    fn open<'d, 'g: 'd, H, M, Q, U: udp::Protocol>(
+    fn open<'d, 'g: 'd, H, M, Q>(
         self,
         source: impl Into<Source<'g>>,
-        udp: U,
         driver: &mut driver::Local<'d>,
         route: <M::Mode as auth::Mode<'d, ID>>::LocalRoute,
         server: Option<<M::Mode as auth::Mode<'d, ID>>::Server>,
         (seed, domains): (Seed<'d, ID>, &'d mut Domains),
-    ) -> Prepared<'d, ID, H, R, M, Q, U>
+    ) -> Prepared<'d, ID, H, R, M, Q>
     where
         H: handler::Handler<'d, ID, R::Buffer<'d>, id::Driver<'d>>,
         M: owner::Binding<'d, ID>,
         M::Mode: auth::Mode<'d, ID, Random = <id::Driver<'d> as issuer::Binding>::Authority>,
-        Q: buffer::Residency + buffer::raw::Source,
-        Wire<Q, U>: 'd,
+        Q: buffer::Residency + buffer::raw::Source + 'd,
     {
         let (state, server) =
             router::State::<'d, M::Mode, H::Connection, ID, R::Buffer<'d>>::try_new(
@@ -308,7 +305,6 @@ impl<const ID: u8, R: receive::Policy> Plan<ID, R> {
             .map_err(BindError::Mux)?;
         let rotation;
         Ok(owner::Socket {
-            udp,
             state,
             server,
             datagram: {
@@ -400,8 +396,12 @@ where
         Some((self.mux.handler(), app, conn))
     }
 
-    pub fn deadline(&self, now: clock::Moment<'d>) -> Option<time::Instant> {
-        self.mux.state.deadline(now)
+    /// Breaks at runnable work or returns the next transport timer.
+    pub fn schedule(
+        &self,
+        now: clock::Moment<'d>,
+    ) -> ControlFlow<time::Instant, Option<time::Instant>> {
+        self.mux.state.schedule(now)
     }
 
     pub fn is_sealed(&self) -> bool {

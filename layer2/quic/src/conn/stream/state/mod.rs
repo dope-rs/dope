@@ -237,18 +237,12 @@ impl<B: stream::Recv> State<'_, B> {
         access.is_open::<true>(stream, &self.local_initiated, &self.peer_initiated)
     }
 
-    pub(in crate::conn) fn has_recv_fin<const DELIVERED: bool>(&self, id: Id) -> bool {
+    pub(in crate::conn) fn has_recv_fin(&self, id: Id) -> bool {
         let received = self
             .resident
             .find::<false>(id)
             .and_then(|(_key, slot)| self.receive.map.current(slot))
-            .is_some_and(|entry| {
-                if DELIVERED {
-                    entry.state().is_eof()
-                } else {
-                    entry.state().final_size().is_some()
-                }
-            });
+            .is_some_and(|entry| entry.state().is_eof());
         received || self.is_recv_done(id)
     }
 
@@ -329,7 +323,7 @@ impl<B: stream::Recv> State<'_, B> {
             return;
         }
         match slot.try_reclaim() {
-            Ok(reclaim) => reclaim.remove::<true>(table, ctrl, Some(events)),
+            Ok(reclaim) => reclaim.remove(table, ctrl, Some(events)),
             Err(slot) => {
                 slot.retain(ctrl);
                 return;

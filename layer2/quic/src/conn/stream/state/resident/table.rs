@@ -2,7 +2,7 @@ use crate::conn::StreamCount;
 use crate::conn::stream::{
     Row,
     resident::{Key, Local, Stale},
-    state::resident::{Store, node::Node, scopes},
+    state::resident::{Store, node::Node, scopes, sides},
 };
 use crate::wire::stream::Id;
 use o3::{
@@ -88,8 +88,16 @@ impl Table {
             .map(|(key, node)| (Key(key), node))
     }
 
-    pub(in crate::conn) fn recv_exact(&self, id: Id, key: Option<Key>) -> Option<u32> {
-        self.core.lookup(key?.0, id.bounded())?.slot::<false>()
+    pub(in crate::conn) fn receive(&mut self, id: Id, key: Option<Key>) -> sides::Entry<'_, false> {
+        use sides::Claim;
+        let core = match key {
+            Some(key) => match self.core.exact(key.0, id.bounded()) {
+                Ok(row) => return row.claim(id),
+                Err(core) => core,
+            },
+            None => &mut self.core,
+        };
+        core.entry(id.bounded()).claim(id)
     }
 
     pub(in crate::conn) fn try_slot<const SEND: bool>(

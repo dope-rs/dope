@@ -1,9 +1,12 @@
-use crate::runtime::endpoint::{SocketState, udp};
+use crate::runtime::endpoint::SocketState;
 
 use o3::buffer;
 use std::{marker, mem};
 
-use crate::conn::{id, life::tls::clients};
+use crate::conn::{
+    id,
+    life::tls::{Pool, clients},
+};
 use crate::runtime::mux::{auth, handler, router};
 use crate::runtime::routing;
 use crate::stream;
@@ -39,7 +42,7 @@ impl<'d, const ID: u8> Binding<'d, ID> for clients::Authority {
     type Mode = <Owned as Binding<'d, ID>>::Mode;
 }
 
-impl<'d, 'tls, const ID: u8> Binding<'d, ID> for &'tls clients::Pool {
+impl<'d, 'tls, const ID: u8> Binding<'d, ID> for &'tls Pool<clients::Authority> {
     type Mode = auth::Pooled<'tls, routing::Plain, id::Driver<'d>, true>;
 }
 
@@ -47,14 +50,13 @@ const _: () = assert!(mem::size_of::<Pooled<'static>>() == 0);
 
 use crate::proto::{cid, datagram::Size};
 
-pub struct Socket<'d, const ID: u8, H, B: stream::Recv, M, Q, U: udp::Protocol = udp::Off>
+pub struct Socket<'d, const ID: u8, H, B: stream::Recv, M, Q>
 where
     H: handler::Handler<'d, ID, B, id::Driver<'d>>,
     M: Binding<'d, ID>,
     Q: buffer::raw::Source,
 {
-    pub(super) datagram: SocketState<'d, ID, Q, U>,
-    pub(super) udp: U,
+    pub(super) datagram: SocketState<'d, ID, Q>,
     pub(super) rotation: cid::Schedule,
     pub(super) packet: Size,
     pub(super) state: router::State<'d, M::Mode, H::Connection, ID, B>,

@@ -253,7 +253,7 @@ pub(crate) fn try_ack<'d>(
     let mut acked = false;
     loop {
         if let Some(packet) = packet::recv_open(peer, socket, remote, buffer)? {
-            for frame in Frames::new(packet.body()) {
+            for frame in Frames::new(packet.into_bound().1.as_slice()) {
                 if let Item::Ack {
                     largest,
                     first: count,

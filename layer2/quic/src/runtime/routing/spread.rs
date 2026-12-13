@@ -31,7 +31,7 @@ impl Placement for Spread {
         let zero = shard == Shard::from(count::Index::ZERO);
         let workers = if zero { self.workers } else { None };
         Self {
-            secret: secrets::Retry(self.secret.0),
+            secret: self.secret.clone(),
             workers,
         }
     }
@@ -55,7 +55,7 @@ impl Steering for Spread {
 impl Spread {
     pub const fn new(secret: [u8; 32]) -> Self {
         Self {
-            secret: secrets::Retry(secret),
+            secret: secrets::Retry::new(secret),
             workers: None,
         }
     }

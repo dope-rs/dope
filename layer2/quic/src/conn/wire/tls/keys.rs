@@ -257,11 +257,6 @@ impl Pending<'_> {
     }
 }
 
-enum Rejection {
-    ConfidentialityLimit,
-    KeyUpdate,
-}
-
 impl Pair {
     /// Consumes the native OneRtt keys once, publishing both directions only
     /// after their fallible construction and admission have succeeded.
@@ -314,24 +309,24 @@ impl Pair {
         fails: &mut ciphers::Failures,
     ) -> Result<(), Update> {
         if self.write.encrypted.is_near() {
-            self.advance(ready, now, pto, Rejection::ConfidentialityLimit)?;
+            if !self.write.can_update(ready, now, pto) {
+                return Err(Update::ConfidentialityLimit);
+            }
+            if !matches!(self.state, ReadState::Active)
+                || !self.write.can_advance()
+                || !self.read.can_advance()
+            {
+                return Err(Update::Key);
+            }
+            self.read.initiate()?;
+            self.write.advance()?;
         }
-        self.try_fill(fails)?;
+        self.write.try_fill()?;
         if let ReadState::Active = self.state {
+            self.read.try_fill(fails)?;
             self.read.expire(now);
         }
         Ok(())
-    }
-
-    pub(super) fn initiate(
-        &mut self,
-        ready: bool,
-        now: time::Instant,
-        pto: time::Duration,
-        fails: &mut ciphers::Failures,
-    ) -> Result<(), Update> {
-        self.advance(ready, now, pto, Rejection::KeyUpdate)?;
-        self.try_fill(fails)
     }
 
     pub(super) fn acknowledge(&mut self, pn: u64, now: time::Instant) {
@@ -349,37 +344,6 @@ impl Pair {
         if let ReadState::Active = self.state {
             self.read.confirm();
         }
-    }
-
-    fn advance(
-        &mut self,
-        ready: bool,
-        now: time::Instant,
-        pto: time::Duration,
-        reject: Rejection,
-    ) -> Result<(), Update> {
-        if !self.write.can_update(ready, now, pto) {
-            return Err(match reject {
-                Rejection::ConfidentialityLimit => Update::ConfidentialityLimit,
-                Rejection::KeyUpdate => Update::Key,
-            });
-        }
-        if !matches!(self.state, ReadState::Active)
-            || !self.write.can_advance()
-            || !self.read.can_advance()
-        {
-            return Err(Update::Key);
-        }
-        self.read.initiate()?;
-        self.write.advance()
-    }
-
-    fn try_fill(&mut self, fails: &mut ciphers::Failures) -> Result<(), Update> {
-        self.write.try_fill()?;
-        if let ReadState::Active = self.state {
-            self.read.try_fill(fails)?;
-        }
-        Ok(())
     }
 }
 

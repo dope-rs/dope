@@ -49,10 +49,11 @@ pub struct App<'d> {
 
 impl<'d> App<'d> {
     pub fn close_at(&self, now: clock::Moment<'d>) -> Option<clock::Deadline<'d>> {
-        self.server
-            .deadline(now)
+        let server = self.server.schedule(now).continue_value()?;
+        let client = self.client.schedule(now).continue_value()?;
+        server
             .into_iter()
-            .chain(self.client.deadline(now))
+            .chain(client)
             .min()
             .map(|at| now.deadline_at(at))
     }

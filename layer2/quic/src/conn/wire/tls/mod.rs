@@ -1,7 +1,7 @@
 use std::time;
 
 use o3::alloc;
-use rustls::{Error, HandshakeKind, pki_types::CertificateDer, quic};
+use rustls::{Error, HandshakeKind, quic};
 
 use crate::conn::life::options::capacity;
 use crate::conn::wire::crypto::tx;
@@ -41,14 +41,6 @@ struct Change {
 }
 
 impl<const DOMAIN: u8> Handshake<DOMAIN> {
-    pub fn certs(&self) -> Option<&[CertificateDer<'_>]> {
-        if self.tls.is_handshaking() {
-            None
-        } else {
-            self.tls.peer_certificates()
-        }
-    }
-
     pub(in crate::conn) fn try_new(
         tls: quic::Connection,
         rx: crypto::Key<kind::Initial, origin::Peer, op::Open>,

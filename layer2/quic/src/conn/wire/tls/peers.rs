@@ -1,6 +1,6 @@
 use std::net;
 
-use o3::{alloc, buffer::storage::NonEmpty, mem::rc};
+use o3::{alloc, buffer::storage::NonEmpty};
 
 use crate::{
     conn::{
@@ -45,21 +45,6 @@ impl State {
             life::Token::try_store(&mut self.address_token, token, peer.addr())?;
         }
         Ok(())
-    }
-
-    pub(in crate::conn) fn try_saved(
-        &mut self,
-        route: cid::Id,
-        origin: &origin::State,
-    ) -> Result<Option<life::Reconnect>, rc::Error> {
-        let (Some(auth), Some(_)) = (origin.authority(), &self.address_token) else {
-            return Ok(None);
-        };
-        let auth = auth.try_clone()?;
-        Ok(self
-            .address_token
-            .take()
-            .map(|(token, peer)| life::Reconnect::new(token, auth, peer, route)))
     }
 
     /// Moves the final authority edge while its connection is being retired.

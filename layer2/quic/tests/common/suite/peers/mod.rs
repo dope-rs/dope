@@ -51,10 +51,10 @@ impl Authority {
         client.enable_early_data = true;
         let mut config = signing.server().map_err(Setup::Tls)?;
         config.send_tls13_tickets = 2;
-        let server = accept::Authority::with_early(
+        let server = accept::Authority::from_parts(
             config,
             options,
-            capacity::Limit::<{ early::CAPACITY }>::fixed::<64>(),
+            Some(capacity::Limit::<{ early::CAPACITY }>::fixed::<64>()),
         )
         .map_err(Setup::Authority)?;
         Ok(Self {

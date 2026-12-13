@@ -158,7 +158,7 @@ impl<
         self: pin::Pin<&mut Self>,
         now: clock::Moment<'d>,
         peer: net::SocketAddr,
-        quota: impl auth::Admission<A::Session, Authority = &'auth clients::Authority>,
+        quota: impl auth::Admit<A::Session, Authority = &'auth clients::Authority>,
         options: &mut options::Options,
         dcid: cid::Id,
     ) -> Result<id::Handle<A::Identity, DOMAIN>, errors::Connect> {
@@ -187,7 +187,7 @@ impl<
     ) -> Result<id::Handle<A::Identity, DOMAIN>, errors::Connect>
     where
         R: PeerRoute,
-        Q: auth::Admission<A::Session, Authority: Deref<Target = clients::Authority>>,
+        Q: auth::Admit<A::Session, Authority: Deref<Target = clients::Authority>>,
     {
         let this = self.project();
         let auth = quota.source();
@@ -207,7 +207,7 @@ impl<
     ) -> Result<id::Handle<A::Identity, DOMAIN>, errors::Reconnect>
     where
         R: PeerRoute,
-        Q: auth::Admission<A::Session>,
+        Q: auth::Admit<A::Session>,
     {
         if !quota.matches(again.auth()) {
             return Err(errors::Reconnect::retained(
@@ -272,7 +272,7 @@ impl<
         A: auth::Mode<'d, DOMAIN, Identity = id::Driver<'d>>,
         for<'h> pin::Pin<&'h mut H>: release::Sink<id::Handle<id::Driver<'d>, DOMAIN>>,
     {
-        if !self.state.schedule(now.into_raw()).is_break() {
+        if self.state.schedule(now).is_continue() {
             return quota::Admission::Empty;
         }
         let Some(_permit) = work.permit() else {

@@ -19,10 +19,6 @@ impl<B: Recv> Held<B> {
             },
         )
     }
-
-    pub(in crate::conn) const fn len(&self) -> usize {
-        self.bytes
-    }
 }
 
 impl<B: Recv> AsRef<[u8]> for Held<B> {
@@ -39,10 +35,6 @@ pub(in crate::conn) struct Credit {
 }
 
 impl Credit {
-    pub(in crate::conn) const fn len(&self) -> usize {
-        self.bytes
-    }
-
     pub(in crate::conn) fn take_prefix(&mut self, bytes: NonZero<usize>) -> Option<Self> {
         let bytes = bytes.get();
         let remain = self.bytes.checked_sub(bytes)?;
@@ -51,44 +43,5 @@ impl Credit {
             handle: self.handle,
             bytes,
         })
-    }
-
-    pub(in crate::conn) fn try_merge(&mut self, other: Self) -> Result<(), Self> {
-        self.try_admit(other).map(Merge::commit)
-    }
-
-    pub(in crate::conn) fn try_admit(&mut self, incoming: Self) -> Result<Merge<'_>, Self> {
-        if self.handle != incoming.handle {
-            return Err(incoming);
-        }
-        let Some(bytes) = self.bytes.checked_add(incoming.bytes) else {
-            return Err(incoming);
-        };
-        Ok(Merge {
-            target: self,
-            incoming,
-            bytes,
-        })
-    }
-}
-
-/// The original target and incoming reservation remain owned until commitment.
-pub(in crate::conn) struct Merge<'target> {
-    target: &'target mut Credit,
-    incoming: Credit,
-    bytes: usize,
-}
-
-impl Merge<'_> {
-    pub(in crate::conn) const fn incoming_len(&self) -> usize {
-        self.incoming.len()
-    }
-
-    pub(in crate::conn) fn into_input(self) -> Credit {
-        self.incoming
-    }
-
-    pub(in crate::conn) fn commit(self) {
-        self.target.bytes = self.bytes;
     }
 }

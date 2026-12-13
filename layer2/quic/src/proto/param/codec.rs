@@ -37,9 +37,6 @@ impl Codec {
     /// Maximum number of distinct non-reserved parameters accepted per peer.
     pub const MAX_COUNT: usize = 64;
 
-    /// Exact reservation ceiling for every valid parameter set.
-    pub const MAX_ENCODED_LEN: usize = 193;
-
     fn put_varint<S: write::Sink>(
         out: &mut S,
         id: u8,

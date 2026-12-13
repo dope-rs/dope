@@ -22,7 +22,7 @@ use std::{mem, num::NonZero};
 
 pub(in crate::conn) use active::Active;
 pub(in crate::conn) use entries::{Occupied, Resolved, Slot};
-pub(in crate::conn) use loans::{Credit, Held, Merge};
+pub(in crate::conn) use loans::{Credit, Held};
 pub(crate) use sealed::queue::Queue;
 pub(in crate::conn) use slots::Slots;
 pub(in crate::conn) use storage::Storage;

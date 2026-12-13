@@ -63,11 +63,7 @@ pub trait Protocol<'d> {
 
     fn connect<'scope>(self: pin::Pin<&'scope mut Self>, slot: client::SlotScope<'scope>);
 
-    fn failed(
-        self: pin::Pin<&mut Self>,
-        attempt: client::AttemptScope<'_, 'd>,
-        error: errors::Connect,
-    );
+    fn failed(self: pin::Pin<&mut Self>, attempt: client::AttemptScope<'_>, error: errors::Connect);
 
     fn datagram<'scope>(
         self: pin::Pin<&'scope mut Self>,

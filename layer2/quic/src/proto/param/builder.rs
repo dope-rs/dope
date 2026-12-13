@@ -35,8 +35,8 @@ const DGRAM: Limit = Limit(codec::ID_MAX_DATAGRAM_FRAME_SIZE);
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct TimingDraft {
     pub(super) idle: u64,
-    pub(super) ack_exp: u64,
-    pub(super) ack_ms: u64,
+    pub(super) ack_exp: varint::VarInt,
+    pub(super) ack_ms: varint::VarInt,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -102,21 +102,6 @@ impl Builder {
         self
     }
 
-    pub fn ack_exponent(mut self, value: u64) -> Self {
-        self.timing.ack_exp = value;
-        self
-    }
-
-    pub fn ack_ms(mut self, value: u64) -> Self {
-        self.timing.ack_ms = value;
-        self
-    }
-
-    pub fn fixed(mut self, value: bool) -> Self {
-        self.identity.disable_active_migration = value;
-        self
-    }
-
     pub fn cid_limit(mut self, value: u64) -> Self {
         self.cid = value;
         self
@@ -141,8 +126,8 @@ impl Builder {
         };
         let timing = param::Timing {
             max_idle_timeout_ms: idle,
-            ack_delay_exponent: ACK_EXP.try_bind(self.timing.ack_exp)?,
-            max_ack_delay_ms: ACK_MS.try_bind(self.timing.ack_ms)?,
+            ack_delay_exponent: self.timing.ack_exp,
+            max_ack_delay_ms: self.timing.ack_ms,
         };
         let mut identity = self.identity;
         identity.active_connection_id_limit = CID.try_bind(self.cid)?;

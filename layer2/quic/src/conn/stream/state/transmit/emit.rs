@@ -13,13 +13,14 @@ use conn::stream::{
     },
 };
 use queue::{Target, budget};
-use wire::{frame, varint};
+use wire::{frame, stream::Id, varint};
 
 use conn::output::control::encode;
 use conn::stream::state::transmit::State;
 use o3::{
     buffer::{
         self,
+        segments::scatter::lanes,
         write::{self, Sink as _, consume},
     },
     mem::slot,
@@ -30,16 +31,7 @@ use stream::{
     send::{self, admit},
 };
 
-pub(in crate::conn) fn submit<
-    'd,
-    const EXACT_FIRST: bool,
-    const CHECK_DIR: bool,
-    B: Recv,
-    T,
-    W,
-    E,
-    const TRACKED: usize,
->(
+pub(in crate::conn) fn submit<'d, const CHECK_DIR: bool, B: Recv, T, W, E, const TRACKED: usize>(
     state: &mut state::State<'d, B>,
     target: T,
     owner: W,
@@ -57,14 +49,9 @@ where
         let id = target.into();
         let local = state.local();
         let stream = streams::Relative::new(id, local);
-        let table = &mut state.resident;
-        let registry = if EXACT_FIRST {
-            match target.select(table) {
-                Ok(row) => Ok(row),
-                Err(error) => break 'failed Some(error.into()),
-            }
-        } else {
-            Err(table)
+        let registry = match target.select(&mut state.resident) {
+            Ok(row) => row,
+            Err(error) => break 'failed Some(error.into()),
         };
         if let Err(error) = Access::Send.validate::<CHECK_DIR>(
             stream,
@@ -86,11 +73,8 @@ where
                 Err(error) => break 'failed Some(Error::Demand(error.into()).into()),
             };
             let charge = demand.charge;
-            let registry = registry.or_else(|table| target.select(table));
             if let Err(denied) = map.data().budget.check(charge) {
-                if let Ok(registry) = registry
-                    && let Some(cause) = target.terminal(map.core(), registry, stream.is_local())
-                {
+                if let Some(cause) = target.terminal(map.core(), registry, stream.is_local()) {
                     break 'admit (cause, Some(&*demand));
                 }
                 match denied {
@@ -101,13 +85,12 @@ where
                     budget::Denied::TooLarge => break 'failed Some(Error::ValueOutOfRange.into()),
                 }
             }
-            let mut entry = match registry.and_then(|row| {
-                queue::bind::<T, false>(map, row.claim(id), id, stream, params).map_err(Into::into)
-            }) {
-                Ok(Some(entry)) => entry,
-                Ok(None) => break 'admit (admit::Cause::Retired, Some(&*demand)),
-                Err(error) => break 'failed Some(error.into()),
-            };
+            let mut entry =
+                match queue::bind::<T, false>(map, registry.claim(id), id, stream, params) {
+                    Ok(Some(entry)) => entry,
+                    Ok(None) => break 'admit (admit::Cause::Retired, Some(&*demand)),
+                    Err(error) => break 'failed Some(error.into()),
+                };
             if let Err(cause) = entry.state().open() {
                 break 'admit (cause, Some(&*demand));
             }
@@ -140,7 +123,8 @@ where
 }
 
 pub(super) fn write<const REPLAY: bool, L: buffer::raw::Length>(
-    mut sender: queue::Occupied<'_, '_>,
+    (id, entry, index): (Id, &mut queue::Entry, usize),
+    lanes: &mut lanes::Lanes<'_>,
     start: varint::VarInt,
     bytes: u16,
     boundary: send::Boundary,
@@ -157,14 +141,14 @@ pub(super) fn write<const REPLAY: bool, L: buffer::raw::Length>(
         start.pack()
     };
     let kind = [ty];
-    let id = sender.id().varint().pack();
+    let id = id.varint().pack();
     let len = varint::VarInt::from_u16(bytes).pack();
     let parts = [kind.as_slice(), id.as_ref(), offset.as_ref(), len.as_ref()];
     let Some(count) = NonZero::new(usize::from(bytes)) else {
         return out.write_slices(parts);
     };
-    let (entry, mut lane, _, _, _) = sender.parts();
     let skip = start.get() - entry.head_offset();
+    let mut lane = queue::lane(lanes, index);
     let spans = if REPLAY {
         lane.replay(skip)
     } else {
@@ -224,10 +208,12 @@ pub(super) fn select<const EARLY: bool, L: buffer::raw::Length, const C: usize, 
         let row = index as u8;
         index += 1;
         left -= 1;
-        let Some(mut occupied) = state.map.occupied(*handle) else {
+        let (core, lanes) = state.map.sources();
+        let Some(slot) = core.occupied(handle.0) else {
             continue;
         };
-        let entry = occupied.state();
+        let mut sender = slot.into_fields();
+        let (id, entry, _) = &mut sender;
         let marked = match entry.phase() {
             queue::Phase::Open => false,
             queue::Phase::Marked => true,
@@ -237,7 +223,7 @@ pub(super) fn select<const EARLY: bool, L: buffer::raw::Length, const C: usize, 
         let len = extent.len();
         let fin_only = marked && len == 0;
         let credit = entry
-            .credit()
+            .credit
             .limit()
             .get()
             .saturating_sub(extent.start().get());
@@ -262,9 +248,7 @@ pub(super) fn select<const EARLY: bool, L: buffer::raw::Length, const C: usize, 
                     && controls.len() + count < slots
                     && let Some(slot) = controls.vacancy()
                 {
-                    let id = occupied.id();
-                    let credit = occupied.credit_mut();
-                    encode::blocked(control, credit, Some(id), frames, slot)?;
+                    encode::blocked(control, &mut entry.credit, Some(*id), frames, slot)?;
                 }
             }
             continue;
@@ -287,7 +271,7 @@ pub(super) fn select<const EARLY: bool, L: buffer::raw::Length, const C: usize, 
             send::Boundary::More
         };
         let count = sent as u16;
-        if write::<false, _>(occupied, extent.start(), count, boundary, frames).is_err() {
+        if write::<false, _>(sender, lanes, extent.start(), count, boundary, frames).is_err() {
             break;
         }
         bytes += sent;

@@ -7,17 +7,12 @@ pub use registry::Registry;
 pub use sender::Sender;
 
 use dope::core::driver::schedule::clock;
-use o3::{
-    base::cell::region::{self, Identity},
-    mem::rc,
-};
-use std::{mem, time};
+use o3::base::cell::region::{self, Identity};
+use std::mem;
 
 use crate::{
     conn, errors,
-    security::crypto,
     stream::{Recv, send::Limit},
-    wire::packet::cid,
 };
 use conn::life::{self, status, status::phase::Close};
 
@@ -83,11 +78,6 @@ impl<'conn, 'd, const DOMAIN: u8, B: Recv, const TRACKED: usize, Z>
         conn::Packets::new(self.machine)
     }
 
-    pub fn try_loss(&mut self, now: time::Instant) -> Result<(), conn::Timing> {
-        self.machine.mark(conn::Effects::RECOVERY);
-        self.machine.try_loss(now)
-    }
-
     pub fn set_ready(&mut self, ready: bool) {
         let ready = ready && !self.machine.protocol.egress.lifecycle.state.is_closing();
         self.machine.peer.reconcile.set_ready(ready);
@@ -127,56 +117,19 @@ impl<'conn, 'd, const DOMAIN: u8, B: Recv, const TRACKED: usize, Z>
         }
     }
 
-    pub fn try_saved(&mut self) -> Result<Option<life::Reconnect>, rc::Error> {
-        let Some(route) = self.saved_route() else {
-            return Ok(None);
-        };
-        let protocol = &mut self.machine.protocol;
-        protocol
-            .handshake
-            .peer
-            .try_saved(route, &protocol.path.origin)
-    }
-
     pub(crate) fn take_final(&mut self) -> Option<life::Reconnect> {
-        let route = self.saved_route()?;
+        let route = *self
+            .machine
+            .peer
+            .transport_params
+            .as_ref()?
+            .identity()
+            .initial()?;
         let protocol = &mut self.machine.protocol;
         protocol
             .handshake
             .peer
             .take_final(route, &mut protocol.path.origin)
-    }
-
-    fn saved_route(&self) -> Option<cid::Id> {
-        self.machine
-            .peer
-            .transport_params
-            .as_ref()?
-            .identity()
-            .initial()
-            .copied()
-    }
-
-    pub fn update_keys(&mut self, now: clock::Moment<'d>) -> Result<(), conn::Error> {
-        let now = now.into_raw();
-        if self.machine.protocol.egress.lifecycle.state.is_closing() {
-            return Err(conn::Error::KeyUpdate);
-        }
-        let (_, pto) = self.machine.try_pto()?;
-        let ready = self.machine.protocol.egress.lifecycle.handshake_confirmed;
-        if let Err(error) = self.machine.protocol.handshake.keys.update(ready, now, pto) {
-            if matches!(
-                error,
-                conn::Error::Timing(_)
-                    | conn::Error::Crypto(crypto::error::Error::KeyDimensions { .. })
-                    | conn::Error::AeadLimitReached
-            ) {
-                self.machine.reject(&error);
-            }
-            return Err(error);
-        }
-        self.machine.mark(conn::Effects::TRANSMIT);
-        Ok(())
     }
 }
 

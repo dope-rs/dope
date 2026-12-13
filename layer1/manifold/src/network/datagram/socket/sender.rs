@@ -92,12 +92,11 @@ impl<'d, ID: Identity> Sender<'d, ID, Routed<'d, ID::Path>, send::Routed<'d, ID>
     }
 }
 
-impl<'d, ID, T, Q, R> Sender<'d, ID, Either<T, Either<Q, R>>>
+impl<'d, ID, T, Q> Sender<'d, ID, Either<T, Q>>
 where
     ID: Identity,
     T: buffer::raw::Source,
     Q: buffer::raw::Source,
-    R: buffer::raw::Source,
 {
     pub fn queue_slot(
         &mut self,
@@ -110,21 +109,7 @@ where
 
         let (entry, charge) = self.pending.admit(self.phase, &slot.get().1)?;
         let (addr, packet) = bounded::Value::try_take(slot).map_err(RejectCause::Transfer)?;
-        Ok(entry.push(packet.left().right(), addr, None, charge))
-    }
-
-    pub fn queue_right(
-        &mut self,
-        packet: R,
-        addr: SocketAddr,
-    ) -> Result<owners::Queued<'d, ID>, Rejected<R>>
-    where
-        R: buffer::Residency,
-    {
-        use bounded::raw::Branch as _;
-
-        let ((entry, charge), packet) = self.pending.admit_buffer(self.phase, packet)?;
-        Ok(entry.push(packet.right().right(), addr, None, charge))
+        Ok(entry.push(packet.right(), addr, None, charge))
     }
 
     pub fn queue_front<A>(
@@ -136,7 +121,7 @@ where
         T: buffer::Residency,
     {
         let (entry, charge) = self.pending.admit(self.phase, &front.get().0)?;
-        let (payload, segment) = front.remove().0.left::<Either<Q, R>>().into_queue();
+        let (payload, segment) = front.remove().0.left::<Q>().into_queue();
         Ok(entry.push(payload, addr, segment, charge))
     }
 }

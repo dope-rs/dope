@@ -415,7 +415,7 @@ pub(super) fn has_app<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usiz
             .has_sendable(conn::Epoch::Application)
         || (valid && permit::has_stream(conn)))
         && can_app::<PACKET, false, false, _, _, _>(conn, now))
-        || (!conn.protocol.egress.datagrams.pending_datagrams.is_empty()
+        || (!conn.protocol.egress.datagrams.is_empty()
             && permit::can_track(&conn.protocol.egress)
             && can_app::<DATAGRAM, false, false, _, _, _>(conn, now))
         || permit::next_probe(conn).is_some_and(|probe| {

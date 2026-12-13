@@ -113,9 +113,6 @@ impl Pending for Entry<owner::Key<kind::Challenge>, Sent> {
     }
 }
 
-const RESET: u8 = 1;
-const RETRY: u8 = 2;
-
 pub struct State {
     pub(super) challenges:
         split::Split<Entry<owner::Key<kind::Challenge>, Sent>, { conn::MAX_PATH_TOKENS }>,
@@ -123,7 +120,7 @@ pub struct State {
         split::Split<Entry<owner::Key<kind::PathResponse>>, { conn::MAX_PATH_TOKENS }>,
     pub(super) retirements: split::Split<Retirement, { conn::MAX_PENDING_RETIRE_CONNECTION_IDS }>,
     retired: u64,
-    flags: u8,
+    pub(in crate::conn) retried: bool,
     next_control_key: NonZero<u64>,
 }
 
@@ -134,7 +131,7 @@ impl State {
             response_controls: split::Split::new(),
             retirements: split::Split::new(),
             retired: 0,
-            flags: 0,
+            retried: false,
             next_control_key: NonZero::<u64>::MIN,
         }
     }
@@ -173,14 +170,6 @@ impl State {
         }
         self.retired = end;
         Ok(())
-    }
-
-    pub(in crate::conn) fn record_reset(&mut self) {
-        self.flags |= RESET;
-    }
-
-    pub(in crate::conn) fn record_retry(&mut self) {
-        self.flags |= RETRY;
     }
 
     pub(in crate::conn) fn try_probe(
@@ -249,14 +238,6 @@ impl State {
 
     pub(in crate::conn) const fn retired(&self) -> u64 {
         self.retired
-    }
-
-    pub fn is_reset(&self) -> bool {
-        self.flags & RESET != 0
-    }
-
-    pub(in crate::conn) fn is_retry(&self) -> bool {
-        self.flags & RETRY != 0
     }
 
     pub(in crate::conn) fn has_work(&self) -> bool {

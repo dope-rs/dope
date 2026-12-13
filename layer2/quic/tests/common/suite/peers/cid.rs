@@ -74,7 +74,7 @@ fn check<'d>(deadline: Deadline<'d>, now: Moment<'d>) -> Result<(), Error> {
     }
 }
 
-pub(crate) fn advance<'d, D: control::raw::Project<'d>>(
+pub(crate) fn advance<'d, D: control::Project<'d>>(
     app: &mut App<'_, '_, 'd, D, Teardown<1>, shutdown::Source>,
     deadline: Deadline<'d>,
 ) -> Result<(), Error> {
@@ -98,7 +98,7 @@ pub(crate) fn receive_number(
     Ok(Some(peer.open(wire)?.number().get()))
 }
 
-pub(crate) fn handshake<'d, D: control::raw::Project<'d>>(
+pub(crate) fn handshake<'d, D: control::Project<'d>>(
     app: &mut App<'_, '_, 'd, D, Teardown<1>, shutdown::Source>,
     peer: &mut Session,
     socket: &Socket<'_>,
@@ -176,7 +176,7 @@ pub(crate) fn settle<'d, H>(
 ) -> Result<Option<u64>, Error>
 where
     H: Handler<'d, 0, Vec<u8>, id::Driver<'d>>,
-    crate::Host<'d, 0, H>: control::raw::Project<'d>,
+    crate::Host<'d, 0, H>: control::Project<'d>,
 {
     let mut frames = Vec::new();
     let mut latest = None;

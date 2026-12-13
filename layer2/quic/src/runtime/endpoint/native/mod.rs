@@ -24,7 +24,7 @@ use crate::{
     errors,
     proto::{cid, datagram::Size},
     runtime::{
-        endpoint::{self, Host, Interest, Schedule, Transport, owner, sealed::Pending, udp},
+        endpoint::{self, Host, Interest, Schedule, Transport, owner, sealed::Pending},
         mux::{
             auth,
             handler::{self, Observe, SocketEvent, writable, writable::Interest as _},
@@ -43,32 +43,30 @@ pub(in crate::runtime::endpoint) mod idle;
 pub(in crate::runtime::endpoint) mod run;
 pub(in crate::runtime::endpoint) mod spec;
 
-pub struct Native<'d, const ID: u8, H, B = Vec<u8>, Q = Frozen<'d>, U: udp::Protocol = udp::Off>
+pub struct Native<'d, const ID: u8, H, B = Vec<u8>, Q = Frozen<'d>>
 where
     B: stream::Recv,
-    Q: buffer::Residency + buffer::raw::Source,
-    endpoint::Wire<Q, U>: 'd,
+    Q: buffer::Residency + buffer::raw::Source + 'd,
     H: handler::Handler<'d, ID, B, id::Driver<'d>>,
 {
-    pub(super) udp: U,
     pub(super) rotation: cid::Schedule,
     pub(super) pooled: buffers::Pending<Q, Interest<'d, H, ID, B>>,
     pub(super) flush: Gate,
     pub(crate) packet: Size,
 }
 
-impl<'d, const ID: u8, H, B, Q, U: udp::Protocol> Transport<'d, ID> for Native<'d, ID, H, B, Q, U>
+impl<'d, const ID: u8, H, B, Q> Transport<'d, ID> for Native<'d, ID, H, B, Q>
 where
     B: stream::Recv,
     Q: buffer::Residency + buffer::raw::Source,
     H: handler::Handler<'d, ID, B, id::Driver<'d>>,
 {
     type Buffer = B;
-    type Input = endpoint::SocketState<'d, ID, Q, U>;
+    type Input = endpoint::SocketState<'d, ID, Q>;
     type Scope = marker::PhantomData<route::KeyTag<ID>>;
 }
 
-impl<'d, const ID: u8, H, B, Q, U: udp::Protocol> Native<'d, ID, H, B, Q, U>
+impl<'d, const ID: u8, H, B, Q> Native<'d, ID, H, B, Q>
 where
     H: handler::Handler<'d, ID, B, id::Driver<'d>>,
     B: Storage<'d>,
@@ -79,7 +77,7 @@ where
         mux: pin::Pin<&mut router::Router<'d, H, ID, B, M>>,
         now: clock::Moment<'d>,
         peer: net::SocketAddr,
-        auth: impl auth::Admission<M::Session, Authority = &'auth clients::Authority>,
+        auth: impl auth::Admit<M::Session, Authority = &'auth clients::Authority>,
         config: &mut options::Options,
         dcid: Id,
     ) -> Result<id::Handle<id::Driver<'d>, ID>, errors::Connect>
@@ -111,7 +109,7 @@ where
         &mut self,
         mut mux: pin::Pin<&mut router::Router<'d, H, ID, B, M>>,
         received: Result<(net::SocketAddr, crate::Inbound<'turn, 'd, ID>), ReceiveError>,
-        socket: pin::Pin<&mut endpoint::SocketState<'d, ID, Q, U>>,
+        socket: pin::Pin<&mut endpoint::SocketState<'d, ID, Q>>,
         clock: clock::Clock<'_, 'd>,
     ) where
         M: auth::Mode<'d, ID, Identity = id::Driver<'d>>,
@@ -134,9 +132,6 @@ where
                 return;
             }
         };
-        if self.udp.receive(addr, packet.as_ref()).is_break() {
-            return;
-        }
         let len = packet.len();
         if let Err(error) = B::receive(mux.as_mut(), addr, packet, &socket, clock.now().into_raw())
         {
@@ -149,7 +144,7 @@ where
         mut mux: pin::Pin<&mut router::Router<'d, H, ID, B, M>>,
         owner: send::Owner<'d, route::KeyTag<ID>>,
         outcome: send::Outcome,
-        done: slot::Occupied<'_, send::Payload<endpoint::Wire<Q, U>>>,
+        done: slot::Occupied<'_, send::Payload<endpoint::Wire<Q>>>,
         now: clock::Moment<'d>,
     ) where
         M: auth::Mode<'d, ID, Identity = id::Driver<'d>>,
@@ -170,16 +165,7 @@ where
                 now,
             ));
         }
-        'reclaim: {
-            let packet = match send::Payload::take(done).into_inner() {
-                Either::Left(packet) => packet,
-                Either::Right(Either::Right(packet)) => {
-                    let (_bytes, receipt) = packet.into_parts();
-                    receipt.observe(outcome);
-                    break 'reclaim;
-                }
-                Either::Right(Either::Left(_)) => break 'reclaim,
-            };
+        if let Either::Left(packet) = send::Payload::take(done).into_inner() {
             let state = mux.as_mut().project().state;
             if gso_fail && let Either::Right(Either::Left(batch)) = &packet {
                 let entries = &mut state.table.registry.entries;
@@ -201,19 +187,18 @@ where
     }
 }
 
-impl<'d, const ID: u8, H, B, A, M, Q, U: udp::Protocol>
-    endpoint::Endpoint<'d, ID, endpoint::Bundle<H, A, M, Native<'d, ID, H, B, Q, U>>>
+impl<'d, const ID: u8, H, B, A, M, Q>
+    endpoint::Endpoint<'d, ID, endpoint::Bundle<H, A, M, Native<'d, ID, H, B, Q>>>
 where
     H: handler::Handler<'d, ID, B, id::Driver<'d>>,
     B: Storage<'d>,
     M: owner::Binding<'d, ID>,
     Q: buffer::Residency + buffer::raw::Source,
 {
-    pub fn new(socket: owner::Socket<'d, ID, H, B, M, Q, U>, handler: H, app: A) -> Self {
+    pub fn new(socket: owner::Socket<'d, ID, H, B, M, Q>, handler: H, app: A) -> Self {
         let owner::Socket {
             datagram,
             rotation,
-            udp,
             packet,
             state,
             server,
@@ -227,7 +212,6 @@ where
             },
             app,
             transport: Native {
-                udp,
                 rotation,
                 pooled: buffers::Pending::new(),
                 flush: Gate::new(),
@@ -246,7 +230,7 @@ where
     }
 }
 
-impl<'d, H, const ID: u8, B, Q, U: udp::Protocol> Native<'d, ID, H, B, Q, U>
+impl<'d, H, const ID: u8, B, Q> Native<'d, ID, H, B, Q>
 where
     H: handler::Handler<'d, ID, B, id::Driver<'d>>,
     B: Storage<'d>,
@@ -255,14 +239,14 @@ where
         events::Sink<id::Handle<id::Driver<'d>, ID>, &'peer net::SocketAddr>,
 {
     fn network<A, M: owner::Binding<'d, ID>>(
-        mut endpoint: pin::Pin<&mut Host<'d, ID, H, B, A, M, Q, U>>,
+        mut endpoint: pin::Pin<&mut Host<'d, ID, H, B, A, M, Q>>,
         source: idle::Net,
         now: clock::Moment<'d>,
         work: Work<'_, 'd>,
         quantum: &mut Quantum,
     ) -> quota::Admission<bool>
     where
-        Host<'d, ID, H, B, A, M, Q, U>: Schedule<'d, ID>,
+        Host<'d, ID, H, B, A, M, Q>: Schedule<'d, ID>,
     {
         if source == idle::Net::Transport {
             return endpoint.project().mux.transport(now, work);
@@ -366,7 +350,7 @@ where
     pub(super) fn retire<M>(
         &mut self,
         mut mux: pin::Pin<&mut router::Router<'d, H, ID, B, M>>,
-        mut input: pin::Pin<&mut endpoint::SocketState<'d, ID, Q, U>>,
+        mut input: pin::Pin<&mut endpoint::SocketState<'d, ID, Q>>,
         work: maint::Work<'_, 'd>,
         now: clock::Moment<'d>,
     ) where
@@ -378,12 +362,12 @@ where
     }
 
     pub(super) fn drive<A, M: owner::Binding<'d, ID>>(
-        mut endpoint: pin::Pin<&mut Host<'d, ID, H, B, A, M, Q, U>>,
+        mut endpoint: pin::Pin<&mut Host<'d, ID, H, B, A, M, Q>>,
         now: clock::Moment<'d>,
         work: Work<'_, 'd>,
         driver: &mut driver::Local<'d>,
     ) where
-        Host<'d, ID, H, B, A, M, Q, U>: Schedule<'d, ID, Context = Quantum>,
+        Host<'d, ID, H, B, A, M, Q>: Schedule<'d, ID, Context = Quantum>,
     {
         let this = endpoint.as_mut().project();
         if this.mux.state.lifecycle.shutting_down {

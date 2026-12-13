@@ -422,7 +422,7 @@ where
         let output = !this.mux.state.outgoing.pending.is_empty()
             && (this.transport.flush.is_open() || this.transport.arena.has_returned());
         let now = view.clock().now();
-        let native = this.mux.state.schedule(now.into_raw());
+        let native = owner.schedule(now);
         if output || native.is_break() {
             return ControlFlow::Break(());
         }

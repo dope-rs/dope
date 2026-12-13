@@ -1,0 +1,370 @@
+use crate::assert_live;
+use crate::common::suite::drive::{Step, WAIT, once, until, wait_for};
+use crate::common::{
+    peer,
+    receive::client::{PREFIX, Pull, RESET, STOPPED, SUFFIX, Server, StreamApp, is_datagram_idle},
+    recovery,
+    retry::{BIND, ENDPOINT, Events, Zero, budget},
+    suite::peers::tls,
+};
+use dope::core::{
+    driver::route::Id,
+    executor::{
+        drive::clock::{Bound, Span},
+        session,
+    },
+};
+use dope_quic::{
+    client::{build, protocol::Stream},
+    conn::life::options::Options,
+    proto::param,
+    runtime::{
+        endpoint::{client::Plan, config::Config, server},
+        receive,
+        routing::Plain,
+    },
+};
+use dope_test::harness::scenario::TIMEOUT;
+use o3::buffer::Residency as _;
+use std::time::Duration;
+
+#[test]
+fn retains_mixed_pull() {
+    let (signing, public) = peer::raw(0x7e).expect("identity");
+    let server = signing.server().expect("server TLS");
+    let params = param::Set::builder()
+        .idle_ms(30_000)
+        .datagram(Some(1200))
+        .initial_data(1024)
+        .local_bidi(1024)
+        .remote_bidi(1024)
+        .bidi_count(2)
+        .try_build()
+        .expect("parameters");
+    let first = server::Plan::<0, receive::Copied>::new(
+        BIND,
+        server.clone(),
+        Options::try_from(params.clone()).expect("first options"),
+        ENDPOINT,
+    )
+    .expect("first server plan");
+    let second = server::Plan::<2, receive::Copied>::new(
+        BIND,
+        server,
+        Options::try_from(params.clone()).expect("second options"),
+        ENDPOINT,
+    )
+    .expect("second server plan");
+    let plan = Plan::<1, receive::Adaptive>::new(
+        BIND,
+        Config {
+            max_conns: 2,
+            ..ENDPOINT
+        },
+    )
+    .expect("client plan");
+    let settings = Events::settings(16, ((first.as_ref(), second.as_ref()), plan.as_ref()))
+        .expect("driver claims");
+    recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<2>(), Id::fixed::<1>()])
+        .try_drive(settings, |core, stop, [d0, d2, d1], seeds| {
+            let mut first_rx = Server::default();
+            let mut secondrx = Server::default();
+            let mut protocol = Pull::default();
+
+            let (first, second, client, bound) = {
+                let driver = core.driver();
+                let bound: Bound<Span> = Duration::from_secs(2).into();
+                let first = first
+                    .bind(&mut first_rx, driver, seeds.0, d0)
+                    .expect("first server");
+                let second = second
+                    .bind(&mut secondrx, driver, seeds.2, d2)
+                    .expect("second server");
+                let client = build::Builder::dense(
+                    vec![first.local_addr(), second.local_addr()],
+                    tls::client(public).expect("client TLS"),
+                    Plain,
+                    Options::try_from(params).expect("client options"),
+                    &mut protocol,
+                    Zero,
+                    budget(1),
+                )
+                .expect("client topology")
+                .bind(plan, driver, seeds.1, d1)
+                .expect("client endpoint");
+                (first, second, client, bound)
+            };
+            let outcome = session::PROPAGATE.run(
+                core,
+                StreamApp {
+                    first,
+                    second,
+                    client,
+                },
+                TIMEOUT,
+                |app| {
+                    let (readable, datagram) = until(app, bound, WAIT, |Step(mut ends, step)| {
+                        if ends.client.protocol().connected == 0 {
+                            assert!(
+                                ends.client
+                                    .recv_stream(step.now())
+                                    .expect("pending stream")
+                                    .is_none()
+                            );
+                            assert!(
+                                ends.client
+                                    .datagram(step.now())
+                                    .expect("pending datagram")
+                                    .is_none()
+                            );
+                        }
+                        if ends.client.protocol().connected == 3
+                            && ends.first.handler().connected.len() == 1
+                            && ends.second.handler().connected.len() == 1
+                        {
+                            for _ in 0..4 {
+                                match ends
+                                    .client
+                                    .recv_stream(step.now())
+                                    .expect("initial stream credit")
+                                {
+                                    Some((_, Stream::Writable)) => {}
+                                    None => break,
+                                    Some(_) => panic!("payload before admission"),
+                                }
+                            }
+                            assert!(
+                                ends.client
+                                    .recv_stream(step.now())
+                                    .expect("drained stream credit")
+                                    .is_none()
+                            );
+                            assert!(
+                                ends.client
+                                    .datagram(step.now())
+                                    .expect("initial datagram queue")
+                                    .is_none()
+                            );
+                            let readable = ends.first.handler().connected[0];
+                            let datagram = ends.second.handler().connected[0];
+                            assert_live(
+                                ends.second.connections(step.now()),
+                                datagram,
+                                |mut conn| {
+                                    for data in [b"first".as_slice(), b"queued".as_slice()] {
+                                        conn.packets()
+                                            .try_datagram(data.to_vec())
+                                            .expect("datagram admission");
+                                    }
+                                },
+                            );
+                            Some((readable, datagram))
+                        } else {
+                            None
+                        }
+                    })?;
+                    let stream = until(app, bound, WAIT, |Step(mut ends, step)| {
+                        let acked =
+                            assert_live(ends.second.connections(step.now()), datagram, |conn| {
+                                is_datagram_idle(conn.view().output())
+                            });
+                        if acked {
+                            Some(assert_live(
+                                ends.first.connections(step.now()),
+                                readable,
+                                |mut conn| {
+                                    let stream =
+                                        conn.sender().open_bidi().expect("stream admission");
+                                    conn.sender()
+                                        .send(stream.send(), PREFIX)
+                                        .expect("prefix send");
+                                    stream.id()
+                                },
+                            ))
+                        } else {
+                            None
+                        }
+                    })?;
+                    wait_for(app, bound, WAIT, |Step(mut ends, step)| {
+                        assert_live(ends.first.connections(step.now()), readable, |mut conn| {
+                            let view = conn.view();
+                            assert!(view.try_open(stream).expect("open prefix stream"));
+                            if view.try_buffered(stream).expect("pending prefix bytes") != 0 {
+                                return false;
+                            }
+                            let stream = conn.registry().resolve_send(stream).expect("same stream");
+                            conn.sender().send(stream, SUFFIX).expect("suffix send");
+                            conn.sender().finish(stream).expect("receive EOF");
+                            true
+                        })
+                    })?;
+                    wait_for(app, bound, WAIT, |Step(mut ends, step)| {
+                        assert_live(ends.first.connections(step.now()), readable, |conn| {
+                            conn.view()
+                                .try_done(stream)
+                                .expect("acknowledged stream FIN")
+                        })
+                    })?;
+                    let mut held = None;
+                    let mut attempts = [None; 2];
+                    for (expected, last) in [(PREFIX, false), (SUFFIX, true)] {
+                        once(app, bound, WAIT, |Step(mut ends, step)| {
+                            let client = &mut ends.client;
+                            for _ in 0..4 {
+                                if (last || held.is_none())
+                                    && let Some((attempt, event)) =
+                                        client.recv_stream(step.now()).expect("stream access")
+                                {
+                                    match event {
+                                        Stream::Readable {
+                                            id,
+                                            data: Some(data),
+                                            end,
+                                        } => {
+                                            assert_eq!(id, stream);
+                                            assert_eq!(data.as_ref(), expected);
+                                            assert_eq!(end, last);
+                                            if last {
+                                                assert_eq!(Some(attempt), attempts[0]);
+                                                return;
+                                            }
+                                            assert_eq!(attempt.slot().index(), 0);
+                                            attempts[0] = Some(attempt);
+                                            let pointer = data.as_ref().as_ptr();
+                                            held = Some((pointer, data.resident(), data));
+                                        }
+                                        Stream::Writable => {}
+                                        _ => panic!("expected stream data {expected:?}"),
+                                    }
+                                }
+                                if last {
+                                    continue;
+                                }
+                                if attempts[1].is_none()
+                                    && let Some((attempt, data)) =
+                                        client.datagram(step.now()).expect("datagram access")
+                                {
+                                    assert_eq!(attempt.slot().index(), 1);
+                                    assert_eq!(data.as_ref(), b"first");
+                                    attempts[1] = Some(attempt);
+                                }
+                                if held.is_some() && attempts[1].is_some() {
+                                    return;
+                                }
+                            }
+                            panic!("missing input after four pulls for {expected:?}");
+                        })?;
+                    }
+                    once(app, bound, WAIT, |Step(mut ends, step)| {
+                        let (attempt, data) = ends
+                            .client
+                            .datagram(step.now())
+                            .expect("datagram access")
+                            .expect("retained second datagram");
+                        assert_eq!(Some(attempt), attempts[1]);
+                        assert_eq!(data.as_ref(), b"queued");
+                        assert!(
+                            ends.client
+                                .datagram(step.now())
+                                .expect("empty datagram queue")
+                                .is_none()
+                        );
+                    })?;
+                    let terminal = once(app, bound, WAIT, |Step(mut ends, step)| {
+                        assert_live(ends.first.connections(step.now()), readable, |mut conn| {
+                            let terminal = conn.sender().open_bidi().expect("terminal stream");
+                            conn.sender()
+                                .reset(terminal.send(), RESET[0], &mut ())
+                                .expect("reset send");
+                            conn.sender()
+                                .stop(terminal.receive(), STOPPED[0])
+                                .expect("stop send");
+                            conn.packets()
+                                .try_datagram(b"last".to_vec())
+                                .expect("last datagram");
+                            terminal.id()
+                        })
+                    })?;
+                    wait_for(app, bound, WAIT, |Step(mut ends, step)| {
+                        assert_live(ends.first.connections(step.now()), readable, |conn| {
+                            is_datagram_idle(conn.view().output())
+                        })
+                    })?;
+                    let mut stopped = 0;
+                    while stopped != 3 {
+                        let mut turn = app.turn(bound)?;
+                        if let Some((mut ends, step)) = turn.step()
+                            && let Some((attempt, input)) = ends
+                                .client
+                                .recv_stream(step.now())
+                                .expect("terminal access")
+                        {
+                            assert_eq!(Some(attempt), attempts[0]);
+                            let bit = match input {
+                                Stream::Reset {
+                                    id,
+                                    error_code: code,
+                                } => {
+                                    assert_eq!(id, terminal);
+                                    assert_eq!(code, RESET[0]);
+                                    1
+                                }
+                                Stream::Stopped {
+                                    id,
+                                    error_code: code,
+                                } => {
+                                    assert_eq!(id, terminal);
+                                    assert_eq!(code, STOPPED[0]);
+                                    2
+                                }
+                                Stream::Writable => 0,
+                                Stream::Readable { .. } => panic!("exact terminal kind"),
+                            };
+                            assert_eq!(stopped & bit, 0, "one event per terminal");
+                            stopped |= bit;
+                            let _ = turn.finish()?;
+                        } else {
+                            turn.wait(bound, Duration::from_millis(10))?;
+                        }
+                    }
+                    once(app, bound, WAIT, |Step(mut ends, step)| {
+                        assert!(
+                            ends.client
+                                .recv_stream(step.now())
+                                .expect("empty stream queue")
+                                .is_none()
+                        );
+                    })?;
+                    once(app, bound, WAIT, |Step(mut ends, step)| {
+                        let client = &mut ends.client;
+                        let (attempt, data) = client
+                            .datagram(step.now())
+                            .expect("last datagram")
+                            .expect("independent datagram readiness");
+                        assert_eq!(Some(attempt), attempts[0]);
+                        assert_eq!(data.as_ref(), b"last");
+                        client.seal();
+                        client.close_all(step.now());
+                        let (pointer, resident, prefix) =
+                            held.take().expect("original retained owner");
+                        assert_eq!(prefix.as_ref(), PREFIX);
+                        assert_eq!(prefix.as_ref().as_ptr(), pointer);
+                        assert_eq!(prefix.resident(), resident);
+                        drop(prefix);
+                        assert_eq!(client.protocol().connected, 3);
+                        stop.fire().expect("shutdown signal");
+                    })?;
+                    app.run(TIMEOUT).map(|_| ())
+                },
+            );
+            assert!(first_rx.error.is_none(), "{:?}", first_rx.error);
+            assert!(secondrx.error.is_none(), "{:?}", secondrx.error);
+            assert!(protocol.error.is_none(), "{:?}", protocol.error);
+            assert!(protocol.terminal.is_none(), "unexpected stream event");
+            assert_eq!(protocol.closed, protocol.connected.count_ones());
+            outcome
+                .expect("session completion")
+                .expect("application completion");
+        })
+        .expect("driver and receive retirement");
+}

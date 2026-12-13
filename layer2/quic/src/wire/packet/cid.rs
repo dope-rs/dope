@@ -25,10 +25,6 @@ impl Id {
         self.0.len()
     }
 
-    pub fn length(&self) -> Len {
-        Len(self.0.len() as u8)
-    }
-
     pub fn is_empty(&self) -> bool {
         self.0.len() == 0
     }

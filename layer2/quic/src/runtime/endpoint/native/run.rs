@@ -12,7 +12,7 @@ use o3::{buffer, mem::quota};
 use crate::{
     conn::{id, wire::ingress::events},
     runtime::{
-        endpoint::{Host, Native, Schedule, native::idle::Net, owner, udp},
+        endpoint::{Host, Native, Schedule, native::idle::Net, owner},
         mux::{self, handler},
         receive::Storage,
     },
@@ -57,8 +57,7 @@ impl<A> Run<A> {
     }
 }
 
-impl<'d, const ID: u8, H, B, A, M, Q, U: udp::Protocol> Schedule<'d, ID>
-    for Host<'d, ID, H, B, Run<A>, M, Q, U>
+impl<'d, const ID: u8, H, B, A, M, Q> Schedule<'d, ID> for Host<'d, ID, H, B, Run<A>, M, Q>
 where
     H: handler::Handler<'d, ID, B, id::Driver<'d>>,
     B: Storage<'d>,

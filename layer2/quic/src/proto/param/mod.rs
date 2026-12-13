@@ -234,8 +234,8 @@ impl Set {
         Builder {
             timing: builder::TimingDraft {
                 idle: self.timing.max_idle_timeout_ms.get(),
-                ack_exp: self.timing.ack_delay_exponent.get(),
-                ack_ms: self.timing.max_ack_delay_ms.get(),
+                ack_exp: self.timing.ack_delay_exponent,
+                ack_ms: self.timing.max_ack_delay_ms,
             },
             flow: builder::FlowDraft {
                 udp: self.flow.max_udp_payload_size.get(),

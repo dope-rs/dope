@@ -1,5 +1,4 @@
 use crate::conn::output::control;
-pub mod journal;
 pub mod phase;
 
 use std::{mem, time};
@@ -56,12 +55,7 @@ impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
 
     pub fn try_eof(&self, id: Id) -> Result<bool, Error> {
         Access::Receive.check(id, self.conn.peer.local)?;
-        Ok(self.conn.streams.has_recv_fin::<true>(id))
-    }
-
-    pub fn try_fin(&self, id: Id) -> Result<bool, Error> {
-        Access::Receive.check(id, self.conn.peer.local)?;
-        Ok(self.conn.streams.has_recv_fin::<false>(id))
+        Ok(self.conn.streams.has_recv_fin(id))
     }
 
     pub fn try_open(&self, id: Id) -> Result<bool, Error> {

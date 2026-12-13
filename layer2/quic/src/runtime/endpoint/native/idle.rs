@@ -3,7 +3,7 @@
 use crate::{
     conn::{id, wire::ingress::events},
     runtime::{
-        endpoint::{Host, Native, Schedule, owner, udp},
+        endpoint::{Host, Native, Schedule, owner},
         mux::{handler, output::quantum::Quantum},
         receive::Storage,
     },
@@ -34,8 +34,7 @@ pub(in crate::runtime) enum Net {
     Transport,
 }
 
-impl<'d, const ID: u8, H, B, M, Q, U: udp::Protocol> Schedule<'d, ID>
-    for Host<'d, ID, H, B, Idle, M, Q, U>
+impl<'d, const ID: u8, H, B, M, Q> Schedule<'d, ID> for Host<'d, ID, H, B, Idle, M, Q>
 where
     H: handler::Handler<'d, ID, B, id::Driver<'d>>,
     B: Storage<'d>,

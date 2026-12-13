@@ -23,19 +23,11 @@ use o3::{
     buffer::{bytes::bounded, pool::borrowed::Frozen, resident, storage::provided},
 };
 
-use runtime::endpoint::{self, owner, udp};
+use runtime::endpoint::{self, owner};
 use std::num::NonZero;
 
-type Host<
-    'd,
-    const ID: u8,
-    H,
-    B = Vec<u8>,
-    A = endpoint::Idle,
-    M = owner::Owned,
-    Q = Frozen<'d>,
-    U = udp::Off,
-> = endpoint::Endpoint<'d, ID, endpoint::Bundle<H, A, M, endpoint::Native<'d, ID, H, B, Q, U>>>;
+type Host<'d, const ID: u8, H, B = Vec<u8>, A = endpoint::Idle, M = owner::Owned, Q = Frozen<'d>> =
+    endpoint::Endpoint<'d, ID, endpoint::Bundle<H, A, M, endpoint::Native<'d, ID, H, B, Q>>>;
 
 type Reported = <Engine as Spec>::Reported;
 type Contributor = (NonZero<u32>, u32, NonZero<u64>);

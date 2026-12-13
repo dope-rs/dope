@@ -1,0 +1,259 @@
+use crate::assert_live;
+use crate::common::suite::drive::{Step, WAIT, once, until, wait_for};
+use crate::common::{peer::Config, runtime::gso, suite::owners::Capture};
+use dope_quic::conn::life::options::{self, Options};
+use dope_quic::{
+    conn::stream::{Error, Event, SendOutcome, abandon, resident::Owner},
+    errors::{
+        Code,
+        detail::{Capacity, Slot},
+    },
+    stream::send::{self, admit},
+    wire::stream::{Direction, Id},
+};
+use std::time::Duration;
+
+#[test]
+fn full_terminal_cause() {
+    for cause in [
+        admit::Cause::Finished,
+        admit::Cause::Reset,
+        admit::Cause::Retired,
+    ] {
+        let config = Config::default();
+        let mut client: options::Config = config.try_build().expect("client options").into();
+        client.streams.max_send_bytes = 64;
+        client.streams.max_send_resident = 64;
+        client.streams.send_segments = 2;
+        let client = Options::try_from(client).expect("send budgets");
+        gso::Pair::try_run(
+            config.try_build().expect("server options"),
+            client,
+            Duration::from_secs(5),
+            |app, _, client, bound| {
+                let mut terminal = None;
+                wait_for(app, bound, WAIT, |mut turn| {
+                    assert_live(turn.client(), client, |mut conn| {
+                        let owner = Owner::try_new(&conn, conn.registry().origin())
+                            .expect("resident owner");
+                        let id = if cause == admit::Cause::Retired {
+                            let Some(id) = terminal else {
+                                let handle = conn
+                                    .sender()
+                                    .open_handle(Direction::Bidi)
+                                    .expect("local stream");
+                                handle.try_attach(&mut conn).expect("retain binding");
+                                let parts =
+                                    (send::Buffer::Owned(vec![1]), None, send::Boundary::End);
+                                assert!(matches!(
+                                    conn.sender().try_write_at(owner, handle.id(), Some(handle.local().key()), parts),
+                                    admit::Outcome::Published
+                                ));
+                                terminal = Some(handle.id());
+                                return false;
+                            };
+                            if !conn.view().try_done(id).expect("terminal direction") {
+                                return false;
+                            }
+                            let handle = conn.registry().handle(id).expect("retained binding");
+                            let send = conn.registry().resolve_send(id).expect("retired send");
+                            assert_eq!(
+                                conn.sender().send(send, b"late"),
+                                Err(Error::Discarded(cause))
+                            );
+                            assert_eq!(conn.sender().send(send, &[]), Ok(()));
+                            conn.sender().finish(send).expect("retired finish is inert");
+                            assert!(!conn.view().try_open(id).expect("send direction"));
+                            conn.sender().try_prepare(handle).expect("retired send");
+                            let parts = (send::Buffer::Owned(vec![2]), None, send::Boundary::End);
+                            assert!(matches!(
+                                conn.sender().try_write_at(owner, id, Some(handle.local().key()), parts),
+                                admit::Outcome::Discarded(found) if found == cause
+                            ));
+                            let mut released = Vec::new();
+                            conn.sender()
+                                .try_reset(handle, Code::ZERO, &mut Capture(&mut released))
+                                .expect("retired reset");
+                            assert!(released.is_empty());
+                            id
+                        } else {
+                            let stream = conn.sender().open_bidi().expect("terminal stream");
+                            if cause == admit::Cause::Reset {
+                                conn.sender()
+                                    .reset(stream.send(), Code::ZERO, &mut ())
+                                    .expect("reset");
+                            } else {
+                                conn.sender().finish(stream.send()).expect("FIN");
+                            }
+                            stream.id()
+                        };
+                        let busy = conn.sender().open_bidi().expect("busy stream");
+                        assert!(matches!(
+                            conn.sender()
+                                .try_send(busy.send(), send::Buffer::Owned(vec![1; 64])),
+                            SendOutcome::Accepted
+                        ));
+                        let stream = conn
+                            .registry()
+                            .resolve_send(id)
+                            .expect("terminal direction");
+                        assert_eq!(
+                            conn.view().try_done(id).expect("terminal direction"),
+                            cause == admit::Cause::Retired
+                        );
+                        assert_eq!(
+                            conn.sender().send(stream, b"late"),
+                            Err(Error::Discarded(cause))
+                        );
+                        assert!(matches!(
+                            conn.sender()
+                                .try_send(stream, send::Buffer::Owned(vec![2; 4])),
+                            SendOutcome::Accepted
+                        ));
+                        assert!(matches!(
+                            conn.sender().try_submit(stream, send::Buffer::Owned(vec![3; 4])),
+                            admit::Outcome::Discarded(found) if found == cause
+                        ));
+                        let handle = conn.registry().handle(id).expect("terminal resident");
+                        assert!(matches!(
+                            conn.sender().try_write_at(owner, id, Some(handle.local().key()),
+                                send::Buffer::Owned(vec![4; 4])),
+                            admit::Outcome::Discarded(found) if found == cause
+                        ));
+                        assert_eq!(conn.view().send().charge().resident_bytes, 64);
+                        true
+                    })
+                })
+                .expect("terminal send");
+            },
+        )
+        .expect("native terminal send");
+    }
+}
+
+#[test]
+fn implicit_send_capacity() {
+    let mut config = Config::new(1 << 20, 1 << 20, 2, 0);
+    config.local = Some([0, 0]);
+    gso::Pair::try_run(
+        config.try_build().expect("two resident slots"),
+        Config::default().try_build().expect("client options"),
+        Duration::from_secs(5),
+        |app, server, client, bound| {
+            for index in 0..2 {
+                let id = once(app, bound, WAIT, |mut turn| {
+                    assert_live(turn.client(), client, |mut conn| {
+                        let stream = conn.sender().open_bidi().expect("peer credit");
+                        conn.sender().finish(stream.send()).expect("peer FIN");
+                        stream.id()
+                    })
+}).expect("peer FIN");
+                wait_for(app, bound, WAIT, |Step(mut peers, step)| {
+if peers.server.handler().streams.iter().any(
+                        |(handle, event)| *handle == server && matches!(event, Event::Readable { id: actual } if *actual == id)
+                    ) {
+                        assert_live(peers.server.connections(step.now()), server, |mut conn| {
+                            if index == 0 {
+                                let handle = conn.registry().handle(id).expect("old resident");
+                                handle.try_attach(&mut conn).expect("retain old binding");
+                            }
+                            let stream = conn.registry().resolve_bidi(id).expect("received stream");
+                            let (held, eof) = conn.receiver().hold_eof(stream.receive());
+                            assert!(held.is_none());
+                            assert!(eof);
+                            conn.sender().finish(stream.send()).expect("response FIN");
+                        });
+                        return true;
+                    }
+false
+}).expect("response FIN");
+                wait_for(app, bound, WAIT, |Step(mut peers, step)| {
+let complete = assert_live(peers.client.connections(step.now()), client, |mut conn| {
+                        let recv = conn.registry().resolve_recv(id).expect("response direction");
+                        let (held, eof) = conn.receiver().hold_eof(recv);
+                        assert!(held.is_none());
+                        eof && conn.view().try_done(id).expect("client send direction")
+                    });
+                    complete && peers.server.inspect(server).expect("server").2.try_done(id).expect("response send direction")
+}).expect("FIN acknowledgement");
+            }
+            let mut opened = None;
+            let (low, high) = until(app, bound, WAIT, |mut turn| {
+assert_live(turn.client(), client, |mut conn| {
+                        let low = match opened {
+                            Some(id) => id,
+                            None => match conn.sender().open_bidi() {
+                                Ok(stream) => { opened = Some(stream.id()); stream.id() }
+                                Err(Error::PeerLimit) => return None,
+                                Err(error) => panic!("lower stream: {error:?}"),
+                            }
+                        };
+                        let high = match conn.sender().open_bidi() {
+                            Ok(stream) => stream,
+                            Err(Error::PeerLimit) => return None,
+                            Err(error) => panic!("higher stream: {error:?}"),
+                        };
+                        conn.sender().send(high.send(), &[1]).expect("higher stream");
+                        Some((low, high.id()))
+                    })
+}).expect("replacement open");
+            assert_eq!((low.get(), high.get()), (8, 12));
+            wait_for(app, bound, WAIT, |Step(mut peers, step)| {
+if peers.server.handler().streams.iter().any(
+                    |(handle, event)| *handle == server && matches!(event, Event::Readable { id: actual } if *actual == high)
+                ) {
+                    assert_live(peers.server.connections(step.now()), server, |mut conn| {
+                        let low = conn.registry().resolve_send(low).expect("implicit peer stream");
+                        assert_eq!(conn.sender().send(low, &[2]), Err(Error::Capacity));
+                        assert_eq!(conn.sender().finish(low), Err(Error::Capacity));
+                        assert_eq!(conn.sender().reset(low, Code::ZERO, &mut ()), Err(Error::Capacity));
+                        let mut released = Vec::new();
+                        assert!(matches!(
+                            conn.sender().abandon_with(low, Code::ZERO, &mut Capture(&mut released)),
+                            Err(abandon::Error::Capacity(Capacity { slot: Slot::Resident, needed: 1, available: 0 }))
+                        ));
+                        assert!(released.is_empty());
+                        assert!(conn.view().try_open(low.id()).expect("implicit direction"));
+                        let owner = vec![3; 64];
+                        let pointer = owner.as_ptr();
+                        let owner = match conn.sender().try_send(low, send::Buffer::Owned(owner)) {
+                            SendOutcome::Failed { owner, error } => {
+                                assert_eq!(error, Error::Capacity);
+                                Some(owner)
+                            }
+                            _ => None,
+                        }.expect("unchanged rejected owner");
+                        assert!(matches!(&owner, send::Buffer::Owned(bytes) if bytes.as_ptr() == pointer));
+                        let owner = match conn.sender().try_submit(low, owner) {
+                            admit::Outcome::Failed { owner, error } => {
+                                assert_eq!(error, Error::Capacity);
+                                Some(owner)
+                            }
+                            _ => None,
+                        }.expect("unchanged admission owner");
+                        assert!(matches!(&owner, send::Buffer::Owned(bytes) if bytes.as_ptr() == pointer));
+                        assert_eq!(conn.view().send().charge().wire_bytes, 0);
+                        assert_eq!(conn.view().send().resident(), 0);
+                        let handle = conn.registry().handle(Id::ZERO).expect("retained old binding");
+                        handle.try_release(&mut conn).expect("release old binding");
+                        assert!(matches!(conn.sender().try_send(low, owner), SendOutcome::Accepted));
+                    });
+                    return true;
+                }
+false
+}).expect("implicit capacity");
+            let mut received = Vec::new();
+            wait_for(app, bound, WAIT, |mut turn| {
+assert_live(turn.client(), client, |mut conn| {
+                    let recv = conn.registry().resolve_recv(low).expect("retry direction");
+                    while let Some(held) = conn.receiver().hold(recv) {
+                        received.extend_from_slice(&held.release(&mut conn));
+                    }
+                });
+                assert!(received.len() <= 64);
+                assert!(received.iter().all(|&byte| byte == 3));
+                received.len() == 64
+}).expect("retry receive");
+        },
+    ).expect("native implicit capacity");
+}

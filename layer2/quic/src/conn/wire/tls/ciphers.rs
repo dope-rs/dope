@@ -5,6 +5,7 @@ use std::{cell, mem, time};
 
 use crate::{
     conn,
+    proto::recovery::numbers,
     security::{crypto, qkdf},
     wire::packet::{kind, long},
 };
@@ -53,20 +54,6 @@ pub(super) struct Failures {
     limit: u64,
 }
 
-pub(in crate::conn::wire) enum OpenError {
-    AeadLimitReached,
-    Crypto(error::Error),
-}
-
-impl From<OpenError> for conn::Error {
-    fn from(error: OpenError) -> Self {
-        match error {
-            OpenError::AeadLimitReached => Self::AeadLimitReached,
-            OpenError::Crypto(error) => Self::Crypto(error),
-        }
-    }
-}
-
 impl Failures {
     const fn new(limit: u64) -> Self {
         Self { count: 0, limit }
@@ -80,14 +67,14 @@ impl Failures {
         Ok(())
     }
 
-    pub(super) fn reject(&mut self, error: error::Error) -> OpenError {
+    pub(super) fn try_charge(&mut self, error: &error::Error) -> Result<(), Update> {
         if matches!(error, error::Error::Decrypt(Error::DecryptError)) {
             if self.count >= self.limit.saturating_sub(1) {
-                return OpenError::AeadLimitReached;
+                return Err(Update::AeadLimitReached);
             }
             self.count += 1;
         }
-        OpenError::Crypto(error)
+        Ok(())
     }
 }
 
@@ -165,15 +152,33 @@ pub(in crate::conn::wire) struct LongRead<'key, K: kind::Long> {
     fails: &'key mut Failures,
 }
 
-impl<K: kind::Long> LongRead<'_, K> {
+impl<'key, K: kind::Long + numbers::Space> LongRead<'key, K> {
+    fn from_key(
+        key: &'key Option<crypto::Key<K, origin::Peer, op::Open>>,
+        fails: &'key mut Failures,
+    ) -> Option<Self> {
+        Some(Self {
+            key: key.as_ref()?,
+            fails,
+        })
+    }
+
     pub(in crate::conn::wire) fn decrypt<P: buffer::raw::Mutable>(
         self,
         packet: long::Protected<K, P>,
-        next: u64,
-    ) -> Result<long::Decrypted<K, P>, OpenError> {
-        packet
-            .decrypt(self.key, next)
-            .map_err(|error| self.fails.reject(error))
+        spaces: &[numbers::Receive; 3],
+        prior: &mut Result<(), error::Error>,
+    ) -> Result<long::Decrypted<K, P>, Option<conn::Error>> {
+        match packet.decrypt(self.key, K::EPOCH.bind(spaces).expected_pn()) {
+            Ok(open) => Ok(open),
+            Err(error) if let Err(limit) = self.fails.try_charge(&error) => Err(Some(limit.into())),
+            Err(error) if !error.is_skippable() => Err(Some(conn::Error::Crypto(error))),
+            Err(error) if prior.is_ok() => {
+                *prior = Err(error);
+                Err(None)
+            }
+            Err(_) => Err(None),
+        }
     }
 }
 
@@ -284,19 +289,11 @@ impl State {
     }
 
     pub(in crate::conn::wire) fn initial(&mut self) -> Option<LongRead<'_, kind::Initial>> {
-        let key = self.long.initial_read.as_ref()?;
-        Some(LongRead {
-            key,
-            fails: &mut self.failures,
-        })
+        LongRead::from_key(&self.long.initial_read, &mut self.failures)
     }
 
     pub(in crate::conn::wire) fn handshake(&mut self) -> Option<LongRead<'_, kind::Handshake>> {
-        let key = self.long.handshake_read.as_ref()?;
-        Some(LongRead {
-            key,
-            fails: &mut self.failures,
-        })
+        LongRead::from_key(&self.long.handshake_read, &mut self.failures)
     }
 
     pub(in crate::conn::wire) fn read(&mut self) -> Option<packets::Read<'_>> {
@@ -325,19 +322,6 @@ impl State {
         )
     }
 
-    pub(in crate::conn) fn update(
-        &mut self,
-        ready: bool,
-        now: time::Instant,
-        pto: time::Duration,
-    ) -> Result<(), conn::Error> {
-        self.app
-            .as_mut()
-            .ok_or(conn::Error::UnexpectedEpoch)?
-            .initiate(ready, now, pto, &mut self.failures)
-            .map_err(Into::into)
-    }
-
     pub(in crate::conn) fn acknowledge(&mut self, pn: u64, now: time::Instant) {
         if let Some(pair) = &mut self.app {
             pair.acknowledge(pn, now);
@@ -351,11 +335,7 @@ impl State {
     }
 
     pub(in crate::conn::wire) fn early(&mut self) -> Option<LongRead<'_, kind::ZeroRtt>> {
-        let key = self.long.zero_rtt_read.as_ref()?;
-        Some(LongRead {
-            key,
-            fails: &mut self.failures,
-        })
+        LongRead::from_key(&self.long.zero_rtt_read, &mut self.failures)
     }
 
     pub(super) fn try_pending(&mut self) -> Result<keys::Pending<'_>, conn::Error> {

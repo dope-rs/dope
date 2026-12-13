@@ -1,4 +1,4 @@
-use crate::common::retry::{failure::Events, traces::Immediate};
+use crate::common::retry::{Zero, failure::Events};
 use dope_quic::{
     client,
     conn::life::{options::Options, tls::clients},
@@ -8,10 +8,7 @@ use std::{cell::Cell, time::Duration};
 pub struct Config<'a>(pub &'a Cell<Option<client::AttemptId>>);
 
 impl client::ConfigSource for Config<'_> {
-    fn config<'scope, 'd>(
-        &'scope mut self,
-        attempt: client::AttemptScope<'scope, 'd>,
-    ) -> Option<Options> {
+    fn config<'scope>(&'scope mut self, attempt: client::AttemptScope<'scope>) -> Option<Options> {
         self.0.set(Some(attempt.id()));
         Some(Options::default())
     }
@@ -23,11 +20,10 @@ impl client::ConfigSource for Config<'_> {
 pub struct App<'d, 'a> {
     #[pin]
     #[app(control)]
-    pub first: client::Dialer<'d, 'd, 1, &'a mut Events, Immediate, clients::Authority, Config<'a>>,
+    pub first: client::Dialer<'d, 'd, 1, &'a mut Events, Zero, clients::Authority, Config<'a>>,
     #[pin]
     #[app(control)]
-    pub second:
-        client::Dialer<'d, 'd, 2, &'a mut Events, Immediate, clients::Authority, Config<'a>>,
+    pub second: client::Dialer<'d, 'd, 2, &'a mut Events, Zero, clients::Authority, Config<'a>>,
 }
 
 pub const TIMEOUT: Duration = Duration::from_secs(2);

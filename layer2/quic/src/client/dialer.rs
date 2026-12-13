@@ -7,7 +7,7 @@ use dope::core::{
 };
 use o3::base::cell::region;
 
-use crate::client::{self, Endpoint, auth::Auth, build, life::topology, protocol, sealed};
+use crate::client::{self, Endpoint, auth::Auth, build, protocol, sealed};
 use crate::conn::{
     life::{options, tls::clients},
     wire::path::local::routes::Admission,
@@ -29,7 +29,7 @@ pub struct Dialer<
 > {
     #[pin]
     pub(in crate::client) endpoint: Endpoint<'pool, 'd, ID, P, B, A>,
-    pub(in crate::client) topology: topology::Topology<A, R>,
+    pub(in crate::client) topology: build::Topology<A, R>,
     pub(in crate::client) config: C,
     pub(in crate::client) limits: build::WorkLimits,
 }
@@ -80,14 +80,6 @@ where
 
     pub fn local_addr(&self) -> net::SocketAddr {
         self.endpoint.local_addr()
-    }
-
-    pub fn len(&self) -> usize {
-        self.topology.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 
     pub fn path_stats(&self, slot: client::SlotId) -> Option<client::PathStats> {
@@ -174,9 +166,9 @@ where
             return None;
         }
         let this = self.project();
-        let Some(mut config) = region::Seed::scope(this.config, |seed, config| {
-            config.config(due.scope(now, seed))
-        }) else {
+        let Some(mut config) =
+            region::Seed::scope(this.config, |seed, config| config.config(due.scope(seed)))
+        else {
             let bridge = this.endpoint.project().mux.handler_mut();
             bridge.defer(due, raw);
             return Some(false);
@@ -216,11 +208,7 @@ where
                 Some(true)
             }
             Err(error) => {
-                bridge
-                    .as_mut()
-                    .split()
-                    .0
-                    .failed(due.scope(now, seed), error);
+                bridge.as_mut().split().0.failed(due.scope(seed), error);
                 bridge.defer(due, raw);
                 Some(false)
             }

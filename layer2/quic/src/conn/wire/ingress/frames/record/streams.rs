@@ -16,7 +16,6 @@ use crate::conn::{
 };
 use crate::errors::detail;
 use crate::stream;
-use crate::wire::frame;
 use o3::base::Either;
 use record::{
     Kind, Status,
@@ -161,21 +160,22 @@ pub(super) fn deliver<
                 if state.is_recv_done(id) {
                     continue;
                 }
-                let plan = stream.payload.record;
                 let State {
                     resident: table,
                     receive: recv,
                     ..
                 } = &mut *state;
                 let mut slots = recv.map.parts();
-                let Some(mut slot) = slots.install(id, stream.key, table) else {
+                let Some(slot) = &mut slots.bind(id, table.receive(id, stream.key)) else {
                     continue;
                 };
-                let growth = slot.observe(stream.offset, plan, stream.boundary);
-                recv.connection_window.advance(growth);
-                if plan.len() != 0 || matches!(stream.boundary, frame::Boundary::End) {
-                    slot.push_read(events, table);
-                }
+                slot.observe(
+                    stream.offset,
+                    stream.payload.record,
+                    stream.boundary,
+                    &mut recv.connection_window,
+                    events,
+                );
             }
             Kind::Reset(reset) => {
                 if let Some(free) = reset.free {
@@ -189,32 +189,22 @@ pub(super) fn deliver<
                         ..
                     } = &mut *state;
                     let mut slots = recv.map.parts();
-                    let retire = match slots.prepared(id, reset.key, table) {
-                        map::Slot::Occupied(mut slot) => {
-                            recv.connection_window.advance(slot.reset(reset.end.get()));
-                            slot.push_reset(events, table, reset.code);
-                            match slot.try_reclaim() {
-                                Ok(reclaim) => {
-                                    reclaim.remove::<false>(table, ctrl, None);
-                                    true
-                                }
-                                Err(slot) => {
-                                    slot.retain(ctrl);
-                                    false
-                                }
-                            }
-                        }
+                    let retired = match slots.prepared(id, reset.key, table) {
+                        map::Slot::Occupied(slot) => slot.reset(
+                            reset.end.get(),
+                            reset.code,
+                            &mut recv.connection_window,
+                            events,
+                            ctrl,
+                        ),
                         map::Slot::Vacant => {
                             recv.connection_window.advance(reset.end.get());
                             events.reset_orphan(id, reset.code);
-                            true
+                            Some(id)
                         }
                         map::Slot::Unavailable => continue,
                     };
-                    recv.connection_window.release(free);
-                    if retire {
-                        state.close_recv(id, ctrl);
-                    }
+                    state.finish_recv::<true>(free, retired, ctrl);
                 }
             }
             Kind::Stop(stop) if stop.admitted => {

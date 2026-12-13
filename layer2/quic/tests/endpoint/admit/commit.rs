@@ -1,0 +1,183 @@
+use crate::common::peer::udp::recv;
+use crate::common::suite::peers::packet::receive_open;
+use crate::common::{
+    peer::raw,
+    protocol::INSTALL,
+    recovery,
+    retry::{BIND, Events},
+    suite::peers::{
+        packet::{
+            Session,
+            frames::{Frames, Item},
+        },
+        tls::{self, Auth},
+    },
+};
+use dope::core::{
+    driver::route::Id,
+    executor::{
+        drive::clock::{Bound, Span},
+        session,
+    },
+    io::datagram::payload::Len,
+};
+use dope_quic::{
+    conn::life::options::Options,
+    errors::{self, Code},
+    proto::param,
+    runtime::{
+        endpoint::{client, owner},
+        mux::manage::NoServer,
+    },
+    wire::{frame, packet::cid},
+};
+use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
+use std::{sync::Arc, time::Duration};
+
+#[test]
+fn error_keeps_terminal() {
+    let (signing, key) = raw(0x61).expect("server identity");
+    let auth = tls::client(key).expect("client authority");
+    let params = param::Set::default();
+    let original = cid::Id::try_from([0x51; 8]).expect("original destination");
+    let local = cid::Id::try_from([0x62; 8]).expect("wire server identity");
+    let mut encoded = Vec::new();
+    params
+        .bind_server(&local, &original, None, None)
+        .encode(&mut encoded)
+        .expect("server parameters");
+    let tls = signing.server().expect("server TLS");
+    let mut server =
+        Session::try_server(Arc::new(tls), local, original, encoded).expect("wire server");
+    let plan = client::Plan::<0>::new(BIND, INSTALL).expect("client plan");
+    let settings = Events::layout::<true>(
+        32,
+        Len::try_from(INSTALL.packet_buffer_bytes).expect("receive capacity"),
+        plan.as_ref(),
+    )
+    .expect("native resources");
+    let socket = Socket::bind(BIND).expect("wire server socket");
+    socket.nonblock(true);
+    let peer = socket.local_addr().expect("server address");
+    recovery::Teardown::new([Id::fixed::<0>()])
+        .try_drive(settings, |core, stop, [d0], seeds| {
+            let endpoint = plan
+                .bind::<_, owner::Owned>(Auth::default(), core.driver(), seeds.0, d0)
+                .expect("client endpoint");
+            let remote = endpoint.local_addr();
+            session::PROPAGATE
+                .run(core, endpoint, TIMEOUT, |app| {
+                    let bound: Bound<Span> = TIMEOUT.into();
+                    let handle = loop {
+                        let mut turn = app.turn(bound).expect("connect turn");
+                        if let Some((mut endpoint, step)) = turn.step() {
+                            assert!(matches!(endpoint.authority(), Err(NoServer)));
+                            let handle = endpoint
+                                .connect(
+                                    step.now(),
+                                    peer,
+                                    &auth,
+                                    Options::try_from(params.clone()).expect("client options"),
+                                    original.as_slice().to_vec(),
+                                )
+                                .expect("native client connection");
+                            turn.wait(bound, Duration::from_millis(10))
+                                .expect("connect progress");
+                            break handle;
+                        }
+                        turn.wait(bound, Duration::from_millis(10))
+                            .expect("connect admission");
+                    };
+                    let mut buffer = [0; 2048];
+                    loop {
+                        let mut turn = app.turn(bound).expect("handshake turn");
+                        if let Some(wire) =
+                            recv(&socket, remote, &mut buffer).expect("client handshake wire")
+                        {
+                            let _ = receive_open(&mut server, wire, &socket, remote)
+                                .expect("client protected input");
+                            server
+                                .send(&socket, remote)
+                                .expect("server handshake output");
+                        }
+                        let ready = turn.step().is_some_and(|(endpoint, _)| {
+                            assert!(endpoint.handler().errors.is_empty());
+                            assert!(endpoint.handler().certificates.is_empty());
+                            endpoint.inspect(handle).is_some_and(|(_, _, view)| {
+                                view.output().lifecycle.state.is_ready()
+                            }) && !server.tls.is_handshaking()
+                        });
+                        if ready {
+                            let _ = turn.finish().expect("handshake settlement");
+                            break;
+                        }
+                        turn.wait(bound, Duration::from_millis(10))
+                            .expect("handshake wait");
+                    }
+                    loop {
+                        let mut turn = app.turn(bound).expect("transaction turn");
+                        if let Some((mut endpoint, step)) = turn.step() {
+                            let result = endpoint
+                                .connections(step.now())
+                                .run(handle, |conn| {
+                                    let (_, mut conn) = conn?;
+                                    conn.close(Code::from_u8(7), b"normal error".to_vec());
+                                    Ok::<_, errors::Access>(Err::<(), u8>(7))
+                                })
+                                .expect("original connection");
+                            assert_eq!(result, Err(7));
+                            turn.wait(bound, Duration::from_millis(10))
+                                .expect("terminal publication progress");
+                            break;
+                        }
+                        turn.wait(bound, Duration::from_millis(10))
+                            .expect("transaction admission");
+                    }
+                    'terminal: loop {
+                        let turn = app.turn(bound).expect("terminal wire turn");
+                        if let Some(wire) =
+                            recv(&socket, remote, &mut buffer).expect("terminal datagram")
+                        {
+                            let Some(wire) = server
+                                .receive(wire, &socket, remote, None)
+                                .expect("terminal epoch")
+                            else {
+                                turn.wait(bound, Duration::from_millis(10))
+                                    .expect("terminal wire wait");
+                                continue;
+                            };
+                            let (_, body) = server
+                                .open(wire)
+                                .expect("authenticated terminal")
+                                .into_bound();
+                            let mut frames = Frames::new(body.as_slice());
+                            while let Some(frame) = frames.next() {
+                                let frame = frame.expect("authenticated frame");
+                                if let Item::AppClose { code, reason } = frame {
+                                    assert_eq!(code, 7);
+                                    assert_eq!(reason, b"normal error");
+                                    assert!(
+                                        frames
+                                            .rest()
+                                            .iter()
+                                            .all(|byte| *byte == frame::TYPE_PADDING)
+                                    );
+                                    let _ = turn.finish().expect("terminal wire settlement");
+                                    break 'terminal;
+                                }
+                                assert!(
+                                    matches!(frame, Item::Ping | Item::Padding | Item::Ack { .. }),
+                                    "unexpected pre-close frame: {frame:?}"
+                                );
+                            }
+                        }
+                        turn.wait(bound, Duration::from_millis(10))
+                            .expect("terminal wire wait");
+                    }
+                    recovery::Teardown::try_finish(app, stop)
+                })
+                .expect("native retirement")
+                .expect("application");
+        })
+        .expect("QUIC driver and receive retirement");
+}

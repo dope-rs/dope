@@ -11,7 +11,6 @@ use crate::client::protocol;
 use crate::conn::{
     id,
     life::{options, tls::clients},
-    scope,
 };
 use crate::errors;
 use crate::proto::datagram;
@@ -170,34 +169,6 @@ where
 
     pub fn restart_all(&mut self, now: clock::Moment<'d>) {
         self.inner.as_mut().restart_all(now);
-    }
-
-    pub fn try_datagram(
-        &mut self,
-        now: clock::Moment<'d>,
-        slot: client::SlotId,
-        data: Vec<u8>,
-    ) -> Result<(), errors::SendFailure<Vec<u8>>> {
-        let (table, state) = self.connections();
-        let Some(handle) = table.handle(slot) else {
-            return Err(errors::SendFailure::Closed(data));
-        };
-        router::Set::new(state, now.into_raw()).try_datagram(handle, data)
-    }
-
-    pub fn with_conn<T>(
-        &mut self,
-        now: clock::Moment<'d>,
-        slot: client::SlotId,
-        op: impl for<'scope> FnOnce(
-            Result<(&'scope mut (), scope::Access<'scope, 'd, ID, P::Receive>), errors::Access>,
-        ) -> T,
-    ) -> T {
-        let (table, state) = self.connections();
-        let Some(handle) = table.handle(slot) else {
-            return op(Err(errors::Access::Closed));
-        };
-        router::Set::new(state, now.into_raw()).run(handle, op)
     }
 
     /// Consumes at most one datagram; Push, empty, or closing returns `Ok(None)`.

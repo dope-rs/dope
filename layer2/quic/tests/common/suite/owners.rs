@@ -15,11 +15,7 @@ use dope_quic::{
         self, State, id,
         life::status::phase::Close,
         scope::Access,
-        stream::{
-            self, event,
-            id::Identity,
-            recv::{credit, hold},
-        },
+        stream::{self, event, id::Identity, recv::credit},
         wire::ingress::events,
     },
     errors::{self, Code},
@@ -34,7 +30,7 @@ use dope_quic::{
     wire::stream::Id,
 };
 use o3::buffer::hold::{Charge, evidence};
-use std::{net::SocketAddr, ops::ControlFlow, pin::Pin};
+use std::{mem, net::SocketAddr, ops::ControlFlow, pin::Pin};
 
 fn consume(tail: &mut &[u8], bytes: &[u8]) {
     assert_eq!(tail.split_off(..bytes.len()), Some(bytes));
@@ -73,31 +69,45 @@ pub(crate) fn try_drain<'conn, const DOMAIN: u8>(
     Ok(recv)
 }
 
+type Held<const CONNECTION: bool = true> = Vec<(Vec<u8>, credit::Detached<CONNECTION>)>;
+
 pub(crate) fn try_detach<'conn>(
     conn: &mut Access<'conn, '_, 1, Vec<u8>>,
     id: Id,
     tail: &mut &[u8],
-    held: &mut Vec<hold::Detached<Vec<u8>>>,
+    held: &mut Held,
 ) -> Result<Identity<'conn, 1>, stream::Error> {
     let recv = conn.registry().resolve_recv(id)?;
     while let Some(value) = conn.receiver().hold(recv) {
         consume(tail, value.as_ref());
-        held.push(value.detach(conn));
+        let (bytes, credit) = value.into_parts();
+        held.push((bytes, credit.detach(conn)));
     }
     Ok(recv)
 }
 
-pub(crate) fn try_release(
-    conn: &mut Access<'_, '_, 1, Vec<u8>>,
-    held: Vec<hold::Detached<Vec<u8>>>,
+pub(crate) fn try_release<const DOMAIN: u8, const CONNECTION: bool>(
+    conn: &mut Access<'_, '_, DOMAIN, Vec<u8>>,
+    held: Held<CONNECTION>,
     mut tail: &[u8],
-) -> Result<(), hold::ErrorKind> {
-    for value in held {
-        let bytes = value.release(conn).map_err(|error| error.kind())?;
-        consume(&mut tail, &bytes);
+) -> Result<(), Error> {
+    let mut result = Ok(());
+    for (bytes, credit) in held {
+        result = result.and(
+            credit
+                .release(conn)
+                .map_err(|error| Error::Release(error.kind())),
+        );
+        if result.is_ok() && tail.split_off(..bytes.len()) != Some(bytes.as_slice()) {
+            result = Err(Error::TerminalClose);
+        }
     }
-    assert!(tail.is_empty());
-    Ok(())
+    result?;
+    if tail.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::TerminalClose)
+    }
 }
 
 pub struct Capture<'a>(pub &'a mut Vec<(admit::Source, Charge, release::Cause)>);
@@ -137,10 +147,7 @@ impl<'case, 'd> Pair<'case, 'd> {
         mut observe: impl for<'left, 'right> FnMut(
             Access<'left, 'd, 0, Vec<u8>>,
             Access<'right, 'd, 1, Vec<u8>>,
-            &'left mut (
-                Vec<hold::Detached<Vec<u8>>>,
-                Vec<(Vec<u8>, credit::Detached<false>)>,
-            ),
+            &'left mut (Held, Held<false>),
             &Capture<'case>,
             clock::Moment<'d>,
         ) -> ControlFlow<R>,
@@ -365,10 +372,7 @@ impl<'d> events::Sink<id::Handle<id::Driver<'d>, 0>, &SocketAddr> for Pin<&mut P
 pub struct Events(pub Option<Result<(), Error>>);
 
 impl<'d> Handler<'d, 0, Vec<u8>, id::Driver<'d>> for &mut Events {
-    type Connection = (
-        Vec<hold::Detached<Vec<u8>>>,
-        Vec<(Vec<u8>, credit::Detached<false>)>,
-    );
+    type Connection = (Held, Held<false>);
     type Writable = writable::Off;
     const STREAMS: Delivery = Delivery::Pull;
     const CLOSING: bool = true;
@@ -390,7 +394,7 @@ impl<'d> Handler<'d, 0, Vec<u8>, id::Driver<'d>> for &mut Events {
     ) -> Disposition {
         if let Change::Closing = change {
             conn.close(Code::ZERO, Vec::new());
-            let mut result: Result<(&[u8], &[u8]), Error> =
+            let expected: Result<(&[u8], &[u8]), Error> =
                 match conn.view().output().lifecycle.pending_close.as_ref() {
                     Some(Close::PeerApplication {
                         error_code: code,
@@ -399,55 +403,14 @@ impl<'d> Handler<'d, 0, Vec<u8>, id::Driver<'d>> for &mut Events {
                     Some(Close::LocalTransport(code)) if code.get() == 0x6 => Ok((b"held!", b"")),
                     _ => Err(Error::TerminalClose),
                 };
-            let mut read = 0;
-            for held in terminal.0.drain(..) {
-                let data = match held.release(&mut conn) {
-                    Ok(data) => data,
-                    Err(error) => {
-                        if result.is_ok() {
-                            result = Err(Error::Release(error.kind()));
-                        }
-                        drop(error.into_inner());
-                        continue;
-                    }
-                };
-                let end = read + data.len();
-                if let Ok((expected, _)) = &result
-                    && expected.get(read..end) != Some(data.as_slice())
-                {
-                    result = Err(Error::TerminalClose);
-                }
-                read = end;
-            }
-            if let Ok((expected, _)) = &result
-                && read != expected.len()
-            {
-                result = Err(Error::TerminalClose);
-            }
-            let mut read = 0;
-            for (data, credit) in terminal.1.drain(..) {
-                let end = read + data.len();
-                if let Ok((_, expected)) = &result
-                    && expected.get(read..end) != Some(data.as_slice())
-                {
-                    result = Err(Error::TerminalClose);
-                }
-                if let Err(error) = credit.release(&mut conn) {
-                    if result.is_ok() {
-                        result = Err(Error::Release(error.kind()));
-                    }
-                    drop(error.into_inner());
-                }
-                read = end;
-            }
-            if let Ok((_, expected)) = &result
-                && read != expected.len()
-            {
-                result = Err(Error::TerminalClose);
-            }
+            let (data, credit) = mem::take(terminal);
+            let (first, second) = expected.as_ref().copied().unwrap_or_default();
+            let result = expected
+                .and(try_release(&mut conn, data, first))
+                .and(try_release(&mut conn, credit, second));
             let outcome = &mut self.get_mut().0;
             if !matches!(outcome, Some(Err(_))) {
-                *outcome = Some(result.map(|_| ()));
+                *outcome = Some(result);
             }
         }
         Disposition::Accept

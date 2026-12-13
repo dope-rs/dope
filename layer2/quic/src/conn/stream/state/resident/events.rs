@@ -8,6 +8,17 @@ pub(in crate::conn) enum Hold {
     Pending,
 }
 
+impl Hold {
+    pub(super) fn new(word: &mut u32) -> Self {
+        if *word & node::EVENT != 0 {
+            Self::Pending
+        } else {
+            *word |= node::EVENT;
+            Self::Added
+        }
+    }
+}
+
 pub(in crate::conn) struct Held<'a, const SEND: bool> {
     entry: Row<'a>,
 }
@@ -23,12 +34,12 @@ impl<'a, const SEND: bool> State<'a, SEND> {
     }
 
     pub(in crate::conn) fn hold(self, key: Key, id: stream::Id) -> Option<(Hold, Held<'a, SEND>)> {
-        let entry = self.table.core.exact(key.0, id.bounded()).ok()?;
-        Held::hold(entry)
-    }
-
-    pub(in crate::conn::stream) fn hold_id(self, id: stream::Id) -> Option<(Hold, Held<'a, SEND>)> {
-        Held::hold(self.table.row(id)?)
+        let mut entry = self.table.core.exact(key.0, id.bounded()).ok()?;
+        let word = entry.get_mut().word_mut::<SEND>();
+        if *word & node::SLOT_MASK >= node::SLOT_CLAIMED {
+            return None;
+        }
+        Some((Hold::new(word), Held { entry }))
     }
 
     pub(in crate::conn) fn held(self, key: Key, id: stream::Id) -> Option<Held<'a, SEND>> {
@@ -38,26 +49,8 @@ impl<'a, const SEND: bool> State<'a, SEND> {
 }
 
 impl<'a, const SEND: bool> Held<'a, SEND> {
-    fn hold(mut entry: Row<'a>) -> Option<(Hold, Self)> {
-        let word = entry.get_mut().word_mut::<SEND>();
-        if *word & node::SLOT_MASK >= node::SLOT_CLAIMED {
-            return None;
-        }
-        let hold = if *word & node::EVENT != 0 {
-            Hold::Pending
-        } else {
-            *word |= node::EVENT;
-            Hold::Added
-        };
-        Some((hold, Self { entry }))
-    }
-
     pub(in crate::conn::stream) fn from_row(entry: Row<'a>) -> Option<Self> {
         entry.get().has_event::<SEND>().then_some(Self { entry })
-    }
-
-    pub(in crate::conn::stream) fn key(&self) -> Key {
-        Key(self.entry.key())
     }
 
     pub(in crate::conn) fn release(mut self) {

@@ -124,10 +124,6 @@ impl Journal {
         self.ledger.has_room(needed)
     }
 
-    pub(in crate::conn) fn resident(&self) -> usize {
-        self.records.resident()
-    }
-
     pub(in crate::conn) fn has_retry(&self) -> bool {
         !self.ledger.work.is_empty()
     }

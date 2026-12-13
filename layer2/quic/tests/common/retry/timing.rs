@@ -1,33 +1,31 @@
+use dope::core::driver::schedule::clock::Clock;
 use dope_quic::{client, conn::life::options::Options};
-use std::{cell::Cell, time};
+use std::{cell::Cell, num::NonZero, time};
 
-pub struct Config<'a> {
+pub struct Config<'a, 'd> {
     pub defer: bool,
+    pub clock: Clock<'d, 'd>,
     pub started: &'a Cell<Option<(client::AttemptId, time::Instant)>>,
 }
 
-impl client::ConfigSource for Config<'_> {
-    fn config<'scope, 'd>(
-        &'scope mut self,
-        attempt: client::AttemptScope<'scope, 'd>,
-    ) -> Option<Options> {
+impl client::ConfigSource for Config<'_, '_> {
+    fn config<'scope>(&'scope mut self, attempt: client::AttemptScope<'scope>) -> Option<Options> {
         assert!(
             self.started
-                .replace(Some((attempt.id(), attempt.started_at().into())))
+                .replace(Some((attempt.id(), self.clock.now().into_raw())))
                 .is_none(),
-            "a failed retry deadline seals further attempts"
+            "one configuration request"
         );
         (!self.defer).then(Options::default)
     }
 }
 
-pub struct Backoff<'a>(pub &'a Cell<usize>);
+pub struct Backoff<'a, const NEXT: u32>(pub &'a Cell<u32>, pub time::Duration);
 
-impl client::Backoff for Backoff<'_> {
-    fn retry_after<'scope>(&'scope self, retry: client::RetryScope<'scope>) -> time::Duration {
-        assert_eq!(retry.previous_id().generation(), 1);
-        assert_eq!(retry.next_id().generation(), 2);
+impl<const NEXT: u32> client::Backoff for Backoff<'_, NEXT> {
+    fn retry_after(&self, ordinal: NonZero<u32>) -> time::Duration {
+        assert_eq!(ordinal.get(), NEXT);
         self.0.set(self.0.get() + 1);
-        time::Duration::MAX
+        self.1
     }
 }

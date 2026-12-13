@@ -25,7 +25,7 @@ pub(super) fn receive<'d, A: Boundary, const DOMAIN: u8, B: stream::Recv, const 
     let protocol = &mut input.protocol;
     let path = &mut protocol.path;
     if !matches!(input.peer.local, Initiator::Client)
-        || protocol.control.probe.is_retry()
+        || protocol.control.probe.retried
         || !protocol.handshake.keys.long.can_retry()
         || path.origin.peer_first_scid.is_some()
     {
@@ -80,7 +80,7 @@ pub(super) fn receive<'d, A: Boundary, const DOMAIN: u8, B: stream::Recv, const 
     input.receive.packet_numbers.discard(conn::Epoch::Initial);
     input.receive.crypto.discard(conn::Epoch::Initial);
     hs.keys.long.replace(keys.peer, keys.local);
-    protocol.control.probe.record_retry();
+    protocol.control.probe.retried = true;
     input.mark(conn::Effects::SCHEDULER);
     Ok(Outcome::Accepted)
 }

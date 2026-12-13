@@ -1,8 +1,5 @@
 use crate::{
-    conn::stream::{
-        Error, Streams, id, resident,
-        state::{self, receive::credits},
-    },
+    conn::stream::{Error, Streams, id, resident, state},
     stream::Recv,
     wire::stream::{Direction, Id},
 };
@@ -70,10 +67,6 @@ impl<'conn, B: Recv, Z> Registry<'_, 'conn, '_, B, Z> {
     }
 
     pub fn is_recv_eof(&self, stream: id::Identity<'conn, 1, Z>) -> bool {
-        self.streams.has_recv_fin::<true>(stream.id())
-    }
-
-    pub(in crate::conn) fn is_origin<T>(&self, proof: &credits::Receipt<T>) -> bool {
-        proof.belongs_to(self.streams.state.receive.map.meta())
+        self.streams.has_recv_fin(stream.id())
     }
 }

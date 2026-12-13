@@ -1,12 +1,10 @@
 pub mod forced;
 pub mod gso;
-pub mod ice;
 pub mod loopback;
 pub mod pooled;
 pub mod reap;
 pub mod relay;
 
-pub mod suffix;
 use crate::common::{recovery, suite::peers::packet};
 use dope::core::{
     Errno,

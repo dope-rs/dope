@@ -1,7 +1,7 @@
 use crate::{
     conn::{id, wire::ingress::events},
     runtime::{
-        endpoint::{Host, Native, Schedule, owner, udp},
+        endpoint::{Host, Native, Schedule, owner},
         mux::{
             handler::{self, Observe, SocketEvent},
             output::quantum::Quantum,
@@ -27,16 +27,8 @@ use o3::{base::cell::region, buffer};
 use std::{net, ops::ControlFlow, pin};
 
 // SAFETY: the native input, router, and tail retain their exact pinned root until retirement.
-unsafe impl<
-    'd,
-    const ID: u8,
-    H,
-    B,
-    A,
-    M,
-    Q: buffer::Residency + buffer::raw::Source,
-    U: udp::Protocol,
-> executor::raw::App<'d> for Host<'d, ID, H, B, A, M, Q, U>
+unsafe impl<'d, const ID: u8, H, B, A, M, Q: buffer::Residency + buffer::raw::Source>
+    executor::raw::App<'d> for Host<'d, ID, H, B, A, M, Q>
 where
     H: handler::Handler<'d, ID, B, id::Driver<'d>>,
     B: Storage<'d>,
@@ -157,7 +149,7 @@ where
                 let writable = this.mux.handler().has_writable();
                 let output = this.transport.has_output(&this.mux.state.outgoing.pending);
                 let now = view.clock().now();
-                let native = this.mux.state.schedule(now.into_raw());
+                let native = owner.schedule(now);
                 let app = <Self as Schedule<'d, ID>>::has_work(owner);
                 if writable || output || native.is_break() || app {
                     ControlFlow::Break(())

@@ -1,4 +1,4 @@
-use crate::{conn, proto::datagram::Size, proto::param};
+use crate::{conn, proto::datagram::Size, proto::param, security::secrets};
 
 pub mod capacity;
 mod dgram;
@@ -14,6 +14,12 @@ pub(in crate::conn) use path::{Flow, Identity, Transport};
 pub use security::Security;
 pub use streams::Streams;
 pub(in crate::conn) use streams::{Limits, Parts};
+
+#[derive(Clone)]
+pub struct Validation {
+    pub secret: secrets::Retry,
+    pub required: bool,
+}
 
 #[derive(Default)]
 pub struct Config {
@@ -127,11 +133,7 @@ impl Options {
             datagrams: self.datagrams,
             streams: self.streams,
             journals: self.journals,
-            security: Security {
-                stateless_reset_secret: self.security.stateless_reset_secret.clone(),
-                require_address_validation: self.security.require_address_validation,
-                retry_token_secret: self.security.retry_token_secret.clone(),
-            },
+            security: self.security.clone(),
         }
     }
 }

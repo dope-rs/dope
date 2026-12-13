@@ -5,15 +5,16 @@ use crate::{
     stream,
 };
 use conn::{id, life};
-use life::{accept, initial, options, tls};
+use life::{accept, initial, options, tls::Pool};
 use mux::router;
 use o3::mem::{Lease, lease, quota};
 use router::routing::issuer;
 use std::{convert::Infallible, marker, mem};
-use tls::{clients, servers};
 
+mod admit;
 mod boundary;
 
+pub(crate) use admit::Admit;
 pub(crate) use boundary::Boundary;
 
 /// Admission creates the transport and its capacity lease as one transition.
@@ -38,7 +39,7 @@ pub struct Pooled<'tls, R, E, const LB: bool = false> {
 #[doc(hidden)]
 pub struct PooledServer<'tls, const DOMAIN: u8> {
     pub(in crate::runtime) config: options::Options,
-    pub(in crate::runtime) pool: &'tls servers::Pool<DOMAIN>,
+    pub(in crate::runtime) pool: &'tls Pool<accept::Authority<DOMAIN>>,
 }
 
 #[doc(hidden)]
@@ -124,60 +125,10 @@ where
         config: ServerConfig<'_>,
     ) -> Accepted<'d, DOMAIN, B, Self::Session> {
         let init = initial::Acceptor::new(ids, config.0);
-        let permit = server.pool.reserve()?;
+        let permit = server.pool.permit().ok_or(errors::Connect::Capacity)?;
         let conn = init.try_owned(server.pool.authority().config(), Some(config.1))?;
         Ok((conn, Some(permit)))
     }
 }
 
 const _: () = assert!(mem::size_of::<Pooled<'static, routing::Plain, id::Driver<'static>>>() == 0);
-
-pub(crate) trait Admission<T>: Sized {
-    type Authority;
-
-    fn matches(&self, auth: &clients::Authority) -> bool;
-    fn source(&self) -> Self::Authority;
-    fn reserve(self) -> Result<Option<T>, errors::Preflight> {
-        Ok(None)
-    }
-}
-
-impl<T> Admission<T> for () {
-    type Authority = ();
-
-    fn matches(&self, _: &clients::Authority) -> bool {
-        true
-    }
-
-    fn source(&self) -> Self::Authority {
-        *self
-    }
-}
-
-impl<'auth, T> Admission<T> for &'auth clients::Authority {
-    type Authority = &'auth clients::Authority;
-
-    fn matches(&self, auth: &clients::Authority) -> bool {
-        clients::Authority::matches(self, auth)
-    }
-
-    fn source(&self) -> Self::Authority {
-        self
-    }
-}
-
-impl<'tls> Admission<Permit<'tls>> for &'tls clients::Pool {
-    type Authority = &'tls clients::Authority;
-
-    fn matches(&self, auth: &clients::Authority) -> bool {
-        self.authority().matches(auth)
-    }
-
-    fn source(&self) -> Self::Authority {
-        self.authority()
-    }
-
-    fn reserve(self) -> Result<Option<Permit<'tls>>, errors::Preflight> {
-        clients::Pool::reserve(self).map(Some)
-    }
-}

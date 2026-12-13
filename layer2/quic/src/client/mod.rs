@@ -1,18 +1,11 @@
-use std::{net, num, time};
+use std::{num, time};
 
 pub use bridge::Bridge;
 use control::Control;
 pub use dialer::Dialer;
-use dope::core::driver::schedule::clock;
-use o3::base::{
-    cell::region::{self, Identity},
-    num::bounded,
-};
+use o3::base::cell::region::{self, Identity};
 
-use crate::conn::{
-    id,
-    life::{options, tls::clients},
-};
+use crate::conn::{id, life::options};
 use crate::runtime::mux::router;
 use crate::{Host, runtime::endpoint};
 use o3::buffer::pool::borrowed::Frozen;
@@ -82,16 +75,8 @@ impl<'scope> SlotScope<'scope> {
         Self::new(seed.token().proof(), attempt)
     }
 
-    pub fn id(&self) -> SlotId {
-        self.attempt_id().slot()
-    }
-
     pub fn attempt_id(&self) -> AttemptId {
         self.attempt
-    }
-
-    pub fn generation(&self) -> u32 {
-        self.attempt_id().generation()
     }
 }
 
@@ -120,35 +105,15 @@ impl AttemptId {
 /// The generative proof is lexical; [`AttemptId`] is the stable value that
 /// preserves causal identity across asynchronous proto boundaries.
 #[repr(C)]
-pub struct AttemptScope<'scope, 'd> {
+pub struct AttemptScope<'scope> {
     id: AttemptId,
-    ordinal: num::NonZero<u32>,
-    started_at: clock::Moment<'d>,
     _brand: Identity<'scope>,
 }
 
-impl<'d> AttemptScope<'_, 'd> {
+impl AttemptScope<'_> {
     pub fn id(&self) -> AttemptId {
         self.id
     }
-
-    pub fn slot(&self) -> SlotId {
-        self.id().slot()
-    }
-
-    pub fn attempt(&self) -> u32 {
-        self.ordinal.get()
-    }
-
-    pub fn started_at(&self) -> clock::Moment<'d> {
-        self.started_at
-    }
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub enum RetryCause {
-    AttemptFailed,
-    ConnectionClosed,
 }
 
 /// The exact counter that cannot admit another client attempt.
@@ -156,86 +121,6 @@ pub enum RetryCause {
 pub enum Exhausted {
     Generation,
     Ordinal,
-}
-
-/// Causal edge from one completed attempt or connection to its exact next
-/// scheduled attempt. Its delay is applied to the proto event time, not a later
-/// client notification-drain time.
-#[repr(C)]
-pub struct RetryScope<'scope> {
-    domain: id::Domain,
-    slot: SlotId,
-    prior: bounded::raw::NonZeroU32<1, { u32::MAX - 1 }>,
-    previous_ordinal: num::NonZero<u32>,
-    next_ordinal: num::NonZero<u32>,
-    _brand: Identity<'scope>,
-}
-
-impl<'scope> RetryScope<'scope> {
-    fn new(
-        previous: AttemptId,
-        ordinal: num::NonZero<u32>,
-        restart: bool,
-        seed: region::Seed<'scope>,
-    ) -> Result<Self, Exhausted> {
-        let prior = bounded::raw::NonZeroU32::new(previous.generation.get())
-            .ok_or(Exhausted::Generation)?;
-        let next = if restart {
-            num::NonZero::<u32>::MIN
-        } else {
-            ordinal.checked_add(1).ok_or(Exhausted::Ordinal)?
-        };
-        Ok(Self {
-            domain: previous.domain,
-            slot: previous.slot,
-            prior,
-            previous_ordinal: ordinal,
-            next_ordinal: next,
-            _brand: seed.token().proof(),
-        })
-    }
-
-    fn next_state(&self) -> AttemptState {
-        AttemptState {
-            generation: num::NonZero::<u32>::MIN.saturating_add(self.prior.get()),
-            ordinal: self.next_ordinal,
-        }
-    }
-
-    pub fn previous_id(&self) -> AttemptId {
-        AttemptId {
-            domain: self.domain,
-            slot: self.slot,
-            generation: self.prior.nonzero(),
-        }
-    }
-
-    pub fn previous(&self) -> u32 {
-        self.previous_ordinal.get()
-    }
-
-    pub fn next_id(&self) -> AttemptId {
-        self.next_state().id(self.domain, self.slot)
-    }
-
-    pub fn next_attempt(&self) -> u32 {
-        self.next_ordinal.get()
-    }
-
-    pub fn cause(&self) -> RetryCause {
-        if self.next_attempt() == 1 {
-            RetryCause::ConnectionClosed
-        } else {
-            RetryCause::AttemptFailed
-        }
-    }
-
-    pub fn failures(&self) -> u32 {
-        match self.cause() {
-            RetryCause::AttemptFailed => self.previous(),
-            RetryCause::ConnectionClosed => 1,
-        }
-    }
 }
 
 /// Packed resident attempt generation and retry ordinal. Both retain their
@@ -255,6 +140,20 @@ impl AttemptState {
         }
     }
 
+    fn next(self, restart: bool) -> Result<Self, Exhausted> {
+        Ok(Self {
+            generation: self
+                .generation
+                .checked_add(1)
+                .ok_or(Exhausted::Generation)?,
+            ordinal: if restart {
+                num::NonZero::<u32>::MIN
+            } else {
+                self.ordinal.checked_add(1).ok_or(Exhausted::Ordinal)?
+            },
+        })
+    }
+
     pub(in crate::client) fn id(self, domain: id::Domain, slot: SlotId) -> AttemptId {
         AttemptId {
             domain,
@@ -264,14 +163,10 @@ impl AttemptState {
     }
 }
 
-/// Retry delay policy owned by a [`Dialer`]; concrete types may borrow lexical state.
-///
-/// The policy lifetime remains part of the dialer and cannot be widened away:
+/// Retry delay policy owned by a [`Dialer`].
 pub trait Backoff {
-    /// Selects only the relative delay. The lifecycle that owns the causal
-    /// observation is the sole auth allowed to mint an absolute retry
-    /// deadline.
-    fn retry_after<'scope>(&'scope self, retry: RetryScope<'scope>) -> time::Duration;
+    /// The next ordinal resets to one after an established connection closes.
+    fn retry_after(&self, ordinal: num::NonZero<u32>) -> time::Duration;
 }
 
 /// Per-attempt configuration source owned directly by a [`Dialer`].
@@ -279,25 +174,13 @@ pub trait Backoff {
 /// The provider may borrow lexical owner state. Returned options remain owned
 /// so no provider borrow or callback proof can cross the connection boundary.
 pub trait ConfigSource {
-    fn config<'scope, 'd>(
-        &'scope mut self,
-        attempt: AttemptScope<'scope, 'd>,
-    ) -> Option<options::Options>;
+    fn config<'scope>(&'scope mut self, attempt: AttemptScope<'scope>) -> Option<options::Options>;
 }
 
 impl ConfigSource for options::Options {
-    fn config<'scope, 'd>(
-        &'scope mut self,
-        _: AttemptScope<'scope, 'd>,
-    ) -> Option<options::Options> {
+    fn config<'scope>(&'scope mut self, _: AttemptScope<'scope>) -> Option<options::Options> {
         Some(self.copy())
     }
-}
-
-#[derive(Clone, Copy)]
-pub struct EndpointSpec<A = clients::Authority> {
-    pub addr: net::SocketAddr,
-    pub authority: A,
 }
 
 #[derive(Clone, Copy)]
@@ -322,19 +205,7 @@ const _: () = {
     assert!(std::mem::size_of::<AttemptState>() == std::mem::size_of::<u64>());
     assert!(std::mem::align_of::<AttemptState>() == std::mem::align_of::<u64>());
     assert!(std::mem::size_of::<Option<AttemptState>>() == std::mem::size_of::<u64>());
-    assert!(
-        std::mem::size_of::<AttemptScope<'static, 'static>>()
-            == std::mem::size_of::<(AttemptId, u32, time::Instant)>()
-    );
-    assert!(
-        std::mem::align_of::<AttemptScope<'static, 'static>>()
-            == std::mem::align_of::<(AttemptId, u32, time::Instant)>()
-    );
-    assert!(!std::mem::needs_drop::<AttemptScope<'static, 'static>>());
-    assert!(std::mem::size_of::<RetryScope<'static>>() == 3 * std::mem::size_of::<u64>());
-    assert!(
-        std::mem::align_of::<RetryScope<'static>>()
-            == std::mem::align_of::<AttemptScope<'static, 'static>>()
-    );
-    assert!(!std::mem::needs_drop::<RetryScope<'static>>());
+    assert!(std::mem::size_of::<AttemptScope<'static>>() == std::mem::size_of::<AttemptId>());
+    assert!(std::mem::align_of::<AttemptScope<'static>>() == std::mem::align_of::<AttemptId>());
+    assert!(!std::mem::needs_drop::<AttemptScope<'static>>());
 };

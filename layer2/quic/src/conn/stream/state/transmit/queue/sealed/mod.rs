@@ -189,9 +189,7 @@ type Parts<'a, 'd> = (
 impl<'map, 'd> Occupied<'map, 'd> {
     pub(in crate::conn::stream::state::transmit) fn parts(&mut self) -> Parts<'_, 'd> {
         let Storage { lanes, data } = &mut *self.storage;
-        let Ok(lane) = lanes.try_bind_mut(self.entry.index()) else {
-            unreachable!("lane")
-        };
+        let lane = queue::lane(lanes, self.entry.index());
         (
             self.entry.get_mut(),
             lane,

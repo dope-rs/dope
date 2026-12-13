@@ -16,7 +16,7 @@ impl KeyOperation for op::Seal {}
 pub(crate) use plain::Plain;
 pub(in crate::security) use sealed::digests::Context;
 pub(crate) use sealed::keys::Generation;
-pub use sealed::keys::{Key, Opened};
+pub use sealed::keys::{Key, Opened, Unmasked};
 
 pub(crate) fn draft<O: scope::Output<{ packet::TAG_LEN }>>(
     out: O,

@@ -100,20 +100,6 @@ impl<'conn> BoundEvent<'conn> {
     pub const fn key(self) -> Option<resident::Key> {
         self.key
     }
-
-    pub const fn handle(self) -> Option<resident::Handle<'conn>> {
-        let id = match self.event {
-            Event::Writable => return None,
-            Event::Readable { id } | Event::Reset { id, .. } | Event::Stopped { id, .. } => id,
-        };
-        let Some(key) = self.key else {
-            return None;
-        };
-        Some(resident::Handle::new(
-            resident::Local::new(id, key),
-            self.brand,
-        ))
-    }
 }
 
 #[derive(Clone, Copy)]

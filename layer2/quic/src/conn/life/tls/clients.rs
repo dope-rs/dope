@@ -1,11 +1,9 @@
 use dope_tls::tls::client;
-use o3::mem::{Boxed, Lease, lease};
-use std::{num::NonZero, ptr};
-
 use o3::{
     alloc,
-    mem::{quota, rc},
+    mem::{Boxed, rc},
 };
+use std::ptr;
 
 use crate::{
     conn::{
@@ -85,34 +83,7 @@ impl Authority {
     pub(in crate::conn) fn target(&self) -> &client::Plan {
         &self.policy.target
     }
-}
 
-/// Native TLS policy with a borrowed limit on active handshakes.
-pub struct Pool {
-    auth: Authority,
-    permits: quota::Ledger,
-}
-
-impl Pool {
-    pub fn new(auth: Authority, capacity: NonZero<usize>) -> Self {
-        Self {
-            auth,
-            permits: quota::Ledger::new(capacity.get()),
-        }
-    }
-
-    pub const fn authority(&self) -> &Authority {
-        &self.auth
-    }
-
-    pub(crate) fn reserve(
-        &self,
-    ) -> Result<Lease<quota::Return<'_>, lease::Open>, errors::Preflight> {
-        self.permits.open().ok_or(errors::Preflight::Capacity)
-    }
-}
-
-impl Authority {
     pub fn connect<'d, const DOMAIN: u8, B: stream::Recv>(
         self,
         dcid: cid::Id,

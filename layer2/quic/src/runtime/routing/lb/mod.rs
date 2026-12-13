@@ -73,10 +73,6 @@ impl Key {
         }
     }
 
-    pub const fn active(&self) -> Config {
-        self.active
-    }
-
     pub fn retain(&mut self, config: Config, mut bytes: [u8; 16]) -> Result<(), Config> {
         let slot = &mut self.slots[usize::from(config.get())];
         if *slot != u8::MAX {

@@ -6,7 +6,7 @@ use crate::{
     errors,
     proto::datagram,
     runtime::{
-        endpoint::{Host, SendError, owner, udp},
+        endpoint::{Host, SendError, owner},
         mux::{auth, handler, router},
     },
     stream,
@@ -39,8 +39,8 @@ where
     B: stream::Recv,
     A: auth::Mode<'d, DOMAIN, Identity = id::Driver<'d>>,
 {
-    pub(crate) fn try_new<C, M: owner::Binding<'d, DOMAIN, Mode = A>, U: udp::Protocol>(
-        endpoint: pin::Pin<&'a mut Host<'d, DOMAIN, H, B, C, M, Frozen<'pool>, U>>,
+    pub(crate) fn try_new<C, M: owner::Binding<'d, DOMAIN, Mode = A>>(
+        endpoint: pin::Pin<&'a mut Host<'d, DOMAIN, H, B, C, M, Frozen<'pool>>>,
         now: time::Instant,
     ) -> Result<Self, SendError> {
         let host = endpoint.project();

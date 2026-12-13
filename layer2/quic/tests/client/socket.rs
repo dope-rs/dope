@@ -1,0 +1,94 @@
+use crate::common::suite::drive::WAIT;
+use std::{net, time::Duration};
+
+use crate::common::{
+    peer, recovery,
+    retry::{BIND, ENDPOINT, Events, Zero, budget, failure},
+    suite::peers::tls,
+};
+use dope::core::{
+    Errno,
+    driver::route::Id,
+    executor::{
+        drive::clock::{Bound, Span},
+        session,
+    },
+};
+use dope_quic::{
+    client::build,
+    conn::life::options::Options,
+    runtime::{endpoint::client::Plan, mux::handler::writable, routing::Plain},
+};
+use dope_test::harness::scenario::TIMEOUT;
+
+#[test]
+fn reports_send_failure() -> Result<(), &'static str> {
+    let (_, public) = peer::raw(0x2d).expect("raw identity");
+    let dest = net::SocketAddr::from((net::Ipv6Addr::LOCALHOST, 9));
+    let native = net::UdpSocket::bind(BIND)
+        .expect("IPv4 error oracle")
+        .send_to(b"family", dest)
+        .err()
+        .ok_or("IPv4 socket cannot send to IPv6")?;
+    let expected = Errno::try_from(native.raw_os_error().expect("native error code"))
+        .expect("native address-family error");
+    let plan = Plan::<1>::new(BIND, ENDPOINT).expect("IPv4 client endpoint");
+    let settings = Events::settings(8, plan.as_ref()).expect("driver claims");
+    recovery::Teardown::new([Id::fixed::<1>()])
+        .try_drive(settings, |core, stop, [d1], seeds| {
+            let mut events = failure::Events::new(
+                writable::On,
+                [failure::Send {
+                    destination: dest,
+                    expected,
+                    settled: 0,
+                }],
+            );
+            let (client, bound) = {
+                let driver = core.driver();
+                let bound: Bound<Span> = Duration::from_secs(2).into();
+                let client = build::Builder::dense(
+                    vec![dest],
+                    tls::client(public).expect("TLS authority"),
+                    Plain,
+                    Options::default(),
+                    &mut events,
+                    Zero,
+                    budget(1),
+                )
+                .expect("client topology")
+                .bind(plan, driver, seeds.1, d1)
+                .expect("bound client");
+                (client, bound)
+            };
+            let outcome = session::PROPAGATE.run(core, client, TIMEOUT, |app| {
+                loop {
+                    let mut turn = app.turn(bound)?;
+                    if let Some((client, _)) = turn.step() {
+                        if client.protocol().error.is_some() || client.protocol().terminal.is_some()
+                        {
+                            return Ok(());
+                        }
+                        if client.protocol().sends[0].settled != 0 {
+                            assert_eq!(
+                                client.failure(),
+                                None,
+                                "native failure leaves the endpoint usable"
+                            );
+                            turn.finish()?;
+                            break;
+                        }
+                    }
+                    turn.wait(bound, WAIT)?;
+                }
+                recovery::Teardown::try_finish(app, stop)
+            });
+            assert!(events.error.is_none(), "{:?}", events.error);
+            assert!(events.terminal.is_none(), "unexpected stream event");
+            outcome
+                .expect("session completion")
+                .expect("application completion");
+        })
+        .expect("QUIC driver and receive retirement");
+    Ok(())
+}

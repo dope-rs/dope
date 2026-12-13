@@ -21,7 +21,7 @@ pub(in crate::conn) struct Lease<'id>(scope::Lease<'id, Store>);
 
 pub(in crate::conn) struct Fresh<'id> {
     lease: Lease<'id>,
-    fresh: Option<scope::Fresh<'id, Store, Store>>,
+    fresh: Option<scope::Fresh<'id, Store>>,
 }
 
 pub(in crate::conn) struct Canceled<'a, 'id> {
@@ -103,13 +103,7 @@ impl<'id> Committed<'_, 'id> {
     pub(in crate::conn) fn hold(&mut self, lease: &Lease<'id>) -> (events::Hold, resident::Key) {
         let key = resident::Key(self.0.core.key(&lease.0));
         let word = &mut self.0.core.get_mut(&lease.0).receive;
-        let hold = if *word & node::EVENT != 0 {
-            events::Hold::Pending
-        } else {
-            *word |= node::EVENT;
-            events::Hold::Added
-        };
-        (hold, key)
+        (events::Hold::new(word), key)
     }
 
     pub(in crate::conn) fn refund(&mut self, lease: &Lease<'id>) {

@@ -5,7 +5,7 @@ pub mod client;
 pub mod copied;
 use dope::core::{control, driver::schedule::clock};
 use dope_quic::{
-    conn::{id, scope::Access, stream::recv::hold::Detached, wire::ingress::events},
+    conn::{id, scope::Access, stream::recv::credit::Detached, wire::ingress::events},
     errors::{self, detail::Diagnostic},
     runtime::mux::handler,
     stream::{RecvBuffer, release},
@@ -16,7 +16,7 @@ use std::{marker::PhantomData, net::SocketAddr, ops::ControlFlow, pin::Pin};
 #[derive(Default)]
 pub struct State<'d> {
     pub datagram: Option<RecvBuffer<'d>>,
-    pub held_stream: Option<Detached<RecvBuffer<'d>>>,
+    pub held_stream: Option<(RecvBuffer<'d>, Detached)>,
 }
 
 pub(crate) fn take_pair<'d>(

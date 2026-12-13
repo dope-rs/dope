@@ -8,11 +8,8 @@ use datagram::batch;
 use o3::{
     alloc::array,
     buffer::pool::borrowed,
-    depot::{
-        array::{IntoIter, Vec},
-        queue::pool,
-    },
-    mem::{Rejected, Return as _, credit, slot},
+    depot::array::{IntoIter, Vec},
+    mem::{Rejected, Return as _, slot},
 };
 use std::{mem, ops};
 pub use writable::Writable;
@@ -96,19 +93,6 @@ impl<'pool, const N: usize> Pending<'pool, N> {
         self.packets
     }
 
-    pub fn try_send(
-        &mut self,
-        send: impl FnOnce(
-            datagram::Packet<'pool>,
-        ) -> Result<(), errors::SendFailure<datagram::Packet<'pool>>>,
-    ) -> Result<batch::Advance, batch::Error> {
-        self.try_with((), |(), packet| match send(packet) {
-            Ok(()) => Ok(()),
-            Err(error) => Err(Rejected::new((), error)),
-        })
-        .map_err(Rejected::discard)
-    }
-
     /// Retains the send context on every failure, including consumed plaintext.
     pub fn try_with<C>(
         &mut self,
@@ -151,13 +135,6 @@ impl<'pool, const N: usize> Pending<'pool, N> {
         } else {
             batch::Advance::More
         })
-    }
-
-    pub fn try_append(
-        &mut self,
-        lane: pool::Lane<'_, datagram::Packet<'pool>>,
-    ) -> Result<(), credit::Error> {
-        lane.try_extend(&mut self.packets)
     }
 }
 

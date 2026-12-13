@@ -130,7 +130,6 @@ impl<'d, const ID: u8, B: stream::Recv> handler::Handler<'d, ID, B, id::Driver<'
         _: id::Handle<id::Driver<'d>, ID>,
     ) -> Result<(), handler::Rejected> {
         assert!(conn.view().output().lifecycle.state.is_opening());
-        assert!(conn.view().tls().certs().is_none());
         Ok(())
     }
 

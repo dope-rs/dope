@@ -7,7 +7,7 @@ use o3::{buffer::pool::borrowed::Frozen, depot::capacity};
 use crate::conn::id;
 use crate::conn::life::{accept, options};
 use crate::errors;
-use crate::runtime::endpoint::{self, config, udp};
+use crate::runtime::endpoint::{self, config};
 use crate::runtime::mux::{handler, manage};
 use crate::runtime::receive;
 use crate::{
@@ -22,9 +22,7 @@ pub struct Plan<
     const ID: u8,
     R: receive::Policy = receive::Retained,
     L: routing::LocalRoute = routing::Plain,
-    U = udp::Off,
 > {
-    udp: U,
     socket: routing::Parts<'g, L>,
     source: rustls::ServerConfig,
     connection: options::Options,
@@ -33,17 +31,6 @@ pub struct Plan<
 }
 
 impl<'g, const ID: u8, R: receive::Policy> Plan<'g, ID, R> {
-    pub fn with_udp<U: udp::Protocol>(self, udp: U) -> Plan<'g, ID, R, routing::Plain, U> {
-        Plan {
-            udp,
-            socket: self.socket,
-            source: self.source,
-            connection: self.connection,
-            early: self.early,
-            endpoint: self.endpoint,
-        }
-    }
-
     pub fn new<S: routing::Socket + 'g>(
         socket: S,
         source: rustls::ServerConfig,
@@ -54,7 +41,6 @@ impl<'g, const ID: u8, R: receive::Policy> Plan<'g, ID, R> {
             endpoint::Plan::for_socket(config, &socket).map_err(endpoint::PlanError::Config)?;
         opts.cap_udp(endpoint.packet);
         Ok(Plan {
-            udp: udp::Off,
             socket: socket.into_parts(),
             source,
             connection: opts,
@@ -76,9 +62,7 @@ impl<'g, const ID: u8, R: receive::Policy> Plan<'g, ID, R> {
     }
 }
 
-impl<'g, const ID: u8, R: receive::Policy, L: routing::LocalRoute, U: udp::Protocol>
-    Plan<'g, ID, R, L, U>
-{
+impl<'g, const ID: u8, R: receive::Policy, L: routing::LocalRoute> Plan<'g, ID, R, L> {
     pub fn with_early(mut self, cap: capacity::Limit<{ early::CAPACITY }>) -> Self {
         self.early = Some(cap);
         self
@@ -96,10 +80,9 @@ impl<'g, const ID: u8, R: receive::Policy, L: routing::LocalRoute, U: udp::Proto
         driver: &mut driver::Local<'d>,
         seed: endpoint::Seed<'d, ID>,
         domains: &'d mut endpoint::Domains,
-    ) -> endpoint::Bound<'d, ID, H, R, endpoint::Idle, owner::Owned<L>, Frozen<'pool>, U>
+    ) -> endpoint::Bound<'d, ID, H, R, endpoint::Idle, owner::Owned<L>, Frozen<'pool>>
     where
         'g: 'd,
-        endpoint::Packet<U>: 'd,
         H: handler::Handler<'d, ID, R::Buffer<'d>, id::Driver<'d>>,
     {
         let socket = self.prepare(driver, seed, domains)?;
@@ -119,18 +102,16 @@ impl<'g, const ID: u8, R: receive::Policy, L: routing::LocalRoute, U: udp::Proto
         driver: &mut driver::Local<'d>,
         seed: endpoint::Seed<'d, ID>,
         domains: &'d mut endpoint::Domains,
-    ) -> endpoint::Prepared<'d, ID, H, R, owner::Owned<L>, Frozen<'pool>, U>
+    ) -> endpoint::Prepared<'d, ID, H, R, owner::Owned<L>, Frozen<'pool>>
     where
         'g: 'd,
-        endpoint::Packet<U>: 'd,
         H: handler::Handler<'d, ID, R::Buffer<'d>, id::Driver<'d>>,
     {
         let auth = accept::Authority::from_parts(self.source, self.connection, self.early)
             .map_err(endpoint::BindError::Connection)?;
         let routing::Parts(source, route) = self.socket;
-        self.endpoint.open::<H, owner::Owned<L>, _, _>(
+        self.endpoint.open::<H, owner::Owned<L>, _>(
             source,
-            self.udp,
             driver,
             route,
             Some(auth),
@@ -139,8 +120,8 @@ impl<'g, const ID: u8, R: receive::Policy, L: routing::LocalRoute, U: udp::Proto
     }
 }
 
-impl<const ID: u8, R: receive::Policy, L: routing::LocalRoute, U> AsRef<endpoint::Plan<ID, R>>
-    for Plan<'_, ID, R, L, U>
+impl<const ID: u8, R: receive::Policy, L: routing::LocalRoute> AsRef<endpoint::Plan<ID, R>>
+    for Plan<'_, ID, R, L>
 {
     fn as_ref(&self) -> &endpoint::Plan<ID, R> {
         &self.endpoint

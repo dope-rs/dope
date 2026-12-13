@@ -184,7 +184,7 @@ impl Table {
         View(self.pools.store.rings())
     }
 
-    pub(in crate::conn) fn resident(&self) -> usize {
+    pub fn resident(&self) -> usize {
         self.pools.resident()
     }
 

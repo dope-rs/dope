@@ -15,10 +15,7 @@ use o3::{
 };
 
 use crate::{
-    conn::{
-        scope::Access,
-        stream::{Row, state},
-    },
+    conn::{scope::Access, stream::state},
     stream::Recv,
     wire::stream,
 };
@@ -195,46 +192,6 @@ impl<'conn, Z> Handle<'conn, Z> {
     }
 }
 
-pub struct Bound<'a> {
-    entry: Row<'a>,
-}
-
-impl<'a> Bound<'a> {
-    pub fn try_new<'conn, 'd, const DOMAIN: u8, B: Recv, const TRACKED: usize, Z>(
-        conn: &'a mut Access<'conn, 'd, DOMAIN, B, TRACKED, Z>,
-        handle: Handle<'conn, Z>,
-        slot: u32,
-    ) -> Result<Self, Fault> {
-        let local = handle.local();
-        let entry = conn
-            .machine
-            .streams
-            .state
-            .resident
-            .exact(local)
-            .map_err(Fault::Stale)?;
-        match entry.get().binding {
-            node::BINDING_NONE => Err(Fault::Vacant(local)),
-            node::BINDING_UNBOUND => Err(Fault::Unbound(local)),
-            actual if actual == slot => Ok(Self { entry }),
-            actual => Err(Fault::Bound {
-                local,
-                expected: slot,
-                actual,
-            }),
-        }
-    }
-
-    pub fn unbind(mut self) {
-        self.entry.get_mut().binding = node::BINDING_UNBOUND;
-    }
-
-    pub fn retire(mut self) {
-        self.entry.get_mut().binding = node::BINDING_NONE;
-        table::retire_idle(self.entry);
-    }
-}
-
 /// A retained resident origin belongs to another connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Foreign {
@@ -270,14 +227,6 @@ impl Stale {
     pub(in crate::conn) const fn new(local: Local, actual: Option<Key>) -> Self {
         Self { local, actual }
     }
-
-    pub const fn local(self) -> Local {
-        self.local
-    }
-
-    pub const fn actual(self) -> Option<Key> {
-        self.actual
-    }
 }
 
 /// A recoverable failure while operating on a resident stream.
@@ -297,16 +246,6 @@ impl From<super::Error> for Error {
 pub struct Exhausted {
     pub(super) next: u64,
     pub(super) maximum: u64,
-}
-
-impl Exhausted {
-    pub const fn next(self) -> u64 {
-        self.next
-    }
-
-    pub const fn maximum(self) -> u64 {
-        self.maximum
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -340,8 +279,6 @@ impl Release {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fault {
     Stale(Stale),
-    Vacant(Local),
-    Unbound(Local),
     Bound {
         local: Local,
         expected: u32,
